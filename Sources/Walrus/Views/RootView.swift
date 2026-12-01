@@ -101,7 +101,10 @@ struct RootView: View {
   }
 
   @ViewBuilder private var detail: some View {
-    if let pid = model.githubProject,
+    if let ramble = model.openRamble {
+      RambleView(ramble: ramble)
+        .id(ramble.id)
+    } else if let pid = model.githubProject,
       let project = model.projects.first(where: { $0.id == pid })
     {
       GitHubView(project: project)
@@ -233,8 +236,23 @@ struct EmptyStateView: View {
         .buttonStyle(.plain)
         .keyboardShortcut(.defaultAction)
 
+        if let project {
+          Button { model.newRamble(in: project) } label: {
+            HStack(spacing: 6) {
+              Image(systemName: "megaphone").font(.system(size: 11))
+              Text("Or Ramble: talk it out, get agent sessions").font(Theme.ui(11.5, .medium))
+            }
+            .foregroundStyle(Theme.textDim)
+            .padding(.horizontal, 11).padding(.vertical, 5)
+            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          }
+          .buttonStyle(.plain)
+        }
+
         HStack(spacing: 14) {
           shortcutPill("⌘N", "New thread")
+          shortcutPill("⇧⌘B", "Ramble")
           if model.projects.count > 1 { shortcutPill("⇧⌘]", "Next project") }
           shortcutPill("⌘K", "Palette")
           shortcutPill("⌘J", "Terminal")

@@ -539,6 +539,27 @@ func subagentBridgeTests(_ t: T) throws {
         "claude")
       host.config.agents[0].canInvokeSubagents = true
 
+      // A Ramble planner gets no Walrus MCP, and the bridge refuses it regardless.
+      var planner = ThreadInfo(projectID: projectID, agent: "claude", title: "Planner", cwd: rig.dir.path)
+      planner.isRamblePlanner = true
+      host.threads.append(planner)
+      t.eq(coordinator.mcpServers(for: planner).count, 0)
+      t.eq(coordinator.tuiLaunchCommand(baseCommand: "claude", spec: host.config.agents[0], thread: planner), "claude")
+      let plannerClient = SubagentBridgeClient(
+        socketPath: coordinator.bridge.socketPath,
+        token: coordinator.bridge.register(threadID: planner.id, depth: 0))
+      try plannerClient.connect()
+      var refused: JSON?
+      DispatchQueue.global().async {
+        refused = try? plannerClient.requestSync(
+          "bridge/call", params: ["tool": "list_agents", "arguments": [:]])
+      }
+      t.expect(rig.wait(15) { refused != nil }, "planner call timed out")
+      t.eq(refused?["isError"]?.bool, true)
+      t.expect(refused?["text"]?.string?.contains("planners can't use Walrus agent tools") == true)
+      plannerClient.close()
+      host.threads.removeAll { $0.id == planner.id }
+
       host.config.agents[1].allowAsSubagent = false  // agy disallowed as target
       let restrictedList = try callTool("list_agents")
       let restrictedIDs = (restrictedList["available_agents"]?.array ?? []).compactMap {

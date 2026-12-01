@@ -1,0 +1,228 @@
+import CryptoKit
+import Foundation
+
+private struct InstallerEndpoint: Codable {
+  let socket: String
+  let token: String
+
+  static func file(for pid: pid_t) -> URL {
+    FileManager.default.temporaryDirectory.appendingPathComponent("walrus-installers/\(pid).json")
+  }
+}
+
+private struct SessionHandoff: Codable {
+  let endpoint: SessionHostEndpoint
+  let sequence: Int
+}
+
+/// The foreground app is the only consumer. Controls and delivery acknowledgements are
+/// ordered on the main actor, while the idle wait holds no UI thread or store lock.
+@MainActor
+public final class SessionHostClient {
+  private let endpoint: SessionHostEndpoint
+  private let rpc: SubagentBridgeClient
+  private let manifest: URL
+  private var sequence: Int
+  private var listening: Task<Void, Never>?
+  private var closed = false
+  private var lastConfig: WalrusConfig?
+  private var projectPaths: [UUID: String] = [:]
+  public private(set) var bridgePath = ""
+  public var sessionForDelivery: ((ThreadInfo) -> ThreadSession?)?
+  public var onTurnEnd: ((ThreadInfo, String?, String?) -> Void)?
+  public var onInstallRequested: (() -> Void)?
+  public var onFailure: ((String) -> Void)?
+
+  public init(helper: URL, store: Store, handoffs: URL, bridgePath: String? = nil) throws {
+    try FileManager.default.createDirectory(at: handoffs, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    // Different installed copies and development builds can legitimately be running together.
+    let key = SHA256.hash(data: Data(helper.standardizedFileURL.path.utf8)).prefix(12)
+      .map { String(format: "%02x", $0) }.joined()
+    manifest = handoffs.appendingPathComponent(key + ".json")
+    var recovered: SessionHandoff?
+    if FileManager.default.fileExists(atPath: manifest.path) {
+      let saved = try JSONDecoder().decode(SessionHandoff.self, from: Data(contentsOf: manifest))
+      let probe = Self.connection(saved.endpoint)
+      do {
+        try probe.connect()
+        recovered = saved
+      } catch {
+        // A reboot or a host exit removes the live endpoint. Use cached transcripts on launch.
+        try FileManager.default.removeItem(at: manifest)
+      }
+      probe.close()
+    }
+    endpoint = recovered?.endpoint ?? SessionHostEndpoint()
+    sequence = recovered?.sequence ?? 0
+    rpc = Self.connection(endpoint)
+    if recovered == nil {
+      let input = Pipe()
+      let child = Process()
+      child.executableURL = helper
+      child.arguments = ["--session-host"]
+      child.standardInput = input
+      child.standardOutput = FileHandle.nullDevice
+      child.standardError = FileHandle.standardError
+      try child.run()
+      let boot = SessionHostBootstrap(endpoint: endpoint, stateURL: store.stateURL, threadsDir: store.threadsDir,
+        bridgePath: bridgePath)
+      try input.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(boot))
+      try input.fileHandleForWriting.close()
+    }
+  }
+
+  private static func connection(_ endpoint: SessionHostEndpoint) -> SubagentBridgeClient {
+    SubagentBridgeClient(socketPath: endpoint.socket, token: endpoint.server().token(for: endpoint.id))
+  }
+
+  public func start() throws {
+    let batch = try rpc.requestSync("host/attach", params: [
+      "version": 1, "pid": .int(Int(getpid())), "after": .int(sequence)])
+    try apply(batch)
+    _ = try rpc.requestSync("host/claim", params: ["pid": .int(Int(getpid()))])
+    let file = InstallerEndpoint.file(for: getpid())
+    do {
+      try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+        withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let installer = InstallerEndpoint(socket: endpoint.socket,
+        token: endpoint.server().token(for: SessionHostEndpoint.installer))
+      try JSONEncoder().encode(installer).write(to: file, options: .atomic)
+    } catch {
+      NSLog("Walrus could not register the command-line installer: %@", error.localizedDescription)
+    }
+    try? FileManager.default.removeItem(at: manifest)
+    listening = Task { [weak self, rpc] in
+      while !Task.isCancelled {
+        do {
+          let ready = try await rpc.request("host/wake")
+          guard let self, !self.closed, !Task.isCancelled else { return }
+          if ready.bool == true {
+            // Coalesce token bursts without polling idle sessions.
+            try await Task.sleep(for: .milliseconds(32))
+            guard !self.closed else { return }
+            try self.apply(rpc.requestSync("host/drain", params: ["after": .int(self.sequence)]))
+          }
+        } catch {
+          guard let self, !self.closed, !Task.isCancelled else { return }
+          self.onFailure?(error.localizedDescription)
+          return
+        }
+      }
+    }
+  }
+
+  /// The installer gets no session credentials and never has to send Apple events or SIGTERM.
+  public nonisolated static func requestUpdate(for pid: pid_t) throws {
+    let file = InstallerEndpoint.file(for: pid)
+    let installer = try JSONDecoder().decode(InstallerEndpoint.self, from: Data(contentsOf: file))
+    let client = SubagentBridgeClient(socketPath: installer.socket, token: installer.token)
+    defer { client.close() }
+    _ = try client.requestSync("installer/update", params: ["pid": .int(Int(pid))])
+  }
+
+  public func configure(_ config: WalrusConfig, projects: [Project]) throws {
+    let paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
+    guard lastConfig != config || projectPaths != paths else { return }
+    bridgePath = try rpc.requestSync("host/config", params: ["config": try .packet(config),
+      "projects": try .packet(projects)]).string ?? ""
+    lastConfig = config
+    projectPaths = paths
+  }
+
+  public func index(_ threads: [ThreadInfo]) throws {
+    guard !closed, !threads.isEmpty else { return }
+    _ = try rpc.requestSync("host/index", params: ["threads": try .packet(threads)])
+  }
+
+  public func cancelSubagentSpawns(_ id: UUID) throws {
+    _ = try rpc.requestSync("host/cancelSpawns", params: ["id": try .packet(id)])
+  }
+
+  public func forget(_ id: UUID) throws {
+    _ = try rpc.requestSync("host/delete", params: ["id": try .packet(id)])
+  }
+
+  public func tui(_ command: String, thread: ThreadInfo) throws -> String {
+    try rpc.requestSync("host/tui", params: ["command": .string(command), "thread": try .packet(thread)]).string ?? command
+  }
+
+  public func offers() throws -> [AgentOffer] { try rpc.requestSync("host/offers").unpack([AgentOffer].self) }
+
+  public func session(_ thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem]) -> ThreadSession {
+    HostedThreadSession(thread: thread, spec: spec, cached: cached, client: self)
+  }
+
+  func perform(_ action: SessionAction, thread: ThreadInfo) throws {
+    try apply(rpc.requestSync("host/action", params: ["thread": try .packet(thread),
+      "action": try .packet(action), "after": .int(sequence)]))
+  }
+
+  private func apply(_ packet: JSON) throws {
+    let batch = try packet.unpack(SessionDelivery.self)
+    sequence = batch.sequence
+    for change in batch.changes {
+      (sessionForDelivery?(change.state.thread) as? HostedThreadSession)?.apply(change)
+    }
+    defer { if batch.installRequested == true { onInstallRequested?() } }
+    for event in batch.notices {
+      switch event {
+      case .permission(let info): sessionForDelivery?(info)?.onNeedsInput?(info)
+      case .error(let info, let message): sessionForDelivery?(info)?.onError?(info, message)
+      case .ended(let info, let reason, let reply): onTurnEnd?(info, reason, reply)
+      }
+    }
+  }
+
+  /// Write the capability before allowing the old GUI to exit. Failure leaves its
+  /// connection usable so AppKit can cancel the update termination and the turn continues.
+  public func prepareForUpdate() throws {
+    let record = SessionHandoff(endpoint: endpoint, sequence: sequence)
+    try JSONEncoder().encode(record).write(to: manifest, options: .atomic)
+    do {
+      let preserved = try rpc.requestSync("host/handoff", params: ["after": .int(sequence)])
+      if preserved.bool == false { try? FileManager.default.removeItem(at: manifest) }
+    } catch {
+      try? FileManager.default.removeItem(at: manifest)
+      throw error
+    }
+    disconnect()
+  }
+
+  private func disconnect() {
+    closed = true
+    try? FileManager.default.removeItem(at: InstallerEndpoint.file(for: getpid()))
+    listening?.cancel()
+    listening = nil
+    rpc.close()
+  }
+
+  public func quit() throws {
+    guard !closed else { return }
+    defer { disconnect() }
+    let threads = try rpc.requestSync("host/quit").unpack([ThreadInfo].self)
+    closed = true
+    for info in threads {
+      if let s = sessionForDelivery?(info), s.thread != info {
+        s.thread = info
+        s.onThreadChange?(info)
+      }
+    }
+    if FileManager.default.fileExists(atPath: manifest.path) { try FileManager.default.removeItem(at: manifest) }
+  }
+
+  /// Entry point of the bundled helper. Its standard input is used only at bootstrap,
+  /// so the GUI disappearing cannot close an agent's ACP transport.
+  public static func runHelper() throws {
+    let parent = getppid()
+    guard parent > 1 else { return }
+    let boot = try JSONDecoder().decode(SessionHostBootstrap.self, from: FileHandle.standardInput.readDataToEndOfFile())
+    let host = try SessionHost(boot, owner: parent)
+    while !host.finished {
+      _ = RunLoop.main.run(mode: .default, before: .distantFuture)
+    }
+    // Let the bridge writer finish the explicit quit acknowledgement before socket teardown.
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    host.control.stop()
+  }
+}

@@ -80,6 +80,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     let model = AppModel.shared
     ScratchWindows.terminating = true
+    if AppUpdater.shared.takeRelaunchRequest() {
+      // A new thread may still be creating its checkout or its planner brief in the GUI.
+      // Wait just until that work hands the first prompt to the host.
+      if model.preparingSessions {
+        Task {
+          while model.preparingSessions { try? await Task.sleep(for: .milliseconds(80)) }
+          sender.reply(toApplicationShouldTerminate: prepareUpdate(model))
+        }
+        return .terminateLater
+      }
+      return prepareUpdate(model) ? .terminateNow : .terminateCancel
+    }
     guard model.runningCount > 0 else { return .terminateNow }
     let alert = NSAlert()
     alert.messageText = "\(model.runningCount) agent turn(s) still running"
@@ -89,6 +101,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     let reply: NSApplication.TerminateReply = alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
     if reply == .terminateCancel { ScratchWindows.terminating = false }
     return reply
+  }
+
+  @MainActor
+  private func prepareUpdate(_ model: AppModel) -> Bool {
+    do {
+      try model.prepareForUpdate()
+      return true
+    } catch {
+      ScratchWindows.terminating = false
+      let alert = NSAlert()
+      alert.messageText = "Walrus kept your sessions open"
+      alert.informativeText = error.localizedDescription
+      alert.runModal()
+      return false
+    }
   }
 
   @MainActor
@@ -132,6 +159,12 @@ struct WalrusCommands: Commands {
         model.newThreadProject = model.newThreadTarget
       }
       .keyboardShortcut("n")
+      .disabled(model.projects.isEmpty)
+      Button("New Ramble") {
+        model.showMainWindow()
+        if let p = model.newThreadTarget { model.newRamble(in: p) }
+      }
+      .keyboardShortcut("b", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
       Button("Add Project…") { ProjectPicker.present(model) }
         .keyboardShortcut("o")

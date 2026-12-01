@@ -66,6 +66,23 @@ public enum Git {
     return .success(created)
   }
 
+  /// A Ramble launch: reuse the checkout an interrupted launch already made for `branch`
+  /// (`reused`), else create one from `cwd`'s HEAD. Reused checkouts are never discarded.
+  /// Only a checkout at the exact path Walrus would have made counts: a branch the user
+  /// already has checked out elsewhere (their main checkout, their own worktree) is never
+  /// handed to an autonomous agent; creation then fails on the branch and the card says so.
+  package static func addOrReuseWorktree(from cwd: String, newBranch branch: String, root: String)
+    -> Result<(worktree: NewWorktree, reused: Bool), GitError>
+  {
+    if let repo = mainWorktreePath(cwd) {
+      let expected = ClientFS.canonical(worktreePath(repo: repo, branch: branch, root: root))
+      if let w = worktrees(cwd).first(where: { $0.branch == branch && ClientFS.canonical($0.path) == expected }) {
+        return .success((NewWorktree(repo: repo, path: w.path, branch: branch, head: w.head ?? ""), true))
+      }
+    }
+    return addWorktree(from: cwd, newBranch: branch, root: root).map { ($0, false) }
+  }
+
   package struct NewWorktree: Sendable, Equatable {
     let repo: String
     package let path: String

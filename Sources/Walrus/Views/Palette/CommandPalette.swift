@@ -274,7 +274,7 @@ struct CommandPalette: View {
     var out: [PaletteItem] = []
     // The active project's threads first; picking another project's thread switches to it.
     let active = model.activeProjectID
-    let threads = model.threads.filter { !$0.archived }.sorted {
+    let threads = model.threads.filter { !$0.archived && !$0.isHidden }.sorted {
       ($0.projectID == active) != ($1.projectID == active) ? $0.projectID == active : $0.updated > $1.updated
     }
     for t in threads {
@@ -329,6 +329,24 @@ struct CommandPalette: View {
         title: (model.showDiff && model.inspectorTab == .files) ? "Hide Files" : "Show Files",
         symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
         action: { [model] in model.toggleInspector(.files) }))
+    if let p = model.newThreadTarget {
+      out.append(
+        PaletteItem(
+          id: "ramble-new", category: "Actions",
+          title: "New Ramble — \(p.name)",
+          subtitle: "Talk it out; a planner turns it into agent sessions to approve",
+          symbol: "megaphone", tint: Theme.purple,
+          action: { [model] in model.newRamble(in: p) }))
+    }
+    for d in model.rambles where !d.archived {
+      let proj = model.projects.first { $0.id == d.projectID }?.name ?? ""
+      out.append(
+        PaletteItem(
+          id: "ramble-" + d.id.uuidString, category: "Rambles",
+          title: d.title, subtitle: "\(proj) · \(d.visibleTasks.count) tasks",
+          symbol: "megaphone", tint: Theme.purple,
+          action: { [model] in model.openRamble(d.id) }))
+    }
     out.append(
       PaletteItem(
         id: "subagent-setup", category: "Actions",

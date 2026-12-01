@@ -52,6 +52,11 @@ public final class ACPAgent {
   private let launchQueue = DispatchQueue(label: "walrus.agent-launch")
   private var stopped = false
 
+  /// False for read-only sessions: `writeTextFile` is neither advertised nor served.
+  public var allowWrites = true
+  /// Extra trees `fs/read_text_file` may read besides `cwd`.
+  public var extraReadRoots: [String] = []
+
   public init(spec: AgentSpec, cwd: String) {
     self.spec = spec
     self.cwd = cwd
@@ -114,7 +119,7 @@ public final class ACPAgent {
       [
         "protocolVersion": 1,
         "clientCapabilities": [
-          "fs": ["readTextFile": true, "writeTextFile": true],
+          "fs": ["readTextFile": true, "writeTextFile": .bool(allowWrites)],
           "terminal": false,
         ],
         "clientInfo": ["name": "walrus", "title": "Walrus", "version": "0.1.0"],
@@ -227,16 +232,27 @@ public final class ACPAgent {
         respondPermission(id, optionID: nil)
       }
     case "fs/read_text_file":
-      let root = cwd
+      let roots = [cwd] + extraReadRoots
       DispatchQueue.global().async {
-        do {
-          let content = try ClientFS.read(params, root: root)
-          c.respond(id, result: ["content": .string(content)])
-        } catch {
-          c.respond(id, error: ClientFS.rpcError(error))
+        var lastError: Error = ClientFS.FSError.outsideRoot(params["path"]?.string ?? "")
+        for root in roots {
+          do {
+            let content = try ClientFS.read(params, root: root)
+            c.respond(id, result: ["content": .string(content)])
+            return
+          } catch {
+            lastError = error
+            if case ClientFS.FSError.outsideRoot = error { continue }
+            break
+          }
         }
+        c.respond(id, error: ClientFS.rpcError(lastError))
       }
     case "fs/write_text_file":
+      guard allowWrites else {
+        c.respond(id, error: RPCError(code: RPCError.methodNotFound, message: "This session is read-only; writeTextFile is not offered."))
+        return
+      }
       let root = cwd
       DispatchQueue.global().async {
         do {

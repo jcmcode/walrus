@@ -1,66 +1,715 @@
 #!/bin/bash
-# Install (or reinstall) the latest Walrus release into /Applications.
+# Install (or update) Walrus and any missing system prerequisites on macOS.
 #
 #   curl -fsSL https://raw.githubusercontent.com/jcmcode/walrus/main/scripts/install.sh | bash
 #
-# Downloads Walrus.zip from the latest GitHub release. Files fetched with curl aren't
-# quarantined, so there's no Gatekeeper prompt. After this, Walrus keeps itself up to date.
+# Assesses the system (Apple silicon, macOS 14+, git, tmux, Node.js >= 22 + npm, gh),
+# installs anything outstanding via Homebrew (installing Homebrew first if needed),
+# optionally helps install coding agent CLIs (Claude Code / Codex) when none are found,
+# then downloads Walrus.zip from the latest GitHub release into /Applications/Walrus.app.
+# Files fetched with curl aren't quarantined, so there's no Gatekeeper prompt.
+# After this, Walrus keeps itself up to date.
+#
+# Options (pass via `bash -s -- <flags>`):
+#   --check, --dry-run   Assess the system and print what would be installed, then exit.
+#   --skip-deps          Install/update Walrus.app without installing system dependencies.
+#   --skip-agents        Do not prompt to install coding agent CLIs when none are found.
+#   --no-open            Do not launch Walrus after installing.
+#   -h, --help           Show this help message.
 set -euo pipefail
 
-REPO="jcmcode/walrus"
-URL="https://github.com/$REPO/releases/latest/download/Walrus.zip"
-DEST="/Applications/Walrus.app"
+main() {
+  local REPO="jcmcode/walrus"
+  local URL="https://github.com/$REPO/releases/latest/download/Walrus.zip"
+  local DEST="/Applications/Walrus.app"
+  local MIN_MACOS_MAJOR=14
+  local MIN_NODE_MAJOR=22
 
-say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
+  local CHECK_ONLY=0
+  local SKIP_DEPS="${WALRUS_SKIP_DEPS:-0}"
+  local SKIP_AGENTS="${WALRUS_SKIP_AGENTS:-0}"
+  local NO_OPEN="${WALRUS_NO_OPEN:-0}"
 
-[ "$(uname -s)" = Darwin ] || { echo "Walrus is a macOS app." >&2; exit 1; }
-[ "$(uname -m)" = arm64 ] || { echo "Walrus currently requires an Apple silicon Mac." >&2; exit 1; }
-major="$(sw_vers -productVersion | cut -d. -f1)"
-[ "$major" -ge 14 ] || { echo "Walrus requires macOS 14 or later." >&2; exit 1; }
+  usage() {
+    cat <<'EOF'
+Usage: install.sh [--check | --dry-run] [--skip-deps] [--skip-agents] [--no-open] [-h | --help]
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+Assesses your Mac for Walrus's requirements (git, tmux, Node.js >= 22 + npm,
+GitHub CLI), installs any missing dependencies via Homebrew, optionally offers
+to install Claude Code or Codex if no agent CLIs are found, and installs the
+latest Walrus release into /Applications/Walrus.app.
+EOF
+  }
 
-say "Downloading the latest Walrus release"
-curl -fL --progress-bar "$URL" -o "$tmp/Walrus.zip"
-ditto -x -k "$tmp/Walrus.zip" "$tmp"
-[ -d "$tmp/Walrus.app" ] || { echo "download didn't contain Walrus.app" >&2; exit 1; }
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check|--dry-run) CHECK_ONLY=1 ;;
+      --skip-deps) SKIP_DEPS=1 ;;
+      --skip-agents) SKIP_AGENTS=1 ;;
+      --no-open) NO_OPEN=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+  done
 
-if pgrep -x Walrus >/dev/null; then
-  say "Quitting the running Walrus"
-  osascript -e 'quit app "Walrus"' >/dev/null 2>&1 || true
-  for _ in $(seq 1 25); do pgrep -x Walrus >/dev/null || break; sleep 0.2; done
-  pkill -x Walrus 2>/dev/null || true
-fi
-
-say "Installing to $DEST"
-SUDO=""
-[ -w /Applications ] || SUDO="sudo"
-$SUDO rm -rf "$DEST"
-$SUDO ditto "$tmp/Walrus.app" "$DEST"
-$SUDO xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
-
-version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$DEST/Contents/Info.plist")"
-say "Installed Walrus $version"
-
-command -v tmux >/dev/null || warn "tmux not found: terminals need it (brew install tmux)."
-command -v node >/dev/null || warn "Node not found: the Claude and Codex chat adapters need it (brew install node)."
-
-if [ "$EUID" -eq 0 ] && { [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; }; then
-  say "Open Walrus in your user account to finish setup."
-  exit 0
-fi
-as_installing_user() {
-  if [ "$EUID" -eq 0 ]; then
-    sudo -H -u "$SUDO_USER" -- "$@"
+  if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_BOLD=$'\033[1m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_RED=$'\033[31m'
+    C_DIM=$'\033[2m'
+    C_RESET=$'\033[0m'
   else
-    "$@"
+    C_BOLD="" C_GREEN="" C_YELLOW="" C_RED="" C_DIM="" C_RESET=""
+  fi
+
+  say()  { printf '%s==>%s %s\n' "$C_BOLD" "$C_RESET" "$*"; }
+  ok()   { printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+  miss() { printf '  %s✗%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+  info() { printf '  %s·%s %s\n' "$C_DIM" "$C_RESET" "$*"; }
+  warn() { printf '%swarning:%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+  die()  { printf '%serror:%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+
+  # Actually test opening /dev/tty: `[ -r /dev/tty ]` can succeed on macOS even without a controlling TTY.
+  has_tty() {
+    ( exec </dev/tty ) 2>/dev/null
+  }
+
+  tmp=""
+  stage_app=""
+  SUDO_KEEPALIVE_PID=""
+  cleanup() {
+    if [ -n "${SUDO_KEEPALIVE_PID:-}" ]; then
+      kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    fi
+    if [ -n "${stage_app:-}" ] && [ -e "$stage_app" ]; then
+      /bin/rm -rf "$stage_app" 2>/dev/null || true
+    fi
+    if [ -n "${tmp:-}" ]; then
+      /bin/rm -rf "$tmp" 2>/dev/null || true
+    fi
+  }
+  trap cleanup EXIT
+
+  # ---------------------------------------------------------------------------
+  # 1. Hardware & OS preflight
+  # ---------------------------------------------------------------------------
+
+  [ "$(uname -s)" = Darwin ] || die "Walrus is a macOS app."
+
+  local arch
+  arch="$(uname -m)"
+  if [ "$arch" != arm64 ]; then
+    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then
+      die "This terminal is running under Rosetta ($arch) on Apple silicon. Re-run in a native shell:
+  /usr/bin/arch -arm64 /bin/bash -c 'curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/install.sh | /bin/bash'"
+    fi
+    die "Walrus currently requires an Apple silicon Mac."
+  fi
+
+  local macos_ver macos_major
+  macos_ver="$(sw_vers -productVersion)"
+  macos_major="${macos_ver%%.*}"
+  [ "$macos_major" -ge "$MIN_MACOS_MAJOR" ] \
+    || die "Walrus requires macOS $MIN_MACOS_MAJOR or later (found macOS $macos_ver)."
+
+  # ---------------------------------------------------------------------------
+  # 2. User context & existing tool paths (mirrors WalrusCore/Shell.swift)
+  # ---------------------------------------------------------------------------
+
+  local RUNNING_AS_PURE_ROOT=0
+  if [ "$EUID" -eq 0 ] && { [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; }; then
+    RUNNING_AS_PURE_ROOT=1
+  fi
+
+  as_installing_user() {
+    if [ "$EUID" -eq 0 ] && [ "$RUNNING_AS_PURE_ROOT" = 0 ]; then
+      /usr/bin/sudo -H -u "$SUDO_USER" -- "$@"
+    else
+      "$@"
+    fi
+  }
+
+  local TARGET_HOME TARGET_SHELL
+  if [ "$EUID" -eq 0 ] && [ "$RUNNING_AS_PURE_ROOT" = 0 ]; then
+    TARGET_HOME="$(dscl . -read "/Users/$SUDO_USER" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //' || true)"
+    TARGET_HOME="${TARGET_HOME:-/Users/$SUDO_USER}"
+    TARGET_SHELL="$(dscl . -read "/Users/$SUDO_USER" UserShell 2>/dev/null | sed 's/^UserShell: //' || true)"
+    TARGET_SHELL="${TARGET_SHELL:-/bin/zsh}"
+  else
+    TARGET_HOME="$HOME"
+    TARGET_SHELL="${SHELL:-/bin/zsh}"
+  fi
+
+  # Prefer native Apple silicon Homebrew (/opt/homebrew/bin/brew); ignore migrated Intel /usr/local/bin/brew.
+  local BREW_BIN=""
+  local BREW_FOUND_OFF_PATH=0
+  discover_native_brew() {
+    if [ -x /opt/homebrew/bin/brew ]; then
+      BREW_BIN="/opt/homebrew/bin/brew"
+      case ":$PATH:" in
+        *":/opt/homebrew/bin:"*) ;;
+        *) BREW_FOUND_OFF_PATH=1 ;;
+      esac
+      return 0
+    fi
+    local candidate prefix
+    candidate="$(command -v brew 2>/dev/null || true)"
+    if [ -n "$candidate" ]; then
+      prefix="$(as_installing_user "$candidate" --prefix </dev/null 2>/dev/null || true)"
+      if [ -n "$prefix" ] && [ "$prefix" != "/usr/local" ]; then
+        BREW_BIN="$candidate"
+        return 0
+      fi
+    fi
+    BREW_BIN=""
+    return 1
+  }
+
+  load_brew_shellenv() {
+    [ -n "$BREW_BIN" ] || return 1
+    local env_out
+    env_out="$(as_installing_user "$BREW_BIN" shellenv bash </dev/null 2>/dev/null || true)"
+    [ -n "$env_out" ] || return 1
+    eval "$env_out"
+  }
+
+  if discover_native_brew; then
+    load_brew_shellenv || true
+  fi
+
+  append_path_if_dir() {
+    [ -d "$1" ] || return 0
+    case ":$PATH:" in
+      *":$1:"*) ;;
+      *) PATH="$PATH:$1" ;;
+    esac
+  }
+  append_path_if_dir "$TARGET_HOME/.local/bin"
+  append_path_if_dir "/usr/local/bin"
+  export PATH
+
+  # Run user-environment probe commands as the target user with stdin closed so a child
+  # never reads from the installer pipe or runs user-owned binaries as root.
+  user_probe() {
+    as_installing_user /usr/bin/env PATH="$PATH" "$@" </dev/null
+  }
+
+  # ---------------------------------------------------------------------------
+  # 3. Helper predicates
+  # ---------------------------------------------------------------------------
+
+  is_xcrun_git_shim() {
+    local p="$1"
+    [ "$p" = "/usr/bin/git" ] && return 0
+    local real
+    real="$(readlink "$p" 2>/dev/null || true)"
+    [ "$real" = "/usr/bin/git" ] && return 0
+    return 1
+  }
+
+  has_working_git() {
+    local git_bin resolved
+    git_bin="$(command -v git 2>/dev/null || true)"
+    [ -n "$git_bin" ] || return 1
+    # /usr/bin/git is an xcrun shim on fresh macOS: check xcode-select + xcrun --find first
+    # so we never pop up the GUI Command Line Tools install dialog.
+    if is_xcrun_git_shim "$git_bin"; then
+      xcode-select -p </dev/null >/dev/null 2>&1 || return 1
+      resolved="$(xcrun --find git </dev/null 2>/dev/null || true)"
+      [ -n "$resolved" ] && [ -x "$resolved" ] || return 1
+      user_probe "$resolved" --version >/dev/null 2>&1
+      return $?
+    fi
+    user_probe "$git_bin" --version >/dev/null 2>&1
+  }
+
+  git_version() {
+    user_probe git --version 2>/dev/null | sed 's/^git version //' || true
+  }
+
+  node_version() {
+    user_probe node -v 2>/dev/null || true
+  }
+
+  node_major() {
+    local v
+    v="$(node_version)"
+    v="${v#v}"
+    v="${v%%.*}"
+    case "$v" in
+      ''|*[!0-9]*) echo 0 ;;
+      *) echo "$v" ;;
+    esac
+  }
+
+  has_working_npm() {
+    command -v npm >/dev/null 2>&1 || return 1
+    user_probe npm --version >/dev/null 2>&1
+  }
+
+  is_homebrew_path() {
+    local p="$1"
+    case "$p" in
+      /opt/homebrew/*|/usr/local/Cellar/*) return 0 ;;
+    esac
+    if [ -n "$BREW_BIN" ]; then
+      local prefix
+      prefix="$(as_installing_user "$BREW_BIN" --prefix </dev/null 2>/dev/null || true)"
+      if [ -n "$prefix" ]; then
+        case "$p" in
+          "$prefix"/*) return 0 ;;
+        esac
+      fi
+    fi
+    return 1
+  }
+
+  ensure_sudo() {
+    if [ "$EUID" -eq 0 ]; then
+      return 0
+    fi
+    if ! /usr/bin/sudo -n true 2>/dev/null; then
+      if has_tty; then
+        say "Administrator password may be required"
+        /usr/bin/sudo -v </dev/tty
+      else
+        die "Administrator privileges are required, but no interactive terminal is available."
+      fi
+    fi
+    if [ -z "$SUDO_KEEPALIVE_PID" ]; then
+      (
+        sleep_pid=""
+        trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
+        while kill -0 "$$" 2>/dev/null; do
+          /usr/bin/sudo -n true 2>/dev/null || exit 0
+          sleep 50 &
+          sleep_pid=$!
+          wait "$sleep_pid" 2>/dev/null || exit 0
+          sleep_pid=""
+        done
+      ) </dev/null >/dev/null 2>&1 &
+      SUDO_KEEPALIVE_PID=$!
+    fi
+  }
+
+  local ADDED_BREW_SHELLENV=0
+  configure_brew_shellenv() {
+    [ -n "$BREW_BIN" ] && [ -x "$BREW_BIN" ] || return 0
+    local shell_name profile line
+    shell_name="$(basename "$TARGET_SHELL")"
+    case "$shell_name" in
+      zsh)
+        profile="${ZDOTDIR:-$TARGET_HOME}/.zprofile"
+        line="eval \"\$($BREW_BIN shellenv)\""
+        ;;
+      bash)
+        # Preserve Bash login startup precedence so creating .bash_profile doesn't shadow .bash_login / .profile.
+        if [ -f "$TARGET_HOME/.bash_profile" ]; then
+          profile="$TARGET_HOME/.bash_profile"
+        elif [ -f "$TARGET_HOME/.bash_login" ]; then
+          profile="$TARGET_HOME/.bash_login"
+        elif [ -f "$TARGET_HOME/.profile" ]; then
+          profile="$TARGET_HOME/.profile"
+        else
+          profile="$TARGET_HOME/.bash_profile"
+        fi
+        line="eval \"\$($BREW_BIN shellenv)\""
+        ;;
+      fish)
+        profile="${XDG_CONFIG_HOME:-$TARGET_HOME/.config}/fish/config.fish"
+        line="eval ($BREW_BIN shellenv)"
+        as_installing_user /bin/mkdir -p "$(dirname "$profile")" </dev/null
+        ;;
+      *)
+        return 0
+        ;;
+    esac
+    if [ ! -f "$profile" ] || ! grep -Eq '^[[:space:]]*[^#]*brew shellenv' "$profile"; then
+      say "Adding Homebrew to $profile"
+      if as_installing_user /bin/sh -c 'printf "\n# Added by Walrus installer\n%s\n" "$1" >> "$2"' -- "$line" "$profile" </dev/null; then
+        ADDED_BREW_SHELLENV=1
+      else
+        warn "Could not update $profile automatically; add this line to your shell profile: $line"
+      fi
+    fi
+  }
+
+  install_homebrew() {
+    say "Installing Homebrew (and macOS Command Line Tools if needed)"
+    local hb_script
+    hb_script="$(/usr/bin/curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh </dev/null)"
+    if [ "$EUID" -eq 0 ]; then
+      if has_tty; then
+        as_installing_user /bin/bash -c "$hb_script" </dev/tty
+      else
+        die "Homebrew cannot be bootstrapped non-interactively under sudo without a terminal. Re-run as your normal user account."
+      fi
+    elif has_tty; then
+      ensure_sudo
+      # Pass /dev/tty on stdin so Homebrew keeps its interactive CLT fallback if softwareupdate fails.
+      NONINTERACTIVE=1 /bin/bash -c "$hb_script" </dev/tty
+    else
+      ensure_sudo
+      NONINTERACTIVE=1 /bin/bash -c "$hb_script" </dev/null || die "Homebrew install failed headlessly. Run 'xcode-select --install' first, then re-run this installer."
+    fi
+    if discover_native_brew && load_brew_shellenv; then
+      configure_brew_shellenv
+    else
+      die "Homebrew installation finished, but native 'brew' was not found on PATH."
+    fi
+  }
+
+  # ---------------------------------------------------------------------------
+  # 4. Assess system requirements
+  # ---------------------------------------------------------------------------
+
+  say "Assessing system requirements (macOS $macos_ver, Apple silicon)"
+
+  local NEED_GIT=0
+  local NEED_NODE_UPGRADE=0
+  local NODE_MANAGER_OUTDATED=0
+  local NODE_OUTDATED_BIN=""
+  local NODE_OUTDATED_VER=""
+  local BREW_REQUIRED=()
+  local BREW_OPTIONAL=()
+
+  # git
+  if has_working_git; then
+    ok "git ($(git_version))"
+  else
+    miss "git — needed for diffs, worktrees and file search"
+    NEED_GIT=1
+  fi
+
+  # tmux
+  if command -v tmux >/dev/null 2>&1; then
+    ok "tmux ($(user_probe tmux -V 2>/dev/null || echo installed))"
+  else
+    miss "tmux — needed for persistent terminals, Terminal UI mode and usage tracking"
+    BREW_REQUIRED+=("tmux")
+  fi
+
+  # Node.js (>= 22) + npm
+  if command -v node >/dev/null 2>&1 && has_working_npm; then
+    local n_ver n_maj n_bin
+    n_ver="$(node_version)"
+    n_maj="$(node_major)"
+    n_bin="$(command -v node)"
+    if [ "$n_maj" -ge "$MIN_NODE_MAJOR" ]; then
+      ok "Node.js ($n_ver) + npm"
+    elif is_homebrew_path "$n_bin"; then
+      miss "Node.js ($n_ver) — Claude's chat adapter requires Node $MIN_NODE_MAJOR+ (will upgrade via Homebrew)"
+      if [ -n "$BREW_BIN" ] && as_installing_user "$BREW_BIN" list --formula node </dev/null >/dev/null 2>&1; then
+        NEED_NODE_UPGRADE=1
+      else
+        BREW_REQUIRED+=("node")
+      fi
+    elif [ "$n_bin" = "/usr/local/bin/node" ]; then
+      miss "Node.js ($n_ver at $n_bin) — Claude's chat adapter requires Node $MIN_NODE_MAJOR+ (will install via Homebrew)"
+      BREW_REQUIRED+=("node")
+    else
+      miss "Node.js ($n_ver at $n_bin) — Claude's chat adapter requires Node $MIN_NODE_MAJOR+"
+      NODE_MANAGER_OUTDATED=1
+      NODE_OUTDATED_BIN="$n_bin"
+      NODE_OUTDATED_VER="$n_ver"
+    fi
+  else
+    if command -v node >/dev/null 2>&1; then
+      miss "npm — needed to install the Claude and Codex chat adapters"
+    else
+      miss "Node.js >= $MIN_NODE_MAJOR + npm — needed for the Claude and Codex chat adapters"
+    fi
+    BREW_REQUIRED+=("node")
+  fi
+
+  # GitHub CLI (gh) — optional feature dependency (issues, PRs, CI badges)
+  if command -v gh >/dev/null 2>&1; then
+    local gh_ver
+    gh_ver="$(user_probe gh --version 2>/dev/null | awk 'NR==1 {print $3}' || true)"
+    ok "GitHub CLI (gh ${gh_ver:-installed})"
+  else
+    miss "GitHub CLI (gh) — optional, for PRs, issues and CI badges"
+    BREW_OPTIONAL+=("gh")
+  fi
+
+  # Agent CLIs
+  local FOUND_AGENTS=()
+  local agent
+  for agent in claude codex agy; do
+    if command -v "$agent" >/dev/null 2>&1; then
+      FOUND_AGENTS+=("$agent")
+    fi
+  done
+  if [ "${#FOUND_AGENTS[@]}" -gt 0 ]; then
+    ok "Agent CLIs: ${FOUND_AGENTS[*]}"
+  else
+    info "Agent CLIs: none found yet (claude, codex, agy)"
+  fi
+
+  local NEEDS_INSTALL=0
+  if [ "$NEED_GIT" = 1 ] || [ "$NEED_NODE_UPGRADE" = 1 ] \
+    || [ "${#BREW_REQUIRED[@]}" -gt 0 ] || [ "${#BREW_OPTIONAL[@]}" -gt 0 ]; then
+    NEEDS_INSTALL=1
+  fi
+
+  if [ "$CHECK_ONLY" = 1 ]; then
+    if [ "$SKIP_DEPS" = 1 ]; then
+      say "Dry run (--skip-deps): skipping system dependencies; would install/update Walrus.app"
+    elif [ "$NEEDS_INSTALL" = 1 ]; then
+      local plan=()
+      if [ -z "$BREW_BIN" ]; then
+        plan+=("Homebrew")
+      fi
+      if [ "$NEED_GIT" = 1 ]; then
+        plan+=("git")
+      fi
+      if [ "${#BREW_REQUIRED[@]}" -gt 0 ]; then
+        plan+=("${BREW_REQUIRED[@]}")
+      fi
+      if [ "$NEED_NODE_UPGRADE" = 1 ]; then
+        plan+=("node (upgrade)")
+      fi
+      if [ "${#BREW_OPTIONAL[@]}" -gt 0 ]; then
+        plan+=("${BREW_OPTIONAL[@]}")
+      fi
+      say "Dry run: would install ${plan[*]} and Walrus.app"
+    elif [ "$NODE_MANAGER_OUTDATED" = 1 ]; then
+      say "Dry run: no Homebrew installs needed (see Node.js warning below); would install/update Walrus.app"
+    else
+      say "Dry run: all system requirements are satisfied; would install/update Walrus.app"
+    fi
+    if [ "$NODE_MANAGER_OUTDATED" = 1 ]; then
+      warn "Node.js $NODE_OUTDATED_VER at $NODE_OUTDATED_BIN is managed outside Homebrew; upgrade it to Node $MIN_NODE_MAJOR+ in your version manager."
+    fi
+    exit 0
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 5. Install any outstanding dependencies
+  # ---------------------------------------------------------------------------
+
+  if [ "$NEEDS_INSTALL" = 1 ]; then
+    if [ "$SKIP_DEPS" = 1 ]; then
+      warn "Skipping missing system dependencies (--skip-deps)."
+    elif [ "$RUNNING_AS_PURE_ROOT" = 1 ]; then
+      warn "Running as root without a user account; skipping Homebrew dependency install. Re-run as your normal user account to install missing dependencies automatically."
+    else
+      if [ -z "$BREW_BIN" ]; then
+        install_homebrew
+      elif [ "$BREW_FOUND_OFF_PATH" = 1 ]; then
+        configure_brew_shellenv
+      fi
+
+      # Installing Homebrew also installs Xcode Command Line Tools (which provides working /usr/bin/git).
+      if [ "$NEED_GIT" = 1 ] && ! has_working_git; then
+        BREW_REQUIRED+=("git")
+      fi
+
+      if [ "${#BREW_REQUIRED[@]}" -gt 0 ]; then
+        say "Installing required dependencies via Homebrew: ${BREW_REQUIRED[*]}"
+        if ! as_installing_user /usr/bin/env HOMEBREW_NO_ENV_HINTS=1 "$BREW_BIN" install "${BREW_REQUIRED[@]}" </dev/null; then
+          # Retry one-by-one so one failing formula (e.g. node on older macOS) doesn't block tmux/git.
+          local pkg
+          for pkg in "${BREW_REQUIRED[@]}"; do
+            if ! as_installing_user /usr/bin/env HOMEBREW_NO_ENV_HINTS=1 "$BREW_BIN" list --formula "$pkg" </dev/null >/dev/null 2>&1; then
+              as_installing_user /usr/bin/env HOMEBREW_NO_ENV_HINTS=1 "$BREW_BIN" install "$pkg" </dev/null \
+                || warn "Failed to install '$pkg' via Homebrew."
+            fi
+          done
+        fi
+      fi
+
+      if [ "$NEED_NODE_UPGRADE" = 1 ]; then
+        say "Upgrading Node.js via Homebrew"
+        as_installing_user /usr/bin/env HOMEBREW_NO_ENV_HINTS=1 "$BREW_BIN" upgrade node </dev/null \
+          || warn "Failed to upgrade Node.js via Homebrew."
+      fi
+
+      if [ "${#BREW_OPTIONAL[@]}" -gt 0 ]; then
+        say "Installing optional dependencies via Homebrew: ${BREW_OPTIONAL[*]}"
+        as_installing_user /usr/bin/env HOMEBREW_NO_ENV_HINTS=1 "$BREW_BIN" install "${BREW_OPTIONAL[@]}" </dev/null \
+          || warn "Could not install optional tool (${BREW_OPTIONAL[*]}); you can install it later with 'brew install ${BREW_OPTIONAL[*]}'."
+      fi
+
+      hash -r 2>/dev/null || true
+
+      # Verify required tools are now usable.
+      if ! has_working_git; then
+        warn "git still does not appear ready; run 'xcode-select --install' or 'brew install git' for diffs and worktrees."
+      fi
+      if ! command -v tmux >/dev/null 2>&1; then
+        warn "tmux still not found on PATH; embedded terminals and Terminal UI mode need it (brew install tmux)."
+      fi
+      if ! command -v node >/dev/null 2>&1 || ! has_working_npm; then
+        warn "Node.js / npm still not ready on PATH; install Node.js $MIN_NODE_MAJOR+ from https://nodejs.org for the Claude and Codex chat adapters."
+      elif [ "$(node_major)" -lt "$MIN_NODE_MAJOR" ]; then
+        warn "Node.js $(node_version) at $(command -v node) is still older than v$MIN_NODE_MAJOR (another Node on PATH is taking precedence)."
+      fi
+    fi
+  fi
+
+  if [ "$NODE_MANAGER_OUTDATED" = 1 ]; then
+    warn "Node.js $NODE_OUTDATED_VER at $NODE_OUTDATED_BIN is older than v$MIN_NODE_MAJOR. Claude's chat adapter requires Node $MIN_NODE_MAJOR+ — upgrade it in your Node version manager (nvm, fnm, volta, mise, or asdf)."
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 6. Optional interactive agent CLI setup (only when zero CLIs are found)
+  # ---------------------------------------------------------------------------
+
+  if [ "${#FOUND_AGENTS[@]}" -eq 0 ] && [ "$SKIP_DEPS" != 1 ] && [ "$SKIP_AGENTS" != 1 ] \
+    && [ "$RUNNING_AS_PURE_ROOT" = 0 ] && has_tty; then
+    say "No coding agent CLIs found yet"
+    info "Walrus works with Claude Code, Codex, and Antigravity (agy)."
+    printf '  Install any now?\n'
+    printf '    1) Claude Code\n'
+    printf '    2) Codex\n'
+    printf '    3) Both Claude Code and Codex\n'
+    printf '    4) Skip for now\n'
+    local choice=""
+    printf '  Choice [4]: '
+    read -r choice </dev/tty || choice="4"
+    case "${choice:-4}" in
+      1|3)
+        say "Installing Claude Code"
+        local claude_script
+        if claude_script="$(/usr/bin/curl -fsSL https://claude.ai/install.sh </dev/null)"; then
+          as_installing_user /bin/bash -c "$claude_script" </dev/null \
+            || warn "Claude Code install failed; install later via https://code.claude.com/docs/en/setup"
+        else
+          warn "Could not download Claude Code installer; see https://code.claude.com/docs/en/setup"
+        fi
+        append_path_if_dir "$TARGET_HOME/.local/bin"
+        export PATH
+        hash -r 2>/dev/null || true
+        if command -v claude >/dev/null 2>&1; then
+          FOUND_AGENTS+=("claude")
+          ok "Installed Claude Code (run 'claude' in Terminal to sign in)"
+        fi
+        ;;
+    esac
+    case "${choice:-4}" in
+      2|3)
+        if has_working_npm; then
+          say "Installing Codex CLI"
+          if user_probe npm install -g @openai/codex; then
+            hash -r 2>/dev/null || true
+            if command -v codex >/dev/null 2>&1; then
+              FOUND_AGENTS+=("codex")
+              ok "Installed Codex CLI (run 'codex login' in Terminal to sign in)"
+            fi
+          else
+            warn "Codex CLI install failed; install later with 'npm install -g @openai/codex'"
+          fi
+        else
+          warn "Skipping Codex CLI install because npm is not available yet."
+        fi
+        ;;
+    esac
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 7. Download, validate & install Walrus.app
+  # ---------------------------------------------------------------------------
+
+  tmp="$(/usr/bin/mktemp -d)"
+
+  say "Downloading the latest Walrus release"
+  /usr/bin/curl -fL --progress-bar "$URL" -o "$tmp/Walrus.zip" </dev/null
+  /usr/bin/ditto -x -k "$tmp/Walrus.zip" "$tmp" </dev/null
+  [ -d "$tmp/Walrus.app" ] || die "Download didn't contain Walrus.app."
+
+  # Validate the downloaded bundle before touching any existing installation.
+  local bid exe_name version
+  bid="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$tmp/Walrus.app/Contents/Info.plist" 2>/dev/null || true)"
+  [ "$bid" = "dev.jcmcode.walrus" ] || die "Downloaded bundle has unexpected identifier: ${bid:-<missing>}"
+  exe_name="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$tmp/Walrus.app/Contents/Info.plist" 2>/dev/null || true)"
+  [ -n "$exe_name" ] && [ -x "$tmp/Walrus.app/Contents/MacOS/$exe_name" ] \
+    || die "Downloaded Walrus.app is missing its executable."
+  version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$tmp/Walrus.app/Contents/Info.plist" 2>/dev/null || true)"
+  [ -n "$version" ] || die "Downloaded Walrus.app is missing its version."
+  /usr/bin/codesign --verify --deep --strict "$tmp/Walrus.app" </dev/null 2>/dev/null \
+    || die "Downloaded Walrus.app failed code signature verification."
+
+  # The installer on main may be newer than the published release.
+  supports_handoff() {
+    /usr/libexec/PlistBuddy -c 'Print WalrusSessionHostVersion' "$1/Contents/Info.plist" >/dev/null 2>&1
+  }
+  if [ -e "$DEST" ] && /usr/bin/pgrep -f "^$DEST/Contents/MacOS/Walrus" >/dev/null 2>&1; then
+    if ! supports_handoff "$DEST" || ! supports_handoff "$tmp/Walrus.app"; then
+      die "This update crosses a version without session handoff. Let active Chat turns finish, quit Walrus, and retry."
+    fi
+    as_installing_user "$DEST/Contents/MacOS/walrus-mcp" --prepare-update "$DEST" </dev/null \
+      || die "Walrus could not prepare for replacement. Let current turns finish, quit Walrus, and retry."
+  fi
+
+  say "Installing Walrus $version to $DEST"
+  local SUDO=""
+  if [ ! -w /Applications ] || { [ -e "$DEST" ] && { [ ! -w "$DEST" ] || [ ! -O "$DEST" ]; }; }; then
+    ensure_sudo
+    SUDO="/usr/bin/sudo"
+  fi
+  if supports_handoff "$tmp/Walrus.app"; then
+    $SUDO "$tmp/Walrus.app/Contents/MacOS/walrus-mcp" --replace-app "$tmp/Walrus.app" "$DEST" </dev/null
+  else
+    # Pre-handoff fallback: same-volume stage and atomic swap with rollback.
+    stage_app="/Applications/.Walrus.app.new.$$"
+    local backup_app="/Applications/.Walrus.app.old.$$"
+    $SUDO /bin/rm -rf "$stage_app" "$backup_app"
+    $SUDO /usr/bin/ditto "$tmp/Walrus.app" "$stage_app" </dev/null
+    $SUDO /usr/bin/xattr -dr com.apple.quarantine "$stage_app" 2>/dev/null || true
+    if [ -e "$DEST" ]; then
+      $SUDO /bin/mv "$DEST" "$backup_app"
+    fi
+    if ! $SUDO /bin/mv "$stage_app" "$DEST"; then
+      [ -e "$backup_app" ] && $SUDO /bin/mv "$backup_app" "$DEST" || true
+      die "Failed to move Walrus.app into place."
+    fi
+    stage_app=""
+    [ -e "$backup_app" ] && $SUDO /bin/rm -rf "$backup_app" || true
+  fi
+  $SUDO /usr/bin/xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
+
+  say "Installed Walrus $version"
+
+  # ---------------------------------------------------------------------------
+  # 8. Skill sync, next steps & launch
+  # ---------------------------------------------------------------------------
+
+  if [ "$RUNNING_AS_PURE_ROOT" = 1 ]; then
+    say "Open Walrus in your user account to finish setup."
+    exit 0
+  fi
+
+  # The installer on main can be newer than the published release.
+  if [ -f "$DEST/Contents/Resources/walrus-subagents/SKILL.md" ]; then
+    as_installing_user "$DEST/Contents/MacOS/walrus-mcp" --sync-global-skill </dev/null \
+      || warn "Walrus will retry syncing the subagent skill on launch."
+  fi
+
+  if [ "$ADDED_BREW_SHELLENV" = 1 ]; then
+    info "Open a new terminal (or run 'eval \"\$($BREW_BIN shellenv)\"') to use newly installed tools in this shell."
+  fi
+
+  if command -v gh >/dev/null 2>&1 && ! as_installing_user gh auth status </dev/null >/dev/null 2>&1; then
+    info "Optional: run 'gh auth login' to enable GitHub issues, PRs and CI badges."
+  fi
+
+  if [ "${#FOUND_AGENTS[@]}" -eq 0 ]; then
+    say "Next step: install and sign into at least one coding agent"
+    info "Claude Code:  curl -fsSL https://claude.ai/install.sh | bash   (https://code.claude.com/docs/en/setup)"
+    info "Codex:        npm install -g @openai/codex                      (https://github.com/openai/codex#quickstart)"
+    info "Antigravity:  https://antigravity.google/docs/getting-started?tab=cli"
+    info "Walrus automatically installs the Claude/Codex chat adapters on first use."
+  else
+    info "Detected agents: ${FOUND_AGENTS[*]} — make sure you're signed in (e.g. 'claude', 'codex login', or 'agy'), then add a project in Walrus."
+  fi
+
+  if [ "$NO_OPEN" != 1 ]; then
+    as_installing_user /usr/bin/open "$DEST" </dev/null \
+      || warn "Installed at $DEST — open Walrus from Applications."
   fi
 }
-# The installer on main can be newer than the published release.
-if [ -f "$DEST/Contents/Resources/walrus-subagents/SKILL.md" ]; then
-  as_installing_user "$DEST/Contents/MacOS/walrus-mcp" --sync-global-skill \
-    || warn "Walrus will retry syncing the subagent skill on launch."
-fi
-as_installing_user open "$DEST"
+
+main "$@"

@@ -12,6 +12,8 @@ public struct AppState: Codable, Sendable {
   /// One layout per project, keyed by project id (see `ProjectSpaces`).
   public var workspaces: [String: WorkspaceLayout]?
   public var activeProject: UUID?
+  /// Brain rambles (all projects). Older states omit it.
+  public var rambles: [Ramble]?
 
   public init() {}
 }

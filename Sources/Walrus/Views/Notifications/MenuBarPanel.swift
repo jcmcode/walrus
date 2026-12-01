@@ -46,7 +46,7 @@ struct MenuBarPanelView: View {
 
   private var live: [ThreadInfo] {
     model.threads.filter {
-      guard !$0.archived else { return false }
+      guard !$0.archived, !$0.isHidden else { return false }
       switch model.status(of: $0) {
       case .working, .starting, .needsInput: return true
       default: return false

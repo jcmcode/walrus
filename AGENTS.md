@@ -39,6 +39,8 @@ The package has four targets (see `Package.swift`):
 - Claude and Codex run through npm ACP adapters (`claude-agent-acp`, `codex-acp`). `AdapterInstaller` installs them on demand into `~/Library/Application Support/walrus/adapters`, which agent commands reference as `$ADAPTERS`. agy speaks ACP natively (`agy acp`).
 - Agents differ in how they shape modes, models and config options, so those are kept as raw JSON (`ACPSessionSetup`) and normalized in `SessionOptions`.
 
+Bundled builds run the live `ThreadSession`s and subagent bridge in `walrus-mcp --session-host`. The GUI mirrors rows and sends controls over a private socket. An update hands the connection to the relaunched GUI. An explicit quit stops the host. Unbundled builds, snapshots and ACP smoke tests use direct sessions.
+
 ### ACP fixtures
 
 `Tests/Fixtures/acp/<agent>/<scenario>.jsonl` are real protocol captures, with every line logged as `{"t","dir":"in|out|err","msg"}`. Tests replay them through the reducer, and through a Python "fixture player" stand-in agent for end-to-end `ThreadSession` tests. `ACPFakeAgent.swift` is a scriptable fake agent for robustness cases (crashes, closed stdout, permissions). `scripts/acp-capture/capture.py <agent> <scenario>` records new fixtures. The repo is public, so scrub personal paths and data from captured fixtures.
@@ -52,6 +54,15 @@ The package has four targets (see `Package.swift`):
 ### Cross-agent subagents
 
 Agents can spawn other agents as subagents. The flow is: `walrus-mcp`, launched by the agent as an MCP server, connects to `SubagentBridgeServer`, a Unix socket at `/tmp/walrus-<uid>.sock`. The bridge authenticates the caller with a per-thread HMAC token (`WALRUS_BRIDGE_TOKEN`, derived from a `0600` key in `bridge.key`) and hands the call to `SubagentCoordinator`. Each subagent is a full persistent `ThreadSession` and can nest up to `config.subagentMaxDepth`. The coordinator caches agent-advertised options in `Paths.agentCatalogURL`. Spawn prefers a reviewed auto mode, then accept-edits, then the agent's own default. The tokens are deterministic, so live TUI sessions reconnect after the app restarts. `SubagentSkill` packages the `walrus-subagents` skill and MCP instructions. It stages them per thread under `Paths.bridgeSessionsDir/<threadID>/` and never modifies the user's global `~/.claude`, `~/.codex` or `~/.gemini` configs.
+
+### Rambles
+
+A Ramble (⇧⌘B, the megaphone in the top bar) is free-form input that a hidden planner session turns into agent sessions for the user to approve. The model types are `Ramble` and `RambleTask`, with `RamblePlanner` and `RambleScheduler` (prompts, parsing, merging and launch plans) in `WalrusCore/Ramble/`. The app side is in `Sources/Walrus/Ramble/`.
+
+- The planner is a normal ACP thread marked `isRamblePlanner`. `ThreadInfo.isHidden` keeps it out of the sidebar, palette and notifications. It runs read-only in `Paths.rambleDir`, not the project, so it stays out of the project's agent history and doesn't load its AGENTS.md. Its first message carries a `RambleProjectBrief`. Read and search permission requests are auto-approved and anything else is refused. It gets no walrus MCP, and the bridge refuses it.
+- It ends every reply with a fenced `walrus-plan` JSON block, which works with any agent. Follow-ups send the board back, so user edits survive; approved tasks are locked.
+- An approved task starts right away as an ordinary thread in a new worktree off the project's HEAD, in the agent's auto mode. An interrupted launch reuses its own checkout. Tasks never wait on each other: the planner puts ordered work into one task with a **Steps** section, and that session may use subagents. Once every task kept on the board has started and taken its first prompt, the ramble deletes itself. Its threads keep `rambleTitle` as a label.
+- Debug the prompt headlessly with `swift run acp-smoke claude "<ramble>" --ramble --cwd <project>`. Run it against a throwaway copy, because without `--ramble` the agent works on the repo in auto mode.
 
 ### State and layout
 

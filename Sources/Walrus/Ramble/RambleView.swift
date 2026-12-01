@@ -1,0 +1,357 @@
+import SwiftUI
+import WalrusCore
+
+/// A Ramble in the detail area: what you rambled and the planner's read on the left,
+/// the proposed agent sessions as cards on the right. Shown while `model.openRambleID` is set.
+struct RambleView: View {
+  @Environment(AppModel.self) private var model
+  let ramble: Ramble
+  /// Snapshot overrides (the real view reads the planner session).
+  var itemsOverride: [ChatItem]?
+  var busyOverride: Bool?
+
+  private var planner: ThreadSession? { itemsOverride == nil ? model.plannerSession(for: ramble) : nil }
+  private var items: [ChatItem] { itemsOverride ?? planner?.items ?? [] }
+  private var busy: Bool {
+    busyOverride ?? (model.ramblePreparing.contains(ramble.id) || planner?.isBusy == true || planner?.queued.isEmpty == false)
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      RambleHeader(ramble: ramble, busy: busy, planner: planner)
+      Hairline()
+      HStack(spacing: 0) {
+        RambleColumn(ramble: ramble, items: items, busy: busy, planner: planner)
+          .frame(minWidth: 320, idealWidth: 400, maxWidth: 460)
+        Hairline(vertical: true)
+        RambleBoard(ramble: ramble, busy: busy)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+    .themedSurface(.content)
+    .onKeyPress(.escape) {
+      model.closeRamble()
+      return .handled
+    }
+  }
+}
+
+// MARK: - Header
+
+private struct RambleHeader: View {
+  @Environment(AppModel.self) private var model
+  let ramble: Ramble
+  let busy: Bool
+  let planner: ThreadSession?
+  @State private var title = ""
+  @State private var confirmDelete = false
+
+  var body: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "megaphone")
+        .font(.system(size: 15))
+        .foregroundStyle(Theme.purple)
+      VStack(alignment: .leading, spacing: 1) {
+        TextField("Ramble", text: $title)
+          .textFieldStyle(.plain)
+          .font(Theme.ui(13.5, .semibold))
+          .onSubmit(commitTitle)
+          .frame(maxWidth: 360, alignment: .leading)
+        Text(subtitle)
+          .font(Theme.ui(11))
+          .foregroundStyle(Theme.textMuted)
+      }
+      Spacer(minLength: 8)
+      plannerChip
+      Menu {
+        Button("Restart Planner") { model.resetPlanner(ramble.id) }
+          .disabled(ramble.plannerThreadID == nil || busy)
+        Divider()
+        Button("Delete Ramble…", role: .destructive) { confirmDelete = true }
+      } label: {
+        Image(systemName: "ellipsis.circle")
+      }
+      .menuStyle(.borderlessButton)
+      .menuIndicator(.hidden)
+      .fixedSize()
+      Button { model.closeRamble() } label: { Image(systemName: "xmark") }
+        .buttonStyle(.borderless)
+        .help("Close (Esc)")
+    }
+    .padding(.horizontal, 14).padding(.vertical, 9)
+    .onAppear { title = ramble.title }
+    .onChange(of: ramble.title) { _, t in title = t }
+    .confirmationDialog("Delete “\(ramble.title)”?", isPresented: $confirmDelete, titleVisibility: .visible) {
+      Button("Delete", role: .destructive) { model.deleteRamble(ramble.id) }
+    } message: {
+      Text("Sessions it already started keep running as normal threads.")
+    }
+  }
+
+  private var subtitle: String {
+    let project = model.projects.first { $0.id == ramble.projectID }?.name ?? ""
+    let n = ramble.visibleTasks.count
+    guard n > 0 else { return "\(project) · Ramble" }
+    return "\(project) · \(n) task\(n == 1 ? "" : "s") · \(ramble.startedCount) started"
+  }
+
+  /// The agent the planner runs on (this ramble's, or the default for a new planner).
+  private var plannerChip: some View {
+    let agent = planner?.thread.agent ?? model.plannerAgentSpec?.id ?? model.config.planner.agent
+    let modelName = planner?.currentModel ?? model.config.planner.model
+    return HStack(spacing: 5) {
+      if busy {
+        ProgressView().controlSize(.mini)
+      } else {
+        AgentLogo(agent: agent, size: 10)
+      }
+      Text("Planner")
+        .foregroundStyle(Theme.textDim)
+      Text([model.config.agent(agent)?.name ?? agent, modelName].compactMap { $0 }.joined(separator: " · "))
+        .foregroundStyle(Theme.textMuted)
+    }
+    .font(Theme.ui(11))
+    .padding(.horizontal, 8).padding(.vertical, 4)
+    .background(Theme.raised, in: Capsule())
+    .help("Change the planner's agent, model and effort in Settings › Ramble")
+  }
+
+  private func commitTitle() {
+    let t = title.trimmingCharacters(in: .whitespaces)
+    guard !t.isEmpty else { title = ramble.title; return }
+    model.updateRamble(ramble.id) { $0.title = t }
+  }
+}
+
+// MARK: - Left column: ramble + planner conversation
+
+private struct RambleColumn: View {
+  @Environment(AppModel.self) private var model
+  let ramble: Ramble
+  let items: [ChatItem]
+  let busy: Bool
+  let planner: ThreadSession?
+  @State private var text = ""
+  @FocusState private var focused: Bool
+
+  private var isFirst: Bool { ramble.plannerThreadID == nil && ramble.entries.isEmpty }
+  private var canSend: Bool { !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      if items.isEmpty && ramble.entries.isEmpty {
+        intro
+      } else {
+        timeline
+      }
+      if planner?.permission != nil, let planner {
+        PlannerPermissionNotice(session: planner)
+      }
+      if let notice = model.rambleNotices[ramble.id] {
+        Label(notice, systemImage: "exclamationmark.triangle")
+          .font(Theme.ui(11.5))
+          .foregroundStyle(Theme.amber)
+          .padding(.horizontal, 14).padding(.vertical, 6)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      Hairline()
+      composer
+    }
+    .onAppear {
+      text = ramble.draft ?? ""
+      if isFirst { focused = true }
+    }
+    .onDisappear { saveDraft() }
+  }
+
+  private var intro: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Spacer(minLength: 0)
+      Text("Just ramble.")
+        .font(Theme.ui(17, .semibold))
+        .foregroundStyle(Theme.text)
+      Text(
+        "Ideas, plans, bugs, rules, priorities, half-thoughts. Don't organize it; that's our job. A planner untangles it into focused agent sessions you approve one by one or all at once."
+      )
+      .font(Theme.ui(12.5))
+      .foregroundStyle(Theme.textDim)
+      .fixedSize(horizontal: false, vertical: true)
+      VStack(alignment: .leading, spacing: 5) {
+        bullet("arrow.triangle.branch", "Every session gets its own worktree")
+        bullet("bolt", "Sessions start in the agent's auto mode")
+        bullet("square.grid.2x2", "Sessions run in parallel; step-by-step work stays in one session")
+        bullet("text.bubble", "Add more thoughts later and the plan is revised")
+        bullet("sparkles", "Once every session has started, the Ramble clears itself")
+      }
+      .padding(.top, 4)
+      Spacer(minLength: 0)
+    }
+    .padding(20)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+  }
+
+  private func bullet(_ symbol: String, _ text: String) -> some View {
+    HStack(spacing: 8) {
+      Image(systemName: symbol).frame(width: 14).foregroundStyle(Theme.purple)
+      Text(text)
+    }
+    .font(Theme.ui(11.5))
+    .foregroundStyle(Theme.textMuted)
+  }
+
+  /// Your rambles and the planner's replies (its plan block hidden: that's the board).
+  private var timeline: some View {
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 12) {
+          if items.isEmpty {
+            // Planner reset or not yet started: show what was rambled.
+            ForEach(ramble.entries) { e in RambleBubble(text: e.text, date: e.date) }
+          } else {
+            ForEach(items) { item in row(item) }
+          }
+          if busy {
+            HStack(spacing: 6) {
+              ProgressView().controlSize(.small)
+              Text(activity).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
+            }
+            .padding(.horizontal, 4)
+          }
+          Color.clear.frame(height: 1).id("end")
+        }
+        .padding(14)
+      }
+      .onChange(of: items.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+      .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+    }
+  }
+
+  @ViewBuilder private func row(_ item: ChatItem) -> some View {
+    switch item.kind {
+    case .user:
+      RambleBubble(text: RamblePlanner.rambleText(inMessage: item.text) ?? item.text, date: item.date)
+    case .assistant:
+      let prose = RamblePlanner.prose(item.text)
+      if !prose.isEmpty {
+        HStack(alignment: .top, spacing: 8) {
+          AgentLogo(agent: planner?.thread.agent ?? model.config.planner.agent, size: 11)
+            .padding(.top, 3)
+          MarkdownView(text: prose, messageID: item.id)
+            .font(Theme.ui(12.5))
+            .textSelection(.enabled)
+        }
+      }
+    case .error:
+      Label(item.text, systemImage: "exclamationmark.triangle")
+        .font(Theme.ui(11.5)).foregroundStyle(Theme.red)
+    default:
+      EmptyView()  // tool calls / thoughts: summarized by the activity line
+    }
+  }
+
+  private var activity: String {
+    if let tool = items.last(where: { $0.kind == .tool })?.tool, items.last?.kind == .tool {
+      return tool.title
+    }
+    return isFirst || items.count <= 2 ? "Untangling your ramble…" : "Revising the plan…"
+  }
+
+  private var composer: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ZStack(alignment: .topLeading) {
+        if text.isEmpty {
+          Text(
+            isFirst
+              ? "Start rambling… ideas, plans, rules, anything on your mind"
+              : "More thoughts, new rules, or changes to the plan…"
+          )
+          .font(Theme.ui(13))
+          .foregroundStyle(Theme.textFaint)
+          .padding(.top, 1).padding(.leading, 5)
+          .allowsHitTesting(false)
+        }
+        TextEditor(text: $text)
+          .font(Theme.ui(13))
+          .scrollContentBackground(.hidden)
+          .focused($focused)
+          .onKeyPress(.return, phases: .down) { press in
+            guard press.modifiers.contains(.command) else { return .ignored }
+            send()
+            return .handled
+          }
+      }
+      .frame(minHeight: isFirst && items.isEmpty ? 180 : 72, maxHeight: isFirst ? 360 : 200)
+      HStack(spacing: 8) {
+        Text("⌘↩")
+          .font(Theme.mono(10.5))
+          .foregroundStyle(Theme.textFaint)
+        Spacer()
+        if busy {
+          Button("Stop") { model.stopPlanner(ramble.id) }
+            .controlSize(.small)
+        }
+        Button(action: send) {
+          Label(isFirst ? "Organize" : "Update Plan", systemImage: "sparkles")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(!canSend)
+      }
+    }
+    .padding(12)
+  }
+
+  private func send() {
+    guard canSend else { return }
+    if model.submitRamble(ramble.id, text: text) { text = "" }
+  }
+
+  private func saveDraft() {
+    let d = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+    if d != ramble.draft { model.updateRamble(ramble.id) { $0.draft = d } }
+  }
+}
+
+private struct RambleBubble: View {
+  let text: String
+  let date: Date
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack {
+        Text("You").font(Theme.ui(10.5, .semibold)).foregroundStyle(Theme.textMuted)
+        Spacer()
+        Text(date, format: .relative(presentation: .named, unitsStyle: .narrow))
+          .font(Theme.mono(9.5)).foregroundStyle(Theme.textFaint)
+      }
+      Text(text)
+        .font(Theme.ui(12.5))
+        .foregroundStyle(Theme.text)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(10)
+    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+  }
+}
+
+/// Planner permission requests are answered automatically (reads allowed, anything else
+/// refused), so one only lingers for a moment. Offer Stop, never an allow button.
+private struct PlannerPermissionNotice: View {
+  let session: ThreadSession
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Label("Planner is asking to \(session.permission?.tool?.title ?? "use a tool")…", systemImage: "hand.raised")
+        .font(Theme.ui(11.5, .medium))
+        .foregroundStyle(Theme.amber)
+        .lineLimit(2)
+      Spacer()
+      Button("Stop") { session.cancel() }
+        .controlSize(.small)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Theme.amber.opacity(0.08))
+  }
+}

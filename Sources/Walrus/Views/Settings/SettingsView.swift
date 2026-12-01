@@ -16,6 +16,8 @@ struct SettingsView: View {
         .tabItem { Label("Agents", systemImage: "person.2") }
       SubagentsSettings()
         .tabItem { Label("Subagents", systemImage: "point.3.connected.trianglepath.dotted") }
+      RambleSettings()
+        .tabItem { Label("Ramble", systemImage: "megaphone") }
       TerminalSettings()
         .tabItem { Label("Terminal", systemImage: "terminal") }
     }

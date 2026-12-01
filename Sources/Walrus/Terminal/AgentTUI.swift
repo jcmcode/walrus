@@ -57,6 +57,7 @@ enum OpenInTerminal {
   /// The actual command passed to tmux, injecting Walrus's per-session MCP bridge + skill.
   static func launchCommand(for session: ThreadSession, model: AppModel) -> String {
     let base = command(for: session)
+    if let host = model.sessionHost { return (try? host.tui(base, thread: session.thread)) ?? base }
     return model.subagentCoordinator.tuiLaunchCommand(
       baseCommand: base, spec: session.spec, thread: session.thread)
   }

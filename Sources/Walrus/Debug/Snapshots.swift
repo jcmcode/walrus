@@ -102,6 +102,7 @@ enum Snapshots {
       (SubagentSnapshots.self, SubagentSnapshots.render),
       (ScratchSnapshots.self, ScratchSnapshots.render),
       (ThemeSnapshots.self, ThemeSnapshots.render),
+      (RambleSnapshots.self, RambleSnapshots.render),
     ]
     for (area, render) in areas where want(area) { render(r) }
     exit(0)

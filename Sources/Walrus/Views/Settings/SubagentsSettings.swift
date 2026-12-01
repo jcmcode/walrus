@@ -159,7 +159,7 @@ struct SubagentsSettings: View {
   private func statusSubtitle(helperFound: Bool) -> String {
     if !model.config.subagentsEnabled { return "Turn on to let agents spawn and message each other" }
     if !helperFound { return "Rebuild with scripts/bundle.sh --install or swift build" }
-    return model.subagentCoordinator.bridge.socketPath
+    return model.sessionHost?.bridgePath ?? model.subagentCoordinator.bridge.socketPath
   }
 
   @ViewBuilder

@@ -336,7 +336,9 @@ struct NewThreadSheet: View {
     working = true
     error = nil
     let m = model
+    m.preparingThreadWorkspaces += 1
     Task {
+      defer { m.preparingThreadWorkspaces -= 1 }
       let result = await Task.detached { Git.addWorktree(repo: p.path, branch: b, root: root) }.value
       working = false
       switch result {

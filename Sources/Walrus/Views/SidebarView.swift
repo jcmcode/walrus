@@ -15,6 +15,9 @@ struct SidebarView: View {
   @State private var renameText = ""
   @State private var pendingDelete: ThreadInfo?
   @State private var showArchived = false
+  @State private var hoveredID: UUID?
+  @State private var pressedID: UUID?
+  @Namespace private var selectionNS
   @AppStorage("sidebarAllProjects") private var allProjectsStored = false
   /// Snapshots force a mode without touching user defaults.
   var allProjectsOverride: Bool?
@@ -54,9 +57,21 @@ struct SidebarView: View {
             activeProjectThreads(project)
           }
         }
+        .animation(.spring(duration: 0.17, bounce: 0), value: model.selection)
         .padding(.horizontal, 8)
         .padding(.bottom, 10)
       }
+      .background(
+        SidebarPointerObserver(
+          onPressStart: {
+            pressedID = hoveredID
+            if let id = hoveredID, let thread = model.threads.first(where: { $0.id == id }) {
+              model.preloadSession(for: thread)
+            }
+          },
+          onPressEnd: { pressedID = nil }
+        )
+      )
       .onDeleteCommand {
         if let t = model.selectedThread { pendingDelete = t }
       }
@@ -125,6 +140,7 @@ struct SidebarView: View {
   /// Default view: only the active project's threads (the switcher above is the header).
   @ViewBuilder private func activeProjectThreads(_ project: Project) -> some View {
     let threads = visibleThreads(project)
+    if !filtering { RambleSidebarSection(project: project) }
     if threads.isEmpty {
       if filtering {
         Text("No matching threads in \(project.name)")
@@ -191,16 +207,29 @@ struct SidebarView: View {
 
   private func threadRows(_ threads: [ThreadInfo]) -> some View {
     ForEach(threads) { thread in
+      let isSelected = model.selection == thread.id
       ThreadRow(
         thread: thread,
-        selected: model.selection == thread.id,
+        selected: isSelected,
+        hovered: hoveredID == thread.id,
+        pressed: pressedID == thread.id,
+        selectionNS: selectionNS,
         isRenaming: renaming == thread.id,
         text: $renameText,
+        onHoverChanged: { inside in
+          if inside {
+            hoveredID = thread.id
+            model.preloadSession(for: thread)
+          } else if hoveredID == thread.id {
+            hoveredID = nil
+          }
+        },
         select: { model.selection = thread.id },
         commit: { commitRename(thread) },
         cancel: { renaming = nil },
         beginRename: { beginRename(thread) }
       )
+      .zIndex(isSelected ? 0 : 1)
       .contextMenu { threadMenu(thread) }
     }
   }
@@ -320,12 +349,25 @@ struct SidebarView: View {
 
       if showArchived {
         ForEach(archived) { thread in
+          let isSelected = model.selection == thread.id
           ArchivedThreadRow(
             thread: thread,
-            selected: model.selection == thread.id,
+            selected: isSelected,
+            hovered: hoveredID == thread.id,
+            pressed: pressedID == thread.id,
+            selectionNS: selectionNS,
+            onHoverChanged: { inside in
+              if inside {
+                hoveredID = thread.id
+                model.preloadSession(for: thread)
+              } else if hoveredID == thread.id {
+                hoveredID = nil
+              }
+            },
             select: { model.selection = thread.id },
             restore: { model.unarchiveThread(thread) }
           )
+          .zIndex(isSelected ? 0 : 1)
           .contextMenu {
             Button("Restore Thread") { model.unarchiveThread(thread) }
             Button("Delete Thread…", role: .destructive) { pendingDelete = thread }
@@ -461,178 +503,97 @@ struct ProjectHeader: View {
   }
 }
 
-/// Shared interactive chrome for sidebar session rows (threads, archived threads, scratch
-/// terminals/notes): clearly visible hover elevation + outline, immediate press-down feedback,
-/// and a brief click-confirmation accent pulse so even fast trackpad taps feel unmistakable.
-struct SidebarRowButtonStyle: ButtonStyle {
+/// Observes hardware left-mouse press/release over a sidebar list without intercepting
+/// events (so `.draggable`, `.dropDestination`, and `.contextMenu` stay untouched).
+/// Gives immediate frame-0 press feedback even when `.draggable` is attached to rows.
+struct SidebarPointerObserver: NSViewRepresentable {
+  var onPressStart: () -> Void
+  var onPressEnd: () -> Void
+
+  func makeNSView(context: Context) -> ObserverView { ObserverView() }
+  func updateNSView(_ view: ObserverView, context: Context) {
+    view.onPressStart = onPressStart
+    view.onPressEnd = onPressEnd
+  }
+
+  final class ObserverView: NSView {
+    var onPressStart: (() -> Void)?
+    var onPressEnd: (() -> Void)?
+    private var monitor: Any?
+    private var downPoint: NSPoint?
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      removeMonitor()
+      guard window != nil else { return }
+      monitor = NSEvent.addLocalMonitorForEvents(
+        matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged]
+      ) { [weak self] event in
+        guard let self else { return event }
+        switch event.type {
+        case .leftMouseDown:
+          guard event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
+            self.visibleRect.contains(self.convert(event.locationInWindow, from: nil))
+          else { return event }
+          self.downPoint = event.locationInWindow
+          self.onPressStart?()
+        case .leftMouseDragged:
+          guard let start = self.downPoint else { return event }
+          let dx = event.locationInWindow.x - start.x
+          let dy = event.locationInWindow.y - start.y
+          if dx * dx + dy * dy > 36 {
+            self.downPoint = nil
+            self.onPressEnd?()
+          }
+        case .leftMouseUp:
+          if self.downPoint != nil {
+            self.downPoint = nil
+            self.onPressEnd?()
+          }
+        default:
+          break
+        }
+        return event
+      }
+    }
+
+    private func removeMonitor() {
+      if let monitor {
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
+      }
+      downPoint = nil
+    }
+
+    deinit {
+      if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+}
+
+/// Shared surface layers for sidebar rows:
+/// - Selected row uses a single matched-geometry card that glides smoothly between rows.
+/// - Hover and mouse-down press are instant (0ms) with no trailing fade or text scaling.
+struct SidebarRowBackground: View {
   let selected: Bool
   let hovered: Bool
-  var clickPulse: Bool = false
+  let pressed: Bool
+  let selectionNS: Namespace.ID
+  let matchID: String
   var indicatorHeight: CGFloat = 18
-  var onPressChanged: ((Bool) -> Void)? = nil
 
-  func makeBody(configuration: Configuration) -> some View {
-    let pressed = configuration.isPressed
-    let active = pressed || clickPulse
+  var body: some View {
     let shape = RoundedRectangle(cornerRadius: Theme.radius)
-    configuration.label
-      .background {
+    ZStack {
+      if selected {
         ZStack {
-          shape.fill(baseFill(active: active))
-          if let tint = accentWash(active: active) {
-            shape.fill(tint)
-          }
-        }
-      }
-      .overlay {
-        shape.strokeBorder(borderColor(active: active), lineWidth: 1)
-      }
-      .overlay(alignment: .leading) {
-        RoundedRectangle(cornerRadius: Theme.corner(1.5))
-          .fill(indicatorColor(active: active))
-          .frame(width: selected || active ? 3 : 2, height: indicatorBarHeight(active: active))
-          .padding(.leading, 1)
-          .opacity(selected || hovered || active ? 1 : 0)
-          .themeGlow(Theme.accent, radius: selected || active ? 4 : 0)
-      }
-      .contentShape(shape)
-      .scaleEffect(pressed ? 0.985 : 1.0)
-      .animation(.easeOut(duration: 0.05), value: pressed)
-      .animation(.easeOut(duration: 0.09), value: hovered)
-      .animation(.easeOut(duration: 0.14), value: clickPulse)
-      .animation(.easeOut(duration: 0.1), value: selected)
-      .onChange(of: pressed) { _, isPressed in
-        onPressChanged?(isPressed)
-      }
-  }
-
-  private func baseFill(active: Bool) -> Color {
-    if active || selected { return Theme.selected }
-    if hovered { return Theme.raised }
-    return .clear
-  }
-
-  private func accentWash(active: Bool) -> Color? {
-    if active { return Theme.accent.opacity(Theme.isLight ? 0.20 : 0.24) }
-    if selected {
-      return Theme.accent.opacity(hovered ? (Theme.isLight ? 0.12 : 0.15) : (Theme.isLight ? 0.08 : 0.11))
-    }
-    if hovered { return Theme.text.opacity(Theme.isLight ? 0.045 : 0.055) }
-    return nil
-  }
-
-  private func borderColor(active: Bool) -> Color {
-    if active { return Theme.accent.opacity(0.75) }
-    if selected { return Theme.accent.opacity(hovered ? 0.50 : 0.34) }
-    if hovered { return Theme.borderStrong.opacity(0.9) }
-    return .clear
-  }
-
-  private func indicatorColor(active: Bool) -> Color {
-    if active || selected { return Theme.accent }
-    if hovered { return Theme.accent.opacity(0.5) }
-    return .clear
-  }
-
-  private func indicatorBarHeight(active: Bool) -> CGFloat {
-    if active || selected { return indicatorHeight }
-    if hovered { return indicatorHeight * 0.65 }
-    return 6
-  }
-}
-
-private struct ArchivedThreadRow: View {
-  @Environment(AppModel.self) private var model
-  let thread: ThreadInfo
-  let selected: Bool
-  let select: () -> Void
-  let restore: () -> Void
-  @State private var hover = false
-  @State private var pressed = false
-  @State private var clickPulse = false
-  @State private var pulseTask: Task<Void, Never>?
-
-  var body: some View {
-    let emphasized = selected || hover || pressed || clickPulse
-    Button(action: handleClick) {
-      HStack(spacing: 7) {
-        AgentLogo(agent: thread.agent, size: 10)
-          .opacity(emphasized ? 0.85 : 0.6)
-          .frame(width: 12)
-        Text(thread.title)
-          .font(Theme.ui(11.5, selected ? .medium : .regular))
-          .foregroundStyle(emphasized ? Theme.text : Theme.textMuted)
-          .lineLimit(1)
-        Spacer(minLength: 48)
-      }
-      .padding(.horizontal, 8).padding(.vertical, 4)
-    }
-    .buttonStyle(
-      SidebarRowButtonStyle(
-        selected: selected, hovered: hover, clickPulse: clickPulse, indicatorHeight: 14,
-        onPressChanged: { isPressed in
-          pressed = isPressed
-          if isPressed { model.preloadSession(for: thread) }
-        }
-      )
-    )
-    .overlay(alignment: .trailing) {
-      Button("Restore", action: restore)
-        .font(Theme.ui(10.5, .medium))
-        .foregroundStyle(Theme.accent)
-        .buttonStyle(.plain)
-        .padding(.trailing, 8)
-    }
-    .onHover { inside in
-      hover = inside
-      if inside { model.preloadSession(for: thread) }
-    }
-    .onDisappear { pulseTask?.cancel() }
-  }
-
-  private func handleClick() {
-    pulseTask?.cancel()
-    clickPulse = true
-    pulseTask = Task {
-      try? await Task.sleep(for: .milliseconds(160))
-      guard !Task.isCancelled else { return }
-      clickPulse = false
-    }
-    select()
-  }
-}
-
-struct ThreadRow: View {
-  @Environment(AppModel.self) private var model
-  let thread: ThreadInfo
-  var selected = false
-  var isRenaming = false
-  @Binding var text: String
-  var select: () -> Void = {}
-  var commit: () -> Void = {}
-  var cancel: () -> Void = {}
-  var beginRename: () -> Void = {}
-  @FocusState private var fieldFocused: Bool
-  @State private var hover = false
-  @State private var pressed = false
-  @State private var clickPulse = false
-  @State private var lastClickAt: Date?
-  @State private var pulseTask: Task<Void, Never>?
-
-  var body: some View {
-    let compact = Theme.compact
-    let indicatorHeight: CGFloat = compact ? 16 : 22
-    if isRenaming {
-      let shape = RoundedRectangle(cornerRadius: Theme.radius)
-      rowContent(compact: compact)
-        .background {
-          ZStack {
-            shape.fill(Theme.selected)
-            shape.fill(Theme.accent.opacity(Theme.isLight ? 0.08 : 0.11))
-          }
+          shape.fill(Theme.selected)
+          shape.fill(Theme.accent.opacity(pressed ? (Theme.isLight ? 0.16 : 0.20) : (Theme.isLight ? 0.09 : 0.12)))
         }
         .overlay {
-          shape.strokeBorder(Theme.accent.opacity(0.34), lineWidth: 1)
+          shape.strokeBorder(Theme.accent.opacity(pressed ? 0.65 : (hovered ? 0.48 : 0.36)), lineWidth: 1)
         }
         .overlay(alignment: .leading) {
           RoundedRectangle(cornerRadius: Theme.corner(1.5))
@@ -641,11 +602,124 @@ struct ThreadRow: View {
             .padding(.leading, 1)
             .themeGlow(Theme.accent, radius: 4)
         }
+        .matchedGeometryEffect(id: matchID, in: selectionNS)
+      } else if pressed {
+        ZStack {
+          shape.fill(Theme.selected)
+          shape.fill(Theme.accent.opacity(Theme.isLight ? 0.18 : 0.22))
+        }
+        .overlay {
+          shape.strokeBorder(Theme.accent.opacity(0.70), lineWidth: 1)
+        }
+        .overlay(alignment: .leading) {
+          RoundedRectangle(cornerRadius: Theme.corner(1.5))
+            .fill(Theme.accent)
+            .frame(width: 3, height: indicatorHeight)
+            .padding(.leading, 1)
+            .themeGlow(Theme.accent, radius: 4)
+        }
+      } else if hovered {
+        ZStack {
+          shape.fill(Theme.raised)
+          shape.fill(Theme.text.opacity(Theme.isLight ? 0.045 : 0.055))
+        }
+        .overlay {
+          shape.strokeBorder(Theme.borderStrong.opacity(0.9), lineWidth: 1)
+        }
+        .overlay(alignment: .leading) {
+          RoundedRectangle(cornerRadius: Theme.corner(1.5))
+            .fill(Theme.accent.opacity(0.55))
+            .frame(width: 2, height: indicatorHeight * 0.65)
+            .padding(.leading, 1)
+        }
+      }
+    }
+  }
+}
+
+private struct ArchivedThreadRow: View {
+  let thread: ThreadInfo
+  let selected: Bool
+  let hovered: Bool
+  let pressed: Bool
+  let selectionNS: Namespace.ID
+  let onHoverChanged: (Bool) -> Void
+  let select: () -> Void
+  let restore: () -> Void
+
+  var body: some View {
+    let emphasized = selected || hovered || pressed
+    Button(action: select) {
+      HStack(spacing: 7) {
+        AgentLogo(agent: thread.agent, size: 10)
+          .opacity(emphasized ? 0.85 : 0.6)
+          .frame(width: 12)
+        Text(thread.title)
+          .font(Theme.ui(11.5, selected ? .semibold : .regular))
+          .foregroundStyle(emphasized ? Theme.text : Theme.textMuted)
+          .lineLimit(1)
+        Spacer(minLength: 48)
+      }
+      .padding(.horizontal, 8).padding(.vertical, 4)
+      .background {
+        SidebarRowBackground(
+          selected: selected, hovered: hovered, pressed: pressed,
+          selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: 14
+        )
+      }
+      .contentShape(RoundedRectangle(cornerRadius: Theme.radius))
+    }
+    .buttonStyle(.plain)
+    .overlay(alignment: .trailing) {
+      Button("Restore", action: restore)
+        .font(Theme.ui(10.5, .medium))
+        .foregroundStyle(Theme.accent)
+        .buttonStyle(.plain)
+        .padding(.trailing, 8)
+    }
+    .onHover(perform: onHoverChanged)
+  }
+}
+
+struct ThreadRow: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+  var selected = false
+  var hovered = false
+  var pressed = false
+  let selectionNS: Namespace.ID
+  var isRenaming = false
+  @Binding var text: String
+  var onHoverChanged: (Bool) -> Void = { _ in }
+  var select: () -> Void = {}
+  var commit: () -> Void = {}
+  var cancel: () -> Void = {}
+  var beginRename: () -> Void = {}
+  @FocusState private var fieldFocused: Bool
+  @State private var lastClickAt: Date?
+
+  var body: some View {
+    let compact = Theme.compact
+    let indicatorHeight: CGFloat = compact ? 16 : 22
+    if isRenaming {
+      rowContent(compact: compact)
+        .background {
+          SidebarRowBackground(
+            selected: true, hovered: false, pressed: false,
+            selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
+          )
+        }
     } else {
       // Single-click selects immediately with zero double-click timeout; a second click
       // within NSEvent.doubleClickInterval on the already-selected row enters rename mode.
       Button(action: handleClick) {
         rowContent(compact: compact)
+          .background {
+            SidebarRowBackground(
+              selected: selected, hovered: hovered, pressed: pressed,
+              selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
+            )
+          }
           .overlay {
             VStack(spacing: 0) {
               ThreadDropZone(target: thread, after: false)
@@ -653,31 +727,20 @@ struct ThreadRow: View {
             }
             .accessibilityHidden(true)
           }
+          .contentShape(RoundedRectangle(cornerRadius: Theme.radius))
       }
-      .buttonStyle(
-        SidebarRowButtonStyle(
-          selected: selected, hovered: hover, clickPulse: clickPulse, indicatorHeight: indicatorHeight,
-          onPressChanged: { isPressed in
-            pressed = isPressed
-            if isPressed { model.preloadSession(for: thread) }
-          }
-        )
-      )
-      .onHover { inside in
-        hover = inside
-        if inside { model.preloadSession(for: thread) }
-      }
+      .buttonStyle(.plain)
+      .onHover(perform: onHoverChanged)
       .onChange(of: selected) { _, isSelected in
         if !isSelected { lastClickAt = nil }
       }
-      .onDisappear { pulseTask?.cancel() }
       .sessionDragSource(thread, enabled: true)
     }
   }
 
   private func rowContent(compact: Bool) -> some View {
     let status = model.status(of: thread)
-    let emphasized = selected || hover || pressed || clickPulse
+    let emphasized = selected || hovered || pressed
     return HStack(spacing: 8) {
       StatusDot(status: status)
       VStack(alignment: .leading, spacing: compact ? 1 : 2) {
@@ -719,6 +782,9 @@ struct ThreadRow: View {
           if let ref = thread.linkedItem {
             GitHubRefChip(ref: ref)
           }
+          if thread.rambleTitle != nil {
+            RambleThreadChip(thread: thread)
+          }
           if let b = thread.branch {
             Text("·").foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
             Image(systemName: "arrow.triangle.branch")
@@ -744,18 +810,7 @@ struct ThreadRow: View {
       return
     }
     lastClickAt = now
-    triggerClickPulse()
     select()
-  }
-
-  private func triggerClickPulse() {
-    pulseTask?.cancel()
-    clickPulse = true
-    pulseTask = Task {
-      try? await Task.sleep(for: .milliseconds(160))
-      guard !Task.isCancelled else { return }
-      clickPulse = false
-    }
   }
 }
 

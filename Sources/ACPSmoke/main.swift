@@ -4,7 +4,9 @@ import WalrusCore
 // Drives an ACP agent headlessly through ThreadSession:
 //   swift run acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id]
 //                       [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs]
-//                       [--attach path]...
+//                       [--attach path]... [--ramble]
+// --ramble treats the prompt as a ramble: it is sent as the planner's first message
+// (read-only mode) and the parsed plan is printed at the end.
 // Prints each session/update compactly, then the final transcript. Permission
 // requests are auto-answered (allow_once with --allow, otherwise reject).
 
@@ -17,7 +19,7 @@ func usage() -> Never {
   FileHandle.standardError.write(
     Data(
       """
-      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]...
+      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble]
 
       """.utf8))
   exit(2)
@@ -34,6 +36,7 @@ var timeout: Double = 300
 var cancelAfter: Double?
 var attachPaths: [String] = []
 var enableSubagents = false
+var rambleMode = false
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let a = args.next() {
   switch a {
@@ -47,6 +50,7 @@ while let a = args.next() {
   case "--cancel-after": cancelAfter = Double(arg(args.next()))
   case "--attach": attachPaths.append(arg(args.next()))
   case "--subagents": enableSubagents = true
+  case "--ramble": rambleMode = true
   case "-h", "--help": usage()
   default: positional.append(a)
   }
@@ -57,6 +61,10 @@ let prompt = positional[1]
 cwd = Paths.expand(cwd)
 if !cwd.hasPrefix("/") { cwd = FileManager.default.currentDirectoryPath + "/" + cwd }
 
+if rambleMode && (mode != nil || enableSubagents) {
+  FileHandle.standardError.write(Data("--ramble runs the planner read-only and without Walrus tools; drop --mode / --subagents.\n".utf8))
+  exit(2)
+}
 let config = WalrusConfig.load()
 guard let spec = config.agent(agentID) ?? AgentSpec.defaults.first(where: { $0.id == agentID })
 else {
@@ -187,7 +195,11 @@ final class SmokeSubagentHost: SubagentHost {
 }
 
 MainActor.assumeIsolated {
-  var thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: cwd)
+  // Like the app, a ramble planner runs outside the project (`--cwd` is the project).
+  let plannerDir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-ramble-smoke")
+  if rambleMode { try? FileManager.default.createDirectory(at: plannerDir, withIntermediateDirectories: true) }
+  var thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: rambleMode ? plannerDir.path : cwd)
+  thread.isRamblePlanner = rambleMode ? true : nil
   thread.acpSessionID = resume
   thread.model = model
   thread.mode = mode
@@ -220,9 +232,11 @@ MainActor.assumeIsolated {
   }
   session.onNeedsInput = { _ in
     guard let p = session.permission else { return }
+    // A ramble planner may read (the project is outside its folder) and nothing else, like the app.
+    let allowThis = rambleMode ? ["read", "search"].contains(p.tool?.kind ?? "") : allow
     let pick =
-      p.options.first { $0.kind == (allow ? "allow_once" : "reject_once") }
-      ?? p.options.first { $0.kind.hasPrefix(allow ? "allow" : "reject") }
+      p.options.first { $0.kind == (allowThis ? "allow_once" : "reject_once") }
+      ?? p.options.first { $0.kind.hasPrefix(allowThis ? "allow" : "reject") }
     print("? permission: \(p.tool?.title ?? "?") options=\(p.options.map { "\($0.id)(\($0.kind))" }) -> \(pick?.id ?? "none")")
     DispatchQueue.main.async {
       // Answer exactly the prompt we looked at (a later one may be visible by now).
@@ -239,6 +253,7 @@ MainActor.assumeIsolated {
       print("usage: \(live.gauges.map { "\($0.label) \(Int($0.percent))%" })")
     }
     dump(session.items)
+    if rambleMode { printPlan(session.items) }
     print("session id: \(session.thread.acpSessionID ?? "-")  agent: \(session.agentVersion ?? "-")")
     smokeHost?.shutdownAll()
     session.shutdown()
@@ -264,6 +279,21 @@ MainActor.assumeIsolated {
       session.cancel()
     }
   }
+  var prompt = prompt
+  if rambleMode {
+    session.preferReadOnlyMode = true
+    session.extraReadRoots = [cwd]
+    session.autoApproveWalrusTools = false  // like the app: never approve planner tools by title
+    let brief = RambleProjectBrief(
+      name: (cwd as NSString).lastPathComponent, path: cwd, files: FileIndex.list(cwd: cwd),
+      instructionFiles: ["AGENTS.md", "CLAUDE.md"].filter {
+        FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent($0))
+      })
+    prompt = RamblePlanner.initialMessage(
+      ramble: prompt, project: brief,
+      agents: config.agents.filter(\.enabled).map { AgentOffer(id: $0.id, name: $0.name) },
+      defaultAgent: config.defaultAgent)
+  }
   print("> \(spec.id) in \(cwd): \(prompt)")
   let attachments = attachPaths.map { p -> Attachment in
     let abs = p.hasPrefix("/") ? p : FileManager.default.currentDirectoryPath + "/" + p
@@ -272,3 +302,20 @@ MainActor.assumeIsolated {
   session.send(prompt, attachments: attachments)
 }
 dispatchMain()
+
+
+/// The plan parsed from the last reply (`--ramble`).
+func printPlan(_ items: [ChatItem]) {
+  let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
+  let reply = items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
+  guard let plan = RamblePlanner.parse(reply) else {
+    print("\n!!! no parseable walrus-plan block in the reply")
+    return
+  }
+  print("\n=== plan: \(plan.title ?? "-")\n\(plan.summary ?? "")")
+  for t in plan.tasks {
+    print("\n[\(t.key)] \(t.title)  agent=\(t.agent) model=\(t.model ?? "-") effort=\(t.effort ?? "-") phase=\(t.phase ?? "-")")
+    print("  why: \(t.rationale ?? "-")")
+    print(t.prompt.split(separator: "\n").map { "  | " + $0 }.joined(separator: "\n"))
+  }
+}

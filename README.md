@@ -20,18 +20,26 @@ A lightweight native macOS app for working with all your coding agents in one pl
 
 > **Beta:** Walrus is in beta until 1.0. Expect rough edges, and please file issues.
 
-Requires an Apple silicon Mac on macOS 14+, tmux, Node (for the Claude/Codex ACP adapters,
-installed automatically on first use), and the agent CLIs you want to use, already logged in.
+Requires an Apple silicon Mac on macOS 14+ and at least one coding agent signed in (Claude Code,
+Codex, or Antigravity `agy`).
 
-**One line** (installs or updates `/Applications/Walrus.app`):
+**One line** (assesses your Mac, installs missing prerequisites via Homebrew — git, tmux,
+Node.js 22+, optional `gh` — optionally offers to install Claude Code or Codex if none are found,
+and installs or updates `/Applications/Walrus.app`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jcmcode/walrus/main/scripts/install.sh | bash
 ```
 
+Pass `--check` to preview without changing anything, or `--skip-deps` to install only `Walrus.app`
+(on macOS 14 Sonoma where Homebrew may not have a prebuilt Node bottle, install Node.js 22+ from
+nodejs.org if needed).
+
 **Or the disk image:** download [Walrus.dmg](https://github.com/jcmcode/walrus/releases/latest/download/Walrus.dmg),
-open it and drag Walrus to Applications. Walrus isn't notarized by Apple yet, so the first launch
-may be blocked: open **System Settings › Privacy & Security** and click **Open Anyway** (once).
+open it and drag Walrus to Applications (requires `git`, `tmux`, and Node.js 22+ for the Claude/Codex
+ACP adapters, which install automatically on first use; `gh` is optional for GitHub PR/CI badges).
+Walrus isn't notarized by Apple yet, so the first launch may be blocked: open
+**System Settings › Privacy & Security** and click **Open Anyway** (once).
 
 The installer links the global `walrus-subagents` skill in `~/.agents/skills` to the copy inside
 Walrus.app. A disk image install sets up the link on first launch. App updates then update the
@@ -48,6 +56,11 @@ scripts/bundle.sh --install   # builds a release Walrus.app into /Applications
 Walrus updates itself from GitHub Releases with [Sparkle](https://sparkle-project.org): it checks
 daily and installs updates quietly when you quit (Walrus › Check for Updates… to check now;
 Settings › General › Updates to change this).
+
+Closing the window leaves agents running. During an update, a background helper keeps Chat
+turns, queued prompts, permission requests, and subagents alive. The new window reconnects
+to them automatically. Choosing **Quit Walrus** stops Chat agents after the usual confirmation.
+Terminal UI sessions keep running in tmux.
 
 **Releasing is automatic.** Every push to `main` runs `.github/workflows/release.yml`, which tests,
 builds, signs and publishes a release, and installed copies pick it up. Versions are

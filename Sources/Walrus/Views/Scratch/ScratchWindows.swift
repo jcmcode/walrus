@@ -699,6 +699,9 @@ private struct WindowHook: NSViewRepresentable {
 /// Sidebar section listing the active project's terminals and notes.
 struct ScratchSidebarSection: View {
   @Environment(AppModel.self) private var model
+  @State private var hoveredID: UUID?
+  @State private var pressedID: UUID?
+  @Namespace private var selectionNS
 
   private var entries: [ScratchEntry] {
     let active = model.activeProjectID
@@ -749,10 +752,28 @@ struct ScratchSidebarSection: View {
         .buttonStyle(.plain)
       } else {
         ForEach(entries) { entry in
-          ScratchRow(entry: entry, selected: !entry.windowed && model.selection == entry.id)
+          let isSelected = !entry.windowed && model.selection == entry.id
+          ScratchRow(
+            entry: entry,
+            selected: isSelected,
+            hovered: hoveredID == entry.id,
+            pressed: pressedID == entry.id,
+            selectionNS: selectionNS,
+            onHoverChanged: { inside in
+              if inside { hoveredID = entry.id } else if hoveredID == entry.id { hoveredID = nil }
+            }
+          )
+          .zIndex(isSelected ? 0 : 1)
         }
       }
     }
+    .animation(.spring(duration: 0.17, bounce: 0), value: model.selection)
+    .background(
+      SidebarPointerObserver(
+        onPressStart: { pressedID = hoveredID },
+        onPressEnd: { pressedID = nil }
+      )
+    )
   }
 }
 
@@ -760,10 +781,10 @@ private struct ScratchRow: View {
   @Environment(AppModel.self) private var model
   let entry: ScratchEntry
   let selected: Bool
-  @State private var hover = false
-  @State private var pressed = false
-  @State private var clickPulse = false
-  @State private var pulseTask: Task<Void, Never>?
+  let hovered: Bool
+  let pressed: Bool
+  let selectionNS: Namespace.ID
+  let onHoverChanged: (Bool) -> Void
 
   private var title: String {
     let t = ScratchStore.shared.title(entry.id)
@@ -785,30 +806,32 @@ private struct ScratchRow: View {
   }
 
   var body: some View {
-    let emphasized = selected || hover || pressed || clickPulse
-    Button(action: handleClick) {
+    let emphasized = selected || hovered || pressed
+    Button { model.showScratch(entry.id) } label: {
       HStack(spacing: 7) {
         Image(systemName: symbol)
           .font(.system(size: 10))
-          .foregroundStyle(selected || pressed || clickPulse ? Theme.accent : (hover ? Theme.textDim : Theme.textMuted))
+          .foregroundStyle(selected || pressed ? Theme.accent : (hovered ? Theme.textDim : Theme.textMuted))
           .frame(width: 14)
         Text(title)
           .font(Theme.ui(12, selected ? .semibold : .regular))
           .foregroundStyle(emphasized ? Theme.text : Theme.textDim)
           .lineLimit(1).truncationMode(.middle)
-        Spacer(minLength: hover || entry.windowed ? 20 : 4)
+        Spacer(minLength: hovered || entry.windowed ? 20 : 4)
       }
       .padding(.horizontal, 8)
       .frame(height: 24)
+      .background {
+        SidebarRowBackground(
+          selected: selected, hovered: hovered, pressed: pressed,
+          selectionNS: selectionNS, matchID: "scratch-selection", indicatorHeight: 14
+        )
+      }
+      .contentShape(RoundedRectangle(cornerRadius: Theme.radius))
     }
-    .buttonStyle(
-      SidebarRowButtonStyle(
-        selected: selected, hovered: hover, clickPulse: clickPulse, indicatorHeight: 14,
-        onPressChanged: { pressed = $0 }
-      )
-    )
+    .buttonStyle(.plain)
     .overlay(alignment: .trailing) {
-      if hover {
+      if hovered {
         Button { model.closeScratch(entry.id) } label: {
           Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.textDim)
             .frame(width: 16, height: 16).contentShape(Rectangle())
@@ -822,8 +845,7 @@ private struct ScratchRow: View {
           .help("In its own window")
       }
     }
-    .onHover { hover = $0 }
-    .onDisappear { pulseTask?.cancel() }
+    .onHover(perform: onHoverChanged)
     .modifier(RowDrag(entry: entry, title: title))
     .contextMenu {
       if entry.windowed {
@@ -845,17 +867,6 @@ private struct ScratchRow: View {
       Divider()
       Button(entry.item.isTerminal ? "Close Terminal" : "Close") { model.closeScratch(entry.id) }
     }
-  }
-
-  private func handleClick() {
-    pulseTask?.cancel()
-    clickPulse = true
-    pulseTask = Task {
-      try? await Task.sleep(for: .milliseconds(160))
-      guard !Task.isCancelled else { return }
-      clickPulse = false
-    }
-    model.showScratch(entry.id)
   }
 }
 
