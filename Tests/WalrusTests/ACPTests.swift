@@ -896,7 +896,6 @@ func acpStreamingSubagentTests(_ t: T) {
         flushes += 1
         if flushes % 7 == 0 { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }  // mid-stream flushes
       }
-      RunLoop.main.run(until: Date().addingTimeInterval(0.06))
       func strip(_ items: [ChatItem]) -> [ChatItem] {
         items.filter { $0.kind != .user }.map { var i = $0; i.id = ""; i.date = .distantPast; return strip(child: i) }
       }
@@ -910,7 +909,11 @@ func acpStreamingSubagentTests(_ t: T) {
         }
         return i
       }
-      t.eq(strip(s.items), strip(r.items))
+      // Wait for the trailing throttled flush; a fixed sleep is too short on slow CI runners.
+      let expected = strip(r.items)
+      let deadline = Date().addingTimeInterval(2)
+      repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } while strip(s.items) != expected && Date() < deadline
+      t.eq(strip(s.items), expected)
       consistent(s, "\(agent)/\(scenario)")
     }
   }
