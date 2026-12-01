@@ -238,6 +238,10 @@ func rambleGitTests(_ t: T) throws {
   t.eq(URL(fileURLWithPath: reused.worktree.path).resolvingSymlinksInPath().path,
     URL(fileURLWithPath: made.worktree.path).resolvingSymlinksInPath().path)
 
+  // A branch already checked out elsewhere (here: the main checkout) is never reused.
+  let mine = Git.addOrReuseWorktree(from: repo, newBranch: "main", root: root, base: nil)
+  if case .success(let m) = mine { t.fail("reused the user's checkout at \(m.worktree.path)") }
+
   // A base branch that no longer exists fails cleanly (the card shows the error).
   if case .success = Git.addOrReuseWorktree(from: repo, newBranch: "ramble/x", root: root, base: "gone") {
     t.fail("expected a missing base to fail")
