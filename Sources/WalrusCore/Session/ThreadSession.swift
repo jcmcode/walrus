@@ -106,6 +106,10 @@ public final class ThreadSession {
   }
   /// Agent-reported name/version from `initialize`, e.g. "@agentclientprotocol/claude-agent-acp 0.113.0".
   public private(set) var agentVersion: String?
+  /// Set while the agent's ACP adapter is being installed before first launch.
+  /// Shown in the empty state rather than the transcript so a fresh thread
+  /// still opens on the agent's welcome screen.
+  public private(set) var installingAdapter = false
   /// True when re-applying the saved mode failed after (re)connecting: queued
   /// messages are held (so they can't run in a less restrictive mode) until the
   /// user picks a mode that the agent accepts.
@@ -415,6 +419,7 @@ public final class ThreadSession {
     agent = nil
     sessionID = nil
     isConnected = false
+    installingAdapter = false
     replay = nil
     turnActive = false
     promptSent = false
@@ -434,11 +439,10 @@ public final class ThreadSession {
       let needsInstall = await Task.detached { AdapterInstaller.needsInstall(spec) }.value
       guard !stale() else { return }
       if needsInstall {
-        appendItem(ChatItem(kind: .info, text: "Installing \(spec.name) adapter…"))
-        flushItems()
+        installingAdapter = true
+        defer { if gen == generation { installingAdapter = false } }
         try await AdapterInstaller.ensure(spec)
         guard !stale() else { return }
-        appendItem(ChatItem(kind: .info, text: "Installed \(spec.npmPackage ?? spec.name)."))
       }
 
       let a = ACPAgent(spec: spec, cwd: thread.cwd)

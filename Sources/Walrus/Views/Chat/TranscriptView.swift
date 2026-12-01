@@ -100,6 +100,7 @@ struct TranscriptView: View {
             agentID: session.spec.id,
             name: session.spec.name,
             cwd: cwd,
+            setupNote: session.installingAdapter ? "Setting up \(session.spec.name)…" : nil,
             onSuggest: { prompt in
               model.insertIntoComposer(prompt, thread: session.thread.id)
             }
@@ -179,6 +180,8 @@ struct EmptyTranscript: View {
   let agentID: String
   let name: String
   let cwd: String
+  /// One-time setup in progress (e.g. installing the agent's adapter).
+  var setupNote: String? = nil
   var onSuggest: (String) -> Void = { _ in }
 
   private let suggestions: [(icon: String, label: String, prompt: String)] = [
@@ -228,12 +231,23 @@ struct EmptyTranscript: View {
       .lineLimit(1).truncationMode(.middle)
   }
 
+  @ViewBuilder private var setup: some View {
+    if let setupNote {
+      HStack(spacing: 6) {
+        ProgressView().controlSize(.mini)
+        Text(setupNote).font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+      }
+      .padding(.top, 2)
+    }
+  }
+
   private func regular(hints: Bool) -> some View {
     VStack(spacing: 16) {
       badge
       VStack(spacing: 4) {
         title
         path
+        setup
       }
       chips.padding(.top, 4)
       if hints {
@@ -254,6 +268,7 @@ struct EmptyTranscript: View {
         VStack(alignment: .leading, spacing: 1) {
           title
           path
+          setup
         }
       }
       if showChips { chips }

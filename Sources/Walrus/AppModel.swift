@@ -19,7 +19,7 @@ final class AppModel {
 
   var config: WalrusConfig {
     didSet {
-      if oldValue.agents != config.agents { agentsChanged() }
+      if oldValue.agents != config.agents { agentsChanged(from: oldValue.agents) }
       if oldValue.subagentsEnabled != config.subagentsEnabled {
         syncSubagentBridge()
       }
@@ -244,6 +244,7 @@ final class AppModel {
     subagentCoordinator.host = self
     if Snapshots.requested == nil {
       syncSubagentBridge()
+      prewarmAdapters()
     }
     activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.refreshActivity() }
@@ -585,11 +586,25 @@ final class AppModel {
   }
 
   /// Push edited agent specs (Settings) to live sessions; they apply on next connect.
-  private func agentsChanged() {
+  private func agentsChanged(from old: [AgentSpec]) {
     for s in sessions.values {
       let spec = resolvedSpec(s.thread.agent)
       if spec != s.spec { s.updateSpec(spec) }
     }
+    // Only agents that just got enabled or switched package: Settings edits
+    // config.agents on every keystroke, and a half-typed command isn't worth an npm run.
+    let fresh = config.agents.filter { a in
+      guard a.enabled, let prev = old.first(where: { $0.id == a.id }) else { return a.enabled }
+      return !prev.enabled || prev.npmPackage != a.npmPackage
+    }
+    prewarmAdapters(fresh)
+  }
+
+  /// Install enabled agents' ACP adapters ahead of time (at launch, and as soon
+  /// as an agent is enabled) so a first thread doesn't wait on npm.
+  private func prewarmAdapters(_ specs: [AgentSpec]? = nil) {
+    guard Snapshots.requested == nil, !DemoData.isEnabled else { return }
+    AdapterInstaller.prewarm(specs ?? config.agents.filter(\.enabled))
   }
 
   /// Open the cache before publishing the session so a prompt or replay cannot

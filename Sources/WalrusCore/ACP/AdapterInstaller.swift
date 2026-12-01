@@ -8,9 +8,15 @@ public enum AdapterInstaller {
   }
 
   /// Whether `spec` needs installing before it can be launched.
+  /// An install already running for its package counts: npm links the binary
+  /// before it finishes (or rolls back), so it isn't safe to launch yet.
   public static func needsInstall(_ spec: AgentSpec) -> Bool {
-    guard spec.npmPackage != nil else { return false }
-    return ACPAgent.resolve(spec) == nil
+    guard let pkg = spec.npmPackage else { return false }
+    return isInstalling(pkg) || ACPAgent.resolve(spec) == nil
+  }
+
+  static func isInstalling(_ pkg: String) -> Bool {
+    lock.withLock { inFlight[pkg] != nil }
   }
 
   /// Run `npm i --save-exact <pkg>` in the adapters dir. Blocking; call off the main thread.
@@ -33,21 +39,51 @@ public enum AdapterInstaller {
         .joined(separator: "\n")
       throw InstallError(description: "npm install \(pkg) failed (status \(r.status))\n\(tail)")
     }
+  }
+
+  private static let lock = NSLock()
+  private static var inFlight: [String: Task<Void, Error>] = [:]
+  /// One npm run at a time (concurrent installs into one dir race on package.json),
+  /// off the Swift cooperative pool since `npm` blocks for up to minutes.
+  private static let npmQueue = DispatchQueue(label: "walrus.adapter-installer", qos: .utility)
+
+  /// Install `spec`'s adapter if it's missing. Callers asking for a package
+  /// that's already installing join that install.
+  public static func ensure(_ spec: AgentSpec) async throws {
+    guard let pkg = spec.npmPackage else { return }
+    let task: Task<Void, Error>? = lock.withLock {
+      if let running = inFlight[pkg] { return running }
+      guard ACPAgent.resolve(spec) == nil else { return nil }
+      let t = Task<Void, Error> {
+        defer { _ = lock.withLock { inFlight.removeValue(forKey: pkg) } }
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+          npmQueue.async {
+            do {
+              if ACPAgent.resolve(spec) == nil { try install(spec) }
+              c.resume()
+            } catch { c.resume(throwing: error) }
+          }
+        }
+      }
+      inFlight[pkg] = t
+      return t
+    }
+    guard let task else { return }
+    try await task.value
     if ACPAgent.resolve(spec) == nil {
       throw InstallError(
         description: "Installed \(pkg) but \(Paths.expand(spec.command.first ?? "")) is still missing.")
     }
   }
 
-  /// Async wrapper that runs the install on a background thread.
-  public static func ensure(_ spec: AgentSpec) async throws {
-    guard needsInstall(spec) else { return }
-    try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-      DispatchQueue.global().async {
-        do {
-          try install(spec)
-          c.resume()
-        } catch { c.resume(throwing: error) }
+  /// Install missing adapters for `specs` in the background so a new thread
+  /// connects straight away. Failures are left for the session to report.
+  public static func prewarm(_ specs: [AgentSpec]) {
+    let missing = specs.filter { $0.npmPackage != nil }
+    guard !missing.isEmpty else { return }
+    Task.detached(priority: .utility) {
+      for spec in missing where needsInstall(spec) {
+        try? await ensure(spec)
       }
     }
   }
