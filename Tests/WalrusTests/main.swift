@@ -35,6 +35,8 @@ runSuites([
   ("file-ref", fileReferenceTests),
   ("acp.subagents", subagentTests),
   ("subagents.bridge", subagentBridgeTests),
+  ("subagents.modes", subagentModeTests),
+  ("subagents.catalog-writes", subagentCatalogWriteTests),
   ("github", githubTests),
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),

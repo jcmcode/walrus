@@ -17,8 +17,8 @@ public protocol SubagentHost: AnyObject {
 
 /// Orchestrates cross-agent subagent sessions inside Walrus.
 ///
-/// Every spawned subagent is a full, persistent `ThreadSession` running in auto mode
-/// (and itself able to spawn subagents up to `config.subagentMaxDepth`).
+/// Each child is a persistent `ThreadSession` and can spawn its own subagents
+/// up to `config.subagentMaxDepth`.
 @MainActor
 public final class SubagentCoordinator {
   public weak var host: (any SubagentHost)?
@@ -40,12 +40,16 @@ public final class SubagentCoordinator {
   private enum WaitMode { case all, any }
 
   private var waiters: [UUID: Waiter] = [:]
+  private let catalogURL: URL?
+  private let catalogWrites = DispatchQueue(label: "walrus.agent-catalog")
+  /// Disk entries are useful for discovery, but only a live advertisement can validate a request.
+  private var verifiedAgents = Set<String>()
   /// What each agent offered the last time one of its sessions connected, so
-  /// callers can pick a model / effort before spawning. Agents only advertise
+  /// callers can pick a model, mode and effort before spawning. Agents only advertise
   /// these once a session exists, so an agent no thread has run yet is absent.
-  private var catalog: [String: AgentOptions] = [:]
+  private var catalog: [String: AgentOptions]
 
-  private struct AgentOptions {
+  private struct AgentOptions: Codable, Equatable, Sendable {
     var models: [SessionChoice] = []
     var modes: [SessionChoice] = []
     /// Effort levels differ per model, so they're kept for each model seen.
@@ -57,9 +61,18 @@ public final class SubagentCoordinator {
   /// Short deterministic-friendly handles or full UUID strings are accepted.
   private var helperPath: String?
 
-  public init(bridge: SubagentBridgeServer = SubagentBridgeServer(), helperPath: String? = nil) {
+  /// Supply a temporary URL or nil to isolate test, snapshot and smoke sessions.
+  public init(
+    bridge: SubagentBridgeServer = SubagentBridgeServer(), helperPath: String? = nil,
+    catalogURL: URL? = Paths.agentCatalogURL
+  ) {
     self.bridge = bridge
     self.helperPath = helperPath
+    self.catalogURL = catalogURL
+    catalog = catalogURL.flatMap { url in
+      guard let data = try? Data(contentsOf: url) else { return nil }
+      return try? JSONDecoder().decode([String: AgentOptions].self, from: data)
+    } ?? [:]
     bridge.handler = { [weak self] caller, method, params in
       try await self?.handleBridgeRequest(caller: caller, method: method, params: params) ?? .null
     }
@@ -208,22 +221,50 @@ public final class SubagentCoordinator {
 
   /// Record what `session`'s agent advertises (wire to `ThreadSession.onOptionsChange`).
   public func noteOptions(from session: ThreadSession) {
-    guard !session.models.isEmpty || !session.modes.isEmpty || !session.settings.isEmpty else { return }
-    var o = catalog[session.thread.agent] ?? AgentOptions()
+    let agent = session.thread.agent
+    guard !session.models.isEmpty || !session.modes.isEmpty || !session.settings.isEmpty else {
+      forgetOptions(agent: agent)
+      return
+    }
+    verifiedAgents.insert(agent)
+    var o = catalog[agent] ?? AgentOptions()
     o.models = session.models
     o.modes = session.modes
     let effort = session.effortSetting
-    if let id = effort?.id { o.effortID = id }
-    if let model = session.currentModel {
-      o.effortsByModel[model] = effort?.choices.map(\.id) ?? []
+    let offeredModels = Set(o.models.map(\.id))
+    o.effortsByModel = o.effortsByModel.filter { offeredModels.contains($0.key) }
+    if let model = session.currentModel, offeredModels.contains(model) {
+      o.effortsByModel[model] = effort?.choices.map(\.id)
     }
-    catalog[session.thread.agent] = o
+    // A model without effort choices doesn't mean the agent has none: keep the
+    // setting id while another offered model still lists levels.
+    if let id = effort?.id {
+      o.effortID = id
+    } else if !o.effortsByModel.values.contains(where: { !$0.isEmpty }) {
+      o.effortID = nil
+    }
+    guard catalog[agent] != o else { return }
+    catalog[agent] = o
+    saveCatalog()
   }
 
   /// Drop what an agent advertised (its command or package changed).
   public func forgetOptions(agent: String) {
-    catalog.removeValue(forKey: agent)
+    verifiedAgents.remove(agent)
+    if catalog.removeValue(forKey: agent) != nil { saveCatalog() }
   }
+
+  private func saveCatalog() {
+    guard let catalogURL else { return }
+    catalogWrites.async { [catalog] in
+      try? FileManager.default.createDirectory(
+        at: catalogURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? JSONEncoder().encode(catalog).write(to: catalogURL, options: .atomic)
+    }
+  }
+
+  /// Finish queued snapshots before quitting or reopening the catalog in a test.
+  public func flushCatalog() { catalogWrites.sync {} }
 
   public func noteTurnFinished(_ threadID: UUID, stopReason: String?) {
     lastStopReason[threadID] = stopReason ?? "end_turn"
@@ -278,10 +319,13 @@ public final class SubagentCoordinator {
     let agents: [JSON] = host.config.agents
       .filter { $0.enabled && $0.allowAsSubagent }
       .map { spec in
-        [
+        let modes = spawnModes(for: spec.id)
+        return [
           "id": .string(spec.id),
           "name": .string(spec.name),
           "isSelf": .bool(spec.id == parentAgent),
+          "modes": modes.ids,
+          "defaultMode": modes.defaultMode,
         ]
       }
     let maxDepth = host.config.subagentMaxDepth
@@ -331,14 +375,16 @@ public final class SubagentCoordinator {
     let available: [JSON] = host.config.agents
       .filter { $0.enabled && $0.allowAsSubagent }
       .map { spec in
+        let modes = spawnModes(for: spec.id)
         var o: [String: JSON] = [
           "id": .string(spec.id),
           "name": .string(spec.name),
           "is_self": .bool(spec.id == parent.agent),
+          "modes": modes.ids,
+          "default_mode": modes.defaultMode,
         ]
         if let known = catalog[spec.id] {
           if !known.models.isEmpty { o["models"] = .array(known.models.map { .string($0.id) }) }
-          if !known.modes.isEmpty { o["modes"] = .array(known.modes.map { .string($0.id) }) }
           let efforts = known.effortsByModel.filter { !$0.value.isEmpty }
           if !efforts.isEmpty {
             o["efforts_by_model"] = .object(efforts.mapValues { .array($0.map { .string($0) }) })
@@ -347,7 +393,7 @@ public final class SubagentCoordinator {
           }
         } else {
           o["options_note"] =
-            "Models and effort levels are reported once a session of this agent has connected; you can still pass them by name to spawn_agent."
+            "Models, modes and effort levels are learned when this agent connects. You can pass a name to spawn_agent for validation on connect."
         }
         return .object(o)
       }
@@ -406,8 +452,7 @@ public final class SubagentCoordinator {
     let title = cleanRole ?? ThreadSession.title(from: prompt)
     let requestedModel = args["model"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     let model = (requestedModel?.isEmpty == false) ? requestedModel : nil
-    let requestedMode = args["mode"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let mode = (requestedMode?.isEmpty == false) ? requestedMode : nil
+    let mode = try resolveCatalogMode(Self.optionalString(args["mode"]), agent: spec.id)
     let effort = Self.optionalString(args["effort"])
     let workspace = args["workspace"]?.string?.lowercased() ?? "inherit"
     let wait = args["wait"]?.bool ?? true
@@ -565,15 +610,18 @@ public final class SubagentCoordinator {
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
     let model = Self.optionalString(args["model"])
     let effort = Self.optionalString(args["effort"])
-    let mode = Self.optionalString(args["mode"])
-    guard model != nil || effort != nil || mode != nil else {
+    let requestedMode = Self.optionalString(args["mode"])
+    guard model != nil || effort != nil || requestedMode != nil else {
       throw CoordinatorError("Pass at least one of 'model', 'effort' or 'mode'.")
     }
     let session = host.sessionForSubagent(child)
+    await session.waitForConnection()
+    // Connected sessions validate against their own live options in applyRequestedOptions.
+    let mode = session.isConnected ? requestedMode : try resolveCatalogMode(requestedMode, agent: child.agent)
     if let mode {
       // A turn running in a restrictive mode would get its remaining permission
       // prompts auto-approved the moment the mode turns permissive.
-      if session.isBusy, ThreadSession.isRestrictiveMode(session.thread.mode),
+      if session.isBusy, session.hasRestrictiveMode,
         !ThreadSession.isRestrictiveMode(mode)
       {
         throw CoordinatorError(
@@ -587,10 +635,7 @@ public final class SubagentCoordinator {
     // must not touch it (another call may be mid-switch into a restrictive one).
     defer {
       if mode != nil {
-        let restrictive =
-          ThreadSession.isRestrictiveMode(session.thread.mode)
-          || ThreadSession.isRestrictiveMode(session.currentMode)
-        session.autoApprovePermissions = self.host?.config.subagentAutoApprove == true && !restrictive
+        session.autoApprovePermissions = self.host?.config.subagentAutoApprove == true && !session.hasRestrictiveMode
       }
     }
     try await session.applyRequestedOptions(
@@ -699,6 +744,22 @@ public final class SubagentCoordinator {
   private static func optionalString(_ j: JSON?) -> String? {
     let v = j?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     return (v?.isEmpty == false) ? v : nil
+  }
+
+  /// A null default lets callers distinguish an agent-selected default from an offered mode ID.
+  private func spawnModes(for agent: String) -> (ids: JSON, defaultMode: JSON) {
+    let modes = catalog[agent]?.modes ?? []
+    let preferred = ThreadSession.preferredAutoModeID(in: modes)
+    return (.array(modes.map { .string($0.id) }), preferred.map(JSON.string) ?? .null)
+  }
+
+  private func resolveCatalogMode(_ requested: String?, agent: String) throws -> String? {
+    guard let requested, verifiedAgents.contains(agent), let modes = catalog[agent]?.modes,
+      !modes.isEmpty else { return requested }
+    guard let id = ThreadSession.matchMode(requested, in: modes) else {
+      throw CoordinatorError(ThreadSession.unavailable("mode", requested, offered: modes))
+    }
+    return id
   }
 
   /// Offered models / modes / effort levels, as ids (the values the tools accept).

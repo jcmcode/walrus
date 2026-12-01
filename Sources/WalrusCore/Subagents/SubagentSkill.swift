@@ -8,7 +8,7 @@ public enum SubagentSkill {
   public static let skillName = "walrus-subagents"
 
   public static let skillDescription =
-    "Spawn, message, and coordinate other Walrus-configured AI coding agents (Claude, Codex, Antigravity, or custom ACP agents) as full persistent subagent sessions running in auto mode."
+    "Spawn, message, and coordinate other Walrus-configured AI coding agents (Claude, Codex, Antigravity, or custom ACP agents) as full persistent subagent sessions."
 
   public static let skillMarkdown: String = """
     ---
@@ -20,7 +20,7 @@ public enum SubagentSkill {
 
     You are running inside **Walrus** with the `walrus` MCP server attached. Any enabled Walrus
     agent (e.g. `claude`, `codex`, `agy`, or custom agents) can be launched as a **full, persistent
-    subagent session** that runs in auto mode and can even spawn its own subagents.
+    subagent session** that can spawn its own subagents.
 
     ## Core Tools (`walrus` MCP)
 
@@ -50,9 +50,9 @@ public enum SubagentSkill {
        only report findings. The user can click any subagent in Walrus's strip above the chatbar to
        watch it live or message it directly.
     5. **Mode overrides:**
-       Subagents default to full-auto mode so they never stall on permission prompts. Pass an
-       explicit `mode` (such as `"read-only"` or `"plan"`) only when you specifically want a
-       read-only pass.
+       Check `spawn_agent` or `list_agents` for the target's advertised modes and default.
+       Omit `mode` to prefer reviewed auto, then accept-edits, then the agent's own default.
+       For a specific permission policy, pass a mode the target offers.
     6. **Match model and effort to the task:**
        Subagents use their agent's default model and effort unless you pass `model` / `effort`.
        Use a smaller model or lower effort for quick lookups and mechanical edits, and a stronger
@@ -63,7 +63,7 @@ public enum SubagentSkill {
   public static func instructions(enabledAgentsSummary: String) -> String {
     """
     You are running inside Walrus with cross-agent subagent support (`walrus` MCP). \
-    Enabled agents you can spawn and interactively message as full persistent sessions in auto mode: \
+    Enabled agents you can spawn and interactively message as full persistent sessions: \
     \(enabledAgentsSummary). \
     Each subagent can also spawn its own subagents. \
     Guidelines: (1) Use `spawn_agent` with `wait: false` to run agents in parallel alongside your \

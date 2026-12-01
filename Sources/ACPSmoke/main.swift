@@ -190,13 +190,14 @@ MainActor.assumeIsolated {
   let session = ThreadSession(thread: thread, spec: spec)
   var smokeHost: SmokeSubagentHost?
   if enableSubagents {
-    let coord = SubagentCoordinator()
+    let coord = SubagentCoordinator(catalogURL: nil)
     let host = SmokeSubagentHost(config: config, coordinator: coord)
     host.threads.append(thread)
     host.sessions[thread.id] = session
     do {
       try coord.bridge.start()
       session.mcpServersProvider = { coord.mcpServers(for: thread) }
+      session.onOptionsChange = { coord.noteOptions(from: $0) }
       session.autoApproveWalrusTools = true
       smokeHost = host
     } catch {

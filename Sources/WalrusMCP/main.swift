@@ -42,6 +42,18 @@ private func formatAgentSummary(_ meta: JSON?) -> String {
   return parts.isEmpty ? "claude, codex, agy" : parts.joined(separator: ", ")
 }
 
+private func spawnModeDescription(_ meta: JSON?) -> String {
+  let description = "Optional permission/execution mode. Use an ID or name offered by the target agent, ignoring case and punctuation. An unavailable mode stops the task and the error lists the offered IDs. Omit to use the preferred auto or accept-edits mode when available, otherwise the agent's own default."
+  let agents = (meta?["enabledAgents"]?.array ?? []).compactMap { agent -> String? in
+    guard let id = agent["id"]?.string else { return nil }
+    let modes = agent["modes"]?.array?.compactMap(\.string) ?? []
+    guard !modes.isEmpty else { return "\(id): not yet known" }
+    let defaultMode = agent["defaultMode"]?.string ?? "agent default"
+    return "\(id): \(modes.joined(separator: ", ")) (default: \(defaultMode))"
+  }
+  return agents.isEmpty ? description : description + " Known modes — " + agents.joined(separator: "; ") + "."
+}
+
 private func buildTools(_ meta: JSON?) -> [JSON] {
   let agents = formatAgentSummary(meta)
   let agentIDs: [JSON] = (meta?["enabledAgents"]?.array ?? []).compactMap { $0["id"] }
@@ -56,7 +68,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
   return [
     [
       "name": "list_agents",
-      "description": "List all enabled Walrus agents you can invoke as subagents (with the models, effort levels and modes each offers, once known), plus any subagents already spawned from this thread.",
+      "description": "List enabled Walrus agents, their known models, effort levels, modes and default spawn mode, plus subagents already spawned from this thread.",
       "inputSchema": [
         "type": "object",
         "properties": [:],
@@ -65,7 +77,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
     [
       "name": "spawn_agent",
       "description": .string(
-        "Spawn a full interactive subagent session on any enabled Walrus agent (\(agents)) in auto mode. "
+        "Spawn a full interactive subagent session on any enabled Walrus agent (\(agents)). "
           + "Set wait=false to launch in the background and run multiple agents (including alongside your own native subagents) in parallel, then collect results with wait_agents."
       ),
       "inputSchema": [
@@ -91,7 +103,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
           ],
           "mode": [
             "type": "string",
-            "description": "Optional permission/execution mode override. Mode IDs are agent-specific (e.g. Codex has 'read-only'; Claude and Antigravity have 'plan' but no read-only mode) and are matched by ID or name, ignoring case. If the agent has no matching mode the task is not started and the error lists the modes it offers. Omit to run in full-auto mode.",
+            "description": .string(spawnModeDescription(meta)),
           ],
           "workspace": [
             "type": "string",

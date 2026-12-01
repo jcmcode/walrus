@@ -6,6 +6,7 @@ private final class TestSubagentHost: SubagentHost {
   var config: WalrusConfig
   var threads: [ThreadInfo] = []
   var sessions: [UUID: ThreadSession] = [:]
+  var onExistingSessionLookup: ((ThreadSession) -> Void)?
   let coordinator: SubagentCoordinator
 
   init(config: WalrusConfig, coordinator: SubagentCoordinator) {
@@ -40,7 +41,10 @@ private final class TestSubagentHost: SubagentHost {
   }
 
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
-    if let s = sessions[thread.id] { return s }
+    if let s = sessions[thread.id] {
+      onExistingSessionLookup?(s)
+      return s
+    }
     let spec = config.agent(thread.agent)!
     let s = ThreadSession(thread: thread, spec: spec)
     s.mcpServersProvider = { [weak self] in
@@ -67,21 +71,24 @@ private final class TestSubagentHost: SubagentHost {
   func shutdownAll() {
     for s in sessions.values { s.terminateNow(grace: 0.5) }
     coordinator.bridge.stop()
+    coordinator.flushCatalog()
   }
 }
 
-func subagentBridgeTests(_ t: T) throws {
-  // 1. preferredAutoModeID across all harness mode shapes
+func subagentModeTests(_ t: T) throws {
   MainActor.assumeIsolated {
     let claudeModes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"].map {
       SessionChoice(id: $0, name: $0)
     }
-    t.eq(ThreadSession.preferredAutoModeID(in: claudeModes), "bypassPermissions")
+    t.eq(ThreadSession.preferredAutoModeID(in: claudeModes), "auto")
 
-    let codexModes = ["read-only", "workspace-write", "agent", "agent-full-access"].map {
-      SessionChoice(id: $0, name: $0)
-    }
-    t.eq(ThreadSession.preferredAutoModeID(in: codexModes), "agent-full-access")
+    let codexModes = [
+      SessionChoice(id: "read-only", name: "Read Only"),
+      SessionChoice(id: "workspace-write", name: "Workspace access"),
+      SessionChoice(id: "agent-full-access", name: "Full Access"),
+      SessionChoice(id: "agent", name: "Auto review"),
+    ]
+    t.eq(ThreadSession.preferredAutoModeID(in: codexModes), "agent")
 
     let agyModes = ["default", "accept-edits", "auto", "plan"].map {
       SessionChoice(id: $0, name: $0)
@@ -90,6 +97,33 @@ func subagentBridgeTests(_ t: T) throws {
 
     let customModes = ["ask", "accept-edits"].map { SessionChoice(id: $0, name: $0) }
     t.eq(ThreadSession.preferredAutoModeID(in: customModes), "accept-edits")
+    let namedAuto = SessionChoice(id: "review", name: "Auto Review")
+    let byName = customModes + [namedAuto]
+    t.eq(ThreadSession.preferredAutoModeID(in: byName), "review")
+    t.eq(ThreadSession.preferredAutoModeID(in: byName + codexModes), "agent")
+    t.eq(ThreadSession.preferredAutoModeID(in: byName + codexModes + claudeModes), "auto")
+    t.eq(ThreadSession.preferredAutoModeID(in: [SessionChoice(id: "auto-review", name: "Review")]), "auto-review")
+    t.eq(ThreadSession.preferredAutoModeID(in: [SessionChoice(id: "edit", name: "Accept Edits")]), "edit")
+    let unsafe = [
+      SessionChoice(id: "auto", name: "Bypass Permissions"),
+      SessionChoice(id: "agent", name: "Full Access"),
+      SessionChoice(id: "bypassPermissions", name: "Auto"),
+      SessionChoice(id: "auto-full_access", name: "Accept Edits"),
+      SessionChoice(id: "agent-full-access", name: "Auto review"),
+      SessionChoice(id: "acceptEditsFullAccess", name: "Edit"),
+    ]
+    t.eq(ThreadSession.preferredAutoModeID(in: unsafe), nil)
+    t.eq(ThreadSession.preferredAutoModeID(in: unsafe + customModes), "accept-edits")
+    let restrictive = [
+      SessionChoice(id: "default", name: "Auto Ask"),
+      SessionChoice(id: "read-only-auto", name: "Review"),
+      SessionChoice(id: "plan", name: "Auto Plan"),
+      SessionChoice(id: "agent", name: "Read-only review"),
+      SessionChoice(id: "accept-edits", name: "Manual"),
+    ]
+    t.eq(ThreadSession.preferredAutoModeID(in: restrictive), nil)
+    t.eq(ThreadSession.preferredAutoModeID(in: restrictive + [namedAuto]), "review")
+    t.eq(ThreadSession.preferredAutoModeID(in: [SessionChoice(id: "manual", name: "Manual")]), nil)
 
     // matchMode: id/name ignoring case & punctuation; no cross-agent synonyms.
     t.eq(ThreadSession.matchMode("read-only", in: codexModes), "read-only")
@@ -103,7 +137,91 @@ func subagentBridgeTests(_ t: T) throws {
     // Never across the auto-approval boundary, even on a name match.
     let named = [SessionChoice(id: "agent", name: "Read-only review")]
     t.eq(ThreadSession.matchMode("read-only review", in: named), nil)
+    let overlapping = [SessionChoice(id: "other", name: "Safe"), SessionChoice(id: "safe", name: "Review")]
+    t.eq(ThreadSession.matchMode("safe", in: overlapping), "safe")
 
+    // A saved restriction also protects the interval before the agent confirms a switch.
+    @MainActor func restricted(subagent: Bool) -> ThreadSession {
+      var thread = ThreadInfo(projectID: UUID(), agent: "fake", cwd: "/tmp")
+      if subagent { thread.parentThreadID = UUID() }
+      let session = ThreadSession(thread: thread, spec: AgentSpec(id: "fake", name: "Fake", command: []))
+      session.setMode("plan")
+      session.currentMode = "auto"
+      session.autoApprovePermissions = true
+      session.autoApproveWalrusTools = true
+      return session
+    }
+    @MainActor func ask(_ s: ThreadSession, _ title: String) {
+      s.handlePermission(.int(1), [
+        "toolCall": ["toolCallId": "1", "title": .string(title)],
+        "options": [["optionId": "allow", "kind": "allow_once"]],
+      ])
+    }
+    let sub = restricted(subagent: true)
+    ask(sub, "Edit file")
+    t.expect(sub.permission != nil, "restricted subagent: blanket auto-approval is off")
+    let subBridge = restricted(subagent: true)
+    ask(subBridge, "Run mcp_walrus_spawn_agent")
+    t.expect(subBridge.permission != nil, "restricted subagent can't auto-spawn agents")
+    let user = restricted(subagent: false)
+    ask(user, "Edit file")
+    t.expect(user.permission != nil, "restricted user thread: blanket auto-approval is off")
+    let userBridge = restricted(subagent: false)
+    ask(userBridge, "Run mcp_walrus_spawn_agent")
+    t.expect(userBridge.permission == nil, "user threads keep auto-approving Walrus tools in any mode")
+  }
+}
+
+func subagentCatalogWriteTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("agent-catalog.json")
+    let coordinator = SubagentCoordinator(bridge: SubagentBridgeServer(secretKey: Data("test".utf8)), catalogURL: url)
+    let spec = AgentSpec(id: "custom", name: "Custom", command: [])
+    let thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: dir.path)
+    let session = ThreadSession(thread: thread, spec: spec)
+    session.models = ["retired", "kept", "current"].map { SessionChoice(id: $0, name: $0) }
+    session.settings = [
+      SessionSetting(id: "reasoning", name: "Effort", current: "low",
+        choices: [SessionChoice(id: "low", name: "Low")], category: "thought_level")
+    ]
+    for model in session.models {
+      session.currentModel = model.id
+      coordinator.noteOptions(from: session)
+    }
+    coordinator.flushCatalog()
+    let first = try JSON.parse(Data(contentsOf: url))[spec.id]
+    t.eq(first?["effortID"]?.string, "reasoning")
+    t.eq(first?["effortsByModel"]?.object?.count, 3)
+
+    session.models.removeFirst()
+    session.settings = []
+    coordinator.noteOptions(from: session)
+    coordinator.flushCatalog()
+    let updated = try JSON.parse(Data(contentsOf: url))[spec.id]
+    // "current" has no effort levels, but "kept" still does: keep the setting id.
+    t.eq(updated?["effortID"]?.string, "reasoning")
+    t.eq(updated?["effortsByModel"], ["kept": ["low"]])
+
+    // Once no offered model lists levels, the id goes too.
+    session.currentModel = "kept"
+    coordinator.noteOptions(from: session)
+    coordinator.flushCatalog()
+    let cleared = try JSON.parse(Data(contentsOf: url))[spec.id]
+    t.eq(cleared?["effortID"], nil)
+
+    // A forget queued immediately after another save must win on disk.
+    session.modes = [SessionChoice(id: "safe", name: "Safe")]
+    coordinator.noteOptions(from: session)
+    coordinator.forgetOptions(agent: spec.id)
+    coordinator.flushCatalog()
+    t.eq(try JSON.parse(Data(contentsOf: url)), [:])
+  }
+}
+
+func subagentBridgeTests(_ t: T) throws {
+  MainActor.assumeIsolated {
     // Walrus bridge tool recognition
     t.expect(
       ThreadSession.isWalrusBridgePermission(
@@ -168,7 +286,27 @@ func subagentBridgeTests(_ t: T) throws {
     let keyFile = rig.dir.appendingPathComponent("bridge.key")
     let stagingDir = rig.dir.appendingPathComponent("bridge-sessions")
     let bridge = SubagentBridgeServer(socketPath: sockPath, keyFileURL: keyFile)
-    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo")
+    let catalogURL = rig.dir.appendingPathComponent("agent-catalog.json")
+    // Simulate a previous launch learning options after a corrupt cache file.
+    try Data("invalid JSON".utf8).write(to: catalogURL)
+    do {
+      let previous = SubagentCoordinator(bridge: bridge, catalogURL: catalogURL)
+      let thread = ThreadInfo(projectID: UUID(), agent: "agy", cwd: rig.dir.path)
+      let session = ThreadSession(thread: thread, spec: agySpec)
+      session.modes = [
+        SessionChoice(id: "review-auto", name: "Auto Review"),
+        SessionChoice(id: "retired", name: "Safe"),
+      ]
+      session.models = [SessionChoice(id: "small", name: "Small Model")]
+      session.currentModel = "small"
+      session.settings = [
+        SessionSetting(id: "reasoning_effort", name: "Effort", current: "high",
+          choices: [SessionChoice(id: "high", name: "High")], category: "thought_level")
+      ]
+      previous.noteOptions(from: session)
+      previous.flushCatalog()
+    }
+    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: catalogURL)
     coordinator.stagingBaseDir = stagingDir
     let host = TestSubagentHost(config: config, coordinator: coordinator)
     defer { host.shutdownAll() }
@@ -232,6 +370,108 @@ func subagentBridgeTests(_ t: T) throws {
     let listed = try callTool("list_agents")
     let agentIDs = (listed["available_agents"]?.array ?? []).compactMap { $0["id"]?.string }
     t.eq(agentIDs, ["claude", "agy"])
+    let cached = listed["available_agents"]?.array?.last
+    t.eq(cached?["modes"]?.array?.compactMap(\.string), ["review-auto", "retired"])
+    t.eq(cached?["default_mode"]?.string, "review-auto")
+    t.eq(cached?["models"]?.array?.compactMap(\.string), ["small"])
+    t.eq(cached?["efforts_by_model"]?["small"]?.array?.compactMap(\.string), ["high"])
+    let unseen = listed["available_agents"]?.array?.first
+    t.eq(unseen?["modes"], [])
+    t.eq(unseen?["default_mode"], .null)
+
+    // A stopped child preserves a stale name match and accepts a newly added mode.
+    let offline = host.createSubagentThread(
+      parent: rootThread, agent: "agy", title: "Stopped", role: nil, cwd: rig.dir.path,
+      branch: nil, isWorktree: false, model: nil, mode: nil, settings: nil)
+    let offlineID = JSON.string(offline.id.uuidString)
+    _ = try callTool("set_agent_options", ["subagent_id": offlineID, "mode": "Sa.fe"])
+    t.eq(host.existingSession(offline.id)?.thread.mode, "Sa.fe")
+    _ = try callTool("set_agent_options", ["subagent_id": offlineID, "mode": "Slo-w"])
+    t.eq(host.existingSession(offline.id)?.thread.mode, "Slo-w")
+
+    // The previous launch knew "Safe" as "retired". Keep the caller's spelling
+    // until the new adapter identifies it as "safe".
+    let renamed = try callTool("spawn_agent", ["agent": "agy", "prompt": "hello", "mode": "Sa.fe"])
+    t.eq(host.threads.last?.mode, "Sa.fe")
+    t.eq(renamed["output"]?.string, "pong mode=safe")
+    let resumed = try callTool("send_to_agent", ["subagent_id": offlineID, "message": "hello"])
+    t.eq(resumed["output"]?.string, "pong mode=slow")
+
+    // Now a live session has confirmed the catalog. Reject before attempting git.
+    let before = host.threads.count
+    let refused = try callToolRaw("spawn_agent", [
+      "agent": "agy", "prompt": "hello", "mode": "missing", "workspace": "worktree",
+    ])
+    t.eq(refused["isError"]?.bool, true)
+    t.expect(refused["text"]?.string?.contains("offered: auto, safe, bad, slow") == true)
+    t.eq(host.threads.count, before)
+    let resolved = try callTool("spawn_agent", [
+      "agent": "agy", "prompt": "hello", "mode": "Sa.fe",
+    ])
+    t.eq(resolved["output"]?.string, "pong mode=safe")
+    t.eq(host.threads.last?.mode, "safe")  // canonical id at creation, before connect
+
+    // With no catalog entry the session gets the original request, learns the
+    // live choices and rejects the prompt before its first turn.
+    let unknown = try callTool("spawn_agent", [
+      "agent": "claude", "prompt": "hello", "mode": "missing",
+    ])
+    t.eq(host.threads.last?.mode, "missing")
+    t.eq(unknown["status"]?.string, "error")
+    t.eq(unknown["output"], nil)
+    t.expect(unknown["error"]?.string?.contains("offers: auto, safe, bad, slow") == true)
+
+    // The child is still handshaking when set_agent_options arrives. Release the
+    // fake agent inside the lookup so the coordinator must yield to see its modes.
+    do {
+      let pidFile = rig.dir.appendingPathComponent("connecting.pid")
+      let spec = AgentSpec(id: "connecting", name: "Connecting",
+        command: [rig.python, rig.script.path, pidFile.path, "--gate-session"])
+      host.config.agents.append(spec)
+      defer {
+        host.onExistingSessionLookup = nil
+        host.config.agents.removeAll { $0.id == spec.id }
+      }
+      let previous = ThreadSession(thread: ThreadInfo(projectID: projectID, agent: spec.id, cwd: rig.dir.path), spec: spec)
+      previous.modes = [SessionChoice(id: "old", name: "Old")]
+      coordinator.noteOptions(from: previous)
+      let started = try callTool("spawn_agent", ["agent": .string(spec.id), "prompt": "hello", "wait": false])
+      var connectingAtLookup = false
+      host.onExistingSessionLookup = { s in
+        connectingAtLookup = s.status == .starting && !s.isConnected
+        t.expect(FileManager.default.createFile(atPath: pidFile.path + ".ready", contents: Data()))
+      }
+      let live = try callTool("set_agent_options", ["subagent_id": started["subagent_id"]!, "mode": "SAFE"])
+      t.expect(connectingAtLookup)
+      t.eq(live["mode"]?.string, "safe")
+    }
+
+    // Check the real permission and mid-turn mode-switch paths both when there
+    // is no auto candidate and when the agent refuses its advertised auto mode.
+    for refuseAuto in [false, true] {
+      let id = refuseAuto ? "refuses-auto" : "manual-only"
+      let pid = rig.dir.appendingPathComponent(id + ".pid").path
+      let spec = AgentSpec(id: id, name: id,
+        command: [rig.python, rig.script.path, pid, "--manual"] + (refuseAuto ? ["--refuse-auto"] : []))
+      host.config.agents.append(spec)
+      defer { host.config.agents.removeAll { $0.id == id } }
+      let started = try callTool("spawn_agent", ["agent": .string(id), "prompt": "perm2", "wait": false])
+      let childID = started["subagent_id"]!
+      let session = host.sessions[UUID(uuidString: childID.string!)!]!
+      t.expect(rig.wait { session.permission != nil || !session.isBusy })
+      t.eq(session.thread.mode, nil)
+      t.eq(session.currentMode, "manual")
+      t.expect(session.permission != nil, "the agent's restrictive default must surface its prompt")
+      let switchMode = try callToolRaw("set_agent_options", ["subagent_id": childID, "mode": "safe"])
+      t.eq(switchMode["isError"]?.bool, true)
+      t.expect(switchMode["text"]?.string?.contains("mid-turn in a restrictive mode") == true)
+      for _ in 0..<2 {
+        guard rig.wait(2, { session.permission != nil || !session.isBusy }), session.permission != nil else { break }
+        session.respond(optionID: "deny")
+      }
+      t.expect(rig.wait { !session.isBusy })
+      t.eq(session.items.last { $0.kind == .assistant }?.text, "a=deny,7=deny")
+    }
 
     // 3a2. Per-agent canInvokeSubagents & allowAsSubagent enforcement
     do {
@@ -344,6 +584,8 @@ func subagentBridgeTests(_ t: T) throws {
     // list_agents now reports what agy offers.
     let listedOpts = try callTool("list_agents")
     let agyEntry = listedOpts["available_agents"]?.array?.first { $0["id"]?.string == "agy" }
+    t.eq(agyEntry?["modes"]?.array?.compactMap(\.string), ["auto", "safe", "bad", "slow"])
+    t.eq(agyEntry?["default_mode"]?.string, "auto")
     t.eq(agyEntry?["models"]?.array?.compactMap(\.string), ["small", "big"])
     t.eq(agyEntry?["efforts_by_model"]?["big"]?.array?.compactMap(\.string), ["low", "high", "max"])
 
@@ -379,6 +621,18 @@ func subagentBridgeTests(_ t: T) throws {
     t.eq(recovered["mode"]?.string, "auto")
     let afterRecover = try callTool("send_to_agent", ["subagent_id": .string(badModeID), "message": "hello"])
     t.eq(afterRecover["output"]?.string, "pong mode=auto")
+
+    let stopped = host.sessions[UUID(uuidString: badModeID)!]!
+    stopped.shutdown()
+    let invalidMode = try callToolRaw("set_agent_options", [
+      "subagent_id": .string(badModeID), "model": "big", "mode": "missing",
+    ])
+    t.eq(invalidMode["isError"]?.bool, true)
+    t.expect(invalidMode["text"]?.string?.contains("offered: auto, safe, bad, slow") == true)
+    t.eq(stopped.thread.model, nil)
+    t.eq(stopped.thread.mode, "auto")
+    _ = try callTool("set_agent_options", ["subagent_id": .string(badModeID), "mode": "S.A-F_e"])
+    t.eq(stopped.thread.mode, "safe")
 
     // Spawning with an effort the agent doesn't offer fails the task rather than
     // silently running on the default.
@@ -470,6 +724,15 @@ func subagentBridgeTests(_ t: T) throws {
 
     // 3f. End-to-end walrus-mcp stdio binary test (if compiled beside test binary)
     if let mcpBin = SubagentCoordinator.resolveHelperExecutable() {
+      coordinator.forgetOptions(agent: "claude")
+      coordinator.flushCatalog()
+      t.eq(try JSON.parse(Data(contentsOf: catalogURL))["claude"], nil)
+      let custom = AgentSpec(id: "custom", name: "Custom", command: [])
+      host.config.agents.append(custom)
+      let thread = ThreadInfo(projectID: projectID, agent: custom.id, cwd: rig.dir.path)
+      let manual = ThreadSession(thread: thread, spec: custom)
+      manual.modes = [SessionChoice(id: "manual", name: "Manual")]
+      coordinator.noteOptions(from: manual)
       let proc = Process()
       proc.executableURL = URL(fileURLWithPath: mcpBin)
       var env = ProcessInfo.processInfo.environment
@@ -527,6 +790,11 @@ func subagentBridgeTests(_ t: T) throws {
         t.expect(toolNames.contains("send_to_agent"))
         t.expect(toolNames.contains("wait_agents"))
         t.expect(toolNames.contains("set_agent_options"))
+        let spawn = listRes?["tools"]?.array?.first { $0["name"]?.string == "spawn_agent" }
+        let description = spawn?["inputSchema"]?["properties"]?["mode"]?["description"]?.string ?? ""
+        t.expect(description.contains("agy: auto, safe, bad, slow (default: auto)"))
+        t.expect(description.contains("claude: not yet known"))
+        t.expect(description.contains("custom: manual (default: agent default)"))
       } else {
         t.fail("unexpected tools/list reply")
       }

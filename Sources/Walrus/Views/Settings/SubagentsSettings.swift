@@ -386,10 +386,10 @@ struct SubagentSetupSheet: View {
             VStack(spacing: 0) {
               HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                  Text("Full-auto mode & auto-approve subagents")
+                  Text("Auto-approve subagent permissions")
                     .font(Theme.ui(12, .medium))
                     .foregroundStyle(Theme.text)
-                  Text("Spawned subagents run autonomously without stalling on permission prompts.")
+                  Text("Automatically approve permission requests from subagents running in permissive modes.")
                     .font(Theme.ui(11))
                     .foregroundStyle(Theme.textMuted)
                 }

@@ -25,7 +25,7 @@ final class AppModel {
       }
       if oldValue.subagentAutoApprove != config.subagentAutoApprove {
         for s in sessions.values where s.thread.isSubagent {
-          s.autoApprovePermissions = config.subagentAutoApprove && !Self.isRestrictiveMode(s.thread.mode)
+          s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
         }
       }
       if oldValue.githubPolling != config.githubPolling
@@ -95,7 +95,8 @@ final class AppModel {
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor = UsageMonitor()
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
-  @ObservationIgnored let subagentCoordinator = SubagentCoordinator()
+  @ObservationIgnored let subagentCoordinator = SubagentCoordinator(
+    catalogURL: Snapshots.requested == nil ? Paths.agentCatalogURL : nil)
 
   // Panels
   enum InspectorTab: String, CaseIterable {
@@ -716,7 +717,7 @@ final class AppModel {
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     if thread.isSubagent {
       s.preferAutoMode = true
-      s.autoApprovePermissions = config.subagentAutoApprove && !Self.isRestrictiveMode(thread.mode)
+      s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
     }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.onItemsChange = { [weak self] items in
@@ -909,6 +910,7 @@ final class AppModel {
     persist()
     store.flush()
     githubCache.flush()
+    subagentCoordinator.flushCatalog()
   }
 
   // MARK: - Terminals
@@ -1187,7 +1189,7 @@ extension AppModel: SubagentHost {
     var deferred = 0
     for s in sessions.values {
       if s.thread.isSubagent {
-        s.autoApprovePermissions = config.subagentAutoApprove && !Self.isRestrictiveMode(s.thread.mode)
+        s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
         continue
       }
       if s.handedOff {
@@ -1204,10 +1206,6 @@ extension AppModel: SubagentHost {
       }
     }
     return (reconnected, deferred)
-  }
-
-  static func isRestrictiveMode(_ mode: String?) -> Bool {
-    ThreadSession.isRestrictiveMode(mode)
   }
 }
 

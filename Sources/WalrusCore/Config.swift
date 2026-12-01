@@ -207,6 +207,7 @@ public enum Paths {
   public static var adaptersDir: URL { supportDir.appendingPathComponent("adapters") }
   public static var threadsDir: URL { supportDir.appendingPathComponent("threads") }
   public static var stateFile: URL { supportDir.appendingPathComponent("state.json") }
+  public static var agentCatalogURL: URL { supportDir.appendingPathComponent("agent-catalog.json") }
   /// Pasted / dropped images that had no file of their own (see `AttachmentStaging`).
   public static var attachmentsDir: URL { supportDir.appendingPathComponent("attachments") }
   public static var bridgeKeyFile: URL { supportDir.appendingPathComponent("bridge.key") }

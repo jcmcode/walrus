@@ -14,7 +14,10 @@ import sys, os, json, time, signal
 pidfile = sys.argv[1]
 if "--ignore-term" in sys.argv: signal.signal(signal.SIGTERM, signal.SIG_IGN)
 open(pidfile, "w").write(str(os.getpid()))
-mode = "auto"; prompts = 0; model = "small"; effort = "low"
+mode = "manual" if "--manual" in sys.argv else "auto"
+offered_modes = ["manual", "safe"] if mode == "manual" else ["auto", "safe", "bad", "slow"]
+if "--refuse-auto" in sys.argv: offered_modes.append("auto")
+prompts = 0; model = "small"; effort = "low"
 def config():
     levels = ["low", "high"] + (["max"] if model == "big" else [])
     return [
@@ -22,7 +25,7 @@ def config():
          "options": [{"value": "small", "name": "Small Model"}, {"value": "big", "name": "Big Model"}]},
         {"id": "reasoning_effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select",
          "currentValue": effort, "options": [{"value": v, "name": v.title()} for v in levels]}]
-MODES = {"currentModeId": "auto", "availableModes": [{"id": m, "name": m.title()} for m in ["auto", "safe", "bad", "slow"]]}
+MODES = {"availableModes": [{"id": m, "name": m.title()} for m in offered_modes]}
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def reply(i, result): send({"jsonrpc": "2.0", "id": i, "result": result})
@@ -37,6 +40,8 @@ while True:
     if meth == "initialize":
         reply(m["id"], {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
     elif meth in ("session/new", "session/load"):
+        if "--gate-session" in sys.argv:
+            while not os.path.exists(pidfile + ".ready"): time.sleep(0.01)
         reply(m["id"], {"sessionId": p.get("sessionId", "s1"), "modes": dict(MODES, currentModeId=mode), "configOptions": config()})
     elif meth == "session/set_config_option":
         if p["configId"] == "model":
@@ -45,7 +50,7 @@ while True:
         else: effort = p["value"]
         reply(m["id"], {"configOptions": config()})
     elif meth == "session/set_mode":
-        if p["modeId"] == "bad":
+        if p["modeId"] == "bad" or (p["modeId"] == "auto" and "--refuse-auto" in sys.argv):
             send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "mode refused"}})
         else:
             if p["modeId"] == "slow": time.sleep(0.5)

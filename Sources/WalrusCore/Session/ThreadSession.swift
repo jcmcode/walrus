@@ -148,11 +148,11 @@ public final class ThreadSession {
   @ObservationIgnored public var onCancel: (() -> Void)?
   /// Evaluated on each connect to supply ACP `mcpServers` (e.g. Walrus's subagent bridge).
   @ObservationIgnored public var mcpServersProvider: (() -> [JSON])?
-  /// Auto-approve every `session/request_permission` (used for autonomous cross-agent subagents).
+  /// Auto-approve permission requests in permissive modes for autonomous subagents.
   @ObservationIgnored public var autoApprovePermissions = false
   /// Auto-approve permission prompts for Walrus's own MCP bridge tools (`mcp_walrus_*`, etc.).
   @ObservationIgnored public var autoApproveWalrusTools = true
-  /// When true and no explicit mode is saved yet, pick the agent's most permissive/auto mode on connect.
+  /// Prefer the agent's reviewed auto or accept-edits mode when no explicit mode is saved.
   @ObservationIgnored public var preferAutoMode = false
 
   @ObservationIgnored private var agent: ACPAgent?
@@ -209,6 +209,12 @@ public final class ThreadSession {
   }
 
   public var isBusy: Bool { status == .working || status == .starting || status == .needsInput }
+
+  /// The picker can change optimistically while the agent still enforces its last confirmed mode.
+  public var hasRestrictiveMode: Bool {
+    Self.isRestrictiveMode(currentMode) || Self.isRestrictiveMode(thread.mode)
+      || (isConnected && Self.isRestrictiveMode(options.currentMode))
+  }
   /// pid of the running agent process, if any.
   public var agentPID: Int32? { agent?.pid }
 
@@ -415,7 +421,7 @@ public final class ThreadSession {
   public func applyRequestedOptions(
     model: String? = nil, mode: String? = nil, settings requested: [String: String] = [:]
   ) async throws {
-    while let t = connectTask { await t.value }
+    await waitForConnection()
     guard let a = agent, let sid = sessionID, isConnected else {
       // Validated by reapplyPreferences once the agent is running.
       if let model {
@@ -441,7 +447,7 @@ public final class ThreadSession {
     }
     var modeID: String?
     if let mode {
-      if let hit = modes.first(where: { $0.id == mode })?.id ?? Self.matchMode(mode, in: modes) {
+      if let hit = Self.matchMode(mode, in: modes) {
         modeID = hit
       } else {
         problems.append(Self.unavailable("mode", mode, offered: modes))
@@ -569,6 +575,11 @@ public final class ThreadSession {
     lastError = nil
     setStatus(.starting)
     connectTask = Task { await self.establish(gen) }
+  }
+
+  /// Wait for an in-flight handshake and preference restoration without starting a stopped session.
+  func waitForConnection() async {
+    while let task = connectTask { await task.value }
   }
 
   /// Stop the agent process (non-blocking: SIGTERM now, SIGKILL later if needed).
@@ -720,7 +731,7 @@ public final class ThreadSession {
       }
       options = SessionOptions(
         modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
-      publishOptions()
+      publishOptions(onConnect: true)
       isConnected = true
       await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
       guard !stale() else { return a.stop() }
@@ -822,8 +833,7 @@ public final class ThreadSession {
       }
       return
     }
-    // A requested mode can name the intent rather than this agent's id (e.g. a
-    // subagent spawned with "read-only" on an agent whose equivalent is "plan").
+    // A caller can use the agent's display name before its exact mode id is known.
     if let m = thread.mode, !modes.contains(where: { $0.id == m }),
       let hit = Self.matchMode(m, in: modes)
     {
@@ -1068,8 +1078,13 @@ public final class ThreadSession {
       return PermissionOption(
         id: oid, name: o["name"]?.string ?? oid, kind: o["kind"]?.string ?? "allow_once")
     }
-    if autoApprovePermissions
-      || (autoApproveWalrusTools && Self.isWalrusBridgePermission(tool: tool, params: params)),
+    // A restrictive mode blocks blanket auto-approval. Walrus's own bridge tools
+    // stay auto-approved in the user's threads (they always were, whatever the
+    // mode), but not for a restricted subagent, which could otherwise spawn an
+    // unrestricted one.
+    let bridgeTool = autoApproveWalrusTools && Self.isWalrusBridgePermission(tool: tool, params: params)
+    if (autoApprovePermissions && !hasRestrictiveMode)
+      || (bridgeTool && !(thread.isSubagent && hasRestrictiveMode)),
       let pick = opts.first(where: { $0.kind == "allow_always" })
         ?? opts.first(where: { $0.kind == "allow_once" })
         ?? opts.first(where: { $0.kind.hasPrefix("allow") })
@@ -1112,14 +1127,16 @@ public final class ThreadSession {
     publishOptions()
   }
 
-  private func publishOptions() {
+  private func publishOptions(onConnect: Bool = false) {
     var changed = false
     if modes != options.modes { modes = options.modes; changed = true }
     if let m = options.currentMode, currentMode != m { currentMode = m }
     if models != options.models { models = options.models; changed = true }
     if let m = options.currentModel, currentModel != m { currentModel = m }
     if settings != options.settings { settings = options.settings; changed = true }
-    if changed { onOptionsChange?(self) }
+    // A fresh connection can supersede an older catalog even if this session's
+    // choices stayed the same (including an agent that now offers no choices).
+    if changed || onConnect { onOptionsChange?(self) }
   }
 
   private func fail(_ error: Error, fatal: Bool) {
@@ -1198,13 +1215,10 @@ public final class ThreadSession {
   /// A match that would change `isRestrictiveMode` (which drives auto-approval)
   /// is refused.
   public static func matchMode(_ requested: String, in modes: [SessionChoice]) -> String? {
-    func norm(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
-    let want = norm(requested)
-    guard !want.isEmpty,
-      let hit = modes.first(where: { norm($0.id) == want || norm($0.name) == want }),
-      isRestrictiveMode(hit.id) == isRestrictiveMode(requested)
+    guard let id = matchChoice(requested, in: modes),
+      isRestrictiveMode(id) == isRestrictiveMode(requested)
     else { return nil }
-    return hit.id
+    return id
   }
 
   /// Resolve a requested value (model, effort level, …) to one `choices` offers:
@@ -1261,21 +1275,19 @@ public final class ThreadSession {
     return m.contains("read") || m == "plan" || m == "default" || m.contains("manual")
   }
 
-  /// Pick the most permissive / autonomous mode offered by an agent (for spawned subagents).
+  /// Prefer modes that review commands. Returning nil preserves the agent's own default.
   public static func preferredAutoModeID(in modes: [SessionChoice]) -> String? {
-    let preferredExact = ["bypassPermissions", "agent-full-access", "full-access", "auto"]
-    for target in preferredExact {
-      if let hit = modes.first(where: { $0.id.caseInsensitiveCompare(target) == .orderedSame }) {
-        return hit.id
-      }
+    func labels(_ mode: SessionChoice) -> [String] {
+      [mode.id, mode.name].map { $0.lowercased().filter { $0.isLetter || $0.isNumber } }
     }
-    if let hit = modes.first(where: {
-      let k = $0.id.lowercased()
-      return k.contains("bypass") || k.contains("full-access") || k.contains("full_access")
-    }) { return hit.id }
-    if let hit = modes.first(where: { $0.id.lowercased().contains("auto") }) { return hit.id }
-    if let hit = modes.first(where: { $0.id.lowercased().contains("accept") }) { return hit.id }
-    return nil
+    let eligible = modes.filter { mode in
+      !isRestrictiveMode(mode.id) && !isRestrictiveMode(mode.name)
+        && !labels(mode).contains { $0.contains("bypass") || $0.contains("fullaccess") }
+    }
+    return eligible.first { $0.id.lowercased() == "auto" }?.id
+      ?? eligible.first { $0.id.lowercased() == "agent" }?.id
+      ?? eligible.first { labels($0).contains { $0.contains("auto") } }?.id
+      ?? eligible.first { labels($0).contains { $0.contains("acceptedits") } }?.id
   }
 
   /// True when a permission request is for Walrus's own cross-agent MCP bridge tools.
