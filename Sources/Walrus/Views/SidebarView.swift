@@ -29,18 +29,7 @@ struct SidebarView: View {
   }
   @FocusState private var filterFocused: Bool
 
-  private var filtering: Bool { !filter.trimmingCharacters(in: .whitespaces).isEmpty }
-
-  private func visibleThreads(_ project: Project) -> [ThreadInfo] {
-    let all = model.threads(in: project)
-    guard filtering else { return all }
-    let q = filter.lowercased()
-    return all.filter {
-      $0.title.lowercased().contains(q) || $0.agent.lowercased().contains(q)
-        || ($0.branch ?? "").lowercased().contains(q)
-        || project.name.lowercased().contains(q)
-    }
-  }
+  private var filtering: Bool { !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -148,19 +137,10 @@ struct SidebarView: View {
 
   /// Default view: only the active project's threads (the switcher above is the header).
   @ViewBuilder private func activeProjectThreads(_ project: Project) -> some View {
-    let threads = visibleThreads(project)
-    if !filtering { RambleSidebarSection(project: project) }
-    if threads.isEmpty {
-      if filtering {
-        Text("No matching threads in \(project.name)")
-          .font(Theme.ui(11.5)).foregroundStyle(Theme.textFaint)
-          .padding(.horizontal, 10).padding(.vertical, 8)
-      } else {
-        newThreadButton(project).padding(.top, 2)
-      }
-    } else {
-      threadRows(threads)
-    }
+    let threads = model.threads(in: project)
+    RambleSidebarSection(project: project)
+    sectionRows(project.sidebarSections(ordered: threads, matching: ""), in: project)
+    if threads.isEmpty { newThreadButton(project).padding(.top, 2) }
     let archived = model.archivedThreads.filter { $0.projectID == project.id }
     if !filtering && !archived.isEmpty {
       archivedSection(archived).padding(.top, 12)
@@ -170,12 +150,13 @@ struct SidebarView: View {
   /// "All projects": every project with its threads, grouped (the pre-spaces sidebar).
   @ViewBuilder private var groupedProjects: some View {
     ForEach(model.projects) { project in
-      let threads = visibleThreads(project)
+      let sections = project.sidebarSections(ordered: model.threads(in: project), matching: filter)
+      let count = sections.reduce(0) { $0 + $1.threads.count }
       let expanded = filtering || !model.collapsedProjects.contains(project.id)
-      if !filtering || !threads.isEmpty {
+      if !filtering || !sections.isEmpty {
         ProjectHeader(
           project: project,
-          threadCount: threads.count,
+          threadCount: count,
           expanded: expanded,
           active: project.id == model.activeProjectID,
           toggle: {
@@ -187,16 +168,28 @@ struct SidebarView: View {
         .padding(.top, 6)
 
         if expanded {
-          if threads.isEmpty {
-            newThreadButton(project)
-          } else {
-            threadRows(threads)
-          }
+          sectionRows(sections, in: project)
+            .padding(.leading, project.threadGroups?.isEmpty == false ? 8 : 0)
+          if count == 0 && !filtering { newThreadButton(project) }
         }
       }
     }
     if !filtering && !model.archivedThreads.isEmpty {
       archivedSection(model.archivedThreads).padding(.top, 12)
+    }
+  }
+
+  @ViewBuilder private func sectionRows(_ sections: [SidebarThreadSection], in project: Project) -> some View {
+    ForEach(sections) { section in
+      let hasGroups = project.threadGroups?.isEmpty == false
+      if hasGroups {
+        ThreadGroupHeader(projectID: project.id, group: section.group, count: section.threads.count,
+          filtering: filtering)
+      }
+      if filtering || section.group?.collapsed != true {
+        threadRows(section.threads)
+          .padding(.leading, hasGroups ? 9 : 0)
+      }
     }
   }
 
@@ -291,6 +284,13 @@ struct SidebarView: View {
         active: allProjects, size: 20, iconSize: 10.5
       ) {
         withAnimation(Theme.snappy) { allProjects.toggle() }
+      }
+      .disabled(model.projects.isEmpty)
+      ChromeIconButton(symbol: "rectangle.stack.badge.plus", help: "New group in \(model.newThreadTarget?.name ?? "project")",
+        size: 20, iconSize: 10.5) {
+        if let project = model.newThreadTarget {
+          model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
+        }
       }
       .disabled(model.projects.isEmpty)
       ChromeIconButton(symbol: "plus", help: "New thread (⌘N)", size: 20, iconSize: 10.5) {
@@ -402,6 +402,24 @@ struct SidebarView: View {
     SessionSplitMenu(thread: thread)
     Button("Rename…") { beginRename(thread) }
     if let project = model.project(for: thread) {
+      Menu("Move to Group") {
+        let current = project.group(containing: thread.id)?.id
+        ForEach(project.threadGroups ?? []) { group in
+          Button(group.name) {
+            model.moveThread(thread.id, toGroup: group.id, in: project.id)
+          }
+          .disabled(current == group.id)
+        }
+        if current != nil {
+          Button("Remove from Group") {
+            model.moveThread(thread.id, toGroup: nil, in: project.id)
+          }
+        }
+        if project.threadGroups?.isEmpty == false { Divider() }
+        Button("New Group…") {
+          model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id, initialThread: thread.id)
+        }
+      }
       Button("New Thread in Same Folder") {
         model.createThread(
           in: project, agent: thread.agent, cwd: thread.cwd, branch: thread.branch,
@@ -442,13 +460,10 @@ private struct ThreadDropZone: View {
         if targeted { Rectangle().fill(Theme.accent).frame(height: 2) }
       }
       .dropDestination(for: SessionDrag.self) { sessions, _ in
-        guard sessions.count == 1, let source = sessions.first,
-          let index = model.projects.firstIndex(where: { $0.id == target.projectID }),
-          model.projects[index].moveThread(
-            source.id, relativeTo: target.id, after: after, threads: model.threads)
-        else { return false }
-        model.persist()
-        return true
+        guard sessions.count == 1, let source = sessions.first else { return false }
+        return model.editSidebar(in: target.projectID) {
+          $0.moveThread(source.id, relativeTo: target.id, after: after, threads: model.threads)
+        }
       } isTargeted: { targeted = $0 }
   }
 }

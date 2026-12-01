@@ -48,7 +48,10 @@ final class AppModel {
   }
   var projects: [Project] = [] {
     didSet {
-      if sessionHost != nil { syncSubagentBridge() }
+      // The host uses project roots for permissions. Sidebar edits only need a store write.
+      if sessionHost != nil, !projects.elementsEqual(oldValue, by: { $0.id == $1.id && $0.path == $1.path }) {
+        syncSubagentBridge()
+      }
       // Keep a valid active project (projects assigned directly, e.g. snapshots).
       if spaces.active.map({ id in !projects.contains { $0.id == id } }) ?? true, let first = projects.first {
         spaces.activate(first.id)
@@ -165,6 +168,7 @@ final class AppModel {
   var githubFeeds: [UUID: GitHubFeed] = [:]
   var githubLoading: Set<UUID> = []
   var newThreadProject: Project?  // non-nil → new-thread sheet open
+  var threadGroupEditor: ThreadGroupEditRequest?
   var filterFocusTick = 0  // bump to focus the sidebar filter field
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
@@ -651,6 +655,24 @@ final class AppModel {
     projects.first { $0.id == thread.projectID }
   }
 
+  /// Resolve sidebar edits against the latest project, including drops from a filtered list.
+  @discardableResult
+  func editSidebar(in projectID: UUID, _ edit: (inout Project) -> Void) -> Bool {
+    guard let index = projects.firstIndex(where: { $0.id == projectID }) else { return false }
+    var project = projects[index]
+    edit(&project)
+    guard project != projects[index] else { return false }
+    projects[index] = project
+    persist()
+    return true
+  }
+
+  @discardableResult
+  func moveThread(_ id: UUID, toGroup groupID: UUID?, in projectID: UUID) -> Bool {
+    guard let thread = threadInfo(for: id) else { return false }
+    return editSidebar(in: projectID) { $0.moveThread(thread, toGroup: groupID) }
+  }
+
   /// The spec a thread's agent should run with. Missing/disabled agents get an inert
   /// placeholder (never another agent): the thread view says so and won't connect.
   func resolvedSpec(_ agentID: String) -> AgentSpec {
@@ -900,6 +922,11 @@ final class AppModel {
     }
     let deleted = Set(deletion.threads.map(\.id))
     threads.removeAll { deleted.contains($0.id) }
+    for id in Set(deletion.threads.map(\.projectID)) {
+      if let index = projects.firstIndex(where: { $0.id == id }), projects[index].threadGroups != nil {
+        projects[index].removeFromThreadGroups(deleted)
+      }
+    }
     for thread in deletion.threads { forgetThread(thread) }
 
     Task.detached { [weak self, terminalNames, tabPrefixes, projects] in

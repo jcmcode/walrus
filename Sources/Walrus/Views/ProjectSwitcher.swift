@@ -213,6 +213,7 @@ struct ProjectContextMenu: View {
       Button("Switch to Project") { model.switchProject(current.id) }
     }
     Button("New Thread") { model.newThreadProject = current }
+    Button("New Group…") { model.threadGroupEditor = ThreadGroupEditRequest(projectID: current.id) }
     Button("GitHub Issues & PRs") { model.openGitHub(current) }
     Button("Refresh GitHub") { model.refreshGitHub(current) }
     Divider()

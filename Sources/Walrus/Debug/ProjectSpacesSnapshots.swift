@@ -19,7 +19,7 @@ enum ProjectSpacesSnapshots {
       cwd: walrus.path, branch: "feat/project-spaces")
     var w2 = ThreadInfo(
       projectID: walrus.id, agent: "codex", title: "Migration tests for state.json",
-      cwd: walrus.path, branch: "feat/project-spaces")
+      cwd: walrus.path + ".worktrees/migration", branch: "test/migration", isWorktree: true)
     w2.updated = Date().addingTimeInterval(-300)
     var w3 = ThreadInfo(projectID: walrus.id, agent: "agy", title: "Sidebar polish", cwd: walrus.path)
     w3.updated = Date().addingTimeInterval(-5400)
@@ -34,6 +34,7 @@ enum ProjectSpacesSnapshots {
     let m = AppModel(
       store: Store(
         stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    walrus.saveThreadGroup(id: nil, name: "Project spaces", selected: [w1.id, w2.id], threads: [w1, w2, w3])
     m.projects = [walrus, sdk, docs]
     m.threads = [w1, w2, w3, s1, s2]
 
@@ -68,6 +69,9 @@ enum ProjectSpacesSnapshots {
     }
     pr.shot("spaces-sidebar-all", CGSize(width: 270, height: 560)) {
       SidebarView(allProjectsOverride: true)
+    }
+    pr.shot("spaces-edit-group", CGSize(width: 400, height: 245)) {
+      ThreadGroupEditor(request: ThreadGroupEditRequest(projectID: walrus.id, group: walrus.threadGroups?.first))
     }
 
     // The popover can't be captured offscreen: render the list where it would hang.

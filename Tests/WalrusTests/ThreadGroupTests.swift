@@ -1,0 +1,83 @@
+import Foundation
+import WalrusCore
+
+func threadGroupTests(_ t: T) throws {
+  let legacy = Data(#"{"id":"00000000-0000-0000-0000-000000000000","name":"Repo","path":"/tmp/repo"}"#.utf8)
+  var project = try JSONDecoder().decode(Project.self, from: legacy)
+  let otherProject = Project(name: "Other", path: "/tmp/other")
+  let root = ThreadInfo(projectID: project.id, agent: "claude", title: "Trace failures", cwd: project.path)
+  let tree = ThreadInfo(projectID: project.id, agent: "codex", title: "Repair migration",
+    cwd: "/tmp/migration", branch: "repair/backfill", isWorktree: true)
+  let misc = ThreadInfo(projectID: project.id, agent: "agy", title: "Sidebar", cwd: project.path)
+  let foreign = ThreadInfo(projectID: otherProject.id, agent: "agy", cwd: root.cwd)
+  let child = ThreadInfo(projectID: project.id, agent: "agy", cwd: root.cwd, parentThreadID: root.id)
+  var hidden = ThreadInfo(projectID: project.id, agent: "agy", cwd: root.cwd)
+  hidden.isRamblePlanner = true
+  var threads = [root, tree, misc, foreign, child, hidden]
+  func sections(_ filter: String = "") -> [SidebarThreadSection] {
+    project.sidebarSections(ordered: project.orderedThreads(threads), matching: filter)
+  }
+
+  t.eq(project.threadGroups, nil)
+  t.eq(sections().count, 1)
+  t.eq(sections().first?.id, nil)
+  t.expect(project.moveThread(root.id, relativeTo: tree.id, after: false, threads: threads))
+  let initialOrder = project.threadOrder
+  let dataID = project.saveThreadGroup(id: nil, name: "  Data issues  ",
+    selected: Set(threads.map(\.id)).subtracting([misc.id]), threads: threads)
+  guard let dataID else { return t.fail("could not create group") }
+  t.eq(project.threadGroups?.first?.name, "Data issues")
+  t.eq(project.group(containing: root.id)?.threadIDs, [root.id, tree.id])
+  t.eq(project.threadOrder, initialOrder)
+  t.eq(sections().map(\.id), [dataID, nil])
+  t.eq(sections(" dAtA ").first?.threads.map(\.id), [root.id, tree.id])
+  t.eq(sections("backfill").first?.threads.map(\.id), [tree.id])
+  t.eq(sections("trace").first?.id, dataID)
+  t.eq(sections("AGY").first?.threads.map(\.id), [misc.id])
+  t.eq(sections("repo").count, 2)
+  t.expect(sections("no match").isEmpty)
+  t.expect(!project.moveThread(foreign, toGroup: dataID))
+  t.expect(!project.moveThread(child, toGroup: dataID))
+  t.expect(!project.moveThread(hidden.id, relativeTo: root.id, after: true, threads: threads))
+  t.expect(!project.moveThread(misc, toGroup: UUID()))
+  t.eq(project.saveThreadGroup(id: nil, name: "DATA ISSUES", selected: [], threads: threads), nil)
+  t.eq(project.saveThreadGroup(id: nil, name: " \n", selected: [], threads: threads), nil)
+  t.eq(project.saveThreadGroup(id: UUID(), name: "Missing", selected: [], threads: threads), nil)
+
+  guard let second = project.saveThreadGroup(id: nil, name: "Follow-up", selected: [], threads: threads)
+  else { return t.fail("could not create empty group") }
+  t.eq(sections("follow-up").first?.threads.count, 0)
+  t.expect(project.moveThread(tree, toGroup: second))
+  t.eq(project.group(containing: root.id)?.threadIDs, [root.id])
+  t.eq(project.group(containing: tree.id)?.id, second)
+  t.expect(project.moveThread(misc.id, relativeTo: tree.id, after: true, threads: threads))
+  t.eq(sections().first { $0.id == second }?.threads.map(\.id), [tree.id, misc.id])
+
+  threads[1].archived = true
+  t.expect(!project.moveThread(threads[1], toGroup: dataID))
+  t.eq(sections().first { $0.id == second }?.threads.map(\.id), [misc.id])
+  t.eq(project.saveThreadGroup(id: second, name: "Retest", selected: [root.id], threads: threads), second)
+  t.eq(project.group(containing: misc.id), nil)
+  t.eq(project.group(containing: tree.id)?.threadIDs, [tree.id, root.id])
+  project.setThreadGroupCollapsed(second, true)
+
+  let saved = try JSONEncoder().encode(project)
+  project = try JSONDecoder().decode(Project.self, from: saved)
+  t.eq(project.group(containing: tree.id)?.name, "Retest")
+  t.eq(project.group(containing: tree.id)?.collapsed, true)
+  threads[1].archived = false
+  t.eq(Set(sections("Retest").flatMap(\.threads).map(\.id)), [tree.id, root.id])
+  t.expect(project.moveThread(tree.id, relativeTo: misc.id, after: false, threads: threads))
+  t.eq(project.group(containing: tree.id), nil)
+  t.expect(project.moveThread(tree, toGroup: second))
+  t.expect(project.moveThread(tree, toGroup: nil))
+  t.eq(project.group(containing: tree.id), nil)
+  project.removeFromThreadGroups([root.id])
+  t.eq(project.threadGroups?.last?.threadIDs, [])
+  t.expect(project.moveThread(misc, toGroup: dataID))
+  project.removeThreadGroup(dataID)
+  project.removeThreadGroup(second)
+  t.eq(project.threadGroups, nil)
+  t.eq(Set(sections().flatMap(\.threads).map(\.id)), [root.id, tree.id, misc.id])
+  t.eq(threads[1], tree)
+}

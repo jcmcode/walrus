@@ -93,6 +93,11 @@ to resize panes. Closing a pane keeps its session in the sidebar.
 Drag sessions up or down within their project to set a custom sidebar order. Walrus restores
 the order, split sizes, and active pane when you reopen the app.
 
+To group related sessions across worktrees, right-click the project, choose **New Group…**,
+give it a name, and check the threads to include. Drag a thread onto the group heading to add
+it later. The heading’s **Edit Group…** menu lets you rename it or change its members.
+Removing a group returns its sessions to the project’s ungrouped list.
+
 ## Keys
 
 | Key | Action |
