@@ -173,6 +173,13 @@ struct TopBar: View {
       }
       .disabled(session.map { !OpenInTerminal.canSwitch($0, model: model) } ?? true)
       ChromeIconButton(
+        symbol: "megaphone", help: "Ramble: talk it out, get agent sessions (⇧⌘B)",
+        active: model.openRambleID != nil
+      ) {
+        model.toggleRamble()
+      }
+      .disabled(model.projects.isEmpty)
+      ChromeIconButton(
         symbol: "smallcircle.filled.circle", help: "GitHub issues & PRs (⇧⌘G)",
         active: model.githubProject != nil
       ) {

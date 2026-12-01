@@ -115,6 +115,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var subagentsSetupComplete: Bool = false
   /// Nil lets installation infer the preference for users of versions that only tracked the file.
   public var globalSubagentSkillEnabled: Bool?
+  /// Agent, model and effort the Ramble planner runs on.
+  public var planner: PlannerSettings = PlannerSettings()
 
   public init(
     agents: [AgentSpec] = AgentSpec.defaults, defaultAgent: String = "claude",
@@ -178,6 +180,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     subagentsSetupComplete =
       try c.decodeIfPresent(Bool.self, forKey: .subagentsSetupComplete) ?? d.subagentsSetupComplete
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
+    planner = try c.decodeIfPresent(PlannerSettings.self, forKey: .planner) ?? d.planner
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }
@@ -222,6 +225,9 @@ public enum Paths {
   public static var attachmentsDir: URL { supportDir.appendingPathComponent("attachments") }
   public static var bridgeKeyFile: URL { supportDir.appendingPathComponent("bridge.key") }
   public static var bridgeSessionsDir: URL { supportDir.appendingPathComponent("bridge-sessions") }
+  /// Working directory for Ramble planners: Walrus's own folder, so planner sessions stay out
+  /// of the project's agent history and don't pick up its AGENTS.md / CLAUDE.md.
+  public static var rambleDir: URL { supportDir.appendingPathComponent("ramble") }
   public static var defaultBridgeSocketPath: String { "/tmp/walrus-\(getuid()).sock" }
 
   public static func expand(_ s: String) -> String {

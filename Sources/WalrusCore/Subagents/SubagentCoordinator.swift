@@ -135,6 +135,8 @@ public final class SubagentCoordinator {
 
   /// Build ACP `mcpServers` entries for `thread`, or `[]` if disabled / at max depth / bridge stopped.
   public func mcpServers(for thread: ThreadInfo) -> [JSON] {
+    // A Ramble planner only proposes tasks; agent tools would let it start them itself.
+    guard !thread.isHidden else { return [] }
     guard let host, host.config.subagentsEnabled, bridge.isRunning else { return [] }
     if let spec = host.config.agent(thread.agent), !spec.canInvokeSubagents { return [] }
     let depth = thread.subagentDepth ?? 0
@@ -146,7 +148,7 @@ public final class SubagentCoordinator {
   /// Pre-register persisted threads on app launch so live tmux Terminal UI sessions
   /// transparently reconnect and re-authenticate after a Walrus restart.
   public func registerExistingThreads(_ threads: [ThreadInfo]) {
-    for t in threads where !t.archived {
+    for t in threads where !t.archived && !t.isHidden {
       bridge.register(threadID: t.id, depth: t.subagentDepth ?? 0)
     }
   }
@@ -154,7 +156,7 @@ public final class SubagentCoordinator {
   /// Augment a Terminal UI launch command (`claude`, `codex`, `agy`) with per-session
   /// Walrus MCP + `walrus-subagents` skill injection without touching global agent configs.
   public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo) -> String {
-    guard let host, host.config.subagentsEnabled, spec.canInvokeSubagents, bridge.isRunning else {
+    guard !thread.isHidden, let host, host.config.subagentsEnabled, spec.canInvokeSubagents, bridge.isRunning else {
       return baseCommand
     }
     let depth = thread.subagentDepth ?? 0
@@ -250,6 +252,14 @@ public final class SubagentCoordinator {
     guard catalog[agent] != o else { return }
     catalog[agent] = o
     saveCatalog()
+  }
+
+  /// What `spec`'s sessions last advertised (empty lists when no session has connected yet).
+  public func offer(for spec: AgentSpec) -> AgentOffer {
+    let known = catalog[spec.id]
+    return AgentOffer(
+      id: spec.id, name: spec.name, models: known?.models ?? [],
+      effortsByModel: known?.effortsByModel.filter { !$0.value.isEmpty } ?? [:])
   }
 
   /// Drop what an agent advertised (its command or package changed).
@@ -750,6 +760,10 @@ public final class SubagentCoordinator {
     guard let host else { throw CoordinatorError("Walrus subagent coordinator is unavailable.") }
     guard let parent = host.threadInfo(for: caller.threadID) else {
       throw CoordinatorError("Calling thread no longer exists.")
+    }
+    // Planners never get the MCP server; refuse them too in case a token outlived that.
+    guard !parent.isHidden else {
+      throw CoordinatorError("Ramble planners can't use Walrus agent tools; propose tasks in your plan instead.")
     }
     return (host, parent)
   }

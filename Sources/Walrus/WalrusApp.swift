@@ -133,6 +133,12 @@ struct WalrusCommands: Commands {
       }
       .keyboardShortcut("n")
       .disabled(model.projects.isEmpty)
+      Button("New Ramble") {
+        model.showMainWindow()
+        if let p = model.newThreadTarget { model.newRamble(in: p) }
+      }
+      .keyboardShortcut("b", modifiers: [.command, .shift])
+      .disabled(model.projects.isEmpty)
       Button("Add Project…") { ProjectPicker.present(model) }
         .keyboardShortcut("o")
       Divider()

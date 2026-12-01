@@ -53,6 +53,15 @@ The package has four targets (see `Package.swift`):
 
 Agents can spawn other agents as subagents. The flow is: `walrus-mcp`, launched by the agent as an MCP server, connects to `SubagentBridgeServer`, a Unix socket at `/tmp/walrus-<uid>.sock`. The bridge authenticates the caller with a per-thread HMAC token (`WALRUS_BRIDGE_TOKEN`, derived from a `0600` key in `bridge.key`) and hands the call to `SubagentCoordinator`. Each subagent is a full persistent `ThreadSession` and can nest up to `config.subagentMaxDepth`. The coordinator caches agent-advertised options in `Paths.agentCatalogURL`. Spawn prefers a reviewed auto mode, then accept-edits, then the agent's own default. The tokens are deterministic, so live TUI sessions reconnect after the app restarts. `SubagentSkill` packages the `walrus-subagents` skill and MCP instructions. It stages them per thread under `Paths.bridgeSessionsDir/<threadID>/` and never modifies the user's global `~/.claude`, `~/.codex` or `~/.gemini` configs.
 
+### Rambles
+
+A Ramble (⇧⌘B, the megaphone in the top bar) is free-form input that a hidden planner session turns into agent sessions for the user to approve. The model types are `Ramble` and `RambleTask`, with `RamblePlanner` and `RambleScheduler` (prompts, parsing, merging and dependencies) in `WalrusCore/Ramble/`. The app side is in `Sources/Walrus/Ramble/`.
+
+- The planner is a normal ACP thread marked `isRamblePlanner`. `ThreadInfo.isHidden` keeps it out of the sidebar, palette and notifications. It runs read-only in `Paths.rambleDir`, not the project, so it stays out of the project's agent history and doesn't load its AGENTS.md. Its first message carries a `RambleProjectBrief`. Read and search permission requests are auto-approved and anything else is refused. It gets no walrus MCP, and the bridge refuses it.
+- It ends every reply with a fenced `walrus-plan` JSON block, which works with any agent. Follow-ups send the board back, so user edits survive; approved tasks are locked.
+- An approved task starts as an ordinary thread in a new worktree, in the agent's auto mode. Dependents wait until their dependencies' first turn ends, then branch from the first dependency's worktree. Once every task kept on the board has started, the ramble deletes itself. Its threads keep `rambleTitle` as a label.
+- Debug the prompt headlessly with `swift run acp-smoke claude "<ramble>" --ramble --cwd <project>`. Run it against a throwaway copy, because without `--ramble` the agent works on the repo in auto mode.
+
 ### State and layout
 
 - `Store`: `~/Library/Application Support/walrus/state.json` holds projects, the thread index and layouts. `threads/<id>.json` caches each transcript for instant display on reopen.

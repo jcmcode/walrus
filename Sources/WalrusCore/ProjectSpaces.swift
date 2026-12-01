@@ -90,7 +90,9 @@ public struct ProjectSpaces: Equatable, Sendable {
   public static func restore(from state: AppState, extra: [UUID: Set<UUID>] = [:]) -> ProjectSpaces {
     let projectIDs = state.projects.map(\.id)
     let knownProjects = Set(projectIDs)
-    let eligible = state.threads.filter { !$0.archived && !$0.isSubagent && knownProjects.contains($0.projectID) }
+    let eligible = state.threads.filter {
+      !$0.archived && !$0.isSubagent && !$0.isHidden && knownProjects.contains($0.projectID)
+    }
     let byProject = Dictionary(grouping: eligible, by: \.projectID)
     var saved: [UUID: WorkspaceLayout] = [:]
     var active = state.activeProject

@@ -154,6 +154,11 @@ public final class ThreadSession {
   @ObservationIgnored public var autoApproveWalrusTools = true
   /// Prefer the agent's reviewed auto or accept-edits mode when no explicit mode is saved.
   @ObservationIgnored public var preferAutoMode = false
+  /// Prefer a plan / read-only mode when no explicit mode is saved (brain-dump planners).
+  @ObservationIgnored public var preferReadOnlyMode = false
+  /// Directories outside the cwd the agent may read through client `fs/*` (a planner reads
+  /// the project from Walrus's own folder). Read-only sessions also lose client writes.
+  @ObservationIgnored public var extraReadRoots: [String] = []
 
   @ObservationIgnored private var agent: ACPAgent?
   @ObservationIgnored private var sessionID: String?
@@ -669,6 +674,8 @@ public final class ThreadSession {
       }
 
       let a = ACPAgent(spec: spec, cwd: thread.cwd)
+      a.allowWrites = !preferReadOnlyMode
+      a.extraReadRoots = extraReadRoots
       a.mcpServers = mcpServersProvider?() ?? []
       a.onTrace = onTrace
       a.onUpdate = { [weak self, weak a] sid, update in
@@ -759,6 +766,13 @@ public final class ThreadSession {
     }
   }
 
+  private func failReadOnly(_ msg: String) {
+    preferencesFailed = true
+    queue.removeAll()
+    lastError = msg
+    appendItem(ChatItem(kind: .error, text: msg))
+  }
+
   /// Re-apply the user's last chosen model/mode after (re)connecting. A mode
   /// that can't be restored holds queued prompts (`modeRestoreFailed`).
   private func reapplyPreferences(agent a: ACPAgent, session sid: String, gen: Int) async {
@@ -817,9 +831,34 @@ public final class ThreadSession {
       lastError = msg
       appendItem(ChatItem(kind: .error, text: msg))
     }
-    if thread.mode == nil, preferAutoMode,
-      let autoID = Self.preferredAutoModeID(in: modes), autoID != options.currentMode
-    {
+    // A read-only session (ramble planner) never runs a prompt in a mode that can edit:
+    // no plan/read-only mode, or a failed switch, stops the turn instead.
+    if preferReadOnlyMode {
+      guard let ro = Self.preferredReadOnlyModeID(in: modes) else {
+        failReadOnly(
+          "\(spec.name) doesn't offer a plan or read-only mode, so it can't plan rambles. Pick another planner agent in Settings › Ramble.")
+        return
+      }
+      if ro != options.currentMode {
+        do {
+          try await a.setMode(sid, ro)
+          guard isLive(gen, a) else { return }
+          options.currentMode = ro
+        } catch {
+          guard isLive(gen, a) else { return }
+          failReadOnly("Couldn't switch \(spec.name) to its read-only mode: \(Self.describe(error))")
+          return
+        }
+      }
+      currentMode = ro
+      if thread.mode != ro { updateThread { $0.mode = ro } }
+      return
+    }
+    let preferredID =
+      preferReadOnlyMode
+      ? Self.preferredReadOnlyModeID(in: modes)
+      : (preferAutoMode ? Self.preferredAutoModeID(in: modes) : nil)
+    if thread.mode == nil, let autoID = preferredID, autoID != options.currentMode {
       do {
         try await a.setMode(sid, autoID)
         guard isLive(gen, a) else { return }
@@ -905,6 +944,13 @@ public final class ThreadSession {
     guard !turnActive, connectTask == nil, let a = agent, let sid = sessionID, isConnected,
       !modeRestoreFailed, modeChanges == 0, !queue.isEmpty
     else { return }
+    // A read-only session only ever prompts while the agent reports a read-only mode, so a
+    // failed switch (or the agent changing mode) holds prompts instead of running them.
+    if preferReadOnlyMode {
+      guard let m = options.currentMode, let mode = modes.first(where: { $0.id == m }),
+        Self.isReadOnlyMode(mode)
+      else { return }
+    }
     let msg = queue.removeFirst()
     turnActive = true
     promptSent = false
@@ -1290,6 +1336,19 @@ public final class ThreadSession {
       ?? eligible.first { $0.id.lowercased() == "agent" }?.id
       ?? eligible.first { labels($0).contains { $0.contains("auto") } }?.id
       ?? eligible.first { labels($0).contains { $0.contains("acceptedits") } }?.id
+  }
+
+  /// Known plan / read-only modes, matched exactly by id or name (ignoring case and
+  /// punctuation). Loose matching would accept modes like "Plan and execute".
+  nonisolated public static func isReadOnlyMode(_ mode: SessionChoice) -> Bool {
+    let known: Set<String> = ["plan", "planmode", "readonly", "readonlymode"]
+    return [mode.id, mode.name].contains { known.contains($0.lowercased().filter { $0.isLetter || $0.isNumber }) }
+  }
+
+  /// A mode that plans or reads without editing (plan first). Nil when none is offered.
+  nonisolated public static func preferredReadOnlyModeID(in modes: [SessionChoice]) -> String? {
+    let safe = modes.filter(isReadOnlyMode)
+    return safe.first { $0.id.lowercased() == "plan" }?.id ?? safe.first?.id
   }
 
   /// True when a permission request is for Walrus's own cross-agent MCP bridge tools.

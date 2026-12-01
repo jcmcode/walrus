@@ -1,6 +1,9 @@
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("store", storeTests),
+  ("ramble.parse", rambleParseTests),
+  ("ramble.merge", rambleMergeTests),
+  ("ramble.schedule", rambleScheduleTests),
   ("scratch.save-as", scratchSaveAsTests),
   ("workspace", workspaceTests),
   ("project-spaces", projectSpacesTests),

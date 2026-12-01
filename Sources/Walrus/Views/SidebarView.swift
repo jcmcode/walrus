@@ -128,6 +128,7 @@ struct SidebarView: View {
   /// Default view: only the active project's threads (the switcher above is the header).
   @ViewBuilder private func activeProjectThreads(_ project: Project) -> some View {
     let threads = visibleThreads(project)
+    if !filtering { RambleSidebarSection(project: project) }
     if threads.isEmpty {
       if filtering {
         Text("No matching threads in \(project.name)")
@@ -768,6 +769,9 @@ struct ThreadRow: View {
             .foregroundStyle(emphasized ? Theme.textDim : Theme.textMuted)
           if let ref = thread.linkedItem {
             GitHubRefChip(ref: ref)
+          }
+          if thread.rambleTitle != nil {
+            RambleThreadChip(thread: thread)
           }
           if let b = thread.branch {
             Text("·").foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)

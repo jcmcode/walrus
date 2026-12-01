@@ -71,7 +71,10 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
-      if newValue != nil { githubProject = nil }  // picking a session leaves the GitHub view
+      if newValue != nil {  // picking a session leaves the GitHub / Ramble view
+        githubProject = nil
+        openRambleID = nil
+      }
       guard let id = newValue, let projectID = paneProject(id),
         projects.contains(where: { $0.id == projectID }),
         id != workspace.active || projectID != spaces.active
@@ -128,6 +131,14 @@ final class AppModel {
   var githubFocusItem: String?
   /// Non-nil → the assign-to-agent sheet is open.
   var githubAssign: GitHubAssignRequest?
+  /// Rambles (all projects), persisted in state.json.
+  var rambles: [Ramble] = []
+  /// Non-nil → the detail area shows this Ramble's board instead of the workspace.
+  var openRambleID: UUID?
+  /// Transient per-ramble notices (e.g. the planner replied without a plan).
+  var rambleNotices: [UUID: String] = [:]
+  /// Rambles whose new planner is still getting its project brief (counts as busy).
+  var ramblePreparing: Set<UUID> = []
 
   // GitHub feed (per project id), refreshed by the poller.
   var githubFeeds: [UUID: GitHubFeed] = [:]
@@ -260,6 +271,7 @@ final class AppModel {
     self.lastAgent = state.lastAgent ?? config.defaultAgent
     projects = state.projects
     threads = state.threads
+    rambles = state.rambles ?? []
     spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
@@ -301,6 +313,7 @@ final class AppModel {
   }
 
   func refreshActivity() {
+    if !rambles.isEmpty && Snapshots.requested == nil { reconcileRambles() }
     let a = attentionCount
     let r = runningCount
     let ids = threads.filter { sessions[$0.id]?.isBusy == true }.map(\.id)
@@ -432,6 +445,7 @@ final class AppModel {
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     githubProject = nil
+    if let d = openRambleID, rambles.first(where: { $0.id == d })?.projectID != id { openRambleID = nil }
     guard id != spaces.active || workspace.root == nil else { return }
     spaces.activate(id, fallback: mostRecentThread(in: project)?.id)
     if let a = workspace.active { focusComposer(a) }
@@ -555,7 +569,8 @@ final class AppModel {
   }
 
   private func updateSidebarThreads() {
-    let groups = Dictionary(grouping: threads.filter { !$0.archived && !$0.isSubagent }, by: \.projectID)
+    let groups = Dictionary(
+      grouping: threads.filter { !$0.archived && !$0.isSubagent && !$0.isHidden }, by: \.projectID)
     for id in Set(projectThreads.keys).union(groups.keys) where groups[id] != projectThreads[id] {
       withMutation(keyPath: \Self.[project: id]) { projectThreads[id] = groups[id] }
     }
@@ -567,7 +582,7 @@ final class AppModel {
     where childGroups[pid] != childThreadsByParent[pid] {
       withMutation(keyPath: \Self.[childrenOf: pid]) { childThreadsByParent[pid] = childGroups[pid] }
     }
-    let archived = threads.filter { $0.archived && !$0.isSubagent }.sorted { $0.updated > $1.updated }
+    let archived = threads.filter { $0.archived && !$0.isSubagent && !$0.isHidden }.sorted { $0.updated > $1.updated }
     if archived != archivedThreads { archivedThreads = archived }
   }
 
@@ -731,23 +746,35 @@ final class AppModel {
       s.preferAutoMode = true
       s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
     }
+    if thread.isRamblePlanner == true {
+      s.preferReadOnlyMode = true
+      s.autoApproveWalrusTools = false  // it has no Walrus tools; never approve by title
+      // It runs in Walrus's folder; let it read the project it plans for.
+      if let path = projects.first(where: { $0.id == thread.projectID })?.path { s.extraReadRoots = [path] }
+    } else if thread.rambleTaskKey != nil {
+      s.preferAutoMode = true  // Ramble tasks run autonomously in their own worktree
+    }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.onItemsChange = { [weak self] items in
       self?.store.saveTranscript(thread.id, items)
       self?.touch(thread.id)
     }
     s.onNeedsInput = { [weak self] info in
-      if !info.isSubagent { self?.notify(info, "needs your input", kind: .needsInput) }
+      if info.isRamblePlanner == true, let s = self?.existingSession(info.id) {
+        self?.answerPlannerPermission(s)
+      }
+      if !info.isSubagent && !info.isHidden { self?.notify(info, "needs your input", kind: .needsInput) }
     }
     s.onTurnEnd = { [weak self] info, reason in
       self?.subagentCoordinator.noteTurnFinished(info.id, stopReason: reason)
-      if !info.isSubagent && reason != "cancelled" {
+      if info.rambleID != nil { self?.rambleTurnEnded(info, stopReason: reason) }
+      if !info.isSubagent && !info.isHidden && reason != "cancelled" {
         self?.notify(info, "finished", kind: .finished)
       }
     }
     s.onError = { [weak self] info, msg in
       self?.subagentCoordinator.noteTurnError(info.id, message: msg)
-      if !info.isSubagent {
+      if !info.isSubagent && !info.isHidden {
         self?.notify(info, msg.isEmpty ? "hit an error" : "error: \(msg.prefix(140))", kind: .error)
       }
     }
@@ -785,6 +812,8 @@ final class AppModel {
   }
 
   func removeProject(_ project: Project) {
+    rambles.removeAll { $0.projectID == project.id }
+    if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
@@ -906,6 +935,7 @@ final class AppModel {
     s.threads = threads
     spaces.save(into: &s)
     s.lastAgent = lastAgent
+    s.rambles = rambles.isEmpty ? nil : rambles
     store.save(s)
   }
 
@@ -1134,6 +1164,7 @@ final class AppModel {
 
   /// Show a project's issues & PRs in the detail area, optionally focusing `item`.
   func openGitHub(_ project: Project, item: GitHubItem? = nil) {
+    openRambleID = nil
     if project.id != spaces.active { switchProject(project.id) }
     githubFocusItem = item?.id
     githubProject = project.id

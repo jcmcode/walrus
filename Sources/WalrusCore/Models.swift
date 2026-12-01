@@ -52,8 +52,19 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   public var subagentDepth: Int?
   /// Optional short role label shown in the subagent strip (e.g. "Code review").
   public var subagentRole: String?
+  /// Ramble this thread belongs to: a task it launched, or its planner. Older indexes omit it.
+  public var rambleID: UUID?
+  /// The `RambleTask.key` this thread runs (nil for the planner).
+  public var rambleTaskKey: String?
+  /// The ramble's hidden planner session (never shown in the sidebar).
+  public var isRamblePlanner: Bool?
+  /// Title of the ramble a task came from. Kept after the ramble deletes itself, so its
+  /// sessions still read as a group.
+  public var rambleTitle: String?
 
   public var isSubagent: Bool { parentThreadID != nil }
+  /// Hidden helper threads (ramble planners) stay out of the sidebar, palette and layouts.
+  public var isHidden: Bool { isRamblePlanner == true }
 
   public init(
     id: UUID = UUID(), projectID: UUID, agent: String, title: String = "New thread",
