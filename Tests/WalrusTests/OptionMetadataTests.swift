@@ -11,9 +11,13 @@ func acpOptionMetadataTests(_ t: T) throws {
      {"id":"fast","name":"Fast","category":"speed","type":"select","currentValue":"on",
       "options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]},
      {"id":"agent","name":"Agent","type":"select","currentValue":"default",
-      "options":[{"value":"default","name":"Default"},{"value":"x","name":"X"}]}]
+      "options":[{"value":"default","name":"Default"},{"value":"x","name":"X"}]},
+     {"id":"other","name":"Other","type":"select","currentValue":"a",
+      "options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]
     """#)
   let o = SessionOptions(modes: nil, models: nil, configOptions: cfg)
+  // claude-agent-acp's "agent" persona picker is deliberately hidden.
+  t.expect(!o.settings.contains { $0.id == "agent" })
   t.eq(o.settings.count, 3)
   let e = o.settings[0]
   t.eq(e.category, "thought_level")

@@ -379,6 +379,7 @@ public struct SessionOptions: Hashable, Sendable {
     var settings: [SessionSetting] = []
     for o in opts {
       guard let id = o["id"]?.string, (o["type"]?.string ?? "select") == "select" else { continue }
+      if Self.hiddenSettingIDs.contains(id) { continue }
       let category = o["category"]?.string
       let choices = Self.flatten(o["options"])
       let current = o["currentValue"]?.string
@@ -400,6 +401,11 @@ public struct SessionOptions: Hashable, Sendable {
     }
     self.settings = settings
   }
+
+  /// Config options never shown as pickers. claude-agent-acp's `agent` picks a
+  /// main-thread persona from the user's installed subagents; it is rarely what
+  /// anyone wants mid-thread and just clutters the composer.
+  static let hiddenSettingIDs: Set<String> = ["agent"]
 
   static func choice(_ j: JSON, idKey: String) -> SessionChoice? {
     guard let id = j[idKey]?.string else { return nil }
