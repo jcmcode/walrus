@@ -25,10 +25,11 @@ for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$APP/Contents/Resources/
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 # Marketing version: WALRUS_VERSION (set by scripts/release.sh), else the latest vX.Y.Z tag.
-# Build number: commit count, which only grows on main, so Sparkle can order releases.
+# Build number: UTC timestamp of the build. Sparkle orders releases by it, so it must only ever
+# grow; a timestamp keeps doing that even if git history is rewritten.
 VERSION="${WALRUS_VERSION:-$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')}"
 VERSION="${VERSION:-0.1.0}"
-BUILD="${WALRUS_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+BUILD="${WALRUS_BUILD:-$(date -u +%Y%m%d%H%M)}"
 FEED_URL="${WALRUS_FEED_URL:-https://github.com/jcmcode/walrus/releases/latest/download/appcast.xml}"
 SPARKLE_PUBLIC_KEY="iDCHWYwWiMeB14tQlY9OA/iB/AZSoVeCj6ZKSMpC7T4="
 cat > "$APP/Contents/Info.plist" <<PLIST
