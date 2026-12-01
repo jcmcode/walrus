@@ -293,6 +293,12 @@ public final class SubagentCoordinator {
     checkWaiters(changedThread: threadID)
   }
 
+  /// A permission prompt is waiting for the user. A subagent can't get past it on its own,
+  /// so a parent's wait returns and reports `needs_input` rather than hanging until timeout.
+  public func noteNeedsInput(_ threadID: UUID) {
+    checkWaiters(changedThread: threadID)
+  }
+
   public func noteTurnError(_ threadID: UUID, message: String) {
     lastErrorMessage[threadID] = message
     checkWaiters(changedThread: threadID)
@@ -358,6 +364,7 @@ public final class SubagentCoordinator {
       "maxDepth": .int(maxDepth),
       "canSpawn": .bool(host.config.subagentsEnabled && caller.depth < maxDepth && !agents.isEmpty),
       "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
+      "features": .array(BridgeFeatures.all.map { .string($0) }),
     ]
   }
 
@@ -621,6 +628,14 @@ public final class SubagentCoordinator {
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
     let wait = args["wait"]?.bool ?? true
     let timeout = clampedTimeout(args["timeout_seconds"])
+    // After finish_agent_worktree remove the thread still points into the deleted
+    // checkout; the agent would fail to start there with a less useful error.
+    if child.isWorktree, !FileManager.default.fileExists(atPath: child.effectiveWorktreePath) {
+      throw CoordinatorError(
+        "Subagent '\(child.id.uuidString.lowercased())' can't continue: its worktree at '\(child.effectiveWorktreePath)' was removed. "
+          + (child.branch.map { "Its branch '\($0)' still exists; spawn a new subagent with base: \"\($0)\" to continue that work." }
+            ?? "Spawn a new subagent to continue."))
+    }
 
     let session = host.sessionForSubagent(child)
     // Its requested mode couldn't be applied: a follow-up would just sit in the
@@ -796,14 +811,7 @@ public final class SubagentCoordinator {
         throw CoordinatorError("Failed to inspect subagent worktree: \(err.message)")
       case .success(let info):
         let session = host.existingSession(child.id)
-        let state: String = {
-          if let s = session, !s.queued.isEmpty { return "running" }
-          switch session?.status ?? .idle {
-          case .starting, .working, .needsInput: return "running"
-          case .idle: return "idle"
-          case .error: return "error"
-          }
-        }()
+        let state = Self.stateName(session)
         var out: [String: JSON] = [
           "subagent_id": .string(childIDStr),
           "action": "inspect",
@@ -986,12 +994,18 @@ public final class SubagentCoordinator {
     return !s.isBusy && s.queued.isEmpty
   }
 
+  /// Waits also end on a subagent blocked on the user (see `noteNeedsInput`). Merging,
+  /// removing and the concurrency limit keep `isSettled`: answering the prompt resumes it.
+  private func isWaitOver(_ threadID: UUID) -> Bool {
+    isSettled(threadID) || host?.existingSession(threadID)?.status == .needsInput
+  }
+
   /// Returns `true` if timed out before the wait condition was met.
   private func waitUntilDone(threadIDs: Set<UUID>, mode: WaitMode, timeout: Double) async -> Bool {
     func satisfied() -> Bool {
       switch mode {
-      case .all: return threadIDs.allSatisfy(isSettled)
-      case .any: return threadIDs.contains(where: isSettled)
+      case .all: return threadIDs.allSatisfy(isWaitOver)
+      case .any: return threadIDs.contains(where: isWaitOver)
       }
     }
     if satisfied() { return false }
@@ -1160,19 +1174,23 @@ public final class SubagentCoordinator {
     return min(max(raw, 1), 1800)
   }
 
+  /// `needs_input` is its own state: such a subagent isn't making progress, and nobody
+  /// answers its prompt unless the user does (its mode doesn't auto-approve).
+  private static func stateName(_ session: ThreadSession?) -> String {
+    switch session?.status ?? .idle {
+    case .needsInput: return "needs_input"
+    case _ where session?.queued.isEmpty == false: return "running"
+    case .starting, .working: return "running"
+    case .idle: return "idle"
+    case .error: return "error"
+    }
+  }
+
   private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true)
     -> JSON
   {
     let session = host.existingSession(thread.id)
-    let status = session?.status ?? .idle
-    let state: String = {
-      if let s = session, !s.queued.isEmpty { return "running" }
-      switch status {
-      case .starting, .working, .needsInput: return "running"
-      case .idle: return "idle"
-      case .error: return "error"
-      }
-    }()
+    let state = Self.stateName(session)
 
     let items = session?.items ?? []
     let turnCount = items.filter { $0.kind == .user }.count
@@ -1202,6 +1220,15 @@ public final class SubagentCoordinator {
       {
         obj["changes_carried"] = true
       }
+      if !FileManager.default.fileExists(atPath: thread.effectiveWorktreePath) {
+        obj["worktree_removed"] = true
+      }
+    }
+    if state == "needs_input" {
+      let what = session?.permission?.tool.map { "“\($0.title)”" } ?? "a permission prompt"
+      obj["note"] = .string(
+        "Waiting for the user to answer \(what) in Walrus; its mode doesn't auto-approve it. "
+          + "Ask the user, or cancel_agent and spawn it again in an auto mode.")
     }
     if let model = session?.currentModel ?? thread.model { obj["model"] = .string(model) }
     if let mode = session?.currentMode ?? thread.mode { obj["mode"] = .string(mode) }

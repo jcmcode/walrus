@@ -67,6 +67,7 @@ private final class TestSubagentHost: SubagentHost {
     s.onError = { [weak self] info, msg in
       self?.coordinator.noteTurnError(info.id, message: msg)
     }
+    s.onNeedsInput = { [weak self] info in self?.coordinator.noteNeedsInput(info.id) }
     sessions[thread.id] = s
     return s
   }
@@ -614,6 +615,23 @@ func subagentBridgeTests(_ t: T) throws {
     t.eq(spawned["agent"]?.string, "agy")
     t.eq(spawned["status"]?.string, "idle")
     t.eq(spawned["output"]?.string, "a=allow,7=allow")
+
+    // 3b2. Without auto-approval a waiting spawn returns as soon as the subagent is stuck on
+    // a permission prompt (nobody else will answer it), reported as needs_input, not running.
+    do {
+      host.config.subagentAutoApprove = false
+      defer { host.config.subagentAutoApprove = true }
+      let blocked = try callTool("spawn_agent", [
+        "agent": "agy", "prompt": "perm2", "wait": true, "timeout_seconds": 10,
+      ])
+      t.eq(blocked["status"]?.string, "needs_input")
+      t.eq(blocked["timed_out"]?.bool, nil)
+      t.expect(blocked["note"]?.string?.contains("“Do a”") == true, blocked["note"]?.string ?? "nil")
+      let blockedID = blocked["subagent_id"]?.string ?? ""
+      let waited = try callTool("wait_agents", ["subagent_ids": [.string(blockedID)], "timeout_seconds": 10])
+      t.eq(waited["timed_out"]?.bool, false)
+      _ = try callTool("cancel_agent", ["subagent_id": .string(blockedID)])
+    }
 
     // Verify child (depth 1) STILL gets MCP server config (recursive sessions enabled!)
     let childUUID = UUID(uuidString: subID)!
@@ -1452,6 +1470,17 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
       Shell.run(["git", "-C", mainRepo, "rev-parse", "--verify", "--quiet", "refs/heads/\(child1Branch)"])
         .ok, "branch kept after remove")
 
+    // Its thread now points into a deleted checkout: follow-ups are refused with a way on.
+    let afterRemove = try callRaw(parentClient, "send_to_agent", [
+      "subagent_id": .string(child1ID), "message": "continue",
+    ])
+    t.eq(afterRemove["isError"]?.bool, true)
+    let afterRemoveText = afterRemove["text"]?.string ?? ""
+    t.expect(afterRemoveText.contains("was removed"), afterRemoveText)
+    t.expect(afterRemoveText.contains("base: \"\(child1Branch)\""), afterRemoveText)
+    let removedStatus = try callOK(parentClient, "agent_status", ["subagent_id": .string(child1ID)])
+    t.eq(removedStatus["worktree_removed"]?.bool, true)
+
     // Dirty child2 remove saves uncommitted edits to walrus-wt-delete-<n> and keeps its branch.
     let removedDirty = try callOK(parentClient, "finish_agent_worktree", [
       "subagent_id": .string(child2ID), "action": "remove",
@@ -1517,4 +1546,29 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
       t.eq(forbidInherit["is_worktree"]?.bool, nil)
     }
   }
+}
+
+/// A newer `walrus-mcp` talking to a host from before an update must not offer, or forward,
+/// what that host would reject or silently ignore.
+func bridgeFeatureTests(_ t: T) throws {
+  let tools: [JSON] = [
+    ["name": "spawn_agent", "inputSchema": ["type": "object", "properties": ["agent": [:], "base": [:], "changes": [:]]]],
+    ["name": "finish_agent_worktree"],
+    ["name": "list_agents"],
+  ]
+  let old = BridgeFeatures.advertised(in: ["enabledAgents": []])
+  t.eq(old, [])
+  let filtered = BridgeFeatures.filter(tools: tools, supported: old)
+  t.eq(filtered.compactMap { $0["name"]?.string }, ["spawn_agent", "list_agents"])
+  let props = filtered[0]["inputSchema"]?["properties"]
+  t.expect(props?["agent"] != nil && props?["base"] == nil && props?["changes"] == nil)
+
+  let current = BridgeFeatures.advertised(in: ["features": .array(BridgeFeatures.all.map { .string($0) })])
+  t.eq(BridgeFeatures.filter(tools: tools, supported: current), tools)
+
+  t.expect(BridgeFeatures.unsupported(tool: "finish_agent_worktree", arguments: [:], supported: old) != nil)
+  t.expect(BridgeFeatures.unsupported(tool: "spawn_agent", arguments: ["changes": "all"], supported: old) != nil)
+  t.eq(BridgeFeatures.unsupported(tool: "spawn_agent", arguments: ["changes": .null], supported: old), nil)
+  t.eq(BridgeFeatures.unsupported(tool: "spawn_agent", arguments: ["agent": "agy"], supported: old), nil)
+  t.eq(BridgeFeatures.unsupported(tool: "finish_agent_worktree", arguments: [:], supported: current), nil)
 }

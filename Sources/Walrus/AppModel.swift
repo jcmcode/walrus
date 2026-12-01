@@ -774,6 +774,7 @@ final class AppModel {
         s.answerPlannerPermission()
       }
       if !info.isSubagent && !info.isHidden { self?.notify(info, "needs your input", kind: .needsInput) }
+      self?.subagentCoordinator.noteNeedsInput(info.id)
     }
     s.onTurnEnd = { [weak self] info, reason in
       self?.subagentCoordinator.noteTurnFinished(info.id, stopReason: reason)

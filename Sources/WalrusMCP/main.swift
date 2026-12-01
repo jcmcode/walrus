@@ -162,7 +162,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
     ],
     [
       "name": "wait_agents",
-      "description": "Wait for one or more running background Walrus subagents to finish their current turn and return their outputs.",
+      "description": "Wait for one or more running background Walrus subagents to finish their current turn and return their outputs. Also returns when a subagent is blocked on a permission prompt only the user can answer (status 'needs_input').",
       "inputSchema": [
         "type": "object",
         "properties": [
@@ -339,7 +339,10 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
 
   case "tools/list":
     let meta = fetchMeta()
-    writeMessage(.response(id: id, result: ["tools": .array(buildTools(meta))], error: nil))
+    // No meta means the bridge is unreachable, not that the host is old: don't hide anything.
+    let tools = meta.map { BridgeFeatures.filter(tools: buildTools($0), supported: BridgeFeatures.advertised(in: $0)) }
+      ?? buildTools(nil)
+    writeMessage(.response(id: id, result: ["tools": .array(tools)], error: nil))
 
   case "prompts/list":
     let prompts: [JSON] = [
@@ -383,6 +386,17 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
     inFlight.enter()
     workQueue.async {
       defer { inFlight.leave() }
+      // Only calls that depend on a newer host feature pay for the extra meta round trip.
+      if name == "finish_agent_worktree" || name == "spawn_agent", let meta = fetchMeta(),
+        let reason = BridgeFeatures.unsupported(
+          tool: name, arguments: arguments, supported: BridgeFeatures.advertised(in: meta))
+      {
+        writeMessage(
+          .response(
+            id: id, result: ["content": [["type": "text", "text": .string("Error: \(reason)")]], "isError": true],
+            error: nil))
+        return
+      }
       do {
         let res = try client.requestSync(
           "bridge/call", params: ["tool": .string(name), "arguments": arguments],

@@ -61,6 +61,7 @@ runSuites([
   ("subagents.catalog-writes", subagentCatalogWriteTests),
   ("subagents.bridge.transport", subagentBridgeTransportTests),
   ("subagents.worktree", subagentWorktreeBridgeTests),
+  ("subagents.features", bridgeFeatureTests),
   ("github", githubTests),
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),

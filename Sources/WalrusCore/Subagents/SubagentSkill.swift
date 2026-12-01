@@ -28,7 +28,7 @@ public enum SubagentSkill {
     - `spawn_agent` — Launch a subagent on any enabled agent (`agent`, `prompt`, optional `role`, `model`, `effort`, `mode`, `workspace`, `base`, `changes`, `wait`, `timeout_seconds`).
     - `set_agent_options` — Change an existing subagent's `model`, `effort` and/or `mode` for its next turns.
     - `send_to_agent` — Continue an existing subagent conversation (`subagent_id`, `message`, `wait`).
-    - `wait_agents` — Wait for one or more background subagents (`subagent_ids`, `mode: "all" | "any"`).
+    - `wait_agents` — Wait for one or more background subagents (`subagent_ids`, `mode: "all" | "any"`). A subagent with status `needs_input` is blocked on a permission prompt only the user can answer: tell the user, or cancel it and respawn in an auto mode.
     - `agent_status` — Peek at live status, recent tool calls, and latest output preview without blocking.
     - `cancel_agent` — Stop a running subagent (`subagent_id`, optional `shutdown: true`).
     - `finish_agent_worktree` — Inspect, merge, or remove a worktree subagent's checkout (`subagent_id`, `action: "inspect" | "merge" | "remove"`).

@@ -125,6 +125,7 @@ final class SessionHost: SubagentHost {
     s.onNeedsInput = { [weak self, weak s] info in
       if info.isRamblePlanner == true { s?.answerPlannerPermission() }
       else { self?.notices.append(.permission(info)) }
+      self?.coordinator.noteNeedsInput(info.id)
     }
     s.onTurnEnd = { [weak self, weak s] info, reason in
       self?.coordinator.noteTurnFinished(info.id, stopReason: reason)
