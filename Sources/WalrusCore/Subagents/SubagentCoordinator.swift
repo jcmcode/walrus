@@ -97,27 +97,60 @@ public final class SubagentCoordinator {
     helperPath ?? Self.resolveHelperExecutable()
   }
 
-  /// Snapshot of how ready each configured agent is for cross-agent subagents.
+  /// Snapshot of how ready each configured agent is for Chat (ACP) and Terminal UI.
   public struct AgentReadiness: Identifiable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let enabled: Bool
+    /// Chat can launch the ACP command or install its managed adapter on demand.
     public let acpReady: Bool
+    public let acpInstalled: Bool
+    /// True when an npm-distributed adapter is used (requires Node 22+).
+    public let usesNpmAdapter: Bool
+    /// True when the required Node.js 22+ runtime is present (always true for non-npm agents).
+    public let nodeReady: Bool
     public let tuiInstalled: Bool
     public let tuiMCPSupported: Bool
+
+    /// Prefer agents with an installed ACP command or a local Terminal UI CLI and an installable
+    /// adapter. Bare Node.js and npm alone do not identify an installed agent.
+    public var isInstalled: Bool {
+      acpReady && (acpInstalled || tuiInstalled)
+    }
   }
 
-  /// Inspect agent binaries off the main actor for Settings / Setup UI.
+  /// Inspect agent binaries off the main actor for Settings / Setup UI and smart defaults.
   public nonisolated static func probeReadiness(for agents: [AgentSpec]) -> [AgentReadiness] {
-    agents.map { spec in
-      let acpReady = ACPAgent.resolve(spec) != nil || (spec.npmPackage != nil && Shell.which("npm") != nil)
+    probeReadiness(
+      for: agents, resolveACP: { ACPAgent.resolve($0) != nil },
+      which: Shell.which(_:path:), hasSupportedNode: AdapterInstaller.hasSupportedNode(path:))
+  }
+
+  package nonisolated static func probeReadiness(
+    for agents: [AgentSpec],
+    resolveACP: (AgentSpec) -> Bool,
+    which: (String, String?) -> String?,
+    hasSupportedNode: (String?) -> Bool
+  ) -> [AgentReadiness] {
+    var nodeByPath: [String?: Bool] = [:]
+    return agents.map { spec in
+      let usesNpm = spec.npmPackage != nil
+      let path = spec.env["PATH"].map(Paths.expand)
+      var nodeReady = true
+      if usesNpm {
+        nodeReady = nodeByPath[path] ?? hasSupportedNode(path)
+        nodeByPath[path] = nodeReady
+      }
+      let adapterPresent = resolveACP(spec)
+      let acpReady = nodeReady && (adapterPresent || (usesNpm && which("npm", path) != nil))
       let tuiCmd = spec.tuiCommand ?? spec.id
       let tuiExe = CommandLine.split(tuiCmd).first.map { Paths.expand($0) } ?? ""
-      let tuiInstalled = !tuiExe.isEmpty && Shell.which(tuiExe) != nil
-      let tuiMCPSupported = detectCLIKind(baseCommand: tuiCmd, spec: spec) != nil
+      let tuiInstalled = !tuiExe.isEmpty && which(tuiExe, nil) != nil
+      let tuiMCPSupported = !tuiExe.isEmpty && detectCLIKind(baseCommand: tuiCmd, spec: spec) != nil
       return AgentReadiness(
         id: spec.id, name: spec.name, enabled: spec.enabled,
-        acpReady: acpReady, tuiInstalled: tuiInstalled, tuiMCPSupported: tuiMCPSupported)
+        acpReady: acpReady, acpInstalled: adapterPresent, usesNpmAdapter: usesNpm, nodeReady: nodeReady,
+        tuiInstalled: tuiInstalled, tuiMCPSupported: tuiMCPSupported)
     }
   }
 

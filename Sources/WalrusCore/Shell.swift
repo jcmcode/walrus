@@ -46,10 +46,20 @@ public enum Shell {
 
   /// Resolve a program name against our PATH.
   public static func which(_ name: String) -> String? {
-    if name.contains("/") { return FileManager.default.isExecutableFile(atPath: name) ? name : nil }
-    for dir in (environment["PATH"] ?? "").split(separator: ":") {
+    which(name, path: nil)
+  }
+
+  static func which(_ name: String, path: String?) -> String? {
+    func executable(_ path: String) -> Bool {
+      var isDirectory: ObjCBool = false
+      let fm = FileManager.default
+      return fm.fileExists(atPath: path, isDirectory: &isDirectory)
+        && !isDirectory.boolValue && fm.isExecutableFile(atPath: path)
+    }
+    if name.contains("/") { return executable(name) ? name : nil }
+    for dir in (path ?? environment["PATH"] ?? "").split(separator: ":") {
       let p = "\(dir)/\(name)"
-      if FileManager.default.isExecutableFile(atPath: p) { return p }
+      if executable(p) { return p }
     }
     return nil
   }
@@ -60,10 +70,16 @@ public enum Shell {
   public static func run(_ args: [String], cwd: String? = nil, timeout: TimeInterval = 30)
     -> Result
   {
-    guard let first = args.first, let exe = which(Paths.expand(first)) else {
+    run(args, cwd: cwd, timeout: timeout, path: nil)
+  }
+
+  static func run(_ args: [String], cwd: String? = nil, timeout: TimeInterval, path: String?) -> Result {
+    guard let first = args.first, let exe = which(Paths.expand(first), path: path) else {
       return Result(status: 127, stdout: "", stderr: "not found: \(args.first ?? "")")
     }
-    return capture(exe, Array(args.dropFirst()), env: environment, cwd: cwd, timeout: timeout)
+    var env = environment
+    if let path { env["PATH"] = path }
+    return capture(exe, Array(args.dropFirst()), env: env, cwd: cwd, timeout: timeout)
   }
 
   /// Run with ONE deadline covering exit and output draining. On timeout the child

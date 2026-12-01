@@ -233,10 +233,8 @@ struct ProjectContextMenu: View {
       Button {
         model.setProjectDefaultAgent(current, nil)
       } label: {
-        let fallback = withoutDefault(current).preferredAgent(
-          enabled: model.config.agents.filter(\.enabled).map(\.id), globalLast: model.lastAgent,
-          globalDefault: model.config.defaultAgent)
-        let label = "Last Used (\(fallback.flatMap { model.config.agent($0)?.name } ?? "none"))"
+        let fallback = model.preferredAgent(for: current, includeProjectDefault: false)
+        let label = "Use App Preference (\(model.config.agent(fallback)?.name ?? "none"))"
         if current.defaultAgent == nil { Label(label, systemImage: "checkmark") } else { Text(label) }
       }
       Divider()
@@ -258,11 +256,5 @@ struct ProjectContextMenu: View {
     }
     Divider()
     Button("Remove Project", role: .destructive) { model.removeProject(current) }
-  }
-
-  private func withoutDefault(_ p: Project) -> Project {
-    var copy = p
-    copy.defaultAgent = nil
-    return copy
   }
 }

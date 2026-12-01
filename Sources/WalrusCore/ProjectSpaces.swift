@@ -182,13 +182,30 @@ public enum ProjectColors {
 }
 
 extension Project {
-  /// Agent a new thread here starts with: the project's default, else the agent last used
-  /// here, else the global last-used / default agent, else any enabled agent.
-  public func preferredAgent(enabled: [String], globalLast: String?, globalDefault: String?) -> String? {
-    for candidate in [defaultAgent, lastAgent, globalLast, globalDefault].compactMap({ $0 })
-    where enabled.contains(candidate) {
+  /// Agent a new thread here starts with: the project's default, else (when `rememberLast` is
+  /// enabled) the agent last used here or globally, else an explicit global default. An installed
+  /// agent can replace the factory fallback once availability is known.
+  public func preferredAgent(
+    enabled: [String],
+    globalLast: String?,
+    globalDefault: String?,
+    rememberLast: Bool = true,
+    available: Set<String>? = nil,
+    globalDefaultIsExplicit: Bool = true
+  ) -> String? {
+    var explicit: [String?] = [defaultAgent]
+    if rememberLast {
+      explicit += [lastAgent, globalLast]
+    }
+    if globalDefaultIsExplicit { explicit.append(globalDefault) }
+    for candidate in explicit.compactMap({ $0 }) where enabled.contains(candidate) {
       return candidate
     }
-    return enabled.first
+    let fallback = globalDefault.flatMap { enabled.contains($0) ? $0 : nil }
+    if let available {
+      if let fallback, available.contains(fallback) { return fallback }
+      if let firstReady = enabled.first(where: { available.contains($0) }) { return firstReady }
+    }
+    return fallback ?? enabled.first
   }
 }

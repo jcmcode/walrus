@@ -6,7 +6,7 @@ struct NewThreadSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State var project: Project
-  @State private var agent = ""
+  @State private var selectedAgent: String?
   @State private var newWorktree = false
   @State private var branch = ""
   @State private var existingBranches: [String] = []
@@ -18,6 +18,11 @@ struct NewThreadSheet: View {
   @FocusState private var messageFocused: Bool
 
   private var enabledAgents: [AgentSpec] { model.config.agents.filter(\.enabled) }
+
+  private var agent: String {
+    if let selectedAgent, enabledAgents.contains(where: { $0.id == selectedAgent }) { return selectedAgent }
+    return model.preferredAgent(for: project)
+  }
 
   private var trimmedBranch: String { branch.trimmingCharacters(in: .whitespaces) }
 
@@ -67,7 +72,7 @@ struct NewThreadSheet: View {
             ForEach(enabledAgents) { spec in
               let active = agent == spec.id
               let tint = Theme.agentColor(spec.id)
-              Button { agent = spec.id } label: {
+              Button { selectedAgent = spec.id } label: {
                 HStack(spacing: 7) {
                   AgentLogo(agent: spec.id, size: 13)
                     .opacity(active ? 1 : 0.55)
@@ -268,12 +273,11 @@ struct NewThreadSheet: View {
     .disabled(working)
     .interactiveDismissDisabled(working)
     .onAppear {
-      agent = model.preferredAgent(for: project)
       messageFocused = true
       loadBranches()
     }
-    .onChange(of: project) { _, p in
-      agent = model.preferredAgent(for: p)
+    .onChange(of: project.id) {
+      selectedAgent = nil
       loadBranches()
     }
   }

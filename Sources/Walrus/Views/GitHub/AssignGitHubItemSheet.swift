@@ -7,7 +7,7 @@ struct AssignGitHubItemSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   let request: GitHubAssignRequest
-  @State private var agent = ""
+  @State private var selectedAgent: String?
   @State private var newWorktree = true
   @State private var branch = ""
   @State private var message = ""
@@ -16,6 +16,12 @@ struct AssignGitHubItemSheet: View {
 
   private var item: GitHubItem { request.item }
   private var project: Project { request.project }
+  private var agent: String {
+    if let preferred = selectedAgent ?? request.agent, model.config.agent(preferred)?.enabled == true {
+      return preferred
+    }
+    return model.preferredAgent(for: project)
+  }
 
   private var canCreate: Bool {
     !working && !agent.isEmpty
@@ -36,7 +42,7 @@ struct AssignGitHubItemSheet: View {
         }
       }
       Section {
-        Picker("Agent", selection: $agent) {
+        Picker("Agent", selection: Binding(get: { agent }, set: { selectedAgent = $0 })) {
           ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag($0.id) }
         }
         .pickerStyle(.segmented)
@@ -86,12 +92,6 @@ struct AssignGitHubItemSheet: View {
       }
     }
     .onAppear {
-      let enabled = model.config.agents.filter(\.enabled).map(\.id)
-      if let a = request.agent, enabled.contains(a) {
-        agent = a
-      } else {
-        agent = model.preferredAgent(for: project)
-      }
       branch = GitHubAssign.branchName(for: item)
       if branch.isEmpty, item.kind == .pullRequest { branch = item.headBranch ?? "" }
       message = GitHubAssign.prompt(for: item)

@@ -12,7 +12,14 @@ func sessionHostTests(_ t: T) throws {
     let bridge = "/tmp/walrus-host-test-\(UUID()).sock"
     let pidfile = rig.dir.appendingPathComponent("parent.pid").path
     let childPID = rig.dir.appendingPathComponent("child.pid").path
-    let parentSpec = AgentSpec(id: "parent", name: "Parent", command: [rig.python, rig.script.path, pidfile])
+    let node = rig.dir.appendingPathComponent("node")
+    func setNodeVersion(_ version: String) throws {
+      try "#!/bin/sh\nprintf '%s\\n' \(version)\n".write(to: node, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
+    }
+    try setNodeVersion("v20.0.0")
+    let parentSpec = AgentSpec(id: "parent", name: "Parent", command: [rig.python, rig.script.path, pidfile],
+      env: ["PATH": rig.dir.path], npmPackage: "fake-acp")
     let childSpec = AgentSpec(id: "child", name: "Child", command: [rig.python, rig.script.path, childPID, "--gate-session"])
     let project = Project(name: "Test", path: rig.dir.path)
     let thread = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
@@ -45,6 +52,11 @@ func sessionHostTests(_ t: T) throws {
 
     let first = try open()
     let original = first.sessionForDelivery!(thread)!
+    original.connect()
+    t.expect(rig.wait { original.status == .error }, "the host rejects an old Node for an installed adapter")
+    t.expect(original.lastError?.contains("v20.0.0") == true)
+    t.expect(!FileManager.default.fileExists(atPath: pidfile))
+    try setNodeVersion("v22.0.0")  // The installed adapter can run without npm on this PATH.
     original.send("perm2")
     original.send("count")
     t.expect(rig.wait { original.permission != nil }, "permission appears before update")

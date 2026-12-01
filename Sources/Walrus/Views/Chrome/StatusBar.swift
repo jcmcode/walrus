@@ -167,17 +167,25 @@ struct StatusBar: View {
       }
 
       Menu {
+        Button {
+          update { $0.configuredDefaultAgent = nil }
+        } label: {
+          if cfg.configuredDefaultAgent == nil { Label("Automatic", systemImage: "checkmark") }
+          else { Text("Automatic") }
+        }
         ForEach(cfg.agents.filter(\.enabled)) { a in
           Button {
             update { $0.defaultAgent = a.id }
           } label: {
-            if a.id == cfg.defaultAgent { Label(a.name, systemImage: "checkmark") } else { Text(a.name) }
+            if a.id == cfg.configuredDefaultAgent { Label(a.name, systemImage: "checkmark") } else { Text(a.name) }
           }
         }
       } label: {
         HStack(spacing: 4) {
-          AgentLogo(agent: cfg.defaultAgent, size: 9)
-          Text(cfg.agent(cfg.defaultAgent)?.name.lowercased() ?? cfg.defaultAgent)
+          if let explicit = cfg.configuredDefaultAgent {
+            AgentLogo(agent: explicit, size: 9)
+          }
+          Text(cfg.configuredDefaultAgent.map { cfg.agent($0)?.name.lowercased() ?? $0 } ?? "automatic")
             .font(Theme.mono(10.5))
             .foregroundStyle(Theme.textDim)
         }

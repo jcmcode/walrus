@@ -156,7 +156,7 @@ extension AppModel {
       // Everything rambled so far, so a restarted planner starts with the full picture.
       let all = d.entries.map(\.text).joined(separator: "\n\n")
       let agents = rambleAgentOffers
-      let defaultAgent = config.agent(config.defaultAgent)?.enabled == true ? config.defaultAgent : spec.id
+      let defaultAgent = preferredAgent(for: project)
       let (name, path) = (project.name, project.path)
       let plannerID = t.id
       ramblePreparing.insert(id)
@@ -229,8 +229,10 @@ extension AppModel {
     }
     rambleNotices[id] = nil
     let agents = config.agents.filter(\.enabled).map(\.id)
+    let defaultAgent = projects.first { $0.id == d.projectID }.map { preferredAgent(for: $0) }
+      ?? config.defaultAgent
     updateRamble(id) {
-      RamblePlanner.apply(proposal, to: &$0, agents: agents, defaultAgent: config.defaultAgent)
+      RamblePlanner.apply(proposal, to: &$0, agents: agents, defaultAgent: defaultAgent)
       $0.pendingRevision = false
     }
     if let pid = d.plannerThreadID, let title = ramble(id)?.title {

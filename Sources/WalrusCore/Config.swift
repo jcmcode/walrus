@@ -83,7 +83,23 @@ public enum SubagentWorktreePolicy: String, Codable, Hashable, Sendable, CaseIte
 
 public struct WalrusConfig: Codable, Hashable, Sendable {
   public var agents: [AgentSpec]
-  public var defaultAgent: String
+  public var defaultAgent: String {
+    didSet { hasExplicitDefaultAgent = true }
+  }
+  /// Distinguishes the factory fallback from a saved choice, even when both name Claude.
+  public private(set) var hasExplicitDefaultAgent: Bool
+  public var configuredDefaultAgent: String? {
+    get { hasExplicitDefaultAgent ? defaultAgent : nil }
+    set {
+      defaultAgent = newValue ?? Self.factoryDefaultAgent
+      hasExplicitDefaultAgent = newValue != nil
+    }
+  }
+  private static let factoryDefaultAgent = "claude"
+  /// When true, new threads preselect the last agent used (per project, then globally) before
+  /// falling back to `defaultAgent`. When false, new threads always start on `defaultAgent`
+  /// (unless a project sets its own default).
+  public var rememberLastAgent: Bool = true
   /// "sibling" → <repo>.worktrees/<branch>; otherwise an absolute directory.
   public var worktreeRoot: String
   public var notifications: Bool
@@ -133,7 +149,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var planner: PlannerSettings = PlannerSettings()
 
   public init(
-    agents: [AgentSpec] = AgentSpec.defaults, defaultAgent: String = "claude",
+    agents: [AgentSpec] = AgentSpec.defaults, defaultAgent: String? = nil,
+    rememberLastAgent: Bool = true,
     worktreeRoot: String = "sibling", notifications: Bool = true, chatFontSize: Double = 13,
     usageRefresh: Double = 60, accentHex: String = "#7C9CFF", appearance: String = "dark",
     monoFont: String = "", compact: Bool = false, githubPolling: Bool = true,
@@ -155,7 +172,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     self.monoFont = monoFont
     self.compact = compact
     self.agents = agents
-    self.defaultAgent = defaultAgent
+    self.defaultAgent = defaultAgent ?? Self.factoryDefaultAgent
+    self.hasExplicitDefaultAgent = defaultAgent != nil
+    self.rememberLastAgent = rememberLastAgent
     self.worktreeRoot = worktreeRoot
     self.notifications = notifications
     self.chatFontSize = chatFontSize
@@ -167,7 +186,13 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     let d = WalrusConfig()
     agents = try c.decodeIfPresent([AgentSpec].self, forKey: .agents) ?? d.agents
-    defaultAgent = try c.decodeIfPresent(String.self, forKey: .defaultAgent) ?? d.defaultAgent
+    let savedDefault = try c.decodeIfPresent(String.self, forKey: .defaultAgent)
+    defaultAgent = savedDefault ?? d.defaultAgent
+    // Older configs always saved a default. Preserve it where its origin is ambiguous.
+    let savedExplicit = try c.decodeIfPresent(Bool.self, forKey: .hasExplicitDefaultAgent)
+    hasExplicitDefaultAgent = savedDefault != nil && (savedExplicit ?? true)
+    rememberLastAgent =
+      try c.decodeIfPresent(Bool.self, forKey: .rememberLastAgent) ?? d.rememberLastAgent
     worktreeRoot = try c.decodeIfPresent(String.self, forKey: .worktreeRoot) ?? d.worktreeRoot
     notifications = try c.decodeIfPresent(Bool.self, forKey: .notifications) ?? d.notifications
     notifySound = try c.decodeIfPresent(Bool.self, forKey: .notifySound) ?? d.notifySound

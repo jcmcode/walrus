@@ -66,9 +66,11 @@ struct SubagentsSettings: View {
                   .foregroundStyle(spec.enabled ? .primary : .secondary)
                 readinessPill(spec: spec, info: info)
               }
-              Text(transportCaption(info: info))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+              if spec.enabled, let info {
+                Text(info.transportCaption)
+                  .font(.caption2)
+                  .foregroundStyle(.secondary)
+              }
             }
             Spacer()
             Toggle("", isOn: $spec.canInvokeSubagents)
@@ -167,11 +169,7 @@ struct SubagentsSettings: View {
     if !spec.enabled {
       pill("Disabled", color: .secondary)
     } else if let info {
-      if info.acpReady || info.tuiInstalled {
-        pill("Ready", color: .green)
-      } else {
-        pill("Not found", color: .orange)
-      }
+      pill(info.chatStatus, color: info.acpReady ? .green : .orange)
     }
   }
 
@@ -183,22 +181,13 @@ struct SubagentsSettings: View {
       .background(color.opacity(0.14), in: Capsule())
   }
 
-  private func transportCaption(info: SubagentCoordinator.AgentReadiness?) -> String {
-    guard let info else { return "Checking…" }
-    if info.tuiMCPSupported {
-      return info.tuiInstalled
-        ? "Auto-injected in Chat (ACP) & Terminal UI"
-        : "Auto-injected in Chat (ACP); TUI CLI not on PATH"
-    }
-    return "Auto-injected in Chat (ACP)"
-  }
-
   private func refreshDiagnostics() async {
     let agents = model.config.agents
     let probed = await Task.detached(priority: .utility) {
       SubagentCoordinator.probeReadiness(for: agents)
     }.value
-    readiness = Dictionary(uniqueKeysWithValues: probed.map { ($0.id, $0) })
+    guard !Task.isCancelled else { return }
+    readiness = Dictionary(probed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   }
 
   private func applyNow() {
@@ -347,13 +336,11 @@ struct SubagentSetupSheet: View {
                         .foregroundStyle(spec.enabled ? Theme.text : Theme.textMuted)
                       statusBadge(spec: spec, info: info)
                     }
-                    Text(
-                      info?.tuiMCPSupported == true
-                        ? "Chat (ACP) + Terminal UI MCP & skill"
-                        : "Chat (ACP) MCP"
-                    )
-                    .font(Theme.mono(10))
-                    .foregroundStyle(Theme.textFaint)
+                    if spec.enabled, let info {
+                      Text(info.transportCaption)
+                        .font(Theme.mono(10))
+                        .foregroundStyle(Theme.textFaint)
+                    }
                   }
                   Spacer()
                   Toggle("", isOn: $draftAgents[idx].canInvokeSubagents)
@@ -510,11 +497,7 @@ struct SubagentSetupSheet: View {
     if !spec.enabled {
       badge("Disabled", color: Theme.textMuted)
     } else if let info {
-      if info.acpReady || info.tuiInstalled {
-        badge("Installed", color: Theme.green)
-      } else {
-        badge("Not found", color: Theme.amber)
-      }
+      badge(info.chatStatus, color: info.acpReady ? Theme.green : Theme.amber)
     } else {
       badge("Checking…", color: Theme.textFaint)
     }
@@ -541,7 +524,8 @@ struct SubagentSetupSheet: View {
     let probed = await Task.detached(priority: .utility) {
       SubagentCoordinator.probeReadiness(for: agents)
     }.value
-    readiness = Dictionary(uniqueKeysWithValues: probed.map { ($0.id, $0) })
+    guard !Task.isCancelled else { return }
+    readiness = Dictionary(probed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   }
 
   private func applyAndClose() {
@@ -559,5 +543,20 @@ struct SubagentSetupSheet: View {
     model.config.subagentsSetupComplete = true
     model.applySubagentConfigToSessions()
     dismiss()
+  }
+}
+
+private extension SubagentCoordinator.AgentReadiness {
+  var chatStatus: String {
+    if acpReady { return acpInstalled ? "Ready" : "Install on first use" }
+    if !nodeReady { return "Needs Node \(AdapterInstaller.minimumNodeMajor)+" }
+    return usesNpmAdapter ? "Needs npm" : "Not found"
+  }
+
+  var transportCaption: String {
+    let chat = acpReady ? "Chat (ACP) MCP" : "Chat (ACP) unavailable"
+    guard tuiMCPSupported else { return chat }
+    let terminal = tuiInstalled ? "Terminal UI MCP & skill" : "Terminal UI CLI not found"
+    return "\(chat) · \(terminal)"
   }
 }

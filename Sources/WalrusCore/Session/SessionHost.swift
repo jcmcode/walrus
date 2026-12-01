@@ -51,6 +51,7 @@ final class SessionHost: SubagentHost {
   private var owner: pid_t
   private var handingOff = false
   private var installRequested = false
+  private var hasConfigured = false
   private(set) var finished = false
 
   init(_ boot: SessionHostBootstrap, owner: pid_t) throws {
@@ -231,8 +232,12 @@ final class SessionHost: SubagentHost {
       }
     case "host/config":
       let previous = config
-      config = try p["config"].required(WalrusConfig.self)
+      let next = try p["config"].required(WalrusConfig.self)
       let list = try p["projects"].required([Project].self)
+      config = next
+      // Hosted sessions and prewarm share the same installer queue and in-flight map.
+      AdapterInstaller.prewarm(next.agents, replacing: hasConfigured ? previous.agents : [])
+      hasConfigured = true
       projects = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
       for spec in config.agents where previous.agent(spec.id) != spec { coordinator.forgetOptions(agent: spec.id) }
       for s in sessions.values { configure(s) }
