@@ -1,0 +1,190 @@
+import Foundation
+
+/// "Project spaces": one workspace layout per project. Only the active project's layout is
+/// on screen; the others keep their arrangement (and their sessions keep running) until the
+/// user switches back. Invariant: a project's layout only holds threads of that project
+/// (plus non-thread panes such as terminals and notes that belong to it).
+public struct ProjectSpaces: Equatable, Sendable {
+  public private(set) var active: UUID?
+  public private(set) var layouts: [UUID: WorkspaceLayout]
+
+  public init(active: UUID? = nil, layouts: [UUID: WorkspaceLayout] = [:]) {
+    self.active = active
+    self.layouts = layouts
+  }
+
+  /// The active project's layout (empty when no project is active).
+  public var current: WorkspaceLayout {
+    get { active.flatMap { layouts[$0] } ?? WorkspaceLayout() }
+    set { if let active { layouts[active] = newValue } }
+  }
+
+  public func layout(for project: UUID) -> WorkspaceLayout { layouts[project] ?? WorkspaceLayout() }
+
+  /// Every thread shown in any project's layout, background projects included.
+  public var allThreadIDs: Set<UUID> { Set(layouts.values.flatMap(\.threadIDs)) }
+
+  /// Make `project` active. An empty layout opens `fallback` (e.g. its most recent thread).
+  public mutating func activate(_ project: UUID, fallback: UUID? = nil) {
+    active = project
+    if layouts[project]?.root == nil, let fallback {
+      layouts[project, default: WorkspaceLayout()].open(fallback)
+    }
+  }
+
+  /// Open `thread` in its own project's space, switching to that project first.
+  public mutating func open(_ thread: UUID, in project: UUID) {
+    active = project
+    layouts[project, default: WorkspaceLayout()].open(thread)
+  }
+
+  /// Split or swap within the active project. A thread of another project is refused.
+  @discardableResult
+  public mutating func place(
+    _ thread: UUID, of project: UUID, beside target: UUID, edge: PaneEdge?
+  ) -> Bool {
+    guard let active, project == active, var layout = layouts[active] else { return false }
+    guard layout.place(thread, beside: target, edge: edge) else { return false }
+    layouts[active] = layout
+    return true
+  }
+
+  /// Drop a thread from whichever layout shows it.
+  public mutating func remove(thread: UUID) {
+    for (pid, var layout) in layouts where layout.threadIDs.contains(thread) {
+      layout.remove(thread)
+      layouts[pid] = layout.root == nil ? nil : layout
+    }
+  }
+
+  /// Forget a removed project's layout. When it was active, its neighbor in `order` (the
+  /// project list before removal) becomes active: the next one, else the previous one.
+  public mutating func removeProject(_ id: UUID, order: [UUID]) {
+    layouts[id] = nil
+    guard active == id else { return }
+    if let i = order.firstIndex(of: id) {
+      let rest = order.filter { $0 != id }
+      active = rest.isEmpty ? nil : rest[min(i, rest.count - 1)]
+    } else {
+      active = order.first { $0 != id }
+    }
+  }
+
+  /// The project `offset` steps from `current` in `order`, wrapping around.
+  public static func cycle(from current: UUID?, order: [UUID], by offset: Int) -> UUID? {
+    guard !order.isEmpty else { return nil }
+    guard let current, let i = order.firstIndex(of: current) else {
+      return offset >= 0 ? order.first : order.last
+    }
+    let n = order.count
+    return order[((i + offset) % n + n) % n]
+  }
+
+  // MARK: Persistence
+
+  /// Rebuild the spaces from saved state, migrating the single pre-spaces `workspace`:
+  /// its panes are split by their thread's project (arrangement and sizes survive) and the
+  /// project of its active pane becomes active. Every layout is then repaired so it only
+  /// holds live threads of its own project; empty projects open their most recent thread.
+  /// `extra` lists other panes (terminals, notes) each project may keep, by project id.
+  public static func restore(from state: AppState, extra: [UUID: Set<UUID>] = [:]) -> ProjectSpaces {
+    let eligible = state.threads.filter { !$0.archived && !$0.isSubagent }
+    let projectOf = Dictionary(eligible.map { ($0.id, $0.projectID) }, uniquingKeysWith: { a, _ in a })
+    let projectIDs = state.projects.map(\.id)
+    var saved: [UUID: WorkspaceLayout] = [:]
+    var active = state.activeProject
+    if let spaces = state.workspaces {
+      for (key, layout) in spaces { if let id = UUID(uuidString: key) { saved[id] = layout } }
+    } else if let legacy = state.workspace {
+      for pid in projectIDs { saved[pid] = legacy.filtered { projectOf[$0] == pid } }
+      if active == nil, let a = legacy.active { active = projectOf[a] }
+    }
+    var spaces = ProjectSpaces()
+    for pid in projectIDs {
+      let mine = eligible.filter { $0.projectID == pid }
+      var layout = saved[pid] ?? WorkspaceLayout()
+      layout.restore(available: Set(mine.map(\.id)).union(extra[pid] ?? []), fallback: mine.max { $0.updated < $1.updated }?.id)
+      if layout.root != nil { spaces.layouts[pid] = layout }
+    }
+    if let a = active, projectIDs.contains(a) {
+      spaces.active = a
+    } else {
+      spaces.active = eligible.max { $0.updated < $1.updated }?.projectID ?? projectIDs.first
+    }
+    return spaces
+  }
+
+  /// Write the spaces into `state`. The active layout also goes to the legacy `workspace`
+  /// key so an older build still opens something sensible.
+  public func save(into state: inout AppState) {
+    state.workspaces = Dictionary(uniqueKeysWithValues: layouts.map { ($0.key.uuidString, $0.value) })
+    state.activeProject = active
+    state.workspace = current.root == nil ? nil : current
+  }
+}
+
+/// Live per-project activity for the project switcher.
+public struct ProjectActivity: Equatable, Sendable {
+  public var running = 0
+  public var needsInput = 0
+  public var unread = 0
+
+  public init(running: Int = 0, needsInput: Int = 0, unread: Int = 0) {
+    self.running = running
+    self.needsInput = needsInput
+    self.unread = unread
+  }
+
+  public var isQuiet: Bool { running == 0 && needsInput == 0 && unread == 0 }
+
+  /// Group thread activity and unread thread notifications by project. `state` reports a
+  /// thread's live session (nil when it has none).
+  public static func summarize(
+    threads: [ThreadInfo], state: (UUID) -> (busy: Bool, status: ThreadStatus)?,
+    notifications: NotificationFeed
+  ) -> [UUID: ProjectActivity] {
+    var out: [UUID: ProjectActivity] = [:]
+    var projectOf: [UUID: UUID] = [:]
+    for t in threads {
+      projectOf[t.id] = t.projectID
+      guard !t.archived, let s = state(t.id) else { continue }
+      if s.busy { out[t.projectID, default: ProjectActivity()].running += 1 }
+      if s.status == .needsInput { out[t.projectID, default: ProjectActivity()].needsInput += 1 }
+    }
+    for n in notifications.items where !n.read {
+      if let tid = n.threadID, let pid = projectOf[tid] { out[pid, default: ProjectActivity()].unread += 1 }
+    }
+    return out.filter { !$0.value.isQuiet }
+  }
+}
+
+/// A small palette of project accents, auto-assigned and editable per project.
+public enum ProjectColors {
+  public static let keys = ["blue", "green", "amber", "purple", "pink", "teal", "orange", "red"]
+
+  /// The project's accent: its chosen key, else one derived from its id (stable).
+  public static func key(for project: Project) -> String {
+    if let c = project.color, keys.contains(c) { return c }
+    let sum = withUnsafeBytes(of: project.id.uuid) { $0.reduce(0) { $0 + Int($1) } }
+    return keys[sum % keys.count]
+  }
+
+  /// The least-used accent among `projects` (palette order breaks ties).
+  public static func next(for projects: [Project]) -> String {
+    var used: [String: Int] = [:]
+    for p in projects { used[key(for: p), default: 0] += 1 }
+    return keys.min { (used[$0] ?? 0) < (used[$1] ?? 0) } ?? keys[0]
+  }
+}
+
+extension Project {
+  /// Agent a new thread here starts with: the project's default, else the agent last used
+  /// here, else the global last-used / default agent, else any enabled agent.
+  public func preferredAgent(enabled: [String], globalLast: String?, globalDefault: String?) -> String? {
+    for candidate in [defaultAgent, lastAgent, globalLast, globalDefault].compactMap({ $0 })
+    where enabled.contains(candidate) {
+      return candidate
+    }
+    return enabled.first
+  }
+}

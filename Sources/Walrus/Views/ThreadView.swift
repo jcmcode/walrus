@@ -1,0 +1,228 @@
+import AppKit
+import GhosttyTerminal
+import SwiftUI
+import WalrusCore
+
+/// A thread: transcript + composer — or, in Terminal UI mode, the agent's own TUI — plus the
+/// optional multi-tab terminal drawer. Inspector (Diff / Files) lives beside the workspace.
+struct ThreadView: View {
+  @Environment(AppModel.self) private var model
+  @Bindable var session: ThreadSession
+  var paneHeight: CGFloat = .infinity
+  /// The drawer stays mounted (just collapsed) once opened, so ⌘J is instant.
+  @State private var terminalMounted = false
+  @AppStorage("terminalDrawerHeight") private var drawerHeight: Double = 260
+
+  var body: some View {
+    let thread = session.thread
+    let unavailable = model.unavailableAgentMessage(for: thread)
+    let terminalOpen = model.terminalThreads.contains(thread.id)
+    let showTUI = OpenInTerminal.isTerminalUI(session) && !thread.archived && unavailable == nil
+    VStack(spacing: 0) {
+      if showTUI {
+        AgentTUIView(session: session)
+      } else {
+        TranscriptView(session: session)
+          // Inset (not overlay) so the first message starts below the switch; scrolled
+          // content slides under it.
+          .safeAreaInset(edge: .top, spacing: 0) {
+            HStack {
+              Spacer()
+              ThreadModeSwitch(session: session)
+            }
+            .padding(.top, 7).padding(.bottom, 3).padding(.trailing, 10)
+            .background(
+              LinearGradient(
+                colors: [Theme.bg, Theme.bg, Theme.bg.opacity(0)], startPoint: .top, endPoint: .bottom))
+          }
+        if thread.archived {
+          ArchivedBanner(thread: thread)
+        } else if let msg = unavailable {
+          AgentUnavailableBanner(message: msg)
+        }
+        SubagentStrip(session: session)
+        ComposerView(session: session)
+          .disabled(thread.archived || unavailable != nil || session.handedOff)
+      }
+      if terminalMounted {
+        TerminalDrawer(
+          thread: thread, open: terminalOpen, height: $drawerHeight,
+          maximumHeight: min(900, max(120, paneHeight * (showTUI ? 0.4 : 0.5))))
+      }
+    }
+    .frame(minWidth: WorkspaceGeometry.minimumPane.width)
+    .background(Theme.bg)
+    .onAppear {
+      if terminalOpen { terminalMounted = true }
+      // Connect so the pickers populate; idle sessions are reaped by AppModel.
+      if Snapshots.requested == nil && !thread.archived && unavailable == nil && !session.handedOff { session.connect() }
+    }
+    .onChange(of: thread.archived) { _, isArchived in
+      if Snapshots.requested == nil && !isArchived && unavailable == nil && !session.handedOff { session.connect() }
+    }
+    .onChange(of: unavailable == nil) { _, available in
+      if Snapshots.requested == nil && available && !thread.archived && !session.handedOff { session.connect() }  // agent enabled in Settings
+    }
+    .onChange(of: terminalOpen) { _, open in
+      // Hiding the drawer drops its terminal's focus (TerminalPane `visible`).
+      if open { terminalMounted = true }
+    }
+  }
+}
+
+/// Right-side inspector switching cleanly between Git Changes (Diff) and Files browser/editor.
+/// Header: flat underline tabs in a 30pt strip, matching the window chrome.
+struct InspectorPanel: View {
+  let cwd: String
+  let threadID: UUID
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 0) {
+        ForEach(AppModel.InspectorTab.allCases, id: \.self) { tab in
+          InspectorTabButton(tab: tab, active: model.inspectorTab == tab) {
+            model.inspectorTab = tab
+          }
+        }
+        Spacer()
+        ChromeIconButton(symbol: "xmark", help: "Close inspector", size: 22, iconSize: 10) {
+          model.showDiff = false
+        }
+        .padding(.trailing, 6)
+      }
+      .frame(height: 30)
+      .background(Theme.chrome)
+
+      Hairline()
+
+      switch model.inspectorTab {
+      case .diff:
+        DiffPanel(cwd: cwd, threadID: threadID)
+      case .files:
+        FilesPanel(cwd: cwd, threadID: threadID)
+      }
+    }
+    .background(Theme.sidebar)
+  }
+}
+
+private struct InspectorTabButton: View {
+  let tab: AppModel.InspectorTab
+  let active: Bool
+  let action: () -> Void
+  @State private var hover = false
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        Image(systemName: tab.symbol)
+          .font(.system(size: 10.5))
+          .foregroundStyle(active ? Theme.accent : Theme.textMuted)
+        Text(tab.title)
+          .font(Theme.ui(11.5, .medium))
+          .foregroundStyle(active ? Theme.text : (hover ? Theme.textDim : Theme.textMuted))
+      }
+      .padding(.horizontal, 12)
+      .frame(maxHeight: .infinity)
+      .overlay(alignment: .bottom) {
+        Rectangle().fill(active ? Theme.accent : .clear).frame(height: 1.5)
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+  }
+}
+
+/// Bottom terminal drawer with a drag handle and multi-tab TerminalTabs. Collapsed by zero height.
+private struct TerminalDrawer: View {
+  let thread: ThreadInfo
+  let open: Bool
+  @Binding var height: Double
+  let maximumHeight: CGFloat
+  @State private var dragStart: Double?
+
+  var body: some View {
+    VStack(spacing: 0) {
+      ZStack {
+        Theme.sidebar
+        Hairline()
+        Capsule()
+          .fill(Theme.borderStrong)
+          .frame(width: 32, height: 3)
+      }
+      .frame(height: 7)
+      .contentShape(Rectangle())
+      .onHover { inside in
+        if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+      }
+      .gesture(
+        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+          .onChanged { v in
+            let start = dragStart ?? min(height, maximumHeight)
+            dragStart = start
+            height = min(max(start - v.translation.height, 120), maximumHeight)
+          }
+          .onEnded { _ in dragStart = nil }
+      )
+      TerminalTabs(thread: thread, visible: open)
+        .frame(height: min(height, maximumHeight))
+    }
+    .frame(height: open ? nil : 0, alignment: .top)
+    .opacity(open ? 1 : 0)
+    .clipped()
+    .allowsHitTesting(open)
+    .accessibilityHidden(!open)
+  }
+}
+
+private struct ArchivedBanner: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "archivebox").foregroundStyle(Theme.textMuted)
+      Text("This thread is archived").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      Spacer()
+      Button("Restore") { model.unarchiveThread(thread) }
+        .font(Theme.ui(11.5, .medium))
+        .foregroundStyle(Theme.onAccent)
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
+        .buttonStyle(.plain)
+    }
+    .slimBanner(border: Theme.borderStrong)
+  }
+}
+
+private struct AgentUnavailableBanner: View {
+  let message: String
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber)
+      Text(message).font(Theme.ui(12)).foregroundStyle(Theme.text)
+      Spacer()
+      SettingsLink {
+        Text("Settings…")
+          .font(Theme.ui(11.5, .medium))
+          .foregroundStyle(Theme.accent)
+      }
+      .buttonStyle(.plain)
+    }
+    .slimBanner(border: Theme.amber.opacity(0.35))
+  }
+}
+
+extension View {
+  fileprivate func slimBanner(border: Color = Theme.border) -> some View {
+    padding(.horizontal, 12).padding(.vertical, 8)
+      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+      .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(border, lineWidth: 1))
+      .padding(.horizontal, 26).padding(.top, 4)
+      .frame(maxWidth: 832)
+      .frame(maxWidth: .infinity)
+  }
+}
+

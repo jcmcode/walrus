@@ -1,0 +1,219 @@
+import Foundation
+
+/// How to launch an agent. `command[0]` may contain `$ADAPTERS` (the managed
+/// adapter install dir) and `~`.
+public struct AgentSpec: Codable, Hashable, Sendable, Identifiable {
+  public var id: String  // stable key, e.g. "claude"
+  public var name: String  // display name
+  public var command: [String]  // ACP stdio server command
+  public var env: [String: String]
+  /// Command to continue the same conversation in the agent's own TUI.
+  /// `{id}` = ACP session id.
+  public var resumeCommand: String?
+  /// Command for a fresh TUI session (used when there's no session id yet).
+  public var tuiCommand: String?
+  /// npm package to auto-install into the adapters dir, e.g. "pkg@1.2.3".
+  public var npmPackage: String?
+  public var enabled: Bool
+  /// Attach Walrus's cross-agent MCP bridge + skill to this agent's Chat & Terminal UI sessions.
+  public var canInvokeSubagents: Bool
+  /// Allow other Walrus agents to launch this agent as a cross-agent subagent.
+  public var allowAsSubagent: Bool
+
+  public init(
+    id: String, name: String, command: [String], env: [String: String] = [:],
+    resumeCommand: String? = nil, tuiCommand: String? = nil, npmPackage: String? = nil,
+    enabled: Bool = true, canInvokeSubagents: Bool = true, allowAsSubagent: Bool = true
+  ) {
+    self.id = id
+    self.name = name
+    self.command = command
+    self.env = env
+    self.resumeCommand = resumeCommand
+    self.tuiCommand = tuiCommand
+    self.npmPackage = npmPackage
+    self.enabled = enabled
+    self.canInvokeSubagents = canInvokeSubagents
+    self.allowAsSubagent = allowAsSubagent
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(String.self, forKey: .id)
+    name = try c.decode(String.self, forKey: .name)
+    command = try c.decode([String].self, forKey: .command)
+    env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
+    resumeCommand = try c.decodeIfPresent(String.self, forKey: .resumeCommand)
+    tuiCommand = try c.decodeIfPresent(String.self, forKey: .tuiCommand)
+    npmPackage = try c.decodeIfPresent(String.self, forKey: .npmPackage)
+    enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    canInvokeSubagents = try c.decodeIfPresent(Bool.self, forKey: .canInvokeSubagents) ?? true
+    allowAsSubagent = try c.decodeIfPresent(Bool.self, forKey: .allowAsSubagent) ?? true
+  }
+
+  public static let defaults: [AgentSpec] = [
+    AgentSpec(
+      id: "claude", name: "Claude",
+      command: ["$ADAPTERS/node_modules/.bin/claude-agent-acp"],
+      resumeCommand: "claude --resume {id}", tuiCommand: "claude",
+      npmPackage: "@agentclientprotocol/claude-agent-acp@0.113.0"),
+    AgentSpec(
+      id: "codex", name: "Codex",
+      command: ["$ADAPTERS/node_modules/.bin/codex-acp"],
+      resumeCommand: "codex resume {id}", tuiCommand: "codex",
+      npmPackage: "@agentclientprotocol/codex-acp@2.12.1"),
+    AgentSpec(
+      id: "agy", name: "Antigravity",
+      command: ["agy", "acp"],
+      resumeCommand: "agy --conversation {id}", tuiCommand: "agy"),
+  ]
+}
+
+public struct WalrusConfig: Codable, Hashable, Sendable {
+  public var agents: [AgentSpec]
+  public var defaultAgent: String
+  /// "sibling" → <repo>.worktrees/<branch>; otherwise an absolute directory.
+  public var worktreeRoot: String
+  public var notifications: Bool
+  /// Play a sound with system notifications.
+  public var notifySound: Bool = true
+  /// Notify on GitHub PR CI / review changes.
+  public var notifyGitHub: Bool = true
+  /// Notify when a usage window gets close to its limit.
+  public var notifyUsage: Bool = true
+  public var chatFontSize: Double
+  /// Seconds between usage refreshes.
+  public var usageRefresh: Double
+  /// Appearance: accent color (hex), "dark" | "system" mode, monospace font family
+  /// (empty → the font-family from the user's Ghostty config if present, else SF Mono), UI density.
+  public var accentHex: String
+  public var appearance: String
+  public var monoFont: String
+  public var compact: Bool
+  /// Embedded terminals: false → colors and font follow the Walrus theme (no Ghostty
+  /// install needed); true → use the user's own Ghostty config instead.
+  public var terminalUsesGhosttyConfig: Bool = false
+  /// Embedded terminal font size in points (Walrus-themed terminals).
+  public var terminalFontSize: Double = 13
+  /// Poll GitHub (via `gh`) for each project's open issues and PRs.
+  public var githubPolling: Bool
+  /// Seconds between GitHub polls.
+  public var githubPollInterval: Double
+  /// Expose Walrus's cross-agent subagent MCP bridge to every ACP session.
+  public var subagentsEnabled: Bool = true
+  /// Auto-approve permission prompts inside spawned cross-agent subagents.
+  public var subagentAutoApprove: Bool = true
+  /// Maximum nesting depth for recursive cross-agent subagents (1 = no sub-subagents).
+  public var subagentMaxDepth: Int = 3
+  /// True once the user has gone through (or dismissed) the in-app cross-agent subagent setup flow.
+  public var subagentsSetupComplete: Bool = false
+
+  public init(
+    agents: [AgentSpec] = AgentSpec.defaults, defaultAgent: String = "claude",
+    worktreeRoot: String = "sibling", notifications: Bool = true, chatFontSize: Double = 13,
+    usageRefresh: Double = 60, accentHex: String = "#7C9CFF", appearance: String = "dark",
+    monoFont: String = "", compact: Bool = false, githubPolling: Bool = true,
+    githubPollInterval: Double = 120, subagentsEnabled: Bool = true,
+    subagentAutoApprove: Bool = true, subagentMaxDepth: Int = 3,
+    subagentsSetupComplete: Bool = false
+  ) {
+    self.githubPolling = githubPolling
+    self.githubPollInterval = githubPollInterval
+    self.subagentsEnabled = subagentsEnabled
+    self.subagentAutoApprove = subagentAutoApprove
+    self.subagentMaxDepth = subagentMaxDepth
+    self.subagentsSetupComplete = subagentsSetupComplete
+    self.accentHex = accentHex
+    self.appearance = appearance
+    self.monoFont = monoFont
+    self.compact = compact
+    self.agents = agents
+    self.defaultAgent = defaultAgent
+    self.worktreeRoot = worktreeRoot
+    self.notifications = notifications
+    self.chatFontSize = chatFontSize
+    self.usageRefresh = usageRefresh
+  }
+
+  // Tolerate missing keys so older/hand-written configs keep loading.
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let d = WalrusConfig()
+    agents = try c.decodeIfPresent([AgentSpec].self, forKey: .agents) ?? d.agents
+    defaultAgent = try c.decodeIfPresent(String.self, forKey: .defaultAgent) ?? d.defaultAgent
+    worktreeRoot = try c.decodeIfPresent(String.self, forKey: .worktreeRoot) ?? d.worktreeRoot
+    notifications = try c.decodeIfPresent(Bool.self, forKey: .notifications) ?? d.notifications
+    notifySound = try c.decodeIfPresent(Bool.self, forKey: .notifySound) ?? d.notifySound
+    notifyGitHub = try c.decodeIfPresent(Bool.self, forKey: .notifyGitHub) ?? d.notifyGitHub
+    notifyUsage = try c.decodeIfPresent(Bool.self, forKey: .notifyUsage) ?? d.notifyUsage
+    chatFontSize = try c.decodeIfPresent(Double.self, forKey: .chatFontSize) ?? d.chatFontSize
+    usageRefresh = try c.decodeIfPresent(Double.self, forKey: .usageRefresh) ?? d.usageRefresh
+    accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
+    appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? d.appearance
+    monoFont = try c.decodeIfPresent(String.self, forKey: .monoFont) ?? d.monoFont
+    compact = try c.decodeIfPresent(Bool.self, forKey: .compact) ?? d.compact
+    terminalUsesGhosttyConfig =
+      try c.decodeIfPresent(Bool.self, forKey: .terminalUsesGhosttyConfig)
+      ?? d.terminalUsesGhosttyConfig
+    terminalFontSize =
+      try c.decodeIfPresent(Double.self, forKey: .terminalFontSize) ?? d.terminalFontSize
+    githubPolling = try c.decodeIfPresent(Bool.self, forKey: .githubPolling) ?? d.githubPolling
+    githubPollInterval =
+      try c.decodeIfPresent(Double.self, forKey: .githubPollInterval) ?? d.githubPollInterval
+    subagentsEnabled =
+      try c.decodeIfPresent(Bool.self, forKey: .subagentsEnabled) ?? d.subagentsEnabled
+    subagentAutoApprove =
+      try c.decodeIfPresent(Bool.self, forKey: .subagentAutoApprove) ?? d.subagentAutoApprove
+    subagentMaxDepth =
+      try c.decodeIfPresent(Int.self, forKey: .subagentMaxDepth) ?? d.subagentMaxDepth
+    subagentsSetupComplete =
+      try c.decodeIfPresent(Bool.self, forKey: .subagentsSetupComplete) ?? d.subagentsSetupComplete
+  }
+
+  public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }
+
+  public static var url: URL {
+    Paths.configDir.appendingPathComponent("config.json")
+  }
+
+  public static func load() -> WalrusConfig {
+    guard let data = try? Data(contentsOf: url),
+      let cfg = try? JSONDecoder().decode(WalrusConfig.self, from: data)
+    else { return WalrusConfig() }
+    return cfg
+  }
+
+  public func save() throws {
+    try FileManager.default.createDirectory(
+      at: Paths.configDir, withIntermediateDirectories: true)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    try enc.encode(self).write(to: Self.url, options: .atomic)
+  }
+}
+
+public enum Paths {
+  public static var home: String { NSHomeDirectory() }
+
+  public static var configDir: URL {
+    URL(fileURLWithPath: home).appendingPathComponent(".config/walrus")
+  }
+
+  public static var supportDir: URL {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    return base.appendingPathComponent("walrus")
+  }
+
+  public static var adaptersDir: URL { supportDir.appendingPathComponent("adapters") }
+  public static var threadsDir: URL { supportDir.appendingPathComponent("threads") }
+  public static var stateFile: URL { supportDir.appendingPathComponent("state.json") }
+  public static var bridgeKeyFile: URL { supportDir.appendingPathComponent("bridge.key") }
+  public static var bridgeSessionsDir: URL { supportDir.appendingPathComponent("bridge-sessions") }
+  public static var defaultBridgeSocketPath: String { "/tmp/walrus-\(getuid()).sock" }
+
+  public static func expand(_ s: String) -> String {
+    var s = s.replacingOccurrences(of: "$ADAPTERS", with: adaptersDir.path)
+    if s == "~" { s = home } else if s.hasPrefix("~/") { s = home + s.dropFirst(1) }
+    return s
+  }
+}

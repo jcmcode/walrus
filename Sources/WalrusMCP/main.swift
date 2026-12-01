@@ -1,0 +1,327 @@
+import Darwin
+import Foundation
+import WalrusCore
+
+// Stdio MCP server injected into every Walrus ACP and Terminal UI session.
+// Forwards tool calls over a local Unix socket to Walrus's SubagentCoordinator.
+
+private let stdoutLock = NSLock()
+
+private func writeMessage(_ msg: RPCMessage) {
+  let data = msg.line
+  stdoutLock.lock()
+  defer { stdoutLock.unlock() }
+  data.withUnsafeBytes { raw in
+    guard let base = raw.baseAddress else { return }
+    var offset = 0
+    while offset < raw.count {
+      let n = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), raw.count - offset)
+      if n < 0 {
+        if errno == EINTR { continue }
+        return
+      }
+      if n == 0 { return }
+      offset += n
+    }
+  }
+}
+
+private func writeLog(_ s: String) {
+  let line = "[walrus-mcp] \(s)\n"
+  _ = line.withCString { Darwin.write(STDERR_FILENO, $0, strlen($0)) }
+}
+
+private func formatAgentSummary(_ meta: JSON?) -> String {
+  let agents = meta?["enabledAgents"]?.array ?? []
+  let parts: [String] = agents.compactMap { a in
+    guard let id = a["id"]?.string else { return nil }
+    let name = a["name"]?.string ?? id
+    let suffix = a["isSelf"]?.bool == true ? " (your harness)" : ""
+    return "\(id) (\(name)\(suffix))"
+  }
+  return parts.isEmpty ? "claude, codex, agy" : parts.joined(separator: ", ")
+}
+
+private func buildTools(_ meta: JSON?) -> [JSON] {
+  let agents = formatAgentSummary(meta)
+  let agentIDs: [JSON] = (meta?["enabledAgents"]?.array ?? []).compactMap { $0["id"] }
+  var agentProp: [String: JSON] = [
+    "type": "string",
+    "description": .string("Target agent ID to launch. Enabled agents: \(agents)."),
+  ]
+  if !agentIDs.isEmpty {
+    agentProp["enum"] = .array(agentIDs)
+  }
+
+  return [
+    [
+      "name": "list_agents",
+      "description": "List all enabled Walrus agents you can invoke as subagents, plus any subagents already spawned from this thread.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [:],
+      ],
+    ],
+    [
+      "name": "spawn_agent",
+      "description": .string(
+        "Spawn a full interactive subagent session on any enabled Walrus agent (\(agents)) in auto mode. "
+          + "Set wait=false to launch in the background and run multiple agents (including alongside your own native subagents) in parallel, then collect results with wait_agents."
+      ),
+      "inputSchema": [
+        "type": "object",
+        "required": ["agent", "prompt"],
+        "properties": [
+          "agent": .object(agentProp),
+          "prompt": [
+            "type": "string",
+            "description": "Clear, actionable task instructions for the subagent.",
+          ],
+          "role": [
+            "type": "string",
+            "description": "Optional short label shown in Walrus's subagent bar (e.g. 'Codex code review', 'Antigravity UI pass').",
+          ],
+          "model": [
+            "type": "string",
+            "description": "Optional model ID override for the target agent.",
+          ],
+          "mode": [
+            "type": "string",
+            "description": "Optional permission/execution mode override (e.g. 'read-only', 'plan'). Omit to run in full-auto mode.",
+          ],
+          "workspace": [
+            "type": "string",
+            "enum": ["inherit", "worktree"],
+            "description": "Where the subagent runs: 'inherit' (default, same directory) or 'worktree' (fresh git worktree so parallel writers do not collide).",
+          ],
+          "wait": [
+            "type": "boolean",
+            "description": "If true (default), wait for the subagent's turn to finish and return its reply. If false, return immediately with subagent_id so you can run agents in parallel.",
+          ],
+          "timeout_seconds": [
+            "type": "number",
+            "description": "Maximum seconds to wait when wait=true (default 600, max 1800).",
+          ],
+        ],
+      ],
+    ],
+    [
+      "name": "send_to_agent",
+      "description": "Send a follow-up message to an existing Walrus subagent session, continuing its conversation with full context.",
+      "inputSchema": [
+        "type": "object",
+        "required": ["subagent_id", "message"],
+        "properties": [
+          "subagent_id": [
+            "type": "string",
+            "description": "The subagent_id returned by spawn_agent or list_agents.",
+          ],
+          "message": [
+            "type": "string",
+            "description": "Follow-up message or next instruction for the subagent.",
+          ],
+          "wait": [
+            "type": "boolean",
+            "description": "If true (default), wait for the reply; if false, send asynchronously and return immediately.",
+          ],
+          "timeout_seconds": [
+            "type": "number",
+            "description": "Maximum seconds to wait when wait=true (default 600).",
+          ],
+        ],
+      ],
+    ],
+    [
+      "name": "wait_agents",
+      "description": "Wait for one or more running background Walrus subagents to finish their current turn and return their outputs.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "subagent_ids": [
+            "type": "array",
+            "items": ["type": "string"],
+            "description": "Subagent IDs to wait for. Omit or pass empty array to wait for all currently running subagents.",
+          ],
+          "mode": [
+            "type": "string",
+            "enum": ["all", "any"],
+            "description": "'all' (default) waits until every listed subagent finishes; 'any' returns as soon as the first finishes.",
+          ],
+          "timeout_seconds": [
+            "type": "number",
+            "description": "Maximum seconds to wait (default 600).",
+          ],
+        ],
+      ],
+    ],
+    [
+      "name": "agent_status",
+      "description": "Check live status, recent tool calls, and latest output preview of one subagent or all subagents spawned from this thread without blocking.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "subagent_id": [
+            "type": "string",
+            "description": "Optional subagent_id. Omit to get status for all subagents of this thread.",
+          ],
+        ],
+      ],
+    ],
+    [
+      "name": "cancel_agent",
+      "description": "Cancel a running Walrus subagent's current turn (and optionally shut down its process).",
+      "inputSchema": [
+        "type": "object",
+        "required": ["subagent_id"],
+        "properties": [
+          "subagent_id": [
+            "type": "string",
+            "description": "The subagent_id to cancel.",
+          ],
+          "shutdown": [
+            "type": "boolean",
+            "description": "If true, also stop the subagent process (it can still be resumed later via send_to_agent).",
+          ],
+        ],
+      ],
+    ],
+  ]
+}
+
+private let idempotentTools: Set<String> = ["list_agents", "agent_status", "wait_agents"]
+
+// MARK: - Main loop
+
+signal(SIGPIPE, SIG_IGN)
+
+let env = ProcessInfo.processInfo.environment
+guard let sockPath = env["WALRUS_BRIDGE_SOCK"], !sockPath.isEmpty,
+  let token = env["WALRUS_BRIDGE_TOKEN"], !token.isEmpty
+else {
+  writeLog("missing WALRUS_BRIDGE_SOCK or WALRUS_BRIDGE_TOKEN")
+  exit(2)
+}
+
+let client = SubagentBridgeClient(socketPath: sockPath, token: token)
+// Connect eagerly if available; requestSync also reconnects lazily if Walrus restarts.
+try? client.connect()
+
+let inFlight = DispatchGroup()
+let workQueue = DispatchQueue(label: "walrus.mcp.work", attributes: .concurrent)
+
+func fetchMeta() -> JSON? {
+  try? client.requestSync("bridge/meta", retryOnDrop: true)
+}
+
+func handleRequest(id: RPCID, method: String, params: JSON) {
+  switch method {
+  case "initialize":
+    let proto = params["protocolVersion"]?.string ?? "2025-11-25"
+    let meta = fetchMeta()
+    let result: JSON = [
+      "protocolVersion": .string(proto),
+      "capabilities": ["tools": [:], "prompts": [:]],
+      "serverInfo": ["name": "walrus", "version": "0.1.0"],
+      "instructions": .string(SubagentSkill.instructions(enabledAgentsSummary: formatAgentSummary(meta))),
+    ]
+    writeMessage(.response(id: id, result: result, error: nil))
+
+  case "ping":
+    writeMessage(.response(id: id, result: [:], error: nil))
+
+  case "tools/list":
+    let meta = fetchMeta()
+    writeMessage(.response(id: id, result: ["tools": .array(buildTools(meta))], error: nil))
+
+  case "prompts/list":
+    let prompts: [JSON] = [
+      [
+        "name": .string(SubagentSkill.skillName),
+        "description": .string(SubagentSkill.skillDescription),
+      ]
+    ]
+    writeMessage(.response(id: id, result: ["prompts": .array(prompts)], error: nil))
+
+  case "prompts/get":
+    let name = params["name"]?.string ?? ""
+    guard name == SubagentSkill.skillName else {
+      writeMessage(
+        .response(
+          id: id, result: nil,
+          error: RPCError(code: RPCError.invalidParams, message: "Unknown prompt: \(name)")))
+      return
+    }
+    let result: JSON = [
+      "description": .string(SubagentSkill.skillDescription),
+      "messages": [
+        [
+          "role": "user",
+          "content": ["type": "text", "text": .string(SubagentSkill.skillMarkdown)],
+        ]
+      ],
+    ]
+    writeMessage(.response(id: id, result: result, error: nil))
+
+  case "tools/call":
+    guard let name = params["name"]?.string else {
+      writeMessage(
+        .response(
+          id: id, result: nil,
+          error: RPCError(code: RPCError.invalidParams, message: "Missing tool name")))
+      return
+    }
+    let arguments = params["arguments"] ?? .object([:])
+    let retry = idempotentTools.contains(name)
+    inFlight.enter()
+    workQueue.async {
+      defer { inFlight.leave() }
+      do {
+        let res = try client.requestSync(
+          "bridge/call", params: ["tool": .string(name), "arguments": arguments],
+          retryOnDrop: retry)
+        let text = res["text"]?.string ?? res.pretty
+        let isError = res["isError"]?.bool ?? false
+        let mcpResult: JSON = [
+          "content": [["type": "text", "text": .string(text)]],
+          "isError": .bool(isError),
+        ]
+        writeMessage(.response(id: id, result: mcpResult, error: nil))
+      } catch {
+        let mcpResult: JSON = [
+          "content": [["type": "text", "text": .string("Bridge error: \(error.localizedDescription)")]],
+          "isError": true,
+        ]
+        writeMessage(.response(id: id, result: mcpResult, error: nil))
+      }
+    }
+
+  default:
+    writeMessage(
+      .response(
+        id: id, result: nil,
+        error: RPCError(code: RPCError.methodNotFound, message: "Unknown method \(method)")))
+  }
+}
+
+var lineBuf = LineBuffer()
+var chunk = [UInt8](repeating: 0, count: 16384)
+while true {
+  let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
+  if n < 0 {
+    if errno == EINTR { continue }
+    break
+  }
+  if n == 0 { break }
+  for lineData in lineBuf.feed(Data(chunk[0..<n])) {
+    guard let msg = RPCMessage.parse(lineData) else { continue }
+    switch msg {
+    case .request(let id, let method, let params):
+      handleRequest(id: id, method: method, params: params)
+    case .notification, .response:
+      break
+    }
+  }
+}
+
+_ = inFlight.wait(timeout: .now() + 2)
+client.close()

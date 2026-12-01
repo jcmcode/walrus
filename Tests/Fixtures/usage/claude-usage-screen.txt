@@ -1,0 +1,50 @@
+  Settings  Status   Config   Usage   Stats
+
+  Session
+  Estimated cost:         $0.0000
+  Total duration (API):   0s
+  Total duration (wall):  19s
+  Total code changes:     0 lines added, 0 lines removed
+  Usage:                  0 input, 0 output, 0 cache read, 0 cache write
+
+
+  Plugin skill-listing footprint
+  What each plugin's skill descriptions add to the system prompt (cached input after the first turn). Agents and MCP
+  tools not yet counted.
+
+  example-plugin              2 skills · ~75 tok/turn
+
+  Total                       ~75 tok/turn
+
+  Current week (all models)
+  ██████████████                                     28% used
+  Resets Dec 5 at 11:59am (America/New_York)
+
+  Current week (Fable)
+  ███████                                            14% used
+  Resets Dec 5 at 11:59am (America/New_York)
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer only
+
+  Last 24h · shares overlap
+
+  78%  Start fresh when you switch tasks · run /clear
+  42%  Check which model "general-purpose" subagents use
+  35%  Review sessions active over many hours · whole sessions with requests in 8
+       or more separate hours
+  14%  Run fewer sessions at once · up to 7 at once
+
+  Subagents               % of usage
+  general-purpose                42%
+  fork                            2%
+  Explore                         1%
+
+  MCP servers             % of usage
+  example-mcp                     1%
+
+  Usage credits
+  Usage credits are off · /usage-credits to turn them on
+
+  ←/→ to switch · f to fix 1 of 4 · d to show day · w to show week · Esc to close
+

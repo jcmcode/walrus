@@ -1,0 +1,1104 @@
+import AppKit
+import Foundation
+import Observation
+@preconcurrency import UserNotifications
+import WalrusCore
+
+/// Root app state. Owns persistence and the live ThreadSessions.
+@MainActor
+@Observable
+final class AppModel {
+  /// Snapshot runs (`WALRUS_SNAPSHOT`) get a throwaway store so they never read or rewrite
+  /// the real state file.
+  static let shared: AppModel = {
+    guard Snapshots.requested != nil else { return AppModel() }
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-snapshot-state")
+    return AppModel(
+      store: Store(stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+  }()
+
+  var config: WalrusConfig {
+    didSet {
+      if oldValue.agents != config.agents { agentsChanged() }
+      if oldValue.subagentsEnabled != config.subagentsEnabled {
+        syncSubagentBridge()
+      }
+      if oldValue.subagentAutoApprove != config.subagentAutoApprove {
+        for s in sessions.values where s.thread.isSubagent {
+          s.autoApprovePermissions = config.subagentAutoApprove && !Self.isRestrictiveMode(s.thread.mode)
+        }
+      }
+      if oldValue.githubPolling != config.githubPolling
+        || oldValue.githubPollInterval != config.githubPollInterval
+      {
+        startGitHubPolling()
+      }
+      if oldValue.accentHex != config.accentHex || oldValue.appearance != config.appearance
+        || oldValue.monoFont != config.monoFont || oldValue.compact != config.compact
+        || oldValue.terminalUsesGhosttyConfig != config.terminalUsesGhosttyConfig
+        || oldValue.terminalFontSize != config.terminalFontSize
+      {
+        Theme.apply(config)
+      }
+    }
+  }
+  var projects: [Project] = [] {
+    didSet {
+      // Keep a valid active project (projects assigned directly, e.g. snapshots).
+      if spaces.active.map({ id in !projects.contains { $0.id == id } }) ?? true, let first = projects.first {
+        spaces.activate(first.id)
+      }
+    }
+  }
+  var threads: [ThreadInfo] = [] {
+    didSet { updateSidebarThreads() }
+  }
+  @ObservationIgnored private var projectThreads: [UUID: [ThreadInfo]] = [:]
+  @ObservationIgnored private var childThreadsByParent: [UUID: [ThreadInfo]] = [:]
+  private(set) var archivedThreads: [ThreadInfo] = []
+
+  /// One workspace layout per project; only the active project's is on screen.
+  private(set) var spaces = ProjectSpaces()
+  /// The active project's layout (what the workspace view shows).
+  private(set) var workspace: WorkspaceLayout {
+    get { spaces.current }
+    set { spaces.current = newValue }
+  }
+  var activeProjectID: UUID? { spaces.active }
+  var activeProject: Project? { spaces.active.flatMap { id in projects.first { $0.id == id } } }
+  /// The active pane's thread. Selecting a thread of another project switches to that
+  /// project first, then opens the thread in its own workspace.
+  var selection: UUID? {
+    get { workspace.active }
+    set {
+      if newValue != nil { githubProject = nil }  // picking a session leaves the GitHub view
+      guard let id = newValue, let projectID = paneProject(id),
+        projects.contains(where: { $0.id == projectID }),
+        id != workspace.active || projectID != spaces.active
+      else { return }
+      spaces.open(id, in: projectID)
+      focusComposer(id)
+      persist()
+    }
+  }
+  /// Live running / needs-input / unread counts per project (refreshed with activity).
+  var projectActivity: [UUID: ProjectActivity] = [:]
+  /// Asks the composer of a pane to take keyboard focus (navigation, not pane clicks,
+  /// so a click into a terminal keeps its focus).
+  private(set) var composerFocus: ComposerFocusRequest?
+  struct ComposerFocusRequest: Equatable {
+    let thread: UUID
+    let token = UUID()
+  }
+  func focusComposer(_ id: UUID) { composerFocus = ComposerFocusRequest(thread: id) }
+  var lastAgent: String
+  /// The single usage monitor (cheap to create; started at launch).
+  @ObservationIgnored let usageMonitor = UsageMonitor()
+  /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
+  @ObservationIgnored let subagentCoordinator = SubagentCoordinator()
+
+  // Panels
+  enum InspectorTab: String, CaseIterable {
+    case diff, files
+    var title: String { self == .diff ? "Changes" : "Files" }
+    var symbol: String { self == .diff ? "plusminus" : "folder" }
+  }
+  private(set) var terminalThreads = Set<UUID>()
+  var showTerminal: Bool {
+    get { selection.map(terminalThreads.contains) ?? false }
+    set {
+      guard let selection else { return }
+      if newValue { terminalThreads.insert(selection) } else { terminalThreads.remove(selection) }
+    }
+  }
+  var showDiff = false
+  var inspectorTab: InspectorTab = .diff
+  /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
+  var inspectorWide = false
+  var showPalette = false
+  /// Presents the Cross-Agent Subagents setup flow (first-run or reopened from Settings / ⌘K).
+  var showSubagentSetup = false
+  /// Mirrors `subagentCoordinator.bridge.isRunning` so Settings / Setup views observe live status.
+  private(set) var subagentBridgeRunning = false
+  /// Non-nil → the detail area shows this project's GitHub issues & PRs instead of a thread.
+  var githubProject: UUID?
+  /// Item id (`GitHubItem.id`) the GitHub view should select (switching to its tab) when it
+  /// shows `githubProject`. GitHubView consumes it and sets it back to nil.
+  var githubFocusItem: String?
+  /// Non-nil → the assign-to-agent sheet is open.
+  var githubAssign: GitHubAssignRequest?
+
+  // GitHub feed (per project id), refreshed by the poller.
+  var githubFeeds: [UUID: GitHubFeed] = [:]
+  var githubLoading: Set<UUID> = []
+  var newThreadProject: Project?  // non-nil → new-thread sheet open
+  var filterFocusTick = 0  // bump to focus the sidebar filter field
+  var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
+  /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
+  var fileIndex: [String: [String]] = [:]
+
+  func openInspector(_ tab: InspectorTab) {
+    inspectorTab = tab
+    showDiff = true
+  }
+
+  func toggleInspector(_ tab: InspectorTab) {
+    if showDiff && inspectorTab == tab {
+      showDiff = false
+    } else {
+      inspectorTab = tab
+      showDiff = true
+      githubProject = nil
+    }
+  }
+
+  func openFile(_ relativePath: String, in cwd: String) {
+    openFileRequest = FileOpenRequest(cwd: cwd, path: relativePath)
+    openInspector(.files)
+  }
+
+  /// Open `path` (relative to the thread's cwd, or absolute) in the inspector's Files tab.
+  /// Files outside the thread's working directory open in the default app instead.
+  func openFile(_ path: String, in threadID: UUID) {
+    guard let thread = threads.first(where: { $0.id == threadID }),
+      let target = FileReference.resolve(path, cwd: thread.cwd)
+    else { return }
+    guard let rel = target.relativePath else {
+      NSWorkspace.shared.open(URL(fileURLWithPath: target.absolutePath))
+      return
+    }
+    if selection != threadID { select(threadID) }
+    openFile(rel, in: thread.cwd)
+  }
+
+  func refreshFileIndex(for cwd: String) {
+    let dir = cwd
+    Task {
+      let files = await Task.detached(priority: .utility) { FileIndex.list(cwd: dir) }.value
+      self.fileIndex[dir] = files
+    }
+  }
+
+  // Reactive activity summary (sessions aren't observable as a collection, so a light
+  // timer refreshes these; views and the dock badge read them).
+  var attention = 0
+  /// In-app notification feed behind the bell.
+  var notifications = NotificationFeed()
+  @ObservationIgnored private var usageAlerted: Set<String> = []
+  var running = 0
+  var activeThreadIDs: [UUID] = []
+  var collapsedProjects: Set<UUID> = []
+  /// Request to insert text (e.g. an @file mention) into a thread's composer.
+  /// The composer observes this, inserts at the cursor, and sets it back to nil.
+  var composerInsert: ComposerInsert?
+
+  func insertIntoComposer(_ text: String, thread: UUID) {
+    composerInsert = ComposerInsert(thread: thread, text: text)
+  }
+
+  /// Unsent composer drafts, keyed by thread.
+  var drafts: [UUID: String] = [:]
+
+  /// Set by MenuBarLabel (always alive) from SwiftUI's openWindow; recreates a closed window.
+  @ObservationIgnored var openMainWindow: (() -> Void)?
+  @ObservationIgnored private var activityTimer: Timer?
+  @ObservationIgnored private var reapTimer: Timer?
+  @ObservationIgnored private var githubTimer: Timer?
+  /// Per-session last observed (status, item count) and when it last changed.
+  @ObservationIgnored private var activity: [UUID: (status: ThreadStatus, count: Int, at: Date)] = [:]
+  /// Sessions idle longer than this (and not selected/busy) have their agent stopped.
+  static let idleReapAfter: TimeInterval = 10 * 60
+
+  @ObservationIgnored let store: Store
+  /// Last successful GitHub poll per project, so the feed shows immediately after relaunch.
+  @ObservationIgnored let githubCache: GitHubFeedCache
+  /// Projects fetched live this session (cached feeds have `fetchedAt` but may be stale).
+  @ObservationIgnored private var githubFetchedLive: Set<UUID> = []
+  @ObservationIgnored private var sessions: [UUID: ThreadSession] = [:]
+
+  // A sidebar row (or pane awaiting its session) observes only its own entry.
+  private subscript(session id: UUID) -> ThreadSession? {
+    get {
+      access(keyPath: \Self.[session: id])
+      return sessions[id]
+    }
+    set {
+      withMutation(keyPath: \Self.[session: id]) { sessions[id] = newValue }
+    }
+  }
+
+  init(store: Store = Store()) {
+    self.store = store
+    githubCache = GitHubFeedCache(
+      dir: store.stateURL.deletingLastPathComponent().appendingPathComponent("github"))
+    let config = WalrusConfig.load()
+    let state = store.load()
+    self.config = config
+    self.lastAgent = state.lastAgent ?? config.defaultAgent
+    projects = state.projects
+    threads = state.threads
+    spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
+    if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
+      collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
+    }
+    subagentCoordinator.host = self
+    if Snapshots.requested == nil {
+      syncSubagentBridge()
+    }
+    activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.refreshActivity() }
+    }
+    reapTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.reapIdleSessions() }
+    }
+    notifications = NotificationFeed.load(from: Self.notificationsURL(store))
+    let projectIDs = state.projects.map(\.id)
+    Task { [githubCache] in
+      let cached = await Task.detached(priority: .utility) { githubCache.loadAll(projectIDs) }.value
+      for (id, var feed) in cached where projects.contains(where: { $0.id == id }) && githubFeeds[id]?.fetchedAt == nil {
+        feed.error = githubFeeds[id]?.error
+        feed.errorKind = githubFeeds[id]?.errorKind
+        githubFeeds[id] = feed
+      }
+    }
+  }
+
+  func setCollapsed(_ project: Project, _ collapsed: Bool) {
+    if collapsed { collapsedProjects.insert(project.id) } else { collapsedProjects.remove(project.id) }
+    UserDefaults.standard.set(collapsedProjects.map(\.uuidString), forKey: "collapsedProjects")
+  }
+
+  func refreshActivity() {
+    let a = attentionCount
+    let r = runningCount
+    let ids = threads.filter { sessions[$0.id]?.isBusy == true }.map(\.id)
+    if a != attention {
+      attention = a
+      NSApp.dockTile.badgeLabel = a > 0 ? "\(a)" : nil
+    }
+    if r != running { running = r }
+    if ids != activeThreadIDs { activeThreadIDs = ids }
+    let perProject = ProjectActivity.summarize(
+      threads: threads,
+      state: { id in self.sessions[id].map { ($0.isBusy, $0.status) } },
+      notifications: notifications)
+    if perProject != projectActivity { projectActivity = perProject }
+    trackActivity()
+    checkUsageNotifications()
+  }
+
+  private func trackActivity() {
+    let now = Date()
+    for (id, s) in sessions {
+      let cur = (status: s.status, count: s.items.count)
+      if let prev = activity[id], prev.status == cur.status, prev.count == cur.count { continue }
+      activity[id] = (cur.status, cur.count, now)
+    }
+  }
+
+  private func touch(_ id: UUID) {
+    if let s = sessions[id] { activity[id] = (s.status, s.items.count, Date()) }
+  }
+
+  /// Stop agents for threads nobody is looking at: not selected, not busy, no pending
+  /// permission, and idle for `idleReapAfter`. Viewing the thread again reconnects.
+  func reapIdleSessions(now: Date = Date()) {
+    trackActivity()
+    // Only the active project's panes count as visible. Busy agents in background projects are
+    // protected by the guard below; idle ones are stopped and reconnect when shown again.
+    let visible = Set(workspace.threadIDs)
+    for (id, s) in sessions where !visible.contains(id) {
+      if let pid = s.thread.parentThreadID, sessions[pid]?.isBusy == true { continue }
+      guard s.isConnected, !s.isBusy, s.permission == nil, s.queued.isEmpty,
+        let a = activity[id], now.timeIntervalSince(a.at) > Self.idleReapAfter
+      else { continue }
+      s.shutdown()
+      activity[id] = (s.status, s.items.count, now)
+    }
+  }
+
+  /// The SwiftUI `Window(id: "main")` window, if it currently exists.
+  var mainWindow: NSWindow? {
+    NSApp.windows.first { ($0.identifier?.rawValue ?? "").contains("main") && !($0 is NSPanel) }
+  }
+
+  /// Main window is on screen (not closed, hidden or miniaturized).
+  var isMainWindowVisible: Bool {
+    guard let w = mainWindow else { return false }
+    return w.isVisible && !w.isMiniaturized
+  }
+
+  /// Bring the main window forward, recreating it if it was closed.
+  func showMainWindow() {
+    NSApp.activate(ignoringOtherApps: true)
+    if let w = mainWindow, w.isVisible || w.isMiniaturized {
+      if w.isMiniaturized { w.deminiaturize(nil) }
+      w.makeKeyAndOrderFront(nil)
+    } else if let open = openMainWindow {
+      open()
+    } else {
+      mainWindow?.makeKeyAndOrderFront(nil)
+    }
+  }
+
+  func select(_ id: UUID) {
+    guard isAvailable(id) else { showMainWindow(); return }
+    notifications.markRead(thread: id)
+    selection = id
+    showMainWindow()
+  }
+
+  func isAvailable(_ id: UUID) -> Bool {
+    threads.contains { $0.id == id && !$0.archived } || ScratchStore.shared.isDocked(id)
+  }
+
+  /// The project whose workspace shows `id`: a thread's project, or a terminal/note's.
+  func paneProject(_ id: UUID) -> UUID? {
+    threads.first { $0.id == id }?.projectID ?? ScratchStore.shared.dockedProject(id)
+  }
+
+  /// Take a non-thread pane (terminal, note) out of every workspace; an emptied visible
+  /// workspace falls back to the project's most recent thread.
+  func removeFromWorkspace(_ id: UUID) {
+    let wasActive = workspace.active == id
+    spaces.remove(thread: id)
+    if workspace.root == nil, let project = activeProject {
+      spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
+    }
+    if wasActive, let next = workspace.active { focusComposer(next) }
+    persist()
+  }
+
+  /// Split / swap within the active project. Threads of another project are refused.
+  @discardableResult
+  func placeThread(_ id: UUID, beside target: UUID, edge: PaneEdge?) -> Bool {
+    guard canPlace(id), let projectID = paneProject(id),
+      spaces.place(id, of: projectID, beside: target, edge: edge)
+    else { return false }
+    githubProject = nil
+    focusComposer(id)
+    persist()
+    return true
+  }
+
+  /// A thread can be dropped into the visible workspace: it exists, isn't archived and
+  /// belongs to the active project.
+  func canPlace(_ id: UUID) -> Bool {
+    threads.contains { $0.id == id && !$0.archived && $0.projectID == spaces.active }
+      || (ScratchStore.shared.isDocked(id) && ScratchStore.shared.dockedProject(id) == spaces.active)
+  }
+
+  func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }
+
+  // MARK: - Project spaces
+
+  /// Show `project`'s workspace. Sessions, terminals and TUIs of the previous project keep
+  /// running; an empty workspace opens the project's most recent thread.
+  func switchProject(_ id: UUID) {
+    guard let project = projects.first(where: { $0.id == id }) else { return }
+    githubProject = nil
+    guard id != spaces.active || workspace.root == nil else { return }
+    spaces.activate(id, fallback: mostRecentThread(in: project)?.id)
+    if let a = workspace.active { focusComposer(a) }
+    persist()
+  }
+
+  /// ⌃1–9: the Nth project.
+  func selectProject(number n: Int) {
+    if n - 1 < projects.count { switchProject(projects[n - 1].id) }
+  }
+
+  /// ⇧⌘] / ⇧⌘[: the next / previous project, wrapping.
+  func cycleProject(by offset: Int) {
+    if let id = ProjectSpaces.cycle(from: spaces.active, order: projects.map(\.id), by: offset) {
+      switchProject(id)
+    }
+  }
+
+  /// Jump to a project from its switcher entry: switch, then focus a visible thread
+  /// that's waiting on you there.
+  func jumpToProject(_ id: UUID) {
+    switchProject(id)
+    if let waiting = workspace.threadIDs.first(where: { existingSession($0)?.status == .needsInput }) {
+      activatePane(waiting)
+      focusComposer(waiting)
+    }
+  }
+
+  private func mostRecentThread(in project: Project) -> ThreadInfo? {
+    threads(in: project).max { $0.updated < $1.updated }
+  }
+
+  func projectColorKey(_ project: Project) -> String { ProjectColors.key(for: project) }
+
+  func setProjectColor(_ project: Project, _ key: String?) {
+    guard let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
+    projects[i].color = key
+    persist()
+  }
+
+  func setProjectDefaultAgent(_ project: Project, _ agent: String?) {
+    guard let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
+    projects[i].defaultAgent = agent
+    persist()
+  }
+
+  /// Agent preselected for a new thread in `project` (per-project default, last used there,
+  /// then the global last-used / default agent).
+  func preferredAgent(for project: Project) -> String {
+    let current = projects.first { $0.id == project.id } ?? project
+    return current.preferredAgent(
+      enabled: config.agents.filter(\.enabled).map(\.id), globalLast: lastAgent,
+      globalDefault: config.defaultAgent) ?? ""
+  }
+
+  /// Project New Thread (⌘N, +) targets: the active project.
+  var newThreadTarget: Project? { activeProject ?? projects.first }
+
+  /// A click inside a visible pane makes it active without moving keyboard focus.
+  func activatePane(_ id: UUID) {
+    guard workspace.active != id, workspace.threadIDs.contains(id) else { return }
+    githubProject = nil
+    workspace.focus(id)
+    persist()
+  }
+
+  /// Fill the workspace with one pane, or restore the split layout.
+  func toggleZoom(_ id: UUID) { workspace.toggleZoom(id) }
+
+  func closePane(_ id: UUID) {
+    guard workspace.threadIDs.count > 1 else { return }
+    let wasActive = workspace.active == id
+    workspace.remove(id)
+    if wasActive, let next = workspace.active { focusComposer(next) }
+    persist()
+  }
+
+  private func forgetThread(_ thread: ThreadInfo) {
+    spaces.remove(thread: thread.id)
+    // Refill the visible workspace from the same project only (never another project's thread).
+    if thread.projectID == spaces.active, workspace.root == nil,
+      let project = projects.first(where: { $0.id == thread.projectID }),
+      let fallback = mostRecentThread(in: project)
+    {
+      spaces.activate(project.id, fallback: fallback.id)
+    }
+    terminalThreads.remove(thread.id)
+    if let index = projects.firstIndex(where: { $0.id == thread.projectID }) {
+      projects[index].threadOrder?.removeAll { $0 == thread.id }
+    }
+  }
+
+  func archiveThread(_ thread: ThreadInfo) {
+    for child in childThreads(of: thread.id) {
+      sessions[child.id]?.shutdown()
+      for grand in childThreads(of: child.id) { sessions[grand.id]?.shutdown() }
+    }
+    if let s = sessions[thread.id] {
+      s.shutdown()
+      s.updateThread { $0.archived = true }
+    } else if let i = threads.firstIndex(where: { $0.id == thread.id }) {
+      threads[i].archived = true
+    }
+    forgetThread(thread)
+    persist()
+    refreshActivity()
+  }
+
+  func unarchiveThread(_ thread: ThreadInfo) {
+    if let s = sessions[thread.id] {
+      s.updateThread { $0.archived = false }
+    } else if let i = threads.firstIndex(where: { $0.id == thread.id }) {
+      threads[i].archived = false
+      threads[i].updated = Date()
+      persist()
+    }
+    selection = thread.id
+  }
+
+  private func updateSidebarThreads() {
+    let groups = Dictionary(grouping: threads.filter { !$0.archived && !$0.isSubagent }, by: \.projectID)
+    for id in Set(projectThreads.keys).union(groups.keys) where groups[id] != projectThreads[id] {
+      withMutation(keyPath: \Self.[project: id]) { projectThreads[id] = groups[id] }
+    }
+    let childGroups = Dictionary(
+      grouping: threads.filter { !$0.archived && $0.parentThreadID != nil },
+      by: { $0.parentThreadID! }
+    ).mapValues { $0.sorted { $0.created < $1.created } }
+    for pid in Set(childThreadsByParent.keys).union(childGroups.keys)
+    where childGroups[pid] != childThreadsByParent[pid] {
+      withMutation(keyPath: \Self.[childrenOf: pid]) { childThreadsByParent[pid] = childGroups[pid] }
+    }
+    let archived = threads.filter { $0.archived && !$0.isSubagent }.sorted { $0.updated > $1.updated }
+    if archived != archivedThreads { archivedThreads = archived }
+  }
+
+  private subscript(project id: UUID) -> [ThreadInfo] {
+    access(keyPath: \Self.[project: id])
+    return projectThreads[id] ?? []
+  }
+
+  private subscript(childrenOf parentID: UUID) -> [ThreadInfo] {
+    access(keyPath: \Self.[childrenOf: parentID])
+    return childThreadsByParent[parentID] ?? []
+  }
+
+  func childThreads(of parentID: UUID) -> [ThreadInfo] {
+    self[childrenOf: parentID]
+  }
+
+  /// Total count of running descendant subagents (recursive) under `parentID`.
+  func runningSubagentCount(under parentID: UUID) -> Int {
+    var total = 0
+    for child in self[childrenOf: parentID] {
+      if self[session: child.id]?.isBusy == true { total += 1 }
+      total += runningSubagentCount(under: child.id)
+    }
+    return total
+  }
+
+  // MARK: - Queries
+
+  var selectedThread: ThreadInfo? { threads.first { $0.id == selection } }
+
+  func threads(in project: Project) -> [ThreadInfo] {
+    project.orderedThreads(self[project: project.id])
+  }
+
+  func project(for thread: ThreadInfo) -> Project? {
+    projects.first { $0.id == thread.projectID }
+  }
+
+  /// The spec a thread's agent should run with. Missing/disabled agents get an inert
+  /// placeholder (never another agent): the thread view says so and won't connect.
+  func resolvedSpec(_ agentID: String) -> AgentSpec {
+    if let a = config.agent(agentID), a.enabled { return a }
+    return AgentSpec(
+      id: agentID, name: config.agent(agentID)?.name ?? agentID, command: [], enabled: false)
+  }
+
+  /// Non-nil when the thread's agent can't be started.
+  func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
+    if let a = config.agent(thread.agent), a.enabled { return nil }
+    let name = config.agent(thread.agent)?.name ?? thread.agent
+    return "Agent ‘\(name)’ is missing or disabled — enable it in Settings"
+  }
+
+  /// Push edited agent specs (Settings) to live sessions; they apply on next connect.
+  private func agentsChanged() {
+    for s in sessions.values {
+      let spec = resolvedSpec(s.thread.agent)
+      if spec != s.spec { s.updateSpec(spec) }
+    }
+  }
+
+  /// Open the cache before publishing the session so a prompt or replay cannot
+  /// overwrite saved history while it is still loading.
+  func loadSession(for thread: ThreadInfo) async -> ThreadSession? {
+    if let s = sessions[thread.id] { return s }
+    let cached = await Task.detached(priority: .userInitiated) { [store] in
+      store.loadTranscript(thread.id)
+    }.value
+    guard !Task.isCancelled, let current = threads.first(where: { $0.id == thread.id }) else { return nil }
+    return session(for: current, cachedItems: cached)
+  }
+
+  /// Synchronous variant (reads the cached transcript on the calling thread).
+  /// For snapshots / tests; UI paths use `loadSession(for:)`.
+  func session(for thread: ThreadInfo) -> ThreadSession {
+    if let s = sessions[thread.id] { return s }
+    return session(for: thread, cachedItems: store.loadTranscript(thread.id))
+  }
+
+  func session(for thread: ThreadInfo, cachedItems: [ChatItem]) -> ThreadSession {
+    if let s = sessions[thread.id] { return s }
+    let spec = resolvedSpec(thread.agent)
+    let s = ThreadSession(thread: thread, spec: spec, cachedItems: cachedItems)
+    s.mcpServersProvider = { [weak self] in
+      guard let self else { return [] }
+      let current = self.threads.first(where: { $0.id == thread.id }) ?? thread
+      return self.subagentCoordinator.mcpServers(for: current)
+    }
+    s.autoApproveWalrusTools = true
+    if thread.isSubagent {
+      s.preferAutoMode = true
+      s.autoApprovePermissions = config.subagentAutoApprove && !Self.isRestrictiveMode(thread.mode)
+    }
+    s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
+    s.onItemsChange = { [weak self] items in
+      self?.store.saveTranscript(thread.id, items)
+      self?.touch(thread.id)
+    }
+    s.onNeedsInput = { [weak self] info in
+      if !info.isSubagent { self?.notify(info, "needs your input", kind: .needsInput) }
+    }
+    s.onTurnEnd = { [weak self] info, reason in
+      self?.subagentCoordinator.noteTurnFinished(info.id, stopReason: reason)
+      if !info.isSubagent && reason != "cancelled" {
+        self?.notify(info, "finished", kind: .finished)
+      }
+    }
+    s.onError = { [weak self] info, msg in
+      self?.subagentCoordinator.noteTurnError(info.id, message: msg)
+      if !info.isSubagent {
+        self?.notify(info, msg.isEmpty ? "hit an error" : "error: \(msg.prefix(140))", kind: .error)
+      }
+    }
+    s.onCancel = { [weak self] in
+      self?.subagentCoordinator.noteSessionCancelled(thread.id)
+    }
+    self[session: thread.id] = s
+    activity[thread.id] = (s.status, s.items.count, Date())
+    return s
+  }
+
+  func existingSession(_ id: UUID) -> ThreadSession? { self[session: id] }
+
+  func status(of thread: ThreadInfo) -> ThreadStatus { self[session: thread.id]?.status ?? .idle }
+
+  var attentionCount: Int { sessions.values.filter { $0.status == .needsInput }.count }
+
+  var runningCount: Int { sessions.values.filter { $0.isBusy }.count }
+
+  // MARK: - Mutations
+
+  func addProject(path: String) {
+    let url = URL(fileURLWithPath: path)
+    if let existing = projects.first(where: { $0.path == url.path }) {
+      switchProject(existing.id)
+      newThreadProject = existing
+      return
+    }
+    var p = Project(name: url.lastPathComponent, path: url.path)
+    p.color = ProjectColors.next(for: projects)
+    projects.append(p)
+    switchProject(p.id)
+    persist()
+    if githubPollingEnabled { refreshGitHub(p) }
+  }
+
+  func removeProject(_ project: Project) {
+    for t in threads where t.projectID == project.id { deleteThread(t, persistNow: false) }
+    spaces.removeProject(project.id, order: projects.map(\.id))
+    projects.removeAll { $0.id == project.id }
+    if let next = activeProject, workspace.root == nil {
+      spaces.activate(next.id, fallback: mostRecentThread(in: next)?.id)
+    }
+    if collapsedProjects.contains(project.id) { setCollapsed(project, false) }
+    githubFeeds[project.id] = nil
+    githubFetchedLive.remove(project.id)
+    githubCache.delete(project.id)
+    if githubProject == project.id { closeGitHub() }
+    persist()
+  }
+
+  @discardableResult
+  func createThread(
+    in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
+    isWorktree: Bool = false, title: String? = nil, linkedItem: GitHubRef? = nil,
+    terminalUI: Bool = false, prompt: String = ""
+  ) -> ThreadInfo {
+    var t = ThreadInfo(
+      projectID: project.id, agent: agent, title: title ?? "New thread",
+      cwd: cwd ?? project.path, branch: branch, isWorktree: isWorktree)
+    t.linkedItem = linkedItem
+    if terminalUI, let spec = config.agent(agent) {
+      OpenInTerminal.startInTerminalUI(&t, spec: spec, prompt: prompt)
+    }
+    threads.append(t)
+    lastAgent = agent
+    if let i = projects.firstIndex(where: { $0.id == project.id }) { projects[i].lastAgent = agent }
+    spaces.open(t.id, in: project.id)
+    persist()
+    return t
+  }
+
+  func deleteThread(_ thread: ThreadInfo, persistNow: Bool = true) {
+    for child in childThreads(of: thread.id) {
+      deleteThread(child, persistNow: false)
+    }
+    sessions[thread.id]?.shutdown()
+    self[session: thread.id] = nil
+    activity[thread.id] = nil
+    drafts[thread.id] = nil
+    subagentCoordinator.noteThreadDeleted(thread.id)
+    let extraTabs = TerminalTabStore.shared.removeAll(for: thread.id)
+    let tuiName = OpenInTerminal.sessionName(thread)
+    let tabPrefix = terminalSessionName(thread) + "-"
+    let names = Array(Set([terminalSessionName(thread), tuiName] + extraTabs))
+    for n in names { TerminalCache.shared.remove(n) }
+    Task.detached {
+      var all = Set(names)
+      for s in Tmux.sessions() where s.hasPrefix(tabPrefix) { all.insert(s) }
+      for n in all { Tmux.kill(n) }
+    }
+    if thread.isSubagent && thread.isWorktree {
+      let wtPath = thread.cwd
+      let wtBranch = thread.branch
+      let repoPath = project(for: thread)?.path
+      Task.detached {
+        let repo = repoPath ?? Git.mainWorktreePath(wtPath) ?? wtPath
+        // Only remove clean ephemeral subagent worktrees; never discard uncommitted work.
+        _ = Git.removeWorktreeAndBranch(repo: repo, path: wtPath, branch: wtBranch, force: false)
+      }
+    }
+    store.deleteTranscript(thread.id)
+    threads.removeAll { $0.id == thread.id }
+    forgetThread(thread)
+    if persistNow { persist() }
+  }
+
+  func renameThread(_ thread: ThreadInfo, to title: String) {
+    if let s = sessions[thread.id] {
+      s.updateThread { $0.title = title }
+    } else if let i = threads.firstIndex(where: { $0.id == thread.id }) {
+      threads[i].title = title
+      persist()
+    }
+  }
+
+  private func threadChanged(_ info: ThreadInfo) {
+    if let i = threads.firstIndex(where: { $0.id == info.id }) { threads[i] = info }
+    persist()
+  }
+
+  func persist() {
+    var s = AppState()
+    s.projects = projects
+    s.threads = threads
+    spaces.save(into: &s)
+    s.lastAgent = lastAgent
+    store.save(s)
+  }
+
+  func saveConfig() { store.saveConfig(config) }
+
+  /// App termination: stop every agent synchronously (async cleanup never runs).
+  func shutdownAll() {
+    subagentCoordinator.bridge.stop()
+    subagentBridgeRunning = false
+    for s in sessions.values { s.terminateNow() }
+    persist()
+    store.flush()
+    githubCache.flush()
+  }
+
+  // MARK: - Terminals
+
+  func terminalSessionName(_ thread: ThreadInfo) -> String {
+    Tmux.sessionName("t-" + thread.id.uuidString.lowercased())
+  }
+
+  func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int) -> String {
+    if tabIndex == 0 { return terminalSessionName(thread) }
+    return Tmux.sessionName("t-" + thread.id.uuidString.lowercased() + "-\(tabIndex)")
+  }
+
+  // MARK: - Notifications (filled in by the notifications work)
+
+  func notify(_ thread: ThreadInfo, _ message: String, kind: AppNotification.Kind = .finished) {
+    refreshActivity()
+    let agent = config.agent(thread.agent)?.name ?? thread.agent
+    let watchingNow =
+      NSApp.isActive && selection == thread.id && isMainWindowVisible
+      && mainWindow?.isKeyWindow == true
+    // The in-app feed records everything except what you're looking at right now.
+    if !watchingNow {
+      postNotification(
+        AppNotification(
+          kind: kind, title: thread.title, body: "\(agent) \(message)", threadID: thread.id,
+          agent: thread.agent))
+    }
+    guard config.notifications else { return }
+    // Skip only when the user is looking at this very thread.
+    let watching =
+      NSApp.isActive && selection == thread.id && isMainWindowVisible
+      && mainWindow?.isKeyWindow == true
+    guard !watching else { return }
+    NSApp.requestUserAttention(.informationalRequest)
+    // UNUserNotificationCenter only works inside a .app bundle (not `swift run`).
+    guard Bundle.main.bundleIdentifier != nil else { return }
+    let content = UNMutableNotificationContent()
+    content.title = thread.title
+    content.body = "\(agent) \(message)"
+    if config.notifySound { content.sound = .default }
+    content.userInfo = ["thread": thread.id.uuidString]
+    let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+    let center = UNUserNotificationCenter.current()
+    center.getNotificationSettings { settings in
+      switch settings.authorizationStatus {
+      case .notDetermined:
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { ok, _ in
+          if ok { center.add(req) }
+        }
+      case .authorized, .provisional:
+        center.add(req)
+      default: break
+      }
+    }
+  }
+
+  // MARK: In-app notification feed
+
+  /// Record an event in the bell's feed (persisted, capped).
+  func postNotification(_ n: AppNotification) {
+    notifications.add(n)
+    persistNotifications()
+  }
+
+  func markNotificationRead(_ id: UUID) {
+    notifications.markRead(id)
+    persistNotifications()
+  }
+
+  func markAllNotificationsRead() {
+    notifications.markAllRead()
+    persistNotifications()
+  }
+
+  func clearNotifications() {
+    notifications.clear()
+    persistNotifications()
+  }
+
+  /// Jump to a notification's thread (or GitHub link) and mark it read.
+  func open(_ n: AppNotification) {
+    markNotificationRead(n.id)
+    if let t = n.threadID, isAvailable(t) {
+      select(t)
+    } else if let u = n.url, let url = URL(string: u) {
+      NSWorkspace.shared.open(url)
+    } else {
+      showMainWindow()
+    }
+  }
+
+  private func persistNotifications() {
+    notifications.save(to: Self.notificationsURL(store))
+  }
+
+  static func notificationsURL(_ store: Store) -> URL {
+    store.stateURL.deletingLastPathComponent().appendingPathComponent("notifications.json")
+  }
+
+  /// Raise a feed entry when a usage window first crosses 90% (re-arms below 75%).
+  func checkUsageNotifications() {
+    guard config.notifyUsage else { return }
+    for snap in usageMonitor.snapshots {
+      for g in snap.gauges {
+        let key = "\(snap.agent)/\(g.label)"
+        if g.percent >= 90 {
+          if usageAlerted.insert(key).inserted {
+            let name = config.agent(snap.agent)?.name ?? snap.agent
+            postNotification(
+              AppNotification(
+                kind: .usage, title: "\(name) usage at \(Int(g.percent.rounded()))%",
+                body: "\(g.label) window is nearly used up", agent: snap.agent))
+          }
+        } else if g.percent < 75 {
+          usageAlerted.remove(key)
+        }
+      }
+    }
+  }
+
+  /// Create a thread and immediately send a first message.
+  @discardableResult
+  func startThread(
+    in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
+    isWorktree: Bool = false, firstMessage: String = "", title: String? = nil,
+    linkedItem: GitHubRef? = nil, terminalUI: Bool = false
+  ) -> ThreadInfo {
+    let t = createThread(
+      in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, title: title,
+      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage)
+    let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !terminalUI, !text.isEmpty { session(for: t, cachedItems: []).send(text) }
+    return t
+  }
+
+  // MARK: - GitHub
+
+  /// Polling is on in Settings and not disabled by `WALRUS_NO_GITHUB_POLL`.
+  var githubPollingEnabled: Bool {
+    config.githubPolling && ProcessInfo.processInfo.environment["WALRUS_NO_GITHUB_POLL"] == nil
+  }
+
+  /// (Re)arm the poller from config: refresh every project now and every `githubPollInterval`.
+  func startGitHubPolling() {
+    githubTimer?.invalidate()
+    githubTimer = nil
+    guard githubPollingEnabled else { return }
+    let interval = max(config.githubPollInterval, 30)
+    githubTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.refreshAllGitHub() }
+    }
+    githubTimer?.tolerance = interval / 10
+    refreshAllGitHub()
+  }
+
+  func refreshAllGitHub() {
+    for p in projects { refreshGitHub(p) }
+  }
+
+  /// Fetch one project's issues + PRs off the main thread. No-op while a fetch is in flight.
+  /// On failure the previous items are kept and `error` is set.
+  func refreshGitHub(_ project: Project) {
+    let id = project.id
+    guard !githubLoading.contains(id) else { return }
+    githubLoading.insert(id)
+    let path = project.path
+    Task {
+      let result = await Task.detached(priority: .utility) {
+        GitHubFeedFetcher.fetch(repo: path)
+      }.value
+      githubLoading.remove(id)
+      guard projects.contains(where: { $0.id == id }) else { return }
+      var feed = githubFeeds[id] ?? GitHubFeed()
+      switch result {
+      case .success(let items):
+        if feed.fetchedAt != nil, config.notifyGitHub {
+          let name = project.name
+          for c in GitHubChanges.diff(old: feed.items, new: items) {
+            postNotification(
+              AppNotification(kind: c.kind, title: c.title, body: "\(name): \(c.body)", url: c.url))
+          }
+        }
+        feed.items = items
+        feed.fetchedAt = Date()
+        feed.error = nil
+        feed.errorKind = nil
+        githubFetchedLive.insert(id)
+        githubCache.save(id, feed)
+      case .failure(let e):
+        feed.error = e.message
+        feed.errorKind = e.kind
+      }
+      if githubFeeds[id] != feed { githubFeeds[id] = feed }
+    }
+  }
+
+  /// Show a project's issues & PRs in the detail area, optionally focusing `item`.
+  func openGitHub(_ project: Project, item: GitHubItem? = nil) {
+    if project.id != spaces.active { switchProject(project.id) }
+    githubFocusItem = item?.id
+    githubProject = project.id
+    if !githubFetchedLive.contains(project.id) { refreshGitHub(project) }
+    showMainWindow()
+  }
+
+  func closeGitHub() {
+    githubProject = nil
+  }
+
+  /// Project whose GitHub view ⇧⌘G should open: the GitHub view's, the active one, or the first.
+  var githubTargetProject: Project? {
+    if let id = githubProject, let p = projects.first(where: { $0.id == id }) { return p }
+    return activeProject ?? projects.first
+  }
+
+  /// Non-archived thread already working on `item` in `project`.
+  func thread(linkedTo item: GitHubItem, in project: Project) -> ThreadInfo? {
+    threads.filter {
+      $0.projectID == project.id && !$0.archived && $0.linkedItem?.itemID == item.id
+    }
+    .max { $0.updated < $1.updated }
+  }
+
+  func assign(_ item: GitHubItem, in project: Project, agent: String? = nil) {
+    githubAssign = GitHubAssignRequest(project: project, item: item, agent: agent)
+  }
+}
+
+extension AppModel: SubagentHost {
+  func threadInfo(for id: UUID) -> ThreadInfo? {
+    threads.first { $0.id == id }
+  }
+
+  func createSubagentThread(
+    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
+    branch: String?, isWorktree: Bool, model: String?, mode: String?
+  ) -> ThreadInfo {
+    var t = ThreadInfo(
+      projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
+      branch: branch, isWorktree: isWorktree,
+      parentThreadID: parent.id, subagentDepth: (parent.subagentDepth ?? 0) + 1,
+      subagentRole: role)
+    t.model = model
+    t.mode = mode
+    threads.append(t)
+    persist()
+    return t
+  }
+
+  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
+    session(for: thread)
+  }
+
+  /// Start or stop the local subagent MCP bridge to match `config.subagentsEnabled`.
+  func syncSubagentBridge() {
+    guard Snapshots.requested == nil else { return }
+    if config.subagentsEnabled {
+      try? subagentCoordinator.bridge.start()
+      subagentCoordinator.registerExistingThreads(threads)
+    } else {
+      subagentCoordinator.bridge.stop()
+    }
+    subagentBridgeRunning = subagentCoordinator.bridge.isRunning
+  }
+
+  /// Apply current cross-agent subagent settings immediately: sync bridge, save config,
+  /// and reconnect connected idle Chat sessions so their `mcpServers` refresh right away.
+  @discardableResult
+  func applySubagentConfigToSessions() -> (reconnected: Int, deferred: Int) {
+    saveConfig()
+    syncSubagentBridge()
+    var reconnected = 0
+    var deferred = 0
+    for s in sessions.values {
+      if s.thread.isSubagent {
+        s.autoApprovePermissions = config.subagentAutoApprove && !Self.isRestrictiveMode(s.thread.mode)
+        continue
+      }
+      if s.handedOff {
+        deferred += 1
+        continue
+      }
+      guard s.isConnected else { continue }
+      if s.isBusy {
+        deferred += 1
+      } else {
+        s.shutdown()
+        s.connect()
+        reconnected += 1
+      }
+    }
+    return (reconnected, deferred)
+  }
+
+  static func isRestrictiveMode(_ mode: String?) -> Bool {
+    guard let m = mode?.lowercased() else { return false }
+    return m.contains("read") || m == "plan" || m == "default" || m.contains("manual")
+  }
+}
+
+/// Open the assign sheet for `item` (optionally with an agent preselected).
+struct GitHubAssignRequest: Identifiable {
+  let id = UUID()
+  let project: Project
+  let item: GitHubItem
+  var agent: String?
+}
+
+
+struct ComposerInsert: Equatable {
+  let id = UUID()
+  let thread: UUID
+  let text: String
+}
+
+struct FileOpenRequest: Equatable {
+  let id = UUID()
+  let cwd: String
+  let path: String
+}

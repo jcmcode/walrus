@@ -1,0 +1,193 @@
+import Foundation
+
+/// `gh issue list` / `gh pr list` fetching and parsing behind `GitHubFeedFetcher`.
+enum GitHubFetchImpl {
+  static let issueFields = [
+    "number", "title", "body", "url", "state", "author", "labels", "assignees", "comments",
+    "createdAt", "updatedAt",
+  ]
+  static let prFields =
+    issueFields + [
+      "isDraft", "headRefName", "baseRefName", "statusCheckRollup", "reviewDecision",
+      "isCrossRepository",
+    ]
+
+  static func fetch(repo: String, limit: Int) -> Result<[GitHubItem], GitHubError> {
+    guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
+    let n = String(max(1, limit))
+    let calls: [[String]] = [
+      ["gh", "issue", "list", "--state", "open", "--limit", n, "--json", issueFields.joined(separator: ",")],
+      ["gh", "pr", "list", "--state", "open", "--limit", n, "--json", prFields.joined(separator: ",")],
+    ]
+    // Run both concurrently; each writes its own slot.
+    let lock = NSLock()
+    var results = [Shell.Result?](repeating: nil, count: calls.count)
+    let group = DispatchGroup()
+    for (i, args) in calls.enumerated() {
+      group.enter()
+      DispatchQueue.global(qos: .utility).async {
+        let r = Shell.run(args, cwd: repo, timeout: 30)
+        lock.lock()
+        results[i] = r
+        lock.unlock()
+        group.leave()
+      }
+    }
+    group.wait()
+    return combine(issues: results[0], prs: results[1])
+  }
+
+  /// Merge the two `gh` results. Issues disabled on the repo → no issues (not an error).
+  /// Errors that would hit both calls anyway (gh missing, auth, network, not a GitHub repo,
+  /// timeout) fail the whole fetch; any other one-sided failure keeps the half that worked.
+  static func combine(issues: Shell.Result?, prs: Shell.Result?) -> Result<[GitHubItem], GitHubError> {
+    func half(_ r: Shell.Result?, _ kind: GitHubItem.Kind) -> Result<[GitHubItem], GitHubError> {
+      guard let r else { return .failure(GitHubError("GitHub request failed")) }
+      if r.ok { return .success(parse(r.stdout, kind: kind)) }
+      if kind == .issue, issuesDisabled(r.stderr) { return .success([]) }
+      return .failure(GitHubErrors.classify(r))
+    }
+    let parts = [half(issues, .issue), half(prs, .pullRequest)]
+    var items: [GitHubItem] = []
+    var errors: [GitHubError] = []
+    for p in parts {
+      switch p {
+      case .success(let xs): items += xs
+      case .failure(let e): errors.append(e)
+      }
+    }
+    if let e = errors.first(where: { $0.kind != .other }) { return .failure(e) }
+    if errors.count == parts.count, let e = errors.first { return .failure(e) }
+    items.sort { ($0.updatedAt, $0.number) > ($1.updatedAt, $1.number) }
+    return .success(items)
+  }
+
+  /// gh: "the 'o/r' repository has disabled issues".
+  static func issuesDisabled(_ stderr: String) -> Bool {
+    stderr.lowercased().contains("disabled issues")
+  }
+
+  // MARK: Parsing
+
+  static func parse(_ json: String, kind: GitHubItem.Kind) -> [GitHubItem] {
+    guard let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]]
+    else { return [] }
+    return arr.compactMap { item($0, kind: kind) }
+  }
+
+  static func item(_ o: [String: Any], kind: GitHubItem.Kind) -> GitHubItem? {
+    guard let number = int(o["number"]) else { return nil }
+    func str(_ k: String) -> String { o[k] as? String ?? "" }
+    func logins(_ k: String) -> [String] {
+      ((o[k] as? [[String: Any]]) ?? []).compactMap { $0["login"] as? String }
+    }
+    let labelObjs = (o["labels"] as? [[String: Any]]) ?? []
+    let labels = labelObjs.compactMap { $0["name"] as? String }
+    var labelColors: [String: String] = [:]
+    for l in labelObjs {
+      guard let name = l["name"] as? String, let color = l["color"] as? String else { continue }
+      let hex = color.hasPrefix("#") ? String(color.dropFirst()) : color
+      if GitHubLabelColor.parse(hex) != nil { labelColors[name] = hex.lowercased() }
+    }
+    let commentCount: Int
+    if let a = o["comments"] as? [Any] {
+      commentCount = a.count
+    } else {
+      commentCount = int(o["comments"]) ?? 0
+    }
+    let created = date(o["createdAt"]) ?? Date(timeIntervalSince1970: 0)
+    let updated = date(o["updatedAt"]) ?? created
+    let state = str("state").isEmpty ? "OPEN" : str("state")
+    var it = GitHubItem(
+      kind: kind, number: number, title: str("title"), body: str("body"), url: str("url"),
+      state: state, author: (o["author"] as? [String: Any])?["login"] as? String ?? "",
+      labels: labels, assignees: logins("assignees"), commentCount: commentCount,
+      createdAt: created, updatedAt: updated, labelColors: labelColors)
+    if kind == .pullRequest {
+      it.isDraft = o["isDraft"] as? Bool ?? false
+      it.headBranch = nonEmpty(o["headRefName"] as? String)
+      it.baseBranch = nonEmpty(o["baseRefName"] as? String)
+      if let checks = o["statusCheckRollup"] as? [[String: Any]] {
+        it.ci = GitHub.summarize(checks)
+      }
+      it.reviewDecision = nonEmpty(o["reviewDecision"] as? String)
+      it.isCrossRepository = o["isCrossRepository"] as? Bool ?? false
+    }
+    return it
+  }
+
+  private static func nonEmpty(_ s: String?) -> String? {
+    guard let s, !s.isEmpty else { return nil }
+    return s
+  }
+
+  private static func int(_ v: Any?) -> Int? {
+    if let i = v as? Int { return i }
+    if let n = v as? NSNumber { return n.intValue }
+    if let s = v as? String { return Int(s) }
+    return nil
+  }
+
+  /// gh emits RFC 3339 / ISO 8601, e.g. "2026-11-20T15:04:05Z" (sometimes with fractions).
+  static func date(_ v: Any?) -> Date? {
+    guard let s = v as? String, !s.isEmpty else { return nil }
+    return plainDate.date(from: s) ?? fractionalDate.date(from: s)
+  }
+
+  // ISO8601DateFormatter is thread-safe; fetches parse on background queues.
+  private static let plainDate: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime]
+    return f
+  }()
+  private static let fractionalDate: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+  }()
+}
+
+/// Friendly error messages for gh / git failures.
+enum GitHubErrors {
+  static let ghMissing = GitHubError(
+    "GitHub CLI (gh) isn't installed. Install it with `brew install gh`, then run `gh auth login`.", kind: .ghMissing)
+  static let notAuthed = GitHubError(
+    "GitHub CLI isn't signed in. Run `gh auth login` in a terminal.", kind: .notAuthed)
+  static let notGitHubRepo = GitHubError("This project doesn't have a GitHub remote.", kind: .notGitHubRepo)
+  static let offline = GitHubError("Couldn't reach GitHub. Check your network connection.", kind: .offline)
+  static let timedOut = GitHubError("Timed out talking to GitHub.", kind: .timedOut)
+
+  static func classify(_ r: Shell.Result) -> GitHubError {
+    if r.status == 124 { return timedOut }
+    if r.status == 127 && r.stderr.hasPrefix("not found:") { return ghMissing }
+    return classify(stderr: r.stderr)
+  }
+
+  static func classify(stderr: String) -> GitHubError {
+    let s = stderr.lowercased()
+    if s.contains("gh auth login") || s.contains("not logged in") || s.contains("authentication")
+      || s.contains("bad credentials") || s.contains("http 401")
+    {
+      return notAuthed
+    }
+    if s.contains("none of the git remotes") || s.contains("no git remotes")
+      || s.contains("not a git repository") || s.contains("could not determine base repo")
+      || s.contains("unable to determine")
+    {
+      return notGitHubRepo
+    }
+    if s.contains("could not resolve to a repository") {
+      return GitHubError("GitHub repository not found, or you don't have access to it.")
+    }
+    if s.contains("error connecting to") || s.contains("no such host")
+      || s.contains("network is unreachable") || s.contains("could not resolve host")
+      || s.contains("connection refused") || s.contains("i/o timeout")
+    {
+      return offline
+    }
+    let first = stderr.split(whereSeparator: \.isNewline)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .first { !$0.isEmpty }
+    return GitHubError(first ?? "GitHub request failed.")
+  }
+}

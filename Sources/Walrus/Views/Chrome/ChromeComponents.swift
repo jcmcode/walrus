@@ -1,0 +1,210 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// Square icon button used across the top bar, activity rail and status bar:
+/// flat, 4pt radius, hover fill, accent tint when active, optional count badge.
+struct ChromeIconButton: View {
+  let symbol: String
+  var help: String = ""
+  var active = false
+  var badge: String = ""
+  var badgeColor: Color = Theme.accent
+  var tint: Color?
+  var size: CGFloat = 26
+  var iconSize: CGFloat = 12.5
+  var busy = false
+  let action: () -> Void
+  @State private var hover = false
+  @Environment(\.isEnabled) private var enabled
+
+  var body: some View {
+    Button(action: action) {
+      ZStack {
+        if busy {
+          ProgressView().controlSize(.mini).scaleEffect(0.8)
+        } else {
+          Image(systemName: symbol)
+            .font(.system(size: iconSize, weight: .regular))
+            .foregroundStyle(foreground)
+        }
+      }
+      .frame(width: size, height: size)
+      .background(
+        active ? Theme.selected : (hover && enabled ? Theme.raised : .clear),
+        in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
+      )
+      .overlay(alignment: .topTrailing) {
+        if !badge.isEmpty { ChromeBadge(text: badge, color: badgeColor).offset(x: 3, y: -2) }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .help(help)
+  }
+
+  private var foreground: Color {
+    if !enabled { return Theme.textFaint }
+    if let tint { return tint }
+    if active { return Theme.accent }
+    return hover ? Theme.text : Theme.textDim
+  }
+}
+
+/// Tiny count badge (mono, square-ish, no capsule).
+struct ChromeBadge: View {
+  let text: String
+  var color: Color = Theme.accent
+
+  var body: some View {
+    Text(text)
+      .font(Theme.mono(8.5, .semibold))
+      .foregroundStyle(Theme.onAccent)
+      .padding(.horizontal, 3).frame(minWidth: 13, minHeight: 12)
+      .background(color, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+      .fixedSize()
+  }
+}
+
+/// Flat metadata chip: optional leading dot or symbol, mono or UI text, hairline border.
+struct ChromeChip: View {
+  let text: String
+  var symbol: String?
+  var dot: Color?
+  var mono = false
+  var color: Color = Theme.textDim
+
+  var body: some View {
+    HStack(spacing: 5) {
+      if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
+      if let symbol {
+        Image(systemName: symbol).font(.system(size: 9.5)).foregroundStyle(Theme.textMuted)
+      }
+      Text(text)
+        .font(mono ? Theme.mono(11) : Theme.ui(11.5, .medium))
+        .foregroundStyle(color)
+        .lineLimit(1).truncationMode(.middle)
+    }
+    .padding(.horizontal, 6).frame(height: 20)
+    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+  }
+}
+
+/// Makes a region drag the window (the system title bar is hidden); double-click zooms.
+struct ChromeDragArea: NSViewRepresentable {
+  final class DragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func mouseDown(with event: NSEvent) {
+      if event.clickCount == 2 {
+        window?.performZoom(nil)
+      } else {
+        window?.performDrag(with: event)
+      }
+    }
+  }
+  func makeNSView(context: Context) -> NSView { DragView() }
+  func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// Configures the hosting NSWindow: hidden transparent title bar with full-size content,
+/// no system toolbar, the theme's window background, and the traffic lights vertically
+/// centered in our top bar. Reports full-screen state so the bar can drop the traffic-light
+/// inset. Flat themes get an opaque `Theme.bg` window; glass themes a non-opaque, clear one
+/// so `WindowBackdrop`'s behind-window blur shows the desktop. Pass the theme values in from
+/// a view body so a theme switch re-runs `updateNSView`.
+struct WindowChrome: NSViewRepresentable {
+  @Binding var fullScreen: Bool
+  var glass = Theme.isGlass
+  var background = Theme.bg
+
+  func makeNSView(context: Context) -> ChromeView {
+    let v = ChromeView()
+    v.onFullScreen = { fs in DispatchQueue.main.async { fullScreen = fs } }
+    v.glass = glass
+    v.background = background
+    return v
+  }
+  func updateNSView(_ nsView: ChromeView, context: Context) {
+    nsView.glass = glass
+    nsView.background = background
+    nsView.applyBackground()
+  }
+
+  final class ChromeView: NSView {
+    var onFullScreen: ((Bool) -> Void)?
+    var glass = false
+    var background = Theme.bg
+    private var observers: [NSObjectProtocol] = []
+
+    /// Opaque palette color for flat themes; clear + non-opaque for glass.
+    func applyBackground() {
+      guard let w = window else { return }
+      let wasOpaque = w.isOpaque
+      if glass {
+        w.isOpaque = false
+        w.backgroundColor = .clear
+      } else {
+        w.isOpaque = true
+        w.backgroundColor = NSColor(background)
+      }
+      // The window shadow is computed from content; refresh it after opacity changes.
+      if wasOpaque != w.isOpaque { w.invalidateShadow() }
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      observers.forEach(NotificationCenter.default.removeObserver)
+      observers = []
+      guard let w = window else { return }
+      w.titlebarAppearsTransparent = true
+      w.titleVisibility = .hidden
+      w.styleMask.insert(.fullSizeContentView)
+      w.isMovableByWindowBackground = false
+      applyBackground()
+      w.titlebarSeparatorStyle = .none
+      w.toolbar = nil
+      let names: [Notification.Name] = [
+        NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification,
+        NSWindow.didExitFullScreenNotification, NSWindow.didEnterFullScreenNotification,
+        NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+      ]
+      for n in names {
+        observers.append(
+          NotificationCenter.default.addObserver(forName: n, object: w, queue: .main) {
+            [weak self, weak w] _ in
+            MainActor.assumeIsolated {
+              guard let w else { return }
+              Self.positionTrafficLights(w)
+              self?.onFullScreen?(w.styleMask.contains(.fullScreen))
+            }
+          })
+      }
+      onFullScreen?(w.styleMask.contains(.fullScreen))
+      DispatchQueue.main.async { Self.positionTrafficLights(w) }
+    }
+
+    /// Grow the title-bar container to the top bar's height and center the buttons in it.
+    @MainActor static func positionTrafficLights(_ w: NSWindow) {
+      guard !w.styleMask.contains(.fullScreen),
+        let close = w.standardWindowButton(.closeButton),
+        let titlebar = close.superview, let container = titlebar.superview
+      else { return }
+      let height = Theme.topBarHeight
+      var f = container.frame
+      f.size.height = height
+      f.origin.y = w.frame.height - height
+      container.frame = f
+      titlebar.frame = container.bounds
+      let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+      for (i, type) in buttons.enumerated() {
+        guard let b = w.standardWindowButton(type) else { continue }
+        let y = (height - b.frame.height) / 2
+        b.setFrameOrigin(NSPoint(x: 13 + CGFloat(i) * 20, y: y))
+      }
+    }
+
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+  }
+}

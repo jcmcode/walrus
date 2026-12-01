@@ -1,0 +1,1314 @@
+import AppKit
+import GhosttyTerminal
+import SwiftUI
+import WalrusCore
+
+// Terminals and editors that aren't threads. They open as panes ("tabs") in the active
+// project's workspace, are listed in the sidebar, and can pop out into their own window
+// and dock back.
+
+/// What a scratch pane shows. Also the value of its window when popped out.
+enum ScratchItem: Codable, Hashable {
+  case terminal(id: UUID, cwd: String)
+  /// `path == nil` is a note kept in Walrus's notes folder.
+  case editor(id: UUID, path: String?)
+
+  static let windowID = "scratch"
+
+  var id: UUID {
+    switch self {
+    case .terminal(let id, _), .editor(let id, _): id
+    }
+  }
+
+  var isTerminal: Bool { if case .terminal = self { true } else { false } }
+}
+
+struct ScratchEntry: Codable, Identifiable, Equatable {
+  var item: ScratchItem
+  /// The project whose workspace shows it (nil only when there were no projects).
+  var projectID: UUID?
+  var title: String
+  /// Popped out into its own window instead of a workspace pane.
+  var windowed: Bool
+  var id: UUID { item.id }
+}
+
+/// Open terminals and editors, persisted so panes and windows come back after relaunch.
+@MainActor
+@Observable
+final class ScratchStore {
+  static let shared = ScratchStore()
+
+  private(set) var entries: [ScratchEntry] = []
+  /// Live terminal titles from tmux ("npm · walrus"); not persisted.
+  private var liveTitles: [UUID: String] = [:]
+
+  nonisolated private static var url: URL { Paths.supportDir.appendingPathComponent("scratch.json") }
+
+  private init() {
+    if let data = try? Data(contentsOf: Self.url),
+      let saved = try? JSONDecoder().decode([ScratchEntry].self, from: data)
+    {
+      entries = saved
+    }
+  }
+
+  func entry(_ id: UUID) -> ScratchEntry? { entries.first { $0.id == id } }
+  func isDocked(_ id: UUID) -> Bool { entry(id).map { !$0.windowed && $0.projectID != nil } ?? false }
+  func dockedProject(_ id: UUID) -> UUID? { entry(id).flatMap { $0.windowed ? nil : $0.projectID } }
+
+  var dockedIDsByProject: [UUID: Set<UUID>] {
+    var out: [UUID: Set<UUID>] = [:]
+    for e in entries where !e.windowed { if let p = e.projectID { out[p, default: []].insert(e.id) } }
+    return out
+  }
+
+  func title(_ id: UUID) -> String {
+    if let live = liveTitles[id], !live.isEmpty { return live }
+    return entry(id)?.title ?? ""
+  }
+
+  func setLiveTitle(_ id: UUID, _ title: String) {
+    if liveTitles[id] != title { liveTitles[id] = title }
+  }
+
+  func add(_ entry: ScratchEntry) {
+    entries.removeAll { $0.id == entry.id }
+    entries.append(entry)
+    save()
+  }
+
+  func update(_ id: UUID, _ change: (inout ScratchEntry) -> Void) {
+    guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+    var e = entries[i]
+    change(&e)
+    guard e != entries[i] else { return }
+    entries[i] = e
+    save()
+  }
+
+  func remove(_ id: UUID) {
+    entries.removeAll { $0.id == id }
+    liveTitles[id] = nil
+    save()
+  }
+
+  private func save() {
+    guard Snapshots.requested == nil else { return }  // design snapshots use fake entries
+    let snapshot = entries
+    Task.detached(priority: .utility) {
+      try? FileManager.default.createDirectory(at: Paths.supportDir, withIntermediateDirectories: true)
+      if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.url, options: .atomic) }
+    }
+  }
+}
+
+@MainActor
+enum ScratchWindows {
+  /// Set while the app quits, so closing windows doesn't end their shells or notes.
+  static var terminating = false
+
+  nonisolated static let sessionPrefix = "s-"
+
+  nonisolated static func sessionName(_ id: UUID) -> String {
+    Tmux.sessionName(sessionPrefix + id.uuidString.lowercased())
+  }
+
+  nonisolated static var notesDir: URL { Paths.supportDir.appendingPathComponent("notes") }
+
+  /// Captured from the main window so model code can open windows.
+  static var openWindowAction: OpenWindowAction?
+
+  /// Popped-out windows by entry id.
+  private static var windows: [UUID: WeakWindow] = [:]
+  private struct WeakWindow { weak var window: NSWindow? }
+  /// The window the next terminal window joins as a tab (⌘T from a terminal window).
+  private static weak var tabParent: NSWindow?
+
+  static func window(for id: UUID) -> NSWindow? { windows[id]?.window }
+
+  /// The popped-out terminal that's key, if any (⌘T then opens a tab in its window).
+  static var keyTerminal: ScratchEntry? {
+    guard let key = NSApp.keyWindow else { return nil }
+    return ScratchStore.shared.entries.first { $0.item.isTerminal && $0.windowed && window(for: $0.id) === key }
+  }
+
+  static func openWindow(for item: ScratchItem, tabbingInto parent: NSWindow? = nil) {
+    tabParent = parent
+    if let w = window(for: item.id) {
+      w.makeKeyAndOrderFront(nil)
+    } else {
+      openWindowAction?(id: ScratchItem.windowID, value: item)
+    }
+  }
+
+  /// ⌘F in a scratch editor: the app-wide "Find Thread" shortcut would otherwise swallow it.
+  static func findInKeyWindow() -> Bool {
+    guard let tv = NSApp.keyWindow?.firstResponder as? ScratchTextView else { return false }
+    let item = NSMenuItem()
+    item.tag = NSTextFinder.Action.showFindInterface.rawValue
+    tv.performTextFinderAction(item)
+    return true
+  }
+
+  fileprivate static func attach(_ window: NSWindow, id: UUID, terminal: Bool) {
+    window.titlebarAppearsTransparent = true
+    window.backgroundColor = windowBackground(terminal: terminal)
+    window.tabbingIdentifier = terminal ? "walrus.terminal" : "walrus.editor"
+    windows = windows.filter { $0.value.window != nil }
+    windows[id] = WeakWindow(window: window)
+    if let parent = tabParent, parent !== window, parent.isVisible {
+      parent.addTabbedWindow(window, ordered: .above)
+      window.makeKeyAndOrderFront(nil)
+    }
+    tabParent = nil
+  }
+
+  /// Opaque window fill for the current theme (glass palettes have translucent colors,
+  /// and these windows stay opaque).
+  fileprivate static func windowBackground(terminal: Bool) -> NSColor {
+    let c = NSColor(terminal ? Theme.bg : Theme.sidebar)
+    return (c.usingColorSpace(.sRGB) ?? c).withAlphaComponent(1)
+  }
+
+  /// The user closed a popped-out window: that ends the terminal or closes the note.
+  fileprivate static func windowClosed(_ id: UUID) {
+    guard !terminating, let entry = ScratchStore.shared.entry(id), entry.windowed else { return }
+    AppModel.shared.discardScratch(entry)
+  }
+
+  /// Drop tabs of deleted projects, and kill scratch shells nothing refers to any more.
+  static func reapOrphans() {
+    let projects = Set(AppModel.shared.projects.map(\.id))
+    for entry in ScratchStore.shared.entries where entry.projectID.map({ !projects.contains($0) }) ?? false {
+      AppModel.shared.discardScratch(entry)
+    }
+    let keep = Set(ScratchStore.shared.entries.filter(\.item.isTerminal).map { sessionName($0.id) })
+      .union(TerminalCache.shared.states.keys)
+    Task.detached(priority: .utility) {
+      let r = Shell.run(["tmux", "-L", Tmux.socket, "list-sessions", "-F", "#{session_name}"])
+      guard r.ok else { return }
+      for name in r.stdout.split(separator: "\n").map(String.init)
+      where name.hasPrefix(sessionPrefix) && !keep.contains(name) {
+        Tmux.kill(name)
+      }
+    }
+  }
+
+  static func chooseFiles(in directory: URL? = nil) -> [URL] {
+    let panel = NSOpenPanel()
+    panel.directoryURL = directory
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = true
+    panel.prompt = "Open"
+    return panel.runModal() == .OK ? panel.urls : []
+  }
+}
+
+// MARK: - Model actions
+
+extension AppModel {
+  /// New shell as a tab in the workspace (from a popped-out terminal window: a tab of that
+  /// window). Starts in the focused terminal's, thread's or project's directory.
+  func newTerminal() {
+    let store = ScratchStore.shared
+    if let key = ScratchWindows.keyTerminal, case .terminal(_, let cwd) = key.item,
+      let window = ScratchWindows.window(for: key.id)
+    {
+      let item = ScratchItem.terminal(id: UUID(), cwd: cwd)
+      store.add(ScratchEntry(item: item, projectID: key.projectID, title: (cwd as NSString).lastPathComponent, windowed: true))
+      ScratchWindows.openWindow(for: item, tabbingInto: window)
+      return
+    }
+    var cwd = selectedThread?.cwd ?? activeProject?.path ?? Paths.home
+    if let active = selection, case .terminal(_, let c)? = store.entry(active)?.item { cwd = c }
+    openScratch(.terminal(id: UUID(), cwd: cwd), title: (cwd as NSString).lastPathComponent)
+  }
+
+  func newNote() {
+    openScratch(.editor(id: UUID(), path: nil), title: "Untitled Note")
+  }
+
+  func openInEditor() {
+    for url in ScratchWindows.chooseFiles() { openInEditor(url) }
+  }
+
+  func openNote() {
+    for url in ScratchWindows.chooseFiles(in: ScratchWindows.notesDir) { openInEditor(url) }
+  }
+
+  /// Open a file (or a saved note) in an editor tab, or show the one already editing it.
+  func openInEditor(_ url: URL) {
+    let target = url.standardizedFileURL
+    let store = ScratchStore.shared
+    if target.deletingLastPathComponent() == ScratchWindows.notesDir.standardizedFileURL,
+      let id = UUID(uuidString: target.deletingPathExtension().lastPathComponent)
+    {
+      if store.entry(id) != nil { showScratch(id); return }
+      let title = (try? String(contentsOf: target, encoding: .utf8)).map(ScratchDocument.noteTitle) ?? "Note"
+      openScratch(.editor(id: id, path: nil), title: title)
+      return
+    }
+    if let existing = store.entries.first(where: {
+      if case .editor(_, let p?) = $0.item { return URL(fileURLWithPath: p).standardizedFileURL == target }
+      return false
+    }) {
+      showScratch(existing.id)
+      return
+    }
+    openScratch(.editor(id: UUID(), path: target.path), title: target.lastPathComponent)
+  }
+
+  /// Add a scratch pane to the active project's workspace (a window when there's no project).
+  func openScratch(_ item: ScratchItem, title: String) {
+    let project = activeProjectID
+    ScratchStore.shared.add(ScratchEntry(item: item, projectID: project, title: title, windowed: project == nil))
+    if project == nil {
+      ScratchWindows.openWindow(for: item)
+    } else {
+      showMainWindow()
+      selection = item.id
+    }
+  }
+
+  /// Bring a terminal or note forward: its window, else its pane (switching project).
+  func showScratch(_ id: UUID) {
+    guard let entry = ScratchStore.shared.entry(id) else { return }
+    if entry.windowed {
+      ScratchWindows.openWindow(for: entry.item)
+    } else {
+      showMainWindow()
+      selection = id
+    }
+  }
+
+  /// Close for good: end the shell, or close the editor (its text is already saved).
+  func closeScratch(_ id: UUID) {
+    guard let entry = ScratchStore.shared.entry(id) else { return }
+    if entry.windowed, let window = ScratchWindows.window(for: id) {
+      window.close()  // → windowClosed → discardScratch
+    } else {
+      discardScratch(entry)
+    }
+  }
+
+  func discardScratch(_ entry: ScratchEntry) {
+    ScratchStore.shared.remove(entry.id)
+    if !entry.windowed { removeFromWorkspace(entry.id) }
+    if entry.item.isTerminal {
+      let name = ScratchWindows.sessionName(entry.id)
+      TerminalCache.shared.remove(name)
+      Task.detached { Tmux.kill(name) }
+    }
+  }
+
+  /// Move a pane into its own window.
+  func popOutScratch(_ id: UUID) {
+    guard let entry = ScratchStore.shared.entry(id), !entry.windowed else { return }
+    ScratchStore.shared.update(id) { $0.windowed = true }
+    removeFromWorkspace(id)
+    // Let the pane unmount before the window mounts the same terminal surface.
+    DispatchQueue.main.async { ScratchWindows.openWindow(for: entry.item) }
+  }
+
+  /// Move a popped-out window back into the workspace as a pane.
+  func dockScratch(_ id: UUID) {
+    guard let entry = ScratchStore.shared.entry(id), entry.windowed,
+      let project = entry.projectID ?? activeProjectID
+    else { return }
+    ScratchStore.shared.update(id) {
+      $0.windowed = false
+      $0.projectID = project
+    }
+    ScratchWindows.window(for: id)?.close()  // no longer windowed: closing keeps it
+    DispatchQueue.main.async {
+      self.showMainWindow()
+      self.selection = id
+    }
+  }
+}
+
+/// Saved notes, newest first (for the palette). Cached briefly: the palette rebuilds per keystroke.
+@MainActor
+enum ScratchNotes {
+  struct Note {
+    let url: URL
+    let title: String
+    let modified: Date
+  }
+
+  private static var cache: (at: Date, notes: [Note])?
+
+  static func list() -> [Note] {
+    if let cache, Date().timeIntervalSince(cache.at) < 3 { return cache.notes }
+    let urls = (try? FileManager.default.contentsOfDirectory(
+      at: ScratchWindows.notesDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+    let notes = urls.filter { $0.pathExtension == "md" }.map { url in
+      let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+      let head = (try? FileHandle(forReadingFrom: url)).flatMap { h in
+        defer { try? h.close() }
+        return try? h.read(upToCount: 512)
+      }
+      let text = head.map { String(decoding: $0, as: UTF8.self) } ?? ""
+      return Note(url: url, title: ScratchDocument.noteTitle(text), modified: modified)
+    }
+    .sorted { $0.modified > $1.modified }
+    cache = (Date(), notes)
+    return notes
+  }
+}
+
+// MARK: - Hosts
+
+/// Where a scratch view is shown, which decides its chrome.
+enum ScratchContext: Equatable {
+  case pane(active: Bool, multiple: Bool, zoomed: Bool)
+  case window
+
+  var isWindow: Bool { self == .window }
+  /// Keyboard shortcuts and focus belong to the active pane only.
+  var takesShortcuts: Bool {
+    if case .pane(let active, _, _) = self { return active }
+    return true
+  }
+}
+
+/// A terminal or editor inside a workspace pane.
+struct ScratchPaneView: View {
+  let id: UUID
+  let context: ScratchContext
+
+  var body: some View {
+    if let entry = ScratchStore.shared.entry(id) {
+      ScratchContent(entry: entry, context: context)
+    }
+  }
+}
+
+/// Root of a popped-out window.
+struct ScratchWindowView: View {
+  @Binding var item: ScratchItem?
+  @Environment(AppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    Group {
+      if let item, let entry = ScratchStore.shared.entry(item.id), entry.windowed {
+        ScratchContent(entry: entry, context: .window)
+          // The window's restored value follows Save As.
+          .onChange(of: entry.item) { _, new in self.item = new }
+      } else {
+        Theme.bg
+      }
+    }
+    .onAppear {
+      guard let item else { return }
+      let store = ScratchStore.shared
+      if let entry = store.entry(item.id) {
+        // Restored after it was docked or closed elsewhere: this window is stale.
+        if !entry.windowed { dismiss() }
+      } else {
+        // A window from before scratch panes existed: adopt it.
+        store.add(ScratchEntry(item: item, projectID: model.activeProjectID, title: "", windowed: true))
+      }
+    }
+  }
+}
+
+private struct ScratchContent: View {
+  let entry: ScratchEntry
+  let context: ScratchContext
+
+  var body: some View {
+    switch entry.item {
+    case .terminal(let id, let cwd):
+      ScratchTerminalView(id: id, cwd: cwd, context: context)
+    case .editor(let id, let path):
+      ScratchEditorView(id: id, path: path, context: context)
+        .id(path ?? id.uuidString)  // Save As remounts on the new file
+    }
+  }
+}
+
+// MARK: - Chrome
+
+/// The bar on top of a scratch pane (or editor window): icon, title, status, actions.
+/// In a pane it doubles as the drag handle for splitting, like a thread's pane header.
+private struct ScratchBar<Status: View, Controls: View>: View {
+  @Environment(AppModel.self) private var model
+  let id: UUID
+  let symbol: String
+  let title: String
+  var detail: String? = nil
+  let context: ScratchContext
+  @ViewBuilder var status: Status
+  @ViewBuilder var controls: Controls
+  @State private var hovered = false
+
+  private var active: Bool {
+    if case .pane(let a, _, _) = context { return a }
+    return true
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 6) {
+        HStack(spacing: 7) {
+          Image(systemName: symbol)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(active ? Theme.accent : Theme.textMuted)
+            .frame(width: 14)
+          Text(title)
+            .font(Theme.ui(12, active ? .semibold : .medium))
+            .foregroundStyle(active ? Theme.text : Theme.textDim)
+            .lineLimit(1).truncationMode(.tail)
+            .layoutPriority(1)
+          if let detail {
+            Text(detail)
+              .font(Theme.mono(10))
+              .foregroundStyle(Theme.textFaint)
+              .lineLimit(1).truncationMode(.head)
+              .help(detail)
+          }
+          status
+          Spacer(minLength: 6)
+        }
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .modifier(PaneDragAndZoom(id: id, title: title, context: context))
+
+        controls
+        switch context {
+        case .pane(_, let multiple, let zoomed):
+          if multiple || zoomed {
+            barButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                      help: zoomed ? "Restore split (⇧⌘↩)" : "Zoom pane (⇧⌘↩)") { model.toggleZoom(id) }
+          }
+          barButton("macwindow.badge.plus", help: "Open in a separate window") { model.popOutScratch(id) }
+          barButton("xmark", help: "Close") { model.closeScratch(id) }
+        case .window:
+          barButton("dock.arrow.down.rectangle", help: "Move back into the main window") { model.dockScratch(id) }
+        }
+      }
+      .padding(.leading, 10).padding(.trailing, 5)
+      .frame(height: 29)
+      .background(active && !context.isWindow ? Theme.panel : Theme.sidebar)
+      .overlay(alignment: .top) {
+        if !context.isWindow && active { Rectangle().fill(Theme.accent).frame(height: 2) }
+      }
+      Hairline()
+    }
+    .onHover { hovered = $0 }
+  }
+
+  private func barButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(Theme.textMuted)
+        .frame(width: 22, height: 20)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .opacity(hovered || active ? 1 : 0.45)
+    .help(help)
+    .accessibilityLabel(help)
+  }
+}
+
+/// Pane bars drag into splits and double-click to zoom, like thread pane headers.
+private struct PaneDragAndZoom: ViewModifier {
+  @Environment(AppModel.self) private var model
+  let id: UUID
+  let title: String
+  let context: ScratchContext
+
+  func body(content: Content) -> some View {
+    if case .pane(_, let multiple, let zoomed) = context {
+      content
+        .onTapGesture(count: 2) { if multiple || zoomed { model.toggleZoom(id) } }
+        .draggable({
+          PaneDropPreview.dragging = id
+          return SessionDrag(id: id)
+        }()) {
+          Text(title).font(Theme.ui(12)).padding(8)
+            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
+        }
+    } else {
+      content
+    }
+  }
+}
+
+// MARK: - Terminal
+
+private struct ScratchTerminalView: View {
+  let id: UUID
+  let cwd: String
+  let context: ScratchContext
+  @Environment(AppModel.self) private var model
+
+  private var name: String { ScratchWindows.sessionName(id) }
+  private var title: String {
+    let t = ScratchStore.shared.title(id)
+    return t.isEmpty ? (cwd as NSString).lastPathComponent : t
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      if !context.isWindow {
+        ScratchBar(
+          id: id, symbol: "terminal", title: title,
+          detail: (cwd as NSString).abbreviatingWithTildeInPath, context: context
+        ) {
+          EmptyView()
+        } controls: {
+          EmptyView()
+        }
+      }
+      TerminalPane(sessionName: name, cwd: cwd, visible: true, focusOnShow: context.takesShortcuts)
+        .frame(minWidth: 300, minHeight: 160)
+    }
+    .background(Theme.bg)
+    .modifier(ShellTitleFeed(id: id, state: TerminalCache.shared.states[name]))
+    .modifier(ScratchWindowChrome(id: id, terminal: true, context: context, title: title, documentURL: URL(fileURLWithPath: cwd)))
+    // `exit` in the shell ends the tmux session: close the tab or window.
+    .onChange(of: TerminalCache.shared.ended.contains(name)) { _, ended in
+      if ended { model.closeScratch(id) }
+    }
+  }
+}
+
+/// Feeds tmux's title (running command and directory, see `Tmux.conf`) to the store.
+private struct ShellTitleFeed: ViewModifier {
+  let id: UUID
+  let state: TerminalViewState?
+
+  func body(content: Content) -> some View {
+    if let state {
+      content.modifier(Observed(id: id, state: state))
+    } else {
+      content
+    }
+  }
+
+  private struct Observed: ViewModifier {
+    let id: UUID
+    @ObservedObject var state: TerminalViewState
+    func body(content: Content) -> some View {
+      content
+        .onAppear { ScratchStore.shared.setLiveTitle(id, state.title) }
+        .onChange(of: state.title) { _, t in ScratchStore.shared.setLiveTitle(id, t) }
+    }
+  }
+}
+
+/// Window-only setup: title, proxy icon, a dock button for terminals, close handling.
+private struct ScratchWindowChrome: ViewModifier {
+  @Environment(AppModel.self) private var model
+  let id: UUID
+  let terminal: Bool
+  let context: ScratchContext
+  let title: String
+  let documentURL: URL?
+
+  func body(content: Content) -> some View {
+    if context.isWindow {
+      content
+        .navigationTitle(title)
+        .modifier(DocumentProxy(url: documentURL))
+        .toolbar {
+          if terminal {
+            ToolbarItem(placement: .primaryAction) {
+              Button { model.dockScratch(id) } label: {
+                Image(systemName: "dock.arrow.down.rectangle")
+              }
+              .help("Move back into the main window")
+            }
+          }
+        }
+        .background(WindowHook(id: id, terminal: terminal))
+    } else {
+      content
+    }
+  }
+}
+
+/// Title-bar proxy icon (⌘-click for the path, drag the file) for real files and folders.
+private struct DocumentProxy: ViewModifier {
+  let url: URL?
+  func body(content: Content) -> some View {
+    if let url { content.navigationDocument(url) } else { content }
+  }
+}
+
+/// Registers the hosting window and reports when the user closes it (not on quit).
+private struct WindowHook: NSViewRepresentable {
+  let id: UUID
+  let terminal: Bool
+
+  func makeNSView(context: Context) -> HookView { HookView(id: id, terminal: terminal) }
+  /// Runs under Observation tracking, so a theme switch re-colors the window.
+  func updateNSView(_ view: HookView, context: Context) {
+    view.window?.backgroundColor = ScratchWindows.windowBackground(terminal: terminal)
+  }
+
+  final class HookView: NSView {
+    let id: UUID
+    let terminal: Bool
+    private var token: NSObjectProtocol?
+
+    init(id: UUID, terminal: Bool) {
+      self.id = id
+      self.terminal = terminal
+      super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if let token { NotificationCenter.default.removeObserver(token) }
+      token = nil
+      guard let window else { return }
+      ScratchWindows.attach(window, id: id, terminal: terminal)
+      let id = id
+      token = NotificationCenter.default.addObserver(
+        forName: NSWindow.willCloseNotification, object: window, queue: .main
+      ) { _ in
+        MainActor.assumeIsolated { ScratchWindows.windowClosed(id) }
+      }
+    }
+
+    deinit {
+      if let token { NotificationCenter.default.removeObserver(token) }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+}
+
+// MARK: - Sidebar
+
+/// Sidebar section listing the active project's terminals and notes.
+struct ScratchSidebarSection: View {
+  @Environment(AppModel.self) private var model
+
+  private var entries: [ScratchEntry] {
+    let active = model.activeProjectID
+    return ScratchStore.shared.entries.filter { $0.projectID == nil || $0.projectID == active }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      HStack(spacing: 4) {
+        Text("TERMINALS & NOTES")
+          .font(Theme.mono(9.5, .medium))
+          .tracking(0.6)
+          .foregroundStyle(Theme.textFaint)
+        Spacer()
+        Menu {
+          Button("New Terminal") { model.newTerminal() }
+          Button("New Note") { model.newNote() }
+          Divider()
+          Button("Open File in Editor…") { model.openInEditor() }
+          Button("Open Note…") { model.openNote() }
+        } label: {
+          Image(systemName: "plus")
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(Theme.textMuted)
+            .frame(width: 20, height: 20)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("New terminal (⌘T), note (⌥⌘N) or file (⌥⌘O)")
+      }
+      .padding(.leading, 6)
+      .frame(height: 24)
+
+      if entries.isEmpty {
+        Button { model.newTerminal() } label: {
+          HStack(spacing: 6) {
+            Image(systemName: "terminal").font(.system(size: 9.5))
+            Text("New terminal").font(Theme.ui(11.5))
+            Spacer()
+            KeyHint("⌘T")
+          }
+          .foregroundStyle(Theme.textFaint)
+          .padding(.horizontal, 8).padding(.vertical, 4)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      } else {
+        ForEach(entries) { entry in
+          ScratchRow(entry: entry, selected: !entry.windowed && model.selection == entry.id)
+        }
+      }
+    }
+  }
+}
+
+private struct ScratchRow: View {
+  @Environment(AppModel.self) private var model
+  let entry: ScratchEntry
+  let selected: Bool
+  @State private var hover = false
+
+  private var title: String {
+    let t = ScratchStore.shared.title(entry.id)
+    if !t.isEmpty { return t }
+    switch entry.item {
+    case .terminal(_, let cwd): return (cwd as NSString).lastPathComponent
+    case .editor(_, let path): return path.map { ($0 as NSString).lastPathComponent } ?? "Untitled Note"
+    }
+  }
+
+  private var symbol: String {
+    switch entry.item {
+    case .terminal: "terminal"
+    case .editor(_, nil): "note.text"
+    case .editor(_, let p?):
+      ["md", "markdown", "txt", "text"].contains((p as NSString).pathExtension.lowercased())
+        ? "doc.text" : "chevron.left.forwardslash.chevron.right"
+    }
+  }
+
+  var body: some View {
+    HStack(spacing: 7) {
+      Image(systemName: symbol)
+        .font(.system(size: 10))
+        .foregroundStyle(selected ? Theme.accent : Theme.textMuted)
+        .frame(width: 14)
+      Text(title)
+        .font(Theme.ui(12, selected ? .medium : .regular))
+        .foregroundStyle(selected ? Theme.text : Theme.textDim)
+        .lineLimit(1).truncationMode(.middle)
+      Spacer(minLength: 4)
+      if hover {
+        Button { model.closeScratch(entry.id) } label: {
+          Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.textMuted)
+            .frame(width: 16, height: 16).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(entry.item.isTerminal ? "Close terminal" : "Close")
+      } else if entry.windowed {
+        Image(systemName: "macwindow").font(.system(size: 9.5)).foregroundStyle(Theme.textFaint)
+          .help("In its own window")
+      }
+    }
+    .padding(.horizontal, 8)
+    .frame(height: 24)
+    .background(
+      selected ? Theme.selected : (hover ? Theme.raised.opacity(0.6) : .clear),
+      in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
+    )
+    .overlay(alignment: .leading) {
+      if selected { Rectangle().fill(Theme.accent).frame(width: 2, height: 14) }
+    }
+    .contentShape(Rectangle())
+    .onHover { hover = $0 }
+    .onTapGesture { model.showScratch(entry.id) }
+    .modifier(RowDrag(entry: entry, title: title))
+    .contextMenu {
+      if entry.windowed {
+        Button("Move to Main Window") { model.dockScratch(entry.id) }
+      } else {
+        Button("Open in Window") { model.popOutScratch(entry.id) }
+        if let sel = model.selection, sel != entry.id, model.canPlace(entry.id) {
+          Button("Open in Split Right") { _ = model.placeThread(entry.id, beside: sel, edge: .trailing) }
+          Button("Open in Split Below") { _ = model.placeThread(entry.id, beside: sel, edge: .bottom) }
+        }
+      }
+      if case .editor(_, let path) = entry.item {
+        Button("Reveal in Finder") {
+          let url = path.map { URL(fileURLWithPath: $0) }
+            ?? ScratchWindows.notesDir.appendingPathComponent(entry.id.uuidString.lowercased() + ".md")
+          NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+      }
+      Divider()
+      Button(entry.item.isTerminal ? "Close Terminal" : "Close") { model.closeScratch(entry.id) }
+    }
+  }
+}
+
+/// Docked rows drag into the workspace to split, like thread rows.
+private struct RowDrag: ViewModifier {
+  let entry: ScratchEntry
+  let title: String
+  func body(content: Content) -> some View {
+    if entry.windowed {
+      content
+    } else {
+      content.draggable({
+        PaneDropPreview.dragging = entry.id
+        return SessionDrag(id: entry.id)
+      }()) {
+        Text(title).font(Theme.ui(12)).padding(8)
+          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
+      }
+    }
+  }
+}
+
+// MARK: - Editor
+
+@MainActor
+@Observable
+final class ScratchDocument {
+  let url: URL
+  let isNote: Bool
+  var text = "" {
+    didSet { if text != oldValue { scheduleSave() } }
+  }
+  private(set) var savedText = ""
+  /// The file couldn't be read; the editor isn't shown.
+  private(set) var loadError: String?
+  /// The last save failed.
+  private(set) var error: String?
+  private(set) var loaded = false
+  /// Bumped when the text is replaced from disk (the editor drops its undo history).
+  private(set) var reloads = 0
+  /// Moved elsewhere by Save As, or closed: this instance no longer writes anything.
+  @ObservationIgnored private var retired = false
+  @ObservationIgnored private var saveTask: Task<Void, Never>?
+  @ObservationIgnored private var watcher: FileWatcher?
+  @ObservationIgnored private var quitToken: NSObjectProtocol?
+
+  init(id: UUID, path: String?) {
+    if let path {
+      url = URL(fileURLWithPath: path)
+      isNote = false
+    } else {
+      url = ScratchWindows.notesDir.appendingPathComponent(id.uuidString.lowercased() + ".md")
+      isNote = true
+    }
+  }
+
+  var isDirty: Bool { text != savedText }
+  var isMarkdown: Bool { isNote || ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) }
+  var title: String { isNote ? Self.noteTitle(text) : url.lastPathComponent }
+
+  /// A note's first non-empty line, without heading marks.
+  nonisolated static func noteTitle(_ text: String) -> String {
+    for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+      let t = line.trimmingCharacters(in: CharacterSet(charactersIn: "#>-*").union(.whitespaces))
+      if !t.isEmpty { return String(t.prefix(60)) }
+    }
+    return "Untitled Note"
+  }
+
+  func load() {
+    guard !loaded else { return }
+    loaded = true
+    readFromDisk()
+    if !isNote { watch() }
+    // Autosave waits a moment after typing; don't lose that moment on quit.
+    quitToken = NotificationCenter.default.addObserver(
+      forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.save() }
+    }
+  }
+
+  private func readFromDisk() {
+    guard FileManager.default.fileExists(atPath: url.path) else {
+      if !isNote { loadError = "\(url.lastPathComponent) no longer exists" }
+      return
+    }
+    do {
+      let s = try String(contentsOf: url, encoding: .utf8)
+      saveTask?.cancel()
+      savedText = s
+      if text != s {
+        text = s
+        reloads += 1
+      }
+      loadError = nil
+    } catch {
+      loadError = "\(url.lastPathComponent) isn't a UTF-8 text file"
+    }
+  }
+
+  private func watch() {
+    watcher?.cancel()
+    watcher = FileWatcher(path: url.path) { [weak self] in
+      Task { @MainActor in self?.externalChange() }
+    }
+  }
+
+  /// Another program changed the file: take its version unless there are unsaved edits.
+  private func externalChange() {
+    guard !retired, !isDirty,
+      let disk = try? String(contentsOf: url, encoding: .utf8), disk != savedText
+    else { return }
+    readFromDisk()
+  }
+
+  /// Autosave shortly after typing stops.
+  private func scheduleSave() {
+    guard loaded, loadError == nil, !retired else { return }
+    saveTask?.cancel()
+    saveTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(600))
+      guard !Task.isCancelled else { return }
+      self?.save()
+    }
+  }
+
+  func save() {
+    saveTask?.cancel()
+    guard isDirty, loaded, loadError == nil, !retired else { return }
+    // Don't litter the notes folder with empty notes.
+    if isNote && text.isEmpty && !FileManager.default.fileExists(atPath: url.path) {
+      savedText = text
+      return
+    }
+    do {
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try text.write(to: url, atomically: true, encoding: .utf8)
+      savedText = text
+      error = nil
+    } catch {
+      self.error = "Couldn't save: \(error.localizedDescription)"
+    }
+  }
+
+  /// Write to a new location. A note moves there (leaving the notes folder); a file keeps
+  /// its old copy as last saved. This instance stops writing either way.
+  func saveAs(_ dest: URL) -> Bool {
+    do {
+      try text.write(to: dest, atomically: true, encoding: .utf8)
+    } catch {
+      self.error = "Couldn't save: \(error.localizedDescription)"
+      return false
+    }
+    if isNote { try? FileManager.default.removeItem(at: url) }
+    retire()
+    return true
+  }
+
+  /// Closed for good. Notes left empty are deleted.
+  func closed() {
+    save()
+    if isNote && !retired && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      try? FileManager.default.removeItem(at: url)
+    }
+    retire()
+  }
+
+  private func retire() {
+    retired = true
+    saveTask?.cancel()
+    watcher?.cancel()
+    watcher = nil
+    if let quitToken { NotificationCenter.default.removeObserver(quitToken) }
+    quitToken = nil
+  }
+}
+
+enum EditorMode: String, CaseIterable {
+  case edit, split, preview
+  var symbol: String {
+    switch self {
+    case .edit: "text.alignleft"
+    case .split: "rectangle.split.2x1"
+    case .preview: "eye"
+    }
+  }
+  var help: String {
+    switch self {
+    case .edit: "Source only"
+    case .split: "Source and preview"
+    case .preview: "Preview only"
+    }
+  }
+}
+
+struct ScratchEditorView: View {
+  let id: UUID
+  let context: ScratchContext
+  @State private var doc: ScratchDocument
+  /// Per pane/window; the last choice is the default for the next one.
+  @State private var mode: EditorMode
+  @AppStorage("scratchEditorMode") private var lastMode = EditorMode.edit.rawValue
+  /// The preview trails typing slightly so large documents stay responsive.
+  @State private var previewText = ""
+
+  init(id: UUID, path: String?, context: ScratchContext) {
+    self.id = id
+    self.context = context
+    _doc = State(initialValue: ScratchDocument(id: id, path: path))
+    let stored = UserDefaults.standard.string(forKey: "scratchEditorMode")
+    _mode = State(initialValue: stored.flatMap(EditorMode.init(rawValue:)) ?? .edit)
+  }
+
+  private var effectiveMode: EditorMode { doc.isMarkdown ? mode : .edit }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      ScratchBar(
+        id: id,
+        symbol: doc.isNote ? "note.text" : (doc.isMarkdown ? "doc.text" : "chevron.left.forwardslash.chevron.right"),
+        title: doc.title,
+        detail: doc.isNote ? nil : (doc.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath,
+        context: context
+      ) {
+        statusText
+      } controls: {
+        controls
+      }
+      content
+    }
+    .frame(minWidth: 320, minHeight: 200)
+    .background(Theme.bg)
+    .modifier(ScratchWindowChrome(id: id, terminal: false, context: context, title: doc.title, documentURL: doc.isNote ? nil : doc.url))
+    .onAppear {
+      doc.load()
+      previewText = doc.text
+      ScratchStore.shared.update(id) { $0.title = doc.title }
+    }
+    .onDisappear {
+      doc.save()
+      if ScratchStore.shared.entry(id) == nil { doc.closed() }  // closed, not just hidden or moved
+    }
+    .task(id: doc.text) {
+      guard previewText != doc.text else { return }
+      if effectiveMode != .edit { try? await Task.sleep(for: .milliseconds(150)) }
+      if !Task.isCancelled { previewText = doc.text }
+    }
+    .onChange(of: doc.title) { _, t in ScratchStore.shared.update(id) { $0.title = t } }
+    .onChange(of: mode) { _, m in lastMode = m.rawValue }
+    .background {
+      if context.takesShortcuts {
+        Group {
+          Button("Save") { doc.save() }.keyboardShortcut("s", modifiers: .command)
+          Button("Save As") { saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
+          if doc.isMarkdown {
+            Button("Toggle Preview") { mode = mode == .edit ? .split : (mode == .split ? .preview : .edit) }
+              .keyboardShortcut("p", modifiers: [.command, .shift])
+          }
+        }
+        .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+      }
+    }
+  }
+
+  @ViewBuilder private var statusText: some View {
+    if let error = doc.error {
+      Text(error).font(Theme.ui(11)).foregroundStyle(Theme.red).lineLimit(1)
+    } else if doc.loaded, doc.loadError == nil {
+      Text(doc.isDirty ? "Saving…" : "Saved")
+        .font(Theme.ui(10.5))
+        .foregroundStyle(Theme.textFaint)
+        .fixedSize()
+    }
+  }
+
+  @ViewBuilder private var controls: some View {
+    if doc.isMarkdown && doc.loadError == nil {
+      HStack(spacing: 2) {
+        ForEach(EditorMode.allCases, id: \.self) { m in
+          Button { mode = m } label: {
+            Image(systemName: m.symbol)
+              .font(.system(size: 10, weight: .medium))
+              .foregroundStyle(mode == m ? Theme.text : Theme.textMuted)
+              .frame(width: 22, height: 18)
+              .background(mode == m ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help(m.help + " (⇧⌘P)")
+        }
+      }
+      .padding(2)
+      .background(Theme.bg, in: RoundedRectangle(cornerRadius: Theme.corner(5)))
+      .overlay(RoundedRectangle(cornerRadius: Theme.corner(5)).stroke(Theme.border, lineWidth: 1))
+    }
+    Menu {
+      Button("Save As…") { saveAs() }
+      Divider()
+      Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([doc.url]) }
+        .disabled(!FileManager.default.fileExists(atPath: doc.url.path))
+      if !doc.isNote {
+        Button("Open in Default App") { NSWorkspace.shared.open(doc.url) }
+      }
+    } label: {
+      Image(systemName: "ellipsis")
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(Theme.textMuted)
+        .frame(width: 22, height: 20)
+        .contentShape(Rectangle())
+    }
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .help("More")
+  }
+
+  @ViewBuilder private var content: some View {
+    if let error = doc.loadError {
+      VStack(spacing: 6) {
+        Image(systemName: "exclamationmark.triangle").font(.system(size: 18)).foregroundStyle(Theme.textMuted)
+        Text(error).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      // The editor keeps its identity across Source ⟷ Split, so the caret and undo survive.
+      HSplitView {
+        if effectiveMode != .preview {
+          PlainTextEditor(text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts)
+            .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        if effectiveMode != .edit {
+          MarkdownDocumentView(text: previewText, directory: doc.url.deletingLastPathComponent().path) { path in
+            openFromPreview(path)
+          }
+          .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
+        }
+      }
+    }
+  }
+
+  /// A local link clicked in the preview: text files open in an editor tab.
+  private func openFromPreview(_ path: String) {
+    let url = URL(fileURLWithPath: path)
+    if ["md", "markdown", "txt", "text"].contains(url.pathExtension.lowercased()) {
+      AppModel.shared.openInEditor(url)
+    } else {
+      NSWorkspace.shared.open(url)
+    }
+  }
+
+  private func saveAs() {
+    doc.save()
+    let panel = NSSavePanel()
+    let base = doc.title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+    panel.nameFieldStringValue = doc.isNote ? base + ".md" : doc.url.lastPathComponent
+    panel.directoryURL = doc.isNote
+      ? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+      : doc.url.deletingLastPathComponent()
+    panel.canCreateDirectories = true
+    guard panel.runModal() == .OK, let dest = panel.url, doc.saveAs(dest) else { return }
+    // Remounts the editor on the new file.
+    ScratchStore.shared.update(id) {
+      $0.item = .editor(id: id, path: dest.path)
+      $0.title = dest.lastPathComponent
+    }
+  }
+}
+
+/// Marks the scratch editor's text view (⌘F goes to its find bar).
+final class ScratchTextView: NSTextView {}
+
+/// Plain-text editor: monospaced, undo, find bar, no smart quotes/dashes or autocorrect.
+private struct PlainTextEditor: NSViewRepresentable {
+  @Binding var text: String
+  /// Changes when the document was replaced from disk.
+  let reloads: Int
+  /// Take keyboard focus when shown.
+  let focus: Bool
+
+  func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = NSScrollView()
+    scroll.hasVerticalScroller = true
+    scroll.drawsBackground = true
+    scroll.backgroundColor = NSColor(Theme.bg)
+    scroll.scrollerStyle = .overlay
+    scroll.autohidesScrollers = true
+    let tv = ScratchTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+    tv.minSize = .zero
+    tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    tv.isVerticallyResizable = true
+    tv.isHorizontallyResizable = false
+    tv.autoresizingMask = [.width]
+    tv.textContainer?.widthTracksTextView = true
+    scroll.documentView = tv
+    tv.isRichText = false
+    tv.importsGraphics = false
+    tv.allowsUndo = true
+    tv.usesFindBar = true
+    tv.isIncrementalSearchingEnabled = true
+    tv.isAutomaticQuoteSubstitutionEnabled = false
+    tv.isAutomaticDashSubstitutionEnabled = false
+    tv.isAutomaticTextReplacementEnabled = false
+    tv.isAutomaticSpellingCorrectionEnabled = false
+    tv.isContinuousSpellCheckingEnabled = false
+    tv.isAutomaticLinkDetectionEnabled = false
+    let size: CGFloat = 13
+    let font = ThemeState.shared.resolvedMonoFontName.flatMap { NSFont(name: $0, size: size) }
+      ?? .monospacedSystemFont(ofSize: size, weight: .regular)
+    let para = NSMutableParagraphStyle()
+    para.lineHeightMultiple = 1.15
+    tv.font = font
+    tv.defaultParagraphStyle = para
+    tv.typingAttributes = [.font: font, .paragraphStyle: para]
+    Self.applyTheme(scroll, tv)
+    tv.textContainerInset = NSSize(width: 16, height: 14)
+    setText(tv, text)
+    tv.delegate = context.coordinator
+    context.coordinator.reloads = reloads
+    if focus {
+      DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
+    }
+    return scroll
+  }
+
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    context.coordinator.text = $text
+    guard let tv = scroll.documentView as? NSTextView else { return }
+    // Runs under Observation tracking, so reading Theme here re-runs this on a theme switch.
+    Self.applyTheme(scroll, tv)
+    let reloaded = context.coordinator.reloads != reloads
+    context.coordinator.reloads = reloads
+    guard tv.string != text else { return }
+    // Replaced from disk: keep the caret roughly in place; old undo steps no longer apply.
+    let selection = tv.selectedRange()
+    setText(tv, text)
+    let len = (text as NSString).length
+    tv.setSelectedRange(NSRange(location: min(selection.location, len), length: 0))
+    if reloaded, let storage = tv.textStorage { tv.undoManager?.removeAllActions(withTarget: storage) }
+    tv.undoManager?.removeAllActions(withTarget: tv)
+  }
+
+  static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+    guard let tv = scroll.documentView as? NSTextView else { return }
+    if let storage = tv.textStorage { tv.undoManager?.removeAllActions(withTarget: storage) }
+    tv.undoManager?.removeAllActions(withTarget: tv)
+  }
+
+  /// (Re)apply theme colors; AppKit copies them, so a theme switch needs another pass.
+  private static func applyTheme(_ scroll: NSScrollView, _ tv: NSTextView) {
+    let text = NSColor(Theme.text), bg = NSColor(Theme.bg), accent = NSColor(Theme.accent)
+    scroll.backgroundColor = bg
+    tv.backgroundColor = bg
+    tv.insertionPointColor = accent
+    tv.selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.28)]
+    guard tv.textColor != text else { return }
+    tv.typingAttributes[.foregroundColor] = text
+    tv.textColor = text  // recolors existing text too
+  }
+
+  /// Replace all text with the editor's attributes (`string =` would keep stale ones).
+  private func setText(_ tv: NSTextView, _ s: String) {
+    tv.textStorage?.setAttributedString(NSAttributedString(string: s, attributes: tv.typingAttributes))
+  }
+
+  final class Coordinator: NSObject, NSTextViewDelegate {
+    var text: Binding<String>
+    var reloads = 0
+    init(text: Binding<String>) { self.text = text }
+
+    func textDidChange(_ notification: Notification) {
+      guard let tv = notification.object as? NSTextView else { return }
+      text.wrappedValue = tv.string
+    }
+  }
+}

@@ -1,0 +1,403 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+func toolIcon(_ kind: String?) -> String {
+  switch kind {
+  case "read": "doc.text"
+  case "edit": "pencil"
+  case "execute": "terminal"
+  case "search": "magnifyingglass"
+  case "fetch": "globe"
+  case "delete": "trash"
+  case "move": "arrow.right.circle"
+  case "think": "brain"
+  default: "wrench.and.screwdriver"
+  }
+}
+
+func toolTint(_ kind: String?) -> Color {
+  switch kind {
+  case "read": Theme.blue
+  case "edit": Theme.amber
+  case "execute": Theme.green
+  case "search": Theme.purple
+  case "fetch": Theme.cyan
+  case "delete": Theme.red
+  default: Theme.textMuted
+  }
+}
+
+struct ToolStatusIcon: View {
+  let status: String
+  var body: some View {
+    switch status {
+    case "in_progress":
+      ProgressView().controlSize(.mini).scaleEffect(0.75).frame(width: 14, height: 14)
+    case "completed":
+      Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
+        .foregroundStyle(Theme.green).frame(width: 14, height: 14)
+    case "failed":
+      Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold))
+        .foregroundStyle(Theme.red).frame(width: 14, height: 14)
+    default:
+      Image(systemName: "circle.dotted").font(.system(size: 10.5))
+        .foregroundStyle(Theme.textMuted).frame(width: 14, height: 14)
+    }
+  }
+}
+
+/// Output of a tool: text, diffs, terminal references.
+struct ToolBody: View {
+  let tool: ToolInfo
+  var cwd: String? = nil
+  var showRaw = true
+  var onOpenFile: ((String) -> Void)? = nil
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ForEach(Array(tool.content.enumerated()), id: \.offset) { _, c in
+        switch c {
+        case .text(let t):
+          if !t.isEmpty { OutputText(text: t) }
+        case .diff(let path, let old, let new):
+          DiffView(
+            path: path, oldText: old, newText: new, cwd: cwd,
+            onOpenFile: onOpenFile.map { open in { open(normalizePath($0, cwd: cwd)) } }
+          )
+        case .terminal(let id):
+          Label("Terminal \(id)", systemImage: "terminal")
+            .font(Theme.mono(11))
+            .foregroundStyle(Theme.textMuted)
+        }
+      }
+      if showRaw, let raw = tool.rawInput, !raw.isEmpty {
+        Text("INPUT")
+          .font(Theme.mono(9.5, .semibold))
+          .foregroundStyle(Theme.textMuted)
+        OutputText(text: raw, maxHeight: 120)
+      }
+    }
+  }
+}
+
+private func normalizePath(_ path: String, cwd: String?) -> String {
+  guard let cwd else { return path }
+  let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path
+  let prefix = base.hasSuffix("/") ? base : base + "/"
+  if path.hasPrefix("/") {
+    let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    if resolved.hasPrefix(prefix) { return String(resolved.dropFirst(prefix.count)) }
+  }
+  return path
+}
+
+struct OutputText: View {
+  let text: String
+  var maxHeight: CGFloat = 220
+  @State private var copied = false
+
+  var body: some View {
+    let lineCount = max(1, text.split(separator: "\n", omittingEmptySubsequences: false).count)
+    let estimatedHeight = min(maxHeight, CGFloat(lineCount) * 16 + 22)
+    ZStack(alignment: .topTrailing) {
+      GeometryReader { geo in
+        ScrollView([.vertical, .horizontal]) {
+          Text(text)
+            .font(Theme.mono(11.5))
+            .foregroundStyle(Theme.textDim)
+            .textSelection(.enabled)
+            .fixedSize()
+            .padding(10)
+            .frame(minWidth: geo.size.width, minHeight: estimatedHeight, alignment: .topLeading)
+        }
+      }
+      .frame(height: estimatedHeight)
+
+      Button {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+      } label: {
+        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+          .font(.system(size: 10))
+          .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+          .padding(5)
+          .background(Theme.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+          .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+      }
+      .buttonStyle(.plain)
+      .padding(6)
+      .help("Copy output")
+    }
+    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+  }
+}
+
+struct ToolRow: View {
+  @Environment(AppModel.self) private var model
+  let tool: ToolInfo
+  var cwd: String? = nil
+  var onOpenFile: ((String) -> Void)? = nil
+  @State private var expanded = false
+  @State private var hover = false
+  @State private var chipHover = false
+
+  private var hasDetail: Bool {
+    !tool.content.isEmpty || !(tool.rawInput ?? "").isEmpty
+  }
+
+  private var hasDiff: Bool {
+    tool.content.contains { if case .diff = $0 { return true } else { return false } }
+  }
+
+  var body: some View {
+    if tool.subagent != nil {
+      SubagentCard(tool: tool)  // Agent/Task launches: see Views/Subagents
+    } else if let childID = WalrusSubagentLink.extractThreadID(from: tool),
+      let child = model.threadInfo(for: childID)
+    {
+      CrossSubagentCard(thread: child, tool: tool)
+    } else {
+      row
+    }
+  }
+
+  private var row: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Button {
+          if hasDetail { withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() } }
+        } label: {
+          HStack(spacing: 8) {
+            Image(systemName: toolIcon(tool.kind))
+              .font(.system(size: 10.5))
+              .foregroundStyle(tool.status == "failed" ? Theme.red : toolTint(tool.kind))
+              .frame(width: 15)
+            Text(tool.title)
+              .font(Theme.ui(12, .medium))
+              .lineLimit(1).truncationMode(.middle)
+              .foregroundStyle(tool.status == "failed" ? Theme.red : Theme.textDim)
+            Spacer(minLength: 4)
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        if let loc = tool.locations.first, onOpenFile != nil || !tool.title.contains(lastComponent(loc)) {
+          let rel = normalizePath(loc, cwd: cwd)
+          if let onOpenFile {
+            Button {
+              FileActions.open(FileReference.resolve(loc, cwd: cwd ?? "/")?.absolutePath ?? loc, viewer: { _ in onOpenFile(rel) })
+            } label: {
+              Text(lastComponent(loc))
+                .font(Theme.mono(11))
+                .foregroundStyle(chipHover ? Theme.text : Theme.textMuted)
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                .fileHoverStyle($chipHover)
+            }
+            .buttonStyle(.plain)
+            .fileContextMenu(path: loc, cwd: cwd)
+            .help("Open \(rel) in the viewer (⌘-click: default app)")
+          } else {
+            Text(lastComponent(loc))
+              .font(Theme.mono(11))
+              .foregroundStyle(Theme.textMuted)
+              .lineLimit(1)
+          }
+        }
+
+        ToolStatusIcon(status: tool.status)
+
+        if hasDetail {
+          Button {
+            withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() }
+          } label: {
+            Image(systemName: "chevron.right")
+              .font(.system(size: 8.5, weight: .semibold))
+              .foregroundStyle(Theme.textFaint)
+              .rotationEffect(.degrees(expanded ? 90 : 0))
+              .frame(width: 14, height: 14)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(.horizontal, 9).padding(.vertical, 5)
+      .background(
+        expanded ? Theme.panel : (hover ? Theme.raised.opacity(0.65) : Theme.sidebar.opacity(0.45)),
+        in: RoundedRectangle(cornerRadius: Theme.radius)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: Theme.radius)
+          .stroke(expanded ? Theme.border : (hover ? Theme.border.opacity(0.6) : .clear), lineWidth: 1)
+      )
+      .onHover { hover = $0 }
+
+      if expanded && hasDetail {
+        ToolBody(tool: tool, cwd: cwd, onOpenFile: onOpenFile)
+          .padding(.leading, 18)
+          .padding(.bottom, 4)
+      }
+    }
+    .onAppear {
+      if hasDiff || tool.status == "failed" { expanded = true }
+    }
+    .onChange(of: hasDiff) { _, nowHasDiff in
+      if nowHasDiff { expanded = true }
+    }
+    .onChange(of: tool.status) { _, newStatus in
+      if newStatus == "failed" { expanded = true }
+    }
+  }
+
+  private func lastComponent(_ p: String) -> String {
+    (p as NSString).lastPathComponent
+  }
+}
+
+struct PlanCard: View {
+  let entries: [PlanEntry]
+
+  private var doneCount: Int { entries.filter { $0.status == "completed" }.count }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        Image(systemName: "list.bullet.clipboard")
+          .font(.system(size: 11))
+          .foregroundStyle(Theme.accent)
+        Text("PLAN")
+          .font(Theme.mono(10, .semibold))
+          .foregroundStyle(Theme.textMuted)
+        Spacer()
+        Text("\(doneCount)/\(entries.count)")
+          .font(Theme.mono(10.5))
+          .foregroundStyle(doneCount == entries.count && !entries.isEmpty ? Theme.green : Theme.textMuted)
+      }
+
+      if !entries.isEmpty {
+        GeometryReader { geo in
+          ZStack(alignment: .leading) {
+            Capsule().fill(Theme.raised)
+            Capsule().fill(doneCount == entries.count ? Theme.green : Theme.accent)
+              .frame(width: geo.size.width * CGFloat(doneCount) / CGFloat(max(entries.count, 1)))
+          }
+        }
+        .frame(height: 3)
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
+        ForEach(Array(entries.enumerated()), id: \.offset) { _, e in
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            icon(e.status)
+            Text(e.content)
+              .strikethrough(e.status == "completed", color: Theme.textMuted)
+              .foregroundStyle(
+                e.status == "completed" ? Theme.textMuted
+                  : (e.status == "in_progress" ? Theme.text : Theme.textDim)
+              )
+              .font(Theme.ui(12.5, e.status == "in_progress" ? .medium : .regular))
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+  }
+
+  @ViewBuilder
+  private func icon(_ status: String) -> some View {
+    switch status {
+    case "completed":
+      Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.green)
+    case "in_progress":
+      Image(systemName: "circle.lefthalf.filled").font(.system(size: 12)).foregroundStyle(Theme.accent)
+    default:
+      Image(systemName: "circle").font(.system(size: 12)).foregroundStyle(Theme.textFaint)
+    }
+  }
+}
+
+struct PermissionCard: View {
+  let prompt: PermissionPrompt
+  let respond: (String) -> Void
+
+  private var firstAllow: PermissionOption? { prompt.options.first { $0.kind.hasPrefix("allow") } }
+  private var firstReject: PermissionOption? {
+    prompt.options.first { $0.kind.hasPrefix("reject") }
+  }
+
+  var body: some View {
+    HStack(spacing: 0) {
+      Rectangle().fill(Theme.amber).frame(width: 3)
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 8) {
+          Image(systemName: toolIcon(prompt.tool?.kind))
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(Theme.amber)
+          Text(prompt.tool?.title ?? "Permission requested")
+            .font(Theme.ui(12.5, .semibold))
+            .foregroundStyle(Theme.text)
+            .lineLimit(2)
+          Spacer()
+          Text("APPROVAL REQUIRED")
+            .font(Theme.mono(9.5, .semibold))
+            .foregroundStyle(Theme.amber)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Theme.amber.opacity(0.14), in: Capsule())
+        }
+        if let t = prompt.tool { ToolBody(tool: t, showRaw: t.content.isEmpty) }
+        HStack(spacing: 8) {
+          ForEach(prompt.options) { o in
+            let isAllow = o.kind.hasPrefix("allow")
+            let isPrimary = o.id == firstAllow?.id
+            Button { respond(o.id) } label: {
+              Text(o.name)
+                .font(Theme.ui(12, .medium))
+                .foregroundStyle(isPrimary ? Theme.onAccent : (isAllow ? Theme.text : Theme.textDim))
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(
+                  isPrimary ? Theme.amber : Theme.raised,
+                  in: RoundedRectangle(cornerRadius: Theme.radius)
+                )
+                .overlay(
+                  RoundedRectangle(cornerRadius: Theme.radius)
+                    .stroke(isPrimary ? .clear : Theme.borderStrong, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+          }
+          Spacer()
+          if firstAllow != nil || firstReject != nil {
+            HStack(spacing: 6) {
+              if firstAllow != nil {
+                HStack(spacing: 3) {
+                  KeyHint("⏎")
+                  Text("Allow").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+                }
+              }
+              if firstReject != nil {
+                HStack(spacing: 3) {
+                  KeyHint("⎋")
+                  Text("Reject").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+                }
+              }
+            }
+            .help("When the message box is focused and empty")
+          }
+        }
+      }
+      .padding(12)
+    }
+    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.amber.opacity(0.38), lineWidth: 1))
+    .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
+  }
+}

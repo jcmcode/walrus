@@ -1,0 +1,289 @@
+import Foundation
+
+/// JSON-RPC 2.0 over a child process's stdio, newline-delimited.
+///
+/// Reading happens on background queues. Everything coming out of the agent
+/// (notifications, requests, and resolution of our own requests) is delivered
+/// in wire order on `deliveryQueue` (main by default), so a prompt's response is
+/// never observed before the updates that preceded it.
+public final class RPCConnection: @unchecked Sendable {
+  public enum Failure: Error, CustomStringConvertible {
+    case notRunning
+    case exited(status: Int32, stderr: [String])
+
+    public var description: String {
+      switch self {
+      case .notRunning: return "agent process is not running"
+      case .exited(let status, let stderr):
+        var s = "agent process exited (status \(status))"
+        if !stderr.isEmpty { s += "\n" + stderr.suffix(8).joined(separator: "\n") }
+        return s
+      }
+    }
+  }
+
+  public let executable: String
+  public let arguments: [String]
+  public let environment: [String: String]
+  public let cwd: String?
+  public let deliveryQueue: DispatchQueue
+
+  /// Called on `deliveryQueue`. Reply with `respond(_:result:)` / `respond(_:error:)`.
+  public var onRequest: ((RPCID, String, JSON) -> Void)?
+  public var onNotification: ((String, JSON) -> Void)?
+  /// Called once on `deliveryQueue` after the process exits and stdout drained.
+  public var onExit: ((Int32, [String]) -> Void)?
+  /// Every raw message line in either direction (`true` = from agent), for logging.
+  public var onTrace: ((Bool, String) -> Void)?
+  /// Each stderr line as it arrives (called on a background queue).
+  public var onStderr: ((String) -> Void)?
+
+  private let lock = NSLock()
+  private var process: Process?
+  private var stdin: FileHandle?
+  private var nextID = 0
+  private var pending: [Int: CheckedContinuation<JSON, Error>] = [:]
+  private var stderrRing = RingBuffer<String>(capacity: 200)
+  private var closed = false
+  private let writeQueue = DispatchQueue(label: "walrus.rpc.write")
+  private var stdoutBuffer = LineBuffer()
+  private var stderrBuffer = LineBuffer()
+
+  public init(
+    executable: String, arguments: [String], environment: [String: String], cwd: String?,
+    deliveryQueue: DispatchQueue = .main
+  ) {
+    self.executable = executable
+    self.arguments = arguments
+    self.environment = environment
+    self.cwd = cwd
+    self.deliveryQueue = deliveryQueue
+  }
+
+  public var stderrTail: [String] { lock.withLock { stderrRing.elements } }
+  public var isRunning: Bool { lock.withLock { process?.isRunning == true && !closed } }
+  public var pid: Int32? { lock.withLock { process?.processIdentifier } }
+
+  public func start() throws {
+    // A write to a pipe whose reader died must not kill the app.
+    signal(SIGPIPE, SIG_IGN)
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: executable)
+    p.arguments = arguments
+    p.environment = environment
+    if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
+    let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+    p.standardInput = inPipe
+    p.standardOutput = outPipe
+    p.standardError = errPipe
+
+    outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+      let data = h.availableData
+      guard let self else { return }
+      if data.isEmpty {
+        h.readabilityHandler = nil
+        self.stdoutEOF()
+      } else {
+        self.receive(data)
+      }
+    }
+    errPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+      let data = h.availableData
+      guard let self else { return }
+      if data.isEmpty {
+        h.readabilityHandler = nil
+        return
+      }
+      self.receiveStderr(data)
+    }
+    p.terminationHandler = { [weak self] _ in
+      // If something else still holds stdout open, don't wait forever for EOF.
+      DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { self?.finish() }
+    }
+    try p.run()
+    lock.withLock {
+      process = p
+      stdin = inPipe.fileHandleForWriting
+    }
+  }
+
+  // MARK: Outgoing
+
+  public func request(_ method: String, _ params: JSON) async throws -> JSON {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSON, Error>) in
+      let id: Int? = lock.withLock {
+        if closed || process == nil { return nil }
+        let id = nextID
+        nextID += 1
+        pending[id] = cont
+        return id
+      }
+      guard let id else {
+        cont.resume(throwing: closedError())
+        return
+      }
+      write(.request(id: .int(id), method: method, params: params)) { [weak self] ok in
+        guard !ok, let self else { return }
+        if let c = self.lock.withLock({ self.pending.removeValue(forKey: id) }) {
+          self.deliveryQueue.async { c.resume(throwing: self.closedError()) }
+        }
+      }
+    }
+  }
+
+  public func notify(_ method: String, _ params: JSON) {
+    write(.notification(method: method, params: params))
+  }
+
+  public func respond(_ id: RPCID, result: JSON) {
+    write(.response(id: id, result: result, error: nil))
+  }
+
+  public func respond(_ id: RPCID, error: RPCError) {
+    write(.response(id: id, result: nil, error: error))
+  }
+
+  /// Stop the process (SIGTERM, then SIGKILL after a grace period).
+  public func terminate() {
+    let p: Process? = lock.withLock {
+      let p = process
+      try? stdin?.close()
+      stdin = nil
+      return p
+    }
+    guard let p, p.isRunning else { return }
+    DispatchQueue.global().async { Self.stop(p, grace: 2) }
+  }
+
+  private func write(_ msg: RPCMessage, done: ((Bool) -> Void)? = nil) {
+    let line = msg.line
+    onTrace?(false, String(decoding: line.dropLast(), as: UTF8.self))
+    writeQueue.async { [weak self] in
+      guard let self, let h = self.lock.withLock({ self.stdin }) else {
+        done?(false)
+        return
+      }
+      do {
+        try h.write(contentsOf: line)
+        done?(true)
+      } catch {
+        done?(false)
+      }
+    }
+  }
+
+  // MARK: Incoming
+
+  private func receive(_ data: Data) {
+    let lines = lock.withLock { stdoutBuffer.feed(data) }
+    for line in lines { handle(line) }
+  }
+
+  private func handle(_ line: Data) {
+    onTrace?(true, String(decoding: line, as: UTF8.self))
+    guard let msg = RPCMessage.parse(line) else {
+      // Not JSON-RPC (stray log output on stdout): keep it with stderr for diagnostics.
+      let s = String(decoding: line, as: UTF8.self)
+      lock.withLock { stderrRing.append(s) }
+      return
+    }
+    switch msg {
+    case .response(let id, let result, let error):
+      guard let key = Self.pendingKey(id), let cont = lock.withLock({ pending.removeValue(forKey: key) }) else { return }
+      deliveryQueue.async {
+        if let error { cont.resume(throwing: error) } else { cont.resume(returning: result ?? .null) }
+      }
+    case .request(let id, let method, let params):
+      deliveryQueue.async { [weak self] in
+        guard let self else { return }
+        if let h = self.onRequest {
+          h(id, method, params)
+        } else {
+          self.respond(id, error: RPCError(code: RPCError.methodNotFound, message: "Method not found"))
+        }
+      }
+    case .notification(let method, let params):
+      deliveryQueue.async { [weak self] in self?.onNotification?(method, params) }
+    }
+  }
+
+  /// Our request ids are always ints; a response matches only on the exact
+  /// type and value ("1" or "01" never match 1).
+  static func pendingKey(_ id: RPCID) -> Int? {
+    if case .int(let i) = id { return i }
+    return nil
+  }
+
+  private func receiveStderr(_ data: Data) {
+    let lines = lock.withLock { stderrBuffer.feed(data) }
+    for l in lines {
+      let s = String(decoding: l, as: UTF8.self)
+      lock.withLock { stderrRing.append(s) }
+      onStderr?(s)
+    }
+  }
+
+  private func stdoutEOF() {
+    if let rest = lock.withLock({ stdoutBuffer.flush() }) { handle(rest) }
+    // stdout closed. If the process is still alive the transport is broken
+    // anyway: stop it, and report only once it has actually exited.
+    DispatchQueue.global().async { [weak self] in
+      guard let self, let p = self.lock.withLock({ self.process }) else { return }
+      if !Self.waitForExit(p, timeout: 1) {
+        Self.stop(p, grace: 1.5)
+      }
+      self.finish()
+    }
+  }
+
+  /// Poll until `p` exits (reaped). Returns whether it did within `timeout`.
+  static func waitForExit(_ p: Process, timeout: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while p.isRunning && Date() < deadline { usleep(10_000) }
+    return !p.isRunning
+  }
+
+  /// SIGTERM, wait up to `grace`, then SIGKILL and wait for the reap.
+  static func stop(_ p: Process, grace: TimeInterval) {
+    guard p.isRunning else { return }
+    p.terminate()
+    if waitForExit(p, timeout: grace) { return }
+    kill(p.processIdentifier, SIGKILL)
+    _ = waitForExit(p, timeout: 2)
+  }
+
+  /// Synchronously stop the process: close stdin, SIGTERM, wait up to `grace`
+  /// seconds, then SIGKILL. Blocks the caller (meant for app termination).
+  public func terminateNow(grace: TimeInterval = 1.5) {
+    let p: Process? = lock.withLock {
+      try? stdin?.close()
+      stdin = nil
+      return process
+    }
+    guard let p else { return }
+    Self.stop(p, grace: grace)
+  }
+
+  private func closedError() -> Failure {
+    let (p, tail) = lock.withLock { (process, stderrRing.elements) }
+    if let p, !p.isRunning { return .exited(status: p.terminationStatus, stderr: tail) }
+    return .notRunning
+  }
+
+  private func finish() {
+    let (conts, p, tail): ([CheckedContinuation<JSON, Error>], Process?, [String]) = lock.withLock {
+      if closed { return ([], nil, []) }
+      closed = true
+      let c = Array(pending.values)
+      pending.removeAll()
+      return (c, process, stderrRing.elements)
+    }
+    guard let p else { return }
+    let status = p.isRunning ? -1 : p.terminationStatus
+    let err = Failure.exited(status: status, stderr: tail)
+    deliveryQueue.async { [weak self] in
+      for c in conts { c.resume(throwing: err) }
+      self?.onExit?(status, tail)
+    }
+  }
+}

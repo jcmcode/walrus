@@ -1,0 +1,278 @@
+import Foundation
+@testable import WalrusCore
+
+/// A scriptable stand-in ACP agent (Python) for ThreadSession robustness tests.
+/// argv: <pidfile> [--ignore-term] [--linger]. Prompt text picks the behavior:
+/// "crash" exits mid-turn, "closeout" closes stdout but keeps running, "perm2"
+/// asks two permissions (ids "a" and 7) and echoes the answers, "count" reports
+/// how many prompts it has received; anything else replies "pong mode=<mode>".
+/// set_mode "bad" fails, "slow" answers after 0.5s.
+let fakeAgentScript = #"""
+import sys, os, json, time, signal
+pidfile = sys.argv[1]
+if "--ignore-term" in sys.argv: signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open(pidfile, "w").write(str(os.getpid()))
+mode = "auto"; prompts = 0
+MODES = {"currentModeId": "auto", "availableModes": [{"id": m, "name": m.title()} for m in ["auto", "safe", "bad", "slow"]]}
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def reply(i, result): send({"jsonrpc": "2.0", "id": i, "result": result})
+def chunk(sid, text):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        if "--linger" in sys.argv: time.sleep(30)
+        break
+    m = json.loads(line); meth = m.get("method"); p = m.get("params") or {}
+    if meth == "initialize":
+        reply(m["id"], {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
+    elif meth in ("session/new", "session/load"):
+        reply(m["id"], {"sessionId": p.get("sessionId", "s1"), "modes": dict(MODES, currentModeId=mode)})
+    elif meth == "session/set_mode":
+        if p["modeId"] == "bad":
+            send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "mode refused"}})
+        else:
+            if p["modeId"] == "slow": time.sleep(0.5)
+            mode = p["modeId"]; reply(m["id"], {})
+    elif meth == "session/prompt":
+        prompts += 1
+        text = p["prompt"][0]["text"]; sid = p["sessionId"]
+        if text == "crash":
+            sys.stderr.write("boom crash\n"); sys.stderr.flush(); os._exit(9)
+        elif text == "closeout":
+            sys.stdout.close(); os.close(1); time.sleep(30)
+        elif text == "perm2":
+            got = {}
+            for pid in ["a", 7]:
+                send({"jsonrpc": "2.0", "id": pid, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "tc-%s" % pid, "title": "Do %s" % pid}, "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
+            for _ in range(2):
+                r = json.loads(sys.stdin.readline())
+                got[str(r["id"])] = r["result"]["outcome"].get("optionId", "cancelled")
+            chunk(sid, "a=%s,7=%s" % (got.get("a"), got.get("7")))
+            reply(m["id"], {"stopReason": "end_turn"})
+        elif text == "count":
+            chunk(sid, "prompts=%d" % prompts); reply(m["id"], {"stopReason": "end_turn"})
+        else:
+            chunk(sid, "pong mode=%s" % mode); reply(m["id"], {"stopReason": "end_turn"})
+"""#
+
+@MainActor
+final class FakeAgentRig {
+  let dir: URL
+  let script: URL
+  let python: String
+  var pidCounter = 0
+
+  init?() {
+    guard let py = Shell.which("python3") else { return nil }
+    python = py
+    dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-fake-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    script = dir.appendingPathComponent("fake_agent.py")
+    try? fakeAgentScript.write(to: script, atomically: true, encoding: .utf8)
+  }
+
+  func cleanup() { try? FileManager.default.removeItem(at: dir) }
+
+  /// A fresh session plus the pidfile its agent will write.
+  func session(flags: [String] = [], mode: String? = nil) -> (ThreadSession, String) {
+    pidCounter += 1
+    let pidfile = dir.appendingPathComponent("agent-\(pidCounter).pid").path
+    let spec = AgentSpec(id: "fake", name: "Fake", command: [python, script.path, pidfile] + flags)
+    var info = ThreadInfo(projectID: UUID(), agent: "fake", cwd: dir.path)
+    info.mode = mode
+    return (ThreadSession(thread: info, spec: spec), pidfile)
+  }
+
+  /// Spin the main run loop until `cond` holds or `timeout` passes.
+  @discardableResult
+  func wait(_ timeout: TimeInterval = 10, _ cond: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    return cond()
+  }
+
+  static func alive(_ pid: Int32?) -> Bool {
+    guard let pid else { return false }
+    return kill(pid, 0) == 0
+  }
+}
+
+func acpRobustnessTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
+    defer { rig.cleanup() }
+    @MainActor func lastText(_ s: ThreadSession) -> String? { s.items.last { $0.kind == .assistant }?.text }
+
+    // #4: crash mid-prompt reports once, unwedges, and a later send reconnects.
+    do {
+      let (s, _) = rig.session()
+      var errors = 0
+      var ends = 0
+      s.onError = { _, _ in errors += 1 }
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.send("crash")
+      t.expect(rig.wait { s.status == .error }, "crash -> error")
+      rig.wait(0.3) { false }
+      t.eq(errors, 1)
+      t.eq(s.items.filter { $0.kind == .error }.count, 1)
+      t.expect(s.lastError?.contains("boom crash") == true, s.lastError ?? "nil")
+      t.expect(!s.isBusy && !s.isConnected)
+      s.send("hello")
+      t.expect(rig.wait { ends == 1 }, "turn after reconnect")
+      t.eq(lastText(s), "pong mode=auto")
+      t.eq(s.status, .idle)
+      s.shutdown()
+    }
+
+    // #1: saved mode can't be restored -> prompts held, picker shows confirmed mode.
+    do {
+      let (s, _) = rig.session(mode: "bad")
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.send("hi")
+      t.expect(rig.wait { s.modeRestoreFailed && s.status == .error }, "mode restore failure")
+      rig.wait(0.3) { false }
+      t.eq(s.queued, ["hi"])
+      t.eq(ends, 0)
+      t.eq(s.currentMode, "auto")
+      t.expect(s.items.contains { $0.kind == .error && $0.text.contains("on hold") })
+      s.setMode("safe")
+      t.expect(rig.wait { ends == 1 }, "held prompt runs after picking a mode")
+      t.eq(lastText(s), "pong mode=safe")
+      t.expect(!s.modeRestoreFailed)
+      t.eq(s.thread.mode, "safe")
+      // A refused change reverts the picker and keeps the saved preference.
+      s.setMode("bad")
+      t.eq(s.currentMode, "bad")  // optimistic
+      t.expect(rig.wait { s.currentMode == "safe" }, "reverted")
+      t.eq(s.thread.mode, "safe")
+      t.expect(s.items.contains { $0.text.hasPrefix("Couldn't change mode") })
+      // A prompt sent during a mode change runs after it, in the new mode.
+      s.setMode("slow")
+      s.send("after")
+      t.expect(rig.wait { ends == 2 }, "turn after slow mode change")
+      t.eq(lastText(s), "pong mode=slow")
+      s.shutdown()
+    }
+
+    // #3: two permission prompts are answered in order, each surfaced once.
+    do {
+      let (s, _) = rig.session()
+      var asks: [String] = []
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.onNeedsInput = { _ in
+        guard let p = s.permission else { return }
+        asks.append(p.id)
+        DispatchQueue.main.async {
+          if p.id == "a" {
+            s.respond(optionID: "bogus")  // not an option: ignored
+            t.eq(s.permission?.id, "a")
+            s.respond(optionID: "allow")
+          } else {
+            s.respond(promptID: p.id, optionID: "deny")
+            s.respond(promptID: p.id, optionID: "deny")  // already answered: ignored
+          }
+        }
+      }
+      s.send("perm2")
+      t.expect(rig.wait { ends == 1 }, "perm turn ended")
+      t.eq(asks, ["a", "7"])
+      t.eq(lastText(s), "a=allow,7=deny")
+      t.eq(s.permission, nil)
+      s.shutdown()
+    }
+
+    // #5: cancel before the prompt is written drops it (never sent).
+    do {
+      let (s, _) = rig.session()
+      var reasons: [String?] = []
+      s.onTurnEnd = { _, r in reasons.append(r) }
+      s.connect()
+      t.expect(rig.wait { s.isConnected }, "connected")
+      s.send("dropped")
+      s.cancel()
+      t.expect(rig.wait { reasons.count == 1 }, "dropped turn ended")
+      t.eq(reasons.first ?? nil, "cancelled")
+      s.send("count")
+      t.expect(rig.wait { reasons.count == 2 }, "count turn")
+      t.eq(lastText(s), "prompts=1")
+      s.shutdown()
+    }
+
+    // #6: shutdown right after connect never leaves a process behind.
+    do {
+      let (s, pidfile) = rig.session()
+      s.connect()
+      s.shutdown()
+      rig.wait(1) { false }
+      t.expect(!FileManager.default.fileExists(atPath: pidfile), "agent never spawned")
+      t.eq(s.status, .idle)
+      t.expect(!s.isConnected)
+    }
+
+    // #9: a setter completing after shutdown doesn't touch the transcript.
+    do {
+      let (s, _) = rig.session()
+      s.connect()
+      t.expect(rig.wait { s.isConnected }, "connected")
+      s.setMode("slow")
+      s.shutdown()
+      var saves = 0
+      s.onItemsChange = { _ in saves += 1 }
+      let before = s.items
+      rig.wait(1) { false }
+      t.eq(saves, 0)
+      t.eq(s.items, before)
+    }
+
+    // #8: terminateNow is synchronous, escalating to SIGKILL when SIGTERM is ignored.
+    for flags in [[String](), ["--ignore-term", "--linger"]] {
+      let (s, _) = rig.session(flags: flags)
+      s.connect()
+      t.expect(rig.wait { s.isConnected }, "connected \(flags)")
+      let pid = s.agentPID
+      t.expect(FakeAgentRig.alive(pid))
+      let start = Date()
+      s.terminateNow(grace: 0.5)
+      t.expect(!FakeAgentRig.alive(pid), "dead right after terminateNow \(flags)")
+      t.expect(Date().timeIntervalSince(start) < 4)
+      t.eq(s.agentPID, nil)
+    }
+
+    // #10: stdout closed while the process lives -> killed, then reported.
+    do {
+      let (s, _) = rig.session()
+      s.connect()
+      t.expect(rig.wait { s.isConnected }, "connected")
+      let pid = s.agentPID
+      s.send("closeout")
+      t.expect(rig.wait(8) { s.status == .error }, "broken transport reported")
+      t.expect(!FakeAgentRig.alive(pid), "child stopped")
+      t.expect(!s.isBusy)
+    }
+
+    // B: handed off to the terminal -> no agent, explanatory notice; resumeHere restores.
+    do {
+      let (s, pidfile) = rig.session()
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.handedOff = true
+      s.send("x")
+      s.connect()
+      rig.wait(0.5) { false }
+      t.expect(!FileManager.default.fileExists(atPath: pidfile))
+      t.eq(s.queued, [])
+      t.expect(s.items.last?.text.contains("open in the terminal") == true)
+      s.resumeHere()
+      s.send("y")
+      t.expect(rig.wait { ends == 1 }, "works after resumeHere")
+      // A: a new spec applies on the next connect.
+      s.updateSpec(AgentSpec(id: "fake", name: "Renamed", command: s.spec.command))
+      t.eq(s.spec.name, "Renamed")
+      s.shutdown()
+    }
+  }
+}

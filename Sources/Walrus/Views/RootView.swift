@@ -1,0 +1,256 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// Window layout (no NavigationSplitView / system toolbar):
+///
+///   ┌ TopBar ─────────────────────────────────────────────────────────┐
+///   │ Sidebar │ detail (workspace ⟷ inspector | GitHub | empty)  │ Rail │
+///   └ StatusBar ──────────────────────────────────────────────────────┘
+struct RootView: View {
+  @Environment(AppModel.self) private var model
+  @Environment(\.openWindow) private var openWindow
+  @State private var git: ChromeGitMonitor
+  @State private var fullScreen = false
+  @AppStorage("sidebarVisible") private var sidebarVisible = true
+  @AppStorage("sidebarWidth") private var sidebarWidthStored: Double = Theme.sidebarDefaultWidth
+
+  @MainActor init(git: ChromeGitMonitor? = nil) {
+    _git = State(initialValue: git ?? ChromeGitMonitor())
+  }
+
+  private var sidebarWidth: CGFloat {
+    min(max(CGFloat(sidebarWidthStored), Theme.sidebarWidthRange.lowerBound), Theme.sidebarWidthRange.upperBound)
+  }
+
+  var body: some View {
+    @Bindable var model = model
+    let glass = Theme.isGlass
+    // Glass: the sidebar floats as an inset glass card that also runs under the top bar's
+    // leading segment (traffic lights + sidebar buttons), like macOS 26 apps. Hairlines that
+    // would cut across the card start after it.
+    let cardLead: CGFloat = glass && sidebarVisible ? sidebarWidth + 1 : 0
+    VStack(spacing: 0) {
+      TopBar(git: git, sidebarVisible: $sidebarVisible, sidebarWidth: sidebarWidth, fullScreen: fullScreen)
+      Hairline().padding(.leading, cardLead)
+      HStack(spacing: 0) {
+        if sidebarVisible {
+          SidebarView()
+            .padding(.leading, glass ? Theme.floatingInset : 0)
+            .padding(.trailing, glass ? 2 : 0)
+            .frame(width: sidebarWidth)
+            .transition(.move(edge: .leading))
+          SidebarResizer(width: $sidebarWidthStored)
+        }
+        detail
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        if let thread = model.selectedThread {
+          if !glass { Hairline(vertical: true) }
+          ActivityRail(git: git, thread: thread)
+        }
+      }
+      Hairline().padding(.leading, cardLead)
+      StatusBar(git: git)
+    }
+    .ignoresSafeArea(.container, edges: .top)
+    .background(alignment: .topLeading) {
+      if glass && sidebarVisible {
+        Color.clear
+          .themedSurface(.floating, in: RoundedRectangle(cornerRadius: Theme.floatingRadius, style: .continuous))
+          .frame(width: sidebarWidth - Theme.floatingInset - 2)
+          .padding(.leading, Theme.floatingInset)
+          .padding(.top, Theme.floatingInset)
+          .padding(.bottom, Theme.statusBarHeight + Theme.hairline)
+          .ignoresSafeArea(.container, edges: .top)
+          .transition(.move(edge: .leading).combined(with: .opacity))
+      }
+    }
+    .themedSurface(.window)
+    .background {
+      // Offscreen snapshots can't composite a behind-window blur (it paints over the
+      // SwiftUI layer in cacheDisplay), so they skip it.
+      if glass && Snapshots.requested == nil { WindowBackdrop().ignoresSafeArea() }
+    }
+    .background { WindowChrome(fullScreen: $fullScreen, glass: glass, background: Theme.bg) }
+    .task(id: model.selectedThread?.cwd) { await git.watch(model.selectedThread?.cwd) }
+    .onAppear {
+      ScratchWindows.openWindowAction = openWindow
+      if Snapshots.requested == nil && !model.config.subagentsSetupComplete {
+        DispatchQueue.main.async {
+          if !model.config.subagentsSetupComplete { model.showSubagentSetup = true }
+        }
+      }
+    }
+    .sheet(item: $model.newThreadProject) { project in
+      NewThreadSheet(project: project)
+    }
+    .sheet(item: $model.githubAssign) { req in
+      AssignGitHubItemSheet(request: req)
+    }
+    .sheet(isPresented: $model.showSubagentSetup) {
+      SubagentSetupSheet(isFirstRun: !model.config.subagentsSetupComplete)
+        .environment(model)
+    }
+    .overlay {
+      if model.showPalette {
+        CommandPalette()
+          .transition(.opacity)
+      }
+    }
+    .animation(.easeOut(duration: 0.1), value: model.showPalette)
+  }
+
+  @ViewBuilder private var detail: some View {
+    if let pid = model.githubProject,
+      let project = model.projects.first(where: { $0.id == pid })
+    {
+      GitHubView(project: project)
+        .id(pid)
+    } else if let root = model.workspace.root {
+      HSplitView {
+        WorkspaceView(root: root)
+        if model.showDiff, let thread = model.selectedThread {
+          InspectorPanel(cwd: thread.cwd, threadID: thread.id)
+            .id(thread.id)
+            .frame(minWidth: model.inspectorWide ? 680 : 340, idealWidth: model.inspectorWide ? 760 : 470)
+        }
+      }
+    } else {
+      EmptyStateView()
+    }
+  }
+}
+
+/// 1px sidebar divider with a wider invisible drag handle; double-click resets the width.
+private struct SidebarResizer: View {
+  @Binding var width: Double
+  @State private var start: Double?
+  @State private var hover = false
+
+  var body: some View {
+    Rectangle()
+      .fill(hover || start != nil ? Theme.borderStrong : (Theme.isGlass ? .clear : Theme.border))
+      .frame(width: 1)
+      .overlay {
+        Color.clear
+          .frame(width: 7)
+          .contentShape(Rectangle())
+          .onHover { inside in
+            hover = inside
+            if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+          }
+          .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+              .onChanged { v in
+                let s = start ?? width
+                start = s
+                let r = Theme.sidebarWidthRange
+                width = Double(min(max(CGFloat(s) + v.translation.width, r.lowerBound), r.upperBound))
+              }
+              .onEnded { _ in start = nil }
+          )
+          .onTapGesture(count: 2) { width = Theme.sidebarDefaultWidth }
+      }
+      .zIndex(1)
+  }
+}
+
+struct EmptyStateView: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    VStack(spacing: 18) {
+      ZStack {
+        RoundedRectangle(cornerRadius: Theme.radiusLarge)
+          .fill(Theme.panel)
+          .frame(width: 48, height: 48)
+          .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+        Image(systemName: "terminal")
+          .font(.system(size: 20, weight: .regular))
+          .foregroundStyle(Theme.accent)
+      }
+
+      if model.projects.isEmpty {
+        VStack(spacing: 6) {
+          Text("Welcome to Walrus")
+            .font(Theme.ui(17, .semibold))
+            .foregroundStyle(Theme.text)
+          Text("Add a repository to chat with Claude, Codex, or Antigravity in one workspace.")
+            .font(Theme.ui(12.5))
+            .foregroundStyle(Theme.textMuted)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 340)
+        }
+        Button { ProjectPicker.present(model) } label: {
+          HStack(spacing: 6) {
+            Image(systemName: "folder.badge.plus").font(.system(size: 12))
+            Text("Add Project…").font(Theme.ui(12.5, .semibold))
+          }
+          .foregroundStyle(Theme.onAccent)
+          .padding(.horizontal, 14).padding(.vertical, 7)
+          .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(.defaultAction)
+
+        Button { model.showSubagentSetup = true } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 11))
+            Text("Set Up Cross-Agent Subagents…").font(Theme.ui(11.5, .medium))
+          }
+          .foregroundStyle(Theme.textDim)
+          .padding(.horizontal, 11).padding(.vertical, 5)
+          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
+          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+      } else {
+        let project = model.newThreadTarget
+        VStack(spacing: 6) {
+          if let project {
+            HStack(spacing: 7) {
+              Circle().fill(Theme.projectColor(project)).frame(width: 8, height: 8)
+              Text(project.name).font(Theme.ui(16, .semibold)).foregroundStyle(Theme.text)
+            }
+            Text((project.path as NSString).abbreviatingWithTildeInPath)
+              .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
+            Text("No threads in this project yet. Start one with any agent.")
+              .font(Theme.ui(12.5))
+              .foregroundStyle(Theme.textMuted)
+              .padding(.top, 4)
+          }
+        }
+
+        Button { model.newThreadProject = project } label: {
+          HStack(spacing: 6) {
+            Image(systemName: "plus").font(.system(size: 11.5, weight: .bold))
+            Text(project.map { "New Thread in \($0.name)" } ?? "New Thread").font(Theme.ui(12.5, .semibold))
+          }
+          .foregroundStyle(Theme.onAccent)
+          .padding(.horizontal, 14).padding(.vertical, 7)
+          .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(.defaultAction)
+
+        HStack(spacing: 14) {
+          shortcutPill("⌘N", "New thread")
+          if model.projects.count > 1 { shortcutPill("⇧⌘]", "Next project") }
+          shortcutPill("⌘K", "Palette")
+          shortcutPill("⌘J", "Terminal")
+          shortcutPill("⇧⌘D", "Changes")
+        }
+        .padding(.top, 4)
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(Theme.bg)
+  }
+
+  private func shortcutPill(_ key: String, _ label: String) -> some View {
+    HStack(spacing: 5) {
+      KeyHint(key)
+      Text(label).font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+    }
+  }
+}

@@ -1,0 +1,15 @@
+  Settings  Status   Config   Usage   Stats
+
+  Current session
+  █████████████████████▌                             43% used
+  Resets 3:00pm (America/New_York)
+
+  Current week (all models)
+  ████████████                                       24% used
+  Resets Jan 2 at 9am (America/New_York)
+
+  Current week (Sonnet only)
+  ██▌                                                5% used
+  Resets Jan 2 at 9am (America/New_York)
+
+  Esc to close

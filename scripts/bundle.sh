@@ -1,0 +1,77 @@
+#!/bin/bash
+# Build Walrus.app. Usage: scripts/bundle.sh [--install] [--debug]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+CONFIG=release
+INSTALL=0
+for a in "$@"; do
+  case $a in
+    --install) INSTALL=1 ;;
+    --debug) CONFIG=debug ;;
+  esac
+done
+swift build -c "$CONFIG" --product Walrus
+swift build -c "$CONFIG" --product walrus-mcp
+BIN="$(swift build -c "$CONFIG" --show-bin-path)"
+APP="build/Walrus.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN/Walrus" "$APP/Contents/MacOS/Walrus"
+cp "$BIN/walrus-mcp" "$APP/Contents/MacOS/walrus-mcp"
+# SwiftPM resource bundles (libghostty resources etc.)
+for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$APP/Contents/Resources/"; done
+[ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+# Sparkle (auto-updates). The executable's rpath includes @executable_path/../Frameworks.
+mkdir -p "$APP/Contents/Frameworks"
+ditto "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+# Marketing version: WALRUS_VERSION (set by scripts/release.sh), else the latest vX.Y.Z tag.
+# Build number: commit count, which only grows on main, so Sparkle can order releases.
+VERSION="${WALRUS_VERSION:-$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')}"
+VERSION="${VERSION:-0.1.0}"
+BUILD="${WALRUS_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+FEED_URL="${WALRUS_FEED_URL:-https://github.com/jcmcode/walrus/releases/latest/download/appcast.xml}"
+SPARKLE_PUBLIC_KEY="iDCHWYwWiMeB14tQlY9OA/iB/AZSoVeCj6ZKSMpC7T4="
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Walrus</string>
+  <key>CFBundleDisplayName</key><string>Walrus</string>
+  <key>CFBundleIdentifier</key><string>dev.jcmcode.walrus</string>
+  <key>CFBundleExecutable</key><string>Walrus</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${BUILD}</string>
+  <key>SUFeedURL</key><string>${FEED_URL}</string>
+  <key>SUPublicEDKey</key><string>${SPARKLE_PUBLIC_KEY}</string>
+  <key>SUEnableAutomaticChecks</key><true/>
+  <key>SUAutomaticallyUpdate</key><true/>
+  <key>SUScheduledCheckInterval</key><integer>86400</integer>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>UTExportedTypeDeclarations</key><array><dict>
+    <key>UTTypeIdentifier</key><string>dev.jcmcode.walrus.session</string>
+    <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+    <key>UTTypeDescription</key><string>Walrus session</string>
+  </dict></array>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+</dict></plist>
+PLIST
+if ! codesign --force --deep --sign - "$APP" >/dev/null 2>&1 \
+  || ! codesign --verify --deep --strict "$APP" 2>/dev/null; then
+  echo "codesign failed or verification failed for $APP" >&2
+  [ "$INSTALL" = 1 ] && exit 1
+fi
+echo "built $APP"
+if [ "$INSTALL" = 1 ]; then
+  if pgrep -x Walrus >/dev/null; then
+    osascript -e 'quit app "Walrus"' >/dev/null 2>&1 || true
+    for _ in $(seq 1 25); do pgrep -x Walrus >/dev/null || break; sleep 0.2; done
+    pkill -x Walrus 2>/dev/null || true
+  fi
+  rm -rf /Applications/Walrus.app
+  cp -R "$APP" /Applications/
+  echo "installed /Applications/Walrus.app"
+fi

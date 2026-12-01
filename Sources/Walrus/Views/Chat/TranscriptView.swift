@@ -1,0 +1,495 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// Scrolling transcript: readable column, grouped tool rows, sticky-bottom autoscroll.
+struct TranscriptView: View {
+  @Environment(AppModel.self) private var model
+  let session: ThreadSession
+  var overrideItems: [ChatItem]? = nil
+  var overridePermission: PermissionPrompt? = nil
+
+  @State private var nearBottom = true
+  @State private var scrollHistory = ScrollHistory()
+  @State private var demoRows = DemoData.isEnabled ? TranscriptRow.rows(for: DemoData.items) : []
+  @State private var demoPermission: PermissionPrompt? =
+    DemoData.isEnabled ? DemoData.permission : nil
+
+  private var rows: [TranscriptRow] {
+    if let overrideItems { return TranscriptRow.rows(for: overrideItems) }
+    return DemoData.isEnabled ? demoRows : session.rows
+  }
+  private var permission: PermissionPrompt? {
+    if let overridePermission { return overridePermission }
+    return DemoData.isEnabled ? demoPermission : session.permission
+  }
+  private var busy: Bool { DemoData.isEnabled ? true : session.isBusy }
+  private var working: Bool { DemoData.isEnabled ? false : session.status == .working }
+
+  // Keep pixel-by-pixel scroll positions out of SwiftUI state.
+  private struct ScrollMetrics: Equatable {
+    var height: CGFloat
+    var visible: CGRect
+    var atBottom: Bool { height - visible.maxY <= 2 }
+  }
+
+  private final class ScrollHistory {
+    var last: ScrollMetrics?
+  }
+
+  var body: some View {
+    let rows = rows
+    let cwd = session.thread.cwd
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 0) {
+          ForEach(rows) { row in
+            TranscriptMessageRow(
+              row: row, agentID: session.spec.id, cwd: cwd,
+              live: busy && row.id == rows.last?.id,
+              onOpenFile: { path in model.openFile(path, in: session.thread.id) })
+          }
+          if let p = permission {
+            PermissionCard(prompt: p) { id in
+              if DemoData.isEnabled { demoPermission = nil } else { session.respond(promptID: p.id, optionID: id) }
+            }
+            .padding(.top, 16).id("permission")
+          }
+          if working {
+            TranscriptActivity(last: rows.last, agentID: session.spec.id)
+          }
+          if let err = session.lastError, session.status == .error,
+            !rows.contains(where: { $0.item.kind == .error && $0.item.text == err })
+          {
+            ErrorItemCard(text: err).padding(.top, 14)
+          }
+          Color.clear.frame(height: 72).id("bottom")
+        }
+        .font(.system(size: model.config.chatFontSize))
+        .environment(\.chatFontSize, model.config.chatFontSize)
+        .environment(\.fileLinks, FileLinkContext(baseDir: cwd) { model.openFile($0, in: session.thread.id) })
+        .padding(.horizontal, 26)
+        .padding(.top, 20)
+        .frame(maxWidth: 780)
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: ScrollMetrics?.self) { geometry in
+          geometry.bounds(of: .scrollView).map { ScrollMetrics(height: geometry.size.height, visible: $0) }
+        } action: { metrics in
+          guard let metrics else { return }
+          let last = scrollHistory.last
+          scrollHistory.last = metrics
+          if metrics.atBottom {
+            nearBottom = true
+          } else if let last, metrics.visible.minY < last.visible.minY - 0.5,
+            metrics.height >= last.height, metrics.visible.height == last.visible.height
+          {
+            nearBottom = false
+          } else if nearBottom, last?.height != metrics.height || last?.visible.height != metrics.visible.height {
+            proxy.scrollTo("bottom", anchor: .bottom)
+          }
+        }
+      }
+      .background(Theme.bg)
+      .overlay {
+        // Laid out against the visible height (not inside the scroll content) so it
+        // can shrink to fit a short split pane instead of running under the composer.
+        if rows.isEmpty && permission == nil && !working
+          && !(session.status == .error && session.lastError != nil)
+        {
+          EmptyTranscript(
+            agentID: session.spec.id,
+            name: session.spec.name,
+            cwd: cwd,
+            onSuggest: { prompt in
+              model.insertIntoComposer(prompt, thread: session.thread.id)
+            }
+          )
+        }
+      }
+      .overlay(alignment: .bottom) {
+        if !nearBottom && !rows.isEmpty {
+          Button {
+            nearBottom = true
+            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+          } label: {
+            HStack(spacing: 5) {
+              Image(systemName: "arrow.down").font(.system(size: 10, weight: .semibold))
+              Text("Jump to latest").font(Theme.ui(11.5, .medium))
+            }
+            .foregroundStyle(Theme.text)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Theme.panel, in: Capsule())
+            .overlay(Capsule().stroke(Theme.borderStrong, lineWidth: 1))
+            .shadow(color: Theme.shadow(0.35), radius: 8, y: 3)
+          }
+          .buttonStyle(.plain)
+          .padding(.bottom, 10)
+          .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+      }
+      .onDisappear { scrollHistory.last = nil }
+    }
+  }
+}
+
+private struct TranscriptMessageRow: View {
+  let row: TranscriptRow
+  let agentID: String
+  let cwd: String
+  let live: Bool
+  let onOpenFile: (String) -> Void
+
+  var body: some View {
+    ChatItemView(item: row.item, agentID: agentID, cwd: cwd, live: live, onOpenFile: onOpenFile)
+      .padding(.top, gap)
+  }
+
+  private var gap: CGFloat {
+    guard let previous = row.previousKind else { return 0 }
+    let kind = row.item.kind
+    if kind == .tool && previous == .tool { return 3 }
+    if kind == .tool && previous == .thought { return 6 }
+    if kind == .thought { return 12 }
+    if kind == .tool { return 10 }
+    return 18
+  }
+}
+
+private struct TranscriptActivity: View {
+  let last: TranscriptRow?
+  let agentID: String
+
+  var body: some View {
+    if showsIndicator(last?.item) {
+      WorkingIndicator(agentColor: Theme.agentColor(agentID)).padding(.top, 14)
+    }
+  }
+
+  private func showsIndicator(_ last: ChatItem?) -> Bool {
+    guard let last else { return true }
+    switch last.kind {
+    case .assistant, .thought: return false
+    case .tool: return last.tool?.status != "in_progress" && last.tool?.status != "pending"
+    default: return true
+    }
+  }
+}
+
+struct EmptyTranscript: View {
+  let agentID: String
+  let name: String
+  let cwd: String
+  var onSuggest: (String) -> Void = { _ in }
+
+  private let suggestions: [(icon: String, label: String, prompt: String)] = [
+    ("map", "Explain codebase", "Give me a concise overview of the architecture and entry points in this repository."),
+    ("checkmark.shield", "Review changes", "Review my current uncommitted git changes and flag any bugs or edge cases."),
+    ("hammer", "Run tests", "Run the test suite and summarize any failures."),
+  ]
+
+  /// Progressively drops the hints, then the chips, then the large badge so the
+  /// empty state always fits the pane between its header and the composer.
+  var body: some View {
+    ViewThatFits(in: .vertical) {
+      regular(hints: true)
+      regular(hints: false)
+      compact(chips: true)
+      compact(chips: false)
+    }
+    .padding(.horizontal, 16).padding(.vertical, 12)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .clipped()
+  }
+
+  private var badge: some View {
+    let color = Theme.agentColor(agentID)
+    return ZStack {
+      Circle()
+        .fill(color.opacity(0.12))
+        .frame(width: 48, height: 48)
+      Circle()
+        .stroke(color.opacity(0.28), lineWidth: 1)
+        .frame(width: 48, height: 48)
+      AgentLogo(agent: agentID, size: 24)
+    }
+  }
+
+  private var title: some View {
+    Text("Start working with \(name)")
+      .font(Theme.ui(15, .semibold))
+      .foregroundStyle(Theme.text)
+      .lineLimit(1).minimumScaleFactor(0.85)
+  }
+
+  private var path: some View {
+    Text((cwd as NSString).abbreviatingWithTildeInPath)
+      .font(Theme.mono(11))
+      .foregroundStyle(Theme.textMuted)
+      .lineLimit(1).truncationMode(.middle)
+  }
+
+  private func regular(hints: Bool) -> some View {
+    VStack(spacing: 16) {
+      badge
+      VStack(spacing: 4) {
+        title
+        path
+      }
+      chips.padding(.top, 4)
+      if hints {
+        HStack(spacing: 14) {
+          hint("@", "mention file")
+          hint("/", "commands")
+          hint("⌘J", "terminal")
+        }
+        .padding(.top, 2)
+      }
+    }
+  }
+
+  private func compact(chips showChips: Bool) -> some View {
+    VStack(spacing: 10) {
+      HStack(spacing: 8) {
+        badge.scaleEffect(0.6).frame(width: 29, height: 29)
+        VStack(alignment: .leading, spacing: 1) {
+          title
+          path
+        }
+      }
+      if showChips { chips }
+    }
+  }
+
+  /// All chips when they fit the width, otherwise as many as do.
+  private var chips: some View {
+    ViewThatFits(in: .horizontal) {
+      chipRow(suggestions)
+      chipRow(Array(suggestions.prefix(2)))
+      chipRow(Array(suggestions.prefix(1)))
+    }
+  }
+
+  private func chipRow(_ items: [(icon: String, label: String, prompt: String)]) -> some View {
+    let color = Theme.agentColor(agentID)
+    return HStack(spacing: 8) {
+      ForEach(items, id: \.label) { s in
+        Button { onSuggest(s.prompt) } label: {
+          HStack(spacing: 5) {
+            Image(systemName: s.icon).font(.system(size: 10.5)).foregroundStyle(color)
+            Text(s.label).font(Theme.ui(11.5, .medium)).foregroundStyle(Theme.textDim)
+          }
+          .padding(.horizontal, 10).padding(.vertical, 6)
+          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
+          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .fixedSize()
+        }
+        .buttonStyle(.plain)
+      }
+    }
+  }
+
+  private func hint(_ key: String, _ label: String) -> some View {
+    HStack(spacing: 4) {
+      KeyHint(key)
+      Text(label).font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+    }
+  }
+}
+
+struct WorkingIndicator: View {
+  var agentColor: Color = Theme.accent
+  var body: some View {
+    HStack(spacing: 8) {
+      ProgressView().controlSize(.small).scaleEffect(0.75)
+        .tint(agentColor)
+      Shimmer(text: "Working…")
+    }
+    .font(Theme.ui(12))
+  }
+}
+
+/// Text with a subtle pulsing opacity (cheap "shimmer").
+struct Shimmer: View {
+  let text: String
+  @State private var on = false
+  var body: some View {
+    Text(text).foregroundStyle(Theme.textMuted).opacity(on ? 0.45 : 1)
+      .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: on)
+      .onAppear { on = true }
+  }
+}
+
+struct ChatItemView: View {
+  let item: ChatItem
+  var agentID: String = "claude"
+  var cwd: String? = nil
+  var live = false
+  var onOpenFile: ((String) -> Void)? = nil
+
+  var body: some View {
+    switch item.kind {
+    case .user:
+      UserBubble(text: item.text, date: item.date)
+    case .assistant:
+      AssistantMessage(id: item.id, text: item.text, date: item.date)
+    case .thought:
+      ThoughtView(text: item.text, live: live)
+    case .tool:
+      if let t = item.tool { ToolRow(tool: t, cwd: cwd, onOpenFile: onOpenFile) }
+    case .plan:
+      PlanCard(entries: item.plan ?? [])
+    case .error:
+      ErrorItemCard(text: item.text)
+    case .info:
+      HStack(spacing: 8) {
+        Hairline()
+        Text(item.text)
+          .font(Theme.mono(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .fixedSize()
+        Hairline()
+      }
+      .padding(.vertical, 2)
+    }
+  }
+}
+
+private struct UserBubble: View {
+  let text: String
+  let date: Date
+  @State private var hover = false
+  @State private var copied = false
+
+  var body: some View {
+    HStack(spacing: 0) {
+      Spacer(minLength: 72)
+      VStack(alignment: .trailing, spacing: 4) {
+        Text(text)
+          .foregroundStyle(Theme.text)
+          .textSelection(.enabled)
+          .lineSpacing(2.5)
+          .padding(.horizontal, 14).padding(.vertical, 9)
+          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
+          .overlay(RoundedRectangle(cornerRadius: Theme.corner(12)).stroke(Theme.borderStrong.opacity(0.8), lineWidth: 1))
+
+        HStack(spacing: 8) {
+          Text(date, format: .dateTime.hour().minute())
+            .font(Theme.mono(9.5))
+            .foregroundStyle(Theme.textFaint)
+          Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+          } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+              .font(.system(size: 9.5))
+              .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+          }
+          .buttonStyle(.plain)
+          .help("Copy prompt")
+        }
+        .opacity(hover || copied ? 1 : 0)
+        .padding(.trailing, 4)
+      }
+    }
+    .onHover { hover = $0 }
+  }
+}
+
+private struct AssistantMessage: View {
+  let id: String
+  let text: String
+  let date: Date
+  @State private var hover = false
+  @State private var copied = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      MarkdownView(text: text, messageID: id).equatable().textSelection(.enabled)
+      HStack(spacing: 8) {
+        Button {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(text, forType: .string)
+          copied = true
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 9.5))
+            Text(copied ? "Copied" : "Copy").font(Theme.ui(10.5))
+          }
+          .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        Text(date, format: .dateTime.hour().minute())
+          .font(Theme.mono(9.5))
+          .foregroundStyle(Theme.textFaint)
+      }
+      .opacity(hover || copied ? 1 : 0)
+    }
+    .onHover { hover = $0 }
+  }
+}
+
+private struct ErrorItemCard: View {
+  let text: String
+  var body: some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(.system(size: 12))
+        .foregroundStyle(Theme.red)
+        .padding(.top, 1)
+      Text(text)
+        .font(Theme.ui(12))
+        .foregroundStyle(Theme.red.opacity(0.95))
+        .textSelection(.enabled)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Theme.red.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.corner(7)))
+    .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.red.opacity(0.28), lineWidth: 1))
+  }
+}
+
+struct ThoughtView: View {
+  let text: String
+  let live: Bool
+  @State private var open = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Button {
+        withAnimation(.easeOut(duration: 0.14)) { open.toggle() }
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(Theme.textFaint)
+            .rotationEffect(.degrees(open ? 90 : 0))
+          if live {
+            Shimmer(text: "Thinking…")
+          } else {
+            Text("Thought").foregroundStyle(Theme.textMuted)
+          }
+        }
+        .font(Theme.ui(12))
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if open && !text.isEmpty {
+        Text(text)
+          .font(Theme.ui(12))
+          .foregroundStyle(Theme.textMuted)
+          .lineSpacing(2.5)
+          .textSelection(.enabled)
+          .padding(.leading, 12)
+          .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: Theme.corner(1)).fill(Theme.borderStrong).frame(width: 2)
+          }
+          .padding(.leading, 8)
+      }
+    }
+  }
+}

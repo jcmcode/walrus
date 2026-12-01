@@ -1,0 +1,49 @@
+import Foundation
+import WalrusCore
+
+/// The attach command must not depend on how the shared tmux server was started: another
+/// tool on the same socket can start it with a status bar and remain-on-exit.
+func tmuxTests(_ t: T) throws {
+  let cmd = Tmux.attachCommand(name: "s-abc", cwd: "/tmp/my dir", command: "claude --resume")
+  func index(_ s: String) -> String.Index? { cmd.range(of: s)?.lowerBound }
+
+  t.expect(cmd.hasPrefix("cd '/tmp/my dir' && "), "starts in the working directory")
+  guard let has = index("has-session -t '=s-abc' "), let create = index("new-session -d -s s-abc "),
+    let status = index("set-option -t '=s-abc:' status off"), let attach = index("attach-session")
+  else {
+    t.expect(false, "command has every step: \(cmd)")
+    return
+  }
+  t.expect(has < create && create < status && status < attach, "check → create detached → options → attach")
+  t.expect(cmd.contains("'claude --resume'"), "the session command runs on creation")
+  t.expect(cmd.contains("remain-on-exit off"), "exit ends the session even if the server keeps dead panes")
+  t.expect(!cmd[attach...].contains("set-option"), "nothing chained after attaching (it would wait for detach)")
+  t.expect(cmd.hasSuffix("attach-session -t '=s-abc' 2>/dev/null || true; }"), "attaches last, exactly that session")
+  t.expect(!cmd.contains(" =s-abc"), "targets are quoted (zsh expands a bare =word)")
+
+  // Run it for real the way Ghostty does (`zsh -lc`), on a private socket whose server was
+  // started by "another tool" with a status bar and remain-on-exit. There's no terminal
+  // here, so the attach fails (as at a 0×0 launch, tput reports nothing) — the session
+  // must still exist, at tmux's default size, with Walrus's options.
+  guard Tmux.available else { return }
+  let socket = "walrus-test-\(UUID().uuidString.prefix(8))"
+  let tmux = Shell.which("tmux") ?? "tmux"
+  Shell.run([tmux, "-L", socket, "-f", "/dev/null", "start-server", ";", "set", "-g", "status", "on", ";",
+             "set", "-g", "remain-on-exit", "on", ";", "new-session", "-d", "-s", "other"])
+  let socketPath = Shell.run([tmux, "-L", socket, "display", "-p", "#{socket_path}"]).stdout
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  defer {
+    Shell.run([tmux, "-L", socket, "kill-server"])
+    if !socketPath.isEmpty { try? FileManager.default.removeItem(atPath: socketPath) }
+  }
+  let run = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(name: "tui-1", cwd: "/tmp", socket: socket)])
+  t.expect(run.ok, "no launch failure: \(run.stderr)")
+  let shown = Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=tui-1:", "#{status} #{remain-on-exit} #{mouse}"])
+  t.eq(shown.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "off off 1")
+  let other = Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=other:", "#{status} #{remain-on-exit}"])
+  t.eq(other.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "on on")
+
+  // A command that dies at once takes its session along; that ends quietly, not as a failure.
+  let gone = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(name: "tui-2", cwd: "/tmp", command: "true", socket: socket)])
+  t.expect(gone.ok, "an instantly-exiting command doesn't fail the launch")
+}

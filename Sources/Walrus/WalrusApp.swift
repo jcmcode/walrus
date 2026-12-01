@@ -1,0 +1,263 @@
+import AppKit
+import SwiftUI
+import UserNotifications
+import WalrusCore
+
+@main
+struct WalrusApp: App {
+  @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+  @State private var model = AppModel.shared
+
+  var body: some Scene {
+    Window("Walrus", id: "main") {
+      RootView()
+        .environment(model)
+        .frame(minWidth: 880, minHeight: 560)
+    }
+    // Hidden title bar: RootView draws one unified TopBar and WindowChrome centers the
+    // traffic lights in it.
+    .windowStyle(.hiddenTitleBar)
+    .commands { WalrusCommands(model: model) }
+
+    // Standalone terminals and editors, independent of any thread.
+    WindowGroup("Walrus", id: ScratchItem.windowID, for: ScratchItem.self) { $item in
+      ScratchWindowView(item: $item)
+        .environment(model)
+    }
+    .defaultSize(width: 820, height: 540)
+    .commandsRemoved()
+
+    Settings {
+      SettingsView().environment(model)
+    }
+
+    MenuBarExtra {
+      MenuBarContent().environment(model)
+    } label: {
+      MenuBarLabel().environment(model)
+    }
+    .menuBarExtraStyle(.window)
+  }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    // When run as a bare binary (swift run), make it a regular foreground app.
+    NSApp.setActivationPolicy(.regular)
+    NSApp.activate(ignoringOtherApps: true)
+    if Bundle.main.bundleIdentifier != nil {
+      UNUserNotificationCenter.current().delegate = self
+    }
+    MainActor.assumeIsolated {
+      Theme.apply(AppModel.shared.config)
+      if Snapshots.requested != nil { Snapshots.run(model: AppModel.shared) }
+    }
+    // Resolve the login-shell environment (spawns a shell) before anything needs it.
+    Task.detached(priority: .utility) { _ = Shell.environment }
+    MainActor.assumeIsolated {
+      let model = AppModel.shared
+      model.usageMonitor.start(interval: model.config.usageRefresh)
+      model.startGitHubPolling()
+      _ = AppUpdater.shared  // starts Sparkle's scheduled update checks
+    }
+    // Scratch terminals whose windows weren't restored would otherwise run forever.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+      MainActor.assumeIsolated { ScratchWindows.reapOrphans() }
+    }
+  }
+
+  // Keep agents running when the window closes; reopen from the Dock.
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+  @MainActor
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    let model = AppModel.shared
+    if !flag || !model.isMainWindowVisible { model.showMainWindow() }
+    return true
+  }
+
+  @MainActor
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    let model = AppModel.shared
+    ScratchWindows.terminating = true
+    guard model.runningCount > 0 else { return .terminateNow }
+    let alert = NSAlert()
+    alert.messageText = "\(model.runningCount) agent turn(s) still running"
+    alert.informativeText = "Quitting stops them. Terminals keep running in tmux."
+    alert.addButton(withTitle: "Quit")
+    alert.addButton(withTitle: "Cancel")
+    let reply: NSApplication.TerminateReply = alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    if reply == .terminateCancel { ScratchWindows.terminating = false }
+    return reply
+  }
+
+  @MainActor
+  func applicationWillTerminate(_ notification: Notification) {
+    AppModel.shared.shutdownAll()
+  }
+
+  // Show banners even while the app is frontmost (AppModel.notify already filters).
+  nonisolated func userNotificationCenter(
+    _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    completionHandler([.banner, .sound])
+  }
+
+  nonisolated func userNotificationCenter(
+    _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    let id = (response.notification.request.content.userInfo["thread"] as? String)
+      .flatMap(UUID.init(uuidString:))
+    Task { @MainActor in
+      if let id { AppModel.shared.select(id) } else { AppModel.shared.showMainWindow() }
+    }
+    completionHandler()
+  }
+}
+
+// Menu bar label + panel live in Views/Notifications/MenuBarPanel.swift.
+
+// MARK: - Commands
+
+struct WalrusCommands: Commands {
+  let model: AppModel
+
+  var body: some Commands {
+    CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
+    CommandGroup(replacing: .newItem) {
+      Button("New Thread") {
+        model.showMainWindow()
+        model.newThreadProject = model.newThreadTarget
+      }
+      .keyboardShortcut("n")
+      .disabled(model.projects.isEmpty)
+      Button("Add Project…") { ProjectPicker.present(model) }
+        .keyboardShortcut("o")
+      Divider()
+      Button("New Terminal") { model.newTerminal() }
+        .keyboardShortcut("t")
+      Button("New Note") { model.newNote() }
+        .keyboardShortcut("n", modifiers: [.command, .option])
+      Button("Open File in Editor…") { model.openInEditor() }
+        .keyboardShortcut("o", modifiers: [.command, .option])
+      Button("Open Note…") { model.openNote() }
+    }
+    CommandGroup(after: .textEditing) {
+      Button("Find") {
+        if !ScratchWindows.findInKeyWindow() {
+          model.showMainWindow()
+          model.filterFocusTick += 1
+        }
+      }
+        .keyboardShortcut("f")
+    }
+    CommandGroup(after: .sidebar) {
+      Menu("Theme") {
+        Toggle("Match System", isOn: themeBinding(ThemePalette.systemID))
+        Divider()
+        ForEach(ThemePalette.all) { p in
+          Toggle(p.name, isOn: themeBinding(p.id))
+        }
+        Divider()
+        Button("Next Theme") { model.cycleTheme(by: 1) }
+          .keyboardShortcut("t", modifiers: [.command, .control])
+        Button("Previous Theme") { model.cycleTheme(by: -1) }
+          .keyboardShortcut("t", modifiers: [.command, .control, .shift])
+      }
+      Divider()
+    }
+    CommandMenu("Project") {
+      ForEach(Array(model.projects.prefix(9).enumerated()), id: \.element.id) { i, p in
+        Toggle(p.name, isOn: Binding(get: { model.activeProjectID == p.id }, set: { _ in model.switchProject(p.id) }))
+          .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .control)
+      }
+      if !model.projects.isEmpty { Divider() }
+      Button("Next Project") { model.cycleProject(by: 1) }
+        .keyboardShortcut("]", modifiers: [.command, .shift])
+        .disabled(model.projects.count < 2)
+      Button("Previous Project") { model.cycleProject(by: -1) }
+        .keyboardShortcut("[", modifiers: [.command, .shift])
+        .disabled(model.projects.count < 2)
+      Divider()
+      Button("New Thread in \(model.activeProject?.name ?? "Project")") {
+        model.newThreadProject = model.newThreadTarget
+      }
+      .disabled(model.projects.isEmpty)
+      Button("Add Project…") { ProjectPicker.present(model) }
+    }
+    CommandMenu("Thread") {
+      Button("Command Palette") {
+        if !model.showPalette { model.showMainWindow() }
+        model.showPalette.toggle()
+      }
+        .keyboardShortcut("k")
+      Button("Toggle Terminal") { model.showTerminal.toggle() }
+        .keyboardShortcut("j")
+      Button(
+        model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
+          ? "Switch to Chat" : "Switch to Terminal UI"
+      ) { OpenInTerminal.toggleSelected(model: model) }
+        .keyboardShortcut("t", modifiers: [.command, .shift])
+        .disabled(model.selectedThread == nil)
+      Button("Toggle Diff") { model.toggleInspector(.diff) }
+        .keyboardShortcut("d", modifiers: [.command, .shift])
+      Button("Toggle Files") { model.toggleInspector(.files) }
+        .keyboardShortcut("e", modifiers: [.command, .shift])
+      Button("GitHub Issues & PRs") {
+        if model.githubProject != nil {
+          model.closeGitHub()
+        } else if let p = model.githubTargetProject {
+          model.openGitHub(p)
+        }
+      }
+      .keyboardShortcut("g", modifiers: [.command, .shift])
+      .disabled(model.projects.isEmpty)
+      Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
+      Button("Stop") {
+        if let t = model.selectedThread { model.existingSession(t.id)?.cancel() }
+      }
+      .keyboardShortcut(".")
+      Divider()
+      ForEach(1..<10) { n in
+        Button("Thread \(n)") { model.selectThread(number: n) }
+          .keyboardShortcut(KeyEquivalent(Character("\(n)")))
+      }
+    }
+  }
+
+  /// Checkmark state for a Theme menu item; choosing it switches theme (see `selectTheme`).
+  private func themeBinding(_ id: String) -> Binding<Bool> {
+    Binding(get: { model.config.appearance == id }, set: { _ in model.selectTheme(id) })
+  }
+}
+
+extension AppModel {
+  /// ⌘1–9: the Nth thread in sidebar order: the active project's, or every project's when the
+  /// sidebar shows all projects.
+  func selectThread(number n: Int) {
+    let ordered: [ThreadInfo]
+    if UserDefaults.standard.bool(forKey: "sidebarAllProjects") {
+      ordered = projects.flatMap { threads(in: $0) }
+    } else {
+      guard let project = activeProject else { return }
+      ordered = threads(in: project)
+    }
+    if n - 1 < ordered.count { selection = ordered[n - 1].id }
+  }
+}
+
+enum ProjectPicker {
+  @MainActor
+  static func present(_ model: AppModel) {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = true
+    panel.prompt = "Add Project"
+    if panel.runModal() == .OK {
+      for url in panel.urls { model.addProject(path: url.path) }
+    }
+  }
+}

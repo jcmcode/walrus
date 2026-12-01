@@ -1,0 +1,202 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// Offscreen design snapshots: `WALRUS_SNAPSHOT=/some/dir Walrus` renders key views to PNGs
+/// with ImageRenderer and exits. Lets us review the UI without screen-recording permission.
+/// Each area adds its own `static func render(_ r: Snapshots.Renderer)` and is listed below.
+@MainActor
+enum Snapshots {
+  @MainActor struct Renderer {
+    let dir: URL
+    let model: AppModel
+
+    /// Render `view` at `size` (points, 2x scale) via NSHostingView in an offscreen window
+    /// so AppKit-backed controls (ScrollView, TextField, Menu, Picker, Toggle) render faithfully.
+    func shot<V: View>(_ name: String, _ size: CGSize, settle: TimeInterval = 0.15, @ViewBuilder _ view: () -> V) {
+      let content = view()
+        .environment(model)
+        .frame(width: size.width, height: size.height)
+        .background(Theme.bg)
+        .environment(\.colorScheme, Theme.isLight ? .light : .dark)
+
+      let host = NSHostingView(rootView: content)
+      host.frame = NSRect(origin: .zero, size: size)
+      let appearance = NSAppearance(named: Theme.isLight ? .aqua : .darkAqua)
+      host.appearance = appearance
+
+      let window = NSWindow(
+        contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
+        styleMask: [.borderless], backing: .buffered, defer: false)
+      window.appearance = appearance
+      window.backgroundColor = NSColor(Theme.bg)
+      window.contentView = host
+      window.orderBack(nil)
+      host.layoutSubtreeIfNeeded()
+      // Let SwiftUI flush layout & onAppear/task passes briefly.
+      RunLoop.main.run(until: Date().addingTimeInterval(settle))
+      host.layoutSubtreeIfNeeded()
+
+      guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: Int(size.width * 2),
+        pixelsHigh: Int(size.height * 2),
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+      else {
+        print("snapshot \(name): bitmap init failed")
+        window.close()
+        return
+      }
+      rep.size = size
+      host.cacheDisplay(in: host.bounds, to: rep)
+      window.close()
+
+      guard let png = rep.representation(using: .png, properties: [:]) else {
+        print("snapshot \(name): png encode failed")
+        return
+      }
+      let url = dir.appendingPathComponent("\(name).png")
+      try? png.write(to: url)
+      print("snapshot \(url.path)")
+    }
+  }
+
+  static var requested: URL? {
+    guard let s = ProcessInfo.processInfo.environment["WALRUS_SNAPSHOT"], !s.isEmpty else {
+      return nil
+    }
+    return URL(fileURLWithPath: s)
+  }
+
+  static func run(model: AppModel) {
+    guard let dir = requested else { return }
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    // WALRUS_SNAPSHOT_THEME=<theme id> renders in that theme;
+    // WALRUS_SNAPSHOT_ONLY=Shell,Chrome limits which areas render (prefix match on the enum name).
+    let env = ProcessInfo.processInfo.environment
+    if let themeID = env["WALRUS_SNAPSHOT_THEME"], !themeID.isEmpty {
+      var cfg = model.config
+      cfg.appearance = themeID
+      cfg.accentHex = ThemePalette.resolve(themeID).accentHex
+      Theme.apply(cfg)
+    }
+    NSApp.appearance = NSAppearance(named: Theme.isLight ? .aqua : .darkAqua)
+    let only = env["WALRUS_SNAPSHOT_ONLY"].map { $0.split(separator: ",").map(String.init) }
+    func want(_ area: Any.Type) -> Bool {
+      guard let only else { return true }
+      let name = String(describing: area)
+      return only.contains { name.hasPrefix($0) }
+    }
+    let r = Renderer(dir: dir, model: model)
+    let areas: [(Any.Type, (Renderer) -> Void)] = [
+      (ShellSnapshots.self, ShellSnapshots.render), (ChromeSnapshots.self, ChromeSnapshots.render),
+      (ChatSnapshots.self, ChatSnapshots.render), (DiffSnapshots.self, DiffSnapshots.render),
+      (GitHubSnapshots.self, GitHubSnapshots.render), (LogoSnapshots.self, LogoSnapshots.render),
+      (ComposerSnapshots.self, ComposerSnapshots.render),
+      (NotificationSnapshots.self, NotificationSnapshots.render),
+      (ViewerSnapshots.self, ViewerSnapshots.render),
+      (TerminalModeSnapshots.self, TerminalModeSnapshots.render),
+      (WorkspaceSnapshots.self, WorkspaceSnapshots.render),
+      (ProjectSpacesSnapshots.self, ProjectSpacesSnapshots.render),
+      (SubagentSnapshots.self, SubagentSnapshots.render),
+      (ScratchSnapshots.self, ScratchSnapshots.render),
+      (ThemeSnapshots.self, ThemeSnapshots.render),
+    ]
+    for (area, render) in areas where want(area) { render(r) }
+    exit(0)
+  }
+
+}
+
+// Area snapshots for sidebar, full shell, command palette, and new-thread sheet.
+@MainActor
+enum ShellSnapshots {
+  static func render(_ r: Snapshots.Renderer) {
+    let p1 = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
+    let p2 = Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk")
+
+    let t1 = ThreadInfo(
+      projectID: p1.id, agent: "claude", title: "Redesign sidebar & Files panel",
+      cwd: p1.path, branch: "ui-polish")
+    var t2 = ThreadInfo(
+      projectID: p1.id, agent: "codex", title: "Fix ACP reconnect race on wake",
+      cwd: p1.path + ".worktrees/fix-acp", branch: "fix/acp-wake", isWorktree: true)
+    t2.updated = Date().addingTimeInterval(-420)
+    var t3 = ThreadInfo(
+      projectID: p2.id, agent: "agy", title: "Add streaming diff benchmarks",
+      cwd: p2.path, branch: "main")
+    t3.updated = Date().addingTimeInterval(-3600)
+    var t4 = ThreadInfo(
+      projectID: p1.id, agent: "claude", title: "Old prototype notes", cwd: p1.path)
+    t4.archived = true
+
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-snap-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let previewModel = AppModel(
+      store: Store(stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads"))
+    )
+    previewModel.projects = [p1, p2]
+    previewModel.threads = [t1, t2, t3, t4]
+    previewModel.selection = t1.id
+    let s1 = previewModel.session(for: t1, cachedItems: [])
+    s1.status = ThreadStatus.working
+    s1.models = [SessionChoice(id: "sonnet", name: "Claude Sonnet 4")]
+    s1.currentModel = "sonnet"
+    s1.modes = [SessionChoice(id: "acceptEdits", name: "Accept Edits")]
+    s1.currentMode = "acceptEdits"
+    s1.contextUsed = 36_000
+    s1.contextSize = 200_000
+    let s2 = previewModel.session(for: t2, cachedItems: [])
+    s2.status = ThreadStatus.needsInput
+
+    let usageSnaps = [
+      UsageSnapshot(
+        agent: "claude",
+        gauges: [
+          UsageGauge(label: "5h", percent: 42, resetsAt: Date().addingTimeInterval(7200)),
+          UsageGauge(label: "7d", percent: 78, resetsAt: Date().addingTimeInterval(172800)),
+        ],
+        updated: Date().addingTimeInterval(-90)),
+      UsageSnapshot(
+        agent: "codex",
+        gauges: [UsageGauge(label: "5h", percent: 18, resetsAt: Date().addingTimeInterval(10800))],
+        updated: Date().addingTimeInterval(-240)),
+    ]
+
+    let pr = Snapshots.Renderer(dir: r.dir, model: previewModel)
+
+    pr.shot("sidebar", CGSize(width: 270, height: 680)) {
+      VStack(spacing: 0) {
+        SidebarView()
+      }
+      .overlay(alignment: .bottom) {
+        VStack(spacing: 0) {
+          Hairline()
+          UsagePanel(overrideSnapshots: usageSnaps)
+        }
+      }
+    }
+
+    pr.shot("palette", CGSize(width: 720, height: 520)) {
+      CommandPalette()
+    }
+
+    pr.shot("new-thread", CGSize(width: 530, height: 500)) {
+      NewThreadSheet(project: p1)
+        .padding(16)
+    }
+
+    previewModel.placeThread(t2.id, beside: t1.id, edge: .trailing)
+    previewModel.placeThread(t3.id, beside: t2.id, edge: .bottom)
+    if let root = previewModel.workspace.root {
+      pr.shot("shell-workspace", CGSize(width: 1100, height: 750)) {
+        WorkspaceView(root: root)
+      }
+    }
+
+    pr.shot("empty-state", CGSize(width: 760, height: 480)) {
+      EmptyStateView()
+    }
+  }
+}

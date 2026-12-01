@@ -1,0 +1,2 @@
+{"timestamp":"2026-11-30T23:25:36.809Z","ordinal":33,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":37806,"output_tokens":267,"total_tokens":38073},"model_context_window":258400},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":{"used_percent":16.0,"window_minutes":10080,"resets_at":1796621360},"secondary":null,"credits":{"has_credits":false,"unlimited":false,"balance":"0"},"plan_type":"plus"}}}
+{"timestamp":"2026-11-30T23:26:00.000Z","type":"event_msg","payload":{"type":"agent_message","message":"scrubbed"}}

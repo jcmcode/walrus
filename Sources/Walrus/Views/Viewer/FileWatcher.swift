@@ -1,0 +1,71 @@
+import Foundation
+
+/// Watches one file for changes (writes, atomic replaces, deletes+recreates) and calls
+/// `onChange` on the main queue, debounced. Lightweight DispatchSource, no polling.
+final class FileWatcher: @unchecked Sendable {
+  private let path: String
+  private let onChange: @Sendable () -> Void
+  private let queue = DispatchQueue(label: "walrus.filewatcher", qos: .utility)
+  private var source: DispatchSourceFileSystemObject?
+  private var pending: DispatchWorkItem?
+  private var cancelled = false
+
+  init(path: String, onChange: @escaping @Sendable () -> Void) {
+    self.path = path
+    self.onChange = onChange
+    queue.async { self.attach(retries: 20) }
+  }
+
+  // Nothing else references self here (queued work retains it), so tear down directly:
+  // `cancel()` would capture self in a block that outlives deinit and crash.
+  deinit {
+    pending?.cancel()
+    source?.cancel()
+  }
+
+  func cancel() {
+    queue.async {
+      self.cancelled = true
+      self.pending?.cancel()
+      self.source?.cancel()
+      self.source = nil
+    }
+  }
+
+  private func attach(retries: Int) {
+    guard !cancelled else { return }
+    let fd = open(path, O_EVTONLY)
+    guard fd >= 0 else {
+      // File may be mid-replace (atomic write); try again shortly.
+      if retries > 0 {
+        queue.asyncAfter(deadline: .now() + 0.15) { self.attach(retries: retries - 1) }
+      }
+      return
+    }
+    let src = DispatchSource.makeFileSystemObjectSource(
+      fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .revoke], queue: queue)
+    src.setEventHandler { [weak self, weak src] in
+      guard let self, let src else { return }
+      let ev = src.data
+      self.fire()
+      if !ev.isDisjoint(with: [.delete, .rename, .revoke]) {
+        // The inode we watch is gone (editor/agent replaced the file): re-attach to the new one.
+        src.cancel()
+        self.source = nil
+        self.queue.asyncAfter(deadline: .now() + 0.1) { self.attach(retries: 20) }
+      }
+    }
+    src.setCancelHandler { close(fd) }
+    source = src
+    src.resume()
+  }
+
+  private func fire() {
+    pending?.cancel()
+    let item = DispatchWorkItem { [onChange] in
+      DispatchQueue.main.async { onChange() }
+    }
+    pending = item
+    queue.asyncAfter(deadline: .now() + 0.12, execute: item)
+  }
+}

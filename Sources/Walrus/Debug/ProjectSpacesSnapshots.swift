@@ -1,0 +1,108 @@
+import SwiftUI
+import WalrusCore
+
+/// Project spaces: two projects with their own workspaces, the sidebar switcher (closed and
+/// with its list open), the grouped "all projects" sidebar, the status bar accent and an
+/// empty project.
+@MainActor
+enum ProjectSpacesSnapshots {
+  static func render(_ r: Snapshots.Renderer) {
+    var walrus = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
+    walrus.color = "blue"
+    var sdk = Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk")
+    sdk.color = "green"
+    var docs = Project(name: "docs-site", path: "/Users/dev/Projects/docs-site")
+    docs.color = "pink"
+
+    let w1 = ThreadInfo(
+      projectID: walrus.id, agent: "claude", title: "Project spaces: per-project workspaces",
+      cwd: walrus.path, branch: "feat/project-spaces")
+    var w2 = ThreadInfo(
+      projectID: walrus.id, agent: "codex", title: "Migration tests for state.json",
+      cwd: walrus.path, branch: "feat/project-spaces")
+    w2.updated = Date().addingTimeInterval(-300)
+    var w3 = ThreadInfo(projectID: walrus.id, agent: "agy", title: "Sidebar polish", cwd: walrus.path)
+    w3.updated = Date().addingTimeInterval(-5400)
+    var s1 = ThreadInfo(
+      projectID: sdk.id, agent: "claude", title: "Streaming tool-call deltas", cwd: sdk.path, branch: "main")
+    s1.updated = Date().addingTimeInterval(-120)
+    var s2 = ThreadInfo(projectID: sdk.id, agent: "codex", title: "Release notes 0.9", cwd: sdk.path)
+    s2.updated = Date().addingTimeInterval(-900)
+
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-spaces-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let m = AppModel(
+      store: Store(
+        stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    m.projects = [walrus, sdk, docs]
+    m.threads = [w1, w2, w3, s1, s2]
+
+    // agent-sdk: one pane, its agent waiting on a permission; one finished in the background.
+    m.selection = s1.id
+    m.session(for: s1).status = .needsInput
+    m.session(for: s2).status = .working
+    // walrus: two panes side by side.
+    m.selection = w1.id
+    m.placeThread(w2.id, beside: w1.id, edge: .trailing)
+    m.activatePane(w1.id)
+    // Refused: another project's thread can't join walrus's workspace.
+    let refused = !m.placeThread(s2.id, beside: w1.id, edge: .bottom)
+    print("snapshot spaces: cross-project drop refused = \(refused)")
+    let ws1 = m.session(for: w1)
+    ws1.status = .working
+    ws1.items = Array(DemoData.items.prefix(6))
+    m.session(for: w2).items = Array(DemoData.items.suffix(4))
+    m.postNotification(
+      AppNotification(kind: .finished, title: s2.title, body: "Codex finished", threadID: s2.id, agent: "codex"))
+    m.refreshActivity()
+
+    let git = ChromeGitMonitor()
+    let pr = Snapshots.Renderer(dir: r.dir, model: m)
+
+    pr.shot("spaces-window", CGSize(width: 1280, height: 780), settle: 0.5) {
+      RootView(git: git)
+    }
+
+    pr.shot("spaces-sidebar", CGSize(width: 270, height: 560)) {
+      SidebarView(allProjectsOverride: false)
+    }
+    pr.shot("spaces-sidebar-all", CGSize(width: 270, height: 560)) {
+      SidebarView(allProjectsOverride: true)
+    }
+
+    // The popover can't be captured offscreen: render the list where it would hang.
+    pr.shot("spaces-switcher-open", CGSize(width: 330, height: 360)) {
+      ZStack(alignment: .topLeading) {
+        VStack(spacing: 0) {
+          ProjectSwitcher().frame(width: 270)
+          Spacer()
+        }
+        ProjectSwitcherList()
+          .clipShape(RoundedRectangle(cornerRadius: Theme.corner(8)))
+          .overlay(RoundedRectangle(cornerRadius: Theme.corner(8)).stroke(Theme.borderStrong, lineWidth: 1))
+          .shadow(color: Theme.shadow(0.5), radius: 14, y: 6)
+          .offset(x: 14, y: 56)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .background(Theme.sidebar)
+    }
+
+    pr.shot("spaces-statusbar", CGSize(width: 1280, height: Theme.statusBarHeight)) {
+      StatusBar(git: git)
+    }
+
+    // Switching restores agent-sdk's own layout; walrus keeps running in the background.
+    m.switchProject(sdk.id)
+    m.refreshActivity()
+    pr.shot("spaces-window-switched", CGSize(width: 1280, height: 780), settle: 0.5) {
+      RootView(git: git)
+    }
+
+    // An empty project offers New Thread for that project.
+    m.switchProject(docs.id)
+    m.refreshActivity()
+    pr.shot("spaces-empty-project", CGSize(width: 1100, height: 640), settle: 0.4) {
+      RootView(git: git)
+    }
+  }
+}

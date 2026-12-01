@@ -1,0 +1,428 @@
+import Foundation
+
+// MARK: - Models
+
+public struct GitFileChange: Equatable, Hashable, Sendable, Identifiable {
+  public enum Area: String, Sendable { case staged, unstaged, untracked }
+  public var path: String
+  /// Original path for renames/copies.
+  public var origPath: String?
+  public var area: Area
+  /// Status letter: M A D R C T U ? (untracked is "?").
+  public var status: Character
+  public var id: String { "\(area.rawValue):\(path)" }
+  public init(path: String, origPath: String? = nil, area: Area, status: Character) {
+    self.path = path
+    self.origPath = origPath
+    self.area = area
+    self.status = status
+  }
+}
+
+public struct GitStatus: Equatable, Sendable {
+  public var branch: String?  // nil when detached
+  public var head: String?  // abbreviated oid
+  public var upstream: String?
+  public var ahead = 0
+  public var behind = 0
+  public var files: [GitFileChange] = []
+  /// Number of distinct dirty paths.
+  public var dirtyCount: Int { Set(files.map(\.path)).count }
+  public init() {}
+  public var displayBranch: String { branch ?? (head.map { "(\($0))" } ?? "HEAD") }
+}
+
+public struct GitWorktree: Equatable, Sendable {
+  public var path: String
+  public var head: String?
+  public var branch: String?  // short name
+  public var isBare = false
+  public var isDetached = false
+  public var isLocked = false
+  public var isPrunable = false
+  public init(path: String) { self.path = path }
+}
+
+public struct DiffLine: Equatable, Sendable {
+  public enum Kind: Sendable { case hunk, context, add, del, note }
+  public var kind: Kind
+  public var text: String
+  public var oldNo: Int?
+  public var newNo: Int?
+}
+
+public struct DiffHunk: Equatable, Sendable {
+  public var header: String
+  public var lines: [DiffLine]
+}
+
+public struct ParsedDiff: Equatable, Sendable {
+  public var hunks: [DiffHunk] = []
+  public var isBinary = false
+  public var added = 0
+  public var removed = 0
+  public var isEmpty: Bool { hunks.isEmpty && !isBinary }
+  /// Flat rows for rendering (hunk headers included).
+  public var rows: [DiffLine] {
+    hunks.flatMap { [DiffLine(kind: .hunk, text: $0.header, oldNo: nil, newNo: nil)] + $0.lines }
+  }
+  public init() {}
+}
+
+// MARK: - Parsers (pure)
+
+extension Git {
+  /// Parse `git status --porcelain=v2 --branch -z` output.
+  public static func parseStatus(_ out: String) -> GitStatus {
+    var st = GitStatus()
+    let parts = out.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
+    var i = 0
+    while i < parts.count {
+      let e = parts[i]
+      i += 1
+      if e.hasPrefix("# branch.head ") {
+        let b = String(e.dropFirst("# branch.head ".count))
+        st.branch = b == "(detached)" ? nil : b
+      } else if e.hasPrefix("# branch.oid ") {
+        let o = String(e.dropFirst("# branch.oid ".count))
+        if o != "(initial)" { st.head = String(o.prefix(7)) }
+      } else if e.hasPrefix("# branch.upstream ") {
+        st.upstream = String(e.dropFirst("# branch.upstream ".count))
+      } else if e.hasPrefix("# branch.ab ") {
+        for tok in e.split(separator: " ") {
+          if tok.hasPrefix("+") { st.ahead = Int(tok.dropFirst()) ?? 0 }
+          if tok.hasPrefix("-") { st.behind = Int(tok.dropFirst()) ?? 0 }
+        }
+      } else if e.hasPrefix("1 ") {
+        let f = e.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: false)
+        guard f.count == 9 else { continue }
+        addXY(&st, xy: String(f[1]), path: String(f[8]), orig: nil)
+      } else if e.hasPrefix("2 ") {
+        let f = e.split(separator: " ", maxSplits: 9, omittingEmptySubsequences: false)
+        guard f.count == 10 else { continue }
+        let orig = i < parts.count ? parts[i] : nil
+        i += 1
+        addXY(&st, xy: String(f[1]), path: String(f[9]), orig: orig)
+      } else if e.hasPrefix("u ") {
+        let f = e.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false)
+        guard f.count == 11 else { continue }
+        st.files.append(GitFileChange(path: String(f[10]), area: .unstaged, status: "U"))
+      } else if e.hasPrefix("? ") {
+        st.files.append(GitFileChange(path: String(e.dropFirst(2)), area: .untracked, status: "?"))
+      }
+    }
+    return st
+  }
+
+  private static func addXY(_ st: inout GitStatus, xy: String, path: String, orig: String?) {
+    let c = Array(xy)
+    guard c.count == 2 else { return }
+    if c[0] != "." {
+      st.files.append(GitFileChange(path: path, origPath: orig, area: .staged, status: c[0]))
+    }
+    if c[1] != "." {
+      st.files.append(GitFileChange(path: path, origPath: orig, area: .unstaged, status: c[1]))
+    }
+  }
+
+  /// Parse a unified diff (hunks of multiple files are concatenated).
+  public static func parseDiff(_ text: String) -> ParsedDiff {
+    var d = ParsedDiff()
+    var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    if lines.last == "" { lines.removeLast() }
+    var cur: DiffHunk?
+    var o = 0, n = 0
+    for l in lines {
+      if l.hasPrefix("@@") {
+        if let c = cur { d.hunks.append(c) }
+        (o, n) = hunkStart(l)
+        cur = DiffHunk(header: l, lines: [])
+      } else if l.hasPrefix("diff --git") {
+        if let c = cur { d.hunks.append(c) }
+        cur = nil
+      } else if cur == nil {
+        if l.hasPrefix("Binary files") || l.hasPrefix("GIT binary patch") { d.isBinary = true }
+      } else if l.hasPrefix("+") {
+        cur!.lines.append(DiffLine(kind: .add, text: String(l.dropFirst()), oldNo: nil, newNo: n))
+        n += 1
+        d.added += 1
+      } else if l.hasPrefix("-") {
+        cur!.lines.append(DiffLine(kind: .del, text: String(l.dropFirst()), oldNo: o, newNo: nil))
+        o += 1
+        d.removed += 1
+      } else if l.hasPrefix("\\") {
+        cur!.lines.append(DiffLine(kind: .note, text: l, oldNo: nil, newNo: nil))
+      } else {
+        cur!.lines.append(
+          DiffLine(kind: .context, text: String(l.dropFirst()), oldNo: o, newNo: n))
+        o += 1
+        n += 1
+      }
+    }
+    if let c = cur { d.hunks.append(c) }
+    return d
+  }
+
+  /// "@@ -12,5 +14,6 @@ ctx" -> (12, 14)
+  static func hunkStart(_ h: String) -> (Int, Int) {
+    var o = 1, n = 1
+    for tok in h.split(separator: " ").prefix(4) {
+      if tok.hasPrefix("-") { o = Int(tok.dropFirst().split(separator: ",").first ?? "1") ?? 1 }
+      if tok.hasPrefix("+") { n = Int(tok.dropFirst().split(separator: ",").first ?? "1") ?? 1 }
+    }
+    return (o, n)
+  }
+
+  /// Parse `git worktree list --porcelain`.
+  public static func parseWorktrees(_ out: String) -> [GitWorktree] {
+    var res: [GitWorktree] = []
+    var cur: GitWorktree?
+    for l in out.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+      if l.hasPrefix("worktree ") {
+        if let c = cur { res.append(c) }
+        cur = GitWorktree(path: String(l.dropFirst(9)))
+      } else if l.hasPrefix("HEAD ") {
+        cur?.head = String(l.dropFirst(5))
+      } else if l.hasPrefix("branch ") {
+        var b = String(l.dropFirst(7))
+        if b.hasPrefix("refs/heads/") { b = String(b.dropFirst(11)) }
+        cur?.branch = b
+      } else if l == "bare" {
+        cur?.isBare = true
+      } else if l == "detached" {
+        cur?.isDetached = true
+      } else if l.hasPrefix("locked") {
+        cur?.isLocked = true
+      } else if l.hasPrefix("prunable") {
+        cur?.isPrunable = true
+      }
+    }
+    if let c = cur { res.append(c) }
+    return res
+  }
+
+  /// Parse `git diff --numstat -z` into path -> (added, removed). Binary files give (0, 0).
+  public static func parseNumstat(_ out: String) -> [String: [Int]] {
+    var res: [String: [Int]] = [:]
+    let parts = out.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+    var i = 0
+    while i < parts.count {
+      let f = parts[i].split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+      i += 1
+      guard f.count == 3 else { continue }
+      let a = Int(f[0]) ?? 0, r = Int(f[1]) ?? 0
+      if f[2].isEmpty {  // rename: "\0old\0new\0"
+        if i + 1 < parts.count { res[parts[i + 1]] = [a, r] }
+        i += 2
+      } else {
+        res[String(f[2])] = [a, r]
+      }
+    }
+    return res
+  }
+}
+
+// MARK: - Commands
+
+extension Git {
+  private static func git(_ cwd: String, _ args: [String]) -> Shell.Result {
+    Shell.run(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd] + args)
+  }
+
+  private static func result(_ r: Shell.Result) -> Result<Void, GitError> {
+    r.ok ? .success(()) : .failure(GitError(r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
+  }
+
+  /// Repo top-level directory, or nil when `cwd` isn't in a git work tree.
+  public static func topLevel(_ cwd: String) -> String? {
+    let r = git(cwd, ["rev-parse", "--show-toplevel"])
+    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    return r.ok && !s.isEmpty ? s : nil
+  }
+
+  public static func isRepo(_ cwd: String) -> Bool { topLevel(cwd) != nil }
+
+  /// Short branch name, or nil when detached / not a repo.
+  public static func currentBranch(_ cwd: String) -> String? {
+    let r = git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    return r.ok && !s.isEmpty ? s : nil
+  }
+
+  /// Raw porcelain output (cheap change-detection token). nil when not a repo.
+  public static func statusRaw(_ cwd: String) -> String? {
+    let r = git(cwd, ["status", "--porcelain=v2", "--branch", "-z"])
+    return r.ok ? r.stdout : nil
+  }
+
+  public static func status(_ cwd: String) -> GitStatus? { statusRaw(cwd).map(parseStatus) }
+
+  /// Staged, unstaged and untracked changes.
+  public static func changedFiles(_ cwd: String) -> [GitFileChange] { status(cwd)?.files ?? [] }
+
+  /// +/- counts for tracked changes in one area, path -> [added, removed].
+  public static func numstat(_ cwd: String, staged: Bool) -> [String: [Int]] {
+    guard let root = topLevel(cwd) else { return [:] }
+    let r = git(root, ["diff", "--numstat", "-z"] + (staged ? ["--cached"] : []))
+    return r.ok ? parseNumstat(r.stdout) : [:]
+  }
+
+  /// Unified diff text for a change. Untracked files are shown as all-added.
+  public static func fileDiff(_ cwd: String, change: GitFileChange) -> String {
+    guard let root = topLevel(cwd) else { return "" }
+    if change.area == .untracked {
+      // `--no-index` exits 1 when files differ; stdout is still the diff.
+      return git(root, ["diff", "--no-index", "--no-color", "--", "/dev/null", change.path]).stdout
+    }
+    var paths = [change.path]
+    if let o = change.origPath, change.area == .staged { paths.insert(o, at: 0) }
+    let flags = ["diff", "--no-color", "-M"] + (change.area == .staged ? ["--cached"] : [])
+    return git(root, flags + ["--"] + paths).stdout
+  }
+
+  public static func fileDiff(_ cwd: String, path: String, staged: Bool) -> String {
+    fileDiff(cwd, change: GitFileChange(path: path, area: staged ? .staged : .unstaged, status: "M"))
+  }
+
+  public static func stage(_ cwd: String, path: String) -> Result<Void, GitError> {
+    guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
+    return result(git(root, ["add", "-A", "--", path]))
+  }
+
+  public static func stageAll(_ cwd: String) -> Result<Void, GitError> {
+    guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
+    return result(git(root, ["add", "-A"]))
+  }
+
+  public static func unstage(_ cwd: String, path: String, origPath: String? = nil)
+    -> Result<Void, GitError>
+  {
+    guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
+    let paths = [path] + (origPath.map { [$0] } ?? [])
+    var r = git(root, ["restore", "--staged", "--"] + paths)
+    if !r.ok {  // e.g. no commits yet
+      r = git(root, ["rm", "--cached", "-r", "-q", "--"] + paths)
+    }
+    return result(r)
+  }
+
+  public static func unstageAll(_ cwd: String) -> Result<Void, GitError> {
+    guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
+    let hasHead = git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).ok
+    if hasHead {
+      return result(git(root, ["restore", "--staged", "--", "."]))
+    }
+    return result(git(root, ["rm", "--cached", "-r", "-q", "."]))
+  }
+
+  public static func commit(_ cwd: String, message: String) -> Result<String, GitError> {
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return .failure(GitError("commit message is empty")) }
+    guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
+    let r = git(root, ["commit", "-m", trimmed])
+    if r.ok {
+      let out = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+      return .success(out)
+    }
+    let msg = [r.stderr, r.stdout]
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .first { !$0.isEmpty } ?? "commit failed"
+    return .failure(GitError(msg))
+  }
+
+  public static func branches(_ cwd: String) -> [String] {
+    let r = git(cwd, ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])
+    guard r.ok else { return [] }
+    return r.stdout.split(separator: "\n").map(String.init)
+  }
+
+  /// Throw away working-tree changes. `untracked: true` deletes the file/dir from disk.
+  /// Destructive: callers must have confirmed with the user.
+  public static func discard(_ cwd: String, path: String, untracked: Bool) -> Result<Void, GitError> {
+    guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
+    if untracked {
+      let base = URL(fileURLWithPath: root).standardizedFileURL
+      let full = base.appendingPathComponent(path).standardizedFileURL
+      guard full.path.hasPrefix(base.path + "/") else {
+        return .failure(GitError("path outside repository"))
+      }
+      do {
+        try FileManager.default.removeItem(at: full)
+        return .success(())
+      } catch { return .failure(GitError(error.localizedDescription)) }
+    }
+    return result(git(root, ["restore", "--worktree", "--", path]))
+  }
+
+  public static func worktrees(_ cwd: String) -> [GitWorktree] {
+    let r = git(cwd, ["worktree", "list", "--porcelain"])
+    return r.ok ? parseWorktrees(r.stdout) : []
+  }
+
+  public static func removeWorktree(repo: String, path: String, force: Bool = false)
+    -> Result<Void, GitError>
+  {
+    result(git(repo, ["worktree", "remove"] + (force ? ["--force"] : []) + [path]))
+  }
+}
+
+// MARK: - GitHub
+
+public struct PullRequest: Equatable, Sendable {
+  public enum CI: String, Codable, Sendable { case none, passing, failing, pending }
+  public var number: Int
+  public var title: String
+  public var state: String  // OPEN | MERGED | CLOSED
+  public var url: String
+  public var ci: CI
+
+  public init(number: Int, title: String, state: String, url: String, ci: CI) {
+    self.number = number
+    self.title = title
+    self.state = state
+    self.url = url
+    self.ci = ci
+  }
+}
+
+public enum GitHub {
+  /// PR for `branch` via `gh`. Fails soft (nil) when gh is missing, unauthed or offline.
+  public static func prForBranch(repo: String, branch: String) -> PullRequest? {
+    guard Shell.which("gh") != nil else { return nil }
+    let r = Shell.run(
+      ["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "5", "--json",
+       "number,title,state,url,statusCheckRollup"], cwd: repo, timeout: 15)
+    guard r.ok else { return nil }
+    return parsePRs(r.stdout)
+  }
+
+  /// Pick the best PR (open first) from `gh pr list --json` output.
+  public static func parsePRs(_ json: String) -> PullRequest? {
+    guard let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]]
+    else { return nil }
+    let prs = arr.compactMap { o -> PullRequest? in
+      guard let n = o["number"] as? Int else { return nil }
+      let checks = (o["statusCheckRollup"] as? [[String: Any]]) ?? []
+      return PullRequest(
+        number: n, title: o["title"] as? String ?? "", state: o["state"] as? String ?? "",
+        url: o["url"] as? String ?? "", ci: summarize(checks))
+    }
+    return prs.first(where: { $0.state == "OPEN" }) ?? prs.first
+  }
+
+  static func summarize(_ checks: [[String: Any]]) -> PullRequest.CI {
+    if checks.isEmpty { return .none }
+    var pending = false
+    for c in checks {
+      let up = { (k: String) in (c[k] as? String ?? "").uppercased() }
+      let word = [up("conclusion"), up("state")].first { !$0.isEmpty } ?? ""
+      switch word {
+      case "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE":
+        return .failing
+      case "SUCCESS", "NEUTRAL", "SKIPPED", "STALE": break
+      default: pending = true
+      }
+    }
+    return pending ? .pending : .passing
+  }
+}

@@ -1,0 +1,5 @@
+  Settings  Status   Config   Usage   Stats
+
+  Loading usage data…
+
+  Esc to close

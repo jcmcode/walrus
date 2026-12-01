@@ -1,0 +1,217 @@
+import Darwin
+import Foundation
+
+/// Packaged `walrus-subagents` skill, MCP instructions, and per-session TUI plugin staging.
+/// All staged files live under `Paths.bridgeSessionsDir/<threadID>/` (`0700` / `0600`) so
+/// Walrus never modifies the user's global `~/.claude`, `~/.codex`, or `~/.gemini` configs.
+public enum SubagentSkill {
+  public static let skillName = "walrus-subagents"
+
+  public static let skillDescription =
+    "Spawn, message, and coordinate other Walrus-configured AI coding agents (Claude, Codex, Antigravity, or custom ACP agents) as full persistent subagent sessions running in auto mode."
+
+  public static let skillMarkdown: String = """
+    ---
+    name: walrus-subagents
+    description: \(skillDescription)
+    ---
+
+    # Walrus Cross-Agent Subagents
+
+    You are running inside **Walrus** with the `walrus` MCP server attached. Any enabled Walrus
+    agent (e.g. `claude`, `codex`, `agy`, or custom agents) can be launched as a **full, persistent
+    subagent session** that runs in auto mode and can even spawn its own subagents.
+
+    ## Core Tools (`walrus` MCP)
+
+    - `list_agents` — Discover all enabled agents and any subagents already spawned from this thread.
+    - `spawn_agent` — Launch a subagent on any enabled agent (`agent`, `prompt`, optional `role`, `model`, `mode`, `workspace`, `wait`, `timeout_seconds`).
+    - `send_to_agent` — Continue an existing subagent conversation (`subagent_id`, `message`, `wait`).
+    - `wait_agents` — Wait for one or more background subagents (`subagent_ids`, `mode: "all" | "any"`).
+    - `agent_status` — Peek at live status, recent tool calls, and latest output preview without blocking.
+    - `cancel_agent` — Stop a running subagent (`subagent_id`, optional `shutdown: true`).
+
+    ## Best Practices
+
+    1. **Run in parallel alongside native subagents:**
+       When delegating multiple independent tasks (or running `agy` / `codex` alongside your own
+       native subagents), launch each with `wait: false`, then gather results with `wait_agents`.
+       Use `wait: true` (default) for a single quick blocking delegation.
+    2. **Continue existing sessions instead of spawning duplicates:**
+       Every spawned subagent is a persistent conversation. For follow-up questions, clarifications,
+       or iterative fixes, call `send_to_agent(subagent_id, message)` rather than `spawn_agent`.
+    3. **Isolate concurrent file edits with git worktrees:**
+       - Use `workspace: "inherit"` (default) for read-only reviews, investigations, or sequential work.
+       - Use `workspace: "worktree"` whenever two or more agents will edit code concurrently so
+         they do not overwrite each other's changes. Inspect or merge the returned branch/path afterward.
+    4. **Write self-contained prompts:**
+       Give each subagent explicit file paths, concrete goals, and whether it should edit files or
+       only report findings. The user can click any subagent in Walrus's strip above the chatbar to
+       watch it live or message it directly.
+    5. **Mode overrides:**
+       Subagents default to full-auto mode so they never stall on permission prompts. Pass an
+       explicit `mode` (such as `"read-only"` or `"plan"`) only when you specifically want a
+       read-only pass.
+    """
+
+  public static func instructions(enabledAgentsSummary: String) -> String {
+    """
+    You are running inside Walrus with cross-agent subagent support (`walrus` MCP). \
+    Enabled agents you can spawn and interactively message as full persistent sessions in auto mode: \
+    \(enabledAgentsSummary). \
+    Each subagent can also spawn its own subagents. \
+    Guidelines: (1) Use `spawn_agent` with `wait: false` to run agents in parallel alongside your \
+    own native subagents, then call `wait_agents`; use `wait: true` for single blocking delegations. \
+    (2) Use `send_to_agent(subagent_id, message)` for follow-ups on the same session rather than \
+    spawning a duplicate. \
+    (3) Pass `workspace: "worktree"` whenever multiple subagents will edit files concurrently; \
+    keep `"inherit"` for reviews, research, or sequential work.
+    """
+  }
+
+  // MARK: - Per-session TUI staging
+
+  /// Stage a Claude Code plugin dir (`--plugin-dir <url>`) containing `.claude-plugin/plugin.json`,
+  /// `.mcp.json`, and `skills/walrus-subagents/SKILL.md`.
+  public static func stageClaudePlugin(
+    threadID: UUID, socketPath: String, token: String, helperExecutable: String,
+    baseDir: URL = Paths.bridgeSessionsDir
+  ) throws -> URL {
+    let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
+    let pluginDir = sessionDir.appendingPathComponent("claude-plugin")
+    let manifestDir = pluginDir.appendingPathComponent(".claude-plugin")
+    let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
+    let fm = FileManager.default
+    try fm.createDirectory(at: manifestDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+    chmod(sessionDir.path, 0o700)
+
+    let manifest: JSON = [
+      "name": "walrus",
+      "version": "0.1.0",
+      "description": "Walrus cross-agent subagents",
+    ]
+    try writeSecretFile(manifest.pretty, to: manifestDir.appendingPathComponent("plugin.json"), secret: false)
+
+    let mcpConfig: JSON = [
+      "mcpServers": [
+        "walrus": [
+          "command": .string(helperExecutable),
+          "args": [],
+          "env": [
+            "WALRUS_BRIDGE_SOCK": .string(socketPath),
+            "WALRUS_BRIDGE_TOKEN": .string(token),
+          ],
+        ]
+      ]
+    ]
+    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent(".mcp.json"), secret: true)
+    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    return pluginDir
+  }
+
+  /// Stage an Antigravity (`agy --add-dir <url>`) workspace overlay containing
+  /// `.agents/plugins/walrus/{plugin.json, mcp_config.json, skills/walrus-subagents/SKILL.md}`.
+  public static func stageAgyPlugin(
+    threadID: UUID, socketPath: String, token: String, helperExecutable: String,
+    baseDir: URL = Paths.bridgeSessionsDir
+  ) throws -> URL {
+    let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
+    let rootDir = sessionDir.appendingPathComponent("agy-workspace")
+    let pluginDir = rootDir.appendingPathComponent(".agents/plugins/walrus")
+    let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
+    let fm = FileManager.default
+    try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+    chmod(sessionDir.path, 0o700)
+
+    let manifest: JSON = ["name": "walrus"]
+    try writeSecretFile(manifest.pretty, to: pluginDir.appendingPathComponent("plugin.json"), secret: false)
+
+    let mcpConfig: JSON = [
+      "mcpServers": [
+        "walrus": [
+          "command": .string(helperExecutable),
+          "args": [],
+          "env": [
+            "WALRUS_BRIDGE_SOCK": .string(socketPath),
+            "WALRUS_BRIDGE_TOKEN": .string(token),
+          ],
+        ]
+      ]
+    ]
+    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent("mcp_config.json"), secret: true)
+    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    return rootDir
+  }
+
+  /// Codex `-c` TOML override pairs injecting the `walrus` stdio MCP server per session.
+  public static func codexConfigFlags(
+    socketPath: String, token: String, helperExecutable: String
+  ) -> [String] {
+    [
+      "-c", "mcp_servers.walrus.command=\(tomlString(helperExecutable))",
+      "-c", "mcp_servers.walrus.args=[]",
+      "-c",
+      "mcp_servers.walrus.env={WALRUS_BRIDGE_SOCK=\(tomlString(socketPath)),WALRUS_BRIDGE_TOKEN=\(tomlString(token))}",
+    ]
+  }
+
+  public static func cleanupStagedSession(threadID: UUID, baseDir: URL = Paths.bridgeSessionsDir) {
+    let dir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
+    try? FileManager.default.removeItem(at: dir)
+  }
+
+  // MARK: - Optional global skill install (~/.agents/skills/walrus-subagents)
+
+  public static var defaultGlobalSkillsRoot: URL {
+    URL(fileURLWithPath: Paths.home).appendingPathComponent(".agents/skills")
+  }
+
+  public static func globalSkillDir(root: URL = defaultGlobalSkillsRoot) -> URL {
+    root.appendingPathComponent(skillName)
+  }
+
+  public static func isGlobalSkillInstalled(root: URL = defaultGlobalSkillsRoot) -> Bool {
+    let file = globalSkillDir(root: root).appendingPathComponent("SKILL.md")
+    return FileManager.default.fileExists(atPath: file.path)
+  }
+
+  public static func installGlobalSkill(root: URL = defaultGlobalSkillsRoot) throws {
+    let dir = globalSkillDir(root: root)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try writeSecretFile(skillMarkdown, to: dir.appendingPathComponent("SKILL.md"), secret: false)
+  }
+
+  public static func uninstallGlobalSkill(root: URL = defaultGlobalSkillsRoot) throws {
+    let dir = globalSkillDir(root: root)
+    if FileManager.default.fileExists(atPath: dir.path) {
+      try FileManager.default.removeItem(at: dir)
+    }
+  }
+
+  private static func writeSecretFile(_ content: String, to url: URL, secret: Bool) throws {
+    let data = Data(content.utf8)
+    if let existing = try? Data(contentsOf: url), existing == data {
+      if secret { chmod(url.path, 0o600) }
+      return
+    }
+    try data.write(to: url, options: .atomic)
+    if secret { chmod(url.path, 0o600) }
+  }
+
+  static func tomlString(_ s: String) -> String {
+    var out = "\""
+    for ch in s {
+      switch ch {
+      case "\\": out += "\\\\"
+      case "\"": out += "\\\""
+      case "\n": out += "\\n"
+      case "\r": out += "\\r"
+      case "\t": out += "\\t"
+      default: out.append(ch)
+      }
+    }
+    out += "\""
+    return out
+  }
+}

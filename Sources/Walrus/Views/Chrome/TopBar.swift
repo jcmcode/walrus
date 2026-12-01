@@ -1,0 +1,307 @@
+import SwiftUI
+import WalrusCore
+
+/// The single full-width window bar (the system title bar/toolbar is hidden).
+///
+///   [traffic lights · sidebar toggle · +] [● title  agent  branch] [ search ⌘K ] [actions | bell]
+///
+/// The leading segment matches the sidebar's width so the title lines up with the content
+/// column. The search field is centered over the content column and shrinks/collapses
+/// (TopBarLayout) before the title or agent badge would be squeezed. Empty space drags.
+struct TopBar: View {
+  @Environment(AppModel.self) private var model
+  let git: ChromeGitMonitor
+  @Binding var sidebarVisible: Bool
+  let sidebarWidth: CGFloat
+  var fullScreen = false
+
+  private static let button: CGFloat = 26
+  private static let spacing: CGFloat = 2
+  /// Glass themes wrap the trailing actions in a glass capsule with this side padding.
+  private static let glassPad: CGFloat = 4
+
+  private var leadingInset: CGFloat { fullScreen ? 8 : Theme.trafficLightsWidth }
+  private var segmentWidth: CGFloat {
+    sidebarVisible ? max(sidebarWidth, leadingInset + 60) : leadingInset + Self.button + 8
+  }
+
+  var body: some View {
+    GeometryReader { geo in
+      let contentStart = segmentWidth + 1 + 12  // + divider + leading padding
+      // A thread title needs room; plain crumbs ("walrus", GitHub) need much less.
+      let minLeading: CGFloat = model.selectedThread != nil && model.githubProject == nil ? 300 : 170
+      let collapsedSearch = Self.layout(
+        geo.size.width, contentStart, trailingWidth(search: false), minLeading
+      ).searchWidth == nil
+      let layout = Self.layout(
+        geo.size.width, contentStart, trailingWidth(search: collapsedSearch), minLeading)
+      ZStack(alignment: .topLeading) {
+        HStack(spacing: 0) {
+          sidebarSegment
+            .frame(width: segmentWidth, alignment: .leading)
+          Rectangle().fill(sidebarVisible ? Theme.border.opacity(0.6) : .clear)
+            .frame(width: 1, height: 18)
+          leadingCluster(room: layout.leadingMaxWidth)
+            .frame(maxWidth: layout.leadingMaxWidth, alignment: .leading)
+            .padding(.leading, 12)
+          Spacer(minLength: 0)
+          trailing(searchCollapsed: layout.searchWidth == nil)
+            .padding(.horizontal, Theme.isGlass ? Self.glassPad : 0)
+            .frame(height: Theme.isGlass ? Theme.topBarHeight - 6 : nil)
+            .themedSurface(.controls, in: Capsule())
+            .padding(.trailing, Theme.isGlass ? 5 : 8)
+        }
+        .frame(height: Theme.topBarHeight)
+
+        if let w = layout.searchWidth {
+          SearchField()
+            .frame(width: w)
+            .position(x: layout.searchCenterX, y: Theme.topBarHeight / 2)
+        }
+      }
+    }
+    .frame(height: Theme.topBarHeight)
+    .background { ChromeDragArea() }
+    .themedSurface(.bar)
+  }
+
+  private static func layout(
+    _ width: CGFloat, _ start: CGFloat, _ trailing: CGFloat, _ minLeading: CGFloat
+  ) -> TopBarLayout {
+    TopBarLayout.compute(
+      width: width, contentStart: start, trailingWidth: trailing, preferredSearch: 300, minSearch: 170,
+      minLeading: minLeading)
+  }
+
+  /// Trailing cluster width for TopBarLayout (keep in sync with `trailing`).
+  private func trailingWidth(search collapsed: Bool) -> CGFloat {
+    let count: CGFloat = collapsed ? 6 : 5
+    // + hairline separator and the notifications bell.
+    let glassExtra: CGFloat = Theme.isGlass ? 2 * Self.glassPad - 3 : 0
+    return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra
+  }
+
+  // MARK: Leading segment (over the sidebar)
+
+  private var sidebarSegment: some View {
+    HStack(spacing: 2) {
+      Color.clear.frame(width: leadingInset)
+      ChromeIconButton(
+        symbol: "sidebar.left", help: sidebarVisible ? "Hide sidebar (⌃⌘S)" : "Show sidebar (⌃⌘S)"
+      ) {
+        withAnimation(Theme.snappy) { sidebarVisible.toggle() }
+      }
+      .keyboardShortcut("s", modifiers: [.command, .control])
+      if sidebarVisible {
+        Spacer(minLength: 0)
+        ChromeIconButton(symbol: "plus", help: "New thread (⌘N)") {
+          model.newThreadProject = model.newThreadTarget
+        }
+        .disabled(model.projects.isEmpty)
+        .padding(.trailing, 6)
+      }
+    }
+  }
+
+  // MARK: Leading cluster (what you're looking at)
+
+  @ViewBuilder private func leadingCluster(room: CGFloat) -> some View {
+    if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
+      crumb(p.name, detail: "GitHub issues & pull requests", symbol: "smallcircle.filled.circle")
+    } else if let t = model.selectedThread {
+      HStack(spacing: 8) {
+        if let p = model.activeProject, room >= 420 {
+          ProjectCrumb(project: p)
+          Text("/").font(Theme.ui(12)).foregroundStyle(Theme.textFaint)
+        }
+        ThreadTitleCluster(
+          thread: t, session: model.existingSession(t.id), branch: git.summary?.branch,
+          room: room - (room >= 420 ? 120 : 0))
+      }
+    } else if let p = model.activeProject {
+      HStack(spacing: 8) {
+        ProjectCrumb(project: p)
+        Text((p.path as NSString).abbreviatingWithTildeInPath)
+          .font(Theme.mono(11)).foregroundStyle(Theme.textMuted).lineLimit(1).truncationMode(.head)
+      }
+    } else {
+      crumb("walrus", detail: model.projects.isEmpty ? nil : "\(model.projects.count) projects", symbol: nil)
+    }
+  }
+
+  private func crumb(_ title: String, detail: String?, symbol: String?) -> some View {
+    HStack(spacing: 7) {
+      if let symbol {
+        Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Theme.textMuted)
+      }
+      Text(title).font(Theme.ui(12.5, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
+      if let detail {
+        Text(detail).font(Theme.mono(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
+      }
+    }
+  }
+
+  // MARK: Trailing actions
+
+  private func trailing(searchCollapsed: Bool) -> some View {
+    let thread = model.selectedThread
+    let session = thread.flatMap { model.existingSession($0.id) }
+    let inspector = model.showDiff && model.githubProject == nil
+    return HStack(spacing: Self.spacing) {
+      if searchCollapsed {
+        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)") { model.showPalette.toggle() }
+      }
+      ChromeIconButton(
+        symbol: "plusminus", help: "Changes (⇧⌘D)", active: inspector && model.inspectorTab == .diff
+      ) { model.toggleInspector(.diff) }
+      .disabled(thread == nil)
+      ChromeIconButton(
+        symbol: "folder", help: "Files (⇧⌘E)", active: inspector && model.inspectorTab == .files
+      ) { model.toggleInspector(.files) }
+      .disabled(thread == nil)
+      ChromeIconButton(symbol: "terminal", help: "Terminal (⌘J)", active: model.showTerminal) {
+        model.showTerminal.toggle()
+      }
+      .disabled(thread == nil)
+      ChromeIconButton(
+        symbol: "arrow.left.arrow.right.square",
+        help: session.map { OpenInTerminal.isTerminalUI($0)
+          ? "Back to chat (⇧⌘T)" : "Switch to \($0.spec.name)'s terminal UI (⇧⌘T)" } ?? "Switch to terminal UI",
+        active: session.map(OpenInTerminal.isTerminalUI) ?? false
+      ) {
+        if let session { OpenInTerminal.toggle(session: session, model: model) }
+      }
+      .disabled(session.map { !OpenInTerminal.canSwitch($0, model: model) } ?? true)
+      ChromeIconButton(
+        symbol: "smallcircle.filled.circle", help: "GitHub issues & PRs (⇧⌘G)",
+        active: model.githubProject != nil
+      ) {
+        if model.githubProject != nil {
+          model.closeGitHub()
+        } else if let p = model.githubTargetProject {
+          model.openGitHub(p)
+        }
+      }
+      .disabled(model.projects.isEmpty)
+
+      Rectangle().fill(Theme.border).frame(width: 1, height: 16).padding(.horizontal, 4)
+      NotificationBell()
+    }
+  }
+}
+
+/// Status dot + thread title + agent badge + branch. The title always keeps at least
+/// ~100pt and truncates; the agent badge never shrinks. Lower-value details drop out as
+/// `room` shrinks: first the model name, then the branch chip (also in the status bar).
+struct ThreadTitleCluster: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+  let session: ThreadSession?
+  var branch: String?
+  var room: CGFloat = .infinity
+
+  var body: some View {
+    let showModel = room >= 470
+    let branchName = room >= 330 ? (thread.branch ?? branch) : nil
+    HStack(spacing: 8) {
+      StatusDot(status: session?.status ?? .idle)
+      Text(thread.title)
+        .font(Theme.ui(12.5, .semibold))
+        .foregroundStyle(Theme.text)
+        .lineLimit(1).truncationMode(.tail)
+        .frame(minWidth: 60, alignment: .leading)
+        .layoutPriority(1)
+        .help(thread.title)
+      agentBadge(showModel: showModel)
+        .fixedSize()
+        .layoutPriority(3)
+      if let b = branchName {
+        ChromeChip(
+          text: Self.middleTruncate(b, 22),
+          symbol: thread.isWorktree ? "square.stack.3d.up" : "arrow.triangle.branch",
+          mono: true, color: Theme.textDim
+        )
+        .fixedSize()
+        .layoutPriority(2)
+        .help(thread.isWorktree ? "Worktree · \(thread.cwd)" : "Branch \(b)")
+      }
+    }
+  }
+
+  static func middleTruncate(_ s: String, _ max: Int) -> String {
+    guard s.count > max, max > 3 else { return s }
+    let head = (max - 1) / 2, tail = max - 1 - head
+    return String(s.prefix(head)) + "…" + String(s.suffix(tail))
+  }
+
+  private func agentBadge(showModel: Bool) -> some View {
+    let name = model.config.agent(thread.agent)?.name ?? thread.agent
+    let modelName = session.flatMap { s in
+      s.currentModel.map { m in s.models.first { $0.id == m }?.name ?? m }
+    }
+    return HStack(spacing: 5) {
+      AgentLogo(agent: thread.agent, size: 10)
+      Text(name).font(Theme.ui(11.5, .medium)).foregroundStyle(Theme.text)
+      if showModel, let modelName {
+        Text(modelName).font(Theme.mono(10.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
+      }
+    }
+    .padding(.horizontal, 6).frame(height: 20)
+    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+  }
+}
+
+/// Active project name with its accent dot (top bar breadcrumb).
+struct ProjectCrumb: View {
+  @Environment(AppModel.self) private var model
+  let project: Project
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Circle().fill(Theme.projectColor(project)).frame(width: 7, height: 7)
+      Text(project.name)
+        .font(Theme.ui(12.5, .medium))
+        .foregroundStyle(Theme.textDim)
+        .lineLimit(1).truncationMode(.middle)
+        .frame(maxWidth: 110, alignment: .leading)
+    }
+    .fixedSize(horizontal: false, vertical: true)
+    .help("\(project.name) · \((project.path as NSString).abbreviatingWithTildeInPath) — ⇧⌘] next project")
+  }
+}
+
+/// Faux search field: opens the command palette (threads, files, commands).
+struct SearchField: View {
+  @Environment(AppModel.self) private var model
+  @State private var hover = false
+
+  var body: some View {
+    Button { model.showPalette = true } label: {
+      HStack(spacing: 7) {
+        Image(systemName: "magnifyingglass")
+          .font(.system(size: 11))
+          .foregroundStyle(Theme.textMuted)
+        Text("Search threads, files, commands")
+          .font(Theme.ui(11.5))
+          .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        KeyHint("⌘K")
+      }
+      .padding(.leading, 8).padding(.trailing, 4)
+      .frame(height: 22)
+      .themedSurface(
+        Theme.isGlass ? .controls : .field, in: RoundedRectangle(cornerRadius: Theme.radius), interactive: true
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: Theme.radius)
+          .stroke(hover ? Theme.borderStrong : (Theme.isGlass ? .clear : Theme.border), lineWidth: 1)
+      )
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .help("Command palette (⌘K)")
+  }
+}

@@ -1,0 +1,676 @@
+import Foundation
+
+/// Host interface connecting `SubagentCoordinator` to `AppModel` (or a test harness).
+@MainActor
+public protocol SubagentHost: AnyObject {
+  var config: WalrusConfig { get }
+  func threadInfo(for id: UUID) -> ThreadInfo?
+  func childThreads(of parentID: UUID) -> [ThreadInfo]
+  func createSubagentThread(
+    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
+    branch: String?, isWorktree: Bool, model: String?, mode: String?
+  ) -> ThreadInfo
+  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession
+  func existingSession(_ id: UUID) -> ThreadSession?
+}
+
+/// Orchestrates cross-agent subagent sessions inside Walrus.
+///
+/// Every spawned subagent is a full, persistent `ThreadSession` running in auto mode
+/// (and itself able to spawn subagents up to `config.subagentMaxDepth`).
+@MainActor
+public final class SubagentCoordinator {
+  public weak var host: (any SubagentHost)?
+  public let bridge: SubagentBridgeServer
+  /// Maximum simultaneously active child subagents per parent thread.
+  public var maxConcurrentPerParent = 8
+  /// Default wait timeout in seconds when omitted by the caller.
+  public var defaultTimeoutSeconds: Double = 600
+  /// Where per-thread Terminal UI plugin/MCP files are staged (overridable in tests).
+  public var stagingBaseDir: URL = Paths.bridgeSessionsDir
+
+  private struct Waiter {
+    let id = UUID()
+    let threadIDs: Set<UUID>
+    let mode: WaitMode
+    let onReady: () -> Void
+  }
+
+  private enum WaitMode { case all, any }
+
+  private var waiters: [UUID: Waiter] = [:]
+  private var lastStopReason: [UUID: String] = [:]
+  private var lastErrorMessage: [UUID: String] = [:]
+  /// Short deterministic-friendly handles or full UUID strings are accepted.
+  private var helperPath: String?
+
+  public init(bridge: SubagentBridgeServer = SubagentBridgeServer(), helperPath: String? = nil) {
+    self.bridge = bridge
+    self.helperPath = helperPath
+    bridge.handler = { [weak self] caller, method, params in
+      try await self?.handleBridgeRequest(caller: caller, method: method, params: params) ?? .null
+    }
+  }
+
+  public func setHelperPath(_ path: String?) {
+    helperPath = path
+  }
+
+  public var resolvedHelperPath: String? {
+    helperPath ?? Self.resolveHelperExecutable()
+  }
+
+  /// Snapshot of how ready each configured agent is for cross-agent subagents.
+  public struct AgentReadiness: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let enabled: Bool
+    public let acpReady: Bool
+    public let tuiInstalled: Bool
+    public let tuiMCPSupported: Bool
+  }
+
+  /// Inspect agent binaries off the main actor for Settings / Setup UI.
+  public nonisolated static func probeReadiness(for agents: [AgentSpec]) -> [AgentReadiness] {
+    agents.map { spec in
+      let acpReady = ACPAgent.resolve(spec) != nil || (spec.npmPackage != nil && Shell.which("npm") != nil)
+      let tuiCmd = spec.tuiCommand ?? spec.id
+      let tuiExe = CommandLine.split(tuiCmd).first.map { Paths.expand($0) } ?? ""
+      let tuiInstalled = !tuiExe.isEmpty && Shell.which(tuiExe) != nil
+      let tuiMCPSupported = detectCLIKind(baseCommand: tuiCmd, spec: spec) != nil
+      return AgentReadiness(
+        id: spec.id, name: spec.name, enabled: spec.enabled,
+        acpReady: acpReady, tuiInstalled: tuiInstalled, tuiMCPSupported: tuiMCPSupported)
+    }
+  }
+
+  /// Resolve the `walrus-mcp` helper executable shipped beside Walrus (or in SwiftPM build output).
+  public static func resolveHelperExecutable(bundleURL: URL? = Bundle.main.executableURL) -> String? {
+    var candidates: [String] = []
+    if let env = ProcessInfo.processInfo.environment["WALRUS_MCP_BIN"], !env.isEmpty {
+      candidates.append(env)
+    }
+    if let exe = bundleURL {
+      candidates.append(exe.deletingLastPathComponent().appendingPathComponent("walrus-mcp").path)
+    }
+    if let arg0 = CommandLine.arguments.first {
+      let url = URL(fileURLWithPath: arg0).standardizedFileURL
+      candidates.append(url.deletingLastPathComponent().appendingPathComponent("walrus-mcp").path)
+    }
+    for p in candidates where FileManager.default.isExecutableFile(atPath: p) {
+      return p
+    }
+    return Shell.which("walrus-mcp")
+  }
+
+  /// Build ACP `mcpServers` entries for `thread`, or `[]` if disabled / at max depth / bridge stopped.
+  public func mcpServers(for thread: ThreadInfo) -> [JSON] {
+    guard let host, host.config.subagentsEnabled, bridge.isRunning else { return [] }
+    if let spec = host.config.agent(thread.agent), !spec.canInvokeSubagents { return [] }
+    let depth = thread.subagentDepth ?? 0
+    guard depth < max(0, host.config.subagentMaxDepth) else { return [] }
+    guard let helper = helperPath ?? Self.resolveHelperExecutable() else { return [] }
+    return [bridge.mcpServerConfig(for: thread.id, depth: depth, helperExecutable: helper)]
+  }
+
+  /// Pre-register persisted threads on app launch so live tmux Terminal UI sessions
+  /// transparently reconnect and re-authenticate after a Walrus restart.
+  public func registerExistingThreads(_ threads: [ThreadInfo]) {
+    for t in threads where !t.archived {
+      bridge.register(threadID: t.id, depth: t.subagentDepth ?? 0)
+    }
+  }
+
+  /// Augment a Terminal UI launch command (`claude`, `codex`, `agy`) with per-session
+  /// Walrus MCP + `walrus-subagents` skill injection without touching global agent configs.
+  public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo) -> String {
+    guard let host, host.config.subagentsEnabled, spec.canInvokeSubagents, bridge.isRunning else {
+      return baseCommand
+    }
+    let depth = thread.subagentDepth ?? 0
+    guard depth < max(0, host.config.subagentMaxDepth) else { return baseCommand }
+    guard let helper = helperPath ?? Self.resolveHelperExecutable() else { return baseCommand }
+
+    let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec)
+    guard let cliKind else { return baseCommand }
+
+    let token = bridge.register(threadID: thread.id, depth: depth)
+    switch cliKind {
+    case .claude:
+      guard
+        let pluginDir = try? SubagentSkill.stageClaudePlugin(
+          threadID: thread.id, socketPath: bridge.socketPath, token: token,
+          helperExecutable: helper, baseDir: stagingBaseDir)
+      else { return baseCommand }
+      return Self.insertAfterFirstToken("--plugin-dir " + Shell.quote(pluginDir.path), in: baseCommand)
+
+    case .codex:
+      let flags = SubagentSkill.codexConfigFlags(
+        socketPath: bridge.socketPath, token: token, helperExecutable: helper
+      ).map(Shell.quote).joined(separator: " ")
+      return Self.insertAfterFirstToken(flags, in: baseCommand)
+
+    case .agy:
+      guard
+        let rootDir = try? SubagentSkill.stageAgyPlugin(
+          threadID: thread.id, socketPath: bridge.socketPath, token: token,
+          helperExecutable: helper, baseDir: stagingBaseDir)
+      else { return baseCommand }
+      return Self.insertAfterFirstToken("--add-dir " + Shell.quote(rootDir.path), in: baseCommand)
+    }
+  }
+
+  private enum CLIKind { case claude, codex, agy }
+
+  private nonisolated static func detectCLIKind(baseCommand: String, spec: AgentSpec) -> CLIKind? {
+    let firstToken = CommandLine.split(baseCommand).first.map {
+      ($0 as NSString).lastPathComponent.lowercased()
+    }
+    switch firstToken ?? spec.id.lowercased() {
+    case "claude": return .claude
+    case "codex": return .codex
+    case "agy": return .agy
+    default:
+      switch spec.id.lowercased() {
+      case "claude": return .claude
+      case "codex": return .codex
+      case "agy": return .agy
+      default: return nil
+      }
+    }
+  }
+
+  private static func insertAfterFirstToken(_ insertion: String, in command: String) -> String {
+    let trimmed = command.trimmingCharacters(in: .whitespaces)
+    guard !trimmed.isEmpty else { return command }
+    if let space = trimmed.firstIndex(where: \.isWhitespace) {
+      let head = trimmed[..<space]
+      let tail = trimmed[space...]
+      return "\(head) \(insertion)\(tail)"
+    }
+    return "\(trimmed) \(insertion)"
+  }
+
+  // MARK: - Session lifecycle notifications (forwarded from AppModel / host)
+
+  public func noteTurnFinished(_ threadID: UUID, stopReason: String?) {
+    lastStopReason[threadID] = stopReason ?? "end_turn"
+    lastErrorMessage.removeValue(forKey: threadID)
+    checkWaiters(changedThread: threadID)
+  }
+
+  public func noteTurnError(_ threadID: UUID, message: String) {
+    lastErrorMessage[threadID] = message
+    checkWaiters(changedThread: threadID)
+  }
+
+  public func noteSessionCancelled(_ threadID: UUID) {
+    // Also cancel active children when a parent thread is cancelled.
+    guard let host else { return }
+    for child in host.childThreads(of: threadID) {
+      if let s = host.existingSession(child.id), s.isBusy {
+        s.cancel()
+      }
+    }
+    checkWaiters(changedThread: threadID)
+  }
+
+  public func noteThreadDeleted(_ threadID: UUID) {
+    bridge.unregister(threadID: threadID)
+    SubagentSkill.cleanupStagedSession(threadID: threadID, baseDir: stagingBaseDir)
+    lastStopReason.removeValue(forKey: threadID)
+    lastErrorMessage.removeValue(forKey: threadID)
+    checkWaiters(changedThread: threadID)
+  }
+
+  // MARK: - Bridge RPC dispatch
+
+  private func handleBridgeRequest(caller: SubagentCaller, method: String, params: JSON) async throws -> JSON {
+    switch method {
+    case "bridge/meta":
+      return bridgeMeta(for: caller)
+    case "bridge/call":
+      guard let tool = params["tool"]?.string else {
+        throw RPCError(code: RPCError.invalidParams, message: "Missing tool name")
+      }
+      let args = params["arguments"] ?? .object([:])
+      return await dispatchTool(caller: caller, tool: tool, args: args)
+    default:
+      throw RPCError(code: RPCError.methodNotFound, message: "Unknown bridge method: \(method)")
+    }
+  }
+
+  private func bridgeMeta(for caller: SubagentCaller) -> JSON {
+    guard let host else { return ["enabledAgents": [], "canSpawn": false] }
+    let parentAgent = host.threadInfo(for: caller.threadID)?.agent
+    let agents: [JSON] = host.config.agents
+      .filter { $0.enabled && $0.allowAsSubagent }
+      .map { spec in
+        [
+          "id": .string(spec.id),
+          "name": .string(spec.name),
+          "isSelf": .bool(spec.id == parentAgent),
+        ]
+      }
+    let maxDepth = host.config.subagentMaxDepth
+    return [
+      "enabledAgents": .array(agents),
+      "depth": .int(caller.depth),
+      "maxDepth": .int(maxDepth),
+      "canSpawn": .bool(host.config.subagentsEnabled && caller.depth < maxDepth && !agents.isEmpty),
+    ]
+  }
+
+  private func dispatchTool(caller: SubagentCaller, tool: String, args: JSON) async -> JSON {
+    do {
+      let payload: JSON
+      switch tool {
+      case "list_agents":
+        payload = try handleListAgents(caller: caller)
+      case "spawn_agent":
+        payload = try await handleSpawnAgent(caller: caller, args: args)
+      case "send_to_agent":
+        payload = try await handleSendToAgent(caller: caller, args: args)
+      case "wait_agents":
+        payload = try await handleWaitAgents(caller: caller, args: args)
+      case "agent_status":
+        payload = try handleAgentStatus(caller: caller, args: args)
+      case "cancel_agent":
+        payload = try handleCancelAgent(caller: caller, args: args)
+      default:
+        return toolError("Unknown Walrus subagent tool: \(tool)")
+      }
+      return ["text": .string(payload.pretty), "isError": false]
+    } catch {
+      return toolError(error.localizedDescription)
+    }
+  }
+
+  private func toolError(_ message: String) -> JSON {
+    ["text": .string("Error: \(message)"), "isError": true]
+  }
+
+  // MARK: - Tool implementations
+
+  private func handleListAgents(caller: SubagentCaller) throws -> JSON {
+    let (host, parent) = try requireParent(caller)
+    let available: [JSON] = host.config.agents
+      .filter { $0.enabled && $0.allowAsSubagent }
+      .map { spec in
+        [
+          "id": .string(spec.id),
+          "name": .string(spec.name),
+          "is_self": .bool(spec.id == parent.agent),
+        ]
+      }
+    let children = host.childThreads(of: parent.id).map { summarizeChild($0, host: host) }
+    return [
+      "available_agents": .array(available),
+      "can_spawn": .bool(
+        host.config.subagentsEnabled && caller.depth < host.config.subagentMaxDepth && !available.isEmpty),
+      "depth": .int(caller.depth),
+      "max_depth": .int(host.config.subagentMaxDepth),
+      "subagents": .array(children),
+    ]
+  }
+
+  private func handleSpawnAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
+    let (host, parent) = try requireParent(caller)
+    guard host.config.subagentsEnabled else {
+      throw CoordinatorError("Cross-agent subagents are disabled in Walrus Settings.")
+    }
+    let maxDepth = host.config.subagentMaxDepth
+    guard caller.depth < maxDepth else {
+      throw CoordinatorError("Maximum subagent nesting depth (\(maxDepth)) reached.")
+    }
+    guard let rawAgent = args["agent"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !rawAgent.isEmpty
+    else {
+      throw CoordinatorError("Missing required parameter 'agent'.")
+    }
+    guard let spec = resolveAgentSpec(rawAgent, in: host.config) else {
+      let known = host.config.agents
+        .filter { $0.enabled && $0.allowAsSubagent }
+        .map(\.id)
+        .joined(separator: ", ")
+      throw CoordinatorError(
+        known.isEmpty
+          ? "No agents are currently allowed as subagents in Walrus Settings."
+          : "Agent '\(rawAgent)' is unavailable as a subagent. Allowed agents: \(known)."
+      )
+    }
+    guard let prompt = args["prompt"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !prompt.isEmpty
+    else {
+      throw CoordinatorError("Missing required parameter 'prompt'.")
+    }
+
+    let existingChildren = host.childThreads(of: parent.id)
+    let activeCount = existingChildren.filter { host.existingSession($0.id)?.isBusy == true }.count
+    guard activeCount < maxConcurrentPerParent else {
+      throw CoordinatorError(
+        "Too many concurrent subagents running (\(activeCount)/\(maxConcurrentPerParent)). Wait for or cancel one first."
+      )
+    }
+
+    let role = args["role"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanRole = (role?.isEmpty == false) ? role : nil
+    let title = cleanRole ?? ThreadSession.title(from: prompt)
+    let requestedModel = args["model"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let model = (requestedModel?.isEmpty == false) ? requestedModel : nil
+    let requestedMode = args["mode"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let mode = (requestedMode?.isEmpty == false) ? requestedMode : nil
+    let workspace = args["workspace"]?.string?.lowercased() ?? "inherit"
+    let wait = args["wait"]?.bool ?? true
+    let timeout = clampedTimeout(args["timeout_seconds"])
+
+    var cwd = parent.cwd
+    var branch = parent.branch
+    var isWorktree = false
+
+    if workspace == "worktree" {
+      let worktreeRoot = host.config.worktreeRoot
+      let slug = Self.branchSlug(agent: spec.id, role: cleanRole ?? title)
+      let parentCWD = parent.cwd
+      let created: Result<(path: String, branch: String), GitError> = await Task.detached {
+        let repo = Git.mainWorktreePath(parentCWD) ?? Git.topLevel(parentCWD) ?? parentCWD
+        switch Git.addWorktree(repo: repo, branch: slug, root: worktreeRoot) {
+        case .success(let path): return .success((path, slug))
+        case .failure(let err): return .failure(err)
+        }
+      }.value
+      switch created {
+      case .success(let wt):
+        cwd = wt.path
+        branch = wt.branch
+        isWorktree = true
+      case .failure(let err):
+        throw CoordinatorError("Failed to create git worktree: \(err.message)")
+      }
+    }
+
+    let child = host.createSubagentThread(
+      parent: parent, agent: spec.id, title: title, role: cleanRole,
+      cwd: cwd, branch: branch, isWorktree: isWorktree, model: model, mode: mode)
+    let session = host.sessionForSubagent(child)
+    session.send(prompt)
+
+    if !wait {
+      return summarizeChild(child, host: host, includeOutput: false)
+    }
+    let timedOut = await waitUntilDone(threadIDs: [child.id], mode: .all, timeout: timeout)
+    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: true)
+    if timedOut, case .object(var o) = out {
+      o["timed_out"] = true
+      o["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
+      out = .object(o)
+    }
+    return out
+  }
+
+  private func handleSendToAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
+    let (host, parent) = try requireParent(caller)
+    guard let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty else {
+      throw CoordinatorError("Missing required parameter 'subagent_id'.")
+    }
+    guard let message = args["message"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !message.isEmpty
+    else {
+      throw CoordinatorError("Missing required parameter 'message'.")
+    }
+    let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+    let wait = args["wait"]?.bool ?? true
+    let timeout = clampedTimeout(args["timeout_seconds"])
+
+    let session = host.sessionForSubagent(child)
+    session.send(message)
+
+    if !wait {
+      return summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+    }
+    let timedOut = await waitUntilDone(threadIDs: [child.id], mode: .all, timeout: timeout)
+    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: true)
+    if timedOut, case .object(var o) = out {
+      o["timed_out"] = true
+      o["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
+      out = .object(o)
+    }
+    return out
+  }
+
+  private func handleWaitAgents(caller: SubagentCaller, args: JSON) async throws -> JSON {
+    let (host, parent) = try requireParent(caller)
+    let rawIDs = (args["subagent_ids"]?.array ?? []).compactMap(\.string)
+    let targets: [ThreadInfo]
+    if rawIDs.isEmpty {
+      let running = host.childThreads(of: parent.id).filter {
+        host.existingSession($0.id)?.isBusy == true
+      }
+      targets = running.isEmpty ? host.childThreads(of: parent.id) : running
+    } else {
+      targets = try rawIDs.map { try resolveOwnedChild($0, parentID: parent.id, host: host) }
+    }
+    guard !targets.isEmpty else {
+      return ["subagents": [], "timed_out": false]
+    }
+    let mode: WaitMode = (args["mode"]?.string?.lowercased() == "any") ? .any : .all
+    let timeout = clampedTimeout(args["timeout_seconds"])
+    let timedOut = await waitUntilDone(
+      threadIDs: Set(targets.map(\.id)), mode: mode, timeout: timeout)
+    let results = targets.map { t in
+      summarizeChild(host.threadInfo(for: t.id) ?? t, host: host, includeOutput: true)
+    }
+    return [
+      "subagents": .array(results),
+      "timed_out": .bool(timedOut),
+    ]
+  }
+
+  private func handleAgentStatus(caller: SubagentCaller, args: JSON) throws -> JSON {
+    let (host, parent) = try requireParent(caller)
+    if let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty {
+      let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+      return summarizeChild(child, host: host, includeOutput: true)
+    }
+    let all = host.childThreads(of: parent.id).map { summarizeChild($0, host: host, includeOutput: false) }
+    return ["subagents": .array(all)]
+  }
+
+  private func handleCancelAgent(caller: SubagentCaller, args: JSON) throws -> JSON {
+    let (host, parent) = try requireParent(caller)
+    guard let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty else {
+      throw CoordinatorError("Missing required parameter 'subagent_id'.")
+    }
+    let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+    let shutdown = args["shutdown"]?.bool ?? false
+    if let session = host.existingSession(child.id) {
+      if shutdown {
+        session.shutdown()
+      } else {
+        session.cancel()
+      }
+    }
+    checkWaiters(changedThread: child.id)
+    return summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+  }
+
+  // MARK: - Waiting
+
+  private func isSettled(_ threadID: UUID) -> Bool {
+    guard let host, let s = host.existingSession(threadID) else { return true }
+    return !s.isBusy && s.queued.isEmpty
+  }
+
+  /// Returns `true` if timed out before the wait condition was met.
+  private func waitUntilDone(threadIDs: Set<UUID>, mode: WaitMode, timeout: Double) async -> Bool {
+    func satisfied() -> Bool {
+      switch mode {
+      case .all: return threadIDs.allSatisfy(isSettled)
+      case .any: return threadIDs.contains(where: isSettled)
+      }
+    }
+    if satisfied() { return false }
+
+    let waiterID = UUID()
+    return await withCheckedContinuation { cont in
+      var resumed = false
+      var timeoutTask: Task<Void, Never>?
+
+      @MainActor func finish(timedOut: Bool) {
+        guard !resumed else { return }
+        resumed = true
+        self.waiters.removeValue(forKey: waiterID)
+        timeoutTask?.cancel()
+        cont.resume(returning: timedOut)
+      }
+
+      waiters[waiterID] = Waiter(threadIDs: threadIDs, mode: mode) {
+        if satisfied() { finish(timedOut: false) }
+      }
+
+      timeoutTask = Task { @MainActor [weak self] in
+        let ns = UInt64(max(0.1, timeout) * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: ns)
+        guard !Task.isCancelled else { return }
+        self?.waiters.removeValue(forKey: waiterID)
+        finish(timedOut: true)
+      }
+
+      // Re-check immediately in case state changed while registering.
+      if satisfied() { finish(timedOut: false) }
+    }
+  }
+
+  private func checkWaiters(changedThread id: UUID) {
+    let matching = waiters.values.filter { $0.threadIDs.contains(id) }
+    for w in matching { w.onReady() }
+  }
+
+  // MARK: - Helpers
+
+  private struct CoordinatorError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+  }
+
+  private func requireParent(_ caller: SubagentCaller) throws -> (any SubagentHost, ThreadInfo) {
+    guard let host else { throw CoordinatorError("Walrus subagent coordinator is unavailable.") }
+    guard let parent = host.threadInfo(for: caller.threadID) else {
+      throw CoordinatorError("Calling thread no longer exists.")
+    }
+    return (host, parent)
+  }
+
+  private func resolveAgentSpec(_ raw: String, in config: WalrusConfig) -> AgentSpec? {
+    let allowed = config.agents.filter { $0.enabled && $0.allowAsSubagent }
+    let q = raw.lowercased()
+    if let exact = allowed.first(where: { $0.id.lowercased() == q }) { return exact }
+    if let byName = allowed.first(where: { $0.name.lowercased() == q }) { return byName }
+    if q == "antigravity" || q == "gemini" {
+      return allowed.first(where: { $0.id.lowercased() == "agy" })
+    }
+    return nil
+  }
+
+  private func resolveOwnedChild(_ idRaw: String, parentID: UUID, host: any SubagentHost) throws -> ThreadInfo {
+    let children = host.childThreads(of: parentID)
+    let needle = idRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if let uuid = UUID(uuidString: needle), let hit = children.first(where: { $0.id == uuid }) {
+      return hit
+    }
+    let prefixHits = children.filter { $0.id.uuidString.lowercased().hasPrefix(needle) }
+    if prefixHits.count == 1 { return prefixHits[0] }
+    throw CoordinatorError("No subagent found matching '\(idRaw)' for this thread.")
+  }
+
+  private func clampedTimeout(_ j: JSON?) -> Double {
+    let raw = j?.double ?? j?.int.map(Double.init) ?? defaultTimeoutSeconds
+    return min(max(raw, 1), 1800)
+  }
+
+  private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true)
+    -> JSON
+  {
+    let session = host.existingSession(thread.id)
+    let status = session?.status ?? .idle
+    let state: String = {
+      if let s = session, !s.queued.isEmpty { return "running" }
+      switch status {
+      case .starting, .working, .needsInput: return "running"
+      case .idle: return "idle"
+      case .error: return "error"
+      }
+    }()
+
+    let items = session?.items ?? []
+    let turnCount = items.filter { $0.kind == .user }.count
+    let lastTurnItems = Self.itemsSinceLastUser(items)
+    let recentTools = lastTurnItems.compactMap { $0.kind == .tool ? $0.tool?.title : nil }.suffix(8)
+    let nestedCount = host.childThreads(of: thread.id).count
+
+    var obj: [String: JSON] = [
+      "subagent_id": .string(thread.id.uuidString.lowercased()),
+      "agent": .string(thread.agent),
+      "title": .string(thread.title),
+      "status": .string(state),
+      "cwd": .string(thread.cwd),
+      "turns": .int(turnCount),
+      "tool_calls": .int(lastTurnItems.filter { $0.kind == .tool }.count),
+      "recent_tools": .array(recentTools.map { .string($0) }),
+    ]
+    if let role = thread.subagentRole { obj["role"] = .string(role) }
+    if let branch = thread.branch { obj["branch"] = .string(branch) }
+    if thread.isWorktree { obj["is_worktree"] = true }
+    if let model = session?.currentModel ?? thread.model { obj["model"] = .string(model) }
+    if let mode = session?.currentMode ?? thread.mode { obj["mode"] = .string(mode) }
+    if nestedCount > 0 { obj["nested_subagents"] = .int(nestedCount) }
+    if let reason = lastStopReason[thread.id] { obj["stop_reason"] = .string(reason) }
+    if let err = session?.lastError ?? lastErrorMessage[thread.id], !err.isEmpty {
+      obj["error"] = .string(err)
+    }
+    if includeOutput {
+      let reply = Self.latestAssistantOutput(in: items)
+      if !reply.isEmpty { obj["output"] = .string(reply) }
+    } else {
+      let reply = Self.latestAssistantOutput(in: items)
+      if !reply.isEmpty {
+        let preview = reply.count > 240 ? String(reply.prefix(237)) + "..." : reply
+        obj["last_output_preview"] = .string(preview)
+      }
+    }
+    return .object(obj)
+  }
+
+  /// Items emitted during the latest turn (after the most recent user message).
+  public static func itemsSinceLastUser(_ items: [ChatItem]) -> [ChatItem] {
+    guard let idx = items.lastIndex(where: { $0.kind == .user }) else { return items }
+    let next = items.index(after: idx)
+    return next < items.endIndex ? Array(items[next...]) : []
+  }
+
+  /// Concatenated assistant reply text from the latest turn, capped to protect parent context.
+  public static func latestAssistantOutput(in items: [ChatItem], maxChars: Int = 32_000) -> String {
+    let slice = itemsSinceLastUser(items)
+    let text = slice
+      .filter { $0.kind == .assistant }
+      .map(\.text)
+      .joined(separator: "\n\n")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.count <= maxChars { return text }
+    return String(text.prefix(maxChars)) + "\n\n[output truncated; full transcript available in Walrus]"
+  }
+
+  private static func branchSlug(agent: String, role: String) -> String {
+    let cleaned = role.lowercased().map { ch -> Character in
+      (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "-"
+    }
+    let collapsed = String(cleaned)
+      .split(separator: "-")
+      .prefix(4)
+      .joined(separator: "-")
+    let suffix = String(UUID().uuidString.prefix(6)).lowercased()
+    let base = collapsed.isEmpty ? "task" : collapsed
+    return "subagent/\(agent)-\(base)-\(suffix)"
+  }
+}

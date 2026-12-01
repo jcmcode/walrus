@@ -1,0 +1,271 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// Settings window (⌘,). Every change is saved to config.json immediately.
+struct SettingsView: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    TabView {
+      GeneralSettings()
+        .tabItem { Label("General", systemImage: "gearshape") }
+      AppearanceSettings()
+        .tabItem { Label("Appearance", systemImage: "paintbrush") }
+      AgentsSettings()
+        .tabItem { Label("Agents", systemImage: "person.2") }
+      SubagentsSettings()
+        .tabItem { Label("Subagents", systemImage: "point.3.connected.trianglepath.dotted") }
+      TerminalSettings()
+        .tabItem { Label("Terminal", systemImage: "terminal") }
+    }
+    .frame(width: 660, height: 600)
+    .onChange(of: model.config) { _, _ in model.saveConfig() }
+  }
+}
+
+private struct GeneralSettings: View {
+  @Environment(AppModel.self) private var model
+
+  private var customRoot: Bool { model.config.worktreeRoot != "sibling" }
+
+  var body: some View {
+    @Bindable var model = model
+    Form {
+      Picker("Default agent", selection: $model.config.defaultAgent) {
+        ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag($0.id) }
+      }
+
+      Picker(
+        "Worktrees",
+        selection: Binding(
+          get: { customRoot ? "folder" : "sibling" },
+          set: { v in
+            if v == "sibling" { model.config.worktreeRoot = "sibling" } else { chooseFolder() }
+          })
+      ) {
+        Text("Next to the repo (<repo>.worktrees/)").tag("sibling")
+        Text("In a folder…").tag("folder")
+      }
+      if customRoot {
+        LabeledContent("Folder") {
+          HStack {
+            Text(model.config.worktreeRoot).lineLimit(1).truncationMode(.middle)
+              .foregroundStyle(.secondary)
+            Button("Choose…") { chooseFolder() }
+          }
+        }
+      }
+
+      Toggle("Notifications when an agent needs input or finishes", isOn: $model.config.notifications)
+      Toggle("Play a sound", isOn: $model.config.notifySound)
+        .disabled(!model.config.notifications)
+      Toggle("Notify on pull request CI and review changes", isOn: $model.config.notifyGitHub)
+      Toggle("Notify when usage nears its limit", isOn: $model.config.notifyUsage)
+
+      Picker("Usage refresh", selection: $model.config.usageRefresh) {
+        Text("15 seconds").tag(15.0)
+        Text("30 seconds").tag(30.0)
+        Text("1 minute").tag(60.0)
+        Text("2 minutes").tag(120.0)
+        Text("5 minutes").tag(300.0)
+        if ![15, 30, 60, 120, 300].contains(model.config.usageRefresh) {
+          Text("\(Int(model.config.usageRefresh)) seconds").tag(model.config.usageRefresh)
+        }
+      }
+
+      Toggle("Poll GitHub for issues & PRs", isOn: $model.config.githubPolling)
+      Picker("GitHub refresh", selection: $model.config.githubPollInterval) {
+        Text("1 minute").tag(60.0)
+        Text("2 minutes").tag(120.0)
+        Text("5 minutes").tag(300.0)
+        Text("15 minutes").tag(900.0)
+        if ![60, 120, 300, 900].contains(model.config.githubPollInterval) {
+          Text("\(Int(model.config.githubPollInterval)) seconds").tag(model.config.githubPollInterval)
+        }
+      }
+      .disabled(!model.config.githubPolling)
+
+      UpdateSettingsSection()
+    }
+    .formStyle(.grouped)
+  }
+
+  @MainActor
+  private func chooseFolder() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.canCreateDirectories = true
+    panel.prompt = "Use Folder"
+    if panel.runModal() == .OK, let url = panel.url { model.config.worktreeRoot = url.path }
+  }
+}
+
+struct AppearanceSettings: View {
+  @Environment(AppModel.self) private var model
+
+  /// The active theme's own accent first, then the presets (minus any duplicate of it).
+  private var swatches: [(name: String, hex: String)] {
+    let theme = ThemePalette.resolve(model.config.appearance)
+    let own = (name: "\(theme.name) default", hex: theme.accentHex)
+    return [own] + Theme.accentPresets.filter { $0.hex.caseInsensitiveCompare(own.hex) != .orderedSame }
+  }
+
+  var body: some View {
+    @Bindable var model = model
+    Form {
+      Section("Theme") {
+        ThemePicker()
+
+        LabeledContent("Accent color") {
+          HStack(spacing: 8) {
+            ForEach(Array(swatches.enumerated()), id: \.element.hex) { i, swatch in
+              let active = model.config.accentHex.caseInsensitiveCompare(swatch.hex) == .orderedSame
+              Button {
+                model.config.accentHex = swatch.hex
+              } label: {
+                Circle()
+                  .fill(Color(hexString: swatch.hex) ?? Theme.accent)
+                  .frame(width: 18, height: 18)
+                  .overlay(Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
+                  .overlay(
+                    Circle().strokeBorder(active ? Color.primary.opacity(0.75) : .clear, lineWidth: 1.5)
+                      .padding(-3.5)
+                  )
+                  .padding(3.5)
+              }
+              .buttonStyle(.plain)
+              .help(swatch.name)
+              .accessibilityLabel(swatch.name)
+              .accessibilityAddTraits(active ? .isSelected : [])
+              if i == 0 { Divider().frame(height: 16) }
+            }
+            TextField("Accent hex", text: $model.config.accentHex, prompt: Text("#7C9CFF"))
+              .labelsHidden()
+              .font(Theme.mono(11.5))
+              .frame(width: 78)
+          }
+        }
+
+        Toggle("Compact sidebar density", isOn: $model.config.compact)
+      }
+
+      Section("Typography") {
+        LabeledContent("Chat font size") {
+          HStack {
+            Slider(value: $model.config.chatFontSize, in: 10...20, step: 1).frame(width: 170)
+            Text("\(Int(model.config.chatFontSize)) pt").monospacedDigit().frame(width: 44)
+          }
+        }
+
+        TextField(
+          "Monospace font",
+          text: $model.config.monoFont,
+          prompt: Text(ThemeState.shared.ghosttyDetectedFont ?? "SF Mono (System Default)")
+        )
+        .font(Theme.mono(12))
+      }
+    }
+    .formStyle(.grouped)
+  }
+}
+
+private struct TerminalSettings: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    @Bindable var model = model
+    Form {
+      Section {
+        Picker("Terminal style", selection: $model.config.terminalUsesGhosttyConfig) {
+          Text("Match Walrus theme").tag(false)
+          Text("Use my Ghostty config").tag(true)
+        }
+        .pickerStyle(.radioGroup)
+        Text(
+          model.config.terminalUsesGhosttyConfig
+            ? "Fonts, colors and themes come from ~/.config/ghostty/config.ghostty (or config)."
+            : "Colors follow the active theme and accent, and the font follows the monospace font in Appearance. Ghostty.app isn't needed."
+        )
+        .font(.callout).foregroundStyle(.secondary)
+      }
+
+      if !model.config.terminalUsesGhosttyConfig {
+        Section("Font") {
+          LabeledContent("Font size") {
+            HStack {
+              Slider(value: $model.config.terminalFontSize, in: 9...22, step: 1).frame(width: 170)
+              Text("\(Int(model.config.terminalFontSize)) pt").monospacedDigit().frame(width: 44)
+            }
+          }
+        }
+        Section("Advanced") {
+          Text("Optional overrides in Ghostty config syntax, applied on top of the theme.")
+            .font(.callout).foregroundStyle(.secondary)
+          HStack(spacing: 10) {
+            Button("Open terminal.conf") { Self.openOverrides() }
+            Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
+          }
+        }
+      } else {
+        Section {
+          HStack(spacing: 10) {
+            Button("Open Ghostty config") { Self.openGhosttyConfig() }
+            Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
+          }
+        }
+      }
+    }
+    .formStyle(.grouped)
+  }
+
+  @MainActor
+  static func openOverrides() {
+    let path = TerminalThemeConfig.overridesPath
+    let fm = FileManager.default
+    if !fm.fileExists(atPath: path) {
+      try? fm.createDirectory(
+        atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+      fm.createFile(
+        atPath: path,
+        contents: Data(
+          """
+          # Walrus terminal overrides (Ghostty config syntax), applied after the theme.
+          # Save, then use View › Reload Terminal Config. Examples:
+          # font-family = "JetBrains Mono"
+          # cursor-style = block
+          # palette = 4=#5f87ff
+
+          """.utf8))
+    }
+    openInEditor(URL(fileURLWithPath: path))
+  }
+
+  @MainActor
+  static func openInEditor(_ url: URL) {
+    if let editor = NSWorkspace.shared.urlForApplication(toOpen: .plainText) {
+      NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+    } else {
+      NSWorkspace.shared.open(url)
+    }
+  }
+
+  @MainActor
+  static func openGhosttyConfig() {
+    let fm = FileManager.default
+    let dir = NSHomeDirectory() + "/.config/ghostty"
+    var path = [dir + "/config.ghostty", dir + "/config"].first { fm.fileExists(atPath: $0) }
+    if path == nil {
+      try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+      path = dir + "/config.ghostty"
+      fm.createFile(atPath: path!, contents: Data())
+    }
+    let url = URL(fileURLWithPath: path!)
+    if let editor = NSWorkspace.shared.urlForApplication(toOpen: .plainText) {
+      NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+    } else {
+      NSWorkspace.shared.open(url)
+    }
+  }
+}

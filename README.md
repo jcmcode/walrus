@@ -1,0 +1,112 @@
+# Walrus
+
+A lightweight native macOS app for working with all your coding agents in one place.
+
+- **One chat for every agent.** Claude, Codex and Antigravity (agy) all run through the
+  [Agent Client Protocol](https://agentclientprotocol.com), so they share the same clean chat:
+  streaming markdown, thinking, tool calls, inline diffs, plans and permission prompts, with
+  model / mode / effort pickers for whatever each agent offers. Add any other ACP agent in Settings.
+- **Projects → threads.** Add repos, start threads per agent, optionally in a fresh git worktree.
+- **Real terminals underneath.** ⌘J opens an embedded terminal (libghostty, themed to match Walrus; no Ghostty install needed, or opt into your own Ghostty config in Settings › Terminal) backed by
+  tmux on a private `walrus` socket, so terminals survive restarts. Each thread has a "Chat | Terminal UI"
+  switch (⇧⌘T) that swaps the chat for the agent's own TUI, in the same pane, on the
+  same conversation (`claude --resume`, `codex resume`, `agy --conversation`).
+- **Diff panel.** Changed files, unified diffs, stage / unstage / discard, PR + CI badge (via `gh`).
+- **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
+  session logs).
+- Notifications + dock badge when a thread needs you, menu bar extra, ⌘K command palette.
+
+## Install
+
+> **Beta:** Walrus is in beta until 1.0. Expect rough edges, and please file issues.
+
+Requires an Apple silicon Mac on macOS 14+, tmux, Node (for the Claude/Codex ACP adapters,
+installed automatically on first use), and the agent CLIs you want to use, already logged in.
+
+**One line** (installs or updates `/Applications/Walrus.app`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jcmcode/walrus/main/scripts/install.sh | bash
+```
+
+**Or the disk image:** download [Walrus.dmg](https://github.com/jcmcode/walrus/releases/latest/download/Walrus.dmg),
+open it and drag Walrus to Applications. Walrus isn't notarized by Apple yet, so the first launch
+may be blocked: open **System Settings › Privacy & Security** and click **Open Anyway** (once).
+
+Either way, Walrus then keeps itself up to date (see below).
+
+**From source** (needs the Xcode Command Line Tools):
+
+```sh
+scripts/bundle.sh --install   # builds a release Walrus.app into /Applications
+```
+
+## Updates
+
+Walrus updates itself from GitHub Releases with [Sparkle](https://sparkle-project.org): it checks
+daily and installs updates quietly when you quit (Walrus › Check for Updates… to check now;
+Settings › General › Updates to change this).
+
+**Releasing is automatic.** Every push to `main` runs `.github/workflows/release.yml`, which tests,
+builds, signs and publishes a release, and installed copies pick it up. Versions are
+`<VERSION file>.<commits since VERSION changed>`: edit `VERSION` (e.g. to `0.2`, or `1.0` to leave
+beta) to start a new series. Pushes that only touch Markdown or `docs/` don't release, and
+`[skip release]` in the commit message skips one.
+
+The workflow signs with the `SPARKLE_PRIVATE_KEY` repo secret, the Sparkle EdDSA key whose public
+half is in `scripts/bundle.sh`. Keep a backup of it: without it, installed copies can't be
+updated. `scripts/release.sh [X.Y.Z] [--dry-run]` does the same release by hand, signing with the
+key in your login keychain.
+
+## Projects
+
+Each project is its own space with its own split layout. The switcher at the top of the
+sidebar shows the active project and lists every project with live activity (running agents,
+threads waiting on you, unread notifications); the sidebar lists only the active project's
+threads (toggle "All projects" for the grouped view). Switching is instant and never stops the
+other projects' agents, terminals or TUIs. Opening a thread from another project (palette,
+notifications, menu bar) switches to that project first; dragging one onto a pane is refused.
+Right-click a project to pick its color or its default agent.
+
+## Arranging sessions
+
+Drag a session from the sidebar to an edge of an open session to split the workspace left,
+right, above, or below. Drag a pane header onto another pane to rearrange it. A center drop
+swaps two open panes or replaces the target with a session from the sidebar. Drag the dividers
+to resize panes. Closing a pane keeps its session in the sidebar.
+
+Drag sessions up or down within their project to set a custom sidebar order. Walrus restores
+the order, split sizes, and active pane when you reopen the app.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| ⌘N | New thread |
+| ⌘O | Add project |
+| ⌘K | Command palette |
+| ⌘J | Toggle terminal |
+| ⇧⌘T | Switch thread between Chat and the agent's Terminal UI |
+| ⇧⌘D | Toggle diff |
+| ⌘. | Stop |
+| ⌘1–9 | Jump to thread (in the active project) |
+| ⌃1–9 | Switch to project N |
+| ⇧⌘] / ⇧⌘[ | Next / previous project |
+| ⌘F | Filter threads |
+| ⏎ / ⇧⏎ | Send / newline (⏎ / ⎋ answer a permission prompt when the composer is empty) |
+
+## Configuration
+
+`~/.config/walrus/config.json` (also editable in Settings): agents (ACP command, env, resume
+commands), default agent, worktree location, notifications, chat font size. App state lives in
+`~/Library/Application Support/walrus`.
+
+## Development
+
+```sh
+swift build
+swift run walrus-tests            # test runner (no Xcode needed)
+swift run acp-smoke claude "Reply with just OK" --cwd /some/repo
+```
+
+The original terminal UI version is preserved at tag `tui-v0`.

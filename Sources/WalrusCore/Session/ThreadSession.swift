@@ -1,0 +1,935 @@
+import Foundation
+import Observation
+
+/// Stable presentation identity. A streaming edit invalidates observers of this row only.
+@MainActor
+@Observable
+public final class TranscriptRow: Identifiable {
+  public let id: String
+  public let previousKind: ChatItem.Kind?
+  public fileprivate(set) var item: ChatItem
+
+  fileprivate init(_ item: ChatItem, previousKind: ChatItem.Kind?) {
+    id = item.id
+    self.item = item
+    self.previousKind = previousKind
+  }
+
+  public static func rows(for items: [ChatItem]) -> [TranscriptRow] {
+    items.indices.map { TranscriptRow(items[$0], previousKind: $0 > 0 ? items[$0 - 1].kind : nil) }
+  }
+
+  /// Rows for `items`, reusing `old` rows whose identity (id + previous kind) still
+  /// matches so only rows whose item actually changed invalidate their observers.
+  static func reconcile(_ old: [TranscriptRow], with items: [ChatItem]) -> [TranscriptRow] {
+    var byID: [String: TranscriptRow] = [:]
+    byID.reserveCapacity(old.count)
+    for r in old { byID[r.id] = r }
+    return items.indices.map { i in
+      let prev = i > 0 ? items[i - 1].kind : nil
+      if let r = byID.removeValue(forKey: items[i].id), r.previousKind == prev {
+        if r.item != items[i] { r.item = items[i] }
+        return r
+      }
+      return TranscriptRow(items[i], previousKind: prev)
+    }
+  }
+}
+
+/// Live state + controls for one thread's agent. The UI binds to this.
+///
+/// CONTRACT (UI depends on this public surface; keep it stable, add freely):
+/// - `items` is the transcript, already reduced (chunks merged, tool calls updated in place).
+/// - `status` drives the sidebar dot.
+/// - `permission` is the visible (oldest) pending permission prompt; answer it with
+///   `respond(optionID:)` or `respond(promptID:optionID:)`.
+/// - `modes` / `models` / `settings` are what the agent advertised; `set*` change them.
+///   `currentMode` / `currentModel` show the value the agent confirmed (a failed
+///   change reverts the picker).
+/// - `onThreadChange` fires when ThreadInfo should be persisted (session id, title, model…).
+/// - `onItemsChange` fires after each turn and (debounced ~1s) while streaming, so the
+///   transcript can be cached.
+@MainActor
+@Observable
+public final class ThreadSession {
+  public private(set) var thread: ThreadInfo
+  /// Launch spec. Changes via `updateSpec` take effect on the next connect.
+  public private(set) var spec: AgentSpec
+
+  public private(set) var rows: [TranscriptRow]
+  public var items: [ChatItem] {
+    get {
+      access(keyPath: \.items)
+      return reducer.items
+    }
+    set {
+      flushStream()
+      withMutation(keyPath: \.items) {
+        reducer.items = newValue  // keeps merge / subagent-fold state
+        rows = TranscriptRow.reconcile(rows, with: newValue)
+      }
+    }
+  }
+  public var status: ThreadStatus = .idle
+  public var permission: PermissionPrompt?
+  public var lastError: String?
+
+  public var modes: [SessionChoice] = []
+  public var currentMode: String?
+  public var models: [SessionChoice] = []
+  public var currentModel: String?
+  public var settings: [SessionSetting] = []  // e.g. reasoning effort
+  public var commands: [SessionChoice] = []  // slash commands advertised by the agent
+
+  public var contextUsed: Int?
+  public var contextSize: Int?
+  public var contextPercent: Double? {
+    guard let u = contextUsed, let s = contextSize, s > 0 else { return nil }
+    return min(100, Double(u) / Double(s) * 100)
+  }
+
+  /// True once an agent session exists (created or loaded) and the process is alive.
+  public private(set) var isConnected = false
+  /// Messages sent while connecting / mid-turn, waiting to be sent.
+  public var queued: [String] {
+    _ = queueRevision
+    return queue.map(\.text)
+  }
+  @ObservationIgnored private var queue: [QueuedMessage] = [] {
+    didSet { queueRevision += 1 }
+  }
+  /// Bumps with `queue` so observers of `queued` update.
+  private var queueRevision = 0
+  private struct QueuedMessage {
+    var text: String
+    var attachments: [Attachment]
+  }
+  /// Agent-reported name/version from `initialize`, e.g. "@agentclientprotocol/claude-agent-acp 0.113.0".
+  public private(set) var agentVersion: String?
+  /// True when re-applying the saved mode failed after (re)connecting: queued
+  /// messages are held (so they can't run in a less restrictive mode) until the
+  /// user picks a mode that the agent accepts.
+  public private(set) var modeRestoreFailed = false
+
+  /// The conversation is continued in the agent's own TUI. While set, the agent
+  /// isn't started here (send() just explains); `resumeHere()` clears it and the
+  /// next connect reloads the session.
+  public var handedOff: Bool {
+    get { thread.terminalHandoff == true }
+    set {
+      guard newValue != handedOff else { return }
+      if newValue { shutdown() }
+      updateThread { $0.terminalHandoff = newValue ? true : nil }
+    }
+  }
+
+  @ObservationIgnored public var onThreadChange: ((ThreadInfo) -> Void)?
+  @ObservationIgnored public var onItemsChange: (([ChatItem]) -> Void)?
+  @ObservationIgnored public var onTurnEnd: ((ThreadInfo, String?) -> Void)?  // stopReason
+  /// Fires when a (new) permission prompt becomes the visible one.
+  @ObservationIgnored public var onNeedsInput: ((ThreadInfo) -> Void)?
+  /// A fatal error (connect failure, failed turn, agent crash); `lastError` has the text.
+  @ObservationIgnored public var onError: ((ThreadInfo, String) -> Void)?
+  /// Every raw `session/update` payload (debugging, acp-smoke).
+  @ObservationIgnored public var onUpdate: ((JSON) -> Void)?
+  /// Raw JSON-RPC lines (`true` = from agent). Set before connecting.
+  @ObservationIgnored public var onTrace: ((Bool, String) -> Void)?
+  /// Fires when `cancel()` is invoked on this session.
+  @ObservationIgnored public var onCancel: (() -> Void)?
+  /// Evaluated on each connect to supply ACP `mcpServers` (e.g. Walrus's subagent bridge).
+  @ObservationIgnored public var mcpServersProvider: (() -> [JSON])?
+  /// Auto-approve every `session/request_permission` (used for autonomous cross-agent subagents).
+  @ObservationIgnored public var autoApprovePermissions = false
+  /// Auto-approve permission prompts for Walrus's own MCP bridge tools (`mcp_walrus_*`, etc.).
+  @ObservationIgnored public var autoApproveWalrusTools = true
+  /// When true and no explicit mode is saved yet, pick the agent's most permissive/auto mode on connect.
+  @ObservationIgnored public var preferAutoMode = false
+
+  @ObservationIgnored private var agent: ACPAgent?
+  @ObservationIgnored private var sessionID: String?
+  @ObservationIgnored private var connectTask: Task<Void, Never>?
+  /// Bumped whenever the connection is torn down or replaced; async work
+  /// started under an older generation is ignored when it completes.
+  @ObservationIgnored private var generation = 0
+  @ObservationIgnored private var turnActive = false
+  /// Whether the active turn's session/prompt has actually been written.
+  @ObservationIgnored private var promptSent = false
+  /// cancel() arrived before the prompt went out: drop it instead.
+  @ObservationIgnored private var turnDropped = false
+  /// session/set_mode requests in flight; prompts wait for them.
+  @ObservationIgnored private var modeChanges = 0
+  @ObservationIgnored private var reducer = TranscriptReducer()
+  @ObservationIgnored private var pendingUpdates: [(TranscriptReducer.ContentUpdate, JSON, Date)] = []
+  @ObservationIgnored private var streamTask: Task<Void, Never>?
+  /// Non-nil while `session/load` replays history.
+  @ObservationIgnored private var replay: TranscriptReducer?
+  @ObservationIgnored private var options = SessionOptions()
+  @ObservationIgnored private var permissions: [(id: RPCID, prompt: PermissionPrompt)] = []
+  @ObservationIgnored private var saveTask: Task<Void, Never>?
+  /// Items that existed when connecting started (the cache); newer ones are kept
+  /// after a load replay.
+  @ObservationIgnored private var preConnectIDs: Set<String> = []
+
+  public init(thread: ThreadInfo, spec: AgentSpec, cachedItems: [ChatItem] = []) {
+    self.thread = thread
+    self.spec = spec
+    var cached = cachedItems
+    // No agent is running yet: subagents cached as running can't still be.
+    TranscriptReducer.stopSubagents(in: &cached, includeAsync: true)
+    self.reducer = TranscriptReducer(items: cached)
+    self.rows = TranscriptRow.rows(for: cached)
+    self.currentModel = thread.model
+    self.currentMode = thread.mode
+  }
+
+  // MARK: - Subagents
+
+  /// Every subagent launched in this thread (nested ones included), in launch order.
+  public var subagents: [SubagentEntry] { TranscriptReducer.subagents(in: items) }
+  /// Running subagents plus those launched since the last user message.
+  public var recentSubagents: [SubagentEntry] { TranscriptReducer.recentSubagents(in: items) }
+  /// The launching tool call (with its live `subagent`) for `toolID`.
+  public func subagentTool(_ toolID: String) -> ToolInfo? {
+    TranscriptReducer.findTool(toolID, in: items)
+  }
+
+  private func stopSubagents(includeAsync: Bool) {
+    var copy = items
+    if TranscriptReducer.stopSubagents(in: &copy, includeAsync: includeAsync) { items = copy }
+  }
+
+  public var isBusy: Bool { status == .working || status == .starting || status == .needsInput }
+  /// pid of the running agent process, if any.
+  public var agentPID: Int32? { agent?.pid }
+
+  // MARK: - Public controls
+
+  /// Send a user message. Starts the agent process / session lazily; messages
+  /// sent while connecting or mid-turn are queued and sent in order.
+  public func send(_ text: String) { send(text, attachments: []) }
+
+  /// Send a user message with attached files / images.
+  public func send(_ text: String, attachments: [Attachment]) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+    if handedOff {
+      appendItem(
+        ChatItem(
+          kind: .info,
+          text: "This conversation is open in the terminal — close it there first or click Continue here."))
+      flushItems()
+      return
+    }
+    let needsConnect = agent == nil && connectTask == nil
+    if needsConnect { connect() }  // before appending, so a load replay keeps this message
+    appendItem(
+      ChatItem(kind: .user, text: trimmed, attachments: attachments.isEmpty ? nil : attachments))
+    if thread.title == "New thread" {
+      let t = trimmed.isEmpty ? (attachments.first?.name ?? trimmed) : trimmed
+      updateThread { $0.title = Self.title(from: t) }
+    }
+    flushItems()
+    queue.append(QueuedMessage(text: trimmed, attachments: attachments))
+    if !needsConnect { pump() }
+  }
+
+  /// Cancel the running turn (and anything still queued while connecting).
+  public func cancel() {
+    onCancel?()
+    for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
+    permissions.removeAll()
+    permission = nil
+    if turnActive {
+      queue.removeAll()
+      if promptSent, let a = agent, let sid = sessionID {
+        a.cancel(sid)
+      } else {
+        turnDropped = true  // not sent yet: never send it
+      }
+      setStatus(.working)
+    } else if !queue.isEmpty {
+      queue.removeAll()
+      appendItem(ChatItem(kind: .info, text: "Cancelled."))
+      flushItems()
+      if status != .starting && status != .error { setStatus(.idle) }
+    }
+  }
+
+  /// Answer the visible permission prompt.
+  public func respond(optionID: String) {
+    guard let head = permission else { return }
+    respond(promptID: head.id, optionID: optionID)
+  }
+
+  /// Answer a specific permission prompt. Ignored if the prompt is no longer
+  /// pending or `optionID` isn't one of its options.
+  public func respond(promptID: String, optionID: String) {
+    guard let i = permissions.firstIndex(where: { $0.prompt.id == promptID }),
+      permissions[i].prompt.options.contains(where: { $0.id == optionID })
+    else { return }
+    let p = permissions.remove(at: i)
+    agent?.respondPermission(p.id, optionID: optionID)
+    guard i == 0 else { return }
+    permission = permissions.first?.prompt
+    if permission == nil {
+      setStatus(turnActive ? .working : .idle)
+    } else {
+      onNeedsInput?(thread)
+    }
+  }
+
+  public func setMode(_ id: String) {
+    guard let a = agent, let sid = sessionID, isConnected else {
+      // Not connected: remember it; applied (and confirmed) on connect.
+      currentMode = id
+      if thread.mode != id { updateThread { $0.mode = id } }
+      return
+    }
+    let gen = generation
+    currentMode = id  // optimistic; reverted on failure
+    modeChanges += 1
+    Task {
+      do {
+        try await a.setMode(sid, id)
+        guard self.isLive(gen, a) else { return }
+        self.options.currentMode = id
+        self.currentMode = id
+        if self.thread.mode != id { self.updateThread { $0.mode = id } }
+        if self.modeRestoreFailed {
+          self.modeRestoreFailed = false
+          self.lastError = nil
+          if self.status == .error { self.setStatus(.idle) }
+        }
+      } catch {
+        guard self.isLive(gen, a) else { return }
+        self.currentMode = self.options.currentMode
+        self.reportSetterError("mode", error)
+      }
+      self.modeChanges -= 1
+      self.pump()
+    }
+  }
+
+  public func setModel(_ id: String) {
+    guard let a = agent, let sid = sessionID, isConnected else {
+      currentModel = id
+      if thread.model != id { updateThread { $0.model = id } }
+      return
+    }
+    currentModel = id  // optimistic
+    let gen = generation
+    Task { await self.applyModel(id, agent: a, session: sid, gen: gen) }
+  }
+
+  public func setSetting(_ id: String, value: String) {
+    guard let a = agent, let sid = sessionID, isConnected else { return }
+    let prev = options.settings.first { $0.id == id }?.current
+    if let i = settings.firstIndex(where: { $0.id == id }) { settings[i].current = value }
+    let gen = generation
+    Task {
+      do {
+        let r = try await a.setConfigOption(sid, id, value)
+        guard self.isLive(gen, a) else { return }
+        if let i = self.options.settings.firstIndex(where: { $0.id == id }) {
+          self.options.settings[i].current = value
+        }
+        self.applyConfigOptions(r["configOptions"])
+        self.publishOptions()
+      } catch {
+        guard self.isLive(gen, a) else { return }
+        if let i = self.settings.firstIndex(where: { $0.id == id }) { self.settings[i].current = prev }
+        self.reportSetterError(id, error)
+      }
+    }
+  }
+
+  /// Start the agent and create/load the session without sending anything
+  /// (e.g. to populate model/mode pickers when a thread is opened).
+  public func connect() {
+    guard agent == nil, connectTask == nil, !handedOff else { return }
+    generation += 1
+    let gen = generation
+    preConnectIDs = Set(items.map(\.id))
+    lastError = nil
+    setStatus(.starting)
+    connectTask = Task { await self.establish(gen) }
+  }
+
+  /// Stop the agent process (non-blocking: SIGTERM now, SIGKILL later if needed).
+  public func shutdown() {
+    for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
+    let a = agent
+    resetConnection()
+    a?.stop()
+    queue.removeAll()
+    if status != .error { setStatus(.idle) }
+    flushItems()
+  }
+
+  /// Stop the agent process synchronously: SIGTERM, wait up to `grace` seconds,
+  /// then SIGKILL. Blocks the main thread; meant for app termination
+  /// (`applicationWillTerminate`), where async cleanup would never run.
+  public func terminateNow(grace: TimeInterval = 1.5) {
+    let a = agent
+    resetConnection()
+    queue.removeAll()
+    a?.terminateNow(grace: grace)
+    if status != .error { setStatus(.idle) }
+    flushItems()
+  }
+
+  /// Use a new launch spec from the next connect on (a running agent keeps going).
+  public func updateSpec(_ spec: AgentSpec) {
+    self.spec = spec
+  }
+
+  /// Take the conversation back from the terminal; the next connect reloads it.
+  public func resumeHere() {
+    handedOff = false
+    if agent != nil && !turnActive { shutdown() }  // its view of the session is stale
+  }
+
+  public func updateThread(_ change: (inout ThreadInfo) -> Void) {
+    change(&thread)
+    thread.updated = Date()
+    onThreadChange?(thread)
+  }
+
+  public static func title(from text: String) -> String {
+    let line = text.split(separator: "\n").first.map(String.init) ?? text
+    return line.count > 60 ? String(line.prefix(57)) + "…" : line
+  }
+
+  // MARK: - Connection
+
+  private func isLive(_ gen: Int, _ a: ACPAgent?) -> Bool {
+    gen == generation && agent === a && agent != nil
+  }
+
+  /// Forget the current agent/session and invalidate in-flight work.
+  private func resetConnection() {
+    flushStream()
+    generation += 1
+    connectTask?.cancel()
+    connectTask = nil
+    agent = nil
+    sessionID = nil
+    isConnected = false
+    replay = nil
+    turnActive = false
+    promptSent = false
+    turnDropped = false
+    modeChanges = 0
+    permissions.removeAll()
+    permission = nil
+    stopSubagents(includeAsync: true)  // the agent is gone
+  }
+
+  private func establish(_ gen: Int) async {
+    let spec = self.spec
+    var started: ACPAgent?
+    func stale() -> Bool { gen != generation || Task.isCancelled }
+    do {
+      guard !stale() else { return }
+      let needsInstall = await Task.detached { AdapterInstaller.needsInstall(spec) }.value
+      guard !stale() else { return }
+      if needsInstall {
+        appendItem(ChatItem(kind: .info, text: "Installing \(spec.name) adapter…"))
+        flushItems()
+        try await AdapterInstaller.ensure(spec)
+        guard !stale() else { return }
+        appendItem(ChatItem(kind: .info, text: "Installed \(spec.npmPackage ?? spec.name)."))
+      }
+
+      let a = ACPAgent(spec: spec, cwd: thread.cwd)
+      a.mcpServers = mcpServersProvider?() ?? []
+      a.onTrace = onTrace
+      a.onUpdate = { [weak self, weak a] sid, update in
+        guard let self, let a, self.agent === a else { return }
+        self.handleUpdate(sid, update)
+      }
+      a.onPermission = { [weak self, weak a] id, params in
+        guard let self, let a, self.agent === a else {
+          a?.respondPermission(id, optionID: nil)
+          return
+        }
+        self.handlePermission(id, params)
+      }
+      a.onExit = { [weak self, weak a] status, tail in
+        guard let self, let a, self.agent === a else { return }
+        self.handleExit(status, tail)
+      }
+      guard !stale() else { return }
+      agent = a
+      started = a
+      try await a.start()
+      guard !stale() else { return a.stop() }
+      agentVersion = [a.agentInfo?["name"]?.string, a.agentInfo?["version"]?.string]
+        .compactMap { $0 }.joined(separator: " ")
+
+      var setup: ACPSessionSetup
+      if let sid = thread.acpSessionID, a.supportsLoad {
+        sessionID = sid
+        replay = TranscriptReducer()
+        do {
+          setup = try await a.loadSession(sid)
+          guard !stale() else { return a.stop() }
+          let replayed = replay?.items ?? []
+          replay = nil
+          let cache = items.filter { preConnectIDs.contains($0.id) }
+          let tail = items.filter { !preConnectIDs.contains($0.id) }
+          let merged = TranscriptReducer.mergeReplay(cache: cache, replay: replayed)
+          if merged != cache {
+            items = merged + tail
+            reducer.breakMerge()
+          }
+        } catch {
+          guard !stale(), agent === a, a.isRunning else { throw error }
+          replay = nil
+          sessionID = nil
+          appendItem(
+            ChatItem(
+              kind: .info,
+              text: "Couldn't restore the previous \(spec.name) session (\(Self.describe(error))). Started a new one."
+            ))
+          setup = try await a.newSession()
+        }
+      } else {
+        setup = try await a.newSession()
+      }
+      guard !stale() else { return a.stop() }
+      sessionID = setup.sessionID
+      if thread.acpSessionID != setup.sessionID {
+        updateThread { $0.acpSessionID = setup.sessionID }
+      }
+      options = SessionOptions(
+        modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
+      publishOptions()
+      isConnected = true
+      await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
+      guard !stale() else { return a.stop() }
+      connectTask = nil
+      if modeRestoreFailed {
+        setStatus(.error)
+        flushItems()
+        onError?(thread, lastError ?? "")
+      } else {
+        setStatus(.idle)
+        flushItems()
+        pump()
+      }
+    } catch {
+      guard !stale() else {
+        started?.stop()
+        return
+      }
+      connectTask = nil
+      queue.removeAll()
+      fail(error, fatal: true)
+    }
+  }
+
+  /// Re-apply the user's last chosen model/mode after (re)connecting. A mode
+  /// that can't be restored holds queued prompts (`modeRestoreFailed`).
+  private func reapplyPreferences(agent a: ACPAgent, session sid: String, gen: Int) async {
+    modeRestoreFailed = false
+    if let m = thread.model, m != options.currentModel, models.contains(where: { $0.id == m }) {
+      await applyModel(m, agent: a, session: sid, gen: gen)
+    } else if thread.model != nil, options.currentModel != nil,
+      !models.contains(where: { $0.id == thread.model })
+    {
+      currentModel = options.currentModel  // stale preference; show what the agent uses
+    }
+    guard isLive(gen, a) else { return }
+    if thread.mode == nil, preferAutoMode,
+      let autoID = Self.preferredAutoModeID(in: modes), autoID != options.currentMode
+    {
+      do {
+        try await a.setMode(sid, autoID)
+        guard isLive(gen, a) else { return }
+        options.currentMode = autoID
+        currentMode = autoID
+        updateThread { $0.mode = autoID }
+      } catch {
+        guard isLive(gen, a) else { return }
+        currentMode = options.currentMode
+      }
+      return
+    }
+    if let m = thread.mode, m != options.currentMode {
+      var failure: String?
+      if modes.contains(where: { $0.id == m }) {
+        do {
+          try await a.setMode(sid, m)
+          guard isLive(gen, a) else { return }
+          options.currentMode = m
+        } catch {
+          guard isLive(gen, a) else { return }
+          failure = Self.describe(error)
+        }
+      } else {
+        failure = "the agent no longer offers it"
+      }
+      currentMode = options.currentMode
+      if let failure {
+        modeRestoreFailed = true
+        let name = modes.first { $0.id == m }?.name ?? m
+        let msg =
+          "Couldn't restore mode “\(name)” (\(failure)). Messages are on hold: pick a mode to continue."
+        lastError = msg
+        appendItem(ChatItem(kind: .error, text: msg))
+      }
+    }
+  }
+
+  private func applyModel(_ id: String, agent a: ACPAgent, session sid: String, gen: Int) async {
+    do {
+      if let cid = options.modelConfigID {
+        let r = try await a.setConfigOption(sid, cid, id)
+        guard isLive(gen, a) else { return }
+        applyConfigOptions(r["configOptions"])
+      } else {
+        try await a.setModel(sid, id)
+        guard isLive(gen, a) else { return }
+      }
+      options.currentModel = id
+      currentModel = id
+      if thread.model != id { updateThread { $0.model = id } }
+    } catch {
+      guard isLive(gen, a) else { return }
+      currentModel = options.currentModel
+      reportSetterError("model", error)
+    }
+  }
+
+  // MARK: - Turns
+
+  private func pump() {
+    guard !turnActive, connectTask == nil, let a = agent, let sid = sessionID, isConnected,
+      !modeRestoreFailed, modeChanges == 0, !queue.isEmpty
+    else { return }
+    let msg = queue.removeFirst()
+    turnActive = true
+    promptSent = false
+    turnDropped = false
+    lastError = nil
+    flushStream()
+    reducer.breakMerge()
+    setStatus(.working)
+    let gen = generation
+    Task {
+      guard self.isLive(gen, a) else { return }
+      if self.turnDropped {
+        self.turnEnded("cancelled")
+        return
+      }
+      do {
+        let blocks: [JSON]
+        if msg.attachments.isEmpty {
+          blocks = [["type": "text", "text": .string(msg.text)]]
+        } else {
+          let caps = a.promptCapabilities
+          blocks = await Task.detached(priority: .userInitiated) {
+            PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
+          }.value
+          guard self.isLive(gen, a) else { return }
+          if self.turnDropped {
+            self.turnEnded("cancelled")
+            return
+          }
+        }
+        self.promptSent = true
+        let r = try await a.prompt(sid, blocks: blocks)
+        guard self.isLive(gen, a) else { return }
+        self.turnEnded(r.stopReason)
+      } catch {
+        guard self.isLive(gen, a) else { return }
+        self.turnActive = false
+        self.promptSent = false
+        self.fail(error, fatal: !a.isRunning)
+      }
+    }
+  }
+
+  private func turnEnded(_ stopReason: String) {
+    flushStream()
+    turnActive = false
+    promptSent = false
+    turnDropped = false
+    for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
+    permissions.removeAll()
+    permission = nil
+    // Foreground subagents end with their turn; background ones may keep going.
+    stopSubagents(includeAsync: false)
+    switch stopReason {
+    case "end_turn": break
+    case "cancelled": appendItem(ChatItem(kind: .info, text: "Cancelled."))
+    case "max_tokens": appendItem(ChatItem(kind: .info, text: "Stopped: output token limit reached."))
+    case "max_turn_requests":
+      appendItem(ChatItem(kind: .info, text: "Stopped: too many model requests in one turn."))
+    case "refusal": appendItem(ChatItem(kind: .info, text: "The agent refused to continue."))
+    default: appendItem(ChatItem(kind: .info, text: "Stopped: \(stopReason)."))
+    }
+    reducer.breakMerge()
+    flushItems()
+    setStatus(.idle)
+    onTurnEnd?(thread, stopReason)
+    pump()
+  }
+
+  // MARK: - Incoming
+
+  func handleUpdate(_ sid: String, _ update: JSON) {
+    if let mine = sessionID, !sid.isEmpty, sid != mine { return }
+    onUpdate?(update)
+    if replay != nil {
+      for effect in replay!.apply(update) { apply(effect) }
+    } else if let name = update["sessionUpdate"]?.string,
+      let kind = TranscriptReducer.ContentUpdate(rawValue: name)
+    {
+      pendingUpdates.append((kind, update, Date()))
+      guard streamTask == nil else { return }
+      streamTask = Task { [weak self] in
+        try? await Task.sleep(for: .milliseconds(24))
+        guard !Task.isCancelled else { return }
+        self?.flushStream()
+      }
+    } else {
+      for effect in reducer.apply(update) {
+        if case .title = effect { flushStream() }  // the title depends on the first user row
+        apply(effect)
+      }
+    }
+  }
+
+  private func flushStream() {
+    guard !pendingUpdates.isEmpty else { return }
+    streamTask?.cancel()
+    streamTask = nil
+    withMutation(keyPath: \.items) {
+      var edited = Set<Int>()
+      var rebuild = false
+      let oldCount = rows.count
+      for (kind, update, date) in pendingUpdates {
+        switch reducer.apply(kind, update, now: date) {
+        case .none: break
+        case .row(let i): if i < oldCount { edited.insert(i) }  // else: appended, added below
+        case .unknown: rebuild = true
+        }
+      }
+      pendingUpdates.removeAll(keepingCapacity: true)
+      let items = reducer.items
+      // Row diffing assumes in-place edits + appends. Anything else (a removal, a
+      // reorder, an edit we weren't told about the index of) → re-sync every row.
+      if !rebuild, items.count >= oldCount,
+        edited.allSatisfy({ rows[$0].id == items[$0].id }),
+        oldCount == 0 || rows[oldCount - 1].id == items[oldCount - 1].id
+      {
+        for i in edited { rows[i].item = items[i] }
+        if oldCount < items.count {
+          rows.append(contentsOf: (oldCount..<items.count).map { i in
+            TranscriptRow(items[i], previousKind: i > 0 ? items[i - 1].kind : nil)
+          })
+        }
+      } else {
+        rows = TranscriptRow.reconcile(rows, with: items)
+      }
+    }
+    scheduleSave()
+  }
+
+  private func apply(_ e: SessionEffect) {
+    switch e {
+    case .mode(let m):
+      options.currentMode = m
+      if currentMode != m { currentMode = m }
+    case .configOptions(let o):
+      applyConfigOptions(o)
+    case .commands(let c):
+      if commands != c { commands = c }
+    case .usage(let used, let size):
+      if let used, contextUsed != used { contextUsed = used }
+      if let size, contextSize != size { contextSize = size }
+    case .rateLimits(let gauges):
+      for g in gauges { UsageHub.shared.report(agent: spec.id, gauge: g) }
+    case .title(let t):
+      // Only replace a title we generated (never one the user typed).
+      let title = Self.title(from: t)
+      let auto = items.first { $0.kind == .user }.map { Self.title(from: $0.text) }
+      if title != thread.title, thread.title == "New thread" || thread.title == auto {
+        updateThread { $0.title = title }
+      }
+    }
+  }
+
+  func handlePermission(_ id: RPCID, _ params: JSON) {
+    var tool: ToolInfo?
+    if var call = params["toolCall"], call["toolCallId"] != nil {
+      tool = TranscriptReducer.tool(from: call)
+      // Reflect the tool call in the transcript as well (it may be the first we hear of it).
+      if case .object(var o) = call {
+        o["sessionUpdate"] = "tool_call_update"
+        call = .object(o)
+        pendingUpdates.append((.toolUpdate, call, Date()))
+      }
+    }
+    // The prompt's tool row must exist before the prompt shows: publish now.
+    flushStream()
+    let opts: [PermissionOption] = (params["options"]?.array ?? []).compactMap { o in
+      guard let oid = o["optionId"]?.string else { return nil }
+      return PermissionOption(
+        id: oid, name: o["name"]?.string ?? oid, kind: o["kind"]?.string ?? "allow_once")
+    }
+    if autoApprovePermissions
+      || (autoApproveWalrusTools && Self.isWalrusBridgePermission(tool: tool, params: params)),
+      let pick = opts.first(where: { $0.kind == "allow_always" })
+        ?? opts.first(where: { $0.kind == "allow_once" })
+        ?? opts.first(where: { $0.kind.hasPrefix("allow") })
+    {
+      agent?.respondPermission(id, optionID: pick.id)
+      flushItems()
+      return
+    }
+    // Ids are stringified for the UI; keep them unique even if an agent mixes 1 and "1".
+    var pid = id.description
+    if permissions.contains(where: { $0.prompt.id == pid }) { pid += "#\(UUID().uuidString.prefix(6))" }
+    let prompt = PermissionPrompt(id: pid, tool: tool, options: opts)
+    permissions.append((id, prompt))
+    flushItems()
+    guard permission == nil else { return }  // queued behind the visible prompt
+    permission = prompt
+    setStatus(.needsInput)
+    onNeedsInput?(thread)
+  }
+
+  private func handleExit(_ status: Int32, _ tail: [String]) {
+    // Invalidates the in-flight prompt/connect/setters, so this is the one error report.
+    resetConnection()
+    queue.removeAll()
+    var msg = "\(spec.name) exited unexpectedly (status \(status))."
+    let t = tail.suffix(6).joined(separator: "\n")
+    if !t.isEmpty { msg += "\n" + t }
+    lastError = msg
+    appendItem(ChatItem(kind: .error, text: msg))
+    flushItems()
+    setStatus(.error)
+    onError?(thread, msg)
+  }
+
+  // MARK: - Helpers
+
+  private func applyConfigOptions(_ o: JSON?) {
+    guard o?.array != nil else { return }
+    options.apply(configOptions: o)
+    publishOptions()
+  }
+
+  private func publishOptions() {
+    if modes != options.modes { modes = options.modes }
+    if let m = options.currentMode, currentMode != m { currentMode = m }
+    if models != options.models { models = options.models }
+    if let m = options.currentModel, currentModel != m { currentModel = m }
+    if settings != options.settings { settings = options.settings }
+  }
+
+  private func fail(_ error: Error, fatal: Bool) {
+    var msg = Self.describe(error)
+    let tail = agent?.stderrTail ?? []
+    if case RPCConnection.Failure.exited = error {
+      // already includes stderr
+    } else if !tail.isEmpty {
+      msg += "\n" + tail.suffix(5).joined(separator: "\n")
+    }
+    for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
+    permissions.removeAll()
+    permission = nil
+    if fatal {
+      let a = agent
+      resetConnection()
+      a?.stop()
+    }
+    lastError = msg
+    appendItem(ChatItem(kind: .error, text: msg))
+    flushItems()
+    setStatus(.error)
+    onError?(thread, msg)
+  }
+
+  private func reportSetterError(_ what: String, _ error: Error) {
+    let msg = "Couldn't change \(what): \(Self.describe(error))"
+    lastError = msg
+    appendItem(ChatItem(kind: .error, text: msg))
+    flushItems()
+  }
+
+  static func describe(_ error: Error) -> String {
+    switch error {
+    case let e as RPCError: return e.description
+    case let e as RPCConnection.Failure: return e.description
+    case let e as ACPAgent.LaunchError: return e.description
+    case let e as AdapterInstaller.InstallError: return e.description
+    default: return error.localizedDescription
+    }
+  }
+
+  private func appendItem(_ item: ChatItem) {
+    flushStream()
+    withMutation(keyPath: \.items) {
+      rows.append(TranscriptRow(item, previousKind: reducer.items.last?.kind))
+      reducer.append(item)
+      reducer.breakMerge()
+    }
+  }
+
+  private func setStatus(_ s: ThreadStatus) {
+    if status != s { status = s }
+  }
+
+  private func scheduleSave() {
+    guard saveTask == nil else { return }
+    saveTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      guard let self, !Task.isCancelled else { return }
+      self.saveTask = nil
+      self.onItemsChange?(self.items)
+    }
+  }
+
+  private func flushItems() {
+    flushStream()
+    saveTask?.cancel()
+    saveTask = nil
+    onItemsChange?(items)
+  }
+
+  /// Pick the most permissive / autonomous mode offered by an agent (for spawned subagents).
+  public static func preferredAutoModeID(in modes: [SessionChoice]) -> String? {
+    let preferredExact = ["bypassPermissions", "agent-full-access", "full-access", "auto"]
+    for target in preferredExact {
+      if let hit = modes.first(where: { $0.id.caseInsensitiveCompare(target) == .orderedSame }) {
+        return hit.id
+      }
+    }
+    if let hit = modes.first(where: {
+      let k = $0.id.lowercased()
+      return k.contains("bypass") || k.contains("full-access") || k.contains("full_access")
+    }) { return hit.id }
+    if let hit = modes.first(where: { $0.id.lowercased().contains("auto") }) { return hit.id }
+    if let hit = modes.first(where: { $0.id.lowercased().contains("accept") }) { return hit.id }
+    return nil
+  }
+
+  /// True when a permission request is for Walrus's own cross-agent MCP bridge tools.
+  public static func isWalrusBridgePermission(tool: ToolInfo?, params: JSON) -> Bool {
+    let candidates = [
+      tool?.title,
+      params["toolCall"]?["name"]?.string,
+      params["toolCall"]?["title"]?.string,
+      params["toolCall"]?["_meta"]?["claudeCode"]?["toolName"]?.string,
+    ].compactMap { $0?.lowercased() }
+    return candidates.contains { s in
+      s.contains("mcp__walrus__") || s.contains("mcp_walrus_") || s.contains("mcp.walrus.")
+        || s.hasPrefix("walrus:")
+    }
+  }
+}

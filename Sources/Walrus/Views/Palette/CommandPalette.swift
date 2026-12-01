@@ -1,0 +1,461 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+struct PaletteItem: Identifiable {
+  let id: String
+  var category: String
+  var title: String
+  var subtitle: String = ""
+  var symbol: String
+  /// When set, the row shows this agent's logo instead of `symbol`.
+  var agent: String? = nil
+  var tint: Color = Theme.textMuted
+  var shortcut: String? = nil
+  var status: ThreadStatus? = nil
+  /// Extra text the query matches against but which isn't shown (labels, author, branch…).
+  var searchText: String = ""
+  /// Bare number ("42") that an exact "42" / "#42" query jumps straight to.
+  var number: Int? = nil
+  /// Only listed once the user has typed something (keeps bulk entries out of the empty list).
+  var needsQuery = false
+  /// Added to the fuzzy score; negative sinks bulk entries below threads/commands.
+  var bias = 0
+  var action: @MainActor () -> Void
+}
+
+/// Subsequence fuzzy matcher: higher is better, nil = no match.
+enum Fuzzy {
+  static func score(_ query: String, in text: String) -> Int? {
+    if query.isEmpty { return 0 }
+    let q = Array(query.lowercased())
+    let t = Array(text.lowercased())
+    var qi = 0
+    var score = 0
+    var prev = -2
+    for (i, c) in t.enumerated() where qi < q.count && c == q[qi] {
+      score += 1
+      if i == prev + 1 { score += 3 }  // consecutive
+      if i == 0 || (!t[i - 1].isLetter && !t[i - 1].isNumber) { score += 4 }  // word start
+      prev = i
+      qi += 1
+    }
+    return qi == q.count ? score - t.count / 8 : nil
+  }
+}
+
+struct CommandPalette: View {
+  @Environment(AppModel.self) private var model
+  @Environment(\.openSettings) private var openSettings
+  @State private var query = ""
+  @State private var index = 0
+  @FocusState private var focused: Bool
+
+  private var items: [PaletteItem] {
+    let base = baseItems()
+    let q = query.trimmingCharacters(in: .whitespaces)
+    if q.isEmpty { return base.filter { !$0.needsQuery } }
+
+    // "42" / "#42" → exact issue/PR number.
+    let wantNumber = Int(q.hasPrefix("#") ? String(q.dropFirst()) : q)
+    var scored: [(PaletteItem, Int)] = base.compactMap { item in
+      var text = item.title + " " + item.subtitle
+      if !item.searchText.isEmpty { text += " " + item.searchText }
+      guard var s = Fuzzy.score(q, in: text) else { return nil }
+      s += 2 + item.bias
+      if let n = wantNumber, item.number == n { s += 1000 }
+      return (item, s)
+    }
+    // Also fuzzy-search files in the active thread's working directory
+    if let t = model.selectedThread, let files = model.fileIndex[t.cwd], !files.isEmpty {
+      let fileHits = files.compactMap { path -> (String, Int)? in
+        FileIndex.score(q, path).map { (path, $0) }
+      }
+      .sorted { $0.1 > $1.1 }
+      .prefix(8)
+
+      for (path, s) in fileHits {
+        let name = (path as NSString).lastPathComponent
+        let dir = (path as NSString).deletingLastPathComponent
+        scored.append((
+          PaletteItem(
+            id: "f-" + path,
+            category: "Files",
+            title: name,
+            subtitle: dir,
+            symbol: FileIcon.symbol(for: path),
+            tint: FileIcon.color(for: path),
+            action: { [model] in model.openFile(path, in: t.cwd) }
+          ),
+          s
+        ))
+      }
+    }
+    // Stable: equal scores keep their listed order.
+    return scored.enumerated()
+      .sorted { $0.element.1 != $1.element.1 ? $0.element.1 > $1.element.1 : $0.offset < $1.offset }
+      .map(\.element.0)
+  }
+
+  var body: some View {
+    let items = items
+    ZStack {
+      Theme.scrim
+        .ignoresSafeArea()
+        .onTapGesture { close() }
+
+      VStack(spacing: 0) {
+        HStack(spacing: 10) {
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(Theme.accent)
+          TextField("Jump to thread, file, issue or PR, or run a command…", text: $query)
+            .textFieldStyle(.plain)
+            .font(Theme.ui(15))
+            .foregroundStyle(Theme.text)
+            .focused($focused)
+            .onSubmit { run(items) }
+          KeyHint("⎋")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+
+        Hairline()
+
+        ScrollViewReader { proxy in
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+              if items.isEmpty {
+                VStack(spacing: 6) {
+                  Text("No matches for “\(query)”")
+                    .font(Theme.ui(12.5))
+                    .foregroundStyle(Theme.textMuted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+              } else {
+                ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
+                  if query.isEmpty && (i == 0 || items[i - 1].category != item.category) {
+                    Text(item.category.uppercased())
+                      .font(Theme.mono(9.5, .semibold))
+                      .foregroundStyle(Theme.textFaint)
+                      .padding(.horizontal, 10)
+                      .padding(.top, i == 0 ? 4 : 10)
+                      .padding(.bottom, 2)
+                  }
+                  row(item, selected: i == index)
+                    .id(item.id)
+                    .onTapGesture {
+                      index = i
+                      run(items)
+                    }
+                }
+              }
+            }
+            .padding(6)
+          }
+          .frame(height: min(390, CGFloat(max(items.count, 1)) * 34 + 34))
+          .onChange(of: index) { _, i in
+            if i < items.count { proxy.scrollTo(items[i].id) }
+          }
+        }
+
+        Hairline()
+        HStack(spacing: 14) {
+          HStack(spacing: 4) {
+            KeyHint("↑↓")
+            Text("navigate").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+          }
+          HStack(spacing: 4) {
+            KeyHint("⏎")
+            Text("select").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+          }
+          Spacer()
+          if model.selectedThread != nil {
+            Text("Type to search files, threads & actions")
+              .font(Theme.mono(10))
+              .foregroundStyle(Theme.textFaint)
+          }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .background(Theme.sidebar)
+      }
+      .frame(width: 580)
+      .background(SurfaceRole.popover.fill, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
+      .overlay(RoundedRectangle(cornerRadius: Theme.corner(12)).stroke(Theme.borderStrong, lineWidth: 1))
+      .clipShape(RoundedRectangle(cornerRadius: Theme.corner(12)))
+      .surfaceGlass(.popover, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
+      .shadow(color: Theme.floatShadow(0.5), radius: 28, y: 12)
+      .padding(.bottom, 64)
+    }
+    .onAppear {
+      query = ""
+      index = 0
+      focused = true
+      if let t = model.selectedThread, model.fileIndex[t.cwd] == nil {
+        model.refreshFileIndex(for: t.cwd)
+      }
+    }
+    .onChange(of: query) { _, _ in index = 0 }
+    .onKeyPress(.downArrow) {
+      index = min(index + 1, max(items.count - 1, 0))
+      return .handled
+    }
+    .onKeyPress(.upArrow) {
+      index = max(index - 1, 0)
+      return .handled
+    }
+    .onKeyPress(.escape) {
+      close()
+      return .handled
+    }
+    .onKeyPress(characters: CharacterSet(charactersIn: "nj"), phases: .down) { press in
+      guard press.modifiers == .control else { return .ignored }
+      index = min(index + 1, max(items.count - 1, 0))
+      return .handled
+    }
+    .onKeyPress(characters: CharacterSet(charactersIn: "pk"), phases: .down) { press in
+      guard press.modifiers == .control else { return .ignored }
+      index = max(index - 1, 0)
+      return .handled
+    }
+  }
+
+  private func row(_ item: PaletteItem, selected: Bool) -> some View {
+    HStack(spacing: 10) {
+      Group {
+        if let agent = item.agent {
+          AgentLogo(agent: agent, size: 12)
+        } else {
+          Image(systemName: item.symbol)
+            .font(.system(size: 12))
+            .foregroundStyle(item.tint)
+        }
+      }
+      .frame(width: 18)
+      Text(item.title)
+        .font(Theme.ui(12.5, selected ? .medium : .regular))
+        .foregroundStyle(selected ? Theme.text : Theme.textDim)
+        .lineLimit(1)
+      if !item.subtitle.isEmpty {
+        Text(item.subtitle)
+          .font(Theme.mono(11))
+          .foregroundStyle(Theme.textMuted)
+          .lineLimit(1).truncationMode(.middle)
+      }
+      Spacer(minLength: 4)
+      if let st = item.status { StatusDot(status: st) }
+      if let sc = item.shortcut { KeyHint(sc) }
+    }
+    .padding(.horizontal, 10).padding(.vertical, 6.5)
+    .background(selected ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .overlay(alignment: .leading) {
+      if selected {
+        RoundedRectangle(cornerRadius: Theme.corner(1))
+          .fill(Theme.accent)
+          .frame(width: 2, height: 16)
+          .padding(.leading, 2)
+      }
+    }
+    .contentShape(Rectangle())
+  }
+
+  private func close() { model.showPalette = false }
+
+  private func run(_ items: [PaletteItem]) {
+    guard index < items.count else { return }
+    let action = items[index].action
+    close()
+    action()
+  }
+
+  // MARK: Items
+
+  private func baseItems() -> [PaletteItem] {
+    var out: [PaletteItem] = []
+    // The active project's threads first; picking another project's thread switches to it.
+    let active = model.activeProjectID
+    let threads = model.threads.filter { !$0.archived }.sorted {
+      ($0.projectID == active) != ($1.projectID == active) ? $0.projectID == active : $0.updated > $1.updated
+    }
+    for t in threads {
+      let proj = model.project(for: t)?.name ?? ""
+      let agent = model.config.agent(t.agent)?.name ?? t.agent
+      let branchSuffix = t.branch.map { " · \($0)" } ?? ""
+      out.append(
+        PaletteItem(
+          id: "t-" + t.id.uuidString,
+          category: "Threads",
+          title: t.title,
+          subtitle: "\(proj) · \(agent)\(branchSuffix)",
+          symbol: AgentStyle.symbol(t.agent),
+          agent: t.agent,
+          tint: AgentStyle.color(t.agent),
+          status: model.status(of: t),
+          searchText: t.linkedItem.map { "#\($0.number)" } ?? "",
+          // The thread already working on #N outranks the bare item for "#N".
+          number: t.linkedItem?.number,
+          action: { [model] in model.selection = t.id }))
+    }
+
+    for (i, p) in model.projects.enumerated() where p.id != active {
+      let activity = model.projectActivity[p.id] ?? ProjectActivity()
+      var detail = [(p.path as NSString).abbreviatingWithTildeInPath]
+      if activity.needsInput > 0 { detail.append("\(activity.needsInput) waiting") }
+      if activity.running > 0 { detail.append("\(activity.running) running") }
+      out.append(
+        PaletteItem(
+          id: "p-" + p.id.uuidString, category: "Projects",
+          title: "Switch to project \(p.name)", subtitle: detail.joined(separator: " · "),
+          symbol: "circle.fill", tint: Theme.projectColor(p),
+          shortcut: i < 9 ? "⌃\(i + 1)" : nil,
+          action: { [model] in model.jumpToProject(p.id) }))
+    }
+
+    out.append(
+      PaletteItem(
+        id: "term", category: "Actions",
+        title: model.showTerminal ? "Hide Terminal" : "Show Terminal",
+        symbol: "terminal", tint: Theme.accent, shortcut: "⌘J",
+        action: { [model] in model.showTerminal.toggle() }))
+    out.append(
+      PaletteItem(
+        id: "diff", category: "Actions",
+        title: (model.showDiff && model.inspectorTab == .diff) ? "Hide Changes & Diff" : "Show Changes & Diff",
+        symbol: "plusminus", tint: Theme.green, shortcut: "⇧⌘D",
+        action: { [model] in model.toggleInspector(.diff) }))
+    out.append(
+      PaletteItem(
+        id: "files", category: "Actions",
+        title: (model.showDiff && model.inspectorTab == .files) ? "Hide Files" : "Show Files",
+        symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
+        action: { [model] in model.toggleInspector(.files) }))
+    out.append(
+      PaletteItem(
+        id: "subagent-setup", category: "Actions",
+        title: "Set Up Cross-Agent Subagents…",
+        subtitle: "Configure which agents can invoke and run as subagents",
+        symbol: "point.3.connected.trianglepath.dotted", tint: Theme.purple,
+        action: { [model] in model.showSubagentSetup = true }))
+
+    if let t = model.selectedThread, !t.archived, model.unavailableAgentMessage(for: t) == nil {
+      let inTUI = model.existingSession(t.id)?.handedOff == true
+      let agent = model.resolvedSpec(t.agent).name
+      out.append(
+        PaletteItem(
+          id: "tui", category: "Actions",
+          title: inTUI ? "Switch to Chat" : "Switch to Terminal UI",
+          subtitle: inTUI ? t.title : "\(agent)'s own TUI · \(t.title)",
+          symbol: inTUI ? "bubble.left.and.text.bubble.right" : "terminal",
+          tint: Theme.amber, shortcut: "⇧⌘T",
+          action: { [model] in
+            Task {
+              if let session = await model.loadSession(for: t) {
+                OpenInTerminal.setTerminalUI(!inTUI, session: session, model: model)
+              }
+            }
+          }))
+      out.append(
+        PaletteItem(
+          id: "term-new", category: "Actions",
+          title: "New Terminal Tab",
+          subtitle: t.title,
+          symbol: "plus.rectangle", tint: Theme.accent,
+          action: { [model] in
+            TerminalTabStore.shared.addTab(for: t, model: model)
+            model.showTerminal = true
+          }))
+    }
+    for p in model.projects {
+      let feed = model.githubFeeds[p.id]
+      let counts = feed.map { "\($0.issues.count) issues · \($0.pullRequests.count) PRs" } ?? ""
+      out.append(
+        PaletteItem(
+          id: "gh-" + p.id.uuidString, category: "GitHub",
+          title: "GitHub Issues & PRs — \(p.name)", subtitle: counts,
+          symbol: "smallcircle.filled.circle", shortcut: "⇧⌘G",
+          action: { [model] in model.openGitHub(p) }))
+    }
+    out += githubItems()
+
+    let cwd = model.selectedThread?.cwd ?? Paths.home
+    out.append(
+      PaletteItem(
+        id: "scratch-term", category: "Actions",
+        title: "New Terminal",
+        subtitle: (cwd as NSString).abbreviatingWithTildeInPath,
+        symbol: "terminal", shortcut: "⌘T", searchText: "shell window",
+        action: { [model] in model.newTerminal() }))
+    out.append(
+      PaletteItem(
+        id: "scratch-note", category: "Actions",
+        title: "New Note",
+        subtitle: "Markdown scratchpad",
+        symbol: "square.and.pencil", shortcut: "⌥⌘N", searchText: "markdown editor text",
+        action: { [model] in model.newNote() }))
+    for note in ScratchNotes.list().prefix(50) {
+      out.append(
+        PaletteItem(
+          id: "note-" + note.url.lastPathComponent, category: "Notes",
+          title: note.title,
+          subtitle: note.modified.formatted(.relative(presentation: .named)),
+          symbol: "note.text", searchText: "note", needsQuery: true, bias: -2,
+          action: { [model] in model.openInEditor(note.url) }))
+    }
+    out.append(
+      PaletteItem(
+        id: "scratch-open", category: "Actions",
+        title: "Open File in Editor…",
+        symbol: "doc.text", shortcut: "⌥⌘O",
+        action: { [model] in model.openInEditor() }))
+    out.append(
+      PaletteItem(
+        id: "add", category: "Actions",
+        title: "Add Project…",
+        symbol: "folder.badge.plus", shortcut: "⌘O",
+        action: { [model] in ProjectPicker.present(model) }))
+    out.append(
+      PaletteItem(
+        id: "settings", category: "Actions",
+        title: "Open Settings",
+        symbol: "gearshape", shortcut: "⌘,",
+        action: { openSettings() }))
+
+    for p in model.projects {
+      out.append(
+        PaletteItem(
+          id: "n-" + p.id.uuidString,
+          category: "New Thread",
+          title: "New thread in \(p.name)",
+          subtitle: (p.path as NSString).abbreviatingWithTildeInPath,
+          symbol: "plus.bubble",
+          tint: Theme.accent,
+          action: { [model] in model.newThreadProject = p }))
+    }
+    return out
+  }
+
+  /// One entry per open issue/PR across all projects' feeds. Hidden until the user types, and
+  /// biased below threads/commands so a short query doesn't bury them under 100s of titles;
+  /// an exact "#N" still jumps straight to the item.
+  private func githubItems() -> [PaletteItem] {
+    var out: [PaletteItem] = []
+    for p in model.projects {
+      guard let feed = model.githubFeeds[p.id] else { continue }
+      for item in feed.items where item.state.uppercased() == "OPEN" {
+        let isPR = item.kind == .pullRequest
+        var detail = [p.name, isPR ? (item.isDraft ? "Draft PR" : "PR") : "Issue"]
+        if isPR, let head = item.headBranch, !head.isEmpty { detail.append(head) }
+        if !item.labels.isEmpty { detail.append(item.labels.prefix(3).joined(separator: ", ")) }
+        out.append(
+          PaletteItem(
+            id: "ghi-\(p.id.uuidString)-\(item.id)", category: "GitHub",
+            title: "#\(item.number) \(item.title)", subtitle: detail.joined(separator: " · "),
+            symbol: GitHubKindIcon.symbol(item), tint: GitHubKindIcon.tint(item),
+            searchText: ([item.author] + item.labels).joined(separator: " "),
+            number: item.number, needsQuery: true, bias: -6,
+            action: { [model] in model.openGitHub(p, item: item) }))
+      }
+    }
+    return out
+  }
+}

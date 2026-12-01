@@ -1,0 +1,385 @@
+import Foundation
+
+/// What `session/new` / `session/load` hand back: the advertised modes, models
+/// and config options. Shapes differ per agent, so keep them as JSON.
+public struct ACPSessionSetup: Sendable {
+  public var sessionID: String
+  public var modes: JSON?
+  public var models: JSON?
+  public var configOptions: JSON?
+
+  public init(sessionID: String, result: JSON) {
+    self.sessionID = result["sessionId"]?.string ?? sessionID
+    modes = result["modes"]
+    models = result["models"]
+    configOptions = result["configOptions"]
+  }
+}
+
+public struct ACPPromptResult: Sendable {
+  public var stopReason: String
+  public var usage: JSON?
+
+  public init(_ result: JSON) {
+    stopReason = result["stopReason"]?.string ?? "end_turn"
+    usage = result["usage"]
+  }
+}
+
+/// An ACP client talking to one agent process. Lives on the main actor (it is
+/// driven by UI state); the process I/O itself runs on background queues.
+@MainActor
+public final class ACPAgent {
+  public let spec: AgentSpec
+  public let cwd: String
+  public private(set) var agentInfo: JSON?
+  public private(set) var capabilities: JSON?
+
+  /// `session/update` notifications: (sessionId, update).
+  public var onUpdate: ((String, JSON) -> Void)?
+  /// `session/request_permission`: answer with `respondPermission`.
+  public var onPermission: ((RPCID, JSON) -> Void)?
+  /// The process went away (status, last stderr lines).
+  public var onExit: ((Int32, [String]) -> Void)?
+  /// Raw wire trace, for debugging (`true` = from agent).
+  public var onTrace: ((Bool, String) -> Void)? {
+    didSet { connection?.onTrace = onTrace }
+  }
+  /// MCP servers forwarded to the agent in `session/new` and `session/load`.
+  public var mcpServers: [JSON] = []
+
+  private var connection: RPCConnection?
+  private let launchQueue = DispatchQueue(label: "walrus.agent-launch")
+  private var stopped = false
+
+  public init(spec: AgentSpec, cwd: String) {
+    self.spec = spec
+    self.cwd = cwd
+  }
+
+  public var supportsLoad: Bool {
+    capabilities?["loadSession"]?.bool == true || capabilities?["load_session"]?.bool == true
+  }
+
+  public var stderrTail: [String] { connection?.stderrTail ?? [] }
+  public var isRunning: Bool { connection?.isRunning ?? false }
+
+  public enum LaunchError: Error, CustomStringConvertible {
+    case noCommand
+    case notFound(String)
+
+    public var description: String {
+      switch self {
+      case .noCommand: return "No command configured for this agent."
+      case .notFound(let c): return "Agent command not found: \(c)"
+      }
+    }
+  }
+
+  /// Resolve the launch command (`$ADAPTERS`, `~`, PATH lookup).
+  nonisolated public static func resolve(_ spec: AgentSpec) -> (exe: String, args: [String])? {
+    guard let first = spec.command.first else { return nil }
+    guard let exe = Shell.which(Paths.expand(first)) else { return nil }
+    return (exe, spec.command.dropFirst().map { Paths.expand($0) })
+  }
+
+  /// Spawn the process and run `initialize`.
+  public func start() async throws {
+    stopped = false
+    let c = try await Task.detached(priority: .userInitiated) { [spec, cwd] in
+      guard let first = spec.command.first else { throw LaunchError.noCommand }
+      guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
+      var env = Shell.environment
+      for (k, v) in spec.env { env[k] = Paths.expand(v) }
+      return RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd)
+    }.value
+    guard !stopped, !Task.isCancelled else { throw CancellationError() }
+    c.onTrace = onTrace
+    c.onNotification = { [weak self] method, params in
+      MainActor.assumeIsolated { self?.handleNotification(method, params) }
+    }
+    c.onRequest = { [weak self] id, method, params in
+      MainActor.assumeIsolated { self?.handleRequest(id, method, params) }
+    }
+    c.onExit = { [weak self] status, tail in
+      MainActor.assumeIsolated { self?.onExit?(status, tail) }
+    }
+    connection = c
+    try await withCheckedThrowingContinuation { (result: CheckedContinuation<Void, Error>) in
+      launchQueue.async { result.resume(with: Result { try c.start() }) }
+    }
+    guard !stopped, !Task.isCancelled else { throw CancellationError() }
+    let result = try await c.request(
+      "initialize",
+      [
+        "protocolVersion": 1,
+        "clientCapabilities": [
+          "fs": ["readTextFile": true, "writeTextFile": true],
+          "terminal": false,
+        ],
+        "clientInfo": ["name": "walrus", "title": "Walrus", "version": "0.1.0"],
+      ])
+    agentInfo = result["agentInfo"]
+    capabilities = result["agentCapabilities"]
+  }
+
+  /// Stop the process without blocking (SIGTERM, SIGKILL after a grace period).
+  public func stop() {
+    stopped = true
+    if let c = connection { launchQueue.async { c.terminate() } }
+  }
+
+  /// Stop the process synchronously: SIGTERM, wait up to `grace`, SIGKILL.
+  /// For app termination, where nothing async will run afterwards.
+  public func terminateNow(grace: TimeInterval = 1.5) {
+    stopped = true
+    if let c = connection { launchQueue.sync { c.terminateNow(grace: grace) } }
+  }
+
+  public var pid: Int32? { connection?.pid }
+
+  // MARK: Session methods
+
+  public func newSession() async throws -> ACPSessionSetup {
+    let r = try await call("session/new", ["cwd": .string(cwd), "mcpServers": .array(mcpServers)])
+    guard r["sessionId"]?.string != nil else {
+      throw RPCError(code: RPCError.internalError, message: "session/new returned no sessionId")
+    }
+    return ACPSessionSetup(sessionID: "", result: r)
+  }
+
+  public func loadSession(_ id: String) async throws -> ACPSessionSetup {
+    let r = try await call(
+      "session/load", ["sessionId": .string(id), "cwd": .string(cwd), "mcpServers": .array(mcpServers)])
+    return ACPSessionSetup(sessionID: id, result: r)
+  }
+
+  public func prompt(_ sessionID: String, text: String) async throws -> ACPPromptResult {
+    try await prompt(sessionID, blocks: [["type": "text", "text": .string(text)]])
+  }
+
+  /// Prompt with explicit content blocks (text, image, resource, resource_link).
+  public func prompt(_ sessionID: String, blocks: [JSON]) async throws -> ACPPromptResult {
+    let r = try await call(
+      "session/prompt", ["sessionId": .string(sessionID), "prompt": .array(blocks)])
+    return ACPPromptResult(r)
+  }
+
+  /// What content types the agent accepts in prompts.
+  public var promptCapabilities: PromptCapabilities { PromptCapabilities(agentCapabilities: capabilities) }
+
+  public func cancel(_ sessionID: String) {
+    connection?.notify("session/cancel", ["sessionId": .string(sessionID)])
+  }
+
+  @discardableResult
+  public func setMode(_ sessionID: String, _ modeID: String) async throws -> JSON {
+    try await call("session/set_mode", ["sessionId": .string(sessionID), "modeId": .string(modeID)])
+  }
+
+  @discardableResult
+  public func setModel(_ sessionID: String, _ modelID: String) async throws -> JSON {
+    try await call(
+      "session/set_model", ["sessionId": .string(sessionID), "modelId": .string(modelID)])
+  }
+
+  /// Returns the result, which carries the full `configOptions` list.
+  @discardableResult
+  public func setConfigOption(_ sessionID: String, _ configID: String, _ value: String)
+    async throws -> JSON
+  {
+    try await call(
+      "session/set_config_option",
+      ["sessionId": .string(sessionID), "configId": .string(configID), "value": .string(value)])
+  }
+
+  /// Answer a permission request; `optionID == nil` means cancelled.
+  public func respondPermission(_ id: RPCID, optionID: String?) {
+    let outcome: JSON =
+      optionID.map { ["outcome": "selected", "optionId": .string($0)] } ?? ["outcome": "cancelled"]
+    connection?.respond(id, result: ["outcome": outcome])
+  }
+
+  private func call(_ method: String, _ params: JSON) async throws -> JSON {
+    guard let c = connection else { throw RPCConnection.Failure.notRunning }
+    return try await c.request(method, params)
+  }
+
+  // MARK: Incoming
+
+  private func handleNotification(_ method: String, _ params: JSON) {
+    switch method {
+    case "session/update":
+      guard let update = params["update"] else { return }
+      onUpdate?(params["sessionId"]?.string ?? "", update)
+    default:
+      break  // auth/status_update and other extensions: ignore
+    }
+  }
+
+  private func handleRequest(_ id: RPCID, _ method: String, _ params: JSON) {
+    guard let c = connection else { return }
+    switch method {
+    case "session/request_permission":
+      if let onPermission {
+        onPermission(id, params)
+      } else {
+        respondPermission(id, optionID: nil)
+      }
+    case "fs/read_text_file":
+      let root = cwd
+      DispatchQueue.global().async {
+        do {
+          let content = try ClientFS.read(params, root: root)
+          c.respond(id, result: ["content": .string(content)])
+        } catch {
+          c.respond(id, error: ClientFS.rpcError(error))
+        }
+      }
+    case "fs/write_text_file":
+      let root = cwd
+      DispatchQueue.global().async {
+        do {
+          try ClientFS.write(params, root: root)
+          c.respond(id, result: .null)
+        } catch {
+          c.respond(id, error: ClientFS.rpcError(error))
+        }
+      }
+    default:
+      c.respond(id, error: RPCError(code: RPCError.methodNotFound, message: "Method not found: \(method)"))
+    }
+  }
+}
+
+/// Client-side file access served to agents, restricted to the session cwd tree.
+public enum ClientFS {
+  public enum FSError: Error, CustomStringConvertible {
+    case badParams
+    case outsideRoot(String)
+    case io(String)
+
+    public var description: String {
+      switch self {
+      case .badParams: return "missing path"
+      case .outsideRoot(let p): return "access outside the session directory denied: \(p)"
+      case .io(let s): return s
+      }
+    }
+  }
+
+  /// Resolve `path` to (real parent dir, final component), verifying the parent
+  /// (symlinks resolved) lies inside `root`. With `create`, missing parent dirs
+  /// inside the root are created first. Callers must open the final component
+  /// with O_NOFOLLOW so a symlink swapped in can't redirect the access.
+  public static func resolveParent(_ path: String, root: String, create: Bool = false) throws
+    -> (dir: String, name: String)
+  {
+    let rootReal = canonical(root)
+    let abs = (path.hasPrefix("/") ? path : (root as NSString).appendingPathComponent(path))
+    let std = (abs as NSString).standardizingPath
+    let name = (std as NSString).lastPathComponent
+    guard !name.isEmpty, name != "/", name != ".", name != ".." else { throw FSError.badParams }
+    let parent = (std as NSString).deletingLastPathComponent
+    // Check before creating anything, then again on the real path afterwards.
+    guard isInside(canonical(parent), rootReal) else { throw FSError.outsideRoot(path) }
+    if create && !FileManager.default.fileExists(atPath: parent) {
+      do {
+        try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+      } catch { throw FSError.io("cannot create \(parent): \(error.localizedDescription)") }
+    }
+    guard let r = realpath(parent, nil) else { throw FSError.io("no such directory: \(parent)") }
+    let real = String(cString: r)
+    free(r)
+    guard isInside(real, rootReal) else { throw FSError.outsideRoot(path) }
+    return (real, name)
+  }
+
+  /// Path the file would be accessed at, if allowed (see `resolveParent`).
+  public static func confine(_ path: String, root: String) throws -> String {
+    let (dir, name) = try resolveParent(path, root: root)
+    return (dir as NSString).appendingPathComponent(name)
+  }
+
+  static func isInside(_ p: String, _ root: String) -> Bool {
+    p == root || p.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+  }
+
+  /// realpath(3) of the deepest existing ancestor, plus the remaining components
+  /// (the target may not exist yet). `..` is normalized first.
+  static func canonical(_ path: String) -> String {
+    var probe = (path as NSString).standardizingPath
+    var suffix: [String] = []
+    while !FileManager.default.fileExists(atPath: probe) && probe != "/" && !probe.isEmpty {
+      suffix.insert((probe as NSString).lastPathComponent, at: 0)
+      probe = (probe as NSString).deletingLastPathComponent
+    }
+    var base = probe
+    if let r = realpath(probe, nil) {
+      base = String(cString: r)
+      free(r)
+    }
+    return suffix.reduce(base) { ($0 as NSString).appendingPathComponent($1) }
+  }
+
+  public static func read(_ params: JSON, root: String) throws -> String {
+    guard let path = params["path"]?.string else { throw FSError.badParams }
+    let (dir, name) = try resolveParent(path, root: root)
+    let full = (dir as NSString).appendingPathComponent(name)
+    let fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else {
+      throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))")
+    }
+    let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    let data: Data
+    do { data = try h.readToEnd() ?? Data() } catch {
+      throw FSError.io("cannot read \(path): \(error.localizedDescription)")
+    }
+    let text = String(decoding: data, as: UTF8.self)
+    let line = params["line"]?.int
+    let limit = params["limit"]?.int
+    if line == nil && limit == nil { return text }
+    let lines = text.components(separatedBy: "\n")
+    let start = max(0, (line ?? 1) - 1)
+    guard start < lines.count else { return "" }
+    let end = limit.map { min(lines.count, start + max(0, $0)) } ?? lines.count
+    return lines[start..<end].joined(separator: "\n")
+  }
+
+  /// Writes via a temp file created (O_EXCL|O_NOFOLLOW) in the verified parent
+  /// dir, then rename(2): an existing symlink at the target is replaced, never
+  /// followed.
+  public static func write(_ params: JSON, root: String) throws {
+    guard let path = params["path"]?.string, let content = params["content"]?.string else {
+      throw FSError.badParams
+    }
+    let (dir, name) = try resolveParent(path, root: root, create: true)
+    let target = (dir as NSString).appendingPathComponent(name)
+    let tmp = (dir as NSString).appendingPathComponent(".\(name).walrus-\(UUID().uuidString.prefix(8))")
+    var mode: mode_t = 0o644
+    var st = stat()
+    if lstat(target, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG { mode = st.st_mode & 0o7777 }
+    let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
+    guard fd >= 0 else {
+      throw FSError.io("cannot write \(path): \(String(cString: strerror(errno)))")
+    }
+    let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    do {
+      try h.write(contentsOf: Data(content.utf8))
+      try h.close()
+    } catch {
+      unlink(tmp)
+      throw FSError.io("cannot write \(path): \(error.localizedDescription)")
+    }
+    guard rename(tmp, target) == 0 else {
+      let e = String(cString: strerror(errno))
+      unlink(tmp)
+      throw FSError.io("cannot write \(path): \(e)")
+    }
+  }
+
+  static func rpcError(_ e: Error) -> RPCError {
+    if case FSError.badParams = e { return RPCError(code: RPCError.invalidParams, message: "\(e)") }
+    return RPCError(code: RPCError.internalError, message: "\(e)")
+  }
+}

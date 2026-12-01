@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Subtle outer glow matching the reference screenshot -->
+    <filter id="soft-glow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="8" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- macOS App Icon Squircle Background (Remove this <rect> for a transparent glyph) -->
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="#121212" />
+
+  <!-- Simplified Walrus Vector Mark with Larger Tusks -->
+  <g filter="url(#soft-glow)" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+
+    <!-- Left & Right Ears (single clean stroke each) -->
+    <path d="M 382 344 C 330 324, 330 264, 376 260 C 398 258, 410 274, 412 290" />
+    <path d="M 642 344 C 694 324, 694 264, 648 260 C 626 258, 614 274, 612 290" />
+
+    <!-- Head & Neck Silhouette -->
+    <path d="M 512 232 
+             C 594 232, 634 282, 652 362 
+             L 694 568 
+             C 642 598, 582 612, 512 612 
+             C 442 612, 382 598, 330 568 
+             L 372 362 
+             C 390 282, 430 232, 512 232 Z" 
+          fill="#121212" />
+
+    <!-- Eyes -->
+    <circle cx="444" cy="382" r="17" fill="#FFFFFF" stroke="none" />
+    <circle cx="580" cy="382" r="17" fill="#FFFFFF" stroke="none" />
+
+    <!-- Left Tusk (extended and slightly wider for stronger emphasis) -->
+    <path d="M 418 556 
+             C 418 656, 436 756, 468 824 
+             C 475 838, 487 835, 485 818 
+             C 476 744, 472 652, 474 558" 
+          fill="#121212" />
+
+    <!-- Right Tusk (extended and slightly wider for stronger emphasis) -->
+    <path d="M 606 556 
+             C 606 656, 588 756, 556 824 
+             C 549 838, 537 835, 539 818 
+             C 548 744, 552 652, 550 558" 
+          fill="#121212" />
+
+    <!-- Simplified Muzzle (single clean contour, no separate nose cutout) -->
+    <path d="M 512 456 
+             C 444 456, 404 492, 404 540 
+             C 404 582, 440 598, 476 584 
+             C 492 578, 503 566, 512 558 
+             C 521 566, 532 578, 548 584 
+             C 584 598, 620 582, 620 540 
+             C 620 492, 580 456, 512 456 Z" 
+          fill="#121212" />
+  </g>
+</svg>

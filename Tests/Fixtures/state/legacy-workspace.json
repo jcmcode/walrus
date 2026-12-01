@@ -1,0 +1,35 @@
+{
+  "lastAgent": "codex",
+  "projects": [
+    {"id": "11111111-1111-1111-1111-111111111111", "name": "api", "path": "/tmp/walrus-fixture/api"},
+    {"id": "22222222-2222-2222-2222-222222222222", "name": "web", "path": "/tmp/walrus-fixture/web", "threadOrder": ["BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"]},
+    {"id": "33333333-3333-3333-3333-333333333333", "name": "docs", "path": "/tmp/walrus-fixture/docs"}
+  ],
+  "threads": [
+    {"id": "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA", "projectID": "11111111-1111-1111-1111-111111111111", "agent": "claude", "title": "API auth", "cwd": "/tmp/walrus-fixture/api", "isWorktree": false, "created": "2026-01-01T10:00:00Z", "updated": "2026-01-03T10:00:00Z", "archived": false},
+    {"id": "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", "projectID": "22222222-2222-2222-2222-222222222222", "agent": "codex", "title": "Web build", "cwd": "/tmp/walrus-fixture/web", "branch": "main", "isWorktree": false, "acpSessionID": "s-1", "created": "2026-01-02T10:00:00Z", "updated": "2026-01-05T10:00:00Z", "archived": false},
+    {"id": "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC", "projectID": "11111111-1111-1111-1111-111111111111", "agent": "agy", "title": "API docs", "cwd": "/tmp/walrus-fixture/api", "isWorktree": false, "created": "2026-01-01T09:00:00Z", "updated": "2026-01-01T11:00:00Z", "archived": false},
+    {"id": "DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD", "projectID": "11111111-1111-1111-1111-111111111111", "agent": "claude", "title": "Old spike", "cwd": "/tmp/walrus-fixture/api", "isWorktree": false, "created": "2025-12-01T09:00:00Z", "updated": "2026-01-06T11:00:00Z", "archived": true},
+    {"id": "EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE", "projectID": "22222222-2222-2222-2222-222222222222", "agent": "claude", "title": "Review", "cwd": "/tmp/walrus-fixture/web", "isWorktree": false, "created": "2026-01-05T09:00:00Z", "updated": "2026-01-07T11:00:00Z", "archived": false, "parentThreadID": "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", "subagentDepth": 1}
+  ],
+  "workspace": {
+    "active": "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB",
+    "root": {
+      "split": {
+        "id": "99999999-0000-0000-0000-000000000001",
+        "axis": "horizontal",
+        "fraction": 0.3,
+        "first": {"pane": {"_0": "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"}},
+        "second": {
+          "split": {
+            "id": "99999999-0000-0000-0000-000000000002",
+            "axis": "vertical",
+            "fraction": 0.7,
+            "first": {"pane": {"_0": "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"}},
+            "second": {"pane": {"_0": "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC"}}
+          }
+        }
+      }
+    }
+  }
+}

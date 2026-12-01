@@ -1,0 +1,706 @@
+import SwiftUI
+import WalrusCore
+
+/// Message box + agent pickers, `/` slash commands, `@file` fuzzy autocomplete,
+/// follow-up queuing, and prompt history. Enter sends, Shift-Enter inserts a newline.
+struct ComposerView: View {
+  @Environment(AppModel.self) private var model
+  @Bindable var session: ThreadSession
+  @State private var text = ""
+  @State private var popupIndex = 0
+  @State private var historyCursor: Int? = nil
+  @FocusState private var focused: Bool
+
+  private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+  /// A turn is in progress (stop button visible). Messages can still be queued!
+  private var turnRunning: Bool { session.status == .working || session.status == .needsInput }
+
+  /// Commands matching the "/query" being typed.
+  private var slashMatches: [SessionChoice] {
+    guard text.hasPrefix("/"), !text.contains(" "), !text.contains("\n") else { return [] }
+    let q = text.dropFirst().lowercased()
+    return session.commands.filter {
+      q.isEmpty || $0.name.lowercased().trimmingPrefix("/").contains(q)
+    }
+  }
+
+  /// Active `@query` token at the end of `text` (preceded by start or whitespace).
+  private var mentionQuery: (range: Range<String.Index>, query: String)? {
+    guard slashMatches.isEmpty, let atIdx = text.lastIndex(of: "@") else { return nil }
+    if atIdx > text.startIndex {
+      let prev = text[text.index(before: atIdx)]
+      guard prev.isWhitespace else { return nil }
+    }
+    let after = text.index(after: atIdx)
+    let tail = String(text[after...])
+    guard !tail.contains(where: { $0.isWhitespace }) else { return nil }
+    return (atIdx..<text.endIndex, tail)
+  }
+
+  private var fileMatches: [String] {
+    guard let mq = mentionQuery else { return [] }
+    let all = model.fileIndex[session.thread.cwd] ?? []
+    if mq.query.isEmpty { return Array(all.prefix(8)) }
+    return all.compactMap { p -> (String, Int)? in
+      FileIndex.score(mq.query, p).map { (p, $0) }
+    }
+    .sorted { $0.1 > $1.1 }
+    .prefix(8)
+    .map(\.0)
+  }
+
+  private var hasPopup: Bool { !slashMatches.isEmpty || !fileMatches.isEmpty }
+  private var popupCount: Int { !slashMatches.isEmpty ? min(slashMatches.count, 8) : fileMatches.count }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      if !session.queued.isEmpty { queuedBar }
+      if !slashMatches.isEmpty {
+        slashPopup
+      } else if !fileMatches.isEmpty {
+        mentionPopup
+      }
+
+      VStack(spacing: 10) {
+        ZStack(alignment: .topLeading) {
+          if text.isEmpty {
+            Text(
+              turnRunning
+                ? "Queue a follow-up for \(session.spec.name)…  (@ files, / commands)"
+                : "Message \(session.spec.name)…  (@ files, / commands)"
+            )
+            .font(Theme.ui(13))
+            .foregroundStyle(Theme.textFaint)
+            .allowsHitTesting(false)
+          }
+          TextField("", text: $text, axis: .vertical)
+            .textFieldStyle(.plain)
+            .font(Theme.ui(13))
+            .foregroundStyle(Theme.text)
+            .lineLimit(1...12)
+            .focused($focused)
+            .onSubmit {}
+            .onKeyPress(keys: [.return, .tab, .escape, .upArrow, .downArrow], phases: .down) {
+              handleKey($0)
+            }
+        }
+
+        controlsRow
+      }
+      .padding(.horizontal, 14).padding(.vertical, 11)
+      .themedSurface(.panel, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
+      .overlay(
+        RoundedRectangle(cornerRadius: Theme.corner(12))
+          .stroke(focused ? Theme.accent.opacity(0.6) : Theme.borderStrong, lineWidth: 1)
+      )
+      .shadow(color: Theme.floatShadow(0.24), radius: 10, y: 3)
+    }
+    .padding(.horizontal, 26).padding(.bottom, 14).padding(.top, 6)
+    .frame(maxWidth: 832)
+    .frame(maxWidth: .infinity)
+    .themedSurface(.content)
+    .onAppear {
+      text = model.drafts[session.thread.id] ?? ""
+      focused = model.selection == session.thread.id
+      if model.fileIndex[session.thread.cwd] == nil {
+        model.refreshFileIndex(for: session.thread.cwd)
+      }
+      applyPendingInsert()
+    }
+    .onChange(of: focused) { _, isFocused in
+      if isFocused, model.workspace.threadIDs.contains(session.thread.id) { model.selection = session.thread.id }
+    }
+    .onChange(of: model.selection) { _, id in
+      if id != session.thread.id { focused = false }
+    }
+    .onChange(of: model.composerFocus) { _, request in
+      if request?.thread == session.thread.id { focused = true }
+    }
+    .onChange(of: text) {
+      popupIndex = 0
+      model.drafts[session.thread.id] = text.isEmpty ? nil : text
+    }
+    .onChange(of: model.composerInsert) { _, _ in
+      applyPendingInsert()
+    }
+  }
+
+  private func applyPendingInsert() {
+    guard let ins = model.composerInsert, ins.thread == session.thread.id else { return }
+    model.composerInsert = nil
+    if !text.isEmpty && !text.hasSuffix(" ") && !text.hasSuffix("\n") {
+      text += " "
+    }
+    text += ins.text
+    focused = true
+  }
+
+  // MARK: Pieces
+
+  private var queuedBar: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      ForEach(Array(session.queued.enumerated()), id: \.offset) { idx, msg in
+        HStack(spacing: 7) {
+          Text("QUEUED")
+            .font(Theme.mono(9, .semibold))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 5).padding(.vertical, 1.5)
+            .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+          Text(msg)
+            .font(Theme.ui(11.5))
+            .foregroundStyle(Theme.textDim)
+            .lineLimit(1)
+          Spacer()
+          if idx == 0 {
+            Text("\(session.queued.count) waiting")
+              .font(Theme.mono(10))
+              .foregroundStyle(Theme.textFaint)
+          }
+        }
+      }
+    }
+    .padding(.horizontal, 12).padding(.vertical, 7)
+    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radius + 2))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radius + 2).stroke(Theme.border, lineWidth: 1))
+    .padding(.bottom, 6)
+  }
+
+  @ViewBuilder
+  private var actionButtons: some View {
+    HStack(spacing: 6) {
+      if turnRunning {
+        if !trimmed.isEmpty {
+          Button { submit() } label: {
+            Image(systemName: "text.badge.plus")
+              .font(.system(size: 11.5, weight: .semibold))
+              .frame(width: 26, height: 26)
+              .background(Theme.accent.opacity(0.18), in: Circle())
+              .overlay(Circle().stroke(Theme.accent.opacity(0.5), lineWidth: 1))
+              .foregroundStyle(Theme.accent)
+          }
+          .buttonStyle(.plain)
+          .help("Queue follow-up (⏎)")
+        }
+        Button { session.cancel() } label: {
+          Image(systemName: "stop.fill")
+            .font(.system(size: 10))
+            .frame(width: 26, height: 26)
+            .background(Theme.red.opacity(0.18), in: Circle())
+            .overlay(Circle().stroke(Theme.red.opacity(0.5), lineWidth: 1))
+            .foregroundStyle(Theme.red)
+        }
+        .buttonStyle(.plain)
+        .help("Stop (⌘.)")
+      } else {
+        Button { submit() } label: {
+          Image(systemName: "arrow.up")
+            .font(.system(size: 11.5, weight: .bold))
+            .frame(width: 26, height: 26)
+            .background(trimmed.isEmpty ? Theme.raised : Theme.accent, in: Circle())
+            .foregroundStyle(trimmed.isEmpty ? Theme.textFaint : Theme.onAccent)
+        }
+        .buttonStyle(.plain)
+        .disabled(trimmed.isEmpty)
+        .help("Send (⏎)")
+      }
+    }
+  }
+
+  private var slashPopup: some View {
+    let matches = Array(slashMatches.prefix(8))
+    return VStack(alignment: .leading, spacing: 1) {
+      HStack {
+        Text("COMMANDS").font(Theme.mono(9.5, .semibold)).foregroundStyle(Theme.textMuted)
+        Spacer()
+        KeyHint("⇥")
+      }
+      .padding(.horizontal, 10).padding(.top, 5).padding(.bottom, 3)
+
+      ForEach(Array(matches.enumerated()), id: \.element.id) { i, c in
+        HStack(spacing: 8) {
+          Text("/" + c.name.trimmingPrefix("/"))
+            .font(Theme.mono(12, .medium))
+            .foregroundStyle(i == popupIndex ? Theme.accent : Theme.text)
+          if let d = c.detail {
+            Text(d).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
+          }
+          Spacer()
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(
+          i == popupIndex ? Theme.selected : .clear,
+          in: RoundedRectangle(cornerRadius: Theme.corner(5))
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { completeSlash(c) }
+      }
+    }
+    .padding(4)
+    .themedSurface(.popover, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.borderStrong, lineWidth: 1))
+    .shadow(color: Theme.floatShadow(0.35), radius: 12, y: 4)
+    .padding(.bottom, 6)
+  }
+
+  private var mentionPopup: some View {
+    let matches = fileMatches
+    return VStack(alignment: .leading, spacing: 1) {
+      HStack {
+        Text("FILES").font(Theme.mono(9.5, .semibold)).foregroundStyle(Theme.textMuted)
+        Spacer()
+        KeyHint("⇥")
+      }
+      .padding(.horizontal, 10).padding(.top, 5).padding(.bottom, 3)
+
+      ForEach(Array(matches.enumerated()), id: \.element) { i, path in
+        let name = (path as NSString).lastPathComponent
+        let dir = (path as NSString).deletingLastPathComponent
+        HStack(spacing: 7) {
+          Image(systemName: FileIcon.symbol(for: path))
+            .font(.system(size: 11))
+            .foregroundStyle(FileIcon.color(for: path))
+            .frame(width: 14)
+          Text(name)
+            .font(Theme.ui(12, .medium))
+            .foregroundStyle(Theme.text)
+            .lineLimit(1)
+          if !dir.isEmpty {
+            Text(dir)
+              .font(Theme.mono(10.5))
+              .foregroundStyle(Theme.textMuted)
+              .lineLimit(1).truncationMode(.head)
+          }
+          Spacer()
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(
+          i == popupIndex ? Theme.selected : .clear,
+          in: RoundedRectangle(cornerRadius: Theme.corner(5))
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { completeMention(path) }
+      }
+    }
+    .padding(4)
+    .themedSurface(.popover, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.borderStrong, lineWidth: 1))
+    .shadow(color: Theme.floatShadow(0.35), radius: 12, y: 4)
+    .padding(.bottom, 6)
+  }
+
+  // MARK: Option pills
+
+  /// How much of the option bar is collapsed into the "more" menu.
+  private enum Density: Int, CaseIterable {
+    case full  // everything inline
+    case compact  // secondary settings in overflow
+    case minimal  // only model + mode inline; effort too moves to overflow
+    case iconMode  // mode shrinks to its icon
+    case tiny  // model inline; mode + the rest in overflow
+  }
+
+  private func isPrimary(_ s: SessionSetting) -> Bool { s.category == "thought_level" }
+
+  private func inlineSettings(_ d: Density) -> [SessionSetting] {
+    switch d {
+    case .full: return session.settings
+    case .compact: return session.settings.filter(isPrimary)
+    case .minimal, .iconMode, .tiny: return []
+    }
+  }
+
+  private func overflowSettings(_ d: Density) -> [SessionSetting] {
+    switch d {
+    case .full: return []
+    case .compact: return session.settings.filter { !isPrimary($0) }
+    case .minimal, .iconMode, .tiny: return session.settings
+    }
+  }
+
+  private var controlsRow: some View {
+    ViewThatFits(in: .horizontal) {
+      ForEach(Density.allCases, id: \.rawValue) { d in controls(d) }
+    }
+  }
+
+  private func controls(_ d: Density) -> some View {
+    HStack(spacing: 6) {
+      if !session.models.isEmpty {
+        pill("Model", "cpu", session.models, session.currentModel, header: "Model") {
+          session.setModel($0)
+        }
+      }
+      if !session.modes.isEmpty && d != .tiny {
+        modePill(iconOnly: d == .iconMode)
+      }
+      ForEach(inlineSettings(d)) { s in settingControl(s) }
+      let extra = overflowSettings(d)
+      let modeInOverflow = d == .tiny && !session.modes.isEmpty
+      if !extra.isEmpty || modeInOverflow {
+        overflowMenu(extra, includeMode: modeInOverflow)
+      }
+      if session.status == .starting {
+        HStack(spacing: 5) {
+          ProgressView().controlSize(.mini).scaleEffect(0.65)
+          if d == .full {
+            Text("Connecting…").font(Theme.mono(10.5)).foregroundStyle(Theme.textMuted)
+          }
+        }
+        .padding(.leading, 4)
+      }
+      Spacer(minLength: 0)
+      if let pct = session.contextPercent {
+        ContextRing(percent: pct, used: session.contextUsed, size: session.contextSize)
+      }
+      actionButtons
+    }
+  }
+
+  private func modePill(iconOnly: Bool) -> some View {
+    pill(
+      "Mode", Self.modeIcon(session.currentMode ?? ""), session.modes, session.currentMode,
+      header: "Mode", choiceIcon: { Self.modeIcon($0.id) }, iconOnly: iconOnly
+    ) { session.setMode($0) }
+  }
+
+  @ViewBuilder
+  private func settingControl(_ s: SessionSetting) -> some View {
+    if s.isToggle {
+      toggleChip(s)
+    } else {
+      pill(
+        Self.settingLabel(s), Self.categoryIcon(s), s.choices, s.current,
+        prefix: Self.settingPrefix(s), header: s.name, detail: s.detail
+      ) { session.setSetting(s.id, value: $0) }
+    }
+  }
+
+  private func toggleChip(_ s: SessionSetting) -> some View {
+    let on = s.isOn
+    return Button {
+      if let c = on ? s.offChoice : s.onChoice { session.setSetting(s.id, value: c.id) }
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: Self.categoryIcon(s))
+          .font(.system(size: 9.5))
+        Text(s.name).font(Theme.ui(11.5, .medium)).lineLimit(1)
+      }
+      .foregroundStyle(on ? Theme.accent : Theme.textMuted)
+      .padding(.horizontal, 8).padding(.vertical, 3.5)
+      .background(on ? Theme.accent.opacity(0.16) : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+      .overlay(
+        RoundedRectangle(cornerRadius: Theme.radius)
+          .stroke(on ? Theme.accent.opacity(0.55) : Theme.border, lineWidth: 1))
+      .fixedSize()
+    }
+    .buttonStyle(.plain)
+    .help((s.detail.map { $0 + "\n" } ?? "") + "\(s.name): \(on ? "on" : "off") (click to turn \(on ? "off" : "on"))")
+  }
+
+  private func overflowMenu(_ items: [SessionSetting], includeMode: Bool) -> some View {
+    Menu {
+      if includeMode {
+        Menu {
+          choiceButtons(session.modes, session.currentMode, icon: { Self.modeIcon($0.id) }) {
+            session.setMode($0)
+          }
+        } label: {
+          Label("Mode: " + (session.modes.first { $0.id == session.currentMode }?.name ?? "—"),
+            systemImage: Self.modeIcon(session.currentMode ?? ""))
+        }
+      }
+      ForEach(items) { s in
+        if s.isToggle {
+          Button {
+            if let c = s.isOn ? s.offChoice : s.onChoice { session.setSetting(s.id, value: c.id) }
+          } label: {
+            Label(s.name, systemImage: s.isOn ? "checkmark.circle.fill" : "circle")
+          }
+          .help(s.detail ?? "")
+        } else {
+          Menu {
+            choiceButtons(s.choices, s.current) { session.setSetting(s.id, value: $0) }
+          } label: {
+            Label(
+              "\(Self.settingPrefix(s) ?? s.name): \(s.choices.first { $0.id == s.current }?.name ?? "—")",
+              systemImage: Self.categoryIcon(s))
+          }
+        }
+      }
+    } label: {
+      Image(systemName: "ellipsis")
+        .font(.system(size: 10, weight: .bold))
+        .foregroundStyle(Theme.textMuted)
+    }
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .padding(.horizontal, 8).padding(.vertical, 3.5)
+    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .help("More settings")
+  }
+
+  @ViewBuilder
+  private func choiceButtons(
+    _ choices: [SessionChoice], _ current: String?, icon: ((SessionChoice) -> String)? = nil,
+    _ set: @escaping (String) -> Void
+  ) -> some View {
+    ForEach(choices) { c in
+      Button {
+        set(c.id)
+      } label: {
+        let sel = c.id == current
+        let sym = sel ? "checkmark" : (icon?(c) ?? "")
+        if let d = c.detail, !d.isEmpty {
+          if sym.isEmpty {
+            Text(c.name)
+            Text(d)
+          } else {
+            Label {
+              Text(c.name)
+              Text(d)
+            } icon: {
+              Image(systemName: sym)
+            }
+          }
+        } else if sym.isEmpty {
+          Text(c.name)
+        } else {
+          Label(c.name, systemImage: sym)
+        }
+      }
+      .help(c.detail ?? "")
+    }
+  }
+
+  private func pill(
+    _ title: String, _ icon: String, _ choices: [SessionChoice], _ current: String?,
+    prefix: String? = nil, header: String? = nil, detail: String? = nil,
+    choiceIcon: ((SessionChoice) -> String)? = nil, iconOnly: Bool = false,
+    _ set: @escaping (String) -> Void
+  ) -> some View {
+    let value = choices.first { $0.id == current }?.name ?? title
+    return Menu {
+      Section(header ?? title) {
+        choiceButtons(choices, current, icon: choiceIcon, set)
+      }
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: icon)
+          .font(.system(size: 9.5))
+          .foregroundStyle(Theme.textMuted)
+        if !iconOnly {
+          Text(prefix.map { "\($0): \(value)" } ?? value)
+            .font(Theme.ui(11.5, .medium))
+            .foregroundStyle(Theme.textDim)
+            .lineLimit(1)
+        }
+      }
+    }
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.visible)
+    .fixedSize()
+    .padding(.horizontal, 8).padding(.vertical, 3.5)
+    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(header ?? title): \(value)" : (header ?? title)))
+  }
+
+  /// "Effort" for thought-level options, else nil (the value alone is clear, e.g. model).
+  static func settingPrefix(_ s: SessionSetting) -> String? {
+    if s.category == "thought_level" {
+      let n = s.name.lowercased()
+      return n.contains("effort") ? "Effort" : (n.contains("thought") ? "Thinking" : s.name)
+    }
+    return s.name
+  }
+
+  static func settingLabel(_ s: SessionSetting) -> String { s.name }
+
+  static func categoryIcon(_ s: SessionSetting) -> String {
+    let key = ((s.category ?? "") + " " + s.id + " " + s.name).lowercased()
+    if key.contains("thought") || key.contains("effort") || key.contains("reasoning") {
+      return "brain"
+    }
+    if key.contains("speed") || key.contains("fast") { return "bolt.fill" }
+    if key.contains("model_config") || key.contains("ultra") { return "sparkles" }
+    if key.contains("agent") { return "person.2" }
+    if key.contains("plan") || key.contains("collab") { return "list.bullet.clipboard" }
+    return "slider.horizontal.3"
+  }
+
+  static func modeIcon(_ id: String) -> String {
+    let k = id.lowercased()
+    if k.contains("plan") { return "list.bullet.clipboard" }
+    if k.contains("bypass") || k.contains("yolo") || k.contains("full") || k.contains("dangerous") {
+      return "exclamationmark.shield"
+    }
+    if k.contains("accept") || k.contains("edit") { return "pencil.line" }
+    if k.contains("auto") { return "wand.and.stars" }
+    if k.contains("dont") || k.contains("deny") { return "hand.raised" }
+    if k.contains("default") || k.contains("ask") || k.contains("manual") || k.contains("read") {
+      return "hand.point.up.left"
+    }
+    return "slider.horizontal.3"
+  }
+
+  // MARK: Behaviour
+
+  private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+    let slashes = slashMatches
+    let files = fileMatches
+    switch press.key {
+    case .return:
+      if press.modifiers.contains(.shift) { return .ignored }
+      if !slashes.isEmpty {
+        completeSlash(slashes[min(popupIndex, slashes.count - 1)])
+        return .handled
+      }
+      if !files.isEmpty {
+        completeMention(files[min(popupIndex, files.count - 1)])
+        return .handled
+      }
+      if let p = session.permission, trimmed.isEmpty {
+        if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) {
+          session.respond(promptID: p.id, optionID: o.id)
+        }
+        return .handled
+      }
+      submit()
+      return .handled
+    case .tab:
+      if !slashes.isEmpty {
+        completeSlash(slashes[min(popupIndex, slashes.count - 1)])
+        return .handled
+      }
+      if !files.isEmpty {
+        completeMention(files[min(popupIndex, files.count - 1)])
+        return .handled
+      }
+      return .ignored
+    case .escape:
+      if !slashes.isEmpty {
+        text = ""
+        return .handled
+      }
+      if !files.isEmpty, let mq = mentionQuery {
+        text.removeSubrange(mq.range)
+        return .handled
+      }
+      if trimmed.isEmpty, let p = session.permission,
+        let o = p.options.first(where: { $0.kind.hasPrefix("reject") })
+      {
+        session.respond(promptID: p.id, optionID: o.id)
+        return .handled
+      }
+      return .ignored
+    case .upArrow:
+      if press.modifiers.contains(.command) {
+        stepHistory(older: true)
+        return .handled
+      }
+      if hasPopup {
+        popupIndex = max(0, popupIndex - 1)
+        return .handled
+      }
+      return .ignored
+    case .downArrow:
+      if press.modifiers.contains(.command) {
+        stepHistory(older: false)
+        return .handled
+      }
+      if hasPopup {
+        popupIndex = min(max(0, popupCount - 1), popupIndex + 1)
+        return .handled
+      }
+      return .ignored
+    default:
+      return .ignored
+    }
+  }
+
+  private func stepHistory(older: Bool) {
+    let prompts = session.items.filter { $0.kind == .user }.map(\.text)
+    guard !prompts.isEmpty else { return }
+    if older {
+      let next = historyCursor.map { max(0, $0 - 1) } ?? (prompts.count - 1)
+      historyCursor = next
+      text = prompts[next]
+    } else if let cur = historyCursor {
+      if cur + 1 < prompts.count {
+        historyCursor = cur + 1
+        text = prompts[cur + 1]
+      } else {
+        historyCursor = nil
+        text = ""
+      }
+    }
+  }
+
+  private func completeSlash(_ c: SessionChoice) {
+    text = "/" + c.name.trimmingPrefix("/") + " "
+  }
+
+  private func completeMention(_ path: String) {
+    guard let mq = mentionQuery else { return }
+    text.replaceSubrange(mq.range, with: "@\(path) ")
+  }
+
+  private func submit() {
+    guard !trimmed.isEmpty else { return }
+    let t = text
+    text = ""
+    historyCursor = nil
+    session.send(t)
+  }
+}
+
+extension String {
+  fileprivate func trimmingPrefix(_ p: String) -> String {
+    hasPrefix(p) ? String(dropFirst(p.count)) : self
+  }
+}
+
+struct ContextRing: View {
+  let percent: Double
+  var used: Int? = nil
+  var size: Int? = nil
+
+  private var ringColor: Color {
+    if percent >= 90 { return Theme.red }
+    if percent >= 75 { return Theme.amber }
+    return Theme.accent
+  }
+
+  private var helpText: String {
+    if let used, let size {
+      return "Context: \(Self.formatTokens(used)) / \(Self.formatTokens(size)) tokens (\(Int(percent))%)"
+    }
+    return "Context \(Int(percent))% used"
+  }
+
+  var body: some View {
+    HStack(spacing: 5) {
+      ZStack {
+        Circle().stroke(Theme.borderStrong, lineWidth: 2.2)
+        Circle().trim(from: 0, to: min(max(percent / 100, 0), 1))
+          .stroke(ringColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+          .rotationEffect(.degrees(-90))
+      }
+      .frame(width: 13, height: 13)
+      Text("\(Int(percent))%")
+        .font(Theme.mono(10.5))
+        .foregroundStyle(percent >= 75 ? ringColor : Theme.textMuted)
+    }
+    .padding(.horizontal, 6).padding(.vertical, 3)
+    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .help(helpText)
+  }
+
+  private static func formatTokens(_ n: Int) -> String {
+    if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
+    if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
+    return "\(n)"
+  }
+}

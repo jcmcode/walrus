@@ -1,0 +1,266 @@
+import Foundation
+import WalrusCore
+
+// Drives an ACP agent headlessly through ThreadSession:
+//   swift run acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id]
+//                       [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs]
+//                       [--attach path]...
+// Prints each session/update compactly, then the final transcript. Permission
+// requests are auto-answered (allow_once with --allow, otherwise reject).
+
+func arg(_ v: String?) -> String {
+  guard let v else { usage() }
+  return v
+}
+
+func usage() -> Never {
+  FileHandle.standardError.write(
+    Data(
+      """
+      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]...
+
+      """.utf8))
+  exit(2)
+}
+
+var positional: [String] = []
+var cwd = FileManager.default.currentDirectoryPath
+var allow = false
+var trace = false
+var resume: String?
+var model: String?
+var mode: String?
+var timeout: Double = 300
+var cancelAfter: Double?
+var attachPaths: [String] = []
+var enableSubagents = false
+var args = CommandLine.arguments.dropFirst().makeIterator()
+while let a = args.next() {
+  switch a {
+  case "--cwd": cwd = arg(args.next())
+  case "--allow": allow = true
+  case "--trace": trace = true
+  case "--session": resume = arg(args.next())
+  case "--model": model = arg(args.next())
+  case "--mode": mode = arg(args.next())
+  case "--timeout": timeout = Double(arg(args.next())) ?? 300
+  case "--cancel-after": cancelAfter = Double(arg(args.next()))
+  case "--attach": attachPaths.append(arg(args.next()))
+  case "--subagents": enableSubagents = true
+  case "-h", "--help": usage()
+  default: positional.append(a)
+  }
+}
+guard positional.count == 2 else { usage() }
+let agentID = positional[0]
+let prompt = positional[1]
+cwd = Paths.expand(cwd)
+if !cwd.hasPrefix("/") { cwd = FileManager.default.currentDirectoryPath + "/" + cwd }
+
+let config = WalrusConfig.load()
+guard let spec = config.agent(agentID) ?? AgentSpec.defaults.first(where: { $0.id == agentID })
+else {
+  print("unknown agent \(agentID); known: \(config.agents.map(\.id).joined(separator: ", "))")
+  exit(2)
+}
+
+func short(_ s: String, _ n: Int = 100) -> String {
+  let one = s.replacingOccurrences(of: "\n", with: "⏎")
+  return one.count > n ? String(one.prefix(n)) + "…" : one
+}
+
+func describe(_ u: JSON) -> String {
+  let kind = u["sessionUpdate"]?.string ?? "?"
+  switch kind {
+  case "agent_message_chunk", "agent_thought_chunk", "user_message_chunk":
+    return "\(kind): \(short(TranscriptReducer.text(of: u["content"])))"
+  case "tool_call", "tool_call_update":
+    var parts = [kind, u["toolCallId"]?.string ?? ""]
+    if let s = u["status"]?.string { parts.append("[\(s)]") }
+    if let k = u["kind"]?.string { parts.append(k) }
+    if let t = u["title"]?.string { parts.append(short(t, 60)) }
+    if let d = u["_meta"]?["terminal_output_delta"]?["data"]?.string {
+      parts.append("out: \(short(d, 60))")
+    }
+    return parts.joined(separator: " ")
+  case "available_commands_update":
+    return "\(kind): \(u["availableCommands"]?.array?.count ?? 0) commands"
+  case "config_option_update":
+    return "\(kind): \(u["configOptions"]?.array?.count ?? 0) options"
+  case "usage_update":
+    var s = "\(kind): \(u["used"]?.int ?? 0)/\(u["size"]?.int ?? 0)"
+    if u["_meta"]?["_claude/rateLimit"] != nil { s += " +rateLimit" }
+    return s
+  default:
+    return "\(kind): \(short(u.compact, 120))"
+  }
+}
+
+func dump(_ items: [ChatItem]) {
+  print("\n=== transcript (\(items.count) items) ===")
+  for it in items {
+    switch it.kind {
+    case .tool:
+      let t = it.tool!
+      print("[tool] \(t.title) (\(t.kind ?? "-"), \(t.status))")
+      for c in t.content {
+        switch c {
+        case .text(let s): print("    text: \(short(s))")
+        case .diff(let p, let o, let n):
+          print("    diff: \(p) old=\(o.map { "\($0.count)b" } ?? "nil") new=\(short(n, 60))")
+        case .terminal(let id): print("    terminal: \(id)")
+        }
+      }
+      if let o = t.rawOutput { print("    output: \(short(o))") }
+    case .plan:
+      print("[plan] " + (it.plan ?? []).map { "\($0.status): \($0.content)" }.joined(separator: "; "))
+    default:
+      print("[\(it.kind.rawValue)] \(it.text)")
+    }
+  }
+}
+
+@MainActor
+final class SmokeSubagentHost: SubagentHost {
+  var config: WalrusConfig
+  var threads: [ThreadInfo] = []
+  var sessions: [UUID: ThreadSession] = [:]
+  let coordinator: SubagentCoordinator
+
+  init(config: WalrusConfig, coordinator: SubagentCoordinator) {
+    self.config = config
+    self.coordinator = coordinator
+    coordinator.host = self
+  }
+
+  func threadInfo(for id: UUID) -> ThreadInfo? { threads.first { $0.id == id } }
+  func childThreads(of parentID: UUID) -> [ThreadInfo] {
+    threads.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }
+  }
+  func createSubagentThread(
+    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
+    branch: String?, isWorktree: Bool, model: String?, mode: String?
+  ) -> ThreadInfo {
+    var t = ThreadInfo(
+      projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
+      branch: branch, isWorktree: isWorktree,
+      parentThreadID: parent.id, subagentDepth: (parent.subagentDepth ?? 0) + 1, subagentRole: role)
+    t.model = model
+    t.mode = mode
+    threads.append(t)
+    print("  [subagent spawned] \(agent) id=\(t.id.uuidString.lowercased().prefix(8)) role=\(role ?? title)")
+    return t
+  }
+  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
+    if let s = sessions[thread.id] { return s }
+    let sSpec = config.agent(thread.agent) ?? AgentSpec.defaults.first { $0.id == thread.agent }!
+    let s = ThreadSession(thread: thread, spec: sSpec)
+    s.mcpServersProvider = { [weak self] in
+      guard let self else { return [] }
+      return self.coordinator.mcpServers(for: self.threadInfo(for: thread.id) ?? thread)
+    }
+    s.preferAutoMode = true
+    s.autoApprovePermissions = true
+    s.onTurnEnd = { [weak self] info, reason in
+      print("  [subagent finished] \(info.agent) id=\(info.id.uuidString.lowercased().prefix(8)) reason=\(reason ?? "-")")
+      self?.coordinator.noteTurnFinished(info.id, stopReason: reason)
+    }
+    s.onError = { [weak self] info, msg in
+      print("  [subagent error] \(info.agent) id=\(info.id.uuidString.lowercased().prefix(8)) err=\(msg)")
+      self?.coordinator.noteTurnError(info.id, message: msg)
+    }
+    sessions[thread.id] = s
+    return s
+  }
+  func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
+  func shutdownAll() {
+    for s in sessions.values { s.terminateNow(grace: 0.5) }
+    coordinator.bridge.stop()
+  }
+}
+
+MainActor.assumeIsolated {
+  var thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: cwd)
+  thread.acpSessionID = resume
+  thread.model = model
+  thread.mode = mode
+  let session = ThreadSession(thread: thread, spec: spec)
+  var smokeHost: SmokeSubagentHost?
+  if enableSubagents {
+    let coord = SubagentCoordinator()
+    let host = SmokeSubagentHost(config: config, coordinator: coord)
+    host.threads.append(thread)
+    host.sessions[thread.id] = session
+    do {
+      try coord.bridge.start()
+      session.mcpServersProvider = { coord.mcpServers(for: thread) }
+      session.autoApproveWalrusTools = true
+      smokeHost = host
+    } catch {
+      print("!!! failed to start subagent bridge: \(error)")
+      exit(1)
+    }
+  }
+  if trace {
+    session.onTrace = { fromAgent, line in
+      FileHandle.standardError.write(Data("\(fromAgent ? "<-" : "->") \(short(line, 400))\n".utf8))
+    }
+  }
+  session.onUpdate = { u in print("· " + describe(u)) }
+  session.onThreadChange = { t in
+    print("~ thread: title=\(t.title.debugDescription) session=\(t.acpSessionID ?? "-") model=\(t.model ?? "-") mode=\(t.mode ?? "-")")
+  }
+  session.onNeedsInput = { _ in
+    guard let p = session.permission else { return }
+    let pick =
+      p.options.first { $0.kind == (allow ? "allow_once" : "reject_once") }
+      ?? p.options.first { $0.kind.hasPrefix(allow ? "allow" : "reject") }
+    print("? permission: \(p.tool?.title ?? "?") options=\(p.options.map { "\($0.id)(\($0.kind))" }) -> \(pick?.id ?? "none")")
+    DispatchQueue.main.async {
+      // Answer exactly the prompt we looked at (a later one may be visible by now).
+      if let pick { session.respond(promptID: p.id, optionID: pick.id) } else { session.cancel() }
+    }
+  }
+  session.onTurnEnd = { _, reason in
+    print("\n--- turn ended: \(reason ?? "-")")
+    print("modes: \(session.modes.map(\.id)) current=\(session.currentMode ?? "-")")
+    print("models: \(session.models.count) current=\(session.currentModel ?? "-")")
+    print("settings: \(session.settings.map { "\($0.id)=\($0.current ?? "-")" })")
+    print("commands: \(session.commands.count)  context: \(session.contextUsed ?? 0)/\(session.contextSize ?? 0)")
+    if let live = UsageHub.shared.live[spec.id] {
+      print("usage: \(live.gauges.map { "\($0.label) \(Int($0.percent))%" })")
+    }
+    dump(session.items)
+    print("session id: \(session.thread.acpSessionID ?? "-")  agent: \(session.agentVersion ?? "-")")
+    smokeHost?.shutdownAll()
+    session.shutdown()
+    exit(reason == "end_turn" ? 0 : 3)
+  }
+  session.onError = { _, msg in
+    print("\n!!! error: \(msg)")
+    dump(session.items)
+    smokeHost?.shutdownAll()
+    session.shutdown()
+    exit(1)
+  }
+  DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+    print("\n!!! timeout after \(Int(timeout))s (status \(session.status))")
+    dump(session.items)
+    smokeHost?.shutdownAll()
+    session.shutdown()
+    exit(4)
+  }
+  if let cancelAfter {
+    DispatchQueue.main.asyncAfter(deadline: .now() + cancelAfter) {
+      print("! cancelling (status \(session.status))")
+      session.cancel()
+    }
+  }
+  print("> \(spec.id) in \(cwd): \(prompt)")
+  let attachments = attachPaths.map { p -> Attachment in
+    let abs = p.hasPrefix("/") ? p : FileManager.default.currentDirectoryPath + "/" + p
+    return PromptBuilder.attachment(path: abs, name: (abs as NSString).lastPathComponent)
+  }
+  session.send(prompt, attachments: attachments)
+}
+dispatchMain()

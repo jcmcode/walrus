@@ -1,0 +1,871 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// File tree + syntax-highlighted code viewer / quick editor for a thread's working directory.
+struct FilesPanel: View {
+  let cwd: String
+  var threadID: UUID? = nil
+  private let isStaticPreview: Bool
+
+  @Environment(AppModel.self) private var model
+  @State private var files: [String]
+  @State private var tree: [FileTreeNode]
+  @State private var loading: Bool
+  @State private var query = ""
+  @State private var expandedDirs: Set<String>
+  @State private var selectedPath: String?
+  @State private var content: String
+  @State private var originalContent: String
+  @State private var isEditing = false
+  @State private var loadError: String?
+  @State private var saveError: String?
+  @State private var fileBytes: Int = 0
+  @State private var saveToast = false
+  @State private var showTree = true
+  @State private var viewMode: ViewerMode = .preview
+  @State private var watcher: FileWatcher?
+
+  enum ViewerMode: String, CaseIterable {
+    case preview = "Preview"
+    case source = "Source"
+  }
+  /// Pending navigation/exit action waiting on unsaved-changes confirmation.
+  @State private var pendingUnsavedAction: UnsavedAction?
+
+  private enum UnsavedAction {
+    case finishEditing
+    case switchFile(String)
+  }
+
+  private var isDirty: Bool { content != originalContent }
+
+  init(
+    cwd: String, threadID: UUID? = nil,
+    previewFiles: [String]? = nil, previewSelected: String? = nil, previewContent: String? = nil,
+    previewSource: Bool = false
+  ) {
+    self.cwd = cwd
+    self.threadID = threadID
+    self.isStaticPreview = previewFiles != nil
+    let initialFiles = previewFiles ?? []
+    _files = State(initialValue: initialFiles)
+    _tree = State(initialValue: FileTreeNode.build(from: initialFiles))
+    _loading = State(initialValue: previewFiles == nil)
+    _selectedPath = State(initialValue: previewSelected)
+    _viewMode = State(initialValue: previewSource ? .source : .preview)
+    _content = State(initialValue: previewContent ?? "")
+    _originalContent = State(initialValue: previewContent ?? "")
+    var dirs: Set<String> = []
+    if let sel = previewSelected {
+      var cur = ""
+      for part in sel.split(separator: "/").dropLast() {
+        cur = cur.isEmpty ? String(part) : cur + "/" + part
+        dirs.insert(cur)
+      }
+    }
+    _expandedDirs = State(initialValue: dirs)
+  }
+
+  private var filteredPaths: [String] {
+    let q = query.trimmingCharacters(in: .whitespaces)
+    guard !q.isEmpty else { return [] }
+    return files.compactMap { p -> (String, Int)? in
+      FileIndex.score(q, p).map { (p, $0) }
+    }
+    .sorted { $0.1 > $1.1 }
+    .prefix(80)
+    .map(\.0)
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      headerBar
+      Hairline()
+      if loading && files.isEmpty {
+        ProgressView().controlSize(.small)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if files.isEmpty {
+        emptyPlaceholder("No files found", symbol: "folder")
+      } else {
+        if showTree {
+          treeSection
+            .frame(maxHeight: selectedPath == nil ? .infinity : 210)
+          if selectedPath != nil { Hairline() }
+        }
+        if let path = selectedPath {
+          fileViewer(path: path)
+        } else {
+          emptyPlaceholder("Select a file to preview or edit", symbol: "doc.text.magnifyingglass")
+        }
+      }
+    }
+    .background(Theme.sidebar)
+    .task(id: cwd) {
+      guard !isStaticPreview else { return }
+      await reloadFiles()
+      applyPendingOpen()
+    }
+    .onChange(of: model.openFileRequest) { _, _ in
+      applyPendingOpen()
+    }
+    .onDisappear {
+      watcher?.cancel()
+      watcher = nil
+    }
+    .confirmationDialog(
+      "Unsaved changes in \((selectedPath ?? "file") as NSString).lastPathComponent",
+      isPresented: Binding(
+        get: { pendingUnsavedAction != nil },
+        set: { if !$0 { pendingUnsavedAction = nil } }
+      ),
+      titleVisibility: .visible
+    ) {
+      Button("Save & Continue") {
+        if let path = selectedPath, saveFile(path) {
+          performPendingUnsavedAction()
+        } else {
+          pendingUnsavedAction = nil
+        }
+      }
+      Button("Discard Changes", role: .destructive) {
+        content = originalContent
+        performPendingUnsavedAction()
+      }
+      Button("Cancel", role: .cancel) { pendingUnsavedAction = nil }
+    } message: {
+      Text("Your edits haven't been written to disk yet.")
+    }
+  }
+
+  // MARK: - Header
+
+  private var headerBar: some View {
+    HStack(spacing: 6) {
+      HStack(spacing: 5) {
+        Image(systemName: "magnifyingglass")
+          .font(.system(size: 10.5))
+          .foregroundStyle(Theme.textMuted)
+        TextField("Filter files…", text: $query)
+          .textFieldStyle(.plain)
+          .font(Theme.ui(12))
+          .foregroundStyle(Theme.text)
+        if !query.isEmpty {
+          Button { query = "" } label: {
+            Image(systemName: "xmark.circle.fill")
+              .font(.system(size: 11))
+              .foregroundStyle(Theme.textMuted)
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(.horizontal, 7).padding(.vertical, 4)
+      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+
+      if selectedPath != nil {
+        Button {
+          withAnimation(.easeOut(duration: 0.14)) { showTree.toggle() }
+        } label: {
+          Image(systemName: showTree ? "rectangle.topthird.inset.filled" : "sidebar.squares.leading")
+            .font(.system(size: 11.5))
+            .foregroundStyle(showTree ? Theme.accent : Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help(showTree ? "Maximize editor" : "Show file tree")
+      }
+
+      Button {
+        Task { await reloadFiles() }
+      } label: {
+        Image(systemName: "arrow.clockwise")
+          .font(.system(size: 11))
+          .foregroundStyle(Theme.textMuted)
+      }
+      .buttonStyle(.plain)
+      .help("Refresh file list")
+    }
+    .padding(.horizontal, 10).padding(.vertical, 7)
+  }
+
+  // MARK: - Tree / Search List
+
+  private var treeSection: some View {
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 1) {
+        if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+          let matches = filteredPaths
+          if matches.isEmpty {
+            Text("No matching files")
+              .font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
+              .padding(.horizontal, 12).padding(.vertical, 14)
+          } else {
+            ForEach(matches, id: \.self) { path in
+              flatFileRow(path)
+            }
+          }
+        } else {
+          ForEach(tree) { node in
+            treeRows(node, depth: 0)
+          }
+        }
+      }
+      .padding(.vertical, 4)
+    }
+  }
+
+  private func treeRows(_ node: FileTreeNode, depth: Int) -> AnyView {
+    AnyView(
+      Group {
+        if node.isDir {
+          let open = expandedDirs.contains(node.path)
+          Button {
+            withAnimation(.easeOut(duration: 0.1)) {
+              if open { expandedDirs.remove(node.path) } else { expandedDirs.insert(node.path) }
+            }
+          } label: {
+            HStack(spacing: 5) {
+              Image(systemName: "chevron.right")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(Theme.textMuted)
+                .rotationEffect(.degrees(open ? 90 : 0))
+                .frame(width: 10)
+              Image(systemName: open ? "folder.fill" : "folder")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.blue.opacity(0.85))
+              Text(node.name)
+                .font(Theme.ui(12))
+                .foregroundStyle(Theme.textDim)
+                .lineLimit(1)
+              Spacer(minLength: 4)
+              Text("\(node.fileCount)")
+                .font(Theme.mono(10))
+                .foregroundStyle(Theme.textFaint)
+            }
+            .padding(.leading, CGFloat(depth) * 14 + 8)
+            .padding(.trailing, 10)
+            .frame(height: 22)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+
+          if open {
+            ForEach(node.children) { child in
+              treeRows(child, depth: depth + 1)
+            }
+          }
+        } else {
+          FileTreeLeafRow(
+            name: node.name, path: node.path, depth: depth,
+            selected: selectedPath == node.path,
+            onSelect: { requestSelectFile(node.path) },
+            onMention: threadID != nil ? { mention(node.path) } : nil,
+            onReveal: { reveal(node.path) },
+            onOpenExternal: { openExternal(node.path) }
+          )
+        }
+      }
+    )
+  }
+
+  private func flatFileRow(_ path: String) -> some View {
+    let name = (path as NSString).lastPathComponent
+    let dir = (path as NSString).deletingLastPathComponent
+    return HStack(spacing: 6) {
+      Image(systemName: FileIcon.symbol(for: path))
+        .font(.system(size: 11))
+        .foregroundStyle(FileIcon.color(for: path))
+        .frame(width: 14)
+      Text(name).font(Theme.ui(12)).foregroundStyle(Theme.text).lineLimit(1)
+      if !dir.isEmpty {
+        Text(dir).font(Theme.mono(10.5)).foregroundStyle(Theme.textMuted)
+          .lineLimit(1).truncationMode(.head)
+      }
+      Spacer(minLength: 4)
+      if threadID != nil {
+        Button { mention(path) } label: {
+          Text("@").font(Theme.mono(11, .semibold)).foregroundStyle(Theme.accent)
+        }
+        .buttonStyle(.plain)
+        .help("Mention @\(path) in chat")
+      }
+    }
+    .padding(.horizontal, 10)
+    .frame(height: 24)
+    .background(selectedPath == path ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+    .padding(.horizontal, 4)
+    .contentShape(Rectangle())
+    .onTapGesture { requestSelectFile(path) }
+  }
+
+  // MARK: - Code Viewer / Editor
+
+  private func fileViewer(path: String) -> some View {
+    let lang = SyntaxHighlight.language(forPath: path)
+    return VStack(spacing: 0) {
+      HStack(spacing: 6) {
+        Image(systemName: FileIcon.symbol(for: path))
+          .font(.system(size: 11))
+          .foregroundStyle(FileIcon.color(for: path))
+        Text(path)
+          .font(Theme.mono(11))
+          .foregroundStyle(Theme.text)
+          .lineLimit(1).truncationMode(.head)
+        if isDirty {
+          Circle().fill(Theme.amber).frame(width: 6, height: 6)
+            .help("Unsaved changes")
+        }
+        Spacer(minLength: 4)
+        if FileReference.isMarkdown(path), loadError == nil, !isEditing {
+          Picker("", selection: $viewMode) {
+            ForEach(ViewerMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+          }
+          .pickerStyle(.segmented)
+          .labelsHidden()
+          .controlSize(.small)
+          .frame(width: 128)
+        }
+        if saveToast {
+          Text("Saved").font(Theme.mono(10.5)).foregroundStyle(Theme.green)
+        }
+        if let tid = threadID {
+          Button {
+            model.insertIntoComposer("@\(path) ", thread: tid)
+          } label: {
+            HStack(spacing: 3) {
+              Text("@").font(Theme.mono(11, .bold))
+              Text("Mention").font(Theme.ui(11, .medium))
+            }
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 6).padding(.vertical, 2.5)
+            .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.radius))
+          }
+          .buttonStyle(.plain)
+          .help("Insert @\(path) into message composer")
+        }
+        if loadError == nil {
+          if isEditing {
+            Button("Save") { _ = saveFile(path) }
+              .font(Theme.ui(11, .medium))
+              .foregroundStyle(isDirty ? Theme.onAccent : Theme.textMuted)
+              .padding(.horizontal, 7).padding(.vertical, 2.5)
+              .background(isDirty ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+              .buttonStyle(.plain)
+              .disabled(!isDirty)
+              .keyboardShortcut("s", modifiers: .command)
+            Button("Done") {
+              if isDirty {
+                pendingUnsavedAction = .finishEditing
+              } else {
+                isEditing = false
+              }
+            }
+            .font(Theme.ui(11))
+            .foregroundStyle(Theme.textDim)
+            .buttonStyle(.plain)
+          } else {
+            Button {
+              saveError = nil
+              viewMode = .source
+              isEditing = true
+            } label: {
+              Image(systemName: "pencil")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.textDim)
+            }
+            .buttonStyle(.plain)
+            .help("Edit file")
+          }
+        }
+        Button { openExternal(path) } label: {
+          Image(systemName: "arrow.up.forward.square")
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help("Open in default editor")
+        Button { reveal(path) } label: {
+          Image(systemName: "folder")
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help("Reveal in Finder")
+        if !isStaticPreview {
+          Button {
+            withAnimation(.easeOut(duration: 0.18)) { model.inspectorWide.toggle() }
+          } label: {
+            Image(systemName: model.inspectorWide
+              ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+              .font(.system(size: 11))
+              .foregroundStyle(model.inspectorWide ? Theme.accent : Theme.textMuted)
+          }
+          .buttonStyle(.plain)
+          .help(model.inspectorWide ? "Narrow viewer" : "Widen viewer")
+        }
+      }
+      .padding(.horizontal, 10).padding(.vertical, 6)
+      .background(Theme.panel)
+
+      if let err = saveError {
+        Hairline()
+        HStack(spacing: 6) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 10.5))
+            .foregroundStyle(Theme.red)
+          Text(err)
+            .font(Theme.ui(11))
+            .foregroundStyle(Theme.red)
+            .lineLimit(2)
+          Spacer()
+          Button { saveError = nil } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 9.5))
+              .foregroundStyle(Theme.textMuted)
+          }
+          .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(Theme.red.opacity(0.08))
+      }
+
+      Hairline()
+
+      if let err = loadError {
+        VStack(spacing: 8) {
+          Image(systemName: "doc.zipper").font(.system(size: 22)).foregroundStyle(Theme.textMuted)
+          Text(err).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+          if fileBytes > 0 {
+            Text(ByteCountFormatter.string(fromByteCount: Int64(fileBytes), countStyle: .file))
+              .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
+          }
+          if safeFileURL(path) != nil {
+            Button("Open Externally") { openExternal(path) }
+              .font(Theme.ui(11.5))
+              .padding(.horizontal, 10).padding(.vertical, 4)
+              .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+              .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border))
+              .buttonStyle(.plain)
+          }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.bg)
+      } else if isEditing {
+        TextEditor(text: $content)
+          .font(Theme.mono(11.5))
+          .scrollContentBackground(.hidden)
+          .foregroundStyle(Theme.text)
+          .padding(8)
+          .background(Theme.bg)
+      } else if FileReference.isMarkdown(path), viewMode == .preview {
+        MarkdownDocumentView(
+          text: content,
+          directory: safeFileURL(path)?.deletingLastPathComponent().path ?? cwd,
+          open: { abs in
+            if let tid = threadID { model.openFile(abs, in: tid) }
+          }
+        )
+      } else {
+        CodePreviewView(code: content, language: lang)
+      }
+    }
+  }
+
+  private func emptyPlaceholder(_ text: String, symbol: String) -> some View {
+    VStack(spacing: 8) {
+      Image(systemName: symbol).font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
+      Text(text).font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(Theme.bg)
+  }
+
+  // MARK: - Path Safety
+
+  /// Resolve `rawPath` (relative to `cwd`, or absolute within `cwd`) and guarantee
+  /// it stays strictly inside `cwd` after normalizing `..` and symlinks.
+  private func safeFileURL(_ rawPath: String) -> URL? {
+    let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
+    let candidate: URL
+    if rawPath.hasPrefix("/") {
+      candidate = URL(fileURLWithPath: rawPath).standardizedFileURL.resolvingSymlinksInPath()
+    } else {
+      candidate = base.appendingPathComponent(rawPath).standardizedFileURL.resolvingSymlinksInPath()
+    }
+    let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
+    guard candidate.path.hasPrefix(prefix) else { return nil }
+    return candidate
+  }
+
+  /// Normalize an incoming path (relative or absolute inside `cwd`) to a clean relative path.
+  private func normalizedRelativePath(_ rawPath: String) -> String? {
+    guard let url = safeFileURL(rawPath) else { return nil }
+    let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
+    let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
+    guard url.path.hasPrefix(prefix) else { return nil }
+    return String(url.path.dropFirst(prefix.count))
+  }
+
+  // MARK: - Actions
+
+  private func reloadFiles() async {
+    loading = true
+    let dir = cwd
+    let (list, builtTree) = await Task.detached(priority: .userInitiated) {
+      let sorted = FileIndex.list(cwd: dir).sorted()
+      return (sorted, FileTreeNode.build(from: sorted))
+    }.value
+    files = list
+    tree = builtTree
+    model.fileIndex[dir] = list
+    loading = false
+    if expandedDirs.isEmpty {
+      let topDirs = Set(list.compactMap { p -> String? in
+        guard let slash = p.firstIndex(of: "/") else { return nil }
+        return String(p[..<slash])
+      })
+      if topDirs.count <= 6 { expandedDirs = topDirs }
+    }
+  }
+
+  private func applyPendingOpen() {
+    guard let req = model.openFileRequest, req.cwd == cwd else { return }
+    model.openFileRequest = nil
+    guard let rel = normalizedRelativePath(req.path) else {
+      selectedPath = req.path
+      loadError = "File is outside the working directory"
+      content = ""
+      originalContent = ""
+      return
+    }
+    expandAncestors(of: rel)
+    requestSelectFile(rel, force: true)
+    // A file the agent just created may not be in the index yet.
+    if !isStaticPreview, !files.contains(rel) {
+      Task { await reloadFiles() }
+    }
+  }
+
+  private func expandAncestors(of path: String) {
+    let parts = path.split(separator: "/").dropLast()
+    var cur = ""
+    for p in parts {
+      cur = cur.isEmpty ? String(p) : cur + "/" + p
+      expandedDirs.insert(cur)
+    }
+  }
+
+  private func requestSelectFile(_ relPath: String, force: Bool = false) {
+    if selectedPath == relPath {
+      if force, !isDirty { selectFile(relPath) }  // re-open: refresh from disk
+      return
+    }
+    if isDirty {
+      pendingUnsavedAction = .switchFile(relPath)
+      return
+    }
+    selectFile(relPath)
+  }
+
+  private func performPendingUnsavedAction() {
+    guard let action = pendingUnsavedAction else { return }
+    pendingUnsavedAction = nil
+    switch action {
+    case .finishEditing:
+      isEditing = false
+    case .switchFile(let nextPath):
+      selectFile(nextPath)
+    }
+  }
+
+  private func selectFile(_ relPath: String) {
+    selectedPath = relPath
+    isEditing = false
+    loadError = nil
+    saveError = nil
+    fileBytes = 0
+    guard let full = safeFileURL(relPath) else {
+      loadError = "Path escapes working directory"
+      content = ""
+      originalContent = ""
+      return
+    }
+    viewMode = FileReference.isMarkdown(relPath) ? .preview : .source
+    startWatching(relPath, full)
+    Task {
+      let result = await Task.detached(priority: .userInitiated) { Self.readTextFile(full) }.value
+      guard selectedPath == relPath else { return }
+      fileBytes = result.2
+      if let err = result.1 {
+        loadError = err
+        content = ""
+        originalContent = ""
+      } else {
+        content = result.0 ?? ""
+        originalContent = content
+      }
+    }
+  }
+
+  nonisolated private static func readTextFile(_ full: URL) -> (String?, String?, Int) {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: full.path),
+      let size = attrs[.size] as? Int
+    else { return (nil, "Could not read file", 0) }
+    if size > 512_000 { return (nil, "File is too large to preview inline", size) }
+    guard let data = try? Data(contentsOf: full) else { return (nil, "Unable to read file contents", size) }
+    if data.prefix(4096).contains(0) { return (nil, "Binary file", size) }
+    guard let text = String(data: data, encoding: .utf8) else { return (nil, "Non-UTF-8 file", size) }
+    return (text, nil, size)
+  }
+
+  // MARK: - Live reload
+
+  private func startWatching(_ relPath: String, _ full: URL) {
+    watcher?.cancel()
+    guard !isStaticPreview else { return }
+    watcher = FileWatcher(path: full.path) { [relPath] in
+      Task { @MainActor in reloadFromDisk(relPath, full) }
+    }
+  }
+
+  /// The file changed on disk (an agent wrote it): refresh unless the user has unsaved edits.
+  private func reloadFromDisk(_ relPath: String, _ full: URL) {
+    guard selectedPath == relPath, !isDirty else { return }
+    Task {
+      let r = await Task.detached(priority: .utility) { Self.readTextFile(full) }.value
+      guard selectedPath == relPath, !isDirty else { return }
+      fileBytes = r.2
+      if let err = r.1 {
+        loadError = err
+        content = ""
+        originalContent = ""
+      } else {
+        loadError = nil
+        if r.0 != content {
+          content = r.0 ?? ""
+          originalContent = content
+        }
+      }
+    }
+  }
+
+  @discardableResult
+  private func saveFile(_ relPath: String) -> Bool {
+    guard let full = safeFileURL(relPath) else {
+      saveError = "Cannot save outside working directory"
+      return false
+    }
+    do {
+      try content.write(to: full, atomically: true, encoding: .utf8)
+      originalContent = content
+      saveError = nil
+      saveToast = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { saveToast = false }
+      return true
+    } catch {
+      saveError = "Save failed: \(error.localizedDescription)"
+      return false
+    }
+  }
+
+  private func mention(_ relPath: String) {
+    if let tid = threadID {
+      model.insertIntoComposer("@\(relPath) ", thread: tid)
+    }
+  }
+
+  private func openExternal(_ relPath: String) {
+    guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
+    NSWorkspace.shared.open(u)
+  }
+
+  private func reveal(_ relPath: String) {
+    guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
+    NSWorkspace.shared.activateFileViewerSelecting([u])
+  }
+}
+
+// MARK: - Code preview with lazy, drift-free line numbers
+
+private struct CodePreviewView: View {
+  let code: String
+  let language: String
+
+  var body: some View {
+    let rawLines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    let gutterW = max(32, CGFloat(String(max(rawLines.count, 1)).count) * 8 + 14)
+    GeometryReader { geo in
+      ScrollView([.vertical, .horizontal]) {
+        LazyVStack(alignment: .leading, spacing: 0) {
+          ForEach(Array(rawLines.enumerated()), id: \.offset) { i, line in
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+              Text("\(i + 1)")
+                .font(Theme.mono(11))
+                .foregroundStyle(Theme.textFaint)
+                .padding(.trailing, 8)
+                .frame(width: gutterW, alignment: .trailing)
+                .background(Theme.sidebar.opacity(0.55))
+
+              Hairline(vertical: true)
+
+              Text(line.isEmpty ? AttributedString(" ") : SyntaxHighlight.highlight(line, language: language))
+                .font(Theme.mono(11.5))
+                .padding(.horizontal, 12)
+                .fixedSize(horizontal: true, vertical: false)
+              Spacer(minLength: 0)
+            }
+            .padding(.vertical, 1.5)
+          }
+        }
+        .padding(.vertical, 6)
+        .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
+        .textSelection(.enabled)
+      }
+    }
+    .background(Theme.bg)
+  }
+}
+
+// MARK: - Tree row & model
+
+private struct FileTreeLeafRow: View {
+  let name: String
+  let path: String
+  let depth: Int
+  let selected: Bool
+  let onSelect: () -> Void
+  let onMention: (() -> Void)?
+  let onReveal: () -> Void
+  let onOpenExternal: () -> Void
+  @State private var hover = false
+
+  var body: some View {
+    HStack(spacing: 5) {
+      Image(systemName: FileIcon.symbol(for: path))
+        .font(.system(size: 11))
+        .foregroundStyle(FileIcon.color(for: path))
+        .frame(width: 14)
+      Text(name)
+        .font(Theme.ui(12))
+        .foregroundStyle(selected ? Theme.text : Theme.textDim)
+        .lineLimit(1)
+      Spacer(minLength: 4)
+      if hover, let onMention {
+        Button(action: onMention) {
+          Text("@")
+            .font(Theme.mono(10.5, .semibold))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 4).padding(.vertical, 1)
+            .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+        }
+        .buttonStyle(.plain)
+        .help("Mention @\(path) in chat")
+      }
+    }
+    .padding(.leading, CGFloat(depth) * 14 + 20)
+    .padding(.trailing, 8)
+    .frame(height: 22)
+    .background(
+      selected ? Theme.selected : (hover ? Theme.raised.opacity(0.7) : .clear),
+      in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
+    )
+    .padding(.horizontal, 4)
+    .contentShape(Rectangle())
+    .onHover { hover = $0 }
+    .onTapGesture(perform: onSelect)
+    .contextMenu {
+      if let onMention {
+        Button("Mention @\(name) in Chat", action: onMention)
+        Divider()
+      }
+      Button("Copy Relative Path") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+      }
+      Button("Open in Default Editor", action: onOpenExternal)
+      Button("Reveal in Finder", action: onReveal)
+    }
+  }
+}
+
+struct FileTreeNode: Identifiable, Sendable {
+  let id: String
+  let name: String
+  let path: String
+  let isDir: Bool
+  var children: [FileTreeNode] = []
+  var fileCount: Int = 0
+
+  static func build(from paths: [String]) -> [FileTreeNode] {
+    final class Builder {
+      let name: String
+      let path: String
+      var isDir: Bool
+      var kids: [String: Builder] = [:]
+      init(name: String, path: String, isDir: Bool) {
+        self.name = name
+        self.path = path
+        self.isDir = isDir
+      }
+      func freeze() -> FileTreeNode {
+        let sorted = kids.values.map { $0.freeze() }.sorted {
+          if $0.isDir != $1.isDir { return $0.isDir }
+          return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        let count = isDir ? sorted.reduce(0) { $0 + ($1.isDir ? $1.fileCount : 1) } : 1
+        return FileTreeNode(
+          id: path, name: name, path: path, isDir: isDir, children: sorted, fileCount: count)
+      }
+    }
+
+    let root = Builder(name: "", path: "", isDir: true)
+    for raw in paths {
+      let parts = raw.split(separator: "/").map(String.init)
+      guard !parts.isEmpty else { continue }
+      var cur = root
+      var acc = ""
+      for (i, part) in parts.enumerated() {
+        acc = acc.isEmpty ? part : acc + "/" + part
+        let isLast = i == parts.count - 1
+        if let existing = cur.kids[part] {
+          cur = existing
+        } else {
+          let node = Builder(name: part, path: acc, isDir: !isLast)
+          cur.kids[part] = node
+          cur = node
+        }
+      }
+    }
+    return root.freeze().children
+  }
+}
+
+enum FileIcon {
+  static func symbol(for path: String) -> String {
+    let ext = (path as NSString).pathExtension.lowercased()
+    switch ext {
+    case "swift": return "swift"
+    case "md", "markdown", "txt": return "doc.plaintext"
+    case "json", "yaml", "yml", "toml": return "curlybraces"
+    case "sh", "bash", "zsh": return "terminal"
+    case "png", "jpg", "jpeg", "svg", "icns", "gif", "webp": return "photo"
+    default: return "doc.text"
+    }
+  }
+
+  static func color(for path: String) -> Color {
+    let ext = (path as NSString).pathExtension.lowercased()
+    switch ext {
+    case "swift": return Color(hex: 0xF0714F)
+    case "ts", "tsx": return Theme.blue
+    case "js", "jsx": return Theme.amber
+    case "py": return Theme.cyan
+    case "rs": return Color(hex: 0xE58A5C)
+    case "go": return Theme.cyan
+    case "json", "yaml", "yml": return Theme.purple
+    case "md", "markdown": return Theme.textDim
+    case "sh", "bash", "zsh": return Theme.green
+    default: return Theme.textMuted
+    }
+  }
+}
