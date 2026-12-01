@@ -292,7 +292,7 @@ extension Git {
   private static func commitTreeWithFallbackIdentity(
     repo: String, tree: String, parent: String, message: String
   ) -> Result<String, GitError> {
-    var args: [String] = []
+    var args: [String] = ["-c", "commit.gpgsign=false"]
     if !sg(repo, ["config", "user.name"]).ok {
       args += ["-c", "user.name=Walrus"]
     }
@@ -304,5 +304,244 @@ extension Git {
     let sha = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     guard r.ok, !sha.isEmpty else { return .failure(sgFail(r)) }
     return .success(sha)
+  }
+}
+
+// MARK: - Subagent worktree inspection & merge
+
+public struct WorktreeCommit: Equatable, Sendable {
+  public var sha: String
+  public var fullSHA: String
+  public var subject: String
+
+  public init(sha: String, fullSHA: String, subject: String) {
+    self.sha = sha
+    self.fullSHA = fullSHA
+    self.subject = subject
+  }
+}
+
+public struct WorktreeChangedFile: Equatable, Sendable {
+  public var status: String
+  public var path: String
+  public var origPath: String?
+
+  public init(status: String, path: String, origPath: String? = nil) {
+    self.status = status
+    self.path = path
+    self.origPath = origPath
+  }
+}
+
+public struct WorktreeInspection: Equatable, Sendable {
+  public var worktreePath: String
+  public var worktreeExists: Bool
+  public var branch: String?
+  public var baseSHA: String?
+  public var baselineSHA: String?
+  public var headSHA: String?
+  public var commits: [WorktreeCommit]
+  public var changedFiles: [WorktreeChangedFile]
+  public var diffStat: String
+  public var uncommitted: [GitFileChange]
+
+  public var isDirty: Bool { !uncommitted.isEmpty }
+  public var hasChanges: Bool { !commits.isEmpty || isDirty }
+}
+
+public enum WorktreeMergeOutcome: Equatable, Sendable {
+  case merged(
+    parentPath: String, parentBranch: String, childBranch: String,
+    mergeSHA: String, commitsMerged: Int, summary: String)
+  case alreadyUpToDate(parentPath: String, parentBranch: String, childBranch: String)
+  case conflict(
+    parentPath: String, parentBranch: String, childBranch: String,
+    conflictedFiles: [String], summary: String, aborted: Bool)
+}
+
+extension Git {
+  /// Inspect a subagent worktree: commits and changed files since `baselineSHA`, plus any
+  /// uncommitted edits currently in the checkout. Still inspects the branch via `parentCWD`
+  /// if the worktree directory was already removed.
+  public static func inspectWorktree(
+    worktreePath: String, branch: String?, baseSHA: String?, baselineSHA: String?,
+    parentCWD: String
+  ) -> Result<WorktreeInspection, GitError> {
+    let wtExists =
+      FileManager.default.fileExists(atPath: worktreePath) && topLevel(worktreePath) != nil
+    let repo: String
+    if wtExists {
+      repo = worktreePath
+    } else if let parentTop = topLevel(parentCWD) {
+      repo = parentTop
+    } else {
+      return .failure(GitError("Cannot locate git repository to inspect worktree '\(worktreePath)'."))
+    }
+
+    let effectiveBranch = wtExists ? (currentBranch(worktreePath) ?? branch) : branch
+    let headRef: String? = wtExists ? "HEAD" : effectiveBranch.map { "refs/heads/\($0)" }
+    let headSHA = headRef.flatMap { resolveCommit(repo, ref: $0) }
+
+    // Resolve baseline: stored baseline → stored base → merge-base with parent HEAD (legacy).
+    var effectiveBaseline: String? = nil
+    if let b = baselineSHA, let resolved = resolveCommit(repo, ref: b) {
+      effectiveBaseline = resolved
+    } else if let b = baseSHA, let resolved = resolveCommit(repo, ref: b) {
+      effectiveBaseline = resolved
+    } else if let headSHA, let parentTop = topLevel(parentCWD),
+      let parentHead = resolveCommit(parentTop, ref: "HEAD")
+    {
+      let mb = sg(repo, ["merge-base", parentHead, headSHA])
+      let mbSHA = mb.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+      if mb.ok && !mbSHA.isEmpty { effectiveBaseline = mbSHA }
+    }
+
+    var commits: [WorktreeCommit] = []
+    var committedFiles: [WorktreeChangedFile] = []
+    var diffStat = ""
+    if let effectiveBaseline, let headSHA {
+      let range = "\(effectiveBaseline)..\(headSHA)"
+      let logR = sg(repo, ["log", "--format=%h%x1f%H%x1f%s", range])
+      if logR.ok {
+        for line in logR.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
+          let parts = line.split(separator: "\u{1F}", maxSplits: 2, omittingEmptySubsequences: false)
+          if parts.count == 3 {
+            commits.append(
+              WorktreeCommit(
+                sha: String(parts[0]), fullSHA: String(parts[1]), subject: String(parts[2])))
+          }
+        }
+      }
+      if !commits.isEmpty {
+        let diffR = sg(repo, ["diff", "--name-status", "-z", "-M", range])
+        if diffR.ok {
+          committedFiles = parseNameStatusZ(diffR.stdout)
+        }
+        let statR = sg(repo, ["diff", "--stat", range])
+        if statR.ok {
+          diffStat = statR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+      }
+    }
+
+    let uncommitted = wtExists ? changedFiles(worktreePath) : []
+    return .success(
+      WorktreeInspection(
+        worktreePath: worktreePath, worktreeExists: wtExists, branch: effectiveBranch,
+        baseSHA: baseSHA, baselineSHA: effectiveBaseline, headSHA: headSHA,
+        commits: commits, changedFiles: committedFiles, diffStat: diffStat,
+        uncommitted: uncommitted))
+  }
+
+  /// Parse `git diff --name-status -z -M` output.
+  static func parseNameStatusZ(_ raw: String) -> [WorktreeChangedFile] {
+    let tokens = raw.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+    var out: [WorktreeChangedFile] = []
+    var i = 0
+    while i < tokens.count {
+      let status = tokens[i]
+      i += 1
+      guard !status.isEmpty else { continue }
+      let code = status.first
+      if code == "R" || code == "C" {
+        guard i + 1 < tokens.count else { break }
+        let orig = tokens[i]
+        let path = tokens[i + 1]
+        i += 2
+        out.append(WorktreeChangedFile(status: String(code!), path: path, origPath: orig))
+      } else {
+        guard i < tokens.count else { break }
+        let path = tokens[i]
+        i += 1
+        out.append(WorktreeChangedFile(status: status, path: path))
+      }
+    }
+    return out
+  }
+
+  /// Merge a child subagent's branch into the parent's own checkout (which may itself be a
+  /// linked worktree). Refuses when the child has uncommitted edits, when the parent checkout
+  /// is dirty or on a detached HEAD, or when a merge is already in progress. On merge conflict,
+  /// collects the conflicted file list and aborts the merge so the parent checkout stays clean
+  /// and recoverable.
+  public static func mergeWorktreeBranch(
+    intoParentCWD parentCWD: String, branch: String, childWorktreePath: String, subagentID: String
+  ) -> Result<WorktreeMergeOutcome, GitError> {
+    guard let parentRoot = topLevel(parentCWD) else {
+      return .failure(GitError("Parent working directory '\(parentCWD)' is not inside a git repository."))
+    }
+    guard let parentBranch = currentBranch(parentRoot) else {
+      return .failure(
+        GitError("Parent checkout is on a detached HEAD; check out a branch before merging."))
+    }
+
+    if FileManager.default.fileExists(atPath: childWorktreePath),
+      topLevel(childWorktreePath) != nil
+    {
+      if let pMain = mainWorktreePath(parentRoot), let cMain = mainWorktreePath(childWorktreePath),
+        canonicalPath(pMain) != canonicalPath(cMain)
+      {
+        return .failure(GitError("Subagent worktree belongs to a different git repository than the parent."))
+      }
+      let childDirty = changedFiles(childWorktreePath)
+      if !childDirty.isEmpty {
+        let uniquePaths = Array(Set(childDirty.map(\.path))).sorted()
+        let sample = uniquePaths.prefix(5).joined(separator: ", ")
+        let more = uniquePaths.count > 5 ? " (+\(uniquePaths.count - 5) more)" : ""
+        return .failure(
+          GitError(
+            "Subagent worktree has \(uniquePaths.count) uncommitted change(s): \(sample)\(more). "
+              + "Ask the subagent to commit its changes via send_to_agent(subagent_id: \"\(subagentID)\", ...) before merging."
+          ))
+      }
+    }
+
+    guard resolveCommit(parentRoot, ref: "refs/heads/\(branch)") != nil else {
+      return .failure(GitError("Subagent branch '\(branch)' does not exist in this repository."))
+    }
+    if sg(parentRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok {
+      return .failure(
+        GitError("Parent checkout already has an unfinished merge; resolve or abort it first."))
+    }
+    let parentDirty = changedFiles(parentRoot)
+    if !parentDirty.isEmpty {
+      let uniquePaths = Array(Set(parentDirty.map(\.path))).sorted()
+      let sample = uniquePaths.prefix(5).joined(separator: ", ")
+      let more = uniquePaths.count > 5 ? " (+\(uniquePaths.count - 5) more)" : ""
+      return .failure(
+        GitError(
+          "Parent checkout ('\(parentBranch)') has \(uniquePaths.count) uncommitted change(s): \(sample)\(more). "
+            + "Commit or stash them before merging."))
+    }
+
+    let ahead = commitsAhead(parentRoot, base: "HEAD", branch: "refs/heads/\(branch)")
+    if ahead == 0 {
+      return .success(
+        .alreadyUpToDate(parentPath: parentRoot, parentBranch: parentBranch, childBranch: branch))
+    }
+
+    let r = sg(parentRoot, ["merge", "--no-ff", "--no-edit", branch], timeout: 120)
+    let outSummary = (r.stderr + r.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+    if r.ok {
+      let mergeSHA = resolveCommit(parentRoot, ref: "HEAD") ?? ""
+      return .success(
+        .merged(
+          parentPath: parentRoot, parentBranch: parentBranch, childBranch: branch,
+          mergeSHA: mergeSHA, commitsMerged: ahead, summary: outSummary))
+    }
+
+    let unmergedR = sg(parentRoot, ["diff", "--name-only", "--diff-filter=U"])
+    let conflicted = unmergedR.stdout
+      .split(separator: "\n", omittingEmptySubsequences: true)
+      .map(String.init)
+    let hasMergeHead = sg(parentRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok
+    if !conflicted.isEmpty || hasMergeHead {
+      let abortR = sg(parentRoot, ["merge", "--abort"])
+      return .success(
+        .conflict(
+          parentPath: parentRoot, parentBranch: parentBranch, childBranch: branch,
+          conflictedFiles: conflicted, summary: outSummary, aborted: abortR.ok))
+    }
+    return .failure(sgFail(r))
   }
 }
