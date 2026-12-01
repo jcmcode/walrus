@@ -1092,8 +1092,7 @@ extension AppModel: SubagentHost {
   }
 
   static func isRestrictiveMode(_ mode: String?) -> Bool {
-    guard let m = mode?.lowercased() else { return false }
-    return m.contains("read") || m == "plan" || m == "default" || m.contains("manual")
+    ThreadSession.isRestrictiveMode(mode)
   }
 }
 

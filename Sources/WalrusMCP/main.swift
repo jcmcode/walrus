@@ -87,7 +87,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
           ],
           "mode": [
             "type": "string",
-            "description": "Optional permission/execution mode override (e.g. 'read-only', 'plan'). Omit to run in full-auto mode.",
+            "description": "Optional permission/execution mode override. Mode IDs are agent-specific (e.g. Codex has 'read-only'; Claude and Antigravity have 'plan' but no read-only mode) and are matched by ID or name, ignoring case. If the agent has no matching mode the task is not started and the error lists the modes it offers. Omit to run in full-auto mode.",
           ],
           "workspace": [
             "type": "string",

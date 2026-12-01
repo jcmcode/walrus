@@ -88,6 +88,19 @@ func subagentBridgeTests(_ t: T) throws {
     let customModes = ["ask", "accept-edits"].map { SessionChoice(id: $0, name: $0) }
     t.eq(ThreadSession.preferredAutoModeID(in: customModes), "accept-edits")
 
+    // matchMode: id/name ignoring case & punctuation; no cross-agent synonyms.
+    t.eq(ThreadSession.matchMode("read-only", in: codexModes), "read-only")
+    t.eq(ThreadSession.matchMode("Read Only", in: codexModes), "read-only")
+    t.eq(ThreadSession.matchMode("read-only", in: agyModes), nil)
+    t.eq(ThreadSession.matchMode("read-only", in: customModes), nil)
+    t.eq(ThreadSession.matchMode("ro", in: codexModes), nil)
+    t.eq(ThreadSession.matchMode("Accept Edits", in: agyModes), "accept-edits")
+    t.eq(ThreadSession.matchMode("PLAN", in: claudeModes), "plan")
+    t.eq(ThreadSession.matchMode("yolo", in: agyModes), nil)
+    // Never across the auto-approval boundary, even on a name match.
+    let named = [SessionChoice(id: "agent", name: "Read-only review")]
+    t.eq(ThreadSession.matchMode("read-only review", in: named), nil)
+
     // Walrus bridge tool recognition
     t.expect(
       ThreadSession.isWalrusBridgePermission(

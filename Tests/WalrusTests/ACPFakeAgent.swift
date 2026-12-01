@@ -76,12 +76,13 @@ final class FakeAgentRig {
   func cleanup() { try? FileManager.default.removeItem(at: dir) }
 
   /// A fresh session plus the pidfile its agent will write.
-  func session(flags: [String] = [], mode: String? = nil) -> (ThreadSession, String) {
+  func session(flags: [String] = [], mode: String? = nil, subagent: Bool = false) -> (ThreadSession, String) {
     pidCounter += 1
     let pidfile = dir.appendingPathComponent("agent-\(pidCounter).pid").path
     let spec = AgentSpec(id: "fake", name: "Fake", command: [python, script.path, pidfile] + flags)
     var info = ThreadInfo(projectID: UUID(), agent: "fake", cwd: dir.path)
     info.mode = mode
+    if subagent { info.parentThreadID = UUID() }
     return (ThreadSession(thread: info, spec: spec), pidfile)
   }
 
@@ -154,6 +155,42 @@ func acpRobustnessTests(_ t: T) throws {
       s.send("after")
       t.expect(rig.wait { ends == 2 }, "turn after slow mode change")
       t.eq(lastText(s), "pong mode=slow")
+      s.shutdown()
+    }
+
+    // A requested mode named by intent/case resolves to the agent's id and runs.
+    do {
+      let (s, _) = rig.session(mode: "SAFE", subagent: true)
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.send("hi")
+      t.expect(rig.wait { ends == 1 }, "fuzzy mode match runs the task")
+      t.eq(lastText(s), "pong mode=safe")
+      t.eq(s.thread.mode, "safe")
+      s.shutdown()
+    }
+
+    // A subagent asked for a mode the agent lacks fails fast and settles,
+    // instead of holding its task for a human who isn't there.
+    do {
+      let (s, _) = rig.session(mode: "read-only", subagent: true)
+      var errors = 0
+      var ends = 0
+      s.onError = { _, _ in errors += 1 }
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.send("hi")
+      t.expect(rig.wait { s.status == .error }, "unknown subagent mode -> error")
+      rig.wait(0.3) { false }
+      t.eq(s.queued, [])
+      t.eq(ends, 0)
+      t.eq(errors, 1)
+      t.expect(!s.isBusy)
+      t.expect(s.modeRestoreFailed)  // send_to_agent rejects follow-ups on this
+      t.expect(s.lastError?.contains("offers: auto, safe, bad, slow") == true, s.lastError ?? "nil")
+      // Picking a valid mode recovers it and clears the error.
+      s.setMode("safe")
+      t.expect(rig.wait { !s.modeRestoreFailed && s.status == .idle }, "recovers after a valid mode")
+      t.eq(s.lastError, nil)
       s.shutdown()
     }
 

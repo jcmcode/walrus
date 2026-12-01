@@ -423,6 +423,11 @@ public final class SubagentCoordinator {
     let timeout = clampedTimeout(args["timeout_seconds"])
 
     let session = host.sessionForSubagent(child)
+    // Its requested mode couldn't be applied: a follow-up would just sit in the
+    // held queue (and hang this wait), so report the mode error instead.
+    if session.modeRestoreFailed {
+      throw CoordinatorError(session.lastError ?? "Subagent is waiting for a valid mode.")
+    }
     session.send(message)
 
     if !wait {
@@ -626,7 +631,9 @@ public final class SubagentCoordinator {
     if let mode = session?.currentMode ?? thread.mode { obj["mode"] = .string(mode) }
     if nestedCount > 0 { obj["nested_subagents"] = .int(nestedCount) }
     if let reason = lastStopReason[thread.id] { obj["stop_reason"] = .string(reason) }
-    if let err = session?.lastError ?? lastErrorMessage[thread.id], !err.isEmpty {
+    // The live session is authoritative: it clears its error on recovery (e.g. a
+    // mode picked after a failed one), which never reaches the cached copy.
+    if let err = session.map({ $0.lastError }) ?? lastErrorMessage[thread.id], !err.isEmpty {
       obj["error"] = .string(err)
     }
     if includeOutput {

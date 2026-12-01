@@ -560,6 +560,13 @@ public final class ThreadSession {
       }
       return
     }
+    // A requested mode can name the intent rather than this agent's id (e.g. a
+    // subagent spawned with "read-only" on an agent whose equivalent is "plan").
+    if let m = thread.mode, !modes.contains(where: { $0.id == m }),
+      let hit = Self.matchMode(m, in: modes)
+    {
+      updateThread { $0.mode = hit }
+    }
     if let m = thread.mode, m != options.currentMode {
       var failure: String?
       if modes.contains(where: { $0.id == m }) {
@@ -578,8 +585,18 @@ public final class ThreadSession {
       if let failure {
         modeRestoreFailed = true
         let name = modes.first { $0.id == m }?.name ?? m
-        let msg =
-          "Couldn't restore mode “\(name)” (\(failure)). Messages are on hold: pick a mode to continue."
+        let msg: String
+        if thread.isSubagent {
+          // Nobody is watching to pick a mode, and running in a less restrictive
+          // one than asked for isn't safe: drop the task and report back so the
+          // caller's wait returns instead of hanging on a held queue.
+          queue.removeAll()
+          let offered = modes.map(\.id).joined(separator: ", ")
+          msg =
+            "Couldn't use mode “\(name)” (\(failure)); the task wasn't started. \(spec.name) offers: \(offered)."
+        } else {
+          msg = "Couldn't restore mode “\(name)” (\(failure)). Messages are on hold: pick a mode to continue."
+        }
         lastError = msg
         appendItem(ChatItem(kind: .error, text: msg))
       }
@@ -904,6 +921,27 @@ public final class ThreadSession {
     saveTask?.cancel()
     saveTask = nil
     onItemsChange?(items)
+  }
+
+  /// Resolve a requested mode to one `modes` offers by id or name, ignoring
+  /// case and punctuation ("Accept Edits" → "accept-edits"). Deliberately no
+  /// synonyms: e.g. one agent's "plan" doesn't enforce another's "read-only".
+  /// A match that would change `isRestrictiveMode` (which drives auto-approval)
+  /// is refused.
+  public static func matchMode(_ requested: String, in modes: [SessionChoice]) -> String? {
+    func norm(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+    let want = norm(requested)
+    guard !want.isEmpty,
+      let hit = modes.first(where: { norm($0.id) == want || norm($0.name) == want }),
+      isRestrictiveMode(hit.id) == isRestrictiveMode(requested)
+    else { return nil }
+    return hit.id
+  }
+
+  /// Modes that shouldn't run with subagent permission auto-approval.
+  public static func isRestrictiveMode(_ mode: String?) -> Bool {
+    guard let m = mode?.lowercased() else { return false }
+    return m.contains("read") || m == "plan" || m == "default" || m.contains("manual")
   }
 
   /// Pick the most permissive / autonomous mode offered by an agent (for spawned subagents).
