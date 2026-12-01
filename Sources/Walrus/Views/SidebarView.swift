@@ -184,10 +184,11 @@ struct SidebarView: View {
   }
 
   @ViewBuilder private func sectionRows(_ sections: [SidebarThreadSection], in project: Project) -> some View {
-    ForEach(sections) { section in
+    ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
       if let group = section.group {
         ThreadGroupBubble(project: project, group: group, count: section.threads.count,
-          filtering: filtering, onDragStart: drag.trackDrag) {
+          filtering: filtering, previousSection: index > 0 ? sections[index - 1].id : nil,
+          nextSection: index + 1 < sections.count ? sections[index + 1].id : nil, onDragStart: drag.trackDrag) {
           ForEach(section.threads) { thread in
             threadRow(thread)
               .background {
@@ -287,11 +288,15 @@ struct SidebarView: View {
 
   private var sectionHeader: some View {
     HStack(spacing: 4) {
-      Text(allProjects ? "ALL PROJECTS" : "THREADS")
-        .font(Theme.mono(9.5, .medium))
-        .tracking(0.6)
-        .foregroundStyle(Theme.textFaint)
-      Spacer()
+      ViewThatFits(in: .horizontal) {
+        if allProjects { Text("ALL PROJECTS").fixedSize() }
+        Text(allProjects ? "PROJECTS" : "THREADS").fixedSize()
+        Color.clear.frame(width: 0, height: 0)
+      }
+      .font(Theme.mono(9.5, .medium))
+      .tracking(0.6)
+      .foregroundStyle(Theme.textFaint)
+      Spacer(minLength: 0)
       ChromeIconButton(
         symbol: "square.stack", help: allProjects ? "Show only this project" : "Show all projects",
         active: allProjects, size: 20, iconSize: 10.5
@@ -304,20 +309,18 @@ struct SidebarView: View {
           model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
         }
       } label: {
-        ViewThatFits(in: .horizontal) {
-          Label("New Group", systemImage: "rectangle.stack.badge.plus").fixedSize()
-          Image(systemName: "rectangle.stack.badge.plus")
-        }
-        .font(Theme.ui(10, .medium))
-        .foregroundStyle(targetingNewGroup ? Theme.accent : Theme.textMuted)
-        .padding(.horizontal, 5)
-        .frame(height: 20)
-        .background(targetingNewGroup ? Theme.selected : Theme.raised, in: Capsule())
-        .contentShape(Rectangle())
+        Text("New Group")
+          .fixedSize()
+          .font(Theme.ui(10, .medium))
+          .foregroundStyle(targetingNewGroup ? Theme.accent : Theme.textDim)
+          .padding(.horizontal, 6)
+          .frame(height: 20)
+          .background(targetingNewGroup ? Theme.selected : Theme.raised, in: Capsule())
+          .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .accessibilityLabel("New Group")
-      .help("Drop a thread here to create a group")
+      .help("Choose threads for a new group, or drag one here")
       .dropDestination(for: SessionDrag.self) { sessions, _ in
         guard sessions.count == 1, let source = sessions.first else { return false }
         drag.clear()

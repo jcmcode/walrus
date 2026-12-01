@@ -78,6 +78,12 @@ extension Project {
     return true
   }
 
+  /// Merge the picker selection with current membership because threads can change while the sheet is open.
+  public mutating func addThreads(_ selected: Set<UUID>, toGroup id: UUID, threads: [ThreadInfo]) {
+    guard let group = threadGroups?.first(where: { $0.id == id }) else { return }
+    saveThreadGroup(id: id, name: group.name, selected: group.threadIDs.union(selected), threads: threads)
+  }
+
   /// A permanent deletion clears references even when the thread was already archived.
   public mutating func removeFromThreadGroups(_ ids: Set<UUID>) {
     guard let indices = threadGroups?.indices else { return }

@@ -72,6 +72,27 @@ func threadGroupTests(_ t: T) throws {
   t.expect(project.moveThread(tree, toGroup: second))
   t.expect(project.moveThread(tree, toGroup: nil))
   t.eq(project.group(containing: tree.id), nil)
+
+  // The Add Threads picker can combine loose and already-grouped threads in one save.
+  var manual = project
+  var archived = root
+  archived.archived = true
+  let recent = ThreadInfo(projectID: project.id, agent: "agy", cwd: project.path)
+  let current = [archived, tree, misc, foreign, child, hidden, recent]
+  t.expect(manual.moveThread(tree, toGroup: dataID))
+  t.expect(manual.moveThread(recent, toGroup: second))
+  manual.addThreads([tree.id, misc.id, foreign.id, child.id, hidden.id], toGroup: second, threads: current)
+  t.eq(manual.group(containing: misc.id)?.threadIDs, [root.id, recent.id, tree.id, misc.id])
+  t.eq(manual.threadGroups?.first(where: { $0.id == dataID })?.threadIDs, [])
+  t.eq(manual.group(containing: tree.id)?.collapsed, true)
+  t.eq(manual.threadOrder, project.threadOrder)
+  let savedMembership = manual
+  manual.addThreads([tree.id], toGroup: second, threads: current)
+  manual.addThreads([misc.id], toGroup: UUID(), threads: current)
+  manual.addThreads([archived.id], toGroup: dataID, threads: current)
+  t.eq(manual, savedMembership)
+  t.eq(try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(manual)), savedMembership)
+
   project.removeFromThreadGroups([root.id])
   t.eq(project.threadGroups?.last?.threadIDs, [])
   t.expect(project.moveThread(misc, toGroup: dataID))

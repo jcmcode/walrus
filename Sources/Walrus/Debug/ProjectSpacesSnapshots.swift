@@ -70,8 +70,18 @@ enum ProjectSpacesSnapshots {
     pr.shot("spaces-sidebar-all", CGSize(width: 270, height: 560)) {
       SidebarView(allProjectsOverride: true)
     }
-    pr.shot("spaces-edit-group", CGSize(width: 400, height: 245)) {
-      ThreadGroupEditor(request: ThreadGroupEditRequest(projectID: walrus.id, group: walrus.threadGroups?.first))
+    if let group = walrus.threadGroups?.first {
+      pr.shot("spaces-edit-group", CGSize(width: 400, height: 245)) {
+        ThreadGroupEditor(request: ThreadGroupEditRequest(projectID: walrus.id, action: .edit(group)))
+      }
+      pr.shot("spaces-add-threads", CGSize(width: 400, height: 155)) {
+        ThreadGroupEditor(request: ThreadGroupEditRequest(projectID: walrus.id, action: .addThreads(group)))
+      }
+      m.editSidebar(in: walrus.id) { $0.setThreadGroupCollapsed(group.id, true) }
+      pr.shot("spaces-sidebar-narrow", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 720)) {
+        SidebarView(allProjectsOverride: true)
+      }
+      m.editSidebar(in: walrus.id) { $0.setThreadGroupCollapsed(group.id, false) }
     }
 
     // The popover can't be captured offscreen: render the list where it would hang.

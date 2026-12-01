@@ -21,12 +21,15 @@ struct ThreadGroupBubble<Rows: View>: View {
   let group: ThreadGroup
   let count: Int
   let filtering: Bool
+  let previousSection: UUID?
+  let nextSection: UUID?
   let onDragStart: () -> Void
   @ViewBuilder let rows: () -> Rows
 
   var body: some View {
     let tint = Theme.projectColor(project)
     let shape = RoundedRectangle(cornerRadius: Theme.corner(10), style: .continuous)
+    let expanded = filtering || !group.collapsed
     VStack(alignment: .leading, spacing: 2) {
       HStack(spacing: 4) {
         Button {
@@ -56,6 +59,7 @@ struct ThreadGroupBubble<Rows: View>: View {
           Text(group.name).font(Theme.ui(12, .semibold)).padding(8)
             .background(Theme.panel, in: shape)
         }
+        if !expanded { addThreadsButton(compact: true) }
         Menu {
           groupActions
         } label: {
@@ -70,7 +74,11 @@ struct ThreadGroupBubble<Rows: View>: View {
       .padding(.horizontal, 4)
       .contentShape(Rectangle())
       .contextMenu { groupActions }
-      if filtering || !group.collapsed { rows() }
+      if expanded {
+        rows()
+        addThreadsButton(compact: false)
+          .padding(.leading, 4)
+      }
     }
     .padding(4)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -79,12 +87,43 @@ struct ThreadGroupBubble<Rows: View>: View {
     .contentShape(shape)
   }
 
+  private func addThreadsButton(compact: Bool) -> some View {
+    Button {
+      model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id, action: .addThreads(group))
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: "plus").font(.system(size: 9, weight: .semibold))
+        Text(compact ? "Add…" : "Add Threads…")
+      }
+      .fixedSize(horizontal: true, vertical: false)
+      .font(Theme.ui(10.5, .medium))
+      .foregroundStyle(Theme.textDim)
+      .padding(.horizontal, 4).padding(.vertical, 3)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Add threads to \(group.name)")
+    .help("Choose threads to add to \(group.name)")
+  }
+
   @ViewBuilder private var groupActions: some View {
     Button("Edit Group…") {
-      model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id, group: group)
+      model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id, action: .edit(group))
     }
+    Button("Move Group Up") { move(relativeTo: previousSection, after: false) }
+      .disabled(previousSection == nil)
+    Button("Move Group Down") { move(relativeTo: nextSection, after: true) }
+      .disabled(nextSection == nil)
+    Divider()
     Button("Remove Group and Keep Threads") {
       model.editSidebar(in: project.id) { $0.removeThreadGroup(group.id) }
+    }
+  }
+
+  private func move(relativeTo neighbor: UUID?, after: Bool) {
+    guard let neighbor else { return }
+    model.editSidebar(in: project.id) {
+      $0.moveThreadGroup(group.id, relativeTo: neighbor, after: after, threads: model.threads)
     }
   }
 }
