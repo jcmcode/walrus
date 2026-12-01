@@ -58,7 +58,7 @@ public final class SubagentCoordinator {
   }
   private var lastStopReason: [UUID: String] = [:]
   private var lastErrorMessage: [UUID: String] = [:]
-  /// Short deterministic-friendly handles or full UUID strings are accepted.
+  /// Callers can supply a walrus-mcp executable when automatic discovery is unavailable.
   private var helperPath: String?
 
   /// Supply a temporary URL or nil to isolate test, snapshot and smoke sessions.
