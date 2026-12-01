@@ -97,7 +97,9 @@ public enum PromptBuilder {
     }
   }
 
-  public static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp", "tiff"]
+  public static let imageExtensions: Set<String> = [
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff",
+  ]
 
   public static func isImage(path: String) -> Bool {
     imageExtensions.contains((path as NSString).pathExtension.lowercased())

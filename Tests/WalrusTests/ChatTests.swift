@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import ImageIO
 import WalrusCore
 
 func chatAttachmentTests(_ t: T) throws {
@@ -136,4 +138,88 @@ extension String {
   fileprivate func write(toPath p: String) throws {
     try write(toFile: p, atomically: true, encoding: .utf8)
   }
+}
+
+func attachmentStagingTests(_ t: T) throws {
+  let dir = URL(fileURLWithPath: NSTemporaryDirectory() + "walrus-stage-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: dir) }
+
+  // Raw image bytes get a file of their own, attached as an image.
+  let bytes = Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3])
+  let staged = try AttachmentStaging.stage(imageData: bytes, ext: "png", in: dir.appendingPathComponent("a"))
+  t.eq(staged.kind, .image)
+  t.eq(staged.mimeType, "image/png")
+  t.eq(try Data(contentsOf: URL(fileURLWithPath: staged.path)), bytes)
+  t.expect(staged.name.hasPrefix("Image ") && staged.name.hasSuffix(".png"))
+  // Two pastes in the same second don't overwrite each other.
+  let again = try AttachmentStaging.stage(imageData: bytes, in: dir.appendingPathComponent("a"))
+  t.expect(again.path != staged.path)
+
+  // Dropped URLs: files attach (image vs file by extension); folders and missing files don't.
+  let txt = dir.appendingPathComponent("notes.txt")
+  try "hi".write(to: txt, atomically: true, encoding: .utf8)
+  let copies = dir.appendingPathComponent("copies")
+  let got = AttachmentStaging.attachments(for: [
+    txt, URL(fileURLWithPath: staged.path), dir, dir.appendingPathComponent("missing.png"),
+    URL(string: "https://example.com/x.png")!,
+  ], imageDir: copies)
+  t.eq(got.map(\.kind), [.file, .image])
+  t.eq(got.first?.name, "notes.txt")
+  t.eq(got.first?.path, txt.path)  // files stay where they are
+  // Images are copied (a dragged temp file may vanish before send), keeping the name.
+  t.expect(got[1].path.hasPrefix(copies.path))
+  t.eq(got[1].name, (staged.path as NSString).lastPathComponent)
+  t.eq(try Data(contentsOf: URL(fileURLWithPath: got[1].path)), bytes)
+
+  // Formats agents can't take inline are converted to PNG on the way in.
+  let tiffURL = dir.appendingPathComponent("shot.tiff")
+  let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+  try rep.tiffRepresentation!.write(to: tiffURL)
+  let conv = AttachmentStaging.attachments(for: [tiffURL], imageDir: copies)
+  t.eq(conv.first?.name, "shot.png")
+  t.eq(conv.first?.mimeType, "image/png")
+
+  // A file that claims to need conversion but isn't an image is dropped, not sent as-is.
+  let bogus = dir.appendingPathComponent("bogus.tiff")
+  try Data("not an image".utf8).write(to: bogus)
+  t.eq(AttachmentStaging.attachments(for: [bogus], imageDir: copies).count, 0)
+
+  // Clipboard bytes: inline formats pass through; TIFF becomes PNG; junk is rejected.
+  t.eq(AttachmentStaging.normalized(bytes, typeIdentifier: "public.png")?.ext, "png")
+  t.eq(AttachmentStaging.normalized(bytes, typeIdentifier: "public.png")?.data, bytes)
+  let tiffPNG = AttachmentStaging.normalized(rep.tiffRepresentation!, typeIdentifier: "public.tiff")
+  t.eq(tiffPNG?.ext, "png")
+  t.eq(tiffPNG.map { Array($0.data.prefix(4)) }, [0x89, 0x50, 0x4E, 0x47])
+  t.expect(AttachmentStaging.normalized(Data([1, 2, 3]), typeIdentifier: "public.tiff") == nil)
+
+  // EXIF orientation is applied when converting: a 4×2 image tagged "rotate 90°" comes out 2×4.
+  let wide = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 2, bitsPerSample: 8, samplesPerPixel: 4,
+    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+  let jpegOut = NSMutableData()
+  let dest = CGImageDestinationCreateWithData(jpegOut, "public.tiff" as CFString, 1, nil)!
+  CGImageDestinationAddImage(dest, wide.cgImage!, [kCGImagePropertyOrientation: 6] as CFDictionary)
+  t.expect(CGImageDestinationFinalize(dest))
+  if let out = AttachmentStaging.normalized(jpegOut as Data, typeIdentifier: "public.tiff")?.data,
+    let r = NSBitmapImageRep(data: out)
+  {
+    t.eq([r.pixelsWide, r.pixelsHigh], [2, 4])
+  } else {
+    t.fail("rotated TIFF didn't convert")
+  }
+
+  // Discard deletes only what staging made (and its per-copy folder), never user files.
+  let copied = got[1]
+  AttachmentStaging.discard(copied, dir: copies)
+  t.expect(!FileManager.default.fileExists(atPath: copied.path))
+  t.expect(!FileManager.default.fileExists(atPath: (copied.path as NSString).deletingLastPathComponent))
+  AttachmentStaging.discard(got[0], dir: copies)
+  t.expect(FileManager.default.fileExists(atPath: txt.path))
+
+  // Merge keeps order and drops paths already attached.
+  let merged = AttachmentStaging.merge([got[0]], [got[1], PromptBuilder.attachment(path: got[0].path)])
+  t.eq(merged.map(\.path), [got[0].path, got[1].path])
 }

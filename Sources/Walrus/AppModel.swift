@@ -198,6 +198,26 @@ final class AppModel {
 
   /// Unsent composer drafts, keyed by thread.
   var drafts: [UUID: String] = [:]
+  /// Files and images waiting in a thread's composer tray, sent with the next message.
+  var draftAttachments: [UUID: [Attachment]] = [:]
+
+  /// Add attachments to a thread's composer tray (paths already there are skipped).
+  func attach(_ new: [Attachment], to thread: UUID) {
+    guard !new.isEmpty else { return }
+    let merged = AttachmentStaging.merge(draftAttachments[thread] ?? [], new)
+    draftAttachments[thread] = merged
+    focusComposer(thread)
+  }
+
+  /// Take attachments back out of a thread's tray without sending them. Images that
+  /// staging copied into the attachments folder are deleted; the user's own files aren't.
+  func removeAttachments(_ removed: [Attachment], from thread: UUID) {
+    guard !removed.isEmpty else { return }
+    let ids = Set(removed.map(\.id))
+    let rest = (draftAttachments[thread] ?? []).filter { !ids.contains($0.id) }
+    draftAttachments[thread] = rest.isEmpty ? nil : rest
+    Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
+  }
 
   /// Set by MenuBarLabel (always alive) from SwiftUI's openWindow; recreates a closed window.
   @ObservationIgnored var openMainWindow: (() -> Void)?
@@ -796,6 +816,7 @@ final class AppModel {
     self[session: thread.id] = nil
     activity[thread.id] = nil
     drafts[thread.id] = nil
+    removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
     subagentCoordinator.noteThreadDeleted(thread.id)
     let extraTabs = TerminalTabStore.shared.removeAll(for: thread.id)
     let tuiName = OpenInTerminal.sessionName(thread)

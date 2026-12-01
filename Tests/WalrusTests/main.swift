@@ -22,6 +22,8 @@ runSuites([
   ("acp.streaming", acpStreamingTests),
   ("acp.streaming.subagents", acpStreamingSubagentTests),
   ("acp.fixtures", acpFixtureTests),
+  ("chat.attachments", chatAttachmentTests),
+  ("chat.staging", attachmentStagingTests),
   ("acp.optionMetadata", acpOptionMetadataTests),
   ("acp.session", acpSessionTests),
   ("acp.ids", acpIDTests),

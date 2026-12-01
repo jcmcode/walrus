@@ -1,0 +1,393 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import WalrusCore
+
+/// Keys the composer intercepts (popups, send, history). Everything else edits text.
+enum ComposerKey { case enter, tab, escape, up, down, deleteBackward }
+
+/// The composer's editor: a plain-text `NSTextView` that grows from one line to
+/// `maxLines` and then scrolls.
+///
+/// It replaces a SwiftUI `TextField` because the field editor behind one swallows
+/// file and image drops (typing the file's path into your message) and ignores
+/// pasted images. Here a pasted screenshot, a Finder copy or a drop of files or
+/// images goes to `onAttach` as attachments, and the text you're writing stays as it was.
+struct ComposerTextView: NSViewRepresentable {
+  @Binding var text: String
+  /// Mirrors whether the editor is first responder. Setting it true asks for focus.
+  @Binding var focused: Bool
+  /// Height the text needs, clamped to 1…`maxLines` lines. Drives the SwiftUI frame.
+  @Binding var height: CGFloat
+  /// True while an attachable drag hovers the editor (the pane shows its drop overlay).
+  @Binding var dropTargeted: Bool
+  var maxLines = 12
+  /// Gets the key and its modifiers (only ⇧⌃⌥⌘); returns true if it consumed the key.
+  var onKey: (ComposerKey, NSEvent.ModifierFlags) -> Bool
+  var onAttach: ([Attachment]) -> Void
+
+  @Environment(\.isEnabled) private var isEnabled
+
+  static let fontSize: CGFloat = 13
+
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = NSScrollView()
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.scrollerStyle = .overlay
+    scroll.autohidesScrollers = true
+    scroll.borderType = .noBorder
+
+    let tv = ComposerNSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+    tv.coordinator = context.coordinator
+    tv.minSize = .zero
+    tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    tv.isVerticallyResizable = true
+    tv.isHorizontallyResizable = false
+    tv.autoresizingMask = [.width]
+    tv.textContainer?.widthTracksTextView = true
+    tv.textContainer?.lineFragmentPadding = 0
+    tv.textContainerInset = .zero
+    tv.drawsBackground = false
+    tv.isRichText = false
+    tv.importsGraphics = false
+    tv.allowsUndo = true
+    tv.isAutomaticQuoteSubstitutionEnabled = false
+    tv.isAutomaticDashSubstitutionEnabled = false
+    tv.isAutomaticTextReplacementEnabled = false
+    tv.isAutomaticLinkDetectionEnabled = false
+    tv.delegate = context.coordinator
+    tv.registerForDraggedTypes(tv.acceptableDragTypes)
+    scroll.documentView = tv
+    applyStyle(tv)
+    tv.string = text
+    context.coordinator.recomputeHeight(tv)
+    return scroll
+  }
+
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    let coordinator = context.coordinator
+    coordinator.parent = self
+    guard let tv = scroll.documentView as? ComposerNSTextView else { return }
+    applyStyle(tv)
+    if tv.isEditable != isEnabled {
+      tv.isEditable = isEnabled
+      tv.isSelectable = isEnabled
+    }
+    // Never clobber an in-progress IME composition.
+    if tv.string != text, !tv.hasMarkedText() {
+      // Sent, cleared, or replaced (history, completion): earlier undo steps no longer apply.
+      tv.breakUndoCoalescing()
+      coordinator.undo.removeAllActions()
+      tv.string = text
+      tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+      tv.scrollRangeToVisible(tv.selectedRange())
+    }
+    coordinator.recomputeHeight(tv)
+    if !isEnabled, let window = tv.window, window.firstResponder === tv {
+      // Archived / handed off while focused: don't keep taking keys.
+      DispatchQueue.main.async { if window.firstResponder === tv { window.makeFirstResponder(nil) } }
+    } else if focused, tv.window?.firstResponder !== tv {
+      // Only ever *take* focus here; losing it happens when something else becomes first
+      // responder (see `Coordinator.syncFocus`).
+      coordinator.requestFocus(tv)
+    }
+  }
+
+  /// Font and colors, re-applied so a theme switch (read under Observation) restyles.
+  private func applyStyle(_ tv: NSTextView) {
+    let font = Self.nsFont()
+    let color = NSColor(Theme.text)
+    let accent = NSColor(Theme.accent)
+    let para = NSMutableParagraphStyle()
+    para.lineSpacing = 2
+    if tv.font != font { tv.font = font }
+    tv.typingAttributes = [.font: font, .foregroundColor: color, .paragraphStyle: para]
+    tv.defaultParagraphStyle = para
+    if tv.textColor != color { tv.textColor = color }
+    tv.insertionPointColor = accent
+    tv.selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.28)]
+  }
+
+  /// The AppKit twin of `Theme.ui(13)`, honoring the theme's UI design (mono / rounded).
+  static func nsFont() -> NSFont {
+    let base = NSFont.systemFont(ofSize: fontSize)
+    let design: NSFontDescriptor.SystemDesign
+    switch Theme.palette.uiDesign {
+    case .monospaced: design = .monospaced
+    case .rounded: design = .rounded
+    case .serif: design = .serif
+    default: design = .default
+    }
+    guard let d = base.fontDescriptor.withDesign(design) else { return base }
+    return NSFont(descriptor: d, size: fontSize) ?? base
+  }
+
+  final class Coordinator: NSObject, NSTextViewDelegate {
+    var parent: ComposerTextView
+    /// Per-editor undo. The window's shared manager would let ⌘Z in one split pane
+    /// walk back into (and wipe) another pane's draft.
+    let undo = UndoManager()
+
+    init(_ parent: ComposerTextView) { self.parent = parent }
+
+    func undoManager(for view: NSTextView) -> UndoManager? { undo }
+
+    func textDidChange(_ notification: Notification) {
+      guard let tv = notification.object as? NSTextView else { return }
+      if parent.text != tv.string { parent.text = tv.string }
+      recomputeHeight(tv)
+    }
+
+    func recomputeHeight(_ tv: NSTextView) {
+      // Before the first layout pass the view has no width, and wrapping against zero
+      // would report every character on its own line.
+      guard tv.bounds.width >= 1, let lm = tv.layoutManager, let tc = tv.textContainer else { return }
+      lm.ensureLayout(for: tc)
+      let line = lm.defaultLineHeight(for: tv.font ?? ComposerTextView.nsFont()) + 2
+      let used = max(lm.usedRect(for: tc).height, line)
+      let h = ceil(min(used, line * CGFloat(parent.maxLines)))
+      if abs(h - parent.height) > 0.5 {
+        DispatchQueue.main.async { self.parent.height = h }
+      }
+    }
+
+    /// Make `tv` first responder once it's in a window, unless the request went stale
+    /// (focus moved elsewhere, or the composer was disabled) by the time this runs.
+    func requestFocus(_ tv: NSTextView) {
+      DispatchQueue.main.async { [weak tv] in
+        guard let tv, self.parent.focused, tv.isEditable, let window = tv.window,
+          window.firstResponder !== tv
+        else { return }
+        window.makeFirstResponder(tv)
+      }
+    }
+
+    /// Sets `focused` from AppKit's actual first responder. Deferred because a responder
+    /// change can happen inside a SwiftUI update (a pane being torn down), and read at
+    /// run time so a burst of changes settles on the truth.
+    func syncFocus(_ tv: NSTextView) {
+      DispatchQueue.main.async { [weak tv] in
+        let isFirst = tv.map { $0.window?.firstResponder === $0 } ?? false
+        if self.parent.focused != isFirst { self.parent.focused = isFirst }
+      }
+    }
+
+    func setDropTargeted(_ t: Bool) {
+      guard parent.dropTargeted != t else { return }
+      parent.dropTargeted = t
+    }
+
+    /// Stage off the main thread (file copies, HEIC/TIFF → PNG), then hand to the composer.
+    func attach(_ payload: AttachmentPayload) {
+      Task { @MainActor in
+        let attachments = await payload.resolve()
+        if !attachments.isEmpty { self.parent.onAttach(attachments) }
+      }
+    }
+  }
+}
+
+/// What a paste or drop carried, read synchronously while the pasteboard is still valid
+/// and resolved into attachments later, off the main thread.
+enum AttachmentPayload: Sendable {
+  case files([URL])
+  case image(Data, typeIdentifier: String)
+
+  func resolve() async -> [Attachment] {
+    await Task.detached(priority: .userInitiated) { () -> [Attachment] in
+      switch self {
+      case .files(let urls):
+        return AttachmentStaging.attachments(for: urls)
+      case .image(let data, let type):
+        guard let (bytes, ext) = AttachmentStaging.normalized(data, typeIdentifier: type),
+          let a = try? AttachmentStaging.stage(imageData: bytes, ext: ext)
+        else { return [] }
+        return [a]
+      }
+    }.value
+  }
+
+  /// Image types worth attaching, formats agents take as-is first.
+  static let imageTypes: [NSPasteboard.PasteboardType] = [
+    .png, .init(UTType.jpeg.identifier), .init(UTType.gif.identifier), .init(UTType.webP.identifier),
+    .init(UTType.heic.identifier), .tiff,
+  ]
+
+  /// The attachable content of a pasteboard: regular files first, else image data.
+  /// With `preferText`, a pasteboard that also carries real text is left to the text
+  /// path: Office and friends put a picture of copied text beside the text. A lone URL
+  /// doesn't count as text, since browsers' "Copy Image" puts the image's address there.
+  static func read(_ pb: NSPasteboard, preferText: Bool) -> AttachmentPayload? {
+    let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
+      .filter(AttachmentStaging.isAttachableFile)
+    if !urls.isEmpty { return .files(urls) }
+    guard let type = pb.availableType(from: imageTypes) else { return nil }
+    if preferText, let s = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !s.isEmpty, !isLoneURL(s)
+    {
+      return nil
+    }
+    guard let data = pb.data(forType: type) else { return nil }
+    return .image(data, typeIdentifier: type.rawValue)
+  }
+
+  private static func isLoneURL(_ s: String) -> Bool {
+    guard !s.contains(where: \.isWhitespace), let url = URL(string: s), let scheme = url.scheme else { return false }
+    return ["http", "https", "file", "data"].contains(scheme.lowercased())
+  }
+}
+
+/// Routes keys to the composer and turns pastes/drops of files or images into attachments.
+final class ComposerNSTextView: NSTextView {
+  weak var coordinator: ComposerTextView.Coordinator?
+  /// The current drag is one we turn into attachments (so super never sees any of it).
+  private var interceptingDrag = false
+
+  /// Files and images become attachments; plain text still drags in as text. Overridden
+  /// rather than just registered: NSTextView re-registers this list whenever it becomes
+  /// editable again, and its default would bring back RTF, HTML, PDF and friends.
+  override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+    [.fileURL] + AttachmentPayload.imageTypes + [.string]
+  }
+
+  override func becomeFirstResponder() -> Bool {
+    let ok = super.becomeFirstResponder()
+    if ok { coordinator?.syncFocus(self) }
+    return ok
+  }
+
+  override func resignFirstResponder() -> Bool {
+    let ok = super.resignFirstResponder()
+    if ok { coordinator?.syncFocus(self) }
+    return ok
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    // A focus request made before the view had a window (first appearance) lands now.
+    if window != nil, let c = coordinator, c.parent.focused { c.requestFocus(self) }
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    super.viewWillMove(toWindow: newWindow)
+    if newWindow == nil, interceptingDrag {
+      interceptingDrag = false
+      coordinator?.setDropTargeted(false)
+    }
+  }
+
+  override func setFrameSize(_ newSize: NSSize) {
+    let widthChanged = abs(newSize.width - frame.width) > 0.5
+    super.setFrameSize(newSize)
+    // Pane resizes rewrap the text without going through SwiftUI's update.
+    if widthChanged { coordinator?.recomputeHeight(self) }
+  }
+
+  override func keyDown(with event: NSEvent) {
+    // Let an IME finish composing before Return/Escape/arrows mean anything to us.
+    if isEditable, !hasMarkedText(), let key = Self.key(for: event), let c = coordinator,
+      c.parent.onKey(key, event.modifierFlags.intersection([.shift, .control, .option, .command]))
+    {
+      return
+    }
+    super.keyDown(with: event)
+  }
+
+  /// NSTextView maps Escape to word completion; pass it up the chain like a text field would.
+  override func cancelOperation(_ sender: Any?) {
+    nextResponder?.tryToPerform(#selector(cancelOperation(_:)), with: sender)
+  }
+
+  /// Tab moves focus, as it did in the text field, rather than typing a tab character.
+  override func insertTab(_ sender: Any?) { window?.selectNextKeyView(sender) }
+  override func insertBacktab(_ sender: Any?) { window?.selectPreviousKeyView(sender) }
+
+  private static func key(for e: NSEvent) -> ComposerKey? {
+    switch e.keyCode {
+    case 36, 76: return .enter  // return, keypad enter
+    case 48: return .tab
+    case 53: return .escape
+    case 126: return .up
+    case 125: return .down
+    case 51: return .deleteBackward
+    default: return nil
+    }
+  }
+
+  // MARK: Paste
+
+  override func paste(_ sender: Any?) {
+    guard isEditable else { return }
+    if let payload = AttachmentPayload.read(.general, preferText: true) {
+      coordinator?.attach(payload)
+      return
+    }
+    // Rich text from other apps arrives as plain text in our typing attributes.
+    pasteAsPlainText(sender)
+  }
+
+  override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+    if item.action == #selector(paste(_:)), isEditable,
+      AttachmentPayload.read(.general, preferText: true) != nil
+    {
+      return true
+    }
+    return super.validateUserInterfaceItem(item)
+  }
+
+  // MARK: Drop
+  // A drag is either entirely ours (files / images → attachments) or entirely super's
+  // (text), decided once on entry so the AppKit callbacks stay paired.
+
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    interceptingDrag = AttachmentPayload.read(sender.draggingPasteboard, preferText: false) != nil
+    guard interceptingDrag else { return isEditable ? super.draggingEntered(sender) : [] }
+    guard isEditable else { return [] }
+    coordinator?.setDropTargeted(true)
+    return .copy
+  }
+
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard isEditable else { return [] }
+    return interceptingDrag ? .copy : super.draggingUpdated(sender)
+  }
+
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    if interceptingDrag {
+      coordinator?.setDropTargeted(false)
+    } else {
+      super.draggingExited(sender)
+    }
+  }
+
+  override func draggingEnded(_ sender: NSDraggingInfo) {
+    if interceptingDrag {
+      interceptingDrag = false
+      coordinator?.setDropTargeted(false)
+    } else {
+      super.draggingEnded(sender)
+    }
+  }
+
+  override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard isEditable else { return false }
+    return interceptingDrag ? true : super.prepareForDragOperation(sender)
+  }
+
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard isEditable else { return false }
+    guard interceptingDrag else { return super.performDragOperation(sender) }
+    coordinator?.setDropTargeted(false)
+    guard let payload = AttachmentPayload.read(sender.draggingPasteboard, preferText: false) else { return false }
+    coordinator?.attach(payload)
+    window?.makeFirstResponder(self)
+    return true
+  }
+
+  override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+    if !interceptingDrag { super.concludeDragOperation(sender) }
+  }
+}

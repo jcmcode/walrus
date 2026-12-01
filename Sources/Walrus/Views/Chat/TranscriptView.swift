@@ -352,7 +352,7 @@ struct ChatItemView: View {
   var body: some View {
     switch item.kind {
     case .user:
-      UserBubble(text: item.text, date: item.date)
+      UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [])
     case .assistant:
       AssistantMessage(id: item.id, text: item.text, date: item.date)
     case .thought:
@@ -380,6 +380,7 @@ struct ChatItemView: View {
 private struct UserBubble: View {
   let text: String
   let date: Date
+  var attachments: [Attachment] = []
   @State private var hover = false
   @State private var copied = false
 
@@ -387,30 +388,35 @@ private struct UserBubble: View {
     HStack(spacing: 0) {
       Spacer(minLength: 72)
       VStack(alignment: .trailing, spacing: 4) {
-        Text(text)
-          .foregroundStyle(Theme.text)
-          .textSelection(.enabled)
-          .lineSpacing(2.5)
-          .padding(.horizontal, 14).padding(.vertical, 9)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
-          .overlay(RoundedRectangle(cornerRadius: Theme.corner(12)).stroke(Theme.borderStrong.opacity(0.8), lineWidth: 1))
+        if !attachments.isEmpty { MessageAttachments(attachments: attachments) }
+        if !text.isEmpty {
+          Text(text)
+            .foregroundStyle(Theme.text)
+            .textSelection(.enabled)
+            .lineSpacing(2.5)
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
+            .overlay(RoundedRectangle(cornerRadius: Theme.corner(12)).stroke(Theme.borderStrong.opacity(0.8), lineWidth: 1))
+        }
 
         HStack(spacing: 8) {
           Text(date, format: .dateTime.hour().minute())
             .font(Theme.mono(9.5))
             .foregroundStyle(Theme.textFaint)
-          Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            copied = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
-          } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-              .font(.system(size: 9.5))
-              .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+          if !text.isEmpty {
+            Button {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(text, forType: .string)
+              copied = true
+              DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+            } label: {
+              Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 9.5))
+                .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+            }
+            .buttonStyle(.plain)
+            .help("Copy prompt")
           }
-          .buttonStyle(.plain)
-          .help("Copy prompt")
         }
         .opacity(hover || copied ? 1 : 0)
         .padding(.trailing, 4)

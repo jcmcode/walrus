@@ -889,6 +889,7 @@ private struct CrossSubagentDetailView: View {
   let onClose: () -> Void
   @State private var childSession: ThreadSession?
   @State private var copiedID = false
+  @State private var composerDropTargeted = false
 
   var body: some View {
     let session = (childSession?.thread.id == childThread.id ? childSession : nil)
@@ -897,15 +898,23 @@ private struct CrossSubagentDetailView: View {
       header(session: session)
       Hairline()
       if let session {
-        TranscriptView(session: session)
-        SubagentStrip(session: session, presentsSheet: false)
-        ComposerView(session: session)
+        let canCompose = !session.thread.archived && !session.handedOff
+        VStack(spacing: 0) {
+          TranscriptView(session: session)
+          SubagentStrip(session: session, presentsSheet: false)
+          ComposerView(session: session, dropTargeted: $composerDropTargeted)
+            .disabled(!canCompose)
+        }
+        .attachmentDropZone(thread: session.thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)
+        // Fresh composer state (draft text, focus, drag) per subagent shown in this sheet.
+        .id(session.thread.id)
       } else {
         ProgressView()
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }
     .task(id: childThread.id) {
+      composerDropTargeted = false
       let s = await model.loadSession(for: childThread)
       childSession = s
     }

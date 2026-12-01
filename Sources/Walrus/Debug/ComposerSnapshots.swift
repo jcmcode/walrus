@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WalrusCore
 
@@ -65,7 +66,55 @@ enum ComposerSnapshots {
     return s
   }
 
+  /// A generated gradient PNG standing in for a pasted screenshot (no personal data).
+  private static func sampleImage(_ name: String, _ a: NSColor, _ b: NSColor) -> String {
+    let path = NSTemporaryDirectory() + "walrus-snap-\(name).png"
+    let img = NSImage(size: NSSize(width: 320, height: 200), flipped: false) { rect in
+      NSGradient(starting: a, ending: b)?.draw(in: rect, angle: 35)
+      return true
+    }
+    if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+      let png = rep.representation(using: .png, properties: [:])
+    {
+      try? png.write(to: URL(fileURLWithPath: path))
+    }
+    return path
+  }
+
   static func render(_ r: Snapshots.Renderer) {
+    let s = session("claude")
+    let atts = [
+      PromptBuilder.attachment(path: sampleImage("a", .systemTeal, .systemIndigo)),
+      PromptBuilder.attachment(path: sampleImage("b", .systemOrange, .systemPink)),
+      Attachment(kind: .file, path: "/Users/dev/walrus/Package.swift"),
+    ]
+    r.model.draftAttachments[s.thread.id] = atts
+    r.model.drafts[s.thread.id] = "The sidebar overlaps the header at narrow widths.\nScreenshots attached."
+    r.shot("composer-attachments", CGSize(width: 800, height: 200), settle: 0.6) {
+      VStack {
+        Spacer(minLength: 0)
+        ComposerView(session: s)
+      }
+      .background(Theme.bg)
+    }
+    r.model.drafts[s.thread.id] = nil
+    r.shot("composer-drop-overlay", CGSize(width: 800, height: 320), settle: 0.3) {
+      VStack {
+        Spacer(minLength: 0)
+        ComposerView(session: s, dropTargeted: .constant(true))
+      }
+      .attachmentDropZone(thread: s.thread.id, composerTargeted: true)
+      .background(Theme.bg)
+    }
+    r.shot("user-bubble-attachments", CGSize(width: 700, height: 380), settle: 0.6) {
+      VStack {
+        ChatItemView(item: ChatItem(kind: .user, text: "Why is this layout broken?", attachments: Array(atts.prefix(2))))
+        ChatItemView(item: ChatItem(kind: .user, text: "", attachments: [atts[0]]))
+      }
+      .padding()
+    }
+    r.model.draftAttachments[s.thread.id] = nil
+
     for agent in ["claude", "codex", "antigravity"] {
       let s = session(agent)
       for w in [800.0, 380.0, 340.0] {

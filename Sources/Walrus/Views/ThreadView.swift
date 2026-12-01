@@ -12,37 +12,43 @@ struct ThreadView: View {
   /// The drawer stays mounted (just collapsed) once opened, so ⌘J is instant.
   @State private var terminalMounted = false
   @AppStorage("terminalDrawerHeight") private var drawerHeight: Double = 260
+  /// A file/image drag is over the composer's editor (which takes it before SwiftUI does).
+  @State private var composerDropTargeted = false
 
   var body: some View {
     let thread = session.thread
     let unavailable = model.unavailableAgentMessage(for: thread)
     let terminalOpen = model.terminalThreads.contains(thread.id)
     let showTUI = OpenInTerminal.isTerminalUI(session) && !thread.archived && unavailable == nil
+    let canCompose = !thread.archived && unavailable == nil && !session.handedOff
     VStack(spacing: 0) {
       if showTUI {
         AgentTUIView(session: session)
       } else {
-        TranscriptView(session: session)
-          // Inset (not overlay) so the first message starts below the switch; scrolled
-          // content slides under it.
-          .safeAreaInset(edge: .top, spacing: 0) {
-            HStack {
-              Spacer()
-              ThreadModeSwitch(session: session)
+        VStack(spacing: 0) {
+          TranscriptView(session: session)
+            // Inset (not overlay) so the first message starts below the switch; scrolled
+            // content slides under it.
+            .safeAreaInset(edge: .top, spacing: 0) {
+              HStack {
+                Spacer()
+                ThreadModeSwitch(session: session)
+              }
+              .padding(.top, 7).padding(.bottom, 3).padding(.trailing, 10)
+              .background(
+                LinearGradient(
+                  colors: [Theme.bg, Theme.bg, Theme.bg.opacity(0)], startPoint: .top, endPoint: .bottom))
             }
-            .padding(.top, 7).padding(.bottom, 3).padding(.trailing, 10)
-            .background(
-              LinearGradient(
-                colors: [Theme.bg, Theme.bg, Theme.bg.opacity(0)], startPoint: .top, endPoint: .bottom))
+          if thread.archived {
+            ArchivedBanner(thread: thread)
+          } else if let msg = unavailable {
+            AgentUnavailableBanner(message: msg)
           }
-        if thread.archived {
-          ArchivedBanner(thread: thread)
-        } else if let msg = unavailable {
-          AgentUnavailableBanner(message: msg)
+          SubagentStrip(session: session)
+          ComposerView(session: session, dropTargeted: $composerDropTargeted)
+            .disabled(!canCompose)
         }
-        SubagentStrip(session: session)
-        ComposerView(session: session)
-          .disabled(thread.archived || unavailable != nil || session.handedOff)
+        .attachmentDropZone(thread: thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)
       }
       if terminalMounted {
         TerminalDrawer(

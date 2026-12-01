@@ -9,9 +9,15 @@ struct ComposerView: View {
   @State private var text = ""
   @State private var popupIndex = 0
   @State private var historyCursor: Int? = nil
-  @FocusState private var focused: Bool
+  @State private var focused = false
+  @State private var editorHeight: CGFloat = 18
+  /// Bound to the thread's pane so its drop overlay also shows over the editor.
+  var dropTargeted: Binding<Bool> = .constant(false)
 
   private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var attachments: [Attachment] { model.draftAttachments[session.thread.id] ?? [] }
+  /// Something to send: text, attachments, or both.
+  private var canSend: Bool { !trimmed.isEmpty || !attachments.isEmpty }
   /// A turn is in progress (stop button visible). Messages can still be queued!
   private var turnRunning: Bool { session.status == .working || session.status == .needsInput }
 
@@ -62,6 +68,9 @@ struct ComposerView: View {
       }
 
       VStack(spacing: 10) {
+        if !attachments.isEmpty {
+          AttachmentTray(attachments: attachments) { model.removeAttachments([$0], from: session.thread.id) }
+        }
         ZStack(alignment: .topLeading) {
           if text.isEmpty {
             Text(
@@ -71,18 +80,15 @@ struct ComposerView: View {
             )
             .font(Theme.ui(13))
             .foregroundStyle(Theme.textFaint)
+            .lineLimit(1)
             .allowsHitTesting(false)
           }
-          TextField("", text: $text, axis: .vertical)
-            .textFieldStyle(.plain)
-            .font(Theme.ui(13))
-            .foregroundStyle(Theme.text)
-            .lineLimit(1...12)
-            .focused($focused)
-            .onSubmit {}
-            .onKeyPress(keys: [.return, .tab, .escape, .upArrow, .downArrow], phases: .down) {
-              handleKey($0)
-            }
+          ComposerTextView(
+            text: $text, focused: $focused, height: $editorHeight, dropTargeted: dropTargeted,
+            onKey: { handleKey($0, $1) },
+            onAttach: { model.attach($0, to: session.thread.id) }
+          )
+          .frame(height: editorHeight)
         }
 
         controlsRow
@@ -94,6 +100,7 @@ struct ComposerView: View {
           .stroke(focused ? Theme.accent.opacity(0.6) : Theme.borderStrong, lineWidth: 1)
       )
       .shadow(color: Theme.floatShadow(0.24), radius: 10, y: 3)
+      .animation(.spring(response: 0.28, dampingFraction: 0.85), value: attachments.map(\.id))
     }
     .padding(.horizontal, 26).padding(.bottom, 14).padding(.top, 6)
     .frame(maxWidth: 832)
@@ -146,7 +153,7 @@ struct ComposerView: View {
             .foregroundStyle(Theme.accent)
             .padding(.horizontal, 5).padding(.vertical, 1.5)
             .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-          Text(msg)
+          Text(msg.isEmpty ? "Attachments" : msg)
             .font(Theme.ui(11.5))
             .foregroundStyle(Theme.textDim)
             .lineLimit(1)
@@ -169,7 +176,7 @@ struct ComposerView: View {
   private var actionButtons: some View {
     HStack(spacing: 6) {
       if turnRunning {
-        if !trimmed.isEmpty {
+        if canSend {
           Button { submit() } label: {
             Image(systemName: "text.badge.plus")
               .font(.system(size: 11.5, weight: .semibold))
@@ -196,11 +203,11 @@ struct ComposerView: View {
           Image(systemName: "arrow.up")
             .font(.system(size: 11.5, weight: .bold))
             .frame(width: 26, height: 26)
-            .background(trimmed.isEmpty ? Theme.raised : Theme.accent, in: Circle())
-            .foregroundStyle(trimmed.isEmpty ? Theme.textFaint : Theme.onAccent)
+            .background(canSend ? Theme.accent : Theme.raised, in: Circle())
+            .foregroundStyle(canSend ? Theme.onAccent : Theme.textFaint)
         }
         .buttonStyle(.plain)
-        .disabled(trimmed.isEmpty)
+        .disabled(!canSend)
         .help("Send (⏎)")
       }
     }
@@ -547,78 +554,88 @@ struct ComposerView: View {
 
   // MARK: Behaviour
 
-  private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+  /// Returns true when the composer consumed the key; otherwise the editor handles it.
+  /// Modifiers are matched exactly: ⇧⌘↑ must stay "select to start" rather than load
+  /// history over the draft, and ⇧-/⌥-/⌃-Return insert a line break.
+  private func handleKey(_ key: ComposerKey, _ modifiers: NSEvent.ModifierFlags) -> Bool {
     let slashes = slashMatches
     let files = fileMatches
-    switch press.key {
-    case .return:
-      if press.modifiers.contains(.shift) { return .ignored }
+    let plain = modifiers.isEmpty
+    if key != .up && key != .down && !plain { return false }
+    switch key {
+    case .enter:
       if !slashes.isEmpty {
         completeSlash(slashes[min(popupIndex, slashes.count - 1)])
-        return .handled
+        return true
       }
       if !files.isEmpty {
         completeMention(files[min(popupIndex, files.count - 1)])
-        return .handled
+        return true
       }
-      if let p = session.permission, trimmed.isEmpty {
+      if let p = session.permission, !canSend {
         if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) {
           session.respond(promptID: p.id, optionID: o.id)
         }
-        return .handled
+        return true
       }
       submit()
-      return .handled
+      return true
     case .tab:
       if !slashes.isEmpty {
         completeSlash(slashes[min(popupIndex, slashes.count - 1)])
-        return .handled
+        return true
       }
       if !files.isEmpty {
         completeMention(files[min(popupIndex, files.count - 1)])
-        return .handled
+        return true
       }
-      return .ignored
+      return false
     case .escape:
       if !slashes.isEmpty {
         text = ""
-        return .handled
+        return true
       }
       if !files.isEmpty, let mq = mentionQuery {
         text.removeSubrange(mq.range)
-        return .handled
+        return true
       }
-      if trimmed.isEmpty, let p = session.permission,
+      if !canSend, let p = session.permission,
         let o = p.options.first(where: { $0.kind.hasPrefix("reject") })
       {
         session.respond(promptID: p.id, optionID: o.id)
-        return .handled
+        return true
       }
-      return .ignored
-    case .upArrow:
-      if press.modifiers.contains(.command) {
+      return false
+    case .up:
+      if modifiers == .command {
         stepHistory(older: true)
-        return .handled
+        return true
       }
-      if hasPopup {
+      if plain, hasPopup {
         popupIndex = max(0, popupIndex - 1)
-        return .handled
+        return true
       }
-      return .ignored
-    case .downArrow:
-      if press.modifiers.contains(.command) {
+      return false
+    case .down:
+      if modifiers == .command {
         stepHistory(older: false)
-        return .handled
+        return true
       }
-      if hasPopup {
+      if plain, hasPopup {
         popupIndex = min(max(0, popupCount - 1), popupIndex + 1)
-        return .handled
+        return true
       }
-      return .ignored
-    default:
-      return .ignored
+      return false
+    case .deleteBackward:
+      // Backspace in an empty box takes back the last attachment, like a chip field.
+      if text.isEmpty, let last = attachments.last {
+        model.removeAttachments([last], from: session.thread.id)
+        return true
+      }
+      return false
     }
   }
+
 
   private func stepHistory(older: Bool) {
     let prompts = session.items.filter { $0.kind == .user }.map(\.text)
@@ -648,11 +665,13 @@ struct ComposerView: View {
   }
 
   private func submit() {
-    guard !trimmed.isEmpty else { return }
+    guard canSend else { return }
     let t = text
+    let atts = attachments
     text = ""
+    model.draftAttachments[session.thread.id] = nil
     historyCursor = nil
-    session.send(t)
+    session.send(t, attachments: atts)
   }
 }
 
