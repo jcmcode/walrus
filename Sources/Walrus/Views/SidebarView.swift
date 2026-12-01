@@ -98,7 +98,14 @@ struct SidebarView: View {
       }
       Button("Cancel", role: .cancel) { pendingDelete = nil }
     } message: {
-      Text("This removes the transcript and its terminal sessions.")
+      if let t = pendingDelete, t.isWorktree, !t.isSubagent {
+        Text(
+          "This removes the transcript, its terminal sessions and its worktree. "
+            + "The branch\(t.branch.map { " “\($0)”" } ?? "") is kept. "
+            + "Any uncommitted changes are first saved to a new walrus-wt-delete branch.")
+      } else {
+        Text("This removes the transcript and its terminal sessions.")
+      }
     }
   }
 

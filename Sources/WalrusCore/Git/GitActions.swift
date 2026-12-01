@@ -88,6 +88,84 @@ extension Git {
     return .failure(fail(r))
   }
 
+  /// Remove a thread's worktree directory but keep its branch, so committed work stays reachable
+  /// after the thread is deleted. Uncommitted and untracked changes live only in the directory, so
+  /// when there are any they're first saved as a commit on a new `walrus-wt-delete-<n>` branch
+  /// (the thread's own branch is left as it was). Returns that branch's name, nil when the
+  /// worktree was clean. Refuses (leaving everything in place) when `path` isn't a linked
+  /// worktree, so the user's own checkout can never go, and whenever the changes can't be saved.
+  public static func removeWorktreeKeepingBranch(path: String) -> Result<String?, GitError> {
+    let wts = worktrees(path)
+    guard let main = wts.first else { return .failure(GitError("not a git worktree")) }
+    let target = realPath(path)
+    guard realPath(main.path) != target,
+      wts.dropFirst().contains(where: { !$0.isBare && realPath($0.path) == target })
+    else { return .failure(GitError("not a linked worktree")) }
+    guard isDirty(path) else {
+      return removeWorktree(repo: main.path, path: path).map { nil }
+    }
+    switch saveToDeleteBranch(path) {
+    case .failure(let e):
+      return .failure(GitError("Couldn't save uncommitted changes, so the worktree was kept: \(e.message)"))
+    case .success(let branch):
+      // Forced only because git won't remove a dirty tree; everything is in `branch` now.
+      return removeWorktree(repo: main.path, path: path, force: true).map { branch }
+    }
+  }
+
+  static let deleteBranchPrefix = "walrus-wt-delete-"
+
+  /// Commit the whole working tree (untracked files too, ignored ones not) on top of HEAD as a new
+  /// `walrus-wt-delete-<n>` branch, without touching HEAD, the index or the current branch: it's
+  /// built in a throwaway index, and `commit-tree` runs no hooks that could block it.
+  private static func saveToDeleteBranch(_ path: String) -> Result<String, GitError> {
+    let headR = g(path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+    let head = headR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard headR.ok, !head.isEmpty else { return .failure(GitError("no commit to build on")) }
+    let index = FileManager.default.temporaryDirectory
+      .appendingPathComponent("walrus-wt-index-\(UUID().uuidString)").path
+    defer { try? FileManager.default.removeItem(atPath: index) }
+    func gi(_ args: [String]) -> Shell.Result {
+      Shell.run(
+        ["env", "GIT_INDEX_FILE=\(index)", "git", "-c", "core.quotepath=off", "-C", path] + args,
+        timeout: 60)
+    }
+    for args in [["read-tree", head], ["add", "-A"]] {
+      let r = gi(args)
+      guard r.ok else { return .failure(fail(r)) }
+    }
+    let treeR = gi(["write-tree"])
+    let tree = treeR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard treeR.ok, !tree.isEmpty else { return .failure(fail(treeR)) }
+    let from = currentBranch(path).map { " on \($0)" } ?? ""
+    let msg = "WIP: uncommitted changes\(from) from a deleted Walrus thread"
+    let commitR = g(path, ["commit-tree", tree, "-p", head, "-m", msg])
+    let commit = commitR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard commitR.ok, !commit.isEmpty else { return .failure(fail(commitR)) }
+    // Next free number; `update-ref <ref> <new> ""` only creates, so a race just retries.
+    for _ in 0..<5 {
+      let name = deleteBranchPrefix + String(nextDeleteBranchNumber(path))
+      if g(path, ["update-ref", "refs/heads/\(name)", commit, ""]).ok { return .success(name) }
+    }
+    return .failure(GitError("couldn't create a \(deleteBranchPrefix)<n> branch"))
+  }
+
+  /// One past the highest existing `walrus-wt-delete-<n>`, so numbers are never reused.
+  static func nextDeleteBranchNumber(_ path: String) -> Int {
+    let r = g(path, ["for-each-ref", "--format=%(refname:short)", "refs/heads/\(deleteBranchPrefix)*"])
+    let used = r.stdout.split(separator: "\n").compactMap {
+      Int($0.trimmingCharacters(in: .whitespaces).dropFirst(deleteBranchPrefix.count))
+    }
+    return (used.max() ?? 0) + 1
+  }
+
+  /// Symlink-free path: git reports realpaths (/private/var/... for /var/...).
+  private static func realPath(_ path: String) -> String {
+    guard let p = realpath(path, nil) else { return path }
+    defer { free(p) }
+    return String(cString: p)
+  }
+
   /// Remove a worktree and delete its branch. Refuses when dirty unless `force`.
   public static func removeWorktreeAndBranch(
     repo: String, path: String, branch: String?, force: Bool

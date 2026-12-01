@@ -289,6 +289,49 @@ func gitActionsTests(_ t: T) throws {
   t.expect(!FileManager.default.fileExists(atPath: wt))
   t.expect(!Shell.run(["git", "-C", dir, "rev-parse", "--verify", "--quiet", "refs/heads/feat/m"]).ok)
 
+  // deleting a thread: worktree goes, branch (and its commits) stay
+  func branchExists(_ b: String) -> Bool {
+    Shell.run(["git", "-C", dir, "rev-parse", "--verify", "--quiet", "refs/heads/\(b)"]).ok
+  }
+  func show(_ spec: String) -> String { Shell.run(["git", "-C", dir, "show", spec]).stdout }
+  // clean worktree: removed, and no walrus-wt-delete branch is made
+  guard case .success(let clean) = Git.addWorktree(repo: dir, branch: "feat/clean", root: wtRoot) else {
+    t.fail("addWorktree feat/clean"); return
+  }
+  t.eq(try Git.removeWorktreeKeepingBranch(path: clean).get(), nil as String?)
+  t.expect(!FileManager.default.fileExists(atPath: clean))
+  t.expect(branchExists("feat/clean"))
+  t.expect(!branchExists("walrus-wt-delete-1"))
+  // dirty worktree: edits, staged and untracked files go to walrus-wt-delete-1
+  guard case .success(let kept) = Git.addWorktree(repo: dir, branch: "feat/keep", root: wtRoot) else {
+    t.fail("addWorktree feat/keep"); return
+  }
+  write(kept, "committed.txt", "c\n")
+  _ = Git.stageAll(kept)
+  t.expect(Git.commit(kept, message: "keep me").isOK)
+  write(kept, "committed.txt", "c2\n")
+  write(kept, "staged.txt", "s\n")
+  _ = Git.stage(kept, path: "staged.txt")
+  write(kept, "untracked.txt", "u\n")
+  t.eq(try Git.removeWorktreeKeepingBranch(path: kept).get(), "walrus-wt-delete-1")
+  t.expect(!FileManager.default.fileExists(atPath: kept))
+  t.eq(Git.commitsAhead(dir, base: "main", branch: "feat/keep"), 1)  // thread branch untouched
+  t.eq(show("feat/keep:committed.txt"), "c\n")
+  t.eq(Git.commitsAhead(dir, base: "feat/keep", branch: "walrus-wt-delete-1"), 1)
+  t.eq(show("walrus-wt-delete-1:committed.txt"), "c2\n")
+  t.eq(show("walrus-wt-delete-1:staged.txt"), "s\n")
+  t.eq(show("walrus-wt-delete-1:untracked.txt"), "u\n")
+  // numbers keep counting up; a detached HEAD works too, since the save makes its own branch
+  sh(dir, ["worktree", "add", "-q", "--detach", wtRoot + "/detached", "main"])
+  let detached = wtRoot + "/detached"
+  write(detached, "loose.txt", "l\n")
+  t.eq(try Git.removeWorktreeKeepingBranch(path: detached).get(), "walrus-wt-delete-2")
+  t.expect(!FileManager.default.fileExists(atPath: detached))
+  t.eq(show("walrus-wt-delete-2:loose.txt"), "l\n")
+  // never the main checkout
+  t.expect(!Git.removeWorktreeKeepingBranch(path: dir).isOK)
+  t.expect(Git.isRepo(dir))
+
   // agent commands
   t.eq(CommitMessageAI.commands(agent: "claude").first?.prefix(4).joined(separator: " "), "claude -p --model haiku")
   t.eq(CommitMessageAI.commands(agent: "claude").count, 2)

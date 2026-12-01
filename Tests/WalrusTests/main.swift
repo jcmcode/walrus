@@ -13,6 +13,7 @@ runSuites([
   ("usage.live", usageLiveTests),
   ("git-parse", gitParserTests),
   ("git-repo", gitRepoTests),
+  ("git-actions", gitActionsTests),
   ("acp.json", acpJSONTests),
   ("acp.rpc", acpRPCTests),
   ("acp.connection", acpConnectionTests),
