@@ -113,6 +113,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var subagentMaxDepth: Int = 3
   /// True once the user has gone through (or dismissed) the in-app cross-agent subagent setup flow.
   public var subagentsSetupComplete: Bool = false
+  /// Nil lets installation infer the preference for users of versions that only tracked the file.
+  public var globalSubagentSkillEnabled: Bool?
 
   public init(
     agents: [AgentSpec] = AgentSpec.defaults, defaultAgent: String = "claude",
@@ -121,7 +123,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     monoFont: String = "", compact: Bool = false, githubPolling: Bool = true,
     githubPollInterval: Double = 120, subagentsEnabled: Bool = true,
     subagentAutoApprove: Bool = true, subagentMaxDepth: Int = 3,
-    subagentsSetupComplete: Bool = false
+    subagentsSetupComplete: Bool = false, globalSubagentSkillEnabled: Bool? = nil
   ) {
     self.githubPolling = githubPolling
     self.githubPollInterval = githubPollInterval
@@ -129,6 +131,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     self.subagentAutoApprove = subagentAutoApprove
     self.subagentMaxDepth = subagentMaxDepth
     self.subagentsSetupComplete = subagentsSetupComplete
+    self.globalSubagentSkillEnabled = globalSubagentSkillEnabled
     self.accentHex = accentHex
     self.appearance = appearance
     self.monoFont = monoFont
@@ -174,6 +177,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
       try c.decodeIfPresent(Int.self, forKey: .subagentMaxDepth) ?? d.subagentMaxDepth
     subagentsSetupComplete =
       try c.decodeIfPresent(Bool.self, forKey: .subagentsSetupComplete) ?? d.subagentsSetupComplete
+    globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }

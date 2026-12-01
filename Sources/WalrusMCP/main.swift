@@ -236,6 +236,27 @@ private let idempotentTools: Set<String> = ["list_agents", "agent_status", "wait
 
 signal(SIGPIPE, SIG_IGN)
 
+// Bundle creation and installation run before an agent session or its bridge exists.
+do {
+  switch Array(CommandLine.arguments.dropFirst()) {
+  case ["--print-global-skill"]:
+    try FileHandle.standardOutput.write(contentsOf: Data(SubagentSkill.skillMarkdown.utf8))
+    exit(0)
+  case ["--sync-global-skill"]:
+    guard let file = SubagentSkill.bundledSkillFile else {
+      writeLog("could not find the bundled walrus-subagents/SKILL.md")
+      exit(1)
+    }
+    try SubagentSkill.syncGlobalSkill(config: WalrusConfig.load(), bundledFile: file)
+    exit(0)
+  default:
+    break
+  }
+} catch {
+  writeLog(error.localizedDescription)
+  exit(1)
+}
+
 let env = ProcessInfo.processInfo.environment
 guard let sockPath = env["WALRUS_BRIDGE_SOCK"], !sockPath.isEmpty,
   let token = env["WALRUS_BRIDGE_TOKEN"], !token.isEmpty

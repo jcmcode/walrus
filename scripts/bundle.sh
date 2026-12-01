@@ -15,9 +15,10 @@ swift build -c "$CONFIG" --product walrus-mcp
 BIN="$(swift build -c "$CONFIG" --show-bin-path)"
 APP="build/Walrus.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/walrus-subagents"
 cp "$BIN/Walrus" "$APP/Contents/MacOS/Walrus"
 cp "$BIN/walrus-mcp" "$APP/Contents/MacOS/walrus-mcp"
+"$BIN/walrus-mcp" --print-global-skill > "$APP/Contents/Resources/walrus-subagents/SKILL.md"
 # SwiftPM resource bundles (libghostty resources etc.)
 for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$APP/Contents/Resources/"; done
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
@@ -75,4 +76,12 @@ if [ "$INSTALL" = 1 ]; then
   rm -rf /Applications/Walrus.app
   cp -R "$APP" /Applications/
   echo "installed /Applications/Walrus.app"
+  helper="/Applications/Walrus.app/Contents/MacOS/walrus-mcp"
+  if [ "$EUID" -ne 0 ]; then
+    "$helper" --sync-global-skill
+  elif [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    sudo -H -u "$SUDO_USER" -- "$helper" --sync-global-skill
+  else
+    echo "Walrus will set up the subagent skill when a user opens the app."
+  fi || echo "warning: Walrus will retry syncing the subagent skill on launch." >&2
 fi

@@ -33,7 +33,9 @@ curl -fsSL https://raw.githubusercontent.com/jcmcode/walrus/main/scripts/install
 open it and drag Walrus to Applications. Walrus isn't notarized by Apple yet, so the first launch
 may be blocked: open **System Settings › Privacy & Security** and click **Open Anyway** (once).
 
-Either way, Walrus then keeps itself up to date (see below).
+The installer links the global `walrus-subagents` skill in `~/.agents/skills` to the copy inside
+Walrus.app. A disk image install sets up the link on first launch. App updates then update the
+skill even when Walrus is closed. You can turn this off in **Settings › Subagents**.
 
 **From source** (needs the Xcode Command Line Tools):
 

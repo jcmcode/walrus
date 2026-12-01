@@ -47,4 +47,20 @@ say "Installed Walrus $version"
 command -v tmux >/dev/null || warn "tmux not found: terminals need it (brew install tmux)."
 command -v node >/dev/null || warn "Node not found: the Claude and Codex chat adapters need it (brew install node)."
 
-open "$DEST"
+if [ "$EUID" -eq 0 ] && { [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; }; then
+  say "Open Walrus in your user account to finish setup."
+  exit 0
+fi
+as_installing_user() {
+  if [ "$EUID" -eq 0 ]; then
+    sudo -H -u "$SUDO_USER" -- "$@"
+  else
+    "$@"
+  fi
+}
+# The installer on main can be newer than the published release.
+if [ -f "$DEST/Contents/Resources/walrus-subagents/SKILL.md" ]; then
+  as_installing_user "$DEST/Contents/MacOS/walrus-mcp" --sync-global-skill \
+    || warn "Walrus will retry syncing the subagent skill on launch."
+fi
+as_installing_user open "$DEST"

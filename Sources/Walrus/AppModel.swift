@@ -266,6 +266,13 @@ final class AppModel {
     }
     subagentCoordinator.host = self
     if Snapshots.requested == nil {
+      if let bundledFile = SubagentSkill.bundledSkillFile {
+        do {
+          try SubagentSkill.syncGlobalSkill(config: config, bundledFile: bundledFile)
+        } catch {
+          NSLog("walrus: could not install the global subagent skill: %@", error.localizedDescription)
+        }
+      }
       syncSubagentBridge()
       prewarmAdapters()
       prewarmActiveProject()
@@ -903,6 +910,20 @@ final class AppModel {
   }
 
   func saveConfig() { store.saveConfig(config) }
+
+  var globalSubagentSkillEnabled: Bool {
+    config.globalSubagentSkillEnabled ?? SubagentSkill.isGlobalSkillInstalled()
+  }
+
+  /// Keep the choice after an uninstall so future updates respect it.
+  func setGlobalSubagentSkillEnabled(_ enabled: Bool) throws {
+    if enabled {
+      try SubagentSkill.installGlobalSkill()
+    } else {
+      try SubagentSkill.uninstallGlobalSkill()
+    }
+    config.globalSubagentSkillEnabled = enabled
+  }
 
   /// App termination: stop every agent synchronously (async cleanup never runs).
   func shutdownAll() {

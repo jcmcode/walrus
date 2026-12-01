@@ -7,7 +7,6 @@ import WalrusCore
 struct SubagentsSettings: View {
   @Environment(AppModel.self) private var model
   @State private var readiness: [String: SubagentCoordinator.AgentReadiness] = [:]
-  @State private var globalSkillInstalled = false
   @State private var applyStatus: String?
   @State private var skillError: String?
   @State private var showSetupSheet = false
@@ -112,9 +111,9 @@ struct SubagentsSettings: View {
 
       Section {
         Toggle(
-          "Also install walrus-subagents skill globally (~/.agents/skills)",
+          "Install walrus-subagents skill globally",
           isOn: Binding(
-            get: { globalSkillInstalled },
+            get: { model.globalSubagentSkillEnabled },
             set: { setGlobalSkill($0) }
           )
         )
@@ -124,14 +123,13 @@ struct SubagentsSettings: View {
       } header: {
         Text("Packaged Skill")
       } footer: {
-        Text("Walrus already injects the MCP server and walrus-subagents skill per session in both Chat and Terminal UI modes without modifying global agent configs. Enable global install only if you want the skill file saved in ~/.agents/skills.")
+        Text("Walrus installs the global skill in ~/.agents/skills and keeps it current with app updates. You can turn it off and still use the subagent tools in Chat and Terminal UI.")
           .font(.caption)
           .foregroundStyle(.secondary)
       }
     }
     .formStyle(.grouped)
     .task(id: model.config.agents) { await refreshDiagnostics() }
-    .onAppear { globalSkillInstalled = SubagentSkill.isGlobalSkillInstalled() }
     .sheet(isPresented: $showSetupSheet) {
       SubagentSetupSheet(isFirstRun: false)
         .environment(model)
@@ -215,12 +213,8 @@ struct SubagentsSettings: View {
   private func setGlobalSkill(_ install: Bool) {
     skillError = nil
     do {
-      if install {
-        try SubagentSkill.installGlobalSkill()
-      } else {
-        try SubagentSkill.uninstallGlobalSkill()
-      }
-      globalSkillInstalled = SubagentSkill.isGlobalSkillInstalled()
+      try model.setGlobalSubagentSkillEnabled(install)
+      model.saveConfig()
     } catch {
       skillError = error.localizedDescription
     }
@@ -428,10 +422,10 @@ struct SubagentSetupSheet: View {
 
               HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                  Text("Also install walrus-subagents skill globally")
+                  Text("Install walrus-subagents skill globally")
                     .font(Theme.ui(12, .medium))
                     .foregroundStyle(Theme.text)
-                  Text("Optional: saves SKILL.md to ~/.agents/skills/walrus-subagents.")
+                  Text("App updates keep the skill in ~/.agents/skills/walrus-subagents current.")
                     .font(Theme.ui(11))
                     .foregroundStyle(Theme.textMuted)
                 }
@@ -532,7 +526,7 @@ struct SubagentSetupSheet: View {
     enabled = model.config.subagentsEnabled
     autoApprove = model.config.subagentAutoApprove
     maxDepth = model.config.subagentMaxDepth
-    installGlobalSkill = SubagentSkill.isGlobalSkillInstalled()
+    installGlobalSkill = model.globalSubagentSkillEnabled
   }
 
   private func probeAgents() async {
@@ -546,11 +540,7 @@ struct SubagentSetupSheet: View {
   private func applyAndClose() {
     errorMessage = nil
     do {
-      if installGlobalSkill {
-        try SubagentSkill.installGlobalSkill()
-      } else if SubagentSkill.isGlobalSkillInstalled() {
-        try SubagentSkill.uninstallGlobalSkill()
-      }
+      try model.setGlobalSubagentSkillEnabled(installGlobalSkill)
     } catch {
       errorMessage = "Could not update global skill: \(error.localizedDescription)"
       return

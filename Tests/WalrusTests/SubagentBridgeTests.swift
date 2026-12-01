@@ -245,7 +245,7 @@ func subagentBridgeTests(_ t: T) throws {
     t.eq(ordered.map(\.id), [top.id])
   }
 
-  // 2b. Legacy AgentSpec / WalrusConfig decoding & global skill install/uninstall
+  // 2b. Legacy AgentSpec / WalrusConfig decoding
   do {
     let legacyJSON = """
       {"agents":[{"id":"claude","name":"Claude","command":["claude-acp"],"env":{},"enabled":true}]}
@@ -256,15 +256,64 @@ func subagentBridgeTests(_ t: T) throws {
     t.eq(decoded.agents[0].allowAsSubagent, true)
     t.eq(decoded.subagentsEnabled, true)
     t.eq(decoded.subagentsSetupComplete, false)
+    t.eq(decoded.globalSubagentSkillEnabled, nil)
+  }
 
-    let tmpSkills = FileManager.default.temporaryDirectory
-      .appendingPathComponent("walrus-skills-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmpSkills) }
-    t.expect(!SubagentSkill.isGlobalSkillInstalled(root: tmpSkills))
-    try SubagentSkill.installGlobalSkill(root: tmpSkills)
-    t.expect(SubagentSkill.isGlobalSkillInstalled(root: tmpSkills))
-    try SubagentSkill.uninstallGlobalSkill(root: tmpSkills)
-    t.expect(!SubagentSkill.isGlobalSkillInstalled(root: tmpSkills))
+  // 2c. Install, update and migrate the global skill for the current user.
+  do {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("walrus-skills-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tmp) }
+    let root = tmp.appendingPathComponent(".agents/skills")
+    let file = SubagentSkill.globalSkillDir(root: root).appendingPathComponent("SKILL.md")
+    let app = tmp.appendingPathComponent("Walrus.app")
+    let resource = "Contents/Resources/walrus-subagents/SKILL.md"
+    var bundledFile = app.appendingPathComponent(resource)
+    try fm.createDirectory(at: bundledFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("release one".utf8).write(to: bundledFile)
+
+    func sync(_ config: WalrusConfig) throws {
+      try SubagentSkill.syncGlobalSkill(config: config, bundledFile: bundledFile, root: root)
+    }
+
+    try sync(WalrusConfig())
+    t.eq(try Data(contentsOf: file), Data("release one".utf8))
+    // An update on quit replaces the resource before the next app launch.
+    let updated = Data("release two".utf8)
+    try updated.write(to: bundledFile, options: .atomic)
+    t.eq(try Data(contentsOf: file), updated)
+
+    let legacy = WalrusConfig(subagentsSetupComplete: true)
+    let movedApp = tmp.appendingPathComponent("Moved Walrus.app")
+    try fm.moveItem(at: app, to: movedApp)
+    bundledFile = movedApp.appendingPathComponent(resource)
+    try sync(legacy)
+    t.eq(try fm.destinationOfSymbolicLink(atPath: file.path), bundledFile.path)
+
+    let sibling = file.deletingLastPathComponent().appendingPathComponent("notes.md")
+    try Data("my notes".utf8).write(to: sibling)
+    try SubagentSkill.uninstallGlobalSkill(root: root)
+    t.eq(try Data(contentsOf: sibling), Data("my notes".utf8))
+    t.eq(try Data(contentsOf: bundledFile), updated)
+    try sync(legacy)
+    t.expect(!SubagentSkill.isGlobalSkillInstalled(root: root), "preserve the legacy opt-out")
+
+    // Development builds can install a standalone copy, like those created by older releases.
+    try SubagentSkill.installGlobalSkill(root: root, bundledFile: nil)
+    t.eq(try Data(contentsOf: file), Data(SubagentSkill.skillMarkdown.utf8))
+    try sync(legacy)
+    t.eq(try fm.destinationOfSymbolicLink(atPath: file.path), bundledFile.path)
+    t.eq(try Data(contentsOf: file), updated)
+    try SubagentSkill.uninstallGlobalSkill(root: root)
+
+    // Each saved choice overrides the opposite default inferred from setup history.
+    for enabled in [false, true] {
+      let choice = WalrusConfig(subagentsSetupComplete: enabled, globalSubagentSkillEnabled: enabled)
+      let saved = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(choice))
+      t.eq(saved.globalSubagentSkillEnabled, enabled)
+      try sync(saved)
+      t.eq(SubagentSkill.isGlobalSkillInstalled(root: root), enabled)
+    }
   }
 
   // 3. Full coordinator + Unix socket bridge + auto-approve + multi-turn + async parallel + recursion + walrus-mcp
