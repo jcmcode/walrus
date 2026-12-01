@@ -592,7 +592,7 @@ struct CrossSubagentChip: View {
       }
       if thread.isWorktree {
         Button("Reveal Worktree in Finder") {
-          NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
+          NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
         }
       }
       Divider()

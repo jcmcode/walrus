@@ -98,11 +98,22 @@ struct SidebarView: View {
       }
       Button("Cancel", role: .cancel) { pendingDelete = nil }
     } message: {
-      if let t = pendingDelete, t.isWorktree, !t.isSubagent {
-        Text(
-          "This removes the transcript, its terminal sessions and its worktree. "
-            + "The branch\(t.branch.map { " “\($0)”" } ?? "") is kept. "
-            + "Any uncommitted changes are first saved to a new walrus-wt-delete branch.")
+      if let t = pendingDelete {
+        let targets = ThreadWorktreeCleanup.worktreesToRemove(
+          deleting: ThreadWorktreeCleanup.deletionSubtree(root: t, allThreads: model.threads),
+          allThreads: model.threads, removeWorktree: true)
+        if targets.count == 1, targets[0].thread.id == t.id {
+          Text(
+            "This removes the transcript, its terminal sessions and its worktree. "
+              + "The branch\(t.branch.map { " “\($0)”" } ?? "") is kept. "
+              + "Any uncommitted changes are first saved to a new walrus-wt-delete branch.")
+        } else if !targets.isEmpty {
+          Text(
+            "This removes the transcript, its terminal sessions and \(targets.count) worktree\(targets.count == 1 ? "" : "s"). "
+              + "Their branches are kept, and any uncommitted changes are first saved to a new walrus-wt-delete branch.")
+        } else {
+          Text("This removes the transcript and its terminal sessions.")
+        }
       } else {
         Text("This removes the transcript and its terminal sessions.")
       }
