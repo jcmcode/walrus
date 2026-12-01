@@ -20,19 +20,26 @@ A lightweight native macOS app for working with all your coding agents in one pl
 
 > **Beta:** Walrus is in beta until 1.0. Expect rough edges, and please file issues.
 
-Requires an Apple silicon Mac on macOS 14+ and the agent CLIs you want to use, already logged in.
+Requires an Apple silicon Mac on macOS 14+ and at least one coding agent signed in (Claude Code,
+Codex, or Antigravity `agy`).
 
-**One line** (checks your system, installs any missing prerequisites — Homebrew, git, tmux,
-Node.js 22+, GitHub CLI — and installs or updates `/Applications/Walrus.app`):
+**One line** (assesses your Mac, installs missing prerequisites via Homebrew — git, tmux,
+Node.js 22+, optional `gh` — optionally offers to install Claude Code or Codex if none are found,
+and installs or updates `/Applications/Walrus.app`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jcmcode/walrus/main/scripts/install.sh | bash
 ```
 
+Pass `--check` to preview without changing anything, or `--skip-deps` to install only `Walrus.app`
+(on macOS 14 Sonoma where Homebrew may not have a prebuilt Node bottle, install Node.js 22+ from
+nodejs.org if needed).
+
 **Or the disk image:** download [Walrus.dmg](https://github.com/jcmcode/walrus/releases/latest/download/Walrus.dmg),
-open it and drag Walrus to Applications (requires tmux and Node.js 22+ for the Claude/Codex ACP
-adapters, which install automatically on first use). Walrus isn't notarized by Apple yet, so the
-first launch may be blocked: open **System Settings › Privacy & Security** and click **Open Anyway** (once).
+open it and drag Walrus to Applications (requires `git`, `tmux`, and Node.js 22+ for the Claude/Codex
+ACP adapters, which install automatically on first use; `gh` is optional for GitHub PR/CI badges).
+Walrus isn't notarized by Apple yet, so the first launch may be blocked: open
+**System Settings › Privacy & Security** and click **Open Anyway** (once).
 
 The installer links the global `walrus-subagents` skill in `~/.agents/skills` to the copy inside
 Walrus.app. A disk image install sets up the link on first launch. App updates then update the
