@@ -1139,14 +1139,21 @@ extension AppModel: SubagentHost {
     threads.first { $0.id == id }
   }
 
+  func allThreads() -> [ThreadInfo] {
+    threads
+  }
+
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, model: String?, mode: String?,
+    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
+    worktreeBaselineSHA: String?, model: String?, mode: String?,
     settings: [String: String]?
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
       branch: branch, isWorktree: isWorktree,
+      worktreePath: worktreePath, worktreeBaseSHA: worktreeBaseSHA,
+      worktreeBaselineSHA: worktreeBaselineSHA,
       parentThreadID: parent.id, subagentDepth: (parent.subagentDepth ?? 0) + 1,
       subagentRole: role)
     t.model = model

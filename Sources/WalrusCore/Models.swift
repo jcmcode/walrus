@@ -31,6 +31,14 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   public var cwd: String
   public var branch: String?
   public var isWorktree: Bool
+  /// Root directory of the git worktree created for this thread when `cwd` may point to a
+  /// subdirectory inside it. Older indexes omit it (falling back to `cwd`).
+  public var worktreePath: String?
+  /// Resolved commit SHA the worktree branch was created from. Older indexes omit it.
+  public var worktreeBaseSHA: String?
+  /// Commit SHA marking the child's starting baseline after any carried-over parent changes
+  /// (equals `worktreeBaseSHA` when no changes were carried). Older indexes omit it.
+  public var worktreeBaselineSHA: String?
   public var acpSessionID: String?  // set once the agent created/loaded a session
   /// True while the agent's terminal UI owns the conversation. Older indexes omit it.
   public var terminalHandoff: Bool?
@@ -55,9 +63,13 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
 
   public var isSubagent: Bool { parentThreadID != nil }
 
+  /// Root path of this thread's worktree (falls back to `cwd` for legacy threads).
+  public var effectiveWorktreePath: String { worktreePath ?? cwd }
+
   public init(
     id: UUID = UUID(), projectID: UUID, agent: String, title: String = "New thread",
     cwd: String, branch: String? = nil, isWorktree: Bool = false,
+    worktreePath: String? = nil, worktreeBaseSHA: String? = nil, worktreeBaselineSHA: String? = nil,
     parentThreadID: UUID? = nil, subagentDepth: Int? = nil, subagentRole: String? = nil
   ) {
     self.id = id
@@ -67,6 +79,9 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
     self.cwd = cwd
     self.branch = branch
     self.isWorktree = isWorktree
+    self.worktreePath = worktreePath
+    self.worktreeBaseSHA = worktreeBaseSHA
+    self.worktreeBaselineSHA = worktreeBaselineSHA
     self.acpSessionID = nil
     self.model = nil
     self.mode = nil

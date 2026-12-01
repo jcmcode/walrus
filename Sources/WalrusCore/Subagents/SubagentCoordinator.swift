@@ -6,9 +6,11 @@ public protocol SubagentHost: AnyObject {
   var config: WalrusConfig { get }
   func threadInfo(for id: UUID) -> ThreadInfo?
   func childThreads(of parentID: UUID) -> [ThreadInfo]
+  func allThreads() -> [ThreadInfo]
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, model: String?, mode: String?,
+    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
+    worktreeBaselineSHA: String?, model: String?, mode: String?,
     settings: [String: String]?
   ) -> ThreadInfo
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession
@@ -390,30 +392,82 @@ public final class SubagentCoordinator {
     let requestedMode = args["mode"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     let mode = (requestedMode?.isEmpty == false) ? requestedMode : nil
     let effort = Self.optionalString(args["effort"])
-    let workspace = args["workspace"]?.string?.lowercased() ?? "inherit"
+    let workspace: String
+    if let rawWS = args["workspace"], rawWS != .null {
+      guard let wsStr = rawWS.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        wsStr == "inherit" || wsStr == "worktree"
+      else {
+        let shown = rawWS.string ?? rawWS.pretty
+        throw CoordinatorError(
+          "Invalid workspace '\(shown)'. Expected 'inherit' or 'worktree'.")
+      }
+      workspace = wsStr
+    } else {
+      workspace = "inherit"
+    }
+
+    let requestedBase: String?
+    if let rawBase = args["base"], rawBase != .null {
+      guard let s = rawBase.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+        throw CoordinatorError("Invalid 'base' parameter: expected a non-empty git ref, branch, or SHA.")
+      }
+      requestedBase = s
+    } else {
+      requestedBase = nil
+    }
+
+    let requestedChanges: WorktreeChangesMode?
+    if let rawChanges = args["changes"], rawChanges != .null {
+      guard
+        let s = rawChanges.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        let parsed = WorktreeChangesMode(rawValue: s)
+      else {
+        let shown = rawChanges.string ?? rawChanges.pretty
+        throw CoordinatorError(
+          "Invalid changes value '\(shown)'. Expected 'none', 'tracked', or 'all'.")
+      }
+      requestedChanges = parsed
+    } else {
+      requestedChanges = nil
+    }
+
+    if workspace != "worktree" {
+      if requestedBase != nil {
+        throw CoordinatorError("Parameter 'base' can only be used with workspace: \"worktree\".")
+      }
+      if requestedChanges != nil {
+        throw CoordinatorError("Parameter 'changes' can only be used with workspace: \"worktree\".")
+      }
+    }
+
+    let changesMode = requestedChanges ?? .none
     let wait = args["wait"]?.bool ?? true
     let timeout = clampedTimeout(args["timeout_seconds"])
 
     var cwd = parent.cwd
     var branch = parent.branch
     var isWorktree = false
+    var worktreePath: String? = nil
+    var worktreeBaseSHA: String? = nil
+    var worktreeBaselineSHA: String? = nil
 
     if workspace == "worktree" {
       let worktreeRoot = host.config.worktreeRoot
       let slug = Self.branchSlug(agent: spec.id, role: cleanRole ?? title)
       let parentCWD = parent.cwd
-      let created: Result<(path: String, branch: String), GitError> = await Task.detached {
-        let repo = Git.mainWorktreePath(parentCWD) ?? Git.topLevel(parentCWD) ?? parentCWD
-        switch Git.addWorktree(repo: repo, branch: slug, root: worktreeRoot) {
-        case .success(let path): return .success((path, slug))
-        case .failure(let err): return .failure(err)
-        }
+      let created: Result<SubagentWorktreeResult, GitError> = await Task.detached {
+        Git.createSubagentWorktree(
+          parentCWD: parentCWD, branch: slug, root: worktreeRoot,
+          base: requestedBase, changes: changesMode)
       }.value
       switch created {
       case .success(let wt):
-        cwd = wt.path
+        cwd = wt.cwd
         branch = wt.branch
         isWorktree = true
+        worktreePath = wt.worktreePath
+        worktreeBaseSHA = wt.baseSHA
+        worktreeBaselineSHA = wt.baselineSHA
       case .failure(let err):
         throw CoordinatorError("Failed to create git worktree: \(err.message)")
       }
@@ -421,7 +475,10 @@ public final class SubagentCoordinator {
 
     let child = host.createSubagentThread(
       parent: parent, agent: spec.id, title: title, role: cleanRole,
-      cwd: cwd, branch: branch, isWorktree: isWorktree, model: model, mode: mode,
+      cwd: cwd, branch: branch, isWorktree: isWorktree,
+      worktreePath: worktreePath, worktreeBaseSHA: worktreeBaseSHA,
+      worktreeBaselineSHA: worktreeBaselineSHA,
+      model: model, mode: mode,
       settings: effort.map { ["effort": $0] })
     let session = host.sessionForSubagent(child)
     session.send(prompt)
@@ -718,7 +775,17 @@ public final class SubagentCoordinator {
     ]
     if let role = thread.subagentRole { obj["role"] = .string(role) }
     if let branch = thread.branch { obj["branch"] = .string(branch) }
-    if thread.isWorktree { obj["is_worktree"] = true }
+    if thread.isWorktree {
+      obj["is_worktree"] = true
+      obj["worktree_path"] = .string(thread.effectiveWorktreePath)
+      if let baseSHA = thread.worktreeBaseSHA { obj["base_sha"] = .string(baseSHA) }
+      if let baselineSHA = thread.worktreeBaselineSHA { obj["baseline_sha"] = .string(baselineSHA) }
+      if let baseSHA = thread.worktreeBaseSHA, let baselineSHA = thread.worktreeBaselineSHA,
+        baseSHA != baselineSHA
+      {
+        obj["changes_carried"] = true
+      }
+    }
     if let model = session?.currentModel ?? thread.model { obj["model"] = .string(model) }
     if let mode = session?.currentMode ?? thread.mode { obj["mode"] = .string(mode) }
     // Live value when connected; otherwise the saved request, stored under
