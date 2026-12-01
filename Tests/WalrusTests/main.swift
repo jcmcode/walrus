@@ -27,6 +27,7 @@ runSuites([
   ("acp.ids", acpIDTests),
   ("acp.merge", acpMergeReplayTests),
   ("acp.robustness", acpRobustnessTests),
+  ("acp.preferences", sessionPreferenceTests),
   ("file-tree", fileTreeTests),
   ("syntax", syntaxTests),
   ("file-ref", fileReferenceTests),

@@ -24,8 +24,9 @@ public enum SubagentSkill {
 
     ## Core Tools (`walrus` MCP)
 
-    - `list_agents` — Discover all enabled agents and any subagents already spawned from this thread.
-    - `spawn_agent` — Launch a subagent on any enabled agent (`agent`, `prompt`, optional `role`, `model`, `mode`, `workspace`, `wait`, `timeout_seconds`).
+    - `list_agents` — Discover all enabled agents (with the models, effort levels and modes each offers) and any subagents already spawned from this thread.
+    - `spawn_agent` — Launch a subagent on any enabled agent (`agent`, `prompt`, optional `role`, `model`, `effort`, `mode`, `workspace`, `wait`, `timeout_seconds`).
+    - `set_agent_options` — Change an existing subagent's `model`, `effort` and/or `mode` for its next turns.
     - `send_to_agent` — Continue an existing subagent conversation (`subagent_id`, `message`, `wait`).
     - `wait_agents` — Wait for one or more background subagents (`subagent_ids`, `mode: "all" | "any"`).
     - `agent_status` — Peek at live status, recent tool calls, and latest output preview without blocking.
@@ -52,6 +53,11 @@ public enum SubagentSkill {
        Subagents default to full-auto mode so they never stall on permission prompts. Pass an
        explicit `mode` (such as `"read-only"` or `"plan"`) only when you specifically want a
        read-only pass.
+    6. **Match model and effort to the task:**
+       Subagents use their agent's default model and effort unless you pass `model` / `effort`.
+       Use a smaller model or lower effort for quick lookups and mechanical edits, and a stronger
+       model or higher effort for hard debugging or design work. Use `set_agent_options` to adjust
+       a running subagent before sending it a follow-up rather than spawning a new one.
     """
 
   public static func instructions(enabledAgentsSummary: String) -> String {
@@ -65,7 +71,9 @@ public enum SubagentSkill {
     (2) Use `send_to_agent(subagent_id, message)` for follow-ups on the same session rather than \
     spawning a duplicate. \
     (3) Pass `workspace: "worktree"` whenever multiple subagents will edit files concurrently; \
-    keep `"inherit"` for reviews, research, or sequential work.
+    keep `"inherit"` for reviews, research, or sequential work. \
+    (4) Pick `model` / `effort` per task when spawning (`list_agents` shows what each agent offers), \
+    and change them later with `set_agent_options`.
     """
   }
 

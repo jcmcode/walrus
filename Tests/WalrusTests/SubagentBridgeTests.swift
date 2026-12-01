@@ -24,7 +24,8 @@ private final class TestSubagentHost: SubagentHost {
 
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, model: String?, mode: String?
+    branch: String?, isWorktree: Bool, model: String?, mode: String?,
+    settings: [String: String]?
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
@@ -33,6 +34,7 @@ private final class TestSubagentHost: SubagentHost {
       subagentRole: role)
     t.model = model
     t.mode = mode
+    t.settings = settings
     threads.append(t)
     return t
   }
@@ -47,6 +49,7 @@ private final class TestSubagentHost: SubagentHost {
     }
     s.preferAutoMode = true
     s.autoApprovePermissions = config.subagentAutoApprove
+    s.onOptionsChange = { [weak self] s in self?.coordinator.noteOptions(from: s) }
     s.onTurnEnd = { [weak self] info, reason in
       self?.coordinator.noteTurnFinished(info.id, stopReason: reason)
     }
@@ -213,6 +216,18 @@ func subagentBridgeTests(_ t: T) throws {
       return try JSON.parse(Data(text.utf8))
     }
 
+    /// The raw `{text, isError}` envelope, for calls expected to fail.
+    @MainActor func callToolRaw(_ name: String, _ args: JSON = [:]) throws -> JSON {
+      var done = false
+      var out: Result<JSON, Error>?
+      DispatchQueue.global().async {
+        out = Result { try client.requestSync("bridge/call", params: ["tool": .string(name), "arguments": args]) }
+        done = true
+      }
+      t.expect(rig.wait(15) { done }, "tool \(name) timed out")
+      return try out!.get()
+    }
+
     // 3a. list_agents
     let listed = try callTool("list_agents")
     let agentIDs = (listed["available_agents"]?.array ?? []).compactMap { $0["id"]?.string }
@@ -313,6 +328,56 @@ func subagentBridgeTests(_ t: T) throws {
     ])
     t.eq(safeSub["output"]?.string, "pong mode=safe")
     t.eq(safeSub["mode"]?.string, "safe")
+
+    // 3e2b. Model and effort chosen at spawn, by name / alias. The effort ("max")
+    // only exists on the requested model, so the model must be applied first.
+    let tuned = try callTool("spawn_agent", [
+      "agent": "agy", "prompt": "opts", "model": "Big Model", "effort": "MAX", "wait": true,
+    ])
+    t.eq(tuned["output"]?.string, "model=big effort=max")
+    t.eq(tuned["model"]?.string, "big")
+    t.eq(tuned["effort"]?.string, "max")
+    let tunedID = tuned["subagent_id"]?.string ?? ""
+    let tunedThread = host.sessions[UUID(uuidString: tunedID)!]!.thread
+    t.eq(tunedThread.settings, ["reasoning_effort": "max"])  // "effort" resolved to the real id
+
+    // list_agents now reports what agy offers.
+    let listedOpts = try callTool("list_agents")
+    let agyEntry = listedOpts["available_agents"]?.array?.first { $0["id"]?.string == "agy" }
+    t.eq(agyEntry?["models"]?.array?.compactMap(\.string), ["small", "big"])
+    t.expect(agyEntry?["efforts"]?.array?.isEmpty == false)
+
+    // set_agent_options changes both for the next turn.
+    let changed = try callTool("set_agent_options", [
+      "subagent_id": .string(tunedID), "model": "small", "effort": "low",
+    ])
+    t.eq(changed["model"]?.string, "small")
+    t.eq(changed["effort"]?.string, "low")
+    let afterChange = try callTool("send_to_agent", ["subagent_id": .string(tunedID), "message": "opts"])
+    t.eq(afterChange["output"]?.string, "model=small effort=low")
+
+    // agent_status lists what it can switch to (the small model has no "max").
+    let tunedStatus = try callTool("agent_status", ["subagent_id": .string(tunedID)])
+    t.eq(tunedStatus["available"]?["efforts"]?.array?.compactMap(\.string), ["low", "high"])
+    t.eq(tunedStatus["available"]?["models"]?.array?.compactMap(\.string), ["small", "big"])
+
+    // An unavailable effort is refused with the valid levels, and nothing changes.
+    let badSet = try callToolRaw("set_agent_options", ["subagent_id": .string(tunedID), "effort": "max"])
+    t.eq(badSet["isError"]?.bool, true)
+    t.expect(badSet["text"]?.string?.contains("offered: low, high") == true, badSet["text"]?.string ?? "")
+    let missing = try callToolRaw("set_agent_options", ["subagent_id": .string(tunedID)])
+    t.eq(missing["isError"]?.bool, true)
+    let stillLow = try callTool("send_to_agent", ["subagent_id": .string(tunedID), "message": "opts"])
+    t.eq(stillLow["output"]?.string, "model=small effort=low")
+
+    // Spawning with an effort the agent doesn't offer fails the task rather than
+    // silently running on the default.
+    let badSpawn = try callTool("spawn_agent", [
+      "agent": "agy", "prompt": "opts", "effort": "ultra", "wait": true,
+    ])
+    t.eq(badSpawn["status"]?.string, "error")
+    t.expect(badSpawn["error"]?.string?.contains("“ultra” isn't available") == true, badSpawn["error"]?.string ?? "")
+    t.eq(badSpawn["output"]?.string, nil)
 
     // 3e3. Terminal UI launch command injection + staging + cleanup
     do {
@@ -451,6 +516,7 @@ func subagentBridgeTests(_ t: T) throws {
         t.expect(toolNames.contains("spawn_agent"))
         t.expect(toolNames.contains("send_to_agent"))
         t.expect(toolNames.contains("wait_agents"))
+        t.expect(toolNames.contains("set_agent_options"))
       } else {
         t.fail("unexpected tools/list reply")
       }

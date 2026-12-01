@@ -114,6 +114,9 @@ public final class ThreadSession {
   /// messages are held (so they can't run in a less restrictive mode) until the
   /// user picks a mode that the agent accepts.
   public private(set) var modeRestoreFailed = false
+  /// A subagent's requested model / config option wasn't available on connect,
+  /// so its queued task was dropped and reported (see `reapplyPreferences`).
+  @ObservationIgnored private var preferencesFailed = false
 
   /// The conversation is continued in the agent's own TUI. While set, the agent
   /// isn't started here (send() just explains); `resumeHere()` clears it and the
@@ -138,6 +141,9 @@ public final class ThreadSession {
   @ObservationIgnored public var onUpdate: ((JSON) -> Void)?
   /// Raw JSON-RPC lines (`true` = from agent). Set before connecting.
   @ObservationIgnored public var onTrace: ((Bool, String) -> Void)?
+  /// Fires when the advertised modes / models / settings change (e.g. on connect),
+  /// so the subagent tools can tell callers what each agent offers.
+  @ObservationIgnored public var onOptionsChange: ((ThreadSession) -> Void)?
   /// Fires when `cancel()` is invoked on this session.
   @ObservationIgnored public var onCancel: (() -> Void)?
   /// Evaluated on each connect to supply ACP `mcpServers` (e.g. Walrus's subagent bridge).
@@ -291,26 +297,33 @@ public final class ThreadSession {
     }
     let gen = generation
     currentMode = id  // optimistic; reverted on failure
+    Task { await self.applyMode(id, agent: a, session: sid, gen: gen) }
+  }
+
+  @discardableResult
+  private func applyMode(_ id: String, agent a: ACPAgent, session sid: String, gen: Int) async -> Bool {
     modeChanges += 1
-    Task {
-      do {
-        try await a.setMode(sid, id)
-        guard self.isLive(gen, a) else { return }
-        self.options.currentMode = id
-        self.currentMode = id
-        if self.thread.mode != id { self.updateThread { $0.mode = id } }
-        if self.modeRestoreFailed {
-          self.modeRestoreFailed = false
-          self.lastError = nil
-          if self.status == .error { self.setStatus(.idle) }
-        }
-      } catch {
-        guard self.isLive(gen, a) else { return }
-        self.currentMode = self.options.currentMode
-        self.reportSetterError("mode", error)
+    defer {
+      modeChanges -= 1
+      pump()
+    }
+    do {
+      try await a.setMode(sid, id)
+      guard isLive(gen, a) else { return false }
+      options.currentMode = id
+      currentMode = id
+      if thread.mode != id { updateThread { $0.mode = id } }
+      if modeRestoreFailed {
+        modeRestoreFailed = false
+        lastError = nil
+        if status == .error { setStatus(.idle) }
       }
-      self.modeChanges -= 1
-      self.pump()
+      return true
+    } catch {
+      guard isLive(gen, a) else { return false }
+      currentMode = options.currentMode
+      reportSetterError("mode", error)
+      return false
     }
   }
 
@@ -326,26 +339,151 @@ public final class ThreadSession {
   }
 
   public func setSetting(_ id: String, value: String) {
-    guard let a = agent, let sid = sessionID, isConnected else { return }
-    let prev = options.settings.first { $0.id == id }?.current
+    guard let a = agent, let sid = sessionID, isConnected else {
+      // Not connected: remember it; applied (and validated) on connect.
+      if let i = settings.firstIndex(where: { $0.id == id }) { settings[i].current = value }
+      rememberSetting(id, value)
+      return
+    }
     if let i = settings.firstIndex(where: { $0.id == id }) { settings[i].current = value }
     let gen = generation
-    Task {
-      do {
-        let r = try await a.setConfigOption(sid, id, value)
-        guard self.isLive(gen, a) else { return }
-        if let i = self.options.settings.firstIndex(where: { $0.id == id }) {
-          self.options.settings[i].current = value
-        }
-        self.applyConfigOptions(r["configOptions"])
-        self.publishOptions()
-      } catch {
-        guard self.isLive(gen, a) else { return }
-        if let i = self.settings.firstIndex(where: { $0.id == id }) { self.settings[i].current = prev }
-        self.reportSetterError(id, error)
+    Task { await self.applySetting(id, value: value, agent: a, session: sid, gen: gen) }
+  }
+
+  @discardableResult
+  private func applySetting(
+    _ id: String, value: String, agent a: ACPAgent, session sid: String, gen: Int
+  ) async -> Bool {
+    do {
+      let r = try await a.setConfigOption(sid, id, value)
+      guard isLive(gen, a) else { return false }
+      if let i = options.settings.firstIndex(where: { $0.id == id }) {
+        options.settings[i].current = value
       }
+      applyConfigOptions(r["configOptions"])
+      publishOptions()
+      rememberSetting(id, value)
+      return true
+    } catch {
+      guard isLive(gen, a) else { return false }
+      publishOptions()  // back to the value the agent confirmed
+      reportSetterError(id, error)
+      return false
     }
   }
+
+  /// Persist a chosen config-option value so it survives reconnects.
+  private func rememberSetting(_ id: String, _ value: String?) {
+    guard thread.settings?[id] != value else { return }
+    updateThread {
+      var s = $0.settings ?? [:]
+      s[id] = value
+      $0.settings = s.isEmpty ? nil : s
+    }
+  }
+
+  /// Change model / mode / config options on behalf of a caller that can't see
+  /// the pickers (the subagent tools), and wait for the agent to confirm.
+  ///
+  /// Values are matched to what the agent offers by id or name (ignoring case
+  /// and punctuation); a setting key may be its option id, its category, or
+  /// `"effort"` for the reasoning-effort option. Everything is validated before
+  /// anything is applied (except setting values that depend on a new model,
+  /// checked once it's applied), and a mismatch throws with the values on offer.
+  /// When no agent is running the request is saved and applied on next connect.
+  public func applyRequestedOptions(
+    model: String? = nil, mode: String? = nil, settings requested: [String: String] = [:]
+  ) async throws {
+    if let t = connectTask { await t.value }
+    guard let a = agent, let sid = sessionID, isConnected else {
+      // Validated by reapplyPreferences once the agent is running.
+      if let model {
+        currentModel = model
+        updateThread { $0.model = model }
+      }
+      if let mode {
+        currentMode = mode
+        updateThread { $0.mode = mode }
+      }
+      for (k, v) in requested { rememberSetting(k, v) }
+      return
+    }
+
+    var problems: [String] = []
+    var modelID: String?
+    if let model {
+      if let hit = Self.matchChoice(model, in: models) {
+        modelID = hit
+      } else {
+        problems.append(Self.unavailable("model", model, offered: models))
+      }
+    }
+    var modeID: String?
+    if let mode {
+      if let hit = modes.first(where: { $0.id == mode })?.id ?? Self.matchMode(mode, in: modes) {
+        modeID = hit
+      } else {
+        problems.append(Self.unavailable("mode", mode, offered: modes))
+      }
+    }
+    // A model change can change the levels on offer (effort differs per model),
+    // so values are then checked again once the new model's options are in.
+    let modelChanging = modelID != nil && modelID != options.currentModel
+    for key in requested.keys.sorted() {
+      guard let s = Self.matchSetting(key, in: self.settings) else {
+        problems.append(Self.unknownSetting(key, in: self.settings))
+        continue
+      }
+      if !modelChanging, Self.matchChoice(requested[key]!, in: s.choices) == nil {
+        problems.append(Self.unavailable(s.name, requested[key]!, offered: s.choices))
+      }
+    }
+    if !problems.isEmpty { throw OptionsError(problems.joined(separator: " ")) }
+
+    let gen = generation
+    if let modelID, modelID != options.currentModel {
+      guard await applyModel(modelID, agent: a, session: sid, gen: gen) else {
+        throw OptionsError(lastError ?? "Couldn't change model.")
+      }
+    } else if let modelID, thread.model != modelID {
+      updateThread { $0.model = modelID }
+    }
+    for key in requested.keys.sorted() {
+      guard isLive(gen, a) else { throw OptionsError("\(spec.name) disconnected.") }
+      let value = requested[key]!
+      guard let s = Self.matchSetting(key, in: self.settings) else {
+        throw OptionsError(Self.unknownSetting(key, in: self.settings))
+      }
+      guard let v = Self.matchChoice(value, in: s.choices) else {
+        throw OptionsError(Self.unavailable(s.name, value, offered: s.choices))
+      }
+      if v == options.settings.first(where: { $0.id == s.id })?.current {
+        rememberSetting(s.id, v)
+        continue
+      }
+      guard await applySetting(s.id, value: v, agent: a, session: sid, gen: gen) else {
+        throw OptionsError(lastError ?? "Couldn't change \(s.name).")
+      }
+    }
+    if let modeID, modeID != options.currentMode {
+      guard isLive(gen, a) else { throw OptionsError("\(spec.name) disconnected.") }
+      currentMode = modeID
+      guard await applyMode(modeID, agent: a, session: sid, gen: gen) else {
+        throw OptionsError(lastError ?? "Couldn't change mode.")
+      }
+    } else if let modeID, thread.mode != modeID {
+      updateThread { $0.mode = modeID }
+    }
+  }
+
+  public struct OptionsError: LocalizedError {
+    public let message: String
+    init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+  }
+
+  /// The reasoning-effort option, if the agent advertises one.
+  public var effortSetting: SessionSetting? { Self.matchSetting("effort", in: settings) }
 
   /// Start the agent and create/load the session without sending anything
   /// (e.g. to populate model/mode pickers when a thread is opened).
@@ -513,7 +651,7 @@ public final class ThreadSession {
       await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
       guard !stale() else { return a.stop() }
       connectTask = nil
-      if modeRestoreFailed {
+      if modeRestoreFailed || preferencesFailed {
         setStatus(.error)
         flushItems()
         onError?(thread, lastError ?? "")
@@ -537,14 +675,60 @@ public final class ThreadSession {
   /// that can't be restored holds queued prompts (`modeRestoreFailed`).
   private func reapplyPreferences(agent a: ACPAgent, session sid: String, gen: Int) async {
     modeRestoreFailed = false
-    if let m = thread.model, m != options.currentModel, models.contains(where: { $0.id == m }) {
-      await applyModel(m, agent: a, session: sid, gen: gen)
-    } else if thread.model != nil, options.currentModel != nil,
-      !models.contains(where: { $0.id == thread.model })
-    {
-      currentModel = options.currentModel  // stale preference; show what the agent uses
+    preferencesFailed = false
+    // Subagents ask by name ("opus", "high"); nobody is watching to notice a
+    // fallback to the defaults, so a value the agent doesn't offer fails the task.
+    var problems: [String] = []
+    if let m = thread.model {
+      if let hit = Self.matchChoice(m, in: models) {
+        if hit != m { updateThread { $0.model = hit } }
+        if hit != options.currentModel,
+          !(await applyModel(hit, agent: a, session: sid, gen: gen)), thread.isSubagent
+        {
+          guard isLive(gen, a) else { return }
+          problems.append(lastError ?? "Couldn't change model.")
+          updateThread { $0.model = nil }
+        }
+      } else {
+        // Stale preference; show what the agent uses.
+        if options.currentModel != nil { currentModel = options.currentModel }
+        if thread.isSubagent {
+          problems.append(Self.unavailable("model", m, offered: models))
+          updateThread { $0.model = nil }
+        }
+      }
     }
     guard isLive(gen, a) else { return }
+    for (key, value) in (thread.settings ?? [:]).sorted(by: { $0.key < $1.key }) {
+      guard let s = Self.matchSetting(key, in: options.settings) else {
+        if thread.isSubagent { problems.append(Self.unknownSetting(key, in: options.settings)) }
+        rememberSetting(key, nil)
+        continue
+      }
+      guard let v = Self.matchChoice(value, in: s.choices) else {
+        if thread.isSubagent { problems.append(Self.unavailable(s.name, value, offered: s.choices)) }
+        rememberSetting(key, nil)
+        continue
+      }
+      if key != s.id { rememberSetting(key, nil) }  // e.g. "effort" → "reasoning_effort"
+      if v == s.current {
+        rememberSetting(s.id, v)
+      } else if !(await applySetting(s.id, value: v, agent: a, session: sid, gen: gen)) {
+        guard isLive(gen, a) else { return }
+        rememberSetting(s.id, nil)  // don't fail the same way on every reconnect
+        if thread.isSubagent { problems.append(lastError ?? "Couldn't change \(s.name).") }
+      }
+      guard isLive(gen, a) else { return }
+    }
+    if !problems.isEmpty {
+      preferencesFailed = true
+      queue.removeAll()
+      let msg =
+        problems.joined(separator: " ")
+        + " The task wasn't started; the unavailable choices were cleared, so a follow-up runs on \(spec.name)'s current setting."
+      lastError = msg
+      appendItem(ChatItem(kind: .error, text: msg))
+    }
     if thread.mode == nil, preferAutoMode,
       let autoID = Self.preferredAutoModeID(in: modes), autoID != options.currentMode
     {
@@ -603,23 +787,26 @@ public final class ThreadSession {
     }
   }
 
-  private func applyModel(_ id: String, agent a: ACPAgent, session sid: String, gen: Int) async {
+  @discardableResult
+  private func applyModel(_ id: String, agent a: ACPAgent, session sid: String, gen: Int) async -> Bool {
     do {
       if let cid = options.modelConfigID {
         let r = try await a.setConfigOption(sid, cid, id)
-        guard isLive(gen, a) else { return }
+        guard isLive(gen, a) else { return false }
         applyConfigOptions(r["configOptions"])
       } else {
         try await a.setModel(sid, id)
-        guard isLive(gen, a) else { return }
+        guard isLive(gen, a) else { return false }
       }
       options.currentModel = id
       currentModel = id
       if thread.model != id { updateThread { $0.model = id } }
+      return true
     } catch {
-      guard isLive(gen, a) else { return }
+      guard isLive(gen, a) else { return false }
       currentModel = options.currentModel
       reportSetterError("model", error)
+      return false
     }
   }
 
@@ -846,11 +1033,13 @@ public final class ThreadSession {
   }
 
   private func publishOptions() {
-    if modes != options.modes { modes = options.modes }
+    var changed = false
+    if modes != options.modes { modes = options.modes; changed = true }
     if let m = options.currentMode, currentMode != m { currentMode = m }
-    if models != options.models { models = options.models }
+    if models != options.models { models = options.models; changed = true }
     if let m = options.currentModel, currentModel != m { currentModel = m }
-    if settings != options.settings { settings = options.settings }
+    if settings != options.settings { settings = options.settings; changed = true }
+    if changed { onOptionsChange?(self) }
   }
 
   private func fail(_ error: Error, fatal: Bool) {
@@ -936,6 +1125,49 @@ public final class ThreadSession {
       isRestrictiveMode(hit.id) == isRestrictiveMode(requested)
     else { return nil }
     return hit.id
+  }
+
+  /// Resolve a requested value (model, effort level, …) to one `choices` offers:
+  /// exact id first, then id or name ignoring case and punctuation.
+  public nonisolated static func matchChoice(_ requested: String, in choices: [SessionChoice]) -> String? {
+    if let exact = choices.first(where: { $0.id == requested }) { return exact.id }
+    func norm(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+    let want = norm(requested)
+    guard !want.isEmpty else { return nil }
+    return choices.first { norm($0.id) == want || norm($0.name) == want }?.id
+  }
+
+  /// Resolve a requested setting key to an advertised option: its id, its name
+  /// or its category. `"effort"` (and `"reasoning"` / `"thinking"`) name the
+  /// `thought_level` option, which each agent ids differently (claude `effort`,
+  /// codex `reasoning_effort`, agy `thought_level`).
+  public nonisolated static func matchSetting(_ key: String, in settings: [SessionSetting]) -> SessionSetting? {
+    func norm(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+    let want = norm(key)
+    guard !want.isEmpty else { return nil }
+    if let hit = settings.first(where: { norm($0.id) == want || norm($0.name) == want }) {
+      return hit
+    }
+    if let hit = settings.first(where: { $0.category.map(norm) == want }) { return hit }
+    let effortAliases: Set<String> = ["effort", "reasoningeffort", "reasoning", "thinking", "thoughtlevel"]
+    if effortAliases.contains(want) {
+      return settings.first { $0.category == "thought_level" }
+    }
+    return nil
+  }
+
+  nonisolated static func unavailable(_ what: String, _ requested: String, offered: [SessionChoice]) -> String {
+    let list = offered.map(\.id).joined(separator: ", ")
+    return offered.isEmpty
+      ? "This agent doesn't offer a \(what.lowercased()) choice (asked for “\(requested)”)."
+      : "\(what) “\(requested)” isn't available; offered: \(list)."
+  }
+
+  nonisolated static func unknownSetting(_ key: String, in settings: [SessionSetting]) -> String {
+    let list = settings.map(\.id).joined(separator: ", ")
+    return settings.isEmpty
+      ? "This agent doesn't offer a “\(key)” setting."
+      : "This agent doesn't offer a “\(key)” setting; it offers: \(list)."
   }
 
   /// Modes that shouldn't run with subagent permission auto-approval.

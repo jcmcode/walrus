@@ -8,7 +8,8 @@ public protocol SubagentHost: AnyObject {
   func childThreads(of parentID: UUID) -> [ThreadInfo]
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, model: String?, mode: String?
+    branch: String?, isWorktree: Bool, model: String?, mode: String?,
+    settings: [String: String]?
   ) -> ThreadInfo
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession
   func existingSession(_ id: UUID) -> ThreadSession?
@@ -39,6 +40,16 @@ public final class SubagentCoordinator {
   private enum WaitMode { case all, any }
 
   private var waiters: [UUID: Waiter] = [:]
+  /// What each agent offered the last time one of its sessions connected, so
+  /// callers can pick a model / effort before spawning. Agents only advertise
+  /// these once a session exists, so an agent no thread has run yet is absent.
+  private var catalog: [String: AgentOptions] = [:]
+
+  private struct AgentOptions {
+    var models: [SessionChoice]
+    var modes: [SessionChoice]
+    var effort: SessionSetting?
+  }
   private var lastStopReason: [UUID: String] = [:]
   private var lastErrorMessage: [UUID: String] = [:]
   /// Short deterministic-friendly handles or full UUID strings are accepted.
@@ -193,6 +204,14 @@ public final class SubagentCoordinator {
 
   // MARK: - Session lifecycle notifications (forwarded from AppModel / host)
 
+  /// Record what `session`'s agent advertises (wire to `ThreadSession.onOptionsChange`).
+  public func noteOptions(from session: ThreadSession) {
+    guard !session.models.isEmpty || !session.modes.isEmpty || !session.settings.isEmpty else { return }
+    catalog[session.thread.agent] = AgentOptions(
+      models: session.models,
+      modes: session.modes, effort: session.effortSetting)
+  }
+
   public func noteTurnFinished(_ threadID: UUID, stopReason: String?) {
     lastStopReason[threadID] = stopReason ?? "end_turn"
     lastErrorMessage.removeValue(forKey: threadID)
@@ -277,6 +296,8 @@ public final class SubagentCoordinator {
         payload = try handleAgentStatus(caller: caller, args: args)
       case "cancel_agent":
         payload = try handleCancelAgent(caller: caller, args: args)
+      case "set_agent_options":
+        payload = try await handleSetAgentOptions(caller: caller, args: args)
       default:
         return toolError("Unknown Walrus subagent tool: \(tool)")
       }
@@ -297,11 +318,19 @@ public final class SubagentCoordinator {
     let available: [JSON] = host.config.agents
       .filter { $0.enabled && $0.allowAsSubagent }
       .map { spec in
-        [
+        var o: [String: JSON] = [
           "id": .string(spec.id),
           "name": .string(spec.name),
           "is_self": .bool(spec.id == parent.agent),
         ]
+        if let known = catalog[spec.id] {
+          Self.describeOptions(
+            into: &o, models: known.models, modes: known.modes, effort: known.effort)
+        } else {
+          o["options_note"] =
+            "Models and effort levels are reported once a session of this agent has connected; you can still pass them by name to spawn_agent."
+        }
+        return .object(o)
       }
     let children = host.childThreads(of: parent.id).map { summarizeChild($0, host: host) }
     return [
@@ -360,6 +389,7 @@ public final class SubagentCoordinator {
     let model = (requestedModel?.isEmpty == false) ? requestedModel : nil
     let requestedMode = args["mode"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     let mode = (requestedMode?.isEmpty == false) ? requestedMode : nil
+    let effort = Self.optionalString(args["effort"])
     let workspace = args["workspace"]?.string?.lowercased() ?? "inherit"
     let wait = args["wait"]?.bool ?? true
     let timeout = clampedTimeout(args["timeout_seconds"])
@@ -391,7 +421,8 @@ public final class SubagentCoordinator {
 
     let child = host.createSubagentThread(
       parent: parent, agent: spec.id, title: title, role: cleanRole,
-      cwd: cwd, branch: branch, isWorktree: isWorktree, model: model, mode: mode)
+      cwd: cwd, branch: branch, isWorktree: isWorktree, model: model, mode: mode,
+      settings: effort.map { ["effort": $0] })
     let session = host.sessionForSubagent(child)
     session.send(prompt)
 
@@ -475,7 +506,15 @@ public final class SubagentCoordinator {
     let (host, parent) = try requireParent(caller)
     if let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty {
       let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
-      return summarizeChild(child, host: host, includeOutput: true)
+      var out = summarizeChild(child, host: host, includeOutput: true)
+      if let s = host.existingSession(child.id), s.isConnected, case .object(var o) = out {
+        var avail: [String: JSON] = [:]
+        Self.describeOptions(
+          into: &avail, models: s.models, modes: s.modes, effort: s.effortSetting)
+        o["available"] = .object(avail)
+        out = .object(o)
+      }
+      return out
     }
     let all = host.childThreads(of: parent.id).map { summarizeChild($0, host: host, includeOutput: false) }
     return ["subagents": .array(all)]
@@ -497,6 +536,42 @@ public final class SubagentCoordinator {
     }
     checkWaiters(changedThread: child.id)
     return summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+  }
+
+  private func handleSetAgentOptions(caller: SubagentCaller, args: JSON) async throws -> JSON {
+    let (host, parent) = try requireParent(caller)
+    guard let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty else {
+      throw CoordinatorError("Missing required parameter 'subagent_id'.")
+    }
+    let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+    let model = Self.optionalString(args["model"])
+    let effort = Self.optionalString(args["effort"])
+    let mode = Self.optionalString(args["mode"])
+    guard model != nil || effort != nil || mode != nil else {
+      throw CoordinatorError("Pass at least one of 'model', 'effort' or 'mode'.")
+    }
+    let session = host.sessionForSubagent(child)
+    let approve = host.config.subagentAutoApprove
+    // Never auto-approve while switching into a restrictive mode; re-enable
+    // only once the agent confirms a permissive one.
+    if let mode, ThreadSession.isRestrictiveMode(mode) { session.autoApprovePermissions = false }
+    do {
+      try await session.applyRequestedOptions(
+        model: model, mode: mode, settings: effort.map { ["effort": $0] } ?? [:])
+    } catch {
+      session.autoApprovePermissions = approve && !ThreadSession.isRestrictiveMode(session.thread.mode)
+      throw error
+    }
+    session.autoApprovePermissions = approve && !ThreadSession.isRestrictiveMode(session.thread.mode)
+    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+    if session.isBusy, case .object(var o) = out {
+      o["note"] = "Applied; the turn already running may keep its previous settings."
+      out = .object(o)
+    } else if !session.isConnected, case .object(var o) = out {
+      o["note"] = "Saved; applied and validated when the subagent next runs."
+      out = .object(o)
+    }
+    return out
   }
 
   // MARK: - Waiting
@@ -589,6 +664,23 @@ public final class SubagentCoordinator {
     throw CoordinatorError("No subagent found matching '\(idRaw)' for this thread.")
   }
 
+  private static func optionalString(_ j: JSON?) -> String? {
+    let v = j?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return (v?.isEmpty == false) ? v : nil
+  }
+
+  /// Offered models / modes / effort levels, as ids (the values the tools accept).
+  private static func describeOptions(
+    into o: inout [String: JSON], models: [SessionChoice], modes: [SessionChoice],
+    effort: SessionSetting?
+  ) {
+    if !models.isEmpty { o["models"] = .array(models.map { .string($0.id) }) }
+    if !modes.isEmpty { o["modes"] = .array(modes.map { .string($0.id) }) }
+    if let effort, !effort.choices.isEmpty {
+      o["efforts"] = .array(effort.choices.map { .string($0.id) })
+    }
+  }
+
   private func clampedTimeout(_ j: JSON?) -> Double {
     let raw = j?.double ?? j?.int.map(Double.init) ?? defaultTimeoutSeconds
     return min(max(raw, 1), 1800)
@@ -629,6 +721,14 @@ public final class SubagentCoordinator {
     if thread.isWorktree { obj["is_worktree"] = true }
     if let model = session?.currentModel ?? thread.model { obj["model"] = .string(model) }
     if let mode = session?.currentMode ?? thread.mode { obj["mode"] = .string(mode) }
+    // Live value when connected; otherwise the saved request, stored under
+    // "effort" until the agent's own option id is known.
+    let effortID = session?.effortSetting?.id ?? catalog[thread.agent]?.effort?.id
+    if let effort = session?.effortSetting?.current ?? thread.settings?["effort"]
+      ?? effortID.flatMap({ thread.settings?[$0] })
+    {
+      obj["effort"] = .string(effort)
+    }
     if nestedCount > 0 { obj["nested_subagents"] = .int(nestedCount) }
     if let reason = lastStopReason[thread.id] { obj["stop_reason"] = .string(reason) }
     // The live session is authoritative: it clears its error on recovery (e.g. a

@@ -5,14 +5,23 @@ import Foundation
 /// argv: <pidfile> [--ignore-term] [--linger]. Prompt text picks the behavior:
 /// "crash" exits mid-turn, "closeout" closes stdout but keeps running, "perm2"
 /// asks two permissions (ids "a" and 7) and echoes the answers, "count" reports
-/// how many prompts it has received; anything else replies "pong mode=<mode>".
-/// set_mode "bad" fails, "slow" answers after 0.5s.
+/// how many prompts it has received, "opts" reports "model=<m> effort=<e>";
+/// anything else replies "pong mode=<mode>". set_mode "bad" fails, "slow" answers
+/// after 0.5s. Config options: `model` ("small" / "big", named "Small Model" /
+/// "Big Model") and `reasoning_effort` (thought_level: low, high, plus "max" on big).
 let fakeAgentScript = #"""
 import sys, os, json, time, signal
 pidfile = sys.argv[1]
 if "--ignore-term" in sys.argv: signal.signal(signal.SIGTERM, signal.SIG_IGN)
 open(pidfile, "w").write(str(os.getpid()))
-mode = "auto"; prompts = 0
+mode = "auto"; prompts = 0; model = "small"; effort = "low"
+def config():
+    levels = ["low", "high"] + (["max"] if model == "big" else [])
+    return [
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+         "options": [{"value": "small", "name": "Small Model"}, {"value": "big", "name": "Big Model"}]},
+        {"id": "reasoning_effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select",
+         "currentValue": effort, "options": [{"value": v, "name": v.title()} for v in levels]}]
 MODES = {"currentModeId": "auto", "availableModes": [{"id": m, "name": m.title()} for m in ["auto", "safe", "bad", "slow"]]}
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -28,7 +37,13 @@ while True:
     if meth == "initialize":
         reply(m["id"], {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
     elif meth in ("session/new", "session/load"):
-        reply(m["id"], {"sessionId": p.get("sessionId", "s1"), "modes": dict(MODES, currentModeId=mode)})
+        reply(m["id"], {"sessionId": p.get("sessionId", "s1"), "modes": dict(MODES, currentModeId=mode), "configOptions": config()})
+    elif meth == "session/set_config_option":
+        if p["configId"] == "model":
+            model = p["value"]
+            if model != "big" and effort == "max": effort = "high"
+        else: effort = p["value"]
+        reply(m["id"], {"configOptions": config()})
     elif meth == "session/set_mode":
         if p["modeId"] == "bad":
             send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "mode refused"}})
@@ -51,6 +66,8 @@ while True:
                 got[str(r["id"])] = r["result"]["outcome"].get("optionId", "cancelled")
             chunk(sid, "a=%s,7=%s" % (got.get("a"), got.get("7")))
             reply(m["id"], {"stopReason": "end_turn"})
+        elif text == "opts":
+            chunk(sid, "model=%s effort=%s" % (model, effort)); reply(m["id"], {"stopReason": "end_turn"})
         elif text == "count":
             chunk(sid, "prompts=%d" % prompts); reply(m["id"], {"stopReason": "end_turn"})
         else:

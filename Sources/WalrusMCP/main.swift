@@ -56,7 +56,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
   return [
     [
       "name": "list_agents",
-      "description": "List all enabled Walrus agents you can invoke as subagents, plus any subagents already spawned from this thread.",
+      "description": "List all enabled Walrus agents you can invoke as subagents (with the models, effort levels and modes each offers, once known), plus any subagents already spawned from this thread.",
       "inputSchema": [
         "type": "object",
         "properties": [:],
@@ -83,7 +83,11 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
           ],
           "model": [
             "type": "string",
-            "description": "Optional model ID override for the target agent.",
+            "description": "Optional model for the subagent (e.g. 'opus', 'sonnet', 'gpt-6.2-sol'), matched to the agent's models by ID or name, ignoring case. list_agents shows the models each agent offers. If the agent doesn't offer it the task is not started and the error lists the models it offers. Omit to use the agent's default.",
+          ],
+          "effort": [
+            "type": "string",
+            "description": "Optional reasoning effort level for the subagent (e.g. 'low', 'medium', 'high'). Levels are agent- and model-specific; list_agents shows them. If the agent doesn't offer it the task is not started and the error lists the levels it offers. Omit to use the agent's default.",
           ],
           "mode": [
             "type": "string",
@@ -156,13 +160,39 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
     ],
     [
       "name": "agent_status",
-      "description": "Check live status, recent tool calls, and latest output preview of one subagent or all subagents spawned from this thread without blocking.",
+      "description": "Check live status, recent tool calls, latest output preview, and current model/effort/mode of one subagent or all subagents spawned from this thread without blocking. For a single subagent, also lists the models, effort levels and modes it can switch to.",
       "inputSchema": [
         "type": "object",
         "properties": [
           "subagent_id": [
             "type": "string",
             "description": "Optional subagent_id. Omit to get status for all subagents of this thread.",
+          ],
+        ],
+      ],
+    ],
+    [
+      "name": "set_agent_options",
+      "description": "Change an existing Walrus subagent's model, reasoning effort, and/or mode. The change applies to its next turn and persists for later turns. Values are validated against what the agent offers; on a mismatch nothing changes and the error lists the valid values. agent_status(subagent_id) shows the current and available values.",
+      "inputSchema": [
+        "type": "object",
+        "required": ["subagent_id"],
+        "properties": [
+          "subagent_id": [
+            "type": "string",
+            "description": "The subagent_id returned by spawn_agent or list_agents.",
+          ],
+          "model": [
+            "type": "string",
+            "description": "New model, by ID or name.",
+          ],
+          "effort": [
+            "type": "string",
+            "description": "New reasoning effort level (e.g. 'low', 'high').",
+          ],
+          "mode": [
+            "type": "string",
+            "description": "New permission/execution mode ID (agent-specific).",
           ],
         ],
       ],

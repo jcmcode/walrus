@@ -139,7 +139,8 @@ final class SmokeSubagentHost: SubagentHost {
   }
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, model: String?, mode: String?
+    branch: String?, isWorktree: Bool, model: String?, mode: String?,
+    settings: [String: String]?
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
@@ -147,6 +148,7 @@ final class SmokeSubagentHost: SubagentHost {
       parentThreadID: parent.id, subagentDepth: (parent.subagentDepth ?? 0) + 1, subagentRole: role)
     t.model = model
     t.mode = mode
+    t.settings = settings
     threads.append(t)
     print("  [subagent spawned] \(agent) id=\(t.id.uuidString.lowercased().prefix(8)) role=\(role ?? title)")
     return t
@@ -161,6 +163,7 @@ final class SmokeSubagentHost: SubagentHost {
     }
     s.preferAutoMode = true
     s.autoApprovePermissions = true
+    s.onOptionsChange = { [weak self] s in self?.coordinator.noteOptions(from: s) }
     s.onTurnEnd = { [weak self] info, reason in
       print("  [subagent finished] \(info.agent) id=\(info.id.uuidString.lowercased().prefix(8)) reason=\(reason ?? "-")")
       self?.coordinator.noteTurnFinished(info.id, stopReason: reason)

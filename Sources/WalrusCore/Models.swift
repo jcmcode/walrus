@@ -36,6 +36,11 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   public var terminalHandoff: Bool?
   public var model: String?
   public var mode: String?
+  /// Chosen agent config-option values (e.g. reasoning effort), keyed by option id,
+  /// re-applied on every connect like `model` / `mode`. A requested subagent effort
+  /// is stored under `"effort"` until the agent's real option id is known.
+  /// Older indexes omit it.
+  public var settings: [String: String]?
   public var created: Date
   public var updated: Date
   public var archived: Bool
@@ -65,6 +70,7 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
     self.acpSessionID = nil
     self.model = nil
     self.mode = nil
+    self.settings = nil
     self.created = Date()
     self.updated = Date()
     self.archived = false
