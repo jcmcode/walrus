@@ -673,6 +673,14 @@ final class AppModel {
     return editSidebar(in: projectID) { $0.moveThread(thread, toGroup: groupID) }
   }
 
+  func beginGroup(dragging id: UUID, onto target: UUID? = nil) -> Bool {
+    guard let source = threadInfo(for: id), let project = project(for: source),
+      let members = project.newGroupMembers(dragging: id, onto: target, threads: threads)
+    else { return false }
+    threadGroupEditor = ThreadGroupEditRequest(projectID: project.id, initialThreads: members, anchor: target ?? id)
+    return true
+  }
+
   /// The spec a thread's agent should run with. Missing/disabled agents get an inert
   /// placeholder (never another agent): the thread view says so and won't connect.
   func resolvedSpec(_ agentID: String) -> AgentSpec {

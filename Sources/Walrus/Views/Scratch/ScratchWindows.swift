@@ -534,7 +534,7 @@ private struct PaneDragAndZoom: ViewModifier {
       content
         .onTapGesture(count: 2) { if multiple || zoomed { model.toggleZoom(id) } }
         .draggable({
-          PaneDropPreview.dragging = id
+          SessionDrag.source = id
           return SessionDrag(id: id)
         }()) {
           Text(title).font(Theme.ui(12)).padding(8)
@@ -879,7 +879,7 @@ private struct RowDrag: ViewModifier {
       content
     } else {
       content.draggable({
-        PaneDropPreview.dragging = entry.id
+        SessionDrag.source = entry.id
         return SessionDrag(id: entry.id)
       }()) {
         Text(title).font(Theme.ui(12)).padding(8)

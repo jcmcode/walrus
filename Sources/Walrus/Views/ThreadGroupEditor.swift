@@ -5,7 +5,8 @@ struct ThreadGroupEditRequest: Identifiable {
   let id = UUID()
   let projectID: UUID
   var group: ThreadGroup?
-  var initialThread: UUID?
+  var initialThreads: Set<UUID> = []
+  var anchor: UUID?
 }
 
 struct ThreadGroupEditor: View {
@@ -19,7 +20,7 @@ struct ThreadGroupEditor: View {
   init(request: ThreadGroupEditRequest) {
     self.request = request
     _name = State(initialValue: request.group?.name ?? "")
-    _selected = State(initialValue: request.group?.threadIDs ?? request.initialThread.map { [$0] } ?? [])
+    _selected = State(initialValue: request.group?.threadIDs ?? request.initialThreads)
   }
 
   var body: some View {
@@ -74,7 +75,8 @@ struct ThreadGroupEditor: View {
           Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
           Button(request.group == nil ? "Create Group" : "Save") {
             model.editSidebar(in: project.id) {
-              $0.saveThreadGroup(id: request.group?.id, name: name, selected: selected, threads: model.threads)
+              $0.saveThreadGroup(id: request.group?.id, name: name, selected: selected,
+                threads: model.threads, at: request.anchor)
             }
             dismiss()
           }

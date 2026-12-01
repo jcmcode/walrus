@@ -7,7 +7,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   public var id: UUID
   public var name: String
   public var path: String  // absolute path to the repo root
-  public var threadOrder: [UUID]?  // set on the first manual sidebar reorder
+  public var threadOrder: [UUID]?  // thread and group IDs after a manual sidebar reorder
   /// The sidebar owns membership so live session updates cannot overwrite it.
   public internal(set) var threadGroups: [ThreadGroup]?
   /// Accent key from `ProjectColors.palette` (nil → derived from the id). Older indexes omit it.

@@ -17,6 +17,9 @@ struct SidebarView: View {
   @State private var showArchived = false
   @State private var hoveredID: UUID?
   @State private var pressedID: UUID?
+  @State private var drag = DragPreview<SidebarPlacement>()
+  @State private var newGroupButtonID = UUID()
+  private var targetingNewGroup: Bool { drag.target?.id == newGroupButtonID }
   @Namespace private var selectionNS
   @AppStorage("sidebarAllProjects") private var allProjectsStored = false
   /// Snapshots force a mode without touching user defaults.
@@ -84,6 +87,7 @@ struct SidebarView: View {
       UsagePanel()
     }
     .themedSurface(.sidebar)
+    .onDisappear { drag.clear() }
     .onChange(of: model.filterFocusTick) { _, _ in filterFocused = true }
     .confirmationDialog(
       "Delete “\(pendingDelete?.title ?? "")”?",
@@ -181,14 +185,24 @@ struct SidebarView: View {
 
   @ViewBuilder private func sectionRows(_ sections: [SidebarThreadSection], in project: Project) -> some View {
     ForEach(sections) { section in
-      let hasGroups = project.threadGroups?.isEmpty == false
-      if hasGroups {
-        ThreadGroupHeader(projectID: project.id, group: section.group, count: section.threads.count,
-          filtering: filtering)
-      }
-      if filtering || section.group?.collapsed != true {
-        threadRows(section.threads)
-          .padding(.leading, hasGroups ? 9 : 0)
+      if let group = section.group {
+        ThreadGroupBubble(project: project, group: group, count: section.threads.count,
+          filtering: filtering, onDragStart: drag.trackDrag) {
+          ForEach(section.threads) { thread in
+            threadRow(thread)
+              .background {
+                GeometryReader { proxy in
+                  Color.clear.preference(key: SidebarMemberFrames.self,
+                    value: [thread.id: proxy.frame(in: .named(group.id))])
+                }
+              }
+          }
+        }
+        .modifier(SidebarDropTarget(projectID: project.id, section: section, drag: drag))
+        .padding(.vertical, 2)
+      } else if let thread = section.threads.first {
+        threadRow(thread)
+          .modifier(SidebarDropTarget(projectID: project.id, section: section, drag: drag))
       }
     }
   }
@@ -207,33 +221,32 @@ struct SidebarView: View {
     .buttonStyle(.plain)
   }
 
-  private func threadRows(_ threads: [ThreadInfo]) -> some View {
-    ForEach(threads) { thread in
-      let isSelected = model.selection == thread.id
-      ThreadRow(
-        thread: thread,
-        selected: isSelected,
-        hovered: hoveredID == thread.id,
-        pressed: pressedID == thread.id,
-        selectionNS: selectionNS,
-        isRenaming: renaming == thread.id,
-        text: $renameText,
-        onHoverChanged: { inside in
-          if inside {
-            hoveredID = thread.id
-            model.preloadSession(for: thread)
-          } else if hoveredID == thread.id {
-            hoveredID = nil
-          }
-        },
-        select: { model.selection = thread.id },
-        commit: { commitRename(thread) },
-        cancel: { renaming = nil },
-        beginRename: { beginRename(thread) }
-      )
-      .zIndex(isSelected ? 0 : 1)
-      .contextMenu { threadMenu(thread) }
-    }
+  private func threadRow(_ thread: ThreadInfo) -> some View {
+    let isSelected = model.selection == thread.id
+    return ThreadRow(
+      thread: thread,
+      selected: isSelected,
+      hovered: hoveredID == thread.id,
+      pressed: pressedID == thread.id,
+      selectionNS: selectionNS,
+      isRenaming: renaming == thread.id,
+      text: $renameText,
+      onDragStart: drag.trackDrag,
+      onHoverChanged: { inside in
+        if inside {
+          hoveredID = thread.id
+          model.preloadSession(for: thread)
+        } else if hoveredID == thread.id {
+          hoveredID = nil
+        }
+      },
+      select: { model.selection = thread.id },
+      commit: { commitRename(thread) },
+      cancel: { renaming = nil },
+      beginRename: { beginRename(thread) }
+    )
+    .zIndex(isSelected ? 0 : 1)
+    .contextMenu { threadMenu(thread) }
   }
 
   private var filterBar: some View {
@@ -286,11 +299,31 @@ struct SidebarView: View {
         withAnimation(Theme.snappy) { allProjects.toggle() }
       }
       .disabled(model.projects.isEmpty)
-      ChromeIconButton(symbol: "rectangle.stack.badge.plus", help: "New group in \(model.newThreadTarget?.name ?? "project")",
-        size: 20, iconSize: 10.5) {
+      Button {
         if let project = model.newThreadTarget {
           model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
         }
+      } label: {
+        ViewThatFits(in: .horizontal) {
+          Label("New Group", systemImage: "rectangle.stack.badge.plus").fixedSize()
+          Image(systemName: "rectangle.stack.badge.plus")
+        }
+        .font(Theme.ui(10, .medium))
+        .foregroundStyle(targetingNewGroup ? Theme.accent : Theme.textMuted)
+        .padding(.horizontal, 5)
+        .frame(height: 20)
+        .background(targetingNewGroup ? Theme.selected : Theme.raised, in: Capsule())
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("New Group")
+      .help("Drop a thread here to create a group")
+      .dropDestination(for: SessionDrag.self) { sessions, _ in
+        guard sessions.count == 1, let source = sessions.first else { return false }
+        drag.clear()
+        return model.beginGroup(dragging: source.id)
+      } isTargeted: { inside in
+        if inside { drag.show(.newGroup, on: newGroupButtonID) } else { drag.exit(newGroupButtonID) }
       }
       .disabled(model.projects.isEmpty)
       ChromeIconButton(symbol: "plus", help: "New thread (⌘N)", size: 20, iconSize: 10.5) {
@@ -417,7 +450,7 @@ struct SidebarView: View {
         }
         if project.threadGroups?.isEmpty == false { Divider() }
         Button("New Group…") {
-          model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id, initialThread: thread.id)
+          model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id, initialThreads: [thread.id])
         }
       }
       Button("New Thread in Same Folder") {
@@ -444,27 +477,6 @@ struct SidebarView: View {
       Button("Archive") { model.archiveThread(thread) }
     }
     Button("Delete Thread…", role: .destructive) { pendingDelete = thread }
-  }
-}
-
-private struct ThreadDropZone: View {
-  @Environment(AppModel.self) private var model
-  let target: ThreadInfo
-  let after: Bool
-  @State private var targeted = false
-
-  var body: some View {
-    Color.clear
-      .contentShape(Rectangle())
-      .overlay(alignment: after ? .bottom : .top) {
-        if targeted { Rectangle().fill(Theme.accent).frame(height: 2) }
-      }
-      .dropDestination(for: SessionDrag.self) { sessions, _ in
-        guard sessions.count == 1, let source = sessions.first else { return false }
-        return model.editSidebar(in: target.projectID) {
-          $0.moveThread(source.id, relativeTo: target.id, after: after, threads: model.threads)
-        }
-      } isTargeted: { targeted = $0 }
   }
 }
 
@@ -714,6 +726,7 @@ struct ThreadRow: View {
   let selectionNS: Namespace.ID
   var isRenaming = false
   @Binding var text: String
+  var onDragStart: () -> Void
   var onHoverChanged: (Bool) -> Void = { _ in }
   var select: () -> Void = {}
   var commit: () -> Void = {}
@@ -744,13 +757,6 @@ struct ThreadRow: View {
               selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
             )
           }
-          .overlay {
-            VStack(spacing: 0) {
-              ThreadDropZone(target: thread, after: false)
-              ThreadDropZone(target: thread, after: true)
-            }
-            .accessibilityHidden(true)
-          }
           .contentShape(RoundedRectangle(cornerRadius: Theme.radius))
       }
       .buttonStyle(.plain)
@@ -758,7 +764,7 @@ struct ThreadRow: View {
       .onChange(of: selected) { _, isSelected in
         if !isSelected { lastClickAt = nil }
       }
-      .sessionDragSource(thread, enabled: true)
+      .sessionDragSource(thread, onStart: onDragStart)
     }
   }
 

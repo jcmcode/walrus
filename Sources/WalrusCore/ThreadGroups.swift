@@ -10,7 +10,7 @@ public struct ThreadGroup: Codable, Identifiable, Hashable, Sendable {
 public struct SidebarThreadSection: Identifiable {
   public let group: ThreadGroup?
   public let threads: [ThreadInfo]
-  public var id: UUID? { group?.id }
+  public let id: UUID
 }
 
 extension Project {
@@ -25,6 +25,7 @@ extension Project {
 
   public mutating func removeThreadGroup(_ id: UUID) {
     threadGroups?.removeAll { $0.id == id }
+    threadOrder?.removeAll { $0 == id }
     if threadGroups?.isEmpty == true { threadGroups = nil }
   }
 
@@ -38,7 +39,7 @@ extension Project {
   /// The editor lists active threads. Archived members retain their group until restored.
   @discardableResult
   public mutating func saveThreadGroup(
-    id: UUID?, name: String, selected: Set<UUID>, threads: [ThreadInfo]
+    id: UUID?, name: String, selected: Set<UUID>, threads: [ThreadInfo], at anchor: UUID? = nil
   ) -> UUID? {
     guard canNameThreadGroup(name, editing: id) else { return nil }
     var groups = threadGroups ?? []
@@ -54,6 +55,13 @@ extension Project {
     }
     groups[index].threadIDs.formUnion(added)
     groups[index].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    if id == nil, let anchor, eligible.contains(anchor), group(containing: anchor) == nil {
+      var order = sidebarItemOrder(ordered: orderedThreads(threads))
+      if let position = order.firstIndex(of: anchor) {
+        order.insert(groupID, at: position)
+        threadOrder = order
+      }
+    }
     threadGroups = groups
     return groupID
   }
@@ -82,6 +90,16 @@ extension Project {
     thread.projectID == id && !thread.archived && !thread.isSubagent && !thread.isHidden
   }
 
+  /// A drop seeds the naming sheet. Membership changes only when the user saves it.
+  public func newGroupMembers(dragging source: UUID, onto target: UUID?, threads: [ThreadInfo]) -> Set<UUID>? {
+    let eligible = threads.filter(isSidebarThread)
+    guard eligible.contains(where: { $0.id == source }) else { return nil }
+    guard let target else { return [source] }
+    guard source != target, group(containing: target) == nil, eligible.contains(where: { $0.id == target })
+    else { return nil }
+    return [source, target]
+  }
+
   /// Partition the existing sidebar order. A group-name match reveals every member.
   public func sidebarSections(ordered threads: [ThreadInfo], matching filter: String) -> [SidebarThreadSection] {
     let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -91,20 +109,25 @@ extension Project {
       groups.flatMap { group in group.threadIDs.map { ($0, group.id) } },
       uniquingKeysWith: { first, _ in first })
     let buckets = Dictionary(grouping: threads, by: { membership[$0.id] })
-    func section(_ group: ThreadGroup?) -> SidebarThreadSection? {
-      let matchesGroup = group?.name.localizedCaseInsensitiveContains(query) == true
-      var rows = buckets[group?.id] ?? []
-      if !showAll && !matchesGroup {
-        rows = rows.filter {
-          $0.title.localizedCaseInsensitiveContains(query) || $0.agent.localizedCaseInsensitiveContains(query)
-            || $0.branch?.localizedCaseInsensitiveContains(query) == true
-        }
+    func matching(_ rows: [ThreadInfo]) -> [ThreadInfo] {
+      if showAll { return rows }
+      return rows.filter {
+        $0.title.localizedCaseInsensitiveContains(query) || $0.agent.localizedCaseInsensitiveContains(query)
+          || $0.branch?.localizedCaseInsensitiveContains(query) == true
       }
-      guard !rows.isEmpty || (group != nil && (showAll || matchesGroup)) else { return nil }
-      return SidebarThreadSection(group: group, threads: rows)
     }
-    var sections = groups.compactMap { section($0) }
-    if let ungrouped = section(nil) { sections.append(ungrouped) }
-    return sections
+    var sections: [UUID: SidebarThreadSection] = [:]
+    for group in groups {
+      let rows = buckets[group.id] ?? []
+      let groupMatch = group.name.localizedCaseInsensitiveContains(query)
+      let visible = groupMatch ? rows : matching(rows)
+      if !visible.isEmpty || showAll || groupMatch {
+        sections[group.id] = SidebarThreadSection(group: group, threads: visible, id: group.id)
+      }
+    }
+    for thread in matching(buckets[nil] ?? []) {
+      sections[thread.id] = SidebarThreadSection(group: nil, threads: [thread], id: thread.id)
+    }
+    return sidebarItemOrder(ordered: threads).compactMap { sections[$0] }
   }
 }

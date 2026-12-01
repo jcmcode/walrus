@@ -9,55 +9,16 @@ extension UTType {
 
 struct SessionDrag: Codable, Transferable {
   let id: UUID
+  @MainActor static var source: UUID?
   static var transferRepresentation: some TransferRepresentation {
     CodableRepresentation(contentType: .walrusSession).visibility(.ownProcess)
-  }
-}
-
-/// The single drop preview shared by every pane. SwiftUI does not reliably send
-/// `dropExited` (cancelled drags, drops elsewhere, the pane moving under the cursor),
-/// so the preview is also cleared as soon as the mouse button is no longer held.
-@MainActor @Observable
-final class PaneDropPreview {
-  struct Target: Equatable {
-    let pane: UUID
-    let zone: DropZone
-  }
-
-  private(set) var target: Target?
-  /// The thread being dragged, recorded when the drag payload is created.
-  @ObservationIgnored static var dragging: UUID?
-  @ObservationIgnored private var watchdog: Timer?
-
-  func show(_ zone: DropZone, on pane: UUID) {
-    let next = Target(pane: pane, zone: zone)
-    if target != next { target = next }
-    guard watchdog == nil else { return }
-    let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated {
-        if NSEvent.pressedMouseButtons & 1 == 0 || !NSApp.isActive { self?.clear() }
-      }
-    }
-    RunLoop.main.add(timer, forMode: .common)  // keeps firing inside the drag loop
-    watchdog = timer
-  }
-
-  func exit(_ pane: UUID) {
-    if target?.pane == pane { target = nil }
-  }
-
-  func clear() {
-    if target != nil { target = nil }
-    watchdog?.invalidate()
-    watchdog = nil
-    Self.dragging = nil
   }
 }
 
 struct WorkspaceView: View {
   @Environment(AppModel.self) private var model
   let root: WorkspaceNode
-  @State private var drop = PaneDropPreview()
+  @State private var drop = DragPreview<DropZone>()
 
   var body: some View {
     GeometryReader { proxy in
@@ -152,7 +113,7 @@ private struct SessionPane: View {
   let size: CGSize
   let multiple: Bool
   let zoomed: Bool
-  let drop: PaneDropPreview
+  let drop: DragPreview<DropZone>
 
   private var showsHeader: Bool { multiple || zoomed }
 
@@ -178,7 +139,7 @@ private struct SessionPane: View {
       if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
     })
     .overlay {
-      if let target = drop.target, target.pane == id {
+      if let target = drop.target, target.id == id {
         let rect = target.zone.highlight(in: size).insetBy(dx: 4, dy: 4)
         RoundedRectangle(cornerRadius: Theme.radiusLarge).fill(Theme.accent.opacity(0.14))
           .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).strokeBorder(Theme.accent.opacity(0.9), lineWidth: 1.5))
@@ -324,7 +285,7 @@ enum DropZone: Equatable {
 private struct PaneDrop: DropDelegate {
   let pane: UUID
   let size: CGSize
-  let preview: PaneDropPreview
+  let preview: DragPreview<DropZone>
   /// Threads of another project (or archived ones) can't join this project's workspace.
   let accepts: @MainActor (UUID) -> Bool
   let place: @MainActor (UUID, PaneEdge?) -> Bool
@@ -332,7 +293,7 @@ private struct PaneDrop: DropDelegate {
   /// Dropping a pane onto itself does nothing, and threads from another project are
   /// refused, so neither is advertised (no highlight, not-allowed cursor).
   private var isSelf: Bool {
-    guard let dragging = PaneDropPreview.dragging else { return false }
+    guard let dragging = SessionDrag.source else { return false }
     return dragging == pane || !MainActor.assumeIsolated { accepts(dragging) }
   }
 
@@ -348,8 +309,9 @@ private struct PaneDrop: DropDelegate {
   func dropExited(info: DropInfo) { preview.exit(pane) }
 
   func performDrop(info: DropInfo) -> Bool {
+    let forbidden = isSelf
     preview.clear()
-    guard !isSelf, let provider = info.itemProviders(for: [.walrusSession]).first else { return false }
+    guard !forbidden, let provider = info.itemProviders(for: [.walrusSession]).first else { return false }
     let zone = DropZone(at: info.location, in: size)
     _ = provider.loadTransferable(type: SessionDrag.self) { result in
       guard case .success(let drag) = result else { return }

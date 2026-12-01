@@ -19,8 +19,8 @@ func threadGroupTests(_ t: T) throws {
   }
 
   t.eq(project.threadGroups, nil)
-  t.eq(sections().count, 1)
-  t.eq(sections().first?.id, nil)
+  t.eq(Set(sections().map(\.id)), [root.id, tree.id, misc.id])
+  t.expect(sections().allSatisfy { $0.group == nil })
   t.expect(project.moveThread(root.id, relativeTo: tree.id, after: false, threads: threads))
   let initialOrder = project.threadOrder
   let dataID = project.saveThreadGroup(id: nil, name: "  Data issues  ",
@@ -29,7 +29,7 @@ func threadGroupTests(_ t: T) throws {
   t.eq(project.threadGroups?.first?.name, "Data issues")
   t.eq(project.group(containing: root.id)?.threadIDs, [root.id, tree.id])
   t.eq(project.threadOrder, initialOrder)
-  t.eq(sections().map(\.id), [dataID, nil])
+  t.eq(sections().map(\.id), [dataID, misc.id])
   t.eq(sections(" dAtA ").first?.threads.map(\.id), [root.id, tree.id])
   t.eq(sections("backfill").first?.threads.map(\.id), [tree.id])
   t.eq(sections("trace").first?.id, dataID)
@@ -80,4 +80,57 @@ func threadGroupTests(_ t: T) throws {
   t.eq(project.threadGroups, nil)
   t.eq(Set(sections().flatMap(\.threads).map(\.id)), [root.id, tree.id, misc.id])
   t.eq(threads[1], tree)
+}
+
+func sidebarGroupDragTests(_ t: T) throws {
+  var project = Project(name: "Desk", path: "/repo")
+  func thread(_ title: String) -> ThreadInfo {
+    ThreadInfo(projectID: project.id, agent: "codex", title: title, cwd: "/worktrees/" + title)
+  }
+  let a = thread("first"), b = thread("second"), c = thread("third"), d = thread("fourth")
+  var archived = thread("archived")
+  archived.archived = true
+  let foreign = ThreadInfo(projectID: UUID(), agent: "agy", cwd: project.path)
+  let threads = [a, b, c, d, archived, foreign]
+  project.threadOrder = [a.id, b.id, c.id, d.id]
+  func visible(_ query: String = "") -> [UUID] {
+    project.sidebarSections(ordered: project.orderedThreads(threads), matching: query).map(\.id)
+  }
+
+  t.eq(project.newGroupMembers(dragging: c.id, onto: nil, threads: threads), [c.id])
+  t.eq(project.newGroupMembers(dragging: c.id, onto: a.id, threads: threads), [c.id, a.id])
+  for invalid in [c, archived, foreign] {
+    t.eq(project.newGroupMembers(dragging: c.id, onto: invalid.id, threads: threads), nil)
+  }
+  t.eq(project.newGroupMembers(dragging: archived.id, onto: a.id, threads: threads), nil)
+  t.eq(project.newGroupMembers(dragging: foreign.id, onto: nil, threads: threads), nil)
+  t.expect(project.threadGroups == nil, "cancelling the naming sheet needs no rollback")
+
+  guard let pair = project.saveThreadGroup(id: nil, name: "Pair", selected: [b.id, c.id],
+    threads: threads, at: b.id) else { return t.fail("could not group the pair") }
+  t.eq(visible(), [a.id, pair, d.id])
+  t.eq(project.newGroupMembers(dragging: a.id, onto: b.id, threads: threads), nil)
+  project.setThreadGroupCollapsed(pair, true)
+  guard let empty = project.saveThreadGroup(id: nil, name: "Triage", selected: [], threads: threads)
+  else { return t.fail("could not add a second bubble") }
+  t.eq(visible(), [empty, a.id, pair, d.id])
+  t.expect(project.moveThreadGroup(empty, relativeTo: pair, after: true, threads: threads))
+  t.eq(visible(), [a.id, pair, empty, d.id])
+  t.expect(project.moveThreadGroup(pair, relativeTo: d.id, after: true, threads: threads))
+  t.eq(visible(), [a.id, empty, d.id, pair])
+  t.eq(visible("third"), [pair])
+  t.expect(project.moveThreadGroup(pair, relativeTo: a.id, after: false, threads: threads))
+  t.eq(visible(), [pair, a.id, empty, d.id])
+  t.expect(!project.moveThreadGroup(pair, relativeTo: pair, after: false, threads: threads))
+  t.expect(!project.moveThreadGroup(pair, relativeTo: foreign.id, after: false, threads: threads))
+  t.expect(!project.moveThreadGroup(UUID(), relativeTo: pair, after: true, threads: threads))
+  t.expect(project.moveThread(d.id, relativeTo: a.id, after: false, threads: threads))
+  t.eq(visible(), [pair, d.id, a.id, empty])
+  project = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project))
+  t.eq(visible(), [pair, d.id, a.id, empty])
+  t.eq(project.group(containing: c.id)?.collapsed, true)
+  t.eq(project.group(containing: c.id)?.threadIDs, [b.id, c.id])
+  project.removeThreadGroup(pair)
+  t.expect(project.threadOrder?.contains(pair) == false)
+  t.eq(Set(visible()), [a.id, b.id, c.id, d.id, empty])
 }
