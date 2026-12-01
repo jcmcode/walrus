@@ -70,6 +70,9 @@ while True:
             chunk(sid, "model=%s effort=%s" % (model, effort)); reply(m["id"], {"stopReason": "end_turn"})
         elif text == "count":
             chunk(sid, "prompts=%d" % prompts); reply(m["id"], {"stopReason": "end_turn"})
+        elif text == "sleep":
+            time.sleep(2.5)
+            chunk(sid, "woke"); reply(m["id"], {"stopReason": "end_turn"})
         else:
             chunk(sid, "pong mode=%s" % mode); reply(m["id"], {"stopReason": "end_turn"})
 """#

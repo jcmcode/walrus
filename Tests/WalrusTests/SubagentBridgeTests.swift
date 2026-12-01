@@ -517,11 +517,16 @@ func subagentBridgeTests(_ t: T) throws {
         t.fail("unexpected initialize reply")
       }
       if let (listRes, err) = byID[.int(2)], err == nil {
-        let toolNames = (listRes?["tools"]?.array ?? []).compactMap { $0["name"]?.string }
+        let tools = listRes?["tools"]?.array ?? []
+        let toolNames = tools.compactMap { $0["name"]?.string }
         t.expect(toolNames.contains("spawn_agent"))
         t.expect(toolNames.contains("send_to_agent"))
         t.expect(toolNames.contains("wait_agents"))
         t.expect(toolNames.contains("set_agent_options"))
+        t.expect(toolNames.contains("finish_agent_worktree"))
+        let spawnProps = tools.first { $0["name"]?.string == "spawn_agent" }?["inputSchema"]?["properties"]
+        t.expect(spawnProps?["base"] != nil)
+        t.expect(spawnProps?["changes"] != nil)
       } else {
         t.fail("unexpected tools/list reply")
       }
@@ -541,9 +546,368 @@ func subagentBridgeTests(_ t: T) throws {
       if let (pget, err) = byID[.int(5)], err == nil {
         let txt = pget?["messages"]?.array?.first?["content"]?["text"]?.string ?? ""
         t.expect(txt.contains("Walrus Cross-Agent Subagents"))
+        t.expect(txt.contains("finish_agent_worktree"))
       } else {
         t.fail("unexpected prompts/get reply")
       }
     }
+  }
+}
+
+func subagentWorktreeBridgeTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
+    defer { rig.cleanup() }
+
+    let fm = FileManager.default
+    func git(_ cwd: String, _ args: [String]) {
+      let r = Shell.run(["git", "-C", cwd] + args)
+      t.expect(r.ok, "git \(args.joined(separator: " ")) failed: \(r.stderr)")
+    }
+    func writeFile(_ dir: String, _ rel: String, _ content: String) {
+      let full = (dir as NSString).appendingPathComponent(rel)
+      try? fm.createDirectory(
+        atPath: (full as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+      try? content.write(toFile: full, atomically: true, encoding: .utf8)
+    }
+
+    // Set up a real temporary git repo with a linked parent worktree on a divergent branch + subdir.
+    let mainRepo = fm.temporaryDirectory
+      .appendingPathComponent("walrus-bridge-wt-\(UUID().uuidString)")
+      .resolvingSymlinksInPath().path
+    let wtRoot = mainRepo + "-wts"
+    let nonRepoDir = fm.temporaryDirectory
+      .appendingPathComponent("walrus-bridge-nonrepo-\(UUID().uuidString)")
+      .resolvingSymlinksInPath().path
+    defer {
+      for p in [mainRepo, mainRepo + ".worktrees", wtRoot, nonRepoDir, nonRepoDir + ".worktrees"] {
+        try? fm.removeItem(atPath: p)
+      }
+    }
+    try fm.createDirectory(atPath: mainRepo, withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: nonRepoDir, withIntermediateDirectories: true)
+    git(mainRepo, ["init", "-q", "-b", "main"])
+    git(mainRepo, ["config", "user.email", "t@example.com"])
+    git(mainRepo, ["config", "user.name", "T"])
+    git(mainRepo, ["config", "commit.gpgsign", "false"])
+    writeFile(mainRepo, ".gitignore", "ignored.tmp\n")
+    writeFile(mainRepo, "shared.txt", "base-line\n")
+    writeFile(mainRepo, "packages/core/mod.txt", "v1\n")
+    git(mainRepo, ["add", "."])
+    git(mainRepo, ["commit", "-q", "-m", "initial"])
+
+    guard case .success(let parentWT) = Git.addWorktree(repo: mainRepo, branch: "feat/parent", root: wtRoot)
+    else {
+      t.fail("addWorktree feat/parent"); return
+    }
+    writeFile(parentWT, "parent-commit.txt", "only on feat/parent\n")
+    git(parentWT, ["add", "."])
+    git(parentWT, ["commit", "-q", "-m", "parent commit"])
+    let parentHead = Git.resolveCommit(parentWT, ref: "HEAD")!
+
+    writeFile(mainRepo, "main-only.txt", "only on main\n")
+    git(mainRepo, ["add", "."])
+    git(mainRepo, ["commit", "-q", "-m", "main commit"])
+    let mainHead = Git.resolveCommit(mainRepo, ref: "HEAD")!
+
+    let pid1 = rig.dir.appendingPathComponent("claude-wt.pid").path
+    let pid2 = rig.dir.appendingPathComponent("agy-wt.pid").path
+    let claudeSpec = AgentSpec(id: "claude", name: "Claude", command: [rig.python, rig.script.path, pid1])
+    let agySpec = AgentSpec(id: "agy", name: "Antigravity", command: [rig.python, rig.script.path, pid2])
+    let config = WalrusConfig(
+      agents: [claudeSpec, agySpec],
+      worktreeRoot: wtRoot,
+      subagentsEnabled: true,
+      subagentAutoApprove: true,
+      subagentMaxDepth: 3)
+
+    let sockPath = "/tmp/walrus-wt-test-\(UUID().uuidString.prefix(8)).sock"
+    let keyFile = rig.dir.appendingPathComponent("bridge-wt.key")
+    let bridge = SubagentBridgeServer(socketPath: sockPath, keyFileURL: keyFile)
+    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo")
+    let host = TestSubagentHost(config: config, coordinator: coordinator)
+    defer { host.shutdownAll() }
+    try coordinator.bridge.start()
+
+    let projectID = UUID()
+    let parentSubdir = parentWT + "/packages/core"
+    let parentThread = ThreadInfo(
+      projectID: projectID, agent: "claude", title: "Parent WT",
+      cwd: parentSubdir, branch: "feat/parent", isWorktree: true, worktreePath: parentWT)
+    let siblingThread = ThreadInfo(
+      projectID: projectID, agent: "claude", title: "Unrelated Thread", cwd: mainRepo)
+    let nonRepoThread = ThreadInfo(
+      projectID: projectID, agent: "claude", title: "NonRepo Thread", cwd: nonRepoDir)
+    host.threads.append(contentsOf: [parentThread, siblingThread, nonRepoThread])
+
+    @MainActor func connectClient(for thread: ThreadInfo) throws -> SubagentBridgeClient {
+      let tok = coordinator.bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0)
+      let c = SubagentBridgeClient(socketPath: coordinator.bridge.socketPath, token: tok)
+      try c.connect()
+      return c
+    }
+
+    let parentClient = try connectClient(for: parentThread)
+    defer { parentClient.close() }
+    let siblingClient = try connectClient(for: siblingThread)
+    defer { siblingClient.close() }
+    let nonRepoClient = try connectClient(for: nonRepoThread)
+    defer { nonRepoClient.close() }
+
+    @MainActor func callRaw(
+      _ client: SubagentBridgeClient, _ tool: String, _ args: JSON = [:]
+    ) throws -> JSON {
+      var done = false
+      var out: Result<JSON, Error>?
+      DispatchQueue.global().async {
+        out = Result {
+          try client.requestSync("bridge/call", params: ["tool": .string(tool), "arguments": args])
+        }
+        done = true
+      }
+      t.expect(rig.wait(15) { done }, "tool \(tool) timed out")
+      return try out!.get()
+    }
+
+    @MainActor func callOK(
+      _ client: SubagentBridgeClient, _ tool: String, _ args: JSON = [:]
+    ) throws -> JSON {
+      let res = try callRaw(client, tool, args)
+      t.expect(res["isError"]?.bool == false, "tool \(tool) failed: \(res["text"]?.string ?? "")")
+      return try JSON.parse(Data((res["text"]?.string ?? "").utf8))
+    }
+
+    // 1. Validation: unknown workspace, base/changes without worktree, invalid changes, non-repo.
+    let badWS = try callRaw(parentClient, "spawn_agent", [
+      "agent": "agy", "prompt": "hi", "workspace": "worktrees",
+    ])
+    t.eq(badWS["isError"]?.bool, true)
+    t.expect(badWS["text"]?.string?.contains("Invalid workspace") == true)
+
+    let baseOnInherit = try callRaw(parentClient, "spawn_agent", [
+      "agent": "agy", "prompt": "hi", "workspace": "inherit", "base": "main",
+    ])
+    t.eq(baseOnInherit["isError"]?.bool, true)
+    t.expect(baseOnInherit["text"]?.string?.contains("'base'") == true)
+
+    let changesOnDefault = try callRaw(parentClient, "spawn_agent", [
+      "agent": "agy", "prompt": "hi", "changes": "tracked",
+    ])
+    t.eq(changesOnDefault["isError"]?.bool, true)
+    t.expect(changesOnDefault["text"]?.string?.contains("'changes'") == true)
+
+    let badChanges = try callRaw(parentClient, "spawn_agent", [
+      "agent": "agy", "prompt": "hi", "workspace": "worktree", "changes": "everything",
+    ])
+    t.eq(badChanges["isError"]?.bool, true)
+    t.expect(badChanges["text"]?.string?.contains("Invalid changes") == true)
+
+    let nonRepoErr = try callRaw(nonRepoClient, "spawn_agent", [
+      "agent": "agy", "prompt": "hi", "workspace": "worktree",
+    ])
+    t.eq(nonRepoErr["isError"]?.bool, true)
+    t.expect(!fm.fileExists(atPath: nonRepoDir + ".worktrees"), "no .worktrees created for non-repo")
+    t.expect(
+      !fm.fileExists(atPath: wtRoot + "/" + URL(fileURLWithPath: nonRepoDir).lastPathComponent),
+      "no custom worktree root subdir created for non-repo")
+
+    // 2. Spawn in worktree from linked parent subdir: gets parent's commit (not main) & subdir cwd.
+    let child1 = try callOK(parentClient, "spawn_agent", [
+      "agent": "agy", "role": "Subdir WT", "prompt": "hi", "workspace": "worktree", "wait": true,
+    ])
+    let child1ID = child1["subagent_id"]!.string!
+    let child1WT = child1["worktree_path"]!.string!
+    let child1CWD = child1["cwd"]!.string!
+    let child1Branch = child1["branch"]!.string!
+    t.eq(child1["is_worktree"]?.bool, true)
+    t.eq(child1["base_sha"]?.string, parentHead)
+    t.eq(child1["baseline_sha"]?.string, parentHead)
+    t.eq(Git.canonicalPath(child1CWD), Git.canonicalPath(child1WT + "/packages/core"))
+    t.expect(fm.fileExists(atPath: child1WT + "/parent-commit.txt"))
+    t.expect(!fm.fileExists(atPath: child1WT + "/main-only.txt"))
+
+    // Ownership enforcement: unrelated thread cannot call finish_agent_worktree on child1.
+    let unauthorized = try callRaw(siblingClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "inspect",
+    ])
+    t.eq(unauthorized["isError"]?.bool, true)
+
+    // Non-worktree child cannot be passed to finish_agent_worktree.
+    let inheritChild = try callOK(parentClient, "spawn_agent", [
+      "agent": "agy", "prompt": "hi", "workspace": "inherit", "wait": true,
+    ])
+    let inheritFinish = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(inheritChild["subagent_id"]!.string!), "action": "inspect",
+    ])
+    t.eq(inheritFinish["isError"]?.bool, true)
+
+    // 3. Spawn with changes: "all" carries parent's tracked + untracked (not ignored) without touching parent.
+    writeFile(parentWT, "packages/core/mod.txt", "v1+parent-wip\n")
+    writeFile(parentWT, "extra-untracked.txt", "from parent\n")
+    writeFile(parentWT, "ignored.tmp", "secret\n")
+    let parentStatusSnapshot = Git.statusRaw(parentWT)
+
+    let child2 = try callOK(parentClient, "spawn_agent", [
+      "agent": "agy", "role": "Carry All", "prompt": "hi",
+      "workspace": "worktree", "changes": "all", "wait": true,
+    ])
+    let child2ID = child2["subagent_id"]!.string!
+    let child2WT = child2["worktree_path"]!.string!
+    t.eq(Git.statusRaw(parentWT), parentStatusSnapshot)
+    t.eq(child2["base_sha"]?.string, parentHead)
+    t.expect(child2["baseline_sha"]?.string != parentHead)
+    t.eq(child2["changes_carried"]?.bool, true)
+    t.eq(
+      try String(contentsOfFile: child2WT + "/packages/core/mod.txt", encoding: .utf8),
+      "v1+parent-wip\n")
+    t.eq(
+      try String(contentsOfFile: child2WT + "/extra-untracked.txt", encoding: .utf8),
+      "from parent\n")
+    t.expect(!fm.fileExists(atPath: child2WT + "/ignored.tmp"))
+
+    // Child2 makes a commit and an uncommitted edit; inspect shows ONLY child2's contribution.
+    writeFile(child2WT, "child2-added.txt", "hello\n")
+    git(child2WT, ["add", "child2-added.txt"])
+    git(child2WT, ["commit", "-q", "-m", "child2 work"])
+    writeFile(child2WT, "child2-wip.txt", "not committed\n")
+
+    let insp2 = try callOK(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child2ID), "action": "inspect",
+    ])
+    t.eq(insp2["commit_count"]?.int, 1)
+    t.eq(insp2["commits"]?.array?.first?["subject"]?.string, "child2 work")
+    t.eq(insp2["changed_files"]?.array?.compactMap { $0["path"]?.string }, ["child2-added.txt"])
+    t.eq(insp2["is_dirty"]?.bool, true)
+    t.expect(
+      (insp2["uncommitted"]?.array ?? []).contains { $0["path"]?.string == "child2-wip.txt" })
+
+    // Clean parentWT so we can exercise merge on child1.
+    git(parentWT, ["reset", "--hard", "-q", parentHead])
+    try? fm.removeItem(atPath: parentWT + "/extra-untracked.txt")
+    try? fm.removeItem(atPath: parentWT + "/ignored.tmp")
+
+    // 4. Merge refusals: busy child, dirty child, dirty parent; then clean merge into parentWT!
+    // 4a. Busy child refuses merge and remove.
+    _ = try callOK(parentClient, "send_to_agent", [
+      "subagent_id": .string(child1ID), "message": "sleep", "wait": false,
+    ])
+    t.expect(
+      rig.wait(5) { host.existingSession(UUID(uuidString: child1ID)!)?.isBusy == true },
+      "child1 did not become busy")
+    let busyMerge = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "merge",
+    ])
+    t.eq(busyMerge["isError"]?.bool, true)
+    t.expect(busyMerge["text"]?.string?.contains("still running") == true)
+    let busyRemove = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "remove",
+    ])
+    t.eq(busyRemove["isError"]?.bool, true)
+    _ = try callOK(parentClient, "cancel_agent", ["subagent_id": .string(child1ID), "shutdown": true])
+    t.expect(
+      rig.wait(5) { host.existingSession(UUID(uuidString: child1ID)!)?.isBusy != true },
+      "child1 did not settle after cancel")
+
+    // 4b. Dirty child refuses merge and mentions send_to_agent.
+    writeFile(child1WT, "child1-feature.txt", "feature\n")
+    let dirtyChildMerge = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "merge",
+    ])
+    t.eq(dirtyChildMerge["isError"]?.bool, true)
+    t.expect(dirtyChildMerge["text"]?.string?.contains("send_to_agent") == true)
+
+    git(child1WT, ["add", "child1-feature.txt"])
+    git(child1WT, ["commit", "-q", "-m", "feat: child1"])
+
+    // 4c. Dirty parent refuses merge.
+    writeFile(parentWT, "parent-wip.txt", "wip\n")
+    let dirtyParentMerge = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "merge",
+    ])
+    t.eq(dirtyParentMerge["isError"]?.bool, true)
+    t.expect(dirtyParentMerge["text"]?.string?.contains("Parent checkout") == true)
+    try? fm.removeItem(atPath: parentWT + "/parent-wip.txt")
+
+    // 4d. Clean merge lands in parentWT (feat/parent), NOT mainRepo!
+    let merged = try callOK(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "merge",
+    ])
+    t.eq(merged["merged"]?.bool, true)
+    t.eq(merged["parent_branch"]?.string, "feat/parent")
+    t.eq(merged["child_branch"]?.string, child1Branch)
+    t.eq(merged["commits_merged"]?.int, 1)
+    t.expect(fm.fileExists(atPath: parentWT + "/child1-feature.txt"))
+    t.expect(!fm.fileExists(atPath: mainRepo + "/child1-feature.txt"))
+    t.eq(Git.resolveCommit(mainRepo, ref: "HEAD"), mainHead)
+
+    // 5. Merge conflict reports conflicting files and aborts cleanly so parent remains clean.
+    let conflictChild = try callOK(parentClient, "spawn_agent", [
+      "agent": "agy", "role": "Conflict", "prompt": "hi", "workspace": "worktree", "wait": true,
+    ])
+    let conflictID = conflictChild["subagent_id"]!.string!
+    let conflictWT = conflictChild["worktree_path"]!.string!
+    writeFile(parentWT, "shared.txt", "parent-change\n")
+    git(parentWT, ["add", "shared.txt"])
+    git(parentWT, ["commit", "-q", "-m", "parent edits shared"])
+    writeFile(conflictWT, "shared.txt", "child-change\n")
+    git(conflictWT, ["add", "shared.txt"])
+    git(conflictWT, ["commit", "-q", "-m", "child edits shared"])
+
+    let conflictRes = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(conflictID), "action": "merge",
+    ])
+    t.eq(conflictRes["isError"]?.bool, true)
+    let conflictMsg = conflictRes["text"]?.string ?? ""
+    t.expect(conflictMsg.contains("shared.txt"), conflictMsg)
+    t.expect(conflictMsg.contains("aborted"), conflictMsg)
+    t.eq(Git.changedFiles(parentWT).count, 0)
+
+    // 6. Remove: refuses if another live thread uses the checkout; otherwise removes keeping branch.
+    let child1Thread = host.threadInfo(for: UUID(uuidString: child1ID)!)!
+    let grandchildInChild1 = ThreadInfo(
+      projectID: projectID, agent: "claude", title: "Grandchild in child1",
+      cwd: child1CWD, branch: child1Branch, isWorktree: false,
+      parentThreadID: child1Thread.id, subagentDepth: 2)
+    host.threads.append(grandchildInChild1)
+
+    let sharedRemove = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "remove",
+    ])
+    t.eq(sharedRemove["isError"]?.bool, true)
+    t.expect(sharedRemove["text"]?.string?.contains("another live thread") == true)
+    t.expect(fm.fileExists(atPath: child1WT))
+
+    // Once grandchild is gone (or archived), remove succeeds and keeps the branch.
+    host.threads.removeAll { $0.id == grandchildInChild1.id }
+    let removedClean = try callOK(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "remove",
+    ])
+    t.eq(removedClean["removed"]?.bool, true)
+    t.eq(removedClean["branch_kept"]?.bool, true)
+    t.expect(!fm.fileExists(atPath: child1WT))
+    t.expect(
+      Shell.run(["git", "-C", mainRepo, "rev-parse", "--verify", "--quiet", "refs/heads/\(child1Branch)"])
+        .ok, "branch kept after remove")
+
+    // Dirty child2 remove saves uncommitted edits to walrus-wt-delete-<n> and keeps its branch.
+    let removedDirty = try callOK(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child2ID), "action": "remove",
+    ])
+    t.eq(removedDirty["removed"]?.bool, true)
+    t.eq(removedDirty["branch_kept"]?.bool, true)
+    t.expect(removedDirty["saved_uncommitted_branch"]?.string?.hasPrefix("walrus-wt-delete-") == true)
+    t.expect(!fm.fileExists(atPath: child2WT))
+
+    // Removing again reports already_removed, and inspect still reads branch commits after removal.
+    let removedAgain = try callOK(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child2ID), "action": "remove",
+    ])
+    t.eq(removedAgain["removed"]?.bool, false)
+    t.eq(removedAgain["already_removed"]?.bool, true)
+    let inspAfterRemove = try callOK(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child2ID), "action": "inspect",
+    ])
+    t.eq(inspAfterRemove["worktree_exists"]?.bool, false)
+    t.eq(inspAfterRemove["commit_count"]?.int, 1)
   }
 }
