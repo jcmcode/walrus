@@ -96,7 +96,16 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
           "workspace": [
             "type": "string",
             "enum": ["inherit", "worktree"],
-            "description": "Where the subagent runs: 'inherit' (default, same directory) or 'worktree' (fresh git worktree so parallel writers do not collide).",
+            "description": "Where the subagent runs: 'inherit' (default, shares your working directory; best for reviews, research, or sequential edits) or 'worktree' (creates a fresh linked git worktree starting from your current checkout's HEAD without uncommitted changes unless 'changes' is set; best for parallel writers or isolated experiments). Unknown values are rejected.",
+          ],
+          "base": [
+            "type": "string",
+            "description": "Worktree only. Optional git ref, branch, or commit SHA resolved in your checkout to branch the worktree from (default: your checkout's HEAD). Rejected when workspace is not 'worktree'.",
+          ],
+          "changes": [
+            "type": "string",
+            "enum": ["none", "tracked", "all"],
+            "description": "Worktree only. Whether to carry uncommitted edits from your checkout into the new worktree as a clean baseline commit without touching your index or working files: 'none' (default, clean commit at base), 'tracked' (staged + unstaged edits to tracked files), or 'all' (tracked + untracked non-ignored files). Ignored files are always excluded. Rejected when workspace is not 'worktree'.",
           ],
           "wait": [
             "type": "boolean",
@@ -211,6 +220,25 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
           "shutdown": [
             "type": "boolean",
             "description": "If true, also stop the subagent process (it can still be resumed later via send_to_agent).",
+          ],
+        ],
+      ],
+    ],
+    [
+      "name": "finish_agent_worktree",
+      "description": "Inspect, merge, or clean up a subagent's git worktree created with workspace='worktree'. 'inspect' lists commits and changed files since baseline plus uncommitted edits. 'merge' merges the subagent's branch into your own checkout (requires the subagent to be idle with all changes committed and your checkout clean; on conflict, reports conflicting files and aborts cleanly so nothing is broken). 'remove' removes the worktree directory while keeping its branch (saves any uncommitted edits to a walrus-wt-delete branch; refuses if the subagent is busy or another live thread uses that checkout).",
+      "inputSchema": [
+        "type": "object",
+        "required": ["subagent_id", "action"],
+        "properties": [
+          "subagent_id": [
+            "type": "string",
+            "description": "The subagent_id returned by spawn_agent or list_agents (must be a direct worktree subagent of this thread).",
+          ],
+          "action": [
+            "type": "string",
+            "enum": ["inspect", "merge", "remove"],
+            "description": "Action to perform: 'inspect' (commits/files since baseline + uncommitted edits), 'merge' (merge subagent branch into your checkout), or 'remove' (remove checkout directory while keeping the branch).",
           ],
         ],
       ],

@@ -25,12 +25,13 @@ public enum SubagentSkill {
     ## Core Tools (`walrus` MCP)
 
     - `list_agents` — Discover all enabled agents (with the models, effort levels and modes each offers) and any subagents already spawned from this thread.
-    - `spawn_agent` — Launch a subagent on any enabled agent (`agent`, `prompt`, optional `role`, `model`, `effort`, `mode`, `workspace`, `wait`, `timeout_seconds`).
+    - `spawn_agent` — Launch a subagent on any enabled agent (`agent`, `prompt`, optional `role`, `model`, `effort`, `mode`, `workspace`, `base`, `changes`, `wait`, `timeout_seconds`).
     - `set_agent_options` — Change an existing subagent's `model`, `effort` and/or `mode` for its next turns.
     - `send_to_agent` — Continue an existing subagent conversation (`subagent_id`, `message`, `wait`).
     - `wait_agents` — Wait for one or more background subagents (`subagent_ids`, `mode: "all" | "any"`).
     - `agent_status` — Peek at live status, recent tool calls, and latest output preview without blocking.
     - `cancel_agent` — Stop a running subagent (`subagent_id`, optional `shutdown: true`).
+    - `finish_agent_worktree` — Inspect, merge, or remove a worktree subagent's checkout (`subagent_id`, `action: "inspect" | "merge" | "remove"`).
 
     ## Best Practices
 
@@ -41,10 +42,17 @@ public enum SubagentSkill {
     2. **Continue existing sessions instead of spawning duplicates:**
        Every spawned subagent is a persistent conversation. For follow-up questions, clarifications,
        or iterative fixes, call `send_to_agent(subagent_id, message)` rather than `spawn_agent`.
-    3. **Isolate concurrent file edits with git worktrees:**
-       - Use `workspace: "inherit"` (default) for read-only reviews, investigations, or sequential work.
-       - Use `workspace: "worktree"` whenever two or more agents will edit code concurrently so
-         they do not overwrite each other's changes. Inspect or merge the returned branch/path afterward.
+    3. **Choose `inherit` vs `worktree` deliberately and finish worktrees cleanly:**
+       - Use `workspace: "inherit"` (default) for read-only reviews, investigations, or sequential edits in your own directory.
+       - Use `workspace: "worktree"` whenever two or more agents will edit files concurrently, or when you want an isolated branch for a self-contained change.
+       - By default, a new worktree branches from **your current checkout's `HEAD`** (not necessarily the main checkout) with **no uncommitted changes** (`changes: "none"`), and maps into the same subdirectory you are working in.
+       - Pass `base` (ref/branch/SHA) to branch from a different commit, or `changes: "tracked"` (staged + unstaged tracked edits) / `changes: "all"` (tracked + untracked non-ignored files) to carry your in-progress edits into the child without touching your own index or working tree. Carried edits are recorded as a clean baseline commit so later diffs show only the child's contribution.
+       - Tell worktree subagents to **commit their changes** on their branch before finishing.
+       - Afterward, use `finish_agent_worktree(subagent_id, action)` to bring the work back:
+         1. `action: "inspect"` — view commits and changed files since baseline plus any uncommitted edits.
+         2. If uncommitted edits remain, ask the subagent to commit them via `send_to_agent`.
+         3. `action: "merge"` — merge the child's branch into your own checkout (requires the child to be idle and clean, and your checkout to be clean; conflicts are reported and aborted cleanly).
+         4. `action: "remove"` — remove the worktree directory once idle (the branch is kept by default).
     4. **Write self-contained prompts:**
        Give each subagent explicit file paths, concrete goals, and whether it should edit files or
        only report findings. The user can click any subagent in Walrus's strip above the chatbar to
@@ -70,8 +78,12 @@ public enum SubagentSkill {
     own native subagents, then call `wait_agents`; use `wait: true` for single blocking delegations. \
     (2) Use `send_to_agent(subagent_id, message)` for follow-ups on the same session rather than \
     spawning a duplicate. \
-    (3) Pass `workspace: "worktree"` whenever multiple subagents will edit files concurrently; \
-    keep `"inherit"` for reviews, research, or sequential work. \
+    (3) Pass `workspace: "worktree"` when multiple agents edit files concurrently or for isolated \
+    changes; keep `"inherit"` for reviews, research, or sequential work. By default, a worktree \
+    starts from your checkout's HEAD without uncommitted changes—pass `changes: "tracked"` or \
+    `"all"` to carry your in-progress edits into a clean baseline (or `base` for another ref), \
+    ask the subagent to commit its work, and call `finish_agent_worktree` with `action: "inspect"`, \
+    `"merge"`, or `"remove"` to review, merge back into your checkout, and clean up. \
     (4) Pick `model` / `effort` per task when spawning (`list_agents` shows what each agent offers), \
     and change them later with `set_agent_options`.
     """
