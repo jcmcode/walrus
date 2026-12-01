@@ -324,12 +324,20 @@ struct WorkingIndicator: View {
 }
 
 /// Text with a subtle pulsing opacity (cheap "shimmer").
+///
+/// The repeating animation is scoped to the opacity alone. A plain `.animation(_:value:)`
+/// also animates any geometry change in the same transaction, so when the indicator
+/// appears mid-layout (lazy stack rows settling, the transcript scrolling to the bottom)
+/// its position can animate forever between where it first appeared and where it
+/// belongs, bouncing up and down the transcript.
 struct Shimmer: View {
   let text: String
   @State private var on = false
   var body: some View {
-    Text(text).foregroundStyle(Theme.textMuted).opacity(on ? 0.45 : 1)
-      .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: on)
+    Text(text).foregroundStyle(Theme.textMuted)
+      .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+        $0.opacity(on ? 0.45 : 1)
+      }
       .onAppear { on = true }
   }
 }
