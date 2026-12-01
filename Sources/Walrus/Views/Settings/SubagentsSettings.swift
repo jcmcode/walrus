@@ -107,6 +107,13 @@ struct SubagentsSettings: View {
           }
         }
         .disabled(!model.config.subagentsEnabled)
+        Picker("Worktree policy", selection: $model.config.subagentWorktreePolicy) {
+          Text("Prefer inherit (default)").tag(SubagentWorktreePolicy.preferInherit)
+          Text("Prefer worktree").tag(SubagentWorktreePolicy.preferWorktree)
+          Text("Require worktree").tag(SubagentWorktreePolicy.require)
+          Text("Forbid worktree").tag(SubagentWorktreePolicy.forbid)
+        }
+        .disabled(!model.config.subagentsEnabled)
       }
 
       Section {

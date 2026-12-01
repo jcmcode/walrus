@@ -33,11 +33,13 @@ public enum Git {
 
   /// The caller supplies HEAD even in a nested or detached checkout. The main checkout
   /// supplies the destination layout, so siblings at every depth share the configured root.
-  package static func addWorktree(from cwd: String, newBranch branch: String, root: String)
-    -> Result<NewWorktree, GitError>
-  {
+  /// `commit` starts the branch elsewhere (a subagent's requested base); it must already
+  /// be a resolved SHA, never a user string that could read as an option.
+  package static func addWorktree(
+    from cwd: String, newBranch branch: String, root: String, at commit: String? = nil
+  ) -> Result<NewWorktree, GitError> {
     guard let repo = mainWorktreePath(cwd) else { return .failure(GitError("No Git worktree at \(cwd).")) }
-    let rev = g(cwd, ["rev-parse", "--verify", "HEAD^{commit}"])
+    let rev = g(cwd, ["rev-parse", "--verify", "\(commit ?? "HEAD")^{commit}"])
     guard rev.ok else { return .failure(fail(rev)) }
     let head = rev.stdout.trimmingCharacters(in: .newlines)
     let path = worktreePath(repo: repo, branch: branch, root: root)
@@ -64,7 +66,7 @@ public enum Git {
     return .success(created)
   }
 
-  package struct NewWorktree: Sendable {
+  package struct NewWorktree: Sendable, Equatable {
     let repo: String
     package let path: String
     package let branch: String

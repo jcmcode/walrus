@@ -6,9 +6,11 @@ public protocol SubagentHost: AnyObject {
   var config: WalrusConfig { get }
   func threadInfo(for id: UUID) -> ThreadInfo?
   func childThreads(of parentID: UUID) -> [ThreadInfo]
+  func allThreads() -> [ThreadInfo]
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, model: String?, mode: String?,
+    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
+    worktreeBaselineSHA: String?, model: String?, mode: String?,
     settings: [String: String]?
   ) -> ThreadInfo
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession
@@ -340,6 +342,7 @@ public final class SubagentCoordinator {
       "depth": .int(caller.depth),
       "maxDepth": .int(maxDepth),
       "canSpawn": .bool(host.config.subagentsEnabled && caller.depth < maxDepth && !agents.isEmpty),
+      "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
     ]
   }
 
@@ -361,6 +364,8 @@ public final class SubagentCoordinator {
         payload = try handleCancelAgent(caller: caller, args: args)
       case "set_agent_options":
         payload = try await handleSetAgentOptions(caller: caller, args: args)
+      case "finish_agent_worktree":
+        payload = try await handleFinishAgentWorktree(caller: caller, args: args)
       default:
         return toolError("Unknown Walrus subagent tool: \(tool)")
       }
@@ -410,6 +415,7 @@ public final class SubagentCoordinator {
         host.config.subagentsEnabled && caller.depth < host.config.subagentMaxDepth && !available.isEmpty),
       "depth": .int(caller.depth),
       "max_depth": .int(host.config.subagentMaxDepth),
+      "worktree_policy": .string(host.config.subagentWorktreePolicy.rawValue),
       "subagents": .array(children),
     ]
   }
@@ -435,13 +441,91 @@ public final class SubagentCoordinator {
     let model = (requestedModel?.isEmpty == false) ? requestedModel : nil
     let mode = try resolveCatalogMode(Self.optionalString(args["mode"]), agent: spec.id)
     let effort = Self.optionalString(args["effort"])
-    let workspace = args["workspace"]?.string?.lowercased() ?? "inherit"
+    let policy = host.config.subagentWorktreePolicy
+    let requestedWorkspace: String?
+    if let rawWS = args["workspace"], rawWS != .null {
+      guard let wsStr = rawWS.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        wsStr == "inherit" || wsStr == "worktree"
+      else {
+        let shown = rawWS.string ?? rawWS.pretty
+        throw CoordinatorError(
+          "Invalid workspace '\(shown)'. Expected 'inherit' or 'worktree'.")
+      }
+      requestedWorkspace = wsStr
+    } else {
+      requestedWorkspace = nil
+    }
+
+    let workspace: String
+    if let explicit = requestedWorkspace {
+      if explicit == "inherit" && policy == .require {
+        throw CoordinatorError(
+          "Subagent worktree policy is set to 'require' in Walrus Settings; workspace 'inherit' is not allowed."
+        )
+      }
+      if explicit == "worktree" && policy == .forbid {
+        throw CoordinatorError(
+          "Subagent worktree policy is set to 'forbid' in Walrus Settings; workspace 'worktree' is not allowed."
+        )
+      }
+      workspace = explicit
+    } else {
+      switch policy {
+      case .preferInherit, .forbid:
+        workspace = "inherit"
+      case .require:
+        workspace = "worktree"
+      case .preferWorktree:
+        let parentCWD = parent.cwd
+        let inRepo = await Task.detached { Git.isRepo(parentCWD) }.value
+        workspace = inRepo ? "worktree" : "inherit"
+      }
+    }
+
+    let requestedBase: String?
+    if let rawBase = args["base"], rawBase != .null {
+      guard let s = rawBase.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+        throw CoordinatorError("Invalid 'base' parameter: expected a non-empty git ref, branch, or SHA.")
+      }
+      requestedBase = s
+    } else {
+      requestedBase = nil
+    }
+
+    let requestedChanges: WorktreeChangesMode?
+    if let rawChanges = args["changes"], rawChanges != .null {
+      guard
+        let s = rawChanges.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        let parsed = WorktreeChangesMode(rawValue: s)
+      else {
+        let shown = rawChanges.string ?? rawChanges.pretty
+        throw CoordinatorError(
+          "Invalid changes value '\(shown)'. Expected 'none', 'tracked', or 'all'.")
+      }
+      requestedChanges = parsed
+    } else {
+      requestedChanges = nil
+    }
+
+    if workspace != "worktree" {
+      if requestedBase != nil {
+        throw CoordinatorError("Parameter 'base' can only be used with workspace: \"worktree\".")
+      }
+      if requestedChanges != nil {
+        throw CoordinatorError("Parameter 'changes' can only be used with workspace: \"worktree\".")
+      }
+    }
+
+    let changesMode = requestedChanges ?? .none
     let wait = args["wait"]?.bool ?? true
     let timeout = clampedTimeout(args["timeout_seconds"])
 
     var cwd = parent.cwd
     var branch = parent.branch
     var isWorktree = false
+    var worktreePath: String? = nil
+    var worktreeBaseSHA: String? = nil
+    var worktreeBaselineSHA: String? = nil
 
     if workspace == "worktree" {
       let worktreeRoot = host.config.worktreeRoot
@@ -449,8 +533,10 @@ public final class SubagentCoordinator {
       let parentCWD = parent.cwd
       let ticket = UUID()
       pendingSpawns[parent.id, default: []].insert(ticket)
-      let created = await Task.detached {
-        Git.addWorktree(from: parentCWD, newBranch: slug, root: worktreeRoot)
+      let created: Result<SubagentWorktreeResult, GitError> = await Task.detached {
+        Git.createSubagentWorktree(
+          parentCWD: parentCWD, branch: slug, root: worktreeRoot,
+          base: requestedBase, changes: changesMode)
       }.value
       // Creation always returns a Result. Release this ticket on both paths, before
       // publishing the child or waiting for its turn.
@@ -462,14 +548,18 @@ public final class SubagentCoordinator {
           (host, parent, spec) = try spawnContext(caller, agent: spec.id)
           guard reserved, !Task.isCancelled else { throw CoordinatorError("Subagent creation was cancelled.") }
         } catch {
-          if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(wt) }).value {
+          let handle = wt.newWorktree
+          if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(handle) }).value {
             throw CoordinatorError("\(error.localizedDescription) \(cleanup.message)")
           }
           throw error
         }
-        cwd = wt.path
+        cwd = wt.cwd
         branch = wt.branch
         isWorktree = true
+        worktreePath = wt.worktreePath
+        worktreeBaseSHA = wt.baseSHA
+        worktreeBaselineSHA = wt.baselineSHA
       case .failure(let err):
         throw CoordinatorError("Failed to create git worktree: \(err.message)")
       }
@@ -477,7 +567,10 @@ public final class SubagentCoordinator {
 
     let child = host.createSubagentThread(
       parent: parent, agent: spec.id, title: title, role: cleanRole,
-      cwd: cwd, branch: branch, isWorktree: isWorktree, model: model, mode: mode,
+      cwd: cwd, branch: branch, isWorktree: isWorktree,
+      worktreePath: worktreePath, worktreeBaseSHA: worktreeBaseSHA,
+      worktreeBaselineSHA: worktreeBaselineSHA,
+      model: model, mode: mode,
       settings: effort.map { ["effort": $0] })
     let session = host.sessionForSubagent(child)
     session.send(prompt)
@@ -641,6 +734,223 @@ public final class SubagentCoordinator {
       out = .object(o)
     }
     return out
+  }
+
+  private func handleFinishAgentWorktree(caller: SubagentCaller, args: JSON) async throws -> JSON {
+    let (host, parent) = try requireParent(caller)
+    guard let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty else {
+      throw CoordinatorError("Missing required parameter 'subagent_id'.")
+    }
+    guard let rawAction = args["action"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+      !rawAction.isEmpty
+    else {
+      throw CoordinatorError("Missing required parameter 'action'. Expected 'inspect', 'merge', or 'remove'.")
+    }
+    guard rawAction == "inspect" || rawAction == "merge" || rawAction == "remove" else {
+      throw CoordinatorError(
+        "Invalid action '\(rawAction)'. Expected 'inspect', 'merge', or 'remove'.")
+    }
+
+    let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+    let childIDStr = child.id.uuidString.lowercased()
+    guard child.isWorktree else {
+      throw CoordinatorError(
+        "Subagent '\(childIDStr)' was not spawned in its own git worktree (workspace was 'inherit').")
+    }
+
+    let wtRoot = child.effectiveWorktreePath
+    let parentCWD = parent.cwd
+
+    switch rawAction {
+    case "inspect":
+      let branch = child.branch
+      let baseSHA = child.worktreeBaseSHA
+      let baselineSHA = child.worktreeBaselineSHA
+      let result = await Task.detached {
+        Git.inspectWorktree(
+          worktreePath: wtRoot, branch: branch, baseSHA: baseSHA,
+          baselineSHA: baselineSHA, parentCWD: parentCWD)
+      }.value
+      switch result {
+      case .failure(let err):
+        throw CoordinatorError("Failed to inspect subagent worktree: \(err.message)")
+      case .success(let info):
+        let session = host.existingSession(child.id)
+        let state: String = {
+          if let s = session, !s.queued.isEmpty { return "running" }
+          switch session?.status ?? .idle {
+          case .starting, .working, .needsInput: return "running"
+          case .idle: return "idle"
+          case .error: return "error"
+          }
+        }()
+        var out: [String: JSON] = [
+          "subagent_id": .string(childIDStr),
+          "action": "inspect",
+          "status": .string(state),
+          "worktree_path": .string(info.worktreePath),
+          "worktree_exists": .bool(info.worktreeExists),
+          "commit_count": .int(info.commits.count),
+          "commits": .array(
+            info.commits.map { c in
+              [
+                "sha": .string(c.sha),
+                "full_sha": .string(c.fullSHA),
+                "subject": .string(c.subject),
+              ]
+            }),
+          "changed_files": .array(
+            info.changedFiles.map { f in
+              var o: [String: JSON] = [
+                "status": .string(f.status),
+                "path": .string(f.path),
+              ]
+              if let orig = f.origPath { o["orig_path"] = .string(orig) }
+              return .object(o)
+            }),
+          "uncommitted": .array(
+            info.uncommitted.map { u in
+              var o: [String: JSON] = [
+                "path": .string(u.path),
+                "area": .string(u.area.rawValue),
+                "status": .string(String(u.status)),
+              ]
+              if let orig = u.origPath { o["orig_path"] = .string(orig) }
+              return .object(o)
+            }),
+          "is_dirty": .bool(info.isDirty),
+          "has_changes": .bool(info.hasChanges),
+        ]
+        if let branch = info.branch { out["branch"] = .string(branch) }
+        if let baseSHA = info.baseSHA { out["base_sha"] = .string(baseSHA) }
+        if let baselineSHA = info.baselineSHA { out["baseline_sha"] = .string(baselineSHA) }
+        if let headSHA = info.headSHA { out["head_sha"] = .string(headSHA) }
+        if !info.diffStat.isEmpty { out["diff_stat"] = .string(info.diffStat) }
+        return .object(out)
+      }
+
+    case "merge":
+      guard isSettled(child.id) else {
+        throw CoordinatorError(
+          "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before merging."
+        )
+      }
+      let branch = child.branch ?? Git.currentBranch(wtRoot)
+      guard let branch, !branch.isEmpty else {
+        throw CoordinatorError(
+          "Subagent '\(childIDStr)' has no branch to merge (worktree may be on a detached HEAD).")
+      }
+      let result = await Task.detached {
+        Git.mergeWorktreeBranch(
+          intoParentCWD: parentCWD, branch: branch,
+          childWorktreePath: wtRoot, subagentID: childIDStr)
+      }.value
+      switch result {
+      case .failure(let err):
+        throw CoordinatorError(err.message)
+      case .success(.alreadyUpToDate(let parentPath, let parentBranch, let childBranch)):
+        return [
+          "subagent_id": .string(childIDStr),
+          "action": "merge",
+          "merged": false,
+          "already_up_to_date": true,
+          "parent_path": .string(parentPath),
+          "parent_branch": .string(parentBranch),
+          "child_branch": .string(childBranch),
+          "commits_merged": 0,
+        ]
+      case .success(
+        .merged(
+          let parentPath, let parentBranch, let childBranch,
+          let mergeSHA, let commitsMerged, let summary)):
+        var out: [String: JSON] = [
+          "subagent_id": .string(childIDStr),
+          "action": "merge",
+          "merged": true,
+          "parent_path": .string(parentPath),
+          "parent_branch": .string(parentBranch),
+          "child_branch": .string(childBranch),
+          "merge_sha": .string(mergeSHA),
+          "commits_merged": .int(commitsMerged),
+        ]
+        if !summary.isEmpty { out["summary"] = .string(summary) }
+        return .object(out)
+      case .success(
+        .conflict(
+          _, let parentBranch, let childBranch,
+          let conflictedFiles, _, let aborted)):
+        let fileList =
+          conflictedFiles.isEmpty ? "(see git merge output)" : conflictedFiles.joined(separator: ", ")
+        let stateNote =
+          aborted
+          ? "The merge was aborted so '\(parentBranch)' remains clean and recoverable."
+          : "Warning: automatic merge abort failed; inspect git status in the parent checkout."
+        throw CoordinatorError(
+          "Merge conflict merging '\(childBranch)' into '\(parentBranch)'. "
+            + "Conflicting files: \(fileList). \(stateNote) "
+            + "Ask the subagent to rebase onto '\(parentBranch)' via send_to_agent(subagent_id: \"\(childIDStr)\", ...), "
+            + "or run 'git merge \(childBranch)' manually to resolve conflicts.")
+      }
+
+    case "remove":
+      guard isSettled(child.id) else {
+        throw CoordinatorError(
+          "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before removing its worktree."
+        )
+      }
+      let canonicalWT = Git.canonicalPath(wtRoot)
+      let liveUsers = host.allThreads().filter { other in
+        other.id != child.id && !other.archived
+          && (Git.path(other.cwd, isInside: wtRoot)
+            || (other.isWorktree && Git.canonicalPath(other.effectiveWorktreePath) == canonicalWT))
+      }
+      if let other = liveUsers.first {
+        throw CoordinatorError(
+          "Cannot remove worktree '\(wtRoot)': another live thread ('\(other.title)', id \(other.id.uuidString.lowercased())) is using this checkout."
+        )
+      }
+      // Stop any idle agent process sitting inside the worktree before removing the directory.
+      host.existingSession(child.id)?.shutdown()
+      guard FileManager.default.fileExists(atPath: wtRoot) else {
+        var out: [String: JSON] = [
+          "subagent_id": .string(childIDStr),
+          "action": "remove",
+          "removed": false,
+          "already_removed": true,
+          "worktree_path": .string(wtRoot),
+          "branch_kept": true,
+        ]
+        if let branch = child.branch { out["branch"] = .string(branch) }
+        return .object(out)
+      }
+      let removed = await Task.detached {
+        Git.removeWorktreeKeepingBranch(path: wtRoot)
+      }.value
+      switch removed {
+      case .failure(let err):
+        throw CoordinatorError("Failed to remove worktree '\(wtRoot)': \(err.message)")
+      case .success(let savedBranch):
+        var out: [String: JSON] = [
+          "subagent_id": .string(childIDStr),
+          "action": "remove",
+          "removed": true,
+          "worktree_path": .string(wtRoot),
+          "branch_kept": true,
+        ]
+        if let branch = child.branch { out["branch"] = .string(branch) }
+        if let savedBranch {
+          out["saved_uncommitted_branch"] = .string(savedBranch)
+          out["note"] = .string(
+            "Worktree had uncommitted changes; saved to branch '\(savedBranch)' before removing the checkout."
+          )
+        }
+        return .object(out)
+      }
+
+    default:
+      throw CoordinatorError(
+        "Invalid action '\(rawAction)'. Expected 'inspect', 'merge', or 'remove'.")
+    }
   }
 
   // MARK: - Waiting
@@ -846,7 +1156,17 @@ public final class SubagentCoordinator {
     ]
     if let role = thread.subagentRole { obj["role"] = .string(role) }
     if let branch = thread.branch { obj["branch"] = .string(branch) }
-    if thread.isWorktree { obj["is_worktree"] = true }
+    if thread.isWorktree {
+      obj["is_worktree"] = true
+      obj["worktree_path"] = .string(thread.effectiveWorktreePath)
+      if let baseSHA = thread.worktreeBaseSHA { obj["base_sha"] = .string(baseSHA) }
+      if let baselineSHA = thread.worktreeBaselineSHA { obj["baseline_sha"] = .string(baselineSHA) }
+      if let baseSHA = thread.worktreeBaseSHA, let baselineSHA = thread.worktreeBaselineSHA,
+        baseSHA != baselineSHA
+      {
+        obj["changes_carried"] = true
+      }
+    }
     if let model = session?.currentModel ?? thread.model { obj["model"] = .string(model) }
     if let mode = session?.currentMode ?? thread.mode { obj["mode"] = .string(mode) }
     // Live value when connected; otherwise the saved request, stored under

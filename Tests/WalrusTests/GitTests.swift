@@ -673,3 +673,335 @@ private func worktreeRecoveryTests(_ t: T) throws {
     try FileManager.default.removeItem(atPath: hookPath)
   }
 }
+
+func subagentWorktreeGitTests(_ t: T) throws {
+  let fm = FileManager.default
+
+  // 1. Non-repo worktree requests fail and leave NO directories behind.
+  do {
+    let nonRepo = fm.temporaryDirectory.appendingPathComponent("walrus-nonrepo-\(UUID().uuidString)")
+      .resolvingSymlinksInPath().path
+    try fm.createDirectory(atPath: nonRepo, withIntermediateDirectories: true)
+    let customRoot = nonRepo + "-custom-wts"
+    defer {
+      try? fm.removeItem(atPath: nonRepo)
+      try? fm.removeItem(atPath: nonRepo + ".worktrees")
+      try? fm.removeItem(atPath: customRoot)
+    }
+
+    t.expect(!Git.addWorktree(repo: nonRepo, branch: "subagent/test", root: "sibling").isOK)
+    t.expect(!fm.fileExists(atPath: nonRepo + ".worktrees"), "addWorktree left .worktrees dir")
+
+    let resSibling = Git.createSubagentWorktree(
+      parentCWD: nonRepo, branch: "subagent/test", root: "sibling")
+    t.expect(!resSibling.isOK)
+    t.expect(!fm.fileExists(atPath: nonRepo + ".worktrees"), "createSubagentWorktree left .worktrees")
+
+    let resCustom = Git.createSubagentWorktree(
+      parentCWD: nonRepo, branch: "subagent/test", root: customRoot)
+    t.expect(!resCustom.isOK)
+    t.expect(!fm.fileExists(atPath: customRoot), "createSubagentWorktree left custom root")
+  }
+
+  // 2. Real repo: divergent linked worktree start point, subdir cwd mapping, base/changes, inspect/merge.
+  let mainDir = makeRepo()
+  let wtRoot = mainDir + "-wts"
+  defer {
+    for p in [mainDir, mainDir + ".worktrees", wtRoot] {
+      try? fm.removeItem(atPath: p)
+    }
+  }
+
+  write(mainDir, ".gitignore", "ignored.log\n")
+  write(mainDir, "root.txt", "main-v1\n")
+  try fm.createDirectory(atPath: mainDir + "/packages/app", withIntermediateDirectories: true)
+  write(mainDir, "packages/app/app.txt", "app-v1\n")
+  sh(mainDir, ["add", "."])
+  sh(mainDir, ["commit", "-q", "-m", "initial commit"])
+  let mainHead1 = Git.resolveCommit(mainDir, ref: "HEAD")!
+
+  // Create a linked parent worktree on a divergent branch with its own commit and new subdir.
+  guard case .success(let parentWT) = Git.addWorktree(repo: mainDir, branch: "feat/parent", root: wtRoot)
+  else {
+    t.fail("addWorktree feat/parent"); return
+  }
+  write(parentWT, "parent-only.txt", "from parent commit\n")
+  try fm.createDirectory(atPath: parentWT + "/packages/newsub", withIntermediateDirectories: true)
+  write(parentWT, "packages/newsub/file.txt", "nested\n")
+  sh(parentWT, ["add", "."])
+  sh(parentWT, ["commit", "-q", "-m", "parent divergent commit"])
+  let parentHead = Git.resolveCommit(parentWT, ref: "HEAD")!
+  t.expect(parentHead != mainHead1)
+
+  // Advance main so main HEAD != parent HEAD.
+  write(mainDir, "main-only.txt", "only on main\n")
+  sh(mainDir, ["add", "."])
+  sh(mainDir, ["commit", "-q", "-m", "main divergent commit"])
+
+  // 2a. Nested spawn from linked worktree subdir gets parent's commit (not main's!) and matching subdir cwd.
+  let nestedSubdir = parentWT + "/packages/newsub"
+  guard
+    case .success(let childA) = Git.createSubagentWorktree(
+      parentCWD: nestedSubdir, branch: "subagent/child-a", root: wtRoot)
+  else {
+    t.fail("createSubagentWorktree child-a"); return
+  }
+  t.eq(childA.baseSHA, parentHead)
+  t.eq(childA.baselineSHA, parentHead)
+  t.eq(childA.changesCarried, false)
+  t.eq(Git.canonicalPath(childA.cwd), Git.canonicalPath(childA.worktreePath + "/packages/newsub"))
+  t.expect(fm.fileExists(atPath: childA.worktreePath + "/parent-only.txt"))
+  t.expect(!fm.fileExists(atPath: childA.worktreePath + "/main-only.txt"))
+
+  // 2b. Explicit `base` predating the subdir falls back to worktree root instead of non-existent path.
+  guard
+    case .success(let childOldBase) = Git.createSubagentWorktree(
+      parentCWD: nestedSubdir, branch: "subagent/old-base", root: wtRoot, base: mainHead1)
+  else {
+    t.fail("createSubagentWorktree old-base"); return
+  }
+  t.eq(childOldBase.baseSHA, mainHead1)
+  t.eq(Git.canonicalPath(childOldBase.cwd), Git.canonicalPath(childOldBase.worktreePath))
+  t.expect(!fm.fileExists(atPath: childOldBase.worktreePath + "/parent-only.txt"))
+
+  // 2c. changes: "tracked" vs "all" carry edits without modifying parent index or working files.
+  write(parentWT, "parent-only.txt", "from parent commit + dirty edit\n")
+  write(parentWT, "staged-new.txt", "staged content\n")
+  sh(parentWT, ["add", "staged-new.txt"])
+  write(parentWT, "untracked.txt", "untracked content\n")
+  write(parentWT, "ignored.log", "should never be carried\n")
+  let parentStatusBefore = Git.statusRaw(parentWT)
+
+  guard
+    case .success(let childTracked) = Git.createSubagentWorktree(
+      parentCWD: parentWT + "/packages/app", branch: "subagent/tracked", root: wtRoot,
+      changes: .tracked)
+  else {
+    t.fail("createSubagentWorktree tracked"); return
+  }
+  t.eq(Git.statusRaw(parentWT), parentStatusBefore)
+  t.eq(childTracked.baseSHA, parentHead)
+  t.expect(childTracked.baselineSHA != parentHead)
+  t.eq(childTracked.changesCarried, true)
+  t.eq(Git.changedFiles(childTracked.worktreePath).count, 0)
+  t.eq(
+    try String(contentsOfFile: childTracked.worktreePath + "/parent-only.txt", encoding: .utf8),
+    "from parent commit + dirty edit\n")
+  t.eq(
+    try String(contentsOfFile: childTracked.worktreePath + "/staged-new.txt", encoding: .utf8),
+    "staged content\n")
+  t.expect(!fm.fileExists(atPath: childTracked.worktreePath + "/untracked.txt"))
+  t.expect(!fm.fileExists(atPath: childTracked.worktreePath + "/ignored.log"))
+
+  guard
+    case .success(let childAll) = Git.createSubagentWorktree(
+      parentCWD: parentWT, branch: "subagent/all", root: wtRoot, changes: .all)
+  else {
+    t.fail("createSubagentWorktree all"); return
+  }
+  t.eq(Git.statusRaw(parentWT), parentStatusBefore)
+  t.eq(childAll.changesCarried, true)
+  t.eq(Git.changedFiles(childAll.worktreePath).count, 0)
+  t.eq(
+    try String(contentsOfFile: childAll.worktreePath + "/untracked.txt", encoding: .utf8),
+    "untracked content\n")
+  t.expect(!fm.fileExists(atPath: childAll.worktreePath + "/ignored.log"), "ignored excluded")
+
+  // Explicit `base` where parent's dirty file doesn't exist fails cleanly and rolls back branch/worktree.
+  let unapplicable = Git.createSubagentWorktree(
+    parentCWD: parentWT, branch: "subagent/base-conflict-rollback", root: wtRoot,
+    base: mainHead1, changes: .tracked)
+  t.expect(!unapplicable.isOK)
+  t.expect(
+    !Shell.run([
+      "git", "-C", mainDir, "rev-parse", "--verify", "--quiet",
+      "refs/heads/subagent/base-conflict-rollback",
+    ]).ok, "rolled back branch on apply failure")
+
+  // Explicit `base` different from parent HEAD + applicable `changes: .tracked` applies patch onto base cleanly.
+  sh(parentWT, ["checkout", "--", "parent-only.txt"])
+  write(parentWT, "root.txt", "main-v1\nparent-dirty-on-root\n")
+  guard
+    case .success(let childBasePlusChanges) = Git.createSubagentWorktree(
+      parentCWD: parentWT, branch: "subagent/base-plus-changes", root: wtRoot,
+      base: mainHead1, changes: .tracked)
+  else {
+    t.fail("createSubagentWorktree base-plus-changes"); return
+  }
+  t.eq(childBasePlusChanges.baseSHA, mainHead1)
+  t.expect(childBasePlusChanges.baselineSHA != mainHead1)
+  t.eq(childBasePlusChanges.changesCarried, true)
+  t.eq(Git.changedFiles(childBasePlusChanges.worktreePath).count, 0)
+  t.eq(
+    try String(contentsOfFile: childBasePlusChanges.worktreePath + "/root.txt", encoding: .utf8),
+    "main-v1\nparent-dirty-on-root\n")
+  t.expect(!fm.fileExists(atPath: childBasePlusChanges.worktreePath + "/untracked.txt"))
+
+  // Child makes its own commit + an uncommitted edit; inspect shows ONLY child's contribution.
+  write(childAll.worktreePath, "child-work.txt", "child committed\n")
+  sh(childAll.worktreePath, ["add", "child-work.txt"])
+  sh(childAll.worktreePath, ["commit", "-q", "-m", "child feature"])
+  write(childAll.worktreePath, "wip-note.txt", "uncommitted\n")
+
+  guard
+    case .success(let insp) = Git.inspectWorktree(
+      worktreePath: childAll.worktreePath, branch: childAll.branch,
+      baseSHA: childAll.baseSHA, baselineSHA: childAll.baselineSHA, parentCWD: parentWT)
+  else {
+    t.fail("inspectWorktree"); return
+  }
+  t.eq(insp.commits.count, 1)
+  t.eq(insp.commits[0].subject, "child feature")
+  t.eq(insp.changedFiles.map(\.path), ["child-work.txt"])
+  t.eq(insp.isDirty, true)
+  t.expect(insp.uncommitted.contains { $0.path == "wip-note.txt" && $0.area == .untracked })
+
+  // Clean up parentWT dirty edits so we can test merge into parent's linked worktree.
+  sh(parentWT, ["reset", "--hard", "-q", parentHead])
+  try? fm.removeItem(atPath: parentWT + "/staged-new.txt")
+  try? fm.removeItem(atPath: parentWT + "/untracked.txt")
+  try? fm.removeItem(atPath: parentWT + "/ignored.log")
+
+  // changes: .all on a clean parent creates no extra baseline commit.
+  guard
+    case .success(let childCleanAll) = Git.createSubagentWorktree(
+      parentCWD: parentWT, branch: "subagent/clean-all", root: wtRoot, changes: .all)
+  else {
+    t.fail("createSubagentWorktree clean-all"); return
+  }
+  t.eq(childCleanAll.baselineSHA, parentHead)
+  t.eq(childCleanAll.changesCarried, false)
+
+  // 2d. Merge into parent's linked worktree (not main!).
+  write(childA.worktreePath, "child-a.txt", "merged from child-a\n")
+  // Dirty child refuses merge and tells caller to use send_to_agent.
+  let dirtyChildMerge = Git.mergeWorktreeBranch(
+    intoParentCWD: parentWT, branch: childA.branch,
+    childWorktreePath: childA.worktreePath, subagentID: "sub-123")
+  if case .failure(let e) = dirtyChildMerge {
+    t.expect(e.message.contains("send_to_agent"), e.message)
+  } else {
+    t.fail("expected dirty child refusal")
+  }
+  sh(childA.worktreePath, ["add", "child-a.txt"])
+  sh(childA.worktreePath, ["commit", "-q", "-m", "add child-a"])
+
+  // Dirty parent refuses merge.
+  write(parentWT, "parent-dirty.txt", "wip\n")
+  t.expect(
+    !Git.mergeWorktreeBranch(
+      intoParentCWD: parentWT, branch: childA.branch,
+      childWorktreePath: childA.worktreePath, subagentID: "sub-123"
+    ).isOK)
+  try? fm.removeItem(atPath: parentWT + "/parent-dirty.txt")
+
+  // Clean merge lands in parentWT (feat/parent), leaving main untouched!
+  let mainBefore = Git.resolveCommit(mainDir, ref: "HEAD")
+  guard
+    case .success(.merged(let mergedParentPath, let parentBranch, let childBranch, _, let commits, _)) =
+      Git.mergeWorktreeBranch(
+        intoParentCWD: nestedSubdir, branch: childA.branch,
+        childWorktreePath: childA.worktreePath, subagentID: "sub-123")
+  else {
+    t.fail("expected merge success"); return
+  }
+  t.eq(Git.canonicalPath(mergedParentPath), Git.canonicalPath(parentWT))
+  t.eq(parentBranch, "feat/parent")
+  t.eq(childBranch, "subagent/child-a")
+  t.eq(commits, 1)
+  t.expect(fm.fileExists(atPath: parentWT + "/child-a.txt"))
+  t.expect(!fm.fileExists(atPath: mainDir + "/child-a.txt"), "main checkout must stay untouched")
+  t.eq(Git.resolveCommit(mainDir, ref: "HEAD"), mainBefore)
+
+  // Re-merging reports already up to date.
+  if case .success(.alreadyUpToDate) = Git.mergeWorktreeBranch(
+    intoParentCWD: parentWT, branch: childA.branch,
+    childWorktreePath: childA.worktreePath, subagentID: "sub-123")
+  {
+    // ok
+  } else {
+    t.fail("expected alreadyUpToDate")
+  }
+
+  // Conflict: edit same line in parentWT and childCleanAll -> reports conflict & aborts cleanly.
+  write(parentWT, "root.txt", "parent-conflict-edit\n")
+  sh(parentWT, ["add", "root.txt"])
+  sh(parentWT, ["commit", "-q", "-m", "parent edit root"])
+  write(childCleanAll.worktreePath, "root.txt", "child-conflict-edit\n")
+  sh(childCleanAll.worktreePath, ["add", "root.txt"])
+  sh(childCleanAll.worktreePath, ["commit", "-q", "-m", "child edit root"])
+
+  if case .success(.conflict(_, _, _, let conflictedFiles, _, let aborted)) =
+    Git.mergeWorktreeBranch(
+      intoParentCWD: parentWT, branch: childCleanAll.branch,
+      childWorktreePath: childCleanAll.worktreePath, subagentID: "sub-conflict")
+  {
+    t.eq(conflictedFiles, ["root.txt"])
+    t.eq(aborted, true)
+    t.eq(Git.changedFiles(parentWT).count, 0)
+  } else {
+    t.fail("expected conflict outcome")
+  }
+
+  // 3. ThreadDeletion: archived descendants, removing a project, ownership sharing, branch-keeping.
+  do {
+    let projectID = UUID()
+    let parentThread = ThreadInfo(
+      projectID: projectID, agent: "claude", title: "Parent", cwd: parentWT,
+      branch: "feat/parent", isWorktree: true, worktreePath: parentWT)
+    let childThread = ThreadInfo(
+      projectID: projectID, agent: "agy", title: "Child", cwd: childA.cwd,
+      branch: childA.branch, isWorktree: true, worktreePath: childA.worktreePath,
+      parentThreadID: parentThread.id, subagentDepth: 1)
+    var archivedGrandchild = ThreadInfo(
+      projectID: projectID, agent: "codex", title: "Archived Grandchild",
+      cwd: childAll.worktreePath, branch: childAll.branch, isWorktree: true,
+      worktreePath: childAll.worktreePath, parentThreadID: childThread.id, subagentDepth: 2)
+    archivedGrandchild.archived = true
+    let sharedSubdirThread = ThreadInfo(
+      projectID: projectID, agent: "claude", title: "Survivor in Child Subdir",
+      cwd: childA.worktreePath + "/packages/app", branch: childA.branch, isWorktree: false)
+
+    let all = [parentThread, childThread, archivedGrandchild, sharedSubdirThread]
+    let deletion = ThreadDeletion(deletingThread: parentThread.id, from: all, projects: [])
+    t.eq(
+      Set(deletion.threads.map(\.id)), [archivedGrandchild.id, childThread.id, parentThread.id])
+
+    // Forgetting a project leaves ALL worktrees untouched.
+    t.eq(ThreadDeletion(removingProject: projectID, from: all).worktrees().count, 0)
+
+    // With sharedSubdirThread surviving, childA's worktree is protected, while parent &
+    // archivedGrandchild are eligible. The child's cwd is a subdirectory; its root is used.
+    let targets = deletion.worktrees()
+    t.eq(Set(targets.map(\.id)), [archivedGrandchild.id, parentThread.id])
+    t.eq(Set(targets.map(\.effectiveWorktreePath)), [childAll.worktreePath, parentWT])
+
+    // Removing the dirty archivedGrandchild worktree saves uncommitted edits and keeps its branch!
+    let savedBranch = try Git.removeWorktreeKeepingBranch(path: childAll.worktreePath).get()
+    t.expect(savedBranch?.hasPrefix("walrus-wt-delete-") == true)
+    t.expect(!fm.fileExists(atPath: childAll.worktreePath))
+    t.expect(
+      Shell.run(["git", "-C", mainDir, "rev-parse", "--verify", "--quiet", "refs/heads/\(childAll.branch)"])
+        .ok, "subagent branch kept after deletion")
+
+    // Removing clean merged childA worktree keeps its branch too (no branch -d).
+    let cleanSaved = try Git.removeWorktreeKeepingBranch(path: childA.worktreePath).get()
+    t.eq(cleanSaved, nil as String?)
+    t.expect(!fm.fileExists(atPath: childA.worktreePath))
+    t.expect(
+      Shell.run(["git", "-C", mainDir, "rev-parse", "--verify", "--quiet", "refs/heads/\(childA.branch)"])
+        .ok, "merged subagent branch still kept")
+  }
+
+  // 4. Legacy ThreadInfo JSON without new worktree fields still decodes cleanly.
+  do {
+    let legacy =
+      #"{"id":"6B1C1F43-7A55-4A8E-9C55-2B1E8E0F5A11","projectID":"6B1C1F43-7A55-4A8E-9C55-2B1E8E0F5A12","agent":"claude","title":"legacy","cwd":"/tmp/wt","branch":"feat/x","isWorktree":true,"created":0,"updated":0,"archived":false}"#
+    let decoded = try JSONDecoder().decode(ThreadInfo.self, from: Data(legacy.utf8))
+    t.eq(decoded.isWorktree, true)
+    t.eq(decoded.worktreePath, nil)
+    t.eq(decoded.worktreeBaseSHA, nil)
+    t.eq(decoded.worktreeBaselineSHA, nil)
+    t.eq(decoded.effectiveWorktreePath, "/tmp/wt")
+  }
+}

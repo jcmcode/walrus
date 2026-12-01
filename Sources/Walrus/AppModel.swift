@@ -857,7 +857,8 @@ final class AppModel {
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       let directories = await self?.workingDirectories ?? []
       for thread in deletion.worktrees(protecting: directories).reversed() {
-        let path = thread.cwd
+        // The checkout root: a subagent can start in a subdirectory of its worktree.
+        let path = thread.effectiveWorktreePath
         guard FileManager.default.fileExists(atPath: path) else { continue }
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
@@ -1169,14 +1170,21 @@ extension AppModel: SubagentHost {
     threads.first { $0.id == id }
   }
 
+  func allThreads() -> [ThreadInfo] {
+    threads
+  }
+
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, model: String?, mode: String?,
+    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
+    worktreeBaselineSHA: String?, model: String?, mode: String?,
     settings: [String: String]?
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
       branch: branch, isWorktree: isWorktree,
+      worktreePath: worktreePath, worktreeBaseSHA: worktreeBaseSHA,
+      worktreeBaselineSHA: worktreeBaselineSHA,
       parentThreadID: parent.id, subagentDepth: (parent.subagentDepth ?? 0) + 1,
       subagentRole: role)
     t.model = model

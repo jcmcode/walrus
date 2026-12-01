@@ -98,12 +98,24 @@ struct SidebarView: View {
       }
       Button("Cancel", role: .cancel) { pendingDelete = nil }
     } message: {
-      if let t = pendingDelete, t.isWorktree, !t.isSubagent {
-        Text(
-          "This removes the transcript, its terminal sessions and its worktree. "
-            + "The branch\(t.branch.map { " “\($0)”" } ?? "") is kept. "
-            + "Staged changes, working edits and untracked files are saved to a walrus-wt-delete branch. "
-            + "Ignored untracked files are deleted with the worktree.")
+      if let t = pendingDelete {
+        // Same selection the deletion uses: the thread's own worktree plus its subagents'.
+        let targets = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects)
+          .worktrees()
+        if targets.count == 1, targets[0].id == t.id {
+          Text(
+            "This removes the transcript, its terminal sessions and its worktree. "
+              + "The branch\(t.branch.map { " “\($0)”" } ?? "") is kept. "
+              + "Staged changes, working edits and untracked files are saved to a walrus-wt-delete branch. "
+              + "Ignored untracked files are deleted with the worktree.")
+        } else if !targets.isEmpty {
+          Text(
+            "This removes the transcript, its terminal sessions and \(targets.count) worktree\(targets.count == 1 ? "" : "s"), "
+              + "including its subagents’. Uncommitted work is saved to walrus-wt-delete branches; "
+              + "a subagent checkout that can't be saved is kept. Ignored untracked files are deleted.")
+        } else {
+          Text("This removes the transcript and its terminal sessions.")
+        }
       } else {
         Text("This removes the transcript and its terminal sessions.")
       }

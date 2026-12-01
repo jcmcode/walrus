@@ -46,7 +46,7 @@ public struct ThreadDeletion: Sendable {
     let protected = Set(retainedDirectories + currentDirectories).map(canonical)
     var seen: Set<String> = []
     return worktreeCandidates.filter { thread in
-      let path = canonical(thread.cwd)
+      let path = canonical(thread.effectiveWorktreePath)
       return seen.insert(path).inserted && !protected.contains { $0 == path || $0.hasPrefix(path + "/") }
     }
   }
