@@ -162,25 +162,27 @@ private struct AgentEditor: View {
   private func runTest() {
     testing = true
     result = nil
-    let args = spec.command
-    let extra = spec.env
+    let spec = spec
     Task {
-      let r = await Task.detached { Self.probe(args, env: extra) }.value
+      let r = await Task.detached { Self.probe(spec) }.value
       result = r
       testing = false
     }
   }
 
-  private nonisolated static func probe(_ args: [String], env: [String: String])
-    -> (ok: Bool, text: String)
-  {
-    guard let first = args.first, let exe = Shell.which(Paths.expand(first)) else {
-      return (false, "not found: \(args.first ?? "")")
+  private nonisolated static func probe(_ spec: AgentSpec) -> (ok: Bool, text: String) {
+    do {
+      try AdapterInstaller.validateNodeRuntime(for: spec)
+    } catch {
+      return (false, String(describing: error))
+    }
+    guard let (exe, args) = ACPAgent.resolve(spec) else {
+      return (false, "not found: \(spec.command.first ?? "")")
     }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
-    p.arguments = args.dropFirst().map { Paths.expand($0) }
-    p.environment = Shell.environment.merging(env) { $1 }
+    p.arguments = args
+    p.environment = Shell.environment.merging(spec.env.mapValues(Paths.expand)) { $1 }
     let err = Pipe()
     p.standardError = err
     p.standardOutput = FileHandle.nullDevice

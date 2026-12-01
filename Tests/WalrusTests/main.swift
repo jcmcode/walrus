@@ -23,6 +23,8 @@ runSuites([
   ("tmux", tmuxTests),
   ("sidebar-order", sidebarOrderTests),
   ("config", configTests),
+  ("acp.adapter-runtime", adapterRuntimeTests),
+  ("agents.readiness", agentReadinessTests),
   ("shell", shellTests),
   ("cmdline", cmdlineTests),
   ("usage", usageTests),

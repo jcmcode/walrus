@@ -106,7 +106,10 @@ final class AppModel {
     let token = UUID()
   }
   func focusComposer(_ id: UUID) { composerFocus = ComposerFocusRequest(thread: id) }
-  var lastAgent: String
+  var lastAgent: String?
+  /// Enabled agent IDs detected as genuinely installed on this Mac (populated off-main at launch).
+  private(set) var readyAgentIDs: Set<String>? = nil
+  @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor = UsageMonitor()
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
@@ -286,7 +289,7 @@ final class AppModel {
     let config = WalrusConfig.load()
     let state = store.load()
     self.config = config
-    self.lastAgent = state.lastAgent ?? config.defaultAgent
+    self.lastAgent = state.lastAgent
     projects = state.projects
     threads = state.threads
     rambles = state.rambles ?? []
@@ -306,7 +309,8 @@ final class AppModel {
       }
       startSessionHost()
       syncSubagentBridge()
-      prewarmAdapters()
+      refreshReadyAgents()
+      if sessionHost == nil, !DemoData.isEnabled { AdapterInstaller.prewarm(config.agents) }
       prewarmActiveProject()
     }
     activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -512,13 +516,18 @@ final class AppModel {
     persist()
   }
 
-  /// Agent preselected for a new thread in `project` (per-project default, last used there,
-  /// then the global last-used / default agent).
-  func preferredAgent(for project: Project) -> String {
-    let current = projects.first { $0.id == project.id } ?? project
+  /// Agent preselected for a new thread in `project` (per-project default, last used when
+  /// enabled, then the global default — falling back to an installed agent when known).
+  func preferredAgent(for project: Project, includeProjectDefault: Bool = true) -> String {
+    var current = projects.first { $0.id == project.id } ?? project
+    if !includeProjectDefault { current.defaultAgent = nil }
     return current.preferredAgent(
-      enabled: config.agents.filter(\.enabled).map(\.id), globalLast: lastAgent,
-      globalDefault: config.defaultAgent) ?? ""
+      enabled: config.agents.filter(\.enabled).map(\.id),
+      globalLast: lastAgent,
+      globalDefault: config.defaultAgent,
+      rememberLast: config.rememberLastAgent,
+      available: readyAgentIDs,
+      globalDefaultIsExplicit: config.hasExplicitDefaultAgent) ?? ""
   }
 
   /// Project New Thread (⌘N, +) targets: the active project.
@@ -668,20 +677,25 @@ final class AppModel {
       let spec = resolvedSpec(s.thread.agent)
       if spec != s.spec { s.updateSpec(spec) }
     }
-    // Only agents that just got enabled or switched package: Settings edits
-    // config.agents on every keystroke, and a half-typed command isn't worth an npm run.
-    let fresh = config.agents.filter { a in
-      guard a.enabled, let prev = old.first(where: { $0.id == a.id }) else { return a.enabled }
-      return !prev.enabled || prev.npmPackage != a.npmPackage
+    refreshReadyAgents()
+    if sessionHost == nil, Snapshots.requested == nil, !DemoData.isEnabled {
+      AdapterInstaller.prewarm(config.agents, replacing: old)
     }
-    prewarmAdapters(fresh)
   }
 
-  /// Install enabled agents' ACP adapters ahead of time (at launch, and as soon
-  /// as an agent is enabled) so a first thread doesn't wait on npm.
-  private func prewarmAdapters(_ specs: [AgentSpec]? = nil) {
+  /// Probe which enabled agents are installed off-main so new threads default to a working agent.
+  private func refreshReadyAgents() {
     guard Snapshots.requested == nil, !DemoData.isEnabled else { return }
-    AdapterInstaller.prewarm(specs ?? config.agents.filter(\.enabled))
+    let specs = config.agents.filter(\.enabled)
+    readinessTask?.cancel()
+    readyAgentIDs = nil
+    readinessTask = Task { [weak self] in
+      let probed = await Task.detached(priority: .utility) {
+        SubagentCoordinator.probeReadiness(for: specs)
+      }.value
+      guard !Task.isCancelled, let self else { return }
+      self.readyAgentIDs = Set(probed.filter(\.isInstalled).map(\.id))
+    }
   }
 
   /// Open the cache before publishing the session so a prompt or replay cannot

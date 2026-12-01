@@ -240,4 +240,47 @@ private func projectSpacesHelperTests(_ t: T) {
   t.eq(proj.preferredAgent(enabled: ["codex", "agy"], globalLast: "agy", globalDefault: nil), "codex")
   t.eq(proj.preferredAgent(enabled: ["agy"], globalLast: "x", globalDefault: "y"), "agy")
   t.eq(proj.preferredAgent(enabled: [], globalLast: "agy", globalDefault: nil), nil)
+
+  // rememberLast = false ignores project/global lastAgent and uses globalDefault (still honoring project.defaultAgent).
+  var fresh = Project(name: "fresh", path: "/fresh")
+  fresh.lastAgent = "codex"
+  t.eq(fresh.preferredAgent(enabled: enabled, globalLast: "agy", globalDefault: "claude", rememberLast: false), "claude")
+  fresh.defaultAgent = "agy"
+  t.eq(fresh.preferredAgent(enabled: enabled, globalLast: "codex", globalDefault: "claude", rememberLast: false), "agy")
+
+  // Fresh install without a lastAgent falls back from an uninstalled globalDefault to the first available agent.
+  let bare = Project(name: "bare", path: "/bare")
+  t.eq(
+    bare.preferredAgent(
+      enabled: enabled, globalLast: nil, globalDefault: "claude", available: ["codex", "agy"],
+      globalDefaultIsExplicit: false),
+    "codex")
+  t.eq(
+    bare.preferredAgent(
+      enabled: enabled, globalLast: nil, globalDefault: "claude", available: ["claude", "codex"],
+      globalDefaultIsExplicit: false),
+    "claude")
+  // Empty availability set (nothing installed yet) keeps globalDefault rather than failing.
+  t.eq(
+    bare.preferredAgent(
+      enabled: enabled, globalLast: nil, globalDefault: "claude", available: [],
+      globalDefaultIsExplicit: false),
+    "claude")
+  // A saved default wins even when the only detected agent is different.
+  t.eq(
+    bare.preferredAgent(
+      enabled: enabled, globalLast: "codex", globalDefault: "claude", rememberLast: false,
+      available: ["agy"]),
+    "claude")
+  // An open sheet can use the factory fallback before readiness is known.
+  t.eq(
+    bare.preferredAgent(
+      enabled: enabled, globalLast: "codex", globalDefault: "claude", rememberLast: false,
+      globalDefaultIsExplicit: false),
+    "claude")
+  t.eq(
+    bare.preferredAgent(
+      enabled: enabled, globalLast: "codex", globalDefault: "claude", rememberLast: false,
+      available: ["agy"], globalDefaultIsExplicit: false),
+    "agy")
 }

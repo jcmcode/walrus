@@ -34,9 +34,11 @@ private struct GeneralSettings: View {
   var body: some View {
     @Bindable var model = model
     Form {
-      Picker("Default agent", selection: $model.config.defaultAgent) {
-        ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag($0.id) }
+      Picker("Default agent", selection: $model.config.configuredDefaultAgent) {
+        Text("Automatic").tag(nil as String?)
+        ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag(Optional($0.id)) }
       }
+      Toggle("Remember last used agent for new threads", isOn: $model.config.rememberLastAgent)
 
       Picker(
         "Worktrees",

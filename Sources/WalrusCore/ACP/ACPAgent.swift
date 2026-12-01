@@ -84,7 +84,7 @@ public final class ACPAgent {
   /// Resolve the launch command (`$ADAPTERS`, `~`, PATH lookup).
   nonisolated public static func resolve(_ spec: AgentSpec) -> (exe: String, args: [String])? {
     guard let first = spec.command.first else { return nil }
-    guard let exe = Shell.which(Paths.expand(first)) else { return nil }
+    guard let exe = Shell.which(Paths.expand(first), path: spec.env["PATH"].map(Paths.expand)) else { return nil }
     return (exe, spec.command.dropFirst().map { Paths.expand($0) })
   }
 
@@ -92,6 +92,7 @@ public final class ACPAgent {
   public func start() async throws {
     stopped = false
     let c = try await Task.detached(priority: .userInitiated) { [spec, cwd] in
+      try AdapterInstaller.validateNodeRuntime(for: spec)
       guard let first = spec.command.first else { throw LaunchError.noCommand }
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
       var env = Shell.environment

@@ -50,7 +50,25 @@ func scratchSaveAsTests(_ t: T) throws {
 func configTests(_ t: T) throws {
   let cfg = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"defaultAgent":"codex"}"#.utf8))
   t.eq(cfg.defaultAgent, "codex")
+  t.eq(cfg.configuredDefaultAgent, "codex")
+  t.eq(cfg.rememberLastAgent, true)
   t.eq(cfg.agents.count, 3)
+
+  let fixedDefault = try JSONDecoder().decode(
+    WalrusConfig.self, from: Data(#"{"defaultAgent":"agy","rememberLastAgent":false}"#.utf8))
+  t.eq(fixedDefault.defaultAgent, "agy")
+  t.eq(fixedDefault.rememberLastAgent, false)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(fixedDefault)), fixedDefault)
+
+  var automatic = WalrusConfig(rememberLastAgent: false)
+  t.eq(automatic.configuredDefaultAgent, nil)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(automatic)), automatic)
+  automatic.defaultAgent = "claude"
+  t.eq(automatic.configuredDefaultAgent, "claude")
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(automatic)), automatic)
+  automatic.configuredDefaultAgent = nil
+  t.eq(automatic.defaultAgent, "claude")
+  t.eq(automatic.hasExplicitDefaultAgent, false)
 
   let huge = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"usageRefresh":1e300}"#.utf8))
   t.eq(huge.usageRefreshDisplaySeconds, "1e+300")
@@ -64,11 +82,130 @@ func configTests(_ t: T) throws {
   t.eq(UsageMonitor.refreshInterval(1), 5)
 }
 
+func adapterRuntimeTests(_ t: T) throws {
+  // Node.js version parsing and runtime validation for npm-backed ACP adapters.
+  t.eq(AdapterInstaller.parseNodeMajor("v22.14.0\n"), 22)
+  t.eq(AdapterInstaller.parseNodeMajor("24.1.0"), 24)
+  t.eq(AdapterInstaller.parseNodeMajor(" V23.0.0-nightly.1+test "), 23)
+  for invalid in ["", "v.22.14.0", "v22..14.0", "22", "v22.0.x", "+22.0.0", "22.0.0\nwarning",
+    "v99999999999999999999999.0.0"]
+  {
+    t.expect(AdapterInstaller.parseNodeMajor(invalid) == nil, "invalid Node version: \(invalid)")
+  }
+  let npmSpec = AgentSpec.defaults[0]
+  let nativeSpec = AgentSpec.defaults[2]
+  // Native ACP agents don't need Node.js.
+  let missingNode = CocoaError(.fileNoSuchFile)
+  try AdapterInstaller.validateNodeRuntime(
+    for: nativeSpec, requireNpm: true, nodeVersionProvider: { throw missingNode }, hasNpm: { false })
+  // Missing Node fails with clear guidance.
+  do {
+    try AdapterInstaller.validateNodeRuntime(for: npmSpec, nodeVersionProvider: { throw missingNode })
+    t.expect(false, "expected missing node to throw")
+  } catch let e as AdapterInstaller.InstallError {
+    t.expect(e.description.contains("Node.js 22+"), "mentions Node 22+: \(e.description)")
+  }
+  // Node 20 fails with upgrade guidance.
+  do {
+    try AdapterInstaller.validateNodeRuntime(for: npmSpec, nodeVersionProvider: { ("v20.19.0", 20) }, hasNpm: { true })
+    t.expect(false, "expected Node 20 to throw")
+  } catch let e as AdapterInstaller.InstallError {
+    t.expect(e.description.contains("v20.19.0"), "reports found version: \(e.description)")
+  }
+  // Node 22+ passes without npm when not installing, requires npm when installing.
+  try AdapterInstaller.validateNodeRuntime(for: npmSpec, requireNpm: false, nodeVersionProvider: { ("v22.0.0", 22) }, hasNpm: { false })
+  do {
+    try AdapterInstaller.validateNodeRuntime(for: npmSpec, requireNpm: true, nodeVersionProvider: { ("v22.0.0", 22) }, hasNpm: { false })
+    t.expect(false, "expected missing npm to throw when requireNpm is true")
+  } catch let e as AdapterInstaller.InstallError {
+    t.expect(e.description.contains("npm"), "mentions npm: \(e.description)")
+  }
+  try AdapterInstaller.validateNodeRuntime(for: npmSpec, requireNpm: true, nodeVersionProvider: { ("v22.0.0", 22) }, hasNpm: { true })
+
+  let fm = FileManager.default
+  let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(at: dir) }
+  let node = dir.appendingPathComponent("node")
+  let npm = dir.appendingPathComponent("npm")
+  let adapters = dir.appendingPathComponent("adapters")
+  var spec = npmSpec
+  spec.env["PATH"] = dir.path
+
+  func writeExecutable(_ url: URL, _ script: String) throws {
+    try ("#!/bin/sh\n" + script).write(to: url, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+  }
+
+  try writeExecutable(node, "echo v20.0.0")
+  try writeExecutable(npm, "echo ran > npm-ran")
+  do {
+    try AdapterInstaller.install(spec, dir: adapters)
+    t.expect(false, "an old Node should block npm before it can run")
+  } catch let e as AdapterInstaller.InstallError {
+    t.expect(e.description.contains("v20.0.0"))
+    t.expect(!fm.fileExists(atPath: adapters.path))
+  }
+  try writeExecutable(node, "echo v22.0.0")
+  try AdapterInstaller.install(spec, dir: adapters)
+  t.expect(fm.fileExists(atPath: adapters.appendingPathComponent("npm-ran").path))
+
+  try writeExecutable(node, "echo unexpected")
+  do {
+    try AdapterInstaller.validateNodeRuntime(for: spec)
+    t.expect(false, "malformed version output should block launch")
+  } catch let e as AdapterInstaller.InstallError {
+    t.expect(e.description.contains("invalid version: unexpected"))
+  }
+}
+
+func agentReadinessTests(_ t: T) throws {
+  let noNode = SubagentCoordinator.probeReadiness(
+    for: AgentSpec.defaults,
+    resolveACP: { $0.id == "agy" },
+    which: { name, _ in name == "claude" || name == "agy" ? "/opt/homebrew/bin/\(name)" : nil },
+    hasSupportedNode: { _ in false })
+  t.eq(noNode.first { $0.id == "claude" }?.acpReady, false)
+  t.eq(noNode.first { $0.id == "claude" }?.nodeReady, false)
+  t.eq(noNode.first { $0.id == "claude" }?.isInstalled, false)
+  t.eq(noNode.first { $0.id == "agy" }?.isInstalled, true)
+
+  let nodeOnly = SubagentCoordinator.probeReadiness(
+    for: AgentSpec.defaults,
+    resolveACP: { _ in false },
+    which: { name, _ in name == "npm" || name == "codex" ? "/opt/homebrew/bin/\(name)" : nil },
+    hasSupportedNode: { _ in true })
+  t.eq(nodeOnly.first { $0.id == "claude" }?.acpReady, true)
+  t.eq(nodeOnly.first { $0.id == "claude" }?.tuiInstalled, false)
+  t.eq(nodeOnly.first { $0.id == "claude" }?.isInstalled, false)
+  t.eq(nodeOnly.first { $0.id == "codex" }?.isInstalled, true)
+  t.eq(nodeOnly.first { $0.id == "agy" }?.isInstalled, false)
+
+  let custom = AgentSpec(id: "custom", name: "Custom", command: ["/tmp/custom agent", "acp"])
+  var codex = AgentSpec.defaults[1]
+  codex.env["PATH"] = "/tools/codex"
+  var checkedPaths: [String?] = []
+  let installed = SubagentCoordinator.probeReadiness(
+    for: AgentSpec.defaults + [custom, codex],
+    resolveACP: { $0.id == "claude" || $0.id == "custom" },
+    which: { name, _ in name == "agy" ? "/tools/agy" : nil },
+    hasSupportedNode: { path in
+      checkedPaths.append(path)
+      return path == nil
+    })
+  t.eq(checkedPaths, [nil, "/tools/codex"])
+  t.eq(installed.map(\.nodeReady), [true, true, true, true, false])
+  t.eq(installed.map(\.acpReady), [true, false, false, true, false])
+  t.eq(installed.map(\.isInstalled), [true, false, false, true, false])
+  t.eq(installed.map(\.tuiInstalled), [false, false, true, false, false])
+}
+
 func shellTests(_ t: T) throws {
   t.eq(Shell.quote("abc"), "abc")
   t.eq(Shell.quote("a b"), "'a b'")
   t.eq(Shell.quote("it's"), "'it'\\''s'")
   t.expect(Shell.which("git") != nil, "git on PATH")
+  t.expect(Shell.which("/bin") == nil, "an executable directory is not a command")
   let start = Date()
   let r = Shell.run(["sleep", "5"], timeout: 0.5)
   t.eq(r.status, 124)
