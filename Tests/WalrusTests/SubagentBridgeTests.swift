@@ -345,7 +345,7 @@ func subagentBridgeTests(_ t: T) throws {
     let listedOpts = try callTool("list_agents")
     let agyEntry = listedOpts["available_agents"]?.array?.first { $0["id"]?.string == "agy" }
     t.eq(agyEntry?["models"]?.array?.compactMap(\.string), ["small", "big"])
-    t.expect(agyEntry?["efforts"]?.array?.isEmpty == false)
+    t.eq(agyEntry?["efforts_by_model"]?["big"]?.array?.compactMap(\.string), ["low", "high", "max"])
 
     // set_agent_options changes both for the next turn.
     let changed = try callTool("set_agent_options", [
@@ -369,6 +369,16 @@ func subagentBridgeTests(_ t: T) throws {
     t.eq(missing["isError"]?.bool, true)
     let stillLow = try callTool("send_to_agent", ["subagent_id": .string(tunedID), "message": "opts"])
     t.eq(stillLow["output"]?.string, "model=small effort=low")
+
+    // A subagent whose mode couldn't be applied can be recovered with
+    // set_agent_options, even when the mode picked is the one it's already in.
+    let badMode = try callTool("spawn_agent", ["agent": "agy", "prompt": "hello", "mode": "bad", "wait": true])
+    t.eq(badMode["status"]?.string, "error")
+    let badModeID = badMode["subagent_id"]?.string ?? ""
+    let recovered = try callTool("set_agent_options", ["subagent_id": .string(badModeID), "mode": "auto"])
+    t.eq(recovered["mode"]?.string, "auto")
+    let afterRecover = try callTool("send_to_agent", ["subagent_id": .string(badModeID), "message": "hello"])
+    t.eq(afterRecover["output"]?.string, "pong mode=auto")
 
     // Spawning with an effort the agent doesn't offer fails the task rather than
     // silently running on the default.

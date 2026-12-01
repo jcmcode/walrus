@@ -78,6 +78,67 @@ func sessionPreferenceTests(_ t: T) throws {
       s.shutdown()
     }
 
+    @MainActor func apply(
+      _ s: ThreadSession, model: String? = nil, mode: String? = nil, _ settings: [String: String] = [:]
+    ) -> String? {
+      var failed: String?
+      var finished = false
+      Task {
+        do { try await s.applyRequestedOptions(model: model, mode: mode, settings: settings) } catch {
+          failed = error.localizedDescription
+        }
+        finished = true
+      }
+      t.expect(rig.wait { finished }, "apply returned")
+      return failed
+    }
+
+    // A mode change abandoned by a disconnect must not wedge later prompts
+    // (its stale completion used to drive the pending-mode count negative).
+    do {
+      let (s, _) = rig.session()
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.connect()
+      t.expect(rig.wait { s.isConnected && s.status == .idle }, "connect")
+      s.setMode("slow")
+      s.shutdown()
+      rig.wait(0.8) { false }  // let the abandoned set_mode finish
+      s.send("hi")
+      t.expect(rig.wait { ends == 1 }, "prompt after abandoned mode change")
+      s.shutdown()
+    }
+
+    // Model + effort, then a model without that effort: the saved effort follows
+    // what the agent moved to, so a reconnect doesn't ask for a missing level.
+    do {
+      let (s, _) = rig.session(subagent: true)
+      s.connect()
+      t.expect(rig.wait { s.isConnected && s.status == .idle }, "connect")
+      t.eq(apply(s, model: "big", ["effort": "max"]), nil)
+      t.eq(s.thread.settings, ["reasoning_effort": "max"])
+      t.eq(apply(s, model: "small"), nil)
+      t.eq(s.thread.settings, ["reasoning_effort": "high"])
+
+      // A level the new model lacks is refused and the old model is put back.
+      t.eq(apply(s, model: "big", ["effort": "max"]), nil)
+      let refused = apply(s, model: "small", ["effort": "max"])
+      t.expect(refused?.contains("offered: low, high") == true, refused ?? "nil")
+      t.eq(s.currentModel, "big")
+      t.eq(s.effortSetting?.current, "max")
+
+      // While stopped, an "effort" request replaces the saved option-id key.
+      s.shutdown()
+      t.eq(apply(s, ["effort": "low"]), nil)
+      t.eq(s.thread.settings, ["reasoning_effort": "low"])
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.send("opts")
+      t.expect(rig.wait { ends == 1 }, "turn after reconnect")
+      t.eq(lastText(s), "model=big effort=low")
+      s.shutdown()
+    }
+
     // applyRequestedOptions validates before touching anything.
     do {
       let (s, _) = rig.session(subagent: true)

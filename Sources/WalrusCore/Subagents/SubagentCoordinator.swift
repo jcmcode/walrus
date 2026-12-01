@@ -46,9 +46,11 @@ public final class SubagentCoordinator {
   private var catalog: [String: AgentOptions] = [:]
 
   private struct AgentOptions {
-    var models: [SessionChoice]
-    var modes: [SessionChoice]
-    var effort: SessionSetting?
+    var models: [SessionChoice] = []
+    var modes: [SessionChoice] = []
+    /// Effort levels differ per model, so they're kept for each model seen.
+    var effortsByModel: [String: [String]] = [:]
+    var effortID: String?
   }
   private var lastStopReason: [UUID: String] = [:]
   private var lastErrorMessage: [UUID: String] = [:]
@@ -207,9 +209,20 @@ public final class SubagentCoordinator {
   /// Record what `session`'s agent advertises (wire to `ThreadSession.onOptionsChange`).
   public func noteOptions(from session: ThreadSession) {
     guard !session.models.isEmpty || !session.modes.isEmpty || !session.settings.isEmpty else { return }
-    catalog[session.thread.agent] = AgentOptions(
-      models: session.models,
-      modes: session.modes, effort: session.effortSetting)
+    var o = catalog[session.thread.agent] ?? AgentOptions()
+    o.models = session.models
+    o.modes = session.modes
+    let effort = session.effortSetting
+    if let id = effort?.id { o.effortID = id }
+    if let model = session.currentModel {
+      o.effortsByModel[model] = effort?.choices.map(\.id) ?? []
+    }
+    catalog[session.thread.agent] = o
+  }
+
+  /// Drop what an agent advertised (its command or package changed).
+  public func forgetOptions(agent: String) {
+    catalog.removeValue(forKey: agent)
   }
 
   public func noteTurnFinished(_ threadID: UUID, stopReason: String?) {
@@ -324,8 +337,14 @@ public final class SubagentCoordinator {
           "is_self": .bool(spec.id == parent.agent),
         ]
         if let known = catalog[spec.id] {
-          Self.describeOptions(
-            into: &o, models: known.models, modes: known.modes, effort: known.effort)
+          if !known.models.isEmpty { o["models"] = .array(known.models.map { .string($0.id) }) }
+          if !known.modes.isEmpty { o["modes"] = .array(known.modes.map { .string($0.id) }) }
+          let efforts = known.effortsByModel.filter { !$0.value.isEmpty }
+          if !efforts.isEmpty {
+            o["efforts_by_model"] = .object(efforts.mapValues { .array($0.map { .string($0) }) })
+            o["options_note"] =
+              "Effort levels are listed for the models a session has used; other models may offer different ones."
+          }
         } else {
           o["options_note"] =
             "Models and effort levels are reported once a session of this agent has connected; you can still pass them by name to spawn_agent."
@@ -511,7 +530,7 @@ public final class SubagentCoordinator {
         var avail: [String: JSON] = [:]
         Self.describeOptions(
           into: &avail, models: s.models, modes: s.modes, effort: s.effortSetting)
-        o["available"] = .object(avail)
+        if !avail.isEmpty { o["available"] = .object(avail) }
         out = .object(o)
       }
       return out
@@ -551,18 +570,31 @@ public final class SubagentCoordinator {
       throw CoordinatorError("Pass at least one of 'model', 'effort' or 'mode'.")
     }
     let session = host.sessionForSubagent(child)
-    let approve = host.config.subagentAutoApprove
-    // Never auto-approve while switching into a restrictive mode; re-enable
-    // only once the agent confirms a permissive one.
-    if let mode, ThreadSession.isRestrictiveMode(mode) { session.autoApprovePermissions = false }
-    do {
-      try await session.applyRequestedOptions(
-        model: model, mode: mode, settings: effort.map { ["effort": $0] } ?? [:])
-    } catch {
-      session.autoApprovePermissions = approve && !ThreadSession.isRestrictiveMode(session.thread.mode)
-      throw error
+    if let mode {
+      // A turn running in a restrictive mode would get its remaining permission
+      // prompts auto-approved the moment the mode turns permissive.
+      if session.isBusy, ThreadSession.isRestrictiveMode(session.thread.mode),
+        !ThreadSession.isRestrictiveMode(mode)
+      {
+        throw CoordinatorError(
+          "The subagent is mid-turn in a restrictive mode. Wait for it (wait_agents) or cancel it before switching to a less restrictive mode.")
+      }
+      // Never auto-approve while switching into a restrictive mode; re-enable
+      // only once the agent confirms a permissive one.
+      if ThreadSession.isRestrictiveMode(mode) { session.autoApprovePermissions = false }
     }
-    session.autoApprovePermissions = approve && !ThreadSession.isRestrictiveMode(session.thread.mode)
+    // Auto-approval follows the mode only, so a call that leaves the mode alone
+    // must not touch it (another call may be mid-switch into a restrictive one).
+    defer {
+      if mode != nil {
+        let restrictive =
+          ThreadSession.isRestrictiveMode(session.thread.mode)
+          || ThreadSession.isRestrictiveMode(session.currentMode)
+        session.autoApprovePermissions = self.host?.config.subagentAutoApprove == true && !restrictive
+      }
+    }
+    try await session.applyRequestedOptions(
+      model: model, mode: mode, settings: effort.map { ["effort": $0] } ?? [:])
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
     if session.isBusy, case .object(var o) = out {
       o["note"] = "Applied; the turn already running may keep its previous settings."
@@ -723,8 +755,9 @@ public final class SubagentCoordinator {
     if let mode = session?.currentMode ?? thread.mode { obj["mode"] = .string(mode) }
     // Live value when connected; otherwise the saved request, stored under
     // "effort" until the agent's own option id is known.
-    let effortID = session?.effortSetting?.id ?? catalog[thread.agent]?.effort?.id
-    if let effort = session?.effortSetting?.current ?? thread.settings?["effort"]
+    let live = session?.isConnected == true ? session?.effortSetting : nil
+    let effortID = session?.effortSetting?.id ?? catalog[thread.agent]?.effortID
+    if let effort = live?.current ?? thread.settings?["effort"]
       ?? effortID.flatMap({ thread.settings?[$0] })
     {
       obj["effort"] = .string(effort)

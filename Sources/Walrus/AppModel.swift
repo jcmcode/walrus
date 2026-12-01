@@ -611,6 +611,10 @@ final class AppModel {
 
   /// Push edited agent specs (Settings) to live sessions; they apply on next connect.
   private func agentsChanged(from old: [AgentSpec]) {
+    // A different command/package may advertise different models and efforts.
+    for a in config.agents where old.first(where: { $0.id == a.id }) != a {
+      subagentCoordinator.forgetOptions(agent: a.id)
+    }
     for s in sessions.values {
       let spec = resolvedSpec(s.thread.agent)
       if spec != s.spec { s.updateSpec(spec) }
