@@ -117,17 +117,26 @@ struct SidebarView: View {
         // Same selection the deletion uses: the thread's own worktree plus its subagents'.
         let targets = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects)
           .worktrees()
-        if targets.count == 1, targets[0].id == t.id {
+        // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
+        // kept; a subagent's is removed only when clean, and its branch only if merged.
+        let own = targets.first { $0.id == t.id }
+        let subagentCount = targets.filter(\.isSubagent).count
+        if !targets.isEmpty {
+          let ownText =
+            own.map { o in
+              o.isSubagent
+                ? "Its worktree is removed only if it has no uncommitted work; its branch is deleted only if already merged. "
+                : "The branch\(o.branch.map { " “\($0)”" } ?? "") is kept. Staged changes, working edits and untracked "
+                  + "files are saved to a walrus-wt-delete branch. "
+            } ?? ""
+          let childText =
+            own?.isSubagent == true || subagentCount == 0
+              ? ""
+              : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
+                + "removed only if clean, and their branches deleted only if already merged. "
           Text(
-            "This removes the transcript, its terminal sessions and its worktree. "
-              + "The branch\(t.branch.map { " “\($0)”" } ?? "") is kept. "
-              + "Staged changes, working edits and untracked files are saved to a walrus-wt-delete branch. "
-              + "Ignored untracked files are deleted with the worktree.")
-        } else if !targets.isEmpty {
-          Text(
-            "This removes the transcript, its terminal sessions and \(targets.count) worktree\(targets.count == 1 ? "" : "s"), "
-              + "including its subagents’. Uncommitted work is saved to walrus-wt-delete branches; "
-              + "a subagent checkout that can't be saved is kept. Ignored untracked files are deleted.")
+            "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
+              + ownText + childText + "Ignored untracked files are deleted with a removed worktree.")
         } else {
           Text("This removes the transcript and its terminal sessions.")
         }

@@ -1276,6 +1276,8 @@ extension AppModel: SubagentHost {
     threads
   }
 
+  func projectPaths() -> [String] { projects.map(\.path) }
+
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
     branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,

@@ -837,6 +837,31 @@ func subagentWorktreeGitTests(_ t: T) throws {
     "main-v1\nparent-dirty-on-root\n")
   t.expect(!fm.fileExists(atPath: childBasePlusChanges.worktreePath + "/untracked.txt"))
 
+  // Carrying onto another base is byte-exact and ignores the user's diff config: a
+  // Latin-1 file (no NUL, so git treats it as text) used to be corrupted by a UTF-8
+  // round trip, and `diff.noprefix` made the old text patch unappliable.
+  do {
+    sh(parentWT, ["config", "diff.noprefix", "true"])
+    defer {
+      sh(parentWT, ["config", "--unset", "diff.noprefix"])
+      try? fm.removeItem(atPath: parentWT + "/latin1.txt")
+    }
+    let latin1 = Data([0x63, 0x61, 0x66, 0xE9, 0x0A, 0xFF, 0x0A])  // "café\n\xFF\n" in Latin-1
+    try latin1.write(to: URL(fileURLWithPath: parentWT + "/latin1.txt"))
+    guard
+      case .success(let carried) = Git.createSubagentWorktree(
+        parentCWD: parentWT, branch: "subagent/latin1-noprefix", root: wtRoot,
+        base: mainHead1, changes: .all)
+    else {
+      t.fail("carry with diff.noprefix and non-UTF-8 content"); return
+    }
+    t.eq(try Data(contentsOf: URL(fileURLWithPath: carried.worktreePath + "/latin1.txt")), latin1)
+    t.eq(
+      try String(contentsOfFile: carried.worktreePath + "/root.txt", encoding: .utf8),
+      "main-v1\nparent-dirty-on-root\n")
+    t.eq(Git.changedFiles(carried.worktreePath).count, 0)
+  }
+
   // Child makes its own commit + an uncommitted edit; inspect shows ONLY child's contribution.
   write(childAll.worktreePath, "child-work.txt", "child committed\n")
   sh(childAll.worktreePath, ["add", "child-work.txt"])

@@ -194,9 +194,13 @@ extension Git {
       .appendingPathComponent("walrus-carry-index-\(UUID().uuidString)").path
     defer { try? FileManager.default.removeItem(atPath: tmpIndex) }
 
+    // Same neutralised config as `workingTreeForRemoval`: with `core.ignoreStat` (or a
+    // stale fsmonitor) `add` could silently skip edits, and hooks must not run.
     func gi(_ args: [String]) -> Shell.Result {
       Shell.run(
-        ["env", "GIT_INDEX_FILE=\(tmpIndex)", "git", "-c", "core.quotepath=off", "-C", parentTopLevel]
+        ["env", "GIT_INDEX_FILE=\(tmpIndex)", "git", "-c", "core.quotepath=off",
+         "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "-c", "core.splitIndex=false",
+         "-c", "core.hooksPath=/dev/null", "-C", parentTopLevel]
           + args,
         timeout: 60)
     }
@@ -250,29 +254,28 @@ extension Git {
       }
     }
 
-    // Different base commit: compute a binary patch from parent HEAD to the snapshot tree and
-    // apply it onto the child worktree checked out at `baseSHA`.
-    let diffR = sg(parentTopLevel, ["diff", "--binary", parentHeadSHA, snapshotTree], timeout: 60)
-    guard diffR.ok else { return .failure(sgFail(diffR)) }
-    guard !diffR.stdout.isEmpty else { return .success(nil) }
-
-    let gitExe = Shell.which("git") ?? "/usr/bin/git"
-    let applyR = Shell.runWithInput(
-      gitExe, ["-c", "core.quotepath=off", "-C", wtPath, "apply", "--index"],
-      input: diffR.stdout, cwd: wtPath, timeout: 60)
-    guard applyR.ok else {
-      return .failure(
-        GitError(
-          "Failed to apply parent's \(mode.rawValue) changes onto base '\(baseSHA.prefix(8))': \(sgFail(applyR).message)"
-        ))
-    }
-
-    let appliedTreeR = sg(wtPath, ["write-tree"])
-    let appliedTree = appliedTreeR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard appliedTreeR.ok, !appliedTree.isEmpty else { return .failure(sgFail(appliedTreeR)) }
-
+    // Different base commit: three-way merge the parent's edits (parent HEAD → snapshot)
+    // onto `base` entirely in the object database. Unlike a text patch this is byte-exact
+    // (no UTF-8 round trip) and ignores diff config (noprefix, external diff, textconv).
+    let snapshotCommit: String
     switch commitTreeWithFallbackIdentity(
-      repo: wtPath, tree: appliedTree, parent: baseSHA, message: message)
+      repo: parentTopLevel, tree: snapshotTree, parent: parentHeadSHA, message: message)
+    {
+    case .failure(let e): return .failure(e)
+    case .success(let c): snapshotCommit = c
+    }
+    let mergeR = sg(
+      wtPath,
+      ["merge-tree", "--write-tree", "--no-messages", "--merge-base=\(parentHeadSHA)", baseSHA, snapshotCommit],
+      timeout: 60)
+    let mergedTree = mergeR.stdout.split(separator: "\n").first.map(String.init) ?? ""
+    guard mergeR.ok, !mergedTree.isEmpty else {
+      let why = mergeR.status == 1 ? "they conflict with that commit" : sgFail(mergeR).message
+      return .failure(
+        GitError("Failed to carry parent's \(mode.rawValue) changes onto base '\(baseSHA.prefix(8))': \(why)"))
+    }
+    switch commitTreeWithFallbackIdentity(
+      repo: wtPath, tree: mergedTree, parent: baseSHA, message: message)
     {
     case .failure(let e):
       return .failure(e)
@@ -495,9 +498,18 @@ extension Git {
     guard resolveCommit(parentRoot, ref: "refs/heads/\(branch)") != nil else {
       return .failure(GitError("Subagent branch '\(branch)' does not exist in this repository."))
     }
-    if sg(parentRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok {
-      return .failure(
-        GitError("Parent checkout already has an unfinished merge; resolve or abort it first."))
+    // Same list `workingTreeForRemoval` refuses on: a clean tree mid cherry-pick, revert
+    // or rebase would otherwise get a merge commit in the middle of that operation.
+    let operations = [
+      "MERGE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
+    ]
+    for op in operations {
+      let pathR = sg(parentRoot, ["rev-parse", "--path-format=absolute", "--git-path", op])
+      let path = pathR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+      if pathR.ok, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+        return .failure(
+          GitError("Parent checkout has an unfinished git operation (\(op)); finish or abort it first."))
+      }
     }
     let parentDirty = changedFiles(parentRoot)
     if !parentDirty.isEmpty {
@@ -516,7 +528,23 @@ extension Git {
         .alreadyUpToDate(parentPath: parentRoot, parentBranch: parentBranch, childBranch: branch))
     }
 
-    let r = sg(parentRoot, ["merge", "--no-ff", "--no-edit", branch], timeout: 120)
+    // Dry run in the object database first: a conflicting merge is refused without the
+    // parent checkout ever holding conflict markers that other agents working there
+    // could see, or that `merge --abort` would reset over their concurrent edits.
+    let dryRun = sg(
+      parentRoot, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", "refs/heads/\(branch)"],
+      timeout: 120)
+    if dryRun.status == 1 {
+      let conflicted = dryRun.stdout.split(separator: "\n", omittingEmptySubsequences: true)
+        .dropFirst().map(String.init)
+      return .success(
+        .conflict(
+          parentPath: parentRoot, parentBranch: parentBranch, childBranch: branch,
+          conflictedFiles: conflicted, summary: "Merge would conflict; the parent checkout was not changed.",
+          aborted: true))
+    }
+    // `refs/heads/` so a same-named tag can't be merged instead.
+    let r = sg(parentRoot, ["merge", "--no-ff", "--no-edit", "refs/heads/\(branch)"], timeout: 120)
     let outSummary = (r.stderr + r.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
     if r.ok {
       let mergeSHA = resolveCommit(parentRoot, ref: "HEAD") ?? ""

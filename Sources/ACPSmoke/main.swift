@@ -146,6 +146,7 @@ final class SmokeSubagentHost: SubagentHost {
     threads.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }
   }
   func allThreads() -> [ThreadInfo] { threads }
+  func projectPaths() -> [String] { [] }
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
     branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,

@@ -193,8 +193,10 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
       try c.decodeIfPresent(Bool.self, forKey: .subagentAutoApprove) ?? d.subagentAutoApprove
     subagentMaxDepth =
       try c.decodeIfPresent(Int.self, forKey: .subagentMaxDepth) ?? d.subagentMaxDepth
+    // Tolerant: an unknown value (a typo, or a newer build's case after a downgrade)
+    // must not fail the whole config, which would then be saved back as defaults.
     subagentWorktreePolicy =
-      try c.decodeIfPresent(SubagentWorktreePolicy.self, forKey: .subagentWorktreePolicy)
+      (try? c.decodeIfPresent(SubagentWorktreePolicy.self, forKey: .subagentWorktreePolicy))
       ?? d.subagentWorktreePolicy
     subagentsSetupComplete =
       try c.decodeIfPresent(Bool.self, forKey: .subagentsSetupComplete) ?? d.subagentsSetupComplete

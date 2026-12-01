@@ -7,6 +7,8 @@ public protocol SubagentHost: AnyObject {
   func threadInfo(for id: UUID) -> ThreadInfo?
   func childThreads(of parentID: UUID) -> [ThreadInfo]
   func allThreads() -> [ThreadInfo]
+  /// Project folders: like a thread's cwd, a checkout opened as a project must survive.
+  func projectPaths() -> [String]
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
     branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
@@ -493,6 +495,9 @@ public final class SubagentCoordinator {
       case .preferWorktree:
         let parentCWD = parent.cwd
         let inRepo = await Task.detached { Git.isRepo(parentCWD) }.value
+        // The parent, its settings or the request may have changed while git ran.
+        (host, parent, spec) = try spawnContext(caller, agent: spec.id)
+        guard !Task.isCancelled else { throw CoordinatorError("Subagent creation was cancelled.") }
         workspace = inRepo ? "worktree" : "inherit"
       }
     }
@@ -913,16 +918,22 @@ public final class SubagentCoordinator {
           "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before removing its worktree."
         )
       }
+      // Same owners `ThreadDeletion` protects: archived threads come back with their
+      // cwd, and a project opened on this checkout would point at a missing folder.
       let canonicalWT = Git.canonicalPath(wtRoot)
-      let liveUsers = host.allThreads().filter { other in
-        other.id != child.id && !other.archived
+      let users = host.allThreads().filter { other in
+        other.id != child.id
           && (Git.path(other.cwd, isInside: wtRoot)
             || (other.isWorktree && Git.canonicalPath(other.effectiveWorktreePath) == canonicalWT))
       }
-      if let other = liveUsers.first {
+      if let other = users.first {
+        let state = other.archived ? "an archived thread" : "another thread"
         throw CoordinatorError(
-          "Cannot remove worktree '\(wtRoot)': another live thread ('\(other.title)', id \(other.id.uuidString.lowercased())) is using this checkout."
+          "Cannot remove worktree '\(wtRoot)': \(state) ('\(other.title)', id \(other.id.uuidString.lowercased())) uses this checkout."
         )
+      }
+      if let project = host.projectPaths().first(where: { Git.path($0, isInside: wtRoot) }) {
+        throw CoordinatorError("Cannot remove worktree '\(wtRoot)': it is open as the project at '\(project)'.")
       }
       // Stop any idle agent process sitting inside the worktree before removing the directory.
       host.existingSession(child.id)?.shutdown()

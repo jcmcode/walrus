@@ -24,6 +24,8 @@ private final class TestSubagentHost: SubagentHost {
   }
 
   func allThreads() -> [ThreadInfo] { threads }
+  var projectList: [String] = []
+  func projectPaths() -> [String] { projectList }
 
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
@@ -1378,11 +1380,30 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
       "subagent_id": .string(child1ID), "action": "remove",
     ])
     t.eq(sharedRemove["isError"]?.bool, true)
-    t.expect(sharedRemove["text"]?.string?.contains("another live thread") == true)
+    t.expect(sharedRemove["text"]?.string?.contains("another thread") == true)
     t.expect(fm.fileExists(atPath: child1WT))
 
-    // Once grandchild is gone (or archived), remove succeeds and keeps the branch.
+    // Archiving doesn't release the checkout: the thread comes back with that cwd.
+    host.threads[host.threads.firstIndex { $0.id == grandchildInChild1.id }!].archived = true
+    let archivedRemove = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "remove",
+    ])
+    t.eq(archivedRemove["isError"]?.bool, true)
+    t.expect(archivedRemove["text"]?.string?.contains("an archived thread") == true)
+    t.expect(fm.fileExists(atPath: child1WT))
+
+    // Nor does a project opened on (a folder inside) the checkout.
     host.threads.removeAll { $0.id == grandchildInChild1.id }
+    host.projectList = [child1CWD]
+    let projectRemove = try callRaw(parentClient, "finish_agent_worktree", [
+      "subagent_id": .string(child1ID), "action": "remove",
+    ])
+    t.eq(projectRemove["isError"]?.bool, true)
+    t.expect(projectRemove["text"]?.string?.contains("open as the project") == true)
+    t.expect(fm.fileExists(atPath: child1WT))
+
+    // Once nothing else uses it, remove succeeds and keeps the branch.
+    host.projectList = []
     let removedClean = try callOK(parentClient, "finish_agent_worktree", [
       "subagent_id": .string(child1ID), "action": "remove",
     ])
