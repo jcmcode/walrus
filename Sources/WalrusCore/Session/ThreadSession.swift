@@ -51,8 +51,8 @@ public final class TranscriptRow: Identifiable {
 ///   transcript can be cached.
 @MainActor
 @Observable
-public final class ThreadSession {
-  public private(set) var thread: ThreadInfo
+public class ThreadSession {
+  public internal(set) var thread: ThreadInfo
   /// Launch spec. Changes via `updateSpec` take effect on the next connect.
   public private(set) var spec: AgentSpec
 
@@ -68,6 +68,7 @@ public final class ThreadSession {
         reducer.items = newValue  // keeps merge / subagent-fold state
         rows = TranscriptRow.reconcile(rows, with: newValue)
       }
+      onRowEdits?(nil)
     }
   }
   public var status: ThreadStatus = .idle
@@ -89,7 +90,7 @@ public final class ThreadSession {
   }
 
   /// True once an agent session exists (created or loaded) and the process is alive.
-  public private(set) var isConnected = false
+  public internal(set) var isConnected = false
   /// Messages sent while connecting / mid-turn, waiting to be sent.
   public var queued: [String] {
     _ = queueRevision
@@ -105,15 +106,15 @@ public final class ThreadSession {
     var attachments: [Attachment]
   }
   /// Agent-reported name/version from `initialize`, e.g. "@agentclientprotocol/claude-agent-acp 0.113.0".
-  public private(set) var agentVersion: String?
+  public internal(set) var agentVersion: String?
   /// Set while the agent's ACP adapter is being installed before first launch.
   /// Shown in the empty state rather than the transcript so a fresh thread
   /// still opens on the agent's welcome screen.
-  public private(set) var installingAdapter = false
+  public internal(set) var installingAdapter = false
   /// True when re-applying the saved mode failed after (re)connecting: queued
   /// messages are held (so they can't run in a less restrictive mode) until the
   /// user picks a mode that the agent accepts.
-  public private(set) var modeRestoreFailed = false
+  public internal(set) var modeRestoreFailed = false
   /// A subagent's requested model / config option wasn't available on connect,
   /// so its queued task was dropped and reported (see `reapplyPreferences`).
   @ObservationIgnored private var preferencesFailed = false
@@ -131,6 +132,8 @@ public final class ThreadSession {
   }
 
   @ObservationIgnored public var onThreadChange: ((ThreadInfo) -> Void)?
+  /// Exact row edits for the GUI mirror. A wholesale replay or reorder requires a full snapshot.
+  @ObservationIgnored var onRowEdits: ((IndexSet?) -> Void)?
   @ObservationIgnored public var onItemsChange: (([ChatItem]) -> Void)?
   @ObservationIgnored public var onTurnEnd: ((ThreadInfo, String?) -> Void)?  // stopReason
   /// Fires when a (new) permission prompt becomes the visible one.
@@ -173,6 +176,7 @@ public final class ThreadSession {
   @ObservationIgnored private var turnDropped = false
   /// session/set_mode requests in flight; prompts wait for them.
   @ObservationIgnored private var modeChanges = 0
+  @ObservationIgnored private var pendingOptions = 0
   @ObservationIgnored private var reducer = TranscriptReducer()
   @ObservationIgnored private var pendingUpdates: [(TranscriptReducer.ContentUpdate, JSON, Date)] = []
   @ObservationIgnored private var streamTask: Task<Void, Never>?
@@ -197,6 +201,15 @@ public final class ThreadSession {
     self.currentMode = thread.mode
   }
 
+  /// Both the bundled host and direct sessions must enforce the same planner and subagent policy.
+  public func configurePermissions(config: WalrusConfig, projectPath: String?) {
+    preferAutoMode = thread.isSubagent || thread.rambleTaskKey != nil
+    autoApprovePermissions = thread.isSubagent && config.subagentAutoApprove && !hasRestrictiveMode
+    preferReadOnlyMode = thread.isRamblePlanner == true
+    autoApproveWalrusTools = !preferReadOnlyMode
+    extraReadRoots = preferReadOnlyMode ? projectPath.map { [$0] } ?? [] : []
+  }
+
   // MARK: - Subagents
 
   /// Every subagent launched in this thread (nested ones included), in launch order.
@@ -214,6 +227,11 @@ public final class ThreadSession {
   }
 
   public var isBusy: Bool { status == .working || status == .starting || status == .needsInput }
+
+  var canRestartForUpdate: Bool {
+    !isBusy && queued.isEmpty && modeChanges == 0 && pendingOptions == 0 && !turnActive
+      && (!isConnected || agent?.supportsLoad == true) && !subagents.contains { $0.info.isRunning }
+  }
 
   /// The picker can change optimistically while the agent still enforces its last confirmed mode.
   public var hasRestrictiveMode: Bool {
@@ -357,7 +375,11 @@ public final class ThreadSession {
     }
     currentModel = id  // optimistic
     let gen = generation
-    Task { await self.applyModel(id, agent: a, session: sid, gen: gen) }
+    pendingOptions += 1
+    Task {
+      defer { self.pendingOptions -= 1 }
+      await self.applyModel(id, agent: a, session: sid, gen: gen)
+    }
   }
 
   public func setSetting(_ id: String, value: String) {
@@ -369,7 +391,11 @@ public final class ThreadSession {
     }
     if let i = settings.firstIndex(where: { $0.id == id }) { settings[i].current = value }
     let gen = generation
-    Task { await self.applySetting(id, value: value, agent: a, session: sid, gen: gen) }
+    pendingOptions += 1
+    Task {
+      defer { self.pendingOptions -= 1 }
+      await self.applySetting(id, value: value, agent: a, session: sid, gen: gen)
+    }
   }
 
   @discardableResult
@@ -1075,8 +1101,14 @@ public final class ThreadSession {
             TranscriptRow(items[i], previousKind: i > 0 ? items[i - 1].kind : nil)
           })
         }
+        if let onRowEdits {
+          var changed = IndexSet(edited)
+          changed.insert(integersIn: oldCount..<items.count)
+          if !changed.isEmpty { onRowEdits(changed) }
+        }
       } else {
         rows = TranscriptRow.reconcile(rows, with: items)
+        onRowEdits?(nil)
       }
     }
     scheduleSave()
@@ -1233,6 +1265,29 @@ public final class ThreadSession {
       rows.append(TranscriptRow(item, previousKind: reducer.items.last?.kind))
       reducer.append(item)
       reducer.breakMerge()
+    }
+    onRowEdits?(IndexSet(integer: rows.count - 1))
+  }
+
+  /// The host streams in-place edits and appends. Keep existing row identities and
+  /// avoid scanning or reindexing the whole transcript on each token batch.
+  func applyHostedRows(_ change: SessionChange) {
+    if change.full {
+      items = (0..<change.count).compactMap { change.edits[$0] }
+      return
+    }
+    guard !change.edits.isEmpty else { return }
+    withMutation(keyPath: \.items) {
+      for i in change.edits.keys.sorted() {
+        guard let item = change.edits[i] else { continue }
+        if i < rows.count {
+          reducer.replacePresentationItem(item, at: i)
+          rows[i].item = item
+        } else if i == rows.count {
+          rows.append(TranscriptRow(item, previousKind: reducer.items.last?.kind))
+          reducer.append(item)
+        }
+      }
     }
   }
 

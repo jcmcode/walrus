@@ -44,6 +44,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${BUILD}</string>
+  <key>WalrusSessionHostVersion</key><integer>1</integer>
   <key>SUFeedURL</key><string>${FEED_URL}</string>
   <key>SUPublicEDKey</key><string>${SPARKLE_PUBLIC_KEY}</string>
   <key>SUEnableAutomaticChecks</key><true/>
@@ -68,13 +69,8 @@ if ! codesign --force --deep --sign - "$APP" >/dev/null 2>&1 \
 fi
 echo "built $APP"
 if [ "$INSTALL" = 1 ]; then
-  if pgrep -x Walrus >/dev/null; then
-    osascript -e 'quit app "Walrus"' >/dev/null 2>&1 || true
-    for _ in $(seq 1 25); do pgrep -x Walrus >/dev/null || break; sleep 0.2; done
-    pkill -x Walrus 2>/dev/null || true
-  fi
-  rm -rf /Applications/Walrus.app
-  cp -R "$APP" /Applications/
+  "$APP/Contents/MacOS/walrus-mcp" --prepare-update /Applications/Walrus.app
+  "$APP/Contents/MacOS/walrus-mcp" --replace-app "$APP" /Applications/Walrus.app
   echo "installed /Applications/Walrus.app"
   helper="/Applications/Walrus.app/Contents/MacOS/walrus-mcp"
   if [ "$EUID" -ne 0 ]; then

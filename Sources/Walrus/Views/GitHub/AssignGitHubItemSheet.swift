@@ -110,7 +110,9 @@ struct AssignGitHubItemSheet: View {
     working = true
     error = nil
     let m = model
+    m.preparingThreadWorkspaces += 1
     Task {
+      defer { m.preparingThreadWorkspaces -= 1 }
       let result = await Task.detached {
         GitHubAssign.prepareWorkspace(repo: p.path, item: it, branch: b, worktree: wt, root: root)
       }.value

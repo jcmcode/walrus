@@ -39,6 +39,8 @@ The package has four targets (see `Package.swift`):
 - Claude and Codex run through npm ACP adapters (`claude-agent-acp`, `codex-acp`). `AdapterInstaller` installs them on demand into `~/Library/Application Support/walrus/adapters`, which agent commands reference as `$ADAPTERS`. agy speaks ACP natively (`agy acp`).
 - Agents differ in how they shape modes, models and config options, so those are kept as raw JSON (`ACPSessionSetup`) and normalized in `SessionOptions`.
 
+Bundled builds run the live `ThreadSession`s and subagent bridge in `walrus-mcp --session-host`. The GUI mirrors rows and sends controls over a private socket. An update hands the connection to the relaunched GUI. An explicit quit stops the host. Unbundled builds, snapshots and ACP smoke tests use direct sessions.
+
 ### ACP fixtures
 
 `Tests/Fixtures/acp/<agent>/<scenario>.jsonl` are real protocol captures, with every line logged as `{"t","dir":"in|out|err","msg"}`. Tests replay them through the reducer, and through a Python "fixture player" stand-in agent for end-to-end `ThreadSession` tests. `ACPFakeAgent.swift` is a scriptable fake agent for robustness cases (crashes, closed stdout, permissions). `scripts/acp-capture/capture.py <agent> <scenario>` records new fixtures. The repo is public, so scrub personal paths and data from captured fixtures.

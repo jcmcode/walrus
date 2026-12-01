@@ -222,7 +222,7 @@ public struct PermissionOption: Codable, Hashable, Sendable, Identifiable {
   }
 }
 
-public struct PermissionPrompt: Hashable, Sendable, Identifiable {
+public struct PermissionPrompt: Codable, Hashable, Sendable, Identifiable {
   public var id: String  // JSON-RPC request id, stringified
   public var tool: ToolInfo?
   public var options: [PermissionOption]

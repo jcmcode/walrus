@@ -17,10 +17,14 @@ final class AppModel {
       store: Store(stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
   }()
 
+  @ObservationIgnored private(set) var sessionHost: SessionHostClient?
+  private var sessionHostError: String?
+  @ObservationIgnored private var didHandOff = false
+
   var config: WalrusConfig {
     didSet {
       if oldValue.agents != config.agents { agentsChanged(from: oldValue.agents) }
-      if oldValue.subagentsEnabled != config.subagentsEnabled {
+      if sessionHost != nil || oldValue.subagentsEnabled != config.subagentsEnabled {
         syncSubagentBridge()
       }
       if oldValue.subagentAutoApprove != config.subagentAutoApprove {
@@ -44,6 +48,7 @@ final class AppModel {
   }
   var projects: [Project] = [] {
     didSet {
+      if sessionHost != nil { syncSubagentBridge() }
       // Keep a valid active project (projects assigned directly, e.g. snapshots).
       if spaces.active.map({ id in !projects.contains { $0.id == id } }) ?? true, let first = projects.first {
         spaces.activate(first.id)
@@ -51,7 +56,14 @@ final class AppModel {
     }
   }
   var threads: [ThreadInfo] = [] {
-    didSet { updateSidebarThreads() }
+    didSet {
+      updateSidebarThreads()
+      if let sessionHost {
+        let before = Dictionary(oldValue.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let changed = threads.filter { before[$0.id] != $0 && sessions[$0.id] == nil }
+        try? sessionHost.index(changed)
+      }
+    }
   }
   @ObservationIgnored private var projectThreads: [UUID: [ThreadInfo]] = [:]
   @ObservationIgnored private var childThreadsByParent: [UUID: [ThreadInfo]] = [:]
@@ -139,6 +151,12 @@ final class AppModel {
   var rambleNotices: [UUID: String] = [:]
   /// Rambles whose new planner is still getting its project brief (counts as busy).
   var ramblePreparing: Set<UUID> = []
+  var preparingThreadWorkspaces = 0
+
+  var preparingSessions: Bool {
+    preparingThreadWorkspaces > 0 || !ramblePreparing.isEmpty
+      || rambles.contains { $0.tasks.contains { $0.status == .launching } }
+  }
 
   // GitHub feed (per project id), refreshed by the poller.
   var githubFeeds: [UUID: GitHubFeed] = [:]
@@ -276,6 +294,7 @@ final class AppModel {
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
     }
+    notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     subagentCoordinator.host = self
     if Snapshots.requested == nil {
       if let bundledFile = SubagentSkill.bundledSkillFile {
@@ -285,6 +304,7 @@ final class AppModel {
           NSLog("walrus: could not install the global subagent skill: %@", error.localizedDescription)
         }
       }
+      startSessionHost()
       syncSubagentBridge()
       prewarmAdapters()
       prewarmActiveProject()
@@ -295,7 +315,6 @@ final class AppModel {
     reapTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.reapIdleSessions() }
     }
-    notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     let projectIDs = state.projects.map(\.id)
     Task { [githubCache] in
       let cached = await Task.detached(priority: .utility) { githubCache.loadAll(projectIDs) }.value
@@ -545,7 +564,8 @@ final class AppModel {
     for member in subtree.reversed() {
       sessions[member.id]?.shutdown()
       // A checkout may still be preparing before its child session exists.
-      subagentCoordinator.noteSessionCancelled(member.id)
+      if let sessionHost { try? sessionHost.cancelSubagentSpawns(member.id) }
+      else { subagentCoordinator.noteSessionCancelled(member.id) }
     }
     if let s = sessions[root.id] {
       s.updateThread { $0.archived = true }
@@ -625,13 +645,14 @@ final class AppModel {
   /// The spec a thread's agent should run with. Missing/disabled agents get an inert
   /// placeholder (never another agent): the thread view says so and won't connect.
   func resolvedSpec(_ agentID: String) -> AgentSpec {
-    if let a = config.agent(agentID), a.enabled { return a }
+    if sessionHostError == nil, let a = config.agent(agentID), a.enabled { return a }
     return AgentSpec(
       id: agentID, name: config.agent(agentID)?.name ?? agentID, command: [], enabled: false)
   }
 
   /// Non-nil when the thread's agent can't be started.
   func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
+    if let sessionHostError { return sessionHostError }
     if let a = config.agent(thread.agent), a.enabled { return nil }
     let name = config.agent(thread.agent)?.name ?? thread.agent
     return "Agent ‘\(name)’ is missing or disabled — enable it in Settings"
@@ -641,7 +662,7 @@ final class AppModel {
   private func agentsChanged(from old: [AgentSpec]) {
     // A different command/package may advertise different models and efforts.
     for a in config.agents where old.first(where: { $0.id == a.id }) != a {
-      subagentCoordinator.forgetOptions(agent: a.id)
+      if sessionHost == nil { subagentCoordinator.forgetOptions(agent: a.id) }
     }
     for s in sessions.values {
       let spec = resolvedSpec(s.thread.agent)
@@ -734,26 +755,15 @@ final class AppModel {
   func session(for thread: ThreadInfo, cachedItems: [ChatItem]) -> ThreadSession {
     if let s = sessions[thread.id] { return s }
     let spec = resolvedSpec(thread.agent)
-    let s = ThreadSession(thread: thread, spec: spec, cachedItems: cachedItems)
+    let s = sessionHost?.session(thread, spec: spec, cached: cachedItems)
+      ?? ThreadSession(thread: thread, spec: spec, cachedItems: cachedItems)
     s.mcpServersProvider = { [weak self] in
       guard let self else { return [] }
       let current = self.threads.first(where: { $0.id == thread.id }) ?? thread
       return self.subagentCoordinator.mcpServers(for: current)
     }
-    s.autoApproveWalrusTools = true
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
-    if thread.isSubagent {
-      s.preferAutoMode = true
-      s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
-    }
-    if thread.isRamblePlanner == true {
-      s.preferReadOnlyMode = true
-      s.autoApproveWalrusTools = false  // it has no Walrus tools; never approve by title
-      // It runs in Walrus's folder; let it read the project it plans for.
-      if let path = projects.first(where: { $0.id == thread.projectID })?.path { s.extraReadRoots = [path] }
-    } else if thread.rambleTaskKey != nil {
-      s.preferAutoMode = true  // Ramble tasks run autonomously in their own worktree
-    }
+    s.configurePermissions(config: config, projectPath: project(for: thread)?.path)
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.onItemsChange = { [weak self] items in
       self?.store.saveTranscript(thread.id, items)
@@ -761,16 +771,13 @@ final class AppModel {
     }
     s.onNeedsInput = { [weak self] info in
       if info.isRamblePlanner == true, let s = self?.existingSession(info.id) {
-        self?.answerPlannerPermission(s)
+        s.answerPlannerPermission()
       }
       if !info.isSubagent && !info.isHidden { self?.notify(info, "needs your input", kind: .needsInput) }
     }
     s.onTurnEnd = { [weak self] info, reason in
       self?.subagentCoordinator.noteTurnFinished(info.id, stopReason: reason)
-      if info.rambleID != nil { self?.rambleTurnEnded(info, stopReason: reason) }
-      if !info.isSubagent && !info.isHidden && reason != "cancelled" {
-        self?.notify(info, "finished", kind: .finished)
-      }
+      self?.turnEnded(info, reason: reason, reply: nil)
     }
     s.onError = { [weak self] info, msg in
       self?.subagentCoordinator.noteTurnError(info.id, message: msg)
@@ -862,7 +869,8 @@ final class AppModel {
     var tabPrefixes: [String] = []
     for thread in deletion.threads.reversed() {
       loadingSessions.removeValue(forKey: thread.id)?.cancel()
-      sessions[thread.id]?.shutdown()
+      if let sessionHost { try? sessionHost.forget(thread.id) }
+      else { sessions[thread.id]?.shutdown() }
       self[session: thread.id] = nil
       activity[thread.id] = nil
       drafts[thread.id] = nil
@@ -873,7 +881,7 @@ final class AppModel {
       for name in names { TerminalCache.shared.remove(name) }
       terminalNames.formUnion(names)
       tabPrefixes.append(base + "-")
-      store.deleteTranscript(thread.id)
+      if sessionHost == nil { store.deleteTranscript(thread.id) }
     }
     let deleted = Set(deletion.threads.map(\.id))
     threads.removeAll { deleted.contains($0.id) }
@@ -955,11 +963,74 @@ final class AppModel {
     config.globalSubagentSkillEnabled = enabled
   }
 
-  /// App termination: stop every agent synchronously (async cleanup never runs).
+  private func turnEnded(_ info: ThreadInfo, reason: String?, reply: String?) {
+    guard threadInfo(for: info.id) != nil else { return }
+    if info.rambleID != nil { rambleTurnEnded(info, stopReason: reason, reply: reply) }
+    if !info.isSubagent && !info.isHidden && reason != "cancelled" {
+      notify(info, "finished", kind: .finished)
+    }
+  }
+
+  private func startSessionHost() {
+    // SwiftPM development and snapshot runs have no updater. Keep their existing direct sessions.
+    guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
+      let executable = Bundle.main.executableURL else { return }
+    do {
+      let helper = executable.deletingLastPathComponent().appendingPathComponent("walrus-mcp")
+      let host = try SessionHostClient(helper: helper, store: store,
+        handoffs: store.stateURL.deletingLastPathComponent().appendingPathComponent("session-updates"))
+      sessionHost = host
+      host.sessionForDelivery = { [weak self] info in
+        guard let self else { return nil }
+        if let s = sessions[info.id] { return s }
+        if threadInfo(for: info.id) == nil {
+          guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
+          threads.append(info)
+          persist()
+        }
+        // The host supplies every row on a first delivery.
+        return session(for: threadInfo(for: info.id) ?? info, cachedItems: [])
+      }
+      host.onInstallRequested = {
+        DispatchQueue.main.async { AppUpdater.shared.installFromCommandLine() }
+      }
+      host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
+      host.onFailure = { [weak self] message in
+        guard let self else { return }
+        sessionHostError = message
+        postNotification(AppNotification(kind: .error, title: "Session host disconnected", body: message))
+        for s in sessions.values where s.isBusy || s.isConnected {
+          s.status = .error
+          s.lastError = message
+        }
+      }
+      try host.start()
+    } catch {
+      sessionHost = nil
+      sessionHostError = "The session host could not connect. " + error.localizedDescription
+      postNotification(AppNotification(kind: .error, title: "Update continuity unavailable", body: error.localizedDescription))
+    }
+  }
+
+  func prepareForUpdate() throws {
+    guard !didHandOff else { return }
+    if let sessionHost {
+      try sessionHost.prepareForUpdate()
+      didHandOff = true
+    } else if sessions.values.contains(where: { $0.isBusy || !$0.queued.isEmpty }) {
+      throw NSError(domain: "Walrus", code: 1, userInfo: [
+        NSLocalizedDescriptionKey: "The session host is unavailable. Let active Chat turns finish before updating."])
+    }
+  }
+
   func shutdownAll() {
-    subagentCoordinator.bridge.stop()
+    if let sessionHost {
+      if !didHandOff { try? sessionHost.quit() }
+    } else {
+      subagentCoordinator.bridge.stop()
+      for s in sessions.values { s.terminateNow() }
+    }
     subagentBridgeRunning = false
-    for s in sessions.values { s.terminateNow() }
     persist()
     store.flush()
     githubCache.flush()
@@ -1225,6 +1296,17 @@ extension AppModel: SubagentHost {
   /// Start or stop the local subagent MCP bridge to match `config.subagentsEnabled`.
   func syncSubagentBridge() {
     guard Snapshots.requested == nil else { return }
+    if let sessionHost {
+      do {
+        try sessionHost.configure(config, projects: projects)
+        subagentBridgeRunning = !sessionHost.bridgePath.isEmpty
+      } catch {
+        subagentBridgeRunning = false
+        postNotification(AppNotification(kind: .error, title: "Could not configure sessions", body: error.localizedDescription))
+      }
+      return
+    }
+    guard sessionHostError == nil else { return }
     if config.subagentsEnabled {
       try? subagentCoordinator.bridge.start()
       subagentCoordinator.registerExistingThreads(threads)

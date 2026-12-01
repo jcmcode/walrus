@@ -1,3 +1,12 @@
+import Foundation
+import WalrusCore
+
+// Exercise the production host entry point even when SwiftPM built only walrus-tests.
+if CommandLine.arguments.dropFirst().first == "--session-host" {
+  try MainActor.assumeIsolated { try SessionHostClient.runHelper() }
+  exit(0)
+}
+
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("store", storeTests),
@@ -9,6 +18,7 @@ runSuites([
   ("workspace", workspaceTests),
   ("project-spaces", projectSpacesTests),
   ("thread-lifecycle", threadLifecycleTests),
+  ("sessions.update-handoff", sessionHostTests),
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
   ("sidebar-order", sidebarOrderTests),

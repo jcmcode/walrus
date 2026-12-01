@@ -50,6 +50,11 @@ Walrus updates itself from GitHub Releases with [Sparkle](https://sparkle-projec
 daily and installs updates quietly when you quit (Walrus › Check for Updates… to check now;
 Settings › General › Updates to change this).
 
+Closing the window leaves agents running. During an update, a background helper keeps Chat
+turns, queued prompts, permission requests, and subagents alive. The new window reconnects
+to them automatically. Choosing **Quit Walrus** stops Chat agents after the usual confirmation.
+Terminal UI sessions keep running in tmux.
+
 **Releasing is automatic.** Every push to `main` runs `.github/workflows/release.yml`, which tests,
 builds, signs and publishes a release, and installed copies pick it up. Versions are
 `<VERSION file>.<commits since VERSION changed>`: edit `VERSION` (e.g. to `0.2`, or `1.0` to leave

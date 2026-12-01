@@ -238,7 +238,19 @@ signal(SIGPIPE, SIG_IGN)
 
 // Bundle creation and installation run before an agent session or its bridge exists.
 do {
-  switch Array(CommandLine.arguments.dropFirst()) {
+  let args = Array(CommandLine.arguments.dropFirst())
+  if args.count == 2, args[0] == "--prepare-update" {
+    try prepareInstalledAppForUpdate(at: args[1])
+    exit(0)
+  }
+  if args.count == 3, args[0] == "--replace-app" {
+    try replaceInstalledApp(from: args[1], at: args[2])
+    exit(0)
+  }
+  switch args {
+  case ["--session-host"]:
+    try MainActor.assumeIsolated { try SessionHostClient.runHelper() }
+    exit(0)
   case ["--print-global-skill"]:
     try FileHandle.standardOutput.write(contentsOf: Data(SubagentSkill.skillMarkdown.utf8))
     exit(0)

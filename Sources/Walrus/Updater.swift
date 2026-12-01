@@ -18,6 +18,19 @@ final class AppUpdater {
   @ObservationIgnored private let controller: SPUStandardUpdaterController?
   @ObservationIgnored private var observation: NSKeyValueObservation?
 
+  @ObservationIgnored private let delegate = UpdateDelegate()
+
+  func installFromCommandLine() {
+    delegate.relaunching = true
+    NSApp.terminate(nil)
+    delegate.relaunching = false
+  }
+
+  func takeRelaunchRequest() -> Bool {
+    defer { delegate.relaunching = false }
+    return delegate.relaunching
+  }
+
   private init() {
     let info = Bundle.main.infoDictionary ?? [:]
     isAvailable = info["SUFeedURL"] != nil && info["SUPublicEDKey"] != nil
@@ -26,7 +39,7 @@ final class AppUpdater {
       return
     }
     let c = SPUStandardUpdaterController(
-      startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+      startingUpdater: true, updaterDelegate: delegate, userDriverDelegate: nil)
     controller = c
     canCheckForUpdates = c.updater.canCheckForUpdates
     observation = c.updater.observe(\.canCheckForUpdates, options: [.new]) { [weak self] u, _ in
@@ -71,6 +84,15 @@ final class AppUpdater {
     let label = short.hasPrefix("0.") ? short + " beta" : short
     return build.map { "\(label) (\($0))" } ?? label
   }
+}
+
+/// Sparkle sends this just before its installer requests termination. Merely
+/// downloading an update must leave a subsequent user-initiated Quit alone.
+@MainActor
+private final class UpdateDelegate: NSObject, SPUUpdaterDelegate {
+  var relaunching = false
+  func updaterWillRelaunchApplication(_ updater: SPUUpdater) { relaunching = true }
+  func updater(_ updater: SPUUpdater, didAbortWithError error: Error) { relaunching = false }
 }
 
 /// App menu › Check for Updates…

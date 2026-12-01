@@ -442,11 +442,16 @@ curl -fL --progress-bar "$URL" -o "$tmp/Walrus.zip"
 ditto -x -k "$tmp/Walrus.zip" "$tmp"
 [ -d "$tmp/Walrus.app" ] || die "Download didn't contain Walrus.app."
 
-if pgrep -x Walrus >/dev/null; then
-  say "Quitting the running Walrus"
-  osascript -e 'quit app "Walrus"' >/dev/null 2>&1 || true
-  for _ in $(seq 1 25); do pgrep -x Walrus >/dev/null || break; sleep 0.2; done
-  pkill -x Walrus 2>/dev/null || true
+# The installer on main may be newer than the published release.
+supports_handoff() {
+  /usr/libexec/PlistBuddy -c 'Print WalrusSessionHostVersion' "$1/Contents/Info.plist" >/dev/null 2>&1
+}
+if [ -e "$DEST" ] && pgrep -x Walrus >/dev/null; then
+  if ! supports_handoff "$DEST" || ! supports_handoff "$tmp/Walrus.app"; then
+    die "This update crosses a version without session handoff. Let active Chat turns finish, quit Walrus, and retry."
+  fi
+  as_installing_user "$DEST/Contents/MacOS/walrus-mcp" --prepare-update "$DEST" \
+    || die "Walrus could not prepare for replacement. Let current turns finish, quit Walrus, and retry."
 fi
 
 say "Installing to $DEST"
@@ -455,8 +460,13 @@ if [ ! -w /Applications ]; then
   ensure_sudo
   SUDO="sudo"
 fi
-$SUDO rm -rf "$DEST"
-$SUDO ditto "$tmp/Walrus.app" "$DEST"
+if supports_handoff "$tmp/Walrus.app"; then
+  $SUDO "$tmp/Walrus.app/Contents/MacOS/walrus-mcp" --replace-app "$tmp/Walrus.app" "$DEST"
+else
+  # A pre-handoff release can still be installed when Walrus is closed.
+  $SUDO rm -rf "$DEST"
+  $SUDO ditto "$tmp/Walrus.app" "$DEST"
+fi
 $SUDO xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 
 version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$DEST/Contents/Info.plist")"

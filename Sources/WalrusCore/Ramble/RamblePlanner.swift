@@ -1,7 +1,7 @@
 import Foundation
 
 /// What an agent offers, as the planner and the task cards need it.
-public struct AgentOffer: Hashable, Sendable {
+public struct AgentOffer: Codable, Hashable, Sendable {
   public var id: String
   public var name: String
   public var models: [SessionChoice]
@@ -380,4 +380,30 @@ public enum RambleScheduler {
 
 extension String {
   fileprivate var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+@MainActor
+extension ThreadSession {
+  /// The planner is read-only: let it read the project (outside its own folder), refuse
+  /// anything else, including leaving plan mode.
+  public func answerPlannerPermission() {
+    guard let p = permission else { return }
+    let readOnly = ["read", "search"].contains(p.tool?.kind ?? "")
+    let pick =
+      readOnly
+      ? p.options.first { $0.kind == "allow_once" } ?? p.options.first { $0.kind.hasPrefix("allow") }
+      : p.options.first { $0.kind == "reject_once" } ?? p.options.first { $0.kind.hasPrefix("reject") }
+    if let pick {
+      respond(promptID: p.id, optionID: pick.id)
+    } else {
+      cancel()  // nothing safe to choose: stop the turn rather than leave it waiting
+    }
+  }
+
+  /// The assistant text after the last user message (a reply may be split by tool calls).
+  public var latestAssistantReply: String {
+    let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
+    guard start < items.count else { return "" }
+    return items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
+  }
 }

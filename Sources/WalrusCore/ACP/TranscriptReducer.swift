@@ -56,6 +56,11 @@ public struct TranscriptReducer: Sendable {
   /// Force the next chunk to start a new item (e.g. after a turn ends).
   public mutating func breakMerge() { mergeBroken = true }
 
+  /// A streamed mirror edit retains the row's identity, kind and tool index.
+  mutating func replacePresentationItem(_ item: ChatItem, at index: Int) {
+    storage[index] = item
+  }
+
   public mutating func append(_ item: ChatItem) {
     index(item, at: storage.count)
     storage.append(item)

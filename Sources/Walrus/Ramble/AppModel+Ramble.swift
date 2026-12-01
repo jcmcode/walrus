@@ -27,7 +27,8 @@ extension AppModel {
 
   /// Agents that can run tasks, with whatever models/efforts their sessions advertised.
   var rambleAgentOffers: [AgentOffer] {
-    config.agents.filter(\.enabled).map { subagentCoordinator.offer(for: $0) }
+    if let host = sessionHost, let offers = try? host.offers() { return offers }
+    return config.agents.filter(\.enabled).map { subagentCoordinator.offer(for: $0) }
   }
 
   /// The planner agent: the configured one when enabled, else the default agent.
@@ -180,22 +181,6 @@ extension AppModel {
     return true
   }
 
-  /// The planner is read-only: let it read the project (outside its own folder), refuse
-  /// anything else, including leaving plan mode.
-  func answerPlannerPermission(_ session: ThreadSession) {
-    guard let p = session.permission else { return }
-    let readOnly = ["read", "search"].contains(p.tool?.kind ?? "")
-    let pick =
-      readOnly
-      ? p.options.first { $0.kind == "allow_once" } ?? p.options.first { $0.kind.hasPrefix("allow") }
-      : p.options.first { $0.kind == "reject_once" } ?? p.options.first { $0.kind.hasPrefix("reject") }
-    if let pick {
-      session.respond(promptID: p.id, optionID: pick.id)
-    } else {
-      session.cancel()  // nothing safe to choose: stop the turn rather than leave it waiting
-    }
-  }
-
   /// Stop button: cancel the planner's turn, or abandon a planner still being prepared
   /// (the next submission starts a fresh one with every entry).
   func stopPlanner(_ id: UUID) {
@@ -218,10 +203,10 @@ extension AppModel {
     }
   }
 
-  func rambleTurnEnded(_ info: ThreadInfo, stopReason: String?) {
+  func rambleTurnEnded(_ info: ThreadInfo, stopReason: String?, reply: String? = nil) {
     guard let id = info.rambleID, ramble(id) != nil else { return }
     if info.isRamblePlanner == true {
-      applyPlannerReply(id, stopReason: stopReason)
+      applyPlannerReply(id, stopReason: stopReason, reply: reply)
     } else if let key = info.rambleTaskKey {
       // A turn that ended normally means the prompt went out; a cancel may have beaten it.
       if stopReason != "cancelled" { updateTask(key, in: id) { $0.dispatched = true } }
@@ -230,14 +215,14 @@ extension AppModel {
   }
 
   /// Fold the planner's latest reply into the board.
-  private func applyPlannerReply(_ id: UUID, stopReason: String?) {
+  private func applyPlannerReply(_ id: UUID, stopReason: String?, reply: String?) {
     guard let d = ramble(id), let s = plannerSession(for: d) else { return }
     guard stopReason != "cancelled" else {
       updateRamble(id) { $0.pendingRevision = false }  // the user stopped it on purpose
       reconcileRamble(id)
       return
     }
-    let reply = Self.lastReply(in: s.items)
+    let reply = reply ?? s.latestAssistantReply
     guard let proposal = RamblePlanner.parse(reply) else {
       rambleNotices[id] = "The planner replied without a plan. Ask it to “send the full plan”."
       return
@@ -264,13 +249,6 @@ extension AppModel {
     let first = d.tasks.compactMap(\.threadID).first { threadInfo(for: $0) != nil }
     deleteRamble(id)
     if wasOpen, let first { selection = first }
-  }
-
-  /// The assistant text after the last user message (a reply may be split by tool calls).
-  static func lastReply(in items: [ChatItem]) -> String {
-    let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
-    guard start < items.count else { return "" }
-    return items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
   }
 
   // MARK: - Tasks

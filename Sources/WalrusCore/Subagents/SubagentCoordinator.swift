@@ -39,6 +39,9 @@ public final class SubagentCoordinator {
 
   private enum WaitMode { case all, any }
 
+  private var activeCalls = 0
+  var hasActiveCalls: Bool { activeCalls > 0 }
+
   private var waiters: [UUID: Waiter] = [:]
   private let catalogURL: URL?
   private let catalogWrites = DispatchQueue(label: "walrus.agent-catalog")
@@ -354,6 +357,8 @@ public final class SubagentCoordinator {
   }
 
   private func dispatchTool(caller: SubagentCaller, tool: String, args: JSON) async -> JSON {
+    activeCalls += 1
+    defer { activeCalls -= 1 }
     do {
       let payload: JSON
       switch tool {

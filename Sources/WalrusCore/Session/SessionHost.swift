@@ -1,0 +1,350 @@
+import Foundation
+import Observation
+
+/// Each app instance has a private control socket. Only a planned update publishes its
+/// capability to the next GUI. Agent-facing MCP credentials never grant access to it.
+struct SessionHostEndpoint: Codable {
+  let id: UUID
+  let key: Data
+  // A separate HMAC identity exposes only the installer request, never session controls.
+  static let installer = UUID(uuidString: "48A73D93-D122-413F-A0E6-438993E54A91")!
+
+  init() {
+    id = UUID()
+    var rng = SystemRandomNumberGenerator()
+    key = Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &rng) })
+  }
+
+  var socket: String { "/tmp/walrus-session-\(id.uuidString).sock" }
+  func server() -> SubagentBridgeServer { SubagentBridgeServer(socketPath: socket, secretKey: key) }
+}
+
+struct SessionHostBootstrap: Codable {
+  let endpoint: SessionHostEndpoint
+  let stateURL: URL
+  let threadsDir: URL
+  let bridgePath: String?
+}
+
+@MainActor
+final class SessionHost: SubagentHost {
+  var config: WalrusConfig
+  let store: Store
+  let coordinator: SubagentCoordinator
+  let control: SubagentBridgeServer
+  var threads: [UUID: ThreadInfo]
+  var projects: [UUID: Project]
+  private var sessions: [UUID: ThreadSession] = [:]
+  private var waiting: CheckedContinuation<JSON, Never>?
+  private var dirty: Set<UUID> = [] {
+    didSet { if !dirty.isEmpty { wakeClient() } }
+  }
+  private var observed: Set<UUID> = []
+  /// A missing entry means the next delivery includes the whole transcript.
+  private var rowEdits: [UUID: IndexSet] = [:]
+  private var notices: [SessionNotice] = [] {
+    didSet { if !notices.isEmpty { wakeClient() } }
+  }
+  private var pending: SessionDelivery?
+  private var sequence = 0
+  private var ownerWatch: DispatchSourceProcess?
+  private var owner: pid_t
+  private var handingOff = false
+  private var installRequested = false
+  private(set) var finished = false
+
+  init(_ boot: SessionHostBootstrap, owner: pid_t) throws {
+    self.owner = owner
+    store = Store(stateURL: boot.stateURL, threadsDir: boot.threadsDir)
+    let index = store.load()
+    threads = Dictionary(index.threads.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    projects = Dictionary(index.projects.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    config = WalrusConfig.load()
+    let dir = boot.stateURL.deletingLastPathComponent()
+    let bridge = SubagentBridgeServer(socketPath: boot.bridgePath, keyFileURL: dir.appendingPathComponent("bridge.key"))
+    coordinator = SubagentCoordinator(bridge: bridge, catalogURL: dir.appendingPathComponent("agent-catalog.json"))
+    control = boot.endpoint.server()
+    control.register(threadID: boot.endpoint.id, depth: 0)
+    control.register(threadID: SessionHostEndpoint.installer, depth: 0)
+    control.handler = { [weak self] caller, method, params in
+      guard let self else { throw SubagentBridgeServer.BridgeError.closed }
+      if caller.threadID == SessionHostEndpoint.installer {
+        return try await self.requestInstall(method, pid: params["pid"]?.int)
+      }
+      return try await self.handle(method, params)
+    }
+    coordinator.host = self
+    try control.start()
+    watchOwner(owner)
+  }
+
+  func threadInfo(for id: UUID) -> ThreadInfo? { threads[id] }
+  func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
+  func childThreads(of parentID: UUID) -> [ThreadInfo] {
+    threads.values.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }
+  }
+
+  func createSubagentThread(parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
+    branch: String?, isWorktree: Bool, model: String?, mode: String?, settings: [String: String]?) -> ThreadInfo {
+    var child = ThreadInfo(projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
+      branch: branch, isWorktree: isWorktree, parentThreadID: parent.id,
+      subagentDepth: (parent.subagentDepth ?? 0) + 1, subagentRole: role)
+    child.model = model
+    child.mode = mode
+    child.settings = settings
+    threads[child.id] = child
+    return child
+  }
+
+  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
+    if let s = sessions[thread.id] { return s }
+    let spec = resolvedSpec(thread.agent)
+    let s = ThreadSession(thread: thread, spec: spec, cachedItems: store.loadTranscript(thread.id))
+    sessions[thread.id] = s
+    threads[thread.id] = thread
+    configure(s)
+    s.mcpServersProvider = { [weak self, weak s] in
+      guard let self, let s else { return [] }
+      return self.coordinator.mcpServers(for: s.thread)
+    }
+    s.onOptionsChange = { [weak self] in self?.coordinator.noteOptions(from: $0) }
+    s.onThreadChange = { [weak self] in self?.threads[$0.id] = $0 }
+    s.onRowEdits = { [weak self] edits in
+      guard let self else { return }
+      if let edits { rowEdits[thread.id]?.formUnion(edits) }
+      else { rowEdits[thread.id] = nil }
+      dirty.insert(thread.id)
+    }
+    s.onItemsChange = { [weak self] items in self?.store.saveTranscript(thread.id, items) }
+    s.onNeedsInput = { [weak self, weak s] info in
+      if info.isRamblePlanner == true { s?.answerPlannerPermission() }
+      else { self?.notices.append(.permission(info)) }
+    }
+    s.onTurnEnd = { [weak self, weak s] info, reason in
+      self?.coordinator.noteTurnFinished(info.id, stopReason: reason)
+      let reply = info.isRamblePlanner == true ? s?.latestAssistantReply : nil
+      self?.notices.append(.ended(info, reason, reply))
+    }
+    s.onError = { [weak self] info, error in
+      self?.coordinator.noteTurnError(info.id, message: error)
+      self?.notices.append(.error(info, error))
+    }
+    s.onCancel = { [weak self] in self?.coordinator.noteSessionCancelled(thread.id) }
+    dirty.insert(thread.id)
+    return s
+  }
+
+  private func resolvedSpec(_ id: String) -> AgentSpec {
+    if let spec = config.agent(id), spec.enabled { return spec }
+    return AgentSpec(id: id, name: id, command: [], enabled: false)
+  }
+
+  private func configure(_ s: ThreadSession) {
+    let t = s.thread
+    s.updateSpec(resolvedSpec(t.agent))
+    s.configurePermissions(config: config, projectPath: projects[t.projectID]?.path)
+  }
+
+  private func watch(_ s: ThreadSession) {
+    let id = s.thread.id
+    guard observed.insert(id).inserted else { return }
+    withObservationTracking {
+      _ = SessionPresentation(s)
+    } onChange: { [weak self] in
+      Task { @MainActor in
+        self?.observed.remove(id)
+        if self?.sessions[id] != nil { self?.dirty.insert(id) }
+      }
+    }
+  }
+
+  private func deliver(after ack: Int, restoring: Bool) throws -> JSON {
+    if let last = pending, ack < last.sequence {
+      if restoring { notices = last.notices + notices }
+      else { return try .packet(last) }
+    }
+    if restoring {
+      rowEdits.removeAll()
+      dirty.formUnion(sessions.keys)
+    }
+    let changes = dirty.compactMap { id -> SessionChange? in
+      guard let s = sessions[id] else { return nil }
+      let change = SessionChange(s, changedRows: rowEdits[id])
+      rowEdits[id] = []
+      watch(s)
+      return change
+    }.sorted { ($0.state.thread.subagentDepth ?? 0) < ($1.state.thread.subagentDepth ?? 0) }
+    dirty.removeAll()
+    sequence += 1
+    let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
+      installRequested: installRequested && !restoring ? true : nil)
+    installRequested = false
+    pending = batch
+    notices.removeAll()
+    return try .packet(batch)
+  }
+
+  private func requestInstall(_ method: String, pid: Int?) throws -> JSON {
+    guard method == "installer/update", pid == Int(owner), !handingOff, !finished else {
+      throw RPCError(code: RPCError.invalidParams, message: "No matching running Walrus installation")
+    }
+    installRequested = true
+    wakeClient()
+    return .null
+  }
+
+  private func handle(_ method: String, _ p: JSON) async throws -> JSON {
+    let ack = p["after"]?.int ?? 0
+    switch method {
+    case "host/attach":
+      guard p["version"]?.int == 1, let pid = p["pid"]?.int, pid > 1, pid <= Int(Int32.max) else {
+        throw RPCError(code: RPCError.invalidParams, message: "Incompatible session host")
+      }
+      guard handingOff || owner == pid_t(pid) else {
+        throw RPCError(code: RPCError.invalidParams, message: "Another Walrus window owns this host")
+      }
+      // A new GUI can fail to decode a newer host. Keep the update handoff live
+      // until it has successfully applied the snapshot and claimed ownership.
+      return try deliver(after: ack, restoring: true)
+    case "host/claim":
+      guard let pid = p["pid"]?.int, pid > 1, pid <= Int(Int32.max),
+        handingOff || owner == pid_t(pid) else {
+        throw RPCError(code: RPCError.invalidParams, message: "Session host ownership changed")
+      }
+      handingOff = false
+      watchOwner(pid_t(pid))
+      return .null
+    case "host/drain": return try deliver(after: ack, restoring: false)
+    case "host/wake":
+      if !dirty.isEmpty || !notices.isEmpty || installRequested || finished { return true }
+      // A reattached GUI supersedes an outstanding wait from the previous connection.
+      return await withCheckedContinuation { next in
+        waiting?.resume(returning: false)
+        waiting = next
+      }
+    case "host/config":
+      let previous = config
+      config = try p["config"].required(WalrusConfig.self)
+      let list = try p["projects"].required([Project].self)
+      projects = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+      for spec in config.agents where previous.agent(spec.id) != spec { coordinator.forgetOptions(agent: spec.id) }
+      for s in sessions.values { configure(s) }
+      if config.subagentsEnabled {
+        try coordinator.bridge.start()
+        coordinator.registerExistingThreads(Array(threads.values))
+      } else { coordinator.bridge.stop() }
+      return .string(coordinator.bridge.isRunning ? coordinator.bridge.socketPath : "")
+    case "host/action":
+      let info = try p["thread"].required(ThreadInfo.self)
+      let action = try p["action"].required(SessionAction.self)
+      let s = sessionForSubagent(threads[info.id] ?? info)
+      switch action {
+      case .connect, .send:
+        guard s.spec.enabled else {
+          throw RPCError(code: RPCError.invalidParams, message: "Enable this agent in Settings before starting a turn.")
+        }
+        if case .send(let text, let files) = action { s.send(text, attachments: files) }
+        else { s.connect() }
+      case .cancel: s.cancel()
+      case .respond(let id, let choice): s.respond(promptID: id, optionID: choice)
+      case .mode(let id): s.setMode(id)
+      case .model(let id): s.setModel(id)
+      case .setting(let id, let value): s.setSetting(id, value: value)
+      case .shutdown: s.shutdown()
+      case .editThread(let original, let edit):
+        // A GUI edit must preserve agent-assigned IDs and preferences changed since delivery.
+        let merged = try ThreadInfo.mergingChanges(from: original, to: edit, into: s.thread)
+        s.updateThread { $0 = merged }
+      }
+      dirty.insert(info.id)
+      return try deliver(after: ack, restoring: false)
+    case "host/cancelSpawns":
+      coordinator.noteSessionCancelled(try p["id"].required(UUID.self))
+      return .null
+    case "host/delete":
+      let id = try p["id"].required(UUID.self)
+      sessions.removeValue(forKey: id)?.terminateNow()
+      coordinator.noteThreadDeleted(id)
+      threads[id] = nil
+      rowEdits[id] = nil
+      dirty.remove(id)
+      notices.removeAll { $0.threadID == id }
+      store.deleteTranscript(id)
+      return .null
+    case "host/index":
+      for t in try p["threads"].required([ThreadInfo].self) where sessions[t.id] == nil { threads[t.id] = t }
+      return .null
+    case "host/tui":
+      let t = try p["thread"].required(ThreadInfo.self)
+      threads[t.id] = sessions[t.id]?.thread ?? t
+      return .string(coordinator.tuiLaunchCommand(baseCommand: p["command"]?.string ?? "",
+        spec: resolvedSpec(t.agent), thread: t))
+    case "host/offers":
+      return try .packet(config.agents.filter(\.enabled).map { coordinator.offer(for: $0) })
+    case "host/handoff":
+      // Let the newly installed helper take over at an idle update. Preserve opaque
+      // sessions whose adapter cannot reload history and any unfinished bridge call.
+      if dirty.isEmpty, notices.isEmpty, pending?.sequence == ack || pending == nil,
+        !coordinator.hasActiveCalls, sessions.values.allSatisfy(\.canRestartForUpdate) {
+        shutdown()
+        return false
+      }
+      handingOff = true
+      ownerWatch?.cancel()
+      wakeClient()
+      store.flush()
+      return true
+    case "host/quit":
+      shutdown()
+      return try .packet(sessions.values.map(\.thread))
+    default: throw RPCError(code: RPCError.methodNotFound, message: "Unknown session host method")
+    }
+  }
+
+  private func wakeClient() {
+    waiting?.resume(returning: true)
+    waiting = nil
+  }
+
+  private func watchOwner(_ pid: pid_t) {
+    ownerWatch?.cancel()
+    owner = pid
+    let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+    source.setEventHandler { [weak self] in
+      guard let self, !handingOff, owner == pid else { return }
+      shutdown()
+    }
+    ownerWatch = source
+    source.resume()
+    if kill(pid, 0) == -1 && errno == ESRCH { shutdown() }
+  }
+
+  private func shutdown() {
+    guard !finished else { return }
+    ownerWatch?.cancel()
+    wakeClient()
+    coordinator.bridge.stop()
+    for s in sessions.values { s.terminateNow() }
+    store.flush()
+    coordinator.flushCatalog()
+    finished = true
+  }
+}
+
+private extension Optional where Wrapped == JSON {
+  func required<T: Decodable>(_ type: T.Type) throws -> T {
+    try (self ?? .null).unpack(type)
+  }
+}
+
+extension ThreadInfo {
+  static func mergingChanges(from old: Self, to new: Self, into current: Self) throws -> Self {
+    func fields(_ info: Self) throws -> [String: JSON] {
+      try JSONDecoder().decode([String: JSON].self, from: JSONEncoder().encode(info))
+    }
+    let before = try fields(old), after = try fields(new)
+    var result = try fields(current)
+    for key in Set(before.keys).union(after.keys) where before[key] != after[key] { result[key] = after[key] }
+    return try JSONDecoder().decode(Self.self, from: JSONEncoder().encode(result))
+  }
+}
