@@ -54,8 +54,18 @@ struct ThreadView: View {
     .background(Theme.bg)
     .onAppear {
       if terminalOpen { terminalMounted = true }
-      // Connect so the pickers populate; idle sessions are reaped by AppModel.
-      if Snapshots.requested == nil && !thread.archived && unavailable == nil && !session.handedOff { session.connect() }
+    }
+    .task(id: thread.id) {
+      // Connect so the pickers populate (idle sessions are reaped by AppModel). A brief
+      // settle avoids spawning agent processes for threads the user only clicks past.
+      guard Snapshots.requested == nil, !thread.archived, unavailable == nil, !session.handedOff,
+        !session.isConnected
+      else { return }
+      try? await Task.sleep(for: .milliseconds(120))
+      guard !Task.isCancelled, !session.thread.archived,
+        model.unavailableAgentMessage(for: session.thread) == nil, !session.handedOff
+      else { return }
+      session.connect()
     }
     .onChange(of: thread.archived) { _, isArchived in
       if Snapshots.requested == nil && !isArchived && unavailable == nil && !session.handedOff { session.connect() }

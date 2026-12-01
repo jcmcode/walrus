@@ -307,27 +307,12 @@ struct SidebarView: View {
 
       if showArchived {
         ForEach(archived) { thread in
-          HStack(spacing: 7) {
-            AgentLogo(agent: thread.agent, size: 10)
-              .opacity(0.6)
-              .frame(width: 12)
-            Text(thread.title)
-              .font(Theme.ui(11.5))
-              .foregroundStyle(Theme.textMuted)
-              .lineLimit(1)
-            Spacer(minLength: 4)
-            Button("Restore") { model.unarchiveThread(thread) }
-              .font(Theme.ui(10.5, .medium))
-              .foregroundStyle(Theme.accent)
-              .buttonStyle(.plain)
-          }
-          .padding(.horizontal, 8).padding(.vertical, 4)
-          .background(
-            model.selection == thread.id ? Theme.selected.opacity(0.7) : .clear,
-            in: RoundedRectangle(cornerRadius: Theme.radius)
+          ArchivedThreadRow(
+            thread: thread,
+            selected: model.selection == thread.id,
+            select: { model.selection = thread.id },
+            restore: { model.unarchiveThread(thread) }
           )
-          .contentShape(Rectangle())
-          .onTapGesture { model.selection = thread.id }
           .contextMenu {
             Button("Restore Thread") { model.unarchiveThread(thread) }
             Button("Delete Thread…", role: .destructive) { pendingDelete = thread }
@@ -463,6 +448,147 @@ struct ProjectHeader: View {
   }
 }
 
+/// Shared interactive chrome for sidebar session rows (threads, archived threads, scratch
+/// terminals/notes): clearly visible hover elevation + outline, immediate press-down feedback,
+/// and a brief click-confirmation accent pulse so even fast trackpad taps feel unmistakable.
+struct SidebarRowButtonStyle: ButtonStyle {
+  let selected: Bool
+  let hovered: Bool
+  var clickPulse: Bool = false
+  var indicatorHeight: CGFloat = 18
+  var onPressChanged: ((Bool) -> Void)? = nil
+
+  func makeBody(configuration: Configuration) -> some View {
+    let pressed = configuration.isPressed
+    let active = pressed || clickPulse
+    let shape = RoundedRectangle(cornerRadius: Theme.radius)
+    configuration.label
+      .background {
+        ZStack {
+          shape.fill(baseFill(active: active))
+          if let tint = accentWash(active: active) {
+            shape.fill(tint)
+          }
+        }
+      }
+      .overlay {
+        shape.strokeBorder(borderColor(active: active), lineWidth: 1)
+      }
+      .overlay(alignment: .leading) {
+        RoundedRectangle(cornerRadius: Theme.corner(1.5))
+          .fill(indicatorColor(active: active))
+          .frame(width: selected || active ? 3 : 2, height: indicatorBarHeight(active: active))
+          .padding(.leading, 1)
+          .opacity(selected || hovered || active ? 1 : 0)
+          .themeGlow(Theme.accent, radius: selected || active ? 4 : 0)
+      }
+      .contentShape(shape)
+      .scaleEffect(pressed ? 0.985 : 1.0)
+      .animation(.easeOut(duration: 0.05), value: pressed)
+      .animation(.easeOut(duration: 0.09), value: hovered)
+      .animation(.easeOut(duration: 0.14), value: clickPulse)
+      .animation(.easeOut(duration: 0.1), value: selected)
+      .onChange(of: pressed) { _, isPressed in
+        onPressChanged?(isPressed)
+      }
+  }
+
+  private func baseFill(active: Bool) -> Color {
+    if active || selected { return Theme.selected }
+    if hovered { return Theme.raised }
+    return .clear
+  }
+
+  private func accentWash(active: Bool) -> Color? {
+    if active { return Theme.accent.opacity(Theme.isLight ? 0.20 : 0.24) }
+    if selected {
+      return Theme.accent.opacity(hovered ? (Theme.isLight ? 0.12 : 0.15) : (Theme.isLight ? 0.08 : 0.11))
+    }
+    if hovered { return Theme.text.opacity(Theme.isLight ? 0.045 : 0.055) }
+    return nil
+  }
+
+  private func borderColor(active: Bool) -> Color {
+    if active { return Theme.accent.opacity(0.75) }
+    if selected { return Theme.accent.opacity(hovered ? 0.50 : 0.34) }
+    if hovered { return Theme.borderStrong.opacity(0.9) }
+    return .clear
+  }
+
+  private func indicatorColor(active: Bool) -> Color {
+    if active || selected { return Theme.accent }
+    if hovered { return Theme.accent.opacity(0.5) }
+    return .clear
+  }
+
+  private func indicatorBarHeight(active: Bool) -> CGFloat {
+    if active || selected { return indicatorHeight }
+    if hovered { return indicatorHeight * 0.65 }
+    return 6
+  }
+}
+
+private struct ArchivedThreadRow: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+  let selected: Bool
+  let select: () -> Void
+  let restore: () -> Void
+  @State private var hover = false
+  @State private var pressed = false
+  @State private var clickPulse = false
+  @State private var pulseTask: Task<Void, Never>?
+
+  var body: some View {
+    let emphasized = selected || hover || pressed || clickPulse
+    Button(action: handleClick) {
+      HStack(spacing: 7) {
+        AgentLogo(agent: thread.agent, size: 10)
+          .opacity(emphasized ? 0.85 : 0.6)
+          .frame(width: 12)
+        Text(thread.title)
+          .font(Theme.ui(11.5, selected ? .medium : .regular))
+          .foregroundStyle(emphasized ? Theme.text : Theme.textMuted)
+          .lineLimit(1)
+        Spacer(minLength: 48)
+      }
+      .padding(.horizontal, 8).padding(.vertical, 4)
+    }
+    .buttonStyle(
+      SidebarRowButtonStyle(
+        selected: selected, hovered: hover, clickPulse: clickPulse, indicatorHeight: 14,
+        onPressChanged: { isPressed in
+          pressed = isPressed
+          if isPressed { model.preloadSession(for: thread) }
+        }
+      )
+    )
+    .overlay(alignment: .trailing) {
+      Button("Restore", action: restore)
+        .font(Theme.ui(10.5, .medium))
+        .foregroundStyle(Theme.accent)
+        .buttonStyle(.plain)
+        .padding(.trailing, 8)
+    }
+    .onHover { inside in
+      hover = inside
+      if inside { model.preloadSession(for: thread) }
+    }
+    .onDisappear { pulseTask?.cancel() }
+  }
+
+  private func handleClick() {
+    pulseTask?.cancel()
+    clickPulse = true
+    pulseTask = Task {
+      try? await Task.sleep(for: .milliseconds(160))
+      guard !Task.isCancelled else { return }
+      clickPulse = false
+    }
+    select()
+  }
+}
+
 struct ThreadRow: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -475,11 +601,71 @@ struct ThreadRow: View {
   var beginRename: () -> Void = {}
   @FocusState private var fieldFocused: Bool
   @State private var hover = false
+  @State private var pressed = false
+  @State private var clickPulse = false
+  @State private var lastClickAt: Date?
+  @State private var pulseTask: Task<Void, Never>?
 
   var body: some View {
-    let status = model.status(of: thread)
     let compact = Theme.compact
-    HStack(spacing: 8) {
+    let indicatorHeight: CGFloat = compact ? 16 : 22
+    if isRenaming {
+      let shape = RoundedRectangle(cornerRadius: Theme.radius)
+      rowContent(compact: compact)
+        .background {
+          ZStack {
+            shape.fill(Theme.selected)
+            shape.fill(Theme.accent.opacity(Theme.isLight ? 0.08 : 0.11))
+          }
+        }
+        .overlay {
+          shape.strokeBorder(Theme.accent.opacity(0.34), lineWidth: 1)
+        }
+        .overlay(alignment: .leading) {
+          RoundedRectangle(cornerRadius: Theme.corner(1.5))
+            .fill(Theme.accent)
+            .frame(width: 3, height: indicatorHeight)
+            .padding(.leading, 1)
+            .themeGlow(Theme.accent, radius: 4)
+        }
+    } else {
+      // Single-click selects immediately with zero double-click timeout; a second click
+      // within NSEvent.doubleClickInterval on the already-selected row enters rename mode.
+      Button(action: handleClick) {
+        rowContent(compact: compact)
+          .overlay {
+            VStack(spacing: 0) {
+              ThreadDropZone(target: thread, after: false)
+              ThreadDropZone(target: thread, after: true)
+            }
+            .accessibilityHidden(true)
+          }
+      }
+      .buttonStyle(
+        SidebarRowButtonStyle(
+          selected: selected, hovered: hover, clickPulse: clickPulse, indicatorHeight: indicatorHeight,
+          onPressChanged: { isPressed in
+            pressed = isPressed
+            if isPressed { model.preloadSession(for: thread) }
+          }
+        )
+      )
+      .onHover { inside in
+        hover = inside
+        if inside { model.preloadSession(for: thread) }
+      }
+      .onChange(of: selected) { _, isSelected in
+        if !isSelected { lastClickAt = nil }
+      }
+      .onDisappear { pulseTask?.cancel() }
+      .sessionDragSource(thread, enabled: true)
+    }
+  }
+
+  private func rowContent(compact: Bool) -> some View {
+    let status = model.status(of: thread)
+    let emphasized = selected || hover || pressed || clickPulse
+    return HStack(spacing: 8) {
       StatusDot(status: status)
       VStack(alignment: .leading, spacing: compact ? 1 : 2) {
         if isRenaming {
@@ -503,31 +689,31 @@ struct ThreadRow: View {
         } else {
           HStack(spacing: 4) {
             Text(thread.title)
-              .font(Theme.ui(12, selected ? .medium : .regular))
-              .foregroundStyle(selected ? Theme.text : Theme.textDim)
+              .font(Theme.ui(12, selected ? .semibold : .regular))
+              .foregroundStyle(emphasized ? Theme.text : Theme.textDim)
               .lineLimit(1)
             Spacer(minLength: 4)
             Text(thread.updated, format: .relative(presentation: .named, unitsStyle: .narrow))
               .font(Theme.mono(9.5))
-              .foregroundStyle(Theme.textFaint)
+              .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
           }
         }
         HStack(spacing: 4) {
           AgentLogo(agent: thread.agent, size: 9)
           Text(model.config.agent(thread.agent)?.name ?? thread.agent)
             .font(Theme.ui(10.5))
-            .foregroundStyle(Theme.textMuted)
+            .foregroundStyle(emphasized ? Theme.textDim : Theme.textMuted)
           if let ref = thread.linkedItem {
             GitHubRefChip(ref: ref)
           }
           if let b = thread.branch {
-            Text("·").foregroundStyle(Theme.textFaint)
+            Text("·").foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
             Image(systemName: "arrow.triangle.branch")
               .font(.system(size: 8.5))
-              .foregroundStyle(Theme.textFaint)
+              .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
             Text(b)
               .font(Theme.mono(10))
-              .foregroundStyle(Theme.textMuted)
+              .foregroundStyle(emphasized ? Theme.textDim : Theme.textMuted)
               .lineLimit(1)
           }
         }
@@ -535,31 +721,28 @@ struct ThreadRow: View {
     }
     .padding(.leading, 8).padding(.trailing, 8)
     .padding(.vertical, compact ? 3 : 5)
-    .background(
-      selected ? Theme.selected : (hover ? Theme.raised.opacity(0.6) : .clear),
-      in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
-    )
-    .overlay(alignment: .leading) {
-      if selected {
-        Rectangle()
-          .fill(Theme.accent)
-          .frame(width: 2, height: compact ? 14 : 18)
-      }
+  }
+
+  private func handleClick() {
+    let now = Date()
+    if let last = lastClickAt, now.timeIntervalSince(last) <= NSEvent.doubleClickInterval {
+      lastClickAt = nil
+      beginRename()
+      return
     }
-    .overlay {
-      if !isRenaming {
-        VStack(spacing: 0) {
-          ThreadDropZone(target: thread, after: false)
-          ThreadDropZone(target: thread, after: true)
-        }
-        .accessibilityHidden(true)
-      }
+    lastClickAt = now
+    triggerClickPulse()
+    select()
+  }
+
+  private func triggerClickPulse() {
+    pulseTask?.cancel()
+    clickPulse = true
+    pulseTask = Task {
+      try? await Task.sleep(for: .milliseconds(160))
+      guard !Task.isCancelled else { return }
+      clickPulse = false
     }
-    .contentShape(Rectangle())
-    .onHover { hover = $0 }
-    .onTapGesture(count: 2, perform: beginRename)
-    .onTapGesture(perform: select)
-    .sessionDragSource(thread, enabled: !isRenaming)
   }
 }
 

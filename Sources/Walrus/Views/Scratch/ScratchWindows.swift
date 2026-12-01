@@ -757,6 +757,9 @@ private struct ScratchRow: View {
   let entry: ScratchEntry
   let selected: Bool
   @State private var hover = false
+  @State private var pressed = false
+  @State private var clickPulse = false
+  @State private var pulseTask: Task<Void, Never>?
 
   private var title: String {
     let t = ScratchStore.shared.title(entry.id)
@@ -778,40 +781,45 @@ private struct ScratchRow: View {
   }
 
   var body: some View {
-    HStack(spacing: 7) {
-      Image(systemName: symbol)
-        .font(.system(size: 10))
-        .foregroundStyle(selected ? Theme.accent : Theme.textMuted)
-        .frame(width: 14)
-      Text(title)
-        .font(Theme.ui(12, selected ? .medium : .regular))
-        .foregroundStyle(selected ? Theme.text : Theme.textDim)
-        .lineLimit(1).truncationMode(.middle)
-      Spacer(minLength: 4)
+    let emphasized = selected || hover || pressed || clickPulse
+    Button(action: handleClick) {
+      HStack(spacing: 7) {
+        Image(systemName: symbol)
+          .font(.system(size: 10))
+          .foregroundStyle(selected || pressed || clickPulse ? Theme.accent : (hover ? Theme.textDim : Theme.textMuted))
+          .frame(width: 14)
+        Text(title)
+          .font(Theme.ui(12, selected ? .semibold : .regular))
+          .foregroundStyle(emphasized ? Theme.text : Theme.textDim)
+          .lineLimit(1).truncationMode(.middle)
+        Spacer(minLength: hover || entry.windowed ? 20 : 4)
+      }
+      .padding(.horizontal, 8)
+      .frame(height: 24)
+    }
+    .buttonStyle(
+      SidebarRowButtonStyle(
+        selected: selected, hovered: hover, clickPulse: clickPulse, indicatorHeight: 14,
+        onPressChanged: { pressed = $0 }
+      )
+    )
+    .overlay(alignment: .trailing) {
       if hover {
         Button { model.closeScratch(entry.id) } label: {
-          Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.textMuted)
+          Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.textDim)
             .frame(width: 16, height: 16).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.trailing, 6)
         .help(entry.item.isTerminal ? "Close terminal" : "Close")
       } else if entry.windowed {
         Image(systemName: "macwindow").font(.system(size: 9.5)).foregroundStyle(Theme.textFaint)
+          .padding(.trailing, 8)
           .help("In its own window")
       }
     }
-    .padding(.horizontal, 8)
-    .frame(height: 24)
-    .background(
-      selected ? Theme.selected : (hover ? Theme.raised.opacity(0.6) : .clear),
-      in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
-    )
-    .overlay(alignment: .leading) {
-      if selected { Rectangle().fill(Theme.accent).frame(width: 2, height: 14) }
-    }
-    .contentShape(Rectangle())
     .onHover { hover = $0 }
-    .onTapGesture { model.showScratch(entry.id) }
+    .onDisappear { pulseTask?.cancel() }
     .modifier(RowDrag(entry: entry, title: title))
     .contextMenu {
       if entry.windowed {
@@ -833,6 +841,17 @@ private struct ScratchRow: View {
       Divider()
       Button(entry.item.isTerminal ? "Close Terminal" : "Close") { model.closeScratch(entry.id) }
     }
+  }
+
+  private func handleClick() {
+    pulseTask?.cancel()
+    clickPulse = true
+    pulseTask = Task {
+      try? await Task.sleep(for: .milliseconds(160))
+      guard !Task.isCancelled else { return }
+      clickPulse = false
+    }
+    model.showScratch(entry.id)
   }
 }
 

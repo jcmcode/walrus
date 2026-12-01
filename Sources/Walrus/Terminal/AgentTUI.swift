@@ -15,10 +15,17 @@ final class AgentTUIState {
   /// Threads leaving Terminal UI: the TUI is being stopped before the chat reloads. They already
   /// show the chat (composer disabled) so the switch feels instant.
   fileprivate(set) var returning: Set<UUID> = []
+  /// Restored TUI threads whose tmux session has already been checked this run, so switching
+  /// back to them mounts the terminal on the first frame without a blank flash.
+  fileprivate(set) var reconciled: Set<UUID> = []
   /// When each thread's TUI was started during this app run.
   @ObservationIgnored fileprivate var started: [UUID: Date] = [:]
   /// First message for a thread started directly in Terminal UI, passed to the TUI on launch.
   @ObservationIgnored fileprivate var initialPrompt: [UUID: String] = [:]
+
+  func isReconciled(_ id: UUID) -> Bool {
+    started[id] != nil || reconciled.contains(id)
+  }
 }
 
 @MainActor
@@ -108,6 +115,7 @@ enum OpenInTerminal {
     guard session.handedOff, state.returning.insert(id).inserted else { return }
     let name = sessionName(session.thread)
     let startedAt = state.started.removeValue(forKey: id)
+    state.reconciled.remove(id)
     state.initialPrompt[id] = nil
     if let s = TerminalCache.shared.states[name] { TerminalPane.resignFocus(s) }
     TerminalCache.shared.remove(name)
@@ -178,17 +186,26 @@ enum OpenInTerminal {
   @MainActor
   static func reconcile(session: ThreadSession, model: AppModel) async {
     let t = session.thread
-    guard session.handedOff, AgentTUIState.shared.started[t.id] == nil, Tmux.available else { return }
+    let state = AgentTUIState.shared
+    guard !state.isReconciled(t.id) else { return }
+    guard session.handedOff, Tmux.available else {
+      state.reconciled.insert(t.id)
+      return
+    }
     let name = sessionName(t)
     let alive = await Task.detached { () -> Bool in
       guard Tmux.hasSession(name) else { return false }
       if Tmux.isDead(name) { Tmux.kill(name); return false }
       return true
     }.value
-    guard !alive, session.handedOff, AgentTUIState.shared.started[t.id] == nil else { return }
+    guard session.handedOff, state.started[t.id] == nil else {
+      state.reconciled.insert(t.id)
+      return
+    }
+    state.reconciled.insert(t.id)
     // The view only mounts the terminal after this returns, so a cleared session simply starts
     // fresh; one without a conversation id goes back to chat instead.
-    if t.acpSessionID == nil { resumeHere(session: session, model: model) }
+    if !alive, t.acpSessionID == nil { resumeHere(session: session, model: model) }
   }
 
   private static func isClaude(_ spec: AgentSpec) -> Bool {
@@ -249,8 +266,6 @@ struct AgentTUIView: View {
   let session: ThreadSession
   /// Snapshot override: render the chrome without a live terminal.
   var preview = false
-  /// The terminal mounts only after `reconcile` has cleared a dead TUI from a previous run.
-  @State private var reconciled = false
 
   private var cache: TerminalCache { .shared }
 
@@ -258,6 +273,7 @@ struct AgentTUIView: View {
     let t = session.thread
     let name = OpenInTerminal.sessionName(t)
     let ended = cache.ended.contains(name)
+    let reconciled = AgentTUIState.shared.isReconciled(t.id)
     VStack(spacing: 0) {
       HStack(spacing: 7) {
         AgentLogo(agent: session.spec.id, size: 12)
@@ -309,7 +325,6 @@ struct AgentTUIView: View {
     }
     .task(id: t.id) {
       if !preview { await OpenInTerminal.reconcile(session: session, model: model) }
-      reconciled = true
     }
   }
 }

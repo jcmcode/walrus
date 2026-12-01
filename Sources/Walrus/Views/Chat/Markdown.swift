@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WalrusCore
 
 // MARK: - Parser
 
@@ -55,6 +56,19 @@ enum MarkdownParser {
     guard let messageID, let document = cache.object(forKey: "\(themeKey)/message/\(messageID)" as NSString),
       document.text == text else { return nil }
     return document.blocks
+  }
+
+  /// Pre-parse the most recent assistant messages off the main thread so switching to a
+  /// thread renders cached markdown synchronously on the first frame.
+  static func prewarm(_ items: [ChatItem], limit: Int = 6) {
+    var warmed = 0
+    for item in items.reversed() where item.kind == .assistant && !item.text.isEmpty {
+      if cachedBlocks(item.text, messageID: item.id) == nil {
+        _ = blocks(item.text, messageID: item.id)
+      }
+      warmed += 1
+      if warmed >= limit { break }
+    }
   }
 
   /// One version per message, including the highlighted code. On append, restart

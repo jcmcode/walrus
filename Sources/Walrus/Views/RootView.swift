@@ -111,7 +111,7 @@ struct RootView: View {
         WorkspaceView(root: root)
         if model.showDiff, let thread = model.selectedThread {
           InspectorPanel(cwd: thread.cwd, threadID: thread.id)
-            .id(thread.id)
+            .id(thread.cwd)
             .frame(minWidth: model.inspectorWide ? 680 : 340, idealWidth: model.inspectorWide ? 760 : 470)
         }
       }

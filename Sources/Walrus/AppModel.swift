@@ -215,6 +215,8 @@ final class AppModel {
   /// Projects fetched live this session (cached feeds have `fetchedAt` but may be stale).
   @ObservationIgnored private var githubFetchedLive: Set<UUID> = []
   @ObservationIgnored private var sessions: [UUID: ThreadSession] = [:]
+  @ObservationIgnored private var loadingSessions: [UUID: Task<ThreadSession?, Never>] = [:]
+  @ObservationIgnored private var prewarmTask: Task<Void, Never>?
 
   // A sidebar row (or pane awaiting its session) observes only its own entry.
   private subscript(session id: UUID) -> ThreadSession? {
@@ -245,6 +247,7 @@ final class AppModel {
     if Snapshots.requested == nil {
       syncSubagentBridge()
       prewarmAdapters()
+      prewarmActiveProject()
     }
     activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.refreshActivity() }
@@ -402,6 +405,7 @@ final class AppModel {
     spaces.activate(id, fallback: mostRecentThread(in: project)?.id)
     if let a = workspace.active { focusComposer(a) }
     persist()
+    prewarmActiveProject()
   }
 
   /// ⌃1–9: the Nth project.
@@ -608,14 +612,64 @@ final class AppModel {
   }
 
   /// Open the cache before publishing the session so a prompt or replay cannot
-  /// overwrite saved history while it is still loading.
-  func loadSession(for thread: ThreadInfo) async -> ThreadSession? {
+  /// overwrite saved history while it is still loading. Concurrent callers share
+  /// the same in-flight disk read.
+  func loadSession(for thread: ThreadInfo, priority: TaskPriority = .userInitiated) async -> ThreadSession? {
     if let s = sessions[thread.id] { return s }
-    let cached = await Task.detached(priority: .userInitiated) { [store] in
-      store.loadTranscript(thread.id)
-    }.value
-    guard !Task.isCancelled, let current = threads.first(where: { $0.id == thread.id }) else { return nil }
-    return session(for: current, cachedItems: cached)
+    if let task = loadingSessions[thread.id] { return await task.value }
+    let id = thread.id
+    let store = self.store
+    let task = Task<ThreadSession?, Never> { [weak self] in
+      let cached = await Task.detached(priority: priority) {
+        store.loadTranscript(id)
+      }.value
+      guard let self else { return nil }
+      self.loadingSessions[id] = nil
+      guard let current = self.threads.first(where: { $0.id == id }) else { return nil }
+      return self.session(for: current, cachedItems: cached)
+    }
+    loadingSessions[id] = task
+    return await task.value
+  }
+
+  /// Warm a thread's cached transcript and recent markdown blocks off the main thread
+  /// (without connecting its agent) so clicking it renders on the first frame.
+  func preloadSession(for thread: ThreadInfo) {
+    guard Snapshots.requested == nil else { return }
+    if let existing = sessions[thread.id] {
+      let items = existing.items
+      guard !items.isEmpty else { return }
+      Task.detached(priority: .utility) { MarkdownParser.prewarm(items) }
+      return
+    }
+    guard loadingSessions[thread.id] == nil else { return }
+    Task { [weak self] in
+      guard let self, let s = await self.loadSession(for: thread, priority: .utility) else { return }
+      let items = s.items
+      guard !items.isEmpty else { return }
+      Task.detached(priority: .utility) { MarkdownParser.prewarm(items) }
+    }
+  }
+
+  /// Background warm-up of the active project's sidebar threads so switching feels instant.
+  private func prewarmActiveProject() {
+    guard Snapshots.requested == nil else { return }
+    prewarmTask?.cancel()
+    guard let project = activeProject else { return }
+    let candidates = Array(threads(in: project).prefix(12))
+    guard !candidates.isEmpty else { return }
+    prewarmTask = Task { [weak self] in
+      for thread in candidates {
+        guard let self, !Task.isCancelled else { return }
+        if self.sessions[thread.id] == nil {
+          if let s = await self.loadSession(for: thread, priority: .utility), !s.items.isEmpty {
+            let items = s.items
+            await Task.detached(priority: .utility) { MarkdownParser.prewarm(items, limit: 4) }.value
+          }
+        }
+        await Task.yield()
+      }
+    }
   }
 
   /// Synchronous variant (reads the cached transcript on the calling thread).
@@ -635,6 +689,7 @@ final class AppModel {
       return self.subagentCoordinator.mcpServers(for: current)
     }
     s.autoApproveWalrusTools = true
+    s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     if thread.isSubagent {
       s.preferAutoMode = true
       s.autoApprovePermissions = config.subagentAutoApprove && !Self.isRestrictiveMode(thread.mode)
@@ -736,6 +791,7 @@ final class AppModel {
     for child in childThreads(of: thread.id) {
       deleteThread(child, persistNow: false, removeWorktree: removeWorktree)
     }
+    loadingSessions.removeValue(forKey: thread.id)?.cancel()
     sessions[thread.id]?.shutdown()
     self[session: thread.id] = nil
     activity[thread.id] = nil
@@ -1064,7 +1120,8 @@ extension AppModel: SubagentHost {
 
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, model: String?, mode: String?
+    branch: String?, isWorktree: Bool, model: String?, mode: String?,
+    settings: [String: String]?
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
@@ -1073,6 +1130,7 @@ extension AppModel: SubagentHost {
       subagentRole: role)
     t.model = model
     t.mode = mode
+    t.settings = settings
     threads.append(t)
     persist()
     return t
