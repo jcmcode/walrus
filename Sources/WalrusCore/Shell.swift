@@ -8,6 +8,12 @@ public enum Shell {
     public var stdout: String
     public var stderr: String
     public var ok: Bool { status == 0 }
+
+    package init(status: Int32, stdout: String, stderr: String) {
+      self.status = status
+      self.stdout = stdout
+      self.stderr = stderr
+    }
   }
 
   /// Environment for child processes: the app's env with the login shell's PATH.

@@ -1,5 +1,5 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 // Session option metadata (category / description / toggles)
 

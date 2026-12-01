@@ -21,11 +21,13 @@ public final class UsageHub {
     // Normalize so live labels match the /usage probe's ("7d fable", not "7d_fable").
     var gauge = raw
     gauge.label = UsageMerge.normalizeLabel(raw.label)
+    guard (0...100).contains(gauge.percent) else { return }
+    if let previous = observed[agent]?[gauge.label], previous > now { return }
     var snap = live[agent] ?? UsageSnapshot(agent: agent, gauges: [])
     snap.gauges.removeAll { $0.label == gauge.label }
     snap.gauges.append(gauge)
     snap.gauges = UsageMerge.sorted(snap.gauges)
-    snap.updated = now
+    snap.updated = max(snap.updated ?? now, now)
     live[agent] = snap
     observed[agent, default: [:]][gauge.label] = now
   }

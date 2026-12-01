@@ -143,7 +143,7 @@ public enum GitHubLabelColor {
     return rgb(h: h, s: s, l: max(0, l - (p - threshold)))
   }
 
-  static func hsl(_ c: RGB) -> (h: Double, s: Double, l: Double) {
+  package static func hsl(_ c: RGB) -> (h: Double, s: Double, l: Double) {
     let mx = max(c.r, c.g, c.b)
     let mn = min(c.r, c.g, c.b)
     let l = (mx + mn) / 2
@@ -162,7 +162,7 @@ public enum GitHubLabelColor {
     return (h, s, l)
   }
 
-  static func rgb(h: Double, s: Double, l: Double) -> RGB {
+  package static func rgb(h: Double, s: Double, l: Double) -> RGB {
     guard s > 0 else { return RGB(r: l, g: l, b: l) }
     func hue(_ p: Double, _ q: Double, _ t0: Double) -> Double {
       var t = t0

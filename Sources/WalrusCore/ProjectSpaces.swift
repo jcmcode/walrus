@@ -88,20 +88,22 @@ public struct ProjectSpaces: Equatable, Sendable {
   /// holds live threads of its own project; empty projects open their most recent thread.
   /// `extra` lists other panes (terminals, notes) each project may keep, by project id.
   public static func restore(from state: AppState, extra: [UUID: Set<UUID>] = [:]) -> ProjectSpaces {
-    let eligible = state.threads.filter { !$0.archived && !$0.isSubagent }
-    let projectOf = Dictionary(eligible.map { ($0.id, $0.projectID) }, uniquingKeysWith: { a, _ in a })
     let projectIDs = state.projects.map(\.id)
+    let knownProjects = Set(projectIDs)
+    let eligible = state.threads.filter { !$0.archived && !$0.isSubagent && knownProjects.contains($0.projectID) }
+    let byProject = Dictionary(grouping: eligible, by: \.projectID)
     var saved: [UUID: WorkspaceLayout] = [:]
     var active = state.activeProject
     if let spaces = state.workspaces {
       for (key, layout) in spaces { if let id = UUID(uuidString: key) { saved[id] = layout } }
     } else if let legacy = state.workspace {
+      let projectOf = Dictionary(eligible.map { ($0.id, $0.projectID) }, uniquingKeysWith: { a, _ in a })
       for pid in projectIDs { saved[pid] = legacy.filtered { projectOf[$0] == pid } }
       if active == nil, let a = legacy.active { active = projectOf[a] }
     }
     var spaces = ProjectSpaces()
     for pid in projectIDs {
-      let mine = eligible.filter { $0.projectID == pid }
+      let mine = byProject[pid] ?? []
       var layout = saved[pid] ?? WorkspaceLayout()
       layout.restore(available: Set(mine.map(\.id)).union(extra[pid] ?? []), fallback: mine.max { $0.updated < $1.updated }?.id)
       if layout.root != nil { spaces.layouts[pid] = layout }

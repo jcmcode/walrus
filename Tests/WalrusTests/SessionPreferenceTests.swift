@@ -1,5 +1,5 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 /// Matching requested models / effort levels to what agents advertise, and
 /// re-applying the chosen ones on reconnect.

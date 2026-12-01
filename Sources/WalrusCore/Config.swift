@@ -84,6 +84,12 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var chatFontSize: Double
   /// Seconds between usage refreshes.
   public var usageRefresh: Double
+  package var usageRefreshDisplaySeconds: String {
+    if let wholeSeconds = Int(exactly: usageRefresh.rounded(.towardZero)) {
+      return String(wholeSeconds)
+    }
+    return String(usageRefresh)
+  }
   /// Appearance: accent color (hex), "dark" | "system" mode, monospace font family
   /// (empty → the font-family from the user's Ghostty config if present, else SF Mono), UI density.
   public var accentHex: String

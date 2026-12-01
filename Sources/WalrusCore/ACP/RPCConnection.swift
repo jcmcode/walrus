@@ -209,7 +209,7 @@ public final class RPCConnection: @unchecked Sendable {
 
   /// Our request ids are always ints; a response matches only on the exact
   /// type and value ("1" or "01" never match 1).
-  static func pendingKey(_ id: RPCID) -> Int? {
+  package static func pendingKey(_ id: RPCID) -> Int? {
     if case .int(let i) = id { return i }
     return nil
   }

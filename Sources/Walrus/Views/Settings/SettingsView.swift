@@ -70,7 +70,7 @@ private struct GeneralSettings: View {
         Text("2 minutes").tag(120.0)
         Text("5 minutes").tag(300.0)
         if ![15, 30, 60, 120, 300].contains(model.config.usageRefresh) {
-          Text("\(Int(model.config.usageRefresh)) seconds").tag(model.config.usageRefresh)
+          Text("\(model.config.usageRefreshDisplaySeconds) seconds").tag(model.config.usageRefresh)
         }
       }
 

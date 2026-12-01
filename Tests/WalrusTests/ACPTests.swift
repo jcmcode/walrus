@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-@testable import WalrusCore
+import WalrusCore
 
 // MARK: - JSON / JSON-RPC framing
 
@@ -61,10 +61,22 @@ func acpRPCTests(_ t: T) throws {
   t.expect(lb.flush() == nil)
   _ = lb.feed(Data("tail".utf8))
   t.eq(lb.flush().map { String(decoding: $0, as: UTF8.self) }, "tail")
+  let part = Data("skipchunk".utf8).dropFirst(4)
+  for _ in 0..<100 { _ = lb.feed(part) }
+  t.expect(lb.feed(Data([13])).isEmpty)
+  t.eq(lb.feed(Data("\n\r\nnext\ntail".utf8)), [Data(String(repeating: "chunk", count: 100).utf8), Data("next".utf8)])
+  t.eq(lb.flush(), Data("tail".utf8))
 
   var ring = RingBuffer<Int>(capacity: 3)
+  ring.append(-1)
+  t.eq(ring.elements, [-1])
   for i in 0..<5 { ring.append(i) }
   t.eq(ring.elements, [2, 3, 4])
+  ring.append(5)
+  t.eq(ring.elements, [3, 4, 5])
+  var empty = RingBuffer<Int>(capacity: 0)
+  empty.append(1)
+  t.expect(empty.elements.isEmpty)
 }
 
 /// Real process round trip against a tiny Python stand-in agent.
@@ -156,6 +168,12 @@ func acpConnectionTests(_ t: T) throws {
 }
 
 func acpClientFSTests(_ t: T) throws {
+  t.eq(ClientFS.lineRange(line: nil, limit: nil, count: 0), 0..<0)
+  t.eq(ClientFS.lineRange(line: .min, limit: 2, count: 4), 0..<2)
+  t.eq(ClientFS.lineRange(line: nil, limit: 1, count: 4), 0..<1)
+  t.eq(ClientFS.lineRange(line: 2, limit: .max, count: 4), 1..<4)
+  t.eq(ClientFS.lineRange(line: 3, limit: .min, count: 4), 2..<2)
+  t.eq(ClientFS.lineRange(line: .max, limit: nil, count: 4), 4..<4)
   let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-fs-\(UUID().uuidString)")
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: root) }

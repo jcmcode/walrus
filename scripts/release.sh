@@ -54,11 +54,11 @@ if [ "$DRY" = 0 ]; then
   command -v gh >/dev/null || { echo "gh CLI required" >&2; exit 1; }
 fi
 
-SIGN_UPDATE="$(find .build/artifacts -path '*Sparkle/bin/sign_update' -type f 2>/dev/null | head -1)"
-[ -n "$SIGN_UPDATE" ] || { swift package resolve >/dev/null; SIGN_UPDATE="$(find .build/artifacts -path '*Sparkle/bin/sign_update' -type f | head -1)"; }
+WALRUS_VERSION="$VERSION" scripts/bundle.sh
+# The bundle build resolves Sparkle, including on a clean checkout.
+SIGN_UPDATE="$(find .build/artifacts -path '*/Sparkle/bin/sign_update' -type f -print -quit)"
 [ -x "$SIGN_UPDATE" ] || { echo "Sparkle sign_update not found" >&2; exit 1; }
 
-WALRUS_VERSION="$VERSION" scripts/bundle.sh
 APP="build/Walrus.app"
 BUILD="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP/Contents/Info.plist")"
 MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$APP/Contents/Info.plist")"

@@ -56,6 +56,10 @@ public final class SubagentCoordinator {
     var effortsByModel: [String: [String]] = [:]
     var effortID: String?
   }
+
+  /// A checkout occupies a child slot before its ThreadSession exists. Tickets let a
+  /// cancellation invalidate an old checkout without releasing a later spawn's slot.
+  private var pendingSpawns: [UUID: Set<UUID>] = [:]
   private var lastStopReason: [UUID: String] = [:]
   private var lastErrorMessage: [UUID: String] = [:]
   /// Callers can supply a walrus-mcp executable when automatic discovery is unavailable.
@@ -279,6 +283,7 @@ public final class SubagentCoordinator {
 
   public func noteSessionCancelled(_ threadID: UUID) {
     // Also cancel active children when a parent thread is cancelled.
+    pendingSpawns.removeValue(forKey: threadID)
     guard let host else { return }
     for child in host.childThreads(of: threadID) {
       if let s = host.existingSession(child.id), s.isBusy {
@@ -289,6 +294,7 @@ public final class SubagentCoordinator {
   }
 
   public func noteThreadDeleted(_ threadID: UUID) {
+    pendingSpawns.removeValue(forKey: threadID)
     bridge.unregister(threadID: threadID)
     SubagentSkill.cleanupStagedSession(threadID: threadID, baseDir: stagingBaseDir)
     lastStopReason.removeValue(forKey: threadID)
@@ -409,29 +415,10 @@ public final class SubagentCoordinator {
   }
 
   private func handleSpawnAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
-    let (host, parent) = try requireParent(caller)
-    guard host.config.subagentsEnabled else {
-      throw CoordinatorError("Cross-agent subagents are disabled in Walrus Settings.")
-    }
-    let maxDepth = host.config.subagentMaxDepth
-    guard caller.depth < maxDepth else {
-      throw CoordinatorError("Maximum subagent nesting depth (\(maxDepth)) reached.")
-    }
     guard let rawAgent = args["agent"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
       !rawAgent.isEmpty
     else {
       throw CoordinatorError("Missing required parameter 'agent'.")
-    }
-    guard let spec = resolveAgentSpec(rawAgent, in: host.config) else {
-      let known = host.config.agents
-        .filter { $0.enabled && $0.allowAsSubagent }
-        .map(\.id)
-        .joined(separator: ", ")
-      throw CoordinatorError(
-        known.isEmpty
-          ? "No agents are currently allowed as subagents in Walrus Settings."
-          : "Agent '\(rawAgent)' is unavailable as a subagent. Allowed agents: \(known)."
-      )
     }
     guard let prompt = args["prompt"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
       !prompt.isEmpty
@@ -439,13 +426,7 @@ public final class SubagentCoordinator {
       throw CoordinatorError("Missing required parameter 'prompt'.")
     }
 
-    let existingChildren = host.childThreads(of: parent.id)
-    let activeCount = existingChildren.filter { host.existingSession($0.id)?.isBusy == true }.count
-    guard activeCount < maxConcurrentPerParent else {
-      throw CoordinatorError(
-        "Too many concurrent subagents running (\(activeCount)/\(maxConcurrentPerParent)). Wait for or cancel one first."
-      )
-    }
+    var (host, parent, spec) = try spawnContext(caller, agent: rawAgent)
 
     let role = args["role"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     let cleanRole = (role?.isEmpty == false) ? role : nil
@@ -466,15 +447,26 @@ public final class SubagentCoordinator {
       let worktreeRoot = host.config.worktreeRoot
       let slug = Self.branchSlug(agent: spec.id, role: cleanRole ?? title)
       let parentCWD = parent.cwd
-      let created: Result<(path: String, branch: String), GitError> = await Task.detached {
-        let repo = Git.mainWorktreePath(parentCWD) ?? Git.topLevel(parentCWD) ?? parentCWD
-        switch Git.addWorktree(repo: repo, branch: slug, root: worktreeRoot) {
-        case .success(let path): return .success((path, slug))
-        case .failure(let err): return .failure(err)
-        }
+      let ticket = UUID()
+      pendingSpawns[parent.id, default: []].insert(ticket)
+      let created = await Task.detached {
+        Git.addWorktree(from: parentCWD, newBranch: slug, root: worktreeRoot)
       }.value
+      // Creation always returns a Result. Release this ticket on both paths, before
+      // publishing the child or waiting for its turn.
+      let reserved = pendingSpawns[parent.id]?.remove(ticket) != nil
+      if pendingSpawns[parent.id]?.isEmpty == true { pendingSpawns.removeValue(forKey: parent.id) }
       switch created {
       case .success(let wt):
+        do {
+          (host, parent, spec) = try spawnContext(caller, agent: spec.id)
+          guard reserved, !Task.isCancelled else { throw CoordinatorError("Subagent creation was cancelled.") }
+        } catch {
+          if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(wt) }).value {
+            throw CoordinatorError("\(error.localizedDescription) \(cleanup.message)")
+          }
+          throw error
+        }
         cwd = wt.path
         branch = wt.branch
         isWorktree = true
@@ -709,6 +701,49 @@ public final class SubagentCoordinator {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
+  }
+
+  /// The main actor can serve other bridge calls and lifecycle changes during checkout.
+  /// Validate this context both at admission and immediately before registering the child.
+  private func spawnContext(_ caller: SubagentCaller, agent rawAgent: String) throws
+    -> (any SubagentHost, ThreadInfo, AgentSpec)
+  {
+    let (host, parent) = try requireParent(caller)
+    var ancestor = parent
+    var visited: Set<UUID> = []
+    while true {
+      guard !ancestor.archived else { throw CoordinatorError("The calling thread or its parent is archived.") }
+      guard let id = ancestor.parentThreadID else { break }
+      guard visited.insert(id).inserted, let next = host.threadInfo(for: id) else {
+        throw CoordinatorError("The calling thread no longer has an active parent.")
+      }
+      ancestor = next
+    }
+    guard host.config.subagentsEnabled else {
+      throw CoordinatorError("Cross-agent subagents are disabled in Walrus Settings.")
+    }
+    let maxDepth = host.config.subagentMaxDepth
+    guard caller.depth < maxDepth else {
+      throw CoordinatorError("Maximum subagent nesting depth (\(maxDepth)) reached.")
+    }
+    guard let spec = resolveAgentSpec(rawAgent, in: host.config) else {
+      let known = host.config.agents
+        .filter { $0.enabled && $0.allowAsSubagent }
+        .map(\.id)
+        .joined(separator: ", ")
+      throw CoordinatorError(
+        known.isEmpty
+          ? "No agents are currently allowed as subagents in Walrus Settings."
+          : "Agent '\(rawAgent)' is unavailable as a subagent. Allowed agents: \(known)."
+      )
+    }
+    let busy = host.childThreads(of: parent.id).filter { !isSettled($0.id) }.count
+    let count = busy + (pendingSpawns[parent.id]?.count ?? 0)
+    guard count < maxConcurrentPerParent else {
+      throw CoordinatorError(
+        "Too many concurrent subagents (\(count)/\(maxConcurrentPerParent)). Wait for or cancel one first.")
+    }
+    return (host, parent, spec)
   }
 
   private func requireParent(_ caller: SubagentCaller) throws -> (any SubagentHost, ThreadInfo) {

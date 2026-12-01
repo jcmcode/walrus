@@ -1,5 +1,5 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 @MainActor
 private final class TestSubagentHost: SubagentHost {
@@ -520,6 +520,17 @@ func subagentBridgeTests(_ t: T) throws {
     t.eq(followup["output"]?.string, "prompts=2")
     t.eq(followup["turns"]?.int, 2)
 
+    // A wait spanning a refused prompt completes with the queued follow-up's result.
+    let childSession = host.sessionForSubagent(childThread)
+    childSession.send("reject")
+    childSession.send("count")
+    let followupWait = try callTool("wait_agents", ["subagent_ids": [.string(subID)], "timeout_seconds": 3])
+    t.eq(followupWait["timed_out"]?.bool, false)
+    let result = followupWait["subagents"]?[0]
+    t.eq(result?["status"]?.string, "idle")
+    t.eq(result?["output"]?.string, "prompts=4")
+    t.eq(result?["error"], nil)
+
     // 3d. Recursive spawn from child (depth 1 → depth 2), and depth 2 hits maxDepth=2
     let childToken = coordinator.bridge.register(threadID: childThread.id, depth: 1)
     let childClient = SubagentBridgeClient(socketPath: coordinator.bridge.socketPath, token: childToken)
@@ -547,6 +558,12 @@ func subagentBridgeTests(_ t: T) throws {
     t.eq(grandThread.subagentDepth, 2)
     // Depth 2 == maxDepth(2), so grandchild does NOT receive MCP server (fork-bomb guard)
     t.eq(coordinator.mcpServers(for: grandThread).count, 0)
+
+    childSession.send("crash")
+    childSession.send("count")
+    let disconnected = try callTool("wait_agents", ["subagent_ids": [.string(subID)], "timeout_seconds": 3])
+    t.eq(disconnected["timed_out"]?.bool, false)
+    t.eq(disconnected["subagents"]?[0]?["status"]?.string, "error")
 
     // 3e. Parallel async spawn + wait_agents
     let bg1 = try callTool("spawn_agent", ["agent": "agy", "prompt": "hi 1", "wait": false])
@@ -818,5 +835,142 @@ func subagentBridgeTests(_ t: T) throws {
         t.fail("unexpected prompts/get reply")
       }
     }
+
+    try worktreeSpawnTests(t, host: host, rig: rig)
   }
+}
+
+@MainActor
+private func worktreeSpawnTests(_ t: T, host: TestSubagentHost, rig: FakeAgentRig) throws {
+  let dir = makeRepo()
+  let root = try git(dir, ["rev-parse", "--show-toplevel"]).trimmingCharacters(in: .newlines) + "-configured"
+  let fm = FileManager.default
+  defer { for p in [dir, dir + ".worktrees", root] { try? fm.removeItem(atPath: p) } }
+  try git(dir, ["commit", "--allow-empty", "-qm", "main"])
+  let caller = try Git.addWorktree(repo: dir, branch: "caller", root: "sibling").get()
+  try "caller only".write(toFile: caller + "/feature", atomically: true, encoding: .utf8)
+  try git(caller, ["add", "feature"])
+  try git(caller, ["commit", "-qm", "caller only"])
+  let parent = ThreadInfo(projectID: UUID(), agent: "claude", cwd: caller, branch: "stale-metadata")
+  host.threads.append(parent)
+  host.config.worktreeRoot = root
+  let coordinator = host.coordinator
+  coordinator.maxConcurrentPerParent = 1
+  let handle = coordinator.bridge.handler!
+
+  // Start a real bridge request on the main actor. Its result can be collected after the
+  // test has changed the parent's lifecycle or issued a competing request.
+  func spawn(_ from: ThreadInfo, workspace: String = "worktree") -> () throws -> JSON {
+    var response: Result<JSON, Error>?
+    Task { @MainActor in
+      do {
+        let caller = SubagentCaller(threadID: from.id, depth: from.subagentDepth ?? 0)
+        let args: JSON = ["agent": "agy", "prompt": "hello", "workspace": .string(workspace), "wait": true]
+        response = .success(try await handle(caller, "bridge/call", ["tool": "spawn_agent", "arguments": args]))
+      } catch { response = .failure(error) }
+    }
+    return {
+      guard rig.wait(10, { response != nil }), let response else { throw GitError("Spawn timed out") }
+      return try response.get()
+    }
+  }
+
+  func spawnedChild(_ response: JSON) throws -> ThreadInfo {
+    let text = response["text"]?.string ?? ""
+    guard response["isError"]?.bool == false,
+      let id = try JSON.parse(Data(text.utf8))["subagent_id"]?.string.flatMap(UUID.init(uuidString:)),
+      let child = host.threadInfo(for: id)
+    else { throw GitError("Spawn failed: \(text)") }
+    return child
+  }
+
+  let child = try spawnedChild(spawn(parent)())
+  let destination = root + "/" + URL(fileURLWithPath: dir).lastPathComponent
+  t.eq(URL(fileURLWithPath: child.cwd).deletingLastPathComponent().path, destination)
+  t.eq(try git(child.cwd, ["rev-parse", "HEAD"]), try git(caller, ["rev-parse", "HEAD"]))
+  try "child edit".write(toFile: child.cwd + "/feature", atomically: true, encoding: .utf8)
+  try git(child.cwd, ["commit", "-qam", "child only"])
+  let grandchild = try spawnedChild(spawn(child)())
+  t.eq(URL(fileURLWithPath: grandchild.cwd).deletingLastPathComponent().path, destination)
+  t.eq(try git(grandchild.cwd, ["rev-parse", "HEAD"]), try git(child.cwd, ["rev-parse", "HEAD"]))
+  t.eq(try String(contentsOfFile: grandchild.cwd + "/feature", encoding: .utf8), "child edit")
+
+  let pause = dir + "/.git/pause-checkout"
+  let entered = dir + "/.git/checkout-path"
+  let hooks = dir + "/.git/hooks"
+  try git(dir, ["config", "core.hooksPath", hooks])
+  let hook = hooks + "/post-checkout"
+  let script = """
+    #!/bin/sh
+    pwd -P > \(Shell.quote(entered + ".tmp"))
+    mv \(Shell.quote(entered + ".tmp")) \(Shell.quote(entered))
+    while test -f \(Shell.quote(pause)); do sleep 0.05; done
+    """
+  try script.write(toFile: hook, atomically: true, encoding: .utf8)
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+
+  let independent = ThreadInfo(projectID: parent.projectID, agent: "claude", cwd: dir)
+  host.threads.append(independent)
+  for archive in [true, false] {
+    try Data().write(to: URL(fileURLWithPath: pause))
+    defer { try? fm.removeItem(atPath: pause) }
+    let finishSpawn = spawn(parent)
+    guard rig.wait(5, { fm.fileExists(atPath: entered) }) else { throw GitError("Checkout hook did not start") }
+    let path = try String(contentsOfFile: entered, encoding: .utf8).trimmingCharacters(in: .newlines)
+    let ref = try git(path, ["symbolic-ref", "HEAD"]).trimmingCharacters(in: .newlines)
+    let before = host.childThreads(of: parent.id).map(\.id)
+    if archive {
+      for workspace in ["inherit", "worktree"] {
+        let excess = try spawn(parent, workspace: workspace)()
+        t.eq(excess["isError"]?.bool, true)
+        t.expect(excess["text"]?.string?.contains("concurrent") == true)
+      }
+      // Another parent has its own capacity while the first parent's checkout is pending.
+      _ = try spawnedChild(spawn(independent, workspace: "inherit")())
+      host.threads[host.threads.firstIndex { $0.id == parent.id }!].archived = true
+    } else {
+      coordinator.noteThreadDeleted(parent.id)
+      host.threads.removeAll { $0.id == parent.id }
+      try Git.removeWorktree(repo: dir, path: caller).get()
+    }
+    try fm.removeItem(atPath: pause)
+    let abandoned = try finishSpawn()
+    t.eq(abandoned["isError"]?.bool, true)
+    t.expect(abandoned["text"]?.string?.contains(archive ? "archived" : "no longer exists") == true)
+    t.eq(host.childThreads(of: parent.id).map(\.id), before)
+    t.expect(!fm.fileExists(atPath: path))
+    t.expect(!Shell.run(["git", "-C", dir, "show-ref", "--verify", "--quiet", ref]).ok)
+    if archive {
+      t.eq(try spawn(parent, workspace: "inherit")()["isError"]?.bool, true)
+      t.eq(try spawn(child, workspace: "inherit")()["isError"]?.bool, true)
+      host.threads[host.threads.firstIndex { $0.id == parent.id }!].archived = false
+      try fm.removeItem(atPath: entered)
+    }
+  }
+  // Preserve and identify a checkout that was edited before its caller cancelled.
+  try fm.removeItem(atPath: entered)
+  try Data().write(to: URL(fileURLWithPath: pause))
+  defer { try? fm.removeItem(atPath: pause) }
+  let cancelled = spawn(independent)
+  guard rig.wait(5, { fm.fileExists(atPath: entered) }) else { throw GitError("Checkout hook did not start") }
+  let edited = try String(contentsOfFile: entered, encoding: .utf8).trimmingCharacters(in: .newlines)
+  try "keep".write(toFile: edited + "/wip", atomically: true, encoding: .utf8)
+  let children = host.childThreads(of: independent.id).map(\.id)
+  coordinator.noteSessionCancelled(independent.id)
+  try fm.removeItem(atPath: pause)
+  let refusal = try cancelled()
+  t.eq(refusal["isError"]?.bool, true)
+  t.expect(refusal["text"]?.string?.contains(edited) == true, refusal["text"]?.string ?? "")
+  t.eq(host.childThreads(of: independent.id).map(\.id), children)
+  t.eq(try String(contentsOfFile: edited + "/wip", encoding: .utf8), "keep")
+  // A hook failure happens after Git registers the worktree. The branch, checkout and
+  // reservation must all be released before the same caller retries.
+  let before = Git.worktrees(dir).map(\.path)
+  let refs = try git(dir, ["for-each-ref", "--format=%(refname)", "refs/heads"])
+  try "#!/bin/sh\nexit 1\n".write(toFile: hook, atomically: false, encoding: .utf8)
+  t.eq(try spawn(independent)()["isError"]?.bool, true)
+  t.eq(Git.worktrees(dir).map(\.path), before)
+  t.eq(try git(dir, ["for-each-ref", "--format=%(refname)", "refs/heads"]), refs)
+  try fm.removeItem(atPath: hook)
+  _ = try spawnedChild(spawn(independent)())
 }

@@ -102,7 +102,8 @@ struct SidebarView: View {
         Text(
           "This removes the transcript, its terminal sessions and its worktree. "
             + "The branch\(t.branch.map { " “\($0)”" } ?? "") is kept. "
-            + "Any uncommitted changes are first saved to a new walrus-wt-delete branch.")
+            + "Staged changes, working edits and untracked files are saved to a walrus-wt-delete branch. "
+            + "Ignored untracked files are deleted with the worktree.")
       } else {
         Text("This removes the transcript and its terminal sessions.")
       }

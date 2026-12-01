@@ -15,7 +15,7 @@ swift run acp-smoke claude "Reply with just OK" --cwd /some/repo [--allow] [--tr
 scripts/bundle.sh [--debug] [--install]       # build/Walrus.app (embeds walrus-mcp + Sparkle); --install copies to /Applications
 ```
 
-The tests are **not** XCTest. `walrus-tests` is a plain executable (`Tests/WalrusTests`) with a small harness in `Harness.swift` (`T.expect`, `T.eq`). A new suite is a `func fooTests(_ t: T) throws` that you register with one line in `Tests/WalrusTests/main.swift`. Tests can only import `WalrusCore` (`@testable`), not the `Walrus` app target.
+The tests are **not** XCTest. `walrus-tests` is a plain executable (`Tests/WalrusTests`) with a small harness in `Harness.swift` (`T.expect`, `T.eq`). A new suite is a `func fooTests(_ t: T) throws` that you register with one line in `Tests/WalrusTests/main.swift`. The only project module the tests import is `WalrusCore`. Use a normal `import WalrusCore` and `package` access for the internals they exercise so the test executable also builds in release.
 
 UI is checked with offscreen PNG snapshots rather than UI tests. `WALRUS_SNAPSHOT=/tmp/snaps swift run Walrus` renders every area in `Sources/Walrus/Debug/*Snapshots.swift` and exits; `WALRUS_SNAPSHOT_ONLY=Chat,Diff` narrows which areas render (prefix match on the enum name). Snapshot runs use a throwaway store. Other debug env vars: `WALRUS_DEMO=1` (sample transcript), `WALRUS_NO_USAGE_PROBE`, `WALRUS_NO_GITHUB_POLL`, `WALRUS_MCP_BIN` (override the walrus-mcp binary path).
 

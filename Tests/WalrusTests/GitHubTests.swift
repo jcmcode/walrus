@@ -1,5 +1,5 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 private func gh_sh(_ cwd: String, _ args: [String]) {
   Shell.run(["git", "-C", cwd] + args)

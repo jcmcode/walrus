@@ -13,6 +13,58 @@ public struct SubagentCaller: Hashable, Sendable {
   }
 }
 
+/// The descriptor stays owned by this connection until its last I/O operation returns.
+/// Shutdown wakes a blocked reader or writer. Only deinit closes the descriptor.
+private final class BridgeConnection: @unchecked Sendable {
+  private let fd: Int32
+  private let writeLock = NSLock()
+
+  init(_ fd: Int32) {
+    self.fd = fd
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    var one: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+  }
+
+  deinit { Darwin.close(fd) }
+
+  func shutdown() { Darwin.shutdown(fd, SHUT_RDWR) }
+
+  func write(_ data: Data) -> Bool {
+    withExtendedLifetime(self) {
+      writeLock.withLock { writeAll(data) }
+    }
+  }
+
+  private func writeAll(_ data: Data) -> Bool {
+    data.withUnsafeBytes { raw in
+      guard let base = raw.baseAddress else { return true }
+      var written = 0
+      while written < raw.count {
+        let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+        if n < 0 {
+          if errno == EINTR { continue }
+          return false
+        }
+        if n == 0 { return false }
+        written += n
+      }
+      return true
+    }
+  }
+
+  func readLines(_ receive: (Data) -> Void) {
+    var buffer = LineBuffer()
+    var chunk = [UInt8](repeating: 0, count: 16384)
+    while true {
+      let n = Darwin.read(fd, &chunk, chunk.count)
+      if n < 0 && errno == EINTR { continue }
+      guard n > 0 else { return }
+      for line in buffer.feed(Data(chunk[..<n])) { receive(line) }
+    }
+  }
+}
+
 /// Local Unix-domain JSON-RPC server hosted by Walrus so the `walrus-mcp` stdio
 /// shim (spawned by ACP sessions and Terminal UI sessions) can invoke `SubagentCoordinator`.
 ///
@@ -40,16 +92,20 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     }
   }
 
-  public private(set) var socketPath: String
-  public var handler: (@Sendable (SubagentCaller, String, JSON) async throws -> JSON)?
+  public var socketPath: String { lock.withLock { boundPath } }
+  public var handler: (@Sendable (SubagentCaller, String, JSON) async throws -> JSON)? {
+    get { lock.withLock { requestHandler } }
+    set { lock.withLock { requestHandler = newValue } }
+  }
 
   private let preferredSocketPath: String
   private let allowPIDFallback: Bool
   private let secretKey: Data
   private let lock = NSLock()
-  private var listenFD: Int32 = -1
-  private var stopped = false
-  private var clientFDs: Set<Int32> = []
+  private var boundPath: String
+  private var listener: DispatchSourceRead?
+  private var clients: [ObjectIdentifier: BridgeConnection] = [:]
+  private var requestHandler: (@Sendable (SubagentCaller, String, JSON) async throws -> JSON)?
   private var tokensBySecret: [String: SubagentCaller] = [:]
   private var secretByThread: [UUID: String] = [:]
 
@@ -60,12 +116,12 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   ) {
     if let socketPath {
       self.preferredSocketPath = socketPath
-      self.socketPath = socketPath
+      self.boundPath = socketPath
       self.allowPIDFallback = false
     } else {
       let path = Paths.defaultBridgeSocketPath
       self.preferredSocketPath = path
-      self.socketPath = path
+      self.boundPath = path
       self.allowPIDFallback = true
     }
     if let secretKey {
@@ -80,9 +136,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   }
 
   public var isRunning: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return listenFD >= 0 && !stopped
+    lock.withLock { listener != nil }
   }
 
   /// Deterministic per-thread token derived from `secretKey`. Survives app restarts.
@@ -129,12 +183,8 @@ public final class SubagentBridgeServer: @unchecked Sendable {
 
   public func start() throws {
     lock.lock()
-    if listenFD >= 0 && !stopped {
-      lock.unlock()
-      return
-    }
-    stopped = false
-    lock.unlock()
+    defer { lock.unlock() }
+    guard listener == nil else { return }
 
     var targetPath = preferredSocketPath
     if allowPIDFallback && Self.isSocketActivelyListening(targetPath) {
@@ -151,8 +201,12 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     unlink(targetPath)
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { throw BridgeError.socketFailed(Self.errnoString()) }
-    var one: Int32 = 1
-    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
+      let err = Self.errnoString()
+      Darwin.close(fd)
+      throw BridgeError.socketFailed(err)
+    }
 
     withUnsafeMutableBytes(of: &addr.sun_path) { raw in
       raw.initializeMemory(as: UInt8.self, repeating: 0)
@@ -177,98 +231,58 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       throw BridgeError.listenFailed(err)
     }
 
-    lock.lock()
-    socketPath = targetPath
-    listenFD = fd
-    lock.unlock()
-
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      self?.acceptLoop(listenFD: fd)
-    }
+    // A cancelled source finishes its accept callback before closing this listener.
+    // Its fd therefore identifies this run even during a stop followed immediately by start.
+    let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
+    source.setEventHandler { [weak self] in self?.acceptClients(on: fd) }
+    source.setCancelHandler { Darwin.close(fd) }
+    boundPath = targetPath
+    listener = source
+    source.resume()
   }
 
   public func stop() {
-    lock.lock()
-    if stopped && listenFD < 0 {
-      lock.unlock()
-      return
-    }
-    stopped = true
-    let lfd = listenFD
-    listenFD = -1
-    let pathToUnlink = socketPath
-    let clients = clientFDs
-    clientFDs.removeAll()
-    lock.unlock()
-
-    if lfd >= 0 {
-      Darwin.shutdown(lfd, SHUT_RDWR)
-      Darwin.close(lfd)
-      unlink(pathToUnlink)
-    }
-    for cfd in clients {
-      Darwin.shutdown(cfd, SHUT_RDWR)
-      Darwin.close(cfd)
+    lock.withLock {
+      guard let source = listener else { return }
+      listener = nil
+      source.cancel()
+      unlink(boundPath)
+      for client in clients.values { client.shutdown() }
+      clients.removeAll()
     }
   }
 
-  private func acceptLoop(listenFD fd: Int32) {
+  private func acceptClients(on fd: Int32) {
     while true {
-      let client = Darwin.accept(fd, nil, nil)
-      if client < 0 {
-        if errno == EINTR { continue }
-        break
+      let accepted = Darwin.accept(fd, nil, nil)
+      if accepted < 0 && errno == EINTR { continue }
+      guard accepted >= 0 else { return }
+      let client = BridgeConnection(accepted)
+      // Darwin can inherit O_NONBLOCK from the listening socket. Each client has a blocking reader.
+      guard fcntl(accepted, F_SETFL, 0) == 0 else { continue }
+      let registered = lock.withLock {
+        guard listener?.handle == UInt(fd) else { return false }
+        clients[ObjectIdentifier(client)] = client
+        return true
       }
-      var one: Int32 = 1
-      _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-
-      lock.lock()
-      let isStopped = stopped
-      if !isStopped { clientFDs.insert(client) }
-      lock.unlock()
-      if isStopped {
-        Darwin.close(client)
-        break
-      }
+      guard registered else { return }
 
       DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-        self?.serveClient(client)
+        client.readLines { line in self?.handleLine(line, from: client) }
+        client.shutdown()
+        self?.removeClient(client)
       }
     }
   }
 
-  private func serveClient(_ fd: Int32) {
-    let writeLock = NSLock()
-    defer {
-      lock.lock()
-      clientFDs.remove(fd)
-      lock.unlock()
-      Darwin.close(fd)
-    }
-
-    let sendMessage: @Sendable (RPCMessage) -> Void = { msg in
-      let data = msg.line
-      writeLock.lock()
-      defer { writeLock.unlock() }
-      _ = Self.writeAll(fd: fd, data: data)
-    }
-
-    var lineBuf = LineBuffer()
-    var chunk = [UInt8](repeating: 0, count: 16384)
-    while true {
-      let n = Darwin.read(fd, &chunk, chunk.count)
-      if n < 0 {
-        if errno == EINTR { continue }
-        break
-      }
-      if n == 0 { break }
-      for lineData in lineBuf.feed(Data(chunk[0..<n])) {
-        handleLine(lineData, send: sendMessage)
-      }
-    }
+  private func removeClient(_ client: BridgeConnection) {
+    _ = lock.withLock { clients.removeValue(forKey: ObjectIdentifier(client)) }
   }
 
-  private func handleLine(_ data: Data, send: @escaping @Sendable (RPCMessage) -> Void) {
+  private func handleLine(_ data: Data, from client: BridgeConnection) {
+    let send: @Sendable (RPCMessage) -> Void = { [weak client] message in
+      _ = client?.write(message.line)
+    }
     guard let msg = RPCMessage.parse(data) else {
       send(
         .response(
@@ -291,7 +305,12 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     case .response:
       return
     }
-    guard let token = params["token"]?.string, let caller = lookupCaller(token) else {
+    let (active, caller, handler) = lock.withLock {
+      (clients[ObjectIdentifier(client)] != nil,
+       params["token"]?.string.flatMap { tokensBySecret[$0] }, requestHandler)
+    }
+    guard active else { return }
+    guard let caller else {
       if let id {
         send(
           .response(
@@ -324,12 +343,6 @@ public final class SubagentBridgeServer: @unchecked Sendable {
         }
       }
     }
-  }
-
-  private func lookupCaller(_ token: String) -> SubagentCaller? {
-    lock.lock()
-    defer { lock.unlock() }
-    return tokensBySecret[token]
   }
 
   private static func isSocketActivelyListening(_ path: String) -> Bool {
@@ -367,23 +380,6 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     return bytes
   }
 
-  fileprivate static func writeAll(fd: Int32, data: Data) -> Bool {
-    data.withUnsafeBytes { raw in
-      guard let base = raw.baseAddress else { return true }
-      var written = 0
-      while written < raw.count {
-        let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-        if n < 0 {
-          if errno == EINTR { continue }
-          return false
-        }
-        if n == 0 { return false }
-        written += n
-      }
-      return true
-    }
-  }
-
   fileprivate static func errnoString() -> String {
     String(cString: strerror(errno))
   }
@@ -396,9 +392,9 @@ public final class SubagentBridgeClient: @unchecked Sendable {
   private let socketPath: String
   private let token: String
   private let lock = NSLock()
-  private let writeLock = NSLock()
-  private var fd: Int32 = -1
-  private var generation: Int = 0
+  /// A single caller dials. Closing a connection never needs to wait for the dial lock.
+  private let connectLock = NSLock()
+  private var connection: BridgeConnection?
   private var nextID: Int = 1
   private var pending: [RPCID: (Result<JSON, Error>) -> Void] = [:]
   private var permanentlyClosed = false
@@ -413,10 +409,18 @@ public final class SubagentBridgeClient: @unchecked Sendable {
   }
 
   public func connect() throws {
-    try connectOnce()
+    _ = try connectOnce()
   }
 
-  private func connectOnce() throws {
+  private func connectOnce() throws -> BridgeConnection {
+    connectLock.lock()
+    defer { connectLock.unlock() }
+    let current = try lock.withLock {
+      guard !permanentlyClosed else { throw SubagentBridgeServer.BridgeError.closed }
+      return connection
+    }
+    if let current { return current }
+
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
     let pathBytes = Array(socketPath.utf8)
@@ -429,8 +433,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     guard sock >= 0 else {
       throw SubagentBridgeServer.BridgeError.socketFailed(SubagentBridgeServer.errnoString())
     }
-    var one: Int32 = 1
-    _ = setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    let client = BridgeConnection(sock)
 
     withUnsafeMutableBytes(of: &addr.sun_path) { raw in
       raw.initializeMemory(as: UInt8.self, repeating: 0)
@@ -443,101 +446,53 @@ public final class SubagentBridgeClient: @unchecked Sendable {
       }
     }
     guard rc == 0 else {
-      let err = SubagentBridgeServer.errnoString()
-      Darwin.close(sock)
-      throw SubagentBridgeServer.BridgeError.connectFailed(err)
+      throw SubagentBridgeServer.BridgeError.connectFailed(SubagentBridgeServer.errnoString())
     }
 
-    lock.lock()
-    if permanentlyClosed {
-      lock.unlock()
-      Darwin.close(sock)
-      throw SubagentBridgeServer.BridgeError.closed
+    try lock.withLock {
+      guard !permanentlyClosed else { throw SubagentBridgeServer.BridgeError.closed }
+      connection = client
     }
-    let old = fd
-    fd = sock
-    generation += 1
-    let gen = generation
-    lock.unlock()
-
-    if old >= 0 {
-      Darwin.shutdown(old, SHUT_RDWR)
-      Darwin.close(old)
-    }
-
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      self?.readLoop(fd: sock, gen: gen)
+      client.readLines { line in self?.receive(line, from: client) }
+      self?.dropConnection(client)
     }
+    return client
   }
 
-  /// Ensure a live socket connection, retrying briefly while Walrus may be restarting.
-  private func ensureConnected(maxWait: TimeInterval = 5.0) throws {
-    lock.lock()
-    if permanentlyClosed {
-      lock.unlock()
-      throw SubagentBridgeServer.BridgeError.closed
-    }
-    if fd >= 0 {
-      lock.unlock()
-      return
-    }
-    lock.unlock()
-
+  /// A restarting server gets a short reconnection window. Explicit close is permanent.
+  private func ensureConnected(maxWait: TimeInterval = 5.0) throws -> BridgeConnection {
     let deadline = Date().addingTimeInterval(maxWait)
-    var lastError: Error = SubagentBridgeServer.BridgeError.closed
     while true {
       do {
-        try connectOnce()
-        return
+        return try connectOnce()
+      } catch SubagentBridgeServer.BridgeError.closed {
+        throw SubagentBridgeServer.BridgeError.closed
       } catch {
-        lastError = error
-        if Date() >= deadline { throw lastError }
+        if Date() >= deadline { throw error }
         usleep(150_000)
       }
     }
   }
 
-  private func dropConnection(gen: Int? = nil) {
+  private func dropConnection(_ client: BridgeConnection) {
     lock.lock()
-    if let gen, gen != generation {
-      lock.unlock()
-      return
-    }
-    let sock = fd
-    fd = -1
+    guard connection === client else { lock.unlock(); return }
+    client.shutdown()
+    connection = nil
     let waiters = pending
     pending.removeAll()
     lock.unlock()
 
-    if sock >= 0 {
-      Darwin.shutdown(sock, SHUT_RDWR)
-      Darwin.close(sock)
-    }
-    for (_, cb) in waiters {
-      cb(.failure(SubagentBridgeServer.BridgeError.closed))
-    }
+    for cb in waiters.values { cb(.failure(SubagentBridgeServer.BridgeError.closed)) }
   }
 
   public func close() {
-    lock.lock()
-    if permanentlyClosed {
-      lock.unlock()
-      return
+    let client = lock.withLock {
+      permanentlyClosed = true
+      return connection
     }
-    permanentlyClosed = true
-    let sock = fd
-    fd = -1
-    let waiters = pending
-    pending.removeAll()
-    lock.unlock()
-
-    if sock >= 0 {
-      Darwin.shutdown(sock, SHUT_RDWR)
-      Darwin.close(sock)
-    }
-    for (_, cb) in waiters {
-      cb(.failure(SubagentBridgeServer.BridgeError.closed))
-    }
+    if let client { dropConnection(client) }
   }
 
   /// Synchronous JSON-RPC request; safe to invoke concurrently from multiple threads.
@@ -546,22 +501,20 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     _ method: String, params: [String: JSON] = [:], retryOnDrop: Bool = false
   ) throws -> JSON {
     for attempt in 0..<2 {
-      try ensureConnected()
+      let client = try ensureConnected()
       let sem = DispatchSemaphore(value: 0)
       var outcome: Result<JSON, Error> = .failure(SubagentBridgeServer.BridgeError.closed)
       var fullParams = params
       fullParams["token"] = .string(token)
 
       lock.lock()
-      guard !permanentlyClosed, fd >= 0 else {
+      guard !permanentlyClosed, connection === client else {
         lock.unlock()
         if attempt == 0 { continue }
         throw SubagentBridgeServer.BridgeError.closed
       }
       let id = RPCID.int(nextID)
       nextID += 1
-      let sock = fd
-      let gen = generation
       pending[id] = { res in
         outcome = res
         sem.signal()
@@ -569,14 +522,8 @@ public final class SubagentBridgeClient: @unchecked Sendable {
       lock.unlock()
 
       let data = RPCMessage.request(id: id, method: method, params: .object(fullParams)).line
-      writeLock.lock()
-      let ok = SubagentBridgeServer.writeAll(fd: sock, data: data)
-      writeLock.unlock()
-      if !ok {
-        lock.lock()
-        pending.removeValue(forKey: id)
-        lock.unlock()
-        dropConnection(gen: gen)
+      if !client.write(data) {
+        dropConnection(client)
         if attempt == 0 { continue }
         throw SubagentBridgeServer.BridgeError.closed
       }
@@ -586,7 +533,6 @@ public final class SubagentBridgeClient: @unchecked Sendable {
       case .success(let val):
         return val
       case .failure(SubagentBridgeServer.BridgeError.closed) where retryOnDrop && attempt == 0:
-        dropConnection(gen: gen)
         continue
       case .failure(let err):
         throw err
@@ -607,30 +553,13 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     }
   }
 
-  private func readLoop(fd sock: Int32, gen: Int) {
-    var lineBuf = LineBuffer()
-    var chunk = [UInt8](repeating: 0, count: 16384)
-    while true {
-      let n = Darwin.read(sock, &chunk, chunk.count)
-      if n < 0 {
-        if errno == EINTR { continue }
-        break
-      }
-      if n == 0 { break }
-      for lineData in lineBuf.feed(Data(chunk[0..<n])) {
-        guard case .response(let id, let result, let error) = RPCMessage.parse(lineData) else {
-          continue
-        }
-        lock.lock()
-        let cb = pending.removeValue(forKey: id)
-        lock.unlock()
-        if let error {
-          cb?(.failure(error))
-        } else {
-          cb?(.success(result ?? .null))
-        }
-      }
+  private func receive(_ line: Data, from client: BridgeConnection) {
+    guard case .response(let id, let result, let error) = RPCMessage.parse(line) else { return }
+    let cb = lock.withLock { connection === client ? pending.removeValue(forKey: id) : nil }
+    if let error {
+      cb?(.failure(error))
+    } else {
+      cb?(.success(result ?? .null))
     }
-    dropConnection(gen: gen)
   }
 }

@@ -45,6 +45,7 @@ final class ScratchStore {
   private var liveTitles: [UUID: String] = [:]
 
   nonisolated private static var url: URL { Paths.supportDir.appendingPathComponent("scratch.json") }
+  private let writeQueue = DispatchQueue(label: "walrus.scratch-store", qos: .utility)
 
   private init() {
     if let data = try? Data(contentsOf: Self.url),
@@ -97,11 +98,14 @@ final class ScratchStore {
   private func save() {
     guard Snapshots.requested == nil else { return }  // design snapshots use fake entries
     let snapshot = entries
-    Task.detached(priority: .utility) {
+    writeQueue.async {
       try? FileManager.default.createDirectory(at: Paths.supportDir, withIntermediateDirectories: true)
       if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.url, options: .atomic) }
     }
   }
+
+  /// Drain queued scratch index writes before the app exits.
+  func flush() { writeQueue.sync {} }
 }
 
 @MainActor
@@ -909,6 +913,7 @@ final class ScratchDocument {
   }
 
   var isDirty: Bool { text != savedText }
+  private var canSave: Bool { loaded && loadError == nil && !retired }
   var isMarkdown: Bool { isNote || ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) }
   var title: String { isNote ? Self.noteTitle(text) : url.lastPathComponent }
 
@@ -935,10 +940,6 @@ final class ScratchDocument {
   }
 
   private func readFromDisk() {
-    guard FileManager.default.fileExists(atPath: url.path) else {
-      if !isNote { loadError = "\(url.lastPathComponent) no longer exists" }
-      return
-    }
     do {
       let s = try String(contentsOf: url, encoding: .utf8)
       saveTask?.cancel()
@@ -948,6 +949,8 @@ final class ScratchDocument {
         reloads += 1
       }
       loadError = nil
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      if !isNote { loadError = "\(url.lastPathComponent) no longer exists" }
     } catch {
       loadError = "\(url.lastPathComponent) isn't a UTF-8 text file"
     }
@@ -970,7 +973,7 @@ final class ScratchDocument {
 
   /// Autosave shortly after typing stops.
   private func scheduleSave() {
-    guard loaded, loadError == nil, !retired else { return }
+    guard canSave else { return }
     saveTask?.cancel()
     saveTask = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(600))
@@ -981,7 +984,7 @@ final class ScratchDocument {
 
   func save() {
     saveTask?.cancel()
-    guard isDirty, loaded, loadError == nil, !retired else { return }
+    guard isDirty, canSave else { return }
     // Don't litter the notes folder with empty notes.
     if isNote && text.isEmpty && !FileManager.default.fileExists(atPath: url.path) {
       savedText = text
@@ -1001,13 +1004,13 @@ final class ScratchDocument {
   /// Write to a new location. A note moves there (leaving the notes folder); a file keeps
   /// its old copy as last saved. This instance stops writing either way.
   func saveAs(_ dest: URL) -> Bool {
+    guard canSave else { return false }
     do {
-      try text.write(to: dest, atomically: true, encoding: .utf8)
+      try ScratchFile.saveAs(text, to: dest, movingNoteFrom: isNote ? url : nil)
     } catch {
       self.error = "Couldn't save: \(error.localizedDescription)"
       return false
     }
-    if isNote { try? FileManager.default.removeItem(at: url) }
     retire()
     return true
   }
@@ -1015,7 +1018,7 @@ final class ScratchDocument {
   /// Closed for good. Notes left empty are deleted.
   func closed() {
     save()
-    if isNote && !retired && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if isNote && canSave && !isDirty && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       try? FileManager.default.removeItem(at: url)
     }
     retire()

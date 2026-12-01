@@ -16,6 +16,11 @@ public struct FileNode: Identifiable, Equatable, Sendable {
 }
 
 public enum FileTree {
+  /// POSIX separates components at every slash, including one followed by a combining mark.
+  public static func components(_ path: String) -> [String] {
+    path.unicodeScalars.split(separator: "/").map(String.init)
+  }
+
   /// Build a sorted tree (directories first, then case-insensitive name order).
   public static func build(_ paths: [String]) -> [FileNode] {
     final class Box {
@@ -24,7 +29,7 @@ public enum FileTree {
     }
     let root = Box()
     for p in paths {
-      let parts = p.split(separator: "/").map(String.init)
+      let parts = components(p)
       guard !parts.isEmpty else { continue }
       var cur = root
       for d in parts.dropLast() {
@@ -64,14 +69,14 @@ public enum FileTree {
 
   /// Fuzzy-filter paths with FileIndex.score, best first.
   public static func filter(_ paths: [String], query: String, limit: Int = 200) -> [String] {
-    if query.isEmpty { return [] }
+    guard !query.isEmpty, limit > 0 else { return [] }
     return paths.compactMap { p in FileIndex.score(query, p).map { (p, $0) } }
       .sorted { $0.1 > $1.1 }.prefix(limit).map(\.0)
   }
 
   /// Ancestor directories of `path` ("a/b/c.txt" -> ["a", "a/b"]).
   public static func ancestors(_ path: String) -> [String] {
-    let parts = path.split(separator: "/").dropLast()
+    let parts = components(path).dropLast()
     var out: [String] = []
     var cur = ""
     for p in parts {

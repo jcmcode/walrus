@@ -7,6 +7,8 @@ public struct GitFileChange: Equatable, Hashable, Sendable, Identifiable {
   public var path: String
   /// Original path for renames/copies.
   public var origPath: String?
+  /// A rename acts on both paths. A copy leaves its independently editable source alone.
+  public var renamedFrom: String? { status == "R" ? origPath : nil }
   public var area: Area
   /// Status letter: M A D R C T U ? (untracked is "?").
   public var status: Character
@@ -49,6 +51,13 @@ public struct DiffLine: Equatable, Sendable {
   public var text: String
   public var oldNo: Int?
   public var newNo: Int?
+
+  package init(kind: Kind, text: String, oldNo: Int? = nil, newNo: Int? = nil) {
+    self.kind = kind
+    self.text = text
+    self.oldNo = oldNo
+    self.newNo = newNo
+  }
 }
 
 public struct DiffHunk: Equatable, Sendable {
@@ -75,11 +84,10 @@ extension Git {
   /// Parse `git status --porcelain=v2 --branch -z` output.
   public static func parseStatus(_ out: String) -> GitStatus {
     var st = GitStatus()
-    let parts = out.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
-    var i = 0
-    while i < parts.count {
-      let e = parts[i]
-      i += 1
+    var records = out.split(separator: "\0").makeIterator()
+    while let e = records.next() {
+      // Git's ASCII field separator can share a Swift Character with a leading combining mark.
+      let fields = e.unicodeScalars
       if e.hasPrefix("# branch.head ") {
         let b = String(e.dropFirst("# branch.head ".count))
         st.branch = b == "(detached)" ? nil : b
@@ -94,21 +102,20 @@ extension Git {
           if tok.hasPrefix("-") { st.behind = Int(tok.dropFirst()) ?? 0 }
         }
       } else if e.hasPrefix("1 ") {
-        let f = e.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: false)
+        let f = fields.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: false)
         guard f.count == 9 else { continue }
         addXY(&st, xy: String(f[1]), path: String(f[8]), orig: nil)
       } else if e.hasPrefix("2 ") {
-        let f = e.split(separator: " ", maxSplits: 9, omittingEmptySubsequences: false)
+        let f = fields.split(separator: " ", maxSplits: 9, omittingEmptySubsequences: false)
         guard f.count == 10 else { continue }
-        let orig = i < parts.count ? parts[i] : nil
-        i += 1
-        addXY(&st, xy: String(f[1]), path: String(f[9]), orig: orig)
+        guard let orig = records.next() else { continue }
+        addXY(&st, xy: String(f[1]), path: String(f[9]), orig: String(orig))
       } else if e.hasPrefix("u ") {
-        let f = e.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false)
+        let f = fields.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false)
         guard f.count == 11 else { continue }
         st.files.append(GitFileChange(path: String(f[10]), area: .unstaged, status: "U"))
-      } else if e.hasPrefix("? ") {
-        st.files.append(GitFileChange(path: String(e.dropFirst(2)), area: .untracked, status: "?"))
+      } else if fields.starts(with: "? ".unicodeScalars) {
+        st.files.append(GitFileChange(path: String(fields.dropFirst(2)), area: .untracked, status: "?"))
       }
     }
     return st
@@ -128,33 +135,33 @@ extension Git {
   /// Parse a unified diff (hunks of multiple files are concatenated).
   public static func parseDiff(_ text: String) -> ParsedDiff {
     var d = ParsedDiff()
-    var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-    if lines.last == "" { lines.removeLast() }
+    var lines = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
+    if lines.last?.isEmpty == true { lines.removeLast() }
     var cur: DiffHunk?
     var o = 0, n = 0
     for l in lines {
       if l.hasPrefix("@@") {
         if let c = cur { d.hunks.append(c) }
         (o, n) = hunkStart(l)
-        cur = DiffHunk(header: l, lines: [])
+        cur = DiffHunk(header: String(l), lines: [])
       } else if l.hasPrefix("diff --git") {
         if let c = cur { d.hunks.append(c) }
         cur = nil
       } else if cur == nil {
         if l.hasPrefix("Binary files") || l.hasPrefix("GIT binary patch") { d.isBinary = true }
-      } else if l.hasPrefix("+") {
-        cur!.lines.append(DiffLine(kind: .add, text: String(l.dropFirst()), oldNo: nil, newNo: n))
+      } else if l.unicodeScalars.first == "+" {
+        cur!.lines.append(DiffLine(kind: .add, text: String(l.unicodeScalars.dropFirst()), oldNo: nil, newNo: n))
         n += 1
         d.added += 1
-      } else if l.hasPrefix("-") {
-        cur!.lines.append(DiffLine(kind: .del, text: String(l.dropFirst()), oldNo: o, newNo: nil))
+      } else if l.unicodeScalars.first == "-" {
+        cur!.lines.append(DiffLine(kind: .del, text: String(l.unicodeScalars.dropFirst()), oldNo: o, newNo: nil))
         o += 1
         d.removed += 1
       } else if l.hasPrefix("\\") {
-        cur!.lines.append(DiffLine(kind: .note, text: l, oldNo: nil, newNo: nil))
+        cur!.lines.append(DiffLine(kind: .note, text: String(l), oldNo: nil, newNo: nil))
       } else {
         cur!.lines.append(
-          DiffLine(kind: .context, text: String(l.dropFirst()), oldNo: o, newNo: n))
+          DiffLine(kind: .context, text: String(l.unicodeScalars.dropFirst()), oldNo: o, newNo: n))
         o += 1
         n += 1
       }
@@ -164,7 +171,7 @@ extension Git {
   }
 
   /// "@@ -12,5 +14,6 @@ ctx" -> (12, 14)
-  static func hunkStart(_ h: String) -> (Int, Int) {
+  static func hunkStart(_ h: Substring) -> (Int, Int) {
     var o = 1, n = 1
     for tok in h.split(separator: " ").prefix(4) {
       if tok.hasPrefix("-") { o = Int(tok.dropFirst().split(separator: ",").first ?? "1") ?? 1 }
@@ -173,11 +180,12 @@ extension Git {
     return (o, n)
   }
 
-  /// Parse `git worktree list --porcelain`.
+  /// Accept the NUL-delimited listing as well as older callers' line-delimited output.
   public static func parseWorktrees(_ out: String) -> [GitWorktree] {
     var res: [GitWorktree] = []
     var cur: GitWorktree?
-    for l in out.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+    let separator: Character = out.contains("\0") ? "\0" : "\n"
+    for l in out.split(separator: separator) {
       if l.hasPrefix("worktree ") {
         if let c = cur { res.append(c) }
         cur = GitWorktree(path: String(l.dropFirst(9)))
@@ -236,8 +244,9 @@ extension Git {
   /// Repo top-level directory, or nil when `cwd` isn't in a git work tree.
   public static func topLevel(_ cwd: String) -> String? {
     let r = git(cwd, ["rev-parse", "--show-toplevel"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
+    // rev-parse appends one LF, even when the directory name itself ends in whitespace.
+    guard r.ok, r.stdout.utf8.last == 10 else { return nil }
+    return String(decoding: r.stdout.utf8.dropLast(), as: UTF8.self)
   }
 
   public static func isRepo(_ cwd: String) -> Bool { topLevel(cwd) != nil }
@@ -249,13 +258,16 @@ extension Git {
     return r.ok && !s.isEmpty ? s : nil
   }
 
-  /// Raw porcelain output (cheap change-detection token). nil when not a repo.
-  public static func statusRaw(_ cwd: String) -> String? {
-    let r = git(cwd, ["status", "--porcelain=v2", "--branch", "-z"])
+  /// Summary polling can use Git's directory rollups. Per-file actions need individual paths.
+  public static func statusRaw(_ cwd: String, expandUntracked: Bool = false) -> String? {
+    let flags = ["status", "--porcelain=v2", "--branch", "-z"]
+    let r = git(cwd, flags + (expandUntracked ? ["--untracked-files=all"] : []))
     return r.ok ? r.stdout : nil
   }
 
-  public static func status(_ cwd: String) -> GitStatus? { statusRaw(cwd).map(parseStatus) }
+  public static func status(_ cwd: String) -> GitStatus? {
+    statusRaw(cwd, expandUntracked: true).map(parseStatus)
+  }
 
   /// Staged, unstaged and untracked changes.
   public static func changedFiles(_ cwd: String) -> [GitFileChange] { status(cwd)?.files ?? [] }
@@ -271,22 +283,33 @@ extension Git {
   public static func fileDiff(_ cwd: String, change: GitFileChange) -> String {
     guard let root = topLevel(cwd) else { return "" }
     if change.area == .untracked {
-      // `--no-index` exits 1 when files differ; stdout is still the diff.
-      return git(root, ["diff", "--no-index", "--no-color", "--", "/dev/null", change.path]).stdout
+      return untrackedDiff(root, path: change.path)
     }
-    var paths = [change.path]
-    if let o = change.origPath, change.area == .staged { paths.insert(o, at: 0) }
-    let flags = ["diff", "--no-color", "-M"] + (change.area == .staged ? ["--cached"] : [])
-    return git(root, flags + ["--"] + paths).stdout
+    let flags = ["diff", "--no-color"] + (change.area == .staged ? ["--cached"] : [])
+    if change.status == "C", let source = change.origPath {
+      // Git needs the source to recognize a copy, but its own staged edit belongs to a separate row.
+      return git(root, flags + ["-C", "--diff-filter=C", "--", source, change.path]).stdout
+    }
+    return git(root, flags + ["-M", "--"] + changePaths(change.path, renamedFrom: change.renamedFrom)).stdout
+  }
+
+  /// In a no-index diff a lone "-" means stdin, even after the option terminator.
+  static func untrackedDiff(_ root: String, path: String) -> String {
+    git(root, ["diff", "--no-index", "--no-color", "--", "/dev/null", path == "-" ? "./-" : path]).stdout
   }
 
   public static func fileDiff(_ cwd: String, path: String, staged: Bool) -> String {
     fileDiff(cwd, change: GitFileChange(path: path, area: staged ? .staged : .unstaged, status: "M"))
   }
 
-  public static func stage(_ cwd: String, path: String) -> Result<Void, GitError> {
+  private static func changePaths(_ path: String, renamedFrom: String?) -> [String] {
+    if let renamedFrom { return [renamedFrom, path] }
+    return [path]
+  }
+
+  public static func stage(_ cwd: String, path: String, renamedFrom: String? = nil) -> Result<Void, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
-    return result(git(root, ["add", "-A", "--", path]))
+    return result(git(root, ["add", "-A", "--"] + changePaths(path, renamedFrom: renamedFrom)))
   }
 
   public static func stageAll(_ cwd: String) -> Result<Void, GitError> {
@@ -298,7 +321,7 @@ extension Git {
     -> Result<Void, GitError>
   {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
-    let paths = [path] + (origPath.map { [$0] } ?? [])
+    let paths = changePaths(path, renamedFrom: origPath)
     var r = git(root, ["restore", "--staged", "--"] + paths)
     if !r.ok {  // e.g. no commits yet
       r = git(root, ["rm", "--cached", "-r", "-q", "--"] + paths)
@@ -336,33 +359,35 @@ extension Git {
     return r.stdout.split(separator: "\n").map(String.init)
   }
 
-  /// Throw away working-tree changes. `untracked: true` deletes the file/dir from disk.
+  /// Restore tracked paths from the index or ask Git to clean a single untracked path.
   /// Destructive: callers must have confirmed with the user.
-  public static func discard(_ cwd: String, path: String, untracked: Bool) -> Result<Void, GitError> {
+  public static func discard(_ cwd: String, path: String, untracked: Bool, renamedFrom: String? = nil)
+    -> Result<Void, GitError>
+  {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     if untracked {
-      let base = URL(fileURLWithPath: root).standardizedFileURL
-      let full = base.appendingPathComponent(path).standardizedFileURL
-      guard full.path.hasPrefix(base.path + "/") else {
-        return .failure(GitError("path outside repository"))
+      // Status paths are relative to the root. A pathspec naming the root would clean the whole tree.
+      let components = FileTree.components(path)
+      guard path.unicodeScalars.first != "/", !path.utf8.contains(0), !components.contains(".."),
+        components.contains(where: { $0 != "." })
+      else {
+        return .failure(GitError("expected a path inside the repository"))
       }
-      do {
-        try FileManager.default.removeItem(at: full)
-        return .success(())
-      } catch { return .failure(GitError(error.localizedDescription)) }
+      // One -f preserves nested checkouts. Git consults the current index and ignore rules.
+      return result(git(root, ["clean", "-fd", "--", path]))
     }
-    return result(git(root, ["restore", "--worktree", "--", path]))
+    return result(git(root, ["restore", "--worktree", "--"] + changePaths(path, renamedFrom: renamedFrom)))
   }
 
   public static func worktrees(_ cwd: String) -> [GitWorktree] {
-    let r = git(cwd, ["worktree", "list", "--porcelain"])
+    let r = git(cwd, ["worktree", "list", "--porcelain", "-z"])
     return r.ok ? parseWorktrees(r.stdout) : []
   }
 
   public static func removeWorktree(repo: String, path: String, force: Bool = false)
     -> Result<Void, GitError>
   {
-    result(git(repo, ["worktree", "remove"] + (force ? ["--force"] : []) + [path]))
+    result(git(repo, ["worktree", "remove"] + (force ? ["--force"] : []) + ["--", path]))
   }
 }
 

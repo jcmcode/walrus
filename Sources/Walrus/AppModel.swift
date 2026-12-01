@@ -368,7 +368,10 @@ final class AppModel {
 
   func select(_ id: UUID) {
     guard isAvailable(id) else { showMainWindow(); return }
-    notifications.markRead(thread: id)
+    if notifications.items.contains(where: { $0.threadID == id && !$0.read }) {
+      notifications.markRead(thread: id)
+      persistNotifications()
+    }
     selection = id
     showMainWindow()
   }
@@ -516,17 +519,19 @@ final class AppModel {
   }
 
   func archiveThread(_ thread: ThreadInfo) {
-    for child in childThreads(of: thread.id) {
-      sessions[child.id]?.shutdown()
-      for grand in childThreads(of: child.id) { sessions[grand.id]?.shutdown() }
+    let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
+    guard let root = subtree.first else { return }
+    for member in subtree.reversed() {
+      sessions[member.id]?.shutdown()
+      // A checkout may still be preparing before its child session exists.
+      subagentCoordinator.noteSessionCancelled(member.id)
     }
-    if let s = sessions[thread.id] {
-      s.shutdown()
+    if let s = sessions[root.id] {
       s.updateThread { $0.archived = true }
-    } else if let i = threads.firstIndex(where: { $0.id == thread.id }) {
+    } else if let i = threads.firstIndex(where: { $0.id == root.id }) {
       threads[i].archived = true
     }
-    forgetThread(thread)
+    forgetThread(root)
     persist()
     refreshActivity()
   }
@@ -773,10 +778,7 @@ final class AppModel {
   }
 
   func removeProject(_ project: Project) {
-    // Forgetting a project shouldn't touch the disk: its worktrees stay for the user to find.
-    for t in threads where t.projectID == project.id {
-      deleteThread(t, persistNow: false, removeWorktree: false)
-    }
+    deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
     if let next = activeProject, workspace.root == nil {
@@ -811,70 +813,70 @@ final class AppModel {
     return t
   }
 
-  /// `removeWorktree`: also remove the worktree a thread was created in (its branch is kept).
-  func deleteThread(_ thread: ThreadInfo, persistNow: Bool = true, removeWorktree: Bool = true) {
-    for child in childThreads(of: thread.id) {
-      deleteThread(child, persistNow: false, removeWorktree: removeWorktree)
-    }
-    loadingSessions.removeValue(forKey: thread.id)?.cancel()
-    sessions[thread.id]?.shutdown()
-    self[session: thread.id] = nil
-    activity[thread.id] = nil
-    drafts[thread.id] = nil
-    removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
-    subagentCoordinator.noteThreadDeleted(thread.id)
-    let extraTabs = TerminalTabStore.shared.removeAll(for: thread.id)
-    let tuiName = OpenInTerminal.sessionName(thread)
-    let tabPrefix = terminalSessionName(thread) + "-"
-    let names = Array(Set([terminalSessionName(thread), tuiName] + extraTabs))
-    for n in names { TerminalCache.shared.remove(n) }
-    let worktree = removeWorktree ? threadWorktreeToRemove(thread) : nil
-    Task.detached { [weak self] in
-      var all = Set(names)
-      for s in Tmux.sessions() where s.hasPrefix(tabPrefix) { all.insert(s) }
-      for n in all { Tmux.kill(n) }
-      // After the tmux kills so no shell or TUI is still sitting in the directory.
-      guard let worktree, FileManager.default.fileExists(atPath: worktree) else { return }
-      switch Git.removeWorktreeKeepingBranch(path: worktree) {
-      case .success(nil): break
-      case .success(let saved?):
-        await self?.postNotification(
-          AppNotification(
-            kind: .finished, title: "Saved uncommitted changes from “\(thread.title)”",
-            body: "Committed to branch \(saved) before removing the worktree.", agent: thread.agent))
-      case .failure(let e):
-        await self?.postNotification(
-          AppNotification(
-            kind: .error, title: "Kept worktree for “\(thread.title)”",
-            body: "\(worktree)\n\(e.message)", agent: thread.agent))
-      }
-    }
-    if thread.isSubagent && thread.isWorktree {
-      let wtPath = thread.cwd
-      let wtBranch = thread.branch
-      let repoPath = project(for: thread)?.path
-      Task.detached {
-        let repo = repoPath ?? Git.mainWorktreePath(wtPath) ?? wtPath
-        // Only remove clean ephemeral subagent worktrees; never discard uncommitted work.
-        _ = Git.removeWorktreeAndBranch(repo: repo, path: wtPath, branch: wtBranch, force: false)
-      }
-    }
-    store.deleteTranscript(thread.id)
-    threads.removeAll { $0.id == thread.id }
-    forgetThread(thread)
-    if persistNow { persist() }
+  func deleteThread(_ thread: ThreadInfo) {
+    deleteThreads(ThreadDeletion(deletingThread: thread.id, from: threads, projects: projects))
+    persist()
   }
 
-  /// The worktree to clean up when `thread` is deleted: a user thread made with "New worktree"
-  /// (subagent worktrees are handled separately, branch and all) that no other thread, archived
-  /// ones included, still works in. Its branch is always kept so the changes survive.
-  private func threadWorktreeToRemove(_ thread: ThreadInfo) -> String? {
-    guard thread.isWorktree, !thread.isSubagent else { return nil }
-    let dir = URL(fileURLWithPath: thread.cwd).standardizedFileURL.path
-    let shared = threads.contains {
-      $0.id != thread.id && URL(fileURLWithPath: $0.cwd).standardizedFileURL.path == dir
+  private var workingDirectories: [String] { threads.map(\.cwd) + projects.map(\.path) }
+
+  private func deleteThreads(_ deletion: ThreadDeletion) {
+    guard !deletion.threads.isEmpty else { return }
+    var terminalNames: Set<String> = []
+    var tabPrefixes: [String] = []
+    for thread in deletion.threads.reversed() {
+      loadingSessions.removeValue(forKey: thread.id)?.cancel()
+      sessions[thread.id]?.shutdown()
+      self[session: thread.id] = nil
+      activity[thread.id] = nil
+      drafts[thread.id] = nil
+      removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
+      subagentCoordinator.noteThreadDeleted(thread.id)
+      let base = terminalSessionName(thread)
+      let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: thread.id)
+      for name in names { TerminalCache.shared.remove(name) }
+      terminalNames.formUnion(names)
+      tabPrefixes.append(base + "-")
+      store.deleteTranscript(thread.id)
     }
-    return shared ? nil : thread.cwd
+    let deleted = Set(deletion.threads.map(\.id))
+    threads.removeAll { deleted.contains($0.id) }
+    for thread in deletion.threads { forgetThread(thread) }
+
+    Task.detached { [weak self, terminalNames, tabPrefixes, projects] in
+      var names = terminalNames
+      for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
+      for name in names { Tmux.kill(name) }
+      // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
+      let directories = await self?.workingDirectories ?? []
+      for thread in deletion.worktrees(protecting: directories).reversed() {
+        let path = thread.cwd
+        guard FileManager.default.fileExists(atPath: path) else { continue }
+        if thread.isSubagent {
+          let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
+          if case .failure(let error) = Git.removeWorktreeAndBranch(repo: repo, path: path, branch: thread.branch, force: false) {
+            await self?.postNotification(
+              AppNotification(
+                kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+                body: "\(path)\n\(error.message)", agent: thread.agent))
+          }
+          continue
+        }
+        switch Git.removeWorktreeKeepingBranch(path: path) {
+        case .success(nil): break
+        case .success(let saved?):
+          await self?.postNotification(
+            AppNotification(
+              kind: .finished, title: "Saved work from “\(thread.title)”",
+              body: "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent))
+        case .failure(let e):
+          await self?.postNotification(
+            AppNotification(
+              kind: .error, title: "Kept worktree for “\(thread.title)”",
+              body: "\(path)\n\(e.message)", agent: thread.agent))
+        }
+      }
+    }
   }
 
   func renameThread(_ thread: ThreadInfo, to title: String) {
@@ -911,6 +913,7 @@ final class AppModel {
     store.flush()
     githubCache.flush()
     subagentCoordinator.flushCatalog()
+    ScratchStore.shared.flush()
   }
 
   // MARK: - Terminals

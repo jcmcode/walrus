@@ -1,5 +1,5 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 func fileTreeTests(_ t: T) throws {
   let tree = FileTree.build(["src/b.swift", "README.md", "src/a/x.ts", "src/A.swift", "z/y"])

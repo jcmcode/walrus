@@ -23,27 +23,36 @@ public final class UsageMonitor {
   /// Probes run at most this often per agent (or the refresh interval if longer).
   nonisolated static let minProbeInterval: TimeInterval = 300
   public var probeInterval: TimeInterval { max(interval, Self.minProbeInterval) }
-  @ObservationIgnored private var cached: [String: UsageSnapshot] = [:]
-  /// When each cached snapshot was taken, as loaded at launch. Stands in for a probe
-  /// time so relaunching doesn't re-probe at once; unlike `cached[a].updated` it isn't
-  /// bumped by live events, which would otherwise keep deferring probes.
+  @ObservationIgnored private var cached: [String: UsageCache.Entry] = [:]
+  /// Only the last complete observation can stand in for a probe after relaunch.
   @ObservationIgnored private var cachedAtLaunch: [String: Date] = [:]
   @ObservationIgnored private let writes = DispatchQueue(label: "walrus.usage-cache", qos: .utility)
   @ObservationIgnored private let cacheDir: URL
   @ObservationIgnored private let hub: UsageHub
+  @ObservationIgnored private let fileReader: @Sendable () -> [UsageSnapshot]
   /// The on-disk cache is read off the main thread; until then nothing is written back.
   @ObservationIgnored private var cacheLoaded = false
 
   /// Cheap: no disk IO here. The cache loads in a background task.
-  public init(hub: UsageHub? = nil, cacheDir: URL = UsageCache.dir) {
+  public convenience init(hub: UsageHub? = nil, cacheDir: URL = UsageCache.dir) {
+    self.init(hub: hub, cacheDir: cacheDir) {
+      [UsageReaders.codex(), UsageReaders.claude()].compactMap { $0 }
+    }
+  }
+
+  package init(
+    hub: UsageHub?, cacheDir: URL,
+    fileReader: @escaping @Sendable () -> [UsageSnapshot]
+  ) {
     self.hub = hub ?? UsageHub.shared
     self.cacheDir = cacheDir
+    self.fileReader = fileReader
     Task { [weak self] in
-      let snaps = await Task.detached(priority: .utility) { UsageCache.loadAll(dir: cacheDir) }.value
+      let entries = await Task.detached(priority: .utility) { UsageCache.loadEntries(dir: cacheDir) }.value
       guard let self else { return }
-      for s in snaps where self.cached[s.agent] == nil {
-        self.cached[s.agent] = s
-        self.cachedAtLaunch[s.agent] = s.updated
+      for entry in entries {
+        self.cached[entry.agent] = entry
+        self.cachedAtLaunch[entry.agent] = entry.complete?.updated
       }
       self.cacheLoaded = true
       self.recompute()
@@ -51,8 +60,14 @@ public final class UsageMonitor {
     }
   }
 
+  package nonisolated static func refreshInterval(_ seconds: Double) -> Double {
+    let interval = max(5, seconds)
+    // Double(UInt64.max) rounds up to 2^64, the first unrepresentable nanosecond count.
+    return interval * 1_000_000_000 < Double(UInt64.max) ? interval : WalrusConfig().usageRefresh
+  }
+
   public func start(interval: Double) {
-    self.interval = max(5, interval)
+    self.interval = Self.refreshInterval(interval)
     guard loop == nil else { return }
     observeHub()
     loop = Task { [weak self] in
@@ -81,15 +96,14 @@ public final class UsageMonitor {
   }
 
   private func readFiles() async {
-    let (c, x) = await Task.detached(priority: .utility) { (UsageReaders.codex(), UsageReaders.claude()) }.value
+    let samples = await Task.detached(priority: .utility, operation: fileReader).value
     fileSnaps = [:]
-    if let c { fileSnaps[c.agent] = c }
-    if let x { fileSnaps[x.agent] = x }
+    for sample in samples { fileSnaps[sample.agent] = sample }
     recompute()
   }
 
   /// Whether `agent` is due for a probe at `now` (pure decision; see `maybeProbe`).
-  nonisolated static func probeDue(
+  package nonisolated static func probeDue(
     lastProbe: Date?, cachedUpdated: Date?, inFlight: Bool, interval: TimeInterval, now: Date
   ) -> Bool {
     if inFlight { return false }
@@ -152,18 +166,18 @@ public final class UsageMonitor {
     var out: [UsageSnapshot] = []
     for a in agents {
       // Cache first so a fresh read with the same timestamp replaces it.
-      let complete = [cached[a], fileSnaps[a], probeSnaps[a]].compactMap { $0 }
-      let live = hub.liveGauges(a)
-      // Un-rolled merge is what we persist; the rolled one is what we show.
-      guard var raw = UsageMerge.merge(complete: complete, live: live),
-        var shown = UsageMerge.merge(complete: complete, live: live, now: now)
-      else { continue }
-      raw.agent = a
-      shown.agent = a
-      out.append(shown)
-      if cacheLoaded, cached[a] != raw {
-        writes.async { [raw, cacheDir] in UsageCache.save(raw, dir: cacheDir) }
-        cached[a] = raw
+      var entry = cached[a] ?? UsageCache.Entry(agent: a)
+      entry.complete = UsageMerge.newestComplete([entry.complete, fileSnaps[a], probeSnaps[a]].compactMap { $0 })
+      if entry.complete != nil { entry.legacy = nil }
+      for event in hub.liveGauges(a) {
+        let label = event.gauge.label
+        if let previous = entry.live[label], previous.at > event.at { continue }
+        entry.live[label] = event
+      }
+      if let shown = entry.snapshot(now: now) { out.append(shown) }
+      if cacheLoaded, cached[a] != entry {
+        writes.async { [entry, cacheDir] in UsageCache.save(entry, dir: cacheDir) }
+        cached[a] = entry
       }
     }
     let order = ["claude": 0, "codex": 1, "agy": 2]

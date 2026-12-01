@@ -135,7 +135,7 @@ public final class ThreadSession {
   @ObservationIgnored public var onTurnEnd: ((ThreadInfo, String?) -> Void)?  // stopReason
   /// Fires when a (new) permission prompt becomes the visible one.
   @ObservationIgnored public var onNeedsInput: ((ThreadInfo) -> Void)?
-  /// A fatal error (connect failure, failed turn, agent crash); `lastError` has the text.
+  /// A connection or turn failed. Observers see its error before the next queued turn starts.
   @ObservationIgnored public var onError: ((ThreadInfo, String) -> Void)?
   /// Every raw `session/update` payload (debugging, acp-smoke).
   @ObservationIgnored public var onUpdate: ((JSON) -> Void)?
@@ -755,7 +755,6 @@ public final class ThreadSession {
         return
       }
       connectTask = nil
-      queue.removeAll()
       fail(error, fatal: true)
     }
   }
@@ -944,7 +943,8 @@ public final class ThreadSession {
         guard self.isLive(gen, a) else { return }
         self.turnActive = false
         self.promptSent = false
-        self.fail(error, fatal: !a.isRunning)
+        let canContinue = error is RPCError && a.isRunning
+        self.fail(error, fatal: !canContinue)
       }
     }
   }
@@ -977,7 +977,7 @@ public final class ThreadSession {
 
   // MARK: - Incoming
 
-  func handleUpdate(_ sid: String, _ update: JSON) {
+  package func handleUpdate(_ sid: String, _ update: JSON) {
     if let mine = sessionID, !sid.isEmpty, sid != mine { return }
     onUpdate?(update)
     if replay != nil {
@@ -1060,7 +1060,7 @@ public final class ThreadSession {
     }
   }
 
-  func handlePermission(_ id: RPCID, _ params: JSON) {
+  package func handlePermission(_ id: RPCID, _ params: JSON) {
     var tool: ToolInfo?
     if var call = params["toolCall"], call["toolCallId"] != nil {
       tool = TranscriptReducer.tool(from: call)
@@ -1152,6 +1152,7 @@ public final class ThreadSession {
     permission = nil
     if fatal {
       let a = agent
+      queue.removeAll()
       resetConnection()
       a?.stop()
     }
@@ -1160,6 +1161,7 @@ public final class ThreadSession {
     flushItems()
     setStatus(.error)
     onError?(thread, msg)
+    if !fatal { pump() }
   }
 
   private func reportSetterError(_ what: String, _ error: Error) {

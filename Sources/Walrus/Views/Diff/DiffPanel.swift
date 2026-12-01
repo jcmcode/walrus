@@ -63,10 +63,14 @@ struct DiffPanel: View {
       Button("Discard", role: .destructive) { model.discard(change) }
       Button("Cancel", role: .cancel) {}
     } message: { change in
-      Text(
-        change.area == .untracked
-          ? "\(change.path) is untracked and will be deleted from disk. This cannot be undone."
-          : "Local changes to \(change.path) will be lost. This cannot be undone.")
+      if let source = change.renamedFrom {
+        Text("\(source) and \(change.path) will be restored from the Git index. This cannot be undone.")
+      } else {
+        Text(
+          change.area == .untracked
+            ? "Git will delete untracked files at \(change.path). Ignored files and nested checkouts are kept. This cannot be undone."
+            : "Local changes to \(change.path) will be lost. This cannot be undone.")
+      }
     }
     .alert("Git error", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
       Button("OK") {}
@@ -113,8 +117,8 @@ final class DiffModel: ObservableObject {
 
   private var token: String?
   private var root: String?
-  private var prBranch: String?
-  private var prFetched = Date.distantPast
+  private let prPoller = BranchPullRequestPoller(interval: 60)
+  private var diffTask: Task<Void, Never>?
   private var refreshGeneration = 0
 
   init(cwd: String) { self.cwd = cwd }
@@ -146,7 +150,7 @@ final class DiffModel: ObservableObject {
       if refreshGeneration == gen { refreshing = false }
     }
     let snap: Snapshot?? = await Task.detached { () -> Snapshot?? in
-      guard let raw = Git.statusRaw(cwd) else { return .some(nil) }  // not a repo
+      guard let raw = Git.statusRaw(cwd, expandUntracked: true) else { return .some(nil) }  // not a repo
       let root = Git.topLevel(cwd)
       let st = Git.parseStatus(raw)
       // Status output doesn't change when an already-modified file is edited again,
@@ -164,56 +168,60 @@ final class DiffModel: ObservableObject {
       for (p, v) in Git.numstat(cwd, staged: false) { stats["unstaged:" + p] = v }
       return .some(Snapshot(token: tok, status: st, stats: stats, root: root))
     }.value
-    guard refreshGeneration == gen else { return }
-    guard let snap else { return }  // unchanged
-    guard let s = snap else {
-      notRepo = true
-      loaded = true
+    guard refreshGeneration == gen, !Task.isCancelled else { return }
+    guard let snapshot = snap else {
+      updatePR()  // A PR can change while the working tree stays the same.
       return
     }
-    notRepo = false
-    token = s.token
-    root = s.root
-    status = s.status
-    stats = s.stats
+    let previousBranch = status.branch
+    notRepo = snapshot == nil
+    token = snapshot?.token
+    root = snapshot?.root
+    status = snapshot?.status ?? GitStatus()
+    stats = snapshot?.stats ?? [:]
     loaded = true
-    if selected == nil { selection = changes.first?.id }
-    await loadDiff()
-    fetchPR()
+    if selected == nil {
+      selection = changes.first?.id
+      diff = nil
+    }
+    if notRepo || status.branch != previousBranch {
+      pendingDiscard = nil
+      diff = nil
+    }
+    updatePR()
+    await loadDiff()?.value
   }
 
   func select(_ c: GitFileChange) {
     guard selection != c.id else { return }
     selection = c.id
     diff = nil  // don't show the previous file's diff while the new one loads
-    Task { await loadDiff() }
+    loadDiff()
   }
 
-  func loadDiff() async {
+  /// Cancel and replace the request synchronously, even when the new selection has the same ID.
+  @discardableResult
+  private func loadDiff() -> Task<Void, Never>? {
+    diffTask?.cancel()
     guard let c = selected else {
+      diffTask = nil
       diff = nil
-      return
+      diffLoading = false
+      return nil
     }
     let cwd = cwd
     diffLoading = diff == nil
-    let parsed = await Task.detached { Git.parseDiff(Git.fileDiff(cwd, change: c)) }.value
-    if selection == c.id { diff = parsed }
-    diffLoading = false
+    diffTask = Task {
+      let parsed = await Task.detached { Git.parseDiff(Git.fileDiff(cwd, change: c)) }.value
+      guard !Task.isCancelled else { return }
+      diff = parsed
+      diffLoading = false
+    }
+    return diffTask
   }
 
-  private func fetchPR() {
-    guard let branch = status.branch else {
-      pr = nil
-      return
-    }
-    if branch == prBranch && Date().timeIntervalSince(prFetched) < 60 { return }
-    prBranch = branch
-    prFetched = Date()
-    let cwd = cwd
-    Task {
-      let p = await Task.detached { GitHub.prForBranch(repo: cwd, branch: branch) }.value
-      if self.status.branch == branch { self.pr = p }
-    }
+  private func updatePR() {
+    prPoller.update(repo: cwd, branch: status.branch) { self.pr = $0 }
   }
 
   // MARK: Actions
@@ -228,7 +236,7 @@ final class DiffModel: ObservableObject {
 
   func stage(_ c: GitFileChange) {
     let cwd = cwd
-    mutate { Git.stage(cwd, path: c.path) }
+    mutate { Git.stage(cwd, path: c.path, renamedFrom: c.renamedFrom) }
   }
 
   func stageAll() {
@@ -238,7 +246,7 @@ final class DiffModel: ObservableObject {
 
   func unstage(_ c: GitFileChange) {
     let cwd = cwd
-    mutate { Git.unstage(cwd, path: c.path, origPath: c.origPath) }
+    mutate { Git.unstage(cwd, path: c.path, origPath: c.renamedFrom) }
   }
 
   func unstageAll() {
@@ -248,7 +256,7 @@ final class DiffModel: ObservableObject {
 
   func discard(_ c: GitFileChange) {
     let cwd = cwd
-    mutate { Git.discard(cwd, path: c.path, untracked: c.area == .untracked) }
+    mutate { Git.discard(cwd, path: c.path, untracked: c.area == .untracked, renamedFrom: c.renamedFrom) }
   }
 
   func commit(stageAllIfNone: Bool = false) {

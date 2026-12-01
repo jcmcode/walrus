@@ -1,7 +1,7 @@
 import Foundation
 
 /// `gh issue list` / `gh pr list` fetching and parsing behind `GitHubFeedFetcher`.
-enum GitHubFetchImpl {
+package enum GitHubFetchImpl {
   static let issueFields = [
     "number", "title", "body", "url", "state", "author", "labels", "assignees", "comments",
     "createdAt", "updatedAt",
@@ -40,7 +40,7 @@ enum GitHubFetchImpl {
   /// Merge the two `gh` results. Issues disabled on the repo → no issues (not an error).
   /// Errors that would hit both calls anyway (gh missing, auth, network, not a GitHub repo,
   /// timeout) fail the whole fetch; any other one-sided failure keeps the half that worked.
-  static func combine(issues: Shell.Result?, prs: Shell.Result?) -> Result<[GitHubItem], GitHubError> {
+  package static func combine(issues: Shell.Result?, prs: Shell.Result?) -> Result<[GitHubItem], GitHubError> {
     func half(_ r: Shell.Result?, _ kind: GitHubItem.Kind) -> Result<[GitHubItem], GitHubError> {
       guard let r else { return .failure(GitHubError("GitHub request failed")) }
       if r.ok { return .success(parse(r.stdout, kind: kind)) }
@@ -63,7 +63,7 @@ enum GitHubFetchImpl {
   }
 
   /// gh: "the 'o/r' repository has disabled issues".
-  static func issuesDisabled(_ stderr: String) -> Bool {
+  package static func issuesDisabled(_ stderr: String) -> Bool {
     stderr.lowercased().contains("disabled issues")
   }
 
@@ -148,22 +148,22 @@ enum GitHubFetchImpl {
 }
 
 /// Friendly error messages for gh / git failures.
-enum GitHubErrors {
+package enum GitHubErrors {
   static let ghMissing = GitHubError(
     "GitHub CLI (gh) isn't installed. Install it with `brew install gh`, then run `gh auth login`.", kind: .ghMissing)
-  static let notAuthed = GitHubError(
+  package static let notAuthed = GitHubError(
     "GitHub CLI isn't signed in. Run `gh auth login` in a terminal.", kind: .notAuthed)
-  static let notGitHubRepo = GitHubError("This project doesn't have a GitHub remote.", kind: .notGitHubRepo)
-  static let offline = GitHubError("Couldn't reach GitHub. Check your network connection.", kind: .offline)
-  static let timedOut = GitHubError("Timed out talking to GitHub.", kind: .timedOut)
+  package static let notGitHubRepo = GitHubError("This project doesn't have a GitHub remote.", kind: .notGitHubRepo)
+  package static let offline = GitHubError("Couldn't reach GitHub. Check your network connection.", kind: .offline)
+  package static let timedOut = GitHubError("Timed out talking to GitHub.", kind: .timedOut)
 
-  static func classify(_ r: Shell.Result) -> GitHubError {
+  package static func classify(_ r: Shell.Result) -> GitHubError {
     if r.status == 124 { return timedOut }
     if r.status == 127 && r.stderr.hasPrefix("not found:") { return ghMissing }
     return classify(stderr: r.stderr)
   }
 
-  static func classify(stderr: String) -> GitHubError {
+  package static func classify(stderr: String) -> GitHubError {
     let s = stderr.lowercased()
     if s.contains("gh auth login") || s.contains("not logged in") || s.contains("authentication")
       || s.contains("bad credentials") || s.contains("http 401")

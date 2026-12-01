@@ -1,7 +1,7 @@
 import Foundation
 
 /// Branch naming, first-message prompts and worktree setup behind `GitHubAssign`.
-enum GitHubAssignImpl {
+package enum GitHubAssignImpl {
   static let maxSlug = 40
   static let maxBody = 8000
 
@@ -25,7 +25,7 @@ enum GitHubAssignImpl {
 
   /// Lowercase ASCII alphanumeric words joined by "-", at most `max` characters.
   /// Diacritics are folded ("Café" → "cafe"); other non-ASCII characters act as separators.
-  static func slug(_ title: String, max: Int = maxSlug) -> String {
+  package static func slug(_ title: String, max: Int = maxSlug) -> String {
     let folded = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
       .lowercased()
     var words: [String] = []
@@ -150,7 +150,7 @@ enum GitHubAssignImpl {
   }
 
   /// Scratch ref the PR head is fetched into (force-updated; never a branch).
-  static func scratchRef(_ number: Int) -> String { "refs/walrus/pr/\(number)" }
+  package static func scratchRef(_ number: Int) -> String { "refs/walrus/pr/\(number)" }
 
   /// Fetch the PR's current head into `scratchRef`, then put a worktree on a local branch at it:
   /// - branch missing → created at the head;
@@ -228,7 +228,7 @@ enum GitHubAssignImpl {
   /// Path of a linked worktree that has `branch` checked out. Never the user's own checkout
   /// (the main worktree, or `repo` itself). Spelled like `Git.addWorktree` when it's the same
   /// directory (git reports realpaths, e.g. /private/var/... for /var/...).
-  static func existingWorktree(_ repo: String, _ branch: String, root: String = "sibling")
+  package static func existingWorktree(_ repo: String, _ branch: String, root: String = "sibling")
     -> String?
   {
     let wts = Git.worktrees(repo)
@@ -243,7 +243,7 @@ enum GitHubAssignImpl {
   }
 
   /// Whether `branch` is checked out in the user's own checkout.
-  static func isCheckedOutInMain(_ repo: String, _ branch: String) -> Bool {
+  package static func isCheckedOutInMain(_ repo: String, _ branch: String) -> Bool {
     let wts = Git.worktrees(repo)
     let mains = mainCheckouts(repo, wts)
     return wts.contains { $0.branch == branch && mains.contains(canonical($0.path)) }
@@ -295,7 +295,7 @@ enum GitHubAssignImpl {
     git(repo, ["check-ref-format", "--branch", b]).ok
   }
 
-  static func branchExists(_ repo: String, _ b: String) -> Bool {
+  package static func branchExists(_ repo: String, _ b: String) -> Bool {
     git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(b)"]).ok
   }
 
@@ -341,7 +341,7 @@ enum GitHubAssignImpl {
   }
 
   /// "https://github.com/o/r/pull/7" → "o/r".
-  static func ownerRepo(fromPRURL url: String) -> String? {
+  package static func ownerRepo(fromPRURL url: String) -> String? {
     guard let u = URL(string: url) else { return nil }
     let comps = u.path.split(separator: "/")
     guard comps.count >= 2 else { return nil }
@@ -349,7 +349,7 @@ enum GitHubAssignImpl {
   }
 
   /// "git@github.com:o/r.git" / "https://github.com/o/r(.git)" / "ssh://git@host/o/r" → "o/r".
-  static func ownerRepo(fromRemote remote: String) -> String? {
+  package static func ownerRepo(fromRemote remote: String) -> String? {
     var s = remote
     while s.hasSuffix("/") { s.removeLast() }
     if s.hasSuffix(".git") { s.removeLast(4) }

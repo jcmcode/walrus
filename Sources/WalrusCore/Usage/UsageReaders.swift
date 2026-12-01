@@ -68,13 +68,15 @@ public enum UsageReaders {
       let at = stamp(obj["timestamp"])
       var gauges: [UsageGauge] = []
       for key in ["primary", "secondary"] {
-        guard let w = rl[key] as? [String: Any], let pct = num(w["used_percent"]) else { continue }
-        let label = num(w["window_minutes"]).map { windowLabel(minutes: Int($0)) } ?? key
-        var resets: Date?
-        if let t = num(w["resets_at"]) {
-          resets = Date(timeIntervalSince1970: t)
-        } else if let s = num(w["resets_in_seconds"]) {
-          resets = (at ?? now).addingTimeInterval(s)
+        guard let w = rl[key] as? [String: Any], let pct = percent(w["used_percent"]) else { continue }
+        var label = key
+        if let value = w["window_minutes"], !(value is NSNull) {
+          guard let n = num(value), let minutes = Int(exactly: n), minutes > 0 else { continue }
+          label = windowLabel(minutes: minutes)
+        }
+        var resets = num(w["resets_at"]).flatMap(date(seconds:))
+        if resets == nil, let s = num(w["resets_in_seconds"]), s >= 0 {
+          resets = date(seconds: (at ?? now).timeIntervalSince1970 + s)
         }
         gauges.append(UsageGauge(label: label, percent: pct, resetsAt: resets))
       }
@@ -117,13 +119,13 @@ public enum UsageReaders {
       case let k where k.hasPrefix("seven_day_"): label = UsageMerge.normalizeLabel(k)
       default: continue
       }
-      guard let pct = ["used_percentage", "used_percent", "utilization", "percent"].lazy.compactMap({ num(w[$0]) }).first
+      guard let pct = ["used_percentage", "used_percent", "utilization", "percent"].lazy.compactMap({ percent(w[$0]) }).first
       else { continue }
-      let r = (num(w["resets_at"]) ?? num(w["resetsAt"])).map(epoch)
+      let r = num(w["resets_at"]).flatMap(epoch) ?? num(w["resetsAt"]).flatMap(epoch)
       out.append(UsageGauge(label: label, percent: pct, resetsAt: r))
     }
     guard !out.isEmpty else { return nil }
-    let cap = num(root["captured_at"]).map(epoch)
+    let cap = num(root["captured_at"]).flatMap(epoch)
     return UsageSnapshot(agent: "claude", gauges: UsageMerge.sorted(out), updated: cap ?? fallbackDate)
   }
 
@@ -136,12 +138,25 @@ public enum UsageReaders {
 
   // MARK: helpers
 
-  static func epoch(_ t: Double) -> Date { Date(timeIntervalSince1970: t > 1e11 ? t / 1000 : t) }
+  /// The UI formats calendar dates, so accept only timestamps in years 0001 through 9999.
+  private static func date(seconds: Double) -> Date? {
+    guard (-62_135_596_800..<253_402_300_800).contains(seconds) else { return nil }
+    return Date(timeIntervalSince1970: seconds)
+  }
+
+  private static func epoch(_ t: Double) -> Date? { date(seconds: t > 1e11 ? t / 1000 : t) }
+
+  private static func percent(_ value: Any?) -> Double? {
+    guard let n = num(value), (0...100).contains(n) else { return nil }
+    return n
+  }
 
   static func num(_ v: Any?) -> Double? {
-    if let n = v as? NSNumber { return n.doubleValue }
-    if let s = v as? String { return Double(s.trimmingCharacters(in: .whitespaces)) }
-    return nil
+    if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite {
+      return n.doubleValue
+    }
+    guard let s = v as? String, let n = Double(s.trimmingCharacters(in: .whitespaces)), n.isFinite else { return nil }
+    return n
   }
 
   static func stamp(_ v: Any?) -> Date? {
@@ -160,34 +175,52 @@ public enum UsageCache {
   /// exist (and sample data from design snapshots), so they are not read.
   public static var dir: URL { Paths.supportDir.appendingPathComponent("usage-v2") }
 
-  static func encoder() -> JSONEncoder {
-    let e = JSONEncoder()
-    e.dateEncodingStrategy = .iso8601
-    e.outputFormatting = [.sortedKeys]
-    return e
-  }
-  static func decoder() -> JSONDecoder {
-    let d = JSONDecoder()
-    d.dateDecodingStrategy = .iso8601
-    return d
+  /// Keep the evidence for each window so a relaunch makes the same merge decisions.
+  struct Entry: Codable, Equatable, Sendable {
+    var agent: String
+    var complete: UsageSnapshot?
+    var live: [String: UsageMerge.Live] = [:]
+    /// Older caches saved only what was displayed. Their timestamps cannot date a complete sample.
+    var legacy: UsageSnapshot?
+
+    func snapshot(now: Date? = nil) -> UsageSnapshot? {
+      UsageMerge.merge(agent: agent, base: complete, fallback: legacy, live: live.values, now: now)
+    }
   }
 
+  /// Store a complete observation supplied by a file reader or probe.
   public static func save(_ s: UsageSnapshot, dir: URL = UsageCache.dir) {
+    save(Entry(agent: s.agent, complete: s), dir: dir)
+  }
+
+  static func save(_ entry: Entry, dir: URL) {
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    if let d = try? encoder().encode(s) {
-      try? d.write(to: dir.appendingPathComponent("\(s.agent).json"), options: .atomic)
+    // Numeric Date encoding preserves the subsecond ordering of samples and overlays.
+    if let data = try? JSONEncoder().encode(entry) {
+      try? data.write(to: dir.appendingPathComponent("\(entry.agent).json"), options: .atomic)
     }
   }
 
   public static func load(agent: String, dir: URL = UsageCache.dir) -> UsageSnapshot? {
-    guard let d = try? Data(contentsOf: dir.appendingPathComponent("\(agent).json")) else { return nil }
-    return try? decoder().decode(UsageSnapshot.self, from: d)
+    loadEntry(dir.appendingPathComponent("\(agent).json"))?.snapshot()
   }
 
   public static func loadAll(dir: URL = UsageCache.dir) -> [UsageSnapshot] {
+    loadEntries(dir: dir).compactMap { $0.snapshot() }
+  }
+
+  static func loadEntries(dir: URL) -> [Entry] {
     let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-    return files.filter { $0.pathExtension == "json" }
-      .compactMap { load(agent: $0.deletingPathExtension().lastPathComponent, dir: dir) }
+    return files.filter { $0.pathExtension == "json" }.compactMap(loadEntry)
+  }
+
+  private static func loadEntry(_ file: URL) -> Entry? {
+    guard let data = try? Data(contentsOf: file) else { return nil }
+    let decoder = JSONDecoder()
+    if let entry = try? decoder.decode(Entry.self, from: data) { return entry }
+    decoder.dateDecodingStrategy = .iso8601
+    guard let legacy = try? decoder.decode(UsageSnapshot.self, from: data) else { return nil }
+    return Entry(agent: legacy.agent, legacy: legacy)
   }
 }
 
@@ -225,7 +258,7 @@ public enum UsageMerge {
   }
 
   /// A gauge reported live by a running agent, with when it was reported.
-  public struct Live: Equatable, Sendable {
+  public struct Live: Codable, Equatable, Sendable {
     public var gauge: UsageGauge
     public var at: Date
     public init(gauge: UsageGauge, at: Date) {
@@ -243,16 +276,29 @@ public enum UsageMerge {
   public static func merge(
     complete: [UsageSnapshot], live: [Live] = [], now: Date? = nil
   ) -> UsageSnapshot? {
-    let base = complete.filter { !$0.gauges.isEmpty }.reduce(nil as UsageSnapshot?) { best, s in
+    let base = newestComplete(complete)
+    return merge(agent: base?.agent ?? complete.first?.agent ?? "", base: base, fallback: nil, live: live, now: now)
+  }
+
+  static func newestComplete(_ sources: [UsageSnapshot]) -> UsageSnapshot? {
+    sources.filter { !$0.gauges.isEmpty }.reduce(nil as UsageSnapshot?) { best, s in
       guard let best else { return s }
       return (s.updated ?? .distantPast) >= (best.updated ?? .distantPast) ? s : best
     }
+  }
+
+  fileprivate static func merge(
+    agent: String, base: UsageSnapshot?, fallback: UsageSnapshot?, live: some Sequence<Live>, now: Date?
+  ) -> UsageSnapshot? {
+    let initial = base ?? fallback
     var gauges: [String: UsageGauge] = [:]
-    var updated = base?.updated
-    var agent = base?.agent
-    for g in base?.gauges ?? [] { gauges[normalizeLabel(g.label)] = g }
+    var updated = initial?.updated
+    for g in initial?.gauges ?? [] where (0...100).contains(g.percent) {
+      gauges[normalizeLabel(g.label)] = g
+    }
     for l in live {
       var g = l.gauge
+      guard (0...100).contains(g.percent) else { continue }
       g.label = normalizeLabel(g.label)
       if base != nil {
         guard gauges[g.label] != nil, l.at > (base?.updated ?? .distantPast) else { continue }
@@ -261,10 +307,9 @@ public enum UsageMerge {
       updated = max(updated ?? .distantPast, l.at)
     }
     guard !gauges.isEmpty else { return nil }
-    if agent == nil { agent = complete.first?.agent }
     var out = gauges.map { k, g in UsageGauge(label: k, percent: g.percent, resetsAt: g.resetsAt) }
     if let now { out = out.map { rolled($0, now: now) } }
-    return UsageSnapshot(agent: agent ?? "", gauges: sorted(out), updated: updated)
+    return UsageSnapshot(agent: agent, gauges: sorted(out), updated: updated)
   }
 
   /// The gauge to show at a glance: the window closest to its limit (ties → the
@@ -298,7 +343,7 @@ public enum UsageMerge {
   }
 
   public static func resetsIn(_ date: Date, now: Date = Date()) -> String {
-    let s = Int(date.timeIntervalSince(now))
+    guard let s = Int(exactly: date.timeIntervalSince(now).rounded(.towardZero)) else { return "–" }
     if s <= 0 { return "now" }
     let d = s / 86400, h = (s % 86400) / 3600, m = (s % 3600) / 60
     if d > 0 { return "\(d)d \(h)h" }
@@ -307,7 +352,7 @@ public enum UsageMerge {
   }
 
   public static func ago(_ date: Date, now: Date = Date()) -> String {
-    let s = Int(now.timeIntervalSince(date))
+    guard let s = Int(exactly: now.timeIntervalSince(date).rounded(.towardZero)) else { return "–" }
     if s < 60 { return "just now" }
     if s < 3600 { return "\(s / 60)m ago" }
     if s < 86400 { return "\(s / 3600)h ago" }

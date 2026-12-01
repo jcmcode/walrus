@@ -119,14 +119,24 @@ public struct LineBuffer: Sendable {
   public init() {}
 
   public mutating func feed(_ data: Data) -> [Data] {
-    buf.append(data)
     var lines: [Data] = []
-    while let nl = buf.firstIndex(of: 0x0A) {
-      var line = buf[buf.startIndex..<nl]
-      if line.last == 0x0D { line = line.dropLast() }
-      if !line.isEmpty { lines.append(Data(line)) }
-      buf.removeSubrange(buf.startIndex...nl)
+    // Search only the new bytes. A large frame can span hundreds of pipe reads.
+    var start = data.startIndex
+    while let nl = data[start...].firstIndex(of: 0x0A) {
+      let part = data[start..<nl]
+      var line: Data
+      if buf.isEmpty {
+        line = Data(part)
+      } else {
+        buf.append(part)
+        line = buf
+        buf = Data()
+      }
+      if line.last == 0x0D { line.removeLast() }
+      if !line.isEmpty { lines.append(line) }
+      start = data.index(after: nl)
     }
+    if start < data.endIndex { buf.append(data[start...]) }
     return lines
   }
 
@@ -140,10 +150,24 @@ public struct LineBuffer: Sendable {
 /// Fixed-size buffer of the most recent stderr lines.
 public struct RingBuffer<Element>: Sendable where Element: Sendable {
   public let capacity: Int
-  public private(set) var elements: [Element] = []
-  public init(capacity: Int) { self.capacity = capacity }
+  private var storage: [Element] = []
+  private var oldest = 0
+
+  /// Only diagnostics need the elements in order. Appending stderr is the hot path.
+  public var elements: [Element] {
+    guard oldest != 0 else { return storage }
+    return Array(storage[oldest...] + storage[..<oldest])
+  }
+
+  public init(capacity: Int) { self.capacity = max(0, capacity) }
+
   public mutating func append(_ e: Element) {
-    elements.append(e)
-    if elements.count > capacity { elements.removeFirst(elements.count - capacity) }
+    guard capacity > 0 else { return }
+    if storage.count < capacity {
+      storage.append(e)
+    } else {
+      storage[oldest] = e
+      oldest = (oldest + 1) % capacity
+    }
   }
 }

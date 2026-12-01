@@ -62,14 +62,14 @@ public struct TranscriptReducer: Sendable {
     lastMessageID = nil
   }
 
-  enum ContentUpdate: String {
+  package enum ContentUpdate: String {
     case assistant = "agent_message_chunk", thought = "agent_thought_chunk", user = "user_message_chunk"
     case tool = "tool_call", toolUpdate = "tool_call_update", plan
   }
 
   /// What one content update did to `items`, so a batched flush can publish
   /// just the changed rows.
-  enum Edit: Equatable {
+  package enum Edit: Equatable {
     case none
     /// Exactly this index was edited in place, or appended (index == old count).
     /// A subagent child event / codex fold reports the top-level card it changed.
@@ -78,7 +78,7 @@ public struct TranscriptReducer: Sendable {
     case unknown
   }
 
-  mutating func apply(_ kind: ContentUpdate, _ update: JSON, now: Date) -> Edit {
+  package mutating func apply(_ kind: ContentUpdate, _ update: JSON, now: Date) -> Edit {
     let before = storage.count
     let i: Int?
     switch kind {

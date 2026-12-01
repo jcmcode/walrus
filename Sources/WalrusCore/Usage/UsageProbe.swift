@@ -64,7 +64,7 @@ public enum UsageProbe {
         stage = "trust"
         guard trustKeys < 6 else { break }
         trustKeys += 1
-        tmux(["send-keys", "-t", target, cursorOnYes(screen) ? "Enter" : "Down"])
+        guard tmux(["send-keys", "-t", target, cursorOnYes(screen) ? "Enter" : "Down"]).ok else { break }
         Thread.sleep(forTimeInterval: 0.3)
         continue
       }
@@ -82,7 +82,7 @@ public enum UsageProbe {
         guard isInputReady(screen) else { stage = "ready"; continue }
         stage = "type"
         Thread.sleep(forTimeInterval: 0.8)  // let the TUI finish booting before typing
-        tmux(["send-keys", "-t", target, "-l", "/usage"])
+        guard tmux(["send-keys", "-t", target, "-l", "/usage"]).ok else { break }
         typedAt = Date()
         typeTries += 1
         continue
@@ -90,11 +90,11 @@ public enum UsageProbe {
       // Only press Enter once the CLI itself offers `/usage` as a command, so the
       // text can never go to a model as a prompt.
       if commandSelected(screen) {
-        tmux(["send-keys", "-t", target, "Enter"])
+        guard tmux(["send-keys", "-t", target, "Enter"]).ok else { break }
         entered = true
       } else if let t = typedAt, Date().timeIntervalSince(t) > 3 {
         guard typeTries < 3 else { break }
-        tmux(["send-keys", "-t", target, "C-u"])  // clear and retype
+        guard tmux(["send-keys", "-t", target, "C-u"]).ok else { break }  // clear and retype
         typedAt = nil
       }
     }
@@ -111,23 +111,23 @@ public enum UsageProbe {
 
   static func isCursor(_ l: String) -> Bool { l.hasPrefix("❯") || l.hasPrefix(">") }
 
-  static func isTrustPrompt(_ s: String) -> Bool {
+  package static func isTrustPrompt(_ s: String) -> Bool {
     s.range(of: "trust this folder", options: .caseInsensitive) != nil
   }
 
-  static func cursorOnYes(_ s: String) -> Bool {
+  package static func cursorOnYes(_ s: String) -> Bool {
     lines(s).contains { isCursor($0) && $0.range(of: "Yes", options: .caseInsensitive) != nil }
   }
 
   /// An input prompt line between horizontal rules.
-  static func isInputReady(_ s: String) -> Bool {
+  package static func isInputReady(_ s: String) -> Bool {
     let ls = lines(s)
     guard ls.contains(where: { $0.hasPrefix("────") }) else { return false }
     return ls.contains { isCursor($0) }
   }
 
   /// The CLI's completion menu shows `/usage` highlighted with its description.
-  static func commandSelected(_ s: String) -> Bool {
+  package static func commandSelected(_ s: String) -> Bool {
     lines(s).contains { l in
       guard isCursor(l) else { return false }
       let rest = l.dropFirst().trimmingCharacters(in: .whitespaces)

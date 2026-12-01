@@ -56,15 +56,7 @@ struct FilesPanel: View {
     _viewMode = State(initialValue: previewSource ? .source : .preview)
     _content = State(initialValue: previewContent ?? "")
     _originalContent = State(initialValue: previewContent ?? "")
-    var dirs: Set<String> = []
-    if let sel = previewSelected {
-      var cur = ""
-      for part in sel.split(separator: "/").dropLast() {
-        cur = cur.isEmpty ? String(part) : cur + "/" + part
-        dirs.insert(cur)
-      }
-    }
-    _expandedDirs = State(initialValue: dirs)
+    _expandedDirs = State(initialValue: Set(previewSelected.map(FileTree.ancestors) ?? []))
   }
 
   private var filteredPaths: [String] {
@@ -484,7 +476,7 @@ struct FilesPanel: View {
 
   /// Resolve `rawPath` (relative to `cwd`, or absolute within `cwd`) and guarantee
   /// it stays strictly inside `cwd` after normalizing `..` and symlinks.
-  private func safeFileURL(_ rawPath: String) -> URL? {
+  private func resolvedFile(_ rawPath: String) -> (url: URL, relativePath: String)? {
     let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
     let candidate: URL
     if rawPath.hasPrefix("/") {
@@ -492,19 +484,11 @@ struct FilesPanel: View {
     } else {
       candidate = base.appendingPathComponent(rawPath).standardizedFileURL.resolvingSymlinksInPath()
     }
-    let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
-    guard candidate.path.hasPrefix(prefix) else { return nil }
-    return candidate
+    guard let path = FileReference.relativePath(of: candidate, inside: base) else { return nil }
+    return (candidate, path)
   }
 
-  /// Normalize an incoming path (relative or absolute inside `cwd`) to a clean relative path.
-  private func normalizedRelativePath(_ rawPath: String) -> String? {
-    guard let url = safeFileURL(rawPath) else { return nil }
-    let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
-    let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
-    guard url.path.hasPrefix(prefix) else { return nil }
-    return String(url.path.dropFirst(prefix.count))
-  }
+  private func safeFileURL(_ rawPath: String) -> URL? { resolvedFile(rawPath)?.url }
 
   // MARK: - Actions
 
@@ -520,10 +504,7 @@ struct FilesPanel: View {
     model.fileIndex[dir] = list
     loading = false
     if expandedDirs.isEmpty {
-      let topDirs = Set(list.compactMap { p -> String? in
-        guard let slash = p.firstIndex(of: "/") else { return nil }
-        return String(p[..<slash])
-      })
+      let topDirs = Set(builtTree.filter(\.isDir).map(\.path))
       if topDirs.count <= 6 { expandedDirs = topDirs }
     }
   }
@@ -531,7 +512,7 @@ struct FilesPanel: View {
   private func applyPendingOpen() {
     guard let req = model.openFileRequest, req.cwd == cwd else { return }
     model.openFileRequest = nil
-    guard let rel = normalizedRelativePath(req.path) else {
+    guard let rel = resolvedFile(req.path)?.relativePath else {
       selectedPath = req.path
       loadError = "File is outside the working directory"
       content = ""
@@ -547,12 +528,7 @@ struct FilesPanel: View {
   }
 
   private func expandAncestors(of path: String) {
-    let parts = path.split(separator: "/").dropLast()
-    var cur = ""
-    for p in parts {
-      cur = cur.isEmpty ? String(p) : cur + "/" + p
-      expandedDirs.insert(cur)
-    }
+    expandedDirs.formUnion(FileTree.ancestors(path))
   }
 
   private func requestSelectFile(_ relPath: String, force: Bool = false) {
@@ -820,7 +796,7 @@ struct FileTreeNode: Identifiable, Sendable {
 
     let root = Builder(name: "", path: "", isDir: true)
     for raw in paths {
-      let parts = raw.split(separator: "/").map(String.init)
+      let parts = FileTree.components(raw)
       guard !parts.isEmpty else { continue }
       var cur = root
       var acc = ""

@@ -1,11 +1,11 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 private func sh(_ cwd: String, _ args: [String]) {
   Shell.run(["git", "-C", cwd] + args)
 }
 
-private func makeRepo() -> String {
+func makeRepo() -> String {
   let base = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-git-\(UUID().uuidString)")
   try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
   // Resolve symlinks (/var -> /private/var) so paths compare equal to git's output.
@@ -15,6 +15,13 @@ private func makeRepo() -> String {
   sh(dir, ["config", "user.name", "T"])
   sh(dir, ["config", "commit.gpgsign", "false"])
   return dir
+}
+
+@discardableResult
+func git(_ cwd: String, _ args: [String]) throws -> String {
+  let r = Shell.run(["git", "-C", cwd] + args)
+  guard r.ok else { throw GitError("\(args) failed: \(r.stderr)") }
+  return r.stdout
 }
 
 private func write(_ dir: String, _ name: String, _ text: String) {
@@ -79,6 +86,11 @@ func gitParserTests(_ t: T) throws {
   t.eq(d.hunks[1].lines[1].newNo, 11)
   t.expect(Git.parseDiff("Binary files a/x and b/x differ\n").isBinary)
   t.expect(Git.parseDiff("").isEmpty)
+  let crlf = Git.parseDiff("@@ -1 +1 @@\n-before\r\n+\u{301}after\r\n")
+  t.eq(crlf.hunks.first?.lines, [
+    DiffLine(kind: .del, text: "before", oldNo: 1, newNo: nil),
+    DiffLine(kind: .add, text: "\u{301}after", oldNo: nil, newNo: 1),
+  ])
 
   let wt = Git.parseWorktrees(
     """
@@ -317,7 +329,9 @@ func gitActionsTests(_ t: T) throws {
   t.expect(!FileManager.default.fileExists(atPath: kept))
   t.eq(Git.commitsAhead(dir, base: "main", branch: "feat/keep"), 1)  // thread branch untouched
   t.eq(show("feat/keep:committed.txt"), "c\n")
-  t.eq(Git.commitsAhead(dir, base: "feat/keep", branch: "walrus-wt-delete-1"), 1)
+  t.eq(Git.commitsAhead(dir, base: "feat/keep", branch: "walrus-wt-delete-1"), 2)
+  t.eq(show("walrus-wt-delete-1^:staged.txt"), "s\n")
+  t.eq(show("walrus-wt-delete-1^:committed.txt"), "c\n")
   t.eq(show("walrus-wt-delete-1:committed.txt"), "c2\n")
   t.eq(show("walrus-wt-delete-1:staged.txt"), "s\n")
   t.eq(show("walrus-wt-delete-1:untracked.txt"), "u\n")
@@ -341,4 +355,321 @@ func gitActionsTests(_ t: T) throws {
   // stdin plumbing through a stand-in "agent"
   let r = Shell.runWithInput("/bin/cat", [], input: "hello diff", cwd: nil, timeout: 5)
   t.eq(r.stdout, "hello diff")
+
+  try worktreeRecoveryTests(t)
+  try newWorktreeTests(t)
+  try nestedRepositoryRemovalTests(t)
+  try ephemeralHiddenChangesTests(t)
+}
+
+private func ephemeralHiddenChangesTests(_ t: T) throws {
+  let repo = makeRepo()
+  let root = repo + "-wts"
+  defer { for path in [repo, root] { try? FileManager.default.removeItem(atPath: path) } }
+  write(repo, "tracked", "original\n")
+  try git(repo, ["add", "tracked"])
+  try git(repo, ["commit", "-qm", "base"])
+  try git(repo, ["config", "status.showUntrackedFiles", "no"])
+  let head = try git(repo, ["rev-parse", "HEAD"])
+
+  for file in ["untracked", "tracked"] {
+    let branch = "subagent/hidden-\(file)"
+    let path = try Git.addWorktree(repo: repo, branch: branch, root: root).get()
+    if file == "tracked" { try git(path, ["update-index", "--assume-unchanged", file]) }
+    write(path, file, "local work\n")
+    t.eq(try git(path, ["status", "--porcelain"]), "")
+    t.expect(!Git.removeWorktreeAndBranch(repo: repo, path: path, branch: branch, force: false).isOK)
+    t.eq(try String(contentsOfFile: path + "/" + file, encoding: .utf8), "local work\n")
+    t.eq(try git(repo, ["rev-parse", "--verify", "refs/heads/\(branch)"]), head)
+  }
+
+  // A child agent can detach from its original branch and leave its only commit in HEAD.
+  let branch = "subagent/changed-checkout"
+  let path = try Git.addWorktree(repo: repo, branch: branch, root: root).get()
+  try git(path, ["checkout", "--detach", "-q"])
+  try git(path, ["commit", "--allow-empty", "-qm", "detached work"])
+  t.expect(!Git.removeWorktreeAndBranch(repo: repo, path: path, branch: branch, force: false).isOK)
+  t.eq(try git(path, ["log", "-1", "--format=%s"]), "detached work\n")
+  try git(path, ["checkout", "-qb", "alternate"])
+  t.expect(!Git.removeWorktreeAndBranch(repo: repo, path: path, branch: branch, force: false).isOK)
+  t.eq(Git.currentBranch(path), "alternate")
+}
+
+private func nestedRepositoryRemovalTests(_ t: T) throws {
+  let repo = makeRepo(), outside = makeRepo()
+  let root = repo + "-wts"
+  let fm = FileManager.default
+  defer { for path in [repo, outside, root] { try? fm.removeItem(atPath: path) } }
+  let nested = ".vendor/already tracked"
+  try fm.createDirectory(atPath: repo + "/" + nested, withIntermediateDirectories: true)
+  write(repo, nested + "/readme", "outer file\n")
+  write(repo, ".gitignore", "cache/\n")
+  try fm.createSymbolicLink(atPath: repo + "/outside", withDestinationPath: outside)
+  try git(repo, ["add", "."])
+  try git(repo, ["commit", "-qm", "track a file inside the future nested repository"])
+  try git(outside, ["commit", "--allow-empty", "-qm", "external repository"])
+
+  let cleanups: [(String, (Git.NewWorktree) -> Result<Void, GitError>)] = [
+    ("removal", { Git.removeWorktreeKeepingBranch(path: $0.path).map { _ in () } }),
+    ("rollback", Git.discardUnusedWorktree),
+    ("ephemeral", { Git.removeWorktreeAndBranch(repo: repo, path: $0.path, branch: $0.branch, force: false) }),
+  ]
+  for (cleanup, remove) in cleanups {
+    for gitfile in [false, true] {
+      let name = "\(cleanup)-\(gitfile ? "gitfile" : "gitdir")"
+      let wt = try Git.addWorktree(from: repo, newBranch: name, root: root).get()
+      let child = wt.path + "/" + nested
+      let separate = gitfile ? ["--separate-git-dir", outside + "/" + name] : []
+      try git(child, ["init", "-q"] + separate)
+      write(child, "local-only", "nested history\n")
+      try git(child, ["add", "readme", "local-only"])
+      try git(child, ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                      "commit", "-qm", "only in the nested repository"])
+      try fm.removeItem(atPath: child + "/local-only")
+      t.eq(try git(wt.path, ["status", "--porcelain", "--untracked-files=all", "--ignored"]), "")
+      t.expect(try git(wt.path, ["ls-files", "--stage", "--", nested]).hasPrefix("100644 "))
+
+      guard case .failure(let error) = remove(wt) else {
+        t.fail("\(name) removed the nested repository"); continue
+      }
+      t.expect(error.message.contains(nested + "/.git"), error.message)
+      t.eq(Git.currentBranch(wt.path), name)
+      t.eq(try git(child, ["show", "HEAD:local-only"]), "nested history\n")
+      if cleanup == "ephemeral" {
+        t.eq(try git(repo, ["rev-parse", "--verify", "refs/heads/\(name)"]), wt.head + "\n")
+        try Git.removeWorktreeAndBranch(repo: repo, path: wt.path, branch: name, force: true).get()
+        t.expect(!fm.fileExists(atPath: wt.path))
+        t.eq(try git(repo, ["branch", "--list", name]), "")
+      }
+    }
+
+    // The root .git and a tracked directory symlink pointing to another repository are ordinary.
+    let clean = try Git.addWorktree(from: repo, newBranch: "symlink-\(cleanup)", root: root).get()
+    if cleanup == "removal" { t.eq(try Git.removeWorktreeKeepingBranch(path: clean.path).get(), nil as String?) }
+    else { try remove(clean).get() }
+    t.expect(!fm.fileExists(atPath: clean.path))
+    t.expect(fm.fileExists(atPath: outside + "/.git"))
+  }
+
+  let ignored = try Git.addWorktree(from: repo, newBranch: "ignored-embedded", root: root).get()
+  try git(ignored.path, ["init", "-q", "cache/inner"])
+  t.eq(try git(ignored.path, ["status", "--porcelain", "--untracked-files=all"]), "")
+  t.expect(!Git.removeWorktreeKeepingBranch(path: ignored.path).isOK)
+  t.expect(fm.fileExists(atPath: ignored.path + "/cache/inner/.git"))
+
+  let unreadable = try Git.addWorktree(from: repo, newBranch: "unreadable", root: root).get()
+  let closed = unreadable.path + "/cache/private"
+  try fm.createDirectory(atPath: closed, withIntermediateDirectories: true)
+  try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: closed)
+  defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: closed) }
+  if !fm.isReadableFile(atPath: closed) {
+    guard case .failure(let error) = Git.removeWorktreeKeepingBranch(path: unreadable.path) else {
+      t.fail("removed a worktree that could not be fully inspected"); return
+    }
+    t.expect(error.message.contains("nested repositories"), error.message)
+    t.eq(Git.currentBranch(unreadable.path), "unreadable")
+  }
+
+  // A nested repo can also appear after the recovery branch is created.
+  let late = try Git.addWorktree(from: repo, newBranch: "late-embedded", root: root).get()
+  write(late.path, "pending", "outer work\n")
+  let hooks = repo + "/.git/hooks"
+  try git(repo, ["config", "core.hooksPath", hooks])
+  let marker = late.path + "/" + nested + "/.git"
+  write(hooks, "reference-transaction", """
+    #!/bin/sh
+    [ "$1" = committed ] || exit 0
+    grep -q ' refs/heads/walrus-wt-delete-' || exit 0
+    printf '%s\\n' \(Shell.quote("gitdir: " + outside + "/.git")) > \(Shell.quote(marker))
+    """)
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hooks + "/reference-transaction")
+  guard case .failure(let error) = Git.removeWorktreeKeepingBranch(path: late.path) else {
+    t.fail("forced removal discarded a gitfile created after the snapshot"); return
+  }
+  t.expect(error.message.contains(nested + "/.git") && error.message.contains("walrus-wt-delete-"), error.message)
+  t.expect(fm.fileExists(atPath: marker))
+}
+
+private func newWorktreeTests(_ t: T) throws {
+  let dir = makeRepo()
+  defer { for p in [dir, dir + ".worktrees"] { try? FileManager.default.removeItem(atPath: p) } }
+  write(dir, "tracked", "original\n")
+  try git(dir, ["add", "tracked"])
+  try git(dir, ["commit", "-qm", "main"])
+  let caller = try Git.addWorktree(repo: dir, branch: "caller", root: "sibling").get()
+  try git(caller, ["switch", "--detach"])
+  try git(caller, ["commit", "--allow-empty", "-qm", "detached caller commit"])
+  let subdir = caller + "/subdir"
+  try FileManager.default.createDirectory(atPath: subdir, withIntermediateDirectories: true)
+  let created = try Git.addWorktree(from: subdir, newBranch: "subagent/task", root: "sibling").get()
+  let mainPath = try git(dir, ["rev-parse", "--show-toplevel"]).trimmingCharacters(in: .newlines)
+  t.eq(created.path, mainPath + ".worktrees/subagent__task")
+  t.eq(try git(created.path, ["rev-parse", "HEAD"]), try git(caller, ["rev-parse", "HEAD"]))
+  try git(dir, ["config", "status.showUntrackedFiles", "no"])
+  write(created.path, "wip", "keep\n")
+  t.expect(!Git.discardUnusedWorktree(created).isOK)
+  t.eq(try String(contentsOfFile: created.path + "/wip", encoding: .utf8), "keep\n")
+  try FileManager.default.removeItem(atPath: created.path + "/wip")
+  try git(created.path, ["update-index", "--assume-unchanged", "tracked"])
+  write(created.path, "tracked", "hidden edit\n")
+  t.eq(try git(created.path, ["status", "--porcelain"]), "")
+  t.expect(!Git.discardUnusedWorktree(created).isOK)
+  t.eq(try String(contentsOfFile: created.path + "/tracked", encoding: .utf8), "hidden edit\n")
+  write(created.path, "tracked", "original\n")
+  try git(created.path, ["update-index", "--no-assume-unchanged", "tracked"])
+  try git(created.path, ["commit", "--allow-empty", "-qm", "keep this commit"])
+  t.expect(!Git.discardUnusedWorktree(created).isOK)
+  t.eq(try git(created.path, ["log", "-1", "--format=%s"]), "keep this commit\n")
+
+  try git(dir, ["branch", "taken", "main"])
+  t.expect(!Git.addWorktree(from: caller, newBranch: "taken", root: "sibling").isOK)
+  t.eq(try git(dir, ["rev-parse", "taken"]), try git(dir, ["rev-parse", "main"]))
+  t.expect(!FileManager.default.fileExists(atPath: dir + ".worktrees/taken"))
+  let reused = try Git.addWorktree(repo: dir, branch: "taken", root: "sibling").get()
+  t.eq(Git.currentBranch(reused), "taken")
+}
+
+private func worktreeRecoveryTests(_ t: T) throws {
+  let dir = makeRepo()
+  let root = dir + "-wts"
+  defer { for p in [dir, root] { try? FileManager.default.removeItem(atPath: p) } }
+  func add(_ branch: String) throws -> String {
+    try Git.addWorktree(repo: dir, branch: branch, root: root).get()
+  }
+  func savedBranch(_ wt: String) throws -> String {
+    guard let branch = try Git.removeWorktreeKeepingBranch(path: wt).get() else {
+      throw GitError("Expected a recovery branch for \(wt)")
+    }
+    t.expect(!FileManager.default.fileExists(atPath: wt))
+    return branch
+  }
+  write(dir, "tracked", "base\n")
+  write(dir, ".gitignore", "*.ignored\n")
+  write(dir, "removed.ignored", "tracked in HEAD\n")
+  _ = try git(dir, ["add", "-f", "."])
+  _ = try git(dir, ["commit", "-qm", "base"])
+  let base = try git(dir, ["rev-parse", "HEAD"])
+
+  let partial = try add("partial")
+  write(partial, "tracked", "staged edit\n")
+  write(partial, "gone", "only in the index\n")
+  write(partial, "keep.ignored", "forced into the index\n")
+  _ = try git(partial, ["add", "-f", "tracked", "gone", "keep.ignored"])
+  _ = try git(partial, ["rm", "--cached", "removed.ignored"])
+  write(partial, "removed.ignored", "working copy after staged deletion\n")
+  write(partial, "planned.ignored", "intent to add\n")
+  _ = try git(partial, ["add", "-Nf", "planned.ignored"])
+  write(partial, "tracked", "working edit\n")
+  try FileManager.default.removeItem(atPath: partial + "/gone")
+  write(partial, "keep.ignored", "working edit to forced addition\n")
+  let index = try git(partial, ["write-tree"])
+  let saved = try savedBranch(partial)
+  t.eq(try git(dir, ["rev-parse", "partial"]), base)
+  t.eq(try git(dir, ["rev-parse", "\(saved)^1^{tree}"]), index)
+  t.eq(try git(dir, ["show", "\(saved):tracked"]), "working edit\n")
+  t.eq(try git(dir, ["show", "\(saved):keep.ignored"]), "working edit to forced addition\n")
+  t.eq(try git(dir, ["show", "\(saved):removed.ignored"]), "working copy after staged deletion\n")
+  t.eq(try git(dir, ["show", "\(saved):planned.ignored"]), "intent to add\n")
+  t.eq(try git(dir, ["ls-tree", saved, "--", "gone"]), "")
+
+  let hidden = try add("hidden")
+  _ = try git(dir, ["config", "status.showUntrackedFiles", "no"])
+  write(hidden, "new file", "hidden from status\n")
+  t.eq(try git(hidden, ["status", "--porcelain"]), "")
+  let withUntracked = try savedBranch(hidden)
+  t.eq(try git(dir, ["show", "\(withUntracked):new file"]), "hidden from status\n")
+
+  let assumed = try add("assumed-unchanged")
+  _ = try git(assumed, ["update-index", "--assume-unchanged", "tracked"])
+  write(assumed, "tracked", "hidden edit\n")
+  t.eq(try git(assumed, ["status", "--porcelain"]), "")
+  let withHiddenEdit = try savedBranch(assumed)
+  t.eq(try git(dir, ["show", "\(withHiddenEdit):tracked"]), "hidden edit\n")
+
+  let detached = root + "/detached"
+  _ = try git(dir, ["worktree", "add", "--detach", detached, "main"])
+  _ = try git(detached, ["commit", "--allow-empty", "-qm", "only reachable from detached HEAD"])
+  let tip = try git(detached, ["rev-parse", "HEAD"])
+  t.eq(try git(dir, ["branch", "--contains", tip.trimmingCharacters(in: .newlines)]), "")
+  let withDetachedTip = try savedBranch(detached)
+  t.eq(try git(dir, ["rev-parse", withDetachedTip]), tip)
+
+  let merging = try add("merging")
+  write(merging, "tracked", "ours\n")
+  _ = try git(merging, ["commit", "-qam", "ours"])
+  let other = try add("other-side")
+  write(other, "tracked", "theirs\n")
+  _ = try git(other, ["commit", "-qam", "theirs"])
+  t.expect(!Shell.run(["git", "-C", merging, "merge", "other-side"]).ok)
+  let conflicts = try git(merging, ["ls-files", "--unmerged"])
+  t.expect(!conflicts.isEmpty)
+  t.expect(!Git.removeWorktreeKeepingBranch(path: merging).isOK)
+  t.eq(try git(merging, ["ls-files", "--unmerged"]), conflicts)
+  // The merge still needs its second parent even after the index has a single resolved version.
+  write(merging, "tracked", "resolved\n")
+  _ = try git(merging, ["add", "tracked"])
+  t.expect(!Git.removeWorktreeKeepingBranch(path: merging).isOK)
+  t.eq(try git(merging, ["rev-parse", "MERGE_HEAD"]), try git(other, ["rev-parse", "HEAD"]))
+  t.eq(try git(merging, ["show", ":tracked"]), "resolved\n")
+
+  let module = try add("with-submodule")
+  _ = try git(module, ["-c", "protocol.file.allow=always", "submodule", "add", dir, "child"])
+  _ = try git(module, ["commit", "-qm", "add submodule"])
+  _ = try git(module, ["config", "submodule.child.ignore", "all"])
+  write(module + "/child", "tracked", "uncommitted submodule data\n")
+  // An unrelated superproject edit used to force removal even with the dirty submodule.
+  for dirtyParent in [false, true] {
+    if dirtyParent { write(module, "tracked", "superproject edit\n") }
+    guard case .failure(let e) = Git.removeWorktreeKeepingBranch(path: module) else {
+      t.fail("removed a worktree containing a dirty submodule"); return
+    }
+    t.expect(e.message.localizedCaseInsensitiveContains("submodule"), e.message)
+    t.eq(try String(contentsOfFile: module + "/child/tracked", encoding: .utf8), "uncommitted submodule data\n")
+  }
+
+  let nested = try add("embedded-repo")
+  _ = try git(nested, ["clone", "-q", dir, "embedded"])
+  write(nested + "/embedded", "tracked", "embedded edit\n")
+  guard case .failure(let nestedError) = Git.removeWorktreeKeepingBranch(path: nested) else {
+    t.fail("removed an embedded repository"); return
+  }
+  t.expect(nestedError.message.contains("embedded"), nestedError.message)
+  t.eq(try String(contentsOfFile: nested + "/embedded/tracked", encoding: .utf8), "embedded edit\n")
+
+  let sparse = try add("sparse")
+  _ = try git(sparse, ["sparse-checkout", "init", "--cone"])
+  guard case .failure(let sparseError) = Git.removeWorktreeKeepingBranch(path: sparse) else {
+    t.fail("removed a sparse checkout"); return
+  }
+  t.expect(sparseError.message.contains("sparse checkout"), sparseError.message)
+  t.eq(try git(sparse, ["rev-parse", "HEAD"]), base)
+
+  // A reference-transaction hook makes the edit after publication of the snapshot deterministic.
+  let hooks = dir + "/.git/hooks"
+  _ = try git(dir, ["config", "core.hooksPath", hooks])
+  for changeIndex in [false, true] {
+    let wt = try add(changeIndex ? "late-index" : "late-file")
+    write(wt, "tracked", "before snapshot\n")
+    let hook = """
+      #!/bin/sh
+      [ "$1" = committed ] || exit 0
+      grep -q ' refs/heads/walrus-wt-delete-' || exit 0
+      cd \(Shell.quote(wt)) || exit 1
+      printf 'after snapshot\\n' >tracked
+      \(changeIndex ? "git add tracked && printf 'before snapshot\\n' >tracked" : "")
+      """
+    write(hooks, "reference-transaction", hook)
+    let hookPath = hooks + "/reference-transaction"
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookPath)
+    guard case .failure(let e) = Git.removeWorktreeKeepingBranch(path: wt) else {
+      t.fail("removed a worktree that changed after the snapshot"); return
+    }
+    t.expect(e.message.contains("walrus-wt-delete-"), e.message)
+    if changeIndex {
+      t.eq(try git(wt, ["show", ":tracked"]), "after snapshot\n")
+    } else {
+      t.eq(try String(contentsOfFile: wt + "/tracked", encoding: .utf8), "after snapshot\n")
+    }
+    try FileManager.default.removeItem(atPath: hookPath)
+  }
 }

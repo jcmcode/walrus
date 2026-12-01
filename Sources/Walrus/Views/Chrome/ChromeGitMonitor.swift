@@ -23,18 +23,18 @@ final class ChromeGitMonitor {
   var message: Message?
 
   @ObservationIgnored private var lastRaw: String?
-  @ObservationIgnored private var prBranch: String?
-  @ObservationIgnored private var prFetched = Date.distantPast
+  @ObservationIgnored private var refreshGeneration = 0
+  private let prPoller = BranchPullRequestPoller(interval: 90)
 
   /// Poll loop; run from `.task(id: cwd)` so it cancels when the selection changes.
   func watch(_ cwd: String?) async {
-    guard Snapshots.requested == nil else { return }  // snapshots inject sample state
+    guard !Task.isCancelled, Snapshots.requested == nil else { return }  // snapshots inject sample state
     if cwd != self.cwd {
       self.cwd = cwd
       summary = nil
-      pr = nil
       lastRaw = nil
-      prBranch = nil
+      message = nil
+      updatePR()
     }
     guard let cwd else { return }
     while !Task.isCancelled {
@@ -51,30 +51,22 @@ final class ChromeGitMonitor {
     self.message = message
   }
 
-  func refresh(_ cwd: String) async {
+  func refresh(_ cwd: String, force: Bool = false) async {
+    guard self.cwd == cwd, !Task.isCancelled else { return }
+    refreshGeneration += 1
+    let generation = refreshGeneration
     let raw = await Task.detached(priority: .utility) { Git.statusRaw(cwd) }.value
-    guard self.cwd == cwd else { return }
-    guard let raw else {
-      summary = nil
-      return
-    }
-    if raw != lastRaw {
+    guard self.cwd == cwd, refreshGeneration == generation, !Task.isCancelled else { return }
+    if raw != lastRaw || force {
       lastRaw = raw
-      summary = GitSyncSummary(Git.parseStatus(raw))
+      summary = raw.map { GitSyncSummary(Git.parseStatus($0)) }
     }
-    fetchPRIfNeeded(cwd)
+    updatePR(force: force)
   }
 
-  private func fetchPRIfNeeded(_ cwd: String) {
-    guard let s = summary, !s.detached else { return }
-    let branch = s.branch
-    if branch == prBranch && Date().timeIntervalSince(prFetched) < 90 { return }
-    prBranch = branch
-    prFetched = Date()
-    Task {
-      let p = await Task.detached(priority: .utility) { GitHub.prForBranch(repo: cwd, branch: branch) }.value
-      if self.cwd == cwd && self.summary?.branch == branch { self.pr = p }
-    }
+  private func updatePR(force: Bool = false) {
+    let branch = summary.flatMap { $0.detached ? nil : $0.branch }
+    prPoller.update(repo: cwd, branch: branch, force: force) { self.pr = $0 }
   }
 
   func push() { run("push") { cwd in Git.push(cwd).map { _ in "Pushed" } } }
@@ -87,13 +79,12 @@ final class ChromeGitMonitor {
     Task {
       let r = await Task.detached(priority: .userInitiated) { op(cwd) }.value
       busy = nil
+      guard self.cwd == cwd else { return }
       switch r {
       case .success(let text): message = Message(text: text, isError: false)
       case .failure(let e): message = Message(text: e.message, isError: true)
       }
-      lastRaw = nil
-      prFetched = .distantPast
-      await refresh(cwd)
+      await refresh(cwd, force: true)
       let shown = message
       try? await Task.sleep(for: .seconds(6))
       if message == shown { message = nil }

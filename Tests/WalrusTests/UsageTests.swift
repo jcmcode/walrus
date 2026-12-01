@@ -1,5 +1,5 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 func usageTests(_ t: T) throws {
   let dir = fixturesDir.appendingPathComponent("usage")
@@ -36,6 +36,7 @@ func usageTests(_ t: T) throws {
 
   // cache round trip
   let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("usage-\(UUID().uuidString)")
+  defer { try? FileManager.default.removeItem(at: tmp) }
   let snap = UsageSnapshot(
     agent: "claude",
     gauges: [UsageGauge(label: "5h", percent: 33, resetsAt: Date(timeIntervalSince1970: 1796510000))],
@@ -140,11 +141,6 @@ func usageTests(_ t: T) throws {
   }
 
   try usageProbeParseTests(t, text)
-
-  // live check against this machine (informational; skipped if no codex data)
-  if let live = UsageReaders.codex() {
-    print("  live codex:", live.gauges.map { "\($0.label)=\($0.percent)% resets \($0.resetsAt.map { UsageMerge.resetsIn($0) } ?? "?")" }, "updated", live.updated.map { UsageMerge.ago($0) } ?? "?")
-  }
 }
 
 func usageProbeParseTests(_ t: T, _ text: (String) throws -> String) throws {
@@ -224,6 +220,9 @@ func usageLiveTests(_ t: T) throws {
   guard ProcessInfo.processInfo.environment["WALRUS_LIVE"] == "1" else {
     print("  (skipped; set WALRUS_LIVE=1)")
     return
+  }
+  if let live = UsageReaders.codex() {
+    print("  live codex:", live.gauges.map { "\($0.label)=\($0.percent)% resets \($0.resetsAt.map { UsageMerge.resetsIn($0) } ?? "?")" }, "updated", live.updated.map { UsageMerge.ago($0) } ?? "?")
   }
   for agent in UsageProbe.agents {
     let start = Date()

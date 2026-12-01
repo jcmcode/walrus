@@ -74,6 +74,9 @@ private func projectSpacesMigrationTests(_ t: T) throws {
   t.eq(fresh.active, P2)  // B (Jan 5) is the newest non-archived, non-subagent thread
   t.eq(fresh.layout(for: P1).threadIDs, [A])  // each project opens its most recent thread
   t.eq(fresh.layout(for: P2).threadIDs, [B])
+
+  bare.projects.removeAll { $0.id == P2 }
+  t.eq(ProjectSpaces.restore(from: bare).active, P1)
 }
 
 private func projectSpacesIsolationTests(_ t: T) {

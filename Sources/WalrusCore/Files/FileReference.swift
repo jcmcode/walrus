@@ -132,14 +132,18 @@ public enum FileReference {
     return (parts.joined(separator: ":"), nums.first)
   }
 
+  /// Compare filesystem components so a filename beginning with a combining mark stays intact.
+  /// Callers that require symlink containment must resolve both URLs first.
+  public static func relativePath(of file: URL, inside directory: URL) -> String? {
+    let path = file.pathComponents, base = directory.pathComponents
+    guard path.count > base.count, path.starts(with: base) else { return nil }
+    return path.dropFirst(base.count).joined(separator: "/")
+  }
+
   static func relative(_ abs: String, to base: String) -> String? {
-    let resolvedAbs = URL(fileURLWithPath: abs).resolvingSymlinksInPath().path
-    let resolvedBase = URL(fileURLWithPath: base).resolvingSymlinksInPath().path
-    for (a, b) in [(abs, base), (resolvedAbs, resolvedBase)] {
-      let prefix = b.hasSuffix("/") ? b : b + "/"
-      if a.hasPrefix(prefix), a.count > prefix.count { return String(a.dropFirst(prefix.count)) }
-    }
-    return nil
+    let file = URL(fileURLWithPath: abs), directory = URL(fileURLWithPath: base)
+    return relativePath(of: file, inside: directory)
+      ?? relativePath(of: file.resolvingSymlinksInPath(), inside: directory.resolvingSymlinksInPath())
   }
 }
 

@@ -1,5 +1,5 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 func fileReferenceTests(_ t: T) throws {
   t.expect(FileReference.isCandidate("beach.html"))

@@ -340,10 +340,15 @@ public enum ClientFS {
     let limit = params["limit"]?.int
     if line == nil && limit == nil { return text }
     let lines = text.components(separatedBy: "\n")
-    let start = max(0, (line ?? 1) - 1)
-    guard start < lines.count else { return "" }
-    let end = limit.map { min(lines.count, start + max(0, $0)) } ?? lines.count
-    return lines[start..<end].joined(separator: "\n")
+    return lines[lineRange(line: line, limit: limit, count: lines.count)].joined(separator: "\n")
+  }
+
+  /// Clamp the one-based line and requested length before doing index arithmetic.
+  package static func lineRange(line: Int?, limit: Int?, count: Int) -> Range<Int> {
+    let start = min(max(1, line ?? 1) - 1, count)
+    let remaining = count - start
+    let length = min(max(0, limit ?? remaining), remaining)
+    return start..<(start + length)
   }
 
   /// Writes via a temp file created (O_EXCL|O_NOFOLLOW) in the verified parent

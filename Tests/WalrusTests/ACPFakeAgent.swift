@@ -1,9 +1,10 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 /// A scriptable stand-in ACP agent (Python) for ThreadSession robustness tests.
 /// argv: <pidfile> [--ignore-term] [--linger]. Prompt text picks the behavior:
-/// "crash" exits mid-turn, "closeout" closes stdout but keeps running, "perm2"
+/// "reject" refuses one prompt, "crash" exits mid-turn, "closein" and "closeout"
+/// close one side of the transport while the process stays alive, "perm2"
 /// asks two permissions (ids "a" and 7) and echoes the answers, "count" reports
 /// how many prompts it has received, "opts" reports "model=<m> effort=<e>";
 /// anything else replies "pong mode=<mode>". set_mode "bad" fails, "slow" answers
@@ -60,6 +61,13 @@ while True:
         text = p["prompt"][0]["text"]; sid = p["sessionId"]
         if text == "crash":
             sys.stderr.write("boom crash\n"); sys.stderr.flush(); os._exit(9)
+        elif text == "reject":
+            send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "prompt refused"}})
+        elif text == "closein":
+            os.close(0)
+            reply(m["id"], {"stopReason": "end_turn"})
+            time.sleep(30)
+            break
         elif text == "closeout":
             sys.stdout.close(); os.close(1); time.sleep(30)
         elif text == "perm2":
@@ -123,10 +131,63 @@ final class FakeAgentRig {
 }
 
 func acpRobustnessTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
+  MainActor.assumeIsolated {
     guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
     defer { rig.cleanup() }
     @MainActor func lastText(_ s: ThreadSession) -> String? { s.items.last { $0.kind == .assistant }?.text }
+
+    // A prompt error is reported before its queued successors run on the same connection.
+    do {
+      let (s, _) = rig.session(subagent: true)
+      defer { s.terminateNow() }
+      var events: [String] = []
+      s.onError = { [unowned s] _, msg in
+        events.append(msg)
+        t.eq(s.status, .error)
+        t.eq(s.lastError, msg)
+        t.eq(s.items.last?.kind, .error)
+        t.expect(s.isConnected)
+        t.eq(s.queued, ["hello", "count"])
+      }
+      s.onTurnEnd = { [unowned s] _, reason in
+        events.append(lastText(s) ?? "")
+        t.eq(reason, "end_turn")
+        t.eq(s.status, .idle)
+        t.eq(s.lastError, nil)
+      }
+      s.send("reject")
+      s.send("hello")
+      s.send("count")
+      t.expect(rig.wait { events.count == 3 }, "queued turns progress after a refusal")
+      t.eq(events, ["prompt refused", "pong mode=auto", "prompts=3"])
+      t.expect(!s.isBusy && s.queued.isEmpty)
+    }
+
+    // A failed write is fatal even when the adapter process is still alive. Waiters
+    // must see the empty queue and disconnected state in the error callback itself.
+    do {
+      let (s, _) = rig.session(subagent: true)
+      defer { s.terminateNow() }
+      var events: [String] = []
+      var pid: Int32?
+      s.onTurnEnd = { [unowned s] _, reason in
+        pid = s.agentPID
+        events.append(reason ?? "")
+        t.eq(s.queued, ["count", "hello"])
+      }
+      s.onError = { [unowned s] _, _ in
+        events.append("error")
+        t.eq(s.status, .error)
+        t.expect(!s.isBusy && !s.isConnected && s.queued.isEmpty)
+      }
+      s.send("closein")
+      s.send("count")
+      s.send("hello")
+      t.expect(rig.wait { events.contains("error") }, "closed input settles queued turns")
+      t.expect(pid != nil && rig.wait { !FakeAgentRig.alive(pid) }, "broken adapter stopped")
+      t.eq(events, ["end_turn", "error"])
+      t.eq(s.items.filter { $0.kind == .error }.count, 1)
+    }
 
     // #4: crash mid-prompt reports once, unwedges, and a later send reconnects.
     do {
