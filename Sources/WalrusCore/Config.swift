@@ -69,6 +69,18 @@ public struct AgentSpec: Codable, Hashable, Sendable, Identifiable {
   ]
 }
 
+/// User policy governing whether cross-agent subagents default to or may use git worktrees.
+public enum SubagentWorktreePolicy: String, Codable, Hashable, Sendable, CaseIterable {
+  /// Default to `"inherit"`, allow `"worktree"` when requested.
+  case preferInherit = "prefer_inherit"
+  /// Default to `"worktree"` inside git repos (falling back to `"inherit"` outside git), allow `"inherit"` when requested.
+  case preferWorktree = "prefer_worktree"
+  /// Require every subagent to run in its own git worktree (reject `"inherit"`).
+  case require = "require"
+  /// Forbid git worktrees for subagents (reject `"worktree"`).
+  case forbid = "forbid"
+}
+
 public struct WalrusConfig: Codable, Hashable, Sendable {
   public var agents: [AgentSpec]
   public var defaultAgent: String
@@ -105,6 +117,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var subagentAutoApprove: Bool = true
   /// Maximum nesting depth for recursive cross-agent subagents (1 = no sub-subagents).
   public var subagentMaxDepth: Int = 3
+  /// Policy controlling default and permitted git worktree usage for spawned subagents.
+  public var subagentWorktreePolicy: SubagentWorktreePolicy = .preferInherit
   /// True once the user has gone through (or dismissed) the in-app cross-agent subagent setup flow.
   public var subagentsSetupComplete: Bool = false
 
@@ -115,6 +129,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     monoFont: String = "", compact: Bool = false, githubPolling: Bool = true,
     githubPollInterval: Double = 120, subagentsEnabled: Bool = true,
     subagentAutoApprove: Bool = true, subagentMaxDepth: Int = 3,
+    subagentWorktreePolicy: SubagentWorktreePolicy = .preferInherit,
     subagentsSetupComplete: Bool = false
   ) {
     self.githubPolling = githubPolling
@@ -122,6 +137,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     self.subagentsEnabled = subagentsEnabled
     self.subagentAutoApprove = subagentAutoApprove
     self.subagentMaxDepth = subagentMaxDepth
+    self.subagentWorktreePolicy = subagentWorktreePolicy
     self.subagentsSetupComplete = subagentsSetupComplete
     self.accentHex = accentHex
     self.appearance = appearance
@@ -166,6 +182,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
       try c.decodeIfPresent(Bool.self, forKey: .subagentAutoApprove) ?? d.subagentAutoApprove
     subagentMaxDepth =
       try c.decodeIfPresent(Int.self, forKey: .subagentMaxDepth) ?? d.subagentMaxDepth
+    subagentWorktreePolicy =
+      try c.decodeIfPresent(SubagentWorktreePolicy.self, forKey: .subagentWorktreePolicy)
+      ?? d.subagentWorktreePolicy
     subagentsSetupComplete =
       try c.decodeIfPresent(Bool.self, forKey: .subagentsSetupComplete) ?? d.subagentsSetupComplete
   }

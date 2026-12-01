@@ -142,6 +142,7 @@ func subagentBridgeTests(_ t: T) throws {
     t.eq(decoded.agents[0].canInvokeSubagents, true)
     t.eq(decoded.agents[0].allowAsSubagent, true)
     t.eq(decoded.subagentsEnabled, true)
+    t.eq(decoded.subagentWorktreePolicy, .preferInherit)
     t.eq(decoded.subagentsSetupComplete, false)
 
     let tmpSkills = FileManager.default.temporaryDirectory
@@ -909,5 +910,49 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
     ])
     t.eq(inspAfterRemove["worktree_exists"]?.bool, false)
     t.eq(inspAfterRemove["commit_count"]?.int, 1)
+
+    // 7. User worktree policy enforcement & list_agents reporting.
+    do {
+      defer { host.config.subagentWorktreePolicy = .preferInherit }
+
+      // preferWorktree: default workspace becomes worktree in a repo, inherit outside a repo.
+      host.config.subagentWorktreePolicy = .preferWorktree
+      let listPref = try callOK(parentClient, "list_agents")
+      t.eq(listPref["worktree_policy"]?.string, "prefer_worktree")
+      let autoWT = try callOK(parentClient, "spawn_agent", [
+        "agent": "agy", "prompt": "hi", "wait": true,
+      ])
+      t.eq(autoWT["is_worktree"]?.bool, true)
+      let nonRepoFallback = try callOK(nonRepoClient, "spawn_agent", [
+        "agent": "agy", "prompt": "hi", "wait": true,
+      ])
+      t.eq(nonRepoFallback["is_worktree"]?.bool, nil)
+
+      // require: rejects explicit inherit, defaults to worktree, fails outside git repo.
+      host.config.subagentWorktreePolicy = .require
+      let listReq = try callOK(parentClient, "list_agents")
+      t.eq(listReq["worktree_policy"]?.string, "require")
+      let reqRejectInherit = try callRaw(parentClient, "spawn_agent", [
+        "agent": "agy", "prompt": "hi", "workspace": "inherit",
+      ])
+      t.eq(reqRejectInherit["isError"]?.bool, true)
+      let reqNonRepo = try callRaw(nonRepoClient, "spawn_agent", [
+        "agent": "agy", "prompt": "hi",
+      ])
+      t.eq(reqNonRepo["isError"]?.bool, true)
+
+      // forbid: rejects explicit worktree, allows inherit.
+      host.config.subagentWorktreePolicy = .forbid
+      let listForbid = try callOK(parentClient, "list_agents")
+      t.eq(listForbid["worktree_policy"]?.string, "forbid")
+      let forbidRejectWT = try callRaw(parentClient, "spawn_agent", [
+        "agent": "agy", "prompt": "hi", "workspace": "worktree",
+      ])
+      t.eq(forbidRejectWT["isError"]?.bool, true)
+      let forbidInherit = try callOK(parentClient, "spawn_agent", [
+        "agent": "agy", "prompt": "hi", "wait": true,
+      ])
+      t.eq(forbidInherit["is_worktree"]?.bool, nil)
+    }
   }
 }

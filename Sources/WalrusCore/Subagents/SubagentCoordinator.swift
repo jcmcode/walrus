@@ -279,6 +279,7 @@ public final class SubagentCoordinator {
       "depth": .int(caller.depth),
       "maxDepth": .int(maxDepth),
       "canSpawn": .bool(host.config.subagentsEnabled && caller.depth < maxDepth && !agents.isEmpty),
+      "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
     ]
   }
 
@@ -343,6 +344,7 @@ public final class SubagentCoordinator {
         host.config.subagentsEnabled && caller.depth < host.config.subagentMaxDepth && !available.isEmpty),
       "depth": .int(caller.depth),
       "max_depth": .int(host.config.subagentMaxDepth),
+      "worktree_policy": .string(host.config.subagentWorktreePolicy.rawValue),
       "subagents": .array(children),
     ]
   }
@@ -394,7 +396,8 @@ public final class SubagentCoordinator {
     let requestedMode = args["mode"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     let mode = (requestedMode?.isEmpty == false) ? requestedMode : nil
     let effort = Self.optionalString(args["effort"])
-    let workspace: String
+    let policy = host.config.subagentWorktreePolicy
+    let requestedWorkspace: String?
     if let rawWS = args["workspace"], rawWS != .null {
       guard let wsStr = rawWS.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
         wsStr == "inherit" || wsStr == "worktree"
@@ -403,9 +406,35 @@ public final class SubagentCoordinator {
         throw CoordinatorError(
           "Invalid workspace '\(shown)'. Expected 'inherit' or 'worktree'.")
       }
-      workspace = wsStr
+      requestedWorkspace = wsStr
     } else {
-      workspace = "inherit"
+      requestedWorkspace = nil
+    }
+
+    let workspace: String
+    if let explicit = requestedWorkspace {
+      if explicit == "inherit" && policy == .require {
+        throw CoordinatorError(
+          "Subagent worktree policy is set to 'require' in Walrus Settings; workspace 'inherit' is not allowed."
+        )
+      }
+      if explicit == "worktree" && policy == .forbid {
+        throw CoordinatorError(
+          "Subagent worktree policy is set to 'forbid' in Walrus Settings; workspace 'worktree' is not allowed."
+        )
+      }
+      workspace = explicit
+    } else {
+      switch policy {
+      case .preferInherit, .forbid:
+        workspace = "inherit"
+      case .require:
+        workspace = "worktree"
+      case .preferWorktree:
+        let parentCWD = parent.cwd
+        let inRepo = await Task.detached { Git.isRepo(parentCWD) }.value
+        workspace = inRepo ? "worktree" : "inherit"
+      }
     }
 
     let requestedBase: String?
