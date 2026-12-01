@@ -142,7 +142,8 @@ func rambleScheduleTests(_ t: T) throws {
   ramble.tasks[1].threadID = tb.id
   let plan = RambleScheduler.launchPlan(
     for: ramble.tasks[2], in: ramble, projectPath: "/repo", threads: [ta.id: ta, tb.id: tb], suffix: "x1")
-  t.eq(plan.baseCWD, "/repo.worktrees/a")
+  t.eq(plan.baseCWD, "/repo")
+  t.eq(plan.baseRef, "ramble/a")
   t.eq(plan.branch, "ramble/wire-it-up-x1")
   t.expect(plan.prompt.hasPrefix("wire\n\n---\n"))
   t.expect(plan.prompt.contains("`ramble/b`"), "names the branch to merge")
@@ -153,18 +154,19 @@ func rambleScheduleTests(_ t: T) throws {
   var noA = ramble
   noA.tasks[1].branch = "ramble/b"
   let p2 = RambleScheduler.launchPlan(for: noA.tasks[2], in: noA, projectPath: "/repo", threads: [ta.id: ta], suffix: "x")
-  t.eq(p2.baseCWD, "/repo.worktrees/a")
+  t.eq(p2.baseRef, "ramble/a")
   t.expect(p2.prompt.contains("`ramble/b`"))
   var early = ramble
   early.tasks[1].completed = false
   let p3 = RambleScheduler.launchPlan(for: early.tasks[2], in: early, projectPath: "/repo", threads: [ta.id: ta, tb.id: tb], suffix: "x")
   t.expect(p3.prompt.contains("started before “Build UI” finished"))
   t.expect(!p3.prompt.contains("`ramble/b`"), "an unfinished dependency isn't merged")
-  t.eq(p3.baseCWD, "/repo.worktrees/a")
+  t.eq(p3.baseRef, "ramble/a")
 
   // An upstream task is told to commit; an independent one gets its prompt untouched.
   let upstream = RambleScheduler.launchPlan(for: ramble.tasks[0], in: ramble, projectPath: "/repo", threads: [:])
   t.eq(upstream.baseCWD, "/repo")
+  t.eq(upstream.baseRef, nil)
   t.expect(upstream.prompt.contains("commit your work"))
   var solo = Ramble(projectID: pid)
   solo.tasks = [RambleTask(key: "s", title: "Solo", prompt: "  solo  ", agent: "claude", branch: "mine")]
@@ -203,4 +205,41 @@ func rambleScheduleTests(_ t: T) throws {
     SessionChoice(id: "rw", name: "Read/write"), SessionChoice(id: "acceptEdits", name: "Accept Edits"),
     SessionChoice(id: "plan-exec", name: "Plan and execute"),
   ]), nil)
+}
+
+/// Real git: a dependent starts from the recorded branch (whatever its checkout shows),
+/// and an interrupted launch's checkout is reused instead of colliding.
+func rambleGitTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = fm.temporaryDirectory.appendingPathComponent("ramble-git-\(UUID().uuidString)")
+  let repo = dir.appendingPathComponent("repo").path
+  try fm.createDirectory(atPath: repo, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(at: dir) }
+  @discardableResult func git(_ args: String...) -> String {
+    Shell.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t"] + args).stdout
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  git("init", "-q", "-b", "main")
+  git("commit", "-q", "--allow-empty", "-m", "root")
+  git("checkout", "-q", "-b", "ramble/dep")
+  git("commit", "-q", "--allow-empty", "-m", "dep work")
+  let depHead = git("rev-parse", "ramble/dep")
+  git("checkout", "-q", "main")
+  let root = dir.appendingPathComponent("wt").path
+
+  let first = Git.addOrReuseWorktree(from: repo, newBranch: "ramble/next", root: root, base: "ramble/dep")
+  guard case .success(let made) = first else { return t.fail("create failed: \(first)") }
+  t.eq(made.reused, false)
+  t.eq(git("rev-parse", "ramble/next"), depHead)
+
+  let again = Git.addOrReuseWorktree(from: repo, newBranch: "ramble/next", root: root, base: "ramble/dep")
+  guard case .success(let reused) = again else { return t.fail("reuse failed: \(again)") }
+  t.eq(reused.reused, true)
+  t.eq(URL(fileURLWithPath: reused.worktree.path).resolvingSymlinksInPath().path,
+    URL(fileURLWithPath: made.worktree.path).resolvingSymlinksInPath().path)
+
+  // A base branch that no longer exists fails cleanly (the card shows the error).
+  if case .success = Git.addOrReuseWorktree(from: repo, newBranch: "ramble/x", root: root, base: "gone") {
+    t.fail("expected a missing base to fail")
+  }
 }

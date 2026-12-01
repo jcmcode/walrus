@@ -59,7 +59,7 @@ A Ramble (⇧⌘B, the megaphone in the top bar) is free-form input that a hidde
 
 - The planner is a normal ACP thread marked `isRamblePlanner`. `ThreadInfo.isHidden` keeps it out of the sidebar, palette and notifications. It runs read-only in `Paths.rambleDir`, not the project, so it stays out of the project's agent history and doesn't load its AGENTS.md. Its first message carries a `RambleProjectBrief`. Read and search permission requests are auto-approved and anything else is refused. It gets no walrus MCP, and the bridge refuses it.
 - It ends every reply with a fenced `walrus-plan` JSON block, which works with any agent. Follow-ups send the board back, so user edits survive; approved tasks are locked.
-- An approved task starts as an ordinary thread in a new worktree, in the agent's auto mode. Dependents wait until their dependencies' first turn ends, then branch from the first dependency's worktree. Once every task kept on the board has started, the ramble deletes itself. Its threads keep `rambleTitle` as a label.
+- An approved task starts as an ordinary thread in a new worktree, in the agent's auto mode. Dependents wait until their dependencies' first turn ends, then branch from the first dependency's branch (an interrupted launch reuses its checkout). Once every task kept on the board has started, the ramble deletes itself. Its threads keep `rambleTitle` as a label.
 - Debug the prompt headlessly with `swift run acp-smoke claude "<ramble>" --ramble --cwd <project>`. Run it against a throwaway copy, because without `--ramble` the agent works on the repo in auto mode.
 
 ### State and layout

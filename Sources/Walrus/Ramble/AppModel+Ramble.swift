@@ -351,23 +351,25 @@ extension AppModel {
     updateTask(key, in: id) {
       $0.status = .launching
       $0.launchError = nil
-      // Saved before git runs, so a quit mid-launch retries the same branch (and a
-      // leftover checkout shows up as a clear error) instead of orphaning it.
+      // Saved before git runs, so a quit mid-launch retries the same branch and reuses the
+      // checkout it may already have made.
       $0.branch = plan.branch
     }
     let root = config.worktreeRoot
     Task {
-      let created = await Task.detached {
-        Git.addWorktree(from: plan.baseCWD, newBranch: plan.branch, root: root)
+      let made = await Task.detached {
+        Git.addOrReuseWorktree(from: plan.baseCWD, newBranch: plan.branch, root: root, base: plan.baseRef)
       }.value
+      let created = made.map(\.worktree)
+      let reused = (try? made.get().reused) ?? false
       // The ramble may have been deleted, or the task dismissed, while git ran.
       guard self.ramble(id)?.task(key)?.status == .launching else {
-        if case .success(let wt) = created { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
+        if case .success(let wt) = created, !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
         return
       }
       // Disabled while git ran: don't start it on an inert agent; hand the card back.
       if case .success(let wt) = created, config.agent(task.agent)?.enabled != true {
-        _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value
+        if !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
         updateTask(key, in: id) {
           $0.status = .proposed
           $0.branch = nil

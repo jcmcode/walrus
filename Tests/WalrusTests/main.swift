@@ -4,6 +4,7 @@ runSuites([
   ("ramble.parse", rambleParseTests),
   ("ramble.merge", rambleMergeTests),
   ("ramble.schedule", rambleScheduleTests),
+  ("ramble.git", rambleGitTests),
   ("scratch.save-as", scratchSaveAsTests),
   ("workspace", workspaceTests),
   ("project-spaces", projectSpacesTests),

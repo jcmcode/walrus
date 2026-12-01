@@ -33,11 +33,12 @@ public enum Git {
 
   /// The caller supplies HEAD even in a nested or detached checkout. The main checkout
   /// supplies the destination layout, so siblings at every depth share the configured root.
-  package static func addWorktree(from cwd: String, newBranch branch: String, root: String)
+  /// `base` (a branch or commit) replaces `cwd`'s HEAD as the starting point.
+  package static func addWorktree(from cwd: String, newBranch branch: String, root: String, base: String? = nil)
     -> Result<NewWorktree, GitError>
   {
     guard let repo = mainWorktreePath(cwd) else { return .failure(GitError("No Git worktree at \(cwd).")) }
-    let rev = g(cwd, ["rev-parse", "--verify", "HEAD^{commit}"])
+    let rev = g(cwd, ["rev-parse", "--verify", "\(base ?? "HEAD")^{commit}"])
     guard rev.ok else { return .failure(fail(rev)) }
     let head = rev.stdout.trimmingCharacters(in: .newlines)
     let path = worktreePath(repo: repo, branch: branch, root: root)
@@ -62,6 +63,17 @@ public enum Git {
       return .failure(error)
     }
     return .success(created)
+  }
+
+  /// A Ramble launch: reuse the checkout an interrupted launch already made for `branch`
+  /// (`reused`), else create one from `base`. Reused checkouts are never discarded.
+  package static func addOrReuseWorktree(from cwd: String, newBranch branch: String, root: String, base: String?)
+    -> Result<(worktree: NewWorktree, reused: Bool), GitError>
+  {
+    if let repo = mainWorktreePath(cwd), let w = worktrees(cwd).first(where: { $0.branch == branch }) {
+      return .success((NewWorktree(repo: repo, path: w.path, branch: branch, head: w.head ?? ""), true))
+    }
+    return addWorktree(from: cwd, newBranch: branch, root: root, base: base).map { ($0, false) }
   }
 
   package struct NewWorktree: Sendable {

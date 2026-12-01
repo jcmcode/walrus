@@ -382,7 +382,11 @@ public enum RamblePlanner {
 /// How a task should start: where its worktree branches from and the prompt it gets.
 public struct RambleLaunchPlan: Equatable, Sendable {
   /// Directory whose HEAD the new worktree branches from (a dependency's worktree, or the project).
+  /// Any directory in the repository (the project), for running git.
   public var baseCWD: String
+  /// Branch the new worktree starts from (the first finished dependency's), or nil for the
+  /// project's HEAD. A branch, not a checkout, so switching that checkout doesn't matter.
+  public var baseRef: String?
   public var branch: String
   public var prompt: String
 }
@@ -429,20 +433,19 @@ public enum RambleScheduler {
     ramble.tasks.contains { $0.status != .dismissed && $0.dependsOn.contains(task.key) }
   }
 
-  /// Only finished dependencies count: branch from the first one whose worktree still
-  /// exists and name the rest (by branch, even if their thread was deleted) to merge.
+  /// Only finished dependencies count: branch from the first one's branch and name the
+  /// rest (by branch, even if their thread was deleted) to merge.
   /// Unfinished ones (“Start Now”) are named so the agent doesn't assume their work is there.
   public static func launchPlan(
     for task: RambleTask, in ramble: Ramble, projectPath: String, threads: [UUID: ThreadInfo],
     suffix: String = String(UUID().uuidString.prefix(6)).lowercased()
   ) -> RambleLaunchPlan {
     let deps = task.dependsOn.compactMap { ramble.task($0) }.filter { $0.status != .dismissed }
-    let finished: [(task: RambleTask, branch: String, worktree: String?)] = deps.filter(\.completed).compactMap { t in
-      let thread = t.threadID.flatMap { threads[$0] }
-      guard let branch = t.branch ?? thread?.branch else { return nil }
-      return (t, branch, thread?.isWorktree == true ? thread?.cwd : nil)
+    let finished: [(task: RambleTask, branch: String)] = deps.filter(\.completed).compactMap { t in
+      guard let branch = t.branch ?? t.threadID.flatMap({ threads[$0] })?.branch else { return nil }
+      return (t, branch)
     }
-    let baseIndex = finished.firstIndex { $0.worktree != nil }
+    let baseIndex = finished.isEmpty ? nil : 0
     var notes: [String] = []
     if let i = baseIndex {
       notes.append(
@@ -472,7 +475,7 @@ public enum RambleScheduler {
     let branch = task.branch?.trimmingCharacters(in: .whitespaces).nilIfEmpty
       ?? "ramble/\(slug(task.title))-\(suffix)"
     return RambleLaunchPlan(
-      baseCWD: baseIndex.flatMap { finished[$0].worktree } ?? projectPath, branch: branch, prompt: prompt)
+      baseCWD: projectPath, baseRef: baseIndex.map { finished[$0].branch }, branch: branch, prompt: prompt)
   }
 
   public static func slug(_ text: String) -> String {
