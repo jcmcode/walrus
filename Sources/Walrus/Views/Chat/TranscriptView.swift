@@ -93,9 +93,7 @@ struct TranscriptView: View {
       .overlay {
         // Laid out against the visible height (not inside the scroll content) so it
         // can shrink to fit a short split pane instead of running under the composer.
-        if rows.isEmpty && permission == nil && !working
-          && !(session.status == .error && session.lastError != nil)
-        {
+        if rows.isEmpty && permission == nil && !working && !Self.showsError(session) {
           EmptyTranscript(
             agentID: session.spec.id,
             name: session.spec.name,
@@ -130,6 +128,17 @@ struct TranscriptView: View {
       }
       .onDisappear { scrollHistory.last = nil }
     }
+  }
+
+  private static func showsError(_ session: ThreadSession) -> Bool {
+    session.status == .error && session.lastError != nil
+  }
+
+  /// The thread has nothing to show yet, so the transcript renders `EmptyTranscript` and
+  /// the thread view centers the composer under it (see `EmptyComposerFooter`).
+  static func showsEmptyState(_ session: ThreadSession) -> Bool {
+    !DemoData.isEnabled && session.rows.isEmpty && session.permission == nil
+      && session.status != .working && !showsError(session)
   }
 }
 
@@ -190,16 +199,16 @@ struct EmptyTranscript: View {
     ("hammer", "Run tests", "Run the test suite and summarize any failures."),
   ]
 
-  /// Progressively drops the hints, then the chips, then the large badge so the
-  /// empty state always fits the pane between its header and the composer.
+  /// Sits above a vertically centered composer: the badge and title float in the middle
+  /// of the space, the suggestion chips sit right on top of the composer. Progressively
+  /// drops to a compact header, then loses the chips, so it always fits a short pane.
   var body: some View {
     ViewThatFits(in: .vertical) {
-      regular(hints: true)
-      regular(hints: false)
+      regular
       compact(chips: true)
       compact(chips: false)
     }
-    .padding(.horizontal, 16).padding(.vertical, 12)
+    .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 10)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .clipped()
   }
@@ -241,28 +250,25 @@ struct EmptyTranscript: View {
     }
   }
 
-  private func regular(hints: Bool) -> some View {
-    VStack(spacing: 16) {
-      badge
-      VStack(spacing: 4) {
-        title
-        path
-        setup
-      }
-      chips.padding(.top, 4)
-      if hints {
-        HStack(spacing: 14) {
-          hint("@", "mention file")
-          hint("/", "commands")
-          hint("⌘J", "terminal")
+  private var regular: some View {
+    VStack(spacing: 0) {
+      Spacer(minLength: 0)
+      VStack(spacing: 16) {
+        badge
+        VStack(spacing: 4) {
+          title
+          path
+          setup
         }
-        .padding(.top, 2)
       }
+      Spacer(minLength: 20)
+      chips
     }
   }
 
   private func compact(chips showChips: Bool) -> some View {
-    VStack(spacing: 10) {
+    VStack(spacing: 0) {
+      Spacer(minLength: 0)
       HStack(spacing: 8) {
         badge.scaleEffect(0.6).frame(width: 29, height: 29)
         VStack(alignment: .leading, spacing: 1) {
@@ -271,6 +277,7 @@ struct EmptyTranscript: View {
           setup
         }
       }
+      Spacer(minLength: 10)
       if showChips { chips }
     }
   }
@@ -300,6 +307,38 @@ struct EmptyTranscript: View {
         }
         .buttonStyle(.plain)
       }
+    }
+  }
+
+}
+
+/// Goes under the composer while a thread is empty. It takes as much height as the
+/// transcript above, so the composer sits in the middle of the pane; once the first
+/// prompt lands it collapses and the composer settles at the bottom.
+struct EmptyComposerFooter: View {
+  let empty: Bool
+
+  var body: some View {
+    Color.clear
+      .frame(maxWidth: .infinity, maxHeight: empty ? .infinity : 0)
+      .overlay(alignment: .top) {
+        if empty {
+          // Hidden rather than clipped when the pane is too short for it.
+          ViewThatFits(in: .vertical) {
+            hints.padding(.top, 10)
+            Color.clear.frame(height: 0)
+          }
+        }
+      }
+      .clipped()
+      .allowsHitTesting(false)
+  }
+
+  private var hints: some View {
+    HStack(spacing: 14) {
+      hint("@", "mention file")
+      hint("/", "commands")
+      hint("⌘J", "terminal")
     }
   }
 

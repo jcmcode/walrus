@@ -64,6 +64,7 @@ enum ChatSnapshots {
       VStack(spacing: 0) {
         TranscriptView(session: session, overrideItems: [])
         ComposerView(session: session)
+        EmptyComposerFooter(empty: true)
       }
       .background(Theme.bg)
     }

@@ -21,6 +21,8 @@ struct ThreadView: View {
     let terminalOpen = model.terminalThreads.contains(thread.id)
     let showTUI = OpenInTerminal.isTerminalUI(session) && !thread.archived && unavailable == nil
     let canCompose = !thread.archived && unavailable == nil && !session.handedOff
+    /// Composer starts centered under the empty state and drops to the bottom on the first prompt.
+    let empty = TranscriptView.showsEmptyState(session)
     VStack(spacing: 0) {
       if showTUI {
         AgentTUIView(session: session)
@@ -47,7 +49,9 @@ struct ThreadView: View {
           SubagentStrip(session: session)
           ComposerView(session: session, dropTargeted: $composerDropTargeted)
             .disabled(!canCompose)
+          EmptyComposerFooter(empty: empty)
         }
+        .animation(.smooth(duration: 0.3), value: empty)
         .attachmentDropZone(thread: thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)
       }
       if terminalMounted {
