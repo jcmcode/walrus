@@ -58,8 +58,12 @@ public struct Ramble: Codable, Identifiable, Hashable, Sendable {
     archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
     plannerBriefed = try c.decodeIfPresent(Bool.self, forKey: .plannerBriefed) ?? (plannerThreadID != nil)
     pendingRevision = try c.decodeIfPresent(Bool.self, forKey: .pendingRevision) ?? false
-    // A launch interrupted by quitting never got its thread; let the scheduler retry it.
-    for i in tasks.indices where tasks[i].status == .launching { tasks[i].status = .queued }
+    // A launch interrupted by quitting never got its thread: hand the card back. Its saved
+    // branch makes the retry reuse any checkout that launch already made.
+    for i in tasks.indices where tasks[i].status == .launching {
+      tasks[i].status = .proposed
+      tasks[i].launchError = "Walrus quit while this was starting. Approve it again."
+    }
   }
 
   public func task(_ key: String) -> RambleTask? { tasks.first { $0.key == key } }
@@ -68,7 +72,6 @@ public struct Ramble: Codable, Identifiable, Hashable, Sendable {
   public var visibleTasks: [RambleTask] { tasks.filter { $0.status != .dismissed } }
 
   public var startedCount: Int { tasks.filter { $0.threadID != nil }.count }
-  public var completedCount: Int { tasks.filter { $0.completed }.count }
 }
 
 public struct RambleEntry: Codable, Identifiable, Hashable, Sendable {
@@ -83,14 +86,13 @@ public struct RambleEntry: Codable, Identifiable, Hashable, Sendable {
   }
 }
 
-/// One proposed agent session. The planner owns proposed tasks; once the user approves
-/// one it is frozen (the planner can see it but no longer rewrite it).
+/// One proposed agent session. Tasks are independent: each starts on its own as soon as
+/// it's approved. Work that has to happen in order is one task with steps, not a chain.
+/// The planner owns proposed tasks; once approved, a task is frozen.
 public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   public enum Status: String, Codable, Sendable {
     /// On the board, waiting for the user.
     case proposed
-    /// Approved; starts as soon as every dependency has finished.
-    case queued
     /// Worktree being created / thread being started.
     case launching
     /// Running as `threadID`.
@@ -98,7 +100,7 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
     case dismissed
   }
 
-  /// Stable id chosen by the planner ("t1", "auth-refactor"), used for dependencies.
+  /// Stable id chosen by the planner ("t1", "auth-refactor"), kept across revisions.
   public var key: String
   public var title: String
   public var prompt: String
@@ -107,7 +109,6 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   public var effort: String?
   /// Branch for the task's worktree. Nil picks `ramble/<slug>-<suffix>` at launch.
   public var branch: String?
-  public var dependsOn: [String]
   /// Optional grouping label ("Foundation", "Polish").
   public var phase: String?
   /// One line on why the planner chose this agent/model/effort.
@@ -116,21 +117,17 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   /// The user changed this task by hand; the planner is told so it keeps those edits.
   public var userEdited: Bool
   public var threadID: UUID?
-  /// The task's first turn finished (or the user marked it done), so dependents may start.
-  public var completed: Bool
   /// Why the last launch failed (shown on the card).
   public var launchError: String?
   /// The session took its first prompt (seen working, or a turn ended). Persisted so a
   /// quit before dispatch leaves the card retryable instead of deleting the ramble.
   public var dispatched: Bool
-  /// The exact first prompt sent (task prompt plus dependency notes), for a retry.
-  public var sentPrompt: String?
 
   public var id: String { key }
 
   public init(
     key: String, title: String, prompt: String, agent: String, model: String? = nil,
-    effort: String? = nil, branch: String? = nil, dependsOn: [String] = [], phase: String? = nil,
+    effort: String? = nil, branch: String? = nil, phase: String? = nil,
     rationale: String? = nil, status: Status = .proposed
   ) {
     self.key = key
@@ -140,16 +137,13 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
     self.model = model
     self.effort = effort
     self.branch = branch
-    self.dependsOn = dependsOn
     self.phase = phase
     self.rationale = rationale
     self.status = status
     self.userEdited = false
     self.threadID = nil
-    self.completed = false
     self.launchError = nil
     self.dispatched = false
-    self.sentPrompt = nil
   }
 
   public init(from decoder: Decoder) throws {
@@ -161,23 +155,24 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
     model = try c.decodeIfPresent(String.self, forKey: .model)
     effort = try c.decodeIfPresent(String.self, forKey: .effort)
     branch = try c.decodeIfPresent(String.self, forKey: .branch)
-    dependsOn = try c.decodeIfPresent([String].self, forKey: .dependsOn) ?? []
     phase = try c.decodeIfPresent(String.self, forKey: .phase)
     rationale = try c.decodeIfPresent(String.self, forKey: .rationale)
-    status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .proposed
+    // Unknown statuses (from other builds) fall back to proposed rather than failing the
+    // whole state file.
+    let raw = try c.decodeIfPresent(String.self, forKey: .status)
+    status = raw.flatMap(Status.init(rawValue:)) ?? .proposed
     userEdited = try c.decodeIfPresent(Bool.self, forKey: .userEdited) ?? false
     threadID = try c.decodeIfPresent(UUID.self, forKey: .threadID)
-    completed = try c.decodeIfPresent(Bool.self, forKey: .completed) ?? false
     launchError = try c.decodeIfPresent(String.self, forKey: .launchError)
     dispatched = try c.decodeIfPresent(Bool.self, forKey: .dispatched) ?? false
-    sentPrompt = try c.decodeIfPresent(String.self, forKey: .sentPrompt)
+    if status == .started && threadID == nil { status = .proposed }
   }
 
   /// Approved or running: the planner may no longer rewrite it.
-  public var isLocked: Bool { status == .queued || status == .launching || status == .started }
+  public var isLocked: Bool { status == .launching || status == .started }
 }
 
-/// Which agent the planner runs on. Defaults to a cheap, fast model at low effort.
+/// Which agent the planner runs on. Defaults to Claude Sonnet at medium effort.
 public struct PlannerSettings: Codable, Hashable, Sendable {
   public var agent: String
   public var model: String?

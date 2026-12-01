@@ -7,20 +7,16 @@ struct RambleTaskEditor: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   let ramble: Ramble
-  let numbers: [String: Int]
+  let number: Int
   @State private var draft: RambleTask
 
-  init(ramble: Ramble, task: RambleTask, numbers: [String: Int]) {
+  init(ramble: Ramble, task: RambleTask, number: Int) {
     self.ramble = ramble
-    self.numbers = numbers
+    self.number = number
     _draft = State(initialValue: task)
   }
 
   private var offer: AgentOffer? { model.rambleAgentOffers.first { $0.id == draft.agent } }
-  /// Tasks this one may depend on (not itself, not dismissed).
-  private var candidates: [RambleTask] {
-    ramble.tasks.filter { $0.key != draft.key && $0.status != .dismissed }
-  }
   private var canSave: Bool {
     !draft.title.trimmingCharacters(in: .whitespaces).isEmpty
       && !draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -29,7 +25,7 @@ struct RambleTaskEditor: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack {
-        Text("Edit Task #\(numbers[draft.key] ?? 0)").font(.headline)
+        Text("Edit Task #\(number)").font(.headline)
         Spacer()
         if let r = draft.rationale {
           Label(r, systemImage: "lightbulb")
@@ -81,15 +77,6 @@ struct RambleTaskEditor: View {
           TextField(
             "Phase", text: Binding(get: { draft.phase ?? "" }, set: { draft.phase = $0.isEmpty ? nil : $0 }),
             prompt: Text("optional"))
-          if !candidates.isEmpty {
-            Section("Starts after") {
-              ForEach(candidates) { c in
-                Toggle(isOn: dependencyBinding(c.key)) {
-                  Text("#\(numbers[c.key] ?? 0) \(c.title)").lineLimit(1)
-                }
-              }
-            }
-          }
         }
         .formStyle(.grouped)
         .frame(width: 300)
@@ -129,18 +116,6 @@ struct RambleTaskEditor: View {
     return list
   }
 
-  private func dependencyBinding(_ key: String) -> Binding<Bool> {
-    Binding(
-      get: { draft.dependsOn.contains(key) },
-      set: { on in
-        if on {
-          if !draft.dependsOn.contains(key) { draft.dependsOn.append(key) }
-        } else {
-          draft.dependsOn.removeAll { $0 == key }
-        }
-      })
-  }
-
   private func save(approve: Bool) {
     var t = draft
     t.title = t.title.trimmingCharacters(in: .whitespaces)
@@ -153,7 +128,6 @@ struct RambleTaskEditor: View {
     model.updateRamble(ramble.id) { d in
       guard let i = d.tasks.firstIndex(where: { $0.key == t.key }), d.tasks[i].status == .proposed else { return }
       d.tasks[i] = t
-      RamblePlanner.sanitizeDependencies(&d.tasks)
     }
     if approve { model.approveTask(t.key, in: ramble.id) }
     dismiss()

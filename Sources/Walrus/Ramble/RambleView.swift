@@ -92,7 +92,7 @@ private struct RambleHeader: View {
     let project = model.projects.first { $0.id == ramble.projectID }?.name ?? ""
     let n = ramble.visibleTasks.count
     guard n > 0 else { return "\(project) · Ramble" }
-    return "\(project) · \(n) task\(n == 1 ? "" : "s") · \(ramble.startedCount) started · \(ramble.completedCount) done"
+    return "\(project) · \(n) task\(n == 1 ? "" : "s") · \(ramble.startedCount) started"
   }
 
   /// The agent the planner runs on (this ramble's, or the default for a new planner).
@@ -179,7 +179,7 @@ private struct RambleColumn: View {
       VStack(alignment: .leading, spacing: 5) {
         bullet("arrow.triangle.branch", "Every session gets its own worktree")
         bullet("bolt", "Sessions start in the agent's auto mode")
-        bullet("arrow.turn.down.right", "Dependent tasks wait, then build on earlier branches")
+        bullet("square.grid.2x2", "Sessions run in parallel; step-by-step work stays in one session")
         bullet("text.bubble", "Add more thoughts later and the plan is revised")
         bullet("sparkles", "Once every session has started, the Ramble clears itself")
       }

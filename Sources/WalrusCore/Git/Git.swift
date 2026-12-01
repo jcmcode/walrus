@@ -33,12 +33,11 @@ public enum Git {
 
   /// The caller supplies HEAD even in a nested or detached checkout. The main checkout
   /// supplies the destination layout, so siblings at every depth share the configured root.
-  /// `base` (a branch or commit) replaces `cwd`'s HEAD as the starting point.
-  package static func addWorktree(from cwd: String, newBranch branch: String, root: String, base: String? = nil)
+  package static func addWorktree(from cwd: String, newBranch branch: String, root: String)
     -> Result<NewWorktree, GitError>
   {
     guard let repo = mainWorktreePath(cwd) else { return .failure(GitError("No Git worktree at \(cwd).")) }
-    let rev = g(cwd, ["rev-parse", "--verify", "\(base ?? "HEAD")^{commit}"])
+    let rev = g(cwd, ["rev-parse", "--verify", "HEAD^{commit}"])
     guard rev.ok else { return .failure(fail(rev)) }
     let head = rev.stdout.trimmingCharacters(in: .newlines)
     let path = worktreePath(repo: repo, branch: branch, root: root)
@@ -66,11 +65,11 @@ public enum Git {
   }
 
   /// A Ramble launch: reuse the checkout an interrupted launch already made for `branch`
-  /// (`reused`), else create one from `base`. Reused checkouts are never discarded.
+  /// (`reused`), else create one from `cwd`'s HEAD. Reused checkouts are never discarded.
   /// Only a checkout at the exact path Walrus would have made counts: a branch the user
   /// already has checked out elsewhere (their main checkout, their own worktree) is never
   /// handed to an autonomous agent; creation then fails on the branch and the card says so.
-  package static func addOrReuseWorktree(from cwd: String, newBranch branch: String, root: String, base: String?)
+  package static func addOrReuseWorktree(from cwd: String, newBranch branch: String, root: String)
     -> Result<(worktree: NewWorktree, reused: Bool), GitError>
   {
     if let repo = mainWorktreePath(cwd) {
@@ -79,7 +78,7 @@ public enum Git {
         return .success((NewWorktree(repo: repo, path: w.path, branch: branch, head: w.head ?? ""), true))
       }
     }
-    return addWorktree(from: cwd, newBranch: branch, root: root, base: base).map { ($0, false) }
+    return addWorktree(from: cwd, newBranch: branch, root: root).map { ($0, false) }
   }
 
   package struct NewWorktree: Sendable {

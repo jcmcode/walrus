@@ -63,11 +63,11 @@ private struct RambleSidebarRow: View {
     }
   }
 
-  /// "done/started" once anything launched, else the number of proposals.
+  /// "started/total" once anything launched, else the number of proposals.
   private var progress: String {
-    let started = ramble.startedCount
-    if started > 0 { return "\(ramble.completedCount)/\(started)" }
     let n = ramble.visibleTasks.count
+    let started = ramble.startedCount
+    if started > 0 { return "\(started)/\(n)" }
     return n > 0 ? "\(n)" : ""
   }
 }

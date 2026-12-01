@@ -1,7 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// Ramble: empty state, a board mid-flight (proposed / queued / running / done), the
+/// Ramble: empty state, a board mid-flight (proposed / running, multi-step tasks), the
 /// task editor, and the sidebar rows. No agents run; planner replies are faked.
 @MainActor enum RambleSnapshots {
   static func render(_ r: Snapshots.Renderer) {
@@ -26,30 +26,24 @@ import WalrusCore
       agent: "codex", model: "gpt-5.1-codex", effort: "low", phase: "Foundation",
       rationale: "Mechanical YAML change")
     t1.status = .started
-    t1.completed = true
     t1.dispatched = true
     var t2 = RambleTask(
-      key: "onboarding-audit", title: "Shorten the onboarding flow",
-      prompt: "**Goal**\nReduce onboarding to the steps needed to run a first prompt. Users drop off at the agent step.",
+      key: "onboarding", title: "Shorten onboarding and snapshot it",
+      prompt: "**Goal**\nReduce onboarding to the steps needed to run a first prompt. Users drop off at the agent step.\n\n**Steps**\n1. Audit the current flow\n2. Cut it to the essentials\n3. Add snapshots for each remaining screen",
       agent: "claude", model: "opus", effort: "high", phase: "Onboarding",
       rationale: "Design-heavy, touches several views")
     t2.status = .started
     t2.dispatched = true
     var t3 = RambleTask(
-      key: "onboarding-tests", title: "Snapshot the new onboarding screens",
-      prompt: "**Goal**\nAdd snapshot coverage for each onboarding step.", agent: "claude", model: "sonnet",
-      effort: "medium", dependsOn: ["onboarding-audit"], phase: "Onboarding")
-    t3.status = .queued
-    var t4 = RambleTask(
-      key: "voice-spike", title: "Spike: local Parakeet transcription",
-      prompt: "**Goal**\nEvaluate running NVIDIA Parakeet locally on Apple silicon for dictation into the composer. Report latency and memory; no UI yet.",
-      agent: "claude", model: "sonnet", effort: "medium", phase: "Voice", rationale: "Research spike")
-    t4.userEdited = true
-    let t5 = RambleTask(
-      key: "voice-button", title: "Add a dictation button to the ramble composer",
-      prompt: "**Goal**\nA mic button that streams transcription into the ramble text editor.", agent: "agy",
-      effort: "low", dependsOn: ["voice-spike"], phase: "Voice")
-    ramble.tasks = [t1, t2, t3, t4, t5]
+      key: "voice", title: "Local Parakeet dictation for Ramble",
+      prompt: "**Goal**\nDictate into the Ramble composer with NVIDIA Parakeet running locally on Apple silicon.\n\n**Steps**\n1. Spike: measure latency and memory\n2. Add a mic button that streams text into the composer",
+      agent: "claude", model: "sonnet", effort: "medium", phase: "Voice", rationale: "Research first, then a small UI")
+    t3.userEdited = true
+    let t4 = RambleTask(
+      key: "settings-tidy", title: "Tidy the Settings tabs",
+      prompt: "**Goal**\nGroup related settings and fix inconsistent labels.", agent: "agy",
+      effort: "low", phase: "Polish")
+    ramble.tasks = [t1, t2, t3, t4]
 
     // Running/finished cards need real threads to show live status.
     var th1 = ThreadInfo(
@@ -70,9 +64,9 @@ import WalrusCore
       ChatItem(
         kind: .assistant,
         text:
-          "I read three goals here: **shorter onboarding**, **faster CI**, and groundwork for **voice input**. I split onboarding into a redesign and a follow-up test task that waits for it, and kept voice as a spike before any UI.\n\n```walrus-plan\n{\"tasks\":[]}\n```"),
-      ChatItem(kind: .user, text: "<user_ramble>\nmake the voice spike its own thing, don't block on onboarding\n</user_ramble>"),
-      ChatItem(kind: .assistant, text: "Done: the voice spike has no dependencies, and the dictation button waits only for it."),
+          "I read three goals here: **shorter onboarding**, **faster CI**, and groundwork for **voice input**. Onboarding is one session with ordered steps (audit, cut, snapshot), and voice starts with a spike inside the same session as its UI.\n\n```walrus-plan\n{\"tasks\":[]}\n```"),
+      ChatItem(kind: .user, text: "<user_ramble>\nalso the settings tabs are messy, tidy them\n</user_ramble>"),
+      ChatItem(kind: .assistant, text: "Added a small independent task to tidy the Settings tabs; it runs alongside the others."),
     ]
     r.shot("ramble-board", CGSize(width: 1280, height: 800)) {
       RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
@@ -81,7 +75,7 @@ import WalrusCore
       RambleView(ramble: empty, itemsOverride: Array(items.prefix(1)), busyOverride: true)
     }
     r.shot("ramble-editor", CGSize(width: 820, height: 600)) {
-      RambleTaskEditor(ramble: ramble, task: ramble.tasks[3], numbers: ["ci-cache": 1, "onboarding-audit": 2, "onboarding-tests": 3, "voice-spike": 4, "voice-button": 5])
+      RambleTaskEditor(ramble: ramble, task: ramble.tasks[2], number: 3)
     }
     r.shot("ramble-sidebar", CGSize(width: 260, height: 90)) {
       RambleSidebarSection(project: project).padding(8).frame(maxHeight: .infinity, alignment: .top)

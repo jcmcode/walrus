@@ -1,8 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// The proposed sessions as cards. Approving starts a task (or queues it behind its
-/// dependencies); after launch each card tracks its live thread.
+/// The proposed sessions as cards. Approving starts a task right away in its own
+/// worktree; after launch each card tracks its live thread.
 struct RambleBoard: View {
   @Environment(AppModel.self) private var model
   let ramble: Ramble
@@ -15,10 +15,8 @@ struct RambleBoard: View {
   private var proposed: [RambleTask] { visible.filter { $0.status == .proposed } }
   private var dismissed: [RambleTask] { ramble.tasks.filter { $0.status == .dismissed } }
 
-  /// "#n" labels follow board order so dependencies read naturally.
-  private var numbers: [String: Int] {
-    Dictionary(uniqueKeysWithValues: ramble.tasks.enumerated().map { ($1.key, $0 + 1) })
-  }
+  /// "#n" labels follow board order.
+  private func number(_ key: String) -> Int { (ramble.tasks.firstIndex { $0.key == key } ?? -1) + 1 }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -37,7 +35,7 @@ struct RambleBoard: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 420), spacing: 12)], spacing: 12) {
               ForEach(visible) { task in
                 RambleTaskCard(
-                  ramble: ramble, task: task, number: numbers[task.key] ?? 0, numbers: numbers,
+                  ramble: ramble, task: task, number: number(task.key),
                   plannerBusy: busy, edit: { editing = task })
               }
             }
@@ -48,7 +46,7 @@ struct RambleBoard: View {
       }
     }
     .sheet(item: $editing) { task in
-      RambleTaskEditor(ramble: ramble, task: task, numbers: numbers)
+      RambleTaskEditor(ramble: ramble, task: task, number: number(task.key))
         .environment(model)
     }
   }
@@ -77,7 +75,8 @@ struct RambleBoard: View {
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
-        .help("Start every proposed session; dependent ones wait for their dependencies")
+        .disabled(busy)
+        .help(busy ? "Wait for the planner's revision; it may change these tasks" : "Start every proposed session now, each in its own worktree")
       }
     }
     .padding(.horizontal, 14).padding(.vertical, 8)
@@ -167,16 +166,14 @@ struct RambleTaskCard: View {
   let ramble: Ramble
   let task: RambleTask
   let number: Int
-  let numbers: [String: Int]
-  /// While the planner revises, proposals can't be edited or dismissed: its reply would
-  /// overwrite the change. Approving stays possible (approved tasks are locked).
+  /// While the planner revises, proposals can't be edited, dismissed or approved: its reply
+  /// would overwrite the change, or revise a task that already started.
   var plannerBusy = false
   let edit: () -> Void
   @State private var hover = false
 
   private var thread: ThreadInfo? { model.taskThread(task) }
   private var threadStatus: ThreadStatus? { thread.map { model.status(of: $0) } }
-  private var blockers: [RambleTask] { RambleScheduler.blockers(of: task, in: ramble) }
   private var editable: Bool { task.status == .proposed && !plannerBusy }
   private var offer: AgentOffer? { model.rambleAgentOffers.first { $0.id == task.agent } }
 
@@ -215,7 +212,12 @@ struct RambleTaskCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
       optionChips
-      if !task.dependsOn.isEmpty { dependencyRow }
+      if let n = Self.stepCount(task.prompt) {
+        Label("\(n) steps in one session", systemImage: "list.number")
+          .font(Theme.ui(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .help("Ordered work stays in one session, which can use subagents for independent steps")
+      }
       if let err = task.launchError {
         Label(err, systemImage: "exclamationmark.triangle")
           .font(Theme.ui(10.5))
@@ -239,8 +241,8 @@ struct RambleTaskCard: View {
 
   private var borderColor: Color {
     switch task.status {
-    case .queued, .launching: return Theme.amber.opacity(0.45)
-    case .started: return (task.completed ? Theme.green : Theme.accent).opacity(0.45)
+    case .launching: return Theme.amber.opacity(0.45)
+    case .started: return Theme.accent.opacity(0.45)
     default: return hover ? Theme.borderStrong : Theme.border
     }
   }
@@ -257,6 +259,23 @@ struct RambleTaskCard: View {
       }
       .filter { !["goal", "goal:", "context", "context:"].contains($0.lowercased()) && !$0.isEmpty }
       .joined(separator: " ")
+  }
+
+  /// Numbered items under a "Steps" heading in the prompt (nil without one).
+  static func stepCount(_ prompt: String) -> Int? {
+    var inSteps = false
+    var n = 0
+    for raw in prompt.split(separator: "\n", omittingEmptySubsequences: true) {
+      let line = raw.trimmingCharacters(in: .whitespaces)
+      let bare = line.trimmingCharacters(in: CharacterSet(charactersIn: "#*: ")).lowercased()
+      if line.hasPrefix("#") || line.hasPrefix("**") {
+        if inSteps { break }
+        inSteps = bare == "steps"
+        continue
+      }
+      if inSteps, let dot = line.firstIndex(of: "."), Int(line[..<dot]) != nil { n += 1 }
+    }
+    return n > 1 ? n : nil
   }
 
   // MARK: Status
@@ -281,9 +300,6 @@ struct RambleTaskCard: View {
     case .proposed: return ("Proposed", Theme.textMuted, "circle.dashed")
     case .dismissed: return ("Dismissed", Theme.textFaint, "xmark")
     case .launching: return ("Starting", Theme.amber, "")
-    case .queued:
-      let waits = blockers.compactMap { numbers[$0.key] }.map { "#\($0)" }
-      return (waits.isEmpty ? "Queued" : "Waits for \(waits.joined(separator: ", "))", Theme.amber, "hourglass")
     case .started:
       guard thread != nil else { return ("Session deleted", Theme.textFaint, "trash") }
       if canResend { return ("Not sent", Theme.amber, "exclamationmark.circle") }
@@ -291,7 +307,7 @@ struct RambleTaskCard: View {
       case .working, .starting: return ("Running", Theme.accent, "circle.fill")
       case .needsInput: return ("Needs input", Theme.amber, "exclamationmark.circle.fill")
       case .error: return ("Error", Theme.red, "exclamationmark.triangle.fill")
-      default: return task.completed ? ("Done", Theme.green, "checkmark.circle.fill") : ("Idle", Theme.textMuted, "circle")
+      default: return ("Idle", Theme.textMuted, "circle")
       }
     }
   }
@@ -374,20 +390,6 @@ struct RambleTaskCard: View {
     }
   }
 
-  private var dependencyRow: some View {
-    HStack(spacing: 4) {
-      Image(systemName: "arrow.turn.down.right").font(.system(size: 9))
-      Text("After " + task.dependsOn.compactMap { k in numbers[k].map { "#\($0)" } }.joined(separator: ", "))
-      if let branch = thread?.branch ?? (task.status == .started ? task.branch : nil) {
-        Text("·")
-        Text(branch).font(Theme.mono(10)).lineLimit(1)
-      }
-    }
-    .font(Theme.ui(10.5))
-    .foregroundStyle(Theme.textMuted)
-    .help(task.dependsOn.compactMap { ramble.task($0)?.title }.joined(separator: "\n"))
-  }
-
   // MARK: Actions
 
   @ViewBuilder private var footer: some View {
@@ -400,22 +402,10 @@ struct RambleTaskCard: View {
         Spacer()
         Button("Edit", action: edit)
           .disabled(plannerBusy)
-        Button {
-          model.approveTask(task.key, in: ramble.id)
-        } label: {
-          Text(approveLabel)
-        }
-        .buttonStyle(.borderedProminent)
-        .help(approveHelp)
-      case .queued:
-        Button("Unqueue") { model.unqueueTask(task.key, in: ramble.id) }
-          .buttonStyle(.borderless)
-          .disabled(plannerBusy)  // the planner's pending reply omits locked tasks
-        Spacer()
-        if !blockers.isEmpty {
-          Button("Start Now") { model.startTaskNow(task.key, in: ramble.id) }
-            .help("Start without waiting; it branches from the project instead of unfinished dependencies")
-        }
+        Button("Approve") { model.approveTask(task.key, in: ramble.id) }
+          .buttonStyle(.borderedProminent)
+          .disabled(plannerBusy)
+          .help(plannerBusy ? "Wait for the planner's revision; it may change this task" : "Start this session now, in a new worktree")
       case .launching:
         Spacer()
       case .started:
@@ -426,10 +416,6 @@ struct RambleTaskCard: View {
             .lineLimit(1)
         }
         Spacer()
-        if !task.completed && RambleScheduler.hasDependents(task, in: ramble) {
-          Button("Mark Done") { model.markTaskDone(task.key, in: ramble.id) }
-            .help("Let the tasks that depend on this one start now")
-        }
         if canResend {
           Button("Resend") { model.resendTaskPrompt(task.key, in: ramble.id) }
             .help("Its first prompt never went out (the app quit or the agent failed to start)")
@@ -455,19 +441,6 @@ struct RambleTaskCard: View {
     return s?.isBusy != true && s?.queued.isEmpty != false
   }
 
-  /// Approving also approves unapproved dependencies; say so.
-  private var approveLabel: String {
-    let extra = RambleScheduler.approvalSet(for: task.key, in: ramble).count - 1
-    return extra > 0 ? "Approve +\(extra)" : "Approve"
-  }
-
-  private var approveHelp: String {
-    let others = RambleScheduler.approvalSet(for: task.key, in: ramble).filter { $0 != task.key }
-    guard !others.isEmpty else { return "Start this session in a new worktree" }
-    let list = others.compactMap { k in numbers[k].map { "#\($0)" } }.joined(separator: ", ")
-    return "Also approves \(list), which this depends on. This one starts after they finish."
-  }
-
   private func primaryOpen() {
     if let t = thread {
       model.selection = t.id
@@ -481,7 +454,7 @@ struct RambleTaskCard: View {
       Button("Edit…", action: edit)
       Button("Dismiss") { model.dismissTask(task.key, in: ramble.id) }
     }
-    if task.status == .proposed {
+    if editable {
       Button("Approve") { model.approveTask(task.key, in: ramble.id) }
     }
     if let t = thread { Button("Open Session") { model.selection = t.id } }

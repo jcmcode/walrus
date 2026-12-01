@@ -2,9 +2,9 @@ import Foundation
 import WalrusCore
 
 /// Rambles: the user rambles, a hidden read-only planner session turns it into proposed
-/// agent tasks, and approved tasks start as ordinary threads in their own worktrees
-/// (dependents wait for their dependencies, then branch from them). Once every task has
-/// started, the ramble deletes itself; its sessions keep its title as a label.
+/// agent tasks, and each approved task starts right away as an ordinary thread in its own
+/// worktree. Tasks never wait on each other (ordered work is one task with steps). Once
+/// every task has started, the ramble deletes itself; its sessions keep its title as a label.
 extension AppModel {
   // MARK: - Queries
 
@@ -223,11 +223,8 @@ extension AppModel {
     if info.isRamblePlanner == true {
       applyPlannerReply(id, stopReason: stopReason)
     } else if let key = info.rambleTaskKey {
-      let done = RambleScheduler.countsAsCompletion(stopReason: stopReason)
-      updateTask(key, in: id) {
-        $0.dispatched = true  // a turn ended, so the prompt went out
-        if done { $0.completed = true }
-      }
+      // A turn that ended normally means the prompt went out; a cancel may have beaten it.
+      if stopReason != "cancelled" { updateTask(key, in: id) { $0.dispatched = true } }
       reconcileRamble(id)
     }
   }
@@ -254,7 +251,7 @@ extension AppModel {
     if let pid = d.plannerThreadID, let title = ramble(id)?.title {
       existingSession(pid)?.updateThread { $0.title = "Planner: \(title)" }
     }
-    reconcileRamble(id)  // a revision can drop a queued task's last blocker
+    reconcileRamble(id)  // a revision that drops the last proposal finishes the ramble
   }
 
   /// A ramble is a means to an end: once every task it kept has started (and the planner
@@ -278,64 +275,26 @@ extension AppModel {
 
   // MARK: - Tasks
 
-  /// Approve a task (and the proposed tasks it depends on), then start whatever is ready.
+  /// Start a proposed task now, in its own worktree.
   func approveTask(_ key: String, in id: UUID) {
-    guard let d = ramble(id) else { return }
-    let keys = Set(RambleScheduler.approvalSet(for: key, in: d))
-    updateRamble(id) { d in
-      for i in d.tasks.indices where keys.contains(d.tasks[i].key) {
-        d.tasks[i].status = .queued
-        d.tasks[i].launchError = nil
-      }
-    }
-    reconcileRamble(id)
+    launchRambleTask(key, in: id)
   }
 
   func approveAll(in id: UUID) {
-    updateRamble(id) { d in
-      for i in d.tasks.indices where d.tasks[i].status == .proposed {
-        d.tasks[i].status = .queued
-        d.tasks[i].launchError = nil
-      }
-    }
-    reconcileRamble(id)
+    for t in ramble(id)?.tasks ?? [] where t.status == .proposed { launchRambleTask(t.key, in: id) }
   }
 
   func dismissTask(_ key: String, in id: UUID) {
-    updateTask(key, in: id) { if $0.status == .proposed || $0.status == .queued { $0.status = .dismissed } }
-    reconcileRamble(id)  // a dismissed dependency no longer blocks; the last proposal may be gone
+    updateTask(key, in: id) { if $0.status == .proposed { $0.status = .dismissed } }
+    reconcileRamble(id)  // dismissing the last proposal can finish the ramble
   }
 
   func restoreTask(_ key: String, in id: UUID) {
     updateTask(key, in: id) { if $0.status == .dismissed { $0.status = .proposed } }
   }
 
-  /// Back from queued to proposed (only before it launches).
-  func unqueueTask(_ key: String, in id: UUID) {
-    updateTask(key, in: id) { if $0.status == .queued { $0.status = .proposed } }
-  }
-
-  /// Start a queued task now, ignoring unfinished dependencies.
-  func startTaskNow(_ key: String, in id: UUID) {
-    updateTask(key, in: id) { if $0.status == .proposed { $0.status = .queued } }
-    launchRambleTask(key, in: id)
-  }
-
-  /// Let dependents of a running task start without waiting for its turn to end.
-  func markTaskDone(_ key: String, in id: UUID) {
-    updateTask(key, in: id) { $0.completed = true }
-    reconcileRamble(id)
-  }
-
-  func scheduleRamble(_ id: UUID) {
-    guard let d = ramble(id) else { return }
-    for t in RambleScheduler.ready(in: d) { launchRambleTask(t.key, in: id) }
-  }
-
-  /// Create the task's worktree (from its first dependency's branch, else the project HEAD)
-  /// and start it as a normal thread in the agent's auto mode.
   private func launchRambleTask(_ key: String, in id: UUID) {
-    guard let d = ramble(id), let task = d.task(key), task.status == .queued,
+    guard let d = ramble(id), let task = d.task(key), task.status == .proposed,
       let project = projects.first(where: { $0.id == d.projectID })
     else { return }
     // Never swap in another provider: a disabled agent sends the card back for reassignment.
@@ -346,8 +305,7 @@ extension AppModel {
       }
       return
     }
-    let byID = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-    let plan = RambleScheduler.launchPlan(for: task, in: d, projectPath: project.path, threads: byID)
+    let plan = RambleScheduler.launchPlan(for: task)
     updateTask(key, in: id) {
       $0.status = .launching
       $0.launchError = nil
@@ -358,10 +316,14 @@ extension AppModel {
     let root = config.worktreeRoot
     Task {
       let made = await Task.detached {
-        Git.addOrReuseWorktree(from: plan.baseCWD, newBranch: plan.branch, root: root, base: plan.baseRef)
+        Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root)
       }.value
-      let created = made.map(\.worktree)
+      var created = made.map(\.worktree)
       let reused = (try? made.get().reused) ?? false
+      // Only reuse a checkout nobody runs in: two cards given the same branch must not share one.
+      if reused, case .success(let wt) = created, threads.contains(where: { $0.cwd == wt.path }) {
+        created = .failure(GitError("Branch “\(plan.branch)” is already used by another session. Pick another branch."))
+      }
       // The ramble may have been deleted, or the task dismissed, while git ran.
       guard self.ramble(id)?.task(key)?.status == .launching else {
         if case .success(let wt) = created, !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
@@ -392,7 +354,6 @@ extension AppModel {
           $0.status = .started
           $0.threadID = t.id
           $0.branch = wt.branch
-          $0.sentPrompt = plan.prompt
         }
         persist()
         session(for: t, cachedItems: []).send(plan.prompt)
@@ -406,10 +367,9 @@ extension AppModel {
     }
   }
 
-  /// Launch whatever became ready, note sessions that took their first prompt, then delete
-  /// the ramble if it's done. Run after every board transition and on each activity tick.
+  /// Note sessions that took their first prompt, then delete the ramble if it's done.
+  /// Run after board transitions and on each activity tick.
   func reconcileRamble(_ id: UUID) {
-    scheduleRamble(id)
     if let d = ramble(id) {
       let sent = d.tasks.filter { t in
         guard t.status == .started, !t.dispatched, let tid = t.threadID else { return false }
@@ -435,7 +395,7 @@ extension AppModel {
     else { return }
     let s = session(for: info)
     guard !s.isBusy, s.queued.isEmpty else { return }
-    s.send(t.sentPrompt ?? t.prompt)
+    s.send(RambleScheduler.launchPlan(for: t).prompt)
   }
 
   func reconcileRambles() {

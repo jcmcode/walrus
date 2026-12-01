@@ -310,7 +310,7 @@ func printPlan(_ items: [ChatItem]) {
   }
   print("\n=== plan: \(plan.title ?? "-")\n\(plan.summary ?? "")")
   for t in plan.tasks {
-    print("\n[\(t.key)] \(t.title)  agent=\(t.agent) model=\(t.model ?? "-") effort=\(t.effort ?? "-") after=\(t.dependsOn) phase=\(t.phase ?? "-")")
+    print("\n[\(t.key)] \(t.title)  agent=\(t.agent) model=\(t.model ?? "-") effort=\(t.effort ?? "-") phase=\(t.phase ?? "-")")
     print("  why: \(t.rationale ?? "-")")
     print(t.prompt.split(separator: "\n").map { "  | " + $0 }.joined(separator: "\n"))
   }
