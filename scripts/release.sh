@@ -129,7 +129,8 @@ Or download **Walrus.dmg** below and drag Walrus to Applications. The first time
 may say it can't verify the developer: open **System Settings › Privacy & Security** and click
 **Open Anyway** (once). After that, Walrus updates itself (Walrus › Check for Updates…).
 
-Apple silicon, macOS 14+. Needs tmux and the agent CLIs you use."
+Apple silicon, macOS 14+. The one-line installer checks your system and installs any missing
+prerequisites (Homebrew, git, tmux, Node.js 22+, gh); bring the agent CLIs you use."
 gh release create "$TAG" "$OUT/$DMG" "$OUT/$ZIP" "$OUT/appcast.xml" -R "$REPO" \
   --title "$TITLE" --notes "$BODY"
 echo "published $TAG"
