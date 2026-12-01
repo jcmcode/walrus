@@ -544,7 +544,7 @@ struct ComposerView: View {
       return "exclamationmark.shield"
     }
     if k.contains("accept") || k.contains("edit") { return "pencil.line" }
-    if k.contains("auto") { return "wand.and.stars" }
+    if k.contains("auto") || k == "agent" { return "wand.and.stars" }  // Codex calls its auto mode "agent"
     if k.contains("dont") || k.contains("deny") { return "hand.raised" }
     if k.contains("default") || k.contains("ask") || k.contains("manual") || k.contains("read") {
       return "hand.point.up.left"

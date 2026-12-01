@@ -43,15 +43,18 @@ private func formatAgentSummary(_ meta: JSON?) -> String {
 }
 
 private func spawnModeDescription(_ meta: JSON?) -> String {
-  let description = "Optional permission/execution mode. Use an ID or name offered by the target agent, ignoring case and punctuation. An unavailable mode stops the task and the error lists the offered IDs. Omit to use the preferred auto or accept-edits mode when available, otherwise the agent's own default."
+  let description = "Optional permission mode, one of two: 'auto' (default; the agent's own auto mode, e.g. Claude/agy auto, Codex Approve for me) or 'full-access' (no permission prompts at all, e.g. Claude bypassPermissions, Codex Full access; not every agent has one). There is no read-only mode: for a review, say \"don't edit files\" in the prompt."
+  // bridgeMeta lists each agent's subagent modes: its auto mode (the default) and full access.
   let agents = (meta?["enabledAgents"]?.array ?? []).compactMap { agent -> String? in
     guard let id = agent["id"]?.string else { return nil }
     let modes = agent["modes"]?.array?.compactMap(\.string) ?? []
-    guard !modes.isEmpty else { return "\(id): not yet known" }
-    let defaultMode = agent["defaultMode"]?.string ?? "agent default"
-    return "\(id): \(modes.joined(separator: ", ")) (default: \(defaultMode))"
+    guard !modes.isEmpty else { return nil }  // not connected yet
+    let auto = agent["defaultMode"]?.string
+    let full = modes.first { $0 != auto }
+    return "\(id): " + (auto.map { "auto = \($0)" } ?? "no auto") + ", "
+      + (full.map { "full-access = \($0)" } ?? "no full-access")
   }
-  return agents.isEmpty ? description : description + " Known modes — " + agents.joined(separator: "; ") + "."
+  return agents.isEmpty ? description : description + " Known: " + agents.joined(separator: "; ") + "."
 }
 
 private func buildTools(_ meta: JSON?) -> [JSON] {
@@ -103,6 +106,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
           ],
           "mode": [
             "type": "string",
+            "enum": ["auto", "full-access"],
             "description": .string(spawnModeDescription(meta)),
           ],
           "workspace": [
@@ -213,7 +217,8 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
           ],
           "mode": [
             "type": "string",
-            "description": "New permission/execution mode ID (agent-specific).",
+            "enum": ["auto", "full-access"],
+            "description": "New permission mode: 'auto' (the agent's own auto mode) or 'full-access' (no permission prompts; not every agent has one).",
           ],
         ],
       ],

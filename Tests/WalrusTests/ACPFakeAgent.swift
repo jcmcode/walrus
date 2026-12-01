@@ -7,7 +7,8 @@ import WalrusCore
 /// close one side of the transport while the process stays alive, "perm2"
 /// asks two permissions (ids "a" and 7) and echoes the answers, "count" reports
 /// how many prompts it has received, "opts" reports "model=<m> effort=<e>";
-/// anything else replies "pong mode=<mode>". set_mode "bad" fails, "slow" answers
+/// anything else replies "pong mode=<mode>". set_mode "bad" fails (and
+/// "full-access" with --refuse-full), "slow" answers
 /// after 0.5s. Config options: `model` ("small" / "big", named "Small Model" /
 /// "Big Model") and `reasoning_effort` (thought_level: low, high, plus "max" on big).
 let fakeAgentScript = #"""
@@ -16,7 +17,7 @@ pidfile = sys.argv[1]
 if "--ignore-term" in sys.argv: signal.signal(signal.SIGTERM, signal.SIG_IGN)
 open(pidfile, "w").write(str(os.getpid()))
 mode = "manual" if "--manual" in sys.argv else "auto"
-offered_modes = ["manual", "safe"] if mode == "manual" else ["auto", "safe", "bad", "slow"]
+offered_modes = ["manual", "safe"] if mode == "manual" else ["auto", "safe", "bad", "slow", "full-access"]
 if "--refuse-auto" in sys.argv: offered_modes.append("auto")
 prompts = 0; model = "small"; effort = "low"
 def config():
@@ -51,7 +52,8 @@ while True:
         else: effort = p["value"]
         reply(m["id"], {"configOptions": config()})
     elif meth == "session/set_mode":
-        if p["modeId"] == "bad" or (p["modeId"] == "auto" and "--refuse-auto" in sys.argv):
+        if p["modeId"] == "bad" or (p["modeId"] == "auto" and "--refuse-auto" in sys.argv) \
+                or (p["modeId"] == "full-access" and "--refuse-full" in sys.argv):
             send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "mode refused"}})
         else:
             if p["modeId"] == "slow": time.sleep(0.5)
@@ -246,15 +248,31 @@ func acpRobustnessTests(_ t: T) throws {
 
     // A requested mode named by intent/case resolves to the agent's id and runs.
     do {
-      let (s, _) = rig.session(mode: "SAFE", subagent: true)
+      let (s, _) = rig.session(mode: "Full Access", subagent: true)
       var ends = 0
       s.onTurnEnd = { _, _ in ends += 1 }
       s.send("hi")
       t.expect(rig.wait { ends == 1 }, "fuzzy mode match runs the task")
-      t.eq(lastText(s), "pong mode=safe")
-      t.eq(s.thread.mode, "safe")
+      t.eq(lastText(s), "pong mode=full-access")
+      t.eq(s.thread.mode, "full-access")
+      t.eq(s.modes.map(\.id), ["auto", "full-access"])  // subagents: auto or full access only
       s.shutdown()
     }
+
+    // A subagent's saved mode that subagents no longer get (an old manual / plan
+    // pick) falls back to auto instead of stalling.
+    do {
+      let (s, _) = rig.session(mode: "safe", subagent: true)
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.send("hi")
+      t.expect(rig.wait { ends == 1 }, "legacy subagent mode runs in auto")
+      t.eq(lastText(s), "pong mode=auto")
+      t.eq(s.thread.mode, nil)  // cleared; the agent was already in auto
+      t.eq(s.currentMode, "auto")
+      s.shutdown()
+    }
+
 
     // A subagent asked for a mode the agent lacks fails fast and settles,
     // instead of holding its task for a human who isn't there.
@@ -272,9 +290,9 @@ func acpRobustnessTests(_ t: T) throws {
       t.eq(errors, 1)
       t.expect(!s.isBusy)
       t.expect(s.modeRestoreFailed)  // send_to_agent rejects follow-ups on this
-      t.expect(s.lastError?.contains("offers: auto, safe, bad, slow") == true, s.lastError ?? "nil")
+      t.expect(s.lastError?.contains("offers: auto, full-access") == true, s.lastError ?? "nil")
       // Picking a valid mode recovers it and clears the error.
-      s.setMode("safe")
+      s.setMode("full-access")
       t.expect(rig.wait { !s.modeRestoreFailed && s.status == .idle }, "recovers after a valid mode")
       t.eq(s.lastError, nil)
       s.shutdown()

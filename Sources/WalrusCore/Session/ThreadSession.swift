@@ -155,7 +155,8 @@ public class ThreadSession {
   @ObservationIgnored public var autoApprovePermissions = false
   /// Auto-approve permission prompts for Walrus's own MCP bridge tools (`mcp_walrus_*`, etc.).
   @ObservationIgnored public var autoApproveWalrusTools = true
-  /// Prefer the agent's reviewed auto or accept-edits mode when no explicit mode is saved.
+  /// Prefer the agent's own auto mode when no explicit mode is saved (every session but
+  /// the ramble planner).
   @ObservationIgnored public var preferAutoMode = false
   /// Prefer a plan / read-only mode when no explicit mode is saved (brain-dump planners).
   @ObservationIgnored public var preferReadOnlyMode = false
@@ -203,7 +204,8 @@ public class ThreadSession {
 
   /// Both the bundled host and direct sessions must enforce the same planner and subagent policy.
   public func configurePermissions(config: WalrusConfig, projectPath: String?) {
-    preferAutoMode = thread.isSubagent || thread.rambleTaskKey != nil
+    // Every session starts in the agent's own auto mode unless the user picked another.
+    preferAutoMode = thread.isRamblePlanner != true
     autoApprovePermissions = thread.isSubagent && config.subagentAutoApprove && !hasRestrictiveMode
     preferReadOnlyMode = thread.isRamblePlanner == true
     autoApproveWalrusTools = !preferReadOnlyMode
@@ -880,10 +882,14 @@ public class ThreadSession {
       if thread.mode != ro { updateThread { $0.mode = ro } }
       return
     }
-    let preferredID =
-      preferReadOnlyMode
-      ? Self.preferredReadOnlyModeID(in: modes)
-      : (preferAutoMode ? Self.preferredAutoModeID(in: modes) : nil)
+    // A subagent's saved mode that subagents no longer get (an old read-only,
+    // manual or plan pick) falls back to auto instead of holding its task.
+    if let m = thread.mode, Self.matchMode(m, in: modes) == nil,
+      Self.matchChoice(m, in: options.modes) != nil
+    {
+      updateThread { $0.mode = nil }
+    }
+    let preferredID = preferAutoMode ? Self.preferredAutoModeID(in: modes) : nil
     if thread.mode == nil, let autoID = preferredID, autoID != options.currentMode {
       do {
         try await a.setMode(sid, autoID)
@@ -1207,7 +1213,9 @@ public class ThreadSession {
 
   private func publishOptions(onConnect: Bool = false) {
     var changed = false
-    if modes != options.modes { modes = options.modes; changed = true }
+    let all = Self.presentedModes(options.modes)
+    let offered = preferReadOnlyMode ? all : Self.offeredModes(all, subagent: thread.isSubagent)
+    if modes != offered { modes = offered; changed = true }
     if let m = options.currentMode, currentMode != m { currentMode = m }
     if models != options.models { models = options.models; changed = true }
     if let m = options.currentModel, currentModel != m { currentModel = m }
@@ -1317,12 +1325,23 @@ public class ThreadSession {
   /// synonyms: e.g. one agent's "plan" doesn't enforce another's "read-only".
   /// A match that would change `isRestrictiveMode` (which drives auto-approval)
   /// is refused.
-  public static func matchMode(_ requested: String, in modes: [SessionChoice]) -> String? {
-    guard let id = matchChoice(requested, in: modes),
-      isRestrictiveMode(id) == isRestrictiveMode(requested)
-    else { return nil }
-    return id
+  /// The generic names `auto` and `full-access` (and their usual synonyms) resolve
+  /// to the agent's own auto / full-access mode, so callers needn't know that Codex
+  /// calls them `agent` and `agent-full-access`.
+  nonisolated public static func matchMode(_ requested: String, in modes: [SessionChoice]) -> String? {
+    if let id = matchChoice(requested, in: modes) {
+      return isRestrictiveMode(id) == isRestrictiveMode(requested) ? id : nil
+    }
+    let want = requested.lowercased().filter { $0.isLetter || $0.isNumber }
+    if autoModeAliases.contains(want) { return preferredAutoModeID(in: modes) }
+    if fullAccessModeAliases.contains(want) { return fullAccessModeID(in: modes) }
+    return nil
   }
+
+  nonisolated static let autoModeAliases: Set<String> = ["auto", "automode", "autoreview", "approveforme"]
+  nonisolated static let fullAccessModeAliases: Set<String> = [
+    "fullaccess", "bypass", "bypasspermissions", "yolo", "dangerouslyskippermissions", "nopermissions",
+  ]
 
   /// Resolve a requested value (model, effort level, …) to one `choices` offers:
   /// exact id first, then id or name ignoring case and punctuation.
@@ -1373,13 +1392,14 @@ public class ThreadSession {
   }
 
   /// Modes that shouldn't run with subagent permission auto-approval.
-  public static func isRestrictiveMode(_ mode: String?) -> Bool {
+  nonisolated public static func isRestrictiveMode(_ mode: String?) -> Bool {
     guard let m = mode?.lowercased() else { return false }
     return m.contains("read") || m == "plan" || m == "default" || m.contains("manual")
   }
 
-  /// Prefer modes that review commands. Returning nil preserves the agent's own default.
-  public static func preferredAutoModeID(in modes: [SessionChoice]) -> String? {
+  /// The agent's own auto mode: Claude and agy `auto`, Codex `agent` ("Approve for me").
+  /// Falls back to accept-edits for other ACP agents; nil keeps the agent's default.
+  nonisolated public static func preferredAutoModeID(in modes: [SessionChoice]) -> String? {
     func labels(_ mode: SessionChoice) -> [String] {
       [mode.id, mode.name].map { $0.lowercased().filter { $0.isLetter || $0.isNumber } }
     }
@@ -1391,6 +1411,49 @@ public class ThreadSession {
       ?? eligible.first { $0.id.lowercased() == "agent" }?.id
       ?? eligible.first { labels($0).contains { $0.contains("auto") } }?.id
       ?? eligible.first { labels($0).contains { $0.contains("acceptedits") } }?.id
+  }
+
+  /// The mode that skips permission prompts entirely (Claude `bypassPermissions`,
+  /// Codex `agent-full-access`). Nil when the agent has none (agy).
+  nonisolated public static func fullAccessModeID(in modes: [SessionChoice]) -> String? {
+    modes.first { mode in
+      [mode.id, mode.name].contains { label in
+        let l = label.lowercased().filter { $0.isLetter || $0.isNumber }
+        return l.contains("bypass") || l.contains("fullaccess") || l.contains("yolo") || l.contains("dangerous")
+      }
+    }?.id
+  }
+
+  /// codex-acp names its permission presets differently from Codex's own
+  /// `/permissions` menu ("Auto review" is the CLI's "Approve for me"). Show the
+  /// CLI's names and order so the picker matches what Codex users know; ids are
+  /// unchanged, so saved modes and set_mode still work.
+  nonisolated static let codexModeLabels: [(id: String, name: String)] = [
+    ("workspace-write", "Ask for approval"), ("agent", "Approve for me"),
+    ("agent-full-access", "Full Access"), ("read-only", "Read Only"),
+  ]
+
+  nonisolated public static func presentedModes(_ modes: [SessionChoice]) -> [SessionChoice] {
+    let ids = Set(modes.map(\.id))
+    guard ["workspace-write", "agent", "agent-full-access"].allSatisfy(ids.contains) else { return modes }
+    let order = codexModeLabels.map(\.id)
+    let relabeled = modes.map { mode -> SessionChoice in
+      guard let label = codexModeLabels.first(where: { $0.id == mode.id }) else { return mode }
+      return SessionChoice(id: mode.id, name: label.name, detail: mode.detail)
+    }
+    return relabeled.sorted {
+      (order.firstIndex(of: $0.id) ?? order.count) < (order.firstIndex(of: $1.id) ?? order.count)
+    }
+  }
+
+  /// Modes Walrus offers for a session, in the agent's order. A user-driven
+  /// session gets everything the agent has. Subagents run unattended, so they get
+  /// only the agent's auto mode (the one with the background reviewer) and its
+  /// full-access mode; an orchestrator that wants a read-only pass says so in the prompt.
+  nonisolated public static func offeredModes(_ modes: [SessionChoice], subagent: Bool) -> [SessionChoice] {
+    guard subagent else { return modes }
+    let keep = Set([preferredAutoModeID(in: modes), fullAccessModeID(in: modes)].compactMap { $0 })
+    return modes.filter { keep.contains($0.id) }
   }
 
   /// Known plan / read-only modes, matched exactly by id or name (ignoring case and

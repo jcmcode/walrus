@@ -1122,15 +1122,21 @@ public final class SubagentCoordinator {
   }
 
   /// A null default lets callers distinguish an agent-selected default from an offered mode ID.
+  /// Subagents only run in the agent's auto mode or its full-access mode.
+  private func subagentModes(for agent: String) -> [SessionChoice] {
+    ThreadSession.offeredModes(catalog[agent]?.modes ?? [], subagent: true)
+  }
+
   private func spawnModes(for agent: String) -> (ids: JSON, defaultMode: JSON) {
-    let modes = catalog[agent]?.modes ?? []
+    let modes = subagentModes(for: agent)
     let preferred = ThreadSession.preferredAutoModeID(in: modes)
     return (.array(modes.map { .string($0.id) }), preferred.map(JSON.string) ?? .null)
   }
 
   private func resolveCatalogMode(_ requested: String?, agent: String) throws -> String? {
-    guard let requested, verifiedAgents.contains(agent), let modes = catalog[agent]?.modes,
-      !modes.isEmpty else { return requested }
+    guard let requested, verifiedAgents.contains(agent) else { return requested }
+    let modes = subagentModes(for: agent)
+    guard !modes.isEmpty else { return requested }
     guard let id = ThreadSession.matchMode(requested, in: modes) else {
       throw CoordinatorError(ThreadSession.unavailable("mode", requested, offered: modes))
     }

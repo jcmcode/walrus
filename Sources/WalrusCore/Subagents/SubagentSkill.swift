@@ -57,10 +57,10 @@ public enum SubagentSkill {
        Give each subagent explicit file paths, concrete goals, and whether it should edit files or
        only report findings. The user can click any subagent in Walrus's strip above the chatbar to
        watch it live or message it directly.
-    5. **Mode overrides:**
-       Check `spawn_agent` or `list_agents` for the target's advertised modes and default.
-       Omit `mode` to prefer reviewed auto, then accept-edits, then the agent's own default.
-       For a specific permission policy, pass a mode the target offers.
+    5. **Modes:**
+       Subagents run in one of two modes: `auto` (the default: the agent's own auto mode) or
+       `full-access` (no permission prompts; not every agent has one). There is no read-only
+       mode: for reviews, tell the subagent not to edit files in its prompt.
     6. **Match model and effort to the task:**
        Subagents use their agent's default model and effort unless you pass `model` / `effort`.
        Use a smaller model or lower effort for quick lookups and mechanical edits, and a stronger

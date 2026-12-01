@@ -20,8 +20,11 @@ enum ComposerSnapshots {
     case "codex":
       s.models = [ch("gpt-5.5", "GPT-5.5")]
       s.currentModel = "gpt-5.5"
-      s.modes = [ch("read-only", "Read Only"), ch("auto", "Auto"), ch("full-access", "Full Access")]
-      s.currentMode = "auto"
+      s.modes = [
+        ch("workspace-write", "Ask for approval"), ch("agent", "Approve for me"),
+        ch("agent-full-access", "Full Access"), ch("read-only", "Read Only"),
+      ]
+      s.currentMode = "agent"
       s.settings = [
         SessionSetting(
           id: "reasoning_effort", name: "Reasoning Effort", current: "medium",
