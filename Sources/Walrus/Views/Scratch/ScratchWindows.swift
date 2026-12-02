@@ -48,6 +48,8 @@ final class ScratchStore {
   private let writeQueue = DispatchQueue(label: "walrus.scratch-store", qos: .utility)
 
   private init() {
+    // Snapshot sidebars can show global entries, including titles of personal notes.
+    guard Snapshots.requested == nil else { return }
     if let data = try? Data(contentsOf: Self.url),
       let saved = try? JSONDecoder().decode([ScratchEntry].self, from: data)
     {

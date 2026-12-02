@@ -19,25 +19,37 @@ enum BrowserSnapshots {
 
     let m = AppModel(store: Store(
       stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    m.config.browserAutoOpen = true
+    m.config.browserEnabled = true
+    m.config.browserAllowExternal = false
+    defer { m.browsers.closeAll() }
     m.projects = [project]
     m.threads = [thread]
     m.selection = thread.id
     let session = m.session(for: thread)
-    session.items = DemoData.items
+    session.items = [
+      ChatItem(id: "request", kind: .user, text: "Add a coupon field to checkout and test it in the browser."),
+      ChatItem(id: "checking", kind: .assistant, text: "The field is in place. I’ll try a coupon and check the order total."),
+    ]
     session.status = .working
     session.models = [SessionChoice(id: "default", name: "Default model")]
     session.currentModel = "default"
 
     // Open the browser the way an agent does, through the app's own admission and docking:
     // a mistake in that wiring shows up here as a missing pane.
-    var opened: BrowserReply?
-    Task { opened = await m.browsers.perform(BrowserRequest(thread: thread, command: .navigate(url: "about:blank"), allowExternal: false)) }
-    let openBy = Date().addingTimeInterval(10)
-    while opened == nil && Date() < openBy { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-    guard opened?.isError == false, let page = m.browsers.page(thread: thread.id),
+    func perform(_ command: BrowserCommand, for owner: ThreadInfo) -> Bool {
+      var reply: BrowserReply?
+      Task { reply = await m.browsers.perform(BrowserRequest(thread: owner, command: command, allowExternal: false)) }
+      let deadline = Date().addingTimeInterval(10)
+      while reply == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+      if reply?.isError == false { return true }
+      print("snapshot browser: \(command.activity): \(reply?.text ?? "no reply")")
+      return false
+    }
+    guard perform(.navigate(url: "about:blank"), for: thread), let page = m.browsers.page(thread: thread.id),
       m.workspace.threadIDs.contains(page.id)
     else {
-      print("snapshot browser: the app didn't open and dock a browser: \(opened?.text ?? "no reply")")
+      print("snapshot browser: the app didn't open and dock a browser")
       return
     }
     // The page is rendered at each shot's pane size, as a live web view would reflow.
@@ -67,6 +79,24 @@ enum BrowserSnapshots {
       BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
     }
 
+    let apply = BrowserTarget(selector: "button", element: "Apply coupon button")
+    m.removeFromWorkspace(page.id)
+    guard perform(.click(target: apply, double: false), for: thread), case .click = page.actionHighlight,
+      !m.workspace.threadIDs.contains(page.id)
+    else {
+      print("snapshot browser: clicking in the hidden page should report its viewport point and keep the pane hidden")
+      return
+    }
+    m.showBrowser(page)
+    guard m.selection == page.id else {
+      print("snapshot browser: Show should dock and focus the hidden page")
+      return
+    }
+    renderer.shot("browser-pane-click", CGSize(width: 760, height: 560), settle: 0.05) {
+      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
+    }
+
+    page.stageForSnapshot(activity: "Clicking Apply coupon button", busy: true)
     page.userInControl = true
     page.navigationBlocked(URL(string: "https://payments.example.com/checkout")!)
     renderer.shot("browser-pane-takeover", CGSize(width: 760, height: 560), settle: 0.3) {
@@ -76,7 +106,46 @@ enum BrowserSnapshots {
     renderer.shot("browser-settings", CGSize(width: 660, height: 600), settle: 0.3) {
       BrowserSettings()
     }
-    m.browsers.closeAll()
+    page.userInControl = false
+    m.removeFromWorkspace(page.id)
+    guard perform(.type(target: BrowserTarget(selector: "#coupon"), text: "WELCOME10", clear: true, submit: false), for: thread),
+      case .element = page.actionHighlight, perform(.pressKey("Tab"), for: thread), case .element = page.actionHighlight,
+      !m.workspace.threadIDs.contains(page.id)
+    else {
+      print("snapshot browser: typing in the hidden page should highlight the field and keep the pane hidden")
+      return
+    }
+    page.stageForSnapshot(activity: "Checking the order total", busy: true)
+
+    m.config.browserAutoOpen = false
+    let child = ThreadInfo(projectID: project.id, agent: "codex", title: "Check keyboard navigation", cwd: project.path,
+                           parentThreadID: thread.id)
+    m.threads.append(child)
+    guard perform(.navigate(url: "about:blank"), for: child), let childPage = m.browsers.page(thread: child.id),
+      !m.workspace.threadIDs.contains(childPage.id)
+    else {
+      print("snapshot browser: the subagent's new page should start hidden")
+      return
+    }
+    let childSession = m.session(for: child)
+    childSession.items = [ChatItem(id: "keyboard", kind: .assistant, text: "I’ll check the tab order through checkout.")]
+    childSession.status = .working
+    childPage.stageForSnapshot(activity: "Pressing Tab", busy: true)
+    m.placeThread(child.id, beside: thread.id, edge: .trailing)
+    m.selection = thread.id
+    if let root = m.workspace.root {
+      renderer.shot("browser-hidden-busy", CGSize(width: 1480, height: 650)) {
+        VStack(spacing: 0) {
+          TopBar(git: ChromeGitMonitor(), sidebarVisible: .constant(true), sidebarWidth: Theme.sidebarDefaultWidth)
+          Hairline()
+          HStack(spacing: 0) {
+            SidebarView(allProjectsOverride: false).frame(width: Theme.sidebarDefaultWidth)
+            Hairline(vertical: true)
+            WorkspaceView(root: root)
+          }
+        }
+      }
+    }
   }
 
   /// Load `html` as if served by a local dev server into a `size` viewport, then capture what WebKit drew.

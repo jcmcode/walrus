@@ -74,8 +74,8 @@ public enum SubagentSkill {
   public static let browserMarkdown: String = """
     ## Walrus Browser (`browser_*` tools)
 
-    Your session has its own small WebKit browser, shown to the user in a Walrus pane next to
-    your thread. Use it to check that the web UI you are building actually works: start the dev
+    Your session has its own small WebKit browser. The user can click the globe on your thread
+    to watch you browse. To test the web UI you are building, start the dev
     server yourself (in the background), open it, click through the feature, and look at the result.
 
     - `browser_navigate` — Open a URL (`url`, e.g. `http://localhost:5173`), or `action: back | forward | reload`.
@@ -106,7 +106,7 @@ public enum SubagentSkill {
 
   public static let browserInstructions = """
     You also have a built-in Walrus browser (`browser_*` tools): a private WebKit page the user \
-    watches in a Walrus pane. Use it to test web UIs you build: open the local dev server with \
+    can watch in a Walrus pane. Use it to test web UIs you build: open the local dev server with \
     `browser_navigate`, read the page with `browser_snapshot` (prefer it to screenshots), act on \
     elements by their `ref` with `browser_click` / `browser_type` / `browser_press_key`, use \
     `browser_wait_for` after actions that load, check `browser_console` for errors, take a \

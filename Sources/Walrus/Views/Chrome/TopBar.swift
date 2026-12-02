@@ -219,6 +219,9 @@ struct ThreadTitleCluster: View {
         .frame(minWidth: 60, alignment: .leading)
         .layoutPriority(1)
         .help(thread.title)
+      if let page = model.browsers.page(thread: thread.id) {
+        ShowBrowserButton(page: page)
+      }
       agentBadge(showModel: showModel)
         .fixedSize()
         .layoutPriority(3)

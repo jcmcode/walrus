@@ -27,10 +27,12 @@ struct BrowserSettings: View {
         if let applyStatus {
           Text(applyStatus).font(.caption).foregroundStyle(.secondary)
         }
+        Toggle("Open the browser pane when an agent starts browsing", isOn: $model.config.browserAutoOpen)
+          .disabled(!model.config.browserEnabled)
       } header: {
         Text("Browser")
       } footer: {
-        Text("Each agent session (subagents included) can open its own WebKit page to test the web UI it builds. It appears as a pane next to the session, where you can watch it, take over, or close it. Ramble planners never get it.")
+        Text("Each agent session, including a subagent, can open its own page. Click the globe on the thread to watch or take over. Hiding the pane lets the agent keep browsing. Ramble planners never get a browser.")
           .font(.caption).foregroundStyle(.secondary)
       }
 

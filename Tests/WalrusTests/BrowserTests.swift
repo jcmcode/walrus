@@ -253,17 +253,6 @@ func browserReplyTests(_ t: T) throws {
   // Older hosts answer with text only; walrus-mcp still shows it.
   t.eq(BrowserReply.mcpContent(from: ["text": "legacy", "isError": false]), [["type": "text", "text": "legacy"]])
 
-  // Config: on by default, local-only by default, and the bridge runs for either family.
-  let legacy = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"subagentsEnabled": false}"#.utf8))
-  t.eq(legacy.browserEnabled, true)
-  t.eq(legacy.browserAllowExternal, false)
-  t.expect(legacy.bridgeEnabled)
-  var off = legacy
-  off.browserEnabled = false
-  t.expect(!off.bridgeEnabled)
-  let saved = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(off))
-  t.eq(saved.browserEnabled, false)
-
   // Agents learn about the browser from the MCP instructions and the packaged skill.
   let both = SubagentSkill.instructions(enabledAgentsSummary: "claude", subagents: true, browser: true)
   t.expect(both.contains("spawn_agent") && both.contains("browser_snapshot"))
@@ -272,6 +261,24 @@ func browserReplyTests(_ t: T) throws {
   t.expect(!SubagentSkill.instructions(enabledAgentsSummary: "claude").contains("browser_"))
   t.expect(SubagentSkill.skillMarkdown.contains("## Walrus Browser"))
   for name in BrowserTools.names { t.expect(SubagentSkill.skillMarkdown.contains(name), name) }
+}
+
+func browserConfigTests(_ t: T) throws {
+  t.expect(WalrusConfig().browserAutoOpen)
+  let legacy = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"subagentsEnabled": false}"#.utf8))
+  t.expect(legacy.browserEnabled && legacy.browserAutoOpen)
+  t.eq(legacy.browserAllowExternal, false)
+  t.expect(legacy.bridgeEnabled)
+
+  var hidden = legacy
+  hidden.browserAutoOpen = false
+  let saved = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(hidden))
+  t.eq(saved.browserAutoOpen, false)
+  t.expect(saved.browserEnabled && saved.bridgeEnabled)
+
+  hidden.browserEnabled = false
+  t.expect(!hidden.bridgeEnabled)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(hidden)).browserEnabled, false)
 }
 
 func browserRelayTests(_ t: T) throws {

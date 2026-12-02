@@ -39,6 +39,7 @@ struct BrowserPaneView: View {
         } else {
           WebViewHost(webView: page.webView)
         }
+        BrowserActionOverlay(highlight: page.actionHighlight)
         if page.url == nil && !page.isLoading && preview == nil && Self.snapshotPreviews[page.id] == nil {
           VStack(spacing: 6) {
             Image(systemName: "globe").font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
@@ -65,6 +66,37 @@ struct BrowserPaneView: View {
       BrowserStatusLine(page: page)
     }
     .background(Theme.bg)
+  }
+}
+
+private struct BrowserActionOverlay: View {
+  let highlight: BrowserActionHighlight?
+
+  var body: some View {
+    Color.clear.overlay(alignment: .topLeading) {
+      switch highlight {
+      case .click(let point):
+        Circle()
+          .fill(Theme.accent.opacity(0.22))
+          .overlay(Circle().strokeBorder(.white, lineWidth: 4))
+          .overlay(Circle().strokeBorder(Theme.accent, lineWidth: 2))
+          .frame(width: 28, height: 28)
+          .shadow(color: .black.opacity(0.35), radius: 2)
+          .position(point)
+      case .element(let rect):
+        RoundedRectangle(cornerRadius: 4)
+          .strokeBorder(Theme.accent, lineWidth: 2)
+          .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+          .frame(width: rect.width, height: rect.height)
+          .position(x: rect.midX, y: rect.midY)
+      case nil:
+        EmptyView()
+      }
+    }
+    .animation(highlight == nil ? .easeOut(duration: 0.35) : nil, value: highlight)
+    .clipped()
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
   }
 }
 
@@ -112,6 +144,7 @@ private struct BrowserBar: View {
           barButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                     help: zoomed ? "Restore split (⇧⌘↩)" : "Zoom pane (⇧⌘↩)") { model.toggleZoom(page.id) }
         }
+        barButton("eye.slash", help: "Hide the pane and keep the browser open") { model.removeFromWorkspace(page.id) }
         barButton("xmark", help: "Close the browser") { model.closeBrowser(page) }
       }
       .padding(.leading, 10).padding(.trailing, 5)

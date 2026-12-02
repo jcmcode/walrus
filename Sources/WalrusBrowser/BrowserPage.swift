@@ -18,6 +18,13 @@ public struct BrowserActivity: Equatable, Sendable {
   public var failed = false
 }
 
+/// Viewport coordinates from the action itself let the pane mark its target even if the
+/// event handler immediately changes the DOM.
+public enum BrowserActionHighlight: Equatable {
+  case click(CGPoint)
+  case element(CGRect)
+}
+
 /// One agent thread's browser: a WKWebView with a private, non-persistent profile. It runs
 /// whether or not a pane shows it (an offscreen web view loads, scripts and snapshots fine).
 @MainActor
@@ -36,6 +43,8 @@ public final class BrowserPage {
   /// The user is driving: agent actions are refused until they hand it back.
   public var userInControl = false
   public private(set) var activity: BrowserActivity?
+  public private(set) var actionHighlight: BrowserActionHighlight?
+  @ObservationIgnored private var highlightExpiry: Task<Void, Never>?
   /// An agent call is running on this page.
   public private(set) var busy = false
   /// The running call only reads the page. Taking over during anything else waits for it.
@@ -128,6 +137,7 @@ public final class BrowserPage {
   /// and with it its scripts and frames; cookies and storage stay, since the new view shares
   /// the same in-memory store. `restoring` reopens a URL that is still allowed.
   private func replaceWebView(restoring target: URL?) {
+    actionHighlight = nil
     for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The page was reset.")) }
     pendingCalls.removeAll()
     let old = webView
@@ -150,6 +160,8 @@ public final class BrowserPage {
   /// Stop everything; the page can't be used afterwards.
   func teardown() {
     closed = true
+    highlightExpiry?.cancel()
+    actionHighlight = nil
     for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The browser was closed.")) }
     pendingCalls.removeAll()
     observations.removeAll()
@@ -277,10 +289,8 @@ public final class BrowserPage {
         // observing call: it never runs while the user drives.
         let r = try await helper(
           "return window.__walrus.rect(target, true);", ["target": Self.argument(target)], mutating: true) as? [String: Any]
-        guard let r, let x = Self.number(r["x"]), let y = Self.number(r["y"]), let w = Self.number(r["width"]),
-          let h = Self.number(r["height"]), w > 0, h > 0
-        else { return .error("\(target.label) has no visible area to capture.") }
-        let visible = CGRect(x: x, y: y, width: w, height: h).intersection(CGRect(origin: .zero, size: webView.bounds.size))
+        guard let bounds = Self.viewportRect(r) else { return .error("\(target.label) has no visible area to capture.") }
+        let visible = bounds.intersection(CGRect(origin: .zero, size: webView.bounds.size))
         guard !visible.isNull, visible.width >= 1, visible.height >= 1 else {
           return .error("\(target.label) is outside the viewport.")
         }
@@ -294,21 +304,21 @@ public final class BrowserPage {
 
     case .click(let target, let double):
       let mark = consoleMark
-      let described = try await helper(
-        "return window.__walrus.click(target, double);", ["target": Self.argument(target), "double": double], mutating: true)
+      let described = try await action(
+        "return window.__walrus.click(target, double);", ["target": Self.argument(target), "double": double])
       await settle()
       return BrowserReply(
-        text: "\(double ? "Double-clicked" : "Clicked") \(described as? String ?? target.label).\n" + summary()
+        text: "\(double ? "Double-clicked" : "Clicked") \(described ?? target.label).\n" + summary()
           + navigationNote() + consoleHint(since: mark))
 
     case .type(let target, let text, let clear, let submit):
       let mark = consoleMark
-      let described = try await helper(
+      let described = try await action(
         "return window.__walrus.type(target, text, clear);",
-        ["target": target.map(Self.argument) ?? NSNull(), "text": text, "clear": clear], mutating: true)
-      var reply = "Typed into \(described as? String ?? "the field")."
+        ["target": target.map(Self.argument) ?? NSNull(), "text": text, "clear": clear])
+      var reply = "Typed into \(described ?? "the field")."
       if submit {
-        _ = try await helper("return window.__walrus.press(key);", ["key": "Enter"], mutating: true)
+        _ = try await action("return window.__walrus.press(key);", ["key": "Enter"])
         reply += " Pressed Enter."
       }
       await settle()
@@ -316,10 +326,10 @@ public final class BrowserPage {
 
     case .pressKey(let key):
       let mark = consoleMark
-      let focused = try await helper("return window.__walrus.press(key);", ["key": key], mutating: true)
+      let focused = try await action("return window.__walrus.press(key);", ["key": key])
       await settle()
       return BrowserReply(
-        text: "Pressed \(key). Focus: \(focused as? String ?? "the page").\n" + summary() + navigationNote()
+        text: "Pressed \(key). Focus: \(focused ?? "the page").\n" + summary() + navigationNote()
           + consoleHint(since: mark))
 
     case .waitFor(let wait):
@@ -463,6 +473,7 @@ public final class BrowserPage {
   }
 
   func committed(_ url: URL?) {
+    actionHighlight = nil
     notice = nil
     documentMark = consoleMark
     if let url { log("navigation", "Navigated to \(url.absoluteString)") }
@@ -657,6 +668,32 @@ public final class BrowserPage {
 
   private static func number(_ any: Any?) -> CGFloat? {
     (any as? NSNumber).map { CGFloat(truncating: $0) }
+  }
+
+  private static func viewportRect(_ rect: [String: Any]?) -> CGRect? {
+    guard let rect, let x = number(rect["x"]), let y = number(rect["y"]),
+      let width = number(rect["width"]), let height = number(rect["height"]), width > 0, height > 0
+    else { return nil }
+    return CGRect(x: x, y: y, width: width, height: height)
+  }
+
+  /// Keep feedback outside WebKit so it never enters the agent's snapshots or screenshots.
+  private func action(_ script: String, _ args: [String: Any]) async throws -> String? {
+    let result = try await helper(script, args, mutating: true) as? [String: Any]
+    highlightExpiry?.cancel()
+    if let point = result?["point"] as? [String: Any], let x = Self.number(point["x"]), let y = Self.number(point["y"]) {
+      actionHighlight = .click(CGPoint(x: x, y: y))
+    } else {
+      actionHighlight = Self.viewportRect(result?["rect"] as? [String: Any]).map(BrowserActionHighlight.element)
+    }
+    if actionHighlight != nil {
+      highlightExpiry = Task { [weak self] in
+        try? await Task.sleep(for: .milliseconds(650))
+        guard !Task.isCancelled else { return }
+        self?.actionHighlight = nil
+      }
+    }
+    return result?["description"] as? String
   }
 
   private static func normalized(_ s: String) -> String {
