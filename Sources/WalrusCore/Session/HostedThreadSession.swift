@@ -79,6 +79,8 @@ struct SessionDelivery: Codable {
   var changes: [SessionChange]
   var notices: [SessionNotice]
   var installRequested: Bool?
+  /// Only sent on attach. Protocol v1 hosts predating build identity omit it.
+  var hostBuild: String?
 }
 
 extension JSON {
@@ -98,7 +100,7 @@ extension JSON {
 /// The existing views bind to this ThreadSession just as they do to an in-process session.
 @MainActor
 final class HostedThreadSession: ThreadSession {
-  let client: SessionHostClient
+  private var client: SessionHostClient
   @Observable final class RemoteState {
     var queued: [String] = []
     var pid: Int32?
@@ -110,6 +112,20 @@ final class HostedThreadSession: ThreadSession {
   init(thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem], client: SessionHostClient) {
     self.client = client
     super.init(thread: thread, spec: spec, cachedItems: cached)
+  }
+
+  /// Views retain this mirror across a host swap. Restore previously live adapters and
+  /// leave preloaded transcripts and terminal handoffs dormant until opened again.
+  func reconnect(to host: SessionHostClient) {
+    client = host
+    guard isConnected || isBusy || !queued.isEmpty else { return }
+    // These belong to the retired process even if the first action on the new host fails.
+    isConnected = false
+    installingAdapter = false
+    remote.pid = nil
+    remote.queued = []
+    permission = nil
+    perform(spec.enabled && !handedOff && !thread.archived ? .connect : .shutdown)
   }
 
   private func perform(_ action: SessionAction) {

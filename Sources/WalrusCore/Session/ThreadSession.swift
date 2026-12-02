@@ -230,9 +230,15 @@ public class ThreadSession {
 
   public var isBusy: Bool { status == .working || status == .starting || status == .needsInput }
 
+  /// Mirrors can see turns, queued prompts and running subagents. Only the host can
+  /// also check pending ACP requests and the live adapter's ability to load history.
+  package var hasWorkForUpdate: Bool {
+    isBusy || !queued.isEmpty || subagents.contains { $0.info.isRunning }
+  }
+
   var canRestartForUpdate: Bool {
-    !isBusy && queued.isEmpty && modeChanges == 0 && pendingOptions == 0 && !turnActive
-      && (!isConnected || agent?.supportsLoad == true) && !subagents.contains { $0.info.isRunning }
+    modeChanges == 0 && pendingOptions == 0 && !turnActive
+      && (!isConnected || agent?.supportsLoad == true) && !hasWorkForUpdate
   }
 
   /// The picker can change optimistically while the agent still enforces its last confirmed mode.

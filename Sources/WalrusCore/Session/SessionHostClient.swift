@@ -22,13 +22,20 @@ public final class SessionHostClient {
   private let endpoint: SessionHostEndpoint
   private let rpc: SubagentBridgeClient
   private let manifest: URL
+  private let guiBuild: String?
+  private var startingProcess: Process?
   private var sequence: Int
   private var listening: Task<Void, Never>?
   private var browsing: Task<Void, Never>?
-  private var closed = false
+  public private(set) var closed = false
   private var lastConfig: WalrusConfig?
   private var projectPaths: [UUID: String] = [:]
   public private(set) var bridgePath = ""
+  package private(set) var hostBuild: String?
+  public var isStale: Bool {
+    guard let guiBuild, !guiBuild.isEmpty, guiBuild != "dev" else { return false }
+    return hostBuild != guiBuild
+  }
   public var sessionForDelivery: ((ThreadInfo) -> ThreadSession?)?
   public var onTurnEnd: ((ThreadInfo, String?, String?) -> Void)?
   public var onInstallRequested: (() -> Void)?
@@ -36,7 +43,9 @@ public final class SessionHostClient {
   /// Hosts the browser pages. The host forwards each `browser_*` call it has authenticated.
   public var browser: (any BrowserDriver)?
 
-  public init(helper: URL, store: Store, handoffs: URL, bridgePath: String? = nil) throws {
+  public init(helper: URL, store: Store, handoffs: URL, bridgePath: String? = nil,
+    guiBuild: String? = nil, recoverHandoff: Bool = true) throws {
+    self.guiBuild = guiBuild
     try FileManager.default.createDirectory(at: handoffs, withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
     // Different installed copies and development builds can legitimately be running together.
@@ -44,7 +53,7 @@ public final class SessionHostClient {
       .map { String(format: "%02x", $0) }.joined()
     manifest = handoffs.appendingPathComponent(key + ".json")
     var recovered: SessionHandoff?
-    if FileManager.default.fileExists(atPath: manifest.path) {
+    if recoverHandoff, FileManager.default.fileExists(atPath: manifest.path) {
       let saved = try JSONDecoder().decode(SessionHandoff.self, from: Data(contentsOf: manifest))
       let probe = Self.connection(saved.endpoint)
       do {
@@ -67,11 +76,18 @@ public final class SessionHostClient {
       child.standardInput = input
       child.standardOutput = FileHandle.nullDevice
       child.standardError = FileHandle.standardError
-      try child.run()
       let boot = SessionHostBootstrap(endpoint: endpoint, stateURL: store.stateURL, threadsDir: store.threadsDir,
-        bridgePath: bridgePath)
-      try input.fileHandleForWriting.write(contentsOf: JSONEncoder().encode(boot))
-      try input.fileHandleForWriting.close()
+        bridgePath: bridgePath, hostBuild: guiBuild)
+      let data = try JSONEncoder().encode(boot)
+      try child.run()
+      do {
+        try input.fileHandleForWriting.write(contentsOf: data)
+        try input.fileHandleForWriting.close()
+        startingProcess = child
+      } catch {
+        if child.isRunning { child.terminate() }
+        throw error
+      }
     }
   }
 
@@ -79,11 +95,24 @@ public final class SessionHostClient {
     SubagentBridgeClient(socketPath: endpoint.socket, token: endpoint.server().token(for: endpoint.id))
   }
 
-  public func start() throws {
+  private func attachAndClaim() throws {
     let batch = try rpc.requestSync("host/attach", params: [
-      "version": 1, "pid": .int(Int(getpid())), "after": .int(sequence)])
-    try apply(batch)
+      "version": 1, "pid": .int(Int(getpid())), "after": .int(sequence)]).unpack(SessionDelivery.self)
+    hostBuild = batch.hostBuild
+    apply(batch)
     _ = try rpc.requestSync("host/claim", params: ["pid": .int(Int(getpid()))])
+  }
+
+  public func start() throws {
+    do {
+      try attachAndClaim()
+      if startingProcess == nil { try? FileManager.default.removeItem(at: manifest) }
+      startingProcess = nil
+    } catch {
+      // A failed replacement can be retried in this GUI. Reap only a helper we just spawned.
+      if let startingProcess, startingProcess.isRunning { startingProcess.terminate() }
+      throw error
+    }
     let file = InstallerEndpoint.file(for: getpid())
     do {
       try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
@@ -94,7 +123,6 @@ public final class SessionHostClient {
     } catch {
       NSLog("Walrus could not register the command-line installer: %@", error.localizedDescription)
     }
-    try? FileManager.default.removeItem(at: manifest)
     startBrowsing()
     listening = Task { [weak self, rpc] in
       while !Task.isCancelled {
@@ -105,7 +133,7 @@ public final class SessionHostClient {
             // Coalesce token bursts without polling idle sessions.
             try await Task.sleep(for: .milliseconds(32))
             guard !self.closed else { return }
-            try self.apply(rpc.requestSync("host/drain", params: ["after": .int(self.sequence)]))
+            self.apply(try rpc.requestSync("host/drain", params: ["after": .int(self.sequence)]).unpack(SessionDelivery.self))
           }
         } catch {
           guard let self, !self.closed, !Task.isCancelled else { return }
@@ -191,13 +219,16 @@ public final class SessionHostClient {
     HostedThreadSession(thread: thread, spec: spec, cached: cached, client: self)
   }
 
-  func perform(_ action: SessionAction, thread: ThreadInfo) throws {
-    try apply(rpc.requestSync("host/action", params: ["thread": try .packet(thread),
-      "action": try .packet(action), "after": .int(sequence)]))
+  public func reconnect(_ mirrors: [ThreadSession]) {
+    for case let mirror as HostedThreadSession in mirrors { mirror.reconnect(to: self) }
   }
 
-  private func apply(_ packet: JSON) throws {
-    let batch = try packet.unpack(SessionDelivery.self)
+  func perform(_ action: SessionAction, thread: ThreadInfo) throws {
+    apply(try rpc.requestSync("host/action", params: ["thread": try .packet(thread),
+      "action": try .packet(action), "after": .int(sequence)]).unpack(SessionDelivery.self))
+  }
+
+  private func apply(_ batch: SessionDelivery) {
     sequence = batch.sequence
     for change in batch.changes {
       (sessionForDelivery?(change.state.thread) as? HostedThreadSession)?.apply(change)
@@ -212,11 +243,36 @@ public final class SessionHostClient {
     }
   }
 
+  /// A legacy handoff releases ownership even when it refuses to exit. Publish the
+  /// recovery record for that gap and reclaim the same host before resuming GUI controls.
+  public func retireIfIdle(mirrorsIdle: @autoclosure () -> Bool) throws -> Bool {
+    let after = ["after": JSON.int(sequence)]
+    if hostBuild == nil {
+      guard mirrorsIdle() else { return false }
+      try writeHandoff()
+      let preserved = try rpc.requestSync("host/handoff", params: after)
+      if preserved.bool != false {
+        try attachAndClaim()
+        try FileManager.default.removeItem(at: manifest)
+        return false
+      }
+      try? FileManager.default.removeItem(at: manifest)
+    } else {
+      guard try rpc.requestSync("host/retireIfIdle", params: after).bool == true else { return false }
+    }
+    disconnect()
+    return true
+  }
+
+  private func writeHandoff() throws {
+    let record = SessionHandoff(endpoint: endpoint, sequence: sequence)
+    try JSONEncoder().encode(record).write(to: manifest, options: .atomic)
+  }
+
   /// Write the capability before allowing the old GUI to exit. Failure leaves its
   /// connection usable so AppKit can cancel the update termination and the turn continues.
   public func prepareForUpdate() throws {
-    let record = SessionHandoff(endpoint: endpoint, sequence: sequence)
-    try JSONEncoder().encode(record).write(to: manifest, options: .atomic)
+    try writeHandoff()
     // Stop polling for browser calls first: this window is about to exit, and a poll sent
     // after the host detached it would claim calls meant for the relaunched window.
     browsing?.cancel()
@@ -244,9 +300,8 @@ public final class SessionHostClient {
 
   public func quit() throws {
     guard !closed else { return }
-    defer { disconnect() }
     let threads = try rpc.requestSync("host/quit").unpack([ThreadInfo].self)
-    closed = true
+    disconnect()
     for info in threads {
       if let s = sessionForDelivery?(info), s.thread != info {
         s.thread = info

@@ -22,7 +22,8 @@ func sessionHostTests(_ t: T) throws {
       env: ["PATH": rig.dir.path], npmPackage: "fake-acp")
     let childSpec = AgentSpec(id: "child", name: "Child", command: [rig.python, rig.script.path, childPID, "--gate-session"])
     let project = Project(name: "Test", path: rig.dir.path)
-    let thread = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
+    var thread = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
+    thread.acpSessionID = "saved-parent"  // The fake returns "s1" on session/new.
     var index = AppState()
     index.projects = [project]
     index.threads = [thread]
@@ -35,8 +36,9 @@ func sessionHostTests(_ t: T) throws {
 
     var mirrors: [UUID: ThreadSession] = [:]
     var completions: [UUID] = []
-    @MainActor func open() throws -> SessionHostClient {
-      let client = try SessionHostClient(helper: helper, store: store, handoffs: handoffs, bridgePath: bridge)
+    @MainActor func open(_ build: String?) throws -> SessionHostClient {
+      let client = try SessionHostClient(helper: helper, store: store, handoffs: handoffs, bridgePath: bridge,
+        guiBuild: build)
       client.sessionForDelivery = { [weak client] info in
         if let s = mirrors[info.id] { return s }
         guard let client, let spec = config.agent(info.agent) else { return nil }
@@ -50,7 +52,9 @@ func sessionHostTests(_ t: T) throws {
       return client
     }
 
-    let first = try open()
+    let first = try open("100")
+    t.eq(first.hostBuild, "100")
+    t.expect(!first.isStale)
     let original = first.sessionForDelivery!(thread)!
     original.connect()
     t.expect(rig.wait { original.status == .error }, "the host rejects an old Node for an installed adapter")
@@ -92,27 +96,58 @@ func sessionHostTests(_ t: T) throws {
     t.expect(rig.wait { spawned != nil || spawnError != nil }, "spawn completes with no GUI")
     t.eq(spawned?["isError"]?.bool, false)
     t.expect(FakeAgentRig.alive(pid))
-    let second = try open()
+    let second = try open("101")
     defer { try? second.quit() }
+    t.eq(second.hostBuild, "100")
+    t.expect(second.isStale, "attach identifies the surviving process, even after the GUI build changed")
     guard let restored = mirrors[thread.id] else { return t.fail("running thread restored without opening a pane") }
     t.eq(restored.agentPID, pid)
     t.eq(restored.status, .needsInput)
     t.eq(restored.queued, ["count"])
     t.eq(mirrors.values.filter { $0.thread.parentThreadID == thread.id }.count, 1)
     t.eq(completions.count, 1)
+    t.eq(try second.retireIfIdle(mirrorsIdle: true), false)
     restored.respond(optionID: "deny")
     restored.respond(optionID: "allow")
     t.expect(rig.wait { completions.filter { $0 == thread.id }.count == 2 })
     t.eq(restored.items.filter { $0.kind == .assistant }.map(\.text), ["a=deny,7=allow", "prompts=2"])
     t.eq(restored.items.filter { $0.kind == .user }.count, 2)
+
+    var retired = false
+    t.expect(rig.wait {
+      if !retired { retired = (try? second.retireIfIdle(mirrorsIdle: true)) == true }
+      return retired
+    }, "the host can retire once its last delivery is acknowledged")
+    t.expect(!FakeAgentRig.alive(pid), "retirement stops the original adapter")
+    index.threads = mirrors.values.map(\.thread)
+    store.save(index)
+    store.flush()
+    let dormant = second.sessionForDelivery!(ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path))!
+    let fresh = try open("101")
+    defer { try? fresh.quit() }
+    fresh.reconnect(Array(mirrors.values))
+    t.expect(!fresh.isStale)
+    t.expect(rig.wait { restored.isConnected && restored.agentPID != pid && restored.status == .idle })
+    t.eq(restored.thread.acpSessionID, "saved-parent")
+    t.eq(restored.items.filter { $0.kind == .user }.count, 2)
+    t.expect(dormant.agentPID == nil && !dormant.isConnected)
+    dormant.updateThread { $0.title = "Edited after replacement" }
+    t.eq(dormant.thread.title, "Edited after replacement")
+    let freshPID = restored.agentPID
     restored.send("perm2")
     t.expect(rig.wait { restored.permission != nil })
-    try second.quit()
-    t.expect(!FakeAgentRig.alive(pid), "explicit Quit terminates the original adapter")
+    restored.send("count")
+    try fresh.quit()
+    t.expect(!FakeAgentRig.alive(freshPID), "explicit Quit interrupts a busy adapter")
     t.expect(store.loadTranscript(thread.id).contains { $0.text == "prompts=2" })
     t.expect((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).isEmpty)
-    mirrors.removeAll()
-    let idle = try open()
+    let idle = try open(nil)
+    t.expect(!idle.isStale, "unbundled builds skip stale detection")
+    idle.reconnect(Array(mirrors.values))
+    t.expect(rig.wait { restored.isConnected && mirrors.values.allSatisfy { !$0.isBusy } })
+    t.eq(restored.permission, nil)
+    t.eq(restored.queued, [])
+    t.eq(restored.thread.acpSessionID, "saved-parent")
     var installerRequests = 0
     idle.onInstallRequested = { installerRequests += 1 }
     try SessionHostClient.requestUpdate(for: getpid())
@@ -120,5 +155,27 @@ func sessionHostTests(_ t: T) throws {
     try idle.prepareForUpdate()
     t.expect((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).isEmpty,
       "an idle update can adopt the newly bundled host")
+
+    // A nil bootstrap build produces the same v1 attach packet as a legacy helper.
+    mirrors.removeAll()
+    let old = try open(nil)
+    let busy = old.sessionForDelivery!(thread)!
+    busy.send("perm2")
+    t.expect(rig.wait { busy.permission != nil })
+    try old.prepareForUpdate()
+    mirrors.removeAll()
+    let legacy = try open("102")
+    defer { try? legacy.quit() }
+    t.eq(legacy.hostBuild, nil)
+    t.expect(legacy.isStale)
+    t.eq(try legacy.retireIfIdle(mirrorsIdle: false), false)
+    t.eq(try legacy.retireIfIdle(mirrorsIdle: true), false)  // host sees the permission even if the GUI missed it
+    t.expect((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).isEmpty)
+    guard let reclaimed = mirrors[thread.id] else { return t.fail("legacy mirror missing") }
+    t.eq(reclaimed.agentPID, busy.agentPID)
+    reclaimed.respond(optionID: "deny")
+    reclaimed.respond(optionID: "allow")
+    t.expect(rig.wait { reclaimed.status == .idle })
+    t.eq(try legacy.retireIfIdle(mirrorsIdle: true), true)
   }
 }

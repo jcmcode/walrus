@@ -83,6 +83,11 @@ enum ChromeSnapshots {
     pr.shot("chrome-statusbar", CGSize(width: 1280, height: Theme.statusBarHeight)) {
       StatusBar(git: git)
     }
+    m.sessionHostUpdatePending = true
+    pr.shot("chrome-statusbar-host-update", CGSize(width: 900, height: Theme.statusBarHeight)) {
+      StatusBar(git: git)
+    }
+    m.sessionHostUpdatePending = false
     git.message = ChromeGitMonitor.Message(text: "Pushed", isError: false)
     pr.shot("chrome-statusbar-message", CGSize(width: 1280, height: Theme.statusBarHeight)) {
       StatusBar(git: git)

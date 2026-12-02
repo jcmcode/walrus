@@ -24,6 +24,7 @@ struct SessionHostBootstrap: Codable {
   let stateURL: URL
   let threadsDir: URL
   let bridgePath: String?
+  let hostBuild: String?
 }
 
 @MainActor
@@ -32,6 +33,7 @@ final class SessionHost: SubagentHost {
   let store: Store
   let coordinator: SubagentCoordinator
   let control: SubagentBridgeServer
+  private let hostBuild: String?
   /// Browser calls wait here for the GUI, which hosts the pages (see `BrowserRelay`).
   let browser = BrowserRelay()
   var threads: [UUID: ThreadInfo]
@@ -58,6 +60,7 @@ final class SessionHost: SubagentHost {
 
   init(_ boot: SessionHostBootstrap, owner: pid_t) throws {
     self.owner = owner
+    hostBuild = boot.hostBuild
     store = Store(stateURL: boot.stateURL, threadsDir: boot.threadsDir)
     let index = store.load()
     threads = Dictionary(index.threads.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -188,7 +191,7 @@ final class SessionHost: SubagentHost {
     dirty.removeAll()
     sequence += 1
     let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
-      installRequested: installRequested && !restoring ? true : nil)
+      installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil)
     installRequested = false
     pending = batch
     notices.removeAll()
@@ -205,6 +208,7 @@ final class SessionHost: SubagentHost {
   }
 
   private func handle(_ method: String, _ p: JSON) async throws -> JSON {
+    guard !finished else { throw SubagentBridgeServer.BridgeError.closed }
     let ack = p["after"]?.int ?? 0
     switch method {
     case "host/attach":
@@ -303,11 +307,12 @@ final class SessionHost: SubagentHost {
       return .null
     case "host/offers":
       return try .packet(config.agents.filter(\.enabled).map { coordinator.offer(for: $0) })
+    case "host/retireIfIdle":
+      guard canRetire(after: ack) else { return false }
+      shutdown()
+      return true
     case "host/handoff":
-      // Let the newly installed helper take over at an idle update. Preserve opaque
-      // sessions whose adapter cannot reload history and any unfinished bridge call.
-      if dirty.isEmpty, notices.isEmpty, pending?.sequence == ack || pending == nil,
-        !coordinator.hasActiveCalls, sessions.values.allSatisfy(\.canRestartForUpdate) {
+      if canRetire(after: ack) {
         shutdown()
         return false
       }
@@ -324,6 +329,13 @@ final class SessionHost: SubagentHost {
       return try .packet(sessions.values.map(\.thread))
     default: throw RPCError(code: RPCError.methodNotFound, message: "Unknown session host method")
     }
+  }
+
+  /// Only the host can tell whether an adapter can reload or a bridge caller is still waiting.
+  /// Check and shut down in one main-actor turn so no new work can start between them.
+  private func canRetire(after ack: Int) -> Bool {
+    dirty.isEmpty && notices.isEmpty && !installRequested && (pending == nil || pending?.sequence == ack)
+      && !coordinator.hasActiveCalls && sessions.values.allSatisfy(\.canRestartForUpdate)
   }
 
   private func wakeClient() {

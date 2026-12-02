@@ -20,6 +20,8 @@ final class AppModel {
 
   @ObservationIgnored private(set) var sessionHost: SessionHostClient?
   private var sessionHostError: String?
+  var sessionHostUpdatePending = false
+  @ObservationIgnored private var nextHostUpdateCheck = Date.distantPast
   @ObservationIgnored private var didHandOff = false
 
   var config: WalrusConfig {
@@ -343,7 +345,11 @@ final class AppModel {
       prewarmActiveProject()
     }
     activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.refreshActivity() }
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.refreshActivity()
+        if self.sessionHostUpdatePending && Date() >= self.nextHostUpdateCheck { self.finishHostUpdate() }
+      }
     }
     reapTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.reapIdleSessions() }
@@ -1100,14 +1106,41 @@ final class AppModel {
     }
   }
 
+  var hostUpdateBusyCount: Int { sessions.values.filter(\.hasWorkForUpdate).count }
+
+  func finishHostUpdate(force: Bool = false) {
+    guard sessionHostUpdatePending, !didHandOff, let host = sessionHost else { return }
+    nextHostUpdateCheck = Date().addingTimeInterval(10)
+    do {
+      if !host.closed {
+        if force { try host.quit() }
+        else if try !host.retireIfIdle(mirrorsIdle: hostUpdateBusyCount == 0) { return }
+      }
+      // Quit can deliver final ACP session IDs. Boot the replacement from that index.
+      persist()
+      store.flush()
+      startSessionHost()
+    } catch {
+      nextHostUpdateCheck = Date().addingTimeInterval(60)
+      if force {
+        postNotification(AppNotification(kind: .error, title: "Could not restart the session host", body: error.localizedDescription))
+      } else {
+        NSLog("Walrus could not retire the session host: %@", error.localizedDescription)
+      }
+    }
+  }
+
   private func startSessionHost() {
     // SwiftPM development and snapshot runs have no updater. Keep their existing direct sessions.
     guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
       let executable = Bundle.main.executableURL else { return }
+    let previous = sessionHost
     do {
       let helper = executable.deletingLastPathComponent().appendingPathComponent("walrus-mcp")
       let host = try SessionHostClient(helper: helper, store: store,
-        handoffs: store.stateURL.deletingLastPathComponent().appendingPathComponent("session-updates"))
+        handoffs: store.stateURL.deletingLastPathComponent().appendingPathComponent("session-updates"),
+        guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+        recoverHandoff: previous == nil)
       sessionHost = host
       host.browser = browsers
       host.sessionForDelivery = { [weak self] info in
@@ -1135,17 +1168,30 @@ final class AppModel {
         }
       }
       try host.start()
+      if previous != nil {
+        do { try host.configure(config, projects: projects) }
+        catch { try? host.quit(); throw error }
+        subagentBridgeRunning = !host.bridgePath.isEmpty
+        sessionHostError = nil
+        for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
+        host.reconnect(Array(sessions.values))
+      }
+      sessionHostUpdatePending = host.isStale
     } catch {
-      sessionHost = nil
-      sessionHostError = "The session host could not connect. " + error.localizedDescription
-      postNotification(AppNotification(kind: .error, title: "Update continuity unavailable", body: error.localizedDescription))
+      sessionHost = previous
+      subagentBridgeRunning = false
+      let message = "The session host could not connect. " + error.localizedDescription
+      if sessionHostError != message {
+        postNotification(AppNotification(kind: .error, title: "Update continuity unavailable", body: error.localizedDescription))
+      }
+      sessionHostError = message
     }
   }
 
   func prepareForUpdate() throws {
     guard !didHandOff else { return }
     if let sessionHost {
-      try sessionHost.prepareForUpdate()
+      if !sessionHost.closed { try sessionHost.prepareForUpdate() }
       didHandOff = true
     } else if sessions.values.contains(where: { $0.isBusy || !$0.queued.isEmpty }) {
       throw NSError(domain: "Walrus", code: 1, userInfo: [

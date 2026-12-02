@@ -10,10 +10,12 @@ private let testPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
 @MainActor
 private final class FakeBrowser: BrowserDriver {
   var requests: [BrowserRequest] = []
+  var onRequest: (() -> Void)?
   static var png: Data { testPNG }
 
   func perform(_ request: BrowserRequest) async -> BrowserReply {
     requests.append(request)
+    onRequest?()
     if case .screenshot = request.command { return BrowserReply(text: "shot", image: Self.png) }
     return BrowserReply(text: "did: \(request.command.activity)")
   }
@@ -560,13 +562,17 @@ func browserSessionHostTests(_ t: T) throws {
     var config = WalrusConfig(subagentsEnabled: false)
     config.browserEnabled = true
 
-    let gui = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,
-      handoffs: rig.dir.appendingPathComponent("handoffs"), bridgePath: bridge)
     let pages = FakeBrowser()
-    gui.browser = pages
-    try gui.start()
+    @MainActor func open(build: String) throws -> SessionHostClient {
+      let gui = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,
+        handoffs: rig.dir.appendingPathComponent("handoffs"), bridgePath: bridge, guiBuild: build)
+      gui.browser = pages
+      try gui.start()
+      try gui.configure(config, projects: [project])
+      return gui
+    }
+    let gui = try open(build: "100")
     defer { try? gui.quit() }
-    try gui.configure(config, projects: [project])
     t.expect(!gui.bridgePath.isEmpty, "the bridge runs for the browser alone")
 
     let keys = SubagentBridgeServer(socketPath: bridge, keyFileURL: rig.dir.appendingPathComponent("bridge.key"))
@@ -579,10 +585,16 @@ func browserSessionHostTests(_ t: T) throws {
       t.expect(rig.wait(15) { result != nil }, "\(tool) through the host timed out")
       return result
     }
+    pages.onRequest = { t.eq(try? gui.retireIfIdle(mirrorsIdle: true), false) }
     let opened = call("browser_navigate", ["url": "localhost:3000"])
+    pages.onRequest = nil
     t.eq(opened?["isError"]?.bool, false)
     t.eq(opened?["text"]?.string, "did: Opening localhost:3000")
     t.eq(pages.requests.first?.thread.id, thread.id)
+    t.eq(try gui.retireIfIdle(mirrorsIdle: true), true)
+    let replacement = try open(build: "101")
+    defer { try? replacement.quit() }
+    _ = spin(0.3) { false }
     let shot = call("browser_screenshot", [:])
     t.eq(shot.map(BrowserReply.mcpContent)?.last?["data"]?.string, FakeBrowser.png.base64EncodedString())
     t.eq(pages.requests.count, 2)
