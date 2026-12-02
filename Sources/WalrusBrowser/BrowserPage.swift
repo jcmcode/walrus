@@ -115,8 +115,14 @@ public final class BrowserPage {
   /// Settings changed whether other sites are allowed. Revoking it also leaves a page that is
   /// now off limits, so an idle page can't keep following links on a site it may no longer show.
   func applyPolicy(allowExternal allow: Bool) {
+    let revoked = allowExternal && !allow
     allowExternal = allow
-    guard !allow, let url = webView.url, !BrowserURLPolicy.permits(url, allowExternal: false) else { return }
+    guard !allow, let url = webView.url else { return }
+    if BrowserURLPolicy.permits(url, allowExternal: false) {
+      // A local page may still show frames from other sites; reloading re-checks every frame.
+      if revoked, url.scheme != "about" { webView.reload() }
+      return
+    }
     webView.stopLoading()
     leftNotice = "Left \(url.host ?? url.absoluteString): other sites are no longer allowed."
     notice = leftNotice
@@ -147,6 +153,9 @@ public final class BrowserPage {
   // MARK: - Agent commands
 
   /// Calls run one at a time per page, in arrival order, so parallel tool calls can't interleave.
+  /// The current call's deadline: waits after an action stop in time to answer before it.
+  @ObservationIgnored private var currentDeadline: Date?
+
   func run(_ command: BrowserCommand, deadline: Date? = nil) async -> BrowserReply {
     let previous = queueTail
     let task = Task { @MainActor [weak self] () -> BrowserReply in
@@ -155,6 +164,8 @@ public final class BrowserPage {
       if let deadline, Date() > deadline {
         return .error("This call waited too long behind earlier browser calls and was dropped without running.")
       }
+      self.currentDeadline = deadline
+      defer { self.currentDeadline = nil }
       if self.userInControl && !command.isObserving {
         return .error(BrowserManager.takenOverMessage)
       }
@@ -293,12 +304,12 @@ public final class BrowserPage {
     let mark = consoleMark
     notice = nil
     start(webView)
-    let finished = await waitForLoad(timeout: BrowserLimits.navigationTimeout)
+    let finished = await waitForLoad(timeout: loadBudget)
     if let blockedURL {
       return .error("Blocked navigation to \(blockedURL.absoluteString). \(BrowserURLPolicy.blockedHint)")
     }
     if let loadError { return .error(describe(loadError) + Self.serverHint(loadError)) }
-    let note = finished ? "" : "\n(The page is still loading after \(Int(BrowserLimits.navigationTimeout))s.)"
+    let note = finished ? "" : "\n(The page is still loading.)"
     return BrowserReply(text: summary() + note + consoleHint(since: mark))
   }
 
@@ -317,7 +328,15 @@ public final class BrowserPage {
   /// After an action: give the page a moment to react, and wait out any navigation it started.
   private func settle() async {
     try? await Task.sleep(for: .milliseconds(250))
-    if webView.isLoading { _ = await waitForLoad(timeout: BrowserLimits.navigationTimeout) }
+    if webView.isLoading { _ = await waitForLoad(timeout: loadBudget) }
+  }
+
+  /// How long a load may be waited for: the usual limit, cut short so the reply beats the
+  /// caller's deadline (an action that already happened reports "still loading", not a timeout).
+  private var loadBudget: Double {
+    let limit = BrowserLimits.navigationTimeout
+    guard let currentDeadline else { return limit }
+    return max(0, min(limit, currentDeadline.timeIntervalSinceNow - 1))
   }
 
   private func navigationNote() -> String {
@@ -441,23 +460,40 @@ public final class BrowserPage {
     let timeout = 45.0  // below the relay's 60s, so the page answers before the agent gives up
     // Decide the form by parsing in our own world, where a syntax error doesn't surface in the
     // page as an "Uncaught Script error." the agent would then chase.
-    let form = try? await helper("return window.__walrus.evaluationForm(source);", ["source": script]) as? String
+    let form: String?
+    do {
+      form = try await helper("return window.__walrus.evaluationForm(source);", ["source": script]) as? String
+    } catch {
+      if closed { throw error }
+      form = nil  // the isolated world couldn't tell: try the expression form in the page
+    }
     if let form, form.hasPrefix("invalid:") { throw BrowserArgumentError("SyntaxError: " + form.dropFirst(8)) }
     var result: Any?
     if form == "statements" {
-      result = try await callAsync(BrowserScripts.evaluate(script, asStatements: true), [:], world: .page, timeout: timeout)
+      result = try await runInPage(BrowserScripts.evaluate(script, asStatements: true), timeout: timeout)
     } else {
       do {
-        result = try await callAsync(BrowserScripts.evaluate(script, asStatements: false), [:], world: .page, timeout: timeout)
+        result = try await runInPage(BrowserScripts.evaluate(script, asStatements: false), timeout: timeout)
       } catch {
         guard form == nil, Self.message(for: error).contains("SyntaxError") else { throw error }
-        result = try await callAsync(BrowserScripts.evaluate(script, asStatements: true), [:], world: .page, timeout: timeout)
+        result = try await runInPage(BrowserScripts.evaluate(script, asStatements: true), timeout: timeout)
       }
     }
     if let failure = (result as? [String: Any])?["__walrusError"] as? String {
       throw BrowserArgumentError(failure)
     }
     return result as? String ?? "undefined"
+  }
+
+  /// A page script that outlived its timeout could still act later (after the agent got an
+  /// error, or once the user took over), so the page is reloaded to stop it.
+  private func runInPage(_ body: String, timeout: Double) async throws -> Any? {
+    do {
+      return try await callAsync(body, [:], world: .page, timeout: timeout)
+    } catch let error as BrowserArgumentError where error.message.hasPrefix("The script didn't finish") {
+      webView.reload()
+      throw BrowserArgumentError(error.message + " The page was reloaded so it can't keep running; anything it did before then stays done.")
+    }
   }
 
   /// The completion-handler form (the async overload traps when a script returns undefined),
@@ -472,6 +508,7 @@ public final class BrowserPage {
   private func finishOnce<Value>(
     timeout: Double, timeoutMessage: String, _ start: (@escaping (Result<Value, Error>) -> Void) -> Void
   ) async throws -> Value {
+    if closed { throw BrowserArgumentError("The browser was closed.") }
     let id = UUID()
     return try await withCheckedThrowingContinuation { continuation in
       var pending: CheckedContinuation<Value, Error>? = continuation
@@ -615,6 +652,14 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     _ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
     decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void
   ) {
+    // Re-checked at the response: a frame approved just before the user revoked other sites mustn't still appear.
+    if let page, let url = navigationResponse.response.url,
+      !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal, mainFrame: navigationResponse.isForMainFrame)
+    {
+      if navigationResponse.isForMainFrame { page.navigationBlocked(url) }
+      else { page.log("navigation", "Blocked a frame from loading \(url.absoluteString) (not a local address)") }
+      return decisionHandler(.cancel)
+    }
     if !navigationResponse.canShowMIMEType, navigationResponse.isForMainFrame {
       page?.log("navigation", "Ignored a download of \(navigationResponse.response.url?.absoluteString ?? "a file")")
       return decisionHandler(.cancel)

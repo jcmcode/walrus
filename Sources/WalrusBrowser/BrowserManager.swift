@@ -23,6 +23,10 @@ public final class BrowserManager: BrowserDriver {
     }
   }
 
+  /// Threads archived or deleted in the app. A call the host admitted just before that can
+  /// still arrive; it mustn't bring a pane back.
+  private var retired: Set<UUID> = []
+
   static let takenOverMessage =
     "The user has taken over the Walrus browser. Your actions are paused until they hand it back (snapshots, screenshots and the console still work); ask them if you need it."
 
@@ -33,6 +37,11 @@ public final class BrowserManager: BrowserDriver {
 
   public func perform(_ request: BrowserRequest) async -> BrowserReply {
     let thread = request.thread
+    guard !retired.contains(thread.id) else { return .error("This session was archived or deleted.") }
+    // Expired before anything happens: no pane is opened, closed or moved for it.
+    if let deadline = request.deadline, Date() > deadline {
+      return .error("This call arrived after its caller stopped waiting and was dropped without running.")
+    }
     let existing = page(thread: thread.id)
     if case .close = request.command {
       guard let existing else { return BrowserReply(text: "No browser was open.") }
@@ -75,9 +84,16 @@ public final class BrowserManager: BrowserDriver {
     onClose?(page)
   }
 
-  /// The thread is gone (deleted or archived): its browser goes with it.
-  public func close(thread id: UUID) {
+  /// The thread is gone (deleted or archived): its browser goes with it, and later calls
+  /// for it are refused until `reinstate`.
+  public func retire(thread id: UUID) {
+    retired.insert(id)
     if let page = page(thread: id) { close(page) }
+  }
+
+  /// The thread was unarchived.
+  public func reinstate(thread id: UUID) {
+    retired.remove(id)
   }
 
   public func closeAll() {

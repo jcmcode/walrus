@@ -116,6 +116,13 @@ enum BrowserScripts {
       return clean(el.getAttribute('title'));
     };
 
+    // The focused element itself: document.activeElement stops at a shadow host.
+    W.active = () => {
+      let a = document.activeElement;
+      while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+      return a;
+    };
+
     const focusable = (el) => el.tabIndex >= 0 && !el.disabled && el.getAttribute('tabindex') !== null;
 
     // Clickable elements without a role: a frameworks' onClick usually lives on a div with
@@ -143,7 +150,7 @@ enum BrowserScripts {
       if (el.required || attr('aria-required') === 'true') out.push('required');
       if (attr('aria-invalid') === 'true') out.push('invalid');
       if (el.readOnly) out.push('readonly');
-      if (document.activeElement === el) out.push('focused');
+      if (W.active() === el) out.push('focused');
       return out;
     };
 
@@ -267,8 +274,9 @@ enum BrowserScripts {
       const header = [
         'Viewport: ' + innerWidth + '×' + innerHeight + ', scrolled to ' + Math.round(scrollY) + ' of ' + Math.max(0, se.scrollHeight - innerHeight),
       ];
-      if (document.activeElement && document.activeElement !== document.body) {
-        for (const [id, el] of W.refs) if (el === document.activeElement) { header.push('Focused: ' + id); break; }
+      const focused = W.active();
+      if (focused && focused !== document.body) {
+        for (const [id, el] of W.refs) if (el === focused) { header.push('Focused: ' + id); break; }
       }
       let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : '(the page has no visible content)');
       if (truncated) out += '\n… (snapshot truncated: ' + truncated + ' more lines. Use browser_evaluate or a selector to look further.)';
@@ -336,7 +344,7 @@ enum BrowserScripts {
         const down = fire('mousedown', Object.assign({ buttons: 1, detail }, base));
         if (down) {
           const f = el.closest('a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]');
-          if (f && document.activeElement !== f) f.focus({ preventScroll: true });
+          if (f && W.active() !== f) f.focus({ preventScroll: true });
         }
         fire('pointerup', pointer);
         fire('mouseup', Object.assign({ detail }, base));
@@ -354,7 +362,7 @@ enum BrowserScripts {
     };
 
     W.type = (target, text, clear) => {
-      const el = target ? W.find(target) : document.activeElement;
+      const el = target ? W.find(target) : W.active();
       if (!el || el === document.body) throw new Error('Nothing is focused. Pass a ref or selector to type into.');
       if (el.disabled) throw new Error(W.describe(el) + ' is disabled.');
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -430,7 +438,7 @@ enum BrowserScripts {
         keyCode = up.charCodeAt(0);
       } else throw new Error('Unknown key ' + keyName + '.');
       Object.assign(init, { key, code });
-      const el = document.activeElement || document.body;
+      const el = W.active() || document.body;
       const make = (type) => {
         const e = new KeyboardEvent(type, init);
         Object.defineProperty(e, 'keyCode', { get: () => keyCode });
@@ -467,8 +475,8 @@ enum BrowserScripts {
       } else if (proceed && (init.metaKey || init.ctrlKey) && keyName.toLowerCase() === 'a' && editable) {
         if (el.select) el.select(); else document.execCommand('selectAll');
       }
-      (document.activeElement || el).dispatchEvent(make('keyup'));
-      const now = document.activeElement;
+      (W.active() || el).dispatchEvent(make('keyup'));
+      const now = W.active();
       return now && now !== document.body ? W.describe(now) : 'the page';
     };
 

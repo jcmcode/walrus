@@ -175,7 +175,7 @@ func browserURLPolicyTests(_ t: T) throws {
   for raw in [
     "example.com", "https://example.com", "http://localhost.evil.com", "http://localhost@evil.com/",
     "http://127.0.0.1.nip.io", "http://2130706433/", "http://127.1/", "http://127.0.0.256/", "http://128.0.0.1",
-    "http://10.0.0.5:3000", "http://[::2]/",
+    "http://10.0.0.5:3000", "http://[::2]/", "http://127.0.0.+1/", "http://127.0.0.-1/", "http://127.+0.0.1/",
   ] {
     t.eq(resolved(raw), nil)
   }
@@ -218,6 +218,8 @@ func browserURLPolicyTests(_ t: T) throws {
   t.expect(!permits("data:text/html,x", external: true))
   t.expect(!permits("file:///Users/", external: true))
   t.expect(BrowserURLPolicy.isLocal(host: "[::1]") && BrowserURLPolicy.isLocal(host: "Localhost."))
+  t.expect(!BrowserURLPolicy.isLocal(host: "127.0.0.+1") && !BrowserURLPolicy.isLocal(host: "127.0.0.１"))
+  t.expect(!permits("blob:NULL/5f1c"))
 }
 
 func browserReplyTests(_ t: T) throws {

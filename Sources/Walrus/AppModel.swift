@@ -513,7 +513,7 @@ final class AppModel {
   /// Bring a browser back into view (Settings → Browser), docking it again if its pane was replaced.
   func showBrowser(_ page: BrowserPage) {
     dockBrowser(page)
-    selection = page.id
+    select(page.id)  // also brings the main window forward from Settings
   }
 
   func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }
@@ -628,7 +628,7 @@ final class AppModel {
     let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
     guard let root = subtree.first else { return }
     for member in subtree.reversed() {
-      browsers.close(thread: member.id)
+      browsers.retire(thread: member.id)
       sessions[member.id]?.shutdown()
       // A checkout may still be preparing before its child session exists.
       if let sessionHost { try? sessionHost.cancelSubagentSpawns(member.id) }
@@ -645,6 +645,7 @@ final class AppModel {
   }
 
   func unarchiveThread(_ thread: ThreadInfo) {
+    for member in ThreadInfo.subtree(rootedAt: thread.id, in: threads) { browsers.reinstate(thread: member.id) }
     if let s = sessions[thread.id] {
       s.updateThread { $0.archived = false }
     } else if let i = threads.firstIndex(where: { $0.id == thread.id }) {
@@ -976,7 +977,7 @@ final class AppModel {
       drafts[thread.id] = nil
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
-      browsers.close(thread: thread.id)
+      browsers.retire(thread: thread.id)
       let base = terminalSessionName(thread)
       let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: thread.id)
       for name in names { TerminalCache.shared.remove(name) }
@@ -1446,7 +1447,8 @@ extension AppModel: SubagentHost {
   /// Apply current cross-agent subagent settings immediately: sync bridge, save config,
   /// and reconnect connected idle Chat sessions so their `mcpServers` refresh right away.
   @discardableResult
-  func applySubagentConfigToSessions() -> (reconnected: Int, deferred: Int) {
+  /// `includeSubagents`: browser settings change subagents' tools too, so they reconnect as well.
+  func applySubagentConfigToSessions(includeSubagents: Bool = false) -> (reconnected: Int, deferred: Int) {
     saveConfig()
     syncSubagentBridge()
     var reconnected = 0
@@ -1454,7 +1456,7 @@ extension AppModel: SubagentHost {
     for s in sessions.values {
       if s.thread.isSubagent {
         s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
-        continue
+        if !includeSubagents { continue }
       }
       if s.handedOff {
         deferred += 1

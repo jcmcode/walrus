@@ -289,7 +289,7 @@ public enum BrowserURLPolicy {
     // `blob:null/…` comes from an opaque origin (a data: frame) and may only fill a frame.
     case "blob":
       let inner = String(url.absoluteString.dropFirst("blob:".count))
-      if inner.hasPrefix("null/") { return !mainFrame }
+      if inner.lowercased().hasPrefix("null/") { return !mainFrame }
       guard let origin = URL(string: inner), origin.scheme?.lowercased() != "blob" else { return false }
       return permits(origin, allowExternal: allowExternal, mainFrame: mainFrame)
     // A data: document has an opaque origin and can't navigate anywhere the policy wouldn't.
@@ -311,8 +311,12 @@ public enum BrowserURLPolicy {
     if host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "0.0.0.0" { return true }
     let octets = host.split(separator: ".", omittingEmptySubsequences: false)
     guard octets.count == 4, octets[0] == "127" else { return false }
+    // Plain decimal digits only: `Int` also takes a sign, and a host like `127.0.0.+1` is a
+    // domain name to the URL parser, resolved through DNS.
     return octets.allSatisfy { part in
-      guard !part.isEmpty, part.count <= 3, part.allSatisfy(\.isASCII), let n = Int(part) else { return false }
+      guard !part.isEmpty, part.count <= 3, part.allSatisfy({ ("0"..."9").contains($0) }), let n = Int(part) else {
+        return false
+      }
       return (0...255).contains(n)
     }
   }

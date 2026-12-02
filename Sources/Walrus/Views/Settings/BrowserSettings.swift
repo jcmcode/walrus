@@ -17,7 +17,7 @@ struct BrowserSettings: View {
             .font(.caption).foregroundStyle(.secondary)
           Spacer()
           Button("Apply to Sessions") {
-            let result = model.applySubagentConfigToSessions()
+            let result = model.applySubagentConfigToSessions(includeSubagents: true)
             applyStatus = result.reconnected == 0 && result.deferred == 0
               ? "No idle sessions to reconnect."
               : "Reconnected \(result.reconnected) session\(result.reconnected == 1 ? "" : "s")"
