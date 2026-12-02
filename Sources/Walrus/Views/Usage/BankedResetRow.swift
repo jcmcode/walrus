@@ -74,6 +74,7 @@ struct BankedResetRow: View {
             color: resets.available == 0 ? Theme.textFaint : resets.expiresSoon(now: now) ? Theme.amber : Theme.textDim)
         }
         .buttonStyle(.plain)
+        .disabled(store.applying.contains(agent) || store.isReading(agent))
         .help(tooltip(resets, support: support))
         Spacer(minLength: 4)
         if resets.available > 0 {
@@ -120,6 +121,7 @@ struct BankedResetRow: View {
         }
         .buttonStyle(.plain)
         .keyboardShortcut(.cancelAction)
+        .disabled(busy)
         Button {
           Task { await store.apply(c) }
         } label: {
@@ -145,7 +147,9 @@ struct BankedResetRow: View {
 
   private func unsupportedLine(_ reason: String) -> some View {
     HStack(spacing: 4) {
-      caption("Resets via \(name)'s Terminal UI", color: Theme.textFaint)
+      caption(
+        store.knows(agent) ? "Resets via \(name)'s Terminal UI" : "Banked resets not supported",
+        color: Theme.textFaint)
       Image(systemName: "info.circle").font(.system(size: 8.5)).foregroundStyle(Theme.textFaint)
     }
     .contentShape(Rectangle())

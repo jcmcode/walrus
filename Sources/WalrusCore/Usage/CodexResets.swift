@@ -120,8 +120,10 @@ public enum CodexResets {
   }
 
   private static func seconds(_ v: Any?) -> Date? {
-    guard let n = UsageReaders.num(v), n > 0, n < 253_402_300_800 else { return nil }
-    return Date(timeIntervalSince1970: n > 1e11 ? n / 1000 : n)
+    guard let raw = UsageReaders.num(v), raw > 0 else { return nil }
+    let n = raw > 1e11 ? raw / 1000 : raw  // milliseconds
+    guard n < 253_402_300_800 else { return nil }
+    return Date(timeIntervalSince1970: n)
   }
 }
 
@@ -138,10 +140,12 @@ package final class StdioRPC: @unchecked Sendable {
   private var nextID = 1
   private let arrived = DispatchSemaphore(value: 0)
 
+  /// A server that exits early must not kill the app when we write to its stdin.
+  private static let ignoreSIGPIPE: Void = { signal(SIGPIPE, SIG_IGN) }()
+
   package init(argv: [String], cwd: URL?, env: [String: String]?) throws {
     guard let exe = argv.first else { throw BankedResetError.notInstalled("server") }
-    // A server that exits early must not kill the app when we write to its stdin.
-    signal(SIGPIPE, SIG_IGN)
+    _ = Self.ignoreSIGPIPE
     process.executableURL = URL(fileURLWithPath: exe)
     process.arguments = Array(argv.dropFirst())
     if let env { process.environment = env }
@@ -195,6 +199,8 @@ package final class StdioRPC: @unchecked Sendable {
 
   /// Send a request and wait for its reply's `result`.
   package func request(_ method: String, _ params: Any, deadline: Date) throws -> Any {
+    // Never send a request (a consume above all) whose reply we wouldn't wait for.
+    guard deadline.timeIntervalSinceNow > 0 else { throw BankedResetError.timeout(stage: method) }
     lock.lock()
     let id = nextID
     nextID += 1
@@ -220,11 +226,12 @@ package final class StdioRPC: @unchecked Sendable {
 
   package func close() {
     try? stdin.fileHandleForWriting.close()
-    if process.isRunning { process.terminate() }
+    stdout.fileHandleForReading.readabilityHandler = nil
+    guard process.isRunning else { return }
+    process.terminate()
     let pid = process.processIdentifier
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [process] in
       if process.isRunning { kill(pid, SIGKILL) }
     }
-    stdout.fileHandleForReading.readabilityHandler = nil
   }
 }

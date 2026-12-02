@@ -66,7 +66,7 @@ func bankedResetTests(_ t: T) throws {
   t.eq(BankedResets(agent: "codex", available: 1, credits: [BankedReset(id: "a"), BankedReset(id: "b")], updated: now).available, 2)
 
   // MARK: confirmation wording: says what is spent, what is left, and that it's final
-  let c = try require(t, r.confirmation(agentName: "Codex", now: now))
+  let c = try require(t, r.confirmation(agentName: "Codex", now: Date(timeIntervalSince1970: 1_796_600_000)))  // inside the weekly window
   t.eq(c.title, "Use 1 of 2 Codex resets?")
   t.eq(c.creditID, "credit-example-sooner")
   t.expect(c.message.contains("“Full reset”"), c.message)
@@ -93,6 +93,23 @@ func bankedResetTests(_ t: T) throws {
   t.expect((try? CodexResets.parseConsume(["nope": 1])) == nil)
   t.eq(BankedResetOutcome.reset.spent, true)
   t.eq(BankedResetOutcome.nothingToReset.spent, false)
+
+  // Millisecond timestamps are scaled before the range check.
+  let ms = try CodexResets.parseRead(
+    ["rateLimitResetCredits": ["availableCount": 1, "credits": [["id": "m", "expiresAt": 1_797_114_910_000.0]]]],
+    now: now)
+  t.eq(ms.next?.expiresAt, Date(timeIntervalSince1970: 1_797_114_910))
+
+  // The confirmation quotes the newer gauges, rolled past their reset time.
+  let stale = UsageSnapshot(
+    agent: "codex", gauges: [UsageGauge(label: "5h", percent: 80, resetsAt: now.addingTimeInterval(-60))],
+    updated: now.addingTimeInterval(-600))
+  let olderRead = BankedResets(
+    agent: "codex", available: 1, credits: [BankedReset(id: "a")],
+    usage: UsageSnapshot(agent: "codex", gauges: [UsageGauge(label: "5h", percent: 70)], updated: now.addingTimeInterval(-900)),
+    updated: now)
+  let quoted = olderRead.confirmation(agentName: "Codex", usage: stale, now: now)?.message ?? ""
+  t.expect(quoted.contains("Current 5-hour usage: 0%"), quoted)
 
   // MARK: support matrix
   let defaults = Dictionary(uniqueKeysWithValues: BankedResetProviders.default().map { ($0.agent, $0.support) })
@@ -183,6 +200,68 @@ func bankedResetStoreTests(_ t: T) throws {
     fake.outcome = .nothingToReset
     let c3 = try require(t, store.requestConfirmation("codex", agentName: "Codex"))
     t.eq(run { await store.apply(c3) }?.ok, false)
+
+    // An unexpected reply is unconfirmed too: the confirmation (and key) stays.
+    fake.outcome = .other("later")
+    let c4 = try require(t, store.requestConfirmation("codex", agentName: "Codex"))
+    _ = run { await store.apply(c4) }
+    t.eq(store.pending["codex"], c4)
+    t.eq(store.requestConfirmation("codex", agentName: "Codex"), c4)  // no new key while unsettled
+    // Cancelling an unconfirmed spend warns instead of silently forgetting it.
+    store.cancel("codex")
+    t.eq(store.pending["codex"], nil)
+    t.expect(store.results["codex"]?.message.contains("may have gone through") == true)
+
+    // Unconfirmed spend whose credit then disappears: probably applied, no retry offered.
+    fake.outcome = .reset
+    let laterOnly = BankedResets(
+      agent: "codex", available: 2,
+      credits: [
+        BankedReset(id: "x", expiresAt: now.addingTimeInterval(86400)),
+        BankedReset(id: "y", expiresAt: now.addingTimeInterval(9 * 86400)),
+      ], updated: now)
+    fake.afterConsume = nil
+    fake.set(laterOnly)
+    run { await store.refresh("codex", force: true) }
+    let c5 = try require(t, store.requestConfirmation("codex", agentName: "Codex"))
+    t.eq(c5.creditID, "x")
+    fake.failNext = true
+    fake.set(BankedResets(agent: "codex", available: 1, credits: [laterOnly.credits[1]], updated: now))
+    _ = run { await store.apply(c5) }
+    t.eq(store.pending["codex"], nil)
+    t.eq(store.results["codex"]?.message.contains("probably applied") == true, true)
+
+    // A read started before a spend can't overwrite the post-spend state.
+    fake.set(laterOnly)
+    run { await store.refresh("codex", force: true) }
+    let gate = DispatchSemaphore(value: 0)
+    fake.readGate = gate
+    let before = fake.reads
+    Task { @MainActor in await store.refresh("codex", force: true) }  // blocks in read()
+    let until = Date().addingTimeInterval(3)
+    while fake.reads == before, Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    t.expect(store.isReading("codex"))
+    run { await store.refresh("codex", force: true) }  // ignored: one read at a time
+    t.eq(fake.reads, before + 1)
+    let c6 = try require(t, store.requestConfirmation("codex", agentName: "Codex"))
+    fake.readGate = nil
+    fake.afterConsume = BankedResets(agent: "codex", available: 1, credits: [laterOnly.credits[1]], updated: now)
+    let applied = run { await store.apply(c6) }
+    t.eq(applied?.message, "Reset applied · 1 reset left")
+    gate.signal()  // the stale read finishes now and must be dropped
+    let settle = Date().addingTimeInterval(0.3)
+    while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    if case .loaded(let r) = store.state(for: "codex") { t.eq(r.available, 1) } else { t.fail("not loaded") }
+    t.eq(store.isReading("codex"), false)
+
+    // Count-only confirmation is dropped once the count reaches zero.
+    fake.afterConsume = nil
+    fake.set(BankedResets(agent: "codex", available: 1, credits: [], updated: now))
+    run { await store.refresh("codex", force: true) }
+    t.expect(store.requestConfirmation("codex", agentName: "Codex")?.creditID == nil)
+    fake.set(BankedResets(agent: "codex", available: 0, credits: [], updated: now))
+    run { await store.refresh("codex", force: true) }
+    t.eq(store.pending["codex"], nil)
   }
 }
 
@@ -234,6 +313,17 @@ func bankedResetTransportTests(_ t: T) throws {
     t.eq(e, .timeout(stage: "account/rateLimits/read"))
   }
   t.expect(Date().timeIntervalSince(start) < 5, "timeout should be honored")
+  let rpc = try StdioRPC(argv: ["/usr/bin/python3", "-I", script.path, fixture, log.path, "ok"], cwd: nil, env: nil)
+  let before = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+  do {
+    _ = try rpc.request("account/rateLimitResetCredit/consume", ["idempotencyKey": "late"], deadline: Date())
+    t.fail("expired deadline should throw")
+  } catch let e as BankedResetError {
+    t.eq(e, .timeout(stage: "account/rateLimitResetCredit/consume"))
+  }
+  rpc.close()
+  Thread.sleep(forTimeInterval: 0.3)
+  t.eq((try? String(contentsOf: log, encoding: .utf8)) ?? "", before)  // never sent
   do {
     _ = try CodexResetProvider(command: [dir.appendingPathComponent("missing").path]).read()
     t.fail("missing binary should throw")
@@ -270,6 +360,8 @@ private final class FakeResetProvider: BankedResetProvider, @unchecked Sendable 
   private(set) var reads = 0
   private(set) var consumed: [(credit: String?, key: String)] = []
   var afterConsume: BankedResets?
+  /// When set, reads block until it is signalled (to race a read against a spend).
+  var readGate: DispatchSemaphore?
   var failNext = false
   var outcome = BankedResetOutcome.reset
 
@@ -277,9 +369,18 @@ private final class FakeResetProvider: BankedResetProvider, @unchecked Sendable 
 
   func read() throws -> BankedResets {
     lock.lock()
-    defer { lock.unlock() }
+    let gate = readGate
     reads += 1
-    return current
+    let snapshot = current
+    lock.unlock()
+    gate?.wait()
+    return snapshot
+  }
+
+  func set(_ resets: BankedResets) {
+    lock.lock()
+    current = resets
+    lock.unlock()
   }
 
   func consume(creditID: String?, idempotencyKey: String) throws -> BankedResetOutcome {

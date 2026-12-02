@@ -82,7 +82,7 @@ public struct BankedResets: Equatable, Sendable {
     guard available > 0 else { return "No banked resets" }
     let count = available == 1 ? "1 reset" : "\(available) resets"
     guard let soonest = next?.expiresAt else { return count }
-    let n = credits.filter { $0.expiresAt.map { BankedResets.sameDay($0, soonest) } ?? false }.count
+    let n = credits.filter { $0.expiresAt.map { BankedResets.sameExpiry($0, soonest) } ?? false }.count
     let when = soonest <= now ? "expired" : "expires in \(BankedResets.expiresIn(soonest, now: now))"
     if available == 1 { return "\(count) · \(when)" }
     return "\(count) · \(n) \(n == 1 ? when : when.replacingOccurrences(of: "expires", with: "expire"))"
@@ -103,7 +103,7 @@ public struct BankedResets: Equatable, Sendable {
   }
 
   /// Within an hour of each other counts as "the same" expiry for the summary.
-  private static func sameDay(_ a: Date, _ b: Date) -> Bool { abs(a.timeIntervalSince(b)) < 3600 }
+  private static func sameExpiry(_ a: Date, _ b: Date) -> Bool { abs(a.timeIntervalSince(b)) < 3600 }
 
   /// What the user approves before a reset is spent, or nil when there is nothing to spend.
   /// `usage` (the agent's current gauges) lets the message say how much is being refilled.
@@ -123,7 +123,12 @@ public struct BankedResets: Equatable, Sendable {
     }
     spend += " to refill \(agentName)'s usage limits now."
     lines.append(spend)
-    if let head = (usage ?? current).flatMap(UsageMerge.headline) {
+    // The newer of the panel's gauges and the ones read with the resets, rolled to `now`.
+    let newest = [usage, current].compactMap { $0 }.max { ($0.updated ?? .distantPast) < ($1.updated ?? .distantPast) }
+    let rolled = newest.map { s in
+      UsageSnapshot(agent: s.agent, gauges: s.gauges.map { UsageMerge.rolled($0, now: now) }, updated: s.updated)
+    }
+    if let head = rolled.flatMap(UsageMerge.headline) {
       let pct = Int(head.percent.rounded())
       let window = UsageMerge.windowName(UsageMerge.split(head.label).window)
       lines.append("Current \(window) usage: \(pct)%." + (pct < 50 ? " Most of that limit is still unused." : ""))
