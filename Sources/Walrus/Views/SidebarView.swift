@@ -192,9 +192,12 @@ struct SidebarView: View {
           ForEach(section.threads) { thread in
             threadRow(thread)
               .background {
-                GeometryReader { proxy in
-                  Color.clear.preference(key: SidebarMemberFrames.self,
-                    value: [thread.id: proxy.frame(in: .named(group.id))])
+                // Only measure while dragging; otherwise every layout pass republishes member frames.
+                if drag.active {
+                  GeometryReader { proxy in
+                    Color.clear.preference(key: SidebarMemberFrames.self,
+                      value: [thread.id: proxy.frame(in: .named(group.id))])
+                  }
                 }
               }
           }
@@ -858,7 +861,9 @@ struct StatusDot: View {
       if isAnimated {
         Circle()
           .fill(color.opacity(pulse ? 0.08 : 0.35))
-          .frame(width: pulse ? 14 : 9, height: pulse ? 14 : 9)
+          .frame(width: 14, height: 14)
+          // Scale rather than resize: a changing frame re-lays out the row and sidebar every animation frame.
+          .scaleEffect(pulse ? 1 : 9.0 / 14.0)
           .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: pulse)
       }
       Circle()

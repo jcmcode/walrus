@@ -29,8 +29,8 @@ struct SidebarDropTarget: ViewModifier, DropDelegate {
   func body(content: Content) -> some View {
     content
       .coordinateSpace(name: section.id)
-      .onPreferenceChange(SidebarMemberFrames.self) { members = $0 }
-      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+      .onPreferenceChange(SidebarMemberFrames.self) { if members != $0 { members = $0 } }
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if height != $0 { height = $0 } }
       .overlay(alignment: .top) {
         switch preview {
         case .moveGroup(let after): insertionLine(at: after ? height : 0)
