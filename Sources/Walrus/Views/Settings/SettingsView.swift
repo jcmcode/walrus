@@ -78,7 +78,7 @@ private struct GeneralSettings: View {
         }
       }
 
-      ForEach(UsageMerge.compactWindowAgents, id: \.self) { agent in
+      ForEach(UsageMerge.compactWindowAgents.filter { model.config.agent($0) != nil }, id: \.self) { agent in
         Picker("\(model.config.agent(agent)?.name ?? agent.capitalized) in compact usage", selection: compactBinding(agent)) {
           Text("Most used").tag("auto")
           Text("5-hour").tag("5h")
@@ -103,7 +103,6 @@ private struct GeneralSettings: View {
     .formStyle(.grouped)
   }
 
-  @MainActor
   private func compactBinding(_ agent: String) -> Binding<String> {
     Binding(
       get: { model.config.usageCompactWindow[agent] ?? "auto" },
@@ -112,6 +111,7 @@ private struct GeneralSettings: View {
       })
   }
 
+  @MainActor
   private func chooseFolder() {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
