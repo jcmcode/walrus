@@ -179,6 +179,14 @@ public final class SessionHostClient {
 
   public func offers() throws -> [AgentOffer] { try rpc.requestSync("host/offers").unpack([AgentOffer].self) }
 
+  /// Give the sheet a bounded wait on its own connection so timing out can't interrupt session controls.
+  public func fetchOffers() async throws -> [AgentOffer] {
+    let client = Self.connection(endpoint)
+    defer { client.close() }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak client] in client?.close() }
+    return try await client.request("host/offers").unpack([AgentOffer].self)
+  }
+
   public func session(_ thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem]) -> ThreadSession {
     HostedThreadSession(thread: thread, spec: spec, cached: cached, client: self)
   }

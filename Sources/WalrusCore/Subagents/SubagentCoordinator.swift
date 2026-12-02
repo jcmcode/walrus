@@ -61,6 +61,7 @@ public final class SubagentCoordinator {
     var modes: [SessionChoice] = []
     /// Effort levels differ per model, so they're kept for each model seen.
     var effortsByModel: [String: [String]] = [:]
+    var effortsWithoutModel: [String]?
     var effortID: String?
   }
 
@@ -291,10 +292,12 @@ public final class SubagentCoordinator {
     // The full list (not the narrowed one a subagent sees): user threads offer every mode.
     o.modes = session.advertisedModes.isEmpty ? session.modes : session.advertisedModes
     let effort = session.effortSetting
+    let levels = effort?.choices.map(\.id)
     let offeredModels = Set(o.models.map(\.id))
+    o.effortsWithoutModel = offeredModels.isEmpty ? levels : nil
     o.effortsByModel = o.effortsByModel.filter { offeredModels.contains($0.key) }
     if let model = session.currentModel, offeredModels.contains(model) {
-      o.effortsByModel[model] = effort?.choices.map(\.id)
+      o.effortsByModel[model] = levels
     }
     // A model without effort choices doesn't mean the agent has none: keep the
     // setting id while another offered model still lists levels.
@@ -314,7 +317,7 @@ public final class SubagentCoordinator {
     return AgentOffer(
       id: spec.id, name: spec.name, models: known?.models ?? [],
       effortsByModel: known?.effortsByModel.filter { !$0.value.isEmpty } ?? [:],
-      modes: known?.modes ?? [])
+      effortsWithoutModel: known?.effortsWithoutModel, modes: known?.modes ?? [])
   }
 
   /// Drop what an agent advertised (its command or package changed).

@@ -252,3 +252,35 @@ func usageLiveTests(_ t: T) throws {
     t.expect(!Tmux.hasSession(UsageProbe.sessionName(agent)), "probe session left behind")
   }
 }
+
+func usageCompactWindowTests(_ t: T) throws {
+  let snap = UsageSnapshot(
+    agent: "agy",
+    gauges: [
+      UsageGauge(label: "5h gemini", percent: 10, resetsAt: nil),
+      UsageGauge(label: "7d gemini", percent: 70, resetsAt: nil),
+      UsageGauge(label: "5h claude", percent: 30, resetsAt: nil),
+    ])
+  t.eq(UsageMerge.compactGauge(snap, preference: nil)?.label, "7d gemini")
+  t.eq(UsageMerge.compactGauge(snap, preference: "auto")?.label, "7d gemini")
+  t.eq(UsageMerge.compactGauge(snap, preference: "5h")?.label, "5h claude")
+  t.eq(UsageMerge.compactGauge(snap, preference: "7d")?.label, "7d gemini")
+  t.eq(UsageMerge.compactGauge(snap, preference: "30d")?.label, "7d gemini")
+  t.expect(UsageMerge.compactGauge(UsageSnapshot(agent: "x", gauges: []), preference: "5h") == nil)
+  t.eq(UsageMerge.compactChoices(snap), ["5h", "7d"])
+  t.eq(UsageMerge.compactOptions(snapshot: snap, saved: nil), ["auto", "5h", "7d"])
+  t.eq(UsageMerge.compactOptions(snapshot: nil, saved: "7d"), ["auto", "7d"])
+  t.eq(UsageMerge.compactOptions(snapshot: nil, saved: nil), ["auto"])
+  let one = UsageSnapshot(agent: "x", gauges: [UsageGauge(label: "5h", percent: 1, resetsAt: nil)])
+  t.eq(UsageMerge.compactOptions(snapshot: one, saved: "7d"), ["auto", "5h", "7d"])
+  t.eq(UsageMerge.windowTitle("5h"), "5-hour")
+  t.eq(UsageMerge.windowTitle("7d"), "Weekly")
+
+  // old configs without the key load with the default
+  let cfg = try JSONDecoder().decode(WalrusConfig.self, from: Data("{}".utf8))
+  t.eq(cfg.usageCompactWindow, [:])
+  var set = WalrusConfig()
+  set.usageCompactWindow = ["agy": "5h"]
+  let back = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(set))
+  t.eq(back.usageCompactWindow["agy"], "5h")
+}

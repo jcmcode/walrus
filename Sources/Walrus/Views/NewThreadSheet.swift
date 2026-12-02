@@ -8,12 +8,11 @@ struct NewThreadSheet: View {
   @State var project: Project
   /// Snapshots supply offers directly; live use reads what the agents last advertised.
   var previewOffers: [AgentOffer]?
-  /// Fetched once per appearance (the host query is synchronous), then looked up per agent.
   @State private var offers: [AgentOffer]?
   /// Picks are kept per agent so switching agents never carries or loses another agent's choices.
   @State private var launches: [String: ThreadLaunchOptions] = [:]
 
-  private var offer: AgentOffer? { offers?.first { $0.id == agent } }
+  private var offer: AgentOffer? { (previewOffers ?? offers)?.first { $0.id == agent } }
   private var launch: ThreadLaunchOptions { (launches[agent] ?? .init()).normalized(for: offer) }
   private func updateLaunch(_ f: (inout ThreadLaunchOptions) -> Void) {
     var l = launch
@@ -291,13 +290,12 @@ struct NewThreadSheet: View {
     .onAppear {
       messageFocused = true
       loadBranches()
-      loadOffers()
     }
     .onChange(of: project.id) {
       selectedAgent = nil
       loadBranches()
     }
-    .onChange(of: terminalUI) { loadOffers() }
+    .task(id: terminalUI) { await loadOffers() }
   }
 
   /// Model / effort / mode, from what this agent advertised on an earlier session.
@@ -307,12 +305,12 @@ struct NewThreadSheet: View {
       Text("OPTIONS")
         .font(Theme.mono(10, .semibold))
         .foregroundStyle(Theme.textMuted)
-      if let offer, !(offer.models.isEmpty && offer.modes.isEmpty) {
+      let efforts = offer?.efforts(for: launch.model) ?? []
+      if let offer, !offer.models.isEmpty || !efforts.isEmpty || !offer.modes.isEmpty {
         HStack(spacing: 8) {
           if !offer.models.isEmpty {
             optionMenu("Model", value: launch.model, choices: offer.models) { v in updateLaunch { $0.model = v } }
           }
-          let efforts = offer.efforts(for: launch.model)
           if !efforts.isEmpty {
             optionMenu(
               "Effort", value: launch.effort,
@@ -364,9 +362,15 @@ struct NewThreadSheet: View {
     .menuIndicator(.hidden)
   }
 
-  private func loadOffers() {
-    guard offers == nil, !terminalUI else { return }
-    offers = previewOffers ?? model.rambleAgentOffers
+  private func loadOffers() async {
+    guard !terminalUI, previewOffers == nil, offers == nil else { return }
+    if let host = model.sessionHost {
+      let fetched = try? await host.fetchOffers()
+      guard !Task.isCancelled else { return }
+      offers = fetched ?? []
+    } else {
+      offers = model.rambleAgentOffers
+    }
   }
 
   /// The chosen agent's TUI can't take a first prompt on its command line.

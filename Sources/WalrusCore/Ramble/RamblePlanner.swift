@@ -7,32 +7,37 @@ public struct AgentOffer: Codable, Hashable, Sendable {
   public var models: [SessionChoice]
   /// Effort levels per model id (only models a session has used are known).
   public var effortsByModel: [String: [String]]
+  /// Some agents advertise an effort setting without offering any model choices.
+  public var effortsWithoutModel: [String]?
   /// Modes the agent advertised (every one; subagent filtering happens elsewhere).
   public var modes: [SessionChoice]
 
   public init(
     id: String, name: String, models: [SessionChoice] = [], effortsByModel: [String: [String]] = [:],
-    modes: [SessionChoice] = []
+    effortsWithoutModel: [String]? = nil, modes: [SessionChoice] = []
   ) {
     self.id = id
     self.name = name
     self.models = models
     self.effortsByModel = effortsByModel
+    self.effortsWithoutModel = effortsWithoutModel
     self.modes = modes
   }
 
-  /// `modes` is optional on the wire so a session host from an older build still decodes.
+  /// Older hosts omit newer option fields.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decode(String.self, forKey: .id)
     name = try c.decode(String.self, forKey: .name)
     models = try c.decode([SessionChoice].self, forKey: .models)
     effortsByModel = try c.decode([String: [String]].self, forKey: .effortsByModel)
+    effortsWithoutModel = try c.decodeIfPresent([String].self, forKey: .effortsWithoutModel)
     modes = try c.decodeIfPresent([SessionChoice].self, forKey: .modes) ?? []
   }
 
   /// Efforts for `model`, falling back to every level seen on any model.
   public func efforts(for model: String?) -> [String] {
+    if models.isEmpty, let effortsWithoutModel { return effortsWithoutModel }
     if let model, let list = effortsByModel[model], !list.isEmpty { return list }
     var seen: [String] = []
     for list in effortsByModel.values.sorted(by: { $0.count > $1.count }) {

@@ -80,6 +80,17 @@ private struct GeneralSettings: View {
         }
       }
 
+      ForEach(UsageMerge.compactWindowAgents.filter { model.config.agent($0) != nil }, id: \.self) { agent in
+        Picker("\(model.config.agent(agent)?.name ?? agent.capitalized) in compact usage", selection: compactBinding(agent)) {
+          let options = UsageMerge.compactOptions(
+            snapshot: model.usageMonitor.snapshots.first { $0.agent == agent },
+            saved: model.config.usageCompactWindow[agent])
+          ForEach(options, id: \.self) { w in
+            Text(w == "auto" ? "Most used" : UsageMerge.windowTitle(w)).tag(w)
+          }
+        }
+      }
+
       Toggle("Poll GitHub for issues & PRs", isOn: $model.config.githubPolling)
       Picker("GitHub refresh", selection: $model.config.githubPollInterval) {
         Text("1 minute").tag(60.0)
@@ -95,6 +106,14 @@ private struct GeneralSettings: View {
       UpdateSettingsSection()
     }
     .formStyle(.grouped)
+  }
+
+  private func compactBinding(_ agent: String) -> Binding<String> {
+    Binding(
+      get: { model.config.usageCompactWindow[agent] ?? "auto" },
+      set: { v in
+        if v == "auto" { model.config.usageCompactWindow[agent] = nil } else { model.config.usageCompactWindow[agent] = v }
+      })
   }
 
   @MainActor
