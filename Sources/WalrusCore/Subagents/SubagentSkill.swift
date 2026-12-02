@@ -8,7 +8,7 @@ public enum SubagentSkill {
   public static let skillName = "walrus-subagents"
 
   public static let skillDescription =
-    "Spawn, message, and coordinate other Walrus-configured AI coding agents (Claude, Codex, Antigravity, or custom ACP agents) as full persistent subagent sessions."
+    "Spawn, message, and coordinate other Walrus-configured AI coding agents (Claude, Codex, Antigravity, or custom ACP agents) as full persistent subagent sessions, and test web UIs in the built-in Walrus browser (browser_* tools)."
 
   public static let skillMarkdown: String = """
     ---
@@ -66,9 +66,55 @@ public enum SubagentSkill {
        Use a smaller model or lower effort for quick lookups and mechanical edits, and a stronger
        model or higher effort for hard debugging or design work. Use `set_agent_options` to adjust
        a running subagent before sending it a follow-up rather than spawning a new one.
+
+    \(browserMarkdown)
     """
 
-  public static func instructions(enabledAgentsSummary: String) -> String {
+  /// The browser section of the skill. Also what agents read when only the browser is on.
+  public static let browserMarkdown: String = """
+    ## Walrus Browser (`browser_*` tools)
+
+    Your session has its own small WebKit browser, shown to the user in a Walrus pane next to
+    your thread. Use it to check that the web UI you are building actually works: start the dev
+    server yourself (in the background), open it, click through the feature, and look at the result.
+
+    - `browser_navigate` — Open a URL (`url`, e.g. `http://localhost:5173`), or `action: back | forward | reload`.
+    - `browser_snapshot` — Read the page as an outline of roles, names, values and states, with a `[ref=eN]` on each element you can act on. Prefer it to screenshots for finding elements and checking text; take a new one after the page changes.
+    - `browser_click` / `browser_type` / `browser_press_key` — Act on an element by `ref` (or CSS `selector`). `browser_type` replaces the value (`clear: false` appends) and can `submit`.
+    - `browser_wait_for` — Wait for `text`, `text_gone`, a visible `selector`, or `seconds`.
+    - `browser_screenshot` — PNG of the viewport or one element, for layout and visual checks.
+    - `browser_evaluate` — Run JavaScript in the page and get the result back as JSON text (an expression, a function, or statements that `return`).
+    - `browser_console` — Console messages, uncaught errors, failed loads, navigations and dialogs.
+    - `browser_close` — Close the browser and its pane when you are done.
+
+    Notes:
+    - Only local addresses (localhost, 127.0.0.1, [::1]; *.localhost on macOS 26+) open unless the user allowed other sites in Settings, and frames follow the same rule.
+    - Elements inside iframes don't get refs; act on the frame's own page by opening its URL.
+    - The browser has a fresh private profile: no cookies or logins from the user's browsers. Sign in through the app's own UI if a test needs it.
+    - The user can take over the pane. Your actions then fail until they hand it back; snapshots and viewport screenshots still work.
+    - `alert` / `confirm` / `prompt` dialogs are accepted automatically and recorded in `browser_console`.
+    - Check `browser_console` after a failing interaction: errors there usually explain it.
+    """
+
+  /// The MCP `initialize` instructions for the tool families this caller gets.
+  public static func instructions(enabledAgentsSummary: String, subagents: Bool = true, browser: Bool = false) -> String {
+    var parts: [String] = []
+    if subagents { parts.append(subagentInstructions(enabledAgentsSummary: enabledAgentsSummary)) }
+    if browser { parts.append(browserInstructions) }
+    return parts.isEmpty ? "You are running inside Walrus (`walrus` MCP)." : parts.joined(separator: "\n\n")
+  }
+
+  public static let browserInstructions = """
+    You also have a built-in Walrus browser (`browser_*` tools): a private WebKit page the user \
+    watches in a Walrus pane. Use it to test web UIs you build: open the local dev server with \
+    `browser_navigate`, read the page with `browser_snapshot` (prefer it to screenshots), act on \
+    elements by their `ref` with `browser_click` / `browser_type` / `browser_press_key`, use \
+    `browser_wait_for` after actions that load, check `browser_console` for errors, take a \
+    `browser_screenshot` for visual checks, and `browser_close` when done. Only local addresses \
+    open unless the user allowed other sites.
+    """
+
+  static func subagentInstructions(enabledAgentsSummary: String) -> String {
     """
     You are running inside Walrus with cross-agent subagent support (`walrus` MCP). \
     Enabled agents you can spawn and interactively message as full persistent sessions: \

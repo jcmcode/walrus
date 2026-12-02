@@ -116,6 +116,26 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return true
   }
 
+  /// Split `target` (else the active pane) to show `id` beside it, without moving focus: a
+  /// pane the app opens on its own, like an agent's browser, mustn't take the keyboard from
+  /// whatever the user is typing in. An empty layout just shows it. No-op if already shown.
+  public mutating func dock(_ id: UUID, beside target: UUID?, edge: PaneEdge) {
+    let ids = threadIDs
+    guard !ids.contains(id) else { return }
+    guard let anchor = target.flatMap({ ids.contains($0) ? $0 : nil }) ?? active ?? ids.last else {
+      root = .pane(id)
+      active = id
+      return
+    }
+    root = root?.mapPanes { existing in
+      guard existing == anchor else { return .pane(existing) }
+      return .split(id: UUID(), axis: edge.axis, fraction: 0.5,
+                    first: .pane(edge.insertsFirst ? id : anchor),
+                    second: .pane(edge.insertsFirst ? anchor : id))
+    }
+    // A zoomed pane stays zoomed: the user chose to focus on it.
+  }
+
   public mutating func remove(_ id: UUID) {
     let ids = threadIDs
     guard let index = ids.firstIndex(of: id) else { return }

@@ -24,6 +24,7 @@ public final class SessionHostClient {
   private let manifest: URL
   private var sequence: Int
   private var listening: Task<Void, Never>?
+  private var browsing: Task<Void, Never>?
   private var closed = false
   private var lastConfig: WalrusConfig?
   private var projectPaths: [UUID: String] = [:]
@@ -32,6 +33,8 @@ public final class SessionHostClient {
   public var onTurnEnd: ((ThreadInfo, String?, String?) -> Void)?
   public var onInstallRequested: (() -> Void)?
   public var onFailure: ((String) -> Void)?
+  /// Hosts the browser pages. The host forwards each `browser_*` call it has authenticated.
+  public var browser: (any BrowserDriver)?
 
   public init(helper: URL, store: Store, handoffs: URL, bridgePath: String? = nil) throws {
     try FileManager.default.createDirectory(at: handoffs, withIntermediateDirectories: true,
@@ -92,6 +95,7 @@ public final class SessionHostClient {
       NSLog("Walrus could not register the command-line installer: %@", error.localizedDescription)
     }
     try? FileManager.default.removeItem(at: manifest)
+    startBrowsing()
     listening = Task { [weak self, rpc] in
       while !Task.isCancelled {
         do {
@@ -107,6 +111,32 @@ public final class SessionHostClient {
           guard let self, !self.closed, !Task.isCancelled else { return }
           self.onFailure?(error.localizedDescription)
           return
+        }
+      }
+    }
+  }
+
+  /// Long-poll the host for browser calls and answer each one from `browser`. Calls run
+  /// concurrently (a slow `browser_wait_for` doesn't hold up another thread's click); each page
+  /// serializes its own. A host from before the browser rejects the poll, which ends the loop.
+  private func startBrowsing() {
+    guard browser != nil else { return }
+    browsing = Task { [weak self, rpc] in
+      while !Task.isCancelled {
+        let packet: JSON
+        do {
+          packet = try await rpc.request("host/browserNext", params: ["wait": 25])
+        } catch {
+          // A dropped connection is reported by the delivery loop; just stop.
+          return
+        }
+        guard let self, !self.closed, !Task.isCancelled else { return }
+        guard !packet.isNull, let envelope = try? packet.unpack(BrowserEnvelope.self), let browser = self.browser
+        else { continue }
+        Task { @MainActor in
+          let reply = await browser.perform(envelope.request)
+          guard let params = try? ["id": JSON.packet(envelope.id), "reply": JSON.packet(reply)] else { return }
+          _ = try? await rpc.request("host/browserReply", params: params)
         }
       }
     }
@@ -187,11 +217,16 @@ public final class SessionHostClient {
   public func prepareForUpdate() throws {
     let record = SessionHandoff(endpoint: endpoint, sequence: sequence)
     try JSONEncoder().encode(record).write(to: manifest, options: .atomic)
+    // Stop polling for browser calls first: this window is about to exit, and a poll sent
+    // after the host detached it would claim calls meant for the relaunched window.
+    browsing?.cancel()
+    browsing = nil
     do {
       let preserved = try rpc.requestSync("host/handoff", params: ["after": .int(sequence)])
       if preserved.bool == false { try? FileManager.default.removeItem(at: manifest) }
     } catch {
       try? FileManager.default.removeItem(at: manifest)
+      startBrowsing()  // the update was called off; keep serving the pages
       throw error
     }
     disconnect()
@@ -202,6 +237,8 @@ public final class SessionHostClient {
     try? FileManager.default.removeItem(at: InstallerEndpoint.file(for: getpid()))
     listening?.cancel()
     listening = nil
+    browsing?.cancel()
+    browsing = nil
     rpc.close()
   }
 

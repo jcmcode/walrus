@@ -102,6 +102,8 @@ struct WorkspaceView: View {
     if let responder, String(describing: type(of: responder)).localizedCaseInsensitiveContains("terminal") {
       return false
     }
+    // A web page may use Escape itself (closing its own dialog) when a browser pane has focus.
+    if let responder, String(describing: type(of: responder)).hasPrefix("WK") { return false }
     model.toggleZoom(zoomed)
     return true
   }
@@ -129,6 +131,9 @@ private struct SessionPane: View {
       } else if ScratchStore.shared.entry(id) != nil {
         // A terminal or note tab: it draws its own header (title, pop out, close).
         ScratchPaneView(id: id, context: .pane(active: model.selection == id, multiple: multiple, zoomed: zoomed))
+      } else if let page = model.browsers.page(pane: id) {
+        // An agent's browser: its own header (title, owner, zoom, close) and toolbar.
+        BrowserPaneView(page: page, context: .pane(active: model.selection == id, multiple: multiple, zoomed: zoomed))
       } else {
         MissingPane(id: id)
       }

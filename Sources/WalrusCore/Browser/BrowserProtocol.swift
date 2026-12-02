@@ -1,0 +1,552 @@
+import Foundation
+
+// The Walrus browser: one WebKit page per agent thread. Agents drive it through the
+// `walrus` MCP server's `browser_*` tools, and the user watches it in a workspace pane.
+//
+// Why a native WKWebView instead of Playwright (its MCP server or CLI):
+// - Setup. Playwright needs Node plus a browser download of roughly 150 MB, and its window lives
+//   outside Walrus. WebKit ships with macOS, and its view can be docked as a pane next to the
+//   agent that drives it, where the user can watch and take over.
+// - Reach. Every Walrus session already gets the `walrus` MCP server (Claude, Codex, agy, any
+//   ACP agent, Chat or Terminal UI). The browser tools ride the same per-thread HMAC-authenticated
+//   bridge as the subagent tools, so there is no second server to inject and no change to the
+//   user's global agent configs.
+// - Isolation. Each page uses a non-persistent website data store: no cookies, storage or
+//   profile from the user's real browsers, and nothing is written to disk.
+// The trade-off is engine coverage (WebKit only) and a smaller automation surface than
+// Playwright. The goal is checking that a feature works, not cross-browser test suites.
+//
+// This file is the UI-free half: tool schemas, argument parsing, the navigation policy and
+// the reply format. The engine lives in the `WalrusBrowser` target.
+
+/// Something the agent can point at: a `ref` from the last `browser_snapshot`, or a CSS selector.
+public struct BrowserTarget: Codable, Equatable, Sendable {
+  public var ref: String?
+  public var selector: String?
+  /// The agent's human-readable description, shown in the pane's activity line.
+  public var element: String?
+
+  public init(ref: String? = nil, selector: String? = nil, element: String? = nil) {
+    self.ref = ref
+    self.selector = selector
+    self.element = element
+  }
+
+  /// What the pane says the agent is acting on.
+  public var label: String { element ?? ref ?? selector ?? "element" }
+}
+
+/// What `browser_wait_for` waits for: exactly one condition (up to `timeout`), or just `seconds`.
+public struct BrowserWait: Codable, Equatable, Sendable {
+  public var text: String?
+  public var textGone: String?
+  public var selector: String?
+  /// A plain pause.
+  public var seconds: Double?
+  public var timeout: Double
+
+  public init(text: String? = nil, textGone: String? = nil, selector: String? = nil, seconds: Double? = nil,
+    timeout: Double = BrowserLimits.defaultWait)
+  {
+    self.text = text
+    self.textGone = textGone
+    self.selector = selector
+    self.seconds = seconds
+    self.timeout = timeout
+  }
+}
+
+public enum BrowserHistory: String, Codable, Sendable, CaseIterable {
+  case back, forward, reload
+}
+
+public enum BrowserLimits {
+  public static let defaultWait: Double = 10
+  public static let maxWait: Double = 60
+  /// How long a navigation may take before the tool returns with the page still loading.
+  public static let navigationTimeout: Double = 30
+  /// Text replies are capped so one tool result can't flood the agent's context.
+  public static let maxReplyChars = 40_000
+  public static let maxScriptChars = 100_000
+}
+
+/// One browser tool call, validated.
+public enum BrowserCommand: Codable, Equatable, Sendable {
+  case navigate(url: String)
+  case history(BrowserHistory)
+  case snapshot
+  case screenshot(target: BrowserTarget?)
+  case click(target: BrowserTarget, double: Bool)
+  /// `target == nil` types into the focused element.
+  case type(target: BrowserTarget?, text: String, clear: Bool, submit: Bool)
+  case pressKey(String)
+  case waitFor(BrowserWait)
+  case evaluate(String)
+  case console(clear: Bool)
+  case close
+
+  /// Only `browser_navigate` with a URL starts a browser; the rest need one open.
+  public var opensBrowser: Bool {
+    if case .navigate = self { return true }
+    return false
+  }
+
+  /// Calls that only look at the page. They keep working while the user has taken over.
+  /// Clearing the console changes what the user sees, and an element screenshot scrolls the
+  /// element into view, so those don't count.
+  public var isObserving: Bool {
+    switch self {
+    case .snapshot, .waitFor: return true
+    case .screenshot(let target): return target == nil
+    case .console(let clear): return !clear
+    default: return false
+    }
+  }
+
+  /// How long the GUI may take to answer, used by the session host relay.
+  public var replyTimeout: Double {
+    switch self {
+    case .waitFor(let w): return (w.seconds ?? w.timeout) + 20
+    case .navigate, .history: return BrowserLimits.navigationTimeout + 20
+    case .evaluate: return 60
+    default: return 40
+    }
+  }
+
+  /// A short description for the pane's activity line.
+  public var activity: String {
+    switch self {
+    case .navigate(let url): return "Opening \(url)"
+    case .history(let h): return h == .reload ? "Reloading" : "Going \(h.rawValue)"
+    case .snapshot: return "Reading the page"
+    case .screenshot: return "Taking a screenshot"
+    case .click(let target, let double): return "\(double ? "Double-clicking" : "Clicking") \(target.label)"
+    case .type(let target, _, _, _): return "Typing into \(target?.label ?? "the focused element")"
+    case .pressKey(let key): return "Pressing \(key)"
+    case .waitFor(let w):
+      if let text = w.text { return "Waiting for “\(text)”" }
+      if let gone = w.textGone { return "Waiting for “\(gone)” to disappear" }
+      if let selector = w.selector { return "Waiting for \(selector)" }
+      return "Waiting \(Self.format(seconds: w.seconds ?? 0))"
+    case .evaluate: return "Running JavaScript"
+    case .console: return "Reading the console"
+    case .close: return "Closing"
+    }
+  }
+
+  public static func format(seconds: Double) -> String {
+    seconds == seconds.rounded() ? "\(Int(seconds))s" : String(format: "%.1fs", seconds)
+  }
+}
+
+public struct BrowserArgumentError: Error, LocalizedError, Equatable {
+  public let message: String
+  public init(_ message: String) { self.message = message }
+  public var errorDescription: String? { message }
+}
+
+extension BrowserCommand {
+  /// Parse a `browser_*` tool call. Unknown tools and bad arguments throw a message for the agent.
+  public init(tool: String, arguments args: JSON) throws {
+    func string(_ key: String) -> String? {
+      guard let s = args[key]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+      return s
+    }
+    func flag(_ key: String, default value: Bool) throws -> Bool {
+      guard let raw = args[key], !raw.isNull else { return value }
+      guard let b = raw.bool else { throw BrowserArgumentError("'\(key)' must be true or false.") }
+      return b
+    }
+    func target(required: Bool) throws -> BrowserTarget? {
+      let ref = string("ref"), selector = string("selector")
+      if ref != nil && selector != nil { throw BrowserArgumentError("Pass either 'ref' or 'selector', not both.") }
+      if let ref, !BrowserRefs.isValid(ref) {
+        throw BrowserArgumentError("'\(ref)' is not a snapshot ref. Refs look like e12; take a browser_snapshot to get them.")
+      }
+      guard ref != nil || selector != nil else {
+        if required { throw BrowserArgumentError("Pass a 'ref' from browser_snapshot (or a CSS 'selector').") }
+        return nil
+      }
+      return BrowserTarget(ref: ref, selector: selector, element: string("element"))
+    }
+    func seconds(_ key: String) throws -> Double? {
+      guard let raw = args[key], !raw.isNull else { return nil }
+      guard let v = raw.double, v.isFinite, v >= 0 else { throw BrowserArgumentError("'\(key)' must be a number of seconds.") }
+      return min(v, BrowserLimits.maxWait)
+    }
+
+    switch tool {
+    case BrowserTools.navigate:
+      let url = string("url"), action = string("action")
+      switch (url, action) {
+      case (let url?, nil): self = .navigate(url: url)
+      case (nil, let action?):
+        guard let h = BrowserHistory(rawValue: action.lowercased()) else {
+          throw BrowserArgumentError("'action' must be back, forward or reload.")
+        }
+        self = .history(h)
+      case (nil, nil): throw BrowserArgumentError("Pass a 'url' to open (or an 'action': back, forward, reload).")
+      case (_?, _?): throw BrowserArgumentError("Pass either 'url' or 'action', not both.")
+      }
+    case BrowserTools.snapshot:
+      self = .snapshot
+    case BrowserTools.screenshot:
+      self = .screenshot(target: try target(required: false))
+    case BrowserTools.click:
+      self = .click(target: try target(required: true)!, double: try flag("double_click", default: false))
+    case BrowserTools.type:
+      // Typing an empty string is how an agent clears a field, so only a missing value is an error.
+      guard let text = args["text"]?.string else { throw BrowserArgumentError("Pass the 'text' to type.") }
+      self = .type(
+        target: try target(required: false), text: text,
+        clear: try flag("clear", default: true), submit: try flag("submit", default: false))
+    case BrowserTools.pressKey:
+      guard let key = string("key") else { throw BrowserArgumentError("Pass a 'key', e.g. Enter, Escape, Tab or Shift+Tab.") }
+      self = .pressKey(key)
+    case BrowserTools.waitFor:
+      let wait = BrowserWait(
+        text: string("text"), textGone: string("text_gone"), selector: string("selector"),
+        seconds: try seconds("seconds"), timeout: try seconds("timeout_seconds") ?? BrowserLimits.defaultWait)
+      let conditions = [wait.text, wait.textGone, wait.selector].compactMap { $0 }.count
+      if conditions > 1 { throw BrowserArgumentError("Wait for one of 'text', 'text_gone' or 'selector' at a time.") }
+      if conditions == 0 && wait.seconds == nil {
+        throw BrowserArgumentError("Pass 'text', 'text_gone', 'selector' or 'seconds'.")
+      }
+      if conditions == 1 && wait.seconds != nil {
+        throw BrowserArgumentError("'seconds' is a plain pause; with a condition, use 'timeout_seconds'.")
+      }
+      self = .waitFor(wait)
+    case BrowserTools.evaluate:
+      guard let script = string("script") else { throw BrowserArgumentError("Pass the JavaScript 'script' to run.") }
+      guard script.count <= BrowserLimits.maxScriptChars else {
+        throw BrowserArgumentError("The script is too long (max \(BrowserLimits.maxScriptChars) characters).")
+      }
+      self = .evaluate(script)
+    case BrowserTools.console:
+      self = .console(clear: try flag("clear", default: false))
+    case BrowserTools.close:
+      self = .close
+    default:
+      throw BrowserArgumentError("Unknown Walrus browser tool: \(tool)")
+    }
+  }
+}
+
+/// Snapshot refs are generated by the snapshot script as `e<number>`.
+public enum BrowserRefs {
+  public static func isValid(_ ref: String) -> Bool {
+    guard ref.count > 1, ref.count <= 12, ref.first == "e" else { return false }
+    return ref.dropFirst().allSatisfy { $0.isASCII && $0.isNumber }
+  }
+}
+
+/// Where the Walrus browser may go. Agents get local addresses (a dev server on localhost)
+/// unless the user allows other sites in Settings. The policy is applied to every navigation
+/// the page makes, in the main frame and in frames (links, redirects, scripts, new windows),
+/// not only to the URLs agents pass. It is a navigation policy: a local app's own
+/// subresource and fetch requests aren't restricted, because blocking them would break
+/// apps that use a CDN or a hosted API. The agent can reach the network from its shell anyway; what the policy
+/// prevents is the browser itself showing or driving other sites.
+public enum BrowserURLPolicy {
+  public static var blockedHint: String {
+    "The Walrus browser only opens local addresses (\(localNames)). The user can allow other sites in Walrus Settings → Browser."
+  }
+
+  /// How the allowed local names read in messages and Settings.
+  public static var localNames: String {
+    localhostSubdomainsAreLoopback ? "localhost, 127.0.0.1, [::1], *.localhost" : "localhost, 127.0.0.1, [::1]"
+  }
+
+  /// macOS 26 resolves every `*.localhost` name to loopback. Earlier releases may ask DNS, which
+  /// could answer with any address, so there only `localhost` itself counts.
+  public static let localhostSubdomainsAreLoopback =
+    ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+
+  /// Turn what an agent typed into a URL it may open: `localhost:3000/x` gets `http://`.
+  public static func resolve(_ raw: String, allowExternal: Bool) throws -> URL {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { throw BrowserArgumentError("The URL is empty.") }
+    if trimmed.lowercased() == "about:blank" { return URL(string: "about:blank")! }
+    var text = trimmed
+    if !hasScheme(text) { text = "http://" + text }
+    guard let url = URL(string: text), let scheme = url.scheme?.lowercased() else {
+      throw BrowserArgumentError("'\(raw)' is not a valid URL.")
+    }
+    guard scheme == "http" || scheme == "https" else {
+      throw BrowserArgumentError("Only http and https URLs can be opened (got \(scheme):).")
+    }
+    guard let host = url.host, !host.isEmpty else { throw BrowserArgumentError("'\(raw)' has no host.") }
+    guard allowExternal || isLocal(host: host) else {
+      throw BrowserArgumentError("\(host) is not a local address. \(blockedHint)")
+    }
+    return url
+  }
+
+  /// Whether the page may navigate a frame (the main one by default) to `url`.
+  public static func permits(_ url: URL, allowExternal: Bool, mainFrame: Bool = true) -> Bool {
+    let absolute = url.absoluteString.lowercased()
+    switch url.scheme?.lowercased() {
+    case "about": return absolute == "about:blank" || (!mainFrame && absolute == "about:srcdoc")
+    // A blob URL carries the origin of the document that made it: judge that origin.
+    // `blob:null/…` comes from an opaque origin (a data: frame) and may only fill a frame.
+    case "blob":
+      let inner = String(url.absoluteString.dropFirst("blob:".count))
+      if inner.lowercased().hasPrefix("null/") { return !mainFrame }
+      guard let origin = URL(string: inner), origin.scheme?.lowercased() != "blob" else { return false }
+      return permits(origin, allowExternal: allowExternal, mainFrame: mainFrame)
+    // A data: document has an opaque origin and can't navigate anywhere the policy wouldn't.
+    case "data": return !mainFrame
+    case "http", "https":
+      guard let host = url.host, !host.isEmpty else { return false }
+      return allowExternal || isLocal(host: host)
+    default: return false
+    }
+  }
+
+  /// Loopback names and addresses only. Numeric shorthands like `2130706433` are refused
+  /// rather than decoded: a false refusal is safe, a false allowance is not.
+  public static func isLocal(host raw: String, subdomains: Bool = localhostSubdomainsAreLoopback) -> Bool {
+    var host = raw.lowercased()
+    if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+    if host.hasSuffix(".") { host = String(host.dropLast()) }
+    if host == "localhost" || (subdomains && host.hasSuffix(".localhost")) { return true }
+    if host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "0.0.0.0" { return true }
+    let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard octets.count == 4, octets[0] == "127" else { return false }
+    // Plain decimal digits only: `Int` also takes a sign, and a host like `127.0.0.+1` is a
+    // domain name to the URL parser, resolved through DNS.
+    return octets.allSatisfy { part in
+      guard !part.isEmpty, part.count <= 3, part.allSatisfy({ ("0"..."9").contains($0) }), let n = Int(part) else {
+        return false
+      }
+      return (0...255).contains(n)
+    }
+  }
+
+  private static func hasScheme(_ s: String) -> Bool {
+    // `localhost:3000` parses as scheme "localhost"; a real scheme is followed by `//` or is a known opaque one.
+    guard let colon = s.firstIndex(of: ":") else { return false }
+    let scheme = s[..<colon].lowercased()
+    guard let first = scheme.first, first.isLetter,
+      scheme.allSatisfy({ $0.isLetter || $0.isNumber || "+-.".contains($0) })
+    else { return false }
+    let rest = s[s.index(after: colon)...]
+    return rest.hasPrefix("//") || ["about", "data", "javascript", "file", "blob", "mailto"].contains(scheme)
+  }
+}
+
+/// The result of one browser call: text for the agent, plus a PNG for screenshots.
+public struct BrowserReply: Codable, Equatable, Sendable {
+  public var text: String
+  public var image: Data?
+  public var isError: Bool
+
+  public init(text: String, image: Data? = nil, isError: Bool = false) {
+    self.text = text
+    self.image = image
+    self.isError = isError
+  }
+
+  public static func error(_ message: String) -> BrowserReply {
+    BrowserReply(text: "Error: \(message)", isError: true)
+  }
+
+  /// The `bridge/call` result. `text` and `isError` are what every walrus tool returns;
+  /// `content` holds MCP content blocks when there is more than text (an image).
+  public var bridgeResult: JSON {
+    var out: [String: JSON] = ["text": .string(Self.capped(text)), "isError": .bool(isError)]
+    if let image {
+      out["content"] = [
+        ["type": "text", "text": .string(Self.capped(text))],
+        ["type": "image", "data": .string(image.base64EncodedString()), "mimeType": "image/png"],
+      ]
+    }
+    return .object(out)
+  }
+
+  /// MCP `content` for a `bridge/call` result: the host's blocks if it sent any, else its text.
+  public static func mcpContent(from result: JSON) -> [JSON] {
+    if let blocks = result["content"]?.array, !blocks.isEmpty { return blocks }
+    return [["type": "text", "text": .string(result["text"]?.string ?? result.pretty)]]
+  }
+
+  static func capped(_ text: String) -> String {
+    guard text.count > BrowserLimits.maxReplyChars else { return text }
+    return String(text.prefix(BrowserLimits.maxReplyChars))
+      + "\n… (truncated; \(text.count - BrowserLimits.maxReplyChars) more characters)"
+  }
+}
+
+/// A browser call as handed to whatever hosts the pages (the GUI, or `acp-smoke`).
+public struct BrowserRequest: Codable, Equatable, Sendable {
+  /// The calling thread: its page, and the project whose workspace shows the pane.
+  public var thread: ThreadInfo
+  public var command: BrowserCommand
+  public var allowExternal: Bool
+  /// After this the agent has been told the call timed out, so a page that only reaches it
+  /// now (queued behind a long wait) must drop it rather than click or type unasked.
+  public var deadline: Date?
+
+  public init(thread: ThreadInfo, command: BrowserCommand, allowExternal: Bool, deadline: Date? = nil) {
+    self.thread = thread
+    self.command = command
+    self.allowExternal = allowExternal
+    self.deadline = deadline
+  }
+}
+
+/// Whether the app lets a call open or use a page. An enum rather than an optional message,
+/// so "no objection" can't be confused with "no answer".
+public enum BrowserAdmission: Equatable, Sendable {
+  case allow
+  case refuse(String)
+
+  /// Where a caller's lineage stands in the app's own records.
+  public enum Lineage: Equatable, Sendable {
+    case active
+    /// The thread or an ancestor is archived or deleted.
+    case retired
+    /// The thread or an ancestor hasn't reached the app yet (a subagent the session host just made).
+    case unknown
+  }
+
+  /// Walk `thread`'s ancestry in the app's records (`known`), refusing archived or retired
+  /// links. A thread the app doesn't have yet is `.unknown`, so the caller waits rather than
+  /// opening a pane that a concurrent archive of its parent would miss.
+  public static func lineage(
+    of thread: ThreadInfo, known: (UUID) -> ThreadInfo?, isRetired: (UUID) -> Bool
+  ) -> Lineage {
+    var id: UUID? = thread.id
+    var seen = Set<UUID>()
+    while let current = id, seen.insert(current).inserted {
+      if isRetired(current) { return .retired }
+      guard let t = known(current) else { return .unknown }
+      if t.archived { return .retired }
+      id = t.parentThreadID
+    }
+    return .active
+  }
+}
+
+/// Hosts the browser pages. `SubagentCoordinator` calls it after authenticating the caller.
+@MainActor
+public protocol BrowserDriver: AnyObject {
+  func perform(_ request: BrowserRequest) async -> BrowserReply
+}
+
+/// Tool names and the MCP schemas `walrus-mcp` lists.
+public enum BrowserTools {
+  public static let navigate = "browser_navigate"
+  public static let snapshot = "browser_snapshot"
+  public static let screenshot = "browser_screenshot"
+  public static let click = "browser_click"
+  public static let type = "browser_type"
+  public static let pressKey = "browser_press_key"
+  public static let waitFor = "browser_wait_for"
+  public static let evaluate = "browser_evaluate"
+  public static let console = "browser_console"
+  public static let close = "browser_close"
+
+  public static let names = [navigate, snapshot, screenshot, click, type, pressKey, waitFor, evaluate, console, close]
+
+  public static func isBrowserTool(_ name: String) -> Bool { names.contains(name) }
+
+  /// Whether `walrus-mcp` may resend a call after a dropped connection: read-only calls only.
+  /// Reading the console with `clear` is not read-only, and an element screenshot scrolls.
+  public static func isRetrySafe(_ name: String, arguments: JSON) -> Bool {
+    switch name {
+    case snapshot: return true
+    case screenshot:
+      return [arguments["ref"], arguments["selector"]].allSatisfy { $0 == nil || $0 == .null }
+    case console: return arguments["clear"]?.bool != true
+    default: return false
+    }
+  }
+
+  private static let targetProperties: [String: JSON] = [
+    "ref": [
+      "type": "string",
+      "description": "Element ref from the latest browser_snapshot, e.g. 'e12'. Refs are replaced by each new snapshot.",
+    ],
+    "selector": [
+      "type": "string",
+      "description": "CSS selector, as an alternative to 'ref'. The first match is used.",
+    ],
+    "element": [
+      "type": "string",
+      "description": "Short human-readable description of the element (e.g. 'Sign in button'), shown to the user watching the browser.",
+    ],
+  ]
+
+  private static func tool(_ name: String, _ description: String, properties: [String: JSON] = [:], required: [String] = [])
+    -> JSON
+  {
+    var schema: [String: JSON] = ["type": "object", "properties": .object(properties)]
+    if !required.isEmpty { schema["required"] = .array(required.map { .string($0) }) }
+    return ["name": .string(name), "description": .string(description), "inputSchema": .object(schema)]
+  }
+
+  public static var definitions: [JSON] {
+    [
+      tool(
+        navigate,
+        "Open a URL in your own Walrus browser (a WebKit page the user can watch in a Walrus pane), or go back, forward or reload. Use it to check web UIs you are building, e.g. a dev server at http://localhost:3000. Only local addresses open unless the user has allowed other sites. Waits for the page to load and returns its title and URL. The browser has a fresh private profile (no cookies from the user's browsers).",
+        properties: [
+          "url": ["type": "string", "description": "URL to open. 'localhost:5173/path' gets http:// added."],
+          "action": [
+            "type": "string", "enum": ["back", "forward", "reload"],
+            "description": "History action instead of a URL.",
+          ],
+        ]),
+      tool(
+        snapshot,
+        "Read the current page as an accessibility-style outline: roles, names, values and states, with a ref (e.g. [ref=e12]) on each element you can act on. Prefer this over screenshots to find elements and check text. Take a new snapshot after the page changes; old refs stop working."),
+      tool(
+        screenshot,
+        "Capture a PNG of the visible part of the page, or of one element (pass its ref or selector). Use it to check layout and visual details a snapshot can't show. The image is also saved to a temporary file whose path is returned.",
+        properties: targetProperties),
+      tool(
+        click,
+        "Click an element: scrolls it into view and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate).",
+        properties: targetProperties.merging([
+          "double_click": ["type": "boolean", "description": "Double-click instead (default false)."]
+        ]) { a, _ in a }),
+      tool(
+        type,
+        "Type text into an input, textarea, contenteditable element or select (picks the option whose label or value matches). Without ref/selector, types into the focused element. Replaces the current value unless clear=false.",
+        properties: targetProperties.merging([
+          "text": ["type": "string", "description": "Text to enter. An empty string clears the field."],
+          "clear": ["type": "boolean", "description": "Replace the existing value (default true); false appends."],
+          "submit": ["type": "boolean", "description": "Press Enter afterwards, e.g. to submit a form (default false)."],
+        ]) { a, _ in a },
+        required: ["text"]),
+      tool(
+        pressKey,
+        "Press a key on the focused element: Enter, Escape, Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character, optionally with modifiers like 'Shift+Tab' or 'Meta+a'.",
+        properties: ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]],
+        required: ["key"]),
+      tool(
+        waitFor,
+        "Wait until text appears on the page, text disappears, a CSS selector matches a visible element, or a number of seconds passes. Useful after actions that load data.",
+        properties: [
+          "text": ["type": "string", "description": "Wait until this text is visible on the page."],
+          "text_gone": ["type": "string", "description": "Wait until this text is no longer visible."],
+          "selector": ["type": "string", "description": "Wait until this CSS selector matches a visible element."],
+          "seconds": ["type": "number", "description": "Just pause this long (max 60), instead of a condition."],
+          "timeout_seconds": ["type": "number", "description": "Give up after this many seconds (default 10, max 60)."],
+        ]),
+      tool(
+        evaluate,
+        "Run JavaScript in the page and return the result as JSON text. Pass an expression ('document.title', which may 'await'), a function ('() => [...document.links].length'), or statements that 'return' their result. Runs with the page's own globals, also on pages whose CSP forbids eval.",
+        properties: ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]],
+        required: ["script"]),
+      tool(
+        console,
+        "Read console messages, uncaught errors, failed resource loads, navigations and dialogs from the page since it opened (most recent last).",
+        properties: [
+          "clear": ["type": "boolean", "description": "Clear the messages after reading them (default false)."]
+        ]),
+      tool(close, "Close your Walrus browser and its pane. Call it when you are done testing."),
+    ]
+  }
+}

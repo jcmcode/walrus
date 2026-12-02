@@ -1,0 +1,672 @@
+import Foundation
+import WalrusCore
+
+// The built-in browser's UI-free half: tool arguments, the navigation policy, replies, the
+// session host relay, and how the coordinator and walrus-mcp offer and gate the tools.
+// The WebKit engine itself lives in WalrusBrowser and is exercised with `acp-smoke --browser`.
+
+private let testPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+@MainActor
+private final class FakeBrowser: BrowserDriver {
+  var requests: [BrowserRequest] = []
+  static var png: Data { testPNG }
+
+  func perform(_ request: BrowserRequest) async -> BrowserReply {
+    requests.append(request)
+    if case .screenshot = request.command { return BrowserReply(text: "shot", image: Self.png) }
+    return BrowserReply(text: "did: \(request.command.activity)")
+  }
+}
+
+@MainActor
+private final class BrowserTestHost: SubagentHost {
+  var config: WalrusConfig
+  var threads: [ThreadInfo] = []
+
+  init(config: WalrusConfig) { self.config = config }
+
+  func threadInfo(for id: UUID) -> ThreadInfo? { threads.first { $0.id == id } }
+  func childThreads(of parentID: UUID) -> [ThreadInfo] { threads.filter { $0.parentThreadID == parentID } }
+  func allThreads() -> [ThreadInfo] { threads }
+  func projectPaths() -> [String] { [] }
+  func createSubagentThread(
+    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
+    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
+    worktreeBaselineSHA: String?, model: String?, mode: String?, settings: [String: String]?
+  ) -> ThreadInfo {
+    let t = ThreadInfo(projectID: parent.projectID, agent: agent, title: title, cwd: cwd, parentThreadID: parent.id)
+    threads.append(t)
+    return t
+  }
+  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
+    ThreadSession(thread: thread, spec: AgentSpec(id: thread.agent, name: thread.agent, command: []))
+  }
+  func existingSession(_ id: UUID) -> ThreadSession? { nil }
+}
+
+@MainActor
+private func spin(_ timeout: TimeInterval = 5, until done: () -> Bool) -> Bool {
+  let deadline = Date().addingTimeInterval(timeout)
+  while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+  return done()
+}
+
+func browserProtocolTests(_ t: T) throws {
+  func parse(_ tool: String, _ args: JSON = [:]) throws -> BrowserCommand {
+    try BrowserCommand(tool: tool, arguments: args)
+  }
+  func rejects(_ tool: String, _ args: JSON, _ fragment: String, line: UInt = #line) {
+    do {
+      _ = try parse(tool, args)
+      t.fail("\(tool) \(args.compact) should be rejected", line: line)
+    } catch {
+      t.expect(error.localizedDescription.contains(fragment), "\(error.localizedDescription)", line: line)
+    }
+  }
+
+  t.eq(BrowserTools.names.count, Set(BrowserTools.names).count)
+  t.eq(BrowserTools.definitions.compactMap { $0["name"]?.string }, BrowserTools.names)
+  for tool in BrowserTools.definitions {
+    t.eq(tool["inputSchema"]?["type"]?.string, "object")
+    t.expect((tool["description"]?.string?.count ?? 0) > 20)
+  }
+  t.expect(BrowserTools.isBrowserTool("browser_click"))
+  t.expect(!BrowserTools.isBrowserTool("spawn_agent"))
+
+  t.eq(try parse("browser_navigate", ["url": " localhost:3000 "]), .navigate(url: "localhost:3000"))
+  t.eq(try parse("browser_navigate", ["action": "Back"]), .history(.back))
+  rejects("browser_navigate", [:], "url")
+  rejects("browser_navigate", ["url": "x", "action": "reload"], "not both")
+  rejects("browser_navigate", ["action": "sideways"], "back, forward or reload")
+
+  t.eq(try parse("browser_snapshot"), .snapshot)
+  t.eq(try parse("browser_screenshot"), .screenshot(target: nil))
+  t.eq(try parse("browser_screenshot", ["ref": "e4"]), .screenshot(target: BrowserTarget(ref: "e4")))
+
+  t.eq(
+    try parse("browser_click", ["ref": "e12", "element": "Sign in button"]),
+    .click(target: BrowserTarget(ref: "e12", element: "Sign in button"), double: false))
+  t.eq(
+    try parse("browser_click", ["selector": "#go", "double_click": true]),
+    .click(target: BrowserTarget(selector: "#go"), double: true))
+  rejects("browser_click", [:], "ref")
+  rejects("browser_click", ["ref": "e1", "selector": "#a"], "not both")
+  rejects("browser_click", ["ref": "button"], "not a snapshot ref")
+  rejects("browser_click", ["ref": "e1", "double_click": "yes"], "true or false")
+
+  // Typing replaces by default; an empty string clears; a missing text is an error.
+  t.eq(
+    try parse("browser_type", ["ref": "e3", "text": "Ada"]),
+    .type(target: BrowserTarget(ref: "e3"), text: "Ada", clear: true, submit: false))
+  t.eq(
+    try parse("browser_type", ["text": "", "clear": false, "submit": true]),
+    .type(target: nil, text: "", clear: false, submit: true))
+  rejects("browser_type", ["ref": "e3"], "text")
+
+  t.eq(try parse("browser_press_key", ["key": "Shift+Tab"]), .pressKey("Shift+Tab"))
+  rejects("browser_press_key", ["key": "  "], "key")
+
+  t.eq(try parse("browser_wait_for", ["text": "Saved"]), .waitFor(BrowserWait(text: "Saved")))
+  t.eq(try parse("browser_wait_for", ["seconds": 2]), .waitFor(BrowserWait(seconds: 2)))
+  t.eq(
+    try parse("browser_wait_for", ["selector": ".done", "timeout_seconds": 500]),
+    .waitFor(BrowserWait(selector: ".done", timeout: BrowserLimits.maxWait)))
+  rejects("browser_wait_for", [:], "seconds")
+  rejects("browser_wait_for", ["text": "a", "text_gone": "b"], "one of")
+  rejects("browser_wait_for", ["seconds": -1], "number of seconds")
+  rejects("browser_wait_for", ["text": "Saved", "seconds": 5], "timeout_seconds")
+
+  t.eq(try parse("browser_evaluate", ["script": "document.title"]), .evaluate("document.title"))
+  rejects("browser_evaluate", [:], "script")
+  rejects("browser_evaluate", ["script": .string(String(repeating: "x", count: BrowserLimits.maxScriptChars + 1))], "too long")
+
+  t.eq(try parse("browser_console"), .console(clear: false))
+  t.eq(try parse("browser_console", ["clear": true]), .console(clear: true))
+  t.eq(try parse("browser_close"), .close)
+  rejects("browser_fly", [:], "Unknown Walrus browser tool")
+
+  // Only navigation opens a browser; observing calls still work while the user drives.
+  t.expect(BrowserCommand.navigate(url: "x").opensBrowser)
+  t.expect(!BrowserCommand.snapshot.opensBrowser)
+  t.expect(BrowserCommand.snapshot.isObserving && BrowserCommand.screenshot(target: nil).isObserving)
+  t.expect(!BrowserCommand.screenshot(target: BrowserTarget(ref: "e1")).isObserving, "element shots scroll")
+  t.expect(!BrowserCommand.click(target: BrowserTarget(ref: "e1"), double: false).isObserving)
+  t.expect(!BrowserCommand.evaluate("1").isObserving)
+  t.expect(BrowserCommand.console(clear: false).isObserving && !BrowserCommand.console(clear: true).isObserving)
+  // Only read-only calls are resent after a dropped connection.
+  t.expect(BrowserTools.isRetrySafe("browser_snapshot", arguments: [:]))
+  t.expect(BrowserTools.isRetrySafe("browser_screenshot", arguments: [:]))
+  t.expect(!BrowserTools.isRetrySafe("browser_screenshot", arguments: ["ref": "e2"]))
+  t.expect(!BrowserTools.isRetrySafe("browser_screenshot", arguments: ["selector": "form"]))
+  t.expect(BrowserTools.isRetrySafe("browser_console", arguments: [:]))
+  t.expect(!BrowserTools.isRetrySafe("browser_console", arguments: ["clear": true]))
+  t.expect(!BrowserTools.isRetrySafe("browser_click", arguments: ["ref": "e1"]))
+  t.expect(BrowserCommand.waitFor(BrowserWait(seconds: 50)).replyTimeout >= 70)
+  t.expect(BrowserCommand.waitFor(BrowserWait(text: "a", timeout: 60)).replyTimeout > 60)
+  t.eq(BrowserCommand.click(target: BrowserTarget(ref: "e1", element: "Save"), double: false).activity, "Clicking Save")
+
+  t.expect(BrowserRefs.isValid("e1") && BrowserRefs.isValid("e204"))
+  t.expect(!BrowserRefs.isValid("e") && !BrowserRefs.isValid("1") && !BrowserRefs.isValid("e1a") && !BrowserRefs.isValid("e-1"))
+
+  // Requests cross the session host relay as Codable packets.
+  let request = BrowserRequest(
+    thread: ThreadInfo(projectID: UUID(), agent: "codex", cwd: "/tmp"),
+    command: .type(target: BrowserTarget(selector: "input"), text: "hi", clear: false, submit: true),
+    allowExternal: true, deadline: Date(timeIntervalSinceReferenceDate: 800_000_000))
+  t.eq(try JSONDecoder().decode(BrowserRequest.self, from: JSONEncoder().encode(request)), request)
+}
+
+func browserURLPolicyTests(_ t: T) throws {
+  func resolved(_ raw: String, external: Bool = false) -> String? {
+    (try? BrowserURLPolicy.resolve(raw, allowExternal: external))?.absoluteString
+  }
+  t.eq(resolved("localhost:3000/app?x=1"), "http://localhost:3000/app?x=1")
+  t.eq(resolved("http://localhost"), "http://localhost")
+  t.eq(resolved("https://LOCALHOST:8443/"), "https://LOCALHOST:8443/")
+  t.eq(resolved("127.0.0.1:8080"), "http://127.0.0.1:8080")
+  t.eq(resolved("http://127.3.2.1/"), "http://127.3.2.1/")
+  t.eq(resolved("http://[::1]:5173/"), "http://[::1]:5173/")
+  // *.localhost only where the resolver guarantees loopback (macOS 26+).
+  t.eq(resolved("app.localhost:4000"), BrowserURLPolicy.localhostSubdomainsAreLoopback ? "http://app.localhost:4000" : nil)
+  t.expect(BrowserURLPolicy.isLocal(host: "app.localhost", subdomains: true))
+  t.expect(!BrowserURLPolicy.isLocal(host: "app.localhost", subdomains: false))
+  t.expect(BrowserURLPolicy.isLocal(host: "localhost", subdomains: false))
+  t.eq(resolved("http://0.0.0.0:8000"), "http://0.0.0.0:8000")
+  t.eq(resolved("about:blank"), "about:blank")
+
+  // Not local: other hosts, lookalikes, credentials tricks, numeric shorthands.
+  for raw in [
+    "example.com", "https://example.com", "http://localhost.evil.com", "http://localhost@evil.com/",
+    "http://127.0.0.1.nip.io", "http://2130706433/", "http://127.1/", "http://127.0.0.256/", "http://128.0.0.1",
+    "http://10.0.0.5:3000", "http://[::2]/", "http://127.0.0.+1/", "http://127.0.0.-1/", "http://127.+0.0.1/",
+  ] {
+    t.eq(resolved(raw), nil)
+  }
+  // Never: non-web schemes, even with external sites allowed.
+  for raw in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "ftp://localhost/", "", "http://"] {
+    t.eq(resolved(raw, external: true), nil)
+  }
+  t.eq(resolved("example.com/docs", external: true), "http://example.com/docs")
+  do {
+    _ = try BrowserURLPolicy.resolve("example.com", allowExternal: false)
+    t.fail("expected a refusal")
+  } catch {
+    t.expect(error.localizedDescription.contains("Settings → Browser"))
+  }
+
+  // What a page may navigate its main frame to.
+  func permits(_ s: String, external: Bool = false) -> Bool {
+    BrowserURLPolicy.permits(URL(string: s)!, allowExternal: external)
+  }
+  t.expect(permits("http://localhost:3000/next"))
+  t.expect(permits("about:blank"))
+  t.expect(permits("blob:http://localhost:3000/5f1c"))
+  // A blob is judged by the origin that made it.
+  t.expect(!permits("blob:https://example.com/5f1c"))
+  t.expect(permits("blob:https://example.com/5f1c", external: true))
+  t.expect(!permits("blob:null/5f1c"))
+  // Frames follow the same rule, plus the documents only a frame can hold.
+  func frame(_ s: String, external: Bool = false) -> Bool {
+    BrowserURLPolicy.permits(URL(string: s)!, allowExternal: external, mainFrame: false)
+  }
+  t.expect(frame("http://localhost:3000/embed"))
+  t.expect(!frame("https://example.com/embed"))
+  t.expect(frame("https://example.com/embed", external: true))
+  t.expect(frame("about:srcdoc") && frame("about:blank") && frame("data:text/html,x") && frame("blob:null/5f1c"))
+  t.expect(!frame("blob:https://example.com/5f1c"))
+  t.expect(!frame("file:///etc/passwd", external: true))
+  t.expect(!permits("https://example.com/"))
+  t.expect(permits("https://example.com/", external: true))
+  t.expect(!permits("about:srcdoc"))
+  t.expect(!permits("data:text/html,x", external: true))
+  t.expect(!permits("file:///Users/", external: true))
+  t.expect(BrowserURLPolicy.isLocal(host: "[::1]") && BrowserURLPolicy.isLocal(host: "Localhost."))
+  t.expect(!BrowserURLPolicy.isLocal(host: "127.0.0.+1") && !BrowserURLPolicy.isLocal(host: "127.0.0.１"))
+  t.expect(!permits("blob:NULL/5f1c"))
+}
+
+func browserReplyTests(_ t: T) throws {
+  let text = BrowserReply(text: "Page: Home").bridgeResult
+  t.eq(text["text"]?.string, "Page: Home")
+  t.eq(text["isError"]?.bool, false)
+  t.eq(text["content"], nil)
+  t.eq(BrowserReply.mcpContent(from: text), [["type": "text", "text": "Page: Home"]])
+
+  let shot = BrowserReply(text: "Screenshot", image: testPNG).bridgeResult
+  let blocks = BrowserReply.mcpContent(from: shot)
+  t.eq(blocks.count, 2)
+  t.eq(blocks[0]["text"]?.string, "Screenshot")
+  t.eq(blocks[1]["type"]?.string, "image")
+  t.eq(blocks[1]["mimeType"]?.string, "image/png")
+  t.eq(blocks[1]["data"]?.string.flatMap { Data(base64Encoded: $0) }, testPNG)
+
+  let error = BrowserReply.error("No browser is open").bridgeResult
+  t.eq(error["isError"]?.bool, true)
+  t.eq(error["text"]?.string, "Error: No browser is open")
+
+  // A reply can't flood the agent's context.
+  let long = BrowserReply(text: String(repeating: "a", count: BrowserLimits.maxReplyChars + 500)).bridgeResult
+  let capped = long["text"]?.string ?? ""
+  t.expect(capped.count < BrowserLimits.maxReplyChars + 100 && capped.hasSuffix("(truncated; 500 more characters)"))
+
+  // Older hosts answer with text only; walrus-mcp still shows it.
+  t.eq(BrowserReply.mcpContent(from: ["text": "legacy", "isError": false]), [["type": "text", "text": "legacy"]])
+
+  // Config: on by default, local-only by default, and the bridge runs for either family.
+  let legacy = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"subagentsEnabled": false}"#.utf8))
+  t.eq(legacy.browserEnabled, true)
+  t.eq(legacy.browserAllowExternal, false)
+  t.expect(legacy.bridgeEnabled)
+  var off = legacy
+  off.browserEnabled = false
+  t.expect(!off.bridgeEnabled)
+  let saved = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(off))
+  t.eq(saved.browserEnabled, false)
+
+  // Agents learn about the browser from the MCP instructions and the packaged skill.
+  let both = SubagentSkill.instructions(enabledAgentsSummary: "claude", subagents: true, browser: true)
+  t.expect(both.contains("spawn_agent") && both.contains("browser_snapshot"))
+  let browserOnly = SubagentSkill.instructions(enabledAgentsSummary: "claude", subagents: false, browser: true)
+  t.expect(browserOnly.contains("browser_navigate") && !browserOnly.contains("spawn_agent"))
+  t.expect(!SubagentSkill.instructions(enabledAgentsSummary: "claude").contains("browser_"))
+  t.expect(SubagentSkill.skillMarkdown.contains("## Walrus Browser"))
+  for name in BrowserTools.names { t.expect(SubagentSkill.skillMarkdown.contains(name), name) }
+}
+
+func browserRelayTests(_ t: T) throws {
+  MainActor.assumeIsolated {
+    let relay = BrowserRelay()
+    let thread = ThreadInfo(projectID: UUID(), agent: "claude", cwd: "/tmp")
+    let request = BrowserRequest(thread: thread, command: .snapshot, allowExternal: false)
+
+    // No GUI polling: fail fast instead of hanging the agent.
+    var reply: BrowserReply?
+    Task { reply = await relay.perform(request) }
+    t.expect(spin { reply != nil })
+    t.expect(reply?.isError == true && reply?.text.contains("No Walrus window") == true)
+
+    // A waiting poll gets the request straight away; the reply resolves the agent's call.
+    var envelope: BrowserEnvelope??
+    Task { envelope = .some(await relay.next(wait: 5)) }
+    t.expect(spin { relay.isAttached })
+    reply = nil
+    Task { reply = await relay.perform(request) }
+    t.expect(spin { envelope != nil })
+    t.eq(envelope??.request.command, request.command)
+    t.eq(envelope??.request.thread.id, thread.id)
+    // The forwarded request carries the moment the agent stops waiting.
+    t.expect((envelope??.request.deadline ?? .distantPast) > Date())
+    t.eq(reply, nil)
+    relay.reply(envelope!!.id, BrowserReply(text: "outline"))
+    t.expect(spin { reply != nil })
+    t.eq(reply?.text, "outline")
+
+    // Between polls the GUI still counts as attached; the request queues for the next poll.
+    reply = nil
+    Task { reply = await relay.perform(request) }
+    _ = spin(0.05) { false }
+    envelope = nil
+    Task { envelope = .some(await relay.next(wait: 5)) }
+    t.expect(spin { envelope != nil })
+    let queued = envelope!!
+    relay.reply(queued.id, BrowserReply(text: "queued"))
+    t.expect(spin { reply != nil })
+    t.eq(reply?.text, "queued")
+    relay.reply(queued.id, BrowserReply(text: "late"))  // ignored
+    t.eq(reply?.text, "queued")
+
+    // An unanswered request times out with an error.
+    relay.replyTimeoutOverride = 0.2
+    reply = nil
+    envelope = nil
+    Task { envelope = .some(await relay.next(wait: 5)) }
+    Task { reply = await relay.perform(request) }
+    t.expect(spin { reply != nil })
+    t.expect(reply?.isError == true && reply?.text.contains("didn't answer") == true)
+    relay.replyTimeoutOverride = nil
+
+    // An idle poll returns nil so the GUI polls again, and a newer poll replaces an older one.
+    var idle: BrowserEnvelope??
+    Task { idle = .some(await relay.next(wait: 0.1)) }
+    t.expect(spin { idle != nil })
+    t.eq(idle!, nil)
+    var older: BrowserEnvelope??, newer: BrowserEnvelope??
+    Task { older = .some(await relay.next(wait: 5)) }
+    t.expect(spin { relay.isAttached })
+    _ = spin(0.05) { false }
+    Task { newer = .some(await relay.next(wait: 5)) }
+    t.expect(spin { older != nil })
+    t.eq(older!, nil)
+    t.eq(newer, nil)
+
+    // Shutting down fails everything in flight.
+    reply = nil
+    Task { reply = await relay.perform(request) }
+    t.expect(spin { newer != nil })
+    relay.detach()
+    t.expect(spin { reply != nil })
+    t.expect(reply?.isError == true)
+    t.expect(!relay.isAttached)
+
+    // A poll that was waiting when the GUI went away must not mark it attached again.
+    var orphan: BrowserEnvelope??
+    Task { orphan = .some(await relay.next(wait: 5)) }
+    t.expect(spin { relay.isAttached })
+    relay.detach()
+    t.expect(spin { orphan != nil })
+    _ = spin(0.05) { false }
+    t.expect(!relay.isAttached, "a detached poll left the relay attached")
+  }
+}
+
+func browserBridgeTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-bridge-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var config = WalrusConfig(subagentsEnabled: false)
+    config.browserEnabled = true
+    let host = BrowserTestHost(config: config)
+    let bridge = SubagentBridgeServer(
+      socketPath: "/tmp/walrus-browser-test-\(UUID().uuidString.prefix(8)).sock", keyFileURL: dir.appendingPathComponent("bridge.key"))
+    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: nil)
+    coordinator.host = host
+    try bridge.start()
+    defer { bridge.stop() }
+
+    let project = UUID()
+    let root = ThreadInfo(projectID: project, agent: "claude", title: "Root", cwd: dir.path)
+    var planner = ThreadInfo(projectID: project, agent: "claude", title: "Planner", cwd: dir.path)
+    planner.isRamblePlanner = true
+    let deep = ThreadInfo(projectID: project, agent: "codex", title: "Deep", cwd: dir.path,
+      parentThreadID: root.id, subagentDepth: config.subagentMaxDepth)
+    host.threads = [root, planner, deep]
+
+    // Who gets the walrus MCP server.
+    t.expect(coordinator.mcpServers(for: root).count == 0, "no subagents and nothing hosts pages")
+    let fake = FakeBrowser()
+    coordinator.browser = fake
+    t.expect(coordinator.mcpServers(for: root).count == 1, "the browser alone is enough")
+    t.expect(coordinator.mcpServers(for: planner).count == 0, "Ramble planners never get it")
+    host.config.browserEnabled = false
+    t.eq(coordinator.mcpServers(for: root).count, 0)
+    host.config.browserEnabled = true
+    host.config.subagentsEnabled = true
+    t.expect(!coordinator.offersSubagentTools(to: deep, config: host.config), "at the nesting limit")
+    t.expect(coordinator.offersBrowser(to: deep, config: host.config), "subagents at any depth browse")
+    t.eq(coordinator.mcpServers(for: deep).count, 1)
+    if var spec = host.config.agent("claude"), let i = host.config.agents.firstIndex(where: { $0.id == "claude" }) {
+      spec.canInvokeSubagents = false
+      host.config.agents[i] = spec
+      t.expect(!coordinator.offersSubagentTools(to: root, config: host.config))
+      t.expect(coordinator.mcpServers(for: root).count == 1, "“Can invoke” is about subagents only")
+      t.expect(coordinator.tuiLaunchCommand(baseCommand: "claude", spec: spec, thread: root).contains("--plugin-dir"))
+    }
+    host.config = config
+
+    func client(_ thread: ThreadInfo) -> SubagentBridgeClient {
+      SubagentBridgeClient(socketPath: bridge.socketPath, token: bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0))
+    }
+    @MainActor func request(_ c: SubagentBridgeClient, _ method: String, _ params: [String: JSON] = [:]) throws -> JSON {
+      var out: Result<JSON, Error>?
+      DispatchQueue.global().async { out = Result { try c.requestSync(method, params: params) } }
+      t.expect(spin(10) { out != nil }, "\(method) timed out")
+      return try out!.get()
+    }
+    @MainActor func call(_ c: SubagentBridgeClient, _ tool: String, _ args: JSON = [:]) throws -> JSON {
+      try request(c, "bridge/call", ["tool": .string(tool), "arguments": args])
+    }
+
+    let rootClient = client(root)
+    defer { rootClient.close() }
+    let meta = try request(rootClient, "bridge/meta")
+    t.eq(meta["browser"]?.bool, true)
+    t.eq(meta["subagentTools"]?.bool, false)
+    t.expect(BridgeFeatures.advertised(in: meta).contains(BridgeFeatures.browser))
+
+    let opened = try call(rootClient, "browser_navigate", ["url": "localhost:5173"])
+    t.eq(opened["isError"]?.bool, false)
+    t.eq(opened["text"]?.string, "did: Opening localhost:5173")
+    t.eq(fake.requests.last?.command, .navigate(url: "localhost:5173"))
+    t.eq(fake.requests.last?.thread.id, root.id)
+    t.eq(fake.requests.last?.allowExternal, false)
+    host.config.browserAllowExternal = true
+    _ = try call(rootClient, "browser_snapshot")
+    t.expect(fake.requests.last?.allowExternal == true, "the policy follows Settings without reconnecting")
+    host.config.browserAllowExternal = false
+
+    let shot = try call(rootClient, "browser_screenshot", ["ref": "e2"])
+    t.eq(BrowserReply.mcpContent(from: shot).last?["data"]?.string, FakeBrowser.png.base64EncodedString())
+
+    let bad = try call(rootClient, "browser_click", [:])
+    t.eq(bad["isError"]?.bool, true)
+    t.expect(bad["text"]?.string?.contains("ref") == true)
+    let count = fake.requests.count
+
+    // Ramble planners are refused even if a token outlived the missing server.
+    let plannerClient = client(planner)
+    defer { plannerClient.close() }
+    let refused = try call(plannerClient, "browser_navigate", ["url": "localhost:5173"])
+    t.eq(refused["isError"]?.bool, true)
+    t.expect(refused["text"]?.string?.contains("Ramble planners") == true)
+    t.eq(try request(plannerClient, "bridge/meta")["browser"]?.bool, false)
+
+    // A token that exists for the browser doesn't open the subagent tools.
+    t.eq(meta["canSpawn"]?.bool, false)
+    let listed = try call(rootClient, "list_agents")
+    t.eq(listed["isError"]?.bool, true)
+    t.expect(listed["text"]?.string?.contains("disabled") == true)
+    host.config.subagentsEnabled = true
+    if let i = host.config.agents.firstIndex(where: { $0.id == "claude" }) {
+      host.config.agents[i].canInvokeSubagents = false
+      let spawned = try call(rootClient, "spawn_agent", ["agent": "codex", "prompt": "hi"])
+      t.eq(spawned["isError"]?.bool, true)
+      t.expect(spawned["text"]?.string?.contains("isn't allowed") == true)
+      t.eq(try request(rootClient, "bridge/meta")["canSpawn"]?.bool, false)
+    }
+    let deepClient = client(deep)
+    defer { deepClient.close() }
+    let tooDeep = try call(deepClient, "list_agents")
+    t.expect(tooDeep["text"]?.string?.contains("nesting depth") == true)
+    host.config = config
+
+    // An archived thread can't reopen its browser.
+    var archived = root
+    archived.id = UUID()
+    archived.archived = true
+    host.threads.append(archived)
+    let archivedClient = client(archived)
+    defer { archivedClient.close() }
+    let reopened = try call(archivedClient, "browser_navigate", ["url": "localhost:5173"])
+    t.expect(reopened["text"]?.string?.contains("archived") == true)
+
+    host.config.browserEnabled = false
+    let disabled = try call(rootClient, "browser_snapshot")
+    t.expect(disabled["text"]?.string?.contains("turned off") == true)
+    host.config.browserEnabled = true
+    t.expect(fake.requests.count == count, "refused calls never reach the pages")
+
+    // walrus-mcp end to end: lists only the browser tools here and passes images through.
+    guard let mcp = SubagentCoordinator.resolveHelperExecutable() else { return print("  (skipped walrus-mcp: not built)") }
+    // A binary from before the browser can't pass this; ask it rather than guessing from file dates.
+    let skillCheck = Process()
+    skillCheck.executableURL = URL(fileURLWithPath: mcp)
+    skillCheck.arguments = ["--print-global-skill"]
+    let skillOut = Pipe()
+    skillCheck.standardOutput = skillOut
+    skillCheck.standardError = FileHandle.nullDevice
+    try skillCheck.run()
+    let skill = String(decoding: skillOut.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    skillCheck.waitUntilExit()
+    guard skill.contains("## Walrus Browser") else {
+      return print("  (skipped walrus-mcp: built before the browser; run `swift build` first)")
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: mcp)
+    var env = ProcessInfo.processInfo.environment
+    env["WALRUS_BRIDGE_SOCK"] = bridge.socketPath
+    env["WALRUS_BRIDGE_TOKEN"] = bridge.register(threadID: root.id, depth: 0)
+    proc.environment = env
+    let input = Pipe(), output = Pipe()
+    proc.standardInput = input
+    proc.standardOutput = output
+    proc.standardError = FileHandle.nullDevice
+    try proc.run()
+    for message in [
+      RPCMessage.request(id: .int(1), method: "initialize", params: ["protocolVersion": "2025-11-25"]),
+      RPCMessage.request(id: .int(2), method: "tools/list", params: [:]),
+      RPCMessage.request(id: .int(3), method: "tools/call", params: ["name": "browser_screenshot", "arguments": [:]]),
+    ] {
+      input.fileHandleForWriting.write(message.line)
+    }
+    try? input.fileHandleForWriting.close()
+    var data: Data?
+    DispatchQueue.global().async {
+      let d = output.fileHandleForReading.readDataToEndOfFile()
+      proc.waitUntilExit()
+      DispatchQueue.main.async { data = d }
+    }
+    t.expect(spin(15) { data != nil }, "walrus-mcp did not exit")
+    var lines = LineBuffer()
+    var results: [RPCID: JSON] = [:]
+    for case .response(let id, let result?, _) in lines.feed(data ?? Data()).compactMap(RPCMessage.parse) {
+      results[id] = result
+    }
+    let instructions = results[.int(1)]?["instructions"]?.string ?? ""
+    t.expect(instructions.contains("browser_navigate") && !instructions.contains("spawn_agent"), instructions)
+    t.eq(results[.int(2)]?["tools"]?.array?.compactMap { $0["name"]?.string }, BrowserTools.names)
+    let content = results[.int(3)]?["content"]?.array ?? []
+    t.eq(content.compactMap { $0["type"]?.string }, ["text", "image"])
+    t.eq(content.last?["data"]?.string, FakeBrowser.png.base64EncodedString())
+  }
+}
+
+/// The bundled path: the agent-facing bridge runs in the session host, the pages in the GUI.
+func browserSessionHostTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
+    defer { rig.cleanup() }
+    let store = Store(stateURL: rig.dir.appendingPathComponent("state.json"),
+      threadsDir: rig.dir.appendingPathComponent("threads"))
+    let bridge = "/tmp/walrus-host-browser-\(UUID().uuidString.prefix(8)).sock"
+    let project = Project(name: "Test", path: rig.dir.path)
+    let thread = ThreadInfo(projectID: project.id, agent: "claude", cwd: rig.dir.path)
+    var index = AppState()
+    index.projects = [project]
+    index.threads = [thread]
+    store.save(index)
+    store.flush()
+    var config = WalrusConfig(subagentsEnabled: false)
+    config.browserEnabled = true
+
+    let gui = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,
+      handoffs: rig.dir.appendingPathComponent("handoffs"), bridgePath: bridge)
+    let pages = FakeBrowser()
+    gui.browser = pages
+    try gui.start()
+    defer { try? gui.quit() }
+    try gui.configure(config, projects: [project])
+    t.expect(!gui.bridgePath.isEmpty, "the bridge runs for the browser alone")
+
+    let keys = SubagentBridgeServer(socketPath: bridge, keyFileURL: rig.dir.appendingPathComponent("bridge.key"))
+    let agent = SubagentBridgeClient(socketPath: bridge, token: keys.token(for: thread.id))
+    defer { agent.close() }
+    _ = spin(0.3) { false }  // the GUI's first poll reaches the host
+    @MainActor func call(_ tool: String, _ args: JSON) -> JSON? {
+      var result: JSON?
+      Task { result = try? await agent.request("bridge/call", params: ["tool": .string(tool), "arguments": args]) }
+      t.expect(rig.wait(15) { result != nil }, "\(tool) through the host timed out")
+      return result
+    }
+    let opened = call("browser_navigate", ["url": "localhost:3000"])
+    t.eq(opened?["isError"]?.bool, false)
+    t.eq(opened?["text"]?.string, "did: Opening localhost:3000")
+    t.eq(pages.requests.first?.thread.id, thread.id)
+    let shot = call("browser_screenshot", [:])
+    t.eq(shot.map(BrowserReply.mcpContent)?.last?["data"]?.string, FakeBrowser.png.base64EncodedString())
+    t.eq(pages.requests.count, 2)
+  }
+}
+
+func browserAdmissionTests(_ t: T) throws {
+  let project = UUID()
+  var root = ThreadInfo(projectID: project, agent: "claude", title: "Root", cwd: "/tmp")
+  let child = ThreadInfo(projectID: project, agent: "codex", title: "Child", cwd: "/tmp", parentThreadID: root.id, subagentDepth: 1)
+  let grandchild = ThreadInfo(projectID: project, agent: "agy", title: "Grandchild", cwd: "/tmp",
+    parentThreadID: child.id, subagentDepth: 2)
+  var known: [UUID: ThreadInfo] = [root.id: root, child.id: child, grandchild.id: grandchild]
+  var retired: Set<UUID> = []
+  func lineage(_ thread: ThreadInfo) -> BrowserAdmission.Lineage {
+    BrowserAdmission.lineage(of: thread, known: { known[$0] }, isRetired: { retired.contains($0) })
+  }
+  t.eq(lineage(grandchild), .active)
+  // Archiving the root reaches every descendant, even ones whose own record isn't archived.
+  root.archived = true
+  known[root.id] = root
+  t.eq(lineage(grandchild), .retired)
+  root.archived = false
+  known[root.id] = root
+  // Deleted threads leave the records but stay retired.
+  known[child.id] = nil
+  retired.insert(child.id)
+  t.eq(lineage(grandchild), .retired)
+  retired.removeAll()
+  // A link the app hasn't received yet (the caller itself, or a parent) means wait, not allow.
+  t.eq(lineage(grandchild), .unknown)
+  known[child.id] = child
+  let fresh = ThreadInfo(projectID: project, agent: "claude", title: "Fresh", cwd: "/tmp", parentThreadID: child.id, subagentDepth: 2)
+  t.eq(lineage(fresh), .unknown)
+  known[fresh.id] = fresh
+  t.eq(lineage(fresh), .active)
+  // A cycle in corrupt records ends the walk instead of hanging.
+  var a = ThreadInfo(projectID: project, agent: "claude", cwd: "/tmp")
+  var b = ThreadInfo(projectID: project, agent: "claude", cwd: "/tmp", parentThreadID: a.id)
+  a.parentThreadID = b.id
+  b.parentThreadID = a.id
+  known[a.id] = a
+  known[b.id] = b
+  t.eq(lineage(a), .active)
+  t.expect(BrowserAdmission.allow != .refuse("x"))
+}
+
+func workspaceDockTests(_ t: T) throws {
+  let a = UUID(), b = UUID(), page = UUID()
+  var layout = WorkspaceLayout()
+  layout.open(a)
+  layout.place(b, beside: a, edge: .trailing)
+  layout.focus(a)
+  layout.dock(page, beside: b, edge: .trailing)
+  t.eq(layout.threadIDs, [a, b, page])
+  t.expect(layout.active == a, "docking doesn't take focus")
+  let before = layout
+  layout.dock(page, beside: a, edge: .leading)
+  t.expect(layout == before, "already shown")
+
+  // A missing target falls back to the active pane; a zoomed pane stays zoomed.
+  var zoomed = WorkspaceLayout()
+  zoomed.open(a)
+  zoomed.place(b, beside: a, edge: .trailing)
+  zoomed.toggleZoom(b)
+  zoomed.dock(page, beside: UUID(), edge: .bottom)
+  t.eq(zoomed.threadIDs, [a, b, page])
+  t.eq(zoomed.zoomed, b)
+  t.eq(zoomed.active, b)
+
+  var empty = WorkspaceLayout()
+  empty.dock(page, beside: nil, edge: .trailing)
+  t.eq(empty.threadIDs, [page])
+  t.eq(empty.active, page)
+
+  // Another project's browser docks in that project's own layout; the active project stays.
+  let p1 = UUID(), p2 = UUID(), other = UUID()
+  var spaces = ProjectSpaces()
+  spaces.open(a, in: p1)
+  spaces.open(other, in: p2)
+  spaces.activate(p1)
+  spaces.dock(page, in: p2, beside: other)
+  t.eq(spaces.active, p1)
+  t.eq(spaces.current.threadIDs, [a])
+  t.eq(spaces.layout(for: p2).threadIDs, [other, page])
+  t.eq(spaces.layout(for: p2).active, other)
+}

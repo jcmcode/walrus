@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 @preconcurrency import UserNotifications
+import WalrusBrowser
 import WalrusCore
 
 /// Root app state. Owns persistence and the live ThreadSessions.
@@ -24,8 +25,12 @@ final class AppModel {
   var config: WalrusConfig {
     didSet {
       if oldValue.agents != config.agents { agentsChanged(from: oldValue.agents) }
-      if sessionHost != nil || oldValue.subagentsEnabled != config.subagentsEnabled {
+      if sessionHost != nil || oldValue.bridgeEnabled != config.bridgeEnabled {
         syncSubagentBridge()
+      }
+      // Open pages follow the setting right away, not at the agent's next call.
+      if oldValue.browserAllowExternal != config.browserAllowExternal {
+        browsers.allowExternal = config.browserAllowExternal
       }
       if oldValue.subagentAutoApprove != config.subagentAutoApprove {
         for s in sessions.values where s.thread.isSubagent {
@@ -122,6 +127,9 @@ final class AppModel {
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   @ObservationIgnored let subagentCoordinator = SubagentCoordinator(
     catalogURL: Snapshots.requested == nil ? Paths.agentCatalogURL : nil)
+  /// Agents' Walrus browsers (`browser_*` tools). The pages live here so panes can show them,
+  /// whether the bridge runs in this process or in the session host.
+  let browsers = BrowserManager()
 
   // Panels
   enum InspectorTab: String, CaseIterable {
@@ -307,6 +315,19 @@ final class AppModel {
     }
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     subagentCoordinator.host = self
+    subagentCoordinator.browser = browsers
+    browsers.allowExternal = config.browserAllowExternal
+    browsers.onOpen = { [weak self] page in self?.dockBrowser(page) }
+    browsers.onClose = { [weak self] page in self?.removeFromWorkspace(page.id) }
+    browsers.admit = { [weak self] thread in
+      guard let self else { return .refuse("Walrus is closing.") }
+      return await self.browserAdmission(thread)
+    }
+    // Opening a thread in the browser's pane replaces it; the agent's next call brings it back.
+    browsers.onUse = { [weak self] page in
+      guard let self, !spaces.allThreadIDs.contains(page.id) else { return }
+      dockBrowser(page)
+    }
     if Snapshots.requested == nil {
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
@@ -429,11 +450,14 @@ final class AppModel {
 
   func isAvailable(_ id: UUID) -> Bool {
     threads.contains { $0.id == id && !$0.archived } || ScratchStore.shared.isDocked(id)
+      || browsers.page(pane: id) != nil
   }
 
-  /// The project whose workspace shows `id`: a thread's project, or a terminal/note's.
+  /// The project whose workspace shows `id`: a thread's project, a terminal/note's, or the
+  /// project of the thread whose browser it is.
   func paneProject(_ id: UUID) -> UUID? {
     threads.first { $0.id == id }?.projectID ?? ScratchStore.shared.dockedProject(id)
+      ?? browsers.page(pane: id)?.thread.projectID
   }
 
   /// Take a non-thread pane (terminal, note) out of every workspace; an emptied visible
@@ -465,6 +489,49 @@ final class AppModel {
   func canPlace(_ id: UUID) -> Bool {
     threads.contains { $0.id == id && !$0.archived && $0.projectID == spaces.active }
       || (ScratchStore.shared.isDocked(id) && ScratchStore.shared.dockedProject(id) == spaces.active)
+      || browsers.page(pane: id)?.thread.projectID == spaces.active
+  }
+
+  // MARK: - Browser panes
+
+  /// An agent opened its browser: show it beside the agent's pane (or the nearest ancestor's,
+  /// for a subagent) in that thread's own project, without taking focus or switching projects.
+  private func dockBrowser(_ page: BrowserPage) {
+    let project = page.thread.projectID
+    guard projects.contains(where: { $0.id == project }) else { return }
+    let shown = Set(spaces.layout(for: project).threadIDs)
+    var anchor: ThreadInfo? = page.thread
+    var seen = Set<UUID>()
+    while let a = anchor, !shown.contains(a.id), seen.insert(a.id).inserted {
+      anchor = a.parentThreadID.flatMap { threadInfo(for: $0) }
+    }
+    spaces.dock(page.id, in: project, beside: anchor?.id, edge: .trailing)
+    persist()
+  }
+
+  /// The pane's close button: the page goes away and the agent gets an error if it tries again.
+  func closeBrowser(_ page: BrowserPage) {
+    browsers.close(page)  // → onClose removes the pane
+  }
+
+  /// The host checked the caller when it admitted the call, but this window archives and
+  /// deletes, so it has the last word before a pane appears. A subagent the session host just
+  /// created may not have reached this window yet: give it a moment rather than guess.
+  private func browserAdmission(_ thread: ThreadInfo) async -> BrowserAdmission {
+    for _ in 0..<20 {
+      switch BrowserAdmission.lineage(of: thread, known: { self.threadInfo(for: $0) }, isRetired: browsers.isRetired) {
+      case .active: return .allow
+      case .retired: return .refuse("This session or one of its parents was archived or deleted.")
+      case .unknown: try? await Task.sleep(for: .milliseconds(150))
+      }
+    }
+    return .refuse("Walrus doesn't know this session yet. Try again in a moment.")
+  }
+
+  /// Bring a browser back into view (Settings → Browser), docking it again if its pane was replaced.
+  func showBrowser(_ page: BrowserPage) {
+    dockBrowser(page)
+    select(page.id)  // also brings the main window forward from Settings
   }
 
   func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }
@@ -579,6 +646,7 @@ final class AppModel {
     let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
     guard let root = subtree.first else { return }
     for member in subtree.reversed() {
+      browsers.retire(thread: member.id)
       sessions[member.id]?.shutdown()
       // A checkout may still be preparing before its child session exists.
       if let sessionHost { try? sessionHost.cancelSubagentSpawns(member.id) }
@@ -595,6 +663,7 @@ final class AppModel {
   }
 
   func unarchiveThread(_ thread: ThreadInfo) {
+    for member in ThreadInfo.subtree(rootedAt: thread.id, in: threads) { browsers.reinstate(thread: member.id) }
     if let s = sessions[thread.id] {
       s.updateThread { $0.archived = false }
     } else if let i = threads.firstIndex(where: { $0.id == thread.id }) {
@@ -926,6 +995,7 @@ final class AppModel {
       drafts[thread.id] = nil
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
+      browsers.retire(thread: thread.id)
       let base = terminalSessionName(thread)
       let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: thread.id)
       for name in names { TerminalCache.shared.remove(name) }
@@ -1039,6 +1109,7 @@ final class AppModel {
       let host = try SessionHostClient(helper: helper, store: store,
         handoffs: store.stateURL.deletingLastPathComponent().appendingPathComponent("session-updates"))
       sessionHost = host
+      host.browser = browsers
       host.sessionForDelivery = { [weak self] info in
         guard let self else { return nil }
         if let s = sessions[info.id] { return s }
@@ -1083,6 +1154,8 @@ final class AppModel {
   }
 
   func shutdownAll() {
+    // Pages are ephemeral: don't save their panes into the layouts.
+    browsers.closeAll()
     if let sessionHost {
       if !didHandOff { try? sessionHost.quit() }
     } else {
@@ -1380,7 +1453,7 @@ extension AppModel: SubagentHost {
       return
     }
     guard sessionHostError == nil else { return }
-    if config.subagentsEnabled {
+    if config.bridgeEnabled {
       try? subagentCoordinator.bridge.start()
       subagentCoordinator.registerExistingThreads(threads)
     } else {
@@ -1392,7 +1465,8 @@ extension AppModel: SubagentHost {
   /// Apply current cross-agent subagent settings immediately: sync bridge, save config,
   /// and reconnect connected idle Chat sessions so their `mcpServers` refresh right away.
   @discardableResult
-  func applySubagentConfigToSessions() -> (reconnected: Int, deferred: Int) {
+  /// `includeSubagents`: browser settings change subagents' tools too, so they reconnect as well.
+  func applySubagentConfigToSessions(includeSubagents: Bool = false) -> (reconnected: Int, deferred: Int) {
     saveConfig()
     syncSubagentBridge()
     var reconnected = 0
@@ -1400,7 +1474,7 @@ extension AppModel: SubagentHost {
     for s in sessions.values {
       if s.thread.isSubagent {
         s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
-        continue
+        if !includeSubagents { continue }
       }
       if s.handedOff {
         deferred += 1
