@@ -46,8 +46,12 @@ struct BrowserPaneView: View {
         }
       }
       .overlay {
-        // While the user drives, an accent frame marks the page as theirs.
-        if page.userInControl {
+        // While the user drives, an accent frame marks the page as theirs. Until the agent's
+        // running action ends, the page holds their input so the two never act at once.
+        if page.takeOverPending {
+          Theme.bg.opacity(0.25).contentShape(Rectangle()).onTapGesture {}
+            .overlay(Rectangle().strokeBorder(Theme.accent.opacity(0.5), style: StrokeStyle(lineWidth: 2, dash: [6, 4])))
+        } else if page.userInControl {
           Rectangle().strokeBorder(Theme.accent.opacity(0.85), lineWidth: 2).allowsHitTesting(false)
         }
       }
@@ -216,7 +220,11 @@ private struct BrowserStatusLine: View {
   var body: some View {
     let errors = page.console.lazy.filter { $0.level == "error" }.count
     HStack(spacing: 6) {
-      if page.userInControl {
+      if page.takeOverPending {
+        ProgressView().controlSize(.mini).scaleEffect(0.7)
+        Text("Taking over once \(agentName) finishes \(page.activity?.text.lowercased() ?? "its current action")…")
+          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
+      } else if page.userInControl {
         Image(systemName: "hand.raised.fill").font(.system(size: 9)).foregroundStyle(Theme.accent)
         Text("You're driving. The agent's actions are paused until you hand it back.")
           .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1)

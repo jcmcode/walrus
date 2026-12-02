@@ -415,10 +415,22 @@ enum BrowserScripts {
       pageup: ['PageUp', 'PageUp', 33], pagedown: ['PageDown', 'PageDown', 34],
     };
 
-    const tabbables = () => Array.from(document.querySelectorAll(
-      'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]:not([contenteditable="false"])'))
-      .filter(e => e.tabIndex >= 0 && !e.disabled && !W.hidden(e))
-      .sort((a, b) => (a.tabIndex || 1e6) - (b.tabIndex || 1e6));
+    // Tab order over the composed tree (open shadow roots and slots included): positive
+    // tabindex first, then document order.
+    const tabbables = () => {
+      const found = [];
+      const visit = (node) => {
+        for (const child of childrenOf(node)) {
+          if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
+          if (child.matches('a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]:not([contenteditable="false"])')
+            && child.tabIndex >= 0 && !child.disabled && !W.hidden(child)) found.push(child);
+          visit(child);
+        }
+      };
+      if (document.body) visit(document.body);
+      const order = (e) => e.tabIndex > 0 ? e.tabIndex : 1e9;
+      return found.map((e, i) => [e, i]).sort((a, b) => (order(a[0]) - order(b[0])) || (a[1] - b[1])).map(p => p[0]);
+    };
 
     W.press = (combo) => {
       const parts = combo.split('+').map(p => p.trim()).filter(Boolean);

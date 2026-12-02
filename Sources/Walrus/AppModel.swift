@@ -319,6 +319,7 @@ final class AppModel {
     browsers.allowExternal = config.browserAllowExternal
     browsers.onOpen = { [weak self] page in self?.dockBrowser(page) }
     browsers.onClose = { [weak self] page in self?.removeFromWorkspace(page.id) }
+    browsers.admit = { [weak self] thread in await self?.browserAdmission(thread) ?? "Walrus is closing." }
     // Opening a thread in the browser's pane replaces it; the agent's next call brings it back.
     browsers.onUse = { [weak self] page in
       guard let self, !spaces.allThreadIDs.contains(page.id) else { return }
@@ -508,6 +509,35 @@ final class AppModel {
   /// The pane's close button: the page goes away and the agent gets an error if it tries again.
   func closeBrowser(_ page: BrowserPage) {
     browsers.close(page)  // → onClose removes the pane
+  }
+
+  private enum Lineage { case active, retired, unknown }
+
+  /// Whether `thread` and every ancestor are live here. The host checked when it admitted the
+  /// call, but this window archives and deletes; it has the last word before a pane appears.
+  private func browserLineage(_ thread: ThreadInfo) -> Lineage {
+    var current: ThreadInfo? = threadInfo(for: thread.id) ?? thread
+    var seen = Set<UUID>()
+    while let t = current, seen.insert(t.id).inserted {
+      if t.archived || browsers.isRetired(t.id) { return .retired }
+      guard let parent = t.parentThreadID else { return .active }
+      if browsers.isRetired(parent) { return .retired }
+      guard let next = threadInfo(for: parent) else { return .unknown }
+      current = next
+    }
+    return .active
+  }
+
+  /// A subagent the session host just created may not have reached this window yet: give it a moment.
+  private func browserAdmission(_ thread: ThreadInfo) async -> String? {
+    for _ in 0..<20 {
+      switch browserLineage(thread) {
+      case .active: return nil
+      case .retired: return "This session or one of its parents was archived or deleted."
+      case .unknown: try? await Task.sleep(for: .milliseconds(150))
+      }
+    }
+    return "Walrus doesn't know this session's parent yet. Try again in a moment."
   }
 
   /// Bring a browser back into view (Settings → Browser), docking it again if its pane was replaced.

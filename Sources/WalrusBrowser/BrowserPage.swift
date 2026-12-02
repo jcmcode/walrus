@@ -26,7 +26,8 @@ public final class BrowserPage {
   /// The pane's id in the workspace layout (distinct from the thread's own pane).
   public let id = UUID()
   public internal(set) var thread: ThreadInfo
-  @ObservationIgnored public let webView: WKWebView
+  /// Replaced (see `replaceWebView`) when the current documents must end for certain; the pane follows.
+  public private(set) var webView: WKWebView
   public private(set) var title = ""
   public private(set) var url: URL?
   public private(set) var isLoading = false
@@ -37,6 +38,11 @@ public final class BrowserPage {
   public private(set) var activity: BrowserActivity?
   /// An agent call is running on this page.
   public private(set) var busy = false
+  /// The running call only reads the page. Taking over during anything else waits for it.
+  public private(set) var busyObserving = false
+  /// The user asked to take over while an agent action was still running: the pane holds
+  /// their input until it ends, so neither acts on the page under the other.
+  public var takeOverPending: Bool { userInControl && busy && !busyObserving }
   /// A blocked navigation or failed load, shown in the pane until the next one starts.
   public private(set) var notice: String?
   public private(set) var console: [BrowserConsoleEntry] = []
@@ -68,33 +74,79 @@ public final class BrowserPage {
   public init(thread: ThreadInfo, allowExternal: Bool = false) {
     self.thread = thread
     self.allowExternal = allowExternal
-    let config = WKWebViewConfiguration()
     // A fresh in-memory profile: no cookies, storage or cache from the user's browsers, none kept.
-    config.websiteDataStore = .nonPersistent()
+    webView = Self.makeWebView(dataStore: .nonPersistent(), frame: CGRect(origin: .zero, size: Self.defaultSize))
+    let delegate = BrowserWebDelegate(page: self)
+    self.delegate = delegate
+    install(webView)
+  }
+
+  private static func makeWebView(dataStore: WKWebsiteDataStore, frame: CGRect) -> WKWebView {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = dataStore
     // Keep timers and rendering running while the pane is hidden or the window is in the background.
     config.preferences.inactiveSchedulingPolicy = .none
     config.preferences.javaScriptCanOpenWindowsAutomatically = false
     config.applicationNameForUserAgent = "Walrus"
-    let content = config.userContentController
-    content.addUserScript(
+    config.userContentController.addUserScript(
       WKUserScript(source: BrowserScripts.consoleHook, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
-    webView = WKWebView(frame: CGRect(origin: .zero, size: Self.defaultSize), configuration: config)
-    webView.isInspectable = true
-    webView.allowsBackForwardNavigationGestures = true
-    let delegate = BrowserWebDelegate(page: self)
-    self.delegate = delegate
-    content.add(delegate, contentWorld: .page, name: "walrusConsole")
-    webView.navigationDelegate = delegate
-    webView.uiDelegate = delegate
+    let web = WKWebView(frame: frame, configuration: config)
+    web.isInspectable = true
+    web.allowsBackForwardNavigationGestures = true
+    return web
+  }
+
+  private func install(_ web: WKWebView) {
+    guard let delegate else { return }
+    web.configuration.userContentController.add(delegate, contentWorld: .page, name: "walrusConsole")
+    web.navigationDelegate = delegate
+    web.uiDelegate = delegate
     observations = [
-      webView.observe(\.title) { [weak self] web, _ in MainActor.assumeIsolated { self?.title = web.title ?? "" } },
-      webView.observe(\.url) { [weak self] web, _ in MainActor.assumeIsolated { self?.url = web.url } },
-      webView.observe(\.isLoading) { [weak self] web, _ in MainActor.assumeIsolated { self?.isLoading = web.isLoading } },
-      webView.observe(\.canGoBack) { [weak self] web, _ in MainActor.assumeIsolated { self?.canGoBack = web.canGoBack } },
-      webView.observe(\.canGoForward) { [weak self] web, _ in
+      web.observe(\.title) { [weak self] web, _ in MainActor.assumeIsolated { self?.title = web.title ?? "" } },
+      web.observe(\.url) { [weak self] web, _ in MainActor.assumeIsolated { self?.url = web.url } },
+      web.observe(\.isLoading) { [weak self] web, _ in MainActor.assumeIsolated { self?.isLoading = web.isLoading } },
+      web.observe(\.canGoBack) { [weak self] web, _ in MainActor.assumeIsolated { self?.canGoBack = web.canGoBack } },
+      web.observe(\.canGoForward) { [weak self] web, _ in
         MainActor.assumeIsolated { self?.canGoForward = web.canGoForward }
       },
     ]
+    title = web.title ?? ""
+    url = web.url
+    isLoading = web.isLoading
+    canGoBack = web.canGoBack
+    canGoForward = web.canGoForward
+  }
+
+  private static func retire(_ web: WKWebView) {
+    web.stopLoading()
+    web.configuration.userContentController.removeAllScriptMessageHandlers()
+    web.navigationDelegate = nil
+    web.uiDelegate = nil
+    web.removeFromSuperview()
+  }
+
+  /// End every document and script of this page for certain: a reload isn't enough (a 204
+  /// keeps the old document, the back-forward cache can keep one alive). The old view goes,
+  /// and with it its scripts and frames; cookies and storage stay, since the new view shares
+  /// the same in-memory store. `restoring` reopens a URL that is still allowed.
+  private func replaceWebView(restoring target: URL?) {
+    for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The page was reset.")) }
+    pendingCalls.removeAll()
+    let old = webView
+    let host = old.superview
+    let web = Self.makeWebView(dataStore: old.configuration.websiteDataStore, frame: old.frame)
+    observations.removeAll()
+    Self.retire(old)
+    webView = web
+    install(web)
+    if let host {  // stay on screen without waiting for the pane to re-render
+      web.frame = host.bounds
+      web.autoresizingMask = [.width, .height]
+      host.addSubview(web)
+    }
+    if let target, target.scheme != "about", BrowserURLPolicy.permits(target, allowExternal: allowExternal) {
+      web.load(URLRequest(url: target))
+    }
   }
 
   /// Stop everything; the page can't be used afterwards.
@@ -103,11 +155,7 @@ public final class BrowserPage {
     for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The browser was closed.")) }
     pendingCalls.removeAll()
     observations.removeAll()
-    webView.stopLoading()
-    webView.configuration.userContentController.removeAllScriptMessageHandlers()
-    webView.navigationDelegate = nil
-    webView.uiDelegate = nil
-    webView.removeFromSuperview()
+    Self.retire(webView)
     delegate = nil
     // Screenshots stay in the per-user temp folder: an agent may read a saved path after closing.
   }
@@ -117,17 +165,15 @@ public final class BrowserPage {
   func applyPolicy(allowExternal allow: Bool) {
     let revoked = allowExternal && !allow
     allowExternal = allow
-    guard !allow, let url = webView.url else { return }
-    if BrowserURLPolicy.permits(url, allowExternal: false) {
-      // A local page may still show frames from other sites; reloading re-checks every frame.
-      if revoked, url.scheme != "about" { webView.reload() }
-      return
+    guard revoked else { return }
+    // Any document, about:blank included, may hold frames from other sites: replace them all,
+    // then reopen the page only if it is itself still allowed.
+    let current = webView.url
+    replaceWebView(restoring: current)
+    if let current, current.scheme != "about", !BrowserURLPolicy.permits(current, allowExternal: false) {
+      notice = "Left \(current.host ?? current.absoluteString): other sites are no longer allowed."
+      log("navigation", "Left \(current.absoluteString) because other sites are no longer allowed")
     }
-    webView.stopLoading()
-    leftNotice = "Left \(url.host ?? url.absoluteString): other sites are no longer allowed."
-    notice = leftNotice
-    webView.loadHTMLString("", baseURL: nil)
-    log("navigation", "Left \(url.absoluteString) because other sites are no longer allowed")
   }
 
   // MARK: - User controls (pane toolbar)
@@ -171,6 +217,7 @@ public final class BrowserPage {
       }
       self.activity = BrowserActivity(text: command.activity)
       self.busy = true
+      self.busyObserving = command.isObserving
       defer { self.busy = false }
       // Each action reports only the navigation problems it caused.
       self.blockedURL = nil
@@ -333,8 +380,11 @@ public final class BrowserPage {
 
   /// How long a load may be waited for: the usual limit, cut short so the reply beats the
   /// caller's deadline (an action that already happened reports "still loading", not a timeout).
-  private var loadBudget: Double {
-    let limit = BrowserLimits.navigationTimeout
+  private var loadBudget: Double { budget(BrowserLimits.navigationTimeout) }
+
+  /// `limit`, or less when the call's deadline is nearer: nothing the page does may outlast
+  /// the moment the agent is told the call failed.
+  private func budget(_ limit: Double) -> Double {
     guard let currentDeadline else { return limit }
     return max(0, min(limit, currentDeadline.timeIntervalSinceNow - 1))
   }
@@ -367,7 +417,7 @@ public final class BrowserPage {
       return BrowserReply(text: "Waited \(BrowserCommand.format(seconds: pause)).\n" + summary())
     }
     let started = Date()
-    let deadline = started.addingTimeInterval(wait.timeout)
+    let deadline = started.addingTimeInterval(min(wait.timeout, budget(wait.timeout)))
     while true {
       do {
         if try await helper(check, args) as? Bool == true {
@@ -449,7 +499,7 @@ public final class BrowserPage {
 
   /// Run a helper from the isolated library. Its body sees `args` as local variables.
   private func helper(_ body: String, _ args: [String: Any] = [:]) async throws -> Any? {
-    try await callAsync(BrowserScripts.library + "\n" + body, args, world: Self.world, timeout: 30)
+    try await callAsync(BrowserScripts.library + "\n" + body, args, world: Self.world, timeout: budget(30))
   }
 
   /// The agent's script goes in as the function body itself, which page CSP doesn't govern
@@ -457,7 +507,7 @@ public final class BrowserPage {
   /// which runs nothing, retries it as statements. Runtime errors come back as data, so they
   /// can't be mistaken for a parse failure and run the script twice.
   private func evaluate(_ script: String) async throws -> String {
-    let timeout = 45.0  // below the relay's 60s, so the page answers before the agent gives up
+    let timeout = budget(45)  // below the relay's 60s, so the page answers before the agent gives up
     // Decide the form by parsing in our own world, where a syntax error doesn't surface in the
     // page as an "Uncaught Script error." the agent would then chase.
     let form: String?
@@ -485,21 +535,24 @@ public final class BrowserPage {
     return result as? String ?? "undefined"
   }
 
-  /// A page script that outlived its timeout could still act later (after the agent got an
-  /// error, or once the user took over), so the page is reloaded to stop it.
+  /// A page script that outlived its time could still act later (after the agent got an
+  /// error, or once the user took over), so the page is replaced to end it for certain.
   private func runInPage(_ body: String, timeout: Double) async throws -> Any? {
     do {
       return try await callAsync(body, [:], world: .page, timeout: timeout)
     } catch let error as BrowserArgumentError where error.message.hasPrefix("The script didn't finish") {
-      webView.reload()
-      throw BrowserArgumentError(error.message + " The page was reloaded so it can't keep running; anything it did before then stays done.")
+      let current = webView.url
+      replaceWebView(restoring: current)
+      throw BrowserArgumentError(error.message
+        + " The page was reset so it can't keep running (cookies and storage kept; the page reopened). Anything it did before then stays done.")
     }
   }
 
   /// The completion-handler form (the async overload traps when a script returns undefined),
   /// with a deadline: a promise that never settles mustn't hold up every later call on the page.
   private func callAsync(_ body: String, _ args: [String: Any], world: WKContentWorld, timeout: Double) async throws -> Any? {
-    try await finishOnce(timeout: timeout, timeoutMessage: "The script didn't finish within \(Int(timeout))s.") { done in
+    guard timeout > 0 else { throw BrowserArgumentError("Out of time for this call; nothing more was run.") }
+    return try await finishOnce(timeout: timeout, timeoutMessage: "The script didn't finish within \(Int(timeout))s.") { done in
       webView.callAsyncJavaScript(body, arguments: args, in: nil, in: world) { done($0.map { $0 as Any? }) }
     }
   }
@@ -533,7 +586,7 @@ public final class BrowserPage {
     let config = WKSnapshotConfiguration()
     if let rect { config.rect = rect }
     config.afterScreenUpdates = true
-    let image: NSImage = try await finishOnce(timeout: 20, timeoutMessage: "The screenshot didn't finish within 20s.") { done in
+    let image: NSImage = try await finishOnce(timeout: max(1, budget(20)), timeoutMessage: "The screenshot didn't finish in time.") { done in
       webView.takeSnapshot(with: config) { image, error in
         done(image.map { .success($0) } ?? .failure(error ?? BrowserArgumentError("The screenshot failed.")))
       }
