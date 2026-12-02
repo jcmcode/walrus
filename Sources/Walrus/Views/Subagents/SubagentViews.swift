@@ -533,52 +533,45 @@ struct CrossSubagentChip: View {
     let nested = model.childThreads(of: thread.id).count + (liveSession?.subagents.count ?? 0)
     let agentName = model.config.agent(thread.agent)?.name ?? thread.agent
 
-    Button {
-      let target = SubagentTarget.session(threadID: thread.id)
-      if inSheet {
-        SubagentNavigator.shared.show(target)
-      } else {
-        SubagentNavigator.shared.open(target, owner: ownerThreadID)
-      }
-    } label: {
-      HStack(spacing: 5) {
-        AgentLogo(agent: thread.agent, size: 11)
-        CrossSubagentStatusIcon(status: status, agent: thread.agent, size: 9)
-        Text(crossDisplayName(thread))
-          .font(Theme.ui(11.5, .medium))
-          .foregroundStyle(running ? Theme.text : Theme.textDim)
-          .lineLimit(1).truncationMode(.tail)
-          .frame(maxWidth: 180, alignment: .leading)
-          .fixedSize(horizontal: true, vertical: false)
-        if nested > 0 {
-          Text("+\(nested)")
-            .font(Theme.mono(9.5, .semibold))
-            .foregroundStyle(Theme.purple)
-            .padding(.horizontal, 4).padding(.vertical, 0.5)
-            .background(Theme.purple.opacity(0.14), in: Capsule())
+    HStack(spacing: 0) {
+      Button(action: openThread) {
+        HStack(spacing: 5) {
+          AgentLogo(agent: thread.agent, size: 11)
+          CrossSubagentStatusIcon(status: status, agent: thread.agent, size: 9)
+          Text(crossDisplayName(thread))
+            .font(Theme.ui(11.5, .medium))
+            .foregroundStyle(running ? Theme.text : Theme.textDim)
+            .lineLimit(1).truncationMode(.tail)
+            .frame(maxWidth: 180, alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
+          if nested > 0 {
+            Text("+\(nested)")
+              .font(Theme.mono(9.5, .semibold))
+              .foregroundStyle(Theme.purple)
+              .padding(.horizontal, 4).padding(.vertical, 0.5)
+              .background(Theme.purple.opacity(0.14), in: Capsule())
+          }
         }
+        .padding(.leading, 7).padding(.trailing, 8).padding(.vertical, 3.5)
+        .contentShape(Capsule())
       }
-      .padding(.leading, 7).padding(.trailing, 8).padding(.vertical, 3.5)
-      .background(hover ? Theme.raised : Theme.panel, in: Capsule())
-      .overlay(
-        Capsule().stroke(
-          running ? accent.opacity(0.55) : (hover ? Theme.borderStrong : Theme.border),
-          lineWidth: 1)
-      )
-      .contentShape(Capsule())
+      .buttonStyle(.plain)
+      .help("\(agentName) subagent — click to open full interactive view")
+      if let page = model.browsers.page(thread: thread.id) {
+        ShowBrowserButton(page: page, compact: true)
+          .padding(.trailing, 3)
+      }
     }
-    .buttonStyle(.plain)
+    .background(hover ? Theme.raised : Theme.panel, in: Capsule())
+    .overlay(
+      Capsule().strokeBorder(
+        running ? accent.opacity(0.55) : (hover ? Theme.borderStrong : Theme.border),
+        lineWidth: 1)
+      .allowsHitTesting(false)
+    )
     .onHover { hover = $0 }
-    .help("\(agentName) subagent — click to open full interactive view")
     .contextMenu {
-      Button("Open Full View") {
-        let target = SubagentTarget.session(threadID: thread.id)
-        if inSheet {
-          SubagentNavigator.shared.show(target)
-        } else {
-          SubagentNavigator.shared.open(target, owner: ownerThreadID)
-        }
-      }
+      Button("Open Full View", action: openThread)
       Button("Open in Split Pane") {
         model.placeThread(thread.id, beside: ownerThreadID, edge: .trailing)
       }
@@ -602,6 +595,15 @@ struct CrossSubagentChip: View {
         }
         model.deleteThread(thread)
       }
+    }
+  }
+
+  private func openThread() {
+    let target = SubagentTarget.session(threadID: thread.id)
+    if inSheet {
+      SubagentNavigator.shared.show(target)
+    } else {
+      SubagentNavigator.shared.open(target, owner: ownerThreadID)
     }
   }
 }

@@ -87,7 +87,8 @@ struct SidebarView: View {
         .fixedSize(horizontal: false, vertical: true)
       }
       Hairline()
-      UsagePanel()
+      // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
+      UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
     }
     .themedSurface(.sidebar)
     .onDisappear { drag.clear() }
@@ -747,33 +748,32 @@ struct ThreadRow: View {
   var body: some View {
     let compact = Theme.compact
     let indicatorHeight: CGFloat = compact ? 16 : 22
-    if isRenaming {
-      rowContent(compact: compact)
-        .background {
-          SidebarRowBackground(
-            selected: true, hovered: false, pressed: false,
-            selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
-          )
-        }
-    } else {
-      // Single-click selects immediately with zero double-click timeout; a second click
-      // within NSEvent.doubleClickInterval on the already-selected row enters rename mode.
-      Button(action: handleClick) {
+    HStack(spacing: 0) {
+      if isRenaming {
         rowContent(compact: compact)
-          .background {
-            SidebarRowBackground(
-              selected: selected, hovered: hovered, pressed: pressed,
-              selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
-            )
-          }
-          .contentShape(RoundedRectangle(cornerRadius: Theme.radius))
+      } else {
+        // A second click on the selected row enters rename mode.
+        Button(action: handleClick) {
+          rowContent(compact: compact)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sessionDragSource(thread, onStart: onDragStart)
       }
-      .buttonStyle(.plain)
-      .onHover(perform: onHoverChanged)
-      .onChange(of: selected) { _, isSelected in
-        if !isSelected { lastClickAt = nil }
+      if let page = model.browsers.page(thread: thread.id) {
+        ShowBrowserButton(page: page, compact: true)
+          .padding(.trailing, 6)
       }
-      .sessionDragSource(thread, onStart: onDragStart)
+    }
+    .background {
+      SidebarRowBackground(
+        selected: selected || isRenaming, hovered: hovered && !isRenaming, pressed: pressed && !isRenaming,
+        selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
+      )
+    }
+    .onHover(perform: onHoverChanged)
+    .onChange(of: selected) { _, isSelected in
+      if !isSelected { lastClickAt = nil }
     }
   }
 

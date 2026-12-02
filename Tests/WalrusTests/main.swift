@@ -75,6 +75,7 @@ runSuites([
   ("browser.protocol", browserProtocolTests),
   ("browser.policy", browserURLPolicyTests),
   ("browser.reply", browserReplyTests),
+  ("browser.config", browserConfigTests),
   ("browser.relay", browserRelayTests),
   ("browser.bridge", browserBridgeTests),
   ("browser.session-host", browserSessionHostTests),

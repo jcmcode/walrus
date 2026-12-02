@@ -319,16 +319,14 @@ final class AppModel {
     subagentCoordinator.host = self
     subagentCoordinator.browser = browsers
     browsers.allowExternal = config.browserAllowExternal
-    browsers.onOpen = { [weak self] page in self?.dockBrowser(page) }
+    browsers.onOpen = { [weak self] page in
+      guard let self, self.config.browserAutoOpen else { return }
+      dockBrowser(page)
+    }
     browsers.onClose = { [weak self] page in self?.removeFromWorkspace(page.id) }
     browsers.admit = { [weak self] thread in
       guard let self else { return .refuse("Walrus is closing.") }
       return await self.browserAdmission(thread)
-    }
-    // Opening a thread in the browser's pane replaces it; the agent's next call brings it back.
-    browsers.onUse = { [weak self] page in
-      guard let self, !spaces.allThreadIDs.contains(page.id) else { return }
-      dockBrowser(page)
     }
     if Snapshots.requested == nil {
       if let bundledFile = SubagentSkill.bundledSkillFile {
@@ -534,8 +532,9 @@ final class AppModel {
     return .refuse("Walrus doesn't know this session yet. Try again in a moment.")
   }
 
-  /// Bring a browser back into view (Settings → Browser), docking it again if its pane was replaced.
+  /// Showing a page explicitly also selects it, even if its project or split was out of view.
   func showBrowser(_ page: BrowserPage) {
+    if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
     dockBrowser(page)
     select(page.id)  // also brings the main window forward from Settings
   }

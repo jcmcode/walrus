@@ -152,6 +152,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var planner: PlannerSettings = PlannerSettings()
   /// Give every agent session the built-in Walrus browser (`browser_*` tools in the walrus MCP).
   public var browserEnabled: Bool = true
+  /// New pages can stay offscreen until the user opens them from the thread.
+  public var browserAutoOpen: Bool = true
   /// Let the Walrus browser open sites other than local addresses (localhost, 127.0.0.1, …).
   public var browserAllowExternal: Bool = false
 
@@ -240,6 +242,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
     planner = try c.decodeIfPresent(PlannerSettings.self, forKey: .planner) ?? d.planner
     browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? d.browserEnabled
+    browserAutoOpen = try c.decodeIfPresent(Bool.self, forKey: .browserAutoOpen) ?? d.browserAutoOpen
     browserAllowExternal =
       try c.decodeIfPresent(Bool.self, forKey: .browserAllowExternal) ?? d.browserAllowExternal
   }

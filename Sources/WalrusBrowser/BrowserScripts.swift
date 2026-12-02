@@ -310,11 +310,15 @@ enum BrowserScripts {
       return { x: r.left + r.width / 2, y: r.top + r.height / 2, r };
     };
 
+    const viewportRect = (el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    };
+
     W.rect = (target, scroll) => {
       const el = W.find(target);
       if (scroll) el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-      const r = el.getBoundingClientRect();
-      return { x: r.left, y: r.top, width: r.width, height: r.height };
+      return viewportRect(el);
     };
 
     W.click = (target, double) => {
@@ -354,7 +358,7 @@ enum BrowserScripts {
       };
       press(1);
       if (double) { press(2); fire('dblclick', Object.assign({ detail: 2 }, base)); }
-      return W.describe(el);
+      return { description: W.describe(el), point: { x, y } };
     };
 
     const setNative = (el, value) => {
@@ -369,6 +373,7 @@ enum BrowserScripts {
       // :disabled also covers controls inside a disabled fieldset, whose own .disabled is false.
       if (el.matches(':disabled')) throw new Error(W.describe(el) + ' is disabled.');
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const rect = viewportRect(el);
       if (el.tagName === 'SELECT') {
         const want = clean(text).toLowerCase();
         const opt = Array.from(el.options).find(o => clean(o.label || o.textContent).toLowerCase() === want || o.value.toLowerCase() === want)
@@ -380,7 +385,7 @@ enum BrowserScripts {
         el.selectedIndex = opt.index;  // by index: another option may share its value
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
-        return W.describe(el) + ' → ' + quote(clean(opt.label || opt.textContent));
+        return { description: W.describe(el) + ' → ' + quote(clean(opt.label || opt.textContent)), rect };
       }
       const isField = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' &&
         !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].includes((el.type || '').toLowerCase()));
@@ -396,7 +401,7 @@ enum BrowserScripts {
           el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
         }
         el.dispatchEvent(new Event('change', { bubbles: true }));
-        return W.describe(el);
+        return { description: W.describe(el), rect };
       }
       if (el.isContentEditable) {
         el.focus();
@@ -406,7 +411,7 @@ enum BrowserScripts {
         if (!clear) range.collapse(false);
         sel.removeAllRanges(); sel.addRange(range);
         if (text === '') document.execCommand('delete'); else document.execCommand('insertText', false, text);
-        return W.describe(el);
+        return { description: W.describe(el), rect };
       }
       throw new Error(W.describe(el) + ' is not a text field, select or editable element. Use browser_click for checkboxes and buttons.');
     };
@@ -471,6 +476,7 @@ enum BrowserScripts {
       } else throw new Error('Unknown key ' + keyName + '.');
       Object.assign(init, { key, code });
       const el = W.active() || document.body;
+      const rect = el === document.body || el === document.documentElement ? null : viewportRect(el);
       const make = (type) => {
         const e = new KeyboardEvent(type, init);
         Object.defineProperty(e, 'keyCode', { get: () => keyCode });
@@ -509,7 +515,7 @@ enum BrowserScripts {
       }
       (W.active() || el).dispatchEvent(make('keyup'));
       const now = W.active();
-      return now && now !== document.body ? W.describe(now) : 'the page';
+      return { description: now && now !== document.body ? W.describe(now) : 'the page', rect };
     };
 
     // 'expression', 'statements' or 'invalid:<message>' for browser_evaluate, by compiling without running.

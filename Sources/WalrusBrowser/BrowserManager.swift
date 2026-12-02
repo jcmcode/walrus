@@ -8,12 +8,11 @@ import WalrusCore
 @Observable
 public final class BrowserManager: BrowserDriver {
   public private(set) var pages: [BrowserPage] = []
-  /// A page was created for a thread: the app docks a pane for it.
+  /// Only creation offers the page to the workspace. A hidden or replaced pane stays hidden
+  /// through later calls, including navigation, until shown explicitly or closed and reopened.
   @ObservationIgnored public var onOpen: ((BrowserPage) -> Void)?
   /// A page closed (agent, user or thread removal): the app removes its pane.
   @ObservationIgnored public var onClose: ((BrowserPage) -> Void)?
-  /// An agent is about to act on an existing page: the app re-docks it if its pane was replaced.
-  @ObservationIgnored public var onUse: ((BrowserPage) -> Void)?
   /// The app's own view of the calling thread's lineage: nil to proceed, or why not (archived,
   /// deleted). It may wait briefly for a subagent the session host made a moment ago.
   @ObservationIgnored public var admit: ((ThreadInfo) async -> BrowserAdmission)?
@@ -58,7 +57,6 @@ public final class BrowserManager: BrowserDriver {
     let page: BrowserPage
     if let existing {
       page = existing
-      onUse?(page)
     } else {
       guard case .navigate(let raw) = request.command else {
         return .error("No browser is open for this session. Open a page with browser_navigate first.")

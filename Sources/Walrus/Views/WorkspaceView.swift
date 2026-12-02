@@ -209,6 +209,9 @@ private struct PaneHeader: View {
         .sessionDragSource(thread)
         .help(zoomed ? "Double-click to restore the split" : "Drag to a pane edge to split, or to its center to swap. Double-click to zoom.")
 
+        if let page = model.browsers.page(thread: thread.id), zoomed || !model.workspace.threadIDs.contains(page.id) {
+          ShowBrowserButton(page: page)
+        }
         headerButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                      label: zoomed ? "Restore panes" : "Zoom pane",
                      help: zoomed ? "Restore split (⇧⌘↩ or ⎋)" : "Zoom pane (⇧⌘↩)") {
