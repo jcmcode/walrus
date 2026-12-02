@@ -109,6 +109,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var notifyGitHub: Bool = true
   /// Notify when a usage window gets close to its limit.
   public var notifyUsage: Bool = true
+  /// Agent id → which window the compact usage chip shows ("5h", "7d"; absent or "auto" →
+  /// the window closest to its limit, the original behaviour).
+  public var usageCompactWindow: [String: String] = [:]
   public var chatFontSize: Double
   /// Seconds between usage refreshes.
   public var usageRefresh: Double
@@ -198,6 +201,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     notifySound = try c.decodeIfPresent(Bool.self, forKey: .notifySound) ?? d.notifySound
     notifyGitHub = try c.decodeIfPresent(Bool.self, forKey: .notifyGitHub) ?? d.notifyGitHub
     notifyUsage = try c.decodeIfPresent(Bool.self, forKey: .notifyUsage) ?? d.notifyUsage
+    usageCompactWindow =
+      (try? c.decodeIfPresent([String: String].self, forKey: .usageCompactWindow)) ?? [:]
     chatFontSize = try c.decodeIfPresent(Double.self, forKey: .chatFontSize) ?? d.chatFontSize
     usageRefresh = try c.decodeIfPresent(Double.self, forKey: .usageRefresh) ?? d.usageRefresh
     accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex

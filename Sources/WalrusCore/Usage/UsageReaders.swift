@@ -320,6 +320,30 @@ public enum UsageMerge {
     }?.element
   }
 
+  /// The window a compact chip shows. `preference` is a window token ("5h", "7d"); with
+  /// several scoped matches (agy: per model group) the most-used one wins. An unset,
+  /// "auto" or unavailable preference falls back to `headline`, so stale settings never
+  /// blank the chip.
+  public static func compactGauge(_ s: UsageSnapshot, preference: String?) -> UsageGauge? {
+    guard let pref = preference, !pref.isEmpty, pref != "auto" else { return headline(s) }
+    let matches = s.gauges.filter { split($0.label).window == pref }
+    guard !matches.isEmpty else { return headline(s) }
+    return headline(UsageSnapshot(agent: s.agent, gauges: matches, updated: s.updated))
+  }
+
+  /// Agents with several windows worth choosing between in Settings.
+  public static let compactWindowAgents = ["claude", "codex", "agy"]
+
+  /// Window tokens an agent offers for the compact chip, shortest first.
+  public static func compactChoices(_ s: UsageSnapshot) -> [String] {
+    var seen: [String] = []
+    for g in s.gauges {
+      let w = split(g.label).window
+      if w != "spend", !seen.contains(w) { seen.append(w) }
+    }
+    return seen
+  }
+
   /// "7d gemini" → ("7d", "gemini"); "5h" → ("5h", nil).
   public static func split(_ label: String) -> (window: String, scope: String?) {
     guard let sp = label.firstIndex(of: " ") else { return (label, nil) }
