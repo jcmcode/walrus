@@ -155,6 +155,6 @@ final class HostedThreadSession: ThreadSession {
     if modeRestoreFailed != s.modeRestoreFailed { modeRestoreFailed = s.modeRestoreFailed }
     if agentVersion != s.version { agentVersion = s.version }
     if remote.queued != s.queued { remote.queued = s.queued }
-    remote.pid = s.pid
+    if remote.pid != s.pid { remote.pid = s.pid }
   }
 }

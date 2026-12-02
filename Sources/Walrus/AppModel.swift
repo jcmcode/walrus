@@ -984,7 +984,10 @@ final class AppModel {
   }
 
   private func threadChanged(_ info: ThreadInfo) {
-    if let i = threads.firstIndex(where: { $0.id == info.id }) { threads[i] = info }
+    // Skip echoes: a `threads` write re-sorts the sidebar, re-indexes the session host and
+    // invalidates every view that reads the list.
+    guard let i = threads.firstIndex(where: { $0.id == info.id }), threads[i] != info else { return }
+    threads[i] = info
     persist()
   }
 
