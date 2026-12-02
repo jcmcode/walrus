@@ -183,9 +183,18 @@ enum ShellSnapshots {
       CommandPalette()
     }
 
-    pr.shot("new-thread", CGSize(width: 530, height: 500)) {
-      NewThreadSheet(project: p1)
-        .padding(16)
+    pr.shot("new-thread", CGSize(width: 530, height: 580)) {
+      NewThreadSheet(
+        project: p1,
+        previewOffers: [
+          AgentOffer(
+            id: previewModel.config.agents.first { $0.enabled }?.id ?? "claude", name: "Claude",
+            models: [SessionChoice(id: "opus", name: "Opus"), SessionChoice(id: "sonnet", name: "Sonnet")],
+            effortsByModel: ["opus": ["low", "medium", "high"], "sonnet": ["low", "high"]],
+            modes: [SessionChoice(id: "auto", name: "Auto"), SessionChoice(id: "plan", name: "Plan")])
+        ]
+      )
+      .padding(16)
     }
 
     previewModel.placeThread(t2.id, beside: t1.id, edge: .trailing)

@@ -268,14 +268,15 @@ public final class SubagentCoordinator {
   /// Record what `session`'s agent advertises (wire to `ThreadSession.onOptionsChange`).
   public func noteOptions(from session: ThreadSession) {
     let agent = session.thread.agent
-    guard !session.models.isEmpty || !session.modes.isEmpty || !session.settings.isEmpty else {
+    guard !session.models.isEmpty || !session.modes.isEmpty || !session.advertisedModes.isEmpty || !session.settings.isEmpty else {
       forgetOptions(agent: agent)
       return
     }
     verifiedAgents.insert(agent)
     var o = catalog[agent] ?? AgentOptions()
     o.models = session.models
-    o.modes = session.modes
+    // The full list (not the narrowed one a subagent sees): user threads offer every mode.
+    o.modes = session.advertisedModes.isEmpty ? session.modes : session.advertisedModes
     let effort = session.effortSetting
     let offeredModels = Set(o.models.map(\.id))
     o.effortsByModel = o.effortsByModel.filter { offeredModels.contains($0.key) }
@@ -299,7 +300,8 @@ public final class SubagentCoordinator {
     let known = catalog[spec.id]
     return AgentOffer(
       id: spec.id, name: spec.name, models: known?.models ?? [],
-      effortsByModel: known?.effortsByModel.filter { !$0.value.isEmpty } ?? [:])
+      effortsByModel: known?.effortsByModel.filter { !$0.value.isEmpty } ?? [:],
+      modes: known?.modes ?? [])
   }
 
   /// Drop what an agent advertised (its command or package changed).
