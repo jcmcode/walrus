@@ -80,9 +80,12 @@ private struct GeneralSettings: View {
 
       ForEach(UsageMerge.compactWindowAgents.filter { model.config.agent($0) != nil }, id: \.self) { agent in
         Picker("\(model.config.agent(agent)?.name ?? agent.capitalized) in compact usage", selection: compactBinding(agent)) {
-          Text("Most used").tag("auto")
-          Text("5-hour").tag("5h")
-          Text("Weekly").tag("7d")
+          let options = UsageMerge.compactOptions(
+            snapshot: model.usageMonitor.snapshots.first { $0.agent == agent },
+            saved: model.config.usageCompactWindow[agent])
+          ForEach(options, id: \.self) { w in
+            Text(w == "auto" ? "Most used" : UsageMerge.windowTitle(w)).tag(w)
+          }
         }
       }
 

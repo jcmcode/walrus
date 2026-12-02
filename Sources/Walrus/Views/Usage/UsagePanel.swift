@@ -48,6 +48,11 @@ struct UsagePanel: View {
     .padding(.horizontal, 12)
     .padding(.vertical, 9)
     .background(Theme.sidebar)
+    // A disabled agent's snapshot disappears; drop the stale selection so the next tap
+    // selects normally instead of first toggling a phantom id.
+    .onChange(of: snapshots.map(\.agent)) { _, agents in
+      if let id = selectedAgent, !agents.contains(id) { selectedAgent = nil }
+    }
     .task(id: model.config.usageRefresh) {
       if overrideSnapshots == nil { monitor.start(interval: model.config.usageRefresh) }
     }

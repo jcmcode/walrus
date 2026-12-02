@@ -344,6 +344,22 @@ public enum UsageMerge {
     return seen
   }
 
+  /// Picker options for an agent's compact chip: `auto` first, then only the windows it
+  /// reports. The saved value is kept even when unreported so the picker never shows a
+  /// blank selection (and a stale choice stays visible rather than silently vanishing).
+  public static func compactOptions(snapshot: UsageSnapshot?, saved: String?) -> [String] {
+    var out = ["auto"]
+    for w in snapshot.map(compactChoices) ?? [] where !out.contains(w) { out.append(w) }
+    if let saved, !saved.isEmpty, !out.contains(saved) { out.append(saved) }
+    return out
+  }
+
+  /// Title-cased window name for picker rows: "5-hour", "Weekly".
+  public static func windowTitle(_ window: String) -> String {
+    let n = windowName(window)
+    return n.prefix(1).uppercased() + n.dropFirst()
+  }
+
   /// "7d gemini" → ("7d", "gemini"); "5h" → ("5h", nil).
   public static func split(_ label: String) -> (window: String, scope: String?) {
     guard let sp = label.firstIndex(of: " ") else { return (label, nil) }
