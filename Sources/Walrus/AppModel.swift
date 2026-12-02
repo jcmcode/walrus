@@ -115,6 +115,10 @@ final class AppModel {
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor = UsageMonitor()
+  /// Banked usage resets per agent, read on demand by the expanded usage panel.
+  /// Snapshot runs get no providers so they never start a real agent.
+  @ObservationIgnored let bankedResets = BankedResetStore(
+    providers: Snapshots.requested == nil ? nil : [], hub: UsageHub.shared)
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   @ObservationIgnored let subagentCoordinator = SubagentCoordinator(
     catalogURL: Snapshots.requested == nil ? Paths.agentCatalogURL : nil)
