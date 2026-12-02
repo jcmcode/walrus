@@ -24,6 +24,12 @@ struct BrowserPaneView: View {
     VStack(spacing: 0) {
       BrowserBar(page: page, context: context, active: active)
       BrowserToolbar(page: page)
+        .onChange(of: page.takeOverPending) { _, pending in
+          // Keys must not reach the page while the agent's last action finishes.
+          guard pending, let window = page.webView.window, let responder = window.firstResponder as? NSView,
+            responder.isDescendant(of: page.webView) else { return }
+          window.makeFirstResponder(nil)
+        }
       Hairline()
       ZStack(alignment: .top) {
         if let preview = preview ?? Self.snapshotPreviews[page.id] {
@@ -142,10 +148,11 @@ private struct BrowserToolbar: View {
 
   var body: some View {
     HStack(spacing: 4) {
-      navButton("chevron.left", help: "Back", enabled: page.canGoBack) { page.userBack() }
-      navButton("chevron.right", help: "Forward", enabled: page.canGoForward) { page.userForward() }
+      let held = page.takeOverPending  // the agent's last action is still finishing
+      navButton("chevron.left", help: "Back", enabled: page.canGoBack && !held) { page.userBack() }
+      navButton("chevron.right", help: "Forward", enabled: page.canGoForward && !held) { page.userForward() }
       navButton(page.isLoading ? "xmark" : "arrow.clockwise", help: page.isLoading ? "Stop" : "Reload",
-                enabled: page.url != nil) { page.userReload() }
+                enabled: page.url != nil && !held) { page.userReload() }
       HStack(spacing: 5) {
         Image(systemName: page.url?.scheme == "https" ? "lock.fill" : "network")
           .font(.system(size: 9)).foregroundStyle(Theme.textFaint)
@@ -154,6 +161,7 @@ private struct BrowserToolbar: View {
           .font(Theme.mono(11))
           .foregroundStyle(Theme.text)
           .focused($editing)
+          .disabled(held)
           .onSubmit { page.userOpen(address); editing = false }
         if page.isLoading { ProgressView().controlSize(.mini).scaleEffect(0.8) }
       }

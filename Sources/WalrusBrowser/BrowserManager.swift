@@ -16,7 +16,7 @@ public final class BrowserManager: BrowserDriver {
   @ObservationIgnored public var onUse: ((BrowserPage) -> Void)?
   /// The app's own view of the calling thread's lineage: nil to proceed, or why not (archived,
   /// deleted). It may wait briefly for a subagent the session host made a moment ago.
-  @ObservationIgnored public var admit: ((ThreadInfo) async -> String?)?
+  @ObservationIgnored public var admit: ((ThreadInfo) async -> BrowserAdmission)?
   /// The app's own setting, which wins over what a request carries and reaches open pages at
   /// once. Nil (acp-smoke) uses each request's value.
   public var allowExternal: Bool? {
@@ -41,7 +41,8 @@ public final class BrowserManager: BrowserDriver {
   public func perform(_ request: BrowserRequest) async -> BrowserReply {
     let thread = request.thread
     guard !retired.contains(thread.id) else { return .error("This session was archived or deleted.") }
-    if let admit, let refusal = await admit(thread) { return .error(refusal) }
+    // Nothing awaits between this answer and opening or docking a page, so it can't go stale.
+    if let admit, case .refuse(let reason) = await admit(thread) { return .error(reason) }
     // Expired before anything happens: no pane is opened, closed or moved for it.
     if let deadline = request.deadline, Date() > deadline {
       return .error("This call arrived after its caller stopped waiting and was dropped without running.")

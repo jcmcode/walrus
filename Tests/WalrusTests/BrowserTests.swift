@@ -585,6 +585,47 @@ func browserSessionHostTests(_ t: T) throws {
   }
 }
 
+func browserAdmissionTests(_ t: T) throws {
+  let project = UUID()
+  var root = ThreadInfo(projectID: project, agent: "claude", title: "Root", cwd: "/tmp")
+  let child = ThreadInfo(projectID: project, agent: "codex", title: "Child", cwd: "/tmp", parentThreadID: root.id, subagentDepth: 1)
+  let grandchild = ThreadInfo(projectID: project, agent: "agy", title: "Grandchild", cwd: "/tmp",
+    parentThreadID: child.id, subagentDepth: 2)
+  var known: [UUID: ThreadInfo] = [root.id: root, child.id: child, grandchild.id: grandchild]
+  var retired: Set<UUID> = []
+  func lineage(_ thread: ThreadInfo) -> BrowserAdmission.Lineage {
+    BrowserAdmission.lineage(of: thread, known: { known[$0] }, isRetired: { retired.contains($0) })
+  }
+  t.eq(lineage(grandchild), .active)
+  // Archiving the root reaches every descendant, even ones whose own record isn't archived.
+  root.archived = true
+  known[root.id] = root
+  t.eq(lineage(grandchild), .retired)
+  root.archived = false
+  known[root.id] = root
+  // Deleted threads leave the records but stay retired.
+  known[child.id] = nil
+  retired.insert(child.id)
+  t.eq(lineage(grandchild), .retired)
+  retired.removeAll()
+  // A link the app hasn't received yet (the caller itself, or a parent) means wait, not allow.
+  t.eq(lineage(grandchild), .unknown)
+  known[child.id] = child
+  let fresh = ThreadInfo(projectID: project, agent: "claude", title: "Fresh", cwd: "/tmp", parentThreadID: child.id, subagentDepth: 2)
+  t.eq(lineage(fresh), .unknown)
+  known[fresh.id] = fresh
+  t.eq(lineage(fresh), .active)
+  // A cycle in corrupt records ends the walk instead of hanging.
+  var a = ThreadInfo(projectID: project, agent: "claude", cwd: "/tmp")
+  var b = ThreadInfo(projectID: project, agent: "claude", cwd: "/tmp", parentThreadID: a.id)
+  a.parentThreadID = b.id
+  b.parentThreadID = a.id
+  known[a.id] = a
+  known[b.id] = b
+  t.eq(lineage(a), .active)
+  t.expect(BrowserAdmission.allow != .refuse("x"))
+}
+
 func workspaceDockTests(_ t: T) throws {
   let a = UUID(), b = UUID(), page = UUID()
   var layout = WorkspaceLayout()

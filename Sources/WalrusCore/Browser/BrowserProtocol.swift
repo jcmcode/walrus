@@ -393,6 +393,39 @@ public struct BrowserRequest: Codable, Equatable, Sendable {
   }
 }
 
+/// Whether the app lets a call open or use a page. An enum rather than an optional message,
+/// so "no objection" can't be confused with "no answer".
+public enum BrowserAdmission: Equatable, Sendable {
+  case allow
+  case refuse(String)
+
+  /// Where a caller's lineage stands in the app's own records.
+  public enum Lineage: Equatable, Sendable {
+    case active
+    /// The thread or an ancestor is archived or deleted.
+    case retired
+    /// The thread or an ancestor hasn't reached the app yet (a subagent the session host just made).
+    case unknown
+  }
+
+  /// Walk `thread`'s ancestry in the app's records (`known`), refusing archived or retired
+  /// links. A thread the app doesn't have yet is `.unknown`, so the caller waits rather than
+  /// opening a pane that a concurrent archive of its parent would miss.
+  public static func lineage(
+    of thread: ThreadInfo, known: (UUID) -> ThreadInfo?, isRetired: (UUID) -> Bool
+  ) -> Lineage {
+    var id: UUID? = thread.id
+    var seen = Set<UUID>()
+    while let current = id, seen.insert(current).inserted {
+      if isRetired(current) { return .retired }
+      guard let t = known(current) else { return .unknown }
+      if t.archived { return .retired }
+      id = t.parentThreadID
+    }
+    return .active
+  }
+}
+
 /// Hosts the browser pages. `SubagentCoordinator` calls it after authenticating the caller.
 @MainActor
 public protocol BrowserDriver: AnyObject {

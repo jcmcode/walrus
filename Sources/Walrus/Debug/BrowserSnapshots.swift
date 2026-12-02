@@ -28,8 +28,19 @@ enum BrowserSnapshots {
     session.models = [SessionChoice(id: "default", name: "Default model")]
     session.currentModel = "default"
 
+    // Open the browser the way an agent does, through the app's own admission and docking:
+    // a mistake in that wiring shows up here as a missing pane.
+    var opened: BrowserReply?
+    Task { opened = await m.browsers.perform(BrowserRequest(thread: thread, command: .navigate(url: "about:blank"), allowExternal: false)) }
+    let openBy = Date().addingTimeInterval(10)
+    while opened == nil && Date() < openBy { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    guard opened?.isError == false, let page = m.browsers.page(thread: thread.id),
+      m.workspace.threadIDs.contains(page.id)
+    else {
+      print("snapshot browser: the app didn't open and dock a browser: \(opened?.text ?? "no reply")")
+      return
+    }
     // The page is rendered at each shot's pane size, as a live web view would reflow.
-    let page = BrowserPage(thread: thread)
     guard let wide = load(page, html: checkoutPage, size: CGSize(width: 700, height: 685)),
       let narrow = load(page, html: checkoutPage, size: CGSize(width: 760, height: 475))
     else {
@@ -40,7 +51,6 @@ enum BrowserSnapshots {
     defer { BrowserPaneView.snapshotPreviews[page.id] = nil }
     page.log("error", "Uncaught TypeError: Cannot read properties of undefined (reading 'percent') (checkout.js:42)")
     page.stageForSnapshot(activity: "Clicking Apply coupon button", busy: true)
-    m.browsers.open(page)  // docks beside the thread without taking focus
 
     let renderer = Snapshots.Renderer(dir: r.dir, model: m)
     if let root = m.workspace.root {

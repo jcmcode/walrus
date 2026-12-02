@@ -77,6 +77,7 @@ runSuites([
   ("browser.relay", browserRelayTests),
   ("browser.bridge", browserBridgeTests),
   ("browser.session-host", browserSessionHostTests),
+  ("browser.admission", browserAdmissionTests),
   ("workspace.dock", workspaceDockTests),
   ("github", githubTests),
   ("github.live", githubLiveTests),

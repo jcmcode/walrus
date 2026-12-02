@@ -415,22 +415,34 @@ enum BrowserScripts {
       pageup: ['PageUp', 'PageUp', 33], pagedown: ['PageDown', 'PageDown', 34],
     };
 
-    // Tab order over the composed tree (open shadow roots and slots included): positive
-    // tabindex first, then document order.
-    const tabbables = () => {
-      const found = [];
+    // Tab order by focus scope, as browsers do: within a scope, positive tabindex first and then
+    // document order; an open shadow root is its own scope, placed where its host sits.
+    const TABBABLE = 'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]:not([contenteditable="false"])';
+    const tabbable = (el) => el.matches(TABBABLE) && el.tabIndex >= 0 && !el.disabled && !W.hidden(el);
+    const tabOrder = (e) => e.tabIndex > 0 ? e.tabIndex : 1e9;
+    const scopeOrder = (root) => {
+      const entries = [];
       const visit = (node) => {
-        for (const child of childrenOf(node)) {
+        let kids = Array.from(node.childNodes);
+        if (node.tagName === 'SLOT') { const a = node.assignedNodes({ flatten: true }); if (a.length) kids = a; }
+        for (const child of kids) {
           if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
-          if (child.matches('a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]:not([contenteditable="false"])')
-            && child.tabIndex >= 0 && !child.disabled && !W.hidden(child)) found.push(child);
-          visit(child);
+          if (child.shadowRoot) {
+            const inner = scopeOrder(child.shadowRoot);
+            const items = tabbable(child) ? [child].concat(inner) : inner;
+            if (items.length) entries.push({ key: child, items });
+          } else {
+            if (tabbable(child)) entries.push({ key: child, items: [child] });
+            if (child.tagName !== 'IFRAME') visit(child);
+          }
         }
       };
-      if (document.body) visit(document.body);
-      const order = (e) => e.tabIndex > 0 ? e.tabIndex : 1e9;
-      return found.map((e, i) => [e, i]).sort((a, b) => (order(a[0]) - order(b[0])) || (a[1] - b[1])).map(p => p[0]);
+      visit(root);
+      return entries.map((e, i) => [e, i])
+        .sort((a, b) => (tabOrder(a[0].key) - tabOrder(b[0].key)) || (a[1] - b[1]))
+        .flatMap(p => p[0].items);
     };
+    const tabbables = () => document.body ? scopeOrder(document.body) : [];
 
     W.press = (combo) => {
       const parts = combo.split('+').map(p => p.trim()).filter(Boolean);

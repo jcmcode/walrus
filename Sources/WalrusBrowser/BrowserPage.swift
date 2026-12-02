@@ -55,8 +55,6 @@ public final class BrowserPage {
   @ObservationIgnored private var pendingCalls: [UUID: (Error) -> Void] = [:]
   /// Refs are never reused within a page, so a stale one can't land on a different element.
   @ObservationIgnored private var nextRef = 0
-  /// Shown once the blank page that replaced a no-longer-allowed site has committed.
-  @ObservationIgnored private var leftNotice: String?
   @ObservationIgnored private var nextConsoleID = 0
   @ObservationIgnored private var loadError: String?
   @ObservationIgnored private var blockedURL: URL?
@@ -295,7 +293,7 @@ public final class BrowserPage {
     case .click(let target, let double):
       let mark = consoleMark
       let described = try await helper(
-        "return window.__walrus.click(target, double);", ["target": Self.argument(target), "double": double])
+        "return window.__walrus.click(target, double);", ["target": Self.argument(target), "double": double], mutating: true)
       await settle()
       return BrowserReply(
         text: "\(double ? "Double-clicked" : "Clicked") \(described as? String ?? target.label).\n" + summary()
@@ -305,10 +303,10 @@ public final class BrowserPage {
       let mark = consoleMark
       let described = try await helper(
         "return window.__walrus.type(target, text, clear);",
-        ["target": target.map(Self.argument) ?? NSNull(), "text": text, "clear": clear])
+        ["target": target.map(Self.argument) ?? NSNull(), "text": text, "clear": clear], mutating: true)
       var reply = "Typed into \(described as? String ?? "the field")."
       if submit {
-        _ = try await helper("return window.__walrus.press(key);", ["key": "Enter"])
+        _ = try await helper("return window.__walrus.press(key);", ["key": "Enter"], mutating: true)
         reply += " Pressed Enter."
       }
       await settle()
@@ -316,7 +314,7 @@ public final class BrowserPage {
 
     case .pressKey(let key):
       let mark = consoleMark
-      let focused = try await helper("return window.__walrus.press(key);", ["key": key])
+      let focused = try await helper("return window.__walrus.press(key);", ["key": key], mutating: true)
       await settle()
       return BrowserReply(
         text: "Pressed \(key). Focus: \(focused as? String ?? "the page").\n" + summary() + navigationNote()
@@ -397,6 +395,9 @@ public final class BrowserPage {
 
   private func waitFor(_ wait: BrowserWait) async throws -> BrowserReply {
     let pause = wait.seconds ?? 0
+    if pause > budget(pause) + 0.01 {
+      return .error("Not enough time left for a \(BrowserCommand.format(seconds: pause)) pause; this call waited behind earlier ones.")
+    }
     if pause > 0 { try? await Task.sleep(for: .seconds(pause)) }
     let check: String
     let what: String
@@ -455,8 +456,7 @@ public final class BrowserPage {
   }
 
   func committed(_ url: URL?) {
-    notice = leftNotice
-    leftNotice = nil
+    notice = nil
     documentMark = consoleMark
     if let url { log("navigation", "Navigated to \(url.absoluteString)") }
   }
@@ -497,9 +497,16 @@ public final class BrowserPage {
     return "\n\n\(errors.count) console error\(errors.count == 1 ? "" : "s") (browser_console shows all):\n" + latest
   }
 
-  /// Run a helper from the isolated library. Its body sees `args` as local variables.
-  private func helper(_ body: String, _ args: [String: Any] = [:]) async throws -> Any? {
-    try await callAsync(BrowserScripts.library + "\n" + body, args, world: Self.world, timeout: budget(30))
+  /// Run a helper from the isolated library. Its body sees `args` as local variables. A helper
+  /// that acts on the page (`mutating`) and times out may still be dispatched by WebKit later,
+  /// so the page is reset to make sure the agent's retry can't act twice.
+  private func helper(_ body: String, _ args: [String: Any] = [:], mutating: Bool = false) async throws -> Any? {
+    do {
+      return try await callAsync(BrowserScripts.library + "\n" + body, args, world: Self.world, limit: 30)
+    } catch let error as BrowserArgumentError where mutating && error.message.hasPrefix("The script didn't finish") {
+      replaceWebView(restoring: webView.url)
+      throw BrowserArgumentError("The page didn't respond in time, so it was reset (cookies and storage kept; the page reopened). The action may not have happened; check before retrying.")
+    }
   }
 
   /// The agent's script goes in as the function body itself, which page CSP doesn't govern
@@ -507,26 +514,29 @@ public final class BrowserPage {
   /// which runs nothing, retries it as statements. Runtime errors come back as data, so they
   /// can't be mistaken for a parse failure and run the script twice.
   private func evaluate(_ script: String) async throws -> String {
-    let timeout = budget(45)  // below the relay's 60s, so the page answers before the agent gives up
+    let limit = 45.0  // below the relay's 60s, so the page answers before the agent gives up
     // Decide the form by parsing in our own world, where a syntax error doesn't surface in the
     // page as an "Uncaught Script error." the agent would then chase.
     let form: String?
     do {
       form = try await helper("return window.__walrus.evaluationForm(source);", ["source": script]) as? String
     } catch {
-      if closed { throw error }
-      form = nil  // the isolated world couldn't tell: try the expression form in the page
+      // Only a script error means the isolated world couldn't tell (e.g. it can't compile there);
+      // a timeout, a reset or a closed page ends the call.
+      let ns = error as NSError
+      guard ns.domain == WKError.errorDomain, ns.code == WKError.javaScriptExceptionOccurred.rawValue else { throw error }
+      form = nil
     }
     if let form, form.hasPrefix("invalid:") { throw BrowserArgumentError("SyntaxError: " + form.dropFirst(8)) }
     var result: Any?
     if form == "statements" {
-      result = try await runInPage(BrowserScripts.evaluate(script, asStatements: true), timeout: timeout)
+      result = try await runInPage(BrowserScripts.evaluate(script, asStatements: true), limit: limit)
     } else {
       do {
-        result = try await runInPage(BrowserScripts.evaluate(script, asStatements: false), timeout: timeout)
+        result = try await runInPage(BrowserScripts.evaluate(script, asStatements: false), limit: limit)
       } catch {
         guard form == nil, Self.message(for: error).contains("SyntaxError") else { throw error }
-        result = try await runInPage(BrowserScripts.evaluate(script, asStatements: true), timeout: timeout)
+        result = try await runInPage(BrowserScripts.evaluate(script, asStatements: true), limit: limit)
       }
     }
     if let failure = (result as? [String: Any])?["__walrusError"] as? String {
@@ -537,9 +547,9 @@ public final class BrowserPage {
 
   /// A page script that outlived its time could still act later (after the agent got an
   /// error, or once the user took over), so the page is replaced to end it for certain.
-  private func runInPage(_ body: String, timeout: Double) async throws -> Any? {
+  private func runInPage(_ body: String, limit: Double) async throws -> Any? {
     do {
-      return try await callAsync(body, [:], world: .page, timeout: timeout)
+      return try await callAsync(body, [:], world: .page, limit: limit)
     } catch let error as BrowserArgumentError where error.message.hasPrefix("The script didn't finish") {
       let current = webView.url
       replaceWebView(restoring: current)
@@ -550,7 +560,9 @@ public final class BrowserPage {
 
   /// The completion-handler form (the async overload traps when a script returns undefined),
   /// with a deadline: a promise that never settles mustn't hold up every later call on the page.
-  private func callAsync(_ body: String, _ args: [String: Any], world: WKContentWorld, timeout: Double) async throws -> Any? {
+  /// `limit` is cut to the call's remaining budget here, at dispatch, after any earlier steps.
+  private func callAsync(_ body: String, _ args: [String: Any], world: WKContentWorld, limit: Double) async throws -> Any? {
+    let timeout = budget(limit)
     guard timeout > 0 else { throw BrowserArgumentError("Out of time for this call; nothing more was run.") }
     return try await finishOnce(timeout: timeout, timeoutMessage: "The script didn't finish within \(Int(timeout))s.") { done in
       webView.callAsyncJavaScript(body, arguments: args, in: nil, in: world) { done($0.map { $0 as Any? }) }
