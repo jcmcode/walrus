@@ -88,7 +88,7 @@ struct UsagePanel: View {
           Text("No usage data yet").font(Theme.ui(11)).foregroundStyle(Theme.textFaint)
         } else {
           ForEach(snapshots) { snap in
-            UsageChip(snapshot: snap, now: now)
+            UsageChip(snapshot: snap, now: now, window: model.config.usageCompactWindow[snap.agent])
           }
         }
         Spacer(minLength: 0)
@@ -135,9 +135,11 @@ private func gaugeSummary(_ g: UsageGauge, now: Date) -> String {
 private struct UsageChip: View {
   let snapshot: UsageSnapshot
   let now: Date
+  /// Configured window token (Settings → Usage); nil → the most-constrained window.
+  var window: String? = nil
 
   var body: some View {
-    let head = UsageMerge.headline(snapshot)
+    let head = UsageMerge.compactGauge(snapshot, preference: window)
     let stale = isStale(snapshot, now: now)
     HStack(spacing: 4) {
       AgentLogo(agent: snapshot.agent, size: 11)

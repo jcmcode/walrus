@@ -78,6 +78,14 @@ private struct GeneralSettings: View {
         }
       }
 
+      ForEach(UsageMerge.compactWindowAgents, id: \.self) { agent in
+        Picker("\(model.config.agent(agent)?.name ?? agent.capitalized) in compact usage", selection: compactBinding(agent)) {
+          Text("Most used").tag("auto")
+          Text("5-hour").tag("5h")
+          Text("Weekly").tag("7d")
+        }
+      }
+
       Toggle("Poll GitHub for issues & PRs", isOn: $model.config.githubPolling)
       Picker("GitHub refresh", selection: $model.config.githubPollInterval) {
         Text("1 minute").tag(60.0)
@@ -96,6 +104,14 @@ private struct GeneralSettings: View {
   }
 
   @MainActor
+  private func compactBinding(_ agent: String) -> Binding<String> {
+    Binding(
+      get: { model.config.usageCompactWindow[agent] ?? "auto" },
+      set: { v in
+        if v == "auto" { model.config.usageCompactWindow[agent] = nil } else { model.config.usageCompactWindow[agent] = v }
+      })
+  }
+
   private func chooseFolder() {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true

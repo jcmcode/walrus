@@ -30,6 +30,7 @@ runSuites([
   ("shell", shellTests),
   ("cmdline", cmdlineTests),
   ("usage", usageTests),
+  ("usage.compact", usageCompactWindowTests),
   ("usage.monitor", usageMonitorTests),
   ("usage.numeric", usageNumericTests),
   ("usage.live", usageLiveTests),
