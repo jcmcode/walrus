@@ -275,8 +275,8 @@ public final class BrowserPage {
       if let target {
         // This scrolls the element into view, which is why an element screenshot isn't an
         // observing call: it never runs while the user drives.
-        let r = try await helper("return window.__walrus.rect(target, true);", ["target": Self.argument(target)])
-          as? [String: Any]
+        let r = try await helper(
+          "return window.__walrus.rect(target, true);", ["target": Self.argument(target)], mutating: true) as? [String: Any]
         guard let r, let x = Self.number(r["x"]), let y = Self.number(r["y"]), let w = Self.number(r["width"]),
           let h = Self.number(r["height"]), w > 0, h > 0
         else { return .error("\(target.label) has no visible area to capture.") }

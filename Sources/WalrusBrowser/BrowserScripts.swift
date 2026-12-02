@@ -138,7 +138,7 @@ enum BrowserScripts {
       const out = [];
       const attr = (n) => el.getAttribute(n);
       if (role === 'heading') { const m = /^H(\d)$/.exec(el.tagName); out.push('level=' + (attr('aria-level') || (m ? m[1] : '2'))); }
-      if (el.disabled || attr('aria-disabled') === 'true') out.push('disabled');
+      if (el.matches(':disabled') || attr('aria-disabled') === 'true') out.push('disabled');
       if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
         const c = el.indeterminate ? 'mixed' : (attr('aria-checked') || (el.checked ? 'true' : 'false'));
         out.push(c === 'true' ? 'checked' : c === 'mixed' ? 'checked=mixed' : 'unchecked');
@@ -372,8 +372,10 @@ enum BrowserScripts {
         const opt = Array.from(el.options).find(o => clean(o.label || o.textContent).toLowerCase() === want || o.value.toLowerCase() === want)
           || Array.from(el.options).find(o => clean(o.label || o.textContent).toLowerCase().includes(want));
         if (!opt) throw new Error('No option matching ' + quote(text) + ' in ' + W.describe(el) + '. Options: ' + Array.from(el.options).slice(0, 20).map(o => quote(clean(o.label || o.textContent))).join(', '));
+        // A disabled option (or one in a disabled optgroup) can't be picked by a user either.
+        if (opt.matches(':disabled')) throw new Error('Option ' + quote(clean(opt.label || opt.textContent)) + ' is disabled.');
         el.focus();
-        setNative(el, opt.value);
+        el.selectedIndex = opt.index;  // by index: another option may share its value
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         return W.describe(el) + ' → ' + quote(clean(opt.label || opt.textContent));

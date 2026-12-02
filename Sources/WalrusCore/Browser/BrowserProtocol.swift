@@ -452,10 +452,12 @@ public enum BrowserTools {
   public static func isBrowserTool(_ name: String) -> Bool { names.contains(name) }
 
   /// Whether `walrus-mcp` may resend a call after a dropped connection: read-only calls only.
-  /// Reading the console with `clear` is not read-only.
+  /// Reading the console with `clear` is not read-only, and an element screenshot scrolls.
   public static func isRetrySafe(_ name: String, arguments: JSON) -> Bool {
     switch name {
-    case snapshot, screenshot: return true
+    case snapshot: return true
+    case screenshot:
+      return [arguments["ref"], arguments["selector"]].allSatisfy { $0 == nil || $0 == .null }
     case console: return arguments["clear"]?.bool != true
     default: return false
     }

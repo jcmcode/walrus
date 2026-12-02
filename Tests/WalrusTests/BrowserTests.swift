@@ -136,6 +136,9 @@ func browserProtocolTests(_ t: T) throws {
   t.expect(BrowserCommand.console(clear: false).isObserving && !BrowserCommand.console(clear: true).isObserving)
   // Only read-only calls are resent after a dropped connection.
   t.expect(BrowserTools.isRetrySafe("browser_snapshot", arguments: [:]))
+  t.expect(BrowserTools.isRetrySafe("browser_screenshot", arguments: [:]))
+  t.expect(!BrowserTools.isRetrySafe("browser_screenshot", arguments: ["ref": "e2"]))
+  t.expect(!BrowserTools.isRetrySafe("browser_screenshot", arguments: ["selector": "form"]))
   t.expect(BrowserTools.isRetrySafe("browser_console", arguments: [:]))
   t.expect(!BrowserTools.isRetrySafe("browser_console", arguments: ["clear": true]))
   t.expect(!BrowserTools.isRetrySafe("browser_click", arguments: ["ref": "e1"]))
