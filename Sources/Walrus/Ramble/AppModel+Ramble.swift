@@ -56,6 +56,19 @@ extension AppModel {
     return d
   }
 
+  /// Header picker: aim an untouched ramble at another project (see `Ramble.canRetarget`).
+  /// Retargets in place (same id, so an unsent draft survives). The ramble lives in its project's
+  /// workspace, so the view follows it there, keeping each layout to its own project's panes.
+  func retargetRamble(_ id: UUID, to projectID: UUID) {
+    guard var d = ramble(id), d.projectID != projectID,
+      projects.contains(where: { $0.id == projectID })
+    else { return }
+    guard d.retarget(to: projectID) else { return }
+    updateRamble(id) { $0 = d }
+    switchProject(projectID)  // closes a ramble that isn't the new project's...
+    openRambleID = id  // ...so reopen it
+  }
+
   func openRamble(_ id: UUID) {
     guard let d = ramble(id) else { return }
     if d.projectID != spaces.active { switchProject(d.projectID) }

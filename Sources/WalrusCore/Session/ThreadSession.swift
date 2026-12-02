@@ -1211,6 +1211,9 @@ public class ThreadSession {
     publishOptions()
   }
 
+  /// Every mode the agent advertises, before any subagent narrowing.
+  public var advertisedModes: [SessionChoice] { Self.presentedModes(options.modes) }
+
   private func publishOptions(onConnect: Bool = false) {
     var changed = false
     let all = Self.presentedModes(options.modes)

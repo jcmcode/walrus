@@ -10,10 +10,12 @@ if CommandLine.arguments.dropFirst().first == "--session-host" {
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("store", storeTests),
+  ("session.launchOptions", threadLaunchOptionsTests),
   ("ramble.parse", rambleParseTests),
   ("ramble.merge", rambleMergeTests),
   ("ramble.schedule", rambleScheduleTests),
   ("ramble.git", rambleGitTests),
+  ("ramble.retarget", rambleRetargetTests),
   ("scratch.save-as", scratchSaveAsTests),
   ("workspace", workspaceTests),
   ("project-spaces", projectSpacesTests),

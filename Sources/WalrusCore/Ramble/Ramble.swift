@@ -66,6 +66,22 @@ public struct Ramble: Codable, Identifiable, Hashable, Sendable {
     }
   }
 
+  /// The project can be changed only before the planner has seen anything. Its brief
+  /// (file list, instructions, agent defaults) and any tasks and worktrees are tied to one
+  /// project, so once planning starts the picker locks rather than restarting the planner
+  /// and silently discarding work. To aim elsewhere after that, start a new ramble.
+  public var canRetarget: Bool {
+    plannerThreadID == nil && entries.isEmpty && tasks.isEmpty
+  }
+
+  /// Aim an untouched ramble at another project. False (and unchanged) once planning began.
+  @discardableResult
+  public mutating func retarget(to projectID: UUID) -> Bool {
+    guard canRetarget else { return false }
+    self.projectID = projectID
+    return true
+  }
+
   public func task(_ key: String) -> RambleTask? { tasks.first { $0.key == key } }
 
   /// Tasks still on the board (not dismissed), in planner order.
