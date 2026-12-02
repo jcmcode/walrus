@@ -1,0 +1,548 @@
+import Foundation
+
+/// JavaScript the browser injects. The helper library runs in an isolated content world: the
+/// page can't see or tamper with it or its refs, page CSP doesn't apply to it, and setting an
+/// input's `value` there reaches the native setter even when a framework (React) has wrapped
+/// it in the page world. The DOM and its events are shared, so the page sees our clicks.
+enum BrowserScripts {
+  /// Prefix for every helper call: defines `window.__walrus` in the isolated world once per document.
+  static let library = #"""
+    if (!window.__walrus) {
+    const W = window.__walrus = { refs: new Map(), next: 0 };
+    const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'BASE']);
+    const NAME_FROM_CONTENT = new Set(['button', 'link', 'heading', 'tab', 'option', 'menuitem', 'menuitemcheckbox',
+      'menuitemradio', 'treeitem', 'cell', 'columnheader', 'rowheader', 'checkbox', 'radio', 'switch', 'tooltip', 'gridcell']);
+    const ACTIONABLE = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'listbox',
+      'option', 'slider', 'spinbutton', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'treeitem']);
+    const LEAF = new Set(['textbox', 'searchbox', 'combobox', 'slider', 'spinbutton', 'img', 'separator', 'progressbar']);
+    const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    const clip = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
+    const quote = (s) => '"' + clip(s, 120).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+
+    W.hidden = (el) => {
+      if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+      const s = getComputedStyle(el);
+      if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return true;
+      if (s.display === 'contents') return false;
+      const r = el.getBoundingClientRect();
+      return r.width === 0 && r.height === 0 && s.overflow !== 'visible' ? true : false;
+    };
+
+    W.role = (el) => {
+      const explicit = el.getAttribute('role');
+      if (explicit) return explicit.split(/\s+/)[0];
+      const tag = el.tagName.toLowerCase();
+      switch (tag) {
+        case 'a': case 'area': return el.hasAttribute('href') ? 'link' : null;
+        case 'button': case 'summary': return 'button';
+        case 'input': {
+          const t = (el.getAttribute('type') || 'text').toLowerCase();
+          if (t === 'hidden') return null;
+          if (['button', 'submit', 'reset', 'image', 'file', 'color'].includes(t)) return 'button';
+          if (t === 'checkbox') return el.getAttribute('switch') !== null ? 'switch' : 'checkbox';
+          if (t === 'radio') return 'radio';
+          if (t === 'range') return 'slider';
+          if (t === 'number') return 'spinbutton';
+          if (t === 'search') return 'searchbox';
+          return el.list ? 'combobox' : 'textbox';
+        }
+        case 'textarea': return 'textbox';
+        case 'select': return el.multiple || el.size > 1 ? 'listbox' : 'combobox';
+        case 'option': return 'option';
+        case 'img': return el.getAttribute('alt') === '' ? null : 'img';
+        case 'svg': return el.getAttribute('aria-label') || el.querySelector(':scope > title') ? 'img' : null;
+        case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': return 'heading';
+        case 'ul': case 'ol': case 'menu': return 'list';
+        case 'li': return 'listitem';
+        case 'nav': return 'navigation';
+        case 'main': return 'main';
+        case 'header': return el.closest('article, section, aside, main, nav') ? null : 'banner';
+        case 'footer': return el.closest('article, section, aside, main, nav') ? null : 'contentinfo';
+        case 'aside': return 'complementary';
+        case 'form': return 'form';
+        case 'dialog': return 'dialog';
+        case 'table': return 'table';
+        case 'tr': return 'row';
+        case 'th': return 'columnheader';
+        case 'td': return 'cell';
+        case 'fieldset': case 'details': return 'group';
+        case 'section': return el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby') ? 'region' : null;
+        case 'progress': case 'meter': return 'progressbar';
+        case 'hr': return 'separator';
+        case 'iframe': return 'iframe';
+        case 'video': case 'audio': return tag;
+      }
+      if (el.isContentEditable && (!el.parentElement || !el.parentElement.isContentEditable)) return 'textbox';
+      return null;
+    };
+
+    const labelledBy = (el) => {
+      const ids = el.getAttribute('aria-labelledby');
+      if (!ids) return '';
+      return clean(ids.split(/\s+/).map(id => { const n = document.getElementById(id); return n ? n.textContent : ''; }).join(' '));
+    };
+
+    W.name = (el, role) => {
+      const by = labelledBy(el);
+      if (by) return by;
+      const aria = clean(el.getAttribute('aria-label'));
+      if (aria) return aria;
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        const t = (el.type || '').toLowerCase();
+        if (['button', 'submit', 'reset'].includes(t)) return clean(el.value) || (t === 'reset' ? 'Reset' : 'Submit');
+        if (t === 'image') return clean(el.alt) || 'Submit';
+        const labels = el.labels ? Array.from(el.labels).map(l => clean(l.textContent)).filter(Boolean) : [];
+        if (labels.length) return labels.join(' ');
+        return clean(el.getAttribute('placeholder')) || clean(el.getAttribute('title'));
+      }
+      if (tag === 'IMG' || tag === 'AREA') return clean(el.getAttribute('alt')) || clean(el.getAttribute('title'));
+      if (tag === 'svg' || tag === 'SVG') { const t = el.querySelector(':scope > title'); return t ? clean(t.textContent) : ''; }
+      if (tag === 'FIELDSET') { const l = el.querySelector(':scope > legend'); if (l) return clean(l.textContent); }
+      if (tag === 'TABLE') { const c = el.querySelector(':scope > caption'); if (c) return clean(c.textContent); }
+      if (NAME_FROM_CONTENT.has(role)) {
+        const text = clip(clean(el.innerText !== undefined ? el.innerText : el.textContent), 160);
+        if (text) return text;
+        // An icon-only button or link: its image or icon usually carries the label.
+        const inner = el.querySelector('img[alt]:not([alt=""]), [aria-label], svg > title');
+        if (inner) return clean(inner.getAttribute('alt') || inner.getAttribute('aria-label') || inner.textContent);
+      }
+      return clean(el.getAttribute('title'));
+    };
+
+    const focusable = (el) => el.tabIndex >= 0 && !el.disabled && el.getAttribute('tabindex') !== null;
+
+    // Clickable elements without a role: a frameworks' onClick usually lives on a div with
+    // cursor:pointer. Only the outermost one gets a ref, not each child that inherits the cursor.
+    const clickable = (el) => {
+      if (el.hasAttribute('onclick') || focusable(el)) return true;
+      if (getComputedStyle(el).cursor !== 'pointer') return false;
+      const parent = el.parentElement;
+      return !parent || getComputedStyle(parent).cursor !== 'pointer';
+    };
+
+    const states = (el, role) => {
+      const out = [];
+      const attr = (n) => el.getAttribute(n);
+      if (role === 'heading') { const m = /^H(\d)$/.exec(el.tagName); out.push('level=' + (attr('aria-level') || (m ? m[1] : '2'))); }
+      if (el.disabled || attr('aria-disabled') === 'true') out.push('disabled');
+      if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
+        const c = el.indeterminate ? 'mixed' : (attr('aria-checked') || (el.checked ? 'true' : 'false'));
+        out.push(c === 'true' ? 'checked' : c === 'mixed' ? 'checked=mixed' : 'unchecked');
+      }
+      if (attr('aria-pressed')) out.push('pressed=' + attr('aria-pressed'));
+      if (attr('aria-expanded')) out.push(attr('aria-expanded') === 'true' ? 'expanded' : 'collapsed');
+      if (attr('aria-selected') === 'true' || (el.tagName === 'OPTION' && el.selected)) out.push('selected');
+      if (attr('aria-current') && attr('aria-current') !== 'false') out.push('current');
+      if (el.required || attr('aria-required') === 'true') out.push('required');
+      if (attr('aria-invalid') === 'true') out.push('invalid');
+      if (el.readOnly) out.push('readonly');
+      if (document.activeElement === el) out.push('focused');
+      return out;
+    };
+
+    const valueOf = (el, role) => {
+      if (el.tagName === 'SELECT') {
+        const picked = Array.from(el.selectedOptions || []).map(o => clean(o.label || o.textContent));
+        return picked.length ? picked.join(', ') : null;
+      }
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        const t = (el.type || '').toLowerCase();
+        if (['checkbox', 'radio', 'button', 'submit', 'reset', 'image'].includes(t)) return null;
+        if (t === 'password') return el.value ? '•'.repeat(Math.min(el.value.length, 12)) : null;
+        if (t === 'file') return el.files && el.files.length ? Array.from(el.files).map(f => f.name).join(', ') : null;
+        return el.value === '' ? null : clip(el.value, 200);
+      }
+      if (role === 'textbox' && el.isContentEditable) { const v = clean(el.innerText); return v ? clip(v, 200) : null; }
+      if (role === 'progressbar' && el.value !== undefined) return String(el.value);
+      return null;
+    };
+
+    const hrefOf = (el) => {
+      const raw = el.getAttribute('href');
+      if (!raw || raw.startsWith('javascript:')) return null;
+      try {
+        const u = new URL(raw, location.href);
+        return u.origin === location.origin ? u.pathname + u.search + u.hash : u.href;
+      } catch (e) { return raw; }
+    };
+
+    const childrenOf = (node) => {
+      if (node.shadowRoot) return Array.from(node.shadowRoot.childNodes);
+      if (node.tagName === 'SLOT') {
+        const assigned = node.assignedNodes({ flatten: true });
+        return assigned.length ? assigned : Array.from(node.childNodes);
+      }
+      if (node.tagName === 'IFRAME') {
+        try { const d = node.contentDocument; return d && d.body ? [d.body] : []; } catch (e) { return []; }
+      }
+      return Array.from(node.childNodes);
+    };
+
+    W.snapshot = (maxChars) => {
+      W.refs = new Map();
+      W.next = 0;
+      const lines = [];
+      let size = 0, truncated = 0;
+      const emit = (depth, text) => {
+        if (size > maxChars) { truncated++; return; }
+        const line = '  '.repeat(depth) + '- ' + text;
+        lines.push(line);
+        size += line.length + 1;
+      };
+      const ref = (el) => { const id = 'e' + (++W.next); W.refs.set(id, el); return id; };
+
+      const walk = (node, depth) => {
+        let pending = '';
+        const flush = () => { const t = clean(pending); if (t) emit(depth, 'text: ' + quote(t)); pending = ''; };
+        for (const child of childrenOf(node)) {
+          if (child.nodeType === Node.TEXT_NODE) { pending += ' ' + child.textContent; continue; }
+          if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
+          if (W.hidden(child)) continue;
+          const display = getComputedStyle(child).display;
+          const inline = display.startsWith('inline') && !child.shadowRoot;
+          const role = W.role(child);
+          // Plain inline wrappers (<b>, <span>) read as part of the surrounding text.
+          if (!role && inline && !clickable(child) && !child.querySelector('a, button, input, select, textarea, [role], [tabindex], [contenteditable]')) {
+            pending += ' ' + (child.innerText !== undefined ? child.innerText : child.textContent);
+            continue;
+          }
+          flush();
+          element(child, role, depth);
+        }
+        flush();
+      };
+
+      const element = (el, role, depth) => {
+        const tag = el.tagName;
+        if (!role) {
+          if (clickable(el)) {
+            const text = clean(el.innerText);
+            const simple = text.length <= 80 && !el.querySelector('a, button, input, select, textarea, [role], [tabindex]');
+            if (simple) { emit(depth, 'clickable' + (text ? ' ' + quote(text) : '') + ' [ref=' + ref(el) + ']'); return; }
+            emit(depth, 'clickable [ref=' + ref(el) + ']:');
+            walk(el, depth + 1);
+            return;
+          }
+          if (tag === 'BR') return;
+          walk(el, depth);  // a generic container: its children stand in for it
+          return;
+        }
+        if (role === 'presentation' || role === 'none') { walk(el, depth); return; }
+        const name = W.name(el, role);
+        let line = role + (name ? ' ' + quote(name) : '');
+        const value = valueOf(el, role);
+        if (value !== null && value !== name) line += ' value=' + quote(value);
+        if (role === 'link') { const h = hrefOf(el); if (h) line += ' -> ' + h; }
+        const st = states(el, role);
+        if (st.length) line += ' [' + st.join('] [') + ']';
+        if (ACTIONABLE.has(role) || clickable(el) || role === 'iframe') line += ' [ref=' + ref(el) + ']';
+        if (tag === 'SELECT') {
+          emit(depth, line + ':');
+          const opts = Array.from(el.options);
+          for (const o of opts.slice(0, 25)) emit(depth + 1, 'option ' + quote(clean(o.label || o.textContent)) + (o.selected ? ' [selected]' : ''));
+          if (opts.length > 25) emit(depth + 1, 'text: "… ' + (opts.length - 25) + ' more options"');
+          return;
+        }
+        // Name-from-content roles already said their text; leaves have no children worth listing.
+        const hasInteractive = !!el.querySelector('a, button, input, select, textarea, [role], [tabindex], [contenteditable]');
+        if (LEAF.has(role) || (NAME_FROM_CONTENT.has(role) && !hasInteractive) || tag === 'svg' || tag === 'IMG') { emit(depth, line); return; }
+        const before = lines.length;
+        emit(depth, line + ':');
+        const at = lines.length;
+        walk(el, depth + 1);
+        if (lines.length === at && at > before) lines[at - 1] = lines[at - 1].slice(0, -1);  // no children after all
+      };
+
+      if (document.body) walk(document.body, 0);
+      const se = document.scrollingElement || document.documentElement;
+      const header = [
+        'Viewport: ' + innerWidth + '×' + innerHeight + ', scrolled to ' + Math.round(scrollY) + ' of ' + Math.max(0, se.scrollHeight - innerHeight),
+      ];
+      if (document.activeElement && document.activeElement !== document.body) {
+        for (const [id, el] of W.refs) if (el === document.activeElement) { header.push('Focused: ' + id); break; }
+      }
+      let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : '(the page has no visible content)');
+      if (truncated) out += '\n… (snapshot truncated: ' + truncated + ' more lines. Use browser_evaluate or a selector to look further.)';
+      return out;
+    };
+
+    W.find = (target) => {
+      if (target.ref) {
+        const el = W.refs.get(target.ref);
+        if (!el) throw new Error('Unknown ref ' + target.ref + '. Take a new browser_snapshot; refs change with each snapshot.');
+        if (!el.isConnected) throw new Error('Ref ' + target.ref + ' is no longer on the page. Take a new browser_snapshot.');
+        return el;
+      }
+      let el;
+      try { el = document.querySelector(target.selector); } catch (e) { throw new Error('Invalid CSS selector: ' + target.selector); }
+      if (!el) throw new Error('No element matches ' + target.selector + '.');
+      return el;
+    };
+
+    W.describe = (el) => {
+      const role = W.role(el);
+      const name = role ? W.name(el, role) : clip(clean(el.innerText || el.textContent), 60);
+      return (role || el.tagName.toLowerCase()) + (name ? ' ' + quote(name) : '');
+    };
+
+    const center = (el) => {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, r };
+    };
+
+    W.rect = (target) => {
+      const el = W.find(target);
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      const r = el.getBoundingClientRect();
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    };
+
+    W.click = (target, double) => {
+      const el = W.find(target);
+      if (W.hidden(el)) throw new Error(W.describe(el) + ' is not visible.');
+      if (el.disabled) throw new Error(W.describe(el) + ' is disabled.');
+      const { x, y, r } = center(el);
+      if (r.width === 0 && r.height === 0) throw new Error(W.describe(el) + ' has no size, so it can\'t be clicked.');
+      // Deliver to whatever a real pointer would hit, unless something unrelated covers the element.
+      let hit = document.elementFromPoint(x, y);
+      while (hit && hit.shadowRoot) {
+        const inner = hit.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+        const host = hit.getRootNode() && hit.getRootNode().host;
+        if (!(host && (host === el || el.contains(host)))) {
+          throw new Error(W.describe(el) + ' is covered by ' + W.describe(hit) + ' at its center. Close or scroll past it first.');
+        }
+      }
+      const at = hit || el;
+      const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0 };
+      const pointer = Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, base);
+      const fire = (type, init) => at.dispatchEvent(type.startsWith('pointer') ? new PointerEvent(type, init) : new MouseEvent(type, init));
+      fire('pointerover', pointer); fire('mouseover', base); fire('pointermove', pointer); fire('mousemove', base);
+      const press = (detail) => {
+        fire('pointerdown', Object.assign({ buttons: 1 }, pointer));
+        const down = fire('mousedown', Object.assign({ buttons: 1, detail }, base));
+        if (down) {
+          const f = el.closest('a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]');
+          if (f && document.activeElement !== f) f.focus({ preventScroll: true });
+        }
+        fire('pointerup', pointer);
+        fire('mouseup', Object.assign({ detail }, base));
+        fire('click', Object.assign({ detail }, base));
+      };
+      press(1);
+      if (double) { press(2); fire('dblclick', Object.assign({ detail: 2 }, base)); }
+      return W.describe(el);
+    };
+
+    const setNative = (el, value) => {
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
+        : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+    };
+
+    W.type = (target, text, clear) => {
+      const el = target ? W.find(target) : document.activeElement;
+      if (!el || el === document.body) throw new Error('Nothing is focused. Pass a ref or selector to type into.');
+      if (el.disabled) throw new Error(W.describe(el) + ' is disabled.');
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      if (el.tagName === 'SELECT') {
+        const want = clean(text).toLowerCase();
+        const opt = Array.from(el.options).find(o => clean(o.label || o.textContent).toLowerCase() === want || o.value.toLowerCase() === want)
+          || Array.from(el.options).find(o => clean(o.label || o.textContent).toLowerCase().includes(want));
+        if (!opt) throw new Error('No option matching ' + quote(text) + ' in ' + W.describe(el) + '. Options: ' + Array.from(el.options).slice(0, 20).map(o => quote(clean(o.label || o.textContent))).join(', '));
+        el.focus();
+        setNative(el, opt.value);
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return W.describe(el) + ' → ' + quote(clean(opt.label || opt.textContent));
+      }
+      const isField = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' &&
+        !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].includes((el.type || '').toLowerCase()));
+      if (isField) {
+        if (el.readOnly) throw new Error(W.describe(el) + ' is read-only.');
+        el.focus();
+        const expected = (clear ? '' : el.value) + text;
+        if (clear) el.select(); else { try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) {} }
+        // execCommand goes through the editing pipeline (beforeinput/input), which frameworks expect.
+        let ok = text === '' ? (el.value === '' || document.execCommand('delete')) : document.execCommand('insertText', false, text);
+        if (!ok || el.value !== expected) {
+          setNative(el, expected);
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
+        }
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return W.describe(el);
+      }
+      if (el.isContentEditable) {
+        el.focus();
+        const sel = getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        if (!clear) range.collapse(false);
+        sel.removeAllRanges(); sel.addRange(range);
+        if (text === '') document.execCommand('delete'); else document.execCommand('insertText', false, text);
+        return W.describe(el);
+      }
+      throw new Error(W.describe(el) + ' is not a text field, select or editable element. Use browser_click for checkboxes and buttons.');
+    };
+
+    const KEYS = {
+      enter: ['Enter', 'Enter', 13], escape: ['Escape', 'Escape', 27], esc: ['Escape', 'Escape', 27], tab: ['Tab', 'Tab', 9],
+      backspace: ['Backspace', 'Backspace', 8], delete: ['Delete', 'Delete', 46], space: [' ', 'Space', 32],
+      arrowup: ['ArrowUp', 'ArrowUp', 38], arrowdown: ['ArrowDown', 'ArrowDown', 40], arrowleft: ['ArrowLeft', 'ArrowLeft', 37],
+      arrowright: ['ArrowRight', 'ArrowRight', 39], up: ['ArrowUp', 'ArrowUp', 38], down: ['ArrowDown', 'ArrowDown', 40],
+      left: ['ArrowLeft', 'ArrowLeft', 37], right: ['ArrowRight', 'ArrowRight', 39], home: ['Home', 'Home', 36], end: ['End', 'End', 35],
+      pageup: ['PageUp', 'PageUp', 33], pagedown: ['PageDown', 'PageDown', 34],
+    };
+
+    const tabbables = () => Array.from(document.querySelectorAll(
+      'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]:not([contenteditable="false"])'))
+      .filter(e => e.tabIndex >= 0 && !e.disabled && !W.hidden(e))
+      .sort((a, b) => (a.tabIndex || 1e6) - (b.tabIndex || 1e6));
+
+    W.press = (combo) => {
+      const parts = combo.split('+').map(p => p.trim()).filter(Boolean);
+      if (!parts.length) throw new Error('Empty key.');
+      const keyName = parts.pop();
+      const mods = parts.map(p => p.toLowerCase());
+      const known = { shift: 'shiftKey', control: 'ctrlKey', ctrl: 'ctrlKey', alt: 'altKey', option: 'altKey', meta: 'metaKey', cmd: 'metaKey', command: 'metaKey' };
+      const init = { bubbles: true, cancelable: true, composed: true, view: window };
+      for (const m of mods) { if (!known[m]) throw new Error('Unknown modifier ' + m + '. Use Shift, Control, Alt or Meta.'); init[known[m]] = true; }
+      const spec = KEYS[keyName.toLowerCase()];
+      let key, code, keyCode;
+      if (spec) { [key, code, keyCode] = spec; }
+      else if (keyName.length === 1) {
+        key = init.shiftKey ? keyName.toUpperCase() : keyName;
+        const up = keyName.toUpperCase();
+        code = /[A-Z]/.test(up) ? 'Key' + up : /[0-9]/.test(up) ? 'Digit' + up : '';
+        keyCode = up.charCodeAt(0);
+      } else throw new Error('Unknown key ' + keyName + '.');
+      Object.assign(init, { key, code });
+      const el = document.activeElement || document.body;
+      const make = (type) => {
+        const e = new KeyboardEvent(type, init);
+        Object.defineProperty(e, 'keyCode', { get: () => keyCode });
+        Object.defineProperty(e, 'which', { get: () => keyCode });
+        return e;
+      };
+      const proceed = el.dispatchEvent(make('keydown'));
+      const plain = !init.ctrlKey && !init.metaKey && !init.altKey;
+      const editable = el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && el.type !== 'checkbox' && el.type !== 'radio');
+      if (proceed && plain) {
+        if (key.length === 1) {
+          el.dispatchEvent(make('keypress'));
+          if (editable) document.execCommand('insertText', false, key);
+          else if (key === ' ' && (el.tagName === 'BUTTON' || el.type === 'checkbox' || el.type === 'radio' || el.getAttribute('role') === 'button')) el.click();
+          else if (key === ' ') scrollBy(0, innerHeight * 0.8);
+        } else if (key === 'Enter') {
+          el.dispatchEvent(make('keypress'));
+          if (el.tagName === 'TEXTAREA' || el.isContentEditable) document.execCommand('insertParagraph');
+          else if (el.tagName === 'INPUT' && el.form) el.form.requestSubmit();
+          else if (el.matches && el.matches('a[href], button, summary, [role="button"], [role="link"]')) el.click();
+        } else if (key === 'Tab') {
+          const list = tabbables();
+          if (list.length) {
+            const i = list.indexOf(el);
+            const next = init.shiftKey ? list[(i <= 0 ? list.length : i) - 1] : list[(i + 1) % list.length];
+            next.focus();
+          }
+        } else if ((key === 'Backspace' || key === 'Delete') && editable) {
+          document.execCommand(key === 'Backspace' ? 'delete' : 'forwardDelete');
+        } else if (!editable && ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End'].includes(key)) {
+          const step = { ArrowDown: 40, ArrowUp: -40, PageDown: innerHeight * 0.8, PageUp: -innerHeight * 0.8 }[key];
+          if (step !== undefined) scrollBy(0, step); else scrollTo(0, key === 'Home' ? 0 : document.documentElement.scrollHeight);
+        }
+      } else if (proceed && (init.metaKey || init.ctrlKey) && keyName.toLowerCase() === 'a' && editable) {
+        if (el.select) el.select(); else document.execCommand('selectAll');
+      }
+      (document.activeElement || el).dispatchEvent(make('keyup'));
+      const now = document.activeElement;
+      return now && now !== document.body ? W.describe(now) : 'the page';
+    };
+
+    W.visibleText = () => clean(document.body ? document.body.innerText : '');
+    W.matches = (selector) => {
+      let el;
+      try { el = document.querySelector(selector); } catch (e) { throw new Error('Invalid CSS selector: ' + selector); }
+      return !!el && !W.hidden(el);
+    };
+    }
+    """#
+
+  /// Installed in the page world at document start of every main-frame document: forwards
+  /// console output, uncaught errors and failed resource loads to the `walrusConsole` handler.
+  static let consoleHook = #"""
+    (() => {
+      if (window.__walrusConsoleHooked) return;
+      window.__walrusConsoleHooked = true;
+      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.walrusConsole;
+      if (!handler) return;
+      const fmt = (a) => {
+        if (a instanceof Error) return a.stack ? a.message + '\n' + a.stack : String(a);
+        if (typeof a === 'string') return a;
+        if (a && typeof a === 'object') {
+          if (a instanceof Node) return '<' + (a.nodeName || 'node').toLowerCase() + '>';
+          try { return JSON.stringify(a); } catch (e) { return String(a); }
+        }
+        return String(a);
+      };
+      const post = (level, text) => { try { handler.postMessage({ level, text: String(text).slice(0, 4000) }); } catch (e) {} };
+      for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+        const original = console[level];
+        console[level] = function (...args) {
+          post(level, args.map(fmt).join(' '));
+          return original.apply(this, args);
+        };
+      }
+      addEventListener('error', (e) => {
+        const t = e.target;
+        if (t && t !== window && (t.src || t.href)) { post('error', 'Failed to load ' + (t.src || t.href)); return; }
+        post('error', 'Uncaught ' + (e.error ? fmt(e.error) : e.message) + (e.filename ? ' (' + e.filename + ':' + e.lineno + ')' : ''));
+      }, true);
+      addEventListener('unhandledrejection', (e) => post('error', 'Unhandled promise rejection: ' + fmt(e.reason)));
+    })();
+    """#
+
+  /// `browser_evaluate`'s body, run with `callAsyncJavaScript` in the page world. Accepts an
+  /// expression (which may `await`), a function (called), a function body with `return` or
+  /// `await` (an async function), or a statement list (indirect eval, for its completion
+  /// value). Only parsing decides which, so a script never runs twice. The result comes
+  /// back as readable JSON text.
+  static let evaluate = #"""
+    const AsyncFunction = (async function () {}).constructor;
+    let run;
+    try {
+      run = new AsyncFunction('return (' + source + '\n);');
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+      run = /\b(return|await)\b/.test(source) ? new AsyncFunction(source) : () => (0, eval)(source);
+    }
+    let value = await run();
+    if (typeof value === 'function') value = value();
+    value = await value;
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'string') return JSON.stringify(value);
+    const seen = new WeakSet();
+    const describeNode = (n) => n.outerHTML ? (n.outerHTML.length > 2000 ? n.outerHTML.slice(0, 2000) + '…' : n.outerHTML) : String(n.nodeName);
+    if (value instanceof Node) return describeNode(value);
+    if (value instanceof Error) return value.stack || String(value);
+    try {
+      const out = JSON.stringify(value, (k, v) => {
+        if (v instanceof Node) return describeNode(v);
+        if (typeof v === 'bigint') return v.toString() + 'n';
+        if (typeof v === 'function') return '[function ' + (v.name || 'anonymous') + ']';
+        if (v instanceof Map) return Object.fromEntries(v);
+        if (v instanceof Set) return Array.from(v);
+        if (v && typeof v === 'object') { if (seen.has(v)) return '[circular]'; seen.add(v); }
+        return v;
+      }, 2);
+      return out === undefined ? String(value) : out;
+    } catch (e) {
+      return String(value);
+    }
+    """#
+}

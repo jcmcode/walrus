@@ -71,6 +71,9 @@ public final class SubagentCoordinator {
   private var lastErrorMessage: [UUID: String] = [:]
   /// Callers can supply a walrus-mcp executable when automatic discovery is unavailable.
   private var helperPath: String?
+  /// Hosts the `browser_*` tools' pages: the GUI's pages, the session host's relay to them,
+  /// or `acp-smoke`'s headless pages. Nil means no browser tools.
+  public var browser: (any BrowserDriver)?
 
   /// Supply a temporary URL or nil to isolate test, snapshot and smoke sessions.
   public init(
@@ -173,16 +176,29 @@ public final class SubagentCoordinator {
     return Shell.which("walrus-mcp")
   }
 
-  /// Build ACP `mcpServers` entries for `thread`, or `[]` if disabled / at max depth / bridge stopped.
+  /// Build ACP `mcpServers` entries for `thread`, or `[]` when it gets no walrus tools or the bridge is stopped.
   public func mcpServers(for thread: ThreadInfo) -> [JSON] {
-    // A Ramble planner only proposes tasks; agent tools would let it start them itself.
-    guard !thread.isHidden else { return [] }
-    guard let host, host.config.subagentsEnabled, bridge.isRunning else { return [] }
-    if let spec = host.config.agent(thread.agent), !spec.canInvokeSubagents { return [] }
-    let depth = thread.subagentDepth ?? 0
-    guard depth < max(0, host.config.subagentMaxDepth) else { return [] }
+    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config) else { return [] }
     guard let helper = helperPath ?? Self.resolveHelperExecutable() else { return [] }
-    return [bridge.mcpServerConfig(for: thread.id, depth: depth, helperExecutable: helper)]
+    return [bridge.mcpServerConfig(for: thread.id, depth: thread.subagentDepth ?? 0, helperExecutable: helper)]
+  }
+
+  /// The subagent tools: on in Settings, allowed for this agent, and below the nesting limit.
+  public func offersSubagentTools(to thread: ThreadInfo, config: WalrusConfig) -> Bool {
+    guard !thread.isHidden, config.subagentsEnabled else { return false }
+    if let spec = config.agent(thread.agent), !spec.canInvokeSubagents { return false }
+    return (thread.subagentDepth ?? 0) < max(0, config.subagentMaxDepth)
+  }
+
+  /// The browser tools: on in Settings and something hosts the pages. Subagents at any depth get them.
+  public func offersBrowser(to thread: ThreadInfo, config: WalrusConfig) -> Bool {
+    !thread.isHidden && config.browserEnabled && browser != nil
+  }
+
+  /// A Ramble planner only proposes tasks: agent tools would let it start them itself, and it
+  /// has no business browsing. Everyone else gets the server when any walrus tool applies.
+  func offersTools(to thread: ThreadInfo, config: WalrusConfig) -> Bool {
+    offersSubagentTools(to: thread, config: config) || offersBrowser(to: thread, config: config)
   }
 
   /// Pre-register persisted threads on app launch so live tmux Terminal UI sessions
@@ -196,11 +212,8 @@ public final class SubagentCoordinator {
   /// Augment a Terminal UI launch command (`claude`, `codex`, `agy`) with per-session
   /// Walrus MCP + `walrus-subagents` skill injection without touching global agent configs.
   public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo) -> String {
-    guard !thread.isHidden, let host, host.config.subagentsEnabled, spec.canInvokeSubagents, bridge.isRunning else {
-      return baseCommand
-    }
+    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config) else { return baseCommand }
     let depth = thread.subagentDepth ?? 0
-    guard depth < max(0, host.config.subagentMaxDepth) else { return baseCommand }
     guard let helper = helperPath ?? Self.resolveHelperExecutable() else { return baseCommand }
 
     let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec)
@@ -377,7 +390,8 @@ public final class SubagentCoordinator {
 
   private func bridgeMeta(for caller: SubagentCaller) -> JSON {
     guard let host else { return ["enabledAgents": [], "canSpawn": false] }
-    let parentAgent = host.threadInfo(for: caller.threadID)?.agent
+    let thread = host.threadInfo(for: caller.threadID)
+    let parentAgent = thread?.agent
     let agents: [JSON] = host.config.agents
       .filter { $0.enabled && $0.allowAsSubagent }
       .map { spec in
@@ -398,12 +412,16 @@ public final class SubagentCoordinator {
       "canSpawn": .bool(host.config.subagentsEnabled && caller.depth < maxDepth && !agents.isEmpty),
       "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
       "features": .array(BridgeFeatures.all.map { .string($0) }),
+      // Which tool families `walrus-mcp` lists for this caller (an unknown thread gets neither).
+      "subagentTools": .bool(thread.map { offersSubagentTools(to: $0, config: host.config) } ?? false),
+      "browser": .bool(thread.map { offersBrowser(to: $0, config: host.config) } ?? false),
     ]
   }
 
   private func dispatchTool(caller: SubagentCaller, tool: String, args: JSON) async -> JSON {
     activeCalls += 1
     defer { activeCalls -= 1 }
+    if BrowserTools.isBrowserTool(tool) { return await handleBrowserTool(caller: caller, tool: tool, args: args) }
     do {
       let payload: JSON
       switch tool {
@@ -437,6 +455,21 @@ public final class SubagentCoordinator {
   }
 
   // MARK: - Tool implementations
+
+  /// `browser_*`: the same caller checks as the subagent tools (a known thread, never a
+  /// Ramble planner), then the page host does the work.
+  private func handleBrowserTool(caller: SubagentCaller, tool: String, args: JSON) async -> JSON {
+    do {
+      let (host, thread) = try requireParent(caller)
+      guard host.config.browserEnabled else { throw CoordinatorError("The Walrus browser is turned off in Walrus Settings.") }
+      guard let browser else { throw CoordinatorError("The Walrus browser isn't available in this session.") }
+      let command = try BrowserCommand(tool: tool, arguments: args)
+      let request = BrowserRequest(thread: thread, command: command, allowExternal: host.config.browserAllowExternal)
+      return await browser.perform(request).bridgeResult
+    } catch {
+      return toolError(error.localizedDescription)
+    }
+  }
 
   private func handleListAgents(caller: SubagentCaller) throws -> JSON {
     let (host, parent) = try requireParent(caller)

@@ -11,7 +11,7 @@ swift build                                   # debug build of all products
 swift run walrus-tests                        # full test suite (needs tmux on PATH)
 swift run walrus-tests acp.reducer            # run suites whose name *contains* the filter
 WALRUS_LIVE=1 swift run walrus-tests usage.live   # live suites (real agents / gh), skipped by default
-swift run acp-smoke claude "Reply with just OK" --cwd /some/repo [--allow] [--trace]
+swift run acp-smoke claude "Reply with just OK" --cwd /some/repo [--allow] [--trace] [--browser]
 scripts/bundle.sh [--debug] [--install]       # build/Walrus.app (embeds walrus-mcp + Sparkle); --install copies to /Applications
 ```
 
@@ -25,10 +25,11 @@ Every push to `main` runs `.github/workflows/release.yml`: it tests, builds, sig
 
 ## Architecture
 
-The package has four targets (see `Package.swift`):
+The package has five targets (see `Package.swift`):
 
 - **WalrusCore**: all UI-free logic, and the only target the tests cover. Put new logic here when you can.
 - **Walrus**: the SwiftUI/AppKit app. `AppModel` (`@Observable`, main actor) is the root state. It owns the `Store`, the config and the live `ThreadSession`s.
+- **WalrusBrowser**: the built-in browser's WebKit engine (see Built-in browser below), shared by the app and `acp-smoke`.
 - **WalrusMCP** (`walrus-mcp`): a stdio MCP shim injected into agent sessions (see Subagents below).
 - **ACPSmoke** (`acp-smoke`): a headless CLI that drives one agent through `ThreadSession`, for debugging and fixture capture.
 
@@ -54,6 +55,16 @@ Bundled builds run the live `ThreadSession`s and subagent bridge in `walrus-mcp 
 ### Cross-agent subagents
 
 Agents can spawn other agents as subagents. The flow is: `walrus-mcp`, launched by the agent as an MCP server, connects to `SubagentBridgeServer`, a Unix socket at `/tmp/walrus-<uid>.sock`. The bridge authenticates the caller with a per-thread HMAC token (`WALRUS_BRIDGE_TOKEN`, derived from a `0600` key in `bridge.key`) and hands the call to `SubagentCoordinator`. Each subagent is a full persistent `ThreadSession` and can nest up to `config.subagentMaxDepth`. The coordinator caches agent-advertised options in `Paths.agentCatalogURL`. Every session starts in the agent's own auto mode (Claude/agy `auto`, Codex `agent`, which Walrus labels "Approve for me" like the Codex CLI). User sessions offer every mode the agent has; subagents get only auto or full access (`bypassPermissions` / `agent-full-access`), see `ThreadSession.offeredModes`. The tokens are deterministic, so live TUI sessions reconnect after the app restarts. `SubagentSkill` packages the `walrus-subagents` skill and MCP instructions. It stages them per thread under `Paths.bridgeSessionsDir/<threadID>/` and never modifies the user's global `~/.claude`, `~/.codex` or `~/.gemini` configs.
+
+### Built-in browser
+
+Every agent session, subagents included, gets `browser_*` tools on the same `walrus` MCP server: navigate, snapshot (an accessibility-style outline with `[ref=eN]` handles), screenshot, click, type, press_key, wait_for, evaluate, console and close. It is a native WKWebView rather than Playwright: there is nothing to install, it docks as a pane beside the agent's thread, and the tools reach every agent through the existing bridge and auth. The rationale is at the top of `WalrusCore/Browser/BrowserProtocol.swift`.
+
+- `WalrusCore/Browser/` holds argument parsing, `BrowserURLPolicy` and the reply format, all tested. `SubagentCoordinator` authenticates the caller like any bridge tool, refuses Ramble planners, and hands a `BrowserRequest` to its `browser` driver. The server is injected when either subagents or the browser apply to a thread (`config.bridgeEnabled`), and `bridge/meta` tells `walrus-mcp` which tool families to list.
+- `WalrusBrowser` has one `BrowserPage` per thread, with a non-persistent data store and helper JS in an isolated content world. `BrowserManager` is the driver.
+- In bundled builds the bridge lives in the session host, but the pages must be in the GUI. `BrowserRelay` queues requests that the GUI long-polls (`host/browserNext`) and answers (`host/browserReply`).
+- By default the browser opens only local addresses, and every main-frame navigation is checked, not just the URLs agents pass. `browserAllowExternal` lifts that. The user can take over a pane, which refuses the agent's actions until they hand it back; panes aren't persisted.
+- `acp-smoke <agent> "<prompt>" --browser` runs a headless page in-process and prints each call.
 
 ### Rambles
 

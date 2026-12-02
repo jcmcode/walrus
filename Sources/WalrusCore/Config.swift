@@ -147,6 +147,13 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var globalSubagentSkillEnabled: Bool?
   /// Agent, model and effort the Ramble planner runs on.
   public var planner: PlannerSettings = PlannerSettings()
+  /// Give every agent session the built-in Walrus browser (`browser_*` tools in the walrus MCP).
+  public var browserEnabled: Bool = true
+  /// Let the Walrus browser open sites other than local addresses (localhost, 127.0.0.1, …).
+  public var browserAllowExternal: Bool = false
+
+  /// The walrus MCP bridge runs when any of its tool families is on.
+  public var bridgeEnabled: Bool { subagentsEnabled || browserEnabled }
 
   public init(
     agents: [AgentSpec] = AgentSpec.defaults, defaultAgent: String? = nil,
@@ -227,6 +234,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
       try c.decodeIfPresent(Bool.self, forKey: .subagentsSetupComplete) ?? d.subagentsSetupComplete
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
     planner = try c.decodeIfPresent(PlannerSettings.self, forKey: .planner) ?? d.planner
+    browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? d.browserEnabled
+    browserAllowExternal =
+      try c.decodeIfPresent(Bool.self, forKey: .browserAllowExternal) ?? d.browserAllowExternal
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }

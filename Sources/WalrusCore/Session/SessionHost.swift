@@ -32,6 +32,8 @@ final class SessionHost: SubagentHost {
   let store: Store
   let coordinator: SubagentCoordinator
   let control: SubagentBridgeServer
+  /// Browser calls wait here for the GUI, which hosts the pages (see `BrowserRelay`).
+  let browser = BrowserRelay()
   var threads: [UUID: ThreadInfo]
   var projects: [UUID: Project]
   private var sessions: [UUID: ThreadSession] = [:]
@@ -75,6 +77,7 @@ final class SessionHost: SubagentHost {
       return try await self.handle(method, params)
     }
     coordinator.host = self
+    coordinator.browser = browser
     try control.start()
     watchOwner(owner)
   }
@@ -241,7 +244,7 @@ final class SessionHost: SubagentHost {
       projects = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
       for spec in config.agents where previous.agent(spec.id) != spec { coordinator.forgetOptions(agent: spec.id) }
       for s in sessions.values { configure(s) }
-      if config.subagentsEnabled {
+      if config.bridgeEnabled {
         try coordinator.bridge.start()
         coordinator.registerExistingThreads(Array(threads.values))
       } else { coordinator.bridge.stop() }
@@ -291,6 +294,13 @@ final class SessionHost: SubagentHost {
       threads[t.id] = sessions[t.id]?.thread ?? t
       return .string(coordinator.tuiLaunchCommand(baseCommand: p["command"]?.string ?? "",
         spec: resolvedSpec(t.agent), thread: t))
+    case "host/browserNext":
+      // The GUI long-polls for browser calls; nil tells it to poll again.
+      let wait = min(max(p["wait"]?.double ?? 25, 1), 60)
+      return try await browser.next(wait: wait).map { try .packet($0) } ?? .null
+    case "host/browserReply":
+      browser.reply(try p["id"].required(UUID.self), try p["reply"].required(BrowserReply.self))
+      return .null
     case "host/offers":
       return try .packet(config.agents.filter(\.enabled).map { coordinator.offer(for: $0) })
     case "host/handoff":
@@ -335,6 +345,7 @@ final class SessionHost: SubagentHost {
     guard !finished else { return }
     ownerWatch?.cancel()
     wakeClient()
+    browser.detach()
     coordinator.bridge.stop()
     for s in sessions.values { s.terminateNow() }
     store.flush()
