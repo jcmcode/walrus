@@ -255,7 +255,9 @@ enum BrowserScripts {
         if (tag === 'SELECT') {
           emit(depth, line + ':');
           const opts = Array.from(el.options);
-          for (const o of opts.slice(0, 25)) emit(depth + 1, 'option ' + quote(clean(o.label || o.textContent)) + (o.selected ? ' [selected]' : ''));
+          for (const o of opts.slice(0, 25)) {
+            emit(depth + 1, 'option ' + quote(clean(o.label || o.textContent)) + (o.selected ? ' [selected]' : '') + (o.matches(':disabled') ? ' [disabled]' : ''));
+          }
           if (opts.length > 25) emit(depth + 1, 'text: "… ' + (opts.length - 25) + ' more options"');
           return;
         }
