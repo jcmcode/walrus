@@ -318,7 +318,7 @@ enum BrowserScripts {
     W.click = (target, double) => {
       const el = W.find(target);
       if (W.hidden(el)) throw new Error(W.describe(el) + ' is not visible.');
-      if (el.disabled) throw new Error(W.describe(el) + ' is disabled.');
+      if (el.matches(':disabled')) throw new Error(W.describe(el) + ' is disabled.');
       const { x, y, r } = center(el);
       if (r.width === 0 && r.height === 0) throw new Error(W.describe(el) + ' has no size, so it can\'t be clicked.');
       // Deliver to whatever a real pointer would hit, unless something unrelated covers the element.
@@ -364,7 +364,8 @@ enum BrowserScripts {
     W.type = (target, text, clear) => {
       const el = target ? W.find(target) : W.active();
       if (!el || el === document.body) throw new Error('Nothing is focused. Pass a ref or selector to type into.');
-      if (el.disabled) throw new Error(W.describe(el) + ' is disabled.');
+      // :disabled also covers controls inside a disabled fieldset, whose own .disabled is false.
+      if (el.matches(':disabled')) throw new Error(W.describe(el) + ' is disabled.');
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       if (el.tagName === 'SELECT') {
         const want = clean(text).toLowerCase();
@@ -418,31 +419,34 @@ enum BrowserScripts {
     // Tab order by focus scope, as browsers do: within a scope, positive tabindex first and then
     // document order; an open shadow root is its own scope, placed where its host sits.
     const TABBABLE = 'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]:not([contenteditable="false"])';
-    const tabbable = (el) => el.matches(TABBABLE) && el.tabIndex >= 0 && !el.disabled && !W.hidden(el);
+    const tabbable = (el) => el.matches(TABBABLE) && el.tabIndex >= 0 && !el.matches(':disabled') && !W.hidden(el);
     const tabOrder = (e) => e.tabIndex > 0 ? e.tabIndex : 1e9;
-    const scopeOrder = (root) => {
+    // A shadow root and a slot each form their own scope, placed where the host or slot sits.
+    const scopeOrder = (nodes) => {
       const entries = [];
-      const visit = (node) => {
-        let kids = Array.from(node.childNodes);
-        if (node.tagName === 'SLOT') { const a = node.assignedNodes({ flatten: true }); if (a.length) kids = a; }
+      const visit = (kids) => {
         for (const child of kids) {
           if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
-          if (child.shadowRoot) {
-            const inner = scopeOrder(child.shadowRoot);
+          if (child.tagName === 'SLOT') {
+            const assigned = child.assignedNodes({ flatten: true });
+            const items = scopeOrder(assigned.length ? assigned : Array.from(child.childNodes));
+            if (items.length) entries.push({ key: child, items });
+          } else if (child.shadowRoot) {
+            const inner = scopeOrder(Array.from(child.shadowRoot.childNodes));
             const items = tabbable(child) ? [child].concat(inner) : inner;
             if (items.length) entries.push({ key: child, items });
           } else {
             if (tabbable(child)) entries.push({ key: child, items: [child] });
-            if (child.tagName !== 'IFRAME') visit(child);
+            if (child.tagName !== 'IFRAME') visit(Array.from(child.childNodes));
           }
         }
       };
-      visit(root);
+      visit(nodes);
       return entries.map((e, i) => [e, i])
         .sort((a, b) => (tabOrder(a[0].key) - tabOrder(b[0].key)) || (a[1] - b[1]))
         .flatMap(p => p[0].items);
     };
-    const tabbables = () => document.body ? scopeOrder(document.body) : [];
+    const tabbables = () => document.body ? scopeOrder(Array.from(document.body.childNodes)) : [];
 
     W.press = (combo) => {
       const parts = combo.split('+').map(p => p.trim()).filter(Boolean);

@@ -130,6 +130,7 @@ func browserProtocolTests(_ t: T) throws {
   t.expect(BrowserCommand.navigate(url: "x").opensBrowser)
   t.expect(!BrowserCommand.snapshot.opensBrowser)
   t.expect(BrowserCommand.snapshot.isObserving && BrowserCommand.screenshot(target: nil).isObserving)
+  t.expect(!BrowserCommand.screenshot(target: BrowserTarget(ref: "e1")).isObserving, "element shots scroll")
   t.expect(!BrowserCommand.click(target: BrowserTarget(ref: "e1"), double: false).isObserving)
   t.expect(!BrowserCommand.evaluate("1").isObserving)
   t.expect(BrowserCommand.console(clear: false).isObserving && !BrowserCommand.console(clear: true).isObserving)

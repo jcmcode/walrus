@@ -91,7 +91,7 @@ public enum SubagentSkill {
     - Only local addresses (localhost, 127.0.0.1, [::1]; *.localhost on macOS 26+) open unless the user allowed other sites in Settings, and frames follow the same rule.
     - Elements inside iframes don't get refs; act on the frame's own page by opening its URL.
     - The browser has a fresh private profile: no cookies or logins from the user's browsers. Sign in through the app's own UI if a test needs it.
-    - The user can take over the pane. Your actions then fail until they hand it back; snapshots and screenshots still work.
+    - The user can take over the pane. Your actions then fail until they hand it back; snapshots and viewport screenshots still work.
     - `alert` / `confirm` / `prompt` dialogs are accepted automatically and recorded in `browser_console`.
     - Check `browser_console` after a failing interaction: errors there usually explain it.
     """

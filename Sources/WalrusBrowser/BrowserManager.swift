@@ -31,7 +31,7 @@ public final class BrowserManager: BrowserDriver {
   private var retired: Set<UUID> = []
 
   static let takenOverMessage =
-    "The user has taken over the Walrus browser. Your actions are paused until they hand it back (snapshots, screenshots and the console still work); ask them if you need it."
+    "The user has taken over the Walrus browser. Your actions are paused until they hand it back (snapshots, viewport screenshots and the console still work); ask them if you need it."
 
   public init() {}
 

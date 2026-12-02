@@ -92,10 +92,12 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
   }
 
   /// Calls that only look at the page. They keep working while the user has taken over.
-  /// Clearing the console changes what the user sees, so that one doesn't count.
+  /// Clearing the console changes what the user sees, and an element screenshot scrolls the
+  /// element into view, so those don't count.
   public var isObserving: Bool {
     switch self {
-    case .snapshot, .screenshot, .waitFor: return true
+    case .snapshot, .waitFor: return true
+    case .screenshot(let target): return target == nil
     case .console(let clear): return !clear
     default: return false
     }

@@ -226,6 +226,8 @@ public final class BrowserPage {
       } catch {
         reply = .error(Self.message(for: error))
       }
+      // Closed mid-call (the user closed the pane, or the thread was archived): don't report success.
+      if self.closed { return .error("The browser was closed.") }
       if reply.isError { self.activity = BrowserActivity(text: command.activity, failed: true) }
       return reply
     }
@@ -271,16 +273,16 @@ public final class BrowserPage {
       var rect: CGRect?
       var label = "the viewport (\(Int(webView.bounds.width))×\(Int(webView.bounds.height)))"
       if let target {
-        // While the user drives, the page isn't scrolled under them: only what's in view can be captured.
-        let r = try await helper(
-          "return window.__walrus.rect(target, scroll);", ["target": Self.argument(target), "scroll": !userInControl])
+        // This scrolls the element into view, which is why an element screenshot isn't an
+        // observing call: it never runs while the user drives.
+        let r = try await helper("return window.__walrus.rect(target, true);", ["target": Self.argument(target)])
           as? [String: Any]
         guard let r, let x = Self.number(r["x"]), let y = Self.number(r["y"]), let w = Self.number(r["width"]),
           let h = Self.number(r["height"]), w > 0, h > 0
         else { return .error("\(target.label) has no visible area to capture.") }
         let visible = CGRect(x: x, y: y, width: w, height: h).intersection(CGRect(origin: .zero, size: webView.bounds.size))
         guard !visible.isNull, visible.width >= 1, visible.height >= 1 else {
-          return .error("\(target.label) is outside the viewport" + (userInControl ? " (the user is driving, so the page isn't scrolled)." : "."))
+          return .error("\(target.label) is outside the viewport.")
         }
         rect = webView.isFlipped ? visible : CGRect(
           x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
@@ -398,7 +400,12 @@ public final class BrowserPage {
     if pause > budget(pause) + 0.01 {
       return .error("Not enough time left for a \(BrowserCommand.format(seconds: pause)) pause; this call waited behind earlier ones.")
     }
-    if pause > 0 { try? await Task.sleep(for: .seconds(pause)) }
+    // In short steps, so closing the page ends the wait (and releases the page) right away.
+    let resume = Date().addingTimeInterval(pause)
+    while Date() < resume {
+      if closed { return .error("The browser was closed.") }
+      try? await Task.sleep(for: .milliseconds(min(100, max(1, Int(resume.timeIntervalSinceNow * 1000)))))
+    }
     let check: String
     let what: String
     var args: [String: Any] = [:]
