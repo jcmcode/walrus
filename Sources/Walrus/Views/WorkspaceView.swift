@@ -352,7 +352,8 @@ private struct WorkspaceDivider: View {
     .onContinuousHover { phase in
       switch phase {
       case .active:
-        hovered = true
+        // Re-sent after every layout pass while the pointer rests here; only write on change.
+        if !hovered { hovered = true }
         cursor.set()
       case .ended:
         hovered = false

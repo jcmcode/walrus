@@ -79,11 +79,11 @@ struct TranscriptView: View {
           let last = scrollHistory.last
           scrollHistory.last = metrics
           if metrics.atBottom {
-            nearBottom = true
+            if !nearBottom { nearBottom = true }
           } else if let last, metrics.visible.minY < last.visible.minY - 0.5,
             metrics.height >= last.height, metrics.visible.height == last.visible.height
           {
-            nearBottom = false
+            if nearBottom { nearBottom = false }
           } else if nearBottom, last?.height != metrics.height || last?.visible.height != metrics.visible.height {
             proxy.scrollTo("bottom", anchor: .bottom)
           }
