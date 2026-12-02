@@ -215,11 +215,23 @@ func subagentCatalogWriteTests(_ t: T) throws {
     let spec = AgentSpec(id: "custom", name: "Custom", command: [])
     let thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: dir.path)
     let session = ThreadSession(thread: thread, spec: spec)
-    session.models = ["retired", "kept", "current"].map { SessionChoice(id: $0, name: $0) }
     session.settings = [
       SessionSetting(id: "reasoning", name: "Effort", current: "low",
         choices: [SessionChoice(id: "low", name: "Low")], category: "thought_level")
     ]
+    coordinator.noteOptions(from: session)
+    coordinator.flushCatalog()
+    let reopened = SubagentCoordinator(bridge: SubagentBridgeServer(secretKey: Data("test".utf8)), catalogURL: url)
+    let packet = try JSONEncoder().encode(reopened.offer(for: spec))
+    let offer = try JSONDecoder().decode(AgentOffer.self, from: packet)
+    t.eq(offer.models, [])
+    t.eq(offer.efforts(for: nil), ["low"])
+    var launched = thread
+    ThreadLaunchOptions(effort: "low").normalized(for: offer).apply(to: &launched)
+    t.eq(launched.model, nil)
+    t.eq(launched.settings, ["effort": "low"])
+
+    session.models = ["retired", "kept", "current"].map { SessionChoice(id: $0, name: $0) }
     for model in session.models {
       session.currentModel = model.id
       coordinator.noteOptions(from: session)
@@ -228,6 +240,7 @@ func subagentCatalogWriteTests(_ t: T) throws {
     let first = try JSON.parse(Data(contentsOf: url))[spec.id]
     t.eq(first?["effortID"]?.string, "reasoning")
     t.eq(first?["effortsByModel"]?.object?.count, 3)
+    t.eq(first?["effortsWithoutModel"], nil)
 
     session.models.removeFirst()
     session.settings = []
