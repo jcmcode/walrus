@@ -1,0 +1,41 @@
+{
+  "ordinaryUsageAllowed": true,
+  "rateLimits": {
+    "limitId": "codex",
+    "limitName": null,
+    "normalModelSlug": null,
+    "primary": { "usedPercent": 57, "windowDurationMins": 10080, "resetsAt": 1796621360 },
+    "secondary": null,
+    "credits": { "hasCredits": false, "unlimited": false, "balance": "0" },
+    "individualLimit": null,
+    "spendControlReached": false,
+    "planType": "pro",
+    "rateLimitReachedType": null
+  },
+  "rateLimitsByLimitId": null,
+  "rateLimitResetCredits": {
+    "availableCount": 2,
+    "credits": [
+      {
+        "id": "credit-example-later",
+        "resetType": "codexRateLimits",
+        "status": "available",
+        "grantedAt": 1795673106,
+        "expiresAt": 1798265106,
+        "title": "Full reset",
+        "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+      },
+      {
+        "id": "credit-example-sooner",
+        "resetType": "codexRateLimits",
+        "status": "available",
+        "grantedAt": 1794522910,
+        "expiresAt": 1797114910,
+        "title": "Full reset",
+        "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+      }
+    ]
+  },
+  "accountId": null,
+  "rateLimitUpsell": null
+}

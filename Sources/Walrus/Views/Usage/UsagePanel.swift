@@ -165,6 +165,7 @@ private struct UsageAgentDetail: View {
       ForEach(snapshot.gauges) { g in
         UsageBar(gauge: g, now: now, dim: stale)
       }
+      BankedResetRow(agent: snapshot.agent, name: name, usage: snapshot, now: now)
     }
   }
 }

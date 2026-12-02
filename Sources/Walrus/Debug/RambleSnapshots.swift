@@ -6,7 +6,7 @@ import WalrusCore
 @MainActor enum RambleSnapshots {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "walrus", path: "/tmp/walrus")
-    r.model.projects = [project]
+    r.model.projects = [project, Project(name: "website", path: "/tmp/website")]
 
     let empty = Ramble(projectID: project.id)
     r.shot("ramble-empty", CGSize(width: 1180, height: 720)) {
@@ -71,8 +71,10 @@ import WalrusCore
     r.shot("ramble-board", CGSize(width: 1280, height: 800)) {
       RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
     }
+    var planning = Ramble(projectID: project.id)
+    planning.entries = [RambleEntry(text: "make CI faster")]
     r.shot("ramble-busy", CGSize(width: 1180, height: 520)) {
-      RambleView(ramble: empty, itemsOverride: Array(items.prefix(1)), busyOverride: true)
+      RambleView(ramble: planning, itemsOverride: Array(items.prefix(1)), busyOverride: true)
     }
     r.shot("ramble-editor", CGSize(width: 820, height: 600)) {
       RambleTaskEditor(ramble: ramble, task: ramble.tasks[2], number: 3)

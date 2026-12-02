@@ -224,6 +224,16 @@ func usageLiveTests(_ t: T) throws {
   if let live = UsageReaders.codex() {
     print("  live codex:", live.gauges.map { "\($0.label)=\($0.percent)% resets \($0.resetsAt.map { UsageMerge.resetsIn($0) } ?? "?")" }, "updated", live.updated.map { UsageMerge.ago($0) } ?? "?")
   }
+  // Read-only: lists banked resets, never consumes one.
+  if Shell.which("codex") != nil {
+    do {
+      let r = try CodexResetProvider().read()
+      print("  live codex resets: \(r.summary()) (\(r.credits.count) with details)")
+      t.expect(r.available >= r.credits.count)
+    } catch {
+      t.fail("codex reset read failed: \(error)")
+    }
+  }
   for agent in UsageProbe.agents {
     let start = Date()
     let r = UsageProbe.run(agent: agent)

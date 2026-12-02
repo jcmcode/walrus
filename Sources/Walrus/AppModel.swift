@@ -116,6 +116,10 @@ final class AppModel {
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor = UsageMonitor()
+  /// Banked usage resets per agent, read on demand by the expanded usage panel.
+  /// Snapshot runs get no providers so they never start a real agent.
+  @ObservationIgnored let bankedResets = BankedResetStore(
+    providers: Snapshots.requested == nil ? nil : [], hub: UsageHub.shared)
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   @ObservationIgnored let subagentCoordinator = SubagentCoordinator(
     catalogURL: Snapshots.requested == nil ? Paths.agentCatalogURL : nil)
@@ -918,12 +922,13 @@ final class AppModel {
   func createThread(
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, title: String? = nil, linkedItem: GitHubRef? = nil,
-    terminalUI: Bool = false, prompt: String = ""
+    terminalUI: Bool = false, prompt: String = "", launch: ThreadLaunchOptions = .init()
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: project.id, agent: agent, title: title ?? "New thread",
       cwd: cwd ?? project.path, branch: branch, isWorktree: isWorktree)
     t.linkedItem = linkedItem
+    if !terminalUI { launch.apply(to: &t) }
     if terminalUI, let spec = config.agent(agent) {
       OpenInTerminal.startInTerminalUI(&t, spec: spec, prompt: prompt)
     }
@@ -1019,7 +1024,10 @@ final class AppModel {
   }
 
   private func threadChanged(_ info: ThreadInfo) {
-    if let i = threads.firstIndex(where: { $0.id == info.id }) { threads[i] = info }
+    // Skip echoes: a `threads` write re-sorts the sidebar, re-indexes the session host and
+    // invalidates every view that reads the list.
+    guard let i = threads.firstIndex(where: { $0.id == info.id }), threads[i] != info else { return }
+    threads[i] = info
     persist()
   }
 
@@ -1249,13 +1257,18 @@ final class AppModel {
   func startThread(
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, firstMessage: String = "", title: String? = nil,
-    linkedItem: GitHubRef? = nil, terminalUI: Bool = false
+    linkedItem: GitHubRef? = nil, terminalUI: Bool = false, launch: ThreadLaunchOptions = .init()
   ) -> ThreadInfo {
     let t = createThread(
       in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, title: title,
-      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage)
+      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch)
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !terminalUI, !text.isEmpty { session(for: t, cachedItems: []).send(text) }
+    if !terminalUI, !text.isEmpty {
+      session(for: t, cachedItems: []).send(text)
+    } else if !terminalUI, !launch.isDefault {
+      // No first message: connect now so the picks apply and the thread opens ready.
+      session(for: t, cachedItems: []).connect()
+    }
     return t
   }
 

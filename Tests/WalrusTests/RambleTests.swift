@@ -183,3 +183,18 @@ func rambleGitTests(_ t: T) throws {
   let mine = Git.addOrReuseWorktree(from: repo, newBranch: "main", root: root)
   t.expect((try? mine.get()) == nil, "the user's own checkout must not be reused")
 }
+
+func rambleRetargetTests(_ t: T) throws {
+  let a = UUID(), b = UUID()
+  var r = Ramble(projectID: a)
+  t.expect(r.canRetarget, "fresh ramble can retarget")
+  t.expect(r.retarget(to: b), "retarget succeeds")
+  t.eq(r.projectID, b)
+  r.entries = [RambleEntry(text: "hi")]
+  t.expect(!r.canRetarget, "locked after first entry")
+  t.expect(!r.retarget(to: a), "retarget refused")
+  t.eq(r.projectID, b)
+  var p = Ramble(projectID: a)
+  p.plannerThreadID = UUID()
+  t.expect(!p.canRetarget, "locked once planner exists")
+}

@@ -6,6 +6,20 @@ struct NewThreadSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State var project: Project
+  /// Snapshots supply offers directly; live use reads what the agents last advertised.
+  var previewOffers: [AgentOffer]?
+  /// Fetched once per appearance (the host query is synchronous), then looked up per agent.
+  @State private var offers: [AgentOffer]?
+  /// Picks are kept per agent so switching agents never carries or loses another agent's choices.
+  @State private var launches: [String: ThreadLaunchOptions] = [:]
+
+  private var offer: AgentOffer? { offers?.first { $0.id == agent } }
+  private var launch: ThreadLaunchOptions { (launches[agent] ?? .init()).normalized(for: offer) }
+  private func updateLaunch(_ f: (inout ThreadLaunchOptions) -> Void) {
+    var l = launch
+    f(&l)
+    launches[agent] = l.normalized(for: offer)
+  }
   @State private var selectedAgent: String?
   @State private var newWorktree = false
   @State private var branch = ""
@@ -95,6 +109,8 @@ struct NewThreadSheet: View {
             }
           }
         }
+
+        if !terminalUI { optionsSection }
 
         // Project selector
         VStack(alignment: .leading, spacing: 6) {
@@ -275,11 +291,82 @@ struct NewThreadSheet: View {
     .onAppear {
       messageFocused = true
       loadBranches()
+      loadOffers()
     }
     .onChange(of: project.id) {
       selectedAgent = nil
       loadBranches()
     }
+    .onChange(of: terminalUI) { loadOffers() }
+  }
+
+  /// Model / effort / mode, from what this agent advertised on an earlier session.
+  /// Everything stays on Default, and can still be changed in chat afterwards.
+  @ViewBuilder private var optionsSection: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text("OPTIONS")
+        .font(Theme.mono(10, .semibold))
+        .foregroundStyle(Theme.textMuted)
+      if let offer, !(offer.models.isEmpty && offer.modes.isEmpty) {
+        HStack(spacing: 8) {
+          if !offer.models.isEmpty {
+            optionMenu("Model", value: launch.model, choices: offer.models) { v in updateLaunch { $0.model = v } }
+          }
+          let efforts = offer.efforts(for: launch.model)
+          if !efforts.isEmpty {
+            optionMenu(
+              "Effort", value: launch.effort,
+              choices: efforts.map { SessionChoice(id: $0, name: $0.capitalized) }
+            ) { v in updateLaunch { $0.effort = v } }
+          }
+          if !offer.modes.isEmpty {
+            let auto = ThreadSession.preferredAutoModeID(in: offer.modes)
+            let autoName = offer.modes.first { $0.id == auto }?.name
+            optionMenu(
+              "Mode", value: launch.mode, choices: offer.modes.filter { $0.id != auto },
+              defaultLabel: autoName.map { "\($0) (default)" }
+            ) { v in updateLaunch { $0.mode = v } }
+          }
+        }
+      } else {
+        Text("Model, effort and mode appear here once this agent has run a session. Default for now.")
+          .font(Theme.ui(11))
+          .foregroundStyle(Theme.textFaint)
+      }
+    }
+  }
+
+  private func optionMenu(
+    _ title: String, value: String?, choices: [SessionChoice],
+    defaultLabel customDefault: String? = nil, set: @escaping (String?) -> Void
+  ) -> some View {
+    // An agent may advertise a choice literally named "Default"; keep ours distinguishable.
+    let clash = choices.contains { $0.id.lowercased() == "default" || $0.name.lowercased() == "default" }
+    let defaultLabel = customDefault ?? (clash ? "Agent default" : "Default")
+    return Menu {
+      Button(defaultLabel) { set(nil) }
+      Divider()
+      ForEach(choices) { c in Button(c.name) { set(c.id) } }
+    } label: {
+      VStack(alignment: .leading, spacing: 1) {
+        Text(title).font(Theme.ui(10)).foregroundStyle(Theme.textMuted)
+        Text(choices.first { $0.id == value }?.name ?? defaultLabel)
+          .font(Theme.ui(12, .medium)).foregroundStyle(value == nil ? Theme.textDim : Theme.text)
+          .lineLimit(1)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 10).padding(.vertical, 6)
+      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
+      .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
+    }
+    .menuStyle(.button)
+    .buttonStyle(.plain)
+    .menuIndicator(.hidden)
+  }
+
+  private func loadOffers() {
+    guard offers == nil, !terminalUI else { return }
+    offers = previewOffers ?? model.rambleAgentOffers
   }
 
   /// The chosen agent's TUI can't take a first prompt on its command line.
@@ -332,8 +419,9 @@ struct NewThreadSheet: View {
     let wt = newWorktree
     let b = trimmedBranch
     let root = model.config.worktreeRoot
+    let opts = launch
     guard wt else {
-      model.startThread(in: p, agent: ag, firstMessage: msg, terminalUI: tui)
+      model.startThread(in: p, agent: ag, firstMessage: msg, terminalUI: tui, launch: opts)
       dismiss()
       return
     }
@@ -348,7 +436,7 @@ struct NewThreadSheet: View {
       switch result {
       case .success(let path):
         m.startThread(
-          in: p, agent: ag, cwd: path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui)
+          in: p, agent: ag, cwd: path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui, launch: opts)
         dismiss()
       case .failure(let e):
         error = e.message
