@@ -103,6 +103,7 @@ enum Snapshots {
       (ScratchSnapshots.self, ScratchSnapshots.render),
       (ThemeSnapshots.self, ThemeSnapshots.render),
       (RambleSnapshots.self, RambleSnapshots.render),
+      (UsageSnapshots.self, UsageSnapshots.render),
     ]
     for (area, render) in areas where want(area) { render(r) }
     exit(0)
@@ -163,6 +164,13 @@ enum ShellSnapshots {
         agent: "codex",
         gauges: [UsageGauge(label: "5h", percent: 18, resetsAt: Date().addingTimeInterval(10800))],
         updated: Date().addingTimeInterval(-240)),
+      UsageSnapshot(
+        agent: "agy",
+        gauges: [
+          UsageGauge(label: "5h gemini", percent: 12, resetsAt: Date().addingTimeInterval(9000)),
+          UsageGauge(label: "7d gemini", percent: 64, resetsAt: Date().addingTimeInterval(400_000)),
+        ],
+        updated: Date().addingTimeInterval(-3 * 3600)),
     ]
 
     let pr = Snapshots.Renderer(dir: r.dir, model: previewModel)
