@@ -264,8 +264,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
   ]
 }
 
-private let idempotentTools: Set<String> = Set(["list_agents", "agent_status", "wait_agents"])
-  .union(BrowserTools.idempotent)
+private let idempotentTools: Set<String> = ["list_agents", "agent_status", "wait_agents"]
 
 // MARK: - Main loop
 
@@ -387,7 +386,8 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
       return
     }
     let arguments = params["arguments"] ?? .object([:])
-    let retry = idempotentTools.contains(name)
+    let retry = BrowserTools.isBrowserTool(name)
+      ? BrowserTools.isRetrySafe(name, arguments: arguments) : idempotentTools.contains(name)
     inFlight.enter()
     workQueue.async {
       defer { inFlight.leave() }

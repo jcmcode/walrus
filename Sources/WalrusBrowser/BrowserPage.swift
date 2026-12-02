@@ -45,6 +45,12 @@ public final class BrowserPage {
   @ObservationIgnored private var delegate: BrowserWebDelegate?
   @ObservationIgnored private var observations: [NSKeyValueObservation] = []
   @ObservationIgnored private var queueTail: Task<BrowserReply, Never>?
+  /// Script and snapshot calls still waiting on WebKit, failed by `teardown` so none is left hanging.
+  @ObservationIgnored private var pendingCalls: [UUID: (Error) -> Void] = [:]
+  /// Refs are never reused within a page, so a stale one can't land on a different element.
+  @ObservationIgnored private var nextRef = 0
+  /// Shown once the blank page that replaced a no-longer-allowed site has committed.
+  @ObservationIgnored private var leftNotice: String?
   @ObservationIgnored private var nextConsoleID = 0
   @ObservationIgnored private var loadError: String?
   @ObservationIgnored private var blockedURL: URL?
@@ -94,6 +100,8 @@ public final class BrowserPage {
   /// Stop everything; the page can't be used afterwards.
   func teardown() {
     closed = true
+    for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The browser was closed.")) }
+    pendingCalls.removeAll()
     observations.removeAll()
     webView.stopLoading()
     webView.configuration.userContentController.removeAllScriptMessageHandlers()
@@ -102,6 +110,18 @@ public final class BrowserPage {
     webView.removeFromSuperview()
     delegate = nil
     // Screenshots stay in the per-user temp folder: an agent may read a saved path after closing.
+  }
+
+  /// Settings changed whether other sites are allowed. Revoking it also leaves a page that is
+  /// now off limits, so an idle page can't keep following links on a site it may no longer show.
+  func applyPolicy(allowExternal allow: Bool) {
+    allowExternal = allow
+    guard !allow, let url = webView.url, !BrowserURLPolicy.permits(url, allowExternal: false) else { return }
+    webView.stopLoading()
+    leftNotice = "Left \(url.host ?? url.absoluteString): other sites are no longer allowed."
+    notice = leftNotice
+    webView.loadHTMLString("", baseURL: nil)
+    log("navigation", "Left \(url.absoluteString) because other sites are no longer allowed")
   }
 
   // MARK: - User controls (pane toolbar)
@@ -127,11 +147,14 @@ public final class BrowserPage {
   // MARK: - Agent commands
 
   /// Calls run one at a time per page, in arrival order, so parallel tool calls can't interleave.
-  func run(_ command: BrowserCommand) async -> BrowserReply {
+  func run(_ command: BrowserCommand, deadline: Date? = nil) async -> BrowserReply {
     let previous = queueTail
     let task = Task { @MainActor [weak self] () -> BrowserReply in
       _ = await previous?.value
       guard let self, !self.closed else { return .error("The browser was closed.") }
+      if let deadline, Date() > deadline {
+        return .error("This call waited too long behind earlier browser calls and was dropped without running.")
+      }
       if self.userInControl && !command.isObserving {
         return .error(BrowserManager.takenOverMessage)
       }
@@ -151,7 +174,9 @@ public final class BrowserPage {
       return reply
     }
     queueTail = task
-    return await task.value
+    let reply = await task.value
+    if queueTail == task { queueTail = nil }  // don't keep the last reply (a screenshot) alive
+    return reply
   }
 
   private func execute(_ command: BrowserCommand) async throws -> BrowserReply {
@@ -179,21 +204,27 @@ public final class BrowserPage {
       }
 
     case .snapshot:
-      let outline = try await helper(
-        "return window.__walrus.snapshot(maxChars);", ["maxChars": BrowserLimits.maxReplyChars - 2_000])
-      return BrowserReply(text: summary() + "\n" + ((outline as? String) ?? "") + consoleHint(since: documentMark))
+      let result = try await helper(
+        "return window.__walrus.snapshot(maxChars, start);",
+        ["maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef]) as? [String: Any]
+      if let next = (result?["next"] as? NSNumber)?.intValue { nextRef = max(nextRef, next) }
+      let outline = result?["text"] as? String ?? ""
+      return BrowserReply(text: summary() + "\n" + outline + consoleHint(since: documentMark))
 
     case .screenshot(let target):
       var rect: CGRect?
       var label = "the viewport (\(Int(webView.bounds.width))×\(Int(webView.bounds.height)))"
       if let target {
-        let r = try await helper("return window.__walrus.rect(target);", ["target": Self.argument(target)]) as? [String: Any]
+        // While the user drives, the page isn't scrolled under them: only what's in view can be captured.
+        let r = try await helper(
+          "return window.__walrus.rect(target, scroll);", ["target": Self.argument(target), "scroll": !userInControl])
+          as? [String: Any]
         guard let r, let x = Self.number(r["x"]), let y = Self.number(r["y"]), let w = Self.number(r["width"]),
           let h = Self.number(r["height"]), w > 0, h > 0
         else { return .error("\(target.label) has no visible area to capture.") }
         let visible = CGRect(x: x, y: y, width: w, height: h).intersection(CGRect(origin: .zero, size: webView.bounds.size))
         guard !visible.isNull, visible.width >= 1, visible.height >= 1 else {
-          return .error("\(target.label) is outside the viewport.")
+          return .error("\(target.label) is outside the viewport" + (userInControl ? " (the user is driving, so the page isn't scrolled)." : "."))
         }
         rect = webView.isFlipped ? visible : CGRect(
           x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
@@ -239,7 +270,7 @@ public final class BrowserPage {
     case .evaluate(let script):
       let mark = consoleMark
       let result = try await evaluate(script)
-      return BrowserReply(text: (result as? String ?? "undefined") + consoleHint(since: mark))
+      return BrowserReply(text: result + consoleHint(since: mark))
 
     case .console(let clear):
       let entries = console
@@ -355,7 +386,8 @@ public final class BrowserPage {
   }
 
   func committed(_ url: URL?) {
-    notice = nil
+    notice = leftNotice
+    leftNotice = nil
     documentMark = consoleMark
     if let url { log("navigation", "Navigated to \(url.absoluteString)") }
   }
@@ -398,21 +430,64 @@ public final class BrowserPage {
 
   /// Run a helper from the isolated library. Its body sees `args` as local variables.
   private func helper(_ body: String, _ args: [String: Any] = [:]) async throws -> Any? {
-    try await callAsync(BrowserScripts.library + "\n" + body, args, world: Self.world)
+    try await callAsync(BrowserScripts.library + "\n" + body, args, world: Self.world, timeout: 30)
   }
 
-  private func evaluate(_ script: String) async throws -> Any? {
-    try await callAsync(BrowserScripts.evaluate, ["source": script], world: .page)
+  /// The agent's script goes in as the function body itself, which page CSP doesn't govern
+  /// (unlike eval or new Function). It is first tried as an expression; only a parse failure,
+  /// which runs nothing, retries it as statements. Runtime errors come back as data, so they
+  /// can't be mistaken for a parse failure and run the script twice.
+  private func evaluate(_ script: String) async throws -> String {
+    let timeout = 45.0  // below the relay's 60s, so the page answers before the agent gives up
+    // Decide the form by parsing in our own world, where a syntax error doesn't surface in the
+    // page as an "Uncaught Script error." the agent would then chase.
+    let form = try? await helper("return window.__walrus.evaluationForm(source);", ["source": script]) as? String
+    if let form, form.hasPrefix("invalid:") { throw BrowserArgumentError("SyntaxError: " + form.dropFirst(8)) }
+    var result: Any?
+    if form == "statements" {
+      result = try await callAsync(BrowserScripts.evaluate(script, asStatements: true), [:], world: .page, timeout: timeout)
+    } else {
+      do {
+        result = try await callAsync(BrowserScripts.evaluate(script, asStatements: false), [:], world: .page, timeout: timeout)
+      } catch {
+        guard form == nil, Self.message(for: error).contains("SyntaxError") else { throw error }
+        result = try await callAsync(BrowserScripts.evaluate(script, asStatements: true), [:], world: .page, timeout: timeout)
+      }
+    }
+    if let failure = (result as? [String: Any])?["__walrusError"] as? String {
+      throw BrowserArgumentError(failure)
+    }
+    return result as? String ?? "undefined"
   }
 
-  /// The completion-handler form: the async overload traps when a script returns undefined.
-  private func callAsync(_ body: String, _ args: [String: Any], world: WKContentWorld) async throws -> Any? {
-    try await withCheckedThrowingContinuation { continuation in
-      webView.callAsyncJavaScript(body, arguments: args, in: nil, in: world) { result in
-        switch result {
-        case .success(let value): continuation.resume(returning: value)
-        case .failure(let error): continuation.resume(throwing: error)
+  /// The completion-handler form (the async overload traps when a script returns undefined),
+  /// with a deadline: a promise that never settles mustn't hold up every later call on the page.
+  private func callAsync(_ body: String, _ args: [String: Any], world: WKContentWorld, timeout: Double) async throws -> Any? {
+    try await finishOnce(timeout: timeout, timeoutMessage: "The script didn't finish within \(Int(timeout))s.") { done in
+      webView.callAsyncJavaScript(body, arguments: args, in: nil, in: world) { done($0.map { $0 as Any? }) }
+    }
+  }
+
+  /// Resume exactly once: from WebKit's callback, the timeout, or `teardown`, whichever comes first.
+  private func finishOnce<Value>(
+    timeout: Double, timeoutMessage: String, _ start: (@escaping (Result<Value, Error>) -> Void) -> Void
+  ) async throws -> Value {
+    let id = UUID()
+    return try await withCheckedThrowingContinuation { continuation in
+      var pending: CheckedContinuation<Value, Error>? = continuation
+      let finish: (Result<Value, Error>) -> Void = { [weak self] result in
+        MainActor.assumeIsolated {
+          guard let c = pending else { return }
+          pending = nil
+          self?.pendingCalls[id] = nil
+          c.resume(with: result)
         }
+      }
+      pendingCalls[id] = { finish(.failure($0)) }
+      start(finish)
+      Task { @MainActor in
+        try? await Task.sleep(for: .seconds(timeout))
+        finish(.failure(BrowserArgumentError(timeoutMessage)))
       }
     }
   }
@@ -421,19 +496,19 @@ public final class BrowserPage {
     let config = WKSnapshotConfiguration()
     if let rect { config.rect = rect }
     config.afterScreenUpdates = true
-    let image: NSImage = try await withCheckedThrowingContinuation { continuation in
+    let image: NSImage = try await finishOnce(timeout: 20, timeoutMessage: "The screenshot didn't finish within 20s.") { done in
       webView.takeSnapshot(with: config) { image, error in
-        if let image { continuation.resume(returning: image) }
-        else { continuation.resume(throwing: error ?? BrowserArgumentError("The screenshot failed.")) }
+        done(image.map { .success($0) } ?? .failure(error ?? BrowserArgumentError("The screenshot failed.")))
       }
     }
     guard let png = Self.png(image, maxWidth: 1600) else { throw BrowserArgumentError("The screenshot couldn't be encoded.") }
     return png
   }
 
+  /// Per page, not per thread: a reopened browser must not overwrite paths an agent was given.
   private var screenshotDir: URL {
-    FileManager.default.temporaryDirectory
-      .appendingPathComponent("walrus-browser/\(thread.id.uuidString.lowercased())", isDirectory: true)
+    FileManager.default.temporaryDirectory.appendingPathComponent(
+      "walrus-browser/\(thread.id.uuidString.lowercased())/\(id.uuidString.lowercased().prefix(8))", isDirectory: true)
   }
 
   private func saveScreenshot(_ png: Data) throws -> URL {
@@ -527,10 +602,10 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
       page.log("navigation", "Ignored a download of \(url.absoluteString)")
       return decisionHandler(.cancel)
     }
-    // Subframes are part of the local app's own page; the policy is about where the page goes.
     let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
-    if mainFrame && !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal) {
-      page.navigationBlocked(url)
+    if !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal, mainFrame: mainFrame) {
+      if mainFrame { page.navigationBlocked(url) }
+      else { page.log("navigation", "Blocked a frame from loading \(url.absoluteString) (not a local address)") }
       return decisionHandler(.cancel)
     }
     decisionHandler(.allow)
@@ -616,7 +691,10 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
   }
 
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-    guard let body = message.body as? [String: Any], let text = body["text"] as? String else { return }
+    // The page can post here directly, so cap it on this side too.
+    guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any],
+      let text = (body["text"] as? String).map({ String($0.prefix(4_000)) })
+    else { return }
     let level = (body["level"] as? String).flatMap { ["log", "info", "warn", "error", "debug"].contains($0) ? $0 : nil }
     page?.log(level ?? "log", text)
   }

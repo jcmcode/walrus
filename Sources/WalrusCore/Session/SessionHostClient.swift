@@ -209,11 +209,16 @@ public final class SessionHostClient {
   public func prepareForUpdate() throws {
     let record = SessionHandoff(endpoint: endpoint, sequence: sequence)
     try JSONEncoder().encode(record).write(to: manifest, options: .atomic)
+    // Stop polling for browser calls first: this window is about to exit, and a poll sent
+    // after the host detached it would claim calls meant for the relaunched window.
+    browsing?.cancel()
+    browsing = nil
     do {
       let preserved = try rpc.requestSync("host/handoff", params: ["after": .int(sequence)])
       if preserved.bool == false { try? FileManager.default.removeItem(at: manifest) }
     } catch {
       try? FileManager.default.removeItem(at: manifest)
+      startBrowsing()  // the update was called off; keep serving the pages
       throw error
     }
     disconnect()

@@ -40,7 +40,7 @@ struct BrowserSettings: View {
       } header: {
         Text("Safety")
       } footer: {
-        Text("Off by default: agents can only open localhost, 127.0.0.1, [::1] and *.localhost, and pages can't navigate elsewhere. Every page uses a fresh private profile, so it never sees cookies or logins from your own browsers, and its cookies and storage are discarded when it closes.")
+        Text("Off by default: agents can only open \(BrowserURLPolicy.localNames), and pages and their frames can't navigate elsewhere. Turning it off also leaves any page that's on another site. Every page uses a fresh private profile, so it never sees cookies or logins from your own browsers, and its cookies and storage are discarded when it closes.")
           .font(.caption).foregroundStyle(.secondary)
       }
 
@@ -58,6 +58,7 @@ struct BrowserSettings: View {
                   .lineLimit(1).truncationMode(.middle)
               }
               Spacer()
+              Button("Show") { model.showBrowser(page) }
               Button("Close") { model.closeBrowser(page) }
             }
           }

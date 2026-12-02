@@ -115,6 +115,7 @@ func browserProtocolTests(_ t: T) throws {
   rejects("browser_wait_for", [:], "seconds")
   rejects("browser_wait_for", ["text": "a", "text_gone": "b"], "one of")
   rejects("browser_wait_for", ["seconds": -1], "number of seconds")
+  rejects("browser_wait_for", ["text": "Saved", "seconds": 5], "timeout_seconds")
 
   t.eq(try parse("browser_evaluate", ["script": "document.title"]), .evaluate("document.title"))
   rejects("browser_evaluate", [:], "script")
@@ -131,6 +132,13 @@ func browserProtocolTests(_ t: T) throws {
   t.expect(BrowserCommand.snapshot.isObserving && BrowserCommand.screenshot(target: nil).isObserving)
   t.expect(!BrowserCommand.click(target: BrowserTarget(ref: "e1"), double: false).isObserving)
   t.expect(!BrowserCommand.evaluate("1").isObserving)
+  t.expect(BrowserCommand.console(clear: false).isObserving && !BrowserCommand.console(clear: true).isObserving)
+  // Only read-only calls are resent after a dropped connection.
+  t.expect(BrowserTools.isRetrySafe("browser_snapshot", arguments: [:]))
+  t.expect(BrowserTools.isRetrySafe("browser_console", arguments: [:]))
+  t.expect(!BrowserTools.isRetrySafe("browser_console", arguments: ["clear": true]))
+  t.expect(!BrowserTools.isRetrySafe("browser_click", arguments: ["ref": "e1"]))
+  t.expect(BrowserCommand.waitFor(BrowserWait(seconds: 50)).replyTimeout >= 70)
   t.expect(BrowserCommand.waitFor(BrowserWait(text: "a", timeout: 60)).replyTimeout > 60)
   t.eq(BrowserCommand.click(target: BrowserTarget(ref: "e1", element: "Save"), double: false).activity, "Clicking Save")
 
@@ -141,7 +149,7 @@ func browserProtocolTests(_ t: T) throws {
   let request = BrowserRequest(
     thread: ThreadInfo(projectID: UUID(), agent: "codex", cwd: "/tmp"),
     command: .type(target: BrowserTarget(selector: "input"), text: "hi", clear: false, submit: true),
-    allowExternal: true)
+    allowExternal: true, deadline: Date(timeIntervalSinceReferenceDate: 800_000_000))
   t.eq(try JSONDecoder().decode(BrowserRequest.self, from: JSONEncoder().encode(request)), request)
 }
 
@@ -155,7 +163,11 @@ func browserURLPolicyTests(_ t: T) throws {
   t.eq(resolved("127.0.0.1:8080"), "http://127.0.0.1:8080")
   t.eq(resolved("http://127.3.2.1/"), "http://127.3.2.1/")
   t.eq(resolved("http://[::1]:5173/"), "http://[::1]:5173/")
-  t.eq(resolved("app.localhost:4000"), "http://app.localhost:4000")
+  // *.localhost only where the resolver guarantees loopback (macOS 26+).
+  t.eq(resolved("app.localhost:4000"), BrowserURLPolicy.localhostSubdomainsAreLoopback ? "http://app.localhost:4000" : nil)
+  t.expect(BrowserURLPolicy.isLocal(host: "app.localhost", subdomains: true))
+  t.expect(!BrowserURLPolicy.isLocal(host: "app.localhost", subdomains: false))
+  t.expect(BrowserURLPolicy.isLocal(host: "localhost", subdomains: false))
   t.eq(resolved("http://0.0.0.0:8000"), "http://0.0.0.0:8000")
   t.eq(resolved("about:blank"), "about:blank")
 
@@ -186,6 +198,20 @@ func browserURLPolicyTests(_ t: T) throws {
   t.expect(permits("http://localhost:3000/next"))
   t.expect(permits("about:blank"))
   t.expect(permits("blob:http://localhost:3000/5f1c"))
+  // A blob is judged by the origin that made it.
+  t.expect(!permits("blob:https://example.com/5f1c"))
+  t.expect(permits("blob:https://example.com/5f1c", external: true))
+  t.expect(!permits("blob:null/5f1c"))
+  // Frames follow the same rule, plus the documents only a frame can hold.
+  func frame(_ s: String, external: Bool = false) -> Bool {
+    BrowserURLPolicy.permits(URL(string: s)!, allowExternal: external, mainFrame: false)
+  }
+  t.expect(frame("http://localhost:3000/embed"))
+  t.expect(!frame("https://example.com/embed"))
+  t.expect(frame("https://example.com/embed", external: true))
+  t.expect(frame("about:srcdoc") && frame("about:blank") && frame("data:text/html,x") && frame("blob:null/5f1c"))
+  t.expect(!frame("blob:https://example.com/5f1c"))
+  t.expect(!frame("file:///etc/passwd", external: true))
   t.expect(!permits("https://example.com/"))
   t.expect(permits("https://example.com/", external: true))
   t.expect(!permits("about:srcdoc"))
@@ -261,7 +287,10 @@ func browserRelayTests(_ t: T) throws {
     reply = nil
     Task { reply = await relay.perform(request) }
     t.expect(spin { envelope != nil })
-    t.eq(envelope??.request, request)
+    t.eq(envelope??.request.command, request.command)
+    t.eq(envelope??.request.thread.id, thread.id)
+    // The forwarded request carries the moment the agent stops waiting.
+    t.expect((envelope??.request.deadline ?? .distantPast) > Date())
     t.eq(reply, nil)
     relay.reply(envelope!!.id, BrowserReply(text: "outline"))
     t.expect(spin { reply != nil })
@@ -313,6 +342,15 @@ func browserRelayTests(_ t: T) throws {
     t.expect(spin { reply != nil })
     t.expect(reply?.isError == true)
     t.expect(!relay.isAttached)
+
+    // A poll that was waiting when the GUI went away must not mark it attached again.
+    var orphan: BrowserEnvelope??
+    Task { orphan = .some(await relay.next(wait: 5)) }
+    t.expect(spin { relay.isAttached })
+    relay.detach()
+    t.expect(spin { orphan != nil })
+    _ = spin(0.05) { false }
+    t.expect(!relay.isAttached, "a detached poll left the relay attached")
   }
 }
 
@@ -408,6 +446,35 @@ func browserBridgeTests(_ t: T) throws {
     t.expect(refused["text"]?.string?.contains("Ramble planners") == true)
     t.eq(try request(plannerClient, "bridge/meta")["browser"]?.bool, false)
 
+    // A token that exists for the browser doesn't open the subagent tools.
+    t.eq(meta["canSpawn"]?.bool, false)
+    let listed = try call(rootClient, "list_agents")
+    t.eq(listed["isError"]?.bool, true)
+    t.expect(listed["text"]?.string?.contains("disabled") == true)
+    host.config.subagentsEnabled = true
+    if let i = host.config.agents.firstIndex(where: { $0.id == "claude" }) {
+      host.config.agents[i].canInvokeSubagents = false
+      let spawned = try call(rootClient, "spawn_agent", ["agent": "codex", "prompt": "hi"])
+      t.eq(spawned["isError"]?.bool, true)
+      t.expect(spawned["text"]?.string?.contains("isn't allowed") == true)
+      t.eq(try request(rootClient, "bridge/meta")["canSpawn"]?.bool, false)
+    }
+    let deepClient = client(deep)
+    defer { deepClient.close() }
+    let tooDeep = try call(deepClient, "list_agents")
+    t.expect(tooDeep["text"]?.string?.contains("nesting depth") == true)
+    host.config = config
+
+    // An archived thread can't reopen its browser.
+    var archived = root
+    archived.id = UUID()
+    archived.archived = true
+    host.threads.append(archived)
+    let archivedClient = client(archived)
+    defer { archivedClient.close() }
+    let reopened = try call(archivedClient, "browser_navigate", ["url": "localhost:5173"])
+    t.expect(reopened["text"]?.string?.contains("archived") == true)
+
     host.config.browserEnabled = false
     let disabled = try call(rootClient, "browser_snapshot")
     t.expect(disabled["text"]?.string?.contains("turned off") == true)
@@ -416,12 +483,18 @@ func browserBridgeTests(_ t: T) throws {
 
     // walrus-mcp end to end: lists only the browser tools here and passes images through.
     guard let mcp = SubagentCoordinator.resolveHelperExecutable() else { return print("  (skipped walrus-mcp: not built)") }
-    let mcpDate = (try? FileManager.default.attributesOfItem(atPath: mcp)[.modificationDate] as? Date) ?? .distantPast
-    let selfDate = Bundle.main.executableURL.flatMap {
-      try? FileManager.default.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date
-    } ?? .distantPast
-    guard mcpDate >= selfDate.addingTimeInterval(-120) else {
-      return print("  (skipped walrus-mcp: older than walrus-tests; run `swift build` first)")
+    // A binary from before the browser can't pass this; ask it rather than guessing from file dates.
+    let skillCheck = Process()
+    skillCheck.executableURL = URL(fileURLWithPath: mcp)
+    skillCheck.arguments = ["--print-global-skill"]
+    let skillOut = Pipe()
+    skillCheck.standardOutput = skillOut
+    skillCheck.standardError = FileHandle.nullDevice
+    try skillCheck.run()
+    let skill = String(decoding: skillOut.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    skillCheck.waitUntilExit()
+    guard skill.contains("## Walrus Browser") else {
+      return print("  (skipped walrus-mcp: built before the browser; run `swift build` first)")
     }
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: mcp)

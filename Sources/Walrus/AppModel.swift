@@ -28,6 +28,10 @@ final class AppModel {
       if sessionHost != nil || oldValue.bridgeEnabled != config.bridgeEnabled {
         syncSubagentBridge()
       }
+      // Open pages follow the setting right away, not at the agent's next call.
+      if oldValue.browserAllowExternal != config.browserAllowExternal {
+        browsers.allowExternal = config.browserAllowExternal
+      }
       if oldValue.subagentAutoApprove != config.subagentAutoApprove {
         for s in sessions.values where s.thread.isSubagent {
           s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
@@ -312,8 +316,14 @@ final class AppModel {
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     subagentCoordinator.host = self
     subagentCoordinator.browser = browsers
+    browsers.allowExternal = config.browserAllowExternal
     browsers.onOpen = { [weak self] page in self?.dockBrowser(page) }
     browsers.onClose = { [weak self] page in self?.removeFromWorkspace(page.id) }
+    // Opening a thread in the browser's pane replaces it; the agent's next call brings it back.
+    browsers.onUse = { [weak self] page in
+      guard let self, !spaces.allThreadIDs.contains(page.id) else { return }
+      dockBrowser(page)
+    }
     if Snapshots.requested == nil {
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
@@ -498,6 +508,12 @@ final class AppModel {
   /// The pane's close button: the page goes away and the agent gets an error if it tries again.
   func closeBrowser(_ page: BrowserPage) {
     browsers.close(page)  // → onClose removes the pane
+  }
+
+  /// Bring a browser back into view (Settings → Browser), docking it again if its pane was replaced.
+  func showBrowser(_ page: BrowserPage) {
+    dockBrowser(page)
+    selection = page.id
   }
 
   func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }
@@ -1119,6 +1135,8 @@ final class AppModel {
   }
 
   func shutdownAll() {
+    // Pages are ephemeral: don't save their panes into the layouts.
+    browsers.closeAll()
     if let sessionHost {
       if !didHandOff { try? sessionHost.quit() }
     } else {

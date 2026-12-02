@@ -229,7 +229,7 @@ private struct BrowserStatusLine: View {
           .font(Theme.ui(11)).foregroundStyle(page.busy ? Theme.text : Theme.textMuted)
           .lineLimit(1).truncationMode(.tail)
       } else {
-        Text("\(agentName) can drive this browser. Only local addresses open.")
+        Text("\(agentName) can drive this browser." + (page.allowExternal ? "" : " Only local addresses open."))
           .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
       }
       Spacer(minLength: 6)

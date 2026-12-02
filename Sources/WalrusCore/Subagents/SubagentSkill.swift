@@ -83,12 +83,13 @@ public enum SubagentSkill {
     - `browser_click` / `browser_type` / `browser_press_key` — Act on an element by `ref` (or CSS `selector`). `browser_type` replaces the value (`clear: false` appends) and can `submit`.
     - `browser_wait_for` — Wait for `text`, `text_gone`, a visible `selector`, or `seconds`.
     - `browser_screenshot` — PNG of the viewport or one element, for layout and visual checks.
-    - `browser_evaluate` — Run JavaScript in the page and get the result back as JSON text.
+    - `browser_evaluate` — Run JavaScript in the page and get the result back as JSON text (an expression, a function, or statements that `return`).
     - `browser_console` — Console messages, uncaught errors, failed loads, navigations and dialogs.
     - `browser_close` — Close the browser and its pane when you are done.
 
     Notes:
-    - Only local addresses (localhost, 127.0.0.1, *.localhost) open unless the user allowed other sites in Settings.
+    - Only local addresses (localhost, 127.0.0.1, [::1]; *.localhost on macOS 26+) open unless the user allowed other sites in Settings, and frames follow the same rule.
+    - Elements inside iframes don't get refs; act on the frame's own page by opening its URL.
     - The browser has a fresh private profile: no cookies or logins from the user's browsers. Sign in through the app's own UI if a test needs it.
     - The user can take over the pane. Your actions then fail until they hand it back; snapshots and screenshots still work.
     - `alert` / `confirm` / `prompt` dialogs are accepted automatically and recorded in `browser_console`.

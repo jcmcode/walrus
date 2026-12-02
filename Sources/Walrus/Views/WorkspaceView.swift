@@ -102,6 +102,8 @@ struct WorkspaceView: View {
     if let responder, String(describing: type(of: responder)).localizedCaseInsensitiveContains("terminal") {
       return false
     }
+    // A web page may use Escape itself (closing its own dialog) when a browser pane has focus.
+    if let responder, String(describing: type(of: responder)).hasPrefix("WK") { return false }
     model.toggleZoom(zoomed)
     return true
   }

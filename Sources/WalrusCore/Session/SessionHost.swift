@@ -312,6 +312,9 @@ final class SessionHost: SubagentHost {
         return false
       }
       handingOff = true
+      // The old window is exiting: fail its browser calls now rather than at their timeouts,
+      // and stop handing new ones to a poll nobody will answer. The relaunched window re-polls.
+      browser.detach("Walrus is restarting for an update. Try again in a moment.")
       ownerWatch?.cancel()
       wakeClient()
       store.flush()

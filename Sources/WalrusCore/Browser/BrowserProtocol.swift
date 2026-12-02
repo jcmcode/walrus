@@ -36,7 +36,7 @@ public struct BrowserTarget: Codable, Equatable, Sendable {
   public var label: String { element ?? ref ?? selector ?? "element" }
 }
 
-/// What `browser_wait_for` waits for. Exactly one condition, or only `seconds`.
+/// What `browser_wait_for` waits for: exactly one condition (up to `timeout`), or just `seconds`.
 public struct BrowserWait: Codable, Equatable, Sendable {
   public var text: String?
   public var textGone: String?
@@ -92,9 +92,11 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
   }
 
   /// Calls that only look at the page. They keep working while the user has taken over.
+  /// Clearing the console changes what the user sees, so that one doesn't count.
   public var isObserving: Bool {
     switch self {
-    case .snapshot, .screenshot, .console, .waitFor: return true
+    case .snapshot, .screenshot, .waitFor: return true
+    case .console(let clear): return !clear
     default: return false
     }
   }
@@ -102,7 +104,7 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
   /// How long the GUI may take to answer, used by the session host relay.
   public var replyTimeout: Double {
     switch self {
-    case .waitFor(let w): return max(w.timeout, w.seconds ?? 0) + 20
+    case .waitFor(let w): return (w.seconds ?? w.timeout) + 20
     case .navigate, .history: return BrowserLimits.navigationTimeout + 20
     case .evaluate: return 60
     default: return 40
@@ -208,6 +210,9 @@ extension BrowserCommand {
       if conditions == 0 && wait.seconds == nil {
         throw BrowserArgumentError("Pass 'text', 'text_gone', 'selector' or 'seconds'.")
       }
+      if conditions == 1 && wait.seconds != nil {
+        throw BrowserArgumentError("'seconds' is a plain pause; with a condition, use 'timeout_seconds'.")
+      }
       self = .waitFor(wait)
     case BrowserTools.evaluate:
       guard let script = string("script") else { throw BrowserArgumentError("Pass the JavaScript 'script' to run.") }
@@ -234,12 +239,26 @@ public enum BrowserRefs {
 }
 
 /// Where the Walrus browser may go. Agents get local addresses (a dev server on localhost)
-/// unless the user allows other sites in Settings. The policy is applied to every main-frame
-/// navigation the page makes (links, redirects, scripts, new windows), not only to the URLs
-/// agents pass. Subresources and subframes the local app loads itself are not restricted.
+/// unless the user allows other sites in Settings. The policy is applied to every navigation
+/// the page makes, in the main frame and in frames (links, redirects, scripts, new windows),
+/// not only to the URLs agents pass. It is a navigation policy: a local app's own
+/// subresource and fetch requests aren't restricted, because blocking them would break
+/// apps that use a CDN or a hosted API. The agent can reach the network from its shell anyway; what the policy
+/// prevents is the browser itself showing or driving other sites.
 public enum BrowserURLPolicy {
-  public static let blockedHint =
-    "The Walrus browser only opens local addresses (localhost, 127.0.0.1, [::1], *.localhost). The user can allow other sites in Walrus Settings → Browser."
+  public static var blockedHint: String {
+    "The Walrus browser only opens local addresses (\(localNames)). The user can allow other sites in Walrus Settings → Browser."
+  }
+
+  /// How the allowed local names read in messages and Settings.
+  public static var localNames: String {
+    localhostSubdomainsAreLoopback ? "localhost, 127.0.0.1, [::1], *.localhost" : "localhost, 127.0.0.1, [::1]"
+  }
+
+  /// macOS 26 resolves every `*.localhost` name to loopback. Earlier releases may ask DNS, which
+  /// could answer with any address, so there only `localhost` itself counts.
+  public static let localhostSubdomainsAreLoopback =
+    ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0))
 
   /// Turn what an agent typed into a URL it may open: `localhost:3000/x` gets `http://`.
   public static func resolve(_ raw: String, allowExternal: Bool) throws -> URL {
@@ -261,12 +280,20 @@ public enum BrowserURLPolicy {
     return url
   }
 
-  /// Whether the page may navigate its main frame to `url`.
-  public static func permits(_ url: URL, allowExternal: Bool) -> Bool {
+  /// Whether the page may navigate a frame (the main one by default) to `url`.
+  public static func permits(_ url: URL, allowExternal: Bool, mainFrame: Bool = true) -> Bool {
+    let absolute = url.absoluteString.lowercased()
     switch url.scheme?.lowercased() {
-    case "about": return url.absoluteString.lowercased() == "about:blank"
-    // A blob URL carries the origin of the page that made it.
-    case "blob": return true
+    case "about": return absolute == "about:blank" || (!mainFrame && absolute == "about:srcdoc")
+    // A blob URL carries the origin of the document that made it: judge that origin.
+    // `blob:null/…` comes from an opaque origin (a data: frame) and may only fill a frame.
+    case "blob":
+      let inner = String(url.absoluteString.dropFirst("blob:".count))
+      if inner.hasPrefix("null/") { return !mainFrame }
+      guard let origin = URL(string: inner), origin.scheme?.lowercased() != "blob" else { return false }
+      return permits(origin, allowExternal: allowExternal, mainFrame: mainFrame)
+    // A data: document has an opaque origin and can't navigate anywhere the policy wouldn't.
+    case "data": return !mainFrame
     case "http", "https":
       guard let host = url.host, !host.isEmpty else { return false }
       return allowExternal || isLocal(host: host)
@@ -276,11 +303,11 @@ public enum BrowserURLPolicy {
 
   /// Loopback names and addresses only. Numeric shorthands like `2130706433` are refused
   /// rather than decoded: a false refusal is safe, a false allowance is not.
-  public static func isLocal(host raw: String) -> Bool {
+  public static func isLocal(host raw: String, subdomains: Bool = localhostSubdomainsAreLoopback) -> Bool {
     var host = raw.lowercased()
     if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
     if host.hasSuffix(".") { host = String(host.dropLast()) }
-    if host == "localhost" || host.hasSuffix(".localhost") { return true }
+    if host == "localhost" || (subdomains && host.hasSuffix(".localhost")) { return true }
     if host == "::1" || host == "0:0:0:0:0:0:0:1" || host == "0.0.0.0" { return true }
     let octets = host.split(separator: ".", omittingEmptySubsequences: false)
     guard octets.count == 4, octets[0] == "127" else { return false }
@@ -350,11 +377,15 @@ public struct BrowserRequest: Codable, Equatable, Sendable {
   public var thread: ThreadInfo
   public var command: BrowserCommand
   public var allowExternal: Bool
+  /// After this the agent has been told the call timed out, so a page that only reaches it
+  /// now (queued behind a long wait) must drop it rather than click or type unasked.
+  public var deadline: Date?
 
-  public init(thread: ThreadInfo, command: BrowserCommand, allowExternal: Bool) {
+  public init(thread: ThreadInfo, command: BrowserCommand, allowExternal: Bool, deadline: Date? = nil) {
     self.thread = thread
     self.command = command
     self.allowExternal = allowExternal
+    self.deadline = deadline
   }
 }
 
@@ -381,8 +412,15 @@ public enum BrowserTools {
 
   public static func isBrowserTool(_ name: String) -> Bool { names.contains(name) }
 
-  /// Read-only calls `walrus-mcp` may safely resend after a dropped connection.
-  public static let idempotent: Set<String> = [snapshot, screenshot, console]
+  /// Whether `walrus-mcp` may resend a call after a dropped connection: read-only calls only.
+  /// Reading the console with `clear` is not read-only.
+  public static func isRetrySafe(_ name: String, arguments: JSON) -> Bool {
+    switch name {
+    case snapshot, screenshot: return true
+    case console: return arguments["clear"]?.bool != true
+    default: return false
+    }
+  }
 
   private static let targetProperties: [String: JSON] = [
     "ref": [
@@ -428,7 +466,7 @@ public enum BrowserTools {
         properties: targetProperties),
       tool(
         click,
-        "Click an element: scrolls it into view and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Returns the page title and URL afterwards (a click can navigate).",
+        "Click an element: scrolls it into view and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate).",
         properties: targetProperties.merging([
           "double_click": ["type": "boolean", "description": "Double-click instead (default false)."]
         ]) { a, _ in a }),
@@ -453,12 +491,12 @@ public enum BrowserTools {
           "text": ["type": "string", "description": "Wait until this text is visible on the page."],
           "text_gone": ["type": "string", "description": "Wait until this text is no longer visible."],
           "selector": ["type": "string", "description": "Wait until this CSS selector matches a visible element."],
-          "seconds": ["type": "number", "description": "Just wait this long (max 60)."],
+          "seconds": ["type": "number", "description": "Just pause this long (max 60), instead of a condition."],
           "timeout_seconds": ["type": "number", "description": "Give up after this many seconds (default 10, max 60)."],
         ]),
       tool(
         evaluate,
-        "Run JavaScript in the page and return the result as JSON text. Pass an expression ('document.title'), a function ('() => [...document.links].length') or a function body that uses 'return' (and may 'await'). Runs with the page's own globals.",
+        "Run JavaScript in the page and return the result as JSON text. Pass an expression ('document.title', which may 'await'), a function ('() => [...document.links].length'), or statements that 'return' their result. Runs with the page's own globals, also on pages whose CSP forbids eval.",
         properties: ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]],
         required: ["script"]),
       tool(

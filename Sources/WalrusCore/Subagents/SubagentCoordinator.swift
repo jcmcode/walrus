@@ -411,7 +411,7 @@ public final class SubagentCoordinator {
       "enabledAgents": .array(agents),
       "depth": .int(caller.depth),
       "maxDepth": .int(maxDepth),
-      "canSpawn": .bool(host.config.subagentsEnabled && caller.depth < maxDepth && !agents.isEmpty),
+      "canSpawn": .bool(thread.map { offersSubagentTools(to: $0, config: host.config) } == true && !agents.isEmpty),
       "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
       "features": .array(BridgeFeatures.all.map { .string($0) }),
       // Which tool families `walrus-mcp` lists for this caller (an unknown thread gets neither).
@@ -425,6 +425,9 @@ public final class SubagentCoordinator {
     defer { activeCalls -= 1 }
     if BrowserTools.isBrowserTool(tool) { return await handleBrowserTool(caller: caller, tool: tool, args: args) }
     do {
+      // A token can exist for the browser alone (subagents off, "Can invoke" off, or the nesting
+      // limit reached). Hiding the tools in tools/list isn't enough: refuse them here too.
+      try requireSubagentTools(caller)
       let payload: JSON
       switch tool {
       case "list_agents":
@@ -463,6 +466,8 @@ public final class SubagentCoordinator {
   private func handleBrowserTool(caller: SubagentCaller, tool: String, args: JSON) async -> JSON {
     do {
       let (host, thread) = try requireParent(caller)
+      // An archived thread (or one under an archived parent) can't reopen a pane.
+      try requireActiveLineage(thread, host: host)
       guard host.config.browserEnabled else { throw CoordinatorError("The Walrus browser is turned off in Walrus Settings.") }
       guard let browser else { throw CoordinatorError("The Walrus browser isn't available in this session.") }
       let command = try BrowserCommand(tool: tool, arguments: args)
@@ -1127,22 +1132,16 @@ public final class SubagentCoordinator {
     -> (any SubagentHost, ThreadInfo, AgentSpec)
   {
     let (host, parent) = try requireParent(caller)
-    var ancestor = parent
-    var visited: Set<UUID> = []
-    while true {
-      guard !ancestor.archived else { throw CoordinatorError("The calling thread or its parent is archived.") }
-      guard let id = ancestor.parentThreadID else { break }
-      guard visited.insert(id).inserted, let next = host.threadInfo(for: id) else {
-        throw CoordinatorError("The calling thread no longer has an active parent.")
-      }
-      ancestor = next
-    }
+    try requireActiveLineage(parent, host: host)
     guard host.config.subagentsEnabled else {
       throw CoordinatorError("Cross-agent subagents are disabled in Walrus Settings.")
     }
     let maxDepth = host.config.subagentMaxDepth
     guard caller.depth < maxDepth else {
       throw CoordinatorError("Maximum subagent nesting depth (\(maxDepth)) reached.")
+    }
+    if let spec = host.config.agent(parent.agent), !spec.canInvokeSubagents {
+      throw CoordinatorError("\(spec.name) isn't allowed to launch subagents (Walrus Settings → Subagents).")
     }
     guard let spec = resolveAgentSpec(rawAgent, in: host.config) else {
       let known = host.config.agents
@@ -1162,6 +1161,31 @@ public final class SubagentCoordinator {
         "Too many concurrent subagents (\(count)/\(maxConcurrentPerParent)). Wait for or cancel one first.")
     }
     return (host, parent, spec)
+  }
+
+  /// Neither the thread nor any ancestor is archived (or gone).
+  private func requireActiveLineage(_ thread: ThreadInfo, host: any SubagentHost) throws {
+    var ancestor = thread
+    var visited: Set<UUID> = []
+    while true {
+      guard !ancestor.archived else { throw CoordinatorError("The calling thread or its parent is archived.") }
+      guard let id = ancestor.parentThreadID else { return }
+      guard visited.insert(id).inserted, let next = host.threadInfo(for: id) else {
+        throw CoordinatorError("The calling thread no longer has an active parent.")
+      }
+      ancestor = next
+    }
+  }
+
+  /// The subagent tools apply to this caller; the specific reason when they don't.
+  private func requireSubagentTools(_ caller: SubagentCaller) throws {
+    let (host, thread) = try requireParent(caller)
+    guard !offersSubagentTools(to: thread, config: host.config) else { return }
+    if !host.config.subagentsEnabled { throw CoordinatorError("Cross-agent subagents are disabled in Walrus Settings.") }
+    if let spec = host.config.agent(thread.agent), !spec.canInvokeSubagents {
+      throw CoordinatorError("\(spec.name) isn't allowed to use subagent tools (Walrus Settings → Subagents).")
+    }
+    throw CoordinatorError("Maximum subagent nesting depth (\(host.config.subagentMaxDepth)) reached.")
   }
 
   private func requireParent(_ caller: SubagentCaller) throws -> (any SubagentHost, ThreadInfo) {

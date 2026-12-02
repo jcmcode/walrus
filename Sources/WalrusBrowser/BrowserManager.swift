@@ -12,6 +12,16 @@ public final class BrowserManager: BrowserDriver {
   @ObservationIgnored public var onOpen: ((BrowserPage) -> Void)?
   /// A page closed (agent, user or thread removal): the app removes its pane.
   @ObservationIgnored public var onClose: ((BrowserPage) -> Void)?
+  /// An agent is about to act on an existing page: the app re-docks it if its pane was replaced.
+  @ObservationIgnored public var onUse: ((BrowserPage) -> Void)?
+  /// The app's own setting, which wins over what a request carries and reaches open pages at
+  /// once. Nil (acp-smoke) uses each request's value.
+  public var allowExternal: Bool? {
+    didSet {
+      guard let allowExternal, allowExternal != oldValue else { return }
+      for page in pages { page.applyPolicy(allowExternal: allowExternal) }
+    }
+  }
 
   static let takenOverMessage =
     "The user has taken over the Walrus browser. Your actions are paused until they hand it back (snapshots, screenshots and the console still work); ask them if you need it."
@@ -30,23 +40,25 @@ public final class BrowserManager: BrowserDriver {
       close(existing)
       return BrowserReply(text: "Closed the browser.")
     }
+    let allow = allowExternal ?? request.allowExternal
     let page: BrowserPage
     if let existing {
       page = existing
+      onUse?(page)
     } else {
       guard case .navigate(let raw) = request.command else {
         return .error("No browser is open for this session. Open a page with browser_navigate first.")
       }
       // Don't open a pane for an address the policy refuses.
-      do { _ = try BrowserURLPolicy.resolve(raw, allowExternal: request.allowExternal) } catch {
+      do { _ = try BrowserURLPolicy.resolve(raw, allowExternal: allow) } catch {
         return .error(error.localizedDescription)
       }
-      page = BrowserPage(thread: thread, allowExternal: request.allowExternal)
+      page = BrowserPage(thread: thread, allowExternal: allow)
       open(page)
     }
     page.thread = thread
-    page.allowExternal = request.allowExternal
-    return await page.run(request.command)
+    page.applyPolicy(allowExternal: allow)
+    return await page.run(request.command, deadline: request.deadline)
   }
 
   /// Track a new page and let the app dock it. Design snapshots open staged pages this way.

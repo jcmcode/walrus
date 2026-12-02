@@ -19,14 +19,17 @@ enum BrowserScripts {
     const clip = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
     const quote = (s) => '"' + clip(s, 120).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 
+    // Rendered visibility, ancestors included: an element under a display:none parent has no
+    // box even though its own style looks fine. A zero-size box still counts as rendered.
     W.hidden = (el) => {
-      if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
       const s = getComputedStyle(el);
-      if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return true;
       if (s.display === 'contents') return false;
-      const r = el.getBoundingClientRect();
-      return r.width === 0 && r.height === 0 && s.overflow !== 'visible' ? true : false;
+      if (s.visibility === 'hidden' || s.visibility === 'collapse') return true;
+      if (typeof el.checkVisibility === 'function') return !el.checkVisibility();
+      return el.getClientRects().length === 0;
     };
+    // The outline also leaves out what assistive tech skips (e.g. the page behind a modal).
+    const outlineHidden = (el) => el.hidden || el.getAttribute('aria-hidden') === 'true' || W.hidden(el);
 
     W.role = (el) => {
       const explicit = el.getAttribute('role');
@@ -79,7 +82,10 @@ enum BrowserScripts {
     const labelledBy = (el) => {
       const ids = el.getAttribute('aria-labelledby');
       if (!ids) return '';
-      return clean(ids.split(/\s+/).map(id => { const n = document.getElementById(id); return n ? n.textContent : ''; }).join(' '));
+      // Ids resolve in the element's own tree: a shadow root, else the document.
+      const root = el.getRootNode();
+      const scope = root && typeof root.getElementById === 'function' ? root : document;
+      return clean(ids.split(/\s+/).map(id => { const n = scope.getElementById(id); return n ? n.textContent : ''; }).join(' '));
     };
 
     W.name = (el, role) => {
@@ -173,15 +179,17 @@ enum BrowserScripts {
         const assigned = node.assignedNodes({ flatten: true });
         return assigned.length ? assigned : Array.from(node.childNodes);
       }
-      if (node.tagName === 'IFRAME') {
-        try { const d = node.contentDocument; return d && d.body ? [d.body] : []; } catch (e) { return []; }
-      }
+      // Frames are listed but not entered: the helpers' coordinates, events and editing all work
+      // on the top document, so a ref inside a frame would promise actions that can't work.
+      if (node.tagName === 'IFRAME') return [];
       return Array.from(node.childNodes);
     };
 
-    W.snapshot = (maxChars) => {
+    // `start` comes from the page, which keeps counting across snapshots and documents, so
+    // no ref is ever reused: an old one fails instead of landing on a different element.
+    W.snapshot = (maxChars, start) => {
       W.refs = new Map();
-      W.next = 0;
+      W.next = start;
       const lines = [];
       let size = 0, truncated = 0;
       const emit = (depth, text) => {
@@ -198,7 +206,7 @@ enum BrowserScripts {
         for (const child of childrenOf(node)) {
           if (child.nodeType === Node.TEXT_NODE) { pending += ' ' + child.textContent; continue; }
           if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
-          if (W.hidden(child)) continue;
+          if (outlineHidden(child)) continue;
           const display = getComputedStyle(child).display;
           const inline = display.startsWith('inline') && !child.shadowRoot;
           const role = W.role(child);
@@ -264,13 +272,13 @@ enum BrowserScripts {
       }
       let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : '(the page has no visible content)');
       if (truncated) out += '\n… (snapshot truncated: ' + truncated + ' more lines. Use browser_evaluate or a selector to look further.)';
-      return out;
+      return { text: out, next: W.next };
     };
 
     W.find = (target) => {
       if (target.ref) {
         const el = W.refs.get(target.ref);
-        if (!el) throw new Error('Unknown ref ' + target.ref + '. Take a new browser_snapshot; refs change with each snapshot.');
+        if (!el) throw new Error('Unknown ref ' + target.ref + '. Refs only last until the next snapshot or page load; take a new browser_snapshot.');
         if (!el.isConnected) throw new Error('Ref ' + target.ref + ' is no longer on the page. Take a new browser_snapshot.');
         return el;
       }
@@ -292,9 +300,9 @@ enum BrowserScripts {
       return { x: r.left + r.width / 2, y: r.top + r.height / 2, r };
     };
 
-    W.rect = (target) => {
+    W.rect = (target, scroll) => {
       const el = W.find(target);
-      el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      if (scroll) el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       const r = el.getBoundingClientRect();
       return { x: r.left, y: r.top, width: r.width, height: r.height };
     };
@@ -464,11 +472,23 @@ enum BrowserScripts {
       return now && now !== document.body ? W.describe(now) : 'the page';
     };
 
+    // 'expression', 'statements' or 'invalid:<message>' for browser_evaluate, by compiling without running.
+    W.evaluationForm = (source) => {
+      const AsyncFunction = (async function () {}).constructor;
+      try { new AsyncFunction('return (\n' + source + '\n);'); return 'expression'; } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e;
+      }
+      try { new AsyncFunction(source); return 'statements'; } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e;
+        return 'invalid:' + e.message;  // reported as is, never run in the page
+      }
+    };
     W.visibleText = () => clean(document.body ? document.body.innerText : '');
     W.matches = (selector) => {
-      let el;
-      try { el = document.querySelector(selector); } catch (e) { throw new Error('Invalid CSS selector: ' + selector); }
-      return !!el && !W.hidden(el);
+      let all;
+      try { all = document.querySelectorAll(selector); } catch (e) { throw new Error('Invalid CSS selector: ' + selector); }
+      for (const el of all) if (!W.hidden(el)) return true;
+      return false;
     };
     }
     """#
@@ -486,15 +506,16 @@ enum BrowserScripts {
         if (typeof a === 'string') return a;
         if (a && typeof a === 'object') {
           if (a instanceof Node) return '<' + (a.nodeName || 'node').toLowerCase() + '>';
-          try { return JSON.stringify(a); } catch (e) { return String(a); }
+          try { return JSON.stringify(a); } catch (e) { try { return String(a); } catch (e2) { return '[object]'; } }
         }
-        return String(a);
+        try { return String(a); } catch (e) { return '[value]'; }
       };
       const post = (level, text) => { try { handler.postMessage({ level, text: String(text).slice(0, 4000) }); } catch (e) {} };
       for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
         const original = console[level];
         console[level] = function (...args) {
-          post(level, args.map(fmt).join(' '));
+          // Formatting must never break the page's own logging.
+          try { post(level, args.map(fmt).join(' ')); } catch (e) {}
           return original.apply(this, args);
         };
       }
@@ -507,42 +528,46 @@ enum BrowserScripts {
     })();
     """#
 
-  /// `browser_evaluate`'s body, run with `callAsyncJavaScript` in the page world. Accepts an
-  /// expression (which may `await`), a function (called), a function body with `return` or
-  /// `await` (an async function), or a statement list (indirect eval, for its completion
-  /// value). Only parsing decides which, so a script never runs twice. The result comes
-  /// back as readable JSON text.
-  static let evaluate = #"""
-    const AsyncFunction = (async function () {}).constructor;
-    let run;
-    try {
-      run = new AsyncFunction('return (' + source + '\n);');
+  /// `browser_evaluate`'s function body, run with `callAsyncJavaScript` in the page world. The
+  /// agent's script is part of the body rather than passed to eval or `new Function`, which a
+  /// page's CSP can forbid. As an expression it may `await` and may be a function (called); as
+  /// statements it must `return` its result. Runtime errors are returned as `__walrusError` so
+  /// that only a parse failure (nothing ran) makes the caller retry the other form.
+  static func evaluate(_ script: String, asStatements: Bool) -> String {
+    let run = asStatements
+      ? "__walrusValue = await (async () => {\n" + script + "\n})();"
+      : "__walrusValue = (\n" + script + "\n);"
+    return "let __walrusValue;\ntry {\n" + run + "\n" + evaluateTail
+  }
+
+  private static let evaluateTail = #"""
+    if (typeof __walrusValue === 'function') __walrusValue = __walrusValue();
+    __walrusValue = await __walrusValue;
     } catch (e) {
-      if (!(e instanceof SyntaxError)) throw e;
-      run = /\b(return|await)\b/.test(source) ? new AsyncFunction(source) : () => (0, eval)(source);
+      return { __walrusError: e && e.stack ? String(e) + '\n' + e.stack : String(e) };
     }
-    let value = await run();
-    if (typeof value === 'function') value = value();
-    value = await value;
-    if (value === undefined) return 'undefined';
-    if (typeof value === 'string') return JSON.stringify(value);
-    const seen = new WeakSet();
-    const describeNode = (n) => n.outerHTML ? (n.outerHTML.length > 2000 ? n.outerHTML.slice(0, 2000) + '…' : n.outerHTML) : String(n.nodeName);
-    if (value instanceof Node) return describeNode(value);
-    if (value instanceof Error) return value.stack || String(value);
-    try {
-      const out = JSON.stringify(value, (k, v) => {
-        if (v instanceof Node) return describeNode(v);
-        if (typeof v === 'bigint') return v.toString() + 'n';
-        if (typeof v === 'function') return '[function ' + (v.name || 'anonymous') + ']';
-        if (v instanceof Map) return Object.fromEntries(v);
-        if (v instanceof Set) return Array.from(v);
-        if (v && typeof v === 'object') { if (seen.has(v)) return '[circular]'; seen.add(v); }
-        return v;
-      }, 2);
-      return out === undefined ? String(value) : out;
-    } catch (e) {
-      return String(value);
-    }
+    const __walrusFormat = (value) => {
+      if (value === undefined) return 'undefined';
+      if (typeof value === 'string') return JSON.stringify(value);
+      const seen = new WeakSet();
+      const describeNode = (n) => n.outerHTML ? (n.outerHTML.length > 2000 ? n.outerHTML.slice(0, 2000) + '…' : n.outerHTML) : String(n.nodeName);
+      if (value instanceof Node) return describeNode(value);
+      if (value instanceof Error) return value.stack || String(value);
+      try {
+        const out = JSON.stringify(value, (k, v) => {
+          if (v instanceof Node) return describeNode(v);
+          if (typeof v === 'bigint') return v.toString() + 'n';
+          if (typeof v === 'function') return '[function ' + (v.name || 'anonymous') + ']';
+          if (v instanceof Map) return Object.fromEntries(v);
+          if (v instanceof Set) return Array.from(v);
+          if (v && typeof v === 'object') { if (seen.has(v)) return '[circular]'; seen.add(v); }
+          return v;
+        }, 2);
+        return out === undefined ? String(value) : out;
+      } catch (e) {
+        return String(value);
+      }
+    };
+    return __walrusFormat(__walrusValue);
     """#
 }
