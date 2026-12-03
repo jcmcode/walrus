@@ -850,10 +850,10 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     _ reply: @escaping @MainActor (Bool, String?) -> Void
   ) {
     guard let page else { return reply(false, nil) }
-    // Outside an agent call the dialog comes from the user's own input in the pane (taken over
-    // or not) or from the page itself: whoever is watching answers it, as in any browser. A
-    // hidden pane has nobody watching, so the default applies there too.
-    if !page.busy, let window = webView.window, window.isVisible {
+    // While the user has taken over, the dialog comes from their own input: they answer it, as
+    // in any browser. Otherwise (an agent call, or an idle page raising one on its own) the
+    // default applies: a sheet would block the whole Walrus window for a dialog nobody asked for.
+    if page.userInControl, !page.busy, let window = webView.window, window.isVisible {
       let call = "\(kind.rawValue)(\"\(BrowserEvents.clip(message, 200))\")"
       return askUser(page, window, kind, message: message, defaultText: defaultText) { accepted, text, byUser in
         page.log("dialog", "\(call) was \(accepted ? "accepted" : "dismissed") \(byUser ? "by the user" : "when the agent acted again")")
