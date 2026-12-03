@@ -304,11 +304,23 @@ public final class BrowserPage {
 
     case .click(let target, let double):
       let mark = consoleMark
-      let described = try await action(
-        "return window.__walrus.click(target, double);", ["target": Self.argument(target), "double": double])
+      try await movePointer(to: target, for: "click")
+      let described = try await action("return window.__walrus.click(double);", ["double": double])
       await settle()
       return BrowserReply(
         text: "\(double ? "Double-clicked" : "Clicked") \(described ?? target.label).\n" + summary()
+          + navigationNote() + consoleHint(since: mark))
+
+    case .hover(let target):
+      let mark = consoleMark
+      try await movePointer(to: target, for: "hover")
+      let result = try await highlightedAction("return window.__walrus.hover();", [:])
+      await settle()
+      // Without the native move, page handlers still ran but CSS :hover rules didn't apply.
+      let note = result?["native"] as? Bool == false
+        ? " (Hover events were simulated, so CSS :hover styles may not show.)" : ""
+      return BrowserReply(
+        text: "Hovered over \(result?["description"] as? String ?? target.label).\(note)\n" + summary()
           + navigationNote() + consoleHint(since: mark))
 
     case .type(let target, let text, let clear, let submit):
@@ -679,6 +691,11 @@ public final class BrowserPage {
 
   /// Keep feedback outside WebKit so it never enters the agent's snapshots or screenshots.
   private func action(_ script: String, _ args: [String: Any]) async throws -> String? {
+    try await highlightedAction(script, args)?["description"] as? String
+  }
+
+  /// `action`, returning the helper's whole result.
+  private func highlightedAction(_ script: String, _ args: [String: Any]) async throws -> [String: Any]? {
     let result = try await helper(script, args, mutating: true) as? [String: Any]
     highlightExpiry?.cancel()
     if let point = result?["point"] as? [String: Any], let x = Self.number(point["x"]), let y = Self.number(point["y"]) {
@@ -693,7 +710,44 @@ public final class BrowserPage {
         self?.actionHighlight = nil
       }
     }
-    return result?["description"] as? String
+    return result
+  }
+
+  /// Aim at the target in the page (scroll it into view, check nothing covers it), then move a
+  /// native pointer to its center, so the page gets trusted pointer events and CSS `:hover`
+  /// applies, as with a real mouse. The page synthesizes the events itself if the native move
+  /// didn't arrive, and asks for one more move if leaving the last element shifted the layout.
+  private func movePointer(to target: BrowserTarget, for action: String) async throws {
+    var point = try await helper(
+      "return window.__walrus.aim(target, action);", ["target": Self.argument(target), "action": action],
+      mutating: true) as? [String: Any]
+    for attempt in 0..<2 {
+      guard let x = Self.number(point?["x"]), let y = Self.number(point?["y"]) else {
+        throw BrowserArgumentError("Couldn't find where \(target.label) is on the page.")
+      }
+      sendPointerMove(to: CGPoint(x: x, y: y))
+      let landed = try await helper(
+        "return await window.__walrus.arrive(final);", ["final": attempt > 0], mutating: true) as? [String: Any]
+      guard let again = landed?["again"] as? [String: Any] else { return }
+      point = again
+    }
+  }
+
+  /// A mouse event straight to the web view, never posted to the window server: the user's own
+  /// cursor stays put. It is a left-drag rather than a plain move because WebKit gives plain
+  /// moves only a scrollbar hit test unless its window is active, which an agent's pane often
+  /// isn't and a headless page never is; a drag gets the full hover update. With no mousedown
+  /// before it, the page sees an ordinary move: WebKit reports the real buttons, none pressed.
+  private func sendPointerMove(to css: CGPoint) {
+    let scale = webView.pageZoom * webView.magnification
+    let inView = CGPoint(
+      x: css.x * scale, y: webView.isFlipped ? css.y * scale : webView.bounds.height - css.y * scale)
+    guard let event = NSEvent.mouseEvent(
+      with: .leftMouseDragged, location: webView.convert(inView, to: nil), modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: webView.window?.windowNumber ?? 0,
+      context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+    else { return }
+    webView.mouseDragged(with: event)
   }
 
   private static func normalized(_ s: String) -> String {

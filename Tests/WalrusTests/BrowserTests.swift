@@ -97,6 +97,16 @@ func browserProtocolTests(_ t: T) throws {
   rejects("browser_click", ["ref": "button"], "not a snapshot ref")
   rejects("browser_click", ["ref": "e1", "double_click": "yes"], "true or false")
 
+  // Hover takes a target like click, and nothing else.
+  t.eq(
+    try parse("browser_hover", ["ref": "e7", "element": "Account menu"]),
+    .hover(target: BrowserTarget(ref: "e7", element: "Account menu")))
+  t.eq(try parse("browser_hover", ["selector": ".menu > button"]), .hover(target: BrowserTarget(selector: ".menu > button")))
+  rejects("browser_hover", [:], "ref")
+  rejects("browser_hover", ["element": "Menu"], "ref")
+  rejects("browser_hover", ["ref": "e1", "selector": "#a"], "not both")
+  rejects("browser_hover", ["ref": "menu"], "not a snapshot ref")
+
   // Typing replaces by default; an empty string clears; a missing text is an error.
   t.eq(
     try parse("browser_type", ["ref": "e3", "text": "Ada"]),
@@ -144,6 +154,16 @@ func browserProtocolTests(_ t: T) throws {
   t.expect(BrowserTools.isRetrySafe("browser_console", arguments: [:]))
   t.expect(!BrowserTools.isRetrySafe("browser_console", arguments: ["clear": true]))
   t.expect(!BrowserTools.isRetrySafe("browser_click", arguments: ["ref": "e1"]))
+  // A hover runs page handlers (menus open), so it is neither observing nor resent.
+  t.expect(!BrowserCommand.hover(target: BrowserTarget(ref: "e1")).isObserving)
+  t.expect(!BrowserCommand.hover(target: BrowserTarget(ref: "e1")).opensBrowser)
+  t.expect(!BrowserTools.isRetrySafe("browser_hover", arguments: ["ref": "e1"]))
+  t.expect(BrowserTools.isBrowserTool("browser_hover"))
+  t.eq(BrowserCommand.hover(target: BrowserTarget(selector: "nav li")).activity, "Hovering over nav li")
+  // Every listed tool has a definition, and hover's schema takes the usual target properties.
+  t.eq(Set(BrowserTools.definitions.compactMap { $0["name"]?.string }), Set(BrowserTools.names))
+  let hoverSchema = BrowserTools.definitions.first { $0["name"]?.string == "browser_hover" }?["inputSchema"]
+  t.eq(Set(hoverSchema?["properties"]?.object?.keys.map { $0 } ?? []), ["ref", "selector", "element"])
   t.expect(BrowserCommand.waitFor(BrowserWait(seconds: 50)).replyTimeout >= 70)
   t.expect(BrowserCommand.waitFor(BrowserWait(text: "a", timeout: 60)).replyTimeout > 60)
   t.eq(BrowserCommand.click(target: BrowserTarget(ref: "e1", element: "Save"), double: false).activity, "Clicking Save")

@@ -77,6 +77,7 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
   case snapshot
   case screenshot(target: BrowserTarget?)
   case click(target: BrowserTarget, double: Bool)
+  case hover(target: BrowserTarget)
   /// `target == nil` types into the focused element.
   case type(target: BrowserTarget?, text: String, clear: Bool, submit: Bool)
   case pressKey(String)
@@ -121,6 +122,7 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
     case .snapshot: return "Reading the page"
     case .screenshot: return "Taking a screenshot"
     case .click(let target, let double): return "\(double ? "Double-clicking" : "Clicking") \(target.label)"
+    case .hover(let target): return "Hovering over \(target.label)"
     case .type(let target, _, _, _): return "Typing into \(target?.label ?? "the focused element")"
     case .pressKey(let key): return "Pressing \(key)"
     case .waitFor(let w):
@@ -194,6 +196,8 @@ extension BrowserCommand {
       self = .screenshot(target: try target(required: false))
     case BrowserTools.click:
       self = .click(target: try target(required: true)!, double: try flag("double_click", default: false))
+    case BrowserTools.hover:
+      self = .hover(target: try target(required: true)!)
     case BrowserTools.type:
       // Typing an empty string is how an agent clears a field, so only a missing value is an error.
       guard let text = args["text"]?.string else { throw BrowserArgumentError("Pass the 'text' to type.") }
@@ -440,6 +444,7 @@ public enum BrowserTools {
   public static let snapshot = "browser_snapshot"
   public static let screenshot = "browser_screenshot"
   public static let click = "browser_click"
+  public static let hover = "browser_hover"
   public static let type = "browser_type"
   public static let pressKey = "browser_press_key"
   public static let waitFor = "browser_wait_for"
@@ -447,7 +452,7 @@ public enum BrowserTools {
   public static let console = "browser_console"
   public static let close = "browser_close"
 
-  public static let names = [navigate, snapshot, screenshot, click, type, pressKey, waitFor, evaluate, console, close]
+  public static let names = [navigate, snapshot, screenshot, click, hover, type, pressKey, waitFor, evaluate, console, close]
 
   public static func isBrowserTool(_ name: String) -> Bool { names.contains(name) }
 
@@ -507,10 +512,14 @@ public enum BrowserTools {
         properties: targetProperties),
       tool(
         click,
-        "Click an element: scrolls it into view and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate).",
+        "Click an element: scrolls it into view, moves the pointer onto it (as browser_hover does) and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate).",
         properties: targetProperties.merging([
           "double_click": ["type": "boolean", "description": "Double-click instead (default false)."]
         ]) { a, _ in a }),
+      tool(
+        hover,
+        "Move the pointer over an element without clicking, to reveal hover-only UI such as menus, tooltips and row actions: scrolls it into view and moves a pointer to its center, firing pointer and mouse over/enter/move events (and out/leave on what it leaves) and applying CSS :hover styles. The hover lasts until another hover or click moves the pointer, or the user's own mouse crosses the page; the user's real cursor isn't moved. Fails if another element covers it. Take a browser_snapshot afterwards to see what appeared.",
+        properties: targetProperties),
       tool(
         type,
         "Type text into an input, textarea, contenteditable element or select (picks the option whose label or value matches). Without ref/selector, types into the focused element. Replaces the current value unless clear=false.",

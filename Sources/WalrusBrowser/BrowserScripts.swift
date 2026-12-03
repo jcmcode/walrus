@@ -321,30 +321,147 @@ enum BrowserScripts {
       return viewportRect(el);
     };
 
-    W.click = (target, double) => {
-      const el = W.find(target);
-      if (W.hidden(el)) throw new Error(W.describe(el) + ' is not visible.');
-      if (el.matches(':disabled')) throw new Error(W.describe(el) + ' is disabled.');
-      const { x, y, r } = center(el);
-      if (r.width === 0 && r.height === 0) throw new Error(W.describe(el) + ' has no size, so it can\'t be clicked.');
-      // Deliver to whatever a real pointer would hit, unless something unrelated covers the element.
+    // What a real pointer would hit at (x, y), looking into open shadow roots.
+    const hitAt = (x, y) => {
       let hit = document.elementFromPoint(x, y);
       while (hit && hit.shadowRoot) {
         const inner = hit.shadowRoot.elementFromPoint(x, y);
         if (!inner || inner === hit) break;
         hit = inner;
       }
-      if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-        const host = hit.getRootNode() && hit.getRootNode().host;
-        if (!(host && (host === el || el.contains(host)))) {
-          throw new Error(W.describe(el) + ' is covered by ' + W.describe(hit) + ' at its center. Close or scroll past it first.');
-        }
+      return hit;
+    };
+    // Whether a pointer at `hit` is on `el` itself: on it, a descendant, or its shadow tree.
+    const inside = (el, hit) => {
+      if (!hit) return false;
+      if (hit === el || el.contains(hit)) return true;
+      const host = hit.getRootNode() && hit.getRootNode().host;
+      return !!(host && (host === el || el.contains(host)));
+    };
+    // Or on an ancestor, which is what a pointer reaches through an element with pointer-events: none.
+    const onElement = (el, hit) => !hit || inside(el, hit) || hit.contains(el);
+
+    // Where the pointer is, so moving it fires out/leave on what it leaves, like a real one.
+    // Real moves count too: the native move the app sends after `aim`, or the user's own mouse.
+    W.pointer = { over: null, x: -1, y: -1, moves: 0 };
+    window.addEventListener('mousemove', (e) => {
+      if (!e.isTrusted) return;
+      const path = e.composedPath();
+      W.pointer.over = path.length && path[0].nodeType === Node.ELEMENT_NODE ? path[0] : e.target;
+      W.pointer.x = e.clientX; W.pointer.y = e.clientY;
+      W.pointer.moves++;
+    }, true);
+
+    // First step of a pointer action: find the element, scroll it to the middle of the viewport
+    // and check that a pointer at its center would reach it. It is described here, before any
+    // handler runs, so a button that relabels itself when clicked is reported as what was clicked.
+    // The app then sends a native mouse move to the returned point, `arrive` checks where it
+    // landed, and `click` or `hover` finishes.
+    W.aim = (target, action) => {
+      W.aimed = null;
+      const el = W.find(target);
+      const description = W.describe(el);
+      if (W.hidden(el)) throw new Error(description + ' is not visible.');
+      if (action === 'click' && el.matches(':disabled')) throw new Error(description + ' is disabled.');
+      const { x, y, r } = center(el);
+      if (r.width === 0 && r.height === 0) {
+        throw new Error(description + ' has no size, so it can\'t be ' + (action === 'click' ? 'clicked' : 'hovered') + '.');
       }
-      const at = hit || el;
+      // Deliver to whatever a real pointer would hit, unless something unrelated covers the element.
+      const hit = hitAt(x, y);
+      if (!onElement(el, hit)) {
+        throw new Error(description + ' is covered by ' + W.describe(hit) + ' at its center. Close or scroll past it first.');
+      }
+      W.aimed = { el, x, y, description, moves: W.pointer.moves, direct: inside(el, hit) };
+      return { x, y };
+    };
+
+    // The flat tree: a shadow root's parent is its host.
+    const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+    const ancestry = (n) => { const out = []; for (; n; n = parentOf(n)) out.push(n); return out; };  // innermost first
+
+    // Synthetic boundary events for a pointer moving onto `to`, in the order WebKit fires real
+    // ones: out on what it leaves, leave on each element left (innermost first), over on `to`,
+    // enter on each element entered (outermost first), then the moves; pointer before mouse at
+    // every step. Enter and leave don't bubble, so every element entered or left gets its own;
+    // menus built on mouseenter never open from over/move alone.
+    const moveTo = (to, x, y) => {
+      const from = W.pointer.over && W.pointer.over.isConnected ? W.pointer.over : null;
+      const base = { view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 0 };
+      const ptr = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+      const send = (node, type, bubbles, relatedTarget) => {
+        const init = Object.assign({ bubbles, cancelable: bubbles, composed: bubbles, relatedTarget }, base,
+          type.startsWith('pointer') ? ptr : {});
+        node.dispatchEvent(type.startsWith('pointer') ? new PointerEvent(type, init) : new MouseEvent(type, init));
+      };
+      if (from !== to) {
+        const left = from ? ancestry(from) : [], entered = ancestry(to);
+        const leftSet = new Set(left), enteredSet = new Set(entered);
+        const leaving = left.filter(n => !enteredSet.has(n));
+        const entering = entered.filter(n => !leftSet.has(n)).reverse();
+        const both = (node, type, bubbles, related) => {
+          send(node, 'pointer' + type, bubbles, related);
+          send(node, 'mouse' + type, bubbles, related);
+        };
+        if (from) {
+          both(from, 'out', true, to);
+          for (const n of leaving) both(n, 'leave', false, to);
+        }
+        both(to, 'over', true, from);
+        for (const n of entering) both(n, 'enter', false, from);
+      }
+      send(to, 'pointermove', true, null);
+      send(to, 'mousemove', true, null);
+      W.pointer.over = to; W.pointer.x = x; W.pointer.y = y;
+    };
+
+    // Second step, after the app's native move: make sure the pointer is over the aimed element.
+    // The native move has normally fired real events already (and applied CSS :hover); without
+    // it they are synthesized. Leaving the previous element can change the layout (its hover menu
+    // closes and the page below moves up), so a pointer that no longer lands on the element is
+    // aimed once more: the reply's `again` is where the app sends a second move.
+    W.arrive = async (final) => {
+      const a = W.aimed;
+      W.aimed = W.arrived = null;
+      if (!a) throw new Error('The page changed before the pointer reached the element. Try again.');
+      if (!a.el.isConnected) throw new Error(a.description + ' left the page before the pointer reached it.');
+      for (let i = 0; i < 10 && W.pointer.moves === a.moves; i++) await new Promise(r => setTimeout(r, 15));
+      const native = W.pointer.moves !== a.moves && Math.abs(W.pointer.x - a.x) <= 2 && Math.abs(W.pointer.y - a.y) <= 2;
+      const hit = hitAt(a.x, a.y);
+      const reached = a.direct ? inside(a.el, hit) : onElement(a.el, hit);
+      if (native && !final && !reached && !W.hidden(a.el)) {
+        const { x, y } = center(a.el);
+        const now = hitAt(x, y);
+        if (!onElement(a.el, now)) {
+          throw new Error(a.description + ' is covered by ' + W.describe(now) + ' once the pointer moves. Close or scroll past it first.');
+        }
+        W.aimed = Object.assign({}, a, { x, y, moves: W.pointer.moves, direct: inside(a.el, now) });
+        return { again: { x, y } };
+      }
+      // A hover handler may have changed what is under the pointer: follow it while it is still the element.
+      const at = hit && reached ? hit : a.el;
+      if (!native) moveTo(at, a.x, a.y);
+      W.arrived = Object.assign({}, a, { at, native });
+      return { native };
+    };
+
+    const arrived = () => {
+      const a = W.arrived;
+      W.arrived = null;
+      if (!a || !a.el.isConnected) throw new Error('The page changed before the pointer reached the element. Try again.');
+      return a;
+    };
+
+    W.hover = () => {
+      const { el, description, native } = arrived();
+      return { description, rect: viewportRect(el), native };
+    };
+
+    W.click = (double) => {
+      const { el, at, x, y, description } = arrived();
       const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0 };
       const pointer = Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, base);
       const fire = (type, init) => at.dispatchEvent(type.startsWith('pointer') ? new PointerEvent(type, init) : new MouseEvent(type, init));
-      fire('pointerover', pointer); fire('mouseover', base); fire('pointermove', pointer); fire('mousemove', base);
       const press = (detail) => {
         fire('pointerdown', Object.assign({ buttons: 1 }, pointer));
         const down = fire('mousedown', Object.assign({ buttons: 1, detail }, base));
@@ -358,7 +475,7 @@ enum BrowserScripts {
       };
       press(1);
       if (double) { press(2); fire('dblclick', Object.assign({ detail: 2 }, base)); }
-      return { description: W.describe(el), point: { x, y } };
+      return { description, point: { x, y } };
     };
 
     const setNative = (el, value) => {

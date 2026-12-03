@@ -58,7 +58,7 @@ Agents can spawn other agents as subagents. The flow is: `walrus-mcp`, launched 
 
 ### Built-in browser
 
-Every agent session, subagents included, gets `browser_*` tools on the same `walrus` MCP server: navigate, snapshot (an accessibility-style outline with `[ref=eN]` handles), screenshot, click, type, press_key, wait_for, evaluate, console and close. It is a native WKWebView rather than Playwright: there is nothing to install, it docks as a pane beside the agent's thread, and the tools reach every agent through the existing bridge and auth. The rationale is at the top of `WalrusCore/Browser/BrowserProtocol.swift`.
+Every agent session, subagents included, gets `browser_*` tools on the same `walrus` MCP server: navigate, snapshot (an accessibility-style outline with `[ref=eN]` handles), screenshot, click, hover, type, press_key, wait_for, evaluate, console and close. It is a native WKWebView rather than Playwright: there is nothing to install, it docks as a pane beside the agent's thread, and the tools reach every agent through the existing bridge and auth. The rationale is at the top of `WalrusCore/Browser/BrowserProtocol.swift`.
 
 - `WalrusCore/Browser/` holds argument parsing, `BrowserURLPolicy` and the reply format, all tested. `SubagentCoordinator` authenticates the caller like any bridge tool, refuses Ramble planners, and hands a `BrowserRequest` to its `browser` driver. The server is injected when either subagents or the browser apply to a thread (`config.bridgeEnabled`), and `bridge/meta` tells `walrus-mcp` which tool families to list.
 - `WalrusBrowser` has one `BrowserPage` per thread, with a non-persistent data store and helper JS in an isolated content world. `BrowserManager` is the driver.
@@ -66,6 +66,7 @@ Every agent session, subagents included, gets `browser_*` tools on the same `wal
 - In bundled builds the bridge lives in the session host, but the pages must be in the GUI. `BrowserRelay` queues requests that the GUI long-polls (`host/browserNext`) and answers (`host/browserReply`).
 - By default the browser opens only local addresses (`*.localhost` only on macOS 26+, where it always resolves to loopback). Every navigation, frames included, is checked, not just the URLs agents pass; a local app's own fetches and subresources aren't restricted. `browserAllowExternal` lifts the rule, and turning it off moves open pages away from other sites. The bundle's ATS keys (`NSAllowsArbitraryLoadsInWebContent`) let web content load plain http, so this policy is what restricts it. The user can take over a pane, which refuses the agent's actions until they hand it back. Panes aren't persisted.
 - Browser-only tokens exist now (subagents off, "Can invoke" off, or the nesting limit), so the coordinator refuses subagent tools at dispatch, not only in `tools/list`.
+- Click and hover move a pointer first: the page aims (`W.aim`), then `BrowserPage` sends a native left-drag `NSEvent` straight to the web view (WebKit only fully hit-tests plain mouse moves in an active window; the page still sees no buttons pressed). That gives trusted over/enter/out/leave events and CSS `:hover`, without moving the user's cursor. If it doesn't arrive, the page synthesizes the boundary events in WebKit's order.
 - `acp-smoke <agent> "<prompt>" --browser` runs a headless page in-process and prints each call.
 
 ### Rambles

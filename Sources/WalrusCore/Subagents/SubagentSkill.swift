@@ -81,6 +81,7 @@ public enum SubagentSkill {
     - `browser_navigate` — Open a URL (`url`, e.g. `http://localhost:5173`), or `action: back | forward | reload`.
     - `browser_snapshot` — Read the page as an outline of roles, names, values and states, with a `[ref=eN]` on each element you can act on. Prefer it to screenshots for finding elements and checking text; take a new one after the page changes.
     - `browser_click` / `browser_type` / `browser_press_key` — Act on an element by `ref` (or CSS `selector`). `browser_type` replaces the value (`clear: false` appends) and can `submit`.
+    - `browser_hover` — Move the pointer over an element (`ref` or `selector`) to reveal hover-only menus, tooltips and row actions; CSS `:hover` applies. Snapshot afterwards to see what appeared.
     - `browser_wait_for` — Wait for `text`, `text_gone`, a visible `selector`, or `seconds`.
     - `browser_screenshot` — PNG of the viewport or one element, for layout and visual checks.
     - `browser_evaluate` — Run JavaScript in the page and get the result back as JSON text (an expression, a function, or statements that `return`).
@@ -108,7 +109,8 @@ public enum SubagentSkill {
     You also have a built-in Walrus browser (`browser_*` tools): a private WebKit page the user \
     can watch in a Walrus pane. Use it to test web UIs you build: open the local dev server with \
     `browser_navigate`, read the page with `browser_snapshot` (prefer it to screenshots), act on \
-    elements by their `ref` with `browser_click` / `browser_type` / `browser_press_key`, use \
+    elements by their `ref` with `browser_click` / `browser_type` / `browser_press_key` (and \
+    `browser_hover` for hover-only menus and tooltips), use \
     `browser_wait_for` after actions that load, check `browser_console` for errors, take a \
     `browser_screenshot` for visual checks, and `browser_close` when done. Only local addresses \
     open unless the user allowed other sites.
