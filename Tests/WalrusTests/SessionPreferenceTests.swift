@@ -93,6 +93,39 @@ func sessionPreferenceTests(_ t: T) throws {
       return failed
     }
 
+    // A connected agent with no modes (Grok) takes a live generic "auto" as a no-op and
+    // publishes no mode, but still refuses full-access.
+    do {
+      let (s, _) = rig.session(flags: ["--no-modes"], mode: "auto", subagent: true)
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      s.send("hello")
+      t.expect(rig.wait { ends == 1 }, "mode-less turn")
+      t.eq(s.currentMode, nil)
+      t.eq(apply(s, mode: "auto"), nil)
+      t.eq(s.currentMode, nil)
+      t.eq(s.thread.mode, nil)
+      t.expect(apply(s, mode: "full-access") != nil, "full-access refused")
+      s.shutdown()
+    }
+    // After a refused full-access holds the queue, a generic "auto" releases it; a request
+    // that fails validation elsewhere leaves the saved mode alone.
+    do {
+      let (s, _) = rig.session(flags: ["--no-modes"], mode: "full-access", subagent: true)
+      s.send("hello")
+      t.expect(rig.wait { s.lastError != nil }, "full-access refused at connect")
+      t.expect(apply(s, model: "nope", mode: "auto") != nil, "bad model refused")
+      t.eq(s.thread.mode, "full-access")
+      var ends = 0
+      s.onTurnEnd = { _, _ in ends += 1 }
+      t.eq(apply(s, mode: "auto"), nil)
+      t.expect(!s.modeRestoreFailed)
+      s.send("hello")
+      t.expect(rig.wait { ends == 1 }, "follow-up runs after auto")
+      t.eq(s.thread.mode, nil)
+      s.shutdown()
+    }
+
     // A mode change abandoned by a disconnect must not wedge later prompts
     // (its stale completion used to drive the pending-mode count negative).
     do {

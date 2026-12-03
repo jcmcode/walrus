@@ -350,6 +350,25 @@ func gitActionsTests(_ t: T) throws {
   t.eq(CommitMessageAI.commands(agent: "claude").first?.prefix(4).joined(separator: " "), "claude -p --model haiku")
   t.eq(CommitMessageAI.commands(agent: "claude").count, 2)
   t.eq(CommitMessageAI.commands(agent: "codex").first?.prefix(2).joined(separator: " "), "codex exec")
+  // Every command has to see the diff: on stdin beside an argv prompt, or with the prompt.
+  for agent in ["claude", "codex", "agy", "grok", "cursor", "custom"] {
+    for cmd in CommitMessageAI.commands(agent: agent) {
+      let (args, input) = CommitMessageAI.invocation(cmd, diff: "+MARKER")
+      t.expect((args + [input]).contains { $0.contains("+MARKER") }, "\(agent) drops the diff")
+      t.expect((args + [input]).contains { $0.contains(CommitMessageAI.prompt) }, "\(agent) drops the prompt")
+    }
+  }
+  t.eq(CommitMessageAI.invocation(CommitMessageAI.commands(agent: "cursor")[0], diff: "D").input,
+    CommitMessageAI.prompt + "\n\nD")
+  t.eq(CommitMessageAI.invocation(CommitMessageAI.commands(agent: "grok")[0], diff: "D").input, "")
+  // The inline cap is in bytes: multi-byte text can't blow past ARG_MAX.
+  let wide = String(repeating: "€", count: 150_000)  // 450 KB of UTF-8
+  let inline = CommitMessageAI.invocation(CommitMessageAI.commands(agent: "grok")[0], diff: wide).args
+  t.expect(inline.joined().utf8.count < 250_000)
+  t.expect(!inline.joined().contains("\u{FFFD}"), "no split character")
+  t.eq(CommitMessageAI.utf8Prefix("a€b", bytes: 3), "a")  // € is 3 bytes: not split
+  t.eq(CommitMessageAI.utf8Prefix("a€b", bytes: 4), "a€")
+  t.eq(CommitMessageAI.utf8Prefix("ab", bytes: 9), "ab")
   t.eq(CommitMessageAI.commands(agent: "agy").first?.prefix(2).joined(separator: " "), "agy -p")
   t.eq(CommitMessageAI.clean("```\nfeat: x\n\nbody\n```\n"), "feat: x\n\nbody")
   // stdin plumbing through a stand-in "agent"

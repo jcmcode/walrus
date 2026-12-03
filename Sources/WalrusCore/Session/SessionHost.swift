@@ -24,6 +24,7 @@ struct SessionHostBootstrap: Codable {
   let stateURL: URL
   let threadsDir: URL
   let bridgePath: String?
+  let hostBuild: String?
 }
 
 @MainActor
@@ -32,6 +33,9 @@ final class SessionHost: SubagentHost {
   let store: Store
   let coordinator: SubagentCoordinator
   let control: SubagentBridgeServer
+  private let hostBuild: String?
+  /// Browser calls wait here for the GUI, which hosts the pages (see `BrowserRelay`).
+  let browser = BrowserRelay()
   var threads: [UUID: ThreadInfo]
   var projects: [UUID: Project]
   private var sessions: [UUID: ThreadSession] = [:]
@@ -56,6 +60,7 @@ final class SessionHost: SubagentHost {
 
   init(_ boot: SessionHostBootstrap, owner: pid_t) throws {
     self.owner = owner
+    hostBuild = boot.hostBuild
     store = Store(stateURL: boot.stateURL, threadsDir: boot.threadsDir)
     let index = store.load()
     threads = Dictionary(index.threads.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -75,6 +80,7 @@ final class SessionHost: SubagentHost {
       return try await self.handle(method, params)
     }
     coordinator.host = self
+    coordinator.browser = browser
     try control.start()
     watchOwner(owner)
   }
@@ -185,7 +191,7 @@ final class SessionHost: SubagentHost {
     dirty.removeAll()
     sequence += 1
     let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
-      installRequested: installRequested && !restoring ? true : nil)
+      installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil)
     installRequested = false
     pending = batch
     notices.removeAll()
@@ -202,6 +208,7 @@ final class SessionHost: SubagentHost {
   }
 
   private func handle(_ method: String, _ p: JSON) async throws -> JSON {
+    guard !finished else { throw SubagentBridgeServer.BridgeError.closed }
     let ack = p["after"]?.int ?? 0
     switch method {
     case "host/attach":
@@ -241,7 +248,7 @@ final class SessionHost: SubagentHost {
       projects = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
       for spec in config.agents where previous.agent(spec.id) != spec { coordinator.forgetOptions(agent: spec.id) }
       for s in sessions.values { configure(s) }
-      if config.subagentsEnabled {
+      if config.bridgeEnabled {
         try coordinator.bridge.start()
         coordinator.registerExistingThreads(Array(threads.values))
       } else { coordinator.bridge.stop() }
@@ -291,17 +298,28 @@ final class SessionHost: SubagentHost {
       threads[t.id] = sessions[t.id]?.thread ?? t
       return .string(coordinator.tuiLaunchCommand(baseCommand: p["command"]?.string ?? "",
         spec: resolvedSpec(t.agent), thread: t))
+    case "host/browserNext":
+      // The GUI long-polls for browser calls; nil tells it to poll again.
+      let wait = min(max(p["wait"]?.double ?? 25, 1), 60)
+      return try await browser.next(wait: wait).map { try .packet($0) } ?? .null
+    case "host/browserReply":
+      browser.reply(try p["id"].required(UUID.self), try p["reply"].required(BrowserReply.self))
+      return .null
     case "host/offers":
-      return try .packet(config.agents.filter(\.enabled).map { coordinator.offer(for: $0) })
+      return try .packet(config.availableAgents().map { coordinator.offer(for: $0) })
+    case "host/retireIfIdle":
+      guard canRetire(after: ack) else { return false }
+      shutdown()
+      return true
     case "host/handoff":
-      // Let the newly installed helper take over at an idle update. Preserve opaque
-      // sessions whose adapter cannot reload history and any unfinished bridge call.
-      if dirty.isEmpty, notices.isEmpty, pending?.sequence == ack || pending == nil,
-        !coordinator.hasActiveCalls, sessions.values.allSatisfy(\.canRestartForUpdate) {
+      if canRetire(after: ack) {
         shutdown()
         return false
       }
       handingOff = true
+      // The old window is exiting: fail its browser calls now rather than at their timeouts,
+      // and stop handing new ones to a poll nobody will answer. The relaunched window re-polls.
+      browser.detach("Walrus is restarting for an update. Try again in a moment.")
       ownerWatch?.cancel()
       wakeClient()
       store.flush()
@@ -311,6 +329,13 @@ final class SessionHost: SubagentHost {
       return try .packet(sessions.values.map(\.thread))
     default: throw RPCError(code: RPCError.methodNotFound, message: "Unknown session host method")
     }
+  }
+
+  /// Only the host can tell whether an adapter can reload or a bridge caller is still waiting.
+  /// Check and shut down in one main-actor turn so no new work can start between them.
+  private func canRetire(after ack: Int) -> Bool {
+    dirty.isEmpty && notices.isEmpty && !installRequested && (pending == nil || pending?.sequence == ack)
+      && !coordinator.hasActiveCalls && sessions.values.allSatisfy(\.canRestartForUpdate)
   }
 
   private func wakeClient() {
@@ -335,6 +360,7 @@ final class SessionHost: SubagentHost {
     guard !finished else { return }
     ownerWatch?.cancel()
     wakeClient()
+    browser.detach()
     coordinator.bridge.stop()
     for s in sessions.values { s.terminateNow() }
     store.flush()

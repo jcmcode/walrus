@@ -49,6 +49,12 @@ public struct ProjectSpaces: Equatable, Sendable {
     return true
   }
 
+  /// Show a pane the app opened by itself (an agent's browser) in `project`'s own layout,
+  /// beside `target` when that pane is there. Neither the active project nor its focus moves.
+  public mutating func dock(_ pane: UUID, in project: UUID, beside target: UUID?, edge: PaneEdge = .trailing) {
+    layouts[project, default: WorkspaceLayout()].dock(pane, beside: target, edge: edge)
+  }
+
   /// Drop a thread from whichever layout shows it.
   public mutating func remove(thread: UUID) {
     for (pid, var layout) in layouts where layout.threadIDs.contains(thread) {

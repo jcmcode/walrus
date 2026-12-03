@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// Merges background `/usage` probes of the claude/agy CLIs (UsageProbe), file readers
+/// Merges background `/usage` probes of the claude/agy/cursor CLIs (UsageProbe), file readers
 /// (codex rollouts) and the on-disk cache — the newest complete snapshot wins — then
 /// overlays newer live gauges from running agents (UsageHub). Refreshes on an interval
 /// (all IO off the main thread) and whenever the hub changes.
@@ -17,9 +17,21 @@ public final class UsageMonitor {
   @ObservationIgnored private var probeSnaps: [String: UsageSnapshot] = [:]
   @ObservationIgnored private var probing: Set<String> = []
   @ObservationIgnored private var lastProbe: [String: Date] = [:]
-  /// Agents whose CLI `/usage` screen we probe. Empty disables probing.
-  @ObservationIgnored public var probeAgents: [String] =
-    ProcessInfo.processInfo.environment["WALRUS_NO_USAGE_PROBE"] == nil ? UsageProbe.agents : []
+  /// Agents whose CLI `/usage` screen we probe. Empty disables probing. Snapshot runs
+  /// never probe: they `exit` mid-render, which would orphan a probe's tmux session.
+  @ObservationIgnored public var probeAgents: [String] = {
+    let env = ProcessInfo.processInfo.environment
+    return env["WALRUS_NO_USAGE_PROBE"] == nil && env["WALRUS_SNAPSHOT"] == nil ? UsageProbe.agents : []
+  }()
+  /// Agents to probe and show (the app's enabled, installed agents); nil = all. Data
+  /// for others is still cached so turning an agent back on shows it right away.
+  @ObservationIgnored public var shownAgents: Set<String>? = nil {
+    didSet {
+      guard shownAgents != oldValue else { return }
+      recompute()
+      if loop != nil { maybeProbe() }
+    }
+  }
   /// Probes run at most this often per agent (or the refresh interval if longer).
   nonisolated static let minProbeInterval: TimeInterval = 300
   public var probeInterval: TimeInterval { max(interval, Self.minProbeInterval) }
@@ -128,7 +140,7 @@ public final class UsageMonitor {
   private func maybeProbe(force: Bool = false) {
     guard cacheLoaded || force else { return }
     let now = Date()
-    for agent in probeAgents {
+    for agent in probeAgents where shownAgents?.contains(agent) ?? true {
       if force {
         guard !probing.contains(agent) else { continue }
       } else {
@@ -179,13 +191,13 @@ public final class UsageMonitor {
         if let previous = entry.live[label], previous.at > event.at { continue }
         entry.live[label] = event
       }
-      if let shown = entry.snapshot(now: now) { out.append(shown) }
+      if shownAgents?.contains(a) ?? true, let shown = entry.snapshot(now: now) { out.append(shown) }
       if cacheLoaded, cached[a] != entry {
         writes.async { [entry, cacheDir] in UsageCache.save(entry, dir: cacheDir) }
         cached[a] = entry
       }
     }
-    let order = ["claude": 0, "codex": 1, "agy": 2]
+    let order = ["claude": 0, "codex": 1, "agy": 2, "cursor": 3]
     let sorted = out.sorted { (order[$0.agent] ?? 9, $0.agent) < (order[$1.agent] ?? 9, $1.agent) }
     if snapshots != sorted { snapshots = sorted }
   }

@@ -65,7 +65,8 @@ extension AppModel {
     StatusAgentCheck.warning(
       agent: settings.agent, agents: config.agents, fallback: statusAgentSpec(settings),
       knownModes: { id in
-        statusOffers?.first { $0.id == id }?.modes ?? subagentCoordinator.knownModes(agent: id)
+        statusOffers?.first { $0.id == id }.flatMap { $0.modes.isEmpty ? nil : $0.modes }
+          ?? subagentCoordinator.knownModes(agent: id)
       })
   }
 

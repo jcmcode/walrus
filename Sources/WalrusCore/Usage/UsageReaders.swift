@@ -228,7 +228,7 @@ public enum UsageCache {
 public enum UsageMerge {
   static func rank(_ label: String) -> Int {
     if label == "5h" { return 0 }
-    if label == "7d" { return 1 }
+    if label == "7d" || label == "month" { return 1 }
     if label.hasPrefix("5h ") { return 2 }
     if label.hasPrefix("7d") { return 3 }
     if label == "spend" { return 5 }
@@ -320,6 +320,46 @@ public enum UsageMerge {
     }?.element
   }
 
+  /// The window a compact chip shows. `preference` is a window token ("5h", "7d"); with
+  /// several scoped matches (agy: per model group) the most-used one wins. An unset,
+  /// "auto" or unavailable preference falls back to `headline`, so stale settings never
+  /// blank the chip.
+  public static func compactGauge(_ s: UsageSnapshot, preference: String?) -> UsageGauge? {
+    guard let pref = preference, !pref.isEmpty, pref != "auto" else { return headline(s) }
+    let matches = s.gauges.filter { split($0.label).window == pref }
+    guard !matches.isEmpty else { return headline(s) }
+    return headline(UsageSnapshot(agent: s.agent, gauges: matches, updated: s.updated))
+  }
+
+  /// Agents with several windows worth choosing between in Settings.
+  public static let compactWindowAgents = ["claude", "codex", "agy"]
+
+  /// Window tokens an agent offers for the compact chip, shortest first.
+  public static func compactChoices(_ s: UsageSnapshot) -> [String] {
+    var seen: [String] = []
+    for g in s.gauges {
+      let w = split(g.label).window
+      if w != "spend", !seen.contains(w) { seen.append(w) }
+    }
+    return seen
+  }
+
+  /// Picker options for an agent's compact chip: `auto` first, then only the windows it
+  /// reports. The saved value is kept even when unreported so the picker never shows a
+  /// blank selection (and a stale choice stays visible rather than silently vanishing).
+  public static func compactOptions(snapshot: UsageSnapshot?, saved: String?) -> [String] {
+    var out = ["auto"]
+    for w in snapshot.map(compactChoices) ?? [] where !out.contains(w) { out.append(w) }
+    if let saved, !saved.isEmpty, !out.contains(saved) { out.append(saved) }
+    return out
+  }
+
+  /// Title-cased window name for picker rows: "5-hour", "Weekly".
+  public static func windowTitle(_ window: String) -> String {
+    let n = windowName(window)
+    return n.prefix(1).uppercased() + n.dropFirst()
+  }
+
   /// "7d gemini" → ("7d", "gemini"); "5h" → ("5h", nil).
   public static func split(_ label: String) -> (window: String, scope: String?) {
     guard let sp = label.firstIndex(of: " ") else { return (label, nil) }
@@ -331,6 +371,7 @@ public enum UsageMerge {
     switch window {
     case "5h": return "5-hour"
     case "7d", "weekly": return "weekly"
+    case "month": return "monthly"
     case "spend": return "spend"
     default: return window
     }

@@ -76,10 +76,6 @@ public class ThreadSession {
   public var lastError: String?
 
   public var modes: [SessionChoice] = []
-  /// A subagent's picker omits modes that still belong in the agent-wide catalog.
-  var advertisedModes: [SessionChoice] {
-    thread.isSubagent ? Self.presentedModes(options.modes) : modes
-  }
   public var currentMode: String?
   public var models: [SessionChoice] = []
   public var currentModel: String?
@@ -236,9 +232,15 @@ public class ThreadSession {
 
   public var isBusy: Bool { status == .working || status == .starting || status == .needsInput }
 
+  /// Mirrors can see turns, queued prompts and running subagents. Only the host can
+  /// also check pending ACP requests and the live adapter's ability to load history.
+  package var hasWorkForUpdate: Bool {
+    isBusy || !queued.isEmpty || subagents.contains { $0.info.isRunning }
+  }
+
   var canRestartForUpdate: Bool {
-    !isBusy && queued.isEmpty && modeChanges == 0 && pendingOptions == 0 && !turnActive
-      && (!isConnected || agent?.supportsLoad == true) && !subagents.contains { $0.info.isRunning }
+    modeChanges == 0 && pendingOptions == 0 && !turnActive
+      && (!isConnected || agent?.supportsLoad == true) && !hasWorkForUpdate
   }
 
   /// The picker can change optimistically while the agent still enforces its last confirmed mode.
@@ -485,7 +487,11 @@ public class ThreadSession {
       }
     }
     var modeID: String?
-    if let mode {
+    // Applied after validation, so a refused request elsewhere changes nothing.
+    var defaultAuto = false
+    if let mode, Self.isDefaultAutoRequest(mode, modes: options.modes) {
+      defaultAuto = true
+    } else if let mode {
       if let hit = Self.matchMode(mode, in: modes) {
         modeID = hit
       } else {
@@ -565,6 +571,18 @@ public class ThreadSession {
       }
     } else if let modeID, thread.mode != modeID {
       updateThread { $0.mode = modeID }
+    }
+    if defaultAuto {
+      // Already on the agent's only behaviour: forget the older explicit pick and, like a
+      // successful applyMode, release prompts held by an earlier failed mode.
+      if thread.mode != nil { updateThread { $0.mode = nil } }
+      currentMode = options.currentMode
+      if modeRestoreFailed {
+        modeRestoreFailed = false
+        lastError = nil
+        if status == .error { setStatus(.idle) }
+        pump()
+      }
     }
   }
 
@@ -778,7 +796,7 @@ public class ThreadSession {
       }
       options = SessionOptions(
         modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
-      publishOptions(force: true)
+      publishOptions(onConnect: true)
       isConnected = true
       let statusRequest = thread.isStatusAgent == true ? thread : nil
       await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
@@ -927,6 +945,12 @@ public class ThreadSession {
       Self.matchChoice(m, in: options.modes) != nil
     {
       updateThread { $0.mode = nil }
+    }
+    // An agent with no modes at all (Grok) already runs as its own default, which is what a
+    // generic "auto" asks for; only a specific or full-access request has nothing to map to.
+    if let m = thread.mode, Self.isDefaultAutoRequest(m, modes: options.modes) {
+      updateThread { $0.mode = nil }
+      currentMode = options.currentMode
     }
     let preferredID = preferAutoMode ? Self.preferredAutoModeID(in: modes) : nil
     if thread.mode == nil, let autoID = preferredID, autoID != options.currentMode {
@@ -1252,10 +1276,13 @@ public class ThreadSession {
     guard o?.array != nil else { return }
     let previousModes = options.modes
     options.apply(configOptions: o)
-    publishOptions(force: options.modes != previousModes)
+    publishOptions(onConnect: options.modes != previousModes)
   }
 
-  private func publishOptions(force: Bool = false) {
+  /// Every mode the agent advertises, before any subagent narrowing.
+  public var advertisedModes: [SessionChoice] { Self.presentedModes(options.modes) }
+
+  private func publishOptions(onConnect: Bool = false) {
     var changed = false
     let all = Self.presentedModes(options.modes)
     let offered = preferReadOnlyMode ? all : Self.offeredModes(all, subagent: thread.isSubagent)
@@ -1264,8 +1291,9 @@ public class ThreadSession {
     if models != options.models { models = options.models; changed = true }
     if let m = options.currentModel, currentModel != m { currentModel = m }
     if settings != options.settings { settings = options.settings; changed = true }
-    // A fresh connection or a mode hidden from this picker can supersede the catalog.
-    if changed || force { onOptionsChange?(self) }
+    // A fresh connection, or a mode hidden from this picker, can supersede the catalog even if this
+    // session's own choices stayed the same (including an agent that now offers no choices).
+    if changed || onConnect { onOptionsChange?(self) }
   }
 
   private func fail(_ error: Error, fatal: Bool) {
@@ -1379,6 +1407,12 @@ public class ThreadSession {
     if autoModeAliases.contains(want) { return preferredAutoModeID(in: modes) }
     if fullAccessModeAliases.contains(want) { return fullAccessModeID(in: modes) }
     return nil
+  }
+
+  /// A generic "auto" for an agent that advertises no modes at all (Grok): it already runs as
+  /// its own default, so there is nothing to switch. Full-access still has nothing to map to.
+  nonisolated static func isDefaultAutoRequest(_ requested: String, modes: [SessionChoice]) -> Bool {
+    modes.isEmpty && autoModeAliases.contains(requested.lowercased().filter { $0.isLetter || $0.isNumber })
   }
 
   nonisolated static let autoModeAliases: Set<String> = ["auto", "automode", "autoreview", "approveforme"]
@@ -1520,9 +1554,26 @@ public class ThreadSession {
       params["toolCall"]?["title"]?.string,
       params["toolCall"]?["_meta"]?["claudeCode"]?["toolName"]?.string,
     ].compactMap { $0?.lowercased() }
+    // Cursor's shape is matched only on MCP-like calls (kind "other" or none), never a
+    // shell / edit / fetch request that happens to carry a similar title.
+    let kind = (tool?.kind ?? params["toolCall"]?["kind"]?.string)?.lowercased()
+    let mcpKind = kind == nil || kind == "other"
     return candidates.contains { s in
       s.contains("mcp__walrus__") || s.contains("mcp_walrus_") || s.contains("mcp.walrus.")
-        || s.hasPrefix("walrus:")
+        || s.hasPrefix("walrus:") || (mcpKind && isCursorWalrusTool(s))
     }
   }
+
+  /// Cursor titles MCP calls `<server>-<tool>: <tool>`. Only Walrus's own tool names count,
+  /// so a shell command that merely starts with `walrus-` (`walrus-tests`) isn't approved.
+  nonisolated static func isCursorWalrusTool(_ title: String) -> Bool {
+    guard title.hasPrefix("walrus-") else { return false }
+    let parts = title.dropFirst("walrus-".count).components(separatedBy: ": ")
+    return parts.count == 2 && parts[0] == parts[1] && walrusToolNames.contains(parts[0])
+  }
+
+  nonisolated static let walrusToolNames: Set<String> = Set([
+    "list_agents", "spawn_agent", "send_to_agent", "wait_agents", "agent_status", "cancel_agent",
+    "set_agent_options", "finish_agent_worktree",
+  ] + BrowserTools.names)
 }

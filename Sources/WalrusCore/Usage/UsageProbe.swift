@@ -9,8 +9,15 @@ import Foundation
 ///   "Current week (<model>)" blocks with "NN% used" and "Resets <when> (<tz>)".
 /// - agy: `/usage` → "Models & Quota" with per-group "Weekly/Five Hour Limit
 ///   Remaining … NN.NN%" and "Refreshes in 3d 5h 46m" / "Quota available".
+/// - cursor: `/usage` → "Usage • <plan> … Resets Dec 8" over "Included / Auto / API
+///   NN% used" rows for the monthly billing cycle.
 public enum UsageProbe {
-  public static let agents = ["claude", "agy"]
+  public static let agents = ["claude", "agy", "cursor"]
+
+  /// The CLI that serves an agent's `/usage` screen.
+  public static func executable(_ agent: String) -> String {
+    agent == "cursor" ? "cursor-agent" : agent
+  }
 
   public static func sessionName(_ agent: String) -> String { "usage-probe-\(agent)" }
 
@@ -23,7 +30,7 @@ public enum UsageProbe {
   /// Blocking (up to `timeout` + a little); call off the main thread.
   public static func run(agent: String, timeout: TimeInterval = 25) -> Result<UsageSnapshot, Failure> {
     guard Tmux.available else { return .failure(.noTmux) }
-    guard let exe = Shell.which(agent) else { return .failure(.notInstalled) }
+    guard let exe = Shell.which(executable(agent)) else { return .failure(.notInstalled) }
     let session = sessionName(agent)
     let target = "=\(session):"
     func tmux(_ args: [String]) -> Shell.Result {
@@ -41,7 +48,14 @@ public enum UsageProbe {
       // Don't spin up the user's MCP servers just to read a screen.
       argv += ["--strict-mcp-config", "--mcp-config", #"{"mcpServers":{}}"#]
     }
-    let cmd = "cd \(Shell.quote(dir.path)) && exec env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT "
+    var env = ["-u", "CLAUDECODE", "-u", "CLAUDE_CODE_ENTRYPOINT"]
+    if agent == "cursor" {
+      // The probe folder is Walrus' own, so trusting it is safe; it skips the
+      // workspace-trust screen. An English locale keeps "Resets Dec 8" parseable.
+      argv.append("--trust")
+      env += ["LC_ALL=en_US.UTF-8"]
+    }
+    let cmd = "cd \(Shell.quote(dir.path)) && exec env " + env.map(Shell.quote).joined(separator: " ") + " "
       + argv.map(Shell.quote).joined(separator: " ")
     let started = Shell.run(
       ["tmux", "-L", Tmux.socket, "-f", Tmux.confURL.path, "new-session", "-d", "-s", session,
@@ -71,7 +85,7 @@ public enum UsageProbe {
       if entered {
         stage = "render"
         let now = Date()
-        let gauges = agent == "agy" ? parseAgy(screen, now: now) : parseClaude(screen, now: now)
+        let gauges = parse(agent: agent, screen, now: now)
         if !gauges.isEmpty, screen == prev {
           return .success(UsageSnapshot(agent: agent, gauges: gauges, updated: now))
         }
@@ -79,7 +93,7 @@ public enum UsageProbe {
         continue
       }
       if typedAt == nil {
-        guard isInputReady(screen) else { stage = "ready"; continue }
+        guard isInputReady(screen, agent: agent) else { stage = "ready"; continue }
         stage = "type"
         Thread.sleep(forTimeInterval: 0.8)  // let the TUI finish booting before typing
         guard tmux(["send-keys", "-t", target, "-l", "/usage"]).ok else { break }
@@ -109,7 +123,8 @@ public enum UsageProbe {
     }
   }
 
-  static func isCursor(_ l: String) -> Bool { l.hasPrefix("❯") || l.hasPrefix(">") }
+  /// Claude and agy mark the selected row with `❯`/`>`, Cursor with `→`.
+  static func isCursor(_ l: String) -> Bool { l.hasPrefix("❯") || l.hasPrefix(">") || l.hasPrefix("→") }
 
   package static func isTrustPrompt(_ s: String) -> Bool {
     s.range(of: "trust this folder", options: .caseInsensitive) != nil
@@ -119,9 +134,13 @@ public enum UsageProbe {
     lines(s).contains { isCursor($0) && $0.range(of: "Yes", options: .caseInsensitive) != nil }
   }
 
-  /// An input prompt line between horizontal rules.
-  package static func isInputReady(_ s: String) -> Bool {
+  /// An input prompt line between horizontal rules. Cursor draws no rules around its
+  /// prompt: its `→` input line under the "Cursor Agent" banner means ready.
+  package static func isInputReady(_ s: String, agent: String = "claude") -> Bool {
     let ls = lines(s)
+    if agent == "cursor" {
+      return ls.contains { $0.hasPrefix("Cursor Agent") } && ls.contains { $0.hasPrefix("→ ") }
+    }
     guard ls.contains(where: { $0.hasPrefix("────") }) else { return false }
     return ls.contains { isCursor($0) }
   }
@@ -137,6 +156,14 @@ public enum UsageProbe {
   }
 
   // MARK: parsers (pure)
+
+  public static func parse(agent: String, _ screen: String, now: Date) -> [UsageGauge] {
+    switch agent {
+    case "agy": return parseAgy(screen, now: now)
+    case "cursor": return parseCursor(screen, now: now)
+    default: return parseClaude(screen, now: now)
+    }
+  }
 
   static func firstMatch(_ pattern: String, in s: String, options: NSRegularExpression.Options = [])
     -> [String?]?
@@ -292,5 +319,49 @@ public enum UsageProbe {
       i = j
     }
     return UsageMerge.sorted(out)
+  }
+
+  /// Cursor's monthly plan: "Included" is the whole allowance ("month"); "Auto" and
+  /// "API" split it by model pool ("month auto", "month api"). The cycle end is shown
+  /// as a UTC calendar date only, so it resolves to that day's start in UTC.
+  public static func parseCursor(_ screen: String, now: Date) -> [UsageGauge] {
+    let ls = lines(screen)
+    guard ls.contains(where: { $0.hasPrefix("Usage •") || $0.hasPrefix("Usage ·") }) else { return [] }
+    var reset: Date?
+    for l in ls {
+      if let m = firstMatch(#"Resets\s+([A-Za-z]{3,9})\.?\s+(\d{1,2})\b"#, in: l),
+        let mon = m[1], let day = m[2].flatMap({ Int($0) })
+      {
+        reset = cursorReset(month: mon, day: day, now: now)
+        break
+      }
+    }
+    var out: [UsageGauge] = []
+    for l in ls {
+      guard let m = firstMatch(#"^(Included|Auto|API)\s+(\d+(?:\.\d+)?)\s*%\s*used"#, in: l),
+        let row = m[1], let pct = m[2].flatMap({ Double($0) })
+      else { continue }
+      let label = row == "Included" ? "month" : "month \(row.lowercased())"
+      if !out.contains(where: { $0.label == label }) {
+        out.append(UsageGauge(label: label, percent: pct, resetsAt: reset))
+      }
+    }
+    // Without the overall row the scoped ones don't say how close the plan is.
+    guard out.contains(where: { $0.label == "month" }) else { return [] }
+    return UsageMerge.sorted(out)
+  }
+
+  package static func cursorReset(month: String, day: Int, now: Date) -> Date? {
+    let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    guard let i = names.firstIndex(of: String(month.lowercased().prefix(3))) else { return nil }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "UTC")!
+    var c = cal.dateComponents([.year], from: now)
+    c.month = i + 1
+    c.day = day
+    guard let d = cal.date(from: c) else { return nil }
+    // The cycle ends during that UTC day; only a date over a day gone means next year.
+    if d < now.addingTimeInterval(-86400) { c.year = (c.year ?? 0) + 1 }
+    return cal.date(from: c)
   }
 }

@@ -54,6 +54,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSAppTransportSecurity</key><dict>
+    <!-- The built-in browser loads plain-http dev servers (app.localhost) and, when the user
+         allows other sites, http pages. Walrus's own policy decides what it may open. -->
+    <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
   <key>UTExportedTypeDeclarations</key><array><dict>
     <key>UTTypeIdentifier</key><string>dev.jcmcode.walrus.session</string>
     <key>UTTypeConformsTo</key><array><string>public.data</string></array>

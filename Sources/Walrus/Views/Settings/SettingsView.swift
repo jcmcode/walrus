@@ -3,7 +3,7 @@ import SwiftUI
 import WalrusCore
 
 enum SettingsTab: String {
-  case general, appearance, agents, subagents, ramble, status, terminal
+  case general, appearance, agents, subagents, browser, ramble, status, terminal
 
   static let selectionKey = "selectedSettingsTab"
 }
@@ -27,6 +27,9 @@ struct SettingsView: View {
       SubagentsSettings()
         .tabItem { Label("Subagents", systemImage: "point.3.connected.trianglepath.dotted") }
         .tag(SettingsTab.subagents)
+      BrowserSettings()
+        .tabItem { Label("Browser", systemImage: "globe") }
+        .tag(SettingsTab.browser)
       RambleSettings()
         .tabItem { Label("Ramble", systemImage: "megaphone") }
         .tag(SettingsTab.ramble)
@@ -52,7 +55,7 @@ private struct GeneralSettings: View {
     Form {
       Picker("Default agent", selection: $model.config.configuredDefaultAgent) {
         Text("Automatic").tag(nil as String?)
-        ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag(Optional($0.id)) }
+        ForEach(model.agentChoices(keeping: model.config.configuredDefaultAgent)) { Text($0.name).tag(Optional($0.id)) }
       }
       Toggle("Remember last used agent for new threads", isOn: $model.config.rememberLastAgent)
 
@@ -94,6 +97,17 @@ private struct GeneralSettings: View {
         }
       }
 
+      ForEach(UsageMerge.compactWindowAgents.filter { model.config.agent($0) != nil }, id: \.self) { agent in
+        Picker("\(model.config.agent(agent)?.name ?? agent.capitalized) in compact usage", selection: compactBinding(agent)) {
+          let options = UsageMerge.compactOptions(
+            snapshot: model.usageMonitor.snapshots.first { $0.agent == agent },
+            saved: model.config.usageCompactWindow[agent])
+          ForEach(options, id: \.self) { w in
+            Text(w == "auto" ? "Most used" : UsageMerge.windowTitle(w)).tag(w)
+          }
+        }
+      }
+
       Toggle("Poll GitHub for issues & PRs", isOn: $model.config.githubPolling)
       Picker("GitHub refresh", selection: $model.config.githubPollInterval) {
         Text("1 minute").tag(60.0)
@@ -109,6 +123,14 @@ private struct GeneralSettings: View {
       UpdateSettingsSection()
     }
     .formStyle(.grouped)
+  }
+
+  private func compactBinding(_ agent: String) -> Binding<String> {
+    Binding(
+      get: { model.config.usageCompactWindow[agent] ?? "auto" },
+      set: { v in
+        if v == "auto" { model.config.usageCompactWindow[agent] = nil } else { model.config.usageCompactWindow[agent] = v }
+      })
   }
 
   @MainActor

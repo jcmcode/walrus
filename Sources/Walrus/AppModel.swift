@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 @preconcurrency import UserNotifications
+import WalrusBrowser
 import WalrusCore
 
 /// Root app state. Owns persistence and the live ThreadSessions.
@@ -34,6 +35,8 @@ final class AppModel {
 
   @ObservationIgnored private(set) var sessionHost: SessionHostClient?
   private var sessionHostError: String?
+  var sessionHostUpdatePending = false
+  @ObservationIgnored private var nextHostUpdateCheck = Date.distantPast
   @ObservationIgnored private var didHandOff = false
 
   var config: WalrusConfig {
@@ -49,8 +52,12 @@ final class AppModel {
       // host/config carries the whole config, but Status runs exclusively in the GUI.
       var previous = oldValue
       previous.status = config.status
-      if (sessionHost != nil && previous != config) || oldValue.subagentsEnabled != config.subagentsEnabled {
+      if (sessionHost != nil && previous != config) || oldValue.bridgeEnabled != config.bridgeEnabled {
         syncSubagentBridge()
+      }
+      // Open pages follow the setting right away, not at the agent's next call.
+      if oldValue.browserAllowExternal != config.browserAllowExternal {
+        browsers.allowExternal = config.browserAllowExternal
       }
       if oldValue.subagentAutoApprove != config.subagentAutoApprove {
         for s in sessions.values where s.thread.isSubagent {
@@ -137,9 +144,16 @@ final class AppModel {
   var lastAgent: String?
   /// Enabled agent IDs detected as genuinely installed on this Mac (populated off-main at launch).
   private(set) var readyAgentIDs: Set<String>? = nil
+  @ObservationIgnored private var lastReadinessRefresh: Date?
+  /// Every configured agent whose CLI is on this Mac (nil until the first probe).
+  private(set) var installedAgentIDs: Set<String>? = nil
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor: UsageMonitor
+  /// Banked usage resets per agent, read on demand by the expanded usage panel.
+  /// Isolated runs get no providers so they never start a real agent.
+  @ObservationIgnored let bankedResets = BankedResetStore(
+    providers: Snapshots.isIsolatedRun ? [] : nil, hub: UsageHub.shared)
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   /// Isolated runs get an ephemeral bridge key and a private socket path: the real
   /// `bridge.key` must not be created or read by a snapshot or E2E process.
@@ -152,6 +166,9 @@ final class AppModel {
         secretKey: Data((0..<32).map { _ in UInt8.random(in: 0...255) })),
       catalogURL: nil)
     : SubagentCoordinator(catalogURL: Paths.agentCatalogURL)
+  /// Agents' Walrus browsers (`browser_*` tools). The pages live here so panes can show them,
+  /// whether the bridge runs in this process or in the session host.
+  let browsers = BrowserManager()
 
   // Panels
   enum InspectorTab: String, CaseIterable {
@@ -361,6 +378,17 @@ final class AppModel {
     }
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     subagentCoordinator.host = self
+    subagentCoordinator.browser = browsers
+    browsers.allowExternal = config.browserAllowExternal
+    browsers.onOpen = { [weak self] page in
+      guard let self, self.config.browserAutoOpen else { return }
+      dockBrowser(page)
+    }
+    browsers.onClose = { [weak self] page in self?.removeFromWorkspace(page.id) }
+    browsers.admit = { [weak self] thread in
+      guard let self else { return .refuse("Walrus is closing.") }
+      return await self.browserAdmission(thread)
+    }
     if !Snapshots.isIsolatedRun {
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
@@ -376,7 +404,11 @@ final class AppModel {
       prewarmActiveProject()
     }
     activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.refreshActivity() }
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.refreshActivity()
+        if self.sessionHostUpdatePending && Date() >= self.nextHostUpdateCheck { self.finishHostUpdate() }
+      }
     }
     reapTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.reapIdleSessions() }
@@ -485,11 +517,14 @@ final class AppModel {
 
   func isAvailable(_ id: UUID) -> Bool {
     threads.contains { $0.id == id && !$0.archived } || ScratchStore.shared.isDocked(id)
+      || browsers.page(pane: id) != nil
   }
 
-  /// The project whose workspace shows `id`: a thread's project, or a terminal/note's.
+  /// The project whose workspace shows `id`: a thread's project, a terminal/note's, or the
+  /// project of the thread whose browser it is.
   func paneProject(_ id: UUID) -> UUID? {
     threads.first { $0.id == id }?.projectID ?? ScratchStore.shared.dockedProject(id)
+      ?? browsers.page(pane: id)?.thread.projectID
   }
 
   /// Take a non-thread pane (terminal, note) out of every workspace; an emptied visible
@@ -521,6 +556,50 @@ final class AppModel {
   func canPlace(_ id: UUID) -> Bool {
     threads.contains { $0.id == id && !$0.archived && $0.projectID == spaces.active }
       || (ScratchStore.shared.isDocked(id) && ScratchStore.shared.dockedProject(id) == spaces.active)
+      || browsers.page(pane: id)?.thread.projectID == spaces.active
+  }
+
+  // MARK: - Browser panes
+
+  /// An agent opened its browser: show it beside the agent's pane (or the nearest ancestor's,
+  /// for a subagent) in that thread's own project, without taking focus or switching projects.
+  private func dockBrowser(_ page: BrowserPage) {
+    let project = page.thread.projectID
+    guard projects.contains(where: { $0.id == project }) else { return }
+    let shown = Set(spaces.layout(for: project).threadIDs)
+    var anchor: ThreadInfo? = page.thread
+    var seen = Set<UUID>()
+    while let a = anchor, !shown.contains(a.id), seen.insert(a.id).inserted {
+      anchor = a.parentThreadID.flatMap { threadInfo(for: $0) }
+    }
+    spaces.dock(page.id, in: project, beside: anchor?.id, edge: .trailing)
+    persist()
+  }
+
+  /// The pane's close button: the page goes away and the agent gets an error if it tries again.
+  func closeBrowser(_ page: BrowserPage) {
+    browsers.close(page)  // → onClose removes the pane
+  }
+
+  /// The host checked the caller when it admitted the call, but this window archives and
+  /// deletes, so it has the last word before a pane appears. A subagent the session host just
+  /// created may not have reached this window yet: give it a moment rather than guess.
+  private func browserAdmission(_ thread: ThreadInfo) async -> BrowserAdmission {
+    for _ in 0..<20 {
+      switch BrowserAdmission.lineage(of: thread, known: { self.threadInfo(for: $0) }, isRetired: browsers.isRetired) {
+      case .active: return .allow
+      case .retired: return .refuse("This session or one of its parents was archived or deleted.")
+      case .unknown: try? await Task.sleep(for: .milliseconds(150))
+      }
+    }
+    return .refuse("Walrus doesn't know this session yet. Try again in a moment.")
+  }
+
+  /// Showing a page explicitly also selects it, even if its project or split was out of view.
+  func showBrowser(_ page: BrowserPage) {
+    if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
+    dockBrowser(page)
+    select(page.id)  // also brings the main window forward from Settings
   }
 
   func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }
@@ -586,7 +665,7 @@ final class AppModel {
     var current = projects.first { $0.id == project.id } ?? project
     if !includeProjectDefault { current.defaultAgent = nil }
     return current.preferredAgent(
-      enabled: config.agents.filter(\.enabled).map(\.id),
+      enabled: availableAgents.map(\.id),
       globalLast: lastAgent,
       globalDefault: config.defaultAgent,
       rememberLast: config.rememberLastAgent,
@@ -630,6 +709,7 @@ final class AppModel {
     let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
     guard let root = subtree.first else { return }
     for member in subtree.reversed() {
+      browsers.retire(thread: member.id)
       sessions[member.id]?.shutdown()
       // A checkout may still be preparing before its child session exists.
       if let sessionHost { try? sessionHost.cancelSubagentSpawns(member.id) }
@@ -646,6 +726,7 @@ final class AppModel {
   }
 
   func unarchiveThread(_ thread: ThreadInfo) {
+    for member in ThreadInfo.subtree(rootedAt: thread.id, in: threads) { browsers.reinstate(thread: member.id) }
     if let s = sessions[thread.id] {
       s.updateThread { $0.archived = false }
     } else if let i = threads.firstIndex(where: { $0.id == thread.id }) {
@@ -763,24 +844,58 @@ final class AppModel {
       if spec != s.spec { s.updateSpec(spec) }
     }
     refreshReadyAgents()
+    syncUsageAgents()
     if sessionHost == nil, !Snapshots.isIsolatedRun, !DemoData.isEnabled {
       AdapterInstaller.prewarm(config.agents, replacing: old)
     }
   }
 
-  /// Probe which enabled agents are installed off-main so new threads default to a working agent.
-  private func refreshReadyAgents() {
+  /// Agents to offer for new work: on in Settings and installed on this Mac. Until the
+  /// first probe finishes, every enabled agent counts so pickers never start empty.
+  var availableAgents: [AgentSpec] {
+    config.availableAgents { installedAgentIDs?.contains($0.id) ?? true }
+  }
+
+  /// Snapshot-only: pretend these agents are installed.
+  func previewInstalledAgents(_ ids: Set<String>?) { installedAgentIDs = ids }
+
+  /// Picker rows: the available agents, plus `selected` when it's no longer one of them
+  /// so a saved choice never renders as a blank picker.
+  func agentChoices(keeping selected: String?) -> [AgentSpec] {
+    var out = availableAgents
+    if let selected, !out.contains(where: { $0.id == selected }), let spec = config.agent(selected) {
+      out.append(spec)
+    }
+    return out
+  }
+
+  /// Probe which agents are installed off-main so new threads default to a working agent
+  /// and built-ins the user doesn't have stay out of the pickers. Also run when the app
+  /// becomes active, so a CLI installed meanwhile shows up without a relaunch.
+  func refreshReadyAgents(throttled: Bool = false) {
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
-    let specs = config.agents.filter(\.enabled)
+    // Activation can fire on every window switch; the Node check spawns a process.
+    if throttled, let last = lastReadinessRefresh, Date().timeIntervalSince(last) < 30 { return }
+    lastReadinessRefresh = Date()
+    let specs = config.agents
     readinessTask?.cancel()
-    readyAgentIDs = nil
     readinessTask = Task { [weak self] in
-      let probed = await Task.detached(priority: .utility) {
-        SubagentCoordinator.probeReadiness(for: specs)
+      let (probed, installed) = await Task.detached(priority: .utility) {
+        (SubagentCoordinator.probeReadiness(for: specs.filter(\.enabled)), specs.filter(\.isInstalled))
       }.value
       guard !Task.isCancelled, let self else { return }
-      self.readyAgentIDs = Set(probed.filter(\.isInstalled).map(\.id))
+      let ready = Set(probed.filter(\.isInstalled).map(\.id)).intersection(installed.map(\.id))
+      if self.readyAgentIDs != ready { self.readyAgentIDs = ready }
+      let ids = Set(installed.map(\.id))
+      if self.installedAgentIDs != ids { self.installedAgentIDs = ids }
+      self.syncUsageAgents()
     }
+  }
+
+  /// Usage follows the agent list: switched-off or missing agents aren't probed or shown.
+  func syncUsageAgents() {
+    let shown = Set(availableAgents.map(\.id))
+    if usageMonitor.shownAgents != shown { usageMonitor.shownAgents = shown }
   }
 
   /// Open the cache before publishing the session so a prompt or replay cannot
@@ -961,12 +1076,13 @@ final class AppModel {
   func createThread(
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, title: String? = nil, linkedItem: GitHubRef? = nil,
-    terminalUI: Bool = false, prompt: String = ""
+    terminalUI: Bool = false, prompt: String = "", launch: ThreadLaunchOptions = .init()
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: project.id, agent: agent, title: title ?? "New thread",
       cwd: cwd ?? project.path, branch: branch, isWorktree: isWorktree)
     t.linkedItem = linkedItem
+    if !terminalUI { launch.apply(to: &t) }
     if terminalUI, let spec = config.agent(agent) {
       OpenInTerminal.startInTerminalUI(&t, spec: spec, prompt: prompt)
     }
@@ -1041,6 +1157,7 @@ final class AppModel {
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }
+      browsers.retire(thread: thread.id)
       guard !thread.isHidden, !Snapshots.isIsolatedRun else { continue }
       let base = terminalSessionName(thread)
       let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: thread.id)
@@ -1107,7 +1224,10 @@ final class AppModel {
   }
 
   private func threadChanged(_ info: ThreadInfo) {
-    if let i = threads.firstIndex(where: { $0.id == info.id }) { threads[i] = info }
+    // Skip echoes: a `threads` write re-sorts the sidebar, re-indexes the session host and
+    // invalidates every view that reads the list.
+    guard let i = threads.firstIndex(where: { $0.id == info.id }), threads[i] != info else { return }
+    threads[i] = info
     persist()
   }
 
@@ -1150,15 +1270,43 @@ final class AppModel {
     }
   }
 
+  var hostUpdateBusyCount: Int { sessions.values.filter(\.hasWorkForUpdate).count }
+
+  func finishHostUpdate(force: Bool = false) {
+    guard sessionHostUpdatePending, !didHandOff, let host = sessionHost else { return }
+    nextHostUpdateCheck = Date().addingTimeInterval(10)
+    do {
+      if !host.closed {
+        if force { try host.quit() }
+        else if try !host.retireIfIdle(mirrorsIdle: hostUpdateBusyCount == 0) { return }
+      }
+      // Quit can deliver final ACP session IDs. Boot the replacement from that index.
+      persist()
+      store.flush()
+      startSessionHost()
+    } catch {
+      nextHostUpdateCheck = Date().addingTimeInterval(60)
+      if force {
+        postNotification(AppNotification(kind: .error, title: "Could not restart the session host", body: error.localizedDescription))
+      } else {
+        NSLog("Walrus could not retire the session host: %@", error.localizedDescription)
+      }
+    }
+  }
+
   private func startSessionHost() {
     // SwiftPM development and snapshot runs have no updater. Keep their existing direct sessions.
     guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
       let executable = Bundle.main.executableURL else { return }
+    let previous = sessionHost
     do {
       let helper = executable.deletingLastPathComponent().appendingPathComponent("walrus-mcp")
       let host = try SessionHostClient(helper: helper, store: store,
-        handoffs: store.stateURL.deletingLastPathComponent().appendingPathComponent("session-updates"))
+        handoffs: store.stateURL.deletingLastPathComponent().appendingPathComponent("session-updates"),
+        guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+        recoverHandoff: previous == nil)
       sessionHost = host
+      host.browser = browsers
       host.sessionForDelivery = { [weak self] info in
         guard let self else { return nil }
         if let s = sessions[info.id] { return s }
@@ -1184,17 +1332,30 @@ final class AppModel {
         }
       }
       try host.start()
+      if previous != nil {
+        do { try host.configure(config, projects: projects) }
+        catch { try? host.quit(); throw error }
+        subagentBridgeRunning = !host.bridgePath.isEmpty
+        sessionHostError = nil
+        for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
+        host.reconnect(Array(sessions.values))
+      }
+      sessionHostUpdatePending = host.isStale
     } catch {
-      sessionHost = nil
-      sessionHostError = "The session host could not connect. " + error.localizedDescription
-      postNotification(AppNotification(kind: .error, title: "Update continuity unavailable", body: error.localizedDescription))
+      sessionHost = previous
+      subagentBridgeRunning = false
+      let message = "The session host could not connect. " + error.localizedDescription
+      if sessionHostError != message {
+        postNotification(AppNotification(kind: .error, title: "Update continuity unavailable", body: error.localizedDescription))
+      }
+      sessionHostError = message
     }
   }
 
   func prepareForUpdate() throws {
     guard !didHandOff else { return }
     if let sessionHost {
-      try sessionHost.prepareForUpdate()
+      if !sessionHost.closed { try sessionHost.prepareForUpdate() }
       didHandOff = true
     } else if quitBusyCount > 0 {
       throw NSError(domain: "Walrus", code: 1, userInfo: [
@@ -1203,6 +1364,8 @@ final class AppModel {
   }
 
   func shutdownAll() {
+    // Pages are ephemeral: don't save their panes into the layouts.
+    browsers.closeAll()
     let tracked = statusRuns.compactMapValues(\.threadID)
     for run in statusRuns.values { run.digestTask?.cancel() }
     statusRuns.removeAll()
@@ -1348,13 +1511,18 @@ final class AppModel {
   func startThread(
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, firstMessage: String = "", title: String? = nil,
-    linkedItem: GitHubRef? = nil, terminalUI: Bool = false
+    linkedItem: GitHubRef? = nil, terminalUI: Bool = false, launch: ThreadLaunchOptions = .init()
   ) -> ThreadInfo {
     let t = createThread(
       in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, title: title,
-      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage)
+      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch)
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !terminalUI, !text.isEmpty { session(for: t, cachedItems: []).send(text) }
+    if !terminalUI, !text.isEmpty {
+      session(for: t, cachedItems: []).send(text)
+    } else if !terminalUI, !launch.isDefault {
+      // No first message: connect now so the picks apply and the thread opens ready.
+      session(for: t, cachedItems: []).connect()
+    }
     return t
   }
 
@@ -1502,7 +1670,7 @@ extension AppModel: SubagentHost {
       return
     }
     guard sessionHostError == nil else { return }
-    if config.subagentsEnabled {
+    if config.bridgeEnabled {
       try? subagentCoordinator.bridge.start()
       subagentCoordinator.registerExistingThreads(threads)
     } else {
@@ -1514,7 +1682,8 @@ extension AppModel: SubagentHost {
   /// Apply current cross-agent subagent settings immediately: sync bridge, save config,
   /// and reconnect connected idle Chat sessions so their `mcpServers` refresh right away.
   @discardableResult
-  func applySubagentConfigToSessions() -> (reconnected: Int, deferred: Int) {
+  /// `includeSubagents`: browser settings change subagents' tools too, so they reconnect as well.
+  func applySubagentConfigToSessions(includeSubagents: Bool = false) -> (reconnected: Int, deferred: Int) {
     saveConfig()
     syncSubagentBridge()
     var reconnected = 0
@@ -1522,7 +1691,7 @@ extension AppModel: SubagentHost {
     for s in sessions.values where !s.thread.isHidden {
       if s.thread.isSubagent {
         s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
-        continue
+        if !includeSubagents { continue }
       }
       if s.handedOff {
         deferred += 1

@@ -102,6 +102,8 @@ struct WorkspaceView: View {
     if let responder, String(describing: type(of: responder)).localizedCaseInsensitiveContains("terminal") {
       return false
     }
+    // A web page may use Escape itself (closing its own dialog) when a browser pane has focus.
+    if let responder, String(describing: type(of: responder)).hasPrefix("WK") { return false }
     model.toggleZoom(zoomed)
     return true
   }
@@ -129,6 +131,9 @@ private struct SessionPane: View {
       } else if ScratchStore.shared.entry(id) != nil {
         // A terminal or note tab: it draws its own header (title, pop out, close).
         ScratchPaneView(id: id, context: .pane(active: model.selection == id, multiple: multiple, zoomed: zoomed))
+      } else if let page = model.browsers.page(pane: id) {
+        // An agent's browser: its own header (title, owner, zoom, close) and toolbar.
+        BrowserPaneView(page: page, context: .pane(active: model.selection == id, multiple: multiple, zoomed: zoomed))
       } else {
         MissingPane(id: id)
       }
@@ -204,6 +209,9 @@ private struct PaneHeader: View {
         .sessionDragSource(thread)
         .help(zoomed ? "Double-click to restore the split" : "Drag to a pane edge to split, or to its center to swap. Double-click to zoom.")
 
+        if let page = model.browsers.page(thread: thread.id), zoomed || !model.workspace.threadIDs.contains(page.id) {
+          ShowBrowserButton(page: page)
+        }
         headerButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                      label: zoomed ? "Restore panes" : "Zoom pane",
                      help: zoomed ? "Restore split (⇧⌘↩ or ⎋)" : "Zoom pane (⇧⌘↩)") {
@@ -352,7 +360,8 @@ private struct WorkspaceDivider: View {
     .onContinuousHover { phase in
       switch phase {
       case .active:
-        hovered = true
+        // Re-sent after every layout pass while the pointer rests here; only write on change.
+        if !hovered { hovered = true }
         cursor.set()
       case .ended:
         hovered = false

@@ -51,6 +51,21 @@ public struct AgentSpec: Codable, Hashable, Sendable, Identifiable {
     allowAsSubagent = try c.decodeIfPresent(Bool.self, forKey: .allowAsSubagent) ?? true
   }
 
+  /// Whether this agent is on this Mac, so built-ins only show up for people who have
+  /// them. Cheap PATH lookups only, safe on the main thread. npm-adapter agents
+  /// (Claude, Codex) count by their own CLI: Walrus pre-installs adapters for every
+  /// enabled agent, so an adapter alone says nothing about the user having the agent.
+  public var isInstalled: Bool { Self.isInstalled(self, which: Shell.which(_:path:)) }
+
+  package static func isInstalled(_ spec: AgentSpec, which: (String, String?) -> String?) -> Bool {
+    let path = spec.env["PATH"].map(Paths.expand)
+    let tuiExe = CommandLine.split(spec.tuiCommand ?? spec.id).first.map(Paths.expand) ?? ""
+    let tui = !tuiExe.isEmpty && (which(tuiExe, path) != nil || which(tuiExe, nil) != nil)
+    if spec.npmPackage != nil { return tui }
+    let acp = spec.command.first.map { which(Paths.expand($0), path) != nil } ?? false
+    return acp || tui
+  }
+
   public static let defaults: [AgentSpec] = [
     AgentSpec(
       id: "claude", name: "Claude",
@@ -66,7 +81,20 @@ public struct AgentSpec: Codable, Hashable, Sendable, Identifiable {
       id: "agy", name: "Antigravity",
       command: ["agy", "acp"],
       resumeCommand: "agy --conversation {id}", tuiCommand: "agy"),
+    AgentSpec(
+      id: "grok", name: "Grok",
+      command: ["grok", "agent", "--no-leader", "stdio"],
+      resumeCommand: "grok --resume {id}", tuiCommand: "grok"),
+    // No resume command: Cursor keeps ACP sessions apart from its CLI chats, so
+    // `cursor-agent --resume <acp id>` opens an empty chat. Terminal UI starts a fresh one.
+    AgentSpec(
+      id: "cursor", name: "Cursor",
+      command: ["cursor-agent", "acp"], tuiCommand: "cursor-agent"),
   ]
+
+  /// Built-ins every config saved before `knownDefaultAgents` existed already had, so a user
+  /// who deleted one of these isn't handed it back by the migration.
+  static let legacyDefaultIDs = ["claude", "codex", "agy"]
 }
 
 /// User policy governing whether cross-agent subagents default to or may use git worktrees.
@@ -109,6 +137,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var notifyGitHub: Bool = true
   /// Notify when a usage window gets close to its limit.
   public var notifyUsage: Bool = true
+  /// Agent id → which window the compact usage chip shows ("5h", "7d"; absent or "auto" →
+  /// the window closest to its limit, the original behaviour).
+  public var usageCompactWindow: [String: String] = [:]
   public var chatFontSize: Double
   /// Seconds between usage refreshes.
   public var usageRefresh: Double
@@ -149,6 +180,18 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var planner: PlannerSettings = PlannerSettings()
   /// Status: master switch, top-bar options and the default run settings (a project may override them).
   public var status: StatusConfig = StatusConfig()
+  /// Give every agent session the built-in Walrus browser (`browser_*` tools in the walrus MCP).
+  public var browserEnabled: Bool = true
+  /// New pages can stay offscreen until the user opens them from the thread.
+  public var browserAutoOpen: Bool = true
+  /// Let the Walrus browser open sites other than local addresses (localhost, 127.0.0.1, …).
+  public var browserAllowExternal: Bool = false
+  /// Built-in agent ids this config has been offered, so new built-ins get added to saved
+  /// agent lists once without resurrecting ones the user deleted.
+  public var knownDefaultAgents: [String] = AgentSpec.defaults.map(\.id)
+
+  /// The walrus MCP bridge runs when any of its tool families is on.
+  public var bridgeEnabled: Bool { subagentsEnabled || browserEnabled }
 
   public init(
     agents: [AgentSpec] = AgentSpec.defaults, defaultAgent: String? = nil,
@@ -188,6 +231,19 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     let d = WalrusConfig()
     agents = try c.decodeIfPresent([AgentSpec].self, forKey: .agents) ?? d.agents
+    // Saved configs carry their own agent list, so append built-ins added since it was saved
+    // (e.g. Grok). Ones the config has already seen stay deleted if the user removed them.
+    // Ids compare ignoring case, as subagent dispatch does, so a custom "Cursor" isn't joined
+    // by a built-in "cursor" it would shadow.
+    let savedKnown =
+      try c.decodeIfPresent([String].self, forKey: .knownDefaultAgents) ?? AgentSpec.legacyDefaultIDs
+    let known = Set(savedKnown.map { $0.lowercased() })
+    let present = Set(agents.map { $0.id.lowercased() })
+    agents += AgentSpec.defaults.filter {
+      !known.contains($0.id.lowercased()) && !present.contains($0.id.lowercased())
+    }
+    // Keep ids a newer build recorded, so a downgrade and re-upgrade can't revive a deleted one.
+    knownDefaultAgents = savedKnown + d.knownDefaultAgents.filter { !known.contains($0.lowercased()) }
     let savedDefault = try c.decodeIfPresent(String.self, forKey: .defaultAgent)
     defaultAgent = savedDefault ?? d.defaultAgent
     // Older configs always saved a default. Preserve it where its origin is ambiguous.
@@ -200,6 +256,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     notifySound = try c.decodeIfPresent(Bool.self, forKey: .notifySound) ?? d.notifySound
     notifyGitHub = try c.decodeIfPresent(Bool.self, forKey: .notifyGitHub) ?? d.notifyGitHub
     notifyUsage = try c.decodeIfPresent(Bool.self, forKey: .notifyUsage) ?? d.notifyUsage
+    usageCompactWindow =
+      (try? c.decodeIfPresent([String: String].self, forKey: .usageCompactWindow)) ?? [:]
     chatFontSize = try c.decodeIfPresent(Double.self, forKey: .chatFontSize) ?? d.chatFontSize
     usageRefresh = try c.decodeIfPresent(Double.self, forKey: .usageRefresh) ?? d.usageRefresh
     accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
@@ -230,9 +288,18 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
     planner = try c.decodeIfPresent(PlannerSettings.self, forKey: .planner) ?? d.planner
     status = (try? c.decodeIfPresent(StatusConfig.self, forKey: .status)) ?? d.status
+    browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? d.browserEnabled
+    browserAutoOpen = try c.decodeIfPresent(Bool.self, forKey: .browserAutoOpen) ?? d.browserAutoOpen
+    browserAllowExternal =
+      try c.decodeIfPresent(Bool.self, forKey: .browserAllowExternal) ?? d.browserAllowExternal
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }
+
+  /// Agents to offer for new work: turned on in Settings and installed on this Mac.
+  public func availableAgents(installed: (AgentSpec) -> Bool = \.isInstalled) -> [AgentSpec] {
+    agents.filter { $0.enabled && installed($0) }
+  }
 
   public static var url: URL {
     Paths.configDir.appendingPathComponent("config.json")

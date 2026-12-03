@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     guard !Snapshots.isIsolatedRun else { return }
     MainActor.assumeIsolated {
       let model = AppModel.shared
+      model.syncUsageAgents()  // before the first probe, so switched-off agents never run
       model.usageMonitor.start(interval: model.config.usageRefresh)
       model.startGitHubPolling()
       _ = AppUpdater.shared  // starts Sparkle's scheduled update checks
@@ -89,6 +90,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
       MainActor.assumeIsolated { ScratchWindows.reapOrphans() }
     }
+  }
+
+  /// Pick up agent CLIs installed or removed while Walrus was in the background.
+  @MainActor
+  func applicationDidBecomeActive(_ notification: Notification) {
+    guard Snapshots.requested == nil else { return }
+    AppModel.shared.refreshReadyAgents(throttled: true)
   }
 
   // Keep agents running when the window closes; reopen from the Dock.

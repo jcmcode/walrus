@@ -40,7 +40,10 @@ struct SidebarView: View {
       filterBar
       sectionHeader
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 2) {
+        // Eager on purpose: the sidebar holds tens of rows, and a LazyVStack here kept
+        // re-enqueuing its own item-phase updates (each one re-laying out the whole window),
+        // pinning the main thread at 100% while sessions worked.
+        VStack(alignment: .leading, spacing: 2) {
           if model.projects.isEmpty {
             emptyProjectsView
           } else if allProjects || filtering {
@@ -84,7 +87,8 @@ struct SidebarView: View {
         .fixedSize(horizontal: false, vertical: true)
       }
       Hairline()
-      UsagePanel()
+      // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
+      UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
     }
     .themedSurface(.sidebar)
     .onDisappear { drag.clear() }
@@ -192,9 +196,12 @@ struct SidebarView: View {
           ForEach(section.threads) { thread in
             threadRow(thread)
               .background {
-                GeometryReader { proxy in
-                  Color.clear.preference(key: SidebarMemberFrames.self,
-                    value: [thread.id: proxy.frame(in: .named(group.id))])
+                // Only measure while dragging; otherwise every layout pass republishes member frames.
+                if drag.active {
+                  GeometryReader { proxy in
+                    Color.clear.preference(key: SidebarMemberFrames.self,
+                      value: [thread.id: proxy.frame(in: .named(group.id))])
+                  }
                 }
               }
           }
@@ -741,33 +748,32 @@ struct ThreadRow: View {
   var body: some View {
     let compact = Theme.compact
     let indicatorHeight: CGFloat = compact ? 16 : 22
-    if isRenaming {
-      rowContent(compact: compact)
-        .background {
-          SidebarRowBackground(
-            selected: true, hovered: false, pressed: false,
-            selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
-          )
-        }
-    } else {
-      // Single-click selects immediately with zero double-click timeout; a second click
-      // within NSEvent.doubleClickInterval on the already-selected row enters rename mode.
-      Button(action: handleClick) {
+    HStack(spacing: 0) {
+      if isRenaming {
         rowContent(compact: compact)
-          .background {
-            SidebarRowBackground(
-              selected: selected, hovered: hovered, pressed: pressed,
-              selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
-            )
-          }
-          .contentShape(RoundedRectangle(cornerRadius: Theme.radius))
+      } else {
+        // A second click on the selected row enters rename mode.
+        Button(action: handleClick) {
+          rowContent(compact: compact)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sessionDragSource(thread, onStart: onDragStart)
       }
-      .buttonStyle(.plain)
-      .onHover(perform: onHoverChanged)
-      .onChange(of: selected) { _, isSelected in
-        if !isSelected { lastClickAt = nil }
+      if let page = model.browsers.page(thread: thread.id) {
+        ShowBrowserButton(page: page, compact: true)
+          .padding(.trailing, 6)
       }
-      .sessionDragSource(thread, onStart: onDragStart)
+    }
+    .background {
+      SidebarRowBackground(
+        selected: selected || isRenaming, hovered: hovered && !isRenaming, pressed: pressed && !isRenaming,
+        selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: indicatorHeight
+      )
+    }
+    .onHover(perform: onHoverChanged)
+    .onChange(of: selected) { _, isSelected in
+      if !isSelected { lastClickAt = nil }
     }
   }
 
@@ -856,10 +862,18 @@ struct StatusDot: View {
   var body: some View {
     ZStack {
       if isAnimated {
+        // Scale rather than resize: a changing frame re-lays out the row and sidebar every
+        // animation frame. Scope the repeating animation to opacity and scale (like `Shimmer`):
+        // a plain `.animation(_:value:)` also animates any geometry change in the same
+        // transaction, so a dot that appeared mid-layout kept animating its position forever
+        // and re-laid out the sidebar every frame.
         Circle()
-          .fill(color.opacity(pulse ? 0.08 : 0.35))
-          .frame(width: pulse ? 14 : 9, height: pulse ? 14 : 9)
-          .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: pulse)
+          .fill(color)
+          .frame(width: 14, height: 14)
+          .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+            $0.opacity(pulse ? 0.08 / 0.35 : 1).scaleEffect(pulse ? 1 : 9.0 / 14.0)
+          }
+          .opacity(0.35)
       }
       Circle()
         .fill(color)
@@ -871,7 +885,9 @@ struct StatusDot: View {
       if isAnimated { pulse = true }
     }
     .onChange(of: isAnimated) { _, animated in
-      pulse = false
+      var reset = Transaction()
+      reset.disablesAnimations = true
+      withTransaction(reset) { pulse = false }
       if animated {
         DispatchQueue.main.async { pulse = true }
       }

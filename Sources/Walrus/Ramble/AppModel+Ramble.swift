@@ -28,14 +28,15 @@ extension AppModel {
   /// Agents that can run tasks, with whatever models/efforts their sessions advertised.
   var rambleAgentOffers: [AgentOffer] {
     if let host = sessionHost, let offers = try? host.offers() { return offers }
-    return config.agents.filter(\.enabled).map { subagentCoordinator.offer(for: $0) }
+    return availableAgents.map { subagentCoordinator.offer(for: $0) }
   }
 
-  /// The planner agent: the configured one when enabled, else the default agent.
+  /// The planner agent: the configured one when enabled, else the default agent, else
+  /// any installed one.
   var plannerAgentSpec: AgentSpec? {
-    let enabled = config.agents.filter(\.enabled)
-    return enabled.first { $0.id == config.planner.agent }
-      ?? enabled.first { $0.id == config.defaultAgent } ?? enabled.first
+    let available = availableAgents
+    return config.agents.first { $0.id == config.planner.agent && $0.enabled }
+      ?? available.first { $0.id == config.defaultAgent } ?? available.first
   }
 
   // MARK: - Lifecycle
@@ -54,6 +55,19 @@ extension AppModel {
     githubProject = nil
     persist()
     return d
+  }
+
+  /// Header picker: aim an untouched ramble at another project (see `Ramble.canRetarget`).
+  /// Retargets in place (same id, so an unsent draft survives). The ramble lives in its project's
+  /// workspace, so the view follows it there, keeping each layout to its own project's panes.
+  func retargetRamble(_ id: UUID, to projectID: UUID) {
+    guard var d = ramble(id), d.projectID != projectID,
+      projects.contains(where: { $0.id == projectID })
+    else { return }
+    guard d.retarget(to: projectID) else { return }
+    updateRamble(id) { $0 = d }
+    switchProject(projectID)  // closes a ramble that isn't the new project's...
+    openRambleID = id  // ...so reopen it
   }
 
   func openRamble(_ id: UUID) {
@@ -228,7 +242,7 @@ extension AppModel {
       return
     }
     rambleNotices[id] = nil
-    let agents = config.agents.filter(\.enabled).map(\.id)
+    let agents = availableAgents.map(\.id)
     let defaultAgent = projects.first { $0.id == d.projectID }.map { preferredAgent(for: $0) }
       ?? config.defaultAgent
     updateRamble(id) {

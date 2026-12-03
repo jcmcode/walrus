@@ -12,13 +12,26 @@ public enum BridgeFeatures {
   public static let worktreeBaseChanges = "worktree_base_changes"
   /// The `finish_agent_worktree` tool exists.
   public static let finishAgentWorktree = "finish_agent_worktree"
+  /// The `browser_*` tools exist.
+  public static let browser = "browser"
 
   /// Everything this build's coordinator supports (advertised in `bridge/meta`).
-  public static let all = [worktreeBaseChanges, finishAgentWorktree]
+  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser]
 
   /// Features a host advertised; a host from before this list existed advertises none.
   public static func advertised(in meta: JSON?) -> Set<String> {
     Set(meta?["features"]?.array?.compactMap(\.string) ?? [])
+  }
+
+  /// The `tools/list` result for a caller: the families `bridge/meta` grants it, minus what
+  /// the host can't honour. No meta means the bridge is unreachable, not that the host is old,
+  /// so nothing is hidden and calls report the real error.
+  public static func tools(subagent: [JSON], browser browserTools: [JSON], meta: JSON?) -> [JSON] {
+    guard let meta else { return subagent + browserTools }
+    // Hosts from before the browser don't send these flags and always offered the subagent tools.
+    var listed = meta["subagentTools"]?.bool == false ? [] : subagent
+    if meta["browser"]?.bool == true { listed += browserTools }
+    return filter(tools: listed, supported: advertised(in: meta))
   }
 
   /// Drop tools and parameters the host can't honour from a `tools/list` result.
@@ -26,6 +39,7 @@ public enum BridgeFeatures {
     tools.compactMap { tool in
       let name = tool["name"]?.string
       if name == "finish_agent_worktree", !supported.contains(finishAgentWorktree) { return nil }
+      if let name, BrowserTools.isBrowserTool(name), !supported.contains(browser) { return nil }
       guard name == "spawn_agent", !supported.contains(worktreeBaseChanges),
         case .object(var t) = tool, case .object(var schema)? = t["inputSchema"],
         case .object(var props)? = schema["properties"]
@@ -43,6 +57,9 @@ public enum BridgeFeatures {
     let updating = "Walrus is finishing an update; restart this thread (or Walrus) to use it."
     if tool == "finish_agent_worktree", !supported.contains(finishAgentWorktree) {
       return "finish_agent_worktree isn't available yet. \(updating)"
+    }
+    if BrowserTools.isBrowserTool(tool), !supported.contains(browser) {
+      return "The Walrus browser isn't available yet. \(updating)"
     }
     if tool == "spawn_agent", !supported.contains(worktreeBaseChanges) {
       for key in ["base", "changes"] where arguments[key] != nil && arguments[key] != .null {

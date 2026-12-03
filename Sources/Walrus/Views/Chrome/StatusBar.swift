@@ -9,6 +9,7 @@ import WalrusCore
 /// Toggles write straight to `model.config` and save, like the Settings window.
 struct StatusBar: View {
   @Environment(AppModel.self) private var model
+  @State private var confirmHostRestart = false
   let git: ChromeGitMonitor
 
   var body: some View {
@@ -37,6 +38,10 @@ struct StatusBar: View {
       }
 
       HStack(spacing: 2) {
+        if model.sessionHostUpdatePending {
+          restartHost
+          separator
+        }
         activity
         separator
         toggles
@@ -127,6 +132,26 @@ struct StatusBar: View {
 
   // MARK: Right
 
+  private var restartHost: some View {
+    Button("Restart to finish update") {
+      if model.hostUpdateBusyCount == 0 { model.finishHostUpdate() }
+      confirmHostRestart = model.sessionHostUpdatePending
+    }
+    .buttonStyle(.plain)
+    .foregroundStyle(Theme.amber)
+    .alert("Restart to finish update?", isPresented: $confirmHostRestart) {
+      Button("Cancel", role: .cancel) {}
+      Button("Restart", role: .destructive) { model.finishHostUpdate(force: true) }
+    } message: {
+      let n = model.hostUpdateBusyCount
+      if n > 0 {
+        Text(n == 1 ? "1 agent is working; restarting interrupts it." : "\(n) agents are working; restarting interrupts them.")
+      } else {
+        Text("The session host is still in use. Restarting interrupts its active sessions.")
+      }
+    }
+  }
+
   @ViewBuilder private var activity: some View {
     if model.attention > 0 {
       item("\(model.attention) waiting", symbol: nil, color: Theme.amber)
@@ -173,7 +198,7 @@ struct StatusBar: View {
           if cfg.configuredDefaultAgent == nil { Label("Automatic", systemImage: "checkmark") }
           else { Text("Automatic") }
         }
-        ForEach(cfg.agents.filter(\.enabled)) { a in
+        ForEach(model.agentChoices(keeping: cfg.configuredDefaultAgent)) { a in
           Button {
             update { $0.defaultAgent = a.id }
           } label: {

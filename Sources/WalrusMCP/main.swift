@@ -3,7 +3,8 @@ import Foundation
 import WalrusCore
 
 // Stdio MCP server injected into every Walrus ACP and Terminal UI session.
-// Forwards tool calls over a local Unix socket to Walrus's SubagentCoordinator.
+// Forwards tool calls over a local Unix socket to Walrus's SubagentCoordinator:
+// the cross-agent subagent tools and the built-in browser's `browser_*` tools.
 
 private let stdoutLock = NSLock()
 
@@ -32,14 +33,15 @@ private func writeLog(_ s: String) {
 }
 
 private func formatAgentSummary(_ meta: JSON?) -> String {
-  let agents = meta?["enabledAgents"]?.array ?? []
+  // No metadata at all (an older app) → name the built-ins; an empty list is authoritative.
+  guard let agents = meta?["enabledAgents"]?.array else { return "claude, codex, agy, grok, cursor" }
   let parts: [String] = agents.compactMap { a in
     guard let id = a["id"]?.string else { return nil }
     let name = a["name"]?.string ?? id
     let suffix = a["isSelf"]?.bool == true ? " (your harness)" : ""
     return "\(id) (\(name)\(suffix))"
   }
-  return parts.isEmpty ? "claude, codex, agy" : parts.joined(separator: ", ")
+  return parts.isEmpty ? "none (no agents are available as subagents)" : parts.joined(separator: ", ")
 }
 
 private func spawnModeDescription(_ meta: JSON?) -> String {
@@ -326,11 +328,16 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
   case "initialize":
     let proto = params["protocolVersion"]?.string ?? "2025-11-25"
     let meta = fetchMeta()
+    // Hosts from before the browser send neither flag and always offered the subagent tools.
+    let instructions = SubagentSkill.instructions(
+      enabledAgentsSummary: formatAgentSummary(meta),
+      subagents: meta?["subagentTools"]?.bool != false,
+      browser: meta?["browser"]?.bool == true)
     let result: JSON = [
       "protocolVersion": .string(proto),
       "capabilities": ["tools": [:], "prompts": [:]],
       "serverInfo": ["name": "walrus", "version": "0.1.0"],
-      "instructions": .string(SubagentSkill.instructions(enabledAgentsSummary: formatAgentSummary(meta))),
+      "instructions": .string(instructions),
     ]
     writeMessage(.response(id: id, result: result, error: nil))
 
@@ -339,9 +346,7 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
 
   case "tools/list":
     let meta = fetchMeta()
-    // No meta means the bridge is unreachable, not that the host is old: don't hide anything.
-    let tools = meta.map { BridgeFeatures.filter(tools: buildTools($0), supported: BridgeFeatures.advertised(in: $0)) }
-      ?? buildTools(nil)
+    let tools = BridgeFeatures.tools(subagent: buildTools(meta), browser: BrowserTools.definitions, meta: meta)
     writeMessage(.response(id: id, result: ["tools": .array(tools)], error: nil))
 
   case "prompts/list":
@@ -382,12 +387,14 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
       return
     }
     let arguments = params["arguments"] ?? .object([:])
-    let retry = idempotentTools.contains(name)
+    let retry = BrowserTools.isBrowserTool(name)
+      ? BrowserTools.isRetrySafe(name, arguments: arguments) : idempotentTools.contains(name)
     inFlight.enter()
     workQueue.async {
       defer { inFlight.leave() }
       // Only calls that depend on a newer host feature pay for the extra meta round trip.
-      if name == "finish_agent_worktree" || name == "spawn_agent", let meta = fetchMeta(),
+      if name == "finish_agent_worktree" || name == "spawn_agent" || BrowserTools.isBrowserTool(name),
+        let meta = fetchMeta(),
         let reason = BridgeFeatures.unsupported(
           tool: name, arguments: arguments, supported: BridgeFeatures.advertised(in: meta))
       {
@@ -401,10 +408,10 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
         let res = try client.requestSync(
           "bridge/call", params: ["tool": .string(name), "arguments": arguments],
           retryOnDrop: retry)
-        let text = res["text"]?.string ?? res.pretty
         let isError = res["isError"]?.bool ?? false
+        // Screenshots come back as an extra image block.
         let mcpResult: JSON = [
-          "content": [["type": "text", "text": .string(text)]],
+          "content": .array(BrowserReply.mcpContent(from: res)),
           "isError": .bool(isError),
         ]
         writeMessage(.response(id: id, result: mcpResult, error: nil))

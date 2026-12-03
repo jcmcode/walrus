@@ -55,7 +55,7 @@ struct RambleTaskEditor: View {
         .frame(minWidth: 440)
         Form {
           Picker("Agent", selection: $draft.agent) {
-            ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag($0.id) }
+            ForEach(model.agentChoices(keeping: draft.agent)) { Text($0.name).tag($0.id) }
           }
           .onChange(of: draft.agent) { old, new in
             if old != new {

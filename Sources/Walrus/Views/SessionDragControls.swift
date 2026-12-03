@@ -12,6 +12,8 @@ final class DragPreview<Zone: Equatable> {
   }
 
   private(set) var target: Target?
+  /// True from drag start until the drag ends, so views can do drag-only work (like measuring rows) only then.
+  private(set) var active = false
   @ObservationIgnored private var watchdog: Timer?
 
   func show(_ zone: Zone?, on id: UUID) {
@@ -22,6 +24,7 @@ final class DragPreview<Zone: Equatable> {
 
   func trackDrag() {
     guard watchdog == nil else { return }
+    if !active { active = true }
     let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         if NSEvent.pressedMouseButtons & 1 == 0 || !NSApp.isActive { self?.clear() }
@@ -37,6 +40,7 @@ final class DragPreview<Zone: Equatable> {
 
   func clear() {
     if target != nil { target = nil }
+    if active { active = false }
     watchdog?.invalidate()
     watchdog = nil
     SessionDrag.source = nil

@@ -199,6 +199,31 @@ func usageProbeParseTests(_ t: T, _ text: (String) throws -> String) throws {
   t.expect(!UsageProbe.commandSelected("❯ /usage\n  ❯ /usage-credits    Configure usage credits"))
   t.expect(!UsageProbe.commandSelected("❯ /usage"))
 
+  // cursor /usage screen: monthly allowance split by model pool, UTC cycle-end date
+  var utc = Calendar(identifier: .gregorian)
+  utc.timeZone = TimeZone(identifier: "UTC")!
+  let cu = UsageProbe.parseCursor(try text("cursor-usage-screen.txt"), now: now)
+  t.eq(cu.map(\.label), ["month", "month api", "month auto"])
+  t.eq(cu.map(\.percent), [1, 0, 1])
+  t.eq(cu.first?.resetsAt, utc.date(from: DateComponents(year: 2026, month: 12, day: 8)))
+  t.eq(UsageProbe.parse(agent: "cursor", try text("cursor-usage-screen.txt"), now: now), cu)
+  // "Resets Jan 3" seen in December is next year; the day itself still counts as this cycle.
+  t.eq(UsageProbe.cursorReset(month: "Jan", day: 3, now: now), utc.date(from: DateComponents(year: 2027, month: 1, day: 3)))
+  t.eq(
+    UsageProbe.cursorReset(month: "Nov", day: 30, now: now),
+    utc.date(from: DateComponents(year: 2026, month: 11, day: 30)))
+  t.eq(UsageProbe.parseCursor(" Usage • Pro\n Loading…", now: now).count, 0)
+  t.eq(UsageProbe.parseCursor(claudeShot, now: now).count, 0)
+  t.eq(UsageMerge.windowName("month"), "monthly")
+  t.eq(UsageProbe.executable("cursor"), "cursor-agent")
+  t.eq(UsageProbe.executable("claude"), "claude")
+  // Cursor's prompt has no rules around it and marks the menu row with →.
+  let cursorReady = "  Cursor Agent\n  v2026.12.02\n  → Plan, search, build anything\n  Auto"
+  t.expect(UsageProbe.isInputReady(cursorReady, agent: "cursor"))
+  t.expect(!UsageProbe.isInputReady("  ⚠ Workspace Trust Required\n  ▶ [a] Trust this workspace", agent: "cursor"))
+  t.expect(UsageProbe.commandSelected("  → /usage\n   → /usage                    Show plan and on-demand usage"))
+  t.expect(!UsageProbe.commandSelected("  → /usage\n   → /usage-limits   Other"))
+
   // probe scheduling
   let base = Date(timeIntervalSince1970: 1_000_000)
   func due(last: Double? = nil, cached: Double? = nil, busy: Bool = false) -> Bool {
@@ -224,6 +249,16 @@ func usageLiveTests(_ t: T) throws {
   if let live = UsageReaders.codex() {
     print("  live codex:", live.gauges.map { "\($0.label)=\($0.percent)% resets \($0.resetsAt.map { UsageMerge.resetsIn($0) } ?? "?")" }, "updated", live.updated.map { UsageMerge.ago($0) } ?? "?")
   }
+  // Read-only: lists banked resets, never consumes one.
+  if Shell.which("codex") != nil {
+    do {
+      let r = try CodexResetProvider().read()
+      print("  live codex resets: \(r.summary()) (\(r.credits.count) with details)")
+      t.expect(r.available >= r.credits.count)
+    } catch {
+      t.fail("codex reset read failed: \(error)")
+    }
+  }
   for agent in UsageProbe.agents {
     let start = Date()
     let r = UsageProbe.run(agent: agent)
@@ -241,4 +276,36 @@ func usageLiveTests(_ t: T) throws {
     }
     t.expect(!Tmux.hasSession(UsageProbe.sessionName(agent)), "probe session left behind")
   }
+}
+
+func usageCompactWindowTests(_ t: T) throws {
+  let snap = UsageSnapshot(
+    agent: "agy",
+    gauges: [
+      UsageGauge(label: "5h gemini", percent: 10, resetsAt: nil),
+      UsageGauge(label: "7d gemini", percent: 70, resetsAt: nil),
+      UsageGauge(label: "5h claude", percent: 30, resetsAt: nil),
+    ])
+  t.eq(UsageMerge.compactGauge(snap, preference: nil)?.label, "7d gemini")
+  t.eq(UsageMerge.compactGauge(snap, preference: "auto")?.label, "7d gemini")
+  t.eq(UsageMerge.compactGauge(snap, preference: "5h")?.label, "5h claude")
+  t.eq(UsageMerge.compactGauge(snap, preference: "7d")?.label, "7d gemini")
+  t.eq(UsageMerge.compactGauge(snap, preference: "30d")?.label, "7d gemini")
+  t.expect(UsageMerge.compactGauge(UsageSnapshot(agent: "x", gauges: []), preference: "5h") == nil)
+  t.eq(UsageMerge.compactChoices(snap), ["5h", "7d"])
+  t.eq(UsageMerge.compactOptions(snapshot: snap, saved: nil), ["auto", "5h", "7d"])
+  t.eq(UsageMerge.compactOptions(snapshot: nil, saved: "7d"), ["auto", "7d"])
+  t.eq(UsageMerge.compactOptions(snapshot: nil, saved: nil), ["auto"])
+  let one = UsageSnapshot(agent: "x", gauges: [UsageGauge(label: "5h", percent: 1, resetsAt: nil)])
+  t.eq(UsageMerge.compactOptions(snapshot: one, saved: "7d"), ["auto", "5h", "7d"])
+  t.eq(UsageMerge.windowTitle("5h"), "5-hour")
+  t.eq(UsageMerge.windowTitle("7d"), "Weekly")
+
+  // old configs without the key load with the default
+  let cfg = try JSONDecoder().decode(WalrusConfig.self, from: Data("{}".utf8))
+  t.eq(cfg.usageCompactWindow, [:])
+  var set = WalrusConfig()
+  set.usageCompactWindow = ["agy": "5h"]
+  let back = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(set))
+  t.eq(back.usageCompactWindow["agy"], "5h")
 }

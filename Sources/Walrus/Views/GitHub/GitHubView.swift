@@ -231,7 +231,7 @@ struct GitHubView: View {
   @ViewBuilder
   private func itemMenu(_ item: GitHubItem) -> some View {
     Button("Assign to Agent…") { model.assign(item, in: project) }
-    ForEach(model.config.agents.filter(\.enabled)) { a in
+    ForEach(model.availableAgents) { a in
       Button("Assign to \(a.name)") { model.assign(item, in: project, agent: a.id) }
     }
     if let t = model.thread(linkedTo: item, in: project) {
@@ -459,7 +459,7 @@ struct GitHubItemDetailContent: View {
       .controlSize(.large)
       .keyboardShortcut(.return, modifiers: .command)
       Menu {
-        ForEach(model.config.agents.filter(\.enabled)) { a in
+        ForEach(model.availableAgents) { a in
           Button("Assign to \(a.name)") { model.assign(item, in: project, agent: a.id) }
         }
       } label: {

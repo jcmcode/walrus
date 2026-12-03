@@ -124,7 +124,7 @@ func statusCatalogModesTests(_ t: T) throws {
       t.expect(rig.wait { s.status == .idle && s.isConnected })
       let all = ["auto", "plan", "full-access"]
       t.eq(s.modes.map(\.id), subagent ? ["auto", "full-access"] : all)
-      t.eq(coordinator.offer(for: s.spec).modes?.map(\.id), all)
+      t.eq(coordinator.offer(for: s.spec).modes.map(\.id), all)
     }
     coordinator.flushCatalog()
     let reopened = SubagentCoordinator(bridge: bridge, catalogURL: catalog)

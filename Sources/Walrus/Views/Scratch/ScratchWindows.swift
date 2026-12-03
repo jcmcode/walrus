@@ -526,7 +526,8 @@ private struct ScratchBar<Status: View, Controls: View>: View {
 }
 
 /// Pane bars drag into splits and double-click to zoom, like thread pane headers.
-private struct PaneDragAndZoom: ViewModifier {
+/// Drag a pane by its bar to split, double-click to zoom. Shared with the browser pane.
+struct PaneDragAndZoom: ViewModifier {
   @Environment(AppModel.self) private var model
   let id: UUID
   let title: String

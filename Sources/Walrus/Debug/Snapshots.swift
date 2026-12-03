@@ -104,6 +104,9 @@ enum Snapshots {
       (ThemeSnapshots.self, ThemeSnapshots.render),
       (RambleSnapshots.self, RambleSnapshots.render),
       (StatusSnapshots.self, StatusSnapshots.render),
+      (UsageSnapshots.self, UsageSnapshots.render),
+      (UsagePanelSnapshots.self, UsagePanelSnapshots.render),
+      (BrowserSnapshots.self, BrowserSnapshots.render),
     ]
     for (area, render) in areas where want(area) { render(r) }
     exit(0)
@@ -164,6 +167,13 @@ enum ShellSnapshots {
         agent: "codex",
         gauges: [UsageGauge(label: "5h", percent: 18, resetsAt: Date().addingTimeInterval(10800))],
         updated: Date().addingTimeInterval(-240)),
+      UsageSnapshot(
+        agent: "agy",
+        gauges: [
+          UsageGauge(label: "5h gemini", percent: 12, resetsAt: Date().addingTimeInterval(9000)),
+          UsageGauge(label: "7d gemini", percent: 64, resetsAt: Date().addingTimeInterval(400_000)),
+        ],
+        updated: Date().addingTimeInterval(-3 * 3600)),
     ]
 
     let pr = Snapshots.Renderer(dir: r.dir, model: previewModel)
@@ -184,9 +194,18 @@ enum ShellSnapshots {
       CommandPalette()
     }
 
-    pr.shot("new-thread", CGSize(width: 530, height: 500)) {
-      NewThreadSheet(project: p1)
-        .padding(16)
+    pr.shot("new-thread", CGSize(width: 530, height: 580)) {
+      NewThreadSheet(
+        project: p1,
+        previewOffers: [
+          AgentOffer(
+            id: previewModel.config.agents.first { $0.enabled }?.id ?? "claude", name: "Claude",
+            models: [SessionChoice(id: "opus", name: "Opus"), SessionChoice(id: "sonnet", name: "Sonnet")],
+            effortsByModel: ["opus": ["low", "medium", "high"], "sonnet": ["low", "high"]],
+            modes: [SessionChoice(id: "auto", name: "Auto"), SessionChoice(id: "plan", name: "Plan")])
+        ]
+      )
+      .padding(16)
     }
 
     previewModel.placeThread(t2.id, beside: t1.id, edge: .trailing)

@@ -57,9 +57,13 @@ private struct RambleHeader: View {
           .font(Theme.ui(13.5, .semibold))
           .onSubmit(commitTitle)
           .frame(maxWidth: 360, alignment: .leading)
-        Text(subtitle)
-          .font(Theme.ui(11))
-          .foregroundStyle(Theme.textMuted)
+        if ramble.canRetarget && model.projects.count > 1 {
+          projectPicker
+        } else {
+          Text(subtitle)
+            .font(Theme.ui(11))
+            .foregroundStyle(Theme.textMuted)
+        }
       }
       Spacer(minLength: 8)
       plannerChip
@@ -86,6 +90,33 @@ private struct RambleHeader: View {
     } message: {
       Text("Sessions it already started keep running as normal threads.")
     }
+  }
+
+  /// Choose the project this ramble targets; locked (plain subtitle) once planning starts.
+  private var projectPicker: some View {
+    let name = model.projects.first { $0.id == ramble.projectID }?.name ?? "Project"
+    return Menu {
+      ForEach(model.projects) { p in
+        Button {
+          model.retargetRamble(ramble.id, to: p.id)
+        } label: {
+          if p.id == ramble.projectID { Label(p.name, systemImage: "checkmark") } else { Text(p.name) }
+        }
+      }
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: "folder").font(.system(size: 10))
+        Text(name)
+        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+      }
+      .font(Theme.ui(11))
+      .foregroundStyle(Theme.textDim)
+    }
+    .menuStyle(.button)
+    .buttonStyle(.plain)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .help("Project this ramble targets. Locked once the planner starts.")
   }
 
   private var subtitle: String {

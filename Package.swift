@@ -17,11 +17,14 @@ let package = Package(
   targets: [
     // UI-free logic: ACP client, store, config, git, tmux, usage. Unit-tested.
     .target(name: "WalrusCore", swiftSettings: [.swiftLanguageMode(.v5)]),
+    // The built-in browser's WebKit engine (`browser_*` tools), shared by the app and acp-smoke.
+    .target(name: "WalrusBrowser", dependencies: ["WalrusCore"], swiftSettings: [.swiftLanguageMode(.v5)]),
     // The SwiftUI app.
     .executableTarget(
       name: "Walrus",
       dependencies: [
         "WalrusCore",
+        "WalrusBrowser",
         .product(name: "GhosttyTerminal", package: "libghostty-spm"),
         .product(name: "Sparkle", package: "Sparkle"),
       ],
@@ -35,7 +38,7 @@ let package = Package(
       swiftSettings: [.swiftLanguageMode(.v5)]),
     // CLI that drives each ACP agent headlessly, for testing and fixture capture.
     .executableTarget(
-      name: "ACPSmoke", dependencies: ["WalrusCore"],
+      name: "ACPSmoke", dependencies: ["WalrusCore", "WalrusBrowser"],
       swiftSettings: [.swiftLanguageMode(.v5)]),
     // Plain executable test runner: XCTest/Testing need full Xcode, and we only
     // require the Command Line Tools. Run with `swift run walrus-tests`.

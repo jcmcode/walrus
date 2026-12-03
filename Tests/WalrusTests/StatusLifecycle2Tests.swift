@@ -67,17 +67,19 @@ func statusLifecycle2Tests(_ t: T) throws {
   try MainActor.assumeIsolated {
     let coordinator = SubagentCoordinator(bridge: SubagentBridgeServer(secretKey: Data("test".utf8)), catalogURL: nil)
     let spec = AgentSpec(id: user.agent, name: "Example", command: [])
-    let oldOffer = try encoder.encode(coordinator.offer(for: spec))
-    t.eq(try JSON.parse(oldOffer)["modes"], nil)
-    t.eq(try decoder.decode(AgentOffer.self, from: oldOffer).modes, nil)
-    var malformed = try JSONSerialization.jsonObject(with: oldOffer) as! [String: Any]
+    let current = try encoder.encode(coordinator.offer(for: spec))
+    // An older host omits the key entirely: that reads as "modes unknown" (empty).
+    var legacy = try JSONSerialization.jsonObject(with: current) as! [String: Any]
+    legacy.removeValue(forKey: "modes")
+    t.eq(try decoder.decode(AgentOffer.self, from: JSONSerialization.data(withJSONObject: legacy)).modes, [])
+    var malformed = try JSONSerialization.jsonObject(with: current) as! [String: Any]
     malformed["modes"] = false
-    t.eq(try decoder.decode(AgentOffer.self, from: JSONSerialization.data(withJSONObject: malformed)).modes, nil)
+    t.eq(try decoder.decode(AgentOffer.self, from: JSONSerialization.data(withJSONObject: malformed)).modes, [])
     let session = ThreadSession(thread: user, spec: spec)
     session.modes = [SessionChoice(id: "custom", name: "Read Only")]
     coordinator.noteOptions(from: session)
     let offer = try decoder.decode(AgentOffer.self, from: encoder.encode(coordinator.offer(for: spec)))
     t.eq(offer.modes, session.modes)
-    t.eq(ThreadSession.preferredReadOnlyModeID(in: offer.modes ?? []), "custom")
+    t.eq(ThreadSession.preferredReadOnlyModeID(in: offer.modes), "custom")
   }
 }

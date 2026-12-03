@@ -346,12 +346,28 @@ public enum CommitMessageAI {
   public static let prompt =
     "Write a concise conventional commit message (subject ≤ 72 chars, optional body) for this diff. Output only the message."
 
-  /// One-shot print-mode command lines to try in order, per agent id.
+  /// Stands in for "instruction + diff" in an argv, for CLIs that take the whole prompt from
+  /// their `-p` argument and ignore stdin (Grok).
+  public static let combinedPromptArg = "{prompt+diff}"
+  /// Argv has to fit macOS's ~1 MB ARG_MAX (bytes, shared with the environment), so a diff
+  /// passed inline is capped in UTF-8 bytes with plenty of headroom.
+  static let inlineDiffLimit = 200_000
+  /// CLIs that run from Walrus's scratch folder rather than the repo: they get everything on
+  /// stdin, and Cursor's `--trust` would otherwise mark the user's repo trusted for good.
+  static let scratchDirCommands: Set<String> = ["cursor-agent"]
+  static var scratchDir: URL { Paths.supportDir.appendingPathComponent("commit-message") }
+
+  /// One-shot print-mode command lines to try in order, per agent id. Commands that carry
+  /// `prompt` get the diff on stdin; commands without it get instruction and diff together on
+  /// stdin (Cursor reads stdin only when there is no positional prompt).
   public static func commands(agent: String) -> [[String]] {
     switch agent {
     case "claude": [["claude", "-p", "--model", "haiku", prompt], ["claude", "-p", prompt]]
     case "codex": [["codex", "exec", prompt]]
     case "agy": [["agy", "-p", prompt]]
+    case "grok": [["grok", "-p", combinedPromptArg]]
+    // Read-only ask mode; --trust skips the workspace-trust prompt that blocks print mode.
+    case "cursor": [["cursor-agent", "-p", "--mode", "ask", "--trust"]]
     default: [["claude", "-p", prompt]]
     }
   }
@@ -368,6 +384,27 @@ public enum CommitMessageAI {
     return s
   }
 
+  /// The longest prefix of whole characters that fits in `bytes` of UTF-8.
+  package static func utf8Prefix(_ s: String, bytes: Int) -> String {
+    guard s.utf8.count > bytes else { return s }
+    var end = s.utf8.index(s.utf8.startIndex, offsetBy: bytes)
+    // Step back to a character boundary (String.Index(_:within:) is nil inside one).
+    while String.Index(end, within: s) == nil { end = s.utf8.index(before: end) }
+    return String(s[..<end])
+  }
+
+  /// Arguments (after the executable) and stdin for one command line; see `commands`.
+  package static func invocation(_ cmd: [String], diff: String) -> (args: [String], input: String) {
+    let args = Array(cmd.dropFirst())
+    if let i = args.firstIndex(of: combinedPromptArg) {
+      var inline = args
+      inline[i] = prompt + "\n\n" + utf8Prefix(diff, bytes: inlineDiffLimit)
+      return (inline, "")
+    }
+    if args.contains(prompt) { return (args, diff) }
+    return (args, prompt + "\n\n" + diff)
+  }
+
   public static func generate(agent: String, cwd: String, diff: String, timeout: TimeInterval = 60)
     -> Result<String, GitError>
   {
@@ -375,7 +412,13 @@ public enum CommitMessageAI {
     var lastErr = "agent CLI not found"
     for cmd in commands(agent: agent) {
       guard let exe = Shell.which(cmd[0]) else { lastErr = "'\(cmd[0])' not found in PATH"; continue }
-      let r = Shell.runWithInput(exe, Array(cmd.dropFirst()), input: diff, cwd: cwd, timeout: timeout)
+      let (args, input) = invocation(cmd, diff: diff)
+      var dir = cwd
+      if scratchDirCommands.contains(cmd[0]) {
+        try? FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
+        dir = scratchDir.path
+      }
+      let r = Shell.runWithInput(exe, args, input: input, cwd: dir, timeout: timeout)
       let out = clean(r.stdout)
       if r.ok, !out.isEmpty { return .success(out) }
       lastErr = r.status == 124 ? "timed out" : (r.stderr.trimmingCharacters(in: .whitespacesAndNewlines))

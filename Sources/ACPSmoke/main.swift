@@ -1,14 +1,20 @@
+import AppKit
 import Foundation
+import WalrusBrowser
 import WalrusCore
 
 // Drives an ACP agent headlessly through ThreadSession:
 //   swift run acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id]
 //                       [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs]
-//                       [--attach path]... [--ramble] [--status] [--effort level]
+//                       [--attach path]... [--ramble] [--status] [--effort level] [--subagents]
+//                       [--browser [--browser-external]]
 // --ramble treats the prompt as a ramble: it is sent as the planner's first message
 // (read-only mode) and the parsed plan is printed at the end.
 // --status runs the Status agent: the prompt is "demo" (a built-in synthetic project with a
 // known answer key) or a path to a digest text file; the parsed report is printed at the end.
+// --browser attaches the walrus MCP with the built-in browser tools, backed by a headless
+// page in this process; each browser call is printed. --browser-external lifts the
+// local-addresses-only policy. Add --subagents to offer the subagent tools too.
 // Prints each session/update compactly, then the final transcript. Permission
 // requests are auto-answered (allow_once with --allow, otherwise reject).
 
@@ -21,7 +27,7 @@ func usage() -> Never {
   FileHandle.standardError.write(
     Data(
       """
-      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble] [--status] [--effort level]
+      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble] [--status] [--effort level] [--subagents] [--browser [--browser-external]]
 
       """.utf8))
   exit(2)
@@ -44,6 +50,8 @@ var statusMode = false
 /// initialised (top-level code stops there), which the compiler flags as unreachable.
 nonisolated(unsafe) var currentStatusRefs: [String: StatusDigest.ThreadRef] = [:]
 var effort: String?
+var enableBrowser = false
+var browserExternal = false
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let a = args.next() {
   switch a {
@@ -60,6 +68,8 @@ while let a = args.next() {
   case "--ramble": rambleMode = true
   case "--status": statusMode = true
   case "--effort": effort = arg(args.next())
+  case "--browser": enableBrowser = true
+  case "--browser-external": browserExternal = true
   case "-h", "--help": usage()
   default: positional.append(a)
   }
@@ -72,8 +82,9 @@ if !cwd.hasPrefix("/") { cwd = FileManager.default.currentDirectoryPath + "/" + 
 // "/repo/." or "/repo/sub/.." would otherwise name the project "." or "..".
 cwd = URL(fileURLWithPath: cwd).standardizedFileURL.path
 
-if rambleMode && (mode != nil || enableSubagents) {
-  FileHandle.standardError.write(Data("--ramble runs the planner read-only and without Walrus tools; drop --mode / --subagents.\n".utf8))
+if rambleMode && (mode != nil || enableSubagents || enableBrowser) {
+  FileHandle.standardError.write(
+    Data("--ramble runs the planner read-only and without Walrus tools; drop --mode / --subagents / --browser.\n".utf8))
   exit(2)
 }
 if statusMode && resume != nil {
@@ -84,7 +95,13 @@ if statusMode && (rambleMode || mode != nil || enableSubagents) {
   FileHandle.standardError.write(Data("--status runs read-only and without Walrus tools; drop --ramble / --mode / --subagents.\n".utf8))
   exit(2)
 }
-let config = WalrusConfig.load()
+var config = WalrusConfig.load()
+if enableBrowser {
+  config.browserEnabled = true
+  config.browserAllowExternal = browserExternal
+  // Only the tools asked for: --browser alone offers just the browser.
+  config.subagentsEnabled = enableSubagents
+}
 guard let spec = config.agent(agentID) ?? AgentSpec.defaults.first(where: { $0.id == agentID })
 else {
   print("unknown agent \(agentID); known: \(config.agents.map(\.id).joined(separator: ", "))")
@@ -230,8 +247,9 @@ MainActor.assumeIsolated {
   thread.mode = mode
   let session = ThreadSession(thread: thread, spec: spec)
   var smokeHost: SmokeSubagentHost?
-  if enableSubagents {
+  if enableSubagents || enableBrowser {
     let coord = SubagentCoordinator(catalogURL: nil)
+    if enableBrowser { coord.browser = SmokeBrowser() }
     let host = SmokeSubagentHost(config: config, coordinator: coord)
     host.threads.append(thread)
     host.sessions[thread.id] = session
@@ -242,7 +260,7 @@ MainActor.assumeIsolated {
       session.autoApproveWalrusTools = true
       smokeHost = host
     } catch {
-      print("!!! failed to start subagent bridge: \(error)")
+      print("!!! failed to start the walrus MCP bridge: \(error)")
       exit(1)
     }
   }
@@ -344,6 +362,24 @@ MainActor.assumeIsolated {
   }
   session.send(prompt, attachments: attachments)
 }
+// WebKit needs the main run loop (dispatchMain alone doesn't service it).
+while true { _ = RunLoop.main.run(mode: .default, before: .distantFuture) }
+
+/// The headless page host for `--browser`, logging each call and its reply.
+@MainActor
+final class SmokeBrowser: BrowserDriver {
+  let pages = BrowserManager()
+
+  func perform(_ request: BrowserRequest) async -> BrowserReply {
+    print("  [browser] \(request.command.activity)")
+    let reply = await pages.perform(request)
+    let image = reply.image.map { " +png \($0.count) bytes" } ?? ""
+    print("  [browser] \(reply.isError ? "error" : "ok")\(image): \(short(reply.text, 300))")
+    return reply
+  }
+}
+
+
 /// The plan parsed from the last reply (`--ramble`).
 func printPlan(_ items: [ChatItem]) {
   let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
@@ -373,5 +409,3 @@ func printReport(_ items: [ChatItem]) {
     if let d = item.detail { print("    \(d)") }
   }
 }
-
-dispatchMain()
