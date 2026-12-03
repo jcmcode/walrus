@@ -348,7 +348,7 @@ struct CommandPalette: View {
           subtitle: enabled
             ? "What needs a decision, what work is outstanding and what is blocked"
             : "Turned off for this project",
-          symbol: StatusFeature.symbol, tint: enabled ? Theme.amber : Theme.textMuted,
+          symbol: StatusFeature.symbol, tint: enabled ? Theme.amber : Theme.textMuted, shortcut: "⇧⌘L",
           action: { [model] in model.openStatus() }))
     }
     for d in model.rambles where !d.archived {

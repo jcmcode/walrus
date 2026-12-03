@@ -4,11 +4,18 @@ import WalrusCore
 /// One Status run in flight for a project.
 struct StatusRun {
   let id = UUID()
-  let started = Date()
+  let started: Date
   let agentName: String
   let requestedModel: String?
   /// From the run's settings, fixed when it starts.
   let timeout: TimeInterval
+
+  init(agentName: String, requestedModel: String?, timeout: TimeInterval, started: Date = Date()) {
+    self.agentName = agentName
+    self.requestedModel = requestedModel
+    self.timeout = timeout
+    self.started = started
+  }
   var digestTask: Task<StatusDigest.CacheRead?, Never>?
   var coverageKnown = false
   var corruptCaches: [UUID: StatusDigest.CacheVersion] = [:]
@@ -52,6 +59,23 @@ extension AppModel {
   }
 
   func isStatusRunning(_ projectID: UUID) -> Bool { statusRuns[projectID] != nil }
+
+  /// What a run in flight is doing, for the popover: "Reading 12 threads" while the digest is
+  /// built, then "Claude · sonnet is writing the report". Nil when nothing is running.
+  func statusRunProgress(_ projectID: UUID) -> (phase: String, started: Date)? {
+    guard let run = statusRuns[projectID] else { return nil }
+    guard run.threadID != nil else { return ("Reading saved transcripts", run.started) }
+    let who = [run.agentName, run.requestedModel].compactMap { $0 }.joined(separator: " · ")
+    let threads = run.threadCount == 1 ? "1 thread" : "\(run.threadCount) threads"
+    return ("\(who) is reviewing \(threads)", run.started)
+  }
+
+  /// The top-bar badge: threads in the last report that still have something open. A thread
+  /// archived or deleted since the run no longer counts (the popover still lists it, dimmed).
+  func statusOpenCount(for project: Project) -> Int {
+    guard let report = project.status?.report else { return 0 }
+    return report.threads.filter { entry in entry.threadID.map(isAvailable) ?? true }.count
+  }
 
   /// The configured agent when enabled, else the default agent.
   func statusAgentSpec(_ settings: StatusSettings) -> AgentSpec? {
@@ -163,7 +187,8 @@ extension AppModel {
       return
     }
     let run = StatusRun(
-      agentName: spec.name, requestedModel: spec.id == settings.agent ? settings.model : nil,
+      agentName: spec.name,
+      requestedModel: spec.id == settings.agent ? StatusAgentCheck.effectiveModel(settings.model, agent: spec.id) : nil,
       timeout: settings.timeout)
     statusRuns[projectID] = run
     updateProjectStatus(projectID) {
@@ -237,7 +262,7 @@ extension AppModel {
       cwd: statusWorkDir.path)
     t.isStatusAgent = true
     if spec.id == settings.agent {
-      t.model = settings.model
+      t.model = StatusAgentCheck.effectiveModel(settings.model, agent: spec.id)
       t.settings = settings.effort.map { ["effort": $0] }
     }
     guard !threads.contains(where: { $0.id == t.id }), existingSession(t.id) == nil else {

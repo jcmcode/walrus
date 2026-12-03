@@ -31,9 +31,11 @@ public struct StatusSettings: Codable, Hashable, Sendable {
   public static let defaultTimeoutMinutes = 8
 
   /// Cheap and fast by default: the agent only reads a prepared digest and writes a short list.
+  /// Sonnet, not Haiku: Claude Code runs Haiku as Sonnet in plan mode, which Status needs
+  /// (`StatusAgentCheck.readOnlySubstitutes`), so "Haiku" would only be a label.
   public init(
     intervalMinutes: Int? = nil, onlyWhenActive: Bool = true,
-    agent: String = "claude", model: String? = "haiku", effort: String? = "low",
+    agent: String = "claude", model: String? = "sonnet", effort: String? = "low",
     maxThreads: Int = StatusSettings.defaultMaxThreads, timeoutMinutes: Int = StatusSettings.defaultTimeoutMinutes
   ) {
     self.intervalMinutes = intervalMinutes
@@ -67,7 +69,7 @@ public struct StatusSettings: Codable, Hashable, Sendable {
     onlyWhenActive = (try? c.decodeIfPresent(Bool.self, forKey: .onlyWhenActive)) ?? d.onlyWhenActive
     let agent = (try? c.decodeIfPresent(String.self, forKey: .agent))?.trimmingCharacters(in: .whitespaces)
     self.agent = agent.flatMap { $0.isEmpty ? nil : $0 } ?? d.agent
-    model = Self.optionalString(c, .model, default: d.model)
+    model = StatusAgentCheck.effectiveModel(Self.optionalString(c, .model, default: d.model), agent: self.agent)
     effort = Self.optionalString(c, .effort, default: d.effort)
     maxThreads = Self.bounded(c, .maxThreads, Self.maxThreadsRange) ?? d.maxThreads
     timeoutMinutes = Self.bounded(c, .timeoutMinutes, Self.timeoutRange) ?? d.timeoutMinutes
@@ -116,6 +118,12 @@ public struct StatusSettings: Codable, Hashable, Sendable {
   }
 
   public var timeout: TimeInterval { TimeInterval(timeoutMinutes) * 60 }
+
+  /// "Claude · sonnet · low", for the reset button, from the real defaults.
+  public static var defaultAgentLabel: String {
+    let d = StatusSettings()
+    return (["Claude", d.model, d.effort] as [String?]).compactMap { $0 }.joined(separator: " · ")
+  }
 }
 
 /// `WalrusConfig.status`: the master switch, the top-bar options, and the default run settings.
@@ -286,6 +294,24 @@ public enum StatusSchedule {
 public enum StatusAgentCheck {
   /// Agents known to offer no read-only mode, for when they haven't advertised modes yet.
   static let knownWithoutReadOnly: Set<String> = ["agy"]
+
+  /// Models an agent runs as another one in its read-only mode. Claude Code upgrades Haiku to
+  /// Sonnet in plan mode (seen with claude-agent-acp 0.113: the turn's usage reports
+  /// claude-sonnet whichever order mode and model are set in, and the model option may still
+  /// read "haiku"). Status can't run outside plan mode, so offering Haiku would mislabel cost.
+  public static let readOnlySubstitutes: [String: [String: String]] = ["claude": ["haiku": "sonnet"]]
+
+  /// The model a read-only session really runs for this choice; saved Claude/Haiku settings
+  /// (the old default) load as Sonnet, which is what those runs used.
+  public static func effectiveModel(_ model: String?, agent: String) -> String? {
+    guard let model else { return nil }
+    return readOnlySubstitutes[agent]?[model.lowercased()] ?? model
+  }
+
+  /// Whether a model can't be used as itself in the agent's read-only mode.
+  public static func isSubstituted(_ model: String, agent: String) -> Bool {
+    readOnlySubstitutes[agent]?[model.lowercased()] != nil
+  }
 
   /// - Parameters:
   ///   - fallback: the agent a run would actually use (`AppModel.statusAgentSpec`).

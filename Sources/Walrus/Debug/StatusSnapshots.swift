@@ -29,7 +29,8 @@ import WalrusCore
       t.archived = archived
       return t
     }
-    let login = thread("Fix login redirect loop", "claude", 4)
+    // Active after the report (generated 4 minutes ago): its row is tagged "New activity".
+    let login = thread("Fix login redirect loop", "claude", 1)
     let ci = thread("Speed up CI", "codex", 95)
     let migrate = thread("Migrate state.json v2", "claude", 60 * 5)
     let flaky = thread("Investigate flaky upload test", "agy", 60 * 6)
@@ -49,7 +50,7 @@ import WalrusCore
         item(.blocked, flaky, "Needs you to paste the log from a failing CI run"),
         item(.needsWork, archived, "Double-check whether the fallback key can be removed"),
         item(.needsWork, nil, "Review release notes before tagging the next build"),
-      ], threadCount: 40, eligibleCount: 63, source: "Claude · haiku")
+      ], threadCount: 40, eligibleCount: 63, source: "Claude · sonnet")
     project.status = ProjectStatus(report: report, lastRun: report.generated, coveredActivity: now)
     seed(projects: [project])
     r.shot("status-report", CGSize(width: 500, height: 580)) {
@@ -62,7 +63,7 @@ import WalrusCore
         generated: now.addingTimeInterval(-60),
         fallbackText:
           "Fix login is waiting on you about the session store. CI work has two failing tests. Everything else looks finished.",
-        threadCount: 4, source: "Claude · haiku"),
+        threadCount: 4, source: "Claude · sonnet"),
       lastRun: now)
     seed(projects: [fallback])
     r.shot("status-fallback", CGSize(width: 500, height: 580)) {
@@ -86,7 +87,7 @@ import WalrusCore
         item(.needsDecision, login, "Needs you to choose: rewrite the session store, or ship the one-line fix first"),
         item(.needsWork, ci, "Fix 2 failing ProjectSpacesTests after the cache change"),
       ],
-      fallbackText: StatusReport.partialNote, threadCount: 5, skippedItems: 3, source: "Claude · haiku")
+      fallbackText: StatusReport.partialNote, threadCount: 5, skippedItems: 3, source: "Claude · sonnet")
     partial.status = ProjectStatus(report: partialReport, lastRun: partialReport.generated)
     seed(projects: [partial])
     r.shot("status-partial", CGSize(width: 500, height: 580)) {
@@ -98,7 +99,7 @@ import WalrusCore
     partialDone.status = ProjectStatus(
       report: StatusReport(
         generated: now.addingTimeInterval(-120), summary: "Everything scanned is finished.",
-        fallbackText: StatusReport.partialNote, threadCount: 5, source: "Claude · haiku"),
+        fallbackText: StatusReport.partialNote, threadCount: 5, source: "Claude · sonnet"),
       lastRun: now)
     seed(projects: [partialDone])
     r.shot("status-partial-done", CGSize(width: 500, height: 580)) {
@@ -118,7 +119,7 @@ import WalrusCore
     var allClear = project
     allClear.status = ProjectStatus(
       report: StatusReport(
-        generated: now, summary: "All four threads look finished.", threadCount: 4, source: "Claude · haiku"),
+        generated: now, summary: "All four threads look finished.", threadCount: 4, source: "Claude · sonnet"),
       lastRun: now)
     seed(projects: [allClear])
     r.shot("status-all-clear", CGSize(width: 500, height: 580)) {
@@ -133,6 +134,15 @@ import WalrusCore
       StatusView(project: failed, runningOverride: false)
     }
 
+    // A failed refresh over an older report: the banner on top, the old rows still readable.
+    var failedOverReport = project
+    failedOverReport.status = ProjectStatus(
+      report: report, lastRun: now, lastError: "Timed out after 8 minutes.")
+    seed(projects: [failedOverReport])
+    r.shot("status-error-with-report", CGSize(width: 500, height: 580)) {
+      StatusView(project: failedOverReport, runningOverride: false)
+    }
+
     // Never run: the first-run setup (schedule + Run) instead of an automatic run.
     var fresh = project
     fresh.status = nil
@@ -140,9 +150,15 @@ import WalrusCore
     r.shot("status-empty", CGSize(width: 500, height: 580)) {
       StatusView(project: fresh, runningOverride: false)
     }
+    // A run past its digest: the header says who is reviewing how many threads, and for how long.
+    var run = StatusRun(agentName: "Claude", requestedModel: "sonnet", timeout: 480, started: now.addingTimeInterval(-12))
+    run.threadID = UUID()
+    run.threadCount = 7
+    r.model.statusRuns[fresh.id] = run
     r.shot("status-running", CGSize(width: 500, height: 580)) {
       StatusView(project: fresh, runningOverride: true)
     }
+    r.model.statusRuns[fresh.id] = nil
 
     // Off for this project: the popover says so and turns it back on.
     var off = project

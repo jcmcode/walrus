@@ -329,6 +329,18 @@ struct WalrusCommands: Commands {
       }
       .keyboardShortcut("g", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
+      if model.statusFeatureOn {
+        Button(StatusFeature.name) {
+          if model.showStatus {
+            model.showStatus = false
+          } else {
+            model.showMainWindow()
+            model.openStatus()
+          }
+        }
+        .keyboardShortcut("l", modifiers: [.command, .shift])
+        .disabled(model.newThreadTarget == nil)
+      }
       Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
       Button("Stop") {
         if let t = model.selectedThread { model.existingSession(t.id)?.cancel() }

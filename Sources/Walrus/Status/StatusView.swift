@@ -57,10 +57,14 @@ struct StatusView: View {
           .font(Theme.ui(13, .semibold))
           .foregroundStyle(Theme.text)
           .lineLimit(1)
-        Text(subtitle)
-          .font(Theme.ui(10.5))
-          .foregroundStyle(state?.lastError != nil && !running && isOn ? Theme.red : Theme.textMuted)
-          .lineLimit(2)
+        // Ticks so "Updated 4m ago" and a run's elapsed time stay true while the popover is open.
+        TimelineView(.periodic(from: .now, by: running ? 1 : 30)) { context in
+          Text(subtitle(now: context.date))
+            .font(Theme.ui(10.5))
+            .foregroundStyle(showsFailure && report == nil ? Theme.red : Theme.textMuted)
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
       }
       Spacer(minLength: 8)
       if running {
@@ -85,12 +89,20 @@ struct StatusView: View {
     .padding(.horizontal, 14).padding(.vertical, 9)
   }
 
-  private var subtitle: String {
-    if running { return "Reading \(current.name)'s threads…" }
+  /// The last run failed and nothing newer is running: the body shows why, with a way out.
+  private var showsFailure: Bool { isOn && !running && state?.lastError != nil }
+
+  private func subtitle(now: Date) -> String {
+    if running {
+      guard let progress = model.statusRunProgress(project.id) else { return "Reading \(current.name)'s threads…" }
+      return "\(progress.phase)… \(Self.elapsed(now.timeIntervalSince(progress.started)))"
+    }
     if !isOn { return "Turned off for this project" }
-    if let e = state?.lastError { return e }
-    guard let r = report else { return state?.lastRun == nil ? "Not run yet" : "No report from the last run" }
-    var parts = ["Updated \(Self.ago(r.generated))"]
+    guard let r = report else {
+      if showsFailure { return "The last run failed" }
+      return state?.lastRun == nil ? "Not run yet" : "No report from the last run"
+    }
+    var parts = ["Updated \(Self.ago(r.generated, now: now))"]
     if let s = r.source, !s.isEmpty { parts.append(s) }
     if let c = r.coverage { parts.append(c) }
     return parts.joined(separator: " · ")
@@ -104,6 +116,8 @@ struct StatusView: View {
     } else if let report {
       ScrollView {
         VStack(alignment: .leading, spacing: 8) {
+          // The last run failed but an older report is still worth reading: say so on top.
+          if showsFailure, let e = state?.lastError { failureBanner(e) }
           // Only a report with no rows and no note may read as an all-clear; a partial or
           // unreadable list never does.
           if report.isAllClear { allClear(report) }
@@ -152,12 +166,50 @@ struct StatusView: View {
     .padding(16)
   }
 
-  private var emptyState: some View {
+  /// Why the last run failed, with the two ways out: try again, or change what it runs on.
+  private func failureBanner(_ message: String) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.red)
+      VStack(alignment: .leading, spacing: 6) {
+        Text(report == nil ? "The last run failed" : "The last run failed, so this report is from an earlier one")
+          .font(Theme.ui(11.5, .semibold)).foregroundStyle(Theme.text)
+          .fixedSize(horizontal: false, vertical: true)
+        Text(message)
+          .font(Theme.ui(11.5)).foregroundStyle(Theme.textDim)
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 8) {
+          Button("Try Again") { model.runStatus(project.id) }
+          Button("Settings…") { withAnimation(Theme.snappy) { showSettings = true } }
+        }
+        .controlSize(.small)
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Theme.red.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.red.opacity(0.3), lineWidth: 1))
+  }
+
+  @ViewBuilder private var emptyState: some View {
+    if showsFailure, let e = state?.lastError {
+      VStack {
+        failureBanner(e)
+        Spacer()
+      }
+      .padding(14)
+    } else {
+      introState
+    }
+  }
+
+  private var introState: some View {
     VStack(spacing: 10) {
       Image(systemName: running ? "sparkles" : StatusFeature.symbol)
         .font(.system(size: 28, weight: .light))
         .foregroundStyle(Theme.textFaint)
-      Text(running ? "Reading your open threads…" : "What's left to do?")
+      Text(running ? "Working out what's left to do…" : "What's left to do?")
         .font(Theme.ui(13, .medium))
         .foregroundStyle(Theme.textDim)
       Text(
@@ -167,9 +219,12 @@ struct StatusView: View {
       .foregroundStyle(Theme.textMuted)
       .multilineTextAlignment(.center)
       .frame(maxWidth: 340)
-      if !running && report == nil && state?.lastRun == nil {
+      if running {
+        Text("Usually under a minute. Your threads keep working meanwhile.")
+          .font(Theme.ui(10.5)).foregroundStyle(Theme.textFaint)
+      } else if report == nil && state?.lastRun == nil {
         StatusFirstRunSetup(project: current)
-      } else if !running && report == nil {
+      } else if report == nil {
         Button("Run now") { model.runStatus(project.id) }.buttonStyle(.borderedProminent).controlSize(.small)
       }
     }
@@ -243,6 +298,8 @@ struct StatusView: View {
       target != nil
       ? nil
       : entry.threadID == nil ? "Unlinked" : (info?.archived == true ? "Archived" : "Deleted")
+    // Activity after the report means the item may already be dealt with (or have changed).
+    let changedSince = target != nil && report.map { info.map(\.updated) ?? .distantPast > $0.generated } == true
     let unavailableHelp: String =
       entry.threadID == nil
       ? "Couldn't match this item to one thread"
@@ -266,6 +323,13 @@ struct StatusView: View {
               .font(Theme.ui(10))
               .foregroundStyle(Theme.textFaint)
               .fixedSize()
+          }
+          if changedSince {
+            Text("New activity")
+              .font(Theme.ui(10))
+              .foregroundStyle(Theme.textMuted)
+              .fixedSize()
+              .help("This thread changed after the report. Refresh to see where it stands now.")
           }
           Spacer(minLength: 6)
           Text(Self.label(entry.category))
@@ -329,6 +393,12 @@ struct StatusView: View {
     case .needsWork: "Work"
     case .blocked: "Blocked"
     }
+  }
+
+  /// "8s", "1m 05s": a run's elapsed time.
+  static func elapsed(_ seconds: TimeInterval) -> String {
+    let s = max(0, Int(seconds))
+    return s < 60 ? "\(s)s" : String(format: "%dm %02ds", s / 60, s % 60)
   }
 
   static func ago(_ date: Date, now: Date = Date()) -> String {
@@ -504,8 +574,8 @@ struct StatusSettingsTab: View {
         } footer: {
           Text(
             StatusSchedule.summary(status.defaults) + " Projects use these unless they have separate settings. "
-              + "Claude Haiku at low effort is the default: in testing it was as accurate as Sonnet, and fastest "
-              + "and cheapest."
+              + "The default is Claude Sonnet at low effort. Haiku isn't offered for Claude: Claude Code runs it "
+              + "as Sonnet in the read-only mode \(StatusFeature.name) needs."
           )
           .font(.caption).foregroundStyle(.secondary)
         }
@@ -650,7 +720,7 @@ struct StatusSettingsFields: View {
       }
     }
     .help("A run that takes longer is stopped and reported as failed")
-    Button("Reset Agent to Default (Claude · Haiku · low)") { settings = settings.resettingAgent() }
+    Button("Reset Agent to Default (\(StatusSettings.defaultAgentLabel))") { settings = settings.resettingAgent() }
   }
 
   /// A hand-edited value outside the presets stays selectable instead of showing blank.
@@ -658,9 +728,11 @@ struct StatusSettingsFields: View {
     choices.contains(current) ? choices : choices + [current]
   }
 
+  /// Models the agent would run as something else in read-only mode (Claude's Haiku) aren't
+  /// offered: the run would be billed as the substitute while the label said otherwise.
   private var modelChoices: [String] {
-    var list = offer?.models.map(\.id) ?? []
-    if settings.agent == "claude" { for m in ["haiku", "sonnet", "opus"] where !list.contains(m) { list.append(m) } }
+    var list = (offer?.models.map(\.id) ?? []).filter { !StatusAgentCheck.isSubstituted($0, agent: settings.agent) }
+    if settings.agent == "claude" { for m in ["sonnet", "opus"] where !list.contains(m) { list.append(m) } }
     if let m = settings.model, !list.contains(m) { list.insert(m, at: 0) }
     return list
   }

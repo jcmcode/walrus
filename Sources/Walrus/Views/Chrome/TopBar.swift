@@ -153,11 +153,11 @@ struct TopBar: View {
   @ViewBuilder private var statusButton: some View {
     let project = model.newThreadTarget
     let on = project.map { model.isStatusOn(for: $0) } ?? false
-    let open = on && model.config.status.showBadge ? (project?.status?.report?.openCount ?? 0) : 0
+    let open = on && model.config.status.showBadge ? (project.map(model.statusOpenCount) ?? 0) : 0
     ChromeIconButton(
       symbol: StatusFeature.symbol,
       help: on || project == nil
-        ? "\(StatusFeature.name): what's left to do in this project"
+        ? "\(StatusFeature.name): what's left to do in this project (⇧⌘L)"
         : "\(StatusFeature.name): turned off for this project",
       active: model.showStatus, badge: open > 0 ? "\(min(open, 99))" : "", badgeColor: Theme.amber,
       busy: project.map { model.isStatusRunning($0.id) } ?? false

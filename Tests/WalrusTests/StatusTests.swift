@@ -438,7 +438,7 @@ func statusConfigTests(_ t: T) throws {
   t.eq(old.status, StatusConfig())
   t.expect(old.status.enabled && old.status.showButton && old.status.showBadge)
   t.eq(old.status.defaults.intervalMinutes, nil)
-  t.eq(old.status.defaults.model, "haiku")
+  t.eq(old.status.defaults.model, "sonnet")
   t.eq(old.status.defaults.maxThreads, 40)
   t.eq(old.status.defaults.timeoutMinutes, 8)
 
@@ -451,8 +451,23 @@ func statusConfigTests(_ t: T) throws {
   t.expect(partial.status.defaults.effort == "low", "an absent key keeps the cheap default")
   t.expect(partial.status.enabled, "a config from before the master switch keeps Status on")
   let absent = try JSONDecoder().decode(StatusSettings.self, from: Data("{\"agent\":\"claude\"}".utf8))
-  t.eq(absent.model, "haiku")
+  t.eq(absent.model, "sonnet")
   t.eq(absent.effort, "low")
+  // Claude Code runs Haiku as Sonnet in plan mode, so a saved Claude/Haiku choice (the old
+  // default) loads as what it really ran; other agents' models and casing are untouched.
+  let oldDefault = try JSONDecoder().decode(
+    StatusSettings.self, from: Data("{\"agent\":\"claude\",\"model\":\"haiku\",\"effort\":\"low\"}".utf8))
+  t.eq(oldDefault.model, "sonnet")
+  t.eq(oldDefault.effort, "low")
+  t.eq(StatusAgentCheck.effectiveModel("Haiku", agent: "claude"), "sonnet")
+  t.eq(StatusAgentCheck.effectiveModel("haiku", agent: "codex"), "haiku")
+  t.eq(StatusAgentCheck.effectiveModel("opus", agent: "claude"), "opus")
+  t.expect(StatusAgentCheck.effectiveModel(nil, agent: "claude") == nil, "the agent's own default stays nil")
+  t.expect(StatusAgentCheck.isSubstituted("haiku", agent: "claude") && !StatusAgentCheck.isSubstituted("sonnet", agent: "claude"))
+  let otherAgent = try JSONDecoder().decode(
+    StatusSettings.self, from: Data("{\"agent\":\"cursor\",\"model\":\"haiku\"}".utf8))
+  t.eq(otherAgent.model, "haiku")
+  t.eq(StatusSettings.defaultAgentLabel, "Claude · sonnet · low")
   let nulls = try JSONDecoder().decode(StatusSettings.self, from: Data("{\"model\":null,\"effort\":null}".utf8))
   t.expect(nulls.model == nil && nulls.effort == nil)
   let mistyped = try JSONDecoder().decode(
@@ -610,7 +625,7 @@ private func statusStateTests(_ t: T) throws {
   t.eq(loaded.projects[5].status?.report?.skippedItems, 2)
   t.eq(loaded.projects[6].status?.report?.items.count, 0)
   t.eq(loaded.projects[7].status?.settings?.intervalMinutes, nil)
-  t.eq(loaded.projects[7].status?.settings?.model, "haiku")
+  t.eq(loaded.projects[7].status?.settings?.model, "sonnet")
   t.eq(loaded.projects[8].status?.report?.skippedItems, 1_000_000)
   t.eq(loaded.projects[8].status?.report?.fallbackText, StatusReport.unreadableNote)
 
