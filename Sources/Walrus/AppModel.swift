@@ -602,6 +602,45 @@ final class AppModel {
     select(page.id)  // also brings the main window forward from Settings
   }
 
+  /// The thread whose browser the top bar's globe toggles: the selected thread, or the owner of
+  /// the selected browser pane. Hidden helper threads (planners, Status) never get one.
+  var browserThread: ThreadInfo? {
+    if let thread = selectedThread { return thread.isHidden ? nil : thread }
+    guard let id = selection, let page = browsers.page(pane: id) else { return nil }
+    return threadInfo(for: page.thread.id)
+  }
+
+  /// The browser pane for `thread` is in its project's workspace.
+  func isBrowserShown(for thread: ThreadInfo) -> Bool {
+    guard let page = browsers.page(thread: thread.id) else { return false }
+    return spaces.layout(for: thread.projectID).threadIDs.contains(page.id)
+  }
+
+  /// The pane whose address field should take focus when it appears: one the user just opened
+  /// themselves, which has nothing to show until they type an address.
+  var browserAddressFocus: UUID?
+
+  /// The user's own way into a thread's browser (top bar, Thread menu). It is the same page the
+  /// thread's agent drives, so either can open something for the other to look at. Opening
+  /// makes the page if the agent hasn't; toggling again hides the pane and keeps the page.
+  func toggleBrowser() {
+    guard let thread = browserThread else { return }
+    if let page = browsers.page(thread: thread.id) {
+      if isBrowserShown(for: thread) {
+        removeFromWorkspace(page.id)
+        if selection == page.id || selection == nil { select(thread.id) }
+      } else {
+        if page.url == nil { browserAddressFocus = page.id }
+        showBrowser(page)
+      }
+      return
+    }
+    let page = BrowserPage(thread: thread, allowExternal: config.browserAllowExternal)
+    browserAddressFocus = page.id
+    browsers.open(page)  // → onOpen docks it when auto-open is on
+    showBrowser(page)
+  }
+
   func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }
 
   // MARK: - Project spaces

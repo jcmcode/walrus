@@ -320,6 +320,9 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("d", modifiers: [.command, .shift])
       Button("Toggle Files") { model.toggleInspector(.files) }
         .keyboardShortcut("e", modifiers: [.command, .shift])
+      Button("Toggle Browser") { model.toggleBrowser() }
+        .keyboardShortcut("o", modifiers: [.command, .shift])
+        .disabled(model.browserThread == nil)
       Button("GitHub Issues & PRs") {
         if model.githubProject != nil {
           model.closeGitHub()

@@ -43,7 +43,8 @@ struct BrowserPaneView: View {
         if page.url == nil && !page.isLoading && preview == nil && Self.snapshotPreviews[page.id] == nil {
           VStack(spacing: 6) {
             Image(systemName: "globe").font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
-            Text("Waiting for the agent to open a page").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+            Text("Type an address above, or ask the agent to open a page")
+              .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .background(Theme.bg)
@@ -175,6 +176,7 @@ private struct BrowserBar: View {
 
 /// Back, forward, reload, the address, and the take-over toggle.
 private struct BrowserToolbar: View {
+  @Environment(AppModel.self) private var model
   let page: BrowserPage
   @State private var address = ""
   @FocusState private var editing: Bool
@@ -189,7 +191,7 @@ private struct BrowserToolbar: View {
       HStack(spacing: 5) {
         Image(systemName: page.url?.scheme == "https" ? "lock.fill" : "network")
           .font(.system(size: 9)).foregroundStyle(Theme.textFaint)
-        TextField("Local address, e.g. localhost:3000", text: $address)
+        TextField(page.allowExternal ? "Address or localhost:3000" : "Local address, e.g. localhost:3000", text: $address)
           .textFieldStyle(.plain)
           .font(Theme.mono(11))
           .foregroundStyle(Theme.text)
@@ -199,6 +201,7 @@ private struct BrowserToolbar: View {
         if page.isLoading { ProgressView().controlSize(.mini).scaleEffect(0.8) }
       }
       .padding(.horizontal, 8)
+      .frame(maxWidth: .infinity)  // an empty field would otherwise shrink to its placeholder
       .frame(height: 22)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing ? Theme.accent.opacity(0.7) : Theme.border))
@@ -208,8 +211,20 @@ private struct BrowserToolbar: View {
     .padding(.horizontal, 6)
     .frame(height: 30)
     .background(Theme.sidebar)
-    .onAppear { address = page.url?.absoluteString ?? "" }
+    .onAppear {
+      address = page.url?.absoluteString ?? ""
+      focusIfAsked()
+    }
+    .onChange(of: model.browserAddressFocus) { _, _ in focusIfAsked() }
     .onChange(of: page.url) { _, url in if !editing { address = url?.absoluteString ?? "" } }
+  }
+
+  /// The user opened this browser themselves: put them straight into the address field. The
+  /// pane may appear a moment after the request (docking, then layout), hence the short delay.
+  private func focusIfAsked() {
+    guard model.browserAddressFocus == page.id else { return }
+    model.browserAddressFocus = nil
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { editing = true }
   }
 
   private func navButton(_ symbol: String, help: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -278,7 +293,8 @@ private struct BrowserStatusLine: View {
           .font(Theme.ui(11)).foregroundStyle(page.busy ? Theme.text : Theme.textMuted)
           .lineLimit(1).truncationMode(.tail)
       } else {
-        Text("\(agentName) can drive this browser." + (page.allowExternal ? "" : " Only local addresses open."))
+        Text((model.config.browserEnabled ? "\(agentName) can drive this browser too." : "Agents' browser tools are off in Settings.")
+          + (page.allowExternal ? "" : " Only local addresses open."))
           .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
       }
       Spacer(minLength: 6)

@@ -201,6 +201,12 @@ struct TopBar: View {
         if let session { OpenInTerminal.toggle(session: session, model: model) }
       }
       .disabled(session.map { !OpenInTerminal.canSwitch($0, model: model) } ?? true)
+      let browserThread = model.browserThread
+      ChromeIconButton(
+        symbol: "globe", help: "Browser (⇧⌘O): a page you and this thread's agent share",
+        active: browserThread.map(model.isBrowserShown) ?? false
+      ) { model.toggleBrowser() }
+      .disabled(browserThread == nil)
       ChromeIconButton(
         symbol: "megaphone", help: "Ramble: talk it out, get agent sessions (⇧⌘B)",
         active: model.openRambleID != nil
