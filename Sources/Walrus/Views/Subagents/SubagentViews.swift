@@ -793,7 +793,11 @@ struct SubagentDetailView: View {
     let kids = info.visibleChildren
     return ScrollViewReader { proxy in
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 0) {
+        // Eager on purpose, like the sidebar (603b094). A live sample of a hung 0.1.77 showed
+        // this stack as a LazyVStack spinning the main thread at 100% for half an hour with
+        // nothing streaming: its own AllItemsPhaseMutation transactions re-dirtied layout
+        // every pass and never settled. A subagent holds tens of mostly collapsed rows.
+        VStack(alignment: .leading, spacing: 0) {
           if let prompt = info.prompt, !prompt.isEmpty {
             section("PROMPT")
             promptBox(prompt).padding(.bottom, 18)

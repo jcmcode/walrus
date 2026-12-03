@@ -85,8 +85,11 @@ func statusAdapterSessionTests(_ t: T) throws {
     }
     try stub("node", "echo v22.0.0")
     // Like npm, publish the executable before finishing the rest of the install.
+    // A wrapper, not a symlink: /usr/bin/python3 is an xcrun shim that dispatches on its
+    // invoked name, so a link called fake-acp makes macOS offer to install the developer tools.
     try stub("npm", """
-      /bin/ln -s \(Shell.quote(rig.python)) fake-acp || exit 1
+      printf '#!/bin/sh\\nexec %s "$@"\\n' \(Shell.quote(Shell.quote(rig.python))) > fake-acp.tmp || exit 1
+      /bin/chmod +x fake-acp.tmp && /bin/mv fake-acp.tmp fake-acp || exit 1
       for attempt in $(/usr/bin/jot 400); do
         [ -e release ] && exit 0
         /bin/sleep 0.05

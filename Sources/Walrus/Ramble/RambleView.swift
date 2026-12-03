@@ -234,7 +234,10 @@ private struct RambleColumn: View {
   private var timeline: some View {
     ScrollViewReader { proxy in
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 12) {
+        // Eager on purpose: a ramble is a few dozen variable-height markdown rows, the same
+        // shape as the sidebar and subagent drawer, where LazyVStack's item-phase updates
+        // looped forever and pinned the main thread (603b094, and the drawer after it).
+        VStack(alignment: .leading, spacing: 12) {
           if items.isEmpty {
             // Planner reset or not yet started: show what was rambled.
             ForEach(ramble.entries) { e in RambleBubble(text: e.text, date: e.date) }
