@@ -268,7 +268,13 @@ public enum BrowserURLPolicy {
     guard !trimmed.isEmpty else { throw BrowserArgumentError("The URL is empty.") }
     if trimmed.lowercased() == "about:blank" { return URL(string: "about:blank")! }
     var text = trimmed
-    if !hasScheme(text) { text = "http://" + text }
+    let typedScheme = hasScheme(text)
+    if !typedScheme { text = "http://" + text }
+    // Spaces mean a search, not an address; newer Foundation would percent-encode them into
+    // a host that then fails as a connection error, which explains nothing.
+    if !typedScheme, trimmed.contains(where: \.isWhitespace) {
+      throw BrowserArgumentError("'\(trimmed)' isn't an address. The Walrus browser doesn't search the web; type a URL such as localhost:3000.")
+    }
     guard let url = URL(string: text), let scheme = url.scheme?.lowercased() else {
       throw BrowserArgumentError("'\(raw)' is not a valid URL.")
     }
@@ -279,7 +285,23 @@ public enum BrowserURLPolicy {
     guard allowExternal || isLocal(host: host) else {
       throw BrowserArgumentError("\(host) is not a local address. \(blockedHint)")
     }
+    if !typedScheme, isBareWord(host: host, port: url.port) {
+      throw BrowserArgumentError(
+        "'\(host)' isn't a full address. Type the whole name, e.g. \(host).com, or http://\(host) for a host on your network.")
+    }
     return url
+  }
+
+  /// A dotless name with no port, typed without a scheme (`youtube`), is almost always a site
+  /// name or a search, not a host: opening `http://youtube/` only ends in "could not connect".
+  /// We refuse it with a hint rather than guess a TLD (surprising) or send it to a search engine
+  /// (it would leak what the user or agent typed). Dotless intranet hosts still open when given
+  /// a scheme (`http://wiki`) or a port (`wiki:8080`), and loopback names never reach this.
+  /// Only reachable with other sites allowed: in local-only mode the local check refuses first.
+  static func isBareWord(host raw: String, port: Int?) -> Bool {
+    guard port == nil else { return false }
+    let host = raw.hasSuffix(".") ? String(raw.dropLast()) : raw
+    return !host.isEmpty && !host.contains(".") && !host.contains(":") && !isLocal(host: host)
   }
 
   /// Whether the page may navigate a frame (the main one by default) to `url`.

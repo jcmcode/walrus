@@ -197,6 +197,33 @@ func browserURLPolicyTests(_ t: T) throws {
     t.expect(error.localizedDescription.contains("Settings → Browser"))
   }
 
+  // Bare words aren't addresses: a clear refusal instead of a failed connection to `http://youtube/`.
+  func refusal(_ raw: String, external: Bool) -> String {
+    do {
+      _ = try BrowserURLPolicy.resolve(raw, allowExternal: external)
+      return ""
+    } catch { return error.localizedDescription }
+  }
+  t.expect(refusal("youtube", external: true).contains("youtube.com"))
+  t.expect(refusal("youtube/watch", external: true).contains("youtube.com"))
+  t.expect(refusal("some query?", external: true).contains("doesn't search"))
+  t.expect(refusal("foo bar", external: true).contains("doesn't search"))
+  t.expect(refusal("foo bar", external: false).contains("doesn't search"))
+  // Local-only mode says why first: it isn't local.
+  t.expect(refusal("youtube", external: false).contains("not a local address"))
+  // Still fine: loopback names, ports, dots, IPs, and dotless hosts given a scheme or port.
+  t.eq(resolved("localhost"), "http://localhost")
+  t.eq(resolved("localhost", external: true), "http://localhost")
+  t.eq(resolved("localhost:3000", external: true), "http://localhost:3000")
+  t.eq(resolved("[::1]:3000"), "http://[::1]:3000")
+  t.eq(resolved("192.168.1.5:8080", external: true), "http://192.168.1.5:8080")
+  t.eq(resolved("example.com", external: true), "http://example.com")
+  t.eq(resolved("http://wiki/page", external: true), "http://wiki/page")
+  t.eq(resolved("wiki:8080", external: true), "http://wiki:8080")
+  if BrowserURLPolicy.localhostSubdomainsAreLoopback {
+    t.eq(resolved("myapp.localhost"), "http://myapp.localhost")
+  }
+
   // What a page may navigate its main frame to.
   func permits(_ s: String, external: Bool = false) -> Bool {
     BrowserURLPolicy.permits(URL(string: s)!, allowExternal: external)
