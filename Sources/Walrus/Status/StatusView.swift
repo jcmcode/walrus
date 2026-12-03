@@ -573,7 +573,7 @@ struct StatusSettingsTab: View {
         } footer: {
           Text(
             StatusSchedule.summary(status.defaults) + " Projects use these unless they have separate settings. "
-              + "The default is Claude Sonnet at low effort. Haiku isn't offered for Claude: Claude Code runs it "
+              + "The default is Claude Sonnet at low effort. The “haiku” alias isn't offered: Claude Code runs it "
               + "as Sonnet in the read-only mode \(StatusFeature.name) needs."
           )
           .font(.caption).foregroundStyle(.secondary)

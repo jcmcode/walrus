@@ -297,15 +297,12 @@ public enum StatusAgentCheck {
   /// Agents known to offer no read-only mode, for when they haven't advertised modes yet.
   static let knownWithoutReadOnly: Set<String> = ["agy"]
 
-  /// Model families an agent runs as another model in its read-only mode. Claude Code upgrades
-  /// Haiku to Sonnet in plan mode (seen with claude-agent-acp 0.113: the turn's usage reports
-  /// claude-sonnet whichever order mode and model are set in, and the model option may still
-  /// read "haiku"). Status can't run outside plan mode, so offering Haiku would mislabel cost.
-  /// Matched as a family so the alias, pinned ids ("claude-haiku-4-5-…") and display names
-  /// ("Haiku 4.5") all map.
-  public static let readOnlySubstitutes: [String: [(family: String, model: String)]] = [
-    "claude": [("haiku", "sonnet")]
-  ]
+  /// Model aliases an agent runs as another model in its read-only mode. Claude Code upgrades
+  /// the `haiku` alias to Sonnet in plan mode (seen with claude-agent-acp 0.113: the turn's
+  /// usage reports claude-sonnet whichever order mode and model are set in, and the model
+  /// option may still read "haiku"). Status can't run outside plan mode, so offering it would
+  /// mislabel cost. Only the alias: a pinned id ("claude-haiku-4-5-…") does run as Haiku.
+  public static let readOnlySubstitutes: [String: [String: String]] = ["claude": ["haiku": "sonnet"]]
 
   /// The model a read-only session really runs for this choice; saved Claude/Haiku settings
   /// (the old default) load as Sonnet, which is what those runs used.
@@ -320,8 +317,7 @@ public enum StatusAgentCheck {
   }
 
   private static func substitute(for model: String, agent: String) -> String? {
-    let id = model.lowercased()
-    return readOnlySubstitutes[agent]?.first { id.contains($0.family) }?.model
+    readOnlySubstitutes[agent]?[model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
   }
 
   /// - Parameters:

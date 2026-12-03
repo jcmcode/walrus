@@ -464,9 +464,10 @@ func statusConfigTests(_ t: T) throws {
   t.eq(StatusAgentCheck.effectiveModel("opus", agent: "claude"), "opus")
   t.expect(StatusAgentCheck.effectiveModel(nil, agent: "claude") == nil, "the agent's own default stays nil")
   t.expect(StatusAgentCheck.isSubstituted("haiku", agent: "claude") && !StatusAgentCheck.isSubstituted("sonnet", agent: "claude"))
-  // The whole family maps: pinned ids and display names too.
-  t.eq(StatusAgentCheck.effectiveModel("claude-haiku-4-5-20251001", agent: "claude"), "sonnet")
-  t.eq(StatusAgentCheck.effectiveModel(" Haiku 4.5 ", agent: "claude"), "sonnet")
+  // Only the alias: a pinned Haiku id really runs as Haiku in plan mode, so it is kept.
+  t.eq(StatusAgentCheck.effectiveModel(" Haiku ", agent: "claude"), "sonnet")
+  t.eq(StatusAgentCheck.effectiveModel("claude-haiku-4-5-20251001", agent: "claude"), "claude-haiku-4-5-20251001")
+  t.expect(!StatusAgentCheck.isSubstituted("claude-haiku-4-5-20251001", agent: "claude"))
   let otherAgent = try JSONDecoder().decode(
     StatusSettings.self, from: Data("{\"agent\":\"cursor\",\"model\":\"haiku\"}".utf8))
   t.eq(otherAgent.model, "haiku")
