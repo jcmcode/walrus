@@ -381,6 +381,13 @@ public struct BrowserReply: Codable, Equatable, Sendable {
     return "… (snapshot truncated: \(lines) more lines. \(hint), or use browser_evaluate to look further.)"
   }
 
+  /// A server's error page renders like any other ("Error response"), so without the status
+  /// an agent can't tell a 404 from a page that merely says so. Success codes stay quiet.
+  public static func httpStatusNote(_ status: Int?) -> String? {
+    guard let status, status >= 400 else { return nil }
+    return "HTTP \(status) (\(HTTPURLResponse.localizedString(forStatusCode: status)))"
+  }
+
   static func capped(_ text: String) -> String {
     guard text.count > BrowserLimits.maxReplyChars else { return text }
     return String(text.prefix(BrowserLimits.maxReplyChars))

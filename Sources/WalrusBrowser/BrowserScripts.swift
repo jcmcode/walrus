@@ -150,6 +150,7 @@ enum BrowserScripts {
       if (el.required || attr('aria-required') === 'true') out.push('required');
       if (attr('aria-invalid') === 'true') out.push('invalid');
       if (el.readOnly) out.push('readonly');
+      if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') out.push('password');
       if (W.active() === el) out.push('focused');
       return out;
     };
@@ -212,9 +213,22 @@ enum BrowserScripts {
       };
       const ref = (el) => { const id = 'e' + (++W.next); W.refs.set(id, el); return id; };
 
+      // `<label><input type=checkbox> Agree</label>` names the control "Agree"; repeating the
+      // label's own text as a text line beside it is noise. Only text the control's name
+      // already contains is dropped, so anything else the label says still shows.
+      const labelName = (node) => {
+        if (node.tagName !== 'LABEL' || !node.control || !node.contains(node.control)) return '';
+        return W.name(node.control, W.role(node.control));
+      };
+
       const walk = (node, depth) => {
         let pending = '';
-        const flush = () => { const t = clean(pending); if (t) emit(depth, 'text: ' + quote(t)); pending = ''; };
+        const named = labelName(node);
+        const flush = () => {
+          const t = clean(pending);
+          if (t && !(named && named.includes(t))) emit(depth, 'text: ' + quote(t));
+          pending = '';
+        };
         for (const child of childrenOf(node)) {
           if (child.nodeType === Node.TEXT_NODE) { pending += ' ' + child.textContent; continue; }
           if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
@@ -255,6 +269,11 @@ enum BrowserScripts {
         if (value !== null && value !== name) line += ' value=' + quote(value);
         if (role === 'link') { const h = hrefOf(el); if (h) line += ' -> ' + h; }
         const st = states(el, role);
+        // A form field nobody labelled (`<td>username:</td><td><input name=acct>`) is still
+        // told apart by its name attribute. It is a hint, not an accessible name, so it sits with
+        // the states, and reads as the CSS selector that finds the field.
+        const field = el.getAttribute('name');
+        if (!name && field && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) st.push('name=' + clip(field, 60));
         if (st.length) line += ' [' + st.join('] [') + ']';
         if (ACTIONABLE.has(role) || clickable(el) || role === 'iframe') line += ' [ref=' + ref(el) + ']';
         if (tag === 'SELECT') {

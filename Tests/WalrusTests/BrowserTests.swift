@@ -280,6 +280,11 @@ func browserReplyTests(_ t: T) throws {
   let cut = BrowserReply.snapshotTruncated(lines: 120, scoped: false)
   t.expect(cut.contains("120 more lines") && cut.contains("'selector'") && cut.contains("'ref'") && cut.contains("main"), cut)
   t.expect(BrowserReply.snapshotTruncated(lines: 3, scoped: true).contains("narrower"))
+  // Error pages say their status; successes, redirects and non-HTTP loads stay quiet.
+  t.eq(BrowserReply.httpStatusNote(404), "HTTP 404 (not found)")
+  t.eq(BrowserReply.httpStatusNote(500), "HTTP 500 (internal server error)")
+  t.expect(BrowserReply.httpStatusNote(503)?.hasPrefix("HTTP 503") == true)
+  for quiet in [nil, 200, 204, 304, 399] as [Int?] { t.eq(BrowserReply.httpStatusNote(quiet), nil) }
 
   // Older hosts answer with text only; walrus-mcp still shows it.
   t.eq(BrowserReply.mcpContent(from: ["text": "legacy", "isError": false]), [["type": "text", "text": "legacy"]])
