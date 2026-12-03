@@ -273,13 +273,20 @@ public final class BrowserPage {
         return await navigate { $0.reload() } failing: { "Reloading failed: \($0)" }
       }
 
-    case .snapshot:
+    case .snapshot(let target):
       let result = try await helper(
-        "return window.__walrus.snapshot(maxChars, start);",
-        ["maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef]) as? [String: Any]
+        "return window.__walrus.snapshot(maxChars, start, target);",
+        [
+          "maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef,
+          "target": target.map(Self.argument) ?? NSNull(),
+        ]) as? [String: Any]
       if let next = (result?["next"] as? NSNumber)?.intValue { nextRef = max(nextRef, next) }
-      let outline = result?["text"] as? String ?? ""
-      return BrowserReply(text: summary() + "\n" + outline + consoleHint(since: documentMark))
+      var outline = result?["text"] as? String ?? ""
+      if let cut = (result?["truncated"] as? NSNumber)?.intValue, cut > 0 {
+        outline += "\n" + BrowserReply.snapshotTruncated(lines: cut, scoped: target != nil)
+      }
+      let scope = target.map { "\nScope: \($0.label) (refs outside it no longer work)" } ?? ""
+      return BrowserReply(text: summary() + scope + "\n" + outline + consoleHint(since: documentMark))
 
     case .screenshot(let target):
       var rect: CGRect?

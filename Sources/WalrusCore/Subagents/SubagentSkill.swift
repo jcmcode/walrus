@@ -79,7 +79,7 @@ public enum SubagentSkill {
     server yourself (in the background), open it, click through the feature, and look at the result.
 
     - `browser_navigate` — Open a URL (`url`, e.g. `http://localhost:5173`), or `action: back | forward | reload`.
-    - `browser_snapshot` — Read the page as an outline of roles, names, values and states, with a `[ref=eN]` on each element you can act on. Prefer it to screenshots for finding elements and checking text; take a new one after the page changes.
+    - `browser_snapshot` — Read the page as an outline of roles, names, values and states, with a `[ref=eN]` on each element you can act on. Prefer it to screenshots for finding elements and checking text; take a new one after the page changes. On big pages pass a `selector` (e.g. `main`) or `ref` to outline just that part (it still replaces all refs).
     - `browser_click` / `browser_type` / `browser_press_key` — Act on an element by `ref` (or CSS `selector`). `browser_type` replaces the value (`clear: false` appends) and can `submit`.
     - `browser_wait_for` — Wait for `text`, `text_gone`, a visible `selector`, or `seconds`.
     - `browser_screenshot` — PNG of the viewport or one element, for layout and visual checks.

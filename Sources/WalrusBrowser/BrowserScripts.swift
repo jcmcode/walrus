@@ -194,7 +194,12 @@ enum BrowserScripts {
 
     // `start` comes from the page, which keeps counting across snapshots and documents, so
     // no ref is ever reused: an old one fails instead of landing on a different element.
-    W.snapshot = (maxChars, start) => {
+    // `target` scopes the outline to one subtree. It is resolved before the refs are replaced
+    // (a ref names an element of the previous snapshot), and the snapshot then replaces every
+    // ref like any other, so refs never outlive the snapshot that made them.
+    W.snapshot = (maxChars, start, target) => {
+      const root = target ? W.find(target) : document.body;
+      if (target && outlineHidden(root)) throw new Error((target.ref || target.selector) + ' is hidden, so it has nothing to outline.');
       W.refs = new Map();
       W.next = start;
       const lines = [];
@@ -271,7 +276,9 @@ enum BrowserScripts {
         if (lines.length === at && at > before) lines[at - 1] = lines[at - 1].slice(0, -1);  // no children after all
       };
 
-      if (document.body) walk(document.body, 0);
+      // A scoped root is outlined as itself (role, name, ref) so the agent sees what it picked.
+      if (target) element(root, W.role(root), 0);
+      else if (root) walk(root, 0);
       const se = document.scrollingElement || document.documentElement;
       const header = [
         'Viewport: ' + innerWidth + '×' + innerHeight + ', scrolled to ' + Math.round(scrollY) + ' of ' + Math.max(0, se.scrollHeight - innerHeight),
@@ -280,9 +287,8 @@ enum BrowserScripts {
       if (focused && focused !== document.body) {
         for (const [id, el] of W.refs) if (el === focused) { header.push('Focused: ' + id); break; }
       }
-      let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : '(the page has no visible content)');
-      if (truncated) out += '\n… (snapshot truncated: ' + truncated + ' more lines. Use browser_evaluate or a selector to look further.)';
-      return { text: out, next: W.next };
+      let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : target ? '(the element has no visible content)' : '(the page has no visible content)');
+      return { text: out, next: W.next, truncated: truncated };
     };
 
     W.find = (target) => {
