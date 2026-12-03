@@ -70,7 +70,7 @@ public final class BrowserManager: BrowserDriver {
     }
     page.thread = thread
     page.applyPolicy(allowExternal: allow)
-    return await page.run(request.command, deadline: request.deadline)
+    return await page.run(request.command, deadline: request.deadline, dialog: request.dialog)
   }
 
   /// Track a new page and let the app dock it. Design snapshots open staged pages this way.

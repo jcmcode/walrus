@@ -426,12 +426,19 @@ public struct BrowserRequest: Codable, Equatable, Sendable {
   /// After this the agent has been told the call timed out, so a page that only reaches it
   /// now (queued behind a long wait) must drop it rather than click or type unasked.
   public var deadline: Date?
+  /// How dialogs raised during this call are answered; nil is the default (dismiss). Kept out
+  /// of `command` so hosts and GUIs of different versions still decode each other's requests.
+  public var dialog: BrowserDialogPolicy?
 
-  public init(thread: ThreadInfo, command: BrowserCommand, allowExternal: Bool, deadline: Date? = nil) {
+  public init(
+    thread: ThreadInfo, command: BrowserCommand, allowExternal: Bool, deadline: Date? = nil,
+    dialog: BrowserDialogPolicy? = nil
+  ) {
     self.thread = thread
     self.command = command
     self.allowExternal = allowExternal
     self.deadline = deadline
+    self.dialog = dialog
   }
 }
 
@@ -520,6 +527,19 @@ public enum BrowserTools {
     ],
   ]
 
+  /// Dialogs are answered at once (nobody can click them), so the agent chooses up front.
+  /// See `BrowserDialogPolicy` for why dismissing is the default.
+  private static let dialogProperties: [String: JSON] = [
+    "dialog": [
+      "type": "string", "enum": ["accept", "dismiss"],
+      "description": "How to answer confirm()/prompt() dialogs this call raises (default dismiss; an alert is just closed). The reply lists any dialog and how it was answered; repeat with 'accept' if the flow needs it.",
+    ],
+    "prompt_text": [
+      "type": "string",
+      "description": "Text to answer a prompt() dialog with (implies dialog 'accept'). Without it an accepted prompt gets its default value.",
+    ],
+  ]
+
   private static func tool(_ name: String, _ description: String, properties: [String: JSON] = [:], required: [String] = [])
     -> JSON
   {
@@ -539,7 +559,7 @@ public enum BrowserTools {
             "type": "string", "enum": ["back", "forward", "reload"],
             "description": "History action instead of a URL.",
           ],
-        ]),
+        ].merging(dialogProperties) { a, _ in a }),
       tool(
         snapshot,
         "Read the current page as an accessibility-style outline: roles, names, values and states, with a ref (e.g. [ref=e12]) on each element you can act on. Prefer this over screenshots to find elements and check text. Take a new snapshot after the page changes; old refs stop working. On big pages, pass a 'selector' (e.g. 'main', '#content', 'form') or a 'ref' to outline only that element and its contents. A scoped snapshot still replaces all refs, so refs outside the scope stop working too.",
@@ -559,10 +579,10 @@ public enum BrowserTools {
         properties: targetProperties),
       tool(
         click,
-        "Click an element: scrolls it into view and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate).",
+        "Click an element: scrolls it into view and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate), plus any dialog, popup or download it caused. confirm()/prompt() dialogs are dismissed unless you pass dialog: 'accept'.",
         properties: targetProperties.merging([
           "double_click": ["type": "boolean", "description": "Double-click instead (default false)."]
-        ]) { a, _ in a }),
+        ]) { a, _ in a }.merging(dialogProperties) { a, _ in a }),
       tool(
         type,
         "Type text into an input, textarea, contenteditable element or select (picks the option whose label or value matches). Without ref/selector, types into the focused element. Replaces the current value unless clear=false.",
@@ -570,12 +590,13 @@ public enum BrowserTools {
           "text": ["type": "string", "description": "Text to enter. An empty string clears the field."],
           "clear": ["type": "boolean", "description": "Replace the existing value (default true); false appends."],
           "submit": ["type": "boolean", "description": "Press Enter afterwards, e.g. to submit a form (default false)."],
-        ]) { a, _ in a },
+        ]) { a, _ in a }.merging(dialogProperties) { a, _ in a },
         required: ["text"]),
       tool(
         pressKey,
         "Press a key on the focused element: Enter, Escape, Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character, optionally with modifiers like 'Shift+Tab' or 'Meta+a'.",
-        properties: ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]],
+        properties: ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]]
+          .merging(dialogProperties) { a, _ in a },
         required: ["key"]),
       tool(
         waitFor,
@@ -590,7 +611,8 @@ public enum BrowserTools {
       tool(
         evaluate,
         "Run JavaScript in the page and return the result as JSON text. Pass an expression ('document.title', which may 'await'), a function ('() => [...document.links].length'), or statements that 'return' their result. Runs with the page's own globals, also on pages whose CSP forbids eval.",
-        properties: ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]],
+        properties: ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]]
+          .merging(dialogProperties) { a, _ in a },
         required: ["script"]),
       tool(
         console,
