@@ -558,8 +558,24 @@ public final class BrowserPage {
     log("navigation", "Reloaded the page on take-over to stop scripts the agent ran")
   }
 
+  /// Recent crashes of the page at `crashedURL`, for `contentProcessCrashed`.
+  @ObservationIgnored private var crashes: [Date] = []
+  @ObservationIgnored private var crashedURL: URL?
+
+  /// A page that crashes WebKit on load would crash again on every reload, forever, so after
+  /// a few in quick succession it is left crashed until someone opens or reloads it.
   func contentProcessCrashed() {
+    let now = Date()
+    if webView.url != crashedURL { crashes = [] }
+    crashedURL = webView.url
+    crashes = crashes.filter { now.timeIntervalSince($0) < 60 } + [now]
+    guard crashes.count <= 2 else {
+      notice = "The page crashed \(crashes.count) times in a minute, so it wasn't reloaded again."
+      log("error", "The web content process terminated again; not reloading (\(crashes.count) crashes in a minute)")
+      return
+    }
     notice = "The page crashed and was reloaded."
+    noticeAfterCommit = notice
     log("error", "The web content process terminated; reloading")
     webView.reload()
   }
