@@ -292,11 +292,27 @@ enum BrowserScripts {
         if (!el.isConnected) throw new Error('Ref ' + target.ref + ' is no longer on the page. Take a new browser_snapshot.');
         return el;
       }
-      let el;
-      try { el = document.querySelector(target.selector); } catch (e) { throw new Error('Invalid CSS selector: ' + target.selector); }
-      if (!el) throw new Error('No element matches ' + target.selector + '.');
-      return el;
+      // The first *visible* match, else the first: responsive pages often keep a hidden copy of a
+      // control (a collapsed mobile header's search box) ahead of the one on screen, and an agent
+      // writing a selector means the one it can see. With none visible, the action says so.
+      let all;
+      try { all = document.querySelectorAll(target.selector); } catch (e) { throw new Error('Invalid CSS selector: ' + target.selector); }
+      if (!all.length) throw new Error('No element matches ' + target.selector + '.');
+      if (all.length > 1) for (const el of all) if (!W.hidden(el)) return el;
+      return all[0];
     };
+
+    // Whether keyboard input would reach el: it is the focused element, or (for a node inside a
+    // contenteditable region) its editing host is.
+    const holdsFocus = (el) => {
+      const a = W.active();
+      return !!a && (a === el || (el.isContentEditable && a.isContentEditable && a.contains(el)));
+    };
+
+    // The same wording as click's, plus why: hidden controls usually sit in a closed menu or panel.
+    const notVisible = (el, target) => new Error(W.describe(el) + ' is not visible'
+      + (target && target.selector ? ' (nor is any other match for ' + target.selector + ')' : '')
+      + '. It may be inside a collapsed menu or panel: open it first, or take a browser_snapshot to find a visible one.');
 
     W.describe = (el) => {
       const role = W.role(el);
@@ -323,7 +339,7 @@ enum BrowserScripts {
 
     W.click = (target, double) => {
       const el = W.find(target);
-      if (W.hidden(el)) throw new Error(W.describe(el) + ' is not visible.');
+      if (W.hidden(el)) throw notVisible(el, target);
       if (el.matches(':disabled')) throw new Error(W.describe(el) + ' is disabled.');
       const { x, y, r } = center(el);
       if (r.width === 0 && r.height === 0) throw new Error(W.describe(el) + ' has no size, so it can\'t be clicked.');
@@ -372,8 +388,21 @@ enum BrowserScripts {
       if (!el || el === document.body) throw new Error('Nothing is focused. Pass a ref or selector to type into.');
       // :disabled also covers controls inside a disabled fieldset, whose own .disabled is false.
       if (el.matches(':disabled')) throw new Error(W.describe(el) + ' is disabled.');
+      // Focusing a hidden field silently fails, so the text and any Enter after it would go elsewhere.
+      if (W.hidden(el)) throw notVisible(el, target);
+      W.typed = null;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       const rect = viewportRect(el);
+      // focus() reports nothing when it fails (inert, or a page handler moving focus away), and
+      // editing commands then go to whatever does have focus: refuse rather than report success.
+      const focusOrThrow = () => {
+        if (!holdsFocus(el)) el.focus();
+        if (!holdsFocus(el)) {
+          const a = W.active();
+          throw new Error('Couldn\'t focus ' + W.describe(el) + (a && a !== document.body ? '; focus is on ' + W.describe(a) : '')
+            + ', so nothing was typed. Click it first, or check that nothing covers or disables it.');
+        }
+      };
       if (el.tagName === 'SELECT') {
         const want = clean(text).toLowerCase();
         const opt = Array.from(el.options).find(o => clean(o.label || o.textContent).toLowerCase() === want || o.value.toLowerCase() === want)
@@ -381,17 +410,18 @@ enum BrowserScripts {
         if (!opt) throw new Error('No option matching ' + quote(text) + ' in ' + W.describe(el) + '. Options: ' + Array.from(el.options).slice(0, 20).map(o => quote(clean(o.label || o.textContent))).join(', '));
         // A disabled option (or one in a disabled optgroup) can't be picked by a user either.
         if (opt.matches(':disabled')) throw new Error('Option ' + quote(clean(opt.label || opt.textContent)) + ' is disabled.');
-        el.focus();
+        focusOrThrow();
         el.selectedIndex = opt.index;  // by index: another option may share its value
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
+        W.typed = el;
         return { description: W.describe(el) + ' → ' + quote(clean(opt.label || opt.textContent)), rect };
       }
       const isField = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' &&
         !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].includes((el.type || '').toLowerCase()));
       if (isField) {
         if (el.readOnly) throw new Error(W.describe(el) + ' is read-only.');
-        el.focus();
+        focusOrThrow();
         const expected = (clear ? '' : el.value) + text;
         if (clear) el.select(); else { try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) {} }
         // execCommand goes through the editing pipeline (beforeinput/input), which frameworks expect.
@@ -401,16 +431,22 @@ enum BrowserScripts {
           el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
         }
         el.dispatchEvent(new Event('change', { bubbles: true }));
+        W.typed = el;
         return { description: W.describe(el), rect };
       }
       if (el.isContentEditable) {
-        el.focus();
+        // A node inside an editable region isn't focusable itself; its editing host takes focus.
+        let host = el;
+        while (host.parentElement && host.parentElement.isContentEditable) host = host.parentElement;
+        if (!holdsFocus(el)) host.focus();
+        focusOrThrow();
         const sel = getSelection();
         const range = document.createRange();
         range.selectNodeContents(el);
         if (!clear) range.collapse(false);
         sel.removeAllRanges(); sel.addRange(range);
         if (text === '') document.execCommand('delete'); else document.execCommand('insertText', false, text);
+        W.typed = el;
         return { description: W.describe(el), rect };
       }
       throw new Error(W.describe(el) + ' is not a text field, select or editable element. Use browser_click for checkboxes and buttons.');
@@ -457,7 +493,10 @@ enum BrowserScripts {
     };
     const tabbables = () => document.body ? scopeOrder(Array.from(document.body.childNodes)) : [];
 
-    W.press = (combo) => {
+    // `typed`: this is browser_type's submit, which must reach the field just typed into. If the
+    // page moved focus in between, pressing Enter wherever focus went could click or submit
+    // something else, so it fails instead.
+    W.press = (combo, typed) => {
       const parts = combo.split('+').map(p => p.trim()).filter(Boolean);
       if (!parts.length) throw new Error('Empty key.');
       const keyName = parts.pop();
@@ -475,6 +514,15 @@ enum BrowserScripts {
         keyCode = up.charCodeAt(0);
       } else throw new Error('Unknown key ' + keyName + '.');
       Object.assign(init, { key, code });
+      if (typed) {
+        const t = W.typed;
+        if (!t || !t.isConnected) throw new Error('the field is no longer on the page.');
+        if (!holdsFocus(t)) {
+          const a = W.active();
+          throw new Error('focus moved to ' + (a && a !== document.body ? W.describe(a) : 'the page')
+            + ' after typing. Check the page, then use browser_press_key if Enter should still be pressed.');
+        }
+      }
       const el = W.active() || document.body;
       const rect = el === document.body || el === document.documentElement ? null : viewportRect(el);
       const make = (type) => {
@@ -547,8 +595,20 @@ enum BrowserScripts {
       window.__walrusConsoleHooked = true;
       const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.walrusConsole;
       if (!handler) return;
+      // An error thrown by a page handler that one of our actions triggered (browser_click
+      // dispatching a click) carries the helper's frames at the bottom of its stack: location-less
+      // `name@` lines right under the native `dispatchEvent`. They are Walrus's, not the page's, so
+      // they're dropped. Only that exact shape is trimmed, as the page's own eval'd code also
+      // has no location.
+      const trim = (stack) => {
+        const lines = String(stack).split('\n');
+        let end = lines.length;
+        while (end > 0 && /^[\w$]*@$/.test(lines[end - 1])) end--;
+        if (end === lines.length || end === 0 || !/^dispatchEvent@\[native code\]$/.test(lines[end - 1])) return stack;
+        return lines.slice(0, end).join('\n');
+      };
       const fmt = (a) => {
-        if (a instanceof Error) return a.stack ? a.message + '\n' + a.stack : String(a);
+        if (a instanceof Error) return a.stack ? a.message + '\n' + trim(a.stack) : String(a);
         if (typeof a === 'string') return a;
         if (a && typeof a === 'object') {
           if (a instanceof Node) return '<' + (a.nodeName || 'node').toLowerCase() + '>';
