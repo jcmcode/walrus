@@ -550,11 +550,13 @@ enum BrowserScripts {
       }
       const el = W.active() || document.body;
       const rect = el === document.body || el === document.documentElement ? null : viewportRect(el);
+      // The legacy codes go in the init dict, which WebKit honors: a property defined on the
+      // event here would live only in this isolated world, so page listeners would read 0.
+      // keypress carries the character code in all three, as browsers do.
+      const charCode = key.length === 1 ? key.charCodeAt(0) : key === 'Enter' ? 13 : 0;
       const make = (type) => {
-        const e = new KeyboardEvent(type, init);
-        Object.defineProperty(e, 'keyCode', { get: () => keyCode });
-        Object.defineProperty(e, 'which', { get: () => keyCode });
-        return e;
+        const legacy = type === 'keypress' ? charCode : keyCode;
+        return new KeyboardEvent(type, Object.assign({ keyCode: legacy, which: legacy, charCode: type === 'keypress' ? charCode : 0 }, init));
       };
       const proceed = el.dispatchEvent(make('keydown'));
       const plain = !init.ctrlKey && !init.metaKey && !init.altKey;
