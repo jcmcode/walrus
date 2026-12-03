@@ -67,6 +67,9 @@ public enum BrowserLimits {
   public static let navigationTimeout: Double = 30
   /// Text replies are capped so one tool result can't flood the agent's context.
   public static let maxReplyChars = 40_000
+  /// A `browser_evaluate` result is cut to this in the page, before it crosses to the app (and,
+  /// in bundled builds, through the session host), leaving the reply room for console errors.
+  public static let maxEvaluateChars = maxReplyChars - 2_000
   public static let maxScriptChars = 100_000
 }
 

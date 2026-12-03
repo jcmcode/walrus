@@ -1,4 +1,5 @@
 import Foundation
+import WalrusCore
 
 /// JavaScript the browser injects. The helper library runs in an isolated content world: the
 /// page can't see or tamper with it or its refs, page CSP doesn't apply to it, and setting an
@@ -670,14 +671,14 @@ enum BrowserScripts {
     let run = asStatements
       ? "__walrusValue = await (async () => {\n" + script + "\n})();"
       : "__walrusValue = (\n" + script + "\n);"
-    return "let __walrusValue;\ntry {\n" + run + "\n" + evaluateTail
+    return "let __walrusValue;\nconst __walrusLimit = \(BrowserLimits.maxEvaluateChars);\ntry {\n" + run + "\n" + evaluateTail
   }
 
   private static let evaluateTail = #"""
     if (typeof __walrusValue === 'function') __walrusValue = __walrusValue();
     __walrusValue = await __walrusValue;
     } catch (e) {
-      return { __walrusError: e && e.stack ? String(e) + '\n' + e.stack : String(e) };
+      return { __walrusError: (e && e.stack ? String(e) + '\n' + e.stack : String(e)).slice(0, __walrusLimit) };
     }
     const __walrusFormat = (value) => {
       if (value === undefined) return 'undefined';
@@ -701,6 +702,11 @@ enum BrowserScripts {
         return String(value);
       }
     };
-    return __walrusFormat(__walrusValue);
+    // Cut here, not only in the app: a huge result would otherwise be copied out of WebKit and
+    // JSON-encoded through the session host whole, just to be truncated at the end.
+    const __walrusText = __walrusFormat(__walrusValue);
+    return __walrusText.length > __walrusLimit
+      ? __walrusText.slice(0, __walrusLimit) + '\n… (truncated; the result is ' + __walrusText.length + ' characters)'
+      : __walrusText;
     """#
 }

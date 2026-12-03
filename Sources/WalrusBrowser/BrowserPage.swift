@@ -651,10 +651,13 @@ public final class BrowserPage {
         result = try await runInPage(BrowserScripts.evaluate(script, asStatements: true), limit: limit)
       }
     }
+    // The page caps these itself, but its own code can replace the builtins that does it with.
+    let cap = BrowserLimits.maxEvaluateChars
     if let failure = (result as? [String: Any])?["__walrusError"] as? String {
-      throw BrowserArgumentError(failure)
+      throw BrowserArgumentError(Self.clipped(failure, to: cap))
     }
-    return result as? String ?? "undefined"
+    let text = result as? String ?? "undefined"
+    return text.count > cap ? String(text.prefix(cap)) + "\n… (truncated; the result is \(text.count) characters)" : text
   }
 
   /// A page script that outlived its time could still act later (after the agent got an
