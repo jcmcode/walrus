@@ -44,7 +44,10 @@ public final class BrowserPage {
   public private(set) var canGoBack = false
   public private(set) var canGoForward = false
   /// The user is driving: agent actions are refused until they hand it back.
-  public var userInControl = false
+  public var userInControl = false {
+    // While an action runs, `run` does this once it ends instead (the pane holds input till then).
+    didSet { if userInControl && !oldValue && !busy { endAgentScripts() } }
+  }
   public private(set) var activity: BrowserActivity?
   public private(set) var actionHighlight: BrowserActionHighlight?
   @ObservationIgnored private var highlightExpiry: Task<Void, Never>?
@@ -83,6 +86,11 @@ public final class BrowserPage {
   @ObservationIgnored private(set) var dialogPolicy: BrowserDialogPolicy?
   /// Closes (dismisses) a dialog sheet the user hasn't answered yet.
   @ObservationIgnored var userDialog: (() -> Void)?
+  /// A `browser_evaluate` ran in the current document: it may have left timers or listeners
+  /// acting on the page, which taking over must stop.
+  @ObservationIgnored private var evaluatedSinceCommit = false
+  /// A notice that must outlive the reload that follows it (a commit clears `notice`).
+  @ObservationIgnored private var noticeAfterCommit: String?
   @ObservationIgnored private(set) var closed = false
 
   /// The viewport a page gets before a pane gives it one.
@@ -158,6 +166,7 @@ public final class BrowserPage {
     let web = Self.makeWebView(dataStore: old.configuration.websiteDataStore, frame: old.frame)
     observations.removeAll()
     Self.retire(old)
+    evaluatedSinceCommit = false
     webView = web
     install(web)
     if let host {  // stay on screen without waiting for the pane to re-render
@@ -264,6 +273,8 @@ public final class BrowserPage {
       }
       // Closed mid-call (the user closed the pane, or the thread was archived): don't report success.
       if self.closed { return .error("The browser was closed.") }
+      // The user took over while this call ran: now that it's done, nothing it started may go on.
+      if self.userInControl { self.endAgentScripts() }
       if reply.isError { self.activity = BrowserActivity(text: command.activity, failed: true) }
       return reply
     }
@@ -391,6 +402,7 @@ public final class BrowserPage {
 
     case .evaluate(let script):
       let mark = consoleMark
+      evaluatedSinceCommit = true
       let result = try await evaluate(script)
       return BrowserReply(text: result + consoleHint(since: mark))
 
@@ -528,12 +540,26 @@ public final class BrowserPage {
 
   func committed(_ url: URL?) {
     actionHighlight = nil
-    notice = nil
+    notice = noticeAfterCommit
+    noticeAfterCommit = nil
     documentMark = consoleMark
     commitCount += 1
     httpStatus = responseStatus
     responseStatus = nil
+    evaluatedSinceCommit = false
     if let url { log("navigation", "Navigated to \(url.absoluteString)") }
+  }
+
+  /// Agent page code (an evaluate's `setInterval` clicking things) would keep acting under the
+  /// user, and refusing the agent's calls doesn't stop it. Only a script the agent ran can do
+  /// that, so a page it only clicked and read is left as it is.
+  private func endAgentScripts() {
+    guard evaluatedSinceCommit, !closed else { return }
+    let current = webView.url
+    replaceWebView(restoring: current)
+    notice = "Reloaded when you took over, to stop scripts the agent ran (cookies and storage kept)."
+    if current != nil { noticeAfterCommit = notice }
+    log("navigation", "Reloaded the page on take-over to stop scripts the agent ran")
   }
 
   func contentProcessCrashed() {
