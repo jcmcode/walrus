@@ -204,8 +204,8 @@ public final class BrowserPage {
     let current = webView.url
     replaceWebView(restoring: current)
     if let current, current.scheme != "about", !BrowserURLPolicy.permits(current, allowExternal: false) {
-      notice = "Left \(current.host ?? current.absoluteString): other sites are no longer allowed."
-      log("navigation", "Left \(current.absoluteString) because other sites are no longer allowed")
+      notice = "Left \(current.host ?? Self.shown(current)): other sites are no longer allowed."
+      log("navigation", "Left \(Self.shown(current)) because other sites are no longer allowed")
     }
   }
 
@@ -288,10 +288,10 @@ public final class BrowserPage {
     switch command {
     case .navigate(let raw):
       let url = try BrowserURLPolicy.resolve(raw, allowExternal: allowExternal)
-      let reply = await navigate { $0.load(URLRequest(url: url)) } failing: { "Couldn't open \(url.absoluteString): \($0)" }
+      let reply = await navigate { $0.load(URLRequest(url: url)) } failing: { "Couldn't open \(Self.shown(url)): \($0)" }
       // WebKit refuses some ports (6000, 6665-6669, …) without reporting a failed navigation.
       if !reply.isError, url.scheme != "about", webView.url == nil || webView.url?.scheme == "about" {
-        return .error("WebKit didn't load \(url.absoluteString). Some ports (like 6000 or 6667) are blocked by WebKit; serve the app on another port.")
+        return .error("WebKit didn't load \(Self.shown(url)). Some ports (like 6000 or 6667) are blocked by WebKit; serve the app on another port.")
       }
       return reply
 
@@ -429,7 +429,7 @@ public final class BrowserPage {
     start(webView)
     let finished = await waitForLoad(timeout: loadBudget)
     if let blockedURL {
-      return .error("Blocked navigation to \(blockedURL.absoluteString). \(BrowserURLPolicy.blockedHint)")
+      return .error("Blocked navigation to \(Self.shown(blockedURL)). \(BrowserURLPolicy.blockedHint)")
     }
     if let loadError { return .error(describe(loadError) + Self.serverHint(loadError)) }
     let note = finished ? "" : "\n(The page is still loading.)"
@@ -466,7 +466,7 @@ public final class BrowserPage {
   }
 
   private func navigationNote() -> String {
-    if let blockedURL { return "\nBlocked navigation to \(blockedURL.absoluteString). \(BrowserURLPolicy.blockedHint)" }
+    if let blockedURL { return "\nBlocked navigation to \(Self.shown(blockedURL)). \(BrowserURLPolicy.blockedHint)" }
     if let loadError { return "\nA navigation failed: \(loadError)" }
     return ""
   }
@@ -524,8 +524,8 @@ public final class BrowserPage {
 
   package func navigationBlocked(_ url: URL) {
     blockedURL = url
-    notice = "Blocked \(url.host ?? url.absoluteString): only local addresses are allowed. Settings → Browser can allow other sites."
-    log("navigation", "Blocked navigation to \(url.absoluteString) (not a local address)")
+    notice = "Blocked \(url.host ?? Self.shown(url)): only local addresses are allowed. Settings → Browser can allow other sites."
+    log("navigation", "Blocked navigation to \(Self.shown(url)) (not a local address)")
   }
 
   func loadFailed(_ error: Error) {
@@ -533,9 +533,9 @@ public final class BrowserPage {
     // A newer navigation replacing this one, or a policy cancel, isn't a failure.
     if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
     if ns.domain == "WebKitErrorDomain" && ns.code == 102 { return }
-    loadError = ns.localizedDescription
-    notice = ns.localizedDescription
-    log("error", "Navigation failed: \(ns.localizedDescription)")
+    loadError = Self.clipped(ns.localizedDescription)
+    notice = Self.clipped(ns.localizedDescription)
+    log("error", "Navigation failed: \(Self.clipped(ns.localizedDescription))")
   }
 
   func committed(_ url: URL?) {
@@ -547,7 +547,7 @@ public final class BrowserPage {
     httpStatus = responseStatus
     responseStatus = nil
     evaluatedSinceCommit = false
-    if let url { log("navigation", "Navigated to \(url.absoluteString)") }
+    if let url { log("navigation", "Navigated to \(Self.shown(url))") }
   }
 
   /// Agent page code (an evaluate's `setInterval` clicking things) would keep acting under the
@@ -568,10 +568,23 @@ public final class BrowserPage {
     webView.reload()
   }
 
+  /// Capped like the page's own messages: Walrus's entries quote URLs and errors the page
+  /// controls, and a loop of huge `data:` navigations must not hold 500 copies of megabytes.
   package func log(_ level: String, _ text: String, notable: Bool = false) {
     nextConsoleID += 1
-    console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: text, notable: notable))
+    let capped = text.count > Self.maxConsoleText ? String(text.prefix(Self.maxConsoleText - 1)) + "…" : text
+    console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: capped, notable: notable))
     if console.count > Self.maxConsoleEntries { console.removeFirst(console.count - Self.maxConsoleEntries) }
+  }
+
+  static let maxConsoleText = 4_000
+
+  /// A URL as Walrus quotes it in notices, replies and log lines: page-chosen URLs can be
+  /// megabytes long (`data:`), and the start says enough to recognize one.
+  static func shown(_ url: URL) -> String { clipped(url.absoluteString) }
+
+  static func clipped(_ text: String, to limit: Int = 300) -> String {
+    text.count > limit ? String(text.prefix(limit - 1)) + "…" : text
   }
 
   /// Design snapshots show a page mid-action without an agent.
@@ -585,8 +598,8 @@ public final class BrowserPage {
   private var consoleMark: Int { nextConsoleID }
 
   private func summary(oneLine: Bool = false) -> String {
-    let t = title.isEmpty ? "(untitled)" : title
-    let u = webView.url?.absoluteString ?? "about:blank"
+    let t = title.isEmpty ? "(untitled)" : Self.clipped(title)
+    let u = webView.url.map(Self.shown) ?? "about:blank"
     let status = BrowserReply.httpStatusNote(httpStatus).map { " [\($0)]" } ?? ""
     return oneLine ? "“\(t)” (\(u))\(status)" : "Page: \(t)\nURL: \(u)\(status)" + (isLoading ? " (still loading)" : "")
   }
@@ -856,13 +869,13 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
   ) {
     guard let page, let url = navigationAction.request.url else { return decisionHandler(.cancel) }
     if navigationAction.shouldPerformDownload {
-      page.log("navigation", "Ignored a download of \(url.absoluteString) (the Walrus browser doesn't download files)", notable: true)
+      page.log("navigation", "Ignored a download of \(BrowserPage.shown(url)) (the Walrus browser doesn't download files)", notable: true)
       return decisionHandler(.cancel)
     }
     let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
     if !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal, mainFrame: mainFrame) {
       if mainFrame { page.navigationBlocked(url) }
-      else { page.log("navigation", "Blocked a frame from loading \(url.absoluteString) (not a local address)") }
+      else { page.log("navigation", "Blocked a frame from loading \(BrowserPage.shown(url)) (not a local address)") }
       return decisionHandler(.cancel)
     }
     decisionHandler(.allow)
@@ -877,13 +890,13 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
       !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal, mainFrame: navigationResponse.isForMainFrame)
     {
       if navigationResponse.isForMainFrame { page.navigationBlocked(url) }
-      else { page.log("navigation", "Blocked a frame from loading \(url.absoluteString) (not a local address)") }
+      else { page.log("navigation", "Blocked a frame from loading \(BrowserPage.shown(url)) (not a local address)") }
       return decisionHandler(.cancel)
     }
     if !navigationResponse.canShowMIMEType, navigationResponse.isForMainFrame {
       page?.log(
         "navigation",
-        "Ignored a download of \(navigationResponse.response.url?.absoluteString ?? "a file") (the Walrus browser doesn't download files)",
+        "Ignored a download of \(navigationResponse.response.url.map(BrowserPage.shown) ?? "a file") (the Walrus browser doesn't download files)",
         notable: true)
       return decisionHandler(.cancel)
     }
@@ -1001,7 +1014,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
     if let url = navigationAction.request.url {
-      page?.log("navigation", "Opened \(url.absoluteString) in this page instead of a new window", notable: true)
+      page?.log("navigation", "Opened \(BrowserPage.shown(url)) in this page instead of a new window", notable: true)
       webView.load(navigationAction.request)
     }
     return nil
