@@ -82,7 +82,23 @@ func browserProtocolTests(_ t: T) throws {
   rejects("browser_navigate", ["url": "x", "action": "reload"], "not both")
   rejects("browser_navigate", ["action": "sideways"], "back, forward or reload")
 
-  t.eq(try parse("browser_snapshot"), .snapshot)
+  t.eq(try parse("browser_snapshot"), .snapshot(target: nil))
+  // A scope reuses the target rules: one of ref or selector, refs well formed.
+  t.eq(try parse("browser_snapshot", ["selector": " main "]), .snapshot(target: BrowserTarget(selector: "main")))
+  t.eq(try parse("browser_snapshot", ["ref": "e7"]), .snapshot(target: BrowserTarget(ref: "e7")))
+  t.eq(try parse("browser_snapshot", ["selector": "  "]), .snapshot(target: nil))
+  rejects("browser_snapshot", ["ref": "e1", "selector": "main"], "not both")
+  rejects("browser_snapshot", ["ref": "main"], "not a snapshot ref")
+  t.eq(BrowserCommand.snapshot(target: nil).activity, "Reading the page")
+  t.eq(BrowserCommand.snapshot(target: BrowserTarget(selector: "main")).activity, "Reading main")
+  // Agents learn they can scope, and that scoping still replaces every ref.
+  let snapshotTool = BrowserTools.definitions.first { $0["name"]?.string == "browser_snapshot" }
+  let snapshotDescription = snapshotTool?["description"]?.string ?? ""
+  t.expect(snapshotDescription.contains("'selector'") && snapshotDescription.contains("'ref'"), snapshotDescription)
+  t.expect(snapshotDescription.contains("refs outside the scope stop working"), snapshotDescription)
+  t.expect(snapshotTool?["inputSchema"]?["properties"]?["selector"] != nil)
+  t.expect(snapshotTool?["inputSchema"]?["properties"]?["ref"] != nil)
+  t.eq(snapshotTool?["inputSchema"]?["required"], nil)
   t.eq(try parse("browser_screenshot"), .screenshot(target: nil))
   t.eq(try parse("browser_screenshot", ["ref": "e4"]), .screenshot(target: BrowserTarget(ref: "e4")))
 
@@ -130,14 +146,17 @@ func browserProtocolTests(_ t: T) throws {
 
   // Only navigation opens a browser; observing calls still work while the user drives.
   t.expect(BrowserCommand.navigate(url: "x").opensBrowser)
-  t.expect(!BrowserCommand.snapshot.opensBrowser)
-  t.expect(BrowserCommand.snapshot.isObserving && BrowserCommand.screenshot(target: nil).isObserving)
+  t.expect(!BrowserCommand.snapshot(target: nil).opensBrowser)
+  t.expect(BrowserCommand.snapshot(target: nil).isObserving && BrowserCommand.screenshot(target: nil).isObserving)
   t.expect(!BrowserCommand.screenshot(target: BrowserTarget(ref: "e1")).isObserving, "element shots scroll")
   t.expect(!BrowserCommand.click(target: BrowserTarget(ref: "e1"), double: false).isObserving)
   t.expect(!BrowserCommand.evaluate("1").isObserving)
   t.expect(BrowserCommand.console(clear: false).isObserving && !BrowserCommand.console(clear: true).isObserving)
   // Only read-only calls are resent after a dropped connection.
   t.expect(BrowserTools.isRetrySafe("browser_snapshot", arguments: [:]))
+  t.expect(BrowserTools.isRetrySafe("browser_snapshot", arguments: ["selector": "main"]))
+  t.expect(!BrowserTools.isRetrySafe("browser_snapshot", arguments: ["ref": "e3"]), "the first try may have replaced e3")
+  t.expect(BrowserCommand.snapshot(target: BrowserTarget(ref: "e3")).isObserving)
   t.expect(BrowserTools.isRetrySafe("browser_screenshot", arguments: [:]))
   t.expect(!BrowserTools.isRetrySafe("browser_screenshot", arguments: ["ref": "e2"]))
   t.expect(!BrowserTools.isRetrySafe("browser_screenshot", arguments: ["selector": "form"]))
@@ -157,6 +176,12 @@ func browserProtocolTests(_ t: T) throws {
     command: .type(target: BrowserTarget(selector: "input"), text: "hi", clear: false, submit: true),
     allowExternal: true, deadline: Date(timeIntervalSinceReferenceDate: 800_000_000))
   t.eq(try JSONDecoder().decode(BrowserRequest.self, from: JSONEncoder().encode(request)), request)
+  for command in [BrowserCommand.snapshot(target: nil), .snapshot(target: BrowserTarget(selector: "main"))] {
+    t.eq(try JSONDecoder().decode(BrowserCommand.self, from: JSONEncoder().encode(command)), command)
+  }
+  // A session host from before scoped snapshots sends a bare snapshot, which must still decode.
+  t.eq(try JSONDecoder().decode(BrowserCommand.self, from: Data(#"{"snapshot":{}}"#.utf8)), .snapshot(target: nil))
+  t.eq(String(decoding: try JSONEncoder().encode(BrowserCommand.snapshot(target: nil)), as: UTF8.self), #"{"snapshot":{}}"#)
 }
 
 func browserURLPolicyTests(_ t: T) throws {
@@ -278,6 +303,15 @@ func browserReplyTests(_ t: T) throws {
   let long = BrowserReply(text: String(repeating: "a", count: BrowserLimits.maxReplyChars + 500)).bridgeResult
   let capped = long["text"]?.string ?? ""
   t.expect(capped.count < BrowserLimits.maxReplyChars + 100 && capped.hasSuffix("(truncated; 500 more characters)"))
+  // A cut-off outline points at scoping, since a whole-page retry would hit the same cap.
+  let cut = BrowserReply.snapshotTruncated(lines: 120, scoped: false)
+  t.expect(cut.contains("120 more lines") && cut.contains("'selector'") && cut.contains("'ref'") && cut.contains("main"), cut)
+  t.expect(BrowserReply.snapshotTruncated(lines: 3, scoped: true).contains("narrower"))
+  // Error pages say their status; successes, redirects and non-HTTP loads stay quiet.
+  t.eq(BrowserReply.httpStatusNote(404), "HTTP 404 (not found)")
+  t.eq(BrowserReply.httpStatusNote(500), "HTTP 500 (internal server error)")
+  t.expect(BrowserReply.httpStatusNote(503)?.hasPrefix("HTTP 503") == true)
+  for quiet in [nil, 200, 204, 304, 399] as [Int?] { t.eq(BrowserReply.httpStatusNote(quiet), nil) }
 
   // Older hosts answer with text only; walrus-mcp still shows it.
   t.eq(BrowserReply.mcpContent(from: ["text": "legacy", "isError": false]), [["type": "text", "text": "legacy"]])
@@ -314,7 +348,7 @@ func browserRelayTests(_ t: T) throws {
   MainActor.assumeIsolated {
     let relay = BrowserRelay()
     let thread = ThreadInfo(projectID: UUID(), agent: "claude", cwd: "/tmp")
-    let request = BrowserRequest(thread: thread, command: .snapshot, allowExternal: false)
+    let request = BrowserRequest(thread: thread, command: .snapshot(target: nil), allowExternal: false)
 
     // No GUI polling: fail fast instead of hanging the agent.
     var reply: BrowserReply?

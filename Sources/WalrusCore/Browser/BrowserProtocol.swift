@@ -74,7 +74,9 @@ public enum BrowserLimits {
 public enum BrowserCommand: Codable, Equatable, Sendable {
   case navigate(url: String)
   case history(BrowserHistory)
-  case snapshot
+  /// `target` scopes the outline to one element's subtree, so an agent can read one part of a
+  /// big page (a site's `main`, a form) without paying for every nav link and footer.
+  case snapshot(target: BrowserTarget?)
   case screenshot(target: BrowserTarget?)
   case click(target: BrowserTarget, double: Bool)
   /// `target == nil` types into the focused element.
@@ -118,7 +120,7 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
     switch self {
     case .navigate(let url): return "Opening \(url)"
     case .history(let h): return h == .reload ? "Reloading" : "Going \(h.rawValue)"
-    case .snapshot: return "Reading the page"
+    case .snapshot(let target): return target.map { "Reading \($0.label)" } ?? "Reading the page"
     case .screenshot: return "Taking a screenshot"
     case .click(let target, let double): return "\(double ? "Double-clicking" : "Clicking") \(target.label)"
     case .type(let target, _, _, _): return "Typing into \(target?.label ?? "the focused element")"
@@ -189,7 +191,7 @@ extension BrowserCommand {
       case (_?, _?): throw BrowserArgumentError("Pass either 'url' or 'action', not both.")
       }
     case BrowserTools.snapshot:
-      self = .snapshot
+      self = .snapshot(target: try target(required: false))
     case BrowserTools.screenshot:
       self = .screenshot(target: try target(required: false))
     case BrowserTools.click:
@@ -392,6 +394,22 @@ public struct BrowserReply: Codable, Equatable, Sendable {
     return [["type": "text", "text": .string(result["text"]?.string ?? result.pretty)]]
   }
 
+  /// Appended by the page when a snapshot outline hits its size cap. It points at scoping
+  /// because that is the cheap way forward: re-reading the whole page would hit the same cap.
+  public static func snapshotTruncated(lines: Int, scoped: Bool) -> String {
+    let hint = scoped
+      ? "Pass a narrower 'selector' or 'ref' to browser_snapshot to outline a smaller part"
+      : "Pass a 'selector' (e.g. \"main\") or a 'ref' to browser_snapshot to outline just that part of the page"
+    return "… (snapshot truncated: \(lines) more lines. \(hint), or use browser_evaluate to look further.)"
+  }
+
+  /// A server's error page renders like any other ("Error response"), so without the status
+  /// an agent can't tell a 404 from a page that merely says so. Success codes stay quiet.
+  public static func httpStatusNote(_ status: Int?) -> String? {
+    guard let status, status >= 400 else { return nil }
+    return "HTTP \(status) (\(HTTPURLResponse.localizedString(forStatusCode: status)))"
+  }
+
   static func capped(_ text: String) -> String {
     guard text.count > BrowserLimits.maxReplyChars else { return text }
     return String(text.prefix(BrowserLimits.maxReplyChars))
@@ -477,7 +495,9 @@ public enum BrowserTools {
   /// Reading the console with `clear` is not read-only, and an element screenshot scrolls.
   public static func isRetrySafe(_ name: String, arguments: JSON) -> Bool {
     switch name {
-    case snapshot: return true
+    // A ref names an element of the snapshot it came from, and the first attempt may already
+    // have replaced the refs, so only a ref-free snapshot can safely be sent twice.
+    case snapshot: return arguments["ref"] == nil || arguments["ref"] == .null
     case screenshot:
       return [arguments["ref"], arguments["selector"]].allSatisfy { $0 == nil || $0 == .null }
     case console: return arguments["clear"]?.bool != true
@@ -522,7 +542,17 @@ public enum BrowserTools {
         ]),
       tool(
         snapshot,
-        "Read the current page as an accessibility-style outline: roles, names, values and states, with a ref (e.g. [ref=e12]) on each element you can act on. Prefer this over screenshots to find elements and check text. Take a new snapshot after the page changes; old refs stop working."),
+        "Read the current page as an accessibility-style outline: roles, names, values and states, with a ref (e.g. [ref=e12]) on each element you can act on. Prefer this over screenshots to find elements and check text. Take a new snapshot after the page changes; old refs stop working. On big pages, pass a 'selector' (e.g. 'main', '#content', 'form') or a 'ref' to outline only that element and its contents. A scoped snapshot still replaces all refs, so refs outside the scope stop working too.",
+        properties: [
+          "ref": [
+            "type": "string",
+            "description": "Outline only this element (a ref from the latest snapshot) and its contents.",
+          ],
+          "selector": [
+            "type": "string",
+            "description": "Outline only the first element matching this CSS selector, as an alternative to 'ref'.",
+          ],
+        ]),
       tool(
         screenshot,
         "Capture a PNG of the visible part of the page, or of one element (pass its ref or selector). Use it to check layout and visual details a snapshot can't show. The image is also saved to a temporary file whose path is returned.",

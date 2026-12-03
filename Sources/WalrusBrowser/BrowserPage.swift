@@ -67,6 +67,10 @@ public final class BrowserPage {
   @ObservationIgnored private var nextConsoleID = 0
   @ObservationIgnored private var loadError: String?
   @ObservationIgnored private var blockedURL: URL?
+  /// The main frame's HTTP status: seen at the response, kept once that document commits, so a
+  /// response that never commits (a download) or a cached history load leaves no stale code.
+  @ObservationIgnored package var responseStatus: Int?
+  @ObservationIgnored private var httpStatus: Int?
   @ObservationIgnored private var screenshotCount = 0
   /// The console position when the current document committed: older errors belong to earlier pages.
   @ObservationIgnored private var documentMark = 0
@@ -275,13 +279,20 @@ public final class BrowserPage {
         return await navigate { $0.reload() } failing: { "Reloading failed: \($0)" }
       }
 
-    case .snapshot:
+    case .snapshot(let target):
       let result = try await helper(
-        "return window.__walrus.snapshot(maxChars, start);",
-        ["maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef]) as? [String: Any]
+        "return window.__walrus.snapshot(maxChars, start, target);",
+        [
+          "maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef,
+          "target": target.map(Self.argument) ?? NSNull(),
+        ]) as? [String: Any]
       if let next = (result?["next"] as? NSNumber)?.intValue { nextRef = max(nextRef, next) }
-      let outline = result?["text"] as? String ?? ""
-      return BrowserReply(text: summary() + "\n" + outline + consoleHint(since: documentMark))
+      var outline = result?["text"] as? String ?? ""
+      if let cut = (result?["truncated"] as? NSNumber)?.intValue, cut > 0 {
+        outline += "\n" + BrowserReply.snapshotTruncated(lines: cut, scoped: target != nil)
+      }
+      let scope = target.map { "\nScope: \($0.label) (refs outside it no longer work)" } ?? ""
+      return BrowserReply(text: summary() + scope + "\n" + outline + consoleHint(since: documentMark))
 
     case .screenshot(let target):
       var rect: CGRect?
@@ -502,6 +513,8 @@ public final class BrowserPage {
     notice = nil
     documentMark = consoleMark
     commitCount += 1
+    httpStatus = responseStatus
+    responseStatus = nil
     if let url { log("navigation", "Navigated to \(url.absoluteString)") }
   }
 
@@ -530,7 +543,8 @@ public final class BrowserPage {
   private func summary(oneLine: Bool = false) -> String {
     let t = title.isEmpty ? "(untitled)" : title
     let u = webView.url?.absoluteString ?? "about:blank"
-    return oneLine ? "“\(t)” (\(u))" : "Page: \(t)\nURL: \(u)" + (isLoading ? " (still loading)" : "")
+    let status = BrowserReply.httpStatusNote(httpStatus).map { " [\($0)]" } ?? ""
+    return oneLine ? "“\(t)” (\(u))\(status)" : "Page: \(t)\nURL: \(u)\(status)" + (isLoading ? " (still loading)" : "")
   }
 
   /// Point the agent at console errors logged after `mark`: by its action, or by the current page.
@@ -825,6 +839,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
       page?.log("navigation", "Ignored a download of \(navigationResponse.response.url?.absoluteString ?? "a file")")
       return decisionHandler(.cancel)
     }
+    if navigationResponse.isForMainFrame { page?.responseStatus = (navigationResponse.response as? HTTPURLResponse)?.statusCode }
     decisionHandler(.allow)
   }
 

@@ -150,6 +150,7 @@ enum BrowserScripts {
       if (el.required || attr('aria-required') === 'true') out.push('required');
       if (attr('aria-invalid') === 'true') out.push('invalid');
       if (el.readOnly) out.push('readonly');
+      if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') out.push('password');
       if (W.active() === el) out.push('focused');
       return out;
     };
@@ -194,7 +195,12 @@ enum BrowserScripts {
 
     // `start` comes from the page, which keeps counting across snapshots and documents, so
     // no ref is ever reused: an old one fails instead of landing on a different element.
-    W.snapshot = (maxChars, start) => {
+    // `target` scopes the outline to one subtree. It is resolved before the refs are replaced
+    // (a ref names an element of the previous snapshot), and the snapshot then replaces every
+    // ref like any other, so refs never outlive the snapshot that made them.
+    W.snapshot = (maxChars, start, target) => {
+      const root = target ? W.find(target) : document.body;
+      if (target && outlineHidden(root)) throw new Error((target.ref || target.selector) + ' is hidden, so it has nothing to outline.');
       W.refs = new Map();
       W.next = start;
       const lines = [];
@@ -207,9 +213,22 @@ enum BrowserScripts {
       };
       const ref = (el) => { const id = 'e' + (++W.next); W.refs.set(id, el); return id; };
 
+      // `<label><input type=checkbox> Agree</label>` names the control "Agree"; repeating the
+      // label's own text as a text line beside it is noise. Only text the control's name
+      // already contains is dropped, so anything else the label says still shows.
+      const labelName = (node) => {
+        if (node.tagName !== 'LABEL' || !node.control || !node.contains(node.control)) return '';
+        return W.name(node.control, W.role(node.control));
+      };
+
       const walk = (node, depth) => {
         let pending = '';
-        const flush = () => { const t = clean(pending); if (t) emit(depth, 'text: ' + quote(t)); pending = ''; };
+        const named = labelName(node);
+        const flush = () => {
+          const t = clean(pending);
+          if (t && !(named && named.includes(t))) emit(depth, 'text: ' + quote(t));
+          pending = '';
+        };
         for (const child of childrenOf(node)) {
           if (child.nodeType === Node.TEXT_NODE) { pending += ' ' + child.textContent; continue; }
           if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
@@ -250,6 +269,11 @@ enum BrowserScripts {
         if (value !== null && value !== name) line += ' value=' + quote(value);
         if (role === 'link') { const h = hrefOf(el); if (h) line += ' -> ' + h; }
         const st = states(el, role);
+        // A form field nobody labelled (`<td>username:</td><td><input name=acct>`) is still
+        // told apart by its name attribute. It is a hint, not an accessible name, so it sits with
+        // the states, and reads as the CSS selector that finds the field.
+        const field = el.getAttribute('name');
+        if (!name && field && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) st.push('name=' + clip(field, 60));
         if (st.length) line += ' [' + st.join('] [') + ']';
         if (ACTIONABLE.has(role) || clickable(el) || role === 'iframe') line += ' [ref=' + ref(el) + ']';
         if (tag === 'SELECT') {
@@ -271,7 +295,9 @@ enum BrowserScripts {
         if (lines.length === at && at > before) lines[at - 1] = lines[at - 1].slice(0, -1);  // no children after all
       };
 
-      if (document.body) walk(document.body, 0);
+      // A scoped root is outlined as itself (role, name, ref) so the agent sees what it picked.
+      if (target) element(root, W.role(root), 0);
+      else if (root) walk(root, 0);
       const se = document.scrollingElement || document.documentElement;
       const header = [
         'Viewport: ' + innerWidth + '×' + innerHeight + ', scrolled to ' + Math.round(scrollY) + ' of ' + Math.max(0, se.scrollHeight - innerHeight),
@@ -280,9 +306,8 @@ enum BrowserScripts {
       if (focused && focused !== document.body) {
         for (const [id, el] of W.refs) if (el === focused) { header.push('Focused: ' + id); break; }
       }
-      let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : '(the page has no visible content)');
-      if (truncated) out += '\n… (snapshot truncated: ' + truncated + ' more lines. Use browser_evaluate or a selector to look further.)';
-      return { text: out, next: W.next };
+      let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : target ? '(the element has no visible content)' : '(the page has no visible content)');
+      return { text: out, next: W.next, truncated: truncated };
     };
 
     W.find = (target) => {
