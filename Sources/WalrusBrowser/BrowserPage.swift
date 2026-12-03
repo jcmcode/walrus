@@ -9,6 +9,9 @@ public struct BrowserConsoleEntry: Identifiable, Equatable, Sendable {
   /// `log`, `info`, `warn`, `error`, `debug`, or Walrus's own `navigation` and `dialog`.
   public let level: String
   public let text: String
+  /// Something the page did that the agent didn't ask for and can't otherwise see (a dialog,
+  /// a popup loaded here, an ignored download): the action's reply lists it.
+  public var notable = false
 }
 
 /// What the agent did last, for the pane's activity line.
@@ -70,6 +73,10 @@ public final class BrowserPage {
   @ObservationIgnored private var screenshotCount = 0
   /// The console position when the current document committed: older errors belong to earlier pages.
   @ObservationIgnored private var documentMark = 0
+  /// How the running call answers dialogs; nil (also between calls) dismisses them.
+  @ObservationIgnored private(set) var dialogPolicy: BrowserDialogPolicy?
+  /// Closes (dismisses) a dialog sheet the user hasn't answered yet.
+  @ObservationIgnored var userDialog: (() -> Void)?
   @ObservationIgnored private(set) var closed = false
 
   /// The viewport a page gets before a pane gives it one.
@@ -160,6 +167,7 @@ public final class BrowserPage {
   /// Stop everything; the page can't be used afterwards.
   func teardown() {
     closed = true
+    userDialog?()
     highlightExpiry?.cancel()
     actionHighlight = nil
     for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The browser was closed.")) }
@@ -212,7 +220,7 @@ public final class BrowserPage {
   /// The current call's deadline: waits after an action stop in time to answer before it.
   @ObservationIgnored private var currentDeadline: Date?
 
-  func run(_ command: BrowserCommand, deadline: Date? = nil) async -> BrowserReply {
+  func run(_ command: BrowserCommand, deadline: Date? = nil, dialog: BrowserDialogPolicy? = nil) async -> BrowserReply {
     let previous = queueTail
     let task = Task { @MainActor [weak self] () -> BrowserReply in
       _ = await previous?.value
@@ -221,9 +229,19 @@ public final class BrowserPage {
         return .error("This call waited too long behind earlier browser calls and was dropped without running.")
       }
       self.currentDeadline = deadline
-      defer { self.currentDeadline = nil }
+      self.dialogPolicy = dialog
+      defer {
+        self.currentDeadline = nil
+        self.dialogPolicy = nil
+      }
       if self.userInControl && !command.isObserving {
         return .error(BrowserManager.takenOverMessage)
+      }
+      // A dialog shown to the user blocks the page's scripts, so every call would hang behind
+      // it. Once the user has handed the page back, the agent's next call dismisses it.
+      if !self.userInControl, let dismiss = self.userDialog {
+        self.userDialog = nil
+        dismiss()
       }
       self.activity = BrowserActivity(text: command.activity)
       self.busy = true
@@ -279,7 +297,7 @@ public final class BrowserPage {
         ["maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef]) as? [String: Any]
       if let next = (result?["next"] as? NSNumber)?.intValue { nextRef = max(nextRef, next) }
       let outline = result?["text"] as? String ?? ""
-      return BrowserReply(text: summary() + "\n" + outline + consoleHint(since: documentMark))
+      return BrowserReply(text: summary() + "\n" + outline + consoleHint(since: documentMark, events: false))
 
     case .screenshot(let target):
       var rect: CGRect?
@@ -485,9 +503,9 @@ public final class BrowserPage {
     webView.reload()
   }
 
-  package func log(_ level: String, _ text: String) {
+  package func log(_ level: String, _ text: String, notable: Bool = false) {
     nextConsoleID += 1
-    console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: text))
+    console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: text, notable: notable))
     if console.count > Self.maxConsoleEntries { console.removeFirst(console.count - Self.maxConsoleEntries) }
   }
 
@@ -507,12 +525,13 @@ public final class BrowserPage {
     return oneLine ? "“\(t)” (\(u))" : "Page: \(t)\nURL: \(u)" + (isLoading ? " (still loading)" : "")
   }
 
-  /// Point the agent at console errors logged after `mark`: by its action, or by the current page.
-  private func consoleHint(since mark: Int) -> String {
-    let errors = console.filter { $0.level == "error" && $0.id > mark }
-    guard !errors.isEmpty else { return "" }
-    let latest = errors.suffix(3).map { "  " + String($0.text.prefix(300)) }.joined(separator: "\n")
-    return "\n\n\(errors.count) console error\(errors.count == 1 ? "" : "s") (browser_console shows all):\n" + latest
+  /// Point the agent at what happened after `mark` (by its action, or by the current page):
+  /// notable events such as dialogs, then console errors.
+  private func consoleHint(since mark: Int, events: Bool = true) -> String {
+    let recent = console.filter { $0.id > mark }
+    return BrowserEvents.summary(
+      events: events ? recent.filter(\.notable).map(\.text) : [],
+      errors: recent.filter { $0.level == "error" }.map(\.text))
   }
 
   /// Run a helper from the isolated library. Its body sees `args` as local variables. A helper
@@ -745,7 +764,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
   ) {
     guard let page, let url = navigationAction.request.url else { return decisionHandler(.cancel) }
     if navigationAction.shouldPerformDownload {
-      page.log("navigation", "Ignored a download of \(url.absoluteString)")
+      page.log("navigation", "Ignored a download of \(url.absoluteString) (the Walrus browser doesn't download files)", notable: true)
       return decisionHandler(.cancel)
     }
     let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
@@ -770,7 +789,10 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
       return decisionHandler(.cancel)
     }
     if !navigationResponse.canShowMIMEType, navigationResponse.isForMainFrame {
-      page?.log("navigation", "Ignored a download of \(navigationResponse.response.url?.absoluteString ?? "a file")")
+      page?.log(
+        "navigation",
+        "Ignored a download of \(navigationResponse.response.url?.absoluteString ?? "a file") (the Walrus browser doesn't download files)",
+        notable: true)
       return decisionHandler(.cancel)
     }
     decisionHandler(.allow)
@@ -798,37 +820,85 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     page?.contentProcessCrashed()
   }
 
-  // Dialogs are accepted so a test never hangs on one; the console records what was asked.
+  // Dialogs are answered at once so a call never hangs on one: by the running call's policy
+  // (see `BrowserDialogPolicy`), and the action's reply says how. While the user drives the
+  // page they answer its dialogs themselves, as in any browser.
 
   func webView(
     _ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping @MainActor @Sendable () -> Void
   ) {
-    page?.log("dialog", "alert(\"\(message)\") was dismissed")
-    completionHandler()
+    answer(webView, .alert, message: message, defaultText: nil) { _, _ in completionHandler() }
   }
 
   func webView(
     _ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
   ) {
-    page?.log("dialog", "confirm(\"\(message)\") was accepted")
-    completionHandler(true)
+    answer(webView, .confirm, message: message, defaultText: nil) { accepted, _ in completionHandler(accepted) }
   }
 
   func webView(
     _ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (String?) -> Void
   ) {
-    page?.log("dialog", "prompt(\"\(prompt)\") was answered with \"\(defaultText ?? "")\"")
-    completionHandler(defaultText ?? "")
+    answer(webView, .prompt, message: prompt, defaultText: defaultText) { _, text in completionHandler(text) }
+  }
+
+  private func answer(
+    _ webView: WKWebView, _ kind: BrowserDialogKind, message: String, defaultText: String?,
+    _ reply: @escaping @MainActor (Bool, String?) -> Void
+  ) {
+    guard let page else { return reply(false, nil) }
+    // Outside an agent call the dialog comes from the user's own input in the pane (taken over
+    // or not) or from the page itself: whoever is watching answers it, as in any browser. A
+    // hidden pane has nobody watching, so the default applies there too.
+    if !page.busy, let window = webView.window, window.isVisible {
+      let call = "\(kind.rawValue)(\"\(BrowserEvents.clip(message, 200))\")"
+      return askUser(page, window, kind, message: message, defaultText: defaultText) { accepted, text, byUser in
+        page.log("dialog", "\(call) was \(accepted ? "accepted" : "dismissed") \(byUser ? "by the user" : "when the agent acted again")")
+        reply(accepted, text)
+      }
+    }
+    let outcome = BrowserDialogOutcome.answer(kind, message: message, defaultText: defaultText, policy: page.dialogPolicy)
+    page.log("dialog", outcome.note, notable: true)
+    reply(outcome.accepted, outcome.text)
+  }
+
+  /// A sheet on the pane's window. The page registers how to dismiss it, so an agent call
+  /// (or closing the page) never waits behind a dialog nobody answers.
+  private func askUser(
+    _ page: BrowserPage, _ window: NSWindow, _ kind: BrowserDialogKind, message: String, defaultText: String?,
+    _ done: @escaping @MainActor (Bool, String?, Bool) -> Void
+  ) {
+    let alert = NSAlert()
+    alert.messageText = message
+    alert.addButton(withTitle: "OK")
+    if kind != .alert { alert.addButton(withTitle: "Cancel") }
+    let field = NSTextField(string: defaultText ?? "")
+    if kind == .prompt {
+      field.frame = CGRect(x: 0, y: 0, width: 260, height: 24)
+      alert.accessoryView = field
+    }
+    var byUser = true
+    page.userDialog = { [weak window] in
+      byUser = false
+      window?.endSheet(alert.window, returnCode: .abort)
+    }
+    alert.beginSheetModal(for: window) { [weak page] response in
+      MainActor.assumeIsolated {
+        page?.userDialog = nil
+        let accepted = response == .alertFirstButtonReturn || (kind == .alert && byUser)
+        done(accepted, kind == .prompt && accepted ? field.stringValue : nil, byUser)
+      }
+    }
   }
 
   func webView(
     _ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
   ) {
-    page?.log("dialog", "A file chooser opened; the Walrus browser can't upload files, so it was cancelled")
+    page?.log("dialog", "A file chooser opened; the Walrus browser can't upload files, so it was cancelled", notable: true)
     completionHandler(nil)
   }
 
@@ -838,7 +908,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
     if let url = navigationAction.request.url {
-      page?.log("navigation", "Opened \(url.absoluteString) in this page instead of a new window")
+      page?.log("navigation", "Opened \(url.absoluteString) in this page instead of a new window", notable: true)
       webView.load(navigationAction.request)
     }
     return nil

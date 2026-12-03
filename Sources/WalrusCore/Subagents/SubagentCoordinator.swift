@@ -478,7 +478,9 @@ public final class SubagentCoordinator {
       guard host.config.browserEnabled else { throw CoordinatorError("The Walrus browser is turned off in Walrus Settings.") }
       guard let browser else { throw CoordinatorError("The Walrus browser isn't available in this session.") }
       let command = try BrowserCommand(tool: tool, arguments: args)
-      let request = BrowserRequest(thread: thread, command: command, allowExternal: host.config.browserAllowExternal)
+      let request = BrowserRequest(
+        thread: thread, command: command, allowExternal: host.config.browserAllowExternal,
+        dialog: try BrowserDialogPolicy.parse(tool: tool, arguments: args))
       return await browser.perform(request).bridgeResult
     } catch {
       return toolError(error.localizedDescription)
