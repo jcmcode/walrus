@@ -25,11 +25,19 @@ struct AgentsSettings: View {
     HStack(spacing: 0) {
       VStack(spacing: 0) {
         List(selection: $selected) {
-          ForEach(model.config.agents) { a in
+          ForEach($model.config.agents) { $a in
             HStack(spacing: 6) {
+              Toggle("", isOn: $a.enabled)
+                .toggleStyle(.checkbox).labelsHidden().controlSize(.small)
+                .help(a.enabled ? "Turn \(a.name) off" : "Turn \(a.name) on")
               AgentLogo(agent: a.id, size: 13)
                 .frame(width: 16)
-              Text(a.name).foregroundStyle(a.enabled ? .primary : .secondary)
+              VStack(alignment: .leading, spacing: 0) {
+                Text(a.name).foregroundStyle(a.enabled && installed(a) != false ? .primary : .secondary)
+                if installed(a) == false {
+                  Text("Not installed").font(.caption2).foregroundStyle(.tertiary)
+                }
+              }
             }
             .tag(a.id)
           }
@@ -53,7 +61,7 @@ struct AgentsSettings: View {
       Divider()
       Group {
         if let i = model.config.agents.firstIndex(where: { $0.id == selected }) {
-          AgentEditor(spec: $model.config.agents[i])
+          AgentEditor(spec: $model.config.agents[i], installed: installed(model.config.agents[i]))
             .id(model.config.agents[i].id)
         } else {
           Text("Select an agent").foregroundStyle(.secondary)
@@ -61,7 +69,10 @@ struct AgentsSettings: View {
         }
       }
     }
-    .onAppear { selected = selected ?? model.config.agents.first?.id }
+    .onAppear {
+      selected = selected ?? model.config.agents.first?.id
+      model.refreshReadyAgents()
+    }
     .confirmationDialog("Reset agents to defaults?", isPresented: $confirmReset) {
       Button("Reset", role: .destructive) {
         model.config.agents = AgentSpec.defaults
@@ -70,6 +81,11 @@ struct AgentsSettings: View {
     } message: {
       Text("Custom agents and edits to the built-in ones will be lost.")
     }
+  }
+
+  /// nil while the first install check is still running.
+  private func installed(_ a: AgentSpec) -> Bool? {
+    model.installedAgentIDs.map { $0.contains(a.id) }
   }
 
   private func addAgent() {
@@ -90,6 +106,7 @@ struct AgentsSettings: View {
 
 private struct AgentEditor: View {
   @Binding var spec: AgentSpec
+  let installed: Bool?
   @State private var command = ""
   @State private var env = ""
   @State private var testing = false
@@ -97,7 +114,12 @@ private struct AgentEditor: View {
 
   var body: some View {
     Form {
-      Toggle("Enabled", isOn: $spec.enabled)
+      Section {
+        Toggle("Enabled", isOn: $spec.enabled)
+      } footer: {
+        Text(statusText).font(.callout).foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       TextField("Name", text: $spec.name)
       TextField("ACP command", text: commandBinding, prompt: Text("agent acp"))
         .font(.system(.body, design: .monospaced))
@@ -129,6 +151,22 @@ private struct AgentEditor: View {
       // Display only; the spec is written back solely on user edits (below).
       command = CommandLine.join(spec.command)
       env = formatEnv(spec.env)
+    }
+  }
+
+  /// Built-ins are on by default but only offered where installed, so a fresh setup
+  /// lists exactly the agents the user has.
+  private var statusText: String {
+    let exe = CommandLine.split(spec.tuiCommand ?? "").first ?? spec.command.first ?? spec.id
+    switch (spec.enabled, installed) {
+    case (false, _):
+      return "Off: hidden from new threads, subagents and usage."
+    case (true, false?):
+      return "Not found on this Mac. Install \(exe) and \(spec.name) shows up automatically."
+    case (true, true?):
+      return "Installed and available in Walrus."
+    case (true, nil):
+      return "Checking whether \(spec.name) is installed…"
     }
   }
 

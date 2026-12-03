@@ -15,7 +15,7 @@ struct RambleSettings: View {
     Form {
       Section {
         Picker("Planner agent", selection: $model.config.planner.agent) {
-          ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag($0.id) }
+          ForEach(model.agentChoices(keeping: model.config.planner.agent)) { Text($0.name).tag($0.id) }
         }
         .onChange(of: model.config.planner.agent) { old, new in
           guard old != new else { return }

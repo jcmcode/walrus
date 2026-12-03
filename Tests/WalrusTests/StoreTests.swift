@@ -52,7 +52,28 @@ func configTests(_ t: T) throws {
   t.eq(cfg.defaultAgent, "codex")
   t.eq(cfg.configuredDefaultAgent, "codex")
   t.eq(cfg.rememberLastAgent, true)
-  t.eq(cfg.agents.count, 3)
+  t.eq(cfg.agents.map(\.id), ["claude", "codex", "agy", "grok", "cursor"])
+
+  // A config saved before Grok existed gets it appended once; a user-deleted legacy built-in
+  // (codex here) stays deleted, and so does Grok after the config has seen it.
+  let agent = #"{"id":"claude","name":"Claude","command":["x"]}"#
+  let legacy = try JSONDecoder().decode(
+    WalrusConfig.self, from: Data(#"{"agents":[\#(agent)]}"#.utf8))
+  t.eq(legacy.agents.map(\.id), ["claude", "grok", "cursor"])
+  var pruned = legacy
+  pruned.agents.removeAll { $0.id == "grok" || $0.id == "cursor" }
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(pruned)).agents.map(\.id), ["claude"])
+  // A custom agent whose id differs only in case keeps the built-in out.
+  let cased = #"{"id":"Cursor","name":"Mine","command":["x"]}"#
+  let shadow = try JSONDecoder().decode(
+    WalrusConfig.self, from: Data(#"{"agents":[\#(agent),\#(cased)]}"#.utf8))
+  t.eq(shadow.agents.map(\.id), ["claude", "Cursor", "grok"])
+  // Ids recorded by a newer build survive this build's save.
+  let newer = try JSONDecoder().decode(
+    WalrusConfig.self,
+    from: Data(#"{"agents":[\#(agent)],"knownDefaultAgents":["claude","codex","agy","grok","cursor","future"]}"#.utf8))
+  t.eq(newer.agents.map(\.id), ["claude"])
+  t.expect(newer.knownDefaultAgents.contains("future"))
 
   let fixedDefault = try JSONDecoder().decode(
     WalrusConfig.self, from: Data(#"{"defaultAgent":"agy","rememberLastAgent":false}"#.utf8))
@@ -160,6 +181,23 @@ func adapterRuntimeTests(_ t: T) throws {
 }
 
 func agentReadinessTests(_ t: T) throws {
+  // Built-ins show up only when installed. Claude/Codex count by their own CLI, since
+  // Walrus pre-installs their adapters; native ACP agents count by either command.
+  do {
+    let onPath: Set<String> = ["claude", "cursor-agent"]
+    let which: (String, String?) -> String? = { name, _ in onPath.contains(name) ? "/usr/local/bin/\(name)" : nil }
+    let installed = AgentSpec.defaults.filter { AgentSpec.isInstalled($0, which: which) }.map(\.id)
+    t.eq(installed, ["claude", "cursor"])
+    var config = WalrusConfig()
+    config.agents = AgentSpec.defaults
+    config.agents[0].enabled = false
+    t.eq(config.availableAgents { AgentSpec.isInstalled($0, which: which) }.map(\.id), ["cursor"])
+    let adapterOnly = AgentSpec.defaults.first { $0.id == "codex" }!
+    t.expect(!AgentSpec.isInstalled(adapterOnly) { name, _ in name.hasSuffix("codex-acp") ? name : nil })
+    let custom = AgentSpec(id: "mine", name: "Mine", command: ["~/bin/mine", "acp"])
+    t.expect(AgentSpec.isInstalled(custom) { name, _ in name.hasSuffix("/bin/mine") ? name : nil })
+    t.expect(!AgentSpec.isInstalled(custom) { _, _ in nil })
+  }
   let noNode = SubagentCoordinator.probeReadiness(
     for: AgentSpec.defaults,
     resolveACP: { $0.id == "agy" },
@@ -194,10 +232,10 @@ func agentReadinessTests(_ t: T) throws {
       return path == nil
     })
   t.eq(checkedPaths, [nil, "/tools/codex"])
-  t.eq(installed.map(\.nodeReady), [true, true, true, true, false])
-  t.eq(installed.map(\.acpReady), [true, false, false, true, false])
-  t.eq(installed.map(\.isInstalled), [true, false, false, true, false])
-  t.eq(installed.map(\.tuiInstalled), [false, false, true, false, false])
+  t.eq(installed.map(\.nodeReady), [true, true, true, true, true, true, false])
+  t.eq(installed.map(\.acpReady), [true, false, false, false, false, true, false])
+  t.eq(installed.map(\.isInstalled), [true, false, false, false, false, true, false])
+  t.eq(installed.map(\.tuiInstalled), [false, false, true, false, false, false, false])
 }
 
 func shellTests(_ t: T) throws {

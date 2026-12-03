@@ -199,6 +199,31 @@ func usageProbeParseTests(_ t: T, _ text: (String) throws -> String) throws {
   t.expect(!UsageProbe.commandSelected("❯ /usage\n  ❯ /usage-credits    Configure usage credits"))
   t.expect(!UsageProbe.commandSelected("❯ /usage"))
 
+  // cursor /usage screen: monthly allowance split by model pool, UTC cycle-end date
+  var utc = Calendar(identifier: .gregorian)
+  utc.timeZone = TimeZone(identifier: "UTC")!
+  let cu = UsageProbe.parseCursor(try text("cursor-usage-screen.txt"), now: now)
+  t.eq(cu.map(\.label), ["month", "month api", "month auto"])
+  t.eq(cu.map(\.percent), [1, 0, 1])
+  t.eq(cu.first?.resetsAt, utc.date(from: DateComponents(year: 2026, month: 12, day: 8)))
+  t.eq(UsageProbe.parse(agent: "cursor", try text("cursor-usage-screen.txt"), now: now), cu)
+  // "Resets Jan 3" seen in December is next year; the day itself still counts as this cycle.
+  t.eq(UsageProbe.cursorReset(month: "Jan", day: 3, now: now), utc.date(from: DateComponents(year: 2027, month: 1, day: 3)))
+  t.eq(
+    UsageProbe.cursorReset(month: "Nov", day: 30, now: now),
+    utc.date(from: DateComponents(year: 2026, month: 11, day: 30)))
+  t.eq(UsageProbe.parseCursor(" Usage • Pro\n Loading…", now: now).count, 0)
+  t.eq(UsageProbe.parseCursor(claudeShot, now: now).count, 0)
+  t.eq(UsageMerge.windowName("month"), "monthly")
+  t.eq(UsageProbe.executable("cursor"), "cursor-agent")
+  t.eq(UsageProbe.executable("claude"), "claude")
+  // Cursor's prompt has no rules around it and marks the menu row with →.
+  let cursorReady = "  Cursor Agent\n  v2026.12.02\n  → Plan, search, build anything\n  Auto"
+  t.expect(UsageProbe.isInputReady(cursorReady, agent: "cursor"))
+  t.expect(!UsageProbe.isInputReady("  ⚠ Workspace Trust Required\n  ▶ [a] Trust this workspace", agent: "cursor"))
+  t.expect(UsageProbe.commandSelected("  → /usage\n   → /usage                    Show plan and on-demand usage"))
+  t.expect(!UsageProbe.commandSelected("  → /usage\n   → /usage-limits   Other"))
+
   // probe scheduling
   let base = Date(timeIntervalSince1970: 1_000_000)
   func due(last: Double? = nil, cached: Double? = nil, busy: Bool = false) -> Bool {

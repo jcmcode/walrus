@@ -33,6 +33,11 @@ public final class SubagentCoordinator {
   public var defaultTimeoutSeconds: Double = 600
   /// Where per-thread Terminal UI plugin/MCP files are staged (overridable in tests).
   public var stagingBaseDir: URL = Paths.bridgeSessionsDir
+  /// Whether an agent is on this Mac; not-installed agents aren't offered as subagents.
+  package var installedCheck: (AgentSpec) -> Bool = { $0.isInstalled } {
+    didSet { installedCache = [:] }
+  }
+  private var installedCache: [AgentSpec: (ok: Bool, at: Date)] = [:]
 
   private struct Waiter {
     let id = UUID()
@@ -397,8 +402,7 @@ public final class SubagentCoordinator {
     guard let host else { return ["enabledAgents": [], "canSpawn": false] }
     let thread = host.threadInfo(for: caller.threadID)
     let parentAgent = thread?.agent
-    let agents: [JSON] = host.config.agents
-      .filter { $0.enabled && $0.allowAsSubagent }
+    let agents: [JSON] = subagentChoices(host.config)
       .map { spec in
         let modes = spawnModes(for: spec.id)
         return [
@@ -483,8 +487,7 @@ public final class SubagentCoordinator {
 
   private func handleListAgents(caller: SubagentCaller) throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let available: [JSON] = host.config.agents
-      .filter { $0.enabled && $0.allowAsSubagent }
+    let available: [JSON] = subagentChoices(host.config)
       .map { spec in
         let modes = spawnModes(for: spec.id)
         var o: [String: JSON] = [
@@ -1147,8 +1150,7 @@ public final class SubagentCoordinator {
       throw CoordinatorError("\(spec.name) isn't allowed to launch subagents (Walrus Settings → Subagents).")
     }
     guard let spec = resolveAgentSpec(rawAgent, in: host.config) else {
-      let known = host.config.agents
-        .filter { $0.enabled && $0.allowAsSubagent }
+      let known = subagentChoices(host.config)
         .map(\.id)
         .joined(separator: ", ")
       throw CoordinatorError(
@@ -1203,8 +1205,23 @@ public final class SubagentCoordinator {
     return (host, parent)
   }
 
+  /// Agents other agents may launch: on, allowed as subagents, and installed, so
+  /// built-ins the user doesn't have are never offered.
+  private func subagentChoices(_ config: WalrusConfig) -> [AgentSpec] {
+    config.availableAgents(installed: installedNow).filter(\.allowAsSubagent)
+  }
+
+  /// PATH lookups are cheap but tool calls can come in bursts; reuse answers briefly.
+  private func installedNow(_ spec: AgentSpec) -> Bool {
+    let now = Date()
+    if let hit = installedCache[spec], now.timeIntervalSince(hit.at) < 30 { return hit.ok }
+    let ok = installedCheck(spec)
+    installedCache[spec] = (ok, now)
+    return ok
+  }
+
   private func resolveAgentSpec(_ raw: String, in config: WalrusConfig) -> AgentSpec? {
-    let allowed = config.agents.filter { $0.enabled && $0.allowAsSubagent }
+    let allowed = subagentChoices(config)
     let q = raw.lowercased()
     if let exact = allowed.first(where: { $0.id.lowercased() == q }) { return exact }
     if let byName = allowed.first(where: { $0.name.lowercased() == q }) { return byName }

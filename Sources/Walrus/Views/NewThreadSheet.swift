@@ -30,7 +30,7 @@ struct NewThreadSheet: View {
   @AppStorage("newThreadTerminalUI") private var terminalUI = false
   @FocusState private var messageFocused: Bool
 
-  private var enabledAgents: [AgentSpec] { model.config.agents.filter(\.enabled) }
+  private var enabledAgents: [AgentSpec] { model.availableAgents }
 
   private var agent: String {
     if let selectedAgent, enabledAgents.contains(where: { $0.id == selectedAgent }) { return selectedAgent }

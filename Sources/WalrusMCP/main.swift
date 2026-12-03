@@ -33,14 +33,15 @@ private func writeLog(_ s: String) {
 }
 
 private func formatAgentSummary(_ meta: JSON?) -> String {
-  let agents = meta?["enabledAgents"]?.array ?? []
+  // No metadata at all (an older app) → name the built-ins; an empty list is authoritative.
+  guard let agents = meta?["enabledAgents"]?.array else { return "claude, codex, agy, grok, cursor" }
   let parts: [String] = agents.compactMap { a in
     guard let id = a["id"]?.string else { return nil }
     let name = a["name"]?.string ?? id
     let suffix = a["isSelf"]?.bool == true ? " (your harness)" : ""
     return "\(id) (\(name)\(suffix))"
   }
-  return parts.isEmpty ? "claude, codex, agy" : parts.joined(separator: ", ")
+  return parts.isEmpty ? "none (no agents are available as subagents)" : parts.joined(separator: ", ")
 }
 
 private func spawnModeDescription(_ meta: JSON?) -> String {

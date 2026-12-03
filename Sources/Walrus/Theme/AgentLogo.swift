@@ -22,6 +22,19 @@ struct AgentLogo: View {
   ])
 
   var body: some View {
+    if ["grok", "cursor"].contains(agent) {
+      // No vendored brand mark for these yet: their SF Symbol in the agent color.
+      Image(systemName: Theme.agentSymbol(agent))
+        .resizable().scaledToFit()
+        .foregroundStyle(color ?? Theme.agentColor(agent))
+        .frame(width: size, height: size)
+        .accessibilityLabel(agent)
+    } else {
+      mark
+    }
+  }
+
+  private var mark: some View {
     Canvas { ctx, sz in
       let s = min(sz.width, sz.height)
       let t = CGAffineTransform(translationX: (sz.width - s) / 2, y: (sz.height - s) / 2)

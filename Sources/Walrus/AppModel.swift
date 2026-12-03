@@ -117,6 +117,9 @@ final class AppModel {
   var lastAgent: String?
   /// Enabled agent IDs detected as genuinely installed on this Mac (populated off-main at launch).
   private(set) var readyAgentIDs: Set<String>? = nil
+  @ObservationIgnored private var lastReadinessRefresh: Date?
+  /// Every configured agent whose CLI is on this Mac (nil until the first probe).
+  private(set) var installedAgentIDs: Set<String>? = nil
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor = UsageMonitor()
@@ -597,7 +600,7 @@ final class AppModel {
     var current = projects.first { $0.id == project.id } ?? project
     if !includeProjectDefault { current.defaultAgent = nil }
     return current.preferredAgent(
-      enabled: config.agents.filter(\.enabled).map(\.id),
+      enabled: availableAgents.map(\.id),
       globalLast: lastAgent,
       globalDefault: config.defaultAgent,
       rememberLast: config.rememberLastAgent,
@@ -781,24 +784,58 @@ final class AppModel {
       if spec != s.spec { s.updateSpec(spec) }
     }
     refreshReadyAgents()
+    syncUsageAgents()
     if sessionHost == nil, Snapshots.requested == nil, !DemoData.isEnabled {
       AdapterInstaller.prewarm(config.agents, replacing: old)
     }
   }
 
-  /// Probe which enabled agents are installed off-main so new threads default to a working agent.
-  private func refreshReadyAgents() {
+  /// Agents to offer for new work: on in Settings and installed on this Mac. Until the
+  /// first probe finishes, every enabled agent counts so pickers never start empty.
+  var availableAgents: [AgentSpec] {
+    config.availableAgents { installedAgentIDs?.contains($0.id) ?? true }
+  }
+
+  /// Snapshot-only: pretend these agents are installed.
+  func previewInstalledAgents(_ ids: Set<String>?) { installedAgentIDs = ids }
+
+  /// Picker rows: the available agents, plus `selected` when it's no longer one of them
+  /// so a saved choice never renders as a blank picker.
+  func agentChoices(keeping selected: String?) -> [AgentSpec] {
+    var out = availableAgents
+    if let selected, !out.contains(where: { $0.id == selected }), let spec = config.agent(selected) {
+      out.append(spec)
+    }
+    return out
+  }
+
+  /// Probe which agents are installed off-main so new threads default to a working agent
+  /// and built-ins the user doesn't have stay out of the pickers. Also run when the app
+  /// becomes active, so a CLI installed meanwhile shows up without a relaunch.
+  func refreshReadyAgents(throttled: Bool = false) {
     guard Snapshots.requested == nil, !DemoData.isEnabled else { return }
-    let specs = config.agents.filter(\.enabled)
+    // Activation can fire on every window switch; the Node check spawns a process.
+    if throttled, let last = lastReadinessRefresh, Date().timeIntervalSince(last) < 30 { return }
+    lastReadinessRefresh = Date()
+    let specs = config.agents
     readinessTask?.cancel()
-    readyAgentIDs = nil
     readinessTask = Task { [weak self] in
-      let probed = await Task.detached(priority: .utility) {
-        SubagentCoordinator.probeReadiness(for: specs)
+      let (probed, installed) = await Task.detached(priority: .utility) {
+        (SubagentCoordinator.probeReadiness(for: specs.filter(\.enabled)), specs.filter(\.isInstalled))
       }.value
       guard !Task.isCancelled, let self else { return }
-      self.readyAgentIDs = Set(probed.filter(\.isInstalled).map(\.id))
+      let ready = Set(probed.filter(\.isInstalled).map(\.id)).intersection(installed.map(\.id))
+      if self.readyAgentIDs != ready { self.readyAgentIDs = ready }
+      let ids = Set(installed.map(\.id))
+      if self.installedAgentIDs != ids { self.installedAgentIDs = ids }
+      self.syncUsageAgents()
     }
+  }
+
+  /// Usage follows the agent list: switched-off or missing agents aren't probed or shown.
+  func syncUsageAgents() {
+    let shown = Set(availableAgents.map(\.id))
+    if usageMonitor.shownAgents != shown { usageMonitor.shownAgents = shown }
   }
 
   /// Open the cache before publishing the session so a prompt or replay cannot

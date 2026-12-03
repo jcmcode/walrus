@@ -38,7 +38,7 @@ private struct GeneralSettings: View {
     Form {
       Picker("Default agent", selection: $model.config.configuredDefaultAgent) {
         Text("Automatic").tag(nil as String?)
-        ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag(Optional($0.id)) }
+        ForEach(model.agentChoices(keeping: model.config.configuredDefaultAgent)) { Text($0.name).tag(Optional($0.id)) }
       }
       Toggle("Remember last used agent for new threads", isOn: $model.config.rememberLastAgent)
 
