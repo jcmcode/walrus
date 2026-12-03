@@ -31,7 +31,8 @@ struct UsagePanel: View {
     .padding(.vertical, 9)
     .background(Theme.sidebar)
     .task(id: model.config.usageRefresh) {
-      if overrideSnapshots == nil { monitor.start(interval: model.config.usageRefresh) }
+      guard !Snapshots.isIsolatedRun, overrideSnapshots == nil else { return }
+      monitor.start(interval: model.config.usageRefresh)
     }
   }
 
@@ -47,6 +48,7 @@ struct UsagePanel: View {
       summaryToggle(now: now)
       if expanded {
         Button {
+          guard !Snapshots.isIsolatedRun, overrideSnapshots == nil else { return }
           monitor.refreshNow()
         } label: {
           Image(systemName: "arrow.clockwise")

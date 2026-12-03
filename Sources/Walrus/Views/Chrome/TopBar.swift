@@ -75,7 +75,8 @@ struct TopBar: View {
 
   /// Trailing cluster width for TopBarLayout (keep in sync with `trailing`).
   private func trailingWidth(search collapsed: Bool) -> CGFloat {
-    let count: CGFloat = collapsed ? 6 : 5
+    // diff, files, terminal, TUI-switch, ramble, status (when shown), GitHub (+ search when collapsed).
+    let count: CGFloat = (collapsed ? 7 : 6) + (showsStatusButton ? 1 : 0)
     // + hairline separator and the notifications bell.
     let glassExtra: CGFloat = Theme.isGlass ? 2 * Self.glassPad - 3 : 0
     return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra
@@ -143,6 +144,34 @@ struct TopBar: View {
 
   // MARK: Trailing actions
 
+  /// Settings › Status can hide the button (master switch off, or just the button).
+  private var showsStatusButton: Bool { model.config.status.enabled && model.config.status.showButton }
+
+  /// Status: opens the popover; shows a spinner while a run is going and, unless turned off, a
+  /// count of threads with something open. Stays enabled for a project that turned Status off
+  /// so its popover can say so and turn it back on.
+  @ViewBuilder private var statusButton: some View {
+    let project = model.newThreadTarget
+    let on = project.map { model.isStatusOn(for: $0) } ?? false
+    let open = on && model.config.status.showBadge ? (project?.status?.report?.openCount ?? 0) : 0
+    ChromeIconButton(
+      symbol: StatusFeature.symbol,
+      help: on || project == nil
+        ? "\(StatusFeature.name): what's left to do in this project"
+        : "\(StatusFeature.name): turned off for this project",
+      active: model.showStatus, badge: open > 0 ? "\(min(open, 99))" : "", badgeColor: Theme.amber,
+      busy: project.map { model.isStatusRunning($0.id) } ?? false
+    ) {
+      if model.showStatus {
+        model.showStatus = false
+      } else {
+        model.openStatus()
+      }
+    }
+    .disabled(project == nil)
+    .modifier(StatusPopover(model: model))
+  }
+
   private func trailing(searchCollapsed: Bool) -> some View {
     let thread = model.selectedThread
     let session = thread.flatMap { model.existingSession($0.id) }
@@ -179,6 +208,7 @@ struct TopBar: View {
         model.toggleRamble()
       }
       .disabled(model.projects.isEmpty)
+      if showsStatusButton { statusButton }
       ChromeIconButton(
         symbol: "smallcircle.filled.circle", help: "GitHub issues & PRs (⇧⌘G)",
         active: model.githubProject != nil
@@ -192,7 +222,27 @@ struct TopBar: View {
       .disabled(model.projects.isEmpty)
 
       Rectangle().fill(Theme.border).frame(width: 1, height: 16).padding(.horizontal, 4)
+        // With the button hidden, ⌘K still opens Status: anchor its popover here instead.
+        .background {
+          if model.statusFeatureOn && !showsStatusButton { Color.clear.modifier(StatusPopover(model: model)) }
+        }
       NotificationBell()
+    }
+  }
+}
+
+/// The Status popover for the current project, attached to whatever anchors it in the top bar.
+private struct StatusPopover: ViewModifier {
+  let model: AppModel
+
+  func body(content: Content) -> some View {
+    content.popover(
+      isPresented: Binding(get: { model.showStatus }, set: { model.showStatus = $0 }), arrowEdge: .bottom
+    ) {
+      if let project = model.newThreadTarget {
+        StatusView(project: project, onOpenThread: { model.showStatus = false })
+          .environment(model)
+      }
     }
   }
 }

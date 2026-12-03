@@ -27,6 +27,7 @@ public final class UsageMonitor {
   /// Only the last complete observation can stand in for a probe after relaunch.
   @ObservationIgnored private var cachedAtLaunch: [String: Date] = [:]
   @ObservationIgnored private let writes = DispatchQueue(label: "walrus.usage-cache", qos: .utility)
+  @ObservationIgnored private let isolated: Bool
   @ObservationIgnored private let cacheDir: URL
   @ObservationIgnored private let hub: UsageHub
   @ObservationIgnored private let fileReader: @Sendable () -> [UsageSnapshot]
@@ -34,19 +35,21 @@ public final class UsageMonitor {
   @ObservationIgnored private var cacheLoaded = false
 
   /// Cheap: no disk IO here. The cache loads in a background task.
-  public convenience init(hub: UsageHub? = nil, cacheDir: URL = UsageCache.dir) {
-    self.init(hub: hub, cacheDir: cacheDir) {
+  public convenience init(hub: UsageHub? = nil, cacheDir: URL = UsageCache.dir, isolated: Bool = false) {
+    self.init(hub: hub, cacheDir: cacheDir, isolated: isolated) {
       [UsageReaders.codex(), UsageReaders.claude()].compactMap { $0 }
     }
   }
 
   package init(
-    hub: UsageHub?, cacheDir: URL,
+    hub: UsageHub?, cacheDir: URL, isolated: Bool = false,
     fileReader: @escaping @Sendable () -> [UsageSnapshot]
   ) {
     self.hub = hub ?? UsageHub.shared
     self.cacheDir = cacheDir
     self.fileReader = fileReader
+    self.isolated = isolated
+    guard !isolated else { return }
     Task { [weak self] in
       let entries = await Task.detached(priority: .utility) { UsageCache.loadEntries(dir: cacheDir) }.value
       guard let self else { return }
@@ -67,6 +70,7 @@ public final class UsageMonitor {
   }
 
   public func start(interval: Double) {
+    guard !isolated else { return }
     self.interval = Self.refreshInterval(interval)
     guard loop == nil else { return }
     observeHub()
@@ -88,6 +92,7 @@ public final class UsageMonitor {
 
   /// Trigger an immediate refresh of file readers and a probe of every agent.
   public func refreshNow() {
+    guard !isolated else { return }
     Task { [weak self] in
       guard let self else { return }
       await self.readFiles()

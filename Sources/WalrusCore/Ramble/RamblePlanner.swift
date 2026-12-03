@@ -7,12 +7,25 @@ public struct AgentOffer: Codable, Hashable, Sendable {
   public var models: [SessionChoice]
   /// Effort levels per model id (only models a session has used are known).
   public var effortsByModel: [String: [String]]
+  /// A read-only mode can be recognized by its ID or display name. Older hosts omit these choices.
+  public var modes: [SessionChoice]?
 
-  public init(id: String, name: String, models: [SessionChoice] = [], effortsByModel: [String: [String]] = [:]) {
+  public init(id: String, name: String, models: [SessionChoice] = [], effortsByModel: [String: [String]] = [:],
+    modes: [SessionChoice]? = nil) {
     self.id = id
     self.name = name
     self.models = models
     self.effortsByModel = effortsByModel
+    self.modes = modes
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(String.self, forKey: .id)
+    name = try c.decode(String.self, forKey: .name)
+    models = try c.decode([SessionChoice].self, forKey: .models)
+    effortsByModel = try c.decode([String: [String]].self, forKey: .effortsByModel)
+    modes = try? c.decodeIfPresent([SessionChoice].self, forKey: .modes)
   }
 
   /// Efforts for `model`, falling back to every level seen on any model.
@@ -293,22 +306,7 @@ public enum RamblePlanner {
   }
 
   private static func planBlock(in reply: String) -> (range: Range<String.Index>, body: String)? {
-    for tag in [fence, "json"] {
-      var searchEnd = reply.endIndex
-      while let open = reply.range(of: "```\(tag)", options: .backwards, range: reply.startIndex..<searchEnd) {
-        searchEnd = open.lowerBound
-        guard let lineEnd = reply[open.upperBound...].firstIndex(of: "\n") else { continue }
-        // The language tag must end the fence line ("```json5" is not "```json").
-        guard reply[open.upperBound..<lineEnd].trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-        guard let close = reply.range(of: "\n```", range: lineEnd..<reply.endIndex) else { continue }
-        // An empty block closes right after the fence line; slicing past it would trap.
-        let bodyStart = reply.index(after: lineEnd)
-        let body = bodyStart < close.lowerBound ? String(reply[bodyStart..<close.lowerBound]) : ""
-        if tag == "json" && !body.contains("\"tasks\"") { continue }
-        return (open.lowerBound..<close.upperBound, body)
-      }
-    }
-    return nil
+    FencedBlock.last(in: reply, tags: [fence, "json"]) { tag, body in tag != "json" || body.contains("\"tasks\"") }
   }
 
   private static func string(_ o: [String: Any], _ key: String) -> String? {

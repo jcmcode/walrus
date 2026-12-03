@@ -148,6 +148,11 @@ public final class SessionHostClient {
   }
 
   public func offers() throws -> [AgentOffer] { try rpc.requestSync("host/offers").unpack([AgentOffer].self) }
+  /// The same without blocking the main actor: the request waits on a background queue, so a
+  /// stalled host leaves the caller's cached offers in place instead of freezing the UI.
+  public func offersAsync() async throws -> [AgentOffer] {
+    try await rpc.request("host/offers").unpack([AgentOffer].self)
+  }
 
   public func session(_ thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem]) -> ThreadSession {
     HostedThreadSession(thread: thread, spec: spec, cached: cached, client: self)

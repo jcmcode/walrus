@@ -59,6 +59,8 @@ public final class SubagentCoordinator {
   private struct AgentOptions: Codable, Equatable, Sendable {
     var models: [SessionChoice] = []
     var modes: [SessionChoice] = []
+    /// Older hosts could cache only the modes their last subagent was allowed to use.
+    var modesAreComplete: Bool?
     /// Effort levels differ per model, so they're kept for each model seen.
     var effortsByModel: [String: [String]] = [:]
     var effortID: String?
@@ -268,14 +270,15 @@ public final class SubagentCoordinator {
   /// Record what `session`'s agent advertises (wire to `ThreadSession.onOptionsChange`).
   public func noteOptions(from session: ThreadSession) {
     let agent = session.thread.agent
-    guard !session.models.isEmpty || !session.modes.isEmpty || !session.settings.isEmpty else {
+    guard !session.models.isEmpty || !session.advertisedModes.isEmpty || !session.settings.isEmpty else {
       forgetOptions(agent: agent)
       return
     }
     verifiedAgents.insert(agent)
     var o = catalog[agent] ?? AgentOptions()
     o.models = session.models
-    o.modes = session.modes
+    o.modes = session.advertisedModes
+    o.modesAreComplete = true
     let effort = session.effortSetting
     let offeredModels = Set(o.models.map(\.id))
     o.effortsByModel = o.effortsByModel.filter { offeredModels.contains($0.key) }
@@ -299,7 +302,16 @@ public final class SubagentCoordinator {
     let known = catalog[spec.id]
     return AgentOffer(
       id: spec.id, name: spec.name, models: known?.models ?? [],
-      effortsByModel: known?.effortsByModel.filter { !$0.value.isEmpty } ?? [:])
+      effortsByModel: known?.effortsByModel.filter { !$0.value.isEmpty } ?? [:], modes: knownModes(agent: spec.id))
+  }
+
+  /// A legacy subagent-only list cannot establish that the agent lacks a read-only mode.
+  public func knownModes(agent: String) -> [SessionChoice]? {
+    guard let entry = catalog[agent], !entry.modes.isEmpty else { return nil }
+    if entry.modesAreComplete != true, ThreadSession.offeredModes(entry.modes, subagent: true) == entry.modes {
+      return nil
+    }
+    return entry.modes
   }
 
   /// Drop what an agent advertised (its command or package changed).

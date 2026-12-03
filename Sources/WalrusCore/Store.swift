@@ -18,6 +18,36 @@ public struct AppState: Codable, Sendable {
   public init() {}
 }
 
+extension ThreadInfo {
+  /// A damaged helper flag also reads as true. Cleanup needs the run's own ID or a
+  /// flagged entry in the directory Walrus reserved for Status.
+  package func isStatusHelper(in directory: URL, trackedID: UUID? = nil) -> Bool {
+    isStatusAgent == true && (id == trackedID || URL(fileURLWithPath: cwd).standardizedFileURL.path
+      == directory.standardizedFileURL.path)
+  }
+}
+
+/// Take ownership decisions from the original index. Removing one duplicate during a sweep
+/// must never make its shared transcript or session appear to belong to the next record.
+package struct StatusHelperCleanup {
+  package let sharedIDs: Set<UUID>
+
+  package init(_ threads: [ThreadInfo]) {
+    var seen: Set<UUID> = []
+    var shared: Set<UUID> = []
+    for thread in threads where !seen.insert(thread.id).inserted { shared.insert(thread.id) }
+    sharedIDs = shared
+  }
+
+  package func removalIndex(
+    of thread: ThreadInfo, in threads: [ThreadInfo], directory: URL, trackedID: UUID?
+  ) -> Int? {
+    guard thread.isStatusHelper(in: directory, trackedID: sharedIDs.contains(thread.id) ? nil : trackedID)
+    else { return nil }
+    return threads.firstIndex(of: thread)
+  }
+}
+
 public final class Store: @unchecked Sendable {
   public let stateURL: URL
   public let threadsDir: URL
@@ -55,8 +85,18 @@ public final class Store: @unchecked Sendable {
   }
 
   public func loadTranscript(_ thread: UUID) -> [ChatItem] {
-    guard let data = try? Data(contentsOf: transcriptURL(thread)) else { return [] }
-    return (try? Self.decoder.decode([ChatItem].self, from: data)) ?? []
+    (try? loadTranscriptIfPresent(thread)) ?? []
+  }
+
+  /// A thread may have no cache yet. Status needs to distinguish that from a saved
+  /// conversation it couldn't read before it can mark the project's activity covered.
+  package func loadTranscriptIfPresent(_ thread: UUID) throws -> [ChatItem]? {
+    do {
+      let data = try Data(contentsOf: transcriptURL(thread))
+      return try Self.decoder.decode([ChatItem].self, from: data)
+    } catch CocoaError.fileReadNoSuchFile {
+      return nil
+    }
   }
 
   public func saveTranscript(_ thread: UUID, _ items: [ChatItem]) {
@@ -66,6 +106,19 @@ public final class Store: @unchecked Sendable {
       try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
       if let data = try? Self.encoder.encode(items) { try? data.write(to: url, options: .atomic) }
     }
+  }
+
+  /// Only a missing path means there is no cache. Status must keep permission and other
+  /// filesystem errors distinct so it can't mark an inaccessible conversation as reviewed.
+  public func transcriptModified(_ thread: UUID) throws -> Date? {
+    var metadata = stat()
+    guard stat(transcriptURL(thread).path, &metadata) == 0 else {
+      let code = errno
+      if code == ENOENT { return nil }
+      throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+    let modified = metadata.st_mtimespec
+    return Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1_000_000_000)
   }
 
   public func deleteTranscript(_ thread: UUID) {

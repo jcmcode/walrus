@@ -8,13 +8,28 @@ import WalrusCore
 @MainActor
 @Observable
 final class AppModel {
-  /// Snapshot runs (`WALRUS_SNAPSHOT`) get a throwaway store so they never read or rewrite
-  /// the real state file.
+  private nonisolated static let snapshotStoreDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("walrus-snapshot-state-\(UUID().uuidString)")
+
+  /// A fresh index also prevents a previous snapshot's terminal layout from being restored.
   static let shared: AppModel = {
-    guard Snapshots.requested != nil else { return AppModel() }
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-snapshot-state")
-    return AppModel(
+    guard Snapshots.isIsolatedRun else { return AppModel() }
+    // An isolated run must never npm-install into the real adapters folder (it would race the
+    // installed app's host): a missing adapter fails the run with this message instead.
+    AdapterInstaller.refuseInstalls(
+      "This isolated run doesn't install agent adapters. Install it from the Walrus app (or run it once) first.")
+    let tmp: URL
+    if StatusE2E.requested != nil {
+      StatusE2E.prepareRoot()
+      tmp = StatusE2E.storeDir
+    } else {
+      tmp = snapshotStoreDir
+      atexit { try? FileManager.default.removeItem(at: AppModel.snapshotStoreDir) }
+    }
+    let model = AppModel(
       store: Store(stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    if StatusE2E.requested != nil { model.statusWorkDir = StatusE2E.helperDir }
+    return model
   }()
 
   @ObservationIgnored private(set) var sessionHost: SessionHostClient?
@@ -23,8 +38,18 @@ final class AppModel {
 
   var config: WalrusConfig {
     didSet {
-      if oldValue.agents != config.agents { agentsChanged(from: oldValue.agents) }
-      if sessionHost != nil || oldValue.subagentsEnabled != config.subagentsEnabled {
+      if oldValue.agents != config.agents {
+        agentsChanged(from: oldValue.agents)
+        statusOffersGeneration = UUID()
+        statusOffersTask?.cancel()
+        statusOffersTask = nil
+        statusOffers = nil
+      }
+      if oldValue.status != config.status { statusConfigChanged(from: oldValue.status) }
+      // host/config carries the whole config, but Status runs exclusively in the GUI.
+      var previous = oldValue
+      previous.status = config.status
+      if (sessionHost != nil && previous != config) || oldValue.subagentsEnabled != config.subagentsEnabled {
         syncSubagentBridge()
       }
       if oldValue.subagentAutoApprove != config.subagentAutoApprove {
@@ -62,8 +87,8 @@ final class AppModel {
     didSet {
       updateSidebarThreads()
       if let sessionHost {
-        let before = Dictionary(oldValue.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let changed = threads.filter { before[$0.id] != $0 && sessions[$0.id] == nil }
+        let before = Set(oldValue)
+        let changed = threads.filter { $0.isStatusAgent != true && !before.contains($0) && sessions[$0.id] == nil }
         try? sessionHost.index(changed)
       }
     }
@@ -114,10 +139,19 @@ final class AppModel {
   private(set) var readyAgentIDs: Set<String>? = nil
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
-  @ObservationIgnored let usageMonitor = UsageMonitor()
+  @ObservationIgnored let usageMonitor: UsageMonitor
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
-  @ObservationIgnored let subagentCoordinator = SubagentCoordinator(
-    catalogURL: Snapshots.requested == nil ? Paths.agentCatalogURL : nil)
+  /// Isolated runs get an ephemeral bridge key and a private socket path: the real
+  /// `bridge.key` must not be created or read by a snapshot or E2E process.
+  @ObservationIgnored let subagentCoordinator =
+    Snapshots.isIsolatedRun
+    ? SubagentCoordinator(
+      bridge: SubagentBridgeServer(
+        socketPath: FileManager.default.temporaryDirectory
+          .appendingPathComponent("walrus-isolated-\(getpid()).sock").path,
+        secretKey: Data((0..<32).map { _ in UInt8.random(in: 0...255) })),
+      catalogURL: nil)
+    : SubagentCoordinator(catalogURL: Paths.agentCatalogURL)
 
   // Panels
   enum InspectorTab: String, CaseIterable {
@@ -157,10 +191,27 @@ final class AppModel {
   var rambleNotices: [UUID: String] = [:]
   /// Rambles whose new planner is still getting its project brief (counts as busy).
   var ramblePreparing: Set<UUID> = []
+  /// Status runs in flight, by project id.
+  var statusRuns: [UUID: StatusRun] = [:]
+  /// Shows the Status popover.
+  var showStatus = false
+  /// Unchanged decode failures are retried on manual runs and after relaunch.
+  @ObservationIgnored var statusCorruptCaches: [UUID: [UUID: StatusDigest.CacheVersion]] = [:]
+  @ObservationIgnored var lastStatusTick = Date.distantPast
+  @ObservationIgnored var statusSwept = false
+  /// Where Status sessions run (Walrus's own folder; a private one in the E2E harness).
+  @ObservationIgnored var statusWorkDir: URL
+  /// Agents' advertised models/efforts for the Status pickers, fetched off the main actor
+  /// (`refreshStatusOffers`) so a stalled session host can't freeze Settings.
+  var statusOffers: [AgentOffer]?
+  @ObservationIgnored var statusOffersGeneration = UUID()
+  @ObservationIgnored var statusOffersTask: Task<Void, Never>?
+  /// A relaunch in progress gives existing Status runs a short grace period and prevents new runs.
+  @ObservationIgnored var statusUpdatePending = false
   var preparingThreadWorkspaces = 0
 
   var preparingSessions: Bool {
-    preparingThreadWorkspaces > 0 || !ramblePreparing.isEmpty
+    preparingThreadWorkspaces > 0 || !ramblePreparing.isEmpty || !statusRuns.isEmpty
       || rambles.contains { $0.tasks.contains { $0.status == .launching } }
   }
 
@@ -288,8 +339,15 @@ final class AppModel {
 
   init(store: Store = Store()) {
     self.store = store
-    githubCache = GitHubFeedCache(
-      dir: store.stateURL.deletingLastPathComponent().appendingPathComponent("github"))
+    let stateDir = store.stateURL.deletingLastPathComponent()
+    if Snapshots.isIsolatedRun {
+      usageMonitor = UsageMonitor(cacheDir: stateDir.appendingPathComponent("usage"), isolated: true)
+      statusWorkDir = stateDir.appendingPathComponent("status")
+    } else {
+      usageMonitor = UsageMonitor()
+      statusWorkDir = Paths.statusDir
+    }
+    githubCache = GitHubFeedCache(dir: stateDir.appendingPathComponent("github"))
     let config = WalrusConfig.load()
     let state = store.load()
     self.config = config
@@ -303,7 +361,7 @@ final class AppModel {
     }
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     subagentCoordinator.host = self
-    if Snapshots.requested == nil {
+    if !Snapshots.isIsolatedRun {
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
           try SubagentSkill.syncGlobalSkill(config: config, bundledFile: bundledFile)
@@ -336,17 +394,19 @@ final class AppModel {
 
   func setCollapsed(_ project: Project, _ collapsed: Bool) {
     if collapsed { collapsedProjects.insert(project.id) } else { collapsedProjects.remove(project.id) }
+    guard !Snapshots.isIsolatedRun else { return }
     UserDefaults.standard.set(collapsedProjects.map(\.uuidString), forKey: "collapsedProjects")
   }
 
   func refreshActivity() {
-    if !rambles.isEmpty && Snapshots.requested == nil { reconcileRambles() }
+    if !rambles.isEmpty && !Snapshots.isIsolatedRun { reconcileRambles() }
+    if !Snapshots.isIsolatedRun && !DemoData.isEnabled { tickStatus() }
     let a = attentionCount
     let r = runningCount
-    let ids = threads.filter { sessions[$0.id]?.isBusy == true }.map(\.id)
+    let ids = threads.filter { !$0.isHidden && sessions[$0.id]?.isBusy == true }.map(\.id)
     if a != attention {
       attention = a
-      NSApp.dockTile.badgeLabel = a > 0 ? "\(a)" : nil
+      if !Snapshots.isIsolatedRun { NSApp.dockTile.badgeLabel = a > 0 ? "\(a)" : nil }
     }
     if r != running { running = r }
     if ids != activeThreadIDs { activeThreadIDs = ids }
@@ -557,13 +617,8 @@ final class AppModel {
   }
 
   private func forgetThread(_ thread: ThreadInfo) {
-    spaces.remove(thread: thread.id)
-    // Refill the visible workspace from the same project only (never another project's thread).
-    if thread.projectID == spaces.active, workspace.root == nil,
-      let project = projects.first(where: { $0.id == thread.projectID }),
-      let fallback = mostRecentThread(in: project)
-    {
-      spaces.activate(project.id, fallback: fallback.id)
+    spaces.remove(thread: thread) {
+      project(for: thread).flatMap { mostRecentThread(in: $0)?.id }
     }
     terminalThreads.remove(thread.id)
     if let index = projects.firstIndex(where: { $0.id == thread.projectID }) {
@@ -683,8 +738,8 @@ final class AppModel {
 
   /// The spec a thread's agent should run with. Missing/disabled agents get an inert
   /// placeholder (never another agent): the thread view says so and won't connect.
-  func resolvedSpec(_ agentID: String) -> AgentSpec {
-    if sessionHostError == nil, let a = config.agent(agentID), a.enabled { return a }
+  func resolvedSpec(_ agentID: String, directStatus: Bool = false) -> AgentSpec {
+    if directStatus || sessionHostError == nil, let a = config.agent(agentID), a.enabled { return a }
     return AgentSpec(
       id: agentID, name: config.agent(agentID)?.name ?? agentID, command: [], enabled: false)
   }
@@ -704,18 +759,18 @@ final class AppModel {
       if sessionHost == nil { subagentCoordinator.forgetOptions(agent: a.id) }
     }
     for s in sessions.values {
-      let spec = resolvedSpec(s.thread.agent)
+      let spec = resolvedSpec(s.thread.agent, directStatus: s.thread.isStatusAgent == true)
       if spec != s.spec { s.updateSpec(spec) }
     }
     refreshReadyAgents()
-    if sessionHost == nil, Snapshots.requested == nil, !DemoData.isEnabled {
+    if sessionHost == nil, !Snapshots.isIsolatedRun, !DemoData.isEnabled {
       AdapterInstaller.prewarm(config.agents, replacing: old)
     }
   }
 
   /// Probe which enabled agents are installed off-main so new threads default to a working agent.
   private func refreshReadyAgents() {
-    guard Snapshots.requested == nil, !DemoData.isEnabled else { return }
+    guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
     let specs = config.agents.filter(\.enabled)
     readinessTask?.cancel()
     readyAgentIDs = nil
@@ -752,7 +807,7 @@ final class AppModel {
   /// Warm a thread's cached transcript and recent markdown blocks off the main thread
   /// (without connecting its agent) so clicking it renders on the first frame.
   func preloadSession(for thread: ThreadInfo) {
-    guard Snapshots.requested == nil else { return }
+    guard !Snapshots.isIsolatedRun else { return }
     if let existing = sessions[thread.id] {
       let items = existing.items
       guard !items.isEmpty else { return }
@@ -770,7 +825,7 @@ final class AppModel {
 
   /// Background warm-up of the active project's sidebar threads so switching feels instant.
   private func prewarmActiveProject() {
-    guard Snapshots.requested == nil else { return }
+    guard !Snapshots.isIsolatedRun else { return }
     prewarmTask?.cancel()
     guard let project = activeProject else { return }
     let candidates = Array(threads(in: project).prefix(12))
@@ -798,23 +853,33 @@ final class AppModel {
 
   func session(for thread: ThreadInfo, cachedItems: [ChatItem]) -> ThreadSession {
     if let s = sessions[thread.id] { return s }
-    let spec = resolvedSpec(thread.agent)
-    let s = sessionHost?.session(thread, spec: spec, cached: cachedItems)
+    // A host carried over from an older build may not know the Status read-only policy.
+    let isStatus = thread.isStatusAgent == true
+    let spec = resolvedSpec(thread.agent, directStatus: isStatus)
+    let host = isStatus ? nil : sessionHost
+    let s = host?.session(thread, spec: spec, cached: cachedItems)
       ?? ThreadSession(thread: thread, spec: spec, cachedItems: cachedItems)
+    s.configurePermissions(config: config, projectPath: project(for: thread)?.path)
+    if isStatus {
+      s.onNeedsInput = { [weak s] _ in s?.answerPlannerPermission() }
+      s.onTurnEnd = { [weak self] info, reason in self?.statusTurnEnded(info, stopReason: reason) }
+      s.onError = { [weak self] info, message in self?.statusFailed(info, message: message) }
+      self[session: thread.id] = s
+      return s
+    }
     s.mcpServersProvider = { [weak self] in
       guard let self else { return [] }
       let current = self.threads.first(where: { $0.id == thread.id }) ?? thread
       return self.subagentCoordinator.mcpServers(for: current)
     }
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
-    s.configurePermissions(config: config, projectPath: project(for: thread)?.path)
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.onItemsChange = { [weak self] items in
       self?.store.saveTranscript(thread.id, items)
       self?.touch(thread.id)
     }
     s.onNeedsInput = { [weak self] info in
-      if info.isRamblePlanner == true, let s = self?.existingSession(info.id) {
+      if info.isHidden, let s = self?.existingSession(info.id) {
         s.answerPlannerPermission()
       }
       if !info.isSubagent && !info.isHidden { self?.notify(info, "needs your input", kind: .needsInput) }
@@ -842,9 +907,19 @@ final class AppModel {
 
   func status(of thread: ThreadInfo) -> ThreadStatus { self[session: thread.id]?.status ?? .idle }
 
-  var attentionCount: Int { sessions.values.filter { $0.status == .needsInput }.count }
+  var attentionCount: Int { sessions.values.filter { !$0.thread.isHidden && $0.status == .needsInput }.count }
 
-  var runningCount: Int { sessions.values.filter { $0.isBusy }.count }
+  var runningCount: Int { sessions.values.filter { !$0.thread.isHidden && $0.isBusy }.count }
+
+  /// Quit also stops Ramble planners and queued turns. Only Walrus's own Status runs are disposable.
+  var quitBusyCount: Int {
+    let shared = StatusHelperCleanup(threads).sharedIDs
+    return sessions.values.filter {
+      ($0.isBusy || !$0.queued.isEmpty)
+        && (shared.contains($0.thread.id)
+          || !$0.thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[$0.thread.projectID]?.threadID))
+    }.count
+  }
 
   // MARK: - Mutations
 
@@ -864,6 +939,7 @@ final class AppModel {
   }
 
   func removeProject(_ project: Project) {
+    cancelStatus(project.id)
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
@@ -873,6 +949,7 @@ final class AppModel {
       spaces.activate(next.id, fallback: mostRecentThread(in: next)?.id)
     }
     if collapsedProjects.contains(project.id) { setCollapsed(project, false) }
+    statusCorruptCaches[project.id] = nil
     githubFeeds[project.id] = nil
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
@@ -902,8 +979,44 @@ final class AppModel {
   }
 
   func deleteThread(_ thread: ThreadInfo) {
-    deleteThreads(ThreadDeletion(deletingThread: thread.id, from: threads, projects: projects))
+    if thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[thread.projectID]?.threadID) {
+      removeStatusThread(thread)
+    } else {
+      deleteThreads(ThreadDeletion(deletingThread: thread.id, from: threads, projects: projects))
+    }
     persist()
+  }
+
+  /// The index, sessions and transcript files share an ID namespace. A damaged index gives
+  /// Status ownership of only its validated record, even when another record shares its ID.
+  @discardableResult
+  func removeStatusThread(_ thread: ThreadInfo, trackedID: UUID? = nil, cleanup: StatusHelperCleanup? = nil) -> Bool {
+    let projectID = thread.projectID
+    let currentID = statusRuns[projectID]?.threadID
+    let tracked = trackedID ?? currentID
+    guard thread.isStatusHelper(in: statusWorkDir, trackedID: tracked) else { return false }
+    let cleanup = cleanup ?? StatusHelperCleanup(threads)
+    guard let index = cleanup.removalIndex(of: thread, in: threads, directory: statusWorkDir, trackedID: tracked)
+    else { return false }
+    let id = thread.id
+    if currentID == id { statusRuns.removeValue(forKey: projectID)?.digestTask?.cancel() }
+    threads.remove(at: index)
+    guard !cleanup.sharedIDs.contains(id) else { return true }
+    if let session = sessions[id], session.thread.projectID == projectID,
+      session.thread.isStatusHelper(in: statusWorkDir, trackedID: tracked)
+    {
+      self[session: id] = nil
+      // A quit or update can follow even a normal completion immediately. Reap the helper
+      // before releasing it, while the GUI can still deliver SIGKILL if it ignores EOF.
+      session.terminateNow(grace: 0.1)
+    }
+    if sessions[id] == nil {
+      activity[id] = nil
+      loadingSessions.removeValue(forKey: id)?.cancel()
+      // Older builds cached the digest and reply.
+      store.deleteTranscript(id)
+    }
+    return true
   }
 
   private var workingDirectories: [String] { threads.map(\.cwd) + projects.map(\.path) }
@@ -912,7 +1025,13 @@ final class AppModel {
     guard !deletion.threads.isEmpty else { return }
     var terminalNames: Set<String> = []
     var tabPrefixes: [String] = []
-    for thread in deletion.threads.reversed() {
+    let cleanup = StatusHelperCleanup(threads)
+    var ordinary: [ThreadInfo] = []
+    for thread in deletion.threads {
+      if !removeStatusThread(thread, cleanup: cleanup) { ordinary.append(thread) }
+    }
+    let exclusive = ordinary.filter { !cleanup.sharedIDs.contains($0.id) }
+    for thread in exclusive.reversed() {
       loadingSessions.removeValue(forKey: thread.id)?.cancel()
       if let sessionHost { try? sessionHost.forget(thread.id) }
       else { sessions[thread.id]?.shutdown() }
@@ -921,29 +1040,33 @@ final class AppModel {
       drafts[thread.id] = nil
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
+      if sessionHost == nil { store.deleteTranscript(thread.id) }
+      guard !thread.isHidden, !Snapshots.isIsolatedRun else { continue }
       let base = terminalSessionName(thread)
       let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: thread.id)
       for name in names { TerminalCache.shared.remove(name) }
       terminalNames.formUnion(names)
       tabPrefixes.append(base + "-")
-      if sessionHost == nil { store.deleteTranscript(thread.id) }
     }
-    let deleted = Set(deletion.threads.map(\.id))
-    threads.removeAll { deleted.contains($0.id) }
-    for id in Set(deletion.threads.map(\.projectID)) {
+    let deleted = Set(exclusive.map(\.id))
+    let sharedRecords = Set(ordinary.filter { cleanup.sharedIDs.contains($0.id) })
+    threads.removeAll { deleted.contains($0.id) || sharedRecords.contains($0) }
+    for id in Set(exclusive.map(\.projectID)) {
       if let index = projects.firstIndex(where: { $0.id == id }), projects[index].threadGroups != nil {
         projects[index].removeFromThreadGroups(deleted)
       }
     }
-    for thread in deletion.threads { forgetThread(thread) }
+    for thread in exclusive { forgetThread(thread) }
 
+    guard !terminalNames.isEmpty else { return }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects] in
       var names = terminalNames
       for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
       for name in names { Tmux.kill(name) }
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       let directories = await self?.workingDirectories ?? []
-      for thread in deletion.worktrees(protecting: directories).reversed() {
+      for thread in deletion.worktrees(protecting: directories).reversed()
+      where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
         guard FileManager.default.fileExists(atPath: path) else { continue }
@@ -998,7 +1121,12 @@ final class AppModel {
     store.save(s)
   }
 
-  func saveConfig() { store.saveConfig(config) }
+  /// Isolated runs (snapshots, Status E2E) read the user's config but never write it back:
+  /// their seeds change `config` in memory only.
+  func saveConfig() {
+    guard !Snapshots.isIsolatedRun else { return }
+    store.saveConfig(config)
+  }
 
   var globalSubagentSkillEnabled: Bool {
     config.globalSubagentSkillEnabled ?? SubagentSkill.isGlobalSkillInstalled()
@@ -1050,7 +1178,7 @@ final class AppModel {
         guard let self else { return }
         sessionHostError = message
         postNotification(AppNotification(kind: .error, title: "Session host disconnected", body: message))
-        for s in sessions.values where s.isBusy || s.isConnected {
+        for s in sessions.values where s.thread.isStatusAgent != true && (s.isBusy || s.isConnected) {
           s.status = .error
           s.lastError = message
         }
@@ -1068,13 +1196,20 @@ final class AppModel {
     if let sessionHost {
       try sessionHost.prepareForUpdate()
       didHandOff = true
-    } else if sessions.values.contains(where: { $0.isBusy || !$0.queued.isEmpty }) {
+    } else if quitBusyCount > 0 {
       throw NSError(domain: "Walrus", code: 1, userInfo: [
         NSLocalizedDescriptionKey: "The session host is unavailable. Let active Chat turns finish before updating."])
     }
   }
 
   func shutdownAll() {
+    let tracked = statusRuns.compactMapValues(\.threadID)
+    for run in statusRuns.values { run.digestTask?.cancel() }
+    statusRuns.removeAll()
+    let cleanup = StatusHelperCleanup(threads)
+    for thread in threads {
+      removeStatusThread(thread, trackedID: tracked[thread.projectID], cleanup: cleanup)
+    }
     if let sessionHost {
       if !didHandOff { try? sessionHost.quit() }
     } else {
@@ -1115,7 +1250,7 @@ final class AppModel {
           kind: kind, title: thread.title, body: "\(agent) \(message)", threadID: thread.id,
           agent: thread.agent))
     }
-    guard config.notifications else { return }
+    guard !Snapshots.isIsolatedRun, config.notifications else { return }
     // Skip only when the user is looking at this very thread.
     let watching =
       NSApp.isActive && selection == thread.id && isMainWindowVisible
@@ -1227,7 +1362,7 @@ final class AppModel {
 
   /// Polling is on in Settings and not disabled by `WALRUS_NO_GITHUB_POLL`.
   var githubPollingEnabled: Bool {
-    config.githubPolling && ProcessInfo.processInfo.environment["WALRUS_NO_GITHUB_POLL"] == nil
+    !Snapshots.isIsolatedRun && config.githubPolling && ProcessInfo.processInfo.environment["WALRUS_NO_GITHUB_POLL"] == nil
   }
 
   /// (Re)arm the poller from config: refresh every project now and every `githubPollInterval`.
@@ -1251,7 +1386,7 @@ final class AppModel {
   /// On failure the previous items are kept and `error` is set.
   func refreshGitHub(_ project: Project) {
     let id = project.id
-    guard !githubLoading.contains(id) else { return }
+    guard !Snapshots.isIsolatedRun, !githubLoading.contains(id) else { return }
     githubLoading.insert(id)
     let path = project.path
     Task {
@@ -1355,7 +1490,7 @@ extension AppModel: SubagentHost {
 
   /// Start or stop the local subagent MCP bridge to match `config.subagentsEnabled`.
   func syncSubagentBridge() {
-    guard Snapshots.requested == nil else { return }
+    guard !Snapshots.isIsolatedRun else { return }
     if let sessionHost {
       do {
         try sessionHost.configure(config, projects: projects)
@@ -1384,7 +1519,7 @@ extension AppModel: SubagentHost {
     syncSubagentBridge()
     var reconnected = 0
     var deferred = 0
-    for s in sessions.values {
+    for s in sessions.values where !s.thread.isHidden {
       if s.thread.isSubagent {
         s.autoApprovePermissions = config.subagentAutoApprove && !s.hasRestrictiveMode
         continue

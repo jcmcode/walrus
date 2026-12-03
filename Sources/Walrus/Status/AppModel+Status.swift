@@ -1,0 +1,364 @@
+import Foundation
+import WalrusCore
+
+/// One Status run in flight for a project.
+struct StatusRun {
+  let id = UUID()
+  let started = Date()
+  let agentName: String
+  let requestedModel: String?
+  /// From the run's settings, fixed when it starts.
+  let timeout: TimeInterval
+  var digestTask: Task<StatusDigest.CacheRead?, Never>?
+  var coverageKnown = false
+  var corruptCaches: [UUID: StatusDigest.CacheVersion] = [:]
+  var unreadableTranscripts = 0
+  var transcriptWarning: String? {
+    guard unreadableTranscripts > 0 else { return nil }
+    return "Couldn't read \(unreadableTranscripts) saved transcript\(unreadableTranscripts == 1 ? "" : "s")."
+  }
+  /// The hidden read-only thread, once the digest is built.
+  var threadID: UUID?
+  var refs: [String: StatusDigest.ThreadRef] = [:]
+  var threadCount = 0
+  var eligibleCount = 0
+  var latestActivity: Date?
+}
+
+/// Status reads cached transcripts and live permission state to report what needs a decision,
+/// needs work, or is blocked. A disposable read-only session writes the report.
+extension AppModel {
+  static let statusTickInterval: TimeInterval = 20
+
+  // MARK: - Queries
+
+  /// The master switch (Settings › Status). Off hides the feature everywhere but Settings.
+  var statusFeatureOn: Bool { config.status.enabled }
+
+  func statusSettings(for project: Project) -> StatusSettings { project.status?.settings ?? config.status.defaults }
+
+  /// Master switch and the project's own switch.
+  func isStatusOn(for project: Project) -> Bool { config.status.enabled && project.status?.isOn != false }
+
+  func statusReport(for projectID: UUID) -> ProjectStatus? { projects.first { $0.id == projectID }?.status }
+
+  /// Newest activity across a project's open threads, judged without reading transcripts:
+  /// the index entry or the transcript cache, whichever changed last. Compare at the
+  /// same Unix timestamp precision as the persisted watermark.
+  func statusLatestActivity(in projectID: UUID, onlyWhenActive: Bool) throws -> Date? {
+    try StatusDigest.latestActivity(of: StatusDigest.openThreads(threads, in: projectID),
+      ignoring: onlyWhenActive ? statusCorruptCaches[projectID] ?? [:] : [:],
+      modified: store.transcriptModified).map { Date(timeIntervalSince1970: $0.timeIntervalSince1970) }
+  }
+
+  func isStatusRunning(_ projectID: UUID) -> Bool { statusRuns[projectID] != nil }
+
+  /// The configured agent when enabled, else the default agent.
+  func statusAgentSpec(_ settings: StatusSettings) -> AgentSpec? {
+    let enabled = config.agents.filter(\.enabled)
+    return enabled.first { $0.id == settings.agent }
+      ?? enabled.first { $0.id == config.defaultAgent } ?? enabled.first
+  }
+
+  /// Why the chosen agent can't run Status as configured, for an inline warning.
+  func statusAgentWarning(_ settings: StatusSettings) -> String? {
+    StatusAgentCheck.warning(
+      agent: settings.agent, agents: config.agents, fallback: statusAgentSpec(settings),
+      knownModes: { id in
+        statusOffers?.first { $0.id == id }?.modes ?? subagentCoordinator.knownModes(agent: id)
+      })
+  }
+
+  /// "Runs every 30 minutes while threads are changing; next run about 14:05."
+  func statusScheduleSummary(for project: Project, now: Date = Date()) -> String {
+    let settings = statusSettings(for: project)
+    var waiting = false
+    if settings.onlyWhenActive, settings.intervalMinutes != nil {
+      do {
+        let latest = try statusLatestActivity(in: project.id, onlyWhenActive: true)
+        waiting = latest.map { $0 <= (project.status?.activityWatermark ?? .distantPast) } ?? true
+      } catch {
+        // An unknown mtime requires another scan when the interval elapses.
+      }
+    }
+    return StatusSchedule.summary(settings, lastRun: project.status?.lastRun, waitingForActivity: waiting, now: now)
+  }
+
+  // MARK: - Settings
+
+  /// Advertised models/efforts for the pickers. Starts from the local catalog straight away and
+  /// asks the session host in the background; views render whatever is cached.
+  func refreshStatusOffers() {
+    let local = config.agents.filter(\.enabled).map { subagentCoordinator.offer(for: $0) }
+    guard let host = sessionHost else {
+      statusOffers = local
+      return
+    }
+    if statusOffers == nil { statusOffers = local }
+    // One request at a time: a stalled host leaves the local offers in place.
+    guard statusOffersTask == nil else { return }
+    let generation = statusOffersGeneration
+    statusOffersTask = Task { [weak self] in
+      let offers = try? await host.offersAsync()
+      guard let self, statusOffersGeneration == generation else { return }
+      statusOffersTask = nil
+      if let offers { statusOffers = offers }
+    }
+  }
+
+  /// A project's own switch. Turning it off cancels its run; the saved report stays.
+  func setStatusOn(_ on: Bool, for projectID: UUID) {
+    updateProjectStatus(projectID) { $0.enabled = on ? nil : false }
+    if !on { cancelStatus(projectID) }
+  }
+
+  /// Forget the last report and run state (the project shows its first-run setup again).
+  func clearStatusResult(_ projectID: UUID) {
+    cancelStatus(projectID)
+    statusCorruptCaches[projectID] = nil
+    updateProjectStatus(projectID) {
+      $0.report = nil
+      $0.lastError = nil
+      $0.lastRun = nil
+      $0.activityWatermark = nil
+    }
+  }
+
+  /// From `config`'s didSet. The master switch going off stops everything in flight.
+  func statusConfigChanged(from old: StatusConfig) {
+    guard old.enabled, !config.status.enabled else { return }
+    showStatus = false
+    for id in Array(statusRuns.keys) { cancelStatus(id) }
+  }
+
+  func updateProjectStatus(_ projectID: UUID, _ change: (inout ProjectStatus) -> Void) {
+    guard let i = projects.firstIndex(where: { $0.id == projectID }) else { return }
+    var s = projects[i].status ?? ProjectStatus()
+    let before = s
+    change(&s)
+    guard s != before else { return }
+    projects[i].status = s
+    persist()
+  }
+
+  /// Top-bar button / palette: show this project's status. A project that has never run shows
+  /// its first-run setup (schedule + Run) rather than spending a run on being opened.
+  func openStatus() {
+    guard statusFeatureOn else { return }
+    showStatus = true
+  }
+
+  // MARK: - Running
+
+  /// Start a run now (manual, or from the schedule). Nothing happens when one is already
+  /// running, Status is off (globally or for the project), or an update is preparing.
+  func runStatus(_ projectID: UUID) {
+    guard let project = projects.first(where: { $0.id == projectID }), statusRuns[projectID] == nil,
+      isStatusOn(for: project), !statusUpdatePending
+    else { return }
+    let settings = statusSettings(for: project)
+    guard let spec = statusAgentSpec(settings) else {
+      updateProjectStatus(projectID) { $0.lastError = "Enable an agent in Settings to run \(StatusFeature.name)." }
+      return
+    }
+    let run = StatusRun(
+      agentName: spec.name, requestedModel: spec.id == settings.agent ? settings.model : nil,
+      timeout: settings.timeout)
+    statusRuns[projectID] = run
+    updateProjectStatus(projectID) {
+      $0.lastRun = run.started
+      $0.lastError = nil
+    }
+
+    // Capture live state without opening a session. Read the transcript caches off the main thread.
+    let infos = StatusDigest.openThreads(threads, in: projectID)
+    var live: [UUID: StatusDigest.LiveState] = [:]
+    for info in infos {
+      guard let session = existingSession(info.id), session.thread.projectID == projectID,
+        !session.thread.isHidden, !session.thread.isSubagent else { continue }
+      let permission = session.permission
+      live[info.id] = (permission == nil ? session.status : .needsInput, permission?.tool?.title)
+    }
+    let store = self.store
+    let read = Task.detached(priority: .utility) { [live] in
+      StatusDigest.readCaches(projectName: project.name, projectPath: project.path, threads: infos, live: live,
+        limit: settings.maxThreads, modified: store.transcriptModified, load: store.loadTranscriptIfPresent,
+        isCancelled: { Task.isCancelled })
+    }
+    statusRuns[projectID]?.digestTask = read
+    Task {
+      guard let result = await read.value, statusRuns[projectID]?.id == run.id,
+        let project = projects.first(where: { $0.id == projectID })
+      else { return }
+      let digest = result.digest
+      statusRuns[projectID]?.digestTask = nil
+      statusRuns[projectID]?.coverageKnown = result.coverageKnown
+      statusRuns[projectID]?.corruptCaches = result.corruptCaches
+      statusRuns[projectID]?.unreadableTranscripts = result.unreadable
+      statusRuns[projectID]?.latestActivity = result.latestActivity
+      statusRuns[projectID]?.refs = digest.refs
+      statusRuns[projectID]?.threadCount = digest.threadCount
+      statusRuns[projectID]?.eligibleCount = digest.eligibleCount
+      if digest.isEmpty && result.unreadable > 0 {
+        if result.coverageKnown {
+          statusCorruptCaches[projectID] = result.corruptCaches
+          if !result.reachedReadLimit, digest.eligibleCount == result.unreadable {
+            // The other threads have empty or absent caches. Cover their index activity so
+            // it doesn't wake the scheduler to read the same malformed files again.
+            updateProjectStatus(projectID) { $0.activityWatermark = result.latestActivity }
+          }
+        }
+        return finishStatus(projectID, report: nil)
+      }
+      if digest.eligibleCount == 0 {
+        return finishStatus(projectID, report: StatusReport(summary: "No open threads with activity yet."))
+      }
+      if digest.isEmpty && result.reachedReadLimit {
+        return finishStatus(projectID, report: nil, error: "Only empty transcripts were found before the read limit.")
+      }
+      guard !digest.isEmpty else {
+        return finishStatus(
+          projectID, report: nil,
+          error: "None of the \(digest.eligibleCount) open threads fit in \(StatusFeature.name)'s digest.")
+      }
+      startStatusSession(projectID, project: project, spec: spec, settings: settings, digest: digest.text)
+    }
+  }
+
+  private func startStatusSession(
+    _ projectID: UUID, project: Project, spec: AgentSpec, settings: StatusSettings, digest: String
+  ) {
+    // Walrus's own folder, not the project: the run stays out of the project's agent history
+    // and doesn't load its AGENTS.md. The project is readable (read-only) to check a claim.
+    try? FileManager.default.createDirectory(at: statusWorkDir, withIntermediateDirectories: true)
+    var t = ThreadInfo(
+      projectID: projectID, agent: spec.id, title: "\(StatusFeature.name): \(project.name)",
+      cwd: statusWorkDir.path)
+    t.isStatusAgent = true
+    if spec.id == settings.agent {
+      t.model = settings.model
+      t.settings = settings.effort.map { ["effort": $0] }
+    }
+    guard !threads.contains(where: { $0.id == t.id }), existingSession(t.id) == nil else {
+      return finishStatus(projectID, report: nil, error: "Couldn't allocate a unique Status thread.")
+    }
+    threads.append(t)
+    statusRuns[projectID]?.threadID = t.id
+    persist()
+    session(for: t, cachedItems: []).send(StatusPrompt.message(projectName: project.name, digest: digest))
+  }
+
+  func cancelStatus(_ projectID: UUID) {
+    finishStatus(projectID, report: nil)
+  }
+
+  /// A status session's turn ended: parse its reply and clean up.
+  func statusTurnEnded(_ info: ThreadInfo, stopReason: String?) {
+    let projectID = info.projectID
+    guard let run = statusRuns[projectID], run.threadID == info.id else { return }
+    if stopReason == "cancelled" {
+      return finishStatus(projectID, report: nil, error: "The agent stopped before finishing.")
+    }
+    let session = existingSession(info.id)
+    let text = session?.latestAssistantReply ?? ""
+    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return finishStatus(projectID, report: nil, error: "\(StatusFeature.name) replied with nothing.")
+    }
+    let source = [run.agentName, session?.currentModel ?? run.requestedModel].compactMap { $0 }.joined(separator: " · ")
+    var report = StatusParser.parse(
+      text, refs: run.refs, threadCount: run.threadCount, eligibleCount: run.eligibleCount, source: source)
+    // A thread's title can change after the run; show what it is called now.
+    for i in report.items.indices {
+      if let id = report.items[i].threadID, let t = threadInfo(for: id) { report.items[i].threadTitle = t.title }
+    }
+    finishStatus(projectID, report: report)
+  }
+
+  func statusFailed(_ info: ThreadInfo, message: String) {
+    guard statusRuns[info.projectID]?.threadID == info.id else { return }
+    finishStatus(info.projectID, report: nil, error: message.isEmpty ? "The agent hit an error." : message)
+  }
+
+  private func finishStatus(_ projectID: UUID, report: StatusReport?, error: String? = nil) {
+    guard let run = statusRuns.removeValue(forKey: projectID) else { return }
+    run.digestTask?.cancel()
+    if let id = run.threadID, let thread = threads.first(where: {
+      $0.id == id && $0.projectID == projectID && $0.isStatusHelper(in: statusWorkDir)
+    }) {
+      removeStatusThread(thread, trackedID: id)
+      persist()
+    }
+    updateProjectStatus(projectID) {
+      if var report {
+        if let warning = run.transcriptWarning {
+          report.fallbackText = [report.fallbackText, warning].compactMap { $0 }.joined(separator: "\n\n")
+        }
+        $0.report = report
+        if run.coverageKnown {
+          $0.activityWatermark = run.latestActivity
+          statusCorruptCaches[projectID] = run.corruptCaches
+        }
+        $0.lastError = nil
+      } else {
+        let errors = [error, run.transcriptWarning].compactMap { $0 }
+        $0.lastError = errors.isEmpty ? nil : errors.joined(separator: " ")
+      }
+    }
+  }
+
+  // MARK: - Schedule
+
+  /// Called from the activity timer. Sweeps leftovers once, times out stuck runs, and starts
+  /// runs that are due.
+  func tickStatus(now: Date = Date()) {
+    guard now.timeIntervalSince(lastStatusTick) >= Self.statusTickInterval else { return }
+    lastStatusTick = now
+    if !statusSwept {
+      statusSwept = true
+      // A run left behind by a quit: nothing tracks it any more. A run started since launch is
+      // tracked and must be left alone. Only threads in the Status folder are deleted: a
+      // garbled flag (decoded as hidden) on anything else is left alone.
+      let cleanup = StatusHelperCleanup(threads)
+      var removed = false
+      for t in threads where statusRuns[t.projectID]?.threadID != t.id {
+        if removeStatusThread(t, cleanup: cleanup) { removed = true }
+      }
+      if removed { persist() }
+    }
+    expireStatusRuns(now: now)
+    guard statusFeatureOn, !statusUpdatePending else { return }
+    for project in projects where statusRuns[project.id] == nil && isStatusOn(for: project) {
+      let settings = statusSettings(for: project)
+      // The interval first: it is free, while activity stats every open thread's transcript.
+      guard StatusSchedule.intervalElapsed(settings, lastRun: project.status?.lastRun, now: now) else { continue }
+      do {
+        guard StatusSchedule.isDue(
+          settings, lastRun: project.status?.lastRun,
+          latestActivity: try statusLatestActivity(in: project.id, onlyWhenActive: settings.onlyWhenActive),
+          coveredActivity: project.status?.activityWatermark, now: now) else { continue }
+      } catch {
+        // A cached watermark cannot tell us whether an inaccessible transcript changed.
+      }
+      runStatus(project.id)
+    }
+  }
+
+  /// End runs past their time limit or whose session errored.
+  func expireStatusRuns(now: Date = Date()) {
+    for (projectID, run) in statusRuns {
+      if now.timeIntervalSince(run.started) > run.timeout {
+        finishStatus(projectID, report: nil, error: "Timed out after \(Int(run.timeout / 60)) minutes.")
+      } else if let id = run.threadID, let s = existingSession(id), s.status == .error {
+        finishStatus(projectID, report: nil, error: s.lastError ?? "The agent hit an error.")
+      }
+    }
+  }
+
+  /// The installer has 20 seconds for the entire handoff. Release only Status work once
+  /// its grace period expires so the host has time to preserve the user's turns.
+  func stopStatusForUpdate() {
+    for id in Array(statusRuns.keys) {
+      finishStatus(id, report: nil, error: "Stopped for an app update.")
+    }
+  }
+}

@@ -338,6 +338,19 @@ struct CommandPalette: View {
           symbol: "megaphone", tint: Theme.purple,
           action: { [model] in model.newRamble(in: p) }))
     }
+    // The master switch hides Status everywhere but Settings.
+    if model.statusFeatureOn, let p = model.newThreadTarget {
+      let enabled = model.isStatusOn(for: p)
+      out.append(
+        PaletteItem(
+          id: "status", category: "Actions",
+          title: "\(StatusFeature.name) — \(p.name)",
+          subtitle: enabled
+            ? "What needs a decision, what work is outstanding and what is blocked"
+            : "Turned off for this project",
+          symbol: StatusFeature.symbol, tint: enabled ? Theme.amber : Theme.textMuted,
+          action: { [model] in model.openStatus() }))
+    }
     for d in model.rambles where !d.archived {
       let proj = model.projects.first { $0.id == d.projectID }?.name ?? ""
       out.append(

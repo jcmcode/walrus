@@ -16,11 +16,29 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   public var defaultAgent: String?
   /// Agent most recently used to start a thread in this project.
   public var lastAgent: String?
+  /// This project's Status settings override and last report. Older indexes omit it.
+  public var status: ProjectStatus?
 
   public init(id: UUID = UUID(), name: String, path: String) {
     self.id = id
     self.name = name
     self.path = path
+  }
+
+  /// Matches the synthesized decoder, except that `status` can never fail the project: it is
+  /// an exploratory feature whose payload other builds may shape differently, and one bad
+  /// project would otherwise make `Store.load()` fall back to an empty state.
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(UUID.self, forKey: .id)
+    name = try c.decode(String.self, forKey: .name)
+    path = try c.decode(String.self, forKey: .path)
+    threadOrder = try c.decodeIfPresent([UUID].self, forKey: .threadOrder)
+    threadGroups = try c.decodeIfPresent([ThreadGroup].self, forKey: .threadGroups)
+    color = try c.decodeIfPresent(String.self, forKey: .color)
+    defaultAgent = try c.decodeIfPresent(String.self, forKey: .defaultAgent)
+    lastAgent = try c.decodeIfPresent(String.self, forKey: .lastAgent)
+    status = try? c.decodeIfPresent(ProjectStatus.self, forKey: .status)
   }
 }
 
@@ -67,14 +85,18 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   /// The `RambleTask.key` this thread runs (nil for the planner).
   public var rambleTaskKey: String?
   /// The ramble's hidden planner session (never shown in the sidebar).
-  public var isRamblePlanner: Bool?
+  @HelperFlag public var isRamblePlanner: Bool? = nil
+  /// A per-project Status run's hidden read-only session (see `StatusFeature`). Older indexes omit it.
+  @HelperFlag public var isStatusAgent: Bool? = nil
   /// Title of the ramble a task came from. Kept after the ramble deletes itself, so its
   /// sessions still read as a group.
   public var rambleTitle: String?
 
   public var isSubagent: Bool { parentThreadID != nil }
-  /// Hidden helper threads (ramble planners) stay out of the sidebar, palette and layouts.
-  public var isHidden: Bool { isRamblePlanner == true }
+  /// Hidden helper threads (ramble planners, status runs) stay out of the sidebar, palette,
+  /// layouts and notifications. They are read-only by design: they answer only read/search
+  /// permissions, get no Walrus MCP, and the subagent bridge refuses them.
+  public var isHidden: Bool { isRamblePlanner == true || isStatusAgent == true }
 
   /// Root path of this thread's worktree (falls back to `cwd` for legacy threads).
   public var effectiveWorktreePath: String { worktreePath ?? cwd }
@@ -105,6 +127,55 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
     self.parentThreadID = parentThreadID
     self.subagentDepth = subagentDepth
     self.subagentRole = subagentRole
+  }
+}
+
+/// A hidden-helper flag on `ThreadInfo` (`isRamblePlanner`, `isStatusAgent`). The rest of
+/// `ThreadInfo` keeps its synthesized coding; only these flags decode defensively, because a
+/// wrong-typed value would otherwise fail the thread and make `Store.load()` fall back to an
+/// empty state. A value that isn't a recognisable boolean reads as `true`: a garbled helper is
+/// safer hidden (and never offered as a runnable thread in auto mode) than shown as a normal one.
+/// Encodes exactly like a plain `Bool?` (a nil flag writes no key).
+@propertyWrapper
+public struct HelperFlag: Codable, Hashable, Sendable {
+  public var wrappedValue: Bool?
+  public init(wrappedValue: Bool?) { self.wrappedValue = wrappedValue }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.singleValueContainer()
+    if c.decodeNil() {
+      wrappedValue = nil
+    } else if let b = try? c.decode(Bool.self) {
+      wrappedValue = b
+    } else if let n = try? c.decode(Int.self) {
+      wrappedValue = n != 0
+    } else if let s = try? c.decode(String.self) {
+      let v = s.trimmingCharacters(in: .whitespaces).lowercased()
+      wrappedValue = !["false", "no", "0", "off"].contains(v)
+    } else {
+      wrappedValue = true
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.singleValueContainer()
+    try c.encode(wrappedValue)
+  }
+}
+
+extension KeyedDecodingContainer {
+  /// Synthesized `Decodable` calls this for `@HelperFlag` properties: a missing key is nil
+  /// (like a plain optional) instead of a "key not found" error.
+  public func decode(_ type: HelperFlag.Type, forKey key: Key) throws -> HelperFlag {
+    try decodeIfPresent(type, forKey: key) ?? HelperFlag(wrappedValue: nil)
+  }
+}
+
+extension KeyedEncodingContainer {
+  /// Synthesized `Encodable` calls this for `@HelperFlag` properties: nil writes no key, as
+  /// `encodeIfPresent` does for a plain optional, so the index is byte-for-byte unchanged.
+  public mutating func encode(_ value: HelperFlag, forKey key: Key) throws {
+    try encodeIfPresent(value.wrappedValue, forKey: key)
   }
 }
 

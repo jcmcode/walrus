@@ -38,17 +38,20 @@ struct ScratchEntry: Codable, Identifiable, Equatable {
 @MainActor
 @Observable
 final class ScratchStore {
-  static let shared = ScratchStore()
+  static let shared = ScratchStore(
+    fileURL: Snapshots.isIsolatedRun ? nil : Paths.supportDir.appendingPathComponent("scratch.json"))
 
   private(set) var entries: [ScratchEntry] = []
   /// Live terminal titles from tmux ("npm · walrus"); not persisted.
   private var liveTitles: [UUID: String] = [:]
 
-  nonisolated private static var url: URL { Paths.supportDir.appendingPathComponent("scratch.json") }
+  /// Isolated runs keep scratch entries in memory, including during workspace restoration.
+  private let fileURL: URL?
   private let writeQueue = DispatchQueue(label: "walrus.scratch-store", qos: .utility)
 
-  private init() {
-    if let data = try? Data(contentsOf: Self.url),
+  private init(fileURL: URL?) {
+    self.fileURL = fileURL
+    if let fileURL, let data = try? Data(contentsOf: fileURL),
       let saved = try? JSONDecoder().decode([ScratchEntry].self, from: data)
     {
       entries = saved
@@ -96,11 +99,11 @@ final class ScratchStore {
   }
 
   private func save() {
-    guard Snapshots.requested == nil else { return }  // design snapshots use fake entries
+    guard let fileURL else { return }
     let snapshot = entries
     writeQueue.async {
-      try? FileManager.default.createDirectory(at: Paths.supportDir, withIntermediateDirectories: true)
-      if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: Self.url, options: .atomic) }
+      try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: fileURL, options: .atomic) }
     }
   }
 

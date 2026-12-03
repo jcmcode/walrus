@@ -124,13 +124,13 @@ final class SessionHost: SubagentHost {
     }
     s.onItemsChange = { [weak self] items in self?.store.saveTranscript(thread.id, items) }
     s.onNeedsInput = { [weak self, weak s] info in
-      if info.isRamblePlanner == true { s?.answerPlannerPermission() }
+      if info.isHidden { s?.answerPlannerPermission() }
       else { self?.notices.append(.permission(info)) }
       self?.coordinator.noteNeedsInput(info.id)
     }
     s.onTurnEnd = { [weak self, weak s] info, reason in
       self?.coordinator.noteTurnFinished(info.id, stopReason: reason)
-      let reply = info.isRamblePlanner == true ? s?.latestAssistantReply : nil
+      let reply = info.isHidden ? s?.latestAssistantReply : nil
       self?.notices.append(.ended(info, reason, reply))
     }
     s.onError = { [weak self] info, error in

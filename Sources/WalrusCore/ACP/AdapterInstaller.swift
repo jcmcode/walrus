@@ -76,18 +76,16 @@ public enum AdapterInstaller {
   /// Whether `spec` needs installing before it can be launched.
   /// An install already running for its package counts: npm links the binary
   /// before it finishes (or rolls back), so it isn't safe to launch yet.
-  public static func needsInstall(_ spec: AgentSpec) -> Bool {
+  public static func needsInstall(_ spec: AgentSpec, dir: URL = Paths.adaptersDir) -> Bool {
     guard let pkg = spec.npmPackage else { return false }
-    return isInstalling(pkg) || ACPAgent.resolve(spec) == nil
-  }
-
-  static func isInstalling(_ pkg: String) -> Bool {
-    lock.withLock { inFlight[pkg] != nil }
+    let key = InstallKey(dir: dir, package: pkg)
+    return lock.withLock { inFlight[key] != nil } || ACPAgent.resolve(spec) == nil
   }
 
   /// Run `npm i --save-exact <pkg>` in the adapters dir. Blocking; call off the main thread.
   public static func install(_ spec: AgentSpec, dir: URL = Paths.adaptersDir) throws {
     guard let pkg = spec.npmPackage else { return }
+    if let reason = refusal { throw InstallError(description: reason) }
     try validateNodeRuntime(for: spec, requireNpm: true)
     let fm = FileManager.default
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -107,30 +105,43 @@ public enum AdapterInstaller {
   }
 
   private static let lock = NSLock()
-  private static var inFlight: [String: Task<Void, Error>] = [:]
+  private struct InstallKey: Hashable {
+    let dir: URL
+    let package: String
+  }
+  private static var inFlight: [InstallKey: Task<Void, Error>] = [:]
+  nonisolated(unsafe) private static var refusalReason: String?
+
+  /// Set in isolated runs (snapshots, the Status E2E harness): installs fail with `reason`
+  /// instead of running npm in the user's real adapters folder.
+  public static func refuseInstalls(_ reason: String?) { lock.withLock { refusalReason = reason } }
+  static var refusal: String? { lock.withLock { refusalReason } }
+
   /// One npm run at a time (concurrent installs into one dir race on package.json),
   /// off the Swift cooperative pool since `npm` blocks for up to minutes.
   private static let npmQueue = DispatchQueue(label: "walrus.adapter-installer", qos: .utility)
 
   /// Install `spec`'s adapter if it's missing. Callers asking for a package
   /// that's already installing join that install.
-  public static func ensure(_ spec: AgentSpec) async throws {
+  public static func ensure(_ spec: AgentSpec, dir: URL = Paths.adaptersDir) async throws {
     guard let pkg = spec.npmPackage else { return }
-    let task: Task<Void, Error>? = lock.withLock {
-      if let running = inFlight[pkg] { return running }
+    let key = InstallKey(dir: dir, package: pkg)
+    let task: Task<Void, Error>? = try lock.withLock {
+      if let running = inFlight[key] { return running }
       guard ACPAgent.resolve(spec) == nil else { return nil }
+      if let reason = refusalReason { throw InstallError(description: reason) }
       let t = Task<Void, Error> {
-        defer { _ = lock.withLock { inFlight.removeValue(forKey: pkg) } }
+        defer { _ = lock.withLock { inFlight.removeValue(forKey: key) } }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
           npmQueue.async {
             do {
-              if ACPAgent.resolve(spec) == nil { try install(spec) }
+              if ACPAgent.resolve(spec) == nil { try install(spec, dir: dir) }
               c.resume()
             } catch { c.resume(throwing: error) }
           }
         }
       }
-      inFlight[pkg] = t
+      inFlight[key] = t
       return t
     }
     guard let task else { return }
@@ -150,7 +161,7 @@ public enum AdapterInstaller {
       guard let old = previous.first(where: { $0.id == spec.id }) else { return true }
       return !old.enabled || old.npmPackage != spec.npmPackage
     }
-    guard !missing.isEmpty else { return }
+    guard !missing.isEmpty, refusal == nil else { return }
     Task.detached(priority: .utility) {
       for spec in missing where needsInstall(spec) {
         try? await ensure(spec)

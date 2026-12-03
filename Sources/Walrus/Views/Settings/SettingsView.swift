@@ -2,24 +2,40 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
+enum SettingsTab: String {
+  case general, appearance, agents, subagents, ramble, status, terminal
+
+  static let selectionKey = "selectedSettingsTab"
+}
+
 /// Settings window (⌘,). Every change is saved to config.json immediately.
 struct SettingsView: View {
   @Environment(AppModel.self) private var model
+  @AppStorage(SettingsTab.selectionKey) private var selection = SettingsTab.general
 
   var body: some View {
-    TabView {
+    TabView(selection: $selection) {
       GeneralSettings()
         .tabItem { Label("General", systemImage: "gearshape") }
+        .tag(SettingsTab.general)
       AppearanceSettings()
         .tabItem { Label("Appearance", systemImage: "paintbrush") }
+        .tag(SettingsTab.appearance)
       AgentsSettings()
         .tabItem { Label("Agents", systemImage: "person.2") }
+        .tag(SettingsTab.agents)
       SubagentsSettings()
         .tabItem { Label("Subagents", systemImage: "point.3.connected.trianglepath.dotted") }
+        .tag(SettingsTab.subagents)
       RambleSettings()
         .tabItem { Label("Ramble", systemImage: "megaphone") }
+        .tag(SettingsTab.ramble)
+      StatusSettingsTab()
+        .tabItem { Label(StatusFeature.name, systemImage: StatusFeature.symbol) }
+        .tag(SettingsTab.status)
       TerminalSettings()
         .tabItem { Label("Terminal", systemImage: "terminal") }
+        .tag(SettingsTab.terminal)
     }
     .frame(width: 660, height: 600)
     .onChange(of: model.config) { _, _ in model.saveConfig() }

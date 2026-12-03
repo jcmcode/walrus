@@ -76,6 +76,10 @@ public class ThreadSession {
   public var lastError: String?
 
   public var modes: [SessionChoice] = []
+  /// A subagent's picker omits modes that still belong in the agent-wide catalog.
+  var advertisedModes: [SessionChoice] {
+    thread.isSubagent ? Self.presentedModes(options.modes) : modes
+  }
   public var currentMode: String?
   public var models: [SessionChoice] = []
   public var currentModel: String?
@@ -111,6 +115,8 @@ public class ThreadSession {
   /// Shown in the empty state rather than the transcript so a fresh thread
   /// still opens on the agent's welcome screen.
   public internal(set) var installingAdapter = false
+  /// Tests can exercise a missing adapter through connect without installing into the user's folder.
+  @ObservationIgnored package var adapterInstallDir = Paths.adaptersDir
   /// True when re-applying the saved mode failed after (re)connecting: queued
   /// messages are held (so they can't run in a less restrictive mode) until the
   /// user picks a mode that the agent accepts.
@@ -205,9 +211,9 @@ public class ThreadSession {
   /// Both the bundled host and direct sessions must enforce the same planner and subagent policy.
   public func configurePermissions(config: WalrusConfig, projectPath: String?) {
     // Every session starts in the agent's own auto mode unless the user picked another.
-    preferAutoMode = thread.isRamblePlanner != true
+    preferAutoMode = !thread.isHidden
     autoApprovePermissions = thread.isSubagent && config.subagentAutoApprove && !hasRestrictiveMode
-    preferReadOnlyMode = thread.isRamblePlanner == true
+    preferReadOnlyMode = thread.isHidden
     autoApproveWalrusTools = !preferReadOnlyMode
     extraReadRoots = preferReadOnlyMode ? projectPath.map { [$0] } ?? [] : []
   }
@@ -692,12 +698,18 @@ public class ThreadSession {
     func stale() -> Bool { gen != generation || Task.isCancelled }
     do {
       guard !stale() else { return }
-      let needsInstall = await Task.detached { AdapterInstaller.needsInstall(spec) }.value
+      let dir = adapterInstallDir
+      let needsInstall = await Task.detached { AdapterInstaller.needsInstall(spec, dir: dir) }.value
       guard !stale() else { return }
       if needsInstall {
+        // The session host owns normal installs. A direct Status session must never start a competing npm.
+        if thread.isStatusAgent == true {
+          throw AdapterInstaller.InstallError(description:
+            "\(spec.name)'s adapter isn't installed yet. Open a thread with it once, then run \(StatusFeature.name).")
+        }
         installingAdapter = true
         defer { if gen == generation { installingAdapter = false } }
-        try await AdapterInstaller.ensure(spec)
+        try await AdapterInstaller.ensure(spec, dir: dir)
         guard !stale() else { return }
       }
 
@@ -766,10 +778,12 @@ public class ThreadSession {
       }
       options = SessionOptions(
         modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
-      publishOptions(onConnect: true)
+      publishOptions(force: true)
       isConnected = true
+      let statusRequest = thread.isStatusAgent == true ? thread : nil
       await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
       guard !stale() else { return a.stop() }
+      if let statusRequest { try verifyStatusPreferences(statusRequest) }
       connectTask = nil
       if modeRestoreFailed || preferencesFailed {
         // A follow-up sent while the preferences were being applied would sit
@@ -799,6 +813,29 @@ public class ThreadSession {
     queue.removeAll()
     lastError = msg
     appendItem(ChatItem(kind: .error, text: msg))
+  }
+
+  /// Check the original cost choices before releasing a scheduled prompt. Applying a later
+  /// option can change an earlier one, and chat's restore logic can discard a stale preference.
+  private func verifyStatusPreferences(_ requested: ThreadInfo) throws {
+    func require(_ setting: String, _ value: String, choices: [SessionChoice], current: String?) throws {
+      guard let id = Self.matchChoice(value, in: choices), id == current else {
+        // A retry of this helper must use the same explicit choices.
+        updateThread {
+          $0.model = requested.model
+          $0.settings = requested.settings
+        }
+        throw OptionsError(
+          "The \(setting) '\(value)' isn't available for \(spec.name). Pick another in Settings › \(StatusFeature.name).")
+      }
+    }
+    if let model = requested.model {
+      try require("model", model, choices: options.models, current: options.currentModel)
+    }
+    for (key, value) in requested.settings ?? [:] {
+      let setting = Self.matchSetting(key, in: options.settings)
+      try require(key, value, choices: setting?.choices ?? [], current: setting?.current)
+    }
   }
 
   /// Re-apply the user's last chosen model/mode after (re)connecting. A mode
@@ -864,7 +901,9 @@ public class ThreadSession {
     if preferReadOnlyMode {
       guard let ro = Self.preferredReadOnlyModeID(in: modes) else {
         failReadOnly(
-          "\(spec.name) doesn't offer a plan or read-only mode, so it can't plan rambles. Pick another planner agent in Settings › Ramble.")
+          thread.isStatusAgent == true
+            ? "\(spec.name) doesn't offer a plan or read-only mode, so it can't run \(StatusFeature.name). Pick another agent in Settings › \(StatusFeature.name)."
+            : "\(spec.name) doesn't offer a plan or read-only mode, so it can't plan rambles. Pick another planner agent in Settings › Ramble.")
         return
       }
       if ro != options.currentMode {
@@ -953,6 +992,10 @@ public class ThreadSession {
         let r = try await a.setConfigOption(sid, cid, id)
         guard isLive(gen, a) else { return false }
         applyConfigOptions(r["configOptions"])
+        // Preserve the provider's actual selection for the Status cost check.
+        if thread.isStatusAgent == true, r["configOptions"]?.array != nil, options.currentModel != id {
+          return false
+        }
       } else {
         try await a.setModel(sid, id)
         guard isLive(gen, a) else { return false }
@@ -1207,11 +1250,12 @@ public class ThreadSession {
 
   private func applyConfigOptions(_ o: JSON?) {
     guard o?.array != nil else { return }
+    let previousModes = options.modes
     options.apply(configOptions: o)
-    publishOptions()
+    publishOptions(force: options.modes != previousModes)
   }
 
-  private func publishOptions(onConnect: Bool = false) {
+  private func publishOptions(force: Bool = false) {
     var changed = false
     let all = Self.presentedModes(options.modes)
     let offered = preferReadOnlyMode ? all : Self.offeredModes(all, subagent: thread.isSubagent)
@@ -1220,9 +1264,8 @@ public class ThreadSession {
     if models != options.models { models = options.models; changed = true }
     if let m = options.currentModel, currentModel != m { currentModel = m }
     if settings != options.settings { settings = options.settings; changed = true }
-    // A fresh connection can supersede an older catalog even if this session's
-    // choices stayed the same (including an agent that now offers no choices).
-    if changed || onConnect { onOptionsChange?(self) }
+    // A fresh connection or a mode hidden from this picker can supersede the catalog.
+    if changed || force { onOptionsChange?(self) }
   }
 
   private func fail(_ error: Error, fatal: Bool) {

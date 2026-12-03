@@ -103,6 +103,7 @@ enum Snapshots {
       (ScratchSnapshots.self, ScratchSnapshots.render),
       (ThemeSnapshots.self, ThemeSnapshots.render),
       (RambleSnapshots.self, RambleSnapshots.render),
+      (StatusSnapshots.self, StatusSnapshots.render),
     ]
     for (area, render) in areas where want(area) { render(r) }
     exit(0)

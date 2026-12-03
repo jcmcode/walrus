@@ -4,9 +4,11 @@ import WalrusCore
 // Drives an ACP agent headlessly through ThreadSession:
 //   swift run acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id]
 //                       [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs]
-//                       [--attach path]... [--ramble]
+//                       [--attach path]... [--ramble] [--status] [--effort level]
 // --ramble treats the prompt as a ramble: it is sent as the planner's first message
 // (read-only mode) and the parsed plan is printed at the end.
+// --status runs the Status agent: the prompt is "demo" (a built-in synthetic project with a
+// known answer key) or a path to a digest text file; the parsed report is printed at the end.
 // Prints each session/update compactly, then the final transcript. Permission
 // requests are auto-answered (allow_once with --allow, otherwise reject).
 
@@ -19,7 +21,7 @@ func usage() -> Never {
   FileHandle.standardError.write(
     Data(
       """
-      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble]
+      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble] [--status] [--effort level]
 
       """.utf8))
   exit(2)
@@ -37,6 +39,11 @@ var cancelAfter: Double?
 var attachPaths: [String] = []
 var enableSubagents = false
 var rambleMode = false
+var statusMode = false
+/// Digest refs for parsing the reply. Declared up here: a global below `dispatchMain()` is never
+/// initialised (top-level code stops there), which the compiler flags as unreachable.
+nonisolated(unsafe) var currentStatusRefs: [String: StatusDigest.ThreadRef] = [:]
+var effort: String?
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let a = args.next() {
   switch a {
@@ -51,6 +58,8 @@ while let a = args.next() {
   case "--attach": attachPaths.append(arg(args.next()))
   case "--subagents": enableSubagents = true
   case "--ramble": rambleMode = true
+  case "--status": statusMode = true
+  case "--effort": effort = arg(args.next())
   case "-h", "--help": usage()
   default: positional.append(a)
   }
@@ -60,9 +69,19 @@ let agentID = positional[0]
 let prompt = positional[1]
 cwd = Paths.expand(cwd)
 if !cwd.hasPrefix("/") { cwd = FileManager.default.currentDirectoryPath + "/" + cwd }
+// "/repo/." or "/repo/sub/.." would otherwise name the project "." or "..".
+cwd = URL(fileURLWithPath: cwd).standardizedFileURL.path
 
 if rambleMode && (mode != nil || enableSubagents) {
   FileHandle.standardError.write(Data("--ramble runs the planner read-only and without Walrus tools; drop --mode / --subagents.\n".utf8))
+  exit(2)
+}
+if statusMode && resume != nil {
+  FileHandle.standardError.write(Data("--status can't resume a conversation (--session): the Status prompt would be sent into it.\n".utf8))
+  exit(2)
+}
+if statusMode && (rambleMode || mode != nil || enableSubagents) {
+  FileHandle.standardError.write(Data("--status runs read-only and without Walrus tools; drop --ramble / --mode / --subagents.\n".utf8))
   exit(2)
 }
 let config = WalrusConfig.load()
@@ -200,8 +219,12 @@ MainActor.assumeIsolated {
   // Like the app, a ramble planner runs outside the project (`--cwd` is the project).
   let plannerDir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-ramble-smoke")
   if rambleMode { try? FileManager.default.createDirectory(at: plannerDir, withIntermediateDirectories: true) }
-  var thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: rambleMode ? plannerDir.path : cwd)
+  let helperDir = statusMode ? FileManager.default.temporaryDirectory.appendingPathComponent("walrus-status-smoke") : plannerDir
+  if statusMode { try? FileManager.default.createDirectory(at: helperDir, withIntermediateDirectories: true) }
+  var thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: (rambleMode || statusMode) ? helperDir.path : cwd)
   thread.isRamblePlanner = rambleMode ? true : nil
+  thread.isStatusAgent = statusMode ? true : nil
+  thread.settings = effort.map { ["effort": $0] }
   thread.acpSessionID = resume
   thread.model = model
   thread.mode = mode
@@ -235,7 +258,7 @@ MainActor.assumeIsolated {
   session.onNeedsInput = { _ in
     guard let p = session.permission else { return }
     // A ramble planner may read (the project is outside its folder) and nothing else, like the app.
-    let allowThis = rambleMode ? ["read", "search"].contains(p.tool?.kind ?? "") : allow
+    let allowThis = (rambleMode || statusMode) ? ["read", "search"].contains(p.tool?.kind ?? "") : allow
     let pick =
       p.options.first { $0.kind == (allowThis ? "allow_once" : "reject_once") }
       ?? p.options.first { $0.kind.hasPrefix(allowThis ? "allow" : "reject") }
@@ -256,6 +279,7 @@ MainActor.assumeIsolated {
     }
     dump(session.items)
     if rambleMode { printPlan(session.items) }
+    if statusMode { printReport(session.items) }
     print("session id: \(session.thread.acpSessionID ?? "-")  agent: \(session.agentVersion ?? "-")")
     smokeHost?.shutdownAll()
     session.shutdown()
@@ -296,16 +320,30 @@ MainActor.assumeIsolated {
       agents: config.agents.filter(\.enabled).map { AgentOffer(id: $0.id, name: $0.name) },
       defaultAgent: config.defaultAgent)
   }
-  print("> \(spec.id) in \(cwd): \(prompt)")
+  if statusMode {
+    session.preferReadOnlyMode = true
+    session.extraReadRoots = [cwd]
+    session.autoApproveWalrusTools = false
+    let digest: StatusDigest.Result
+    // The built-in demo is a made-up "demo-app"; anything else is named after the --cwd folder.
+    let projectName = prompt == "demo" ? "demo-app" : (cwd as NSString).lastPathComponent
+    if prompt == "demo" {
+      digest = StatusDigest.build(projectName: projectName, projectPath: cwd, inputs: StatusDemo.inputs())
+    } else {
+      let text = (try? String(contentsOfFile: prompt, encoding: .utf8)) ?? prompt
+      digest = StatusDigest.Result(text: text, refs: [:], threadCount: 0, latestActivity: nil)
+    }
+    currentStatusRefs = digest.refs
+    print("--- digest (\(digest.text.count) chars) ---\n\(digest.text)\n---")
+    prompt = StatusPrompt.message(projectName: projectName, digest: digest.text)
+  }
+  print("> \(spec.id) in \(cwd): \(statusMode ? "(status prompt, \(prompt.count) chars)" : prompt)")
   let attachments = attachPaths.map { p -> Attachment in
     let abs = p.hasPrefix("/") ? p : FileManager.default.currentDirectoryPath + "/" + p
     return PromptBuilder.attachment(path: abs, name: (abs as NSString).lastPathComponent)
   }
   session.send(prompt, attachments: attachments)
 }
-dispatchMain()
-
-
 /// The plan parsed from the last reply (`--ramble`).
 func printPlan(_ items: [ChatItem]) {
   let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
@@ -321,3 +359,19 @@ func printPlan(_ items: [ChatItem]) {
     print(t.prompt.split(separator: "\n").map { "  | " + $0 }.joined(separator: "\n"))
   }
 }
+
+
+func printReport(_ items: [ChatItem]) {
+  let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
+  let reply = items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
+  let report = StatusParser.parse(reply, refs: currentStatusRefs, threadCount: currentStatusRefs.count)
+  if let text = report.fallbackText { print("\n!!! no parseable walrus-status block; fallback text:\n\(text)") }
+  print("\n=== status: \(report.summary ?? "-")")
+  for item in report.items {
+    let thread = item.threadTitle ?? "(no thread)"
+    print("\n[\(item.category.rawValue)] \(item.title)  — \(thread)")
+    if let d = item.detail { print("    \(d)") }
+  }
+}
+
+dispatchMain()

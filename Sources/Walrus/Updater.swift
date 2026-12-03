@@ -20,20 +20,29 @@ final class AppUpdater {
 
   @ObservationIgnored private let delegate = UpdateDelegate()
 
+  enum RelaunchRequest { case commandLine, sparkle }
+
   func installFromCommandLine() {
-    delegate.relaunching = true
+    delegate.relaunchRequest = .commandLine
     NSApp.terminate(nil)
-    delegate.relaunching = false
+    delegate.relaunchRequest = nil
   }
 
-  func takeRelaunchRequest() -> Bool {
-    defer { delegate.relaunching = false }
-    return delegate.relaunching
+  func takeRelaunchRequest() -> RelaunchRequest? {
+    defer { delegate.relaunchRequest = nil }
+    return delegate.relaunchRequest
+  }
+
+  var onSparkleRelaunchAborted: (() -> Void)? {
+    get { delegate.onRelaunchAborted }
+    set { delegate.onRelaunchAborted = newValue }
   }
 
   private init() {
     let info = Bundle.main.infoDictionary ?? [:]
-    isAvailable = info["SUFeedURL"] != nil && info["SUPublicEDKey"] != nil
+    // Isolated runs (snapshots, Status E2E) never start Sparkle, even from a bundled binary:
+    // the menu's Check for Updates button creates this object on first render.
+    isAvailable = !Snapshots.isIsolatedRun && info["SUFeedURL"] != nil && info["SUPublicEDKey"] != nil
     guard isAvailable else {
       controller = nil
       return
@@ -90,9 +99,18 @@ final class AppUpdater {
 /// downloading an update must leave a subsequent user-initiated Quit alone.
 @MainActor
 private final class UpdateDelegate: NSObject, SPUUpdaterDelegate {
-  var relaunching = false
-  func updaterWillRelaunchApplication(_ updater: SPUUpdater) { relaunching = true }
-  func updater(_ updater: SPUUpdater, didAbortWithError error: Error) { relaunching = false }
+  var relaunchRequest: AppUpdater.RelaunchRequest?
+  var onRelaunchAborted: (() -> Void)?
+  func updaterWillRelaunchApplication(_ updater: SPUUpdater) { relaunchRequest = .sparkle }
+  func updater(_ updater: SPUUpdater, didAbortWithError error: Error) { abortRelaunch() }
+  func userDidCancelDownload(_ updater: SPUUpdater) { abortRelaunch() }
+
+  private func abortRelaunch() {
+    if relaunchRequest == .sparkle { relaunchRequest = nil }
+    let cancel = onRelaunchAborted
+    onRelaunchAborted = nil
+    cancel?()
+  }
 }
 
 /// App menu › Check for Updates…

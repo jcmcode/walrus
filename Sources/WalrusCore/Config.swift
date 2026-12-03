@@ -147,6 +147,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var globalSubagentSkillEnabled: Bool?
   /// Agent, model and effort the Ramble planner runs on.
   public var planner: PlannerSettings = PlannerSettings()
+  /// Status: master switch, top-bar options and the default run settings (a project may override them).
+  public var status: StatusConfig = StatusConfig()
 
   public init(
     agents: [AgentSpec] = AgentSpec.defaults, defaultAgent: String? = nil,
@@ -227,6 +229,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
       try c.decodeIfPresent(Bool.self, forKey: .subagentsSetupComplete) ?? d.subagentsSetupComplete
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
     planner = try c.decodeIfPresent(PlannerSettings.self, forKey: .planner) ?? d.planner
+    status = (try? c.decodeIfPresent(StatusConfig.self, forKey: .status)) ?? d.status
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }
@@ -274,6 +277,8 @@ public enum Paths {
   /// Working directory for Ramble planners: Walrus's own folder, so planner sessions stay out
   /// of the project's agent history and don't pick up its AGENTS.md / CLAUDE.md.
   public static var rambleDir: URL { supportDir.appendingPathComponent("ramble") }
+  /// Working directory for Status runs: Walrus's own folder, for the same reasons as `rambleDir`.
+  public static var statusDir: URL { supportDir.appendingPathComponent("status") }
   public static var defaultBridgeSocketPath: String { "/tmp/walrus-\(getuid()).sock" }
 
   public static func expand(_ s: String) -> String {

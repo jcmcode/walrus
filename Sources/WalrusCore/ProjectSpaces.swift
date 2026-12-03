@@ -57,6 +57,14 @@ public struct ProjectSpaces: Equatable, Sendable {
     }
   }
 
+  /// Removing a visible thread can refill its active project. Background helpers may finish
+  /// while the user has an empty workspace, which must stay empty.
+  public mutating func remove(thread: ThreadInfo, fallback: () -> UUID?) {
+    remove(thread: thread.id)
+    guard !thread.isHidden, active == thread.projectID, current.root == nil, let next = fallback() else { return }
+    activate(thread.projectID, fallback: next)
+  }
+
   /// Forget a removed project's layout. When it was active, its neighbor in `order` (the
   /// project list before removal) becomes active: the next one, else the previous one.
   public mutating func removeProject(_ id: UUID, order: [UUID]) {
@@ -149,7 +157,7 @@ public struct ProjectActivity: Equatable, Sendable {
   ) -> [UUID: ProjectActivity] {
     var out: [UUID: ProjectActivity] = [:]
     var projectOf: [UUID: UUID] = [:]
-    for t in threads {
+    for t in threads where !t.isHidden {
       projectOf[t.id] = t.projectID
       guard !t.archived, let s = state(t.id) else { continue }
       if s.busy { out[t.projectID, default: ProjectActivity()].running += 1 }

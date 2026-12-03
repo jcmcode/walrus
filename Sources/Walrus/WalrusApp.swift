@@ -8,11 +8,24 @@ struct WalrusApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
   @State private var model = AppModel.shared
 
+  init() {
+    // Isolated runs (snapshots, Status E2E) must not reopen the windows a previous session
+    // left (scratch terminals and editors). The registration domain is in-memory only, so
+    // nothing is written to the user's defaults.
+    if Snapshots.isIsolatedRun { UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true]) }
+  }
+
   var body: some Scene {
     Window("Walrus", id: "main") {
-      RootView()
-        .environment(model)
-        .frame(minWidth: 880, minHeight: 560)
+      if StatusE2E.requested != nil {
+        // The E2E harness drives the model directly; a live window would auto-select and connect
+        // a demo thread, which is exactly what it asserts never happens.
+        Color.clear.frame(width: 1, height: 1)
+      } else {
+        RootView()
+          .environment(model)
+          .frame(minWidth: 880, minHeight: 560)
+      }
     }
     // Hidden title bar: RootView draws one unified TopBar and WindowChrome centers the
     // traffic lights in it.
@@ -21,8 +34,13 @@ struct WalrusApp: App {
 
     // Standalone terminals and editors, independent of any thread.
     WindowGroup("Walrus", id: ScratchItem.windowID, for: ScratchItem.self) { $item in
-      ScratchWindowView(item: $item)
-        .environment(model)
+      if Snapshots.isIsolatedRun {
+        // Inert: never reads or adopts a scratch entry, and closes itself if one is restored.
+        IsolatedWindowCloser()
+      } else {
+        ScratchWindowView(item: $item)
+          .environment(model)
+      }
     }
     .defaultSize(width: 820, height: 540)
     .commandsRemoved()
@@ -31,7 +49,7 @@ struct WalrusApp: App {
       SettingsView().environment(model)
     }
 
-    MenuBarExtra {
+    MenuBarExtra(isInserted: .constant(StatusE2E.requested == nil)) {
       MenuBarContent().environment(model)
     } label: {
       MenuBarLabel().environment(model)
@@ -41,19 +59,26 @@ struct WalrusApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+  @MainActor private var updateWait: Task<Void, Never>?
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     // When run as a bare binary (swift run), make it a regular foreground app.
-    NSApp.setActivationPolicy(.regular)
-    NSApp.activate(ignoringOtherApps: true)
+    let e2e = StatusE2E.requested != nil
+    NSApp.setActivationPolicy(e2e ? .accessory : .regular)  // no Dock icon or window in E2E
+    if e2e { NSApp.windows.forEach { $0.orderOut(nil) } } else { NSApp.activate(ignoringOtherApps: true) }
     if Bundle.main.bundleIdentifier != nil {
       UNUserNotificationCenter.current().delegate = self
     }
     MainActor.assumeIsolated {
       Theme.apply(AppModel.shared.config)
       if Snapshots.requested != nil { Snapshots.run(model: AppModel.shared) }
+      if StatusE2E.requested != nil { StatusE2E.run(model: AppModel.shared) }
     }
     // Resolve the login-shell environment (spawns a shell) before anything needs it.
     Task.detached(priority: .utility) { _ = Shell.environment }
+    // Isolated runs (snapshots, Status E2E) skip all maintenance: it would act on the user's real
+    // usage, GitHub, updater and scratch state against a synthetic project list.
+    guard !Snapshots.isIsolatedRun else { return }
     MainActor.assumeIsolated {
       let model = AppModel.shared
       model.usageMonitor.start(interval: model.config.usageRefresh)
@@ -80,21 +105,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     let model = AppModel.shared
     ScratchWindows.terminating = true
-    if AppUpdater.shared.takeRelaunchRequest() {
-      // A new thread may still be creating its checkout or its planner brief in the GUI.
-      // Wait just until that work hands the first prompt to the host.
+    let updater = AppUpdater.shared
+    let request = updater.takeRelaunchRequest()
+    if model.statusUpdatePending { return updateWait == nil ? .terminateNow : .terminateLater }
+    if let request {
+      model.statusUpdatePending = true
+      if request == .sparkle {
+        updater.onSparkleRelaunchAborted = { [weak self] in self?.abortUpdate(model, sender: sender) }
+      }
       if model.preparingSessions {
-        Task {
-          while model.preparingSessions { try? await Task.sleep(for: .milliseconds(80)) }
+        let start = ContinuousClock.now
+        updateWait = Task {
+          while !Task.isCancelled {
+            let elapsed = start.duration(to: .now)
+            // A checkout or Ramble launch may need longer than the command-line installer
+            // can wait. Keep that work running and release the pending termination request.
+            if request == .commandLine && elapsed >= .seconds(15) {
+              abortUpdate(model, sender: sender)
+              return
+            }
+            if elapsed >= .seconds(5), !model.statusRuns.isEmpty { model.stopStatusForUpdate() }
+            if !model.preparingSessions { break }
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+          }
+          guard !Task.isCancelled else { return }
+          updateWait = nil
           sender.reply(toApplicationShouldTerminate: prepareUpdate(model))
         }
         return .terminateLater
       }
       return prepareUpdate(model) ? .terminateNow : .terminateCancel
     }
-    guard model.runningCount > 0 else { return .terminateNow }
+    let busy = model.quitBusyCount
+    guard busy > 0 else { return .terminateNow }
     let alert = NSAlert()
-    alert.messageText = "\(model.runningCount) agent turn(s) still running"
+    alert.messageText = "\(busy) agent turn(s) still running"
     alert.informativeText = "Quitting stops them. Terminals keep running in tmux."
     alert.addButton(withTitle: "Quit")
     alert.addButton(withTitle: "Cancel")
@@ -103,13 +148,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     return reply
   }
 
+  /// AppKit needs one negative reply if we previously deferred termination. Sparkle
+  /// can also abort before there is a wait or after its task has already finished.
+  @MainActor
+  private func abortUpdate(_ model: AppModel, sender: NSApplication) {
+    model.statusUpdatePending = false
+    ScratchWindows.terminating = false
+    if let wait = updateWait {
+      updateWait = nil
+      wait.cancel()
+      sender.reply(toApplicationShouldTerminate: false)
+    }
+  }
+
   @MainActor
   private func prepareUpdate(_ model: AppModel) -> Bool {
     do {
       try model.prepareForUpdate()
       return true
     } catch {
+      AppUpdater.shared.onSparkleRelaunchAborted = nil
       ScratchWindows.terminating = false
+      model.statusUpdatePending = false
       let alert = NSAlert()
       alert.messageText = "Walrus kept your sessions open"
       alert.informativeText = error.localizedDescription
@@ -145,6 +205,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 }
 
 // Menu bar label + panel live in Views/Notifications/MenuBarPanel.swift.
+
+/// Closes the window it lands in: a scratch window restored into an isolated run.
+private struct IsolatedWindowCloser: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSView { Closer() }
+  func updateNSView(_ nsView: NSView, context: Context) {}
+
+  private final class Closer: NSView {
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      guard let window else { return }
+      DispatchQueue.main.async { window.close() }
+    }
+  }
+}
 
 // MARK: - Commands
 
