@@ -288,11 +288,24 @@ public final class BrowserPage {
         // This scrolls the element into view, which is why an element screenshot isn't an
         // observing call: it never runs while the user drives.
         let r = try await helper(
-          "return window.__walrus.rect(target, true);", ["target": Self.argument(target)], mutating: true) as? [String: Any]
+          "const r = window.__walrus.rect(target, true); r.scrollX = window.scrollX; r.scrollY = window.scrollY; return r;",
+          ["target": Self.argument(target)], mutating: true) as? [String: Any]
         guard let bounds = Self.viewportRect(r) else { return .error("\(target.label) has no visible area to capture.") }
         let visible = bounds.intersection(CGRect(origin: .zero, size: webView.bounds.size))
         guard !visible.isNull, visible.width >= 1, visible.height >= 1 else {
           return .error("\(target.label) is outside the viewport.")
+        }
+        // takeSnapshot leaves everything outside the visible area blank, so an element bigger than
+        // the viewport (a long infobox, a tall form) would come back cut off at the viewport edge.
+        // createPDF renders the document itself, without scrolling or resizing the page.
+        if visible.size != bounds.size {
+          let scroll = CGPoint(x: Self.number(r?["scrollX"]) ?? 0, y: Self.number(r?["scrollY"]) ?? 0)
+          let png = try await captureDocument(bounds.offsetBy(dx: scroll.x, dy: scroll.y))
+          let file = try saveScreenshot(png.data)
+          return BrowserReply(
+            text: "Screenshot of \(target.label) on \(summary(oneLine: true)). Saved to \(file.path)."
+              + (png.note.map { " " + $0 } ?? ""),
+            image: png.data)
         }
         rect = webView.isFlipped ? visible : CGRect(
           x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
@@ -623,6 +636,32 @@ public final class BrowserPage {
     }
     guard let png = Self.png(image, maxWidth: 1600) else { throw BrowserArgumentError("The screenshot couldn't be encoded.") }
     return png
+  }
+
+  /// Past this many CSS pixels on a side, an element screenshot is cut (and the reply says so):
+  /// a whole long page as one image costs the agent a lot of tokens and still gets downscaled.
+  static let maxElementSide: CGFloat = 4_000
+
+  /// Captures `rect` (document coordinates, CSS pixels) through a PDF of the page, which
+  /// includes content outside the viewport, unlike `takeSnapshot`.
+  private func captureDocument(_ element: CGRect) async throws -> (data: Data, note: String?) {
+    let origin = CGPoint(x: max(0, element.minX), y: max(0, element.minY))
+    let full = CGSize(width: element.maxX - origin.x, height: element.maxY - origin.y)
+    let size = CGSize(width: min(full.width, Self.maxElementSide), height: min(full.height, Self.maxElementSide))
+    let config = WKPDFConfiguration()
+    config.rect = CGRect(origin: origin, size: size)
+    let pdf: Data = try await finishOnce(timeout: max(1, budget(20)), timeoutMessage: "The screenshot didn't finish in time.") { done in
+      webView.createPDF(configuration: config) { done($0) }
+    }
+    guard let image = NSImage(data: pdf), let png = Self.png(image, maxWidth: 1600) else {
+      throw BrowserArgumentError("The screenshot couldn't be encoded.")
+    }
+    var note: String?
+    if size != full {
+      note = "The element is \(Int(full.width))×\(Int(full.height))px; this shows the top-left \(Int(size.width))×\(Int(size.height))px."
+        + " Screenshot a smaller element, or read the rest with browser_snapshot or browser_evaluate."
+    }
+    return (png, note)
   }
 
   /// Per page, not per thread: a reopened browser must not overwrite paths an agent was given.
