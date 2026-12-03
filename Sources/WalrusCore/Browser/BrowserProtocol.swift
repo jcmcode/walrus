@@ -410,6 +410,36 @@ public struct BrowserReply: Codable, Equatable, Sendable {
     return "HTTP \(status) (\(HTTPURLResponse.localizedString(forStatusCode: status)))"
   }
 
+  /// `browser_console`'s reply for `lines` (oldest first, already formatted). The newest
+  /// lines are what the agent is usually after, so they are kept and older ones left out when
+  /// all of them don't fit; the plain reply cap would cut the end instead. `shown` is how many
+  /// of the newest lines the reply holds: clearing removes only those, so nothing is deleted
+  /// unseen.
+  public static func console(_ lines: [(text: String, isError: Bool)], clearing: Bool,
+    budget: Int = BrowserLimits.maxReplyChars - 500) -> (reply: BrowserReply, shown: Int)
+  {
+    guard !lines.isEmpty else { return (BrowserReply(text: "No console messages."), 0) }
+    var used = 0
+    var shown = 0
+    for line in lines.reversed() {
+      // The newest line always goes in (each is capped well below the budget anyway).
+      guard shown == 0 || used + line.text.count + 1 <= budget else { break }
+      used += line.text.count + 1
+      shown += 1
+    }
+    let omitted = lines.count - shown
+    let errors = lines.filter(\.isError).count
+    func plural(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
+    var header = "\(plural(lines.count, "message")), \(plural(errors, "error"))"
+    if clearing { header += omitted > 0 ? " (the \(shown) shown are now cleared)" : " (now cleared)" }
+    var out = [header + ":"]
+    if omitted > 0 {
+      out.append("(\(plural(omitted, "older message")) omitted\(clearing ? "; still in the console" : ""))")
+    }
+    out += lines.suffix(shown).map(\.text)
+    return (BrowserReply(text: out.joined(separator: "\n")), shown)
+  }
+
   static func capped(_ text: String) -> String {
     guard text.count > BrowserLimits.maxReplyChars else { return text }
     return String(text.prefix(BrowserLimits.maxReplyChars))

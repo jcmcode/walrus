@@ -407,14 +407,10 @@ public final class BrowserPage {
       return BrowserReply(text: result + consoleHint(since: mark))
 
     case .console(let clear):
-      let entries = console
-      if clear { console.removeAll() }
-      guard !entries.isEmpty else { return BrowserReply(text: "No console messages.") }
-      let errors = entries.filter { $0.level == "error" }.count
-      let lines = entries.map(Self.format)
-      return BrowserReply(
-        text: "\(entries.count) message\(entries.count == 1 ? "" : "s"), \(errors) error\(errors == 1 ? "" : "s")"
-          + (clear ? " (now cleared)" : "") + ":\n" + lines.joined(separator: "\n"))
+      let (reply, shown) = BrowserReply.console(
+        console.map { (Self.format($0), $0.level == "error") }, clearing: clear)
+      if clear { console.removeLast(shown) }
+      return reply
 
     case .close:
       return BrowserReply(text: "Closed.")

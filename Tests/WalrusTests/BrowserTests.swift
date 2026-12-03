@@ -399,6 +399,27 @@ func browserReplyTests(_ t: T) throws {
   t.expect(many.contains("(3 earlier; browser_console shows all)") && many.contains("event 8") && !many.contains("event 3\n"))
   t.expect(BrowserEvents.summary(events: [String(repeating: "x", count: 5_000)], errors: []).count < 400)
 
+  // browser_console keeps the newest messages, in order, and clears only what it showed.
+  t.eq(BrowserReply.console([], clearing: true).reply.text, "No console messages.")
+  t.eq(BrowserReply.console([], clearing: true).shown, 0)
+  let few = BrowserReply.console([("a", false), ("b", true)], clearing: true)
+  t.eq(few.reply.text, "2 messages, 1 error (now cleared):\na\nb")
+  t.eq(few.shown, 2)
+  let logged = (1...30).map { (String(repeating: "\($0 % 10)", count: 9), $0 == 1) }
+  let kept = BrowserReply.console(logged, clearing: false, budget: 100)
+  t.eq(kept.shown, 10)
+  t.eq(kept.reply.text.split(separator: "\n").map(String.init),
+    ["30 messages, 1 error:", "(20 older messages omitted)"] + logged.suffix(10).map(\.0))
+  let cleared = BrowserReply.console(logged, clearing: true, budget: 100)
+  t.expect(cleared.reply.text.hasPrefix("30 messages, 1 error (the 10 shown are now cleared):\n(20 older messages omitted; still in the console)\n"))
+  // A single message over budget still comes back (the reply cap trims it).
+  t.eq(BrowserReply.console([("x", false), (String(repeating: "y", count: 200), false)], clearing: false, budget: 100).shown, 1)
+  // At the real budget a full console of capped entries keeps its newest end.
+  let full = (1...500).map { (String(repeating: "z", count: 3_999) + "\($0)", false) }
+  let big = BrowserReply.console(full, clearing: false)
+  t.expect(big.shown > 0 && big.shown < 500 && big.reply.text.hasSuffix("z500"))
+  t.expect(big.reply.text.count <= BrowserLimits.maxReplyChars, "fits without the tail cut")
+
   // Older hosts answer with text only; walrus-mcp still shows it.
   t.eq(BrowserReply.mcpContent(from: ["text": "legacy", "isError": false]), [["type": "text", "text": "legacy"]])
 
