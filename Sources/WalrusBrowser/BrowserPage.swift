@@ -70,6 +70,8 @@ public final class BrowserPage {
   @ObservationIgnored private var screenshotCount = 0
   /// The console position when the current document committed: older errors belong to earlier pages.
   @ObservationIgnored private var documentMark = 0
+  /// Main-frame documents committed so far, so an action can tell that it navigated.
+  @ObservationIgnored private var commitCount = 0
   @ObservationIgnored private(set) var closed = false
 
   /// The viewport a page gets before a pane gives it one.
@@ -331,7 +333,13 @@ public final class BrowserPage {
         ["target": target.map(Self.argument) ?? NSNull(), "text": text, "clear": clear])
       var reply = "Typed into \(described ?? "the field")."
       if submit {
-        _ = try await action("return window.__walrus.press(key);", ["key": "Enter"])
+        // Enter goes to the field just typed into or not at all (see `W.press`); the error
+        // still says the text went in, so the agent doesn't type it twice.
+        do {
+          _ = try await action("return window.__walrus.press(key, true);", ["key": "Enter"])
+        } catch {
+          throw BrowserArgumentError(reply + " Enter was not pressed: " + Self.message(for: error))
+        }
         reply += " Pressed Enter."
       }
       await settle()
@@ -339,10 +347,14 @@ public final class BrowserPage {
 
     case .pressKey(let key):
       let mark = consoleMark
+      let commits = commitCount
       let focused = try await action("return window.__walrus.press(key);", ["key": key])
       await settle()
+      // The focus was read before the key's effects settled: after a navigation it describes
+      // the old document, so it's left out and the new page's summary speaks for itself.
+      let focus = commitCount == commits ? " Focus: \(focused ?? "the page")." : " The page navigated."
       return BrowserReply(
-        text: "Pressed \(key). Focus: \(focused ?? "the page").\n" + summary() + navigationNote()
+        text: "Pressed \(key).\(focus)\n" + summary() + navigationNote()
           + consoleHint(since: mark))
 
     case .waitFor(let wait):
@@ -489,6 +501,7 @@ public final class BrowserPage {
     actionHighlight = nil
     notice = nil
     documentMark = consoleMark
+    commitCount += 1
     if let url { log("navigation", "Navigated to \(url.absoluteString)") }
   }
 
