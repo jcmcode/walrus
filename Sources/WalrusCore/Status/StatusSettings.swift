@@ -69,7 +69,9 @@ public struct StatusSettings: Codable, Hashable, Sendable {
     onlyWhenActive = (try? c.decodeIfPresent(Bool.self, forKey: .onlyWhenActive)) ?? d.onlyWhenActive
     let agent = (try? c.decodeIfPresent(String.self, forKey: .agent))?.trimmingCharacters(in: .whitespaces)
     self.agent = agent.flatMap { $0.isEmpty ? nil : $0 } ?? d.agent
-    model = StatusAgentCheck.effectiveModel(Self.optionalString(c, .model, default: d.model), agent: self.agent)
+    // The cheap default model is a Claude alias: another agent with no saved model uses its own.
+    let fallbackModel = self.agent == d.agent ? d.model : nil
+    model = StatusAgentCheck.effectiveModel(Self.optionalString(c, .model, default: fallbackModel), agent: self.agent)
     effort = Self.optionalString(c, .effort, default: d.effort)
     maxThreads = Self.bounded(c, .maxThreads, Self.maxThreadsRange) ?? d.maxThreads
     timeoutMinutes = Self.bounded(c, .timeoutMinutes, Self.timeoutRange) ?? d.timeoutMinutes
@@ -295,22 +297,31 @@ public enum StatusAgentCheck {
   /// Agents known to offer no read-only mode, for when they haven't advertised modes yet.
   static let knownWithoutReadOnly: Set<String> = ["agy"]
 
-  /// Models an agent runs as another one in its read-only mode. Claude Code upgrades Haiku to
-  /// Sonnet in plan mode (seen with claude-agent-acp 0.113: the turn's usage reports
+  /// Model families an agent runs as another model in its read-only mode. Claude Code upgrades
+  /// Haiku to Sonnet in plan mode (seen with claude-agent-acp 0.113: the turn's usage reports
   /// claude-sonnet whichever order mode and model are set in, and the model option may still
   /// read "haiku"). Status can't run outside plan mode, so offering Haiku would mislabel cost.
-  public static let readOnlySubstitutes: [String: [String: String]] = ["claude": ["haiku": "sonnet"]]
+  /// Matched as a family so the alias, pinned ids ("claude-haiku-4-5-…") and display names
+  /// ("Haiku 4.5") all map.
+  public static let readOnlySubstitutes: [String: [(family: String, model: String)]] = [
+    "claude": [("haiku", "sonnet")]
+  ]
 
   /// The model a read-only session really runs for this choice; saved Claude/Haiku settings
   /// (the old default) load as Sonnet, which is what those runs used.
   public static func effectiveModel(_ model: String?, agent: String) -> String? {
     guard let model else { return nil }
-    return readOnlySubstitutes[agent]?[model.lowercased()] ?? model
+    return substitute(for: model, agent: agent) ?? model
   }
 
   /// Whether a model can't be used as itself in the agent's read-only mode.
   public static func isSubstituted(_ model: String, agent: String) -> Bool {
-    readOnlySubstitutes[agent]?[model.lowercased()] != nil
+    substitute(for: model, agent: agent) != nil
+  }
+
+  private static func substitute(for model: String, agent: String) -> String? {
+    let id = model.lowercased()
+    return readOnlySubstitutes[agent]?.first { id.contains($0.family) }?.model
   }
 
   /// - Parameters:

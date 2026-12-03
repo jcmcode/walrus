@@ -194,11 +194,10 @@ struct StatusView: View {
 
   @ViewBuilder private var emptyState: some View {
     if showsFailure, let e = state?.lastError {
-      VStack {
-        failureBanner(e)
-        Spacer()
+      // Scrolls so a long diagnostic can't push its buttons out of the fixed-height popover.
+      ScrollView {
+        failureBanner(e).padding(14)
       }
-      .padding(14)
     } else {
       introState
     }
@@ -299,7 +298,7 @@ struct StatusView: View {
       ? nil
       : entry.threadID == nil ? "Unlinked" : (info?.archived == true ? "Archived" : "Deleted")
     // Activity after the report means the item may already be dealt with (or have changed).
-    let changedSince = target != nil && report.map { info.map(\.updated) ?? .distantPast > $0.generated } == true
+    let changedSince = target.flatMap { t in report.map { model.statusThreadChanged(t, since: $0) } } ?? false
     let unavailableHelp: String =
       entry.threadID == nil
       ? "Couldn't match this item to one thread"
@@ -329,7 +328,7 @@ struct StatusView: View {
               .font(Theme.ui(10))
               .foregroundStyle(Theme.textMuted)
               .fixedSize()
-              .help("This thread changed after the report. Refresh to see where it stands now.")
+              .help("This thread's transcript changed after the report read it. Refresh to see where it stands now.")
           }
           Spacer(minLength: 6)
           Text(Self.label(entry.category))

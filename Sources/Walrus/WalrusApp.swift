@@ -338,7 +338,8 @@ struct WalrusCommands: Commands {
             model.openStatus()
           }
         }
-        .keyboardShortcut("l", modifiers: [.command, .shift])
+        // Not ⇧⌘L: that is macOS's "Search With Google" service on selected text.
+        .keyboardShortcut("u", modifiers: [.command, .shift])
         .disabled(model.newThreadTarget == nil)
       }
       Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }

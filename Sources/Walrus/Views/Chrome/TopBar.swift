@@ -157,7 +157,7 @@ struct TopBar: View {
     ChromeIconButton(
       symbol: StatusFeature.symbol,
       help: on || project == nil
-        ? "\(StatusFeature.name): what's left to do in this project (⇧⌘L)"
+        ? "\(StatusFeature.name): what's left to do in this project (⇧⌘U)"
         : "\(StatusFeature.name): turned off for this project",
       active: model.showStatus, badge: open > 0 ? "\(min(open, 99))" : "", badgeColor: Theme.amber,
       busy: project.map { model.isStatusRunning($0.id) } ?? false

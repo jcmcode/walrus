@@ -115,8 +115,11 @@ public struct StatusReport: Codable, Hashable, Sendable {
   public var eligibleCount: Int?
   /// Entries in the list that couldn't be read.
   public var skippedItems: Int?
-  /// "Claude · haiku", for the footer.
+  /// "Claude · sonnet", for the footer.
   public var source: String?
+  /// When the run read the transcripts (before the agent wrote the report): activity after
+  /// this may not be reflected. Nil in reports from earlier builds (use `generated`).
+  public var readAt: Date?
 
   /// Shown instead of a saved report whose list can't be read, so it never looks like an
   /// all-clear.
@@ -130,7 +133,8 @@ public struct StatusReport: Codable, Hashable, Sendable {
 
   public init(
     generated: Date = Date(), summary: String? = nil, items: [StatusItem] = [], fallbackText: String? = nil,
-    threadCount: Int = 0, eligibleCount: Int? = nil, skippedItems: Int? = nil, source: String? = nil
+    threadCount: Int = 0, eligibleCount: Int? = nil, skippedItems: Int? = nil, source: String? = nil,
+    readAt: Date? = nil
   ) {
     self.generated = generated
     self.summary = summary
@@ -140,6 +144,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
     self.eligibleCount = eligibleCount
     self.skippedItems = skippedItems
     self.source = source
+    self.readAt = readAt
   }
 
   /// Forgiving: a saved report from another build (or a hand-edited state.json) keeps what it
@@ -187,6 +192,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
     }
     skippedItems = skipped > 0 ? skipped : nil
     source = try? c.decodeIfPresent(String.self, forKey: .source)
+    readAt = try? c.decodeIfPresent(Date.self, forKey: .readAt)
     if items.isEmpty && fallbackText == nil && (!readable || skipped > 0) {
       fallbackText = Self.unreadableNote
     }

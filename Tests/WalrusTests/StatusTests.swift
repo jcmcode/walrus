@@ -464,9 +464,23 @@ func statusConfigTests(_ t: T) throws {
   t.eq(StatusAgentCheck.effectiveModel("opus", agent: "claude"), "opus")
   t.expect(StatusAgentCheck.effectiveModel(nil, agent: "claude") == nil, "the agent's own default stays nil")
   t.expect(StatusAgentCheck.isSubstituted("haiku", agent: "claude") && !StatusAgentCheck.isSubstituted("sonnet", agent: "claude"))
+  // The whole family maps: pinned ids and display names too.
+  t.eq(StatusAgentCheck.effectiveModel("claude-haiku-4-5-20251001", agent: "claude"), "sonnet")
+  t.eq(StatusAgentCheck.effectiveModel(" Haiku 4.5 ", agent: "claude"), "sonnet")
   let otherAgent = try JSONDecoder().decode(
     StatusSettings.self, from: Data("{\"agent\":\"cursor\",\"model\":\"haiku\"}".utf8))
   t.eq(otherAgent.model, "haiku")
+  // A Claude alias is no default for another agent: with no saved model it uses its own.
+  let codexNoModel = try JSONDecoder().decode(StatusSettings.self, from: Data("{\"agent\":\"codex\"}".utf8))
+  t.expect(codexNoModel.model == nil, "another agent without a saved model uses the agent's default")
+  t.eq(codexNoModel.effort, "low")
+  // When the transcripts were read survives a save; older reports have none.
+  let read = Date(timeIntervalSince1970: 1_800_000_000)
+  let withRead = try JSONDecoder().decode(
+    StatusReport.self, from: JSONEncoder().encode(StatusReport(items: [], readAt: read)))
+  t.eq(withRead.readAt, read)
+  let noRead = try JSONDecoder().decode(StatusReport.self, from: Data("{\"items\":[]}".utf8))
+  t.expect(noRead.readAt == nil)
   t.eq(StatusSettings.defaultAgentLabel, "Claude · sonnet · low")
   let nulls = try JSONDecoder().decode(StatusSettings.self, from: Data("{\"model\":null,\"effort\":null}".utf8))
   t.expect(nulls.model == nil && nulls.effort == nil)

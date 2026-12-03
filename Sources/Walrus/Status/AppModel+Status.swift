@@ -70,6 +70,14 @@ extension AppModel {
     return ("\(who) is reviewing \(threads)", run.started)
   }
 
+  /// The thread changed after the report read it: same activity signal as the scheduler (index
+  /// entry or transcript cache, whichever is newer), so a plain reply counts too.
+  func statusThreadChanged(_ info: ThreadInfo, since report: StatusReport) -> Bool {
+    let read = report.readAt ?? report.generated
+    if info.updated > read { return true }
+    return ((try? store.transcriptModified(info.id)) ?? nil).map { $0 > read } ?? false
+  }
+
   /// The top-bar badge: threads in the last report that still have something open. A thread
   /// archived or deleted since the run no longer counts (the popover still lists it, dimmed).
   func statusOpenCount(for project: Project) -> Int {
@@ -293,6 +301,7 @@ extension AppModel {
     let source = [run.agentName, session?.currentModel ?? run.requestedModel].compactMap { $0 }.joined(separator: " · ")
     var report = StatusParser.parse(
       text, refs: run.refs, threadCount: run.threadCount, eligibleCount: run.eligibleCount, source: source)
+    report.readAt = run.started
     // A thread's title can change after the run; show what it is called now.
     for i in report.items.indices {
       if let id = report.items[i].threadID, let t = threadInfo(for: id) { report.items[i].threadTitle = t.title }
