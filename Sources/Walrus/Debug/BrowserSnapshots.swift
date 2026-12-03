@@ -146,6 +146,40 @@ enum BrowserSnapshots {
         }
       }
     }
+
+    // The user opens a browser themselves (top bar globe, ⇧⌘O) for a thread whose agent hasn't
+    // used one: an empty page that agent will share, docked and selected; the globe hides it again.
+    let own = ThreadInfo(projectID: project.id, agent: "claude", title: "Polish the order summary", cwd: project.path)
+    m.threads.append(own)
+    m.placeThread(own.id, beside: thread.id, edge: .trailing)
+    m.selection = own.id
+    m.toggleBrowser()
+    guard let ownPage = m.browsers.page(thread: own.id), m.workspace.threadIDs.contains(ownPage.id),
+      m.selection == ownPage.id, m.browserThread?.id == own.id, m.isBrowserShown(for: own)
+    else {
+      print("snapshot browser: the globe should open, dock and select a page for the selected thread")
+      return
+    }
+    if let root = m.workspace.root {
+      renderer.shot("browser-user-opened", CGSize(width: 1480, height: 650), settle: 0.3) {
+        VStack(spacing: 0) {
+          TopBar(git: ChromeGitMonitor(), sidebarVisible: .constant(true), sidebarWidth: Theme.sidebarDefaultWidth)
+          Hairline()
+          WorkspaceView(root: root)
+        }
+      }
+    }
+    m.toggleBrowser()
+    guard m.browsers.page(thread: own.id) === ownPage, !m.workspace.threadIDs.contains(ownPage.id),
+      m.selection == own.id
+    else {
+      print("snapshot browser: toggling again should hide the pane, keep the page and select the thread")
+      return
+    }
+    guard perform(.navigate(url: "about:blank"), for: own), m.browsers.page(thread: own.id) === ownPage else {
+      print("snapshot browser: the agent should drive the page the user opened")
+      return
+    }
   }
 
   /// Load `html` as if served by a local dev server into a `size` viewport, then capture what WebKit drew.

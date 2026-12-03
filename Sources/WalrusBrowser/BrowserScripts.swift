@@ -135,6 +135,47 @@ enum BrowserScripts {
       return !parent || getComputedStyle(parent).cursor !== 'pointer';
     };
 
+    // Elements that only react to the pointer (a `:hover` menu or card, a `title` tooltip) have
+    // no role and often no pointer cursor, yet browser_hover needs a ref for them. The `:hover`
+    // rules name them: `.menu > li:hover ul` makes every `.menu > li` a target. Built once per
+    // snapshot. Cross-origin sheets can't be read, and selectors matching hundreds of elements
+    // are styling, not targets.
+    const hoverTargets = () => {
+      const found = new Set();
+      const add = (selector) => {
+        let els;
+        try { els = document.querySelectorAll(selector); } catch (e) { return; }
+        if (els.length > 200) return;
+        for (const el of els) found.add(el);
+      };
+      const bases = new Set();
+      const visit = (rules, depth) => {
+        if (!rules || depth > 4) return;
+        for (const rule of rules) {
+          if (bases.size >= 300) return;
+          if (rule.cssRules && !rule.selectorText) { visit(rule.cssRules, depth + 1); continue; }  // @media, @supports
+          const text = rule.selectorText;
+          if (!text || !text.includes(':hover')) continue;
+          for (const part of text.split(',')) {
+            const at = part.indexOf(':hover');
+            if (at < 0) continue;
+            const base = part.slice(0, at).trim();
+            // `:hover` on its own, `*:hover`, or inside `:not(` / `:is(` names nothing usable.
+            if (!base || base === '*' || /[\s>+~(]$/.test(base)) continue;
+            bases.add(base);
+          }
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        let rules;
+        try { rules = sheet.cssRules; } catch (e) { continue; }
+        visit(rules, 0);
+      }
+      for (const base of bases) add(base);
+      add('[title]:not([title=""])');
+      return found;
+    };
+
     const states = (el, role) => {
       const out = [];
       const attr = (n) => el.getAttribute(n);
@@ -213,6 +254,8 @@ enum BrowserScripts {
         size += line.length + 1;
       };
       const ref = (el) => { const id = 'e' + (++W.next); W.refs.set(id, el); return id; };
+      const hoverable = hoverTargets();
+      const targetable = (el) => clickable(el) || hoverable.has(el);
 
       // `<label><input type=checkbox> Agree</label>` names the control "Agree"; repeating the
       // label's own text as a text line beside it is noise. Only text the control's name
@@ -238,7 +281,7 @@ enum BrowserScripts {
           const inline = display.startsWith('inline') && !child.shadowRoot;
           const role = W.role(child);
           // Plain inline wrappers (<b>, <span>) read as part of the surrounding text.
-          if (!role && inline && !clickable(child) && !child.querySelector('a, button, input, select, textarea, [role], [tabindex], [contenteditable]')) {
+          if (!role && inline && !targetable(child) && !child.querySelector('a, button, input, select, textarea, [role], [tabindex], [contenteditable]')) {
             pending += ' ' + (child.innerText !== undefined ? child.innerText : child.textContent);
             continue;
           }
@@ -251,11 +294,15 @@ enum BrowserScripts {
       const element = (el, role, depth) => {
         const tag = el.tagName;
         if (!role) {
-          if (clickable(el)) {
+          if (targetable(el)) {
+            // A hover target says what it offers: its tooltip, or that it reacts to hovering.
+            const kind = clickable(el) ? 'clickable' : 'hoverable';
+            const tip = el.getAttribute('title');
+            const hint = tip ? ' [title=' + quote(clean(tip).slice(0, 80)) + ']' : '';
             const text = clean(el.innerText);
             const simple = text.length <= 80 && !el.querySelector('a, button, input, select, textarea, [role], [tabindex]');
-            if (simple) { emit(depth, 'clickable' + (text ? ' ' + quote(text) : '') + ' [ref=' + ref(el) + ']'); return; }
-            emit(depth, 'clickable [ref=' + ref(el) + ']:');
+            if (simple) { emit(depth, kind + (text ? ' ' + quote(text) : '') + hint + ' [ref=' + ref(el) + ']'); return; }
+            emit(depth, kind + hint + ' [ref=' + ref(el) + ']:');
             walk(el, depth + 1);
             return;
           }
@@ -276,7 +323,7 @@ enum BrowserScripts {
         const field = el.getAttribute('name');
         if (!name && field && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) st.push('name=' + clip(field, 60));
         if (st.length) line += ' [' + st.join('] [') + ']';
-        if (ACTIONABLE.has(role) || clickable(el) || role === 'iframe') line += ' [ref=' + ref(el) + ']';
+        if (ACTIONABLE.has(role) || targetable(el) || role === 'iframe') line += ' [ref=' + ref(el) + ']';
         if (tag === 'SELECT') {
           emit(depth, line + ':');
           const opts = Array.from(el.options);
