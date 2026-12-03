@@ -8,7 +8,7 @@ import WalrusCore
 /// asks two permissions (ids "a" and 7) and echoes the answers, "count" reports
 /// how many prompts it has received, "opts" reports "model=<m> effort=<e>";
 /// anything else replies "pong mode=<mode>". set_mode "bad" fails (and
-/// "full-access" with --refuse-full), "slow" answers
+/// "full-access" with --refuse-full), "slow" answers; --no-modes advertises no modes (Grok)
 /// after 0.5s. Config options: `model` ("small" / "big", named "Small Model" /
 /// "Big Model") and `reasoning_effort` (thought_level: low, high, plus "max" on big).
 let fakeAgentScript = #"""
@@ -44,7 +44,9 @@ while True:
     elif meth in ("session/new", "session/load"):
         if "--gate-session" in sys.argv:
             while not os.path.exists(pidfile + ".ready"): time.sleep(0.01)
-        reply(m["id"], {"sessionId": p.get("sessionId", "s1"), "modes": dict(MODES, currentModeId=mode), "configOptions": config()})
+        res = {"sessionId": p.get("sessionId", "s1"), "configOptions": config()}
+        if "--no-modes" not in sys.argv: res["modes"] = dict(MODES, currentModeId=mode)
+        reply(m["id"], res)
     elif meth == "session/set_config_option":
         if p["configId"] == "model":
             model = p["value"]
@@ -166,6 +168,27 @@ func acpRobustnessTests(_ t: T) throws {
       t.expect(rig.wait { events.count == 3 }, "queued turns progress after a refusal")
       t.eq(events, ["prompt refused", "pong mode=auto", "prompts=3"])
       t.expect(!s.isBusy && s.queued.isEmpty)
+    }
+
+    // An agent with no modes (Grok) runs a subagent asked for generic "auto" on its default,
+    // but still refuses a full-access request it has nothing to map to.
+    do {
+      let (s, _) = rig.session(flags: ["--no-modes"], mode: "auto", subagent: true)
+      defer { s.terminateNow() }
+      var ended = false
+      s.onTurnEnd = { _, _ in ended = true }
+      s.send("hello")
+      t.expect(rig.wait { ended || s.lastError != nil }, "auto on a mode-less agent settles")
+      t.eq(s.lastError, nil)
+      t.eq(lastText(s), "pong mode=auto")
+      t.eq(s.thread.mode, nil)
+    }
+    do {
+      let (s, _) = rig.session(flags: ["--no-modes"], mode: "full-access", subagent: true)
+      defer { s.terminateNow() }
+      s.send("hello")
+      t.expect(rig.wait { s.lastError != nil }, "full-access on a mode-less agent is refused")
+      t.expect(s.lastError?.contains("wasn't started") == true)
     }
 
     // A failed write is fatal even when the adapter process is still alive. Waiters

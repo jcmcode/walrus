@@ -198,7 +198,7 @@ struct StatusBar: View {
           if cfg.configuredDefaultAgent == nil { Label("Automatic", systemImage: "checkmark") }
           else { Text("Automatic") }
         }
-        ForEach(cfg.agents.filter(\.enabled)) { a in
+        ForEach(model.agentChoices(keeping: cfg.configuredDefaultAgent)) { a in
           Button {
             update { $0.defaultAgent = a.id }
           } label: {

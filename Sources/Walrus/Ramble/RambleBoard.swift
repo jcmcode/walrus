@@ -317,7 +317,7 @@ struct RambleTaskCard: View {
   private var optionChips: some View {
     HStack(spacing: 5) {
       Menu {
-        ForEach(model.config.agents.filter(\.enabled)) { a in
+        ForEach(model.availableAgents) { a in
           Button(a.name) {
             model.updateTask(task.key, in: ramble.id) {
               guard $0.agent != a.id else { return }

@@ -167,6 +167,8 @@ enum Theme {
     case "claude": return Color(hex: light ? 0xC2410C : 0xE58A5C)
     case "codex": return Color(hex: light ? 0x0E8A7E : 0x5EC4B6)
     case "agy": return Color(hex: light ? 0x7C3AED : 0xA78BFA)
+    case "grok": return Color(hex: light ? 0x1F2937 : 0xD4D4D8)
+    case "cursor": return Color(hex: light ? 0x2563EB : 0x93C5FD)
     default: return textDim
     }
   }
@@ -176,6 +178,8 @@ enum Theme {
     case "claude": "sparkle"
     case "codex": "chevron.left.forwardslash.chevron.right"
     case "agy": "arrow.up.forward.circle"
+    case "grok": "bolt.circle"
+    case "cursor": "cursorarrow.rays"
     default: "bubble.left"
     }
   }

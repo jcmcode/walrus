@@ -42,7 +42,9 @@ enum OpenInTerminal {
   static func command(for session: ThreadSession) -> String {
     let t = session.thread
     let tui = session.spec.tuiCommand ?? session.spec.id
-    let prompt = AgentTUIState.shared.initialPrompt[t.id].map { " " + Shell.quote($0) } ?? ""
+    // `--` keeps a prompt like "- fix the list" from being parsed as an option.
+    let separator = endsOptionsBeforePrompt(session.spec) ? " --" : ""
+    let prompt = AgentTUIState.shared.initialPrompt[t.id].map { separator + " " + Shell.quote($0) } ?? ""
     if let id = t.acpSessionID, let r = session.spec.resumeCommand {
       // A chat that never got a message has an ACP session id Claude never saved: resuming it
       // fails ("No conversation found"), so start the TUI on that same id instead.
@@ -64,8 +66,17 @@ enum OpenInTerminal {
 
   /// Agents whose TUI takes a first prompt as a positional argument.
   static func acceptsInitialPrompt(_ spec: AgentSpec) -> Bool {
+    ["claude", "codex", "grok", "cursor-agent", "agent"].contains(tuiExecutable(spec))
+  }
+
+  /// TUIs checked to accept `--` before the positional prompt.
+  static func endsOptionsBeforePrompt(_ spec: AgentSpec) -> Bool {
+    ["grok", "cursor-agent", "agent"].contains(tuiExecutable(spec))
+  }
+
+  private static func tuiExecutable(_ spec: AgentSpec) -> String {
     let cmd = (spec.tuiCommand ?? spec.id).split(separator: " ").first.map(String.init) ?? ""
-    return ["claude", "codex"].contains((cmd as NSString).lastPathComponent)
+    return (cmd as NSString).lastPathComponent
   }
 
   /// Prepare a brand-new thread to open straight into its agent's TUI (before any view shows it).

@@ -58,6 +58,15 @@ func usageMonitorTests(_ t: T) throws {
     t.eq(second.snapshots.first?.updated, time.addingTimeInterval(0.875))
     secondHub.report(agent: agent, gauge: gauge("5h", 21), at: time.addingTimeInterval(0.5625))
     expectSaved(second, [gauge("5h", 21), gauge("7d", 70), gauge("7d extra", 30)])
+
+    // A switched-off agent drops out of the display but keeps its cache, so turning
+    // it back on shows the last reading right away.
+    second.shownAgents = ["someone-else"]
+    eventually("hidden agent leaves the display") { second.snapshots.isEmpty }
+    t.eq(UsageCache.load(agent: agent, dir: cache)?.gauges, [gauge("5h", 21), gauge("7d", 70), gauge("7d extra", 30)])
+    second.shownAgents = [agent]
+    eventually("shown again") { second.snapshots.first?.agent == agent }
+    second.shownAgents = nil
     try sample([gauge("5h", 25), gauge("7d", 28)], 0.625)
     second.refreshNow()
     expectSaved(second, [gauge("5h", 25), gauge("7d", 70)])

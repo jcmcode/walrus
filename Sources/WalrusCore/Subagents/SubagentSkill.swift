@@ -8,7 +8,7 @@ public enum SubagentSkill {
   public static let skillName = "walrus-subagents"
 
   public static let skillDescription =
-    "Spawn, message, and coordinate other Walrus-configured AI coding agents (Claude, Codex, Antigravity, or custom ACP agents) as full persistent subagent sessions, and test web UIs in the built-in Walrus browser (browser_* tools)."
+    "Spawn, message, and coordinate other Walrus-configured AI coding agents (Claude, Codex, Antigravity, Grok, Cursor, or custom ACP agents) as full persistent subagent sessions, and test web UIs in the built-in Walrus browser (browser_* tools)."
 
   public static let skillMarkdown: String = """
     ---
@@ -19,7 +19,7 @@ public enum SubagentSkill {
     # Walrus Cross-Agent Subagents
 
     You are running inside **Walrus** with the `walrus` MCP server attached. Any enabled Walrus
-    agent (e.g. `claude`, `codex`, `agy`, or custom agents) can be launched as a **full, persistent
+    agent (e.g. `claude`, `codex`, `agy`, `grok`, `cursor`, or custom agents) can be launched as a **full, persistent
     subagent session** that can spawn its own subagents.
 
     ## Core Tools (`walrus` MCP)

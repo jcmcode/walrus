@@ -155,7 +155,7 @@ struct SubagentsSettings: View {
     if !model.config.subagentsEnabled { return "Cross-agent subagents disabled" }
     if !helperFound { return "walrus-mcp helper binary not found" }
     if !model.subagentBridgeRunning { return "Bridge not running" }
-    return "Bridge active — auto-applied to Chat & Terminal UI"
+    return "Bridge active — auto-applied to Chat, and to Claude, Codex and Antigravity Terminal UI"
   }
 
   private func statusSubtitle(helperFound: Bool) -> String {
@@ -256,7 +256,7 @@ struct SubagentSetupSheet: View {
             .font(Theme.ui(15, .semibold))
             .foregroundStyle(Theme.text)
           Text(
-            "Let any agent in Walrus launch and message other agents (Claude, Codex, Antigravity, or custom) as full interactive subagents — automatically in both Chat and Terminal UI."
+            "Let any agent in Walrus launch and message other agents (Claude, Codex, Antigravity, Grok, Cursor, or custom) as full interactive subagents — automatically in Chat, and in Terminal UI for Claude, Codex and Antigravity."
           )
           .font(Theme.ui(12))
           .foregroundStyle(Theme.textMuted)

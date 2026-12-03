@@ -228,7 +228,7 @@ public enum UsageCache {
 public enum UsageMerge {
   static func rank(_ label: String) -> Int {
     if label == "5h" { return 0 }
-    if label == "7d" { return 1 }
+    if label == "7d" || label == "month" { return 1 }
     if label.hasPrefix("5h ") { return 2 }
     if label.hasPrefix("7d") { return 3 }
     if label == "spend" { return 5 }
@@ -371,6 +371,7 @@ public enum UsageMerge {
     switch window {
     case "5h": return "5-hour"
     case "7d", "weekly": return "weekly"
+    case "month": return "monthly"
     case "spend": return "spend"
     default: return window
     }

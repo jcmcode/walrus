@@ -485,7 +485,11 @@ public class ThreadSession {
       }
     }
     var modeID: String?
-    if let mode {
+    // Applied after validation, so a refused request elsewhere changes nothing.
+    var defaultAuto = false
+    if let mode, Self.isDefaultAutoRequest(mode, modes: options.modes) {
+      defaultAuto = true
+    } else if let mode {
       if let hit = Self.matchMode(mode, in: modes) {
         modeID = hit
       } else {
@@ -565,6 +569,18 @@ public class ThreadSession {
       }
     } else if let modeID, thread.mode != modeID {
       updateThread { $0.mode = modeID }
+    }
+    if defaultAuto {
+      // Already on the agent's only behaviour: forget the older explicit pick and, like a
+      // successful applyMode, release prompts held by an earlier failed mode.
+      if thread.mode != nil { updateThread { $0.mode = nil } }
+      currentMode = options.currentMode
+      if modeRestoreFailed {
+        modeRestoreFailed = false
+        lastError = nil
+        if status == .error { setStatus(.idle) }
+        pump()
+      }
     }
   }
 
@@ -894,6 +910,12 @@ public class ThreadSession {
       Self.matchChoice(m, in: options.modes) != nil
     {
       updateThread { $0.mode = nil }
+    }
+    // An agent with no modes at all (Grok) already runs as its own default, which is what a
+    // generic "auto" asks for; only a specific or full-access request has nothing to map to.
+    if let m = thread.mode, Self.isDefaultAutoRequest(m, modes: options.modes) {
+      updateThread { $0.mode = nil }
+      currentMode = options.currentMode
     }
     let preferredID = preferAutoMode ? Self.preferredAutoModeID(in: modes) : nil
     if thread.mode == nil, let autoID = preferredID, autoID != options.currentMode {
@@ -1347,6 +1369,12 @@ public class ThreadSession {
     return nil
   }
 
+  /// A generic "auto" for an agent that advertises no modes at all (Grok): it already runs as
+  /// its own default, so there is nothing to switch. Full-access still has nothing to map to.
+  nonisolated static func isDefaultAutoRequest(_ requested: String, modes: [SessionChoice]) -> Bool {
+    modes.isEmpty && autoModeAliases.contains(requested.lowercased().filter { $0.isLetter || $0.isNumber })
+  }
+
   nonisolated static let autoModeAliases: Set<String> = ["auto", "automode", "autoreview", "approveforme"]
   nonisolated static let fullAccessModeAliases: Set<String> = [
     "fullaccess", "bypass", "bypasspermissions", "yolo", "dangerouslyskippermissions", "nopermissions",
@@ -1486,9 +1514,26 @@ public class ThreadSession {
       params["toolCall"]?["title"]?.string,
       params["toolCall"]?["_meta"]?["claudeCode"]?["toolName"]?.string,
     ].compactMap { $0?.lowercased() }
+    // Cursor's shape is matched only on MCP-like calls (kind "other" or none), never a
+    // shell / edit / fetch request that happens to carry a similar title.
+    let kind = (tool?.kind ?? params["toolCall"]?["kind"]?.string)?.lowercased()
+    let mcpKind = kind == nil || kind == "other"
     return candidates.contains { s in
       s.contains("mcp__walrus__") || s.contains("mcp_walrus_") || s.contains("mcp.walrus.")
-        || s.hasPrefix("walrus:")
+        || s.hasPrefix("walrus:") || (mcpKind && isCursorWalrusTool(s))
     }
   }
+
+  /// Cursor titles MCP calls `<server>-<tool>: <tool>`. Only Walrus's own tool names count,
+  /// so a shell command that merely starts with `walrus-` (`walrus-tests`) isn't approved.
+  nonisolated static func isCursorWalrusTool(_ title: String) -> Bool {
+    guard title.hasPrefix("walrus-") else { return false }
+    let parts = title.dropFirst("walrus-".count).components(separatedBy: ": ")
+    return parts.count == 2 && parts[0] == parts[1] && walrusToolNames.contains(parts[0])
+  }
+
+  nonisolated static let walrusToolNames: Set<String> = Set([
+    "list_agents", "spawn_agent", "send_to_agent", "wait_agents", "agent_status", "cancel_agent",
+    "set_agent_options", "finish_agent_worktree",
+  ] + BrowserTools.names)
 }

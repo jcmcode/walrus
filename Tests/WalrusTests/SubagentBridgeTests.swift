@@ -279,6 +279,22 @@ func subagentBridgeTests(_ t: T) throws {
     t.expect(
       !ThreadSession.isWalrusBridgePermission(
         tool: ToolInfo(id: "3", title: "Run rm -rf /tmp/foo"), params: [:]))
+    // Cursor's shape; a shell command that only starts with "walrus-" isn't a bridge tool.
+    t.expect(
+      ThreadSession.isWalrusBridgePermission(
+        tool: ToolInfo(id: "4", title: "walrus-list_agents: list_agents"), params: [:]))
+    t.expect(
+      ThreadSession.isWalrusBridgePermission(
+        tool: ToolInfo(id: "5", title: "walrus-browser_click: browser_click"), params: [:]))
+    t.expect(
+      !ThreadSession.isWalrusBridgePermission(
+        tool: ToolInfo(id: "6", title: "walrus-tests subagent"), params: [:]))
+    t.expect(
+      !ThreadSession.isWalrusBridgePermission(
+        tool: ToolInfo(id: "7", title: "walrus-spawn_agent: rm -rf ~"), params: [:]))
+    t.expect(
+      !ThreadSession.isWalrusBridgePermission(
+        tool: ToolInfo(id: "8", title: "walrus-list_agents: list_agents", kind: "execute"), params: [:]))
   }
 
   // 2. SidebarOrder hides subagent threads from project sidebar lists
@@ -298,7 +314,7 @@ func subagentBridgeTests(_ t: T) throws {
       {"agents":[{"id":"claude","name":"Claude","command":["claude-acp"],"env":{},"enabled":true}]}
       """
     let decoded = try JSONDecoder().decode(WalrusConfig.self, from: Data(legacyJSON.utf8))
-    t.eq(decoded.agents.count, 1)
+    t.eq(decoded.agents.map(\.id), ["claude", "grok", "cursor"])  // new built-ins are appended
     t.eq(decoded.agents[0].canInvokeSubagents, true)
     t.eq(decoded.agents[0].allowAsSubagent, true)
     t.eq(decoded.subagentsEnabled, true)
@@ -406,6 +422,8 @@ func subagentBridgeTests(_ t: T) throws {
     }
     let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: catalogURL)
     coordinator.stagingBaseDir = stagingDir
+    // Test specs use made-up CLIs; only "ghost" stands for an agent this Mac lacks.
+    coordinator.installedCheck = { $0.id != "ghost" }
     let host = TestSubagentHost(config: config, coordinator: coordinator)
     defer { host.shutdownAll() }
 
@@ -893,6 +911,7 @@ func subagentBridgeTests(_ t: T) throws {
       t.eq(try JSON.parse(Data(contentsOf: catalogURL))["claude"], nil)
       let custom = AgentSpec(id: "custom", name: "Custom", command: [])
       host.config.agents.append(custom)
+      host.config.agents.append(AgentSpec(id: "ghost", name: "Ghost", command: ["ghost-cli"]))
       let thread = ThreadInfo(projectID: projectID, agent: custom.id, cwd: rig.dir.path)
       let manual = ThreadSession(thread: thread, spec: custom)
       manual.modes = [SessionChoice(id: "manual", name: "Manual"), SessionChoice(id: "yolo", name: "YOLO")]
@@ -972,6 +991,7 @@ func subagentBridgeTests(_ t: T) throws {
         t.eq(callRes?["isError"]?.bool, false)
         let txt = callRes?["content"]?.array?.first?["text"]?.string ?? ""
         t.expect(txt.contains("\"agy\""))
+        t.expect(!txt.contains("ghost"), "not-installed agents aren't offered")
       } else {
         t.fail("unexpected tools/call reply")
       }

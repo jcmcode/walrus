@@ -43,7 +43,7 @@ struct AssignGitHubItemSheet: View {
       }
       Section {
         Picker("Agent", selection: Binding(get: { agent }, set: { selectedAgent = $0 })) {
-          ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag($0.id) }
+          ForEach(model.availableAgents) { Text($0.name).tag($0.id) }
         }
         .pickerStyle(.segmented)
         Toggle("Work in a new worktree", isOn: $newWorktree)

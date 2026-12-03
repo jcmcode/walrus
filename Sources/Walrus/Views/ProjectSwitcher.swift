@@ -239,7 +239,7 @@ struct ProjectContextMenu: View {
         if current.defaultAgent == nil { Label(label, systemImage: "checkmark") } else { Text(label) }
       }
       Divider()
-      ForEach(model.config.agents.filter(\.enabled)) { a in
+      ForEach(model.availableAgents) { a in
         Button {
           model.setProjectDefaultAgent(current, a.id)
         } label: {

@@ -306,7 +306,7 @@ final class SessionHost: SubagentHost {
       browser.reply(try p["id"].required(UUID.self), try p["reply"].required(BrowserReply.self))
       return .null
     case "host/offers":
-      return try .packet(config.agents.filter(\.enabled).map { coordinator.offer(for: $0) })
+      return try .packet(config.availableAgents().map { coordinator.offer(for: $0) })
     case "host/retireIfIdle":
       guard canRetire(after: ack) else { return false }
       shutdown()

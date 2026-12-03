@@ -4,9 +4,9 @@ import SwiftUI
 @MainActor
 enum LogoSnapshots {
   static func render(_ r: Snapshots.Renderer) {
-    r.shot("logos", CGSize(width: 560, height: 420)) {
+    r.shot("logos", CGSize(width: 560, height: 520)) {
       VStack(alignment: .leading, spacing: 14) {
-        ForEach(["claude", "codex", "agy", "other"], id: \.self) { a in
+        ForEach(["claude", "codex", "agy", "grok", "cursor", "other"], id: \.self) { a in
           HStack(spacing: 18) {
             Text(a).font(Theme.mono(11)).foregroundStyle(Theme.textDim).frame(width: 50, alignment: .leading)
             ForEach([9, 12, 16, 24, 32, 64] as [CGFloat], id: \.self) { s in AgentLogo(agent: a, size: s) }
