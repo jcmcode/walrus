@@ -1,4 +1,5 @@
 import Foundation
+import WalrusCore
 
 /// JavaScript the browser injects. The helper library runs in an isolated content world: the
 /// page can't see or tamper with it or its refs, page CSP doesn't apply to it, and setting an
@@ -150,6 +151,7 @@ enum BrowserScripts {
       if (el.required || attr('aria-required') === 'true') out.push('required');
       if (attr('aria-invalid') === 'true') out.push('invalid');
       if (el.readOnly) out.push('readonly');
+      if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') out.push('password');
       if (W.active() === el) out.push('focused');
       return out;
     };
@@ -194,7 +196,12 @@ enum BrowserScripts {
 
     // `start` comes from the page, which keeps counting across snapshots and documents, so
     // no ref is ever reused: an old one fails instead of landing on a different element.
-    W.snapshot = (maxChars, start) => {
+    // `target` scopes the outline to one subtree. It is resolved before the refs are replaced
+    // (a ref names an element of the previous snapshot), and the snapshot then replaces every
+    // ref like any other, so refs never outlive the snapshot that made them.
+    W.snapshot = (maxChars, start, target) => {
+      const root = target ? W.find(target) : document.body;
+      if (target && outlineHidden(root)) throw new Error((target.ref || target.selector) + ' is hidden, so it has nothing to outline.');
       W.refs = new Map();
       W.next = start;
       const lines = [];
@@ -207,9 +214,22 @@ enum BrowserScripts {
       };
       const ref = (el) => { const id = 'e' + (++W.next); W.refs.set(id, el); return id; };
 
+      // `<label><input type=checkbox> Agree</label>` names the control "Agree"; repeating the
+      // label's own text as a text line beside it is noise. Only text the control's name
+      // already contains is dropped, so anything else the label says still shows.
+      const labelName = (node) => {
+        if (node.tagName !== 'LABEL' || !node.control || !node.contains(node.control)) return '';
+        return W.name(node.control, W.role(node.control));
+      };
+
       const walk = (node, depth) => {
         let pending = '';
-        const flush = () => { const t = clean(pending); if (t) emit(depth, 'text: ' + quote(t)); pending = ''; };
+        const named = labelName(node);
+        const flush = () => {
+          const t = clean(pending);
+          if (t && !(named && named.includes(t))) emit(depth, 'text: ' + quote(t));
+          pending = '';
+        };
         for (const child of childrenOf(node)) {
           if (child.nodeType === Node.TEXT_NODE) { pending += ' ' + child.textContent; continue; }
           if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
@@ -250,6 +270,11 @@ enum BrowserScripts {
         if (value !== null && value !== name) line += ' value=' + quote(value);
         if (role === 'link') { const h = hrefOf(el); if (h) line += ' -> ' + h; }
         const st = states(el, role);
+        // A form field nobody labelled (`<td>username:</td><td><input name=acct>`) is still
+        // told apart by its name attribute. It is a hint, not an accessible name, so it sits with
+        // the states, and reads as the CSS selector that finds the field.
+        const field = el.getAttribute('name');
+        if (!name && field && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) st.push('name=' + clip(field, 60));
         if (st.length) line += ' [' + st.join('] [') + ']';
         if (ACTIONABLE.has(role) || clickable(el) || role === 'iframe') line += ' [ref=' + ref(el) + ']';
         if (tag === 'SELECT') {
@@ -271,7 +296,9 @@ enum BrowserScripts {
         if (lines.length === at && at > before) lines[at - 1] = lines[at - 1].slice(0, -1);  // no children after all
       };
 
-      if (document.body) walk(document.body, 0);
+      // A scoped root is outlined as itself (role, name, ref) so the agent sees what it picked.
+      if (target) element(root, W.role(root), 0);
+      else if (root) walk(root, 0);
       const se = document.scrollingElement || document.documentElement;
       const header = [
         'Viewport: ' + innerWidth + '×' + innerHeight + ', scrolled to ' + Math.round(scrollY) + ' of ' + Math.max(0, se.scrollHeight - innerHeight),
@@ -280,9 +307,8 @@ enum BrowserScripts {
       if (focused && focused !== document.body) {
         for (const [id, el] of W.refs) if (el === focused) { header.push('Focused: ' + id); break; }
       }
-      let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : '(the page has no visible content)');
-      if (truncated) out += '\n… (snapshot truncated: ' + truncated + ' more lines. Use browser_evaluate or a selector to look further.)';
-      return { text: out, next: W.next };
+      let out = header.join('\n') + '\n\n' + (lines.length ? lines.join('\n') : target ? '(the element has no visible content)' : '(the page has no visible content)');
+      return { text: out, next: W.next, truncated: truncated };
     };
 
     W.find = (target) => {
@@ -292,11 +318,27 @@ enum BrowserScripts {
         if (!el.isConnected) throw new Error('Ref ' + target.ref + ' is no longer on the page. Take a new browser_snapshot.');
         return el;
       }
-      let el;
-      try { el = document.querySelector(target.selector); } catch (e) { throw new Error('Invalid CSS selector: ' + target.selector); }
-      if (!el) throw new Error('No element matches ' + target.selector + '.');
-      return el;
+      // The first *visible* match, else the first: responsive pages often keep a hidden copy of a
+      // control (a collapsed mobile header's search box) ahead of the one on screen, and an agent
+      // writing a selector means the one it can see. With none visible, the action says so.
+      let all;
+      try { all = document.querySelectorAll(target.selector); } catch (e) { throw new Error('Invalid CSS selector: ' + target.selector); }
+      if (!all.length) throw new Error('No element matches ' + target.selector + '.');
+      if (all.length > 1) for (const el of all) if (!W.hidden(el)) return el;
+      return all[0];
     };
+
+    // Whether keyboard input would reach el: it is the focused element, or (for a node inside a
+    // contenteditable region) its editing host is.
+    const holdsFocus = (el) => {
+      const a = W.active();
+      return !!a && (a === el || (el.isContentEditable && a.isContentEditable && a.contains(el)));
+    };
+
+    // The same wording as click's, plus why: hidden controls usually sit in a closed menu or panel.
+    const notVisible = (el, target) => new Error(W.describe(el) + ' is not visible'
+      + (target && target.selector ? ' (nor is any other match for ' + target.selector + ')' : '')
+      + '. It may be inside a collapsed menu or panel: open it first, or take a browser_snapshot to find a visible one.');
 
     W.describe = (el) => {
       const role = W.role(el);
@@ -321,30 +363,147 @@ enum BrowserScripts {
       return viewportRect(el);
     };
 
-    W.click = (target, double) => {
-      const el = W.find(target);
-      if (W.hidden(el)) throw new Error(W.describe(el) + ' is not visible.');
-      if (el.matches(':disabled')) throw new Error(W.describe(el) + ' is disabled.');
-      const { x, y, r } = center(el);
-      if (r.width === 0 && r.height === 0) throw new Error(W.describe(el) + ' has no size, so it can\'t be clicked.');
-      // Deliver to whatever a real pointer would hit, unless something unrelated covers the element.
+    // What a real pointer would hit at (x, y), looking into open shadow roots.
+    const hitAt = (x, y) => {
       let hit = document.elementFromPoint(x, y);
       while (hit && hit.shadowRoot) {
         const inner = hit.shadowRoot.elementFromPoint(x, y);
         if (!inner || inner === hit) break;
         hit = inner;
       }
-      if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-        const host = hit.getRootNode() && hit.getRootNode().host;
-        if (!(host && (host === el || el.contains(host)))) {
-          throw new Error(W.describe(el) + ' is covered by ' + W.describe(hit) + ' at its center. Close or scroll past it first.');
-        }
+      return hit;
+    };
+    // Whether a pointer at `hit` is on `el` itself: on it, a descendant, or its shadow tree.
+    const inside = (el, hit) => {
+      if (!hit) return false;
+      if (hit === el || el.contains(hit)) return true;
+      const host = hit.getRootNode() && hit.getRootNode().host;
+      return !!(host && (host === el || el.contains(host)));
+    };
+    // Or on an ancestor, which is what a pointer reaches through an element with pointer-events: none.
+    const onElement = (el, hit) => !hit || inside(el, hit) || hit.contains(el);
+
+    // Where the pointer is, so moving it fires out/leave on what it leaves, like a real one.
+    // Real moves count too: the native move the app sends after `aim`, or the user's own mouse.
+    W.pointer = { over: null, x: -1, y: -1, moves: 0 };
+    window.addEventListener('mousemove', (e) => {
+      if (!e.isTrusted) return;
+      const path = e.composedPath();
+      W.pointer.over = path.length && path[0].nodeType === Node.ELEMENT_NODE ? path[0] : e.target;
+      W.pointer.x = e.clientX; W.pointer.y = e.clientY;
+      W.pointer.moves++;
+    }, true);
+
+    // First step of a pointer action: find the element, scroll it to the middle of the viewport
+    // and check that a pointer at its center would reach it. It is described here, before any
+    // handler runs, so a button that relabels itself when clicked is reported as what was clicked.
+    // The app then sends a native mouse move to the returned point, `arrive` checks where it
+    // landed, and `click` or `hover` finishes.
+    W.aim = (target, action) => {
+      W.aimed = null;
+      const el = W.find(target);
+      const description = W.describe(el);
+      if (W.hidden(el)) throw notVisible(el, target);
+      if (action === 'click' && el.matches(':disabled')) throw new Error(description + ' is disabled.');
+      const { x, y, r } = center(el);
+      if (r.width === 0 && r.height === 0) {
+        throw new Error(description + ' has no size, so it can\'t be ' + (action === 'click' ? 'clicked' : 'hovered') + '.');
       }
-      const at = hit || el;
+      // Deliver to whatever a real pointer would hit, unless something unrelated covers the element.
+      const hit = hitAt(x, y);
+      if (!onElement(el, hit)) {
+        throw new Error(description + ' is covered by ' + W.describe(hit) + ' at its center. Close or scroll past it first.');
+      }
+      W.aimed = { el, x, y, description, moves: W.pointer.moves, direct: inside(el, hit) };
+      return { x, y };
+    };
+
+    // The flat tree: a shadow root's parent is its host.
+    const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+    const ancestry = (n) => { const out = []; for (; n; n = parentOf(n)) out.push(n); return out; };  // innermost first
+
+    // Synthetic boundary events for a pointer moving onto `to`, in the order WebKit fires real
+    // ones: out on what it leaves, leave on each element left (innermost first), over on `to`,
+    // enter on each element entered (outermost first), then the moves; pointer before mouse at
+    // every step. Enter and leave don't bubble, so every element entered or left gets its own;
+    // menus built on mouseenter never open from over/move alone.
+    const moveTo = (to, x, y) => {
+      const from = W.pointer.over && W.pointer.over.isConnected ? W.pointer.over : null;
+      const base = { view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 0 };
+      const ptr = { pointerId: 1, pointerType: 'mouse', isPrimary: true };
+      const send = (node, type, bubbles, relatedTarget) => {
+        const init = Object.assign({ bubbles, cancelable: bubbles, composed: bubbles, relatedTarget }, base,
+          type.startsWith('pointer') ? ptr : {});
+        node.dispatchEvent(type.startsWith('pointer') ? new PointerEvent(type, init) : new MouseEvent(type, init));
+      };
+      if (from !== to) {
+        const left = from ? ancestry(from) : [], entered = ancestry(to);
+        const leftSet = new Set(left), enteredSet = new Set(entered);
+        const leaving = left.filter(n => !enteredSet.has(n));
+        const entering = entered.filter(n => !leftSet.has(n)).reverse();
+        const both = (node, type, bubbles, related) => {
+          send(node, 'pointer' + type, bubbles, related);
+          send(node, 'mouse' + type, bubbles, related);
+        };
+        if (from) {
+          both(from, 'out', true, to);
+          for (const n of leaving) both(n, 'leave', false, to);
+        }
+        both(to, 'over', true, from);
+        for (const n of entering) both(n, 'enter', false, from);
+      }
+      send(to, 'pointermove', true, null);
+      send(to, 'mousemove', true, null);
+      W.pointer.over = to; W.pointer.x = x; W.pointer.y = y;
+    };
+
+    // Second step, after the app's native move: make sure the pointer is over the aimed element.
+    // The native move has normally fired real events already (and applied CSS :hover); without
+    // it they are synthesized. Leaving the previous element can change the layout (its hover menu
+    // closes and the page below moves up), so a pointer that no longer lands on the element is
+    // aimed once more: the reply's `again` is where the app sends a second move.
+    W.arrive = async (final) => {
+      const a = W.aimed;
+      W.aimed = W.arrived = null;
+      if (!a) throw new Error('The page changed before the pointer reached the element. Try again.');
+      if (!a.el.isConnected) throw new Error(a.description + ' left the page before the pointer reached it.');
+      for (let i = 0; i < 10 && W.pointer.moves === a.moves; i++) await new Promise(r => setTimeout(r, 15));
+      const native = W.pointer.moves !== a.moves && Math.abs(W.pointer.x - a.x) <= 2 && Math.abs(W.pointer.y - a.y) <= 2;
+      const hit = hitAt(a.x, a.y);
+      const reached = a.direct ? inside(a.el, hit) : onElement(a.el, hit);
+      if (native && !final && !reached && !W.hidden(a.el)) {
+        const { x, y } = center(a.el);
+        const now = hitAt(x, y);
+        if (!onElement(a.el, now)) {
+          throw new Error(a.description + ' is covered by ' + W.describe(now) + ' once the pointer moves. Close or scroll past it first.');
+        }
+        W.aimed = Object.assign({}, a, { x, y, moves: W.pointer.moves, direct: inside(a.el, now) });
+        return { again: { x, y } };
+      }
+      // A hover handler may have changed what is under the pointer: follow it while it is still the element.
+      const at = hit && reached ? hit : a.el;
+      if (!native) moveTo(at, a.x, a.y);
+      W.arrived = Object.assign({}, a, { at, native });
+      return { native };
+    };
+
+    const arrived = () => {
+      const a = W.arrived;
+      W.arrived = null;
+      if (!a || !a.el.isConnected) throw new Error('The page changed before the pointer reached the element. Try again.');
+      return a;
+    };
+
+    W.hover = () => {
+      const { el, description, native } = arrived();
+      return { description, rect: viewportRect(el), native };
+    };
+
+    W.click = (double) => {
+      const { el, at, x, y, description } = arrived();
       const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0 };
       const pointer = Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, base);
       const fire = (type, init) => at.dispatchEvent(type.startsWith('pointer') ? new PointerEvent(type, init) : new MouseEvent(type, init));
-      fire('pointerover', pointer); fire('mouseover', base); fire('pointermove', pointer); fire('mousemove', base);
       const press = (detail) => {
         fire('pointerdown', Object.assign({ buttons: 1 }, pointer));
         const down = fire('mousedown', Object.assign({ buttons: 1, detail }, base));
@@ -358,7 +517,7 @@ enum BrowserScripts {
       };
       press(1);
       if (double) { press(2); fire('dblclick', Object.assign({ detail: 2 }, base)); }
-      return { description: W.describe(el), point: { x, y } };
+      return { description, point: { x, y } };
     };
 
     const setNative = (el, value) => {
@@ -372,8 +531,21 @@ enum BrowserScripts {
       if (!el || el === document.body) throw new Error('Nothing is focused. Pass a ref or selector to type into.');
       // :disabled also covers controls inside a disabled fieldset, whose own .disabled is false.
       if (el.matches(':disabled')) throw new Error(W.describe(el) + ' is disabled.');
+      // Focusing a hidden field silently fails, so the text and any Enter after it would go elsewhere.
+      if (W.hidden(el)) throw notVisible(el, target);
+      W.typed = null;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       const rect = viewportRect(el);
+      // focus() reports nothing when it fails (inert, or a page handler moving focus away), and
+      // editing commands then go to whatever does have focus: refuse rather than report success.
+      const focusOrThrow = () => {
+        if (!holdsFocus(el)) el.focus();
+        if (!holdsFocus(el)) {
+          const a = W.active();
+          throw new Error('Couldn\'t focus ' + W.describe(el) + (a && a !== document.body ? '; focus is on ' + W.describe(a) : '')
+            + ', so nothing was typed. Click it first, or check that nothing covers or disables it.');
+        }
+      };
       if (el.tagName === 'SELECT') {
         const want = clean(text).toLowerCase();
         const opt = Array.from(el.options).find(o => clean(o.label || o.textContent).toLowerCase() === want || o.value.toLowerCase() === want)
@@ -381,17 +553,18 @@ enum BrowserScripts {
         if (!opt) throw new Error('No option matching ' + quote(text) + ' in ' + W.describe(el) + '. Options: ' + Array.from(el.options).slice(0, 20).map(o => quote(clean(o.label || o.textContent))).join(', '));
         // A disabled option (or one in a disabled optgroup) can't be picked by a user either.
         if (opt.matches(':disabled')) throw new Error('Option ' + quote(clean(opt.label || opt.textContent)) + ' is disabled.');
-        el.focus();
+        focusOrThrow();
         el.selectedIndex = opt.index;  // by index: another option may share its value
         el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
+        W.typed = el;
         return { description: W.describe(el) + ' → ' + quote(clean(opt.label || opt.textContent)), rect };
       }
       const isField = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' &&
         !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].includes((el.type || '').toLowerCase()));
       if (isField) {
         if (el.readOnly) throw new Error(W.describe(el) + ' is read-only.');
-        el.focus();
+        focusOrThrow();
         const expected = (clear ? '' : el.value) + text;
         if (clear) el.select(); else { try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) {} }
         // execCommand goes through the editing pipeline (beforeinput/input), which frameworks expect.
@@ -401,16 +574,22 @@ enum BrowserScripts {
           el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
         }
         el.dispatchEvent(new Event('change', { bubbles: true }));
+        W.typed = el;
         return { description: W.describe(el), rect };
       }
       if (el.isContentEditable) {
-        el.focus();
+        // A node inside an editable region isn't focusable itself; its editing host takes focus.
+        let host = el;
+        while (host.parentElement && host.parentElement.isContentEditable) host = host.parentElement;
+        if (!holdsFocus(el)) host.focus();
+        focusOrThrow();
         const sel = getSelection();
         const range = document.createRange();
         range.selectNodeContents(el);
         if (!clear) range.collapse(false);
         sel.removeAllRanges(); sel.addRange(range);
         if (text === '') document.execCommand('delete'); else document.execCommand('insertText', false, text);
+        W.typed = el;
         return { description: W.describe(el), rect };
       }
       throw new Error(W.describe(el) + ' is not a text field, select or editable element. Use browser_click for checkboxes and buttons.');
@@ -457,7 +636,10 @@ enum BrowserScripts {
     };
     const tabbables = () => document.body ? scopeOrder(Array.from(document.body.childNodes)) : [];
 
-    W.press = (combo) => {
+    // `typed`: this is browser_type's submit, which must reach the field just typed into. If the
+    // page moved focus in between, pressing Enter wherever focus went could click or submit
+    // something else, so it fails instead.
+    W.press = (combo, typed) => {
       const parts = combo.split('+').map(p => p.trim()).filter(Boolean);
       if (!parts.length) throw new Error('Empty key.');
       const keyName = parts.pop();
@@ -475,13 +657,24 @@ enum BrowserScripts {
         keyCode = up.charCodeAt(0);
       } else throw new Error('Unknown key ' + keyName + '.');
       Object.assign(init, { key, code });
+      if (typed) {
+        const t = W.typed;
+        if (!t || !t.isConnected) throw new Error('the field is no longer on the page.');
+        if (!holdsFocus(t)) {
+          const a = W.active();
+          throw new Error('focus moved to ' + (a && a !== document.body ? W.describe(a) : 'the page')
+            + ' after typing. Check the page, then use browser_press_key if Enter should still be pressed.');
+        }
+      }
       const el = W.active() || document.body;
       const rect = el === document.body || el === document.documentElement ? null : viewportRect(el);
+      // The legacy codes go in the init dict, which WebKit honors: a property defined on the
+      // event here would live only in this isolated world, so page listeners would read 0.
+      // keypress carries the character code in all three, as browsers do.
+      const charCode = key.length === 1 ? key.charCodeAt(0) : key === 'Enter' ? 13 : 0;
       const make = (type) => {
-        const e = new KeyboardEvent(type, init);
-        Object.defineProperty(e, 'keyCode', { get: () => keyCode });
-        Object.defineProperty(e, 'which', { get: () => keyCode });
-        return e;
+        const legacy = type === 'keypress' ? charCode : keyCode;
+        return new KeyboardEvent(type, Object.assign({ keyCode: legacy, which: legacy, charCode: type === 'keypress' ? charCode : 0 }, init));
       };
       const proceed = el.dispatchEvent(make('keydown'));
       const plain = !init.ctrlKey && !init.metaKey && !init.altKey;
@@ -547,8 +740,20 @@ enum BrowserScripts {
       window.__walrusConsoleHooked = true;
       const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.walrusConsole;
       if (!handler) return;
+      // An error thrown by a page handler that one of our actions triggered (browser_click
+      // dispatching a click) carries the helper's frames at the bottom of its stack: location-less
+      // `name@` lines right under the native `dispatchEvent`. They are Walrus's, not the page's, so
+      // they're dropped. Only that exact shape is trimmed, as the page's own eval'd code also
+      // has no location.
+      const trim = (stack) => {
+        const lines = String(stack).split('\n');
+        let end = lines.length;
+        while (end > 0 && /^[\w$]*@$/.test(lines[end - 1])) end--;
+        if (end === lines.length || end === 0 || !/^dispatchEvent@\[native code\]$/.test(lines[end - 1])) return stack;
+        return lines.slice(0, end).join('\n');
+      };
       const fmt = (a) => {
-        if (a instanceof Error) return a.stack ? a.message + '\n' + a.stack : String(a);
+        if (a instanceof Error) return a.stack ? a.message + '\n' + trim(a.stack) : String(a);
         if (typeof a === 'string') return a;
         if (a && typeof a === 'object') {
           if (a instanceof Node) return '<' + (a.nodeName || 'node').toLowerCase() + '>';
@@ -583,14 +788,14 @@ enum BrowserScripts {
     let run = asStatements
       ? "__walrusValue = await (async () => {\n" + script + "\n})();"
       : "__walrusValue = (\n" + script + "\n);"
-    return "let __walrusValue;\ntry {\n" + run + "\n" + evaluateTail
+    return "let __walrusValue;\nconst __walrusLimit = \(BrowserLimits.maxEvaluateChars);\ntry {\n" + run + "\n" + evaluateTail
   }
 
   private static let evaluateTail = #"""
     if (typeof __walrusValue === 'function') __walrusValue = __walrusValue();
     __walrusValue = await __walrusValue;
     } catch (e) {
-      return { __walrusError: e && e.stack ? String(e) + '\n' + e.stack : String(e) };
+      return { __walrusError: (e && e.stack ? String(e) + '\n' + e.stack : String(e)).slice(0, __walrusLimit) };
     }
     const __walrusFormat = (value) => {
       if (value === undefined) return 'undefined';
@@ -614,6 +819,11 @@ enum BrowserScripts {
         return String(value);
       }
     };
-    return __walrusFormat(__walrusValue);
+    // Cut here, not only in the app: a huge result would otherwise be copied out of WebKit and
+    // JSON-encoded through the session host whole, just to be truncated at the end.
+    const __walrusText = __walrusFormat(__walrusValue);
+    return __walrusText.length > __walrusLimit
+      ? __walrusText.slice(0, __walrusLimit) + '\n… (truncated; the result is ' + __walrusText.length + ' characters)'
+      : __walrusText;
     """#
 }

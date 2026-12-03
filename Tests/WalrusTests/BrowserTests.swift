@@ -82,7 +82,23 @@ func browserProtocolTests(_ t: T) throws {
   rejects("browser_navigate", ["url": "x", "action": "reload"], "not both")
   rejects("browser_navigate", ["action": "sideways"], "back, forward or reload")
 
-  t.eq(try parse("browser_snapshot"), .snapshot)
+  t.eq(try parse("browser_snapshot"), .snapshot(target: nil))
+  // A scope reuses the target rules: one of ref or selector, refs well formed.
+  t.eq(try parse("browser_snapshot", ["selector": " main "]), .snapshot(target: BrowserTarget(selector: "main")))
+  t.eq(try parse("browser_snapshot", ["ref": "e7"]), .snapshot(target: BrowserTarget(ref: "e7")))
+  t.eq(try parse("browser_snapshot", ["selector": "  "]), .snapshot(target: nil))
+  rejects("browser_snapshot", ["ref": "e1", "selector": "main"], "not both")
+  rejects("browser_snapshot", ["ref": "main"], "not a snapshot ref")
+  t.eq(BrowserCommand.snapshot(target: nil).activity, "Reading the page")
+  t.eq(BrowserCommand.snapshot(target: BrowserTarget(selector: "main")).activity, "Reading main")
+  // Agents learn they can scope, and that scoping still replaces every ref.
+  let snapshotTool = BrowserTools.definitions.first { $0["name"]?.string == "browser_snapshot" }
+  let snapshotDescription = snapshotTool?["description"]?.string ?? ""
+  t.expect(snapshotDescription.contains("'selector'") && snapshotDescription.contains("'ref'"), snapshotDescription)
+  t.expect(snapshotDescription.contains("refs outside the scope stop working"), snapshotDescription)
+  t.expect(snapshotTool?["inputSchema"]?["properties"]?["selector"] != nil)
+  t.expect(snapshotTool?["inputSchema"]?["properties"]?["ref"] != nil)
+  t.eq(snapshotTool?["inputSchema"]?["required"], nil)
   t.eq(try parse("browser_screenshot"), .screenshot(target: nil))
   t.eq(try parse("browser_screenshot", ["ref": "e4"]), .screenshot(target: BrowserTarget(ref: "e4")))
 
@@ -96,6 +112,16 @@ func browserProtocolTests(_ t: T) throws {
   rejects("browser_click", ["ref": "e1", "selector": "#a"], "not both")
   rejects("browser_click", ["ref": "button"], "not a snapshot ref")
   rejects("browser_click", ["ref": "e1", "double_click": "yes"], "true or false")
+
+  // Hover takes a target like click, and nothing else.
+  t.eq(
+    try parse("browser_hover", ["ref": "e7", "element": "Account menu"]),
+    .hover(target: BrowserTarget(ref: "e7", element: "Account menu")))
+  t.eq(try parse("browser_hover", ["selector": ".menu > button"]), .hover(target: BrowserTarget(selector: ".menu > button")))
+  rejects("browser_hover", [:], "ref")
+  rejects("browser_hover", ["element": "Menu"], "ref")
+  rejects("browser_hover", ["ref": "e1", "selector": "#a"], "not both")
+  rejects("browser_hover", ["ref": "menu"], "not a snapshot ref")
 
   // Typing replaces by default; an empty string clears; a missing text is an error.
   t.eq(
@@ -130,20 +156,33 @@ func browserProtocolTests(_ t: T) throws {
 
   // Only navigation opens a browser; observing calls still work while the user drives.
   t.expect(BrowserCommand.navigate(url: "x").opensBrowser)
-  t.expect(!BrowserCommand.snapshot.opensBrowser)
-  t.expect(BrowserCommand.snapshot.isObserving && BrowserCommand.screenshot(target: nil).isObserving)
+  t.expect(!BrowserCommand.snapshot(target: nil).opensBrowser)
+  t.expect(BrowserCommand.snapshot(target: nil).isObserving && BrowserCommand.screenshot(target: nil).isObserving)
   t.expect(!BrowserCommand.screenshot(target: BrowserTarget(ref: "e1")).isObserving, "element shots scroll")
   t.expect(!BrowserCommand.click(target: BrowserTarget(ref: "e1"), double: false).isObserving)
   t.expect(!BrowserCommand.evaluate("1").isObserving)
   t.expect(BrowserCommand.console(clear: false).isObserving && !BrowserCommand.console(clear: true).isObserving)
   // Only read-only calls are resent after a dropped connection.
   t.expect(BrowserTools.isRetrySafe("browser_snapshot", arguments: [:]))
+  t.expect(BrowserTools.isRetrySafe("browser_snapshot", arguments: ["selector": "main"]))
+  t.expect(!BrowserTools.isRetrySafe("browser_snapshot", arguments: ["ref": "e3"]), "the first try may have replaced e3")
+  t.expect(BrowserCommand.snapshot(target: BrowserTarget(ref: "e3")).isObserving)
   t.expect(BrowserTools.isRetrySafe("browser_screenshot", arguments: [:]))
   t.expect(!BrowserTools.isRetrySafe("browser_screenshot", arguments: ["ref": "e2"]))
   t.expect(!BrowserTools.isRetrySafe("browser_screenshot", arguments: ["selector": "form"]))
   t.expect(BrowserTools.isRetrySafe("browser_console", arguments: [:]))
   t.expect(!BrowserTools.isRetrySafe("browser_console", arguments: ["clear": true]))
   t.expect(!BrowserTools.isRetrySafe("browser_click", arguments: ["ref": "e1"]))
+  // A hover runs page handlers (menus open), so it is neither observing nor resent.
+  t.expect(!BrowserCommand.hover(target: BrowserTarget(ref: "e1")).isObserving)
+  t.expect(!BrowserCommand.hover(target: BrowserTarget(ref: "e1")).opensBrowser)
+  t.expect(!BrowserTools.isRetrySafe("browser_hover", arguments: ["ref": "e1"]))
+  t.expect(BrowserTools.isBrowserTool("browser_hover"))
+  t.eq(BrowserCommand.hover(target: BrowserTarget(selector: "nav li")).activity, "Hovering over nav li")
+  // Every listed tool has a definition, and hover's schema takes the usual target properties.
+  t.eq(Set(BrowserTools.definitions.compactMap { $0["name"]?.string }), Set(BrowserTools.names))
+  let hoverSchema = BrowserTools.definitions.first { $0["name"]?.string == "browser_hover" }?["inputSchema"]
+  t.eq(Set(hoverSchema?["properties"]?.object?.keys.map { $0 } ?? []), ["ref", "selector", "element"])
   t.expect(BrowserCommand.waitFor(BrowserWait(seconds: 50)).replyTimeout >= 70)
   t.expect(BrowserCommand.waitFor(BrowserWait(text: "a", timeout: 60)).replyTimeout > 60)
   t.eq(BrowserCommand.click(target: BrowserTarget(ref: "e1", element: "Save"), double: false).activity, "Clicking Save")
@@ -155,8 +194,84 @@ func browserProtocolTests(_ t: T) throws {
   let request = BrowserRequest(
     thread: ThreadInfo(projectID: UUID(), agent: "codex", cwd: "/tmp"),
     command: .type(target: BrowserTarget(selector: "input"), text: "hi", clear: false, submit: true),
-    allowExternal: true, deadline: Date(timeIntervalSinceReferenceDate: 800_000_000))
+    allowExternal: true, deadline: Date(timeIntervalSinceReferenceDate: 800_000_000),
+    dialog: BrowserDialogPolicy(response: .accept, promptText: "Ada"))
   t.eq(try JSONDecoder().decode(BrowserRequest.self, from: JSONEncoder().encode(request)), request)
+  for command in [BrowserCommand.snapshot(target: nil), .snapshot(target: BrowserTarget(selector: "main"))] {
+    t.eq(try JSONDecoder().decode(BrowserCommand.self, from: JSONEncoder().encode(command)), command)
+  }
+  // A session host from before scoped snapshots sends a bare snapshot, which must still decode.
+  t.eq(try JSONDecoder().decode(BrowserCommand.self, from: Data(#"{"snapshot":{}}"#.utf8)), .snapshot(target: nil))
+  t.eq(String(decoding: try JSONEncoder().encode(BrowserCommand.snapshot(target: nil)), as: UTF8.self), #"{"snapshot":{}}"#)
+
+  // A request from a host that predates dialogs still decodes, with the default policy.
+  var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as! [String: Any]
+  legacy["dialog"] = nil
+  let old = try JSONDecoder().decode(BrowserRequest.self, from: JSONSerialization.data(withJSONObject: legacy))
+  t.eq(old.dialog, nil)
+  t.eq(old.command, request.command)
+
+  // Dialogs: the action says how to answer them; nothing said means the default (dismiss).
+  func dialog(_ tool: String, _ args: JSON) throws -> BrowserDialogPolicy? {
+    try BrowserDialogPolicy.parse(tool: tool, arguments: args)
+  }
+  func rejectsDialog(_ tool: String, _ args: JSON, _ fragment: String, line: UInt = #line) {
+    do {
+      _ = try dialog(tool, args)
+      t.fail("\(tool) \(args.compact) should be rejected", line: line)
+    } catch {
+      t.expect(error.localizedDescription.contains(fragment), "\(error.localizedDescription)", line: line)
+    }
+  }
+  t.eq(try dialog("browser_click", ["ref": "e1"]), nil)
+  t.eq(try dialog("browser_click", ["ref": "e1", "dialog": .null]), nil)
+  t.eq(try dialog("browser_click", ["ref": "e1", "dialog": "accept"]), BrowserDialogPolicy(response: .accept))
+  t.eq(try dialog("browser_press_key", ["key": "Enter", "dialog": " Dismiss "]), BrowserDialogPolicy(response: .dismiss))
+  // prompt_text implies accept.
+  t.eq(try dialog("browser_type", ["text": "x", "prompt_text": "Ada"]), BrowserDialogPolicy(response: .accept, promptText: "Ada"))
+  t.eq(
+    try dialog("browser_evaluate", ["script": "1", "dialog": "accept", "prompt_text": ""]),
+    BrowserDialogPolicy(response: .accept, promptText: ""))
+  t.eq(try dialog("browser_navigate", ["action": "reload", "dialog": "accept"])?.response, .accept)
+  rejectsDialog("browser_click", ["dialog": "yes"], "\"accept\" or \"dismiss\"")
+  rejectsDialog("browser_click", ["dialog": true], "\"accept\" or \"dismiss\"")
+  rejectsDialog("browser_click", ["dialog": "dismiss", "prompt_text": "x"], "only applies with")
+  rejectsDialog("browser_click", ["prompt_text": 3], "must be a string")
+  rejectsDialog("browser_snapshot", ["dialog": "accept"], "only apply to")
+  rejectsDialog("browser_wait_for", ["prompt_text": "x"], "only apply to")
+  // Every tool that takes the arguments lists them, and no other tool does.
+  for tool in BrowserTools.definitions {
+    let name = tool["name"]?.string ?? ""
+    let listed = tool["inputSchema"]?["properties"]?["dialog"] != nil && tool["inputSchema"]?["properties"]?["prompt_text"] != nil
+    t.expect(listed == BrowserDialogPolicy.tools.contains(name), name)
+  }
+
+  // How each dialog is answered: alerts just close; confirm and prompt are dismissed unless accepted.
+  let alert = BrowserDialogOutcome.answer(.alert, message: "Saved", policy: nil)
+  t.eq(alert.accepted, true)
+  t.eq(alert.note, "alert(\"Saved\") was closed")
+  let confirm = BrowserDialogOutcome.answer(.confirm, message: "Delete project?", policy: nil)
+  t.eq(confirm.accepted, false)
+  t.expect(confirm.note.hasPrefix("confirm(\"Delete project?\") was dismissed") && confirm.note.contains("dialog: \"accept\""))
+  let declined = BrowserDialogOutcome.answer(.confirm, message: "Delete?", policy: BrowserDialogPolicy(response: .dismiss))
+  t.eq(declined.note, "confirm(\"Delete?\") was dismissed")  // an explicit dismiss needs no hint
+  let accepted = BrowserDialogOutcome.answer(.confirm, message: "Delete?", policy: BrowserDialogPolicy(response: .accept))
+  t.eq(accepted.accepted, true)
+  t.eq(accepted.note, "confirm(\"Delete?\") was accepted")
+  let prompt = BrowserDialogOutcome.answer(.prompt, message: "Name?", defaultText: "anon", policy: nil)
+  t.eq(prompt.accepted, false)
+  t.eq(prompt.text, nil)
+  t.expect(prompt.note.contains("prompt_text"))
+  let named = BrowserDialogOutcome.answer(
+    .prompt, message: "Name?", defaultText: "anon", policy: BrowserDialogPolicy(response: .accept, promptText: "Ada"))
+  t.eq(named.text, "Ada")
+  t.eq(named.note, "prompt(\"Name?\") was answered with \"Ada\"")
+  t.eq(
+    BrowserDialogOutcome.answer(.prompt, message: "Name?", defaultText: "anon", policy: BrowserDialogPolicy(response: .accept)).text,
+    "anon")
+  t.eq(BrowserDialogOutcome.answer(.prompt, message: "Name?", policy: BrowserDialogPolicy(response: .accept)).text, "")
+  let long = BrowserDialogOutcome.answer(.alert, message: String(repeating: "m", count: 1_000), policy: nil)
+  t.expect(long.note.count < 300, "a page can't flood the reply through a dialog")
 }
 
 func browserURLPolicyTests(_ t: T) throws {
@@ -195,6 +310,33 @@ func browserURLPolicyTests(_ t: T) throws {
     t.fail("expected a refusal")
   } catch {
     t.expect(error.localizedDescription.contains("Settings → Browser"))
+  }
+
+  // Bare words aren't addresses: a clear refusal instead of a failed connection to `http://youtube/`.
+  func refusal(_ raw: String, external: Bool) -> String {
+    do {
+      _ = try BrowserURLPolicy.resolve(raw, allowExternal: external)
+      return ""
+    } catch { return error.localizedDescription }
+  }
+  t.expect(refusal("youtube", external: true).contains("youtube.com"))
+  t.expect(refusal("youtube/watch", external: true).contains("youtube.com"))
+  t.expect(refusal("some query?", external: true).contains("doesn't search"))
+  t.expect(refusal("foo bar", external: true).contains("doesn't search"))
+  t.expect(refusal("foo bar", external: false).contains("doesn't search"))
+  // Local-only mode says why first: it isn't local.
+  t.expect(refusal("youtube", external: false).contains("not a local address"))
+  // Still fine: loopback names, ports, dots, IPs, and dotless hosts given a scheme or port.
+  t.eq(resolved("localhost"), "http://localhost")
+  t.eq(resolved("localhost", external: true), "http://localhost")
+  t.eq(resolved("localhost:3000", external: true), "http://localhost:3000")
+  t.eq(resolved("[::1]:3000"), "http://[::1]:3000")
+  t.eq(resolved("192.168.1.5:8080", external: true), "http://192.168.1.5:8080")
+  t.eq(resolved("example.com", external: true), "http://example.com")
+  t.eq(resolved("http://wiki/page", external: true), "http://wiki/page")
+  t.eq(resolved("wiki:8080", external: true), "http://wiki:8080")
+  if BrowserURLPolicy.localhostSubdomainsAreLoopback {
+    t.eq(resolved("myapp.localhost"), "http://myapp.localhost")
   }
 
   // What a page may navigate its main frame to.
@@ -251,6 +393,52 @@ func browserReplyTests(_ t: T) throws {
   let long = BrowserReply(text: String(repeating: "a", count: BrowserLimits.maxReplyChars + 500)).bridgeResult
   let capped = long["text"]?.string ?? ""
   t.expect(capped.count < BrowserLimits.maxReplyChars + 100 && capped.hasSuffix("(truncated; 500 more characters)"))
+  // A cut-off outline points at scoping, since a whole-page retry would hit the same cap.
+  let cut = BrowserReply.snapshotTruncated(lines: 120, scoped: false)
+  t.expect(cut.contains("120 more lines") && cut.contains("'selector'") && cut.contains("'ref'") && cut.contains("main"), cut)
+  t.expect(BrowserReply.snapshotTruncated(lines: 3, scoped: true).contains("narrower"))
+  // Error pages say their status; successes, redirects and non-HTTP loads stay quiet.
+  t.eq(BrowserReply.httpStatusNote(404), "HTTP 404 (not found)")
+  t.eq(BrowserReply.httpStatusNote(500), "HTTP 500 (internal server error)")
+  t.expect(BrowserReply.httpStatusNote(503)?.hasPrefix("HTTP 503") == true)
+  for quiet in [nil, 200, 204, 304, 399] as [Int?] { t.eq(BrowserReply.httpStatusNote(quiet), nil) }
+
+  // What an action caused is appended after the page summary: events, then console errors.
+  t.eq(BrowserEvents.summary(events: [], errors: []), "")
+  t.eq(
+    BrowserEvents.summary(events: ["confirm(\"ok?\") was dismissed"], errors: []),
+    "\n\nDuring this action:\n  confirm(\"ok?\") was dismissed")
+  t.eq(
+    BrowserEvents.summary(events: ["Opened http://localhost:1/x in this page instead of a new window"], errors: ["boom"]),
+    "\n\nDuring this action:\n  Opened http://localhost:1/x in this page instead of a new window"
+      + "\n\n1 console error (browser_console shows all):\n  boom")
+  t.eq(
+    BrowserEvents.summary(events: [], errors: ["a", "b", "c", "d"]),
+    "\n\n4 console errors (browser_console shows all):\n  b\n  c\n  d")
+  let many = BrowserEvents.summary(events: (1...8).map { "event \($0)" }, errors: [])
+  t.expect(many.contains("(3 earlier; browser_console shows all)") && many.contains("event 8") && !many.contains("event 3\n"))
+  t.expect(BrowserEvents.summary(events: [String(repeating: "x", count: 5_000)], errors: []).count < 400)
+
+  // browser_console keeps the newest messages, in order, and clears only what it showed.
+  t.eq(BrowserReply.console([], clearing: true).reply.text, "No console messages.")
+  t.eq(BrowserReply.console([], clearing: true).shown, 0)
+  let few = BrowserReply.console([("a", false), ("b", true)], clearing: true)
+  t.eq(few.reply.text, "2 messages, 1 error (now cleared):\na\nb")
+  t.eq(few.shown, 2)
+  let logged = (1...30).map { (String(repeating: "\($0 % 10)", count: 9), $0 == 1) }
+  let kept = BrowserReply.console(logged, clearing: false, budget: 100)
+  t.eq(kept.shown, 10)
+  t.eq(kept.reply.text.split(separator: "\n").map(String.init),
+    ["30 messages, 1 error:", "(20 older messages omitted)"] + logged.suffix(10).map(\.0))
+  let cleared = BrowserReply.console(logged, clearing: true, budget: 100)
+  t.expect(cleared.reply.text.hasPrefix("30 messages, 1 error (the 10 shown are now cleared):\n(20 older messages omitted; still in the console)\n"))
+  // A single message over budget still comes back (the reply cap trims it).
+  t.eq(BrowserReply.console([("x", false), (String(repeating: "y", count: 200), false)], clearing: false, budget: 100).shown, 1)
+  // At the real budget a full console of capped entries keeps its newest end.
+  let full = (1...500).map { (String(repeating: "z", count: 3_999) + "\($0)", false) }
+  let big = BrowserReply.console(full, clearing: false)
+  t.expect(big.shown > 0 && big.shown < 500 && big.reply.text.hasSuffix("z500"))
+  t.expect(big.reply.text.count <= BrowserLimits.maxReplyChars, "fits without the tail cut")
 
   // Older hosts answer with text only; walrus-mcp still shows it.
   t.eq(BrowserReply.mcpContent(from: ["text": "legacy", "isError": false]), [["type": "text", "text": "legacy"]])
@@ -287,7 +475,7 @@ func browserRelayTests(_ t: T) throws {
   MainActor.assumeIsolated {
     let relay = BrowserRelay()
     let thread = ThreadInfo(projectID: UUID(), agent: "claude", cwd: "/tmp")
-    let request = BrowserRequest(thread: thread, command: .snapshot, allowExternal: false)
+    let request = BrowserRequest(thread: thread, command: .snapshot(target: nil), allowExternal: false)
 
     // No GUI polling: fail fast instead of hanging the agent.
     var reply: BrowserReply?
@@ -440,6 +628,12 @@ func browserBridgeTests(_ t: T) throws {
     t.eq(fake.requests.last?.command, .navigate(url: "localhost:5173"))
     t.eq(fake.requests.last?.thread.id, root.id)
     t.eq(fake.requests.last?.allowExternal, false)
+    t.eq(fake.requests.last?.dialog, nil)
+    _ = try call(rootClient, "browser_click", ["ref": "e1", "dialog": "accept", "prompt_text": "Ada"])
+    t.eq(fake.requests.last?.dialog, BrowserDialogPolicy(response: .accept, promptText: "Ada"))  // dialog arguments reach the page
+    let badDialog = try call(rootClient, "browser_click", ["ref": "e1", "dialog": "maybe"])
+    t.eq(badDialog["isError"]?.bool, true)
+    t.expect(badDialog["text"]?.string?.contains("accept") == true)
     host.config.browserAllowExternal = true
     _ = try call(rootClient, "browser_snapshot")
     t.expect(fake.requests.last?.allowExternal == true, "the policy follows Settings without reconnecting")

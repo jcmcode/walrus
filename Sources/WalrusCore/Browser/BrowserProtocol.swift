@@ -67,6 +67,9 @@ public enum BrowserLimits {
   public static let navigationTimeout: Double = 30
   /// Text replies are capped so one tool result can't flood the agent's context.
   public static let maxReplyChars = 40_000
+  /// A `browser_evaluate` result is cut to this in the page, before it crosses to the app (and,
+  /// in bundled builds, through the session host), leaving the reply room for console errors.
+  public static let maxEvaluateChars = maxReplyChars - 2_000
   public static let maxScriptChars = 100_000
 }
 
@@ -74,9 +77,12 @@ public enum BrowserLimits {
 public enum BrowserCommand: Codable, Equatable, Sendable {
   case navigate(url: String)
   case history(BrowserHistory)
-  case snapshot
+  /// `target` scopes the outline to one element's subtree, so an agent can read one part of a
+  /// big page (a site's `main`, a form) without paying for every nav link and footer.
+  case snapshot(target: BrowserTarget?)
   case screenshot(target: BrowserTarget?)
   case click(target: BrowserTarget, double: Bool)
+  case hover(target: BrowserTarget)
   /// `target == nil` types into the focused element.
   case type(target: BrowserTarget?, text: String, clear: Bool, submit: Bool)
   case pressKey(String)
@@ -118,9 +124,10 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
     switch self {
     case .navigate(let url): return "Opening \(url)"
     case .history(let h): return h == .reload ? "Reloading" : "Going \(h.rawValue)"
-    case .snapshot: return "Reading the page"
+    case .snapshot(let target): return target.map { "Reading \($0.label)" } ?? "Reading the page"
     case .screenshot: return "Taking a screenshot"
     case .click(let target, let double): return "\(double ? "Double-clicking" : "Clicking") \(target.label)"
+    case .hover(let target): return "Hovering over \(target.label)"
     case .type(let target, _, _, _): return "Typing into \(target?.label ?? "the focused element")"
     case .pressKey(let key): return "Pressing \(key)"
     case .waitFor(let w):
@@ -189,11 +196,13 @@ extension BrowserCommand {
       case (_?, _?): throw BrowserArgumentError("Pass either 'url' or 'action', not both.")
       }
     case BrowserTools.snapshot:
-      self = .snapshot
+      self = .snapshot(target: try target(required: false))
     case BrowserTools.screenshot:
       self = .screenshot(target: try target(required: false))
     case BrowserTools.click:
       self = .click(target: try target(required: true)!, double: try flag("double_click", default: false))
+    case BrowserTools.hover:
+      self = .hover(target: try target(required: true)!)
     case BrowserTools.type:
       // Typing an empty string is how an agent clears a field, so only a missing value is an error.
       guard let text = args["text"]?.string else { throw BrowserArgumentError("Pass the 'text' to type.") }
@@ -268,7 +277,13 @@ public enum BrowserURLPolicy {
     guard !trimmed.isEmpty else { throw BrowserArgumentError("The URL is empty.") }
     if trimmed.lowercased() == "about:blank" { return URL(string: "about:blank")! }
     var text = trimmed
-    if !hasScheme(text) { text = "http://" + text }
+    let typedScheme = hasScheme(text)
+    if !typedScheme { text = "http://" + text }
+    // Spaces mean a search, not an address; newer Foundation would percent-encode them into
+    // a host that then fails as a connection error, which explains nothing.
+    if !typedScheme, trimmed.contains(where: \.isWhitespace) {
+      throw BrowserArgumentError("'\(trimmed)' isn't an address. The Walrus browser doesn't search the web; type a URL such as localhost:3000.")
+    }
     guard let url = URL(string: text), let scheme = url.scheme?.lowercased() else {
       throw BrowserArgumentError("'\(raw)' is not a valid URL.")
     }
@@ -279,7 +294,23 @@ public enum BrowserURLPolicy {
     guard allowExternal || isLocal(host: host) else {
       throw BrowserArgumentError("\(host) is not a local address. \(blockedHint)")
     }
+    if !typedScheme, isBareWord(host: host, port: url.port) {
+      throw BrowserArgumentError(
+        "'\(host)' isn't a full address. Type the whole name, e.g. \(host).com, or http://\(host) for a host on your network.")
+    }
     return url
+  }
+
+  /// A dotless name with no port, typed without a scheme (`youtube`), is almost always a site
+  /// name or a search, not a host: opening `http://youtube/` only ends in "could not connect".
+  /// We refuse it with a hint rather than guess a TLD (surprising) or send it to a search engine
+  /// (it would leak what the user or agent typed). Dotless intranet hosts still open when given
+  /// a scheme (`http://wiki`) or a port (`wiki:8080`), and loopback names never reach this.
+  /// Only reachable with other sites allowed: in local-only mode the local check refuses first.
+  static func isBareWord(host raw: String, port: Int?) -> Bool {
+    guard port == nil else { return false }
+    let host = raw.hasSuffix(".") ? String(raw.dropLast()) : raw
+    return !host.isEmpty && !host.contains(".") && !host.contains(":") && !isLocal(host: host)
   }
 
   /// Whether the page may navigate a frame (the main one by default) to `url`.
@@ -370,6 +401,52 @@ public struct BrowserReply: Codable, Equatable, Sendable {
     return [["type": "text", "text": .string(result["text"]?.string ?? result.pretty)]]
   }
 
+  /// Appended by the page when a snapshot outline hits its size cap. It points at scoping
+  /// because that is the cheap way forward: re-reading the whole page would hit the same cap.
+  public static func snapshotTruncated(lines: Int, scoped: Bool) -> String {
+    let hint = scoped
+      ? "Pass a narrower 'selector' or 'ref' to browser_snapshot to outline a smaller part"
+      : "Pass a 'selector' (e.g. \"main\") or a 'ref' to browser_snapshot to outline just that part of the page"
+    return "… (snapshot truncated: \(lines) more lines. \(hint), or use browser_evaluate to look further.)"
+  }
+
+  /// A server's error page renders like any other ("Error response"), so without the status
+  /// an agent can't tell a 404 from a page that merely says so. Success codes stay quiet.
+  public static func httpStatusNote(_ status: Int?) -> String? {
+    guard let status, status >= 400 else { return nil }
+    return "HTTP \(status) (\(HTTPURLResponse.localizedString(forStatusCode: status)))"
+  }
+
+  /// `browser_console`'s reply for `lines` (oldest first, already formatted). The newest
+  /// lines are what the agent is usually after, so they are kept and older ones left out when
+  /// all of them don't fit; the plain reply cap would cut the end instead. `shown` is how many
+  /// of the newest lines the reply holds: clearing removes only those, so nothing is deleted
+  /// unseen.
+  public static func console(_ lines: [(text: String, isError: Bool)], clearing: Bool,
+    budget: Int = BrowserLimits.maxReplyChars - 500) -> (reply: BrowserReply, shown: Int)
+  {
+    guard !lines.isEmpty else { return (BrowserReply(text: "No console messages."), 0) }
+    var used = 0
+    var shown = 0
+    for line in lines.reversed() {
+      // The newest line always goes in (each is capped well below the budget anyway).
+      guard shown == 0 || used + line.text.count + 1 <= budget else { break }
+      used += line.text.count + 1
+      shown += 1
+    }
+    let omitted = lines.count - shown
+    let errors = lines.filter(\.isError).count
+    func plural(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
+    var header = "\(plural(lines.count, "message")), \(plural(errors, "error"))"
+    if clearing { header += omitted > 0 ? " (the \(shown) shown are now cleared)" : " (now cleared)" }
+    var out = [header + ":"]
+    if omitted > 0 {
+      out.append("(\(plural(omitted, "older message")) omitted\(clearing ? "; still in the console" : ""))")
+    }
+    out += lines.suffix(shown).map(\.text)
+    return (BrowserReply(text: out.joined(separator: "\n")), shown)
+  }
+
   static func capped(_ text: String) -> String {
     guard text.count > BrowserLimits.maxReplyChars else { return text }
     return String(text.prefix(BrowserLimits.maxReplyChars))
@@ -386,12 +463,19 @@ public struct BrowserRequest: Codable, Equatable, Sendable {
   /// After this the agent has been told the call timed out, so a page that only reaches it
   /// now (queued behind a long wait) must drop it rather than click or type unasked.
   public var deadline: Date?
+  /// How dialogs raised during this call are answered; nil is the default (dismiss). Kept out
+  /// of `command` so hosts and GUIs of different versions still decode each other's requests.
+  public var dialog: BrowserDialogPolicy?
 
-  public init(thread: ThreadInfo, command: BrowserCommand, allowExternal: Bool, deadline: Date? = nil) {
+  public init(
+    thread: ThreadInfo, command: BrowserCommand, allowExternal: Bool, deadline: Date? = nil,
+    dialog: BrowserDialogPolicy? = nil
+  ) {
     self.thread = thread
     self.command = command
     self.allowExternal = allowExternal
     self.deadline = deadline
+    self.dialog = dialog
   }
 }
 
@@ -440,6 +524,7 @@ public enum BrowserTools {
   public static let snapshot = "browser_snapshot"
   public static let screenshot = "browser_screenshot"
   public static let click = "browser_click"
+  public static let hover = "browser_hover"
   public static let type = "browser_type"
   public static let pressKey = "browser_press_key"
   public static let waitFor = "browser_wait_for"
@@ -447,7 +532,7 @@ public enum BrowserTools {
   public static let console = "browser_console"
   public static let close = "browser_close"
 
-  public static let names = [navigate, snapshot, screenshot, click, type, pressKey, waitFor, evaluate, console, close]
+  public static let names = [navigate, snapshot, screenshot, click, hover, type, pressKey, waitFor, evaluate, console, close]
 
   public static func isBrowserTool(_ name: String) -> Bool { names.contains(name) }
 
@@ -455,7 +540,9 @@ public enum BrowserTools {
   /// Reading the console with `clear` is not read-only, and an element screenshot scrolls.
   public static func isRetrySafe(_ name: String, arguments: JSON) -> Bool {
     switch name {
-    case snapshot: return true
+    // A ref names an element of the snapshot it came from, and the first attempt may already
+    // have replaced the refs, so only a ref-free snapshot can safely be sent twice.
+    case snapshot: return arguments["ref"] == nil || arguments["ref"] == .null
     case screenshot:
       return [arguments["ref"], arguments["selector"]].allSatisfy { $0 == nil || $0 == .null }
     case console: return arguments["clear"]?.bool != true
@@ -478,6 +565,19 @@ public enum BrowserTools {
     ],
   ]
 
+  /// Dialogs are answered at once (nobody can click them), so the agent chooses up front.
+  /// See `BrowserDialogPolicy` for why dismissing is the default.
+  private static let dialogProperties: [String: JSON] = [
+    "dialog": [
+      "type": "string", "enum": ["accept", "dismiss"],
+      "description": "How to answer confirm()/prompt() dialogs this call raises (default dismiss; an alert is just closed). The reply lists any dialog and how it was answered; repeat with 'accept' if the flow needs it.",
+    ],
+    "prompt_text": [
+      "type": "string",
+      "description": "Text to answer a prompt() dialog with (implies dialog 'accept'). Without it an accepted prompt gets its default value.",
+    ],
+  ]
+
   private static func tool(_ name: String, _ description: String, properties: [String: JSON] = [:], required: [String] = [])
     -> JSON
   {
@@ -497,20 +597,34 @@ public enum BrowserTools {
             "type": "string", "enum": ["back", "forward", "reload"],
             "description": "History action instead of a URL.",
           ],
-        ]),
+        ].merging(dialogProperties) { a, _ in a }),
       tool(
         snapshot,
-        "Read the current page as an accessibility-style outline: roles, names, values and states, with a ref (e.g. [ref=e12]) on each element you can act on. Prefer this over screenshots to find elements and check text. Take a new snapshot after the page changes; old refs stop working."),
+        "Read the current page as an accessibility-style outline: roles, names, values and states, with a ref (e.g. [ref=e12]) on each element you can act on. Prefer this over screenshots to find elements and check text. Take a new snapshot after the page changes; old refs stop working. On big pages, pass a 'selector' (e.g. 'main', '#content', 'form') or a 'ref' to outline only that element and its contents. A scoped snapshot still replaces all refs, so refs outside the scope stop working too.",
+        properties: [
+          "ref": [
+            "type": "string",
+            "description": "Outline only this element (a ref from the latest snapshot) and its contents.",
+          ],
+          "selector": [
+            "type": "string",
+            "description": "Outline only the first element matching this CSS selector, as an alternative to 'ref'.",
+          ],
+        ]),
       tool(
         screenshot,
         "Capture a PNG of the visible part of the page, or of one element (pass its ref or selector). Use it to check layout and visual details a snapshot can't show. The image is also saved to a temporary file whose path is returned.",
         properties: targetProperties),
       tool(
         click,
-        "Click an element: scrolls it into view and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate).",
+        "Click an element: scrolls it into view, moves the pointer onto it (as browser_hover does) and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate), plus any dialog, popup or download it caused. confirm()/prompt() dialogs are dismissed unless you pass dialog: 'accept'.",
         properties: targetProperties.merging([
           "double_click": ["type": "boolean", "description": "Double-click instead (default false)."]
-        ]) { a, _ in a }),
+        ]) { a, _ in a }.merging(dialogProperties) { a, _ in a }),
+      tool(
+        hover,
+        "Move the pointer over an element without clicking, to reveal hover-only UI such as menus, tooltips and row actions: scrolls it into view and moves a pointer to its center, firing pointer and mouse over/enter/move events (and out/leave on what it leaves) and applying CSS :hover styles. The hover lasts until another hover or click moves the pointer, or the user's own mouse crosses the page; the user's real cursor isn't moved. Fails if another element covers it. Take a browser_snapshot afterwards to see what appeared.",
+        properties: targetProperties),
       tool(
         type,
         "Type text into an input, textarea, contenteditable element or select (picks the option whose label or value matches). Without ref/selector, types into the focused element. Replaces the current value unless clear=false.",
@@ -518,12 +632,13 @@ public enum BrowserTools {
           "text": ["type": "string", "description": "Text to enter. An empty string clears the field."],
           "clear": ["type": "boolean", "description": "Replace the existing value (default true); false appends."],
           "submit": ["type": "boolean", "description": "Press Enter afterwards, e.g. to submit a form (default false)."],
-        ]) { a, _ in a },
+        ]) { a, _ in a }.merging(dialogProperties) { a, _ in a },
         required: ["text"]),
       tool(
         pressKey,
         "Press a key on the focused element: Enter, Escape, Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character, optionally with modifiers like 'Shift+Tab' or 'Meta+a'.",
-        properties: ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]],
+        properties: ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]]
+          .merging(dialogProperties) { a, _ in a },
         required: ["key"]),
       tool(
         waitFor,
@@ -538,7 +653,8 @@ public enum BrowserTools {
       tool(
         evaluate,
         "Run JavaScript in the page and return the result as JSON text. Pass an expression ('document.title', which may 'await'), a function ('() => [...document.links].length'), or statements that 'return' their result. Runs with the page's own globals, also on pages whose CSP forbids eval.",
-        properties: ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]],
+        properties: ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]]
+          .merging(dialogProperties) { a, _ in a },
         required: ["script"]),
       tool(
         console,

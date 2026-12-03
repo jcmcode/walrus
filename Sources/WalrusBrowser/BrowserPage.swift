@@ -9,6 +9,9 @@ public struct BrowserConsoleEntry: Identifiable, Equatable, Sendable {
   /// `log`, `info`, `warn`, `error`, `debug`, or Walrus's own `navigation` and `dialog`.
   public let level: String
   public let text: String
+  /// Something the page did that the agent didn't ask for and can't otherwise see (a dialog,
+  /// a popup loaded here, an ignored download): the action's reply lists it.
+  public var notable = false
 }
 
 /// What the agent did last, for the pane's activity line.
@@ -41,7 +44,10 @@ public final class BrowserPage {
   public private(set) var canGoBack = false
   public private(set) var canGoForward = false
   /// The user is driving: agent actions are refused until they hand it back.
-  public var userInControl = false
+  public var userInControl = false {
+    // While an action runs, `run` does this once it ends instead (the pane holds input till then).
+    didSet { if userInControl && !oldValue && !busy { endAgentScripts() } }
+  }
   public private(set) var activity: BrowserActivity?
   public private(set) var actionHighlight: BrowserActionHighlight?
   @ObservationIgnored private var highlightExpiry: Task<Void, Never>?
@@ -67,9 +73,24 @@ public final class BrowserPage {
   @ObservationIgnored private var nextConsoleID = 0
   @ObservationIgnored private var loadError: String?
   @ObservationIgnored private var blockedURL: URL?
+  /// The main frame's HTTP status: seen at the response, kept once that document commits, so a
+  /// response that never commits (a download) or a cached history load leaves no stale code.
+  @ObservationIgnored package var responseStatus: Int?
+  @ObservationIgnored private var httpStatus: Int?
   @ObservationIgnored private var screenshotCount = 0
   /// The console position when the current document committed: older errors belong to earlier pages.
   @ObservationIgnored private var documentMark = 0
+  /// Main-frame documents committed so far, so an action can tell that it navigated.
+  @ObservationIgnored private var commitCount = 0
+  /// How the running call answers dialogs; nil (also between calls) dismisses them.
+  @ObservationIgnored private(set) var dialogPolicy: BrowserDialogPolicy?
+  /// Closes (dismisses) a dialog sheet the user hasn't answered yet.
+  @ObservationIgnored var userDialog: (() -> Void)?
+  /// A `browser_evaluate` ran in the current document: it may have left timers or listeners
+  /// acting on the page, which taking over must stop.
+  @ObservationIgnored private var evaluatedSinceCommit = false
+  /// A notice that must outlive the reload that follows it (a commit clears `notice`).
+  @ObservationIgnored private var noticeAfterCommit: String?
   @ObservationIgnored private(set) var closed = false
 
   /// The viewport a page gets before a pane gives it one.
@@ -145,6 +166,7 @@ public final class BrowserPage {
     let web = Self.makeWebView(dataStore: old.configuration.websiteDataStore, frame: old.frame)
     observations.removeAll()
     Self.retire(old)
+    evaluatedSinceCommit = false
     webView = web
     install(web)
     if let host {  // stay on screen without waiting for the pane to re-render
@@ -160,6 +182,7 @@ public final class BrowserPage {
   /// Stop everything; the page can't be used afterwards.
   func teardown() {
     closed = true
+    userDialog?()
     highlightExpiry?.cancel()
     actionHighlight = nil
     for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The browser was closed.")) }
@@ -181,8 +204,8 @@ public final class BrowserPage {
     let current = webView.url
     replaceWebView(restoring: current)
     if let current, current.scheme != "about", !BrowserURLPolicy.permits(current, allowExternal: false) {
-      notice = "Left \(current.host ?? current.absoluteString): other sites are no longer allowed."
-      log("navigation", "Left \(current.absoluteString) because other sites are no longer allowed")
+      notice = "Left \(current.host ?? Self.shown(current)): other sites are no longer allowed."
+      log("navigation", "Left \(Self.shown(current)) because other sites are no longer allowed")
     }
   }
 
@@ -212,7 +235,7 @@ public final class BrowserPage {
   /// The current call's deadline: waits after an action stop in time to answer before it.
   @ObservationIgnored private var currentDeadline: Date?
 
-  func run(_ command: BrowserCommand, deadline: Date? = nil) async -> BrowserReply {
+  func run(_ command: BrowserCommand, deadline: Date? = nil, dialog: BrowserDialogPolicy? = nil) async -> BrowserReply {
     let previous = queueTail
     let task = Task { @MainActor [weak self] () -> BrowserReply in
       _ = await previous?.value
@@ -221,9 +244,19 @@ public final class BrowserPage {
         return .error("This call waited too long behind earlier browser calls and was dropped without running.")
       }
       self.currentDeadline = deadline
-      defer { self.currentDeadline = nil }
+      self.dialogPolicy = dialog
+      defer {
+        self.currentDeadline = nil
+        self.dialogPolicy = nil
+      }
       if self.userInControl && !command.isObserving {
         return .error(BrowserManager.takenOverMessage)
+      }
+      // A dialog shown to the user blocks the page's scripts, so every call would hang behind
+      // it. Once the user has handed the page back, the agent's next call dismisses it.
+      if !self.userInControl, let dismiss = self.userDialog {
+        self.userDialog = nil
+        dismiss()
       }
       self.activity = BrowserActivity(text: command.activity)
       self.busy = true
@@ -240,6 +273,8 @@ public final class BrowserPage {
       }
       // Closed mid-call (the user closed the pane, or the thread was archived): don't report success.
       if self.closed { return .error("The browser was closed.") }
+      // The user took over while this call ran: now that it's done, nothing it started may go on.
+      if self.userInControl { self.endAgentScripts() }
       if reply.isError { self.activity = BrowserActivity(text: command.activity, failed: true) }
       return reply
     }
@@ -253,10 +288,10 @@ public final class BrowserPage {
     switch command {
     case .navigate(let raw):
       let url = try BrowserURLPolicy.resolve(raw, allowExternal: allowExternal)
-      let reply = await navigate { $0.load(URLRequest(url: url)) } failing: { "Couldn't open \(url.absoluteString): \($0)" }
+      let reply = await navigate { $0.load(URLRequest(url: url)) } failing: { "Couldn't open \(Self.shown(url)): \($0)" }
       // WebKit refuses some ports (6000, 6665-6669, …) without reporting a failed navigation.
       if !reply.isError, url.scheme != "about", webView.url == nil || webView.url?.scheme == "about" {
-        return .error("WebKit didn't load \(url.absoluteString). Some ports (like 6000 or 6667) are blocked by WebKit; serve the app on another port.")
+        return .error("WebKit didn't load \(Self.shown(url)). Some ports (like 6000 or 6667) are blocked by WebKit; serve the app on another port.")
       }
       return reply
 
@@ -273,13 +308,20 @@ public final class BrowserPage {
         return await navigate { $0.reload() } failing: { "Reloading failed: \($0)" }
       }
 
-    case .snapshot:
+    case .snapshot(let target):
       let result = try await helper(
-        "return window.__walrus.snapshot(maxChars, start);",
-        ["maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef]) as? [String: Any]
+        "return window.__walrus.snapshot(maxChars, start, target);",
+        [
+          "maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef,
+          "target": target.map(Self.argument) ?? NSNull(),
+        ]) as? [String: Any]
       if let next = (result?["next"] as? NSNumber)?.intValue { nextRef = max(nextRef, next) }
-      let outline = result?["text"] as? String ?? ""
-      return BrowserReply(text: summary() + "\n" + outline + consoleHint(since: documentMark))
+      var outline = result?["text"] as? String ?? ""
+      if let cut = (result?["truncated"] as? NSNumber)?.intValue, cut > 0 {
+        outline += "\n" + BrowserReply.snapshotTruncated(lines: cut, scoped: target != nil)
+      }
+      let scope = target.map { "\nScope: \($0.label) (refs outside it no longer work)" } ?? ""
+      return BrowserReply(text: summary() + scope + "\n" + outline + consoleHint(since: documentMark, events: false))
 
     case .screenshot(let target):
       var rect: CGRect?
@@ -288,11 +330,24 @@ public final class BrowserPage {
         // This scrolls the element into view, which is why an element screenshot isn't an
         // observing call: it never runs while the user drives.
         let r = try await helper(
-          "return window.__walrus.rect(target, true);", ["target": Self.argument(target)], mutating: true) as? [String: Any]
+          "const r = window.__walrus.rect(target, true); r.scrollX = window.scrollX; r.scrollY = window.scrollY; return r;",
+          ["target": Self.argument(target)], mutating: true) as? [String: Any]
         guard let bounds = Self.viewportRect(r) else { return .error("\(target.label) has no visible area to capture.") }
         let visible = bounds.intersection(CGRect(origin: .zero, size: webView.bounds.size))
         guard !visible.isNull, visible.width >= 1, visible.height >= 1 else {
           return .error("\(target.label) is outside the viewport.")
+        }
+        // takeSnapshot leaves everything outside the visible area blank, so an element bigger than
+        // the viewport (a long infobox, a tall form) would come back cut off at the viewport edge.
+        // createPDF renders the document itself, without scrolling or resizing the page.
+        if visible.size != bounds.size {
+          let scroll = CGPoint(x: Self.number(r?["scrollX"]) ?? 0, y: Self.number(r?["scrollY"]) ?? 0)
+          let png = try await captureDocument(bounds.offsetBy(dx: scroll.x, dy: scroll.y))
+          let file = try saveScreenshot(png.data)
+          return BrowserReply(
+            text: "Screenshot of \(target.label) on \(summary(oneLine: true)). Saved to \(file.path)."
+              + (png.note.map { " " + $0 } ?? ""),
+            image: png.data)
         }
         rect = webView.isFlipped ? visible : CGRect(
           x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
@@ -304,11 +359,23 @@ public final class BrowserPage {
 
     case .click(let target, let double):
       let mark = consoleMark
-      let described = try await action(
-        "return window.__walrus.click(target, double);", ["target": Self.argument(target), "double": double])
+      try await movePointer(to: target, for: "click")
+      let described = try await action("return window.__walrus.click(double);", ["double": double])
       await settle()
       return BrowserReply(
         text: "\(double ? "Double-clicked" : "Clicked") \(described ?? target.label).\n" + summary()
+          + navigationNote() + consoleHint(since: mark))
+
+    case .hover(let target):
+      let mark = consoleMark
+      try await movePointer(to: target, for: "hover")
+      let result = try await highlightedAction("return window.__walrus.hover();", [:])
+      await settle()
+      // Without the native move, page handlers still ran but CSS :hover rules didn't apply.
+      let note = result?["native"] as? Bool == false
+        ? " (Hover events were simulated, so CSS :hover styles may not show.)" : ""
+      return BrowserReply(
+        text: "Hovered over \(result?["description"] as? String ?? target.label).\(note)\n" + summary()
           + navigationNote() + consoleHint(since: mark))
 
     case .type(let target, let text, let clear, let submit):
@@ -318,7 +385,13 @@ public final class BrowserPage {
         ["target": target.map(Self.argument) ?? NSNull(), "text": text, "clear": clear])
       var reply = "Typed into \(described ?? "the field")."
       if submit {
-        _ = try await action("return window.__walrus.press(key);", ["key": "Enter"])
+        // Enter goes to the field just typed into or not at all (see `W.press`); the error
+        // still says the text went in, so the agent doesn't type it twice.
+        do {
+          _ = try await action("return window.__walrus.press(key, true);", ["key": "Enter"])
+        } catch {
+          throw BrowserArgumentError(reply + " Enter was not pressed: " + Self.message(for: error))
+        }
         reply += " Pressed Enter."
       }
       await settle()
@@ -326,10 +399,14 @@ public final class BrowserPage {
 
     case .pressKey(let key):
       let mark = consoleMark
+      let commits = commitCount
       let focused = try await action("return window.__walrus.press(key);", ["key": key])
       await settle()
+      // The focus was read before the key's effects settled: after a navigation it describes
+      // the old document, so it's left out and the new page's summary speaks for itself.
+      let focus = commitCount == commits ? " Focus: \(focused ?? "the page")." : " The page navigated."
       return BrowserReply(
-        text: "Pressed \(key). Focus: \(focused ?? "the page").\n" + summary() + navigationNote()
+        text: "Pressed \(key).\(focus)\n" + summary() + navigationNote()
           + consoleHint(since: mark))
 
     case .waitFor(let wait):
@@ -337,18 +414,15 @@ public final class BrowserPage {
 
     case .evaluate(let script):
       let mark = consoleMark
+      evaluatedSinceCommit = true
       let result = try await evaluate(script)
       return BrowserReply(text: result + consoleHint(since: mark))
 
     case .console(let clear):
-      let entries = console
-      if clear { console.removeAll() }
-      guard !entries.isEmpty else { return BrowserReply(text: "No console messages.") }
-      let errors = entries.filter { $0.level == "error" }.count
-      let lines = entries.map(Self.format)
-      return BrowserReply(
-        text: "\(entries.count) message\(entries.count == 1 ? "" : "s"), \(errors) error\(errors == 1 ? "" : "s")"
-          + (clear ? " (now cleared)" : "") + ":\n" + lines.joined(separator: "\n"))
+      let (reply, shown) = BrowserReply.console(
+        console.map { (Self.format($0), $0.level == "error") }, clearing: clear)
+      if clear { console.removeLast(shown) }
+      return reply
 
     case .close:
       return BrowserReply(text: "Closed.")
@@ -363,7 +437,7 @@ public final class BrowserPage {
     start(webView)
     let finished = await waitForLoad(timeout: loadBudget)
     if let blockedURL {
-      return .error("Blocked navigation to \(blockedURL.absoluteString). \(BrowserURLPolicy.blockedHint)")
+      return .error("Blocked navigation to \(Self.shown(blockedURL)). \(BrowserURLPolicy.blockedHint)")
     }
     if let loadError { return .error(describe(loadError) + Self.serverHint(loadError)) }
     let note = finished ? "" : "\n(The page is still loading.)"
@@ -400,7 +474,7 @@ public final class BrowserPage {
   }
 
   private func navigationNote() -> String {
-    if let blockedURL { return "\nBlocked navigation to \(blockedURL.absoluteString). \(BrowserURLPolicy.blockedHint)" }
+    if let blockedURL { return "\nBlocked navigation to \(Self.shown(blockedURL)). \(BrowserURLPolicy.blockedHint)" }
     if let loadError { return "\nA navigation failed: \(loadError)" }
     return ""
   }
@@ -458,8 +532,8 @@ public final class BrowserPage {
 
   package func navigationBlocked(_ url: URL) {
     blockedURL = url
-    notice = "Blocked \(url.host ?? url.absoluteString): only local addresses are allowed. Settings → Browser can allow other sites."
-    log("navigation", "Blocked navigation to \(url.absoluteString) (not a local address)")
+    notice = "Blocked \(url.host ?? Self.shown(url)): only local addresses are allowed. Settings → Browser can allow other sites."
+    log("navigation", "Blocked navigation to \(Self.shown(url)) (not a local address)")
   }
 
   func loadFailed(_ error: Error) {
@@ -467,28 +541,74 @@ public final class BrowserPage {
     // A newer navigation replacing this one, or a policy cancel, isn't a failure.
     if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
     if ns.domain == "WebKitErrorDomain" && ns.code == 102 { return }
-    loadError = ns.localizedDescription
-    notice = ns.localizedDescription
-    log("error", "Navigation failed: \(ns.localizedDescription)")
+    loadError = Self.clipped(ns.localizedDescription)
+    notice = Self.clipped(ns.localizedDescription)
+    log("error", "Navigation failed: \(Self.clipped(ns.localizedDescription))")
   }
 
   func committed(_ url: URL?) {
     actionHighlight = nil
-    notice = nil
+    notice = noticeAfterCommit
+    noticeAfterCommit = nil
     documentMark = consoleMark
-    if let url { log("navigation", "Navigated to \(url.absoluteString)") }
+    commitCount += 1
+    httpStatus = responseStatus
+    responseStatus = nil
+    evaluatedSinceCommit = false
+    if let url { log("navigation", "Navigated to \(Self.shown(url))") }
   }
 
+  /// Agent page code (an evaluate's `setInterval` clicking things) would keep acting under the
+  /// user, and refusing the agent's calls doesn't stop it. Only a script the agent ran can do
+  /// that, so a page it only clicked and read is left as it is.
+  private func endAgentScripts() {
+    guard evaluatedSinceCommit, !closed else { return }
+    let current = webView.url
+    replaceWebView(restoring: current)
+    notice = "Reloaded when you took over, to stop scripts the agent ran (cookies and storage kept)."
+    if current != nil { noticeAfterCommit = notice }
+    log("navigation", "Reloaded the page on take-over to stop scripts the agent ran")
+  }
+
+  /// Recent crashes of the page at `crashedURL`, for `contentProcessCrashed`.
+  @ObservationIgnored private var crashes: [Date] = []
+  @ObservationIgnored private var crashedURL: URL?
+
+  /// A page that crashes WebKit on load would crash again on every reload, forever, so after
+  /// a few in quick succession it is left crashed until someone opens or reloads it.
   func contentProcessCrashed() {
+    let now = Date()
+    if webView.url != crashedURL { crashes = [] }
+    crashedURL = webView.url
+    crashes = crashes.filter { now.timeIntervalSince($0) < 60 } + [now]
+    guard crashes.count <= 2 else {
+      notice = "The page crashed \(crashes.count) times in a minute, so it wasn't reloaded again."
+      log("error", "The web content process terminated again; not reloading (\(crashes.count) crashes in a minute)")
+      return
+    }
     notice = "The page crashed and was reloaded."
+    noticeAfterCommit = notice
     log("error", "The web content process terminated; reloading")
     webView.reload()
   }
 
-  package func log(_ level: String, _ text: String) {
+  /// Capped like the page's own messages: Walrus's entries quote URLs and errors the page
+  /// controls, and a loop of huge `data:` navigations must not hold 500 copies of megabytes.
+  package func log(_ level: String, _ text: String, notable: Bool = false) {
     nextConsoleID += 1
-    console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: text))
+    let capped = text.count > Self.maxConsoleText ? String(text.prefix(Self.maxConsoleText - 1)) + "…" : text
+    console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: capped, notable: notable))
     if console.count > Self.maxConsoleEntries { console.removeFirst(console.count - Self.maxConsoleEntries) }
+  }
+
+  static let maxConsoleText = 4_000
+
+  /// A URL as Walrus quotes it in notices, replies and log lines: page-chosen URLs can be
+  /// megabytes long (`data:`), and the start says enough to recognize one.
+  static func shown(_ url: URL) -> String { clipped(url.absoluteString) }
+
+  static func clipped(_ text: String, to limit: Int = 300) -> String {
+    text.count > limit ? String(text.prefix(limit - 1)) + "…" : text
   }
 
   /// Design snapshots show a page mid-action without an agent.
@@ -502,17 +622,19 @@ public final class BrowserPage {
   private var consoleMark: Int { nextConsoleID }
 
   private func summary(oneLine: Bool = false) -> String {
-    let t = title.isEmpty ? "(untitled)" : title
-    let u = webView.url?.absoluteString ?? "about:blank"
-    return oneLine ? "“\(t)” (\(u))" : "Page: \(t)\nURL: \(u)" + (isLoading ? " (still loading)" : "")
+    let t = title.isEmpty ? "(untitled)" : Self.clipped(title)
+    let u = webView.url.map(Self.shown) ?? "about:blank"
+    let status = BrowserReply.httpStatusNote(httpStatus).map { " [\($0)]" } ?? ""
+    return oneLine ? "“\(t)” (\(u))\(status)" : "Page: \(t)\nURL: \(u)\(status)" + (isLoading ? " (still loading)" : "")
   }
 
-  /// Point the agent at console errors logged after `mark`: by its action, or by the current page.
-  private func consoleHint(since mark: Int) -> String {
-    let errors = console.filter { $0.level == "error" && $0.id > mark }
-    guard !errors.isEmpty else { return "" }
-    let latest = errors.suffix(3).map { "  " + String($0.text.prefix(300)) }.joined(separator: "\n")
-    return "\n\n\(errors.count) console error\(errors.count == 1 ? "" : "s") (browser_console shows all):\n" + latest
+  /// Point the agent at what happened after `mark` (by its action, or by the current page):
+  /// notable events such as dialogs, then console errors.
+  private func consoleHint(since mark: Int, events: Bool = true) -> String {
+    let recent = console.filter { $0.id > mark }
+    return BrowserEvents.summary(
+      events: events ? recent.filter(\.notable).map(\.text) : [],
+      errors: recent.filter { $0.level == "error" }.map(\.text))
   }
 
   /// Run a helper from the isolated library. Its body sees `args` as local variables. A helper
@@ -557,10 +679,13 @@ public final class BrowserPage {
         result = try await runInPage(BrowserScripts.evaluate(script, asStatements: true), limit: limit)
       }
     }
+    // The page caps these itself, but its own code can replace the builtins that does it with.
+    let cap = BrowserLimits.maxEvaluateChars
     if let failure = (result as? [String: Any])?["__walrusError"] as? String {
-      throw BrowserArgumentError(failure)
+      throw BrowserArgumentError(Self.clipped(failure, to: cap))
     }
-    return result as? String ?? "undefined"
+    let text = result as? String ?? "undefined"
+    return text.count > cap ? String(text.prefix(cap)) + "\n… (truncated; the result is \(text.count) characters)" : text
   }
 
   /// A page script that outlived its time could still act later (after the agent got an
@@ -625,6 +750,32 @@ public final class BrowserPage {
     return png
   }
 
+  /// Past this many CSS pixels on a side, an element screenshot is cut (and the reply says so):
+  /// a whole long page as one image costs the agent a lot of tokens and still gets downscaled.
+  static let maxElementSide: CGFloat = 4_000
+
+  /// Captures `rect` (document coordinates, CSS pixels) through a PDF of the page, which
+  /// includes content outside the viewport, unlike `takeSnapshot`.
+  private func captureDocument(_ element: CGRect) async throws -> (data: Data, note: String?) {
+    let origin = CGPoint(x: max(0, element.minX), y: max(0, element.minY))
+    let full = CGSize(width: element.maxX - origin.x, height: element.maxY - origin.y)
+    let size = CGSize(width: min(full.width, Self.maxElementSide), height: min(full.height, Self.maxElementSide))
+    let config = WKPDFConfiguration()
+    config.rect = CGRect(origin: origin, size: size)
+    let pdf: Data = try await finishOnce(timeout: max(1, budget(20)), timeoutMessage: "The screenshot didn't finish in time.") { done in
+      webView.createPDF(configuration: config) { done($0) }
+    }
+    guard let image = NSImage(data: pdf), let png = Self.png(image, maxWidth: 1600) else {
+      throw BrowserArgumentError("The screenshot couldn't be encoded.")
+    }
+    var note: String?
+    if size != full {
+      note = "The element is \(Int(full.width))×\(Int(full.height))px; this shows the top-left \(Int(size.width))×\(Int(size.height))px."
+        + " Screenshot a smaller element, or read the rest with browser_snapshot or browser_evaluate."
+    }
+    return (png, note)
+  }
+
   /// Per page, not per thread: a reopened browser must not overwrite paths an agent was given.
   private var screenshotDir: URL {
     FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -679,6 +830,11 @@ public final class BrowserPage {
 
   /// Keep feedback outside WebKit so it never enters the agent's snapshots or screenshots.
   private func action(_ script: String, _ args: [String: Any]) async throws -> String? {
+    try await highlightedAction(script, args)?["description"] as? String
+  }
+
+  /// `action`, returning the helper's whole result.
+  private func highlightedAction(_ script: String, _ args: [String: Any]) async throws -> [String: Any]? {
     let result = try await helper(script, args, mutating: true) as? [String: Any]
     highlightExpiry?.cancel()
     if let point = result?["point"] as? [String: Any], let x = Self.number(point["x"]), let y = Self.number(point["y"]) {
@@ -693,7 +849,44 @@ public final class BrowserPage {
         self?.actionHighlight = nil
       }
     }
-    return result?["description"] as? String
+    return result
+  }
+
+  /// Aim at the target in the page (scroll it into view, check nothing covers it), then move a
+  /// native pointer to its center, so the page gets trusted pointer events and CSS `:hover`
+  /// applies, as with a real mouse. The page synthesizes the events itself if the native move
+  /// didn't arrive, and asks for one more move if leaving the last element shifted the layout.
+  private func movePointer(to target: BrowserTarget, for action: String) async throws {
+    var point = try await helper(
+      "return window.__walrus.aim(target, action);", ["target": Self.argument(target), "action": action],
+      mutating: true) as? [String: Any]
+    for attempt in 0..<2 {
+      guard let x = Self.number(point?["x"]), let y = Self.number(point?["y"]) else {
+        throw BrowserArgumentError("Couldn't find where \(target.label) is on the page.")
+      }
+      sendPointerMove(to: CGPoint(x: x, y: y))
+      let landed = try await helper(
+        "return await window.__walrus.arrive(final);", ["final": attempt > 0], mutating: true) as? [String: Any]
+      guard let again = landed?["again"] as? [String: Any] else { return }
+      point = again
+    }
+  }
+
+  /// A mouse event straight to the web view, never posted to the window server: the user's own
+  /// cursor stays put. It is a left-drag rather than a plain move because WebKit gives plain
+  /// moves only a scrollbar hit test unless its window is active, which an agent's pane often
+  /// isn't and a headless page never is; a drag gets the full hover update. With no mousedown
+  /// before it, the page sees an ordinary move: WebKit reports the real buttons, none pressed.
+  private func sendPointerMove(to css: CGPoint) {
+    let scale = webView.pageZoom * webView.magnification
+    let inView = CGPoint(
+      x: css.x * scale, y: webView.isFlipped ? css.y * scale : webView.bounds.height - css.y * scale)
+    guard let event = NSEvent.mouseEvent(
+      with: .leftMouseDragged, location: webView.convert(inView, to: nil), modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: webView.window?.windowNumber ?? 0,
+      context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+    else { return }
+    webView.mouseDragged(with: event)
   }
 
   private static func normalized(_ s: String) -> String {
@@ -745,13 +938,13 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
   ) {
     guard let page, let url = navigationAction.request.url else { return decisionHandler(.cancel) }
     if navigationAction.shouldPerformDownload {
-      page.log("navigation", "Ignored a download of \(url.absoluteString)")
+      page.log("navigation", "Ignored a download of \(BrowserPage.shown(url)) (the Walrus browser doesn't download files)", notable: true)
       return decisionHandler(.cancel)
     }
     let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
     if !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal, mainFrame: mainFrame) {
       if mainFrame { page.navigationBlocked(url) }
-      else { page.log("navigation", "Blocked a frame from loading \(url.absoluteString) (not a local address)") }
+      else { page.log("navigation", "Blocked a frame from loading \(BrowserPage.shown(url)) (not a local address)") }
       return decisionHandler(.cancel)
     }
     decisionHandler(.allow)
@@ -766,13 +959,17 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
       !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal, mainFrame: navigationResponse.isForMainFrame)
     {
       if navigationResponse.isForMainFrame { page.navigationBlocked(url) }
-      else { page.log("navigation", "Blocked a frame from loading \(url.absoluteString) (not a local address)") }
+      else { page.log("navigation", "Blocked a frame from loading \(BrowserPage.shown(url)) (not a local address)") }
       return decisionHandler(.cancel)
     }
     if !navigationResponse.canShowMIMEType, navigationResponse.isForMainFrame {
-      page?.log("navigation", "Ignored a download of \(navigationResponse.response.url?.absoluteString ?? "a file")")
+      page?.log(
+        "navigation",
+        "Ignored a download of \(navigationResponse.response.url.map(BrowserPage.shown) ?? "a file") (the Walrus browser doesn't download files)",
+        notable: true)
       return decisionHandler(.cancel)
     }
+    if navigationResponse.isForMainFrame { page?.responseStatus = (navigationResponse.response as? HTTPURLResponse)?.statusCode }
     decisionHandler(.allow)
   }
 
@@ -798,37 +995,85 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     page?.contentProcessCrashed()
   }
 
-  // Dialogs are accepted so a test never hangs on one; the console records what was asked.
+  // Dialogs are answered at once so a call never hangs on one: by the running call's policy
+  // (see `BrowserDialogPolicy`), and the action's reply says how. While the user drives the
+  // page they answer its dialogs themselves, as in any browser.
 
   func webView(
     _ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping @MainActor @Sendable () -> Void
   ) {
-    page?.log("dialog", "alert(\"\(message)\") was dismissed")
-    completionHandler()
+    answer(webView, .alert, message: message, defaultText: nil) { _, _ in completionHandler() }
   }
 
   func webView(
     _ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping @MainActor @Sendable (Bool) -> Void
   ) {
-    page?.log("dialog", "confirm(\"\(message)\") was accepted")
-    completionHandler(true)
+    answer(webView, .confirm, message: message, defaultText: nil) { accepted, _ in completionHandler(accepted) }
   }
 
   func webView(
     _ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (String?) -> Void
   ) {
-    page?.log("dialog", "prompt(\"\(prompt)\") was answered with \"\(defaultText ?? "")\"")
-    completionHandler(defaultText ?? "")
+    answer(webView, .prompt, message: prompt, defaultText: defaultText) { _, text in completionHandler(text) }
+  }
+
+  private func answer(
+    _ webView: WKWebView, _ kind: BrowserDialogKind, message: String, defaultText: String?,
+    _ reply: @escaping @MainActor (Bool, String?) -> Void
+  ) {
+    guard let page else { return reply(false, nil) }
+    // While the user has taken over, the dialog comes from their own input: they answer it, as
+    // in any browser. Otherwise (an agent call, or an idle page raising one on its own) the
+    // default applies: a sheet would block the whole Walrus window for a dialog nobody asked for.
+    if page.userInControl, !page.busy, let window = webView.window, window.isVisible {
+      let call = "\(kind.rawValue)(\"\(BrowserEvents.clip(message, 200))\")"
+      return askUser(page, window, kind, message: message, defaultText: defaultText) { accepted, text, byUser in
+        page.log("dialog", "\(call) was \(accepted ? "accepted" : "dismissed") \(byUser ? "by the user" : "when the agent acted again")")
+        reply(accepted, text)
+      }
+    }
+    let outcome = BrowserDialogOutcome.answer(kind, message: message, defaultText: defaultText, policy: page.dialogPolicy)
+    page.log("dialog", outcome.note, notable: true)
+    reply(outcome.accepted, outcome.text)
+  }
+
+  /// A sheet on the pane's window. The page registers how to dismiss it, so an agent call
+  /// (or closing the page) never waits behind a dialog nobody answers.
+  private func askUser(
+    _ page: BrowserPage, _ window: NSWindow, _ kind: BrowserDialogKind, message: String, defaultText: String?,
+    _ done: @escaping @MainActor (Bool, String?, Bool) -> Void
+  ) {
+    let alert = NSAlert()
+    alert.messageText = message
+    alert.addButton(withTitle: "OK")
+    if kind != .alert { alert.addButton(withTitle: "Cancel") }
+    let field = NSTextField(string: defaultText ?? "")
+    if kind == .prompt {
+      field.frame = CGRect(x: 0, y: 0, width: 260, height: 24)
+      alert.accessoryView = field
+    }
+    var byUser = true
+    page.userDialog = { [weak window] in
+      byUser = false
+      window?.endSheet(alert.window, returnCode: .abort)
+    }
+    alert.beginSheetModal(for: window) { [weak page] response in
+      MainActor.assumeIsolated {
+        page?.userDialog = nil
+        let accepted = response == .alertFirstButtonReturn || (kind == .alert && byUser)
+        done(accepted, kind == .prompt && accepted ? field.stringValue : nil, byUser)
+      }
+    }
   }
 
   func webView(
     _ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
   ) {
-    page?.log("dialog", "A file chooser opened; the Walrus browser can't upload files, so it was cancelled")
+    page?.log("dialog", "A file chooser opened; the Walrus browser can't upload files, so it was cancelled", notable: true)
     completionHandler(nil)
   }
 
@@ -838,7 +1083,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
     if let url = navigationAction.request.url {
-      page?.log("navigation", "Opened \(url.absoluteString) in this page instead of a new window")
+      page?.log("navigation", "Opened \(BrowserPage.shown(url)) in this page instead of a new window", notable: true)
       webView.load(navigationAction.request)
     }
     return nil

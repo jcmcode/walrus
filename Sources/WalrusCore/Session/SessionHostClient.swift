@@ -158,16 +158,30 @@ public final class SessionHostClient {
           // A dropped connection is reported by the delivery loop; just stop.
           return
         }
-        guard let self, !self.closed, !Task.isCancelled else { return }
-        guard !packet.isNull, let envelope = try? packet.unpack(BrowserEnvelope.self), let browser = self.browser
-        else { continue }
+        let envelope = packet.isNull ? nil : try? packet.unpack(BrowserEnvelope.self)
+        guard let self, !self.closed, !Task.isCancelled else {
+          // The host handed this call over just as polling stopped for an update: answer it, or
+          // the agent waits out the whole timeout for a reply nobody will send.
+          if let envelope, let params = try? Self.browserReplyParams(envelope.id, Self.restartingReply) {
+            _ = try? await rpc.request("host/browserReply", params: params)
+          }
+          return
+        }
+        guard let envelope, let browser = self.browser else { continue }
         Task { @MainActor in
           let reply = await browser.perform(envelope.request)
-          guard let params = try? ["id": JSON.packet(envelope.id), "reply": JSON.packet(reply)] else { return }
+          guard let params = try? Self.browserReplyParams(envelope.id, reply) else { return }
           _ = try? await rpc.request("host/browserReply", params: params)
         }
       }
     }
+  }
+
+  /// The same words the host uses when it detaches the relay for an update.
+  static let restartingReply = BrowserReply.error("Walrus is restarting for an update. Try again in a moment.")
+
+  private nonisolated static func browserReplyParams(_ id: UUID, _ reply: BrowserReply) throws -> [String: JSON] {
+    ["id": try JSON.packet(id), "reply": try JSON.packet(reply)]
   }
 
   /// The installer gets no session credentials and never has to send Apple events or SIGTERM.
