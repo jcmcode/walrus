@@ -1342,7 +1342,7 @@ final class AppModel {
     }
   }
 
-  private func startSessionHost() {
+  private func startSessionHost(fresh: Bool = false) {
     // SwiftPM development and snapshot runs have no updater. Keep their existing direct sessions.
     guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
       let executable = Bundle.main.executableURL else { return }
@@ -1352,7 +1352,7 @@ final class AppModel {
       let host = try SessionHostClient(helper: helper, store: store,
         handoffs: store.stateURL.deletingLastPathComponent().appendingPathComponent("session-updates"),
         guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-        recoverHandoff: previous == nil)
+        recoverHandoff: previous == nil && !fresh)
       sessionHost = host
       host.browser = browsers
       host.sessionForDelivery = { [weak self] info in
@@ -1391,6 +1391,13 @@ final class AppModel {
       sessionHostUpdatePending = host.isStale
     } catch {
       sessionHost = previous
+      // The recorded host can refuse us: another copy of Walrus owns it, or it stopped right
+      // after the launch check. Start a host of our own rather than running without one.
+      if previous == nil, !fresh {
+        NSLog("walrus: could not reattach to the running session host (%@); starting a new one", error.localizedDescription)
+        startSessionHost(fresh: true)
+        return
+      }
       subagentBridgeRunning = false
       let message = "The session host could not connect. " + error.localizedDescription
       if sessionHostError != message {
@@ -1403,11 +1410,37 @@ final class AppModel {
   func prepareForUpdate() throws {
     guard !didHandOff else { return }
     if let sessionHost {
-      if !sessionHost.closed { try sessionHost.prepareForUpdate() }
+      if !sessionHost.closed { try sessionHost.handOff() }
       didHandOff = true
     } else if quitBusyCount > 0 {
       throw NSError(domain: "Walrus", code: 1, userInfo: [
         NSLocalizedDescriptionKey: "The session host is unavailable. Let active Chat turns finish before updating."])
+    }
+  }
+
+  /// Set by Quit's "Stop Agents and Quit": stop every agent instead of leaving busy ones
+  /// running for the host's grace period.
+  @ObservationIgnored var stopAgentsOnQuit = false
+
+  /// Whether quitting can leave busy agents running for `SessionHostClient.agentGrace`: only a
+  /// connected host from this build. One from any other build is stopped (it is retired at
+  /// the next launch anyway, and builds before this feature have no time limit).
+  var canKeepAgentsAfterQuit: Bool {
+    guard let sessionHost else { return false }
+    return !sessionHost.closed && !sessionHost.isStale
+  }
+
+  private func quitSessionHost(_ host: SessionHostClient) {
+    if stopAgentsOnQuit || !canKeepAgentsAfterQuit {
+      try? host.quit()
+      return
+    }
+    do {
+      try host.handOff()
+      didHandOff = true
+    } catch {
+      NSLog("walrus: could not keep agents running after quit: %@", error.localizedDescription)
+      try? host.quit()
     }
   }
 
@@ -1422,7 +1455,7 @@ final class AppModel {
       removeStatusThread(thread, trackedID: tracked[thread.projectID], cleanup: cleanup)
     }
     if let sessionHost {
-      if !didHandOff { try? sessionHost.quit() }
+      if !didHandOff { quitSessionHost(sessionHost) }
     } else {
       subagentCoordinator.bridge.stop()
       for s in sessions.values { s.terminateNow() }

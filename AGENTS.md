@@ -40,7 +40,7 @@ The package has five targets (see `Package.swift`):
 - Claude and Codex run through npm ACP adapters (`claude-agent-acp`, `codex-acp`). `AdapterInstaller` installs them on demand into `~/Library/Application Support/walrus/adapters`, which agent commands reference as `$ADAPTERS`. agy, Grok and Cursor speak ACP natively (`agy acp`, `grok agent --no-leader stdio`, `cursor-agent acp`).
 - Agents differ in how they shape modes, models and config options, so those are kept as raw JSON (`ACPSessionSetup`) and normalized in `SessionOptions`.
 
-Bundled builds run the live `ThreadSession`s and subagent bridge in `walrus-mcp --session-host`. The GUI mirrors rows and sends controls over a private socket. An update hands the connection to the relaunched GUI. An explicit quit stops the host. Unbundled builds, snapshots and ACP smoke tests use direct sessions.
+Bundled builds run the live `ThreadSession`s and subagent bridge in `walrus-mcp --session-host`. The GUI mirrors rows and sends controls over a private socket. An update hands the connection to the relaunched GUI. So does a plain Quit, and so does the window dying (crash, force quit): if any turn, queued prompt or subagent call is in flight, the host keeps the agents running for `SessionHost.defaultGrace` (10 minutes) and the next launch reattaches through the recovery record in `session-updates/`, which is kept on disk while a window owns the host. With nothing in flight, or if no window returns in time, the host stops its agents. Quit's "Stop Agents and Quit" stops them at once, as does a host from an older build (which has no time limit). Unbundled builds, snapshots and ACP smoke tests use direct sessions.
 
 ### ACP fixtures
 

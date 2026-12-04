@@ -25,6 +25,11 @@ struct SessionHostBootstrap: Codable {
   let threadsDir: URL
   let bridgePath: String?
   let hostBuild: String?
+  /// How long the host keeps busy agents running once no window owns it. Absent (older
+  /// GUIs, and every real launch) means `SessionHost.defaultGrace`; tests shorten it.
+  var grace: TimeInterval? = nil
+  /// The window process to watch instead of the helper's parent. Tests only.
+  var owner: Int32? = nil
 }
 
 @MainActor
@@ -54,6 +59,11 @@ final class SessionHost: SubagentHost {
   private var ownerWatch: DispatchSourceProcess?
   private var owner: pid_t
   private var handingOff = false
+  /// Keeping agents alive with no window is for finishing work and reattaching, not forever.
+  static let defaultGrace: TimeInterval = 10 * 60
+  private let grace: TimeInterval
+  /// Bumped whenever a window claims the host, so an older release timer does nothing.
+  private var releaseGeneration = 0
   private var installRequested = false
   private var hasConfigured = false
   private(set) var finished = false
@@ -61,6 +71,7 @@ final class SessionHost: SubagentHost {
   init(_ boot: SessionHostBootstrap, owner: pid_t) throws {
     self.owner = owner
     hostBuild = boot.hostBuild
+    grace = max(1, boot.grace ?? Self.defaultGrace)
     store = Store(stateURL: boot.stateURL, threadsDir: boot.threadsDir)
     let index = store.load()
     threads = Dictionary(index.threads.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -227,6 +238,7 @@ final class SessionHost: SubagentHost {
         throw RPCError(code: RPCError.invalidParams, message: "Session host ownership changed")
       }
       handingOff = false
+      releaseGeneration += 1  // cancels the release timer
       watchOwner(pid_t(pid))
       return .null
     case "host/drain": return try deliver(after: ack, restoring: false)
@@ -312,17 +324,12 @@ final class SessionHost: SubagentHost {
       shutdown()
       return true
     case "host/handoff":
+      // An update relaunch, or a plain Quit that leaves busy agents running.
       if canRetire(after: ack) {
         shutdown()
         return false
       }
-      handingOff = true
-      // The old window is exiting: fail its browser calls now rather than at their timeouts,
-      // and stop handing new ones to a poll nobody will answer. The relaunched window re-polls.
-      browser.detach("Walrus is restarting for an update. Try again in a moment.")
-      ownerWatch?.cancel()
-      wakeClient()
-      store.flush()
+      release("Walrus is restarting or quitting. Try again in a moment.")
       return true
     case "host/quit":
       shutdown()
@@ -343,17 +350,69 @@ final class SessionHost: SubagentHost {
     waiting = nil
   }
 
+  /// Keep running with no window: the next Walrus to launch reclaims the host through the
+  /// handoff record (`host/attach` + `host/claim`) and finds every agent where it was. If
+  /// none does within `grace`, stop everything as Quit used to.
+  private func release(_ browserMessage: String) {
+    guard !finished else { return }
+    handingOff = true
+    // The window is gone or going: fail its browser calls now rather than at their
+    // timeouts, and stop handing new ones to a poll nobody will answer. The next window re-polls.
+    browser.detach(browserMessage)
+    ownerWatch?.cancel()
+    wakeClient()
+    store.flush()
+    releaseGeneration += 1
+    let generation = releaseGeneration
+    DispatchQueue.main.asyncAfter(deadline: .now() + grace) { [weak self] in
+      guard let self, handingOff, releaseGeneration == generation else { return }
+      saveIndexForNextLaunch()
+      shutdown()
+    }
+  }
+
+  /// No window came back, so nobody will receive the threads' final state the way Quit
+  /// delivers it. Merge it into the saved index for the next launch: the session IDs that let
+  /// a thread resume, and subagent threads spawned since the window left (with any worktree).
+  /// Only into an index that was read successfully, never over an unreadable or missing one.
+  private func saveIndexForNextLaunch() {
+    guard var index = store.loadIfReadable() else { return }
+    let projectIDs = Set(index.projects.map(\.id))
+    var changed = false
+    for thread in sessions.values.map(\.thread) {
+      if let i = index.threads.firstIndex(where: { $0.id == thread.id }) {
+        if index.threads[i] != thread { index.threads[i] = thread; changed = true }
+      } else if thread.isSubagent, projectIDs.contains(thread.projectID) {
+        index.threads.append(thread)
+        changed = true
+      }
+    }
+    if changed { store.save(index) }
+  }
+
+  /// Whether stopping now loses anything: no turn or queued prompt mid-flight, no subagent
+  /// call waiting, and every connected adapter able to reload its conversation later.
+  private var idleEnoughToStop: Bool {
+    !coordinator.hasActiveCalls && sessions.values.allSatisfy(\.canRestartForUpdate)
+  }
+
   private func watchOwner(_ pid: pid_t) {
     ownerWatch?.cancel()
     owner = pid
     let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
     source.setEventHandler { [weak self] in
       guard let self, !handingOff, owner == pid else { return }
-      shutdown()
+      ownerExited()
     }
     ownerWatch = source
     source.resume()
-    if kill(pid, 0) == -1 && errno == ESRCH { shutdown() }
+    if kill(pid, 0) == -1 && errno == ESRCH { ownerExited() }
+  }
+
+  /// The window died without a handoff: a crash, a force quit, or a hang the user killed.
+  /// Its agents keep working for `grace` so relaunching (or updating) picks them back up.
+  private func ownerExited() {
+    if idleEnoughToStop { shutdown() } else { release("The Walrus window closed. Try again once it is reopened.") }
   }
 
   private func shutdown() {

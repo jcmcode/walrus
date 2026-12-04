@@ -71,6 +71,13 @@ public final class Store: @unchecked Sendable {
     }
   }
 
+  /// The index only if it exists and decodes. `load()` falls back to an empty state, which a
+  /// caller merging into the file must never save back over it.
+  package func loadIfReadable() -> AppState? {
+    guard let data = try? Data(contentsOf: stateURL) else { return nil }
+    return try? Self.decoder.decode(AppState.self, from: data)
+  }
+
   public func saveConfig(_ config: WalrusConfig) {
     queue.async { try? config.save() }
   }

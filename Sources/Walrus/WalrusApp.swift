@@ -147,11 +147,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     let busy = model.quitBusyCount
     guard busy > 0 else { return .terminateNow }
     let alert = NSAlert()
-    alert.messageText = "\(busy) agent turn(s) still running"
-    alert.informativeText = "Quitting stops them. Terminals keep running in tmux."
-    alert.addButton(withTitle: "Quit")
-    alert.addButton(withTitle: "Cancel")
-    let reply: NSApplication.TerminateReply = alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    alert.messageText = busy == 1 ? "An agent is still working" : "\(busy) agents are still working"
+    let reply: NSApplication.TerminateReply
+    if model.canKeepAgentsAfterQuit {
+      // Quitting no longer has to interrupt them: the session host keeps them going for a
+      // while and the next launch (or update) reattaches.
+      let minutes = Int(SessionHostClient.agentGrace / 60)
+      alert.informativeText = """
+        They keep running for \(minutes) minutes after Walrus quits, so you can reopen or update \
+        Walrus without interrupting them. If Walrus isn't reopened by then, they stop. \
+        Terminals keep running in tmux.
+        """
+      alert.addButton(withTitle: "Quit")
+      alert.addButton(withTitle: "Stop Agents and Quit")
+      alert.addButton(withTitle: "Cancel")
+      switch alert.runModal() {
+      case .alertFirstButtonReturn: reply = .terminateNow
+      case .alertSecondButtonReturn:
+        model.stopAgentsOnQuit = true
+        reply = .terminateNow
+      default: reply = .terminateCancel
+      }
+    } else {
+      alert.informativeText = "Quitting stops them. Terminals keep running in tmux."
+      alert.addButton(withTitle: "Quit")
+      alert.addButton(withTitle: "Cancel")
+      reply = alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
     if reply == .terminateCancel { ScratchWindows.terminating = false }
     return reply
   }

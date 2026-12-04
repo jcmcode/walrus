@@ -42,10 +42,19 @@ public final class SessionHostClient {
   public var onFailure: ((String) -> Void)?
   /// Hosts the browser pages. The host forwards each `browser_*` call it has authenticated.
   public var browser: (any BrowserDriver)?
+  /// How long busy agents keep running after the window quits or dies.
+  public static var agentGrace: TimeInterval { SessionHost.defaultGrace }
+  /// The process the host watches as its window.
+  private let ownerPID: pid_t
 
+  /// Only tests pass `grace` (how long a host keeps busy agents running with no window,
+  /// `SessionHost.defaultGrace` otherwise) and `owner` (a stand-in process to kill, playing
+  /// a crashed window, instead of this one).
   public init(helper: URL, store: Store, handoffs: URL, bridgePath: String? = nil,
-    guiBuild: String? = nil, recoverHandoff: Bool = true) throws {
+    guiBuild: String? = nil, recoverHandoff: Bool = true, grace: TimeInterval? = nil,
+    owner: pid_t? = nil) throws {
     self.guiBuild = guiBuild
+    ownerPID = owner ?? getpid()
     try FileManager.default.createDirectory(at: handoffs, withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
     // Different installed copies and development builds can legitimately be running together.
@@ -58,6 +67,18 @@ public final class SessionHostClient {
       let probe = Self.connection(saved.endpoint)
       do {
         try probe.connect()
+        // A host that just stopped (its grace period ran out) still accepts connections
+        // for a moment but refuses every request. Bounded, so a wedged host can't hold up
+        // launch for more than a few seconds.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [weak probe] in probe?.close() }
+        do {
+          _ = try probe.requestSync("host/offers")
+        } catch let error as RPCError where error.code != RPCError.methodNotFound {
+          throw error  // answered, and refused: it has stopped
+        } catch {
+          // Unknown method (a host from before host/offers can still be mid-update) or no
+          // answer in time (alive but busy): it's running. Don't start a second host beside it.
+        }
         recovered = saved
       } catch {
         // A reboot or a host exit removes the live endpoint. Use cached transcripts on launch.
@@ -77,7 +98,7 @@ public final class SessionHostClient {
       child.standardOutput = FileHandle.nullDevice
       child.standardError = FileHandle.standardError
       let boot = SessionHostBootstrap(endpoint: endpoint, stateURL: store.stateURL, threadsDir: store.threadsDir,
-        bridgePath: bridgePath, hostBuild: guiBuild)
+        bridgePath: bridgePath, hostBuild: guiBuild, grace: grace, owner: owner)
       let data = try JSONEncoder().encode(boot)
       try child.run()
       do {
@@ -97,17 +118,24 @@ public final class SessionHostClient {
 
   private func attachAndClaim() throws {
     let batch = try rpc.requestSync("host/attach", params: [
-      "version": 1, "pid": .int(Int(getpid())), "after": .int(sequence)]).unpack(SessionDelivery.self)
+      "version": 1, "pid": .int(Int(ownerPID)), "after": .int(sequence)]).unpack(SessionDelivery.self)
     hostBuild = batch.hostBuild
     apply(batch)
-    _ = try rpc.requestSync("host/claim", params: ["pid": .int(Int(getpid()))])
+    _ = try rpc.requestSync("host/claim", params: ["pid": .int(Int(ownerPID))])
   }
 
   public func start() throws {
     do {
       try attachAndClaim()
-      if startingProcess == nil { try? FileManager.default.removeItem(at: manifest) }
       startingProcess = nil
+      // Kept on disk while this window owns the host, not just during an update: if the
+      // window crashes or is force quit, the host keeps busy agents running for a while
+      // and the next launch reattaches through this record. It holds the control socket's
+      // key, in a 0700 directory, and goes away on an explicit stop or a retired host.
+      // Its sequence goes stale, which only means a reattach repeats the last notices.
+      do { try writeHandoff() } catch {
+        NSLog("Walrus could not save the session recovery record: %@", error.localizedDescription)
+      }
     } catch {
       // A failed replacement can be retried in this GUI. Reap only a helper we just spawned.
       if let startingProcess, startingProcess.isRunning { startingProcess.terminate() }
@@ -178,7 +206,7 @@ public final class SessionHostClient {
   }
 
   /// The same words the host uses when it detaches the relay for an update.
-  static let restartingReply = BrowserReply.error("Walrus is restarting for an update. Try again in a moment.")
+  static let restartingReply = BrowserReply.error("Walrus is restarting. Try again in a moment.")
 
   private nonisolated static func browserReplyParams(_ id: UUID, _ reply: BrowserReply) throws -> [String: JSON] {
     ["id": try JSON.packet(id), "reply": try JSON.packet(reply)]
@@ -249,6 +277,12 @@ public final class SessionHostClient {
 
   private func apply(_ batch: SessionDelivery) {
     sequence = batch.sequence
+    // After a crash the next launch reattaches with the recorded sequence, and the host
+    // repeats the last batch's notices if that is behind. Keep it current when there are
+    // notices to repeat (rare: turn ends, permissions, errors) rather than on every token.
+    if !batch.notices.isEmpty, !closed, FileManager.default.fileExists(atPath: manifest.path) {
+      try? writeHandoff()
+    }
     for change in batch.changes {
       (sessionForDelivery?(change.state.thread) as? HostedThreadSession)?.apply(change)
     }
@@ -272,12 +306,12 @@ public final class SessionHostClient {
       let preserved = try rpc.requestSync("host/handoff", params: after)
       if preserved.bool != false {
         try attachAndClaim()
-        try FileManager.default.removeItem(at: manifest)
-        return false
+        return false  // still owned: keep the recovery record written above
       }
       try? FileManager.default.removeItem(at: manifest)
     } else {
       guard try rpc.requestSync("host/retireIfIdle", params: after).bool == true else { return false }
+      try? FileManager.default.removeItem(at: manifest)
     }
     disconnect()
     return true
@@ -288,9 +322,12 @@ public final class SessionHostClient {
     try JSONEncoder().encode(record).write(to: manifest, options: .atomic)
   }
 
-  /// Write the capability before allowing the old GUI to exit. Failure leaves its
-  /// connection usable so AppKit can cancel the update termination and the turn continues.
-  public func prepareForUpdate() throws {
+  /// Let this window exit while busy agents keep running: for an update relaunch, and for a
+  /// plain Quit. The host stops at once if nothing would be lost, otherwise it waits up to its
+  /// grace period for the next window. Write the capability before allowing the old GUI to
+  /// exit. Failure leaves its connection usable so AppKit can cancel the termination and the
+  /// turn continues.
+  public func handOff() throws {
     try writeHandoff()
     // Stop polling for browser calls first: this window is about to exit, and a poll sent
     // after the host detached it would claim calls meant for the relaunched window.
@@ -300,7 +337,8 @@ public final class SessionHostClient {
       let preserved = try rpc.requestSync("host/handoff", params: ["after": .int(sequence)])
       if preserved.bool == false { try? FileManager.default.removeItem(at: manifest) }
     } catch {
-      try? FileManager.default.removeItem(at: manifest)
+      // Still this window's host: keep a current record in case it crashes later.
+      try? writeHandoff()
       startBrowsing()  // the update was called off; keep serving the pages
       throw error
     }
@@ -317,6 +355,10 @@ public final class SessionHostClient {
     rpc.close()
   }
 
+  /// Drop the connection without telling the host, as a crash does. Tests only.
+  package func abandon() { disconnect() }
+
+  /// Stop every agent now (Quit's "Stop Agents" choice, or retiring a host).
   public func quit() throws {
     guard !closed else { return }
     let threads = try rpc.requestSync("host/quit").unpack([ThreadInfo].self)
@@ -336,7 +378,7 @@ public final class SessionHostClient {
     let parent = getppid()
     guard parent > 1 else { return }
     let boot = try JSONDecoder().decode(SessionHostBootstrap.self, from: FileHandle.standardInput.readDataToEndOfFile())
-    let host = try SessionHost(boot, owner: parent)
+    let host = try SessionHost(boot, owner: boot.owner ?? parent)
     while !host.finished {
       _ = RunLoop.main.run(mode: .default, before: .distantFuture)
     }

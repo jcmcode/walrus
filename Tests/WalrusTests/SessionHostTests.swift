@@ -36,9 +36,9 @@ func sessionHostTests(_ t: T) throws {
 
     var mirrors: [UUID: ThreadSession] = [:]
     var completions: [UUID] = []
-    @MainActor func open(_ build: String?) throws -> SessionHostClient {
+    @MainActor func open(_ build: String?, grace: TimeInterval? = nil, owner: pid_t? = nil) throws -> SessionHostClient {
       let client = try SessionHostClient(helper: helper, store: store, handoffs: handoffs, bridgePath: bridge,
-        guiBuild: build)
+        guiBuild: build, grace: grace, owner: owner)
       client.sessionForDelivery = { [weak client] info in
         if let s = mirrors[info.id] { return s }
         guard let client, let spec = config.agent(info.agent) else { return nil }
@@ -86,11 +86,11 @@ func sessionHostTests(_ t: T) throws {
     let saved = rig.dir.appendingPathComponent("saved-handoffs")
     try FileManager.default.moveItem(at: handoffs, to: saved)
     try Data().write(to: handoffs)
-    do { try first.prepareForUpdate(); t.fail("unwritable handoff should fail") } catch {}
+    do { try first.handOff(); t.fail("unwritable handoff should fail") } catch {}
     try FileManager.default.removeItem(at: handoffs)
     try FileManager.default.moveItem(at: saved, to: handoffs)
     t.eq(original.agentPID, pid)
-    try first.prepareForUpdate()
+    try first.handOff()
     mirrors.removeAll()
     try Data().write(to: URL(fileURLWithPath: childPID + ".ready"))
     t.expect(rig.wait { spawned != nil || spawnError != nil }, "spawn completes with no GUI")
@@ -152,7 +152,7 @@ func sessionHostTests(_ t: T) throws {
     idle.onInstallRequested = { installerRequests += 1 }
     try SessionHostClient.requestUpdate(for: getpid())
     t.expect(rig.wait { installerRequests == 1 }, "installer asks the active GUI to hand off")
-    try idle.prepareForUpdate()
+    try idle.handOff()
     t.expect((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).isEmpty,
       "an idle update can adopt the newly bundled host")
 
@@ -162,7 +162,7 @@ func sessionHostTests(_ t: T) throws {
     let busy = old.sessionForDelivery!(thread)!
     busy.send("perm2")
     t.expect(rig.wait { busy.permission != nil })
-    try old.prepareForUpdate()
+    try old.handOff()
     mirrors.removeAll()
     let legacy = try open("102")
     defer { try? legacy.quit() }
@@ -170,12 +170,79 @@ func sessionHostTests(_ t: T) throws {
     t.expect(legacy.isStale)
     t.eq(try legacy.retireIfIdle(mirrorsIdle: false), false)
     t.eq(try legacy.retireIfIdle(mirrorsIdle: true), false)  // host sees the permission even if the GUI missed it
-    t.expect((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).isEmpty)
+    // A reclaimed host keeps its recovery record in case this window crashes.
+    t.eq((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).count, 1)
     guard let reclaimed = mirrors[thread.id] else { return t.fail("legacy mirror missing") }
     t.eq(reclaimed.agentPID, busy.agentPID)
     reclaimed.respond(optionID: "deny")
     reclaimed.respond(optionID: "allow")
     t.expect(rig.wait { reclaimed.status == .idle })
     t.eq(try legacy.retireIfIdle(mirrorsIdle: true), true)
+    t.expect((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).isEmpty)
+
+    // A crash or force quit (the window process dies with no handoff) leaves busy agents
+    // running for the grace period, and the next launch reattaches to them.
+    @MainActor func stand_in() throws -> Process {
+      let owner = Process()
+      owner.executableURL = URL(fileURLWithPath: "/bin/sleep")
+      owner.arguments = ["120"]
+      try owner.run()
+      return owner
+    }
+    @MainActor func crash(_ client: SessionHostClient, _ owner: Process) {
+      client.abandon()
+      owner.terminate()
+      owner.waitUntilExit()
+    }
+    mirrors.removeAll()
+    var owner = try stand_in()
+    var doomed = try open("103", grace: 60, owner: owner.processIdentifier)
+    let working = doomed.sessionForDelivery!(thread)!
+    working.send("perm2")
+    t.expect(rig.wait { working.permission != nil })
+    let workingPID = working.agentPID
+    crash(doomed, owner)
+    RunLoop.main.run(until: Date().addingTimeInterval(1))
+    t.expect(FakeAgentRig.alive(workingPID), "a busy agent outlives a crashed window")
+    mirrors.removeAll()
+    let relaunched = try open("103")
+    guard let resumed = mirrors[thread.id] else { return t.fail("relaunch did not reattach the busy thread") }
+    t.eq(resumed.agentPID, workingPID)
+    t.eq(resumed.status, .needsInput)
+    resumed.respond(optionID: "deny")
+    resumed.respond(optionID: "allow")
+    t.expect(rig.wait { resumed.status == .idle }, "the reattached turn finishes")
+    try relaunched.quit()
+    t.expect(!FakeAgentRig.alive(workingPID))
+
+    // Nobody comes back: the host stops its agents once the grace period runs out.
+    mirrors.removeAll()
+    owner = try stand_in()
+    doomed = try open("104", grace: 1, owner: owner.processIdentifier)
+    let abandoned = doomed.sessionForDelivery!(thread)!
+    abandoned.send("perm2")
+    t.expect(rig.wait { abandoned.permission != nil })
+    let abandonedPID = abandoned.agentPID
+    abandoned.updateThread { $0.title = "Renamed by the host" }  // a change only the host holds
+    crash(doomed, owner)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    t.expect(FakeAgentRig.alive(abandonedPID), "still running inside the grace period")
+    t.expect(rig.wait { !FakeAgentRig.alive(abandonedPID) }, "stopped when the grace period ends")
+    store.flush()
+    t.expect(rig.wait {
+      store.load().threads.first { $0.id == thread.id }?.title == "Renamed by the host"
+    }, "with no window to deliver to, the host saves the threads' final state")
+
+    // An idle host has nothing to finish, so it stops as soon as its window dies.
+    mirrors.removeAll()
+    owner = try stand_in()
+    doomed = try open("105", grace: 60, owner: owner.processIdentifier)
+    let resting = doomed.sessionForDelivery!(thread)!
+    resting.connect()
+    t.expect(rig.wait { resting.isConnected && resting.status == .idle })
+    let restingPID = resting.agentPID
+    crash(doomed, owner)
+    t.expect(rig.wait(3) { !FakeAgentRig.alive(restingPID) }, "an idle host stops with its window")
+    try? FileManager.default.removeItem(at: handoffs)
   }
 }
