@@ -95,6 +95,13 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     refresh()
   }
 
+  /// AppKit keeps the field editor's original caret color while it owns the selection.
+  /// Recolor it in place so a theme switch preserves the current draft and selection.
+  func updateInsertionPoint(_ color: Color) {
+    guard let editor = panel?.firstResponder as? NSTextView, editor.isFieldEditor else { return }
+    editor.insertionPointColor = NSColor(color)
+  }
+
   func back() {
     guard expanded else { return }
     replyTo = nil

@@ -11,8 +11,6 @@ struct IslandView: View {
   private var activity: IslandActivity { island.activity }
   private var reply: IslandActivity.Row? { activity.rows.first { $0.id == island.replyTo } }
   private var transitionAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.18) }
-  private let ink = Color.white.opacity(0.94)
-  private let secondaryInk = Color.white.opacity(0.63)
 
   /// Window bounds follow the spring. Only the portion below the camera reveals content;
   /// keeping its final typesetting width avoids text reflow on each animation frame.
@@ -48,20 +46,18 @@ struct IslandView: View {
         .allowsHitTesting(island.expanded || activity.peek != nil)
       }
       .frame(width: size.width, height: size.height, alignment: .top)
-      .background {
-        LinearGradient(colors: [.black, Color(white: 0.045)], startPoint: .top, endPoint: .bottom)
-      }
-      .overlay {
-        shape.stroke(.white.opacity(0.13), lineWidth: 1)
-          .mask(LinearGradient(colors: [.clear, .white], startPoint: .top, endPoint: .bottom))
-          .allowsHitTesting(false)
-      }
+      .themedSurface(.popover, in: shape)
+      // Unlike an in-window popover, the panel can sit directly on any desktop color.
+      // The glass palette's translucent base keeps its text legible over the backdrop.
+      .background(Theme.isGlass ? Theme.bg : .clear, in: shape)
+      .overlay { shape.stroke(Theme.borderStrong, lineWidth: Theme.hairline).allowsHitTesting(false) }
       .clipShape(shape)
       .contentShape(shape)
       .onHover { island.setHovered($0) }
     }
-    .foregroundStyle(ink)
-    .environment(\.colorScheme, .dark)
+    .foregroundStyle(Theme.text)
+    .tint(Theme.accent)
+    .environment(\.colorScheme, Theme.isLight ? .light : .dark)
     .onExitCommand { island.collapse() }
   }
 
@@ -73,14 +69,14 @@ struct IslandView: View {
     if activity.needsInput > 0 { return ("ellipsis.message.fill", IslandActivity.Phase.needsInput.tint) }
     if activity.peek != nil { return ("checkmark.circle.fill", IslandActivity.Phase.finished.tint) }
     if activity.running > 0 { return ("waveform", IslandActivity.Phase.working.tint) }
-    return ("terminal", secondaryInk)
+    return ("terminal", Theme.textDim)
   }
 
-  private var statusLabel: String {
+  private var statusLabel: String? {
     if activity.needsInput == 1 { return "1 needs input" }
     if activity.needsInput > 1 { return "\(activity.needsInput) need input" }
     if activity.peek != nil { return "Turn finished" }
-    return activity.running > 0 ? "\(activity.running) running" : "Walrus"
+    return activity.running > 0 ? "\(activity.running) running" : nil
   }
 
   private var count: Int { activity.needsInput > 0 ? activity.needsInput : activity.running }
@@ -91,6 +87,7 @@ struct IslandView: View {
     return Image(systemName: signal.symbol)
       .font(.system(size: 14, weight: .semibold))
       .foregroundStyle(signal.tint)
+      .themeGlow(signal.tint, radius: 2)
       .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
       .symbolEffect(.variableColor.iterative, options: .repeating, isActive: working && !reduceMotion && previewLayout == nil)
       .frame(width: 18)
@@ -109,8 +106,10 @@ struct IslandView: View {
           // Keep the signal and counter in the wings even halfway through a reversed spring.
           HStack(spacing: 5 * detail) {
             signalIcon
-            Text("Walrus").font(Theme.ui(12, .semibold)).fixedSize()
-              .frame(width: 42 * detail).clipped().opacity(detail)
+            IslandLabelReveal(fraction: detail, anchor: .leading) {
+              Text("Walrus").font(Theme.ui(12, .semibold))
+            }
+            .clipped().opacity(detail)
           }
           .frame(width: wing)
           .clipped()
@@ -123,12 +122,12 @@ struct IslandView: View {
                   .contentTransition(reduceMotion ? .identity : .numericText())
               } else { chevron }
             }
-            .opacity(1 - detail).foregroundStyle(signal.tint)
+            .opacity(1 - detail).foregroundStyle(Theme.text)
             HStack(spacing: 5) {
               Text(sessionCount)
               chevron
             }
-            .fixedSize().opacity(detail).foregroundStyle(secondaryInk)
+            .fixedSize().opacity(detail).foregroundStyle(Theme.textDim)
           }
           .font(Theme.ui(11.5, .semibold)).monospacedDigit()
           .frame(width: wing)
@@ -137,14 +136,15 @@ struct IslandView: View {
           HStack(spacing: 0) {
             signalIcon.padding(.trailing, 8)
             ZStack(alignment: .leading) {
-              Text(statusLabel).opacity(1 - detail)
+              Text(statusLabel ?? "Walrus").opacity(1 - detail)
               Text("Walrus").opacity(detail)
             }
             .font(Theme.ui(12, .semibold)).lineLimit(1)
             Spacer(minLength: 4)
-            Text(sessionCount).font(Theme.ui(11, .medium)).foregroundStyle(secondaryInk)
-              .fixedSize().frame(width: 64 * detail, alignment: .trailing).clipped().opacity(detail)
-              .padding(.trailing, 6 * detail)
+            IslandLabelReveal(fraction: detail, anchor: .trailing) {
+              Text(sessionCount).font(Theme.ui(11, .medium)).foregroundStyle(Theme.textDim)
+            }
+            .clipped().opacity(detail).padding(.trailing, 6 * detail)
             chevron
           }
           .padding(.horizontal, 13)
@@ -156,14 +156,15 @@ struct IslandView: View {
       .animation(transitionAnimation, value: count)
     }
     .buttonStyle(IslandPressStyle())
-    .accessibilityLabel("Walrus, \(statusLabel)")
+    .accessibilityLabel("Walrus Dynamic Island")
+    .accessibilityValue(island.expanded ? "Expanded, \(sessionCount)" : (statusLabel ?? "Idle"))
     .accessibilityHint(island.expanded ? "Collapse the Dynamic Island" : "Show agent sessions")
     .help(island.expanded ? "Collapse" : "Show agent sessions")
   }
 
   private var chevron: some View {
     Image(systemName: "chevron.down")
-      .font(.system(size: 8, weight: .bold)).foregroundStyle(secondaryInk)
+      .font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.textDim)
       .rotationEffect(.degrees(island.expanded ? 180 : 0))
       .animation(transitionAnimation, value: island.expanded)
   }
@@ -171,9 +172,9 @@ struct IslandView: View {
   private func completion(_ row: IslandActivity.Row) -> some View {
     Button { island.open(row) } label: {
       HStack(spacing: 7) {
-        AgentLogo(agent: row.thread.agent, size: 12, color: secondaryInk)
+        AgentLogo(agent: row.thread.agent, size: 12, color: Theme.textDim)
         Text(row.thread.title).font(Theme.ui(12, .medium)).lineLimit(1)
-        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(secondaryInk)
+        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textDim)
       }
       .padding(.horizontal, 15)
       .frame(maxWidth: .infinity, minHeight: IslandLayout.peekHeight)
@@ -187,7 +188,7 @@ struct IslandView: View {
   private var sessions: some View {
     VStack(spacing: 0) {
       if activity.rows.isEmpty {
-        Text("No active sessions").font(Theme.ui(12)).foregroundStyle(secondaryInk)
+        Text("No active sessions").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
           .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18)
           .frame(height: IslandLayout.rowHeight)
       } else {
@@ -203,7 +204,7 @@ struct IslandView: View {
         Button { island.newThread() } label: {
           Label("New thread", systemImage: "plus")
             .padding(.horizontal, 10).frame(height: 25)
-            .background(.white.opacity(0.095), in: Capsule())
+            .background(Theme.accent.opacity(0.15), in: RoundedRectangle(cornerRadius: Theme.corner(8)))
         }
         .disabled(island.model.newThreadTarget == nil)
         Spacer()
@@ -215,13 +216,13 @@ struct IslandView: View {
             Text("Open Walrus")
             Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
           }
-          .foregroundStyle(secondaryInk).frame(height: 25)
+          .foregroundStyle(Theme.textDim).frame(height: 25)
         }
       }
       .buttonStyle(IslandPressStyle())
       .font(Theme.ui(11, .medium))
       .padding(.horizontal, 16).frame(height: IslandLayout.footerHeight)
-      .overlay(alignment: .top) { Rectangle().fill(.white.opacity(0.09)).frame(height: 1).padding(.horizontal, 16) }
+      .overlay(alignment: .top) { Rectangle().fill(Theme.border).frame(height: Theme.hairline).padding(.horizontal, 16) }
     }
   }
 
@@ -229,13 +230,13 @@ struct IslandView: View {
     HStack(spacing: 5) {
       Button { island.open(row) } label: {
         HStack(spacing: 10) {
-          AgentLogo(agent: row.thread.agent, size: 16, color: ["claude", "agy"].contains(row.thread.agent) ? nil : ink)
+          AgentLogo(agent: row.thread.agent, size: 16)
             .frame(width: 32, height: 32)
-            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(8)))
           VStack(alignment: .leading, spacing: 3) {
             Text(row.thread.title).font(Theme.ui(12.5, .semibold)).lineLimit(1)
             HStack(spacing: 5) {
-              Circle().fill(row.phase.tint).frame(width: 4, height: 4)
+              Circle().fill(row.phase.tint).frame(width: 4, height: 4).themeGlow(row.phase.tint, radius: 2)
               Text(row.phase.label).fixedSize()
               if let project = island.model.project(for: row.thread) {
                 Text("·")
@@ -245,26 +246,28 @@ struct IslandView: View {
                 Text("· \(queued) queued").fixedSize()
               }
             }
-            .font(Theme.ui(10.5)).foregroundStyle(secondaryInk)
+            .font(Theme.ui(10.5)).foregroundStyle(hoveredRow == row.id ? Theme.text : Theme.textDim)
           }
           Spacer(minLength: 0)
           if row.phase == .needsInput {
             HStack(spacing: 4) {
               Text("Review")
               Image(systemName: "arrow.up.right").font(.system(size: 8, weight: .bold))
+                .foregroundStyle(row.phase.tint)
             }
-            .font(Theme.ui(11, .semibold)).foregroundStyle(row.phase.tint)
+            .font(Theme.ui(11, .semibold)).foregroundStyle(Theme.text)
             .padding(.horizontal, 9).frame(height: 24)
-            .background(row.phase.tint.opacity(0.14), in: Capsule())
+            .background(row.phase.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.corner(8)))
           }
         }
         .contentShape(Rectangle())
       }
       .help("Open \(row.thread.title) in Walrus")
+      .accessibilityHint(row.phase == .needsInput ? "Review the permission request in Walrus" : "Open this session in Walrus")
       if island.canMessage(row) {
         Button { island.compose(row.id) } label: {
           Image(systemName: "bubble.left").font(.system(size: 13, weight: .medium))
-            .foregroundStyle(hoveredRow == row.id ? ink : secondaryInk)
+            .foregroundStyle(hoveredRow == row.id ? Theme.text : Theme.textDim)
             .frame(width: 30, height: 30).contentShape(Rectangle())
         }
         .accessibilityLabel("Message \(row.thread.title)")
@@ -273,7 +276,7 @@ struct IslandView: View {
     }
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 8).frame(height: IslandLayout.rowHeight - 2)
-    .background(.white.opacity(hoveredRow == row.id ? 0.075 : 0), in: RoundedRectangle(cornerRadius: 10))
+    .background(hoveredRow == row.id ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(8)))
     .contentShape(Rectangle())
     .onHover { inside in
       if inside { hoveredRow = row.id } else if hoveredRow == row.id { hoveredRow = nil }
@@ -285,46 +288,72 @@ struct IslandView: View {
   private func composer(_ row: IslandActivity.Row) -> some View {
     let draft = Binding(get: { island.drafts[row.id, default: ""] }, set: { island.drafts[row.id] = $0 })
     let queue = row.phase == .working || row.phase == .starting
+    let field = RoundedRectangle(cornerRadius: Theme.corner(9))
     return VStack(alignment: .leading, spacing: 9) {
       HStack(spacing: 7) {
         Button { island.back() } label: {
           Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).frame(width: 23, height: 23)
-            .background(.white.opacity(0.085), in: Circle())
+            .background(Theme.raised, in: Circle())
         }
         .accessibilityLabel("Back to sessions")
-        AgentLogo(agent: row.thread.agent, size: 13, color: secondaryInk)
+        AgentLogo(agent: row.thread.agent, size: 13, color: Theme.textDim)
         Text(row.thread.title).font(Theme.ui(12.5, .semibold)).lineLimit(1)
       }
       if island.canMessage(row) {
         HStack(spacing: 7) {
           TextField(queue ? "Queue a follow-up…" : "Write a message…", text: draft)
             .font(Theme.ui(12.5)).textFieldStyle(.plain)
+            .tint(Theme.text)
             .focused($editing)
             .onSubmit { island.send() }
             .onAppear { editing = true }
+            .onChange(of: Theme.text) { _, color in island.updateInsertionPoint(color) }
           Button { island.send() } label: {
             Text(queue ? "Queue" : "Send").font(Theme.ui(11, .semibold))
               .padding(.horizontal, 9).frame(height: 24)
-              .background(.white.opacity(0.1), in: Capsule())
+              .background(Theme.accent.opacity(0.18), in: RoundedRectangle(cornerRadius: Theme.corner(7)))
           }
           .accessibilityLabel(queue ? "Queue follow-up" : "Send message")
           .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.leading, 11).padding(.trailing, 5).frame(height: 36)
-        .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(editing ? 0.23 : 0.09)) }
+        .themedSurface(.field, in: field)
+        .overlay {
+          ZStack {
+            field.strokeBorder(editing ? Theme.textDim : Theme.borderStrong)
+            if editing { field.inset(by: 1).strokeBorder(Theme.accent) }
+          }
+          .allowsHitTesting(false)
+        }
         if row.phase == .failed {
           Button("Session error · Open thread ↗") { island.open(row) }
-            .font(Theme.ui(11)).foregroundStyle(row.phase.tint)
+            .font(Theme.ui(11)).foregroundStyle(Theme.text)
         }
       } else {
         Button(row.phase == .needsInput ? "Review permission request ↗" : "Open thread ↗") { island.open(row) }
-          .foregroundStyle(row.phase.tint)
+          .foregroundStyle(Theme.text)
       }
     }
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 16)
     .frame(maxWidth: .infinity, minHeight: IslandLayout.composerHeight, alignment: .leading)
+  }
+}
+
+/// Reserve a fraction of the label's intrinsic width as the wings open. Theme fonts and
+/// multi-digit session counts can both exceed the width of the default SF label.
+private struct IslandLabelReveal: Layout {
+  let fraction: CGFloat
+  let anchor: UnitPoint
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let size = subviews.first?.sizeThatFits(.unspecified) ?? .zero
+    return CGSize(width: size.width * fraction, height: size.height)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let origin = CGPoint(x: bounds.minX + bounds.width * anchor.x, y: bounds.midY)
+    subviews.first?.place(at: origin, anchor: anchor, proposal: .unspecified)
   }
 }
 
@@ -381,11 +410,11 @@ private extension IslandActivity.Phase {
 
   var tint: Color {
     switch self {
-    case .needsInput: return Color(hex: 0xF3C781)
-    case .working, .finished: return Color(hex: 0x93DABE)
-    case .starting: return Color(hex: 0xACC5F3)
-    case .ready: return .white.opacity(0.66)
-    case .failed: return Color(hex: 0xFFAEA3)
+    case .needsInput: return Theme.amber
+    case .working: return Theme.blue
+    case .finished: return Theme.green
+    case .starting, .ready: return Theme.textDim
+    case .failed: return Theme.red
     }
   }
 }

@@ -60,10 +60,13 @@ package struct IslandLayout: Equatable {
         targetWidth = peekWidth
       } else if cutout > 0 {
         targetWidth = cutout + 72
-      } else if activity.needsInput > 0 {
-        targetWidth = 150
+      } else if activity.needsInput > 0 || activity.running > 0 {
+        // Fit the widest built-in UI font without resizing the panel on theme changes.
+        let waiting = activity.needsInput > 0
+        let digits = String(waiting ? activity.needsInput : activity.running).count
+        targetWidth = (waiting ? 170 : 148) + CGFloat(digits - 1) * 8
       } else {
-        targetWidth = activity.running > 0 ? 132 : 110
+        targetWidth = 110
       }
       bodyHeight = peek ? Self.peekHeight : 0
     }

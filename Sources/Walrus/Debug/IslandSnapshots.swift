@@ -8,7 +8,8 @@ enum IslandSnapshots {
     defer { try? FileManager.default.removeItem(at: dir) }
     let model = AppModel(store: Store(stateURL: dir.appendingPathComponent("state.json"),
       threadsDir: dir.appendingPathComponent("threads")))
-    model.config = WalrusConfig()
+    // Seed the demo agents without reapplying appearance or accent to the snapshot process.
+    model.config.agents = AgentSpec.defaults
     model.config.island = IslandConfig(enabled: true)
     let studio = Project(name: "Studio", path: "/tmp/studio")
     let toolkit = Project(name: "Toolkit", path: "/tmp/toolkit")

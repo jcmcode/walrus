@@ -126,6 +126,20 @@ func islandLayoutTests(_ t: T) throws {
   t.eq(layout(live, left, nil), flat)
   t.eq(layout(live, .zero, right), flat)
 
+  // On flat displays the pill must also fit double-digit counts in the monospaced
+  // themes. A camera display uses its fixed-width count wing for both.
+  let many = (0..<12).map { _ in ThreadInfo(projectID: thread.projectID, agent: "fake", cwd: "/tmp") }
+  for status in [ThreadStatus.working, .needsInput] {
+    func compactActivity(_ threads: [ThreadInfo]) -> IslandActivity {
+      IslandActivity(threads: threads, completions: [:], replyingTo: nil, now: now) { _ in status }
+    }
+    let single = compactActivity([thread]), dozen = compactActivity(many)
+    let wider = layout(dozen, nil, nil).frame
+    t.expect(wider.width > layout(single, nil, nil).frame.width)
+    t.eq(wider.midX, flat.frame.midX)
+    t.eq(layout(dozen, left, right).frame, layout(single, left, right).frame)
+  }
+
   // Keep the island completely on screen with an off-center notch, even when the
   // remaining space on the narrower side is too small for the requested open width.
   let smallScreen = CGRect(x: -850, y: -80, width: 410, height: 140)

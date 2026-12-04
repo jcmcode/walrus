@@ -126,7 +126,8 @@ commands), default agent, worktree location, notifications, chat font size. App 
 
 Turn on **Settings › Island** to see active sessions across projects at the top of the primary
 display. Click the island to review a permission request, message a session, or open the New Thread
-sheet. A finished turn appears for eight seconds and stays in the expanded list for five minutes.
+sheet. The island follows the theme and accent selected in **Settings › Appearance**.
+A finished turn appears for eight seconds and stays in the expanded list for five minutes.
 The island is off by default. This example enables it in `config.json`.
 
 ```json
