@@ -124,6 +124,17 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 commands), default agent, worktree location, notifications, chat font size. App state lives in
 `~/Library/Application Support/walrus`.
 
+Turn on **Settings › Island** to see active sessions across projects at the top of the primary
+display. Click the island to review a permission request, message a session, or open the New Thread
+sheet. A finished turn appears for eight seconds and stays in the expanded list for five minutes.
+The island is off by default. This example enables it in `config.json`.
+
+```json
+{
+  "island": { "enabled": true, "showCompletions": true, "showWhenIdle": false }
+}
+```
+
 ## Development
 
 ```sh

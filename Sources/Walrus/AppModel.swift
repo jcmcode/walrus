@@ -49,9 +49,11 @@ final class AppModel {
         statusOffers = nil
       }
       if oldValue.status != config.status { statusConfigChanged(from: oldValue.status) }
-      // host/config carries the whole config, but Status runs exclusively in the GUI.
+      if oldValue.island != config.island { configureIsland() }
+      // Status and the island run exclusively in the GUI.
       var previous = oldValue
       previous.status = config.status
+      previous.island = config.island
       if (sessionHost != nil && previous != config) || oldValue.bridgeEnabled != config.bridgeEnabled {
         syncSubagentBridge()
       }
@@ -327,6 +329,7 @@ final class AppModel {
   /// Set by MenuBarLabel (always alive) from SwiftUI's openWindow; recreates a closed window.
   @ObservationIgnored var openMainWindow: (() -> Void)?
   @ObservationIgnored private var activityTimer: Timer?
+  @ObservationIgnored private var island: ActivityIslandController?
   /// Bumped by `MainThreadWatchdog` when the main thread has been pinned for a long stretch;
   /// transcripts key their lazy history on it, so a bump rebuilds it from scratch.
   var layoutRecoveries = 0
@@ -394,6 +397,7 @@ final class AppModel {
       return await self.browserAdmission(thread)
     }
     if !Snapshots.isIsolatedRun {
+      configureIsland()
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
           try SubagentSkill.syncGlobalSkill(config: config, bundledFile: bundledFile)
@@ -458,6 +462,17 @@ final class AppModel {
     if perProject != projectActivity { projectActivity = perProject }
     trackActivity()
     checkUsageNotifications()
+    island?.refresh()
+  }
+
+  private func configureIsland() {
+    guard !Snapshots.isIsolatedRun, config.island.enabled else {
+      island?.stop()
+      island = nil
+      return
+    }
+    if island == nil { island = ActivityIslandController(model: self) }
+    island?.refresh()
   }
 
   private func trackActivity() {
@@ -1046,6 +1061,7 @@ final class AppModel {
         s.answerPlannerPermission()
       }
       if !info.isSubagent && !info.isHidden { self?.notify(info, "needs your input", kind: .needsInput) }
+      if info.isSubagent && !info.isHidden { self?.island?.refresh() }
       self?.subagentCoordinator.noteNeedsInput(info.id)
     }
     s.onTurnEnd = { [weak self] info, reason in
@@ -1312,6 +1328,10 @@ final class AppModel {
 
   private func turnEnded(_ info: ThreadInfo, reason: String?, reply: String?) {
     guard threadInfo(for: info.id) != nil else { return }
+    if !info.isHidden, !info.archived {
+      island?.turnEnded(info.id, reason: reason)
+      if info.isSubagent { island?.refresh() }
+    }
     if info.rambleID != nil { rambleTurnEnded(info, stopReason: reason, reply: reply) }
     if !info.isSubagent && !info.isHidden && reason != "cancelled" {
       notify(info, "finished", kind: .finished)

@@ -180,6 +180,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var planner: PlannerSettings = PlannerSettings()
   /// Status: master switch, top-bar options and the default run settings (a project may override them).
   public var status: StatusConfig = StatusConfig()
+  /// Optional Dynamic Island. Off until the user enables it; see `IslandConfig`.
+  public var island: IslandConfig = IslandConfig()
   /// Give every agent session the built-in Walrus browser (`browser_*` tools in the walrus MCP).
   public var browserEnabled: Bool = true
   /// New pages can stay offscreen until the user opens them from the thread.
@@ -288,6 +290,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
     planner = try c.decodeIfPresent(PlannerSettings.self, forKey: .planner) ?? d.planner
     status = (try? c.decodeIfPresent(StatusConfig.self, forKey: .status)) ?? d.status
+    // Same tolerance as status: a bad island object must not fail the whole config,
+    // which would then be saved back as defaults.
+    island = (try? c.decodeIfPresent(IslandConfig.self, forKey: .island)) ?? d.island
     browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? d.browserEnabled
     browserAutoOpen = try c.decodeIfPresent(Bool.self, forKey: .browserAutoOpen) ?? d.browserAutoOpen
     browserAllowExternal =
