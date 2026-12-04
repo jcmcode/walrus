@@ -4,12 +4,12 @@ import SwiftUI
 /// Content shares a single contrast backing with the window. The material only changes
 /// how much desktop shows through and how the floating chrome catches light.
 enum SurfaceRole: Sendable {
-  case window, content, bar, sidebar, floating, panel, popover, controls, field
+  case content, bar, sidebar, floating, panel, popover, controls, field
 
   /// Flat fill for the role (nil means "draw nothing").
   var flatColor: Color? {
     switch self {
-    case .window, .content, .field: Theme.bg
+    case .content, .field: Theme.bg
     case .bar: Theme.chrome
     case .sidebar, .floating: Theme.sidebar
     case .panel, .popover: Theme.panel
@@ -48,7 +48,6 @@ extension SurfaceRole {
   var fill: Color {
     guard Theme.isGlass else { return flatColor ?? .clear }
     switch self {
-    case .window: return Theme.bg.opacity(Theme.palette.windowOpacity)
     case .content: return Theme.bg.opacity(0.22)
     case .field: return Theme.raised
     default: return .clear
@@ -166,10 +165,27 @@ private struct GlassLayer<S: Shape>: View {
   }
 }
 
-/// Behind-window blur for glass themes: the desktop shows through the (non-opaque) window.
-/// Put it at the very back of the window's root view; `WindowChrome` makes the window
-/// non-opaque while a glass theme is active.
-struct WindowBackdrop: NSViewRepresentable {
+/// The main window and the detached island can both sit directly over a bright desktop.
+/// Give them the same contrast backing and honor Reduce Transparency in either window.
+struct WindowSurface: View {
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.surfacePreview) private var preview
+
+  var body: some View {
+    let palette = Theme.palette
+    let opaque = reduceTransparency || preview == .reducedTransparency
+    palette.bg.opacity(opaque ? 1 : palette.windowOpacity)
+      .background {
+        if !opaque && preview == .live && (palette.material == .foggy || palette.material == .glass) {
+          WindowBackdrop()
+        }
+      }
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+  }
+}
+
+private struct WindowBackdrop: NSViewRepresentable {
   var material: NSVisualEffectView.Material = .underWindowBackground
 
   func makeNSView(context: Context) -> NSVisualEffectView {

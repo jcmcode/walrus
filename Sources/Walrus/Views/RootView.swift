@@ -71,14 +71,7 @@ struct RootView: View {
           .transition(.move(edge: .leading).combined(with: .opacity))
       }
     }
-    .themedSurface(.window)
-    .background {
-      if glass && reduceTransparency {
-        Theme.bg.ignoresSafeArea()
-      } else if (Theme.palette.material == .foggy || Theme.palette.material == .glass) && preview == .live {
-        WindowBackdrop().ignoresSafeArea()
-      }
-    }
+    .background { WindowSurface().ignoresSafeArea() }
     .background {
       WindowChrome(fullScreen: $fullScreen, glass: glass && !reduceTransparency,
                    background: Theme.bg)
