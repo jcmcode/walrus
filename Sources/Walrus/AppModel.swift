@@ -122,9 +122,10 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
-      if newValue != nil {  // picking a session leaves the GitHub / Ramble view
+      if newValue != nil {  // Picking a session returns to the workspace.
         githubProject = nil
         openRambleID = nil
+        kanbanProject = nil
       }
       guard let id = newValue, let projectID = paneProject(id),
         projects.contains(where: { $0.id == projectID }),
@@ -199,6 +200,8 @@ final class AppModel {
   private(set) var subagentBridgeRunning = false
   /// Non-nil → the detail area shows this project's GitHub issues & PRs instead of a thread.
   var githubProject: UUID?
+  /// The board temporarily occupies the detail area while the project workspace stays saved.
+  var kanbanProject: UUID?
   /// Item id (`GitHubItem.id`) the GitHub view should select (switching to its tab) when it
   /// shows `githubProject`. GitHubView consumes it and sets it back to nil.
   var githubFocusItem: String?
@@ -248,14 +251,16 @@ final class AppModel {
   var fileIndex: [String: [String]] = [:]
 
   func openInspector(_ tab: InspectorTab) {
+    kanbanProject = nil
     inspectorTab = tab
     showDiff = true
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if showDiff && inspectorTab == tab {
+    if kanbanProject == nil && showDiff && inspectorTab == tab {
       showDiff = false
     } else {
+      kanbanProject = nil
       inspectorTab = tab
       showDiff = true
       githubProject = nil
@@ -677,6 +682,7 @@ final class AppModel {
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     githubProject = nil
+    kanbanProject = nil
     if let d = openRambleID, rambles.first(where: { $0.id == d })?.projectID != id { openRambleID = nil }
     guard id != spaces.active || workspace.root == nil else { return }
     spaces.activate(id, fallback: mostRecentThread(in: project)?.id)
@@ -851,6 +857,28 @@ final class AppModel {
 
   func threads(in project: Project) -> [ThreadInfo] {
     project.orderedThreads(self[project: project.id])
+  }
+
+  func kanbanThreads(in project: Project) -> [ThreadInfo] {
+    self[project: project.id] + archivedThreads.filter { $0.projectID == project.id }
+  }
+
+  func openKanban(_ project: Project) {
+    if project.id != activeProjectID { switchProject(project.id) }
+    githubProject = nil
+    openRambleID = nil
+    kanbanProject = project.id
+  }
+
+  @discardableResult
+  func moveKanbanThread(
+    _ id: UUID, in project: Project, from source: SessionKanbanColumn,
+    to column: SessionKanbanColumn, before anchor: UUID? = nil
+  ) -> Bool {
+    let threads = kanbanThreads(in: project)
+    return editSidebar(in: project.id) {
+      $0.moveKanbanThread(id, from: source, to: column, before: anchor, threads: threads, status: status(of:))
+    }
   }
 
   func project(for thread: ThreadInfo) -> Project? {
@@ -1136,6 +1164,7 @@ final class AppModel {
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
     if githubProject == project.id { closeGitHub() }
+    if kanbanProject == project.id { kanbanProject = nil }
     persist()
   }
 
@@ -1156,6 +1185,7 @@ final class AppModel {
     threads.append(t)
     lastAgent = agent
     if let i = projects.firstIndex(where: { $0.id == project.id }) { projects[i].lastAgent = agent }
+    kanbanProject = nil
     spaces.open(t.id, in: project.id)
     persist()
     return t
@@ -1236,8 +1266,9 @@ final class AppModel {
     let sharedRecords = Set(ordinary.filter { cleanup.sharedIDs.contains($0.id) })
     threads.removeAll { deleted.contains($0.id) || sharedRecords.contains($0) }
     for id in Set(exclusive.map(\.projectID)) {
-      if let index = projects.firstIndex(where: { $0.id == id }), projects[index].threadGroups != nil {
+      if let index = projects.firstIndex(where: { $0.id == id }) {
         projects[index].removeFromThreadGroups(deleted)
+        projects[index].removeFromKanban(deleted)
       }
     }
     for thread in exclusive { forgetThread(thread) }
@@ -1509,7 +1540,7 @@ final class AppModel {
     refreshActivity()
     let agent = config.agent(thread.agent)?.name ?? thread.agent
     let watchingNow =
-      NSApp.isActive && selection == thread.id && isMainWindowVisible
+      NSApp.isActive && kanbanProject == nil && selection == thread.id && isMainWindowVisible
       && mainWindow?.isKeyWindow == true
     // The in-app feed records everything except what you're looking at right now.
     if !watchingNow {
@@ -1521,7 +1552,7 @@ final class AppModel {
     guard !Snapshots.isIsolatedRun, config.notifications else { return }
     // Skip only when the user is looking at this very thread.
     let watching =
-      NSApp.isActive && selection == thread.id && isMainWindowVisible
+      NSApp.isActive && kanbanProject == nil && selection == thread.id && isMainWindowVisible
       && mainWindow?.isKeyWindow == true
     guard !watching else { return }
     NSApp.requestUserAttention(.informationalRequest)
@@ -1695,6 +1726,7 @@ final class AppModel {
   /// Show a project's issues & PRs in the detail area, optionally focusing `item`.
   func openGitHub(_ project: Project, item: GitHubItem? = nil) {
     openRambleID = nil
+    kanbanProject = nil
     if project.id != spaces.active { switchProject(project.id) }
     githubFocusItem = item?.id
     githubProject = project.id

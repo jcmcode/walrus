@@ -12,40 +12,45 @@ struct ProjectSwitcher: View {
 
   var body: some View {
     let project = model.activeProject
-    Button { open.toggle() } label: {
-      HStack(spacing: 9) {
-        RoundedRectangle(cornerRadius: Theme.corner(1.5))
-          .fill(project.map(Theme.projectColor) ?? Theme.textFaint)
-          .frame(width: 3, height: 26)
-        VStack(alignment: .leading, spacing: 1) {
-          Text(project?.name ?? "No project")
-            .font(Theme.ui(12.5, .semibold))
-            .foregroundStyle(Theme.text)
-            .lineLimit(1).truncationMode(.middle)
-          Text(project.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "Add a folder to start")
-            .font(Theme.mono(9.5))
-            .foregroundStyle(Theme.textMuted)
-            .lineLimit(1).truncationMode(.head)
+    HStack(spacing: 4) {
+      Button { open.toggle() } label: {
+        HStack(spacing: 9) {
+          RoundedRectangle(cornerRadius: Theme.corner(1.5))
+            .fill(project.map(Theme.projectColor) ?? Theme.textFaint)
+            .frame(width: 3, height: 26)
+          VStack(alignment: .leading, spacing: 1) {
+            Text(project?.name ?? "No project")
+              .font(Theme.ui(12.5, .semibold))
+              .foregroundStyle(Theme.text)
+              .lineLimit(1).truncationMode(.middle)
+            Text(project.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "Add a folder to start")
+              .font(Theme.mono(9.5))
+              .foregroundStyle(Theme.textMuted)
+              .lineLimit(1).truncationMode(.head)
+          }
+          Spacer(minLength: 4)
+          ProjectActivityBadges(activity: backgroundActivity, compact: true)
+            .help("Activity in other projects")
+          Image(systemName: "chevron.up.chevron.down")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(hover || open ? Theme.text : Theme.textMuted)
         }
-        Spacer(minLength: 4)
-        ProjectActivityBadges(activity: backgroundActivity, compact: true)
-          .help("Activity in other projects")
-        Image(systemName: "chevron.up.chevron.down")
-          .font(.system(size: 9, weight: .semibold))
-          .foregroundStyle(hover || open ? Theme.text : Theme.textMuted)
+        .frame(height: 40)
+        .contentShape(Rectangle())
       }
-      .padding(.leading, 8).padding(.trailing, 9)
-      .frame(height: 40)
-      .background(
-        open ? Theme.selected : (hover ? Theme.raised : Theme.bg.opacity(0.5)),
-        in: RoundedRectangle(cornerRadius: Theme.radius)
-      )
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
-      .contentShape(Rectangle())
+      .buttonStyle(.plain)
+      .help("Switch project (⌃1–9, ⇧⌘])")
+      if let project {
+        ProjectKanbanButton(project: project) { open = false }
+      }
     }
-    .buttonStyle(.plain)
+    .padding(.leading, 8).padding(.trailing, 6)
+    .background(
+      open ? Theme.selected : (hover ? Theme.raised : Theme.bg.opacity(0.5)),
+      in: RoundedRectangle(cornerRadius: Theme.radius)
+    )
+    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
     .onHover { hover = $0 }
-    .help("Switch project (⌃1–9, ⇧⌘])")
     .contextMenu { if let project { ProjectContextMenu(project: project) } }
     .popover(isPresented: $open, arrowEdge: .bottom) {
       ProjectSwitcherList { open = false }
@@ -80,7 +85,7 @@ struct ProjectSwitcherList: View {
         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
       VStack(spacing: 1) {
         ForEach(Array(model.projects.enumerated()), id: \.element.id) { i, p in
-          ProjectSwitcherRow(project: p, index: i, active: p.id == model.activeProjectID) {
+          ProjectSwitcherRow(project: p, index: i, active: p.id == model.activeProjectID, dismiss: dismiss) {
             model.jumpToProject(p.id)
             dismiss()
           }
@@ -125,26 +130,30 @@ private struct ProjectSwitcherRow: View {
   let project: Project
   let index: Int
   let active: Bool
+  let dismiss: () -> Void
   let action: () -> Void
 
   var body: some View {
-    SwitcherButtonRow(selected: active, action: action) {
-      HStack(spacing: 9) {
-        Circle().fill(Theme.projectColor(project)).frame(width: 8, height: 8)
-        VStack(alignment: .leading, spacing: 1) {
-          Text(project.name)
-            .font(Theme.ui(12, active ? .semibold : .medium))
-            .foregroundStyle(active ? Theme.text : Theme.textDim)
-            .lineLimit(1)
-          Text((project.path as NSString).abbreviatingWithTildeInPath)
-            .font(Theme.mono(9.5)).foregroundStyle(Theme.textMuted)
-            .lineLimit(1).truncationMode(.head)
+    HStack(spacing: 3) {
+      SwitcherButtonRow(selected: active, action: action) {
+        HStack(spacing: 9) {
+          Circle().fill(Theme.projectColor(project)).frame(width: 8, height: 8)
+          VStack(alignment: .leading, spacing: 1) {
+            Text(project.name)
+              .font(Theme.ui(12, active ? .semibold : .medium))
+              .foregroundStyle(active ? Theme.text : Theme.textDim)
+              .lineLimit(1)
+            Text((project.path as NSString).abbreviatingWithTildeInPath)
+              .font(Theme.mono(9.5)).foregroundStyle(Theme.textMuted)
+              .lineLimit(1).truncationMode(.head)
+          }
+          Spacer(minLength: 6)
+          ProjectActivityBadges(activity: model.projectActivity[project.id] ?? ProjectActivity())
+          if index < 9 { KeyHint("⌃\(index + 1)") }
         }
-        Spacer(minLength: 6)
-        ProjectActivityBadges(activity: model.projectActivity[project.id] ?? ProjectActivity())
-        if index < 9 { KeyHint("⌃\(index + 1)") }
+        .padding(.horizontal, 8).frame(height: 38)
       }
-      .padding(.horizontal, 8).frame(height: 38)
+      ProjectKanbanButton(project: project, onOpen: dismiss)
     }
     .contextMenu { ProjectContextMenu(project: project) }
   }
@@ -214,6 +223,7 @@ struct ProjectContextMenu: View {
     }
     Button("New Thread") { model.newThreadProject = current }
     Button("New Group…") { model.threadGroupEditor = ThreadGroupEditRequest(projectID: current.id) }
+    Button("Session Board") { model.openKanban(current) }
     Button("GitHub Issues & PRs") { model.openGitHub(current) }
     Button("Refresh GitHub") { model.refreshGitHub(current) }
     Divider()

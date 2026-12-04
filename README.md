@@ -83,6 +83,15 @@ other projects' agents, terminals or TUIs. Opening a thread from another project
 notifications, menu bar) switches to that project first; dragging one onto a pane is refused.
 Right-click a project to pick its color or its default agent.
 
+Click the board icon beside a project to open its **Session Board**. The icon stays visible at
+narrow sidebar widths. Long project names truncate so the thread count and row actions still fit.
+Threads start in Ready, Working, Needs Input, or Done based on their live status. Errors appear
+in Needs Input and archived threads start in Done. Drag a card across columns to pin it or
+within a column to reorder it. The card menu lets you rename the thread, move it, or choose
+**Follow Live Status** to restore automatic placement. Walrus remembers the order and pins
+for each project. Click a card to open its thread. Moving cards changes their board placement
+independently of archiving or restoring a thread.
+
 Press ⌃⌘S to collapse the sidebar to a strip of agent logos. A line separates projects, and a
 tinted band ties each group’s threads together. Hover over a logo for the full thread name,
 project, group, and worktree details. Click it to open that thread in its project.

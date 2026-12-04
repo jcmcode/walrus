@@ -130,6 +130,7 @@ enum Snapshots {
       (TerminalModeSnapshots.self, TerminalModeSnapshots.render),
       (WorkspaceSnapshots.self, WorkspaceSnapshots.render),
       (ProjectSpacesSnapshots.self, ProjectSpacesSnapshots.render),
+      (SessionKanbanSnapshots.self, SessionKanbanSnapshots.render),
       (SubagentSnapshots.self, SubagentSnapshots.render),
       (ScratchSnapshots.self, ScratchSnapshots.render),
       (ThemeSnapshots.self, ThemeSnapshots.render),

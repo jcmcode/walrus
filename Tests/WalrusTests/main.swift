@@ -40,6 +40,7 @@ runSuites([
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
   ("sidebar-order", sidebarOrderTests),
+  ("session-kanban", sessionKanbanTests),
   ("transcript-layout", transcriptLayoutTests),
   ("busy-streak", busyStreakTests),
   ("sidebar-groups", threadGroupTests),

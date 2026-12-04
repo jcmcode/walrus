@@ -275,9 +275,11 @@ public class ThreadSession {
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
     appendItem(
       ChatItem(kind: .user, text: trimmed, attachments: attachments.isEmpty ? nil : attachments))
-    if thread.title == "New thread" {
-      let t = trimmed.isEmpty ? (attachments.first?.name ?? trimmed) : trimmed
-      updateThread { $0.title = Self.title(from: t) }
+    updateThread {
+      if $0.title == "New thread" {
+        let t = trimmed.isEmpty ? (attachments.first?.name ?? trimmed) : trimmed
+        $0.title = Self.title(from: t)
+      }
     }
     flushItems()
     queue.append(QueuedMessage(text: trimmed, attachments: attachments))
@@ -1126,6 +1128,8 @@ public class ThreadSession {
     }
     reducer.breakMerge()
     flushItems()
+    // Record activity at turn boundaries so session lists can read the index without watching streaming rows.
+    if !thread.isHidden { updateThread { _ in } }
     setStatus(.idle)
     onTurnEnd?(thread, stopReason)
     pump()

@@ -29,7 +29,8 @@ struct TopBar: View {
     GeometryReader { geo in
       let contentStart = segmentWidth + 1 + 12  // + divider + leading padding
       // A thread title needs room; plain crumbs ("walrus", GitHub) need much less.
-      let minLeading: CGFloat = model.selectedThread != nil && model.githubProject == nil ? 300 : 170
+      let showsThread = model.selectedThread != nil && model.githubProject == nil && model.kanbanProject == nil
+      let minLeading: CGFloat = showsThread ? 300 : 170
       let collapsedSearch = Self.layout(
         geo.size.width, contentStart, trailingWidth(search: false), minLeading
       ).searchWidth == nil
@@ -108,7 +109,9 @@ struct TopBar: View {
   // MARK: Leading cluster (what you're looking at)
 
   @ViewBuilder private func leadingCluster(room: CGFloat) -> some View {
-    if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
+    if model.kanbanProject != nil, let project = model.activeProject {
+      crumb(project.name, detail: "Session Board", symbol: ProjectKanbanButton.symbol)
+    } else if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "GitHub issues & pull requests", symbol: "smallcircle.filled.circle")
     } else if let t = model.selectedThread {
       HStack(spacing: 8) {
@@ -176,7 +179,7 @@ struct TopBar: View {
   private func trailing(searchCollapsed: Bool) -> some View {
     let thread = model.selectedThread
     let session = thread.flatMap { model.existingSession($0.id) }
-    let inspector = model.showDiff && model.githubProject == nil
+    let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
     return HStack(spacing: Self.spacing) {
       if searchCollapsed {
         ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)") { model.showPalette.toggle() }

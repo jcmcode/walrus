@@ -536,15 +536,19 @@ struct ProjectHeader: View {
               .foregroundStyle(Theme.textMuted)
               .padding(.horizontal, 4).padding(.vertical, 0.5)
               .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+              .fixedSize()
           }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-
-      Spacer(minLength: 4)
+      .help(project.name)
 
       GitHubSidebarBadge(project: project)
+        .fixedSize()
+
+      ProjectKanbanButton(project: project)
 
       Button {
         model.switchProject(project.id)

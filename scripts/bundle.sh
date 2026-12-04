@@ -68,6 +68,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>UTTypeIdentifier</key><string>dev.jcmcode.walrus.thread-group</string>
     <key>UTTypeConformsTo</key><array><string>public.data</string></array>
     <key>UTTypeDescription</key><string>Walrus thread group</string>
+  </dict><dict>
+    <key>UTTypeIdentifier</key><string>dev.jcmcode.walrus.kanban-card</string>
+    <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+    <key>UTTypeDescription</key><string>Walrus session board card</string>
   </dict></array>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 </dict></plist>

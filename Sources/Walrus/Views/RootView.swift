@@ -115,7 +115,10 @@ struct RootView: View {
   }
 
   @ViewBuilder private var detail: some View {
-    if let ramble = model.openRamble {
+    if let id = model.kanbanProject, let project = model.projects.first(where: { $0.id == id }) {
+      SessionKanbanView(project: project)
+        .id(id)
+    } else if let ramble = model.openRamble {
       RambleView(ramble: ramble)
         .id(ramble.id)
     } else if let pid = model.githubProject,

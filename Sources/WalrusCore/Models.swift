@@ -18,6 +18,8 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   public var lastAgent: String?
   /// This project's Status settings override and last report. Older indexes omit it.
   public var status: ProjectStatus?
+  /// Saved board order and manual columns. Older indexes derive the whole board from session state.
+  public internal(set) var kanban: SessionKanban?
 
   public init(id: UUID = UUID(), name: String, path: String) {
     self.id = id
@@ -25,9 +27,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     self.path = path
   }
 
-  /// Matches the synthesized decoder, except that `status` can never fail the project: it is
-  /// an exploratory feature whose payload other builds may shape differently, and one bad
-  /// project would otherwise make `Store.load()` fall back to an empty state.
+  /// Optional feature data may differ across builds. Keep the project readable if it cannot decode.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decode(UUID.self, forKey: .id)
@@ -39,6 +39,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     defaultAgent = try c.decodeIfPresent(String.self, forKey: .defaultAgent)
     lastAgent = try c.decodeIfPresent(String.self, forKey: .lastAgent)
     status = try? c.decodeIfPresent(ProjectStatus.self, forKey: .status)
+    kanban = try? c.decodeIfPresent(SessionKanban.self, forKey: .kanban)
   }
 }
 
