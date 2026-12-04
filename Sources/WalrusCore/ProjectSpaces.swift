@@ -183,14 +183,22 @@ public enum ProjectColors {
   /// The project's accent: its chosen key, else one derived from its id (stable).
   public static func key(for project: Project) -> String {
     if let c = project.color, keys.contains(c) { return c }
-    let sum = withUnsafeBytes(of: project.id.uuid) { $0.reduce(0) { $0 + Int($1) } }
+    return key(for: project.id)
+  }
+
+  static func key(for id: UUID) -> String {
+    let sum = withUnsafeBytes(of: id.uuid) { $0.reduce(0) { $0 + Int($1) } }
     return keys[sum % keys.count]
   }
 
   /// The least-used accent among `projects` (palette order breaks ties).
   public static func next(for projects: [Project]) -> String {
+    next(usedKeys: projects.map { key(for: $0) })
+  }
+
+  static func next(usedKeys: [String]) -> String {
     var used: [String: Int] = [:]
-    for p in projects { used[key(for: p), default: 0] += 1 }
+    for key in usedKeys { used[key, default: 0] += 1 }
     return keys.min { (used[$0] ?? 0) < (used[$1] ?? 0) } ?? keys[0]
   }
 }

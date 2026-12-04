@@ -47,6 +47,8 @@ func threadGroupTests(_ t: T) throws {
   guard let second = project.saveThreadGroup(id: nil, name: "Follow-up", selected: [], threads: threads)
   else { return t.fail("could not create empty group") }
   t.eq(sections("follow-up").first?.threads.count, 0)
+  let secondColor = project.threadGroups?.last?.colorKey
+  t.expect(secondColor != project.threadGroups?.first?.colorKey)
   t.expect(project.moveThread(tree, toGroup: second))
   t.eq(project.group(containing: root.id)?.threadIDs, [root.id])
   t.eq(project.group(containing: tree.id)?.id, second)
@@ -65,6 +67,7 @@ func threadGroupTests(_ t: T) throws {
   project = try JSONDecoder().decode(Project.self, from: saved)
   t.eq(project.group(containing: tree.id)?.name, "Retest")
   t.eq(project.group(containing: tree.id)?.collapsed, true)
+  t.eq(project.group(containing: tree.id)?.colorKey, secondColor)
   threads[1].archived = false
   t.eq(Set(sections("Retest").flatMap(\.threads).map(\.id)), [tree.id, root.id])
   t.expect(project.moveThread(tree.id, relativeTo: misc.id, after: false, threads: threads))
@@ -97,10 +100,14 @@ func threadGroupTests(_ t: T) throws {
   t.eq(project.threadGroups?.last?.threadIDs, [])
   t.expect(project.moveThread(misc, toGroup: dataID))
   project.removeThreadGroup(dataID)
+  t.eq(project.threadGroups?.first?.colorKey, secondColor)
   project.removeThreadGroup(second)
   t.eq(project.threadGroups, nil)
   t.eq(Set(sections().flatMap(\.threads).map(\.id)), [root.id, tree.id, misc.id])
   t.eq(threads[1], tree)
+
+  let oldGroup = Data(#"{"id":"00000000-0000-0000-0000-000000000001","name":"Old","threadIDs":[],"collapsed":true}"#.utf8)
+  t.eq(try JSONDecoder().decode(ThreadGroup.self, from: oldGroup).colorKey, "green")
 }
 
 func sidebarGroupDragTests(_ t: T) throws {

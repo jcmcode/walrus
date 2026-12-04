@@ -285,7 +285,7 @@ struct WalrusCommands: Commands {
       Button("Find") {
         if !ScratchWindows.findInKeyWindow() {
           model.showMainWindow()
-          model.filterFocusTick += 1
+          model.sidebarFilterRequested = true
         }
       }
         .keyboardShortcut("f")

@@ -83,6 +83,10 @@ other projects' agents, terminals or TUIs. Opening a thread from another project
 notifications, menu bar) switches to that project first; dragging one onto a pane is refused.
 Right-click a project to pick its color or its default agent.
 
+Press ⌃⌘S to collapse the sidebar to a strip of agent logos. A line separates projects, and a
+tinted band ties each group’s threads together. Hover over a logo for the full thread name,
+project, group, and worktree details. Click it to open that thread in its project.
+
 ## Arranging sessions
 
 Drag a session from the sidebar to an edge of an open session to split the workspace left,

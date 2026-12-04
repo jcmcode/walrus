@@ -88,10 +88,11 @@ struct TopBar: View {
     HStack(spacing: 2) {
       Color.clear.frame(width: leadingInset)
       ChromeIconButton(
-        symbol: "sidebar.left", help: sidebarVisible ? "Hide sidebar (⌃⌘S)" : "Show sidebar (⌃⌘S)"
+        symbol: "sidebar.left", help: sidebarVisible ? "Collapse sidebar (⌃⌘S)" : "Expand sidebar (⌃⌘S)"
       ) {
         withAnimation(Theme.snappy) { sidebarVisible.toggle() }
       }
+      .accessibilityLabel(sidebarVisible ? "Collapse sidebar" : "Expand sidebar")
       .keyboardShortcut("s", modifiers: [.command, .control])
       if sidebarVisible {
         Spacer(minLength: 0)
