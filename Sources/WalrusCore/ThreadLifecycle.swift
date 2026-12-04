@@ -1,6 +1,12 @@
 import Foundation
 
 extension ThreadInfo {
+  /// A receiving thread still owns the shared checkout if its working subdirectory moves.
+  package var protectedCheckoutDirectories: [String] {
+    if isWorktree, let worktreePath, worktreePath != cwd { return [cwd, worktreePath] }
+    return [cwd]
+  }
+
   /// Lifecycle operations follow persisted parent links, including children hidden in the sidebar.
   public static func subtree(rootedAt id: UUID, in threads: [ThreadInfo]) -> [ThreadInfo] {
     guard let root = threads.first(where: { $0.id == id }) else { return [] }
@@ -32,7 +38,7 @@ public struct ThreadDeletion: Sendable {
   public init(deletingThread id: UUID, from all: [ThreadInfo], projects: [Project]) {
     threads = ThreadInfo.subtree(rootedAt: id, in: all)
     let deleted = Set(threads.map(\.id))
-    retainedDirectories = all.filter { !deleted.contains($0.id) }.map(\.cwd) + projects.map(\.path)
+    retainedDirectories = all.filter { !deleted.contains($0.id) }.flatMap(\.protectedCheckoutDirectories) + projects.map(\.path)
     worktreeCandidates = threads.filter(\.isWorktree)
   }
 
@@ -40,13 +46,10 @@ public struct ThreadDeletion: Sendable {
   /// The subtree starts with its root, so a user thread sharing with a child keeps its branch.
   public func worktrees(protecting currentDirectories: [String] = []) -> [ThreadInfo] {
     guard !worktreeCandidates.isEmpty else { return [] }
-    func canonical(_ path: String) -> String {
-      URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
-    }
-    let protected = Set(retainedDirectories + currentDirectories).map(canonical)
+    let protected = Set(retainedDirectories + currentDirectories).map(Git.canonicalPath)
     var seen: Set<String> = []
     return worktreeCandidates.filter { thread in
-      let path = canonical(thread.effectiveWorktreePath)
+      let path = Git.canonicalPath(thread.effectiveWorktreePath)
       return seen.insert(path).inserted && !protected.contains { $0 == path || $0.hasPrefix(path + "/") }
     }
   }

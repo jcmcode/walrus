@@ -59,7 +59,7 @@ struct WalrusApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-  @MainActor private var updateWait: Task<Void, Never>?
+  @MainActor private var terminationWait: Task<Void, Never>?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     // When run as a bare binary (swift run), make it a regular foreground app.
@@ -115,35 +115,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     ScratchWindows.terminating = true
     let updater = AppUpdater.shared
     let request = updater.takeRelaunchRequest()
-    if model.statusUpdatePending { return updateWait == nil ? .terminateNow : .terminateLater }
+    if terminationWait != nil { return .terminateLater }
+    if model.statusUpdatePending { return .terminateNow }
     if let request {
       model.statusUpdatePending = true
       if request == .sparkle {
-        updater.onSparkleRelaunchAborted = { [weak self] in self?.abortUpdate(model, sender: sender) }
+        updater.onSparkleRelaunchAborted = { [weak self] in self?.abortTermination(model, sender: sender) }
       }
-      if model.preparingSessions {
-        let start = ContinuousClock.now
-        updateWait = Task {
-          while !Task.isCancelled {
-            let elapsed = start.duration(to: .now)
-            // A checkout or Ramble launch may need longer than the command-line installer
-            // can wait. Keep that work running and release the pending termination request.
-            if request == .commandLine && elapsed >= .seconds(15) {
-              abortUpdate(model, sender: sender)
-              return
-            }
-            if elapsed >= .seconds(5), !model.statusRuns.isEmpty { model.stopStatusForUpdate() }
-            if !model.preparingSessions { break }
-            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-          }
-          guard !Task.isCancelled else { return }
-          updateWait = nil
-          sender.reply(toApplicationShouldTerminate: prepareUpdate(model))
-        }
-        return .terminateLater
-      }
+    }
+
+    // During worktree creation the branch may exist before its new thread is indexed.
+    // An ordinary Quit must let the handoff finish before deciding which agents to keep.
+    func needsPreparation() -> Bool {
+      request == nil ? model.handoffDraft?.phase == .launching : model.preparingSessions
+    }
+    func decision() -> NSApplication.TerminateReply {
+      if request == nil { return confirmQuit(model) }
       return prepareUpdate(model) ? .terminateNow : .terminateCancel
     }
+    guard needsPreparation() else { return decision() }
+    let start = ContinuousClock.now
+    terminationWait = Task {
+      while needsPreparation() {
+        let elapsed = start.duration(to: .now)
+        if request != .sparkle, elapsed >= .seconds(15) {
+          if request == nil {
+            model.postNotification(AppNotification(kind: .error, title: "Walrus stayed open",
+              body: "The handoff is still preparing its workspace. You can quit after it finishes."))
+          }
+          abortTermination(model, sender: sender)
+          return
+        }
+        if request != nil, elapsed >= .seconds(5), !model.statusRuns.isEmpty { model.stopStatusForUpdate() }
+        do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+      }
+      guard !Task.isCancelled else { return }
+      terminationWait = nil
+      sender.reply(toApplicationShouldTerminate: decision() == .terminateNow)
+    }
+    return .terminateLater
+  }
+
+  @MainActor
+  private func confirmQuit(_ model: AppModel) -> NSApplication.TerminateReply {
     let busy = model.quitBusyCount
     guard busy > 0 else { return .terminateNow }
     let alert = NSAlert()
@@ -181,11 +195,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   /// AppKit needs one negative reply if we previously deferred termination. Sparkle
   /// can also abort before there is a wait or after its task has already finished.
   @MainActor
-  private func abortUpdate(_ model: AppModel, sender: NSApplication) {
+  private func abortTermination(_ model: AppModel, sender: NSApplication) {
+    AppUpdater.shared.onSparkleRelaunchAborted = nil
     model.statusUpdatePending = false
     ScratchWindows.terminating = false
-    if let wait = updateWait {
-      updateWait = nil
+    if let wait = terminationWait {
+      terminationWait = nil
       wait.cancel()
       sender.reply(toApplicationShouldTerminate: false)
     }
@@ -330,6 +345,13 @@ struct WalrusCommands: Commands {
         model.showPalette.toggle()
       }
         .keyboardShortcut("k")
+      Button("Hand Off to Agent…") {
+        if let thread = model.selectedThread {
+          model.showMainWindow()
+          model.openHandoff(thread)
+        }
+      }
+      .disabled(model.selectedThread.map { model.canHandOff($0) } != true)
       Button("Toggle Terminal") { model.showTerminal.toggle() }
         .keyboardShortcut("j")
       Button(

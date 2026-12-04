@@ -19,6 +19,7 @@ open(pidfile, "w").write(str(os.getpid()))
 mode = "manual" if "--manual" in sys.argv else "auto"
 offered_modes = ["manual", "safe"] if mode == "manual" else ["auto", "safe", "bad", "slow", "full-access"]
 if "--refuse-auto" in sys.argv: offered_modes.append("auto")
+if "--plan" in sys.argv: offered_modes.append("plan")
 prompts = 0; model = "small"; effort = "low"
 def config():
     levels = ["low", "high"] + (["max"] if model == "big" else [])
@@ -83,6 +84,10 @@ while True:
                 got[str(r["id"])] = r["result"]["outcome"].get("optionId", "cancelled")
             chunk(sid, "a=%s,7=%s" % (got.get("a"), got.get("7")))
             reply(m["id"], {"stopReason": "end_turn"})
+        elif text == "empty":
+            reply(m["id"], {"stopReason": "end_turn"})
+        elif text == "partial":
+            chunk(sid, "incomplete brief"); reply(m["id"], {"stopReason": "max_tokens"})
         elif text == "opts":
             chunk(sid, "model=%s effort=%s" % (model, effort)); reply(m["id"], {"stopReason": "end_turn"})
         elif text == "count":

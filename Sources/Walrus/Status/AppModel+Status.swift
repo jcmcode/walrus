@@ -96,10 +96,16 @@ extension AppModel {
   func statusAgentWarning(_ settings: StatusSettings) -> String? {
     StatusAgentCheck.warning(
       agent: settings.agent, agents: config.agents, fallback: statusAgentSpec(settings),
-      knownModes: { id in
-        statusOffers?.first { $0.id == id }.flatMap { $0.modes.isEmpty ? nil : $0.modes }
-          ?? subagentCoordinator.knownModes(agent: id)
-      })
+      knownModes: knownAgentModes)
+  }
+
+  /// Bundled sessions report their modes to the host. Its latest catalog takes precedence
+  /// over the copy the GUI loaded at launch, including when the host has no modes on record.
+  func knownAgentModes(_ id: String) -> [SessionChoice]? {
+    if let offer = statusOffers?.first(where: { $0.id == id }) {
+      return offer.modes.isEmpty ? nil : offer.modes
+    }
+    return subagentCoordinator.knownModes(agent: id)
   }
 
   /// "Runs every 30 minutes while threads are changing; next run about 14:05."
@@ -132,7 +138,7 @@ extension AppModel {
     guard statusOffersTask == nil else { return }
     let generation = statusOffersGeneration
     statusOffersTask = Task { [weak self] in
-      let offers = try? await host.offersAsync()
+      let offers = try? await host.fetchOffers()
       guard let self, statusOffersGeneration == generation else { return }
       statusOffersTask = nil
       if let offers { statusOffers = offers }

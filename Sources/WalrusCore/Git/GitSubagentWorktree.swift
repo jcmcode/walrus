@@ -120,12 +120,6 @@ extension Git {
     guard let baseSHA = resolveCommit(parentTopLevel, ref: effectiveBase) else {
       return .failure(GitError("Cannot resolve base '\(effectiveBase)' to a commit"))
     }
-    let parentHeadSHA = resolveCommit(parentTopLevel, ref: "HEAD")
-    if changes != .none && parentHeadSHA == nil {
-      return .failure(
-        GitError("Cannot carry uncommitted changes: parent repository has no commits yet"))
-    }
-
     // 2. Compute parent's subdirectory relative to its worktree root.
     let realParentCWD = canonicalPath(parentCWD)
     let realParentTop = canonicalPath(parentTopLevel)
@@ -136,50 +130,45 @@ extension Git {
       relSubdir = nil
     }
 
-    // 3. Shared creation path: placed beside the primary checkout (so nested worktrees
-    //    don't nest `.worktrees`), branch acquired before checkout, rolled back on failure.
+    // Resolve the starting tree before creating the checkout. A custom worktree root
+    // may be inside the source tree. Post-checkout hooks must see the final files once.
+    var baselineSHA = baseSHA
+    if changes != .none {
+      guard let parentHeadSHA = effectiveBase == "HEAD" ? baseSHA : resolveCommit(parentTopLevel) else {
+        return .failure(GitError("Cannot carry uncommitted changes: source repository has no commits yet"))
+      }
+      switch carryParentChanges(
+        parentTopLevel: parentTopLevel, parentHeadSHA: parentHeadSHA, baseSHA: baseSHA, mode: changes)
+      {
+      case .success(let snapshot): baselineSHA = snapshot ?? baseSHA
+      case .failure(let error): return .failure(error)
+      }
+      guard resolveCommit(parentTopLevel) == parentHeadSHA else {
+        return .failure(GitError("The source HEAD changed while copying uncommitted work. Retry the checkout."))
+      }
+    }
     let created: Git.NewWorktree
-    switch addWorktree(from: parentTopLevel, newBranch: branch, root: root, at: baseSHA) {
+    switch addWorktree(from: parentTopLevel, newBranch: branch, root: root, at: baselineSHA) {
     case .success(let wt): created = wt
     case .failure(let err): return .failure(err)
     }
     let wtPath = created.path
 
-    // 4. Carry parent's uncommitted work into a clean baseline commit when requested.
-    var baselineSHA = baseSHA
-    var changesCarried = false
-    if changes != .none, let parentHeadSHA {
-      switch carryParentChanges(
-        parentTopLevel: parentTopLevel, parentHeadSHA: parentHeadSHA,
-        wtPath: wtPath, baseSHA: baseSHA, mode: changes)
-      {
-      case .success(let carried?):
-        baselineSHA = carried
-        changesCarried = true
-      case .success(nil):
-        break
-      case .failure(let err):
-        // Only discarded if still pristine at the base; otherwise it's left for inspection.
-        if case .failure(let cleanup) = discardUnusedWorktree(created) {
-          return .failure(GitError("\(err.message) \(cleanup.message)"))
-        }
-        return .failure(err)
-      }
-    }
-
-    // 5. Map child cwd to the matching subdirectory if it exists in the new worktree.
+    // Map the source subdirectory to the corresponding directory in the new checkout.
     var childCWD = wtPath
     if let relSubdir, !relSubdir.isEmpty {
       let candidate = (wtPath as NSString).appendingPathComponent(relSubdir)
       var isDir: ObjCBool = false
-      if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue {
+      // A local directory may be a symlink in the commit we just checked out.
+      if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue,
+        path(candidate, isInside: wtPath) {
         childCWD = candidate
       }
     }
 
     var result = SubagentWorktreeResult(
       worktreePath: wtPath, cwd: childCWD, branch: branch,
-      baseSHA: baseSHA, baselineSHA: baselineSHA, changesCarried: changesCarried)
+      baseSHA: baseSHA, baselineSHA: baselineSHA, changesCarried: baselineSHA != baseSHA)
     result.repo = created.repo
     return .success(result)
   }
@@ -187,7 +176,7 @@ extension Git {
   /// Snapshot parent's working tree in a throwaway index (never mutating parent's real index or
   /// files) and commit any delta as a baseline commit on the child worktree's branch.
   private static func carryParentChanges(
-    parentTopLevel: String, parentHeadSHA: String, wtPath: String, baseSHA: String,
+    parentTopLevel: String, parentHeadSHA: String, baseSHA: String,
     mode: WorktreeChangesMode
   ) -> Result<String?, GitError> {
     let tmpIndex = FileManager.default.temporaryDirectory
@@ -196,13 +185,11 @@ extension Git {
 
     // Same neutralised config as `workingTreeForRemoval`: with `core.ignoreStat` (or a
     // stale fsmonitor) `add` could silently skip edits, and hooks must not run.
+    let indexGit = ["GIT_INDEX_FILE=\(tmpIndex)", "git", "-c", "core.quotepath=true",
+                    "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "-c", "core.splitIndex=false",
+                    "-c", "core.hooksPath=/dev/null", "-C", parentTopLevel]
     func gi(_ args: [String]) -> Shell.Result {
-      Shell.run(
-        ["env", "GIT_INDEX_FILE=\(tmpIndex)", "git", "-c", "core.quotepath=off",
-         "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "-c", "core.splitIndex=false",
-         "-c", "core.hooksPath=/dev/null", "-C", parentTopLevel]
-          + args,
-        timeout: 60)
+      Shell.run(["env"] + indexGit + args, timeout: 60)
     }
 
     // Seed the throwaway index from the parent's real index when present so already-staged
@@ -218,8 +205,18 @@ extension Git {
       do {
         try FileManager.default.copyItem(atPath: realIndexPath, toPath: tmpIndex)
       } catch {
-        let rt = gi(["read-tree", parentHeadSHA])
-        guard rt.ok else { return .failure(sgFail(rt)) }
+        return .failure(GitError("Couldn't copy the source index: \(error.localizedDescription)"))
+      }
+      // core.ignoreStat=false applies to new entries. The copied index can still
+      // have old assume-unchanged flags that hide real edits from git add.
+      let flagged = gi(["ls-files", "-v"])
+      guard flagged.ok else { return .failure(sgFail(flagged)) }
+      let assumed = flagged.stdout.split(separator: "\n").filter { $0.first?.isLowercase == true }
+        .map { $0.dropFirst(2) }
+      if !assumed.isEmpty {
+        let clear = Shell.runWithInput("/usr/bin/env", indexGit + ["update-index", "--no-assume-unchanged", "--stdin"],
+          input: assumed.joined(separator: "\n") + "\n", cwd: parentTopLevel, timeout: 60)
+        guard clear.ok else { return .failure(sgFail(clear)) }
       }
     } else {
       let rt = gi(["read-tree", parentHeadSHA])
@@ -227,7 +224,20 @@ extension Git {
     }
 
     let addFlag = (mode == .all) ? "-A" : "-u"
-    let addR = gi(["add", addFlag])
+    var addArgs = ["add", addFlag, "--", "."]
+    if mode == .all {
+      // Earlier handoffs may already live below a custom root in this checkout.
+      // Git would stage each nested checkout as a gitlink with no corresponding submodule.
+      let parent = canonicalPath(parentTopLevel)
+      let prefix = parent + "/"
+      for tree in worktrees(parentTopLevel) {
+        let path = canonicalPath(tree.path)
+        if path.hasPrefix(prefix) {
+          addArgs.append(":(top,exclude,literal)" + path.dropFirst(prefix.count))
+        }
+      }
+    }
+    let addR = gi(addArgs)
     guard addR.ok else { return .failure(sgFail(addR)) }
 
     let treeR = gi(["write-tree"])
@@ -240,18 +250,10 @@ extension Git {
       return .success(nil)
     }
 
-    let message = "Walrus subagent baseline (carried \(mode.rawValue) changes from parent)"
+    let message = "Walrus worktree baseline (carried \(mode.rawValue) changes from source)"
     if baseSHA == parentHeadSHA {
-      switch commitTreeWithFallbackIdentity(
-        repo: wtPath, tree: snapshotTree, parent: baseSHA, message: message)
-      {
-      case .failure(let e):
-        return .failure(e)
-      case .success(let commit):
-        let resetR = sg(wtPath, ["reset", "--hard", "-q", commit], timeout: 60)
-        guard resetR.ok else { return .failure(sgFail(resetR)) }
-        return .success(commit)
-      }
+      return commitTreeWithFallbackIdentity(
+        repo: parentTopLevel, tree: snapshotTree, parent: baseSHA, message: message).map(Optional.some)
     }
 
     // Different base commit: three-way merge the parent's edits (parent HEAD → snapshot)
@@ -265,7 +267,7 @@ extension Git {
     case .success(let c): snapshotCommit = c
     }
     let mergeR = sg(
-      wtPath,
+      parentTopLevel,
       ["merge-tree", "--write-tree", "--no-messages", "--merge-base=\(parentHeadSHA)", baseSHA, snapshotCommit],
       timeout: 60)
     let mergedTree = mergeR.stdout.split(separator: "\n").first.map(String.init) ?? ""
@@ -274,16 +276,8 @@ extension Git {
       return .failure(
         GitError("Failed to carry parent's \(mode.rawValue) changes onto base '\(baseSHA.prefix(8))': \(why)"))
     }
-    switch commitTreeWithFallbackIdentity(
-      repo: wtPath, tree: mergedTree, parent: baseSHA, message: message)
-    {
-    case .failure(let e):
-      return .failure(e)
-    case .success(let commit):
-      let resetR = sg(wtPath, ["reset", "--hard", "-q", commit], timeout: 60)
-      guard resetR.ok else { return .failure(sgFail(resetR)) }
-      return .success(commit)
-    }
+    return commitTreeWithFallbackIdentity(
+      repo: parentTopLevel, tree: mergedTree, parent: baseSHA, message: message).map(Optional.some)
   }
 
   /// Run `commit-tree` (bypassing user hooks/signing) with a fallback identity only when

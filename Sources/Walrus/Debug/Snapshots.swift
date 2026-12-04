@@ -108,11 +108,19 @@ enum Snapshots {
       (ThemeSnapshots.self, ThemeSnapshots.render),
       (RambleSnapshots.self, RambleSnapshots.render),
       (StatusSnapshots.self, StatusSnapshots.render),
+      (HandoffSnapshots.self, HandoffSnapshots.render),
       (UsageSnapshots.self, UsageSnapshots.render),
       (UsagePanelSnapshots.self, UsagePanelSnapshots.render),
       (BrowserSnapshots.self, BrowserSnapshots.render),
     ]
     for (area, render) in areas where want(area) { autoreleasepool { render(r) } }
+    if only == ["HandoffFlow"] {
+      do { try HandoffFlow.run(model) }
+      catch {
+        print("FAIL handoff flow: \(error.localizedDescription)")
+        exit(EXIT_FAILURE)
+      }
+    }
     // Opt-in only: it idles for several seconds to measure CPU (see LayoutSoak.swift).
     if only?.contains(where: { "LayoutSoakSnapshots".hasPrefix($0) }) == true { LayoutSoakSnapshots.render(r) }
     if only?.contains("ThemeSoak") == true { LayoutSoakSnapshots.checkThemeSwitching() }

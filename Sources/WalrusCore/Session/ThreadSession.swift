@@ -162,6 +162,8 @@ public class ThreadSession {
   @ObservationIgnored public var preferAutoMode = false
   /// Prefer a plan / read-only mode when no explicit mode is saved (brain-dump planners).
   @ObservationIgnored public var preferReadOnlyMode = false
+  /// A direct, disposable helper. The session host owns adapter installation.
+  @ObservationIgnored package var isHandoffSummarizer = false
   /// Directories outside the cwd the agent may read through client `fs/*` (a planner reads
   /// the project from Walrus's own folder). Read-only sessions also lose client writes.
   @ObservationIgnored public var extraReadRoots: [String] = []
@@ -720,7 +722,11 @@ public class ThreadSession {
       let needsInstall = await Task.detached { AdapterInstaller.needsInstall(spec, dir: dir) }.value
       guard !stale() else { return }
       if needsInstall {
-        // The session host owns normal installs. A direct Status session must never start a competing npm.
+        // Direct reporting sessions share adapters with the host and must not race its installer.
+        if isHandoffSummarizer {
+          throw AdapterInstaller.InstallError(description:
+            "\(spec.name)’s adapter is missing. Open a thread with it once, then prepare the handoff again.")
+        }
         if thread.isStatusAgent == true {
           throw AdapterInstaller.InstallError(description:
             "\(spec.name)'s adapter isn't installed yet. Open a thread with it once, then run \(StatusFeature.name).")
@@ -918,6 +924,10 @@ public class ThreadSession {
     // no plan/read-only mode, or a failed switch, stops the turn instead.
     if preferReadOnlyMode {
       guard let ro = Self.preferredReadOnlyModeID(in: modes) else {
+        if isHandoffSummarizer {
+          failReadOnly("\(spec.name) has no read-only mode. Choose another summarizer.")
+          return
+        }
         failReadOnly(
           thread.isStatusAgent == true
             ? "\(spec.name) doesn't offer a plan or read-only mode, so it can't run \(StatusFeature.name). Pick another agent in Settings › \(StatusFeature.name)."
@@ -1039,17 +1049,18 @@ public class ThreadSession {
 
   // MARK: - Turns
 
+  private var inReadOnlyMode: Bool {
+    guard let id = options.currentMode, let mode = modes.first(where: { $0.id == id }) else { return false }
+    return Self.isReadOnlyMode(mode)
+  }
+
   private func pump() {
     guard !turnActive, connectTask == nil, let a = agent, let sid = sessionID, isConnected,
       !modeRestoreFailed, modeChanges == 0, !queue.isEmpty
     else { return }
     // A read-only session only ever prompts while the agent reports a read-only mode, so a
     // failed switch (or the agent changing mode) holds prompts instead of running them.
-    if preferReadOnlyMode {
-      guard let m = options.currentMode, let mode = modes.first(where: { $0.id == m }),
-        Self.isReadOnlyMode(mode)
-      else { return }
-    }
+    if preferReadOnlyMode && !inReadOnlyMode { return }
     let msg = queue.removeFirst()
     turnActive = true
     promptSent = false
@@ -1192,8 +1203,10 @@ public class ThreadSession {
     case .mode(let m):
       options.currentMode = m
       if currentMode != m { currentMode = m }
+      checkHandoffMode()
     case .configOptions(let o):
       applyConfigOptions(o)
+      checkHandoffMode()
     case .commands(let c):
       if commands != c { commands = c }
     case .usage(let used, let size):
@@ -1208,6 +1221,14 @@ public class ThreadSession {
       if title != thread.title, thread.title == "New thread" || thread.title == auto {
         updateThread { $0.title = title }
       }
+    }
+  }
+
+  /// Some adapters publish a mode change during the turn. A disposable read-only
+  /// helper must stop as soon as it reports switching to an editing mode.
+  private func checkHandoffMode() {
+    if isHandoffSummarizer, turnActive, !inReadOnlyMode {
+      fail(OptionsError("The summarizer left read-only mode before finishing."), fatal: true)
     }
   }
 
@@ -1311,7 +1332,11 @@ public class ThreadSession {
       let a = agent
       queue.removeAll()
       resetConnection()
-      a?.stop()
+      if isHandoffSummarizer {
+        a?.terminateNow(grace: 0.1)
+      } else {
+        a?.stop()
+      }
     }
     lastError = msg
     appendItem(ChatItem(kind: .error, text: msg))

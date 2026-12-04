@@ -340,7 +340,7 @@ public enum StatusAgentCheck {
     return nil
   }
 
-  static func cannotRun(_ agent: String, _ knownModes: (String) -> [SessionChoice]?) -> Bool {
+  package static func cannotRun(_ agent: String, _ knownModes: (String) -> [SessionChoice]?) -> Bool {
     if let modes = knownModes(agent), !modes.isEmpty {
       return ThreadSession.preferredReadOnlyModeID(in: modes) == nil
     }
