@@ -3,7 +3,7 @@ import SwiftUI
 import WalrusCore
 
 enum SettingsTab: String {
-  case general, appearance, agents, subagents, browser, ramble, status, terminal
+  case general, appearance, island, agents, subagents, browser, ramble, status, terminal
 
   static let selectionKey = "selectedSettingsTab"
 }
@@ -21,6 +21,9 @@ struct SettingsView: View {
       AppearanceSettings()
         .tabItem { Label("Appearance", systemImage: "paintbrush") }
         .tag(SettingsTab.appearance)
+      IslandSettings()
+        .tabItem { Label("Island", systemImage: "capsule") }
+        .tag(SettingsTab.island)
       AgentsSettings()
         .tabItem { Label("Agents", systemImage: "person.2") }
         .tag(SettingsTab.agents)

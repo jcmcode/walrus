@@ -1,0 +1,74 @@
+import SwiftUI
+import WalrusCore
+
+@MainActor
+enum IslandSnapshots {
+  static func render(_ r: Snapshots.Renderer) {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-island-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let model = AppModel(store: Store(stateURL: dir.appendingPathComponent("state.json"),
+      threadsDir: dir.appendingPathComponent("threads")))
+    // Seed the demo agents without reapplying appearance or accent to the snapshot process.
+    model.config.agents = AgentSpec.defaults
+    model.config.island = IslandConfig(enabled: true)
+    let studio = Project(name: "Studio", path: "/tmp/studio")
+    let toolkit = Project(name: "Toolkit", path: "/tmp/toolkit")
+    let working = ThreadInfo(projectID: studio.id, agent: "cursor", title: "Build the command palette", cwd: studio.path)
+    let waiting = ThreadInfo(projectID: toolkit.id, agent: "claude", title: "Update the fixtures", cwd: toolkit.path)
+    let finished = ThreadInfo(projectID: studio.id, agent: "codex", title: "Fix tab switching", cwd: studio.path)
+    model.projects = [studio, toolkit]
+    model.threads = [working, waiting, finished]
+    model.session(for: working, cachedItems: []).status = .working
+    let paused = model.session(for: waiting, cachedItems: [])
+    paused.status = .needsInput
+    model.session(for: finished, cachedItems: []).status = .idle
+
+    let island = ActivityIslandController(model: model, screen: { nil })
+    island.turnEnded(finished.id, reason: "end_turn")
+    island.refresh()
+    let renderer = Snapshots.Renderer(dir: r.dir, model: model)
+    func shot(_ name: String, notch: Bool) {
+      let layout = IslandLayout(screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+        visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 868), safeTop: notch ? 32 : 0,
+        left: notch ? CGRect(x: 0, y: 868, width: 640, height: 32) : nil,
+        right: notch ? CGRect(x: 800, y: 868, width: 640, height: 32) : nil,
+        activity: island.activity, expanded: island.expanded, composing: island.replyTo != nil)
+      renderer.shot("island-" + name, CGSize(width: layout.frame.width + 56, height: layout.frame.height + 28)) {
+        ZStack(alignment: .top) {
+          LinearGradient(colors: [Color(hex: 0x3A4651), Color(hex: 0x20272E)],
+            startPoint: .topLeading, endPoint: .bottomTrailing)
+          if notch {
+            Rectangle().fill(.white.opacity(0.09)).frame(height: layout.headerHeight)
+          }
+          IslandView(island: island, previewLayout: layout)
+            .frame(width: layout.frame.width, height: layout.frame.height)
+            .padding(.top, notch ? 0 : 10)
+          if notch {
+            UnevenRoundedRectangle(bottomLeadingRadius: 8, bottomTrailingRadius: 8)
+              .fill(.black).frame(width: layout.cutout, height: layout.headerHeight)
+              .overlay { Circle().fill(Color(hex: 0x151A24)).frame(width: 5, height: 5) }
+              .allowsHitTesting(false)
+          }
+        }
+      }
+    }
+
+    shot("attention-notch", notch: true)
+    island.toggle()
+    shot("sessions-notch", notch: true)
+    shot("sessions", notch: false)
+    island.compose(working.id)
+    island.drafts[working.id] = "Include keyboard navigation"
+    shot("message", notch: false)
+    island.back()
+    island.collapse()
+    paused.status = .idle
+    island.refresh()
+    shot("completion", notch: false)
+    shot("completion-notch", notch: true)
+    model.config.island.showCompletions = false
+    island.refresh()
+    shot("working", notch: false)
+    shot("working-notch", notch: true)
+  }
+}

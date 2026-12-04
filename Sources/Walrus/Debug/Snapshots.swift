@@ -98,6 +98,7 @@ enum Snapshots {
       (GitHubSnapshots.self, GitHubSnapshots.render), (LogoSnapshots.self, LogoSnapshots.render),
       (ComposerSnapshots.self, ComposerSnapshots.render),
       (NotificationSnapshots.self, NotificationSnapshots.render),
+      (IslandSnapshots.self, IslandSnapshots.render),
       (ViewerSnapshots.self, ViewerSnapshots.render),
       (TerminalModeSnapshots.self, TerminalModeSnapshots.render),
       (WorkspaceSnapshots.self, WorkspaceSnapshots.render),
