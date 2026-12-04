@@ -160,7 +160,10 @@ struct AppearanceSettings: View {
   var body: some View {
     @Bindable var model = model
     Form {
-      Section("Theme") {
+      Section(model.config.appearance == ThemePalette.systemID ? "Match System" : Theme.palette.name) {
+        if Theme.palette.adjustableSurfaces {
+          ThemeSurfaceControls(themeID: model.config.appearance).id(model.config.appearance)
+        }
         Picker("Component finish", selection: Binding(
           get: { ComponentFinish(rawValue: model.config.componentFinish)?.rawValue ?? "automatic" },
           set: { model.config.componentFinish = $0 }
@@ -170,7 +173,6 @@ struct AppearanceSettings: View {
             Text(finish.rawValue.capitalized).tag(finish.rawValue)
           }
         }
-        ThemePicker()
 
         LabeledContent("Accent color") {
           HStack(spacing: 8) {
@@ -204,6 +206,8 @@ struct AppearanceSettings: View {
 
         Toggle("Compact sidebar density", isOn: $model.config.compact)
       }
+
+      Section("Theme") { ThemePicker() }
 
       Section("Typography") {
         LabeledContent("Chat font size") {

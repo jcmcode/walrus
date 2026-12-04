@@ -49,7 +49,7 @@ enum MarkdownParser {
 
   /// Parsed blocks carry theme colors (inline code, links, highlighted code), so each theme
   /// gets its own cache entries and a theme switch re-renders instead of showing stale colors.
-  private static var themeKey: String { Theme.palette.id }
+  private static var themeKey: String { Theme.palette.colorCacheKey }
 
   /// Drops every parsed document, as memory pressure does. Used by the layout soak.
   static func purgeCache() { cache.removeAllObjects() }
@@ -343,7 +343,7 @@ struct MarkdownView: View, Equatable {
     .foregroundStyle(Theme.text)
     .frame(maxWidth: .infinity, alignment: .leading)
     .resolvingFileLinks(in: text)  // clickable file paths (Views/Viewer/FileLinks.swift)
-    .task(id: RenderKey(messageID: messageID, theme: Theme.palette.id)) {
+    .task(id: RenderKey(messageID: messageID, theme: Theme.palette.colorCacheKey)) {
       let (stream, input) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
       requests = input
       input.yield(text)

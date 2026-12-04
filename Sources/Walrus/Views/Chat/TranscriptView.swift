@@ -111,7 +111,6 @@ struct TranscriptView: View {
           }
         }
       }
-      .background(Theme.bg)
       .overlay {
         // Laid out against the visible height (not inside the scroll content) so it
         // can shrink to fit a short split pane instead of running under the composer.

@@ -361,7 +361,7 @@ struct PermissionCard: View {
             Button { respond(o.id) } label: {
               Text(o.name)
                 .font(Theme.ui(12, .medium))
-                .foregroundStyle(isPrimary ? Theme.onAccent : (isAllow ? Theme.text : Theme.textDim))
+                .foregroundStyle(isPrimary ? Theme.amber.contrastingInk : (isAllow ? Theme.text : Theme.textDim))
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(
                   isPrimary ? Theme.amber : Theme.raised,

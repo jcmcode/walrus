@@ -13,9 +13,11 @@ enum Snapshots {
 
     /// Render `view` at `size` (points, 2x scale) via NSHostingView in an offscreen window
     /// so AppKit-backed controls (ScrollView, TextField, Menu, Picker, Toggle) render faithfully.
-    func shot<V: View>(_ name: String, _ size: CGSize, settle: TimeInterval = 0.15, @ViewBuilder _ view: () -> V) {
+    func shot<V: View>(_ name: String, _ size: CGSize, settle: TimeInterval = 0.15,
+                       preview: SurfacePreview = .bitmap, @ViewBuilder _ view: () -> V) {
       let content = view()
         .environment(model)
+        .environment(\.surfacePreview, preview)
         .frame(width: size.width, height: size.height)
         .background(Theme.bg)
         .environment(\.colorScheme, Theme.isLight ? .light : .dark)
@@ -82,7 +84,10 @@ enum Snapshots {
       var cfg = model.config
       cfg.appearance = themeID
       cfg.accentHex = ThemePalette.resolve(themeID).accentHex
-      Theme.apply(cfg)
+      cfg.currentSurface = ThemeSurfaceOptions(
+        material: env["WALRUS_SNAPSHOT_MATERIAL"].flatMap(WindowMaterial.init(rawValue:)),
+        tintHex: env["WALRUS_SNAPSHOT_TINT"])
+      model.config = cfg
     }
     NSApp.appearance = NSAppearance(named: Theme.isLight ? .aqua : .darkAqua)
     let only = env["WALRUS_SNAPSHOT_ONLY"].map { $0.split(separator: ",").map(String.init) }
@@ -124,6 +129,7 @@ enum Snapshots {
     // Opt-in only: it idles for several seconds to measure CPU (see LayoutSoak.swift).
     if only?.contains(where: { "LayoutSoakSnapshots".hasPrefix($0) }) == true { LayoutSoakSnapshots.render(r) }
     if only?.contains("ThemeSoak") == true { LayoutSoakSnapshots.checkThemeSwitching() }
+    if only?.contains("ThemeContrast") == true { ThemeSnapshots.checkContrast() }
     exit(0)
   }
 

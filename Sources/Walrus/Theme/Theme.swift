@@ -48,8 +48,8 @@ final class ThemeState {
   func apply(_ config: WalrusConfig) {
     finishOverride = ComponentFinish(rawValue: config.componentFinish)
     selectedID = config.appearance
-    palette = ThemePalette.resolve(config.appearance)
-    accent = Color(hexString: config.accentHex) ?? palette.defaultAccent
+    palette = ThemePalette.resolve(config.appearance).applying(config.currentSurface)
+    accent = palette.readableAccent(Color(hexString: config.accentHex) ?? palette.defaultAccent)
     if ghosttyDetectedFont == nil {
       ghosttyDetectedFont = GhosttyUserConfig.fontFamily()
     }
@@ -72,9 +72,7 @@ final class ThemeState {
       MainActor.assumeIsolated {
         let s = ThemeState.shared
         guard s.selectedID == ThemePalette.systemID else { return }
-        s.palette = ThemePalette.resolve(ThemePalette.systemID)
-        NSApp.appearance = NSAppearance(named: s.palette.isLight ? .aqua : .darkAqua)
-        TerminalCache.shared.refresh(AppModel.shared.config)
+        s.apply(AppModel.shared.config)
       }
     }
   }
@@ -264,12 +262,7 @@ extension Theme {
     .black.opacity(isLight ? darkOpacity * 0.35 : darkOpacity)
   }
 
-  /// The window's base ink also provides a solid backing when macOS reduces transparency.
-  static var opaqueBackground: Color {
-    Color(nsColor: (NSColor(bg).usingColorSpace(.sRGB) ?? .black).withAlphaComponent(1))
-  }
-
-  static var onAccent: Color { opaqueBackground }
+  @MainActor static var onAccent: Color { accent.contrastingInk }
 }
 
 /// Small keyboard-hint chip, e.g. KeyHint("⌘K").

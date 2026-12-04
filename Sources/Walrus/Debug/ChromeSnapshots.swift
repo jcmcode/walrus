@@ -29,7 +29,7 @@ enum ChromeSnapshots {
     m.projects = [p1, p2]
     m.threads = [t1, t2, t3]
     m.selection = t1.id
-    let s1 = m.session(for: t1)
+    let s1 = m.session(for: t1, cachedItems: Array(DemoData.items.prefix(5)))
     s1.status = .working
     s1.models = [SessionChoice(id: "opus", name: "Opus 4.5")]
     s1.currentModel = "opus"
@@ -59,9 +59,9 @@ enum ChromeSnapshots {
     pr.shot("chrome-window", CGSize(width: 1280, height: 780), settle: 0.4) {
       window(git)
     }
-    if Theme.palette.material == .clearGlass {
-      pr.shot("chrome-window-reduced-transparency", CGSize(width: 1280, height: 780), settle: 0.4) {
-        window(git, forceOpaque: true)
+    if Theme.isGlass {
+      pr.shot("chrome-window-reduced-transparency", CGSize(width: 1280, height: 780), settle: 0.4, preview: .reducedTransparency) {
+        window(git)
       }
     }
 
@@ -112,10 +112,13 @@ enum ChromeSnapshots {
   }
 
   /// The offscreen window has no desktop to sample through the clear parts of the view.
-  private static func window(_ git: ChromeGitMonitor, forceOpaque: Bool = false) -> some View {
-    RootView(git: git, forceOpaque: forceOpaque)
+  private static func window(_ git: ChromeGitMonitor) -> some View {
+    RootView(git: git)
       .background {
-        if Theme.palette.material == .clearGlass { SeaGlassPreviewDesktop().ignoresSafeArea() }
+        if Theme.isGlass {
+          ThemePreviewDesktop(diffuse: Theme.palette.material != .transparent)
+            .ignoresSafeArea()
+        }
       }
   }
 }

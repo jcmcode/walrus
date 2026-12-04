@@ -50,10 +50,11 @@ final class AppModel {
       }
       if oldValue.status != config.status { statusConfigChanged(from: oldValue.status) }
       if oldValue.island != config.island { configureIsland() }
-      // Status and the island run exclusively in the GUI.
+      // GUI-only preferences can change without a synchronous session-host RPC.
       var previous = oldValue
       previous.status = config.status
       previous.island = config.island
+      previous.themeSurfaces = config.themeSurfaces
       if (sessionHost != nil && previous != config) || oldValue.bridgeEnabled != config.bridgeEnabled {
         syncSubagentBridge()
       }
@@ -71,7 +72,8 @@ final class AppModel {
       {
         startGitHubPolling()
       }
-      if oldValue.componentFinish != config.componentFinish || oldValue.accentHex != config.accentHex || oldValue.appearance != config.appearance
+      if oldValue.currentSurface != config.currentSurface || oldValue.componentFinish != config.componentFinish
+        || oldValue.accentHex != config.accentHex || oldValue.appearance != config.appearance
         || oldValue.monoFont != config.monoFont || oldValue.compact != config.compact
         || oldValue.terminalUsesGhosttyConfig != config.terminalUsesGhosttyConfig
         || oldValue.terminalFontSize != config.terminalFontSize

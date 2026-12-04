@@ -76,7 +76,6 @@ struct WorkspaceView: View {
         }
       }
     }
-    .background(Theme.border)  // the gaps between panes read as hairline gutters
     .background {
       if multiple {
         // ⇧⌘↩ zooms the active pane (or restores the split), like iTerm.
@@ -138,7 +137,7 @@ private struct SessionPane: View {
         MissingPane(id: id)
       }
     }
-    .background(Theme.bg)
+    .themedSurface(.content)
     .clipped()
     .background(PaneMouseFocus {
       if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
@@ -350,8 +349,9 @@ private struct WorkspaceDivider: View {
     let lit = hovered || start != nil
     ZStack {
       Rectangle()
-        .fill(lit ? Theme.accent.opacity(0.85) : .clear)
-        .frame(width: horizontal ? 2 : nil, height: horizontal ? nil : 2)
+        .fill(lit ? Theme.accent.opacity(0.85) : Theme.border)
+        .frame(width: horizontal ? (lit ? 2 : divider.frame.width) : nil,
+               height: horizontal ? nil : (lit ? 2 : divider.frame.height))
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .contentShape(Rectangle())

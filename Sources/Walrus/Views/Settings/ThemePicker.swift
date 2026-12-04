@@ -9,6 +9,7 @@ extension AppModel {
     cfg.appearance = id
     cfg.accentHex = ThemePalette.resolve(id).accentHex
     config = cfg
+    saveConfig()
   }
 
   /// Step through `ThemePalette.all` (wrapping); "system" steps from the theme it resolves to.
@@ -31,13 +32,14 @@ struct ThemePicker: View {
     VStack(alignment: .leading, spacing: 14) {
       SystemThemeCard(
         selected: model.config.appearance == ThemePalette.systemID,
-        accent: model.config.appearance == ThemePalette.systemID ? Theme.accent : nil
+        accent: model.config.appearance == ThemePalette.systemID ? Theme.accent : nil,
+        surface: model.config.themeSurfaces[ThemePalette.systemID] ?? ThemeSurfaceOptions()
       ) { model.selectTheme(ThemePalette.systemID) }
 
       AdaptiveGrid(minimum: 150, maximum: 200, spacing: 16) {
         ForEach(ThemePalette.all) { palette in
           let selected = model.config.appearance == palette.id
-          ThemeCard(palette: palette, selected: selected, accent: selected ? Theme.accent : nil) {
+          ThemeCard(palette: palette.applying(model.config.themeSurfaces[palette.id] ?? ThemeSurfaceOptions()), selected: selected, accent: selected ? Theme.accent : nil) {
             model.selectTheme(palette.id)
           }
         }
@@ -136,7 +138,7 @@ private struct ThemeBadges: View {
   var body: some View {
     HStack(spacing: 4) {
       if palette.isGlass {
-        Image(systemName: "drop.halffull").help("Liquid Glass")
+        Image(systemName: "drop.halffull").help(palette.material.rawValue.capitalized)
       }
       Image(systemName: palette.isLight ? "sun.max" : "moon")
         .help(palette.isLight ? "Light" : "Dark")
@@ -151,6 +153,7 @@ private struct ThemeBadges: View {
 private struct SystemThemeCard: View {
   let selected: Bool
   let accent: Color?
+  let surface: ThemeSurfaceOptions
   let action: () -> Void
   @State private var hovering = false
 
@@ -160,8 +163,8 @@ private struct SystemThemeCard: View {
     Button(action: action) {
       HStack(spacing: 14) {
         ZStack {
-          ThemeMock(palette: .walrus, accent: resolved == .walrus ? (accent ?? ThemePalette.walrus.defaultAccent) : ThemePalette.walrus.defaultAccent)
-          ThemeMock(palette: .daylight, accent: resolved == .daylight ? (accent ?? ThemePalette.daylight.defaultAccent) : ThemePalette.daylight.defaultAccent)
+          ThemeMock(palette: ThemePalette.walrus.applying(surface), accent: resolved == .walrus ? (accent ?? ThemePalette.walrus.defaultAccent) : ThemePalette.walrus.defaultAccent)
+          ThemeMock(palette: ThemePalette.daylight.applying(surface), accent: resolved == .daylight ? (accent ?? ThemePalette.daylight.defaultAccent) : ThemePalette.daylight.defaultAccent)
             .mask(DiagonalHalf())
         }
         .frame(width: 136, height: 85)
@@ -182,7 +185,7 @@ private struct SystemThemeCard: View {
             .fixedSize(horizontal: false, vertical: true)
           Text("Now showing \(resolved.name)")
             .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(.secondary)
             .padding(.top, 2)
         }
         Spacer(minLength: 0)
@@ -214,11 +217,20 @@ private struct DiagonalHalf: Shape {
 // MARK: - Mock
 
 /// A stand-in for the desktop in previews, where the window has nothing behind it.
-struct SeaGlassPreviewDesktop: View {
+struct ThemePreviewDesktop: View {
+  var diffuse = false
+
   var body: some View {
     Canvas { context, size in
       context.scaleBy(x: size.width / 160, y: size.height / 100)
       let bounds = Path(CGRect(x: 0, y: 0, width: 160, height: 100))
+      if diffuse {
+        context.fill(bounds, with: .linearGradient(
+          Gradient(colors: [Color(hex: 0xBFA9FF), Color(hex: 0xFFCB9E),
+                            Color(hex: 0x697DAB), Color(hex: 0x56B9A4)]),
+          startPoint: CGPoint(x: 28, y: 6), endPoint: CGPoint(x: 122, y: 98)))
+        return
+      }
       context.fill(bounds, with: .linearGradient(
         Gradient(colors: [Color(hex: 0xBFA9FF), Color(hex: 0xFFCB9E)]),
         startPoint: .zero, endPoint: CGPoint(x: 140, y: 60)))
@@ -261,12 +273,10 @@ struct ThemeMock: View {
 
       ZStack(alignment: .topLeading) {
         // Glass themes float over a "desktop" so their translucency reads.
-        if palette.material == .clearGlass {
-          SeaGlassPreviewDesktop().overlay(palette.sidebar)
-        } else if palette.isGlass {
-          wallpaper
+        if palette.isGlass {
+          ThemePreviewDesktop(diffuse: palette.material != .transparent)
         }
-        palette.bg
+        palette.bg.opacity(palette.windowOpacity)
 
         VStack(spacing: 0) {
           // Title bar
@@ -280,26 +290,18 @@ struct ThemeMock: View {
           }
           .padding(.horizontal, 4 * u)
           .frame(height: barH)
-          .background(palette.sidebar)
+          .background(palette.sidebar.opacity(palette.isGlass ? 0.76 : 1))
           .overlay(alignment: .bottom) { palette.border.frame(height: max(0.5, 0.6 * u)) }
 
           HStack(spacing: 0) {
             sidebar(u: u, r: r).frame(width: sideW)
             palette.border.frame(width: max(0.5, 0.6 * u))
-            chat(u: u, r: r)
+            chat(u: u, r: r).background(palette.bg.opacity(palette.isGlass ? 0.22 : 1))
           }
         }
       }
       .frame(width: w, height: h)
     }
-  }
-
-  private var wallpaper: some View {
-    LinearGradient(
-      colors: palette.isLight
-        ? [Color(hex: 0x9EC5FF), Color(hex: 0xF3B7D9), Color(hex: 0xFFE3A8)]
-        : [Color(hex: 0x1C2F6B), Color(hex: 0x5A2A7A), Color(hex: 0x0E5A6A)],
-      startPoint: .topLeading, endPoint: .bottomTrailing)
   }
 
   private func line(_ width: CGFloat, _ color: Color, _ u: CGFloat, height: CGFloat = 2.2) -> some View {
@@ -335,7 +337,7 @@ struct ThemeMock: View {
     }
     .padding(.top, 3.5 * u)
     .frame(maxHeight: .infinity, alignment: .top)
-    .background(palette.sidebar)
+    .background(palette.sidebar.opacity(palette.isGlass ? 0.76 : 1))
   }
 
   private func row(u: CGFloat, r: CGFloat, dot: Color, width: CGFloat, selected: Bool) -> some View {
@@ -355,7 +357,7 @@ struct ThemeMock: View {
     .padding(.horizontal, 2.4 * u)
     .frame(height: 6.4 * u)
     .background {
-      if finish != .classic {
+      if selected && finish != .classic {
         surface(.row, u, selected: selected)
       } else if selected {
         RoundedRectangle(cornerRadius: r, style: .continuous).fill(palette.selected)
@@ -459,5 +461,97 @@ extension View {
   /// Glow for mock accents in neon themes; mirrors `themeGlow` but for a given palette.
   fileprivate func themeMockGlow(_ palette: ThemePalette, _ color: Color, _ u: CGFloat) -> some View {
     shadow(color: palette.glow ? color.opacity(0.8) : .clear, radius: palette.glow ? 2 * u : 0)
+  }
+}
+
+/// Material and tint belong to the selected theme. The accent remains a separate control
+/// so a tinted workspace can keep its familiar action and focus colors.
+struct ThemeSurfaceControls: View {
+  let themeID: String
+  @Environment(AppModel.self) private var model
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @State private var draftTint: String?
+  private static let tints = [
+    ("Blue", "#518CDC"), ("Jade", "#45AA98"), ("Lilac", "#AC8FCA"),
+    ("Rose", "#CA7C92"), ("Honey", "#BF984F"),
+  ]
+
+  var body: some View {
+    Picker("Window material", selection: Binding(
+      get: { Theme.palette.material },
+      set: { material in
+        let original = ThemePalette.resolve(model.config.appearance).material
+        model.config.currentSurface.material = material == original ? nil : material
+      }
+    )) {
+      ForEach(WindowMaterial.allCases, id: \.self) { material in
+        Text(material.rawValue.capitalized).tag(material)
+      }
+    }
+    .pickerStyle(.segmented)
+
+    LabeledContent("Surface tint") {
+      HStack(spacing: 6) {
+        let tint = (draftTint ?? model.config.themeSurfaces[themeID]?.tintHex).flatMap(Color.init(hexString:))
+        Button("Original") {
+          draftTint = nil
+          model.config.currentSurface.tintHex = nil
+        }
+          .controlSize(.small)
+          .help("Restore the theme’s original surface colors")
+          .disabled(tint == nil)
+          .accessibilityAddTraits(tint == nil ? .isSelected : [])
+        ForEach(Self.tints, id: \.1) { name, hex in
+          let selected = tint?.hexString == hex
+          Button {
+            draftTint = nil
+            model.config.currentSurface.tintHex = hex
+          } label: {
+            Circle().fill(Color(hexString: hex)!)
+              .overlay(Circle().strokeBorder(Color.primary.opacity(0.3)))
+              .overlay {
+                if selected {
+                  Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color.black)
+                }
+              }
+              .frame(width: 18, height: 18)
+              .frame(width: 24, height: 24)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("\(name) surface tint")
+          .accessibilityAddTraits(selected ? .isSelected : [])
+          .help(name)
+        }
+        Divider().frame(height: 16)
+        ColorPicker("Custom surface tint", selection: Binding(
+          get: { tint ?? Theme.palette.sidebar },
+          set: { draftTint = $0.hexString }
+        ), supportsOpacity: false)
+        .labelsHidden()
+        .help("Choose a custom surface tint")
+      }
+    }
+    .task(id: draftTint) {
+      guard draftTint != nil else { return }
+      do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+      commitTint()
+    }
+    .onDisappear { commitTint() }
+    if reduceTransparency && Theme.isGlass {
+      Text("Reduce Transparency is on in macOS. The window uses solid surfaces.")
+        .font(.callout).foregroundStyle(.secondary)
+    }
+  }
+
+  /// Keep a drag local to the color well until it settles. Closing Settings or switching
+  /// themes flushes the last sample to the theme whose picker produced it.
+  private func commitTint() {
+    guard let hex = draftTint else { return }
+    draftTint = nil
+    guard model.config.themeSurfaces[themeID]?.tintHex != hex else { return }
+    model.config.themeSurfaces[themeID, default: ThemeSurfaceOptions()].tintHex = hex
+    model.saveConfig()
   }
 }

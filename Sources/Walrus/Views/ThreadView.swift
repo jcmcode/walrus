@@ -37,9 +37,12 @@ struct ThreadView: View {
                 ThreadModeSwitch(session: session)
               }
               .padding(.top, 7).padding(.bottom, 3).padding(.trailing, 10)
-              .background(
-                LinearGradient(
-                  colors: [Theme.bg, Theme.bg, Theme.bg.opacity(0)], startPoint: .top, endPoint: .bottom))
+              .background {
+                if !Theme.isGlass {
+                  LinearGradient(colors: [Theme.bg, Theme.bg, Theme.bg.opacity(0)],
+                                 startPoint: .top, endPoint: .bottom)
+                }
+              }
             }
           if thread.archived {
             ArchivedBanner(thread: thread)
@@ -61,7 +64,6 @@ struct ThreadView: View {
       }
     }
     .frame(minWidth: WorkspaceGeometry.minimumPane.width)
-    .background(Theme.bg)
     .onAppear {
       if terminalOpen { terminalMounted = true }
     }

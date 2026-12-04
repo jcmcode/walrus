@@ -11,17 +11,14 @@ struct RootView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openWindow) private var openWindow
   @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+  @Environment(\.surfacePreview) private var preview
   @State private var git: ChromeGitMonitor
   @State private var fullScreen = false
   @AppStorage("sidebarVisible") private var sidebarVisible = true
   @AppStorage("sidebarWidth") private var sidebarWidthStored: Double = Theme.sidebarDefaultWidth
 
-  /// Allows an offscreen preview to exercise the opaque window without changing macOS settings.
-  private let forceOpaque: Bool
-
-  @MainActor init(git: ChromeGitMonitor? = nil, forceOpaque: Bool = false) {
+  @MainActor init(git: ChromeGitMonitor? = nil) {
     _git = State(initialValue: git ?? ChromeGitMonitor())
-    self.forceOpaque = forceOpaque
   }
 
   private var sidebarWidth: CGFloat {
@@ -31,7 +28,7 @@ struct RootView: View {
   var body: some View {
     @Bindable var model = model
     let glass = Theme.isGlass
-    let reduceTransparency = systemReduceTransparency || forceOpaque
+    let reduceTransparency = systemReduceTransparency || preview == .reducedTransparency
     // Glass: the sidebar floats as an inset glass card that also runs under the top bar's
     // leading segment (traffic lights + sidebar buttons), like macOS 26 apps. Hairlines that
     // would cut across the card start after it.
@@ -77,14 +74,14 @@ struct RootView: View {
     .themedSurface(.window)
     .background {
       if glass && reduceTransparency {
-        Theme.opaqueBackground.ignoresSafeArea()
-      } else if Theme.palette.material == .glass && Snapshots.requested == nil {
+        Theme.bg.ignoresSafeArea()
+      } else if (Theme.palette.material == .foggy || Theme.palette.material == .glass) && preview == .live {
         WindowBackdrop().ignoresSafeArea()
       }
     }
     .background {
       WindowChrome(fullScreen: $fullScreen, glass: glass && !reduceTransparency,
-                   background: glass && reduceTransparency ? Theme.opaqueBackground : Theme.bg)
+                   background: Theme.bg)
     }
     .task(id: model.selectedThread?.cwd) { await git.watch(model.selectedThread?.cwd) }
     .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
@@ -285,7 +282,7 @@ struct EmptyStateView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Theme.bg)
+    .themedSurface(.content)
   }
 
   private func shortcutPill(_ key: String, _ label: String) -> some View {
