@@ -70,4 +70,14 @@ func threadLifecycleTests(_ t: T) throws {
   t.eq(candidates(secondOwner, [secondOwner, survivor]), [secondOwner])
   let pending = ThreadDeletion(deletingThread: owner.id, from: [owner], projects: [])
   t.eq(pending.worktrees(protecting: [alias.path]), [])
+  // An inherited cwd may have disappeared since the handoff. Resolve its existing ancestor.
+  survivor.cwd = alias.appendingPathComponent("removed/subdir").path
+  t.eq(candidates(owner, [owner, survivor]), [])
+  t.eq(pending.worktrees(protecting: [survivor.cwd]), [])
+  // The directory alias itself may have vanished. The recorded checkout still has a co-owner.
+  survivor.cwd = temp.appendingPathComponent("former-alias/package").path
+  survivor.isWorktree = true
+  survivor.worktreePath = checkout.path
+  t.eq(candidates(owner, [owner, survivor]), [])
+  t.eq(pending.worktrees(protecting: survivor.protectedCheckoutDirectories), [])
 }

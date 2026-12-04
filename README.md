@@ -83,6 +83,19 @@ other projects' agents, terminals or TUIs. Opening a thread from another project
 notifications, menu bar) switches to that project first; dragging one onto a pane is refused.
 Right-click a project to pick its color or its default agent.
 
+## Handing a chat to another agent
+
+Choose **Thread → Hand Off to Agent…**, right-click the thread in the sidebar, or search for “hand off” in ⌘K.
+Pick a summarizer with a read-only mode and a receiving agent. **Prepare Handoff** takes a snapshot of the
+chat and asks the summarizer for the goal, decisions, relevant files, and remaining work. You can edit the
+brief before sending it as the first prompt in a new thread. The source chat stays available.
+If Walrus cannot confirm delivery, the receiving thread’s composer keeps the edited brief for you to retry.
+
+Use the same folder to keep working with staged, unstaged, and untracked files. A fresh worktree starts
+a new branch at the source checkout’s current commit. Select **Include uncommitted changes** to copy
+tracked edits and non-ignored untracked files into its starting commit. For a Terminal UI thread, switch
+back to Chat first. The handoff uses the conversation visible in Chat.
+
 ## Arranging sessions
 
 Drag a session from the sidebar to an edge of an open session to split the workspace left,

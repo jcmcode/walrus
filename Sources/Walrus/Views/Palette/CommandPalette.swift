@@ -329,6 +329,13 @@ struct CommandPalette: View {
         title: (model.showDiff && model.inspectorTab == .files) ? "Hide Files" : "Show Files",
         symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
         action: { [model] in model.toggleInspector(.files) }))
+    if let source = model.selectedThread, model.canHandOff(source) {
+      out.append(
+        PaletteItem(
+          id: "agent-handoff", category: "Actions", title: "Hand Off to Agent…",
+          subtitle: source.title, symbol: "arrowshape.turn.up.right", tint: Theme.accent,
+          action: { [model] in model.openHandoff(source) }))
+    }
     if let p = model.newThreadTarget {
       out.append(
         PaletteItem(

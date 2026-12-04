@@ -235,6 +235,7 @@ final class AppModel {
   // GitHub feed (per project id), refreshed by the poller.
   var githubFeeds: [UUID: GitHubFeed] = [:]
   var githubLoading: Set<UUID> = []
+  var handoffDraft: HandoffDraft?
   var newThreadProject: Project?  // non-nil → new-thread sheet open
   var threadGroupEditor: ThreadGroupEditRequest?
   var filterFocusTick = 0  // bump to focus the sidebar filter field
@@ -1123,12 +1124,12 @@ final class AppModel {
   @discardableResult
   func createThread(
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
-    isWorktree: Bool = false, title: String? = nil, linkedItem: GitHubRef? = nil,
+    isWorktree: Bool = false, worktreePath: String? = nil, title: String? = nil, linkedItem: GitHubRef? = nil,
     terminalUI: Bool = false, prompt: String = "", launch: ThreadLaunchOptions = .init()
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: project.id, agent: agent, title: title ?? "New thread",
-      cwd: cwd ?? project.path, branch: branch, isWorktree: isWorktree)
+      cwd: cwd ?? project.path, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath)
     t.linkedItem = linkedItem
     if !terminalUI { launch.apply(to: &t) }
     if terminalUI, let spec = config.agent(agent) {
@@ -1183,7 +1184,7 @@ final class AppModel {
     return true
   }
 
-  private var workingDirectories: [String] { threads.map(\.cwd) + projects.map(\.path) }
+  private var workingDirectories: [String] { threads.flatMap(\.protectedCheckoutDirectories) + projects.map(\.path) }
 
   private func deleteThreads(_ deletion: ThreadDeletion) {
     guard !deletion.threads.isEmpty else { return }
@@ -1445,6 +1446,7 @@ final class AppModel {
   }
 
   func shutdownAll() {
+    handoffDraft?.stopSummarizing()
     // Pages are ephemeral: don't save their panes into the layouts.
     browsers.closeAll()
     let tracked = statusRuns.compactMapValues(\.threadID)
@@ -1591,11 +1593,11 @@ final class AppModel {
   @discardableResult
   func startThread(
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
-    isWorktree: Bool = false, firstMessage: String = "", title: String? = nil,
+    isWorktree: Bool = false, worktreePath: String? = nil, firstMessage: String = "", title: String? = nil,
     linkedItem: GitHubRef? = nil, terminalUI: Bool = false, launch: ThreadLaunchOptions = .init()
   ) -> ThreadInfo {
     let t = createThread(
-      in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, title: title,
+      in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath, title: title,
       linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch)
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !terminalUI, !text.isEmpty {

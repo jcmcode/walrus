@@ -463,10 +463,13 @@ struct SidebarView: View {
           model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id, initialThreads: [thread.id])
         }
       }
+      if model.canHandOff(thread) {
+        Button("Hand Off to Agent…") { model.openHandoff(thread) }
+      }
       Button("New Thread in Same Folder") {
         model.createThread(
           in: project, agent: thread.agent, cwd: thread.cwd, branch: thread.branch,
-          isWorktree: thread.isWorktree)
+          isWorktree: thread.isWorktree, worktreePath: thread.worktreePath)
       }
     }
     Button("Open Terminal") {

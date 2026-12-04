@@ -9,6 +9,7 @@ if CommandLine.arguments.dropFirst().first == "--session-host" {
 
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
+  ("handoff.workspace", handoffWorkspaceTests),
   ("store", storeTests),
   ("session.launchOptions", threadLaunchOptionsTests),
   ("ramble.parse", rambleParseTests),
@@ -28,11 +29,13 @@ runSuites([
   ("status.catalog-modes", statusCatalogModesTests),
   ("status.labels", statusLabelTests),
   ("status.adapter-guard", adapterInstallGuardTests),
+  ("handoff.brief", handoffBriefTests),
   ("ramble.retarget", rambleRetargetTests),
   ("scratch.save-as", scratchSaveAsTests),
   ("workspace", workspaceTests),
   ("project-spaces", projectSpacesTests),
   ("thread-lifecycle", threadLifecycleTests),
+  ("handoff.summarizer", handoffSummarizerTests),
   ("sessions.update-handoff", sessionHostTests),
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
