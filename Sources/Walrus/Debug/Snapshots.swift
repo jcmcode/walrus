@@ -109,6 +109,8 @@ enum Snapshots {
       (BrowserSnapshots.self, BrowserSnapshots.render),
     ]
     for (area, render) in areas where want(area) { render(r) }
+    // Opt-in only: it idles for several seconds to measure CPU (see LayoutSoak.swift).
+    if only?.contains(where: { "LayoutSoakSnapshots".hasPrefix($0) }) == true { LayoutSoakSnapshots.render(r) }
     exit(0)
   }
 

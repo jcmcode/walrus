@@ -137,7 +137,9 @@ private struct ThreadGroupChecklist: View {
         TextField("Find a thread by name or branch", text: $query)
       }
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 8) {
+        // Eager: tens of rows at most, and lazy stacks of rows like these are what kept
+        // re-laying themselves out (see TranscriptLayout).
+        VStack(alignment: .leading, spacing: 8) {
           ForEach(visible) { thread in
             Toggle(isOn: Binding(get: { selected.contains(thread.id) }, set: { checked in
               if checked { selected.insert(thread.id) } else { selected.remove(thread.id) }

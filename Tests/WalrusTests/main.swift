@@ -37,6 +37,8 @@ runSuites([
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
   ("sidebar-order", sidebarOrderTests),
+  ("transcript-layout", transcriptLayoutTests),
+  ("busy-streak", busyStreakTests),
   ("sidebar-groups", threadGroupTests),
   ("sidebar-group-drag", sidebarGroupDragTests),
   ("config", configTests),

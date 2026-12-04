@@ -35,20 +35,31 @@ struct TranscriptView: View {
 
   private final class ScrollHistory {
     var last: ScrollMetrics?
+    var loops = FollowLoopDetector()
+    /// Set when `loops` tripped: following stays off, even when the content passes the
+    /// bottom, until the user presses "Jump to latest".
+    var followSuspended = false
   }
 
   var body: some View {
     let rows = rows
     let cwd = session.thread.cwd
+    // Older history is lazy, the newest rows eager: see TranscriptLayout for why.
+    let split = TranscriptLayout.historySplit(rowCount: rows.count)
+    let lastID = rows.last?.id
     ScrollViewReader { proxy in
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 0) {
-          ForEach(rows) { row in
-            TranscriptMessageRow(
-              row: row, agentID: session.spec.id, cwd: cwd,
-              live: busy && row.id == rows.last?.id,
-              onOpenFile: { path in model.openFile(path, in: session.thread.id) })
+        VStack(alignment: .leading, spacing: 0) {
+          if split > 0 {
+            LazyVStack(alignment: .leading, spacing: 0) {
+              ForEach(rows[..<split]) { row in messageRow(row, lastID: lastID, cwd: cwd) }
+            }
+            // A remounted history row lays out at its final height on its first pass.
+            .environment(\.markdownRendersSynchronously, true)
+            // Rebuilt from scratch if the main thread has been pinned for a while anyway.
+            .id(model.layoutRecoveries)
           }
+          ForEach(rows[split...]) { row in messageRow(row, lastID: lastID, cwd: cwd) }
           if let p = permission {
             PermissionCard(prompt: p) { id in
               if DemoData.isEnabled { demoPermission = nil } else { session.respond(promptID: p.id, optionID: id) }
@@ -79,13 +90,24 @@ struct TranscriptView: View {
           let last = scrollHistory.last
           scrollHistory.last = metrics
           if metrics.atBottom {
-            if !nearBottom { nearBottom = true }
+            if !nearBottom && !scrollHistory.followSuspended { nearBottom = true }
           } else if let last, metrics.visible.minY < last.visible.minY - 0.5,
             metrics.height >= last.height, metrics.visible.height == last.visible.height
           {
             if nearBottom { nearBottom = false }
           } else if nearBottom, last?.height != metrics.height || last?.visible.height != metrics.visible.height {
-            proxy.scrollTo("bottom", anchor: .bottom)
+            let resized = metrics.visible.height != last?.visible.height
+            if scrollHistory.loops.record(
+              height: metrics.height, resized: resized, at: ProcessInfo.processInfo.systemUptime)
+            {
+              // Scrolling again is what keeps an oscillating height going. Stop following
+              // and offer "Jump to latest" instead (which follows again).
+              NSLog("walrus: transcript stopped following; its height kept returning to the same values")
+              scrollHistory.followSuspended = true
+              nearBottom = false
+            } else {
+              proxy.scrollTo("bottom", anchor: .bottom)
+            }
           }
         }
       }
@@ -109,6 +131,8 @@ struct TranscriptView: View {
         if !nearBottom && !rows.isEmpty {
           Button {
             nearBottom = true
+            scrollHistory.followSuspended = false
+            scrollHistory.loops.reset()
             withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
           } label: {
             HStack(spacing: 5) {
@@ -128,6 +152,13 @@ struct TranscriptView: View {
       }
       .onDisappear { scrollHistory.last = nil }
     }
+  }
+
+  private func messageRow(_ row: TranscriptRow, lastID: String?, cwd: String) -> some View {
+    TranscriptMessageRow(
+      row: row, agentID: session.spec.id, cwd: cwd,
+      live: busy && row.id == lastID,
+      onOpenFile: { path in model.openFile(path, in: session.thread.id) })
   }
 
   private static func showsError(_ session: ThreadSession) -> Bool {

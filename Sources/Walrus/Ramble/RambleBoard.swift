@@ -32,7 +32,9 @@ struct RambleBoard: View {
         ScrollView {
           VStack(alignment: .leading, spacing: 14) {
             if let summary = ramble.summary, !summary.isEmpty { summaryCard(summary) }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 420), spacing: 12)], spacing: 12) {
+            // Eager: a board holds a handful of variable-height cards, the shape that kept
+            // lazy stacks re-laying themselves out (see TranscriptLayout).
+            AdaptiveGrid(minimum: 270, maximum: 420, spacing: 12) {
               ForEach(visible) { task in
                 RambleTaskCard(
                   ramble: ramble, task: task, number: number(task.key),
@@ -461,6 +463,56 @@ struct RambleTaskCard: View {
     Button("Copy Prompt") {
       NSPasteboard.general.clearContents()
       NSPasteboard.general.setString(task.prompt, forType: .string)
+    }
+  }
+}
+
+/// Eager equivalent of `LazyVGrid(columns: [GridItem(.adaptive(minimum:maximum:), spacing:)],
+/// spacing:)`: as many columns as fit at `minimum`, each at most `maximum` wide, the grid
+/// centered, and each cell centered in its row like the lazy grid's.
+struct AdaptiveGrid: Layout {
+  var minimum: CGFloat
+  var maximum: CGFloat
+  var spacing: CGFloat
+
+  private func columns(_ width: CGFloat) -> (count: Int, width: CGFloat) {
+    let fits = (width + spacing) / (minimum + spacing)
+    // Clamped before converting: an ideal-size query can propose an enormous finite width.
+    let count = fits.isFinite ? max(1, Int(min(fits, 1_000))) : 1
+    return (count, min(maximum, max(0, (width - spacing * CGFloat(count - 1)) / CGFloat(count))))
+  }
+
+  private func rowHeights(_ subviews: Subviews, count: Int, width: CGFloat) -> [CGFloat] {
+    stride(from: 0, to: subviews.count, by: count).map { start in
+      subviews[start..<min(start + count, subviews.count)]
+        .map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
+        .max() ?? 0
+    }
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    // Unspecified or unbounded (an ideal-size query): ask for two columns' worth, the
+    // way the lazy grid sizes itself.
+    let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? (minimum * 2 + spacing)
+    let (count, column) = columns(width)
+    let rows = rowHeights(subviews, count: count, width: column)
+    return CGSize(width: width, height: rows.reduce(0, +) + spacing * CGFloat(max(0, rows.count - 1)))
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let (count, column) = columns(bounds.width)
+    let used = CGFloat(count) * column + CGFloat(count - 1) * spacing
+    let x0 = bounds.minX + max(0, (bounds.width - used) / 2)
+    var y = bounds.minY
+    for (row, height) in rowHeights(subviews, count: count, width: column).enumerated() {
+      for i in 0..<count {
+        let index = row * count + i
+        guard index < subviews.count else { break }
+        subviews[index].place(
+          at: CGPoint(x: x0 + CGFloat(i) * (column + spacing) + column / 2, y: y + height / 2),
+          anchor: .center, proposal: ProposedViewSize(width: column, height: nil))
+      }
+      y += height + spacing
     }
   }
 }

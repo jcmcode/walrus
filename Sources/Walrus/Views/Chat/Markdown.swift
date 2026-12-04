@@ -51,6 +51,9 @@ enum MarkdownParser {
   /// gets its own cache entries and a theme switch re-renders instead of showing stale colors.
   private static var themeKey: String { Theme.palette.id }
 
+  /// Drops every parsed document, as memory pressure does. Used by the layout soak.
+  static func purgeCache() { cache.removeAllObjects() }
+
   /// A remounted lazy row can lay out its finished message immediately.
   static func cachedBlocks(_ text: String, messageID: String?) -> [MDBlock]? {
     guard let messageID, let document = cache.object(forKey: "\(themeKey)/message/\(messageID)" as NSString),
@@ -322,8 +325,18 @@ struct MarkdownView: View, Equatable {
     lhs.messageID == rhs.messageID && lhs.text == rhs.text
   }
 
+  @Environment(\.markdownRendersSynchronously) private var synchronous
+
+  /// Rows the parse can't wait for. Off the main thread a message appears a pass later and
+  /// its row grows from nothing; inside a lazy stack that jump at the viewport edge is what
+  /// keeps the stack re-laying itself out (see TranscriptLayout), so there a cache miss
+  /// (memory pressure evicts parsed messages) parses right away unless the text is huge.
+  private static let synchronousLimit = 24_000
+
   var body: some View {
-    let blocks = self.blocks ?? MarkdownParser.cachedBlocks(text, messageID: messageID) ?? []
+    let blocks = self.blocks ?? MarkdownParser.cachedBlocks(text, messageID: messageID)
+      ?? (synchronous && text.utf8.count <= Self.synchronousLimit
+        ? MarkdownParser.blocks(text, messageID: messageID) : [])
     VStack(alignment: .leading, spacing: 10) {
       ForEach(blocks.indices, id: \.self) { i in MDBlockView(block: blocks[i]) }
     }
@@ -353,7 +366,17 @@ private struct ChatFontSizeKey: EnvironmentKey {
   static let defaultValue: CGFloat = 13
 }
 
+private struct MarkdownRendersSynchronouslyKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
 extension EnvironmentValues {
+  /// See `MarkdownView.synchronousLimit`.
+  var markdownRendersSynchronously: Bool {
+    get { self[MarkdownRendersSynchronouslyKey.self] }
+    set { self[MarkdownRendersSynchronouslyKey.self] = newValue }
+  }
+
   var chatFontSize: CGFloat {
     get { self[ChatFontSizeKey.self] }
     set { self[ChatFontSizeKey.self] = newValue }

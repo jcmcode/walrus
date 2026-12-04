@@ -1,0 +1,159 @@
+import AppKit
+import Darwin
+import SwiftUI
+import WalrusCore
+
+/// `WALRUS_SNAPSHOT=/tmp/x WALRUS_SNAPSHOT_ONLY=LayoutSoak swift run Walrus` hosts a long
+/// transcript in a nearly invisible window, shakes it the way a day of use does (scrolling, window resizes,
+/// the markdown cache being evicted under memory pressure), then lets it sit idle and
+/// measures how much CPU the main thread burns. A settled SwiftUI view costs nothing at
+/// idle, so anything above a few percent is a layout pass that keeps re-dirtying itself:
+/// the failure behind every "Walrus is at 100% CPU" report so far (603b094, 85f4a80 and
+/// the transcript after them). It exits non-zero when the idle main thread stays busy.
+///
+/// Not part of a default snapshot run (it takes several seconds); name it in
+/// `WALRUS_SNAPSHOT_ONLY` to run it. `WALRUS_SOAK_TRANSCRIPT=<path to threads/<id>.json>`
+/// soaks a real cached transcript, `WALRUS_SOAK_WIDTH` / `WALRUS_SOAK_HEIGHT` size the pane.
+/// It also prints first-layout and re-layout times, worth checking after a transcript change.
+@MainActor
+enum LayoutSoakSnapshots {
+  /// Main-thread CPU share above which an idle view counts as spinning.
+  static let idleBudget = 0.10
+
+  static func render(_ r: Snapshots.Renderer) {
+    let thread = ThreadInfo(
+      projectID: UUID(), agent: "claude", title: "Layout soak", cwd: "/Users/dev/walrus")
+    let session = ThreadSession(thread: thread, spec: AgentSpec.defaults[0])
+    let env = ProcessInfo.processInfo.environment
+    let items = env["WALRUS_SOAK_TRANSCRIPT"].flatMap(load) ?? transcript(copies: 40)
+    let size = NSSize(
+      width: env["WALRUS_SOAK_WIDTH"].flatMap(Double.init) ?? 820,
+      height: env["WALRUS_SOAK_HEIGHT"].flatMap(Double.init) ?? 700)
+    let host = NSHostingView(
+      rootView: TranscriptView(session: session, overrideItems: items)
+        .environment(r.model)
+        .background(Theme.bg))
+    host.frame = NSRect(origin: .zero, size: size)
+    // On screen on purpose: AppKit marks an offscreen window occluded and SwiftUI then
+    // skips the display-driven passes that loop. Nearly transparent and click-through
+    // so it doesn't get in the way while it runs.
+    let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let window = NSWindow(
+      contentRect: NSRect(x: screen.minX, y: screen.minY, width: size.width, height: size.height),
+      styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    window.alphaValue = 0.02
+    window.ignoresMouseEvents = true
+    window.level = .floating
+    window.orderFrontRegardless()
+    defer { window.close() }
+
+    let t0 = Date()
+    host.layoutSubtreeIfNeeded()
+    let firstLayout = Date().timeIntervalSince(t0)
+    spin(1.5)
+    let t1 = Date()
+    window.setContentSize(NSSize(width: size.width - 40, height: size.height))
+    host.layoutSubtreeIfNeeded()
+    let relayout = Date().timeIntervalSince(t1)
+    window.setContentSize(size)
+    print(String(format: "layout-soak transcript: %d items, first layout %.0f ms, resize re-layout %.0f ms",
+      items.count, firstLayout * 1000, relayout * 1000))
+    guard let scroll = host.firstDescendant(of: NSScrollView.self) else {
+      print("layout-soak: no scroll view found"); exit(1)
+    }
+
+    // Shake: jump around the history, evict parsed markdown, resize the pane.
+    let heights: [CGFloat] = [1, 0.75, 1.1, 0.85, 1].map { size.height * $0 }
+    for (i, height) in heights.enumerated() {
+      for fraction in [0.0, 0.35, 0.7, 1.0] {
+        scroll.scrollTo(fraction: fraction)
+        if i % 2 == 0 { MarkdownParser.purgeCache() }
+        spin(0.12)
+      }
+      window.setContentSize(NSSize(width: size.width, height: height))
+      spin(0.12)
+    }
+    // Back at the bottom, where the transcript follows new output.
+    scroll.scrollTo(fraction: 1)
+    MarkdownParser.purgeCache()
+    spin(1.0)
+
+    if window.occlusionState.contains(.visible) == false {
+      print("layout-soak: window is occluded, so SwiftUI skips the passes that loop; result is meaningless")
+    }
+    let cpu = mainThreadCPU(during: 3.0)
+    let verdict = cpu <= idleBudget ? "settled" : "SPINNING"
+    print(String(format: "layout-soak transcript: idle main-thread CPU %.1f%% (%@)", cpu * 100, verdict))
+    if cpu > idleBudget { exit(1) }
+  }
+
+  /// Copies of the demo transcript with distinct ids and long, varied markdown, so rows
+  /// have very different heights and lazy estimates are far from the real sizes.
+  private static func transcript(copies: Int) -> [ChatItem] {
+    var out: [ChatItem] = []
+    for c in 0..<copies {
+      for item in DemoData.items where item.kind != .error {
+        var copy = item
+        copy.id = "\(item.id)-\(c)"
+        if copy.kind == .assistant {
+          let paragraphs = (0..<(1 + c % 6)).map { p in
+            String(repeating: "Paragraph \(p) of reply \(c) explains another wrinkle in the parser. ", count: 1 + (c + p) % 5)
+          }
+          copy.text += "\n\n" + paragraphs.joined(separator: "\n\n")
+        }
+        if var tool = copy.tool {
+          tool.id = "\(tool.id)-\(c)"
+          if tool.status == "in_progress" { tool.status = "completed" }
+          copy.tool = tool
+        }
+        out.append(copy)
+      }
+    }
+    return out
+  }
+
+  private static func load(_ path: String) -> [ChatItem]? {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    guard let data = FileManager.default.contents(atPath: path) else { return nil }
+    return try? decoder.decode([ChatItem].self, from: data)
+  }
+
+  private static func spin(_ seconds: TimeInterval) {
+    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+  }
+
+  /// Share of `seconds` the main thread spent on-CPU while the run loop ran.
+  private static func mainThreadCPU(during seconds: TimeInterval) -> Double {
+    func now() -> Double {
+      var ts = timespec()
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)
+      return Double(ts.tv_sec) + Double(ts.tv_nsec) / 1e9
+    }
+    let start = now()
+    spin(seconds)
+    return (now() - start) / seconds
+  }
+}
+
+private extension NSView {
+  func firstDescendant<T: NSView>(of type: T.Type) -> T? {
+    for sub in subviews {
+      if let hit = sub as? T { return hit }
+      if let hit = sub.firstDescendant(of: type) { return hit }
+    }
+    return nil
+  }
+}
+
+private extension NSScrollView {
+  func scrollTo(fraction: Double) {
+    guard let doc = documentView else { return }
+    let maxY = max(0, doc.frame.height - contentView.bounds.height)
+    let y = doc.isFlipped ? maxY * fraction : maxY * (1 - fraction)
+    contentView.scroll(to: NSPoint(x: 0, y: y))
+    reflectScrolledClipView(contentView)
+  }
+}

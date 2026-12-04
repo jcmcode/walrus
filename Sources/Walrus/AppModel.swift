@@ -327,6 +327,10 @@ final class AppModel {
   /// Set by MenuBarLabel (always alive) from SwiftUI's openWindow; recreates a closed window.
   @ObservationIgnored var openMainWindow: (() -> Void)?
   @ObservationIgnored private var activityTimer: Timer?
+  /// Bumped by `MainThreadWatchdog` when the main thread has been pinned for a long stretch;
+  /// transcripts key their lazy history on it, so a bump rebuilds it from scratch.
+  var layoutRecoveries = 0
+  @ObservationIgnored private var watchdog: MainThreadWatchdog?
   @ObservationIgnored private var reapTimer: Timer?
   @ObservationIgnored private var githubTimer: Timer?
   /// Per-session last observed (status, item count) and when it last changed.
@@ -412,6 +416,11 @@ final class AppModel {
     }
     reapTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.reapIdleSessions() }
+    }
+    if !Snapshots.isIsolatedRun {
+      let watchdog = MainThreadWatchdog { [weak self] in self?.layoutRecoveries += 1 }
+      watchdog.start()
+      self.watchdog = watchdog
     }
     let projectIDs = state.projects.map(\.id)
     Task { [githubCache] in
