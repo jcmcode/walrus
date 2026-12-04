@@ -27,7 +27,7 @@ struct ThreadGroupBubble<Rows: View>: View {
   @ViewBuilder let rows: () -> Rows
 
   var body: some View {
-    let tint = Theme.projectColor(project)
+    let tint = Theme.projectColor(group.colorKey)
     let shape = RoundedRectangle(cornerRadius: Theme.corner(10), style: .continuous)
     let expanded = filtering || !group.collapsed
     VStack(alignment: .leading, spacing: 2) {

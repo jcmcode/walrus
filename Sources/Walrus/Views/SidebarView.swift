@@ -92,7 +92,12 @@ struct SidebarView: View {
     }
     .themedSurface(.sidebar)
     .onDisappear { drag.clear() }
-    .onChange(of: model.filterFocusTick) { _, _ in filterFocused = true }
+    .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
+      if requested {
+        filterFocused = true
+        model.sidebarFilterRequested = false
+      }
+    }
     .confirmationDialog(
       "Delete “\(pendingDelete?.title ?? "")”?",
       isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -868,7 +873,7 @@ struct StatusDot: View {
         // transaction, so a dot that appeared mid-layout kept animating its position forever
         // and re-laid out the sidebar every frame.
         Circle()
-          .fill(color)
+          .fill(Self.color(for: status))
           .frame(width: 14, height: 14)
           .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
             $0.opacity(pulse ? 0.08 / 0.35 : 1).scaleEffect(pulse ? 1 : 9.0 / 14.0)
@@ -876,7 +881,7 @@ struct StatusDot: View {
           .opacity(0.35)
       }
       Circle()
-        .fill(color)
+        .fill(Self.color(for: status))
         .frame(width: 7, height: 7)
         .opacity(status == .idle ? 0.35 : 1)
     }
@@ -895,7 +900,7 @@ struct StatusDot: View {
     .help(status.rawValue)
   }
 
-  private var color: Color {
+  static func color(for status: ThreadStatus) -> Color {
     switch status {
     case .idle: Theme.textMuted
     case .starting: Theme.textDim

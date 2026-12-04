@@ -70,6 +70,15 @@ enum ProjectSpacesSnapshots {
     pr.shot("spaces-sidebar-all", CGSize(width: 270, height: 560)) {
       SidebarView(allProjectsOverride: true)
     }
+    // Exercise the saved collapsed state without changing the real sidebar preference.
+    let suite = "walrus-rail-snapshot-\(UUID())"
+    if let defaults = UserDefaults(suiteName: suite) {
+      defaults.set(false, forKey: "sidebarVisible")
+      pr.shot("spaces-session-rail", CGSize(width: 1080, height: 640), settle: 0.5) {
+        RootView(git: git).defaultAppStorage(defaults)
+      }
+      defaults.removePersistentDomain(forName: suite)
+    }
     if let group = walrus.threadGroups?.first {
       pr.shot("spaces-edit-group", CGSize(width: 400, height: 245)) {
         ThreadGroupEditor(request: ThreadGroupEditRequest(projectID: walrus.id, action: .edit(group)))

@@ -5,6 +5,10 @@ public struct ThreadGroup: Codable, Identifiable, Hashable, Sendable {
   public fileprivate(set) var name: String
   public fileprivate(set) var threadIDs: Set<UUID>
   public fileprivate(set) var collapsed = false
+  fileprivate var color: String?
+
+  /// Older groups have no saved tint. Their IDs keep the band recognizable across edits and launches.
+  public var colorKey: String { color ?? ProjectColors.key(for: id) }
 }
 
 public struct SidebarThreadSection: Identifiable {
@@ -45,7 +49,8 @@ extension Project {
     var groups = threadGroups ?? []
     let groupID = id ?? UUID()
     if id == nil {
-      groups.append(ThreadGroup(id: groupID, name: "", threadIDs: []))
+      let color = groups.isEmpty ? ProjectColors.key(for: self) : ProjectColors.next(usedKeys: groups.map(\.colorKey))
+      groups.append(ThreadGroup(id: groupID, name: "", threadIDs: [], color: color))
     }
     guard let index = groups.firstIndex(where: { $0.id == groupID }) else { return nil }
     let eligible = Set(threads.filter(isSidebarThread).map(\.id))

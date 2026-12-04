@@ -41,6 +41,9 @@ struct RootView: View {
             .frame(width: sidebarWidth)
             .transition(.move(edge: .leading))
           SidebarResizer(width: $sidebarWidthStored)
+        } else {
+          SessionRail()
+          if !glass { Hairline(vertical: true) }
         }
         detail
           .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -73,6 +76,9 @@ struct RootView: View {
     }
     .background { WindowChrome(fullScreen: $fullScreen, glass: glass, background: Theme.bg) }
     .task(id: model.selectedThread?.cwd) { await git.watch(model.selectedThread?.cwd) }
+    .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
+      if requested { sidebarVisible = true }
+    }
     .onAppear {
       ScratchWindows.openWindowAction = openWindow
       if Snapshots.requested == nil && !model.config.subagentsSetupComplete {

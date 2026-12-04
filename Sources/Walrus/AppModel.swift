@@ -237,7 +237,7 @@ final class AppModel {
   var githubLoading: Set<UUID> = []
   var newThreadProject: Project?  // non-nil → new-thread sheet open
   var threadGroupEditor: ThreadGroupEditRequest?
-  var filterFocusTick = 0  // bump to focus the sidebar filter field
+  var sidebarFilterRequested = false
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   var fileIndex: [String: [String]] = [:]
