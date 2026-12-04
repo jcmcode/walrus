@@ -7,6 +7,15 @@ import WalrusCore
 /// Each area adds its own `static func render(_ r: Snapshots.Renderer)` and is listed below.
 @MainActor
 enum Snapshots {
+  /// AppKit consults the current pointer position as well as the event when tracking hover.
+  /// Keep both in this offscreen window without moving the user's cursor.
+  private final class SnapshotWindow: NSWindow {
+    var simulatedPointer: NSPoint?
+    override var mouseLocationOutsideOfEventStream: NSPoint {
+      simulatedPointer ?? super.mouseLocationOutsideOfEventStream
+    }
+  }
+
   @MainActor struct Renderer {
     let dir: URL
     let model: AppModel
@@ -14,7 +23,7 @@ enum Snapshots {
     /// Render `view` at `size` (points, 2x scale) via NSHostingView in an offscreen window
     /// so AppKit-backed controls (ScrollView, TextField, Menu, Picker, Toggle) render faithfully.
     func shot<V: View>(_ name: String, _ size: CGSize, settle: TimeInterval = 0.15,
-                       preview: SurfacePreview = .bitmap, @ViewBuilder _ view: () -> V) {
+                       preview: SurfacePreview = .bitmap, hoverAt: CGPoint? = nil, @ViewBuilder _ view: () -> V) {
       let content = view()
         .environment(model)
         .environment(\.surfacePreview, preview)
@@ -27,7 +36,7 @@ enum Snapshots {
       let appearance = NSAppearance(named: Theme.isLight ? .aqua : .darkAqua)
       host.appearance = appearance
 
-      let window = NSWindow(
+      let window = SnapshotWindow(
         contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
         styleMask: [.borderless], backing: .buffered, defer: false)
       window.isReleasedWhenClosed = false
@@ -36,6 +45,10 @@ enum Snapshots {
         window.close()
       }
       window.appearance = appearance
+      if hoverAt != nil {
+        window.acceptsMouseMovedEvents = true
+        window.simulatedPointer = CGPoint(x: size.width / 2, y: size.height / 2)
+      }
       window.backgroundColor = NSColor(Theme.bg)
       window.contentView = host
       window.orderBack(nil)
@@ -43,6 +56,15 @@ enum Snapshots {
       // Let SwiftUI flush layout & onAppear/task passes briefly.
       RunLoop.main.run(until: Date().addingTimeInterval(settle))
       host.layoutSubtreeIfNeeded()
+
+      if let hoverAt, let move = NSEvent.mouseEvent(with: .mouseMoved, location: host.convert(hoverAt, to: nil),
+        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
+        window.simulatedPointer = move.locationInWindow
+        window.sendEvent(move)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        host.layoutSubtreeIfNeeded()
+      }
 
       guard let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,

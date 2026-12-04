@@ -77,6 +77,10 @@ enum ProjectSpacesSnapshots {
       pr.shot("spaces-session-rail", CGSize(width: 1080, height: 640), settle: 0.5) {
         RootView(git: git).defaultAppStorage(defaults)
       }
+      // The second logo is a grouped Codex thread in a worktree.
+      pr.shot("spaces-session-rail-hover", CGSize(width: 1080, height: 640), hoverAt: CGPoint(x: 24, y: 100)) {
+        RootView(git: git).defaultAppStorage(defaults)
+      }
       defaults.removePersistentDomain(forName: suite)
     }
     if let group = walrus.threadGroups?.first {

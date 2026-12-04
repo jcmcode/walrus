@@ -55,6 +55,7 @@ struct RootView: View {
           ActivityRail(git: git, thread: thread)
         }
       }
+      .modifier(SessionRailHoverOverlay())
       Hairline().padding(.leading, cardLead)
       StatusBar(git: git)
     }

@@ -79,6 +79,7 @@ private struct RailThreadButton: View {
     let status = model.status(of: thread)
     let details = details(status: status)
     Button {
+      hovered = false
       model.selection = thread.id
     } label: {
       AgentLogo(agent: thread.agent, size: 16)
@@ -100,20 +101,92 @@ private struct RailThreadButton: View {
     }
     .buttonStyle(.plain)
     .onHover { hovered = $0 }
-    .help(details)
-    .accessibilityLabel(details)
+    .anchorPreference(key: RailHoverKey.self, value: .bounds) { bounds in
+      hovered ? RailHover(details: details, bounds: bounds) : nil
+    }
+    .accessibilityLabel(details.accessibilityLabel)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
-  private func details(status: ThreadStatus) -> String {
+  private func details(status: ThreadStatus) -> RailThreadDetails {
     let agent = model.config.agent(thread.agent)?.name ?? thread.agent
-    var lines = [thread.title, "Project · \(project.name)"]
-    if let group { lines.append("Group · \(group.name)") }
+    var fields = [(label: "Project", value: project.name)]
+    if let group { fields.append(("Group", group.name)) }
     let path = thread.isWorktree ? thread.effectiveWorktreePath : thread.cwd
     let folder = (path as NSString).abbreviatingWithTildeInPath
-    lines.append(thread.isWorktree ? "Worktree · \(folder)" : "Folder · \(folder)")
-    if let branch = thread.branch, !branch.isEmpty { lines.append("Branch · \(branch)") }
-    lines.append("\(agent) · \(threadStatusLabel(status))")
-    return lines.joined(separator: "\n")
+    fields.append((thread.isWorktree ? "Worktree" : "Folder", folder))
+    if let branch = thread.branch, !branch.isEmpty { fields.append(("Branch", branch)) }
+    return RailThreadDetails(title: thread.title, fields: fields, agentStatus: "\(agent) · \(threadStatusLabel(status))")
+  }
+}
+
+private struct RailThreadDetails {
+  let title: String
+  let fields: [(label: String, value: String)]
+  let agentStatus: String
+
+  var accessibilityLabel: String {
+    ([title] + fields.map { "\($0.label) · \($0.value)" } + [agentStatus]).joined(separator: "\n")
+  }
+}
+
+private struct RailHover {
+  let details: RailThreadDetails
+  let bounds: Anchor<CGRect>
+}
+
+private enum RailHoverKey: PreferenceKey {
+  static let defaultValue: RailHover? = nil
+  static func reduce(value: inout RailHover?, nextValue: () -> RailHover?) {
+    if let next = nextValue() { value = next }
+  }
+}
+
+/// Resolve the button's anchor over the workspace so the card can extend beyond the scrolling rail.
+struct SessionRailHoverOverlay: ViewModifier {
+  func body(content: Content) -> some View {
+    content.overlayPreferenceValue(RailHoverKey.self) { hover in
+      if let hover {
+        GeometryReader { proxy in
+          let button = proxy[hover.bounds]
+          let x = button.maxX + 12
+          if button.maxY > 0, button.minY < proxy.size.height, x < proxy.size.width {
+            card(hover.details, width: min(320, proxy.size.width - x))
+              .alignmentGuide(.top) { card in
+                let bottomLimit = proxy.size.height - card.height - 4
+                return -max(4, min(button.midY - card.height / 2, bottomLimit))
+              }
+              .frame(maxHeight: .infinity, alignment: .top)
+              .offset(x: x)
+          }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+      }
+    }
+  }
+
+  private func card(_ details: RailThreadDetails, width: CGFloat) -> some View {
+    let shape = RoundedRectangle(cornerRadius: Theme.corner(8), style: .continuous)
+    return VStack(alignment: .leading, spacing: 7) {
+      Text(verbatim: details.title)
+        .font(Theme.ui(13, .semibold)).foregroundStyle(Theme.text)
+      Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 3) {
+        ForEach(details.fields, id: \.label) { field in
+          GridRow {
+            Text(verbatim: field.label).foregroundStyle(Theme.textMuted).fixedSize()
+            Text(verbatim: field.value).foregroundStyle(Theme.text)
+          }
+        }
+      }
+      Text(verbatim: details.agentStatus).foregroundStyle(Theme.textMuted)
+    }
+    .font(Theme.ui(11.5))
+    .padding(11)
+    .frame(width: width, alignment: .leading)
+    .fixedSize(horizontal: false, vertical: true)
+    .themedSurface(.popover, in: shape)
+    .overlay { shape.strokeBorder(Theme.borderStrong) }
+    .shadow(color: Theme.floatShadow(0.32), radius: 6, y: 2)
   }
 }
