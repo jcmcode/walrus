@@ -21,11 +21,11 @@ enum ThemeSnapshots {
     let id = ThemeState.shared.selectedID
 
     // The Settings window draws a system background, not the theme's.
-    pr.shot("settings-appearance-\(id)", CGSize(width: 660, height: 1080), settle: 0.3) {
+    pr.shot("settings-appearance-\(id)", CGSize(width: 660, height: 1600), settle: 0.3) {
       AppearanceSettings()
         .background(Color(nsColor: .windowBackgroundColor))
     }
-    pr.shot("theme-picker-\(id)", CGSize(width: 600, height: 760), settle: 0.3) {
+    pr.shot("theme-picker-\(id)", CGSize(width: 600, height: 1300), settle: 0.3) {
       ThemePicker()
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

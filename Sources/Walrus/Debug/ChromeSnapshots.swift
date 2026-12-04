@@ -57,18 +57,23 @@ enum ChromeSnapshots {
     let pr = Snapshots.Renderer(dir: r.dir, model: m)
 
     pr.shot("chrome-window", CGSize(width: 1280, height: 780), settle: 0.4) {
-      RootView(git: git)
+      window(git)
+    }
+    if Theme.palette.material == .clearGlass {
+      pr.shot("chrome-window-reduced-transparency", CGSize(width: 1280, height: 780), settle: 0.4) {
+        window(git, forceOpaque: true)
+      }
     }
 
     m.openInspector(.diff)
     pr.shot("chrome-window-inspector", CGSize(width: 1440, height: 820), settle: 0.6) {
-      RootView(git: git)
+      window(git)
     }
     m.showDiff = false
 
     // Narrow: the search field collapses to an icon and the title truncates, never the badge.
     pr.shot("chrome-window-narrow", CGSize(width: 900, height: 560), settle: 0.4) {
-      RootView(git: git)
+      window(git)
     }
 
     pr.shot("chrome-topbar", CGSize(width: 1280, height: Theme.topBarHeight)) {
@@ -102,7 +107,15 @@ enum ChromeSnapshots {
     Snapshots.Renderer(dir: r.dir, model: empty).shot(
       "chrome-window-empty", CGSize(width: 1100, height: 640), settle: 0.3
     ) {
-      RootView(git: ChromeGitMonitor())
+      window(ChromeGitMonitor())
     }
+  }
+
+  /// The offscreen window has no desktop to sample through the clear parts of the view.
+  private static func window(_ git: ChromeGitMonitor, forceOpaque: Bool = false) -> some View {
+    RootView(git: git, forceOpaque: forceOpaque)
+      .background {
+        if Theme.palette.material == .clearGlass { SeaGlassPreviewDesktop().ignoresSafeArea() }
+      }
   }
 }

@@ -10,13 +10,18 @@ import WalrusCore
 struct RootView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openWindow) private var openWindow
+  @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
   @State private var git: ChromeGitMonitor
   @State private var fullScreen = false
   @AppStorage("sidebarVisible") private var sidebarVisible = true
   @AppStorage("sidebarWidth") private var sidebarWidthStored: Double = Theme.sidebarDefaultWidth
 
-  @MainActor init(git: ChromeGitMonitor? = nil) {
+  /// Allows an offscreen preview to exercise the opaque window without changing macOS settings.
+  private let forceOpaque: Bool
+
+  @MainActor init(git: ChromeGitMonitor? = nil, forceOpaque: Bool = false) {
     _git = State(initialValue: git ?? ChromeGitMonitor())
+    self.forceOpaque = forceOpaque
   }
 
   private var sidebarWidth: CGFloat {
@@ -26,6 +31,7 @@ struct RootView: View {
   var body: some View {
     @Bindable var model = model
     let glass = Theme.isGlass
+    let reduceTransparency = systemReduceTransparency || forceOpaque
     // Glass: the sidebar floats as an inset glass card that also runs under the top bar's
     // leading segment (traffic lights + sidebar buttons), like macOS 26 apps. Hairlines that
     // would cut across the card start after it.
@@ -67,11 +73,16 @@ struct RootView: View {
     }
     .themedSurface(.window)
     .background {
-      // Offscreen snapshots can't composite a behind-window blur (it paints over the
-      // SwiftUI layer in cacheDisplay), so they skip it.
-      if glass && Snapshots.requested == nil { WindowBackdrop().ignoresSafeArea() }
+      if glass && reduceTransparency {
+        Theme.opaqueBackground.ignoresSafeArea()
+      } else if Theme.palette.material == .glass && Snapshots.requested == nil {
+        WindowBackdrop().ignoresSafeArea()
+      }
     }
-    .background { WindowChrome(fullScreen: $fullScreen, glass: glass, background: Theme.bg) }
+    .background {
+      WindowChrome(fullScreen: $fullScreen, glass: glass && !reduceTransparency,
+                   background: glass && reduceTransparency ? Theme.opaqueBackground : Theme.bg)
+    }
     .task(id: model.selectedThread?.cwd) { await git.watch(model.selectedThread?.cwd) }
     .onAppear {
       ScratchWindows.openWindowAction = openWindow

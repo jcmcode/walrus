@@ -68,6 +68,7 @@ struct ComposerView: View {
       }
 
       VStack(spacing: 10) {
+        if Theme.finish == .racing { controlsRow }
         if !attachments.isEmpty {
           AttachmentTray(attachments: attachments) { model.removeAttachments([$0], from: session.thread.id) }
         }
@@ -91,14 +92,14 @@ struct ComposerView: View {
           .frame(height: editorHeight)
         }
 
-        controlsRow
+        if Theme.finish != .racing { controlsRow }
       }
       .padding(.horizontal, 14).padding(.vertical, 11)
-      .themedSurface(.panel, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.corner(12))
-          .stroke(focused ? Theme.accent.opacity(0.6) : Theme.borderStrong, lineWidth: 1)
-      )
+      .finishedSurface(.composer, emphasized: focused) {
+        let shape = RoundedRectangle(cornerRadius: Theme.corner(12))
+        Color.clear.themedSurface(.panel, in: shape)
+          .overlay(shape.stroke(focused ? Theme.accent.opacity(0.6) : Theme.borderStrong, lineWidth: 1))
+      }
       .shadow(color: Theme.floatShadow(0.24), radius: 10, y: 3)
       .animation(.spring(response: 0.28, dampingFraction: 0.85), value: attachments.map(\.id))
     }

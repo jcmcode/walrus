@@ -43,8 +43,9 @@ enum LayoutSoakSnapshots {
       styleMask: [.borderless], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     window.contentView = host
-    window.alphaValue = 0.02
+    window.alphaValue = 0.08
     window.ignoresMouseEvents = true
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     window.level = .floating
     window.orderFrontRegardless()
     defer { window.close() }
@@ -87,6 +88,72 @@ enum LayoutSoakSnapshots {
     let verdict = cpu <= idleBudget ? "settled" : "SPINNING"
     print(String(format: "layout-soak transcript: idle main-thread CPU %.1f%% (%@)", cpu * 100, verdict))
     if cpu > idleBudget { exit(1) }
+  }
+
+  /// WALRUS_SNAPSHOT_ONLY=ThemeSoak keeps a single workspace mounted while switching
+  /// themes and overrides. This exercises the sidebar and composer alongside the chat.
+  static func checkThemeSwitching() {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-theme-soak-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let model = AppModel(store: Store(stateURL: root.appendingPathComponent("state.json"),
+                                      threadsDir: root.appendingPathComponent("threads")))
+    let project = Project(name: "Preview", path: root.path)
+    model.projects = [project]
+    model.threads = (0..<12).map { i in
+      ThreadInfo(projectID: project.id, agent: i.isMultiple(of: 2) ? "claude" : "codex",
+                 title: "Session " + String(i + 1), cwd: root.path)
+    }
+    for thread in model.threads.prefix(2) { _ = model.session(for: thread, cachedItems: transcript(copies: 2)) }
+    model.selection = model.threads[0].id
+    let size = NSSize(width: 1000, height: 660)
+    let origin = NSScreen.main?.visibleFrame.origin ?? .zero
+    let window = NSWindow(contentRect: NSRect(origin: origin, size: size), styleMask: [.titled],
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.alphaValue = 0.08
+    window.ignoresMouseEvents = true
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    window.level = .floating
+    window.contentView = NSHostingView(rootView: RootView().environment(model))
+    window.orderFrontRegardless()
+    defer { window.close() }
+    func checkWorkspace(_ label: String) {
+      window.setContentSize(NSSize(width: size.width - 95, height: size.height))
+      spin(0.2)
+      model.selection = model.threads[1].id
+      spin(0.2)
+      window.setContentSize(size)
+      model.selection = model.threads[0].id
+      checkIdle(label)
+    }
+    func checkIdle(_ label: String) {
+      spin(0.8)
+      if !window.occlusionState.contains(.visible) {
+        window.orderFrontRegardless()
+        spin(0.6)
+      }
+      guard window.occlusionState.contains(.visible) else { print("theme-soak: window occluded"); exit(1) }
+      let cpu = mainThreadCPU(during: 1.5)
+      print(String(format: "theme-soak %@ idle %.1f%%", label, cpu * 100))
+      if cpu > idleBudget { exit(1) }
+    }
+    model.config.componentFinish = "automatic"
+    for palette in ThemePalette.all {
+      model.selectTheme(palette.id)
+      checkWorkspace(palette.id)
+    }
+    model.selectTheme(ThemePalette.walrus.id)
+    for finish in ComponentFinish.allCases {
+      model.config.componentFinish = finish.rawValue
+      checkWorkspace(finish.rawValue)
+    }
+    model.config.componentFinish = "automatic"
+    window.contentView = NSHostingView(rootView: AppearanceSettings().environment(model))
+    window.setContentSize(NSSize(width: 660, height: 600))
+    for palette in ThemePalette.all where palette.finish != .classic {
+      model.selectTheme(palette.id)
+      checkIdle("picker " + palette.id)
+    }
   }
 
   /// Copies of the demo transcript with distinct ids and long, varied markdown, so rows

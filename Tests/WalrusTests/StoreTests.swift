@@ -52,6 +52,12 @@ func configTests(_ t: T) throws {
   t.eq(cfg.defaultAgent, "codex")
   t.eq(cfg.configuredDefaultAgent, "codex")
   t.eq(cfg.rememberLastAgent, true)
+  t.eq(cfg.componentFinish, "automatic")
+  var finished = cfg
+  finished.componentFinish = "matte"
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(finished)).componentFinish, "matte")
+  let malformed = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"componentFinish":42}"#.utf8))
+  t.eq(malformed.componentFinish, "automatic")
   t.eq(cfg.agents.map(\.id), ["claude", "codex", "agy", "grok", "cursor"])
 
   // A config saved before Grok existed gets it appended once; a user-deleted legacy built-in

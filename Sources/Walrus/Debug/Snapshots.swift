@@ -28,6 +28,11 @@ enum Snapshots {
       let window = NSWindow(
         contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
         styleMask: [.borderless], backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      defer {
+        window.contentView = nil
+        window.close()
+      }
       window.appearance = appearance
       window.backgroundColor = NSColor(Theme.bg)
       window.contentView = host
@@ -45,12 +50,10 @@ enum Snapshots {
         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
       else {
         print("snapshot \(name): bitmap init failed")
-        window.close()
         return
       }
       rep.size = size
       host.cacheDisplay(in: host.bounds, to: rep)
-      window.close()
 
       guard let png = rep.representation(using: .png, properties: [:]) else {
         print("snapshot \(name): png encode failed")
@@ -108,9 +111,10 @@ enum Snapshots {
       (UsagePanelSnapshots.self, UsagePanelSnapshots.render),
       (BrowserSnapshots.self, BrowserSnapshots.render),
     ]
-    for (area, render) in areas where want(area) { render(r) }
+    for (area, render) in areas where want(area) { autoreleasepool { render(r) } }
     // Opt-in only: it idles for several seconds to measure CPU (see LayoutSoak.swift).
     if only?.contains(where: { "LayoutSoakSnapshots".hasPrefix($0) }) == true { LayoutSoakSnapshots.render(r) }
+    if only?.contains("ThemeSoak") == true { LayoutSoakSnapshots.checkThemeSwitching() }
     exit(0)
   }
 

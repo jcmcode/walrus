@@ -465,8 +465,10 @@ private struct UserBubble: View {
             .textSelection(.enabled)
             .lineSpacing(2.5)
             .padding(.horizontal, 14).padding(.vertical, 9)
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
-            .overlay(RoundedRectangle(cornerRadius: Theme.corner(12)).stroke(Theme.borderStrong.opacity(0.8), lineWidth: 1))
+            .finishedSurface(.message) {
+              let shape = RoundedRectangle(cornerRadius: Theme.corner(12))
+              shape.fill(Theme.panel).overlay(shape.stroke(Theme.borderStrong.opacity(0.8), lineWidth: 1))
+            }
         }
 
         HStack(spacing: 8) {

@@ -152,6 +152,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   /// Appearance: accent color (hex), "dark" | "system" mode, monospace font family
   /// (empty → the font-family from the user's Ghostty config if present, else SF Mono), UI density.
   public var accentHex: String
+  public var componentFinish = "automatic"
   public var appearance: String
   public var monoFont: String
   public var compact: Bool
@@ -261,6 +262,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     chatFontSize = try c.decodeIfPresent(Double.self, forKey: .chatFontSize) ?? d.chatFontSize
     usageRefresh = try c.decodeIfPresent(Double.self, forKey: .usageRefresh) ?? d.usageRefresh
     accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
+    componentFinish = (try? c.decode(String.self, forKey: .componentFinish)) ?? "automatic"
     appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? d.appearance
     monoFont = try c.decodeIfPresent(String.self, forKey: .monoFont) ?? d.monoFont
     compact = try c.decodeIfPresent(Bool.self, forKey: .compact) ?? d.compact

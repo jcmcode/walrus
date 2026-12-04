@@ -41,10 +41,12 @@ final class ThemeState {
   var monoFamily: String?
   var resolvedMonoFontName: String?
   var ghosttyDetectedFont: String?
+  var finishOverride: ComponentFinish?
   var compact: Bool = false
   @ObservationIgnored private var systemObserver: NSObjectProtocol?
 
   func apply(_ config: WalrusConfig) {
+    finishOverride = ComponentFinish(rawValue: config.componentFinish)
     selectedID = config.appearance
     palette = ThemePalette.resolve(config.appearance)
     accent = Color(hexString: config.accentHex) ?? palette.defaultAccent
@@ -95,8 +97,9 @@ final class ThemeState {
 /// materials, so the whole app re-themes in one place.
 enum Theme {
   static var palette: ThemePalette { PaletteStore.shared.palette }
+  @MainActor static var finish: ComponentFinish { ThemeState.shared.finishOverride ?? palette.finish }
   static var isLight: Bool { palette.isLight }
-  static var isGlass: Bool { palette.material == .glass }
+  static var isGlass: Bool { palette.isGlass }
 
   // MARK: Surfaces (darkest → lightest in dark themes)
   static var bg: Color { palette.bg }  // window / transcript background
@@ -261,12 +264,12 @@ extension Theme {
     .black.opacity(isLight ? darkOpacity * 0.35 : darkOpacity)
   }
 
-  /// Text/icon color on a solid accent (or amber/red) fill: the window background made
-  /// opaque, so it is dark-on-accent in dark themes and light-on-accent in light ones, and
-  /// never see-through in glass themes (whose `bg` is translucent).
-  static var onAccent: Color {
+  /// The window's base ink also provides a solid backing when macOS reduces transparency.
+  static var opaqueBackground: Color {
     Color(nsColor: (NSColor(bg).usingColorSpace(.sRGB) ?? .black).withAlphaComponent(1))
   }
+
+  static var onAccent: Color { opaqueBackground }
 }
 
 /// Small keyboard-hint chip, e.g. KeyHint("⌘K").

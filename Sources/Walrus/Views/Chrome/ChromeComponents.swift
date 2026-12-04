@@ -17,8 +17,10 @@ struct ChromeIconButton: View {
   let action: () -> Void
   @State private var hover = false
   @Environment(\.isEnabled) private var enabled
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
+    let springy = Theme.palette.springyIcons && enabled && !reduceMotion
     Button(action: action) {
       ZStack {
         if busy {
@@ -27,6 +29,8 @@ struct ChromeIconButton: View {
           Image(systemName: symbol)
             .font(.system(size: iconSize, weight: .regular))
             .foregroundStyle(foreground)
+            .scaleEffect(springy && hover ? 1.18 : 1)
+            .animation(springy ? .spring(duration: 0.28, bounce: 0.45) : nil, value: hover)
         }
       }
       .frame(width: size, height: size)

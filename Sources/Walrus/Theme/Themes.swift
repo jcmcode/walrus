@@ -8,6 +8,8 @@ enum SurfaceMaterial: String, Equatable, Sendable {
   /// Liquid Glass on macOS 26 (`glassEffect`), translucent materials on older systems.
   /// Palette surface colors are low-alpha tints laid over the glass.
   case glass
+  /// Glass controls over a tinted window that lets the desktop itself show through.
+  case clearGlass
 }
 
 /// One complete app theme. `config.appearance` stores the selected `id`; "system" follows
@@ -20,12 +22,16 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
   let tagline: String
   var isLight = false
   var material: SurfaceMaterial = .flat
+  var isGlass: Bool { material != .flat }
   /// Font design for UI text (`Theme.ui`). Mono text always uses the mono font.
   var uiDesign: Font.Design = .default
   /// Multiplier for `Theme.radius*`. 0 gives sharp corners.
   var radiusScale: CGFloat = 1
   /// Neon glow on accents and status dots (see `View.themeGlow`).
   var glow = false
+  var artwork: SidebarArtwork.Motif?
+  var finish: ComponentFinish = .classic
+  var springyIcons = false
 
   // Surfaces
   var bg: Color
@@ -57,6 +63,7 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
   /// Every selectable theme, in picker order. "system" is offered separately.
   static let all: [ThemePalette] = [
     .walrus, .daylight, .liquidGlass, .frost, .cyber, .phosphor, .paper, .abyss, .blueprint,
+    .gumball, .rollerDisco, .seaGlass, .citrusPress, .koiPond, .pitLane, .sundown,
   ]
 
   static func named(_ id: String) -> ThemePalette? { all.first { $0.id == id } }

@@ -158,6 +158,15 @@ struct AppearanceSettings: View {
     @Bindable var model = model
     Form {
       Section("Theme") {
+        Picker("Component finish", selection: Binding(
+          get: { ComponentFinish(rawValue: model.config.componentFinish)?.rawValue ?? "automatic" },
+          set: { model.config.componentFinish = $0 }
+        )) {
+          Text("Theme default").tag("automatic")
+          ForEach(ComponentFinish.allCases, id: \.self) { finish in
+            Text(finish.rawValue.capitalized).tag(finish.rawValue)
+          }
+        }
         ThemePicker()
 
         LabeledContent("Accent color") {

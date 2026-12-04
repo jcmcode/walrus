@@ -69,7 +69,7 @@ final class AppModel {
       {
         startGitHubPolling()
       }
-      if oldValue.accentHex != config.accentHex || oldValue.appearance != config.appearance
+      if oldValue.componentFinish != config.componentFinish || oldValue.accentHex != config.accentHex || oldValue.appearance != config.appearance
         || oldValue.monoFont != config.monoFont || oldValue.compact != config.compact
         || oldValue.terminalUsesGhosttyConfig != config.terminalUsesGhosttyConfig
         || oldValue.terminalFontSize != config.terminalFontSize

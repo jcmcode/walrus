@@ -27,8 +27,6 @@ extension AppModel {
 struct ThemePicker: View {
   @Environment(AppModel.self) private var model
 
-  private let columns = Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: 3)
-
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       SystemThemeCard(
@@ -36,7 +34,7 @@ struct ThemePicker: View {
         accent: model.config.appearance == ThemePalette.systemID ? Theme.accent : nil
       ) { model.selectTheme(ThemePalette.systemID) }
 
-      LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+      AdaptiveGrid(minimum: 150, maximum: 200, spacing: 16) {
         ForEach(ThemePalette.all) { palette in
           let selected = model.config.appearance == palette.id
           ThemeCard(palette: palette, selected: selected, accent: selected ? Theme.accent : nil) {
@@ -137,7 +135,7 @@ private struct ThemeBadges: View {
   let palette: ThemePalette
   var body: some View {
     HStack(spacing: 4) {
-      if palette.material == .glass {
+      if palette.isGlass {
         Image(systemName: "drop.halffull").help("Liquid Glass")
       }
       Image(systemName: palette.isLight ? "sun.max" : "moon")
@@ -215,12 +213,42 @@ private struct DiagonalHalf: Shape {
 
 // MARK: - Mock
 
+/// A stand-in for the desktop in previews, where the window has nothing behind it.
+struct SeaGlassPreviewDesktop: View {
+  var body: some View {
+    Canvas { context, size in
+      context.scaleBy(x: size.width / 160, y: size.height / 100)
+      let bounds = Path(CGRect(x: 0, y: 0, width: 160, height: 100))
+      context.fill(bounds, with: .linearGradient(
+        Gradient(colors: [Color(hex: 0xBFA9FF), Color(hex: 0xFFCB9E)]),
+        startPoint: .zero, endPoint: CGPoint(x: 140, y: 60)))
+      var hill = Path()
+      hill.move(to: CGPoint(x: 0, y: 83))
+      hill.addCurve(to: CGPoint(x: 160, y: 14), control1: CGPoint(x: 74, y: 103), control2: CGPoint(x: 82, y: -5))
+      hill.addLine(to: CGPoint(x: 160, y: 100))
+      hill.addLine(to: CGPoint(x: 0, y: 100))
+      hill.closeSubpath()
+      context.fill(hill, with: .linearGradient(
+        Gradient(colors: [Color(hex: 0x2555A2), Color(hex: 0x56B9A4)]),
+        startPoint: CGPoint(x: 20, y: 90), endPoint: CGPoint(x: 145, y: 15)))
+    }
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+}
+
 /// A miniature Walrus window painted from one palette: title bar with traffic lights, sidebar
 /// with a selected thread, a chat with a user bubble, an agent reply with a code block, and a
 /// composer. Everything scales with the card, and respects the theme's radius, glow and glass.
 struct ThemeMock: View {
   let palette: ThemePalette
   let accent: Color
+
+  private var finish: ComponentFinish { ThemeState.shared.finishOverride ?? palette.finish }
+
+  private func surface(_ role: FinishedSurface.Role, _ u: CGFloat, selected: Bool = false) -> some View {
+    FinishedSurface(finish: finish, role: role, palette: palette, accent: accent, emphasized: selected, unit: u * 0.22)
+  }
 
   var body: some View {
     GeometryReader { geo in
@@ -233,7 +261,11 @@ struct ThemeMock: View {
 
       ZStack(alignment: .topLeading) {
         // Glass themes float over a "desktop" so their translucency reads.
-        if palette.material == .glass { wallpaper }
+        if palette.material == .clearGlass {
+          SeaGlassPreviewDesktop().overlay(palette.sidebar)
+        } else if palette.isGlass {
+          wallpaper
+        }
         palette.bg
 
         VStack(spacing: 0) {
@@ -282,6 +314,12 @@ struct ThemeMock: View {
       row(u: u, r: r, dot: palette.amber, width: 28, selected: false)
       row(u: u, r: r, dot: palette.textFaint, width: 18, selected: false)
       Spacer(minLength: 0)
+        .frame(maxWidth: .infinity)
+        .background {
+          if let motif = palette.artwork {
+            SidebarArtwork(motif: motif, palette: palette, accent: accent)
+          }
+        }
       // Usage gauge
       VStack(alignment: .leading, spacing: 1.4 * u) {
         line(12, palette.textFaint, u, height: 1.6)
@@ -302,15 +340,24 @@ struct ThemeMock: View {
 
   private func row(u: CGFloat, r: CGFloat, dot: Color, width: CGFloat, selected: Bool) -> some View {
     HStack(spacing: 2.4 * u) {
-      Circle().fill(dot).frame(width: 2.6 * u, height: 2.6 * u)
-        .themeMockGlow(palette, dot, u)
+      if finish.agentTile {
+        RoundedRectangle(cornerRadius: u).fill(palette.raised)
+          .frame(width: 4.4 * u, height: 4.4 * u)
+          .overlay { line(2.2, palette.textDim, u, height: 0.8) }
+          .overlay(alignment: .bottomTrailing) { Circle().fill(dot).frame(width: 1.7 * u, height: 1.7 * u) }
+      } else {
+        Circle().fill(dot).frame(width: 2.6 * u, height: 2.6 * u)
+          .themeMockGlow(palette, dot, u)
+      }
       line(width, selected ? palette.text : palette.textMuted, u)
       Spacer(minLength: 0)
     }
     .padding(.horizontal, 2.4 * u)
     .frame(height: 6.4 * u)
     .background {
-      if selected {
+      if finish != .classic {
+        surface(.row, u, selected: selected)
+      } else if selected {
         RoundedRectangle(cornerRadius: r, style: .continuous).fill(palette.selected)
           .overlay(alignment: .leading) {
             Rectangle().fill(accent).frame(width: 0.9 * u).padding(.vertical, 1.2 * u)
@@ -331,8 +378,12 @@ struct ThemeMock: View {
           line(26, palette.textDim, u)
         }
         .padding(.horizontal, 3.4 * u).padding(.vertical, 2.8 * u)
-        .background(RoundedRectangle(cornerRadius: r * 1.6, style: .continuous).fill(palette.panel))
-        .overlay(RoundedRectangle(cornerRadius: r * 1.6, style: .continuous).stroke(palette.border, lineWidth: max(0.5, 0.5 * u)))
+        .background {
+          if finish == .classic {
+            let shape = RoundedRectangle(cornerRadius: r * 1.6, style: .continuous)
+            shape.fill(palette.panel).overlay(shape.stroke(palette.border, lineWidth: max(0.5, 0.5 * u)))
+          } else { surface(.message, u) }
+        }
       }
       // Agent reply
       VStack(alignment: .leading, spacing: 1.8 * u) {
@@ -376,16 +427,28 @@ struct ThemeMock: View {
       }
       Spacer(minLength: 0)
       // Composer
-      HStack(spacing: 2 * u) {
-        line(30, palette.textFaint, u, height: 1.8)
-        Spacer(minLength: 0)
-        Circle().fill(accent).frame(width: 4.6 * u, height: 4.6 * u)
-          .themeMockGlow(palette, accent, u)
+      VStack(alignment: .leading, spacing: u) {
+        if finish == .racing {
+          HStack(spacing: u) {
+            line(10, accent, u, height: 1)
+            line(6, palette.textMuted, u, height: 1)
+          }
+        }
+        HStack(spacing: 2 * u) {
+          line(30, palette.textFaint, u, height: 1.8)
+          Spacer(minLength: 0)
+          Circle().fill(accent).frame(width: 4.6 * u, height: 4.6 * u)
+            .themeMockGlow(palette, accent, u)
+        }
       }
       .padding(.leading, 3 * u).padding(.trailing, 1.6 * u)
       .frame(height: 8 * u)
-      .background(RoundedRectangle(cornerRadius: r * 1.4, style: .continuous).fill(palette.panel))
-      .overlay(RoundedRectangle(cornerRadius: r * 1.4, style: .continuous).stroke(palette.borderStrong, lineWidth: max(0.5, 0.5 * u)))
+      .background {
+        if finish == .classic {
+          let shape = RoundedRectangle(cornerRadius: r * 1.4, style: .continuous)
+          shape.fill(palette.panel).overlay(shape.stroke(palette.borderStrong, lineWidth: max(0.5, 0.5 * u)))
+        } else { surface(.composer, u) }
+      }
     }
     .padding(4 * u)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

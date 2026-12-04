@@ -55,6 +55,14 @@ struct SidebarView: View {
         .animation(.spring(duration: 0.17, bounce: 0), value: model.selection)
         .padding(.horizontal, 8)
         .padding(.bottom, 10)
+        // The illustration occupies spare space below the list, even as rows scroll past.
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.palette.artwork == nil ? .clear : Theme.sidebar)
+      }
+      .background {
+        if let motif = Theme.palette.artwork {
+          SidebarArtwork(motif: motif, palette: Theme.palette, accent: Theme.accent)
+        }
       }
       .background(
         SidebarPointerObserver(
@@ -633,7 +641,11 @@ struct SidebarRowBackground: View {
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: Theme.radius)
     ZStack {
-      if selected {
+      if Theme.finish != .classic {
+        FinishedSurface(finish: Theme.finish, role: .row, palette: Theme.palette,
+                        accent: Theme.accent, emphasized: selected || pressed)
+        if hovered || pressed { shape.fill(Theme.accent.opacity(pressed ? 0.12 : 0.06)) }
+      } else if selected {
         ZStack {
           shape.fill(Theme.selected)
           shape.fill(Theme.accent.opacity(pressed ? (Theme.isLight ? 0.16 : 0.20) : (Theme.isLight ? 0.09 : 0.12)))
@@ -781,7 +793,14 @@ struct ThreadRow: View {
     let status = model.status(of: thread)
     let emphasized = selected || hovered || pressed
     return HStack(spacing: 8) {
-      StatusDot(status: status)
+      if Theme.finish.agentTile {
+        AgentLogo(agent: thread.agent, size: compact ? 12 : 15)
+          .frame(width: compact ? 23 : 29, height: compact ? 23 : 29)
+          .background(Theme.raised, in: RoundedRectangle(cornerRadius: 7))
+          .overlay(alignment: .bottomTrailing) { StatusDot(status: status).scaleEffect(0.65).offset(x: 4, y: 4) }
+      } else {
+        StatusDot(status: status)
+      }
       VStack(alignment: .leading, spacing: compact ? 1 : 2) {
         if isRenaming {
           TextField("Title", text: $text)
@@ -814,7 +833,7 @@ struct ThreadRow: View {
           }
         }
         HStack(spacing: 4) {
-          AgentLogo(agent: thread.agent, size: 9)
+          if !Theme.finish.agentTile { AgentLogo(agent: thread.agent, size: 9) }
           Text(model.config.agent(thread.agent)?.name ?? thread.agent)
             .font(Theme.ui(10.5))
             .foregroundStyle(emphasized ? Theme.textDim : Theme.textMuted)
