@@ -301,7 +301,7 @@ struct SidebarView: View {
     .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
     .overlay(
       RoundedRectangle(cornerRadius: Theme.radiusSmall)
-        .stroke(filterFocused ? Theme.accent.opacity(0.6) : Theme.border, lineWidth: 1)
+        .stroke(filterFocused ? Theme.accent : Theme.border, lineWidth: filterFocused ? 1.5 : 1)
     )
     .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 4)
   }
@@ -649,14 +649,16 @@ struct SidebarRowBackground: View {
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: Theme.radius)
     ZStack {
-      if Theme.finish != .classic {
+      if Theme.finish != .classic && (selected || pressed) {
         FinishedSurface(finish: Theme.finish, role: .row, palette: Theme.palette,
                         accent: Theme.accent, emphasized: selected || pressed)
-        if hovered || pressed { shape.fill(Theme.accent.opacity(pressed ? 0.12 : 0.06)) }
+        Capsule().fill(Theme.accent).frame(width: 3, height: indicatorHeight)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.leading, 2)
       } else if selected {
         ZStack {
           shape.fill(Theme.selected)
-          shape.fill(Theme.accent.opacity(pressed ? (Theme.isLight ? 0.16 : 0.20) : (Theme.isLight ? 0.09 : 0.12)))
+          if pressed { shape.fill(Theme.accent.opacity(0.05)) }
         }
         .overlay {
           shape.strokeBorder(Theme.accent.opacity(pressed ? 0.65 : (hovered ? 0.48 : 0.36)), lineWidth: 1)
@@ -672,7 +674,7 @@ struct SidebarRowBackground: View {
       } else if pressed {
         ZStack {
           shape.fill(Theme.selected)
-          shape.fill(Theme.accent.opacity(Theme.isLight ? 0.18 : 0.22))
+          shape.fill(Theme.accent.opacity(0.05))
         }
         .overlay {
           shape.strokeBorder(Theme.accent.opacity(0.70), lineWidth: 1)

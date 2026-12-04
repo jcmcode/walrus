@@ -1,16 +1,6 @@
 import AppKit
 import SwiftUI
-
-/// How a theme draws chrome surfaces (sidebar, bars, rail, composer, popovers).
-enum SurfaceMaterial: String, Equatable, Sendable {
-  /// Opaque fills from the palette, separated by hairlines.
-  case flat
-  /// Liquid Glass on macOS 26 (`glassEffect`), translucent materials on older systems.
-  /// Palette surface colors are low-alpha tints laid over the glass.
-  case glass
-  /// Glass controls over a tinted window that lets the desktop itself show through.
-  case clearGlass
-}
+import WalrusCore
 
 /// One complete app theme. `config.appearance` stores the selected `id`; "system" follows
 /// macOS light/dark between Walrus and Daylight. Add a theme by adding a static palette and
@@ -21,8 +11,11 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
   /// One-line description shown in the theme picker.
   let tagline: String
   var isLight = false
-  var material: SurfaceMaterial = .flat
-  var isGlass: Bool { material != .flat }
+  var material: WindowMaterial = .opaque
+  var adjustableSurfaces = false
+  var tintHex: String?
+  var colorCacheKey: String { tintHex.map { id + $0 } ?? id }
+  var isGlass: Bool { material != .opaque }
   /// Font design for UI text (`Theme.ui`). Mono text always uses the mono font.
   var uiDesign: Font.Design = .default
   /// Multiplier for `Theme.radius*`. 0 gives sharp corners.
@@ -76,62 +69,61 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     return named(id) ?? .walrus
   }
 
-  static func == (a: ThemePalette, b: ThemePalette) -> Bool { a.id == b.id }
-
   // MARK: - Themes
 
   /// The original: near-black, flat, hairlines. id stays "dark" for existing configs.
   static let walrus = ThemePalette(
-    id: "dark", name: "Walrus", tagline: "The original. Dense, dark, flat.",
+    id: "dark", name: "Walrus", tagline: "Graphite surfaces and periwinkle accents.",
+    adjustableSurfaces: true,
     bg: Color(hex: 0x0E0E10), sidebar: Color(hex: 0x121214), panel: Color(hex: 0x161619),
-    raised: Color(hex: 0x1B1B1F), selected: Color(hex: 0x222227), border: Color(hex: 0x232328),
-    borderStrong: Color(hex: 0x313137),
-    text: Color(hex: 0xE8E8EA), textDim: Color(hex: 0xA0A0A8), textMuted: Color(hex: 0x6A6A73),
-    textFaint: Color(hex: 0x45454C),
-    green: Color(hex: 0x4ADE80), red: Color(hex: 0xF87171), amber: Color(hex: 0xFBBF24),
-    blue: Color(hex: 0x60A5FA), purple: Color(hex: 0xA78BFA), cyan: Color(hex: 0x5EC4B6),
+    raised: Color(hex: 0x1B1B1F), selected: Color(hex: 0x222227), border: Color(hex: 0x323339),
+    borderStrong: Color(hex: 0x555761),
+    text: Color(hex: 0xE8E8EA), textDim: Color(hex: 0xCDCDD4), textMuted: Color(hex: 0xC0C1C8),
+    textFaint: Color(hex: 0xB8BAC2),
+    green: Color(hex: 0x4ADE80), red: Color(hex: 0xFAA3A3), amber: Color(hex: 0xFBBF24),
+    blue: Color(hex: 0x8BBDFB), purple: Color(hex: 0xC2AFFC), cyan: Color(hex: 0x6ECABD),
     accentHex: "#7C9CFF")
 
   /// Clean light mode: white canvas, cool greys.
   static let daylight = ThemePalette(
     id: "light", name: "Daylight", tagline: "Crisp light mode for bright rooms.",
-    isLight: true,
+    isLight: true, adjustableSurfaces: true,
     bg: Color(hex: 0xFCFCFD), sidebar: Color(hex: 0xF4F4F6), panel: Color(hex: 0xFFFFFF),
     raised: Color(hex: 0xEDEDF0), selected: Color(hex: 0xE4E4E9), border: Color(hex: 0xE3E3E8),
     borderStrong: Color(hex: 0xCFCFD7),
-    text: Color(hex: 0x18181B), textDim: Color(hex: 0x4E4E56), textMuted: Color(hex: 0x74747E),
-    textFaint: Color(hex: 0xA9A9B2),
-    green: Color(hex: 0x15803D), red: Color(hex: 0xDC2626), amber: Color(hex: 0xB45309),
-    blue: Color(hex: 0x2563EB), purple: Color(hex: 0x7C3AED), cyan: Color(hex: 0x0B7F74),
+    text: Color(hex: 0x18181B), textDim: Color(hex: 0x3E4148), textMuted: Color(hex: 0x464954),
+    textFaint: Color(hex: 0x4B4E58),
+    green: Color(hex: 0x0F5B2B), red: Color(hex: 0x9A1B1B), amber: Color(hex: 0x803B06),
+    blue: Color(hex: 0x1B47A9), purple: Color(hex: 0x5F2DB6), cyan: Color(hex: 0x085951),
     accentHex: "#4562E8")
 
   /// Dark Liquid Glass: the desktop blurs through translucent chrome.
   static let liquidGlass = ThemePalette(
-    id: "glass", name: "Liquid Glass", tagline: "Translucent chrome over your desktop.",
-    material: .glass, radiusScale: 1.6,
-    bg: Color(hex: 0x0C0C10, alpha: 0.62), sidebar: Color(hex: 0x15151B, alpha: 0.28),
-    panel: Color(hex: 0xFFFFFF, alpha: 0.06), raised: Color(hex: 0xFFFFFF, alpha: 0.09),
-    selected: Color(hex: 0xFFFFFF, alpha: 0.13), border: Color(hex: 0xFFFFFF, alpha: 0.10),
-    borderStrong: Color(hex: 0xFFFFFF, alpha: 0.18),
-    text: Color(hex: 0xF4F4F7), textDim: Color(hex: 0xB8B8C2), textMuted: Color(hex: 0x868690),
-    textFaint: Color(hex: 0x5E5E68),
-    green: Color(hex: 0x5BE38E), red: Color(hex: 0xFF8080), amber: Color(hex: 0xFFC94A),
-    blue: Color(hex: 0x7AB6FF), purple: Color(hex: 0xB79CFF), cyan: Color(hex: 0x6ED8CA),
+    id: "glass", name: "Liquid Glass", tagline: "Silver-edged glass over charcoal.",
+    material: .glass, adjustableSurfaces: true, radiusScale: 1.35,
+    bg: Color(hex: 0x121419), sidebar: Color(hex: 0x1A1D24),
+    panel: Color(hex: 0x22262D), raised: Color(hex: 0x2A3039),
+    selected: Color(hex: 0x323A47), border: Color(hex: 0x414853),
+    borderStrong: Color(hex: 0x626D7B),
+    text: Color(hex: 0xF4F4F7), textDim: Color(hex: 0xD4D7DF), textMuted: Color(hex: 0xC5CBD5),
+    textFaint: Color(hex: 0xBDC3CD),
+    green: Color(hex: 0x5BE38E), red: Color(hex: 0xFFAEAE), amber: Color(hex: 0xFFC94A),
+    blue: Color(hex: 0x97C6FF), purple: Color(hex: 0xCBB8FF), cyan: Color(hex: 0x6ED8CA),
     accentHex: "#8AB4FF")
 
   /// Light Liquid Glass: frosted, airy.
   static let frost = ThemePalette(
-    id: "frost", name: "Frost", tagline: "Light Liquid Glass, frosted and airy.",
-    isLight: true, material: .glass, radiusScale: 1.6,
-    bg: Color(hex: 0xFFFFFF, alpha: 0.66), sidebar: Color(hex: 0xFFFFFF, alpha: 0.30),
-    panel: Color(hex: 0xFFFFFF, alpha: 0.55), raised: Color(hex: 0x000000, alpha: 0.05),
-    selected: Color(hex: 0x000000, alpha: 0.08), border: Color(hex: 0x000000, alpha: 0.09),
-    borderStrong: Color(hex: 0x000000, alpha: 0.16),
-    text: Color(hex: 0x16161A), textDim: Color(hex: 0x46464F), textMuted: Color(hex: 0x6E6E78),
-    textFaint: Color(hex: 0x9C9CA6),
-    green: Color(hex: 0x15803D), red: Color(hex: 0xD92D20), amber: Color(hex: 0xB45309),
-    blue: Color(hex: 0x1D64E0), purple: Color(hex: 0x7C3AED), cyan: Color(hex: 0x0E8A7E),
-    accentHex: "#3B82F6")
+    id: "frost", name: "Frost", tagline: "Soft daylight through frosted glass.",
+    isLight: true, material: .foggy, adjustableSurfaces: true, radiusScale: 1.35,
+    bg: Color(hex: 0xF6F8FB), sidebar: Color(hex: 0xECEFF4),
+    panel: Color(hex: 0xFFFFFF), raised: Color(hex: 0xE6EAF0),
+    selected: Color(hex: 0xDCE3EB), border: Color(hex: 0xC2CAD4),
+    borderStrong: Color(hex: 0x8692A2),
+    text: Color(hex: 0x16161A), textDim: Color(hex: 0x3E3E46), textMuted: Color(hex: 0x424751),
+    textFaint: Color(hex: 0x474C54),
+    green: Color(hex: 0x0E5729), red: Color(hex: 0x911E15), amber: Color(hex: 0x7A3806),
+    blue: Color(hex: 0x15479F), purple: Color(hex: 0x5C2BAF), cyan: Color(hex: 0x09564E),
+    accentHex: "#265BBB")
 
   /// Neon on void: magenta accent, electric cyan, sharp corners, mono UI, glow.
   static let cyber = ThemePalette(
@@ -175,13 +167,14 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
   /// Deep-ocean blues.
   static let abyss = ThemePalette(
     id: "abyss", name: "Abyss", tagline: "Deep-sea blues, calm and cool.",
+    adjustableSurfaces: true,
     bg: Color(hex: 0x061018), sidebar: Color(hex: 0x081521), panel: Color(hex: 0x0B1B2A),
-    raised: Color(hex: 0x102436), selected: Color(hex: 0x163049), border: Color(hex: 0x15293B),
-    borderStrong: Color(hex: 0x21405B),
-    text: Color(hex: 0xDDEBF7), textDim: Color(hex: 0x93AEC6), textMuted: Color(hex: 0x64829D),
-    textFaint: Color(hex: 0x3B566E),
-    green: Color(hex: 0x4FD1A5), red: Color(hex: 0xFF7A85), amber: Color(hex: 0xF5B95F),
-    blue: Color(hex: 0x5AB0FF), purple: Color(hex: 0x9D8CFF), cyan: Color(hex: 0x4FD8E8),
+    raised: Color(hex: 0x102436), selected: Color(hex: 0x163049), border: Color(hex: 0x263D4E),
+    borderStrong: Color(hex: 0x4E6A80),
+    text: Color(hex: 0xDDEBF7), textDim: Color(hex: 0xC3D6E5), textMuted: Color(hex: 0xAEC5D5),
+    textFaint: Color(hex: 0xA9BDCF),
+    green: Color(hex: 0x4FD1A5), red: Color(hex: 0xFFA1A8), amber: Color(hex: 0xF5B95F),
+    blue: Color(hex: 0x7DC1FF), purple: Color(hex: 0xBCB1FF), cyan: Color(hex: 0x4FD8E8),
     accentHex: "#3DC2FF")
 
   /// Drafting table: white linework on cobalt blueprint stock, a yellow pencil for the accent.

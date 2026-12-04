@@ -22,12 +22,12 @@ enum SyntaxHighlight {
     let inlineCode: Color
 
     static let dark = Colors(
-      keyword: Color(hex: 0xC792EA), string: Color(hex: 0x98D88A), comment: Color(hex: 0x676E7D),
-      number: Color(hex: 0xF7B87B), type: Color(hex: 0x7DCFFF), attr: Color(hex: 0xE5A97C),
+      keyword: Color(hex: 0xE0C2F3), string: Color(hex: 0xA1DC95), comment: Color(hex: 0xC8CDD6),
+      number: Color(hex: 0xF8C38F), type: Color(hex: 0x8ED5FF), attr: Color(hex: 0xEEC5A7),
       key: Color(hex: 0x89DDFF), inlineCode: Color(hex: 0xD8DEE9))
     static let light = Colors(
-      keyword: Color(hex: 0x8B3FC4), string: Color(hex: 0x1A7F37), comment: Color(hex: 0x7C828D),
-      number: Color(hex: 0xB35900), type: Color(hex: 0x0B63A6), attr: Color(hex: 0xA8501F),
+      keyword: Color(hex: 0x7535A5), string: Color(hex: 0x14622A), comment: Color(hex: 0x4E5661),
+      number: Color(hex: 0x864300), type: Color(hex: 0x0A5792), attr: Color(hex: 0x884119),
       key: Color(hex: 0x0550AE), inlineCode: Color(hex: 0x3A3A44))
 
     static var current: Colors { Theme.isLight ? light : dark }

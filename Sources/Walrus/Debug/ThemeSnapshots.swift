@@ -6,32 +6,70 @@ import WalrusCore
 /// picker grid on its own, rendered in whichever theme `WALRUS_SNAPSHOT_THEME` selects.
 @MainActor
 enum ThemeSnapshots {
+  /// Check both ends of the tint and desktop ranges. With bounded sRGB mixing, any
+  /// other tint or wallpaper lies between these luminance extremes.
+  static func checkContrast() {
+    var minimumText = Double.infinity
+    var minimumSecondary = Double.infinity
+    for base in ThemePalette.all where base.adjustableSurfaces || base.artwork != nil {
+      let materials = base.adjustableSurfaces ? WindowMaterial.allCases : [base.material]
+      let tints: [String?] = base.adjustableSurfaces ? [nil, "#000000", "#FFFFFF"] : [nil]
+      for material in materials {
+        for tint in tints {
+          let p = base.applying(ThemeSurfaceOptions(material: material, tintHex: tint))
+          var surfaces = [p.bg, p.sidebar, p.panel, p.raised, p.selected]
+          for desktop in [Color.white, .black] {
+            surfaces.append(desktop.mixed(with: p.bg, fraction: p.windowOpacity))
+            if material == .glass {
+              for role in [SurfaceRole.floating, .panel, .popover, .controls] {
+                surfaces.append(desktop.mixed(with: role.chromeFill(in: p), fraction: role.chromeOpacity(in: p)))
+              }
+            }
+          }
+          let accents = [p.defaultAccent, .white, .black].map(p.readableAccent)
+          let foregrounds = [p.textDim, p.textMuted, p.textFaint, p.green, p.red, p.amber, p.blue, p.purple, p.cyan] + accents
+          let syntax = p.isLight ? SyntaxHighlight.Colors.light : .dark
+          let codeInks = [syntax.keyword, syntax.string, syntax.comment, syntax.number, syntax.type, syntax.attr,
+                          syntax.key, syntax.inlineCode]
+          func ratio(_ ink: Color, over surface: Color) -> Double {
+            let l = ink.luminance, background = surface.luminance
+            return (max(l, background) + 0.05) / (min(l, background) + 0.05)
+          }
+          let codeMinimum = [p.bg, p.sidebar, p.panel, p.raised, p.selected].flatMap { surface in
+            codeInks.map { ratio($0, over: surface) }
+          }.min()!
+          for surface in surfaces {
+            let body = ratio(p.text, over: surface)
+            let chips = accents.map { ratio($0, over: surface.mixed(with: $0, fraction: 0.18)) }
+            let secondary = (foregrounds.map { ratio($0, over: surface) } + chips).min()!
+            minimumSecondary = min(minimumSecondary, secondary, codeMinimum)
+            guard body >= 7, secondary >= 4.5, codeMinimum >= 4.5 else {
+              print("theme-contrast failed for \(p.name) \(material) \(tint ?? "original"): \(body), \(secondary), code \(codeMinimum)")
+              exit(1)
+            }
+            minimumText = min(minimumText, body)
+          }
+        }
+      }
+    }
+    print(String(format: "theme-contrast minimum: primary %.2f, secondary/status/accent/code %.2f", minimumText, minimumSecondary))
+  }
+
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-theme-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = AppModel(
-      store: Store(
-        stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
-    // Mirror the snapshot theme into the preview config so the picker marks it selected.
-    var cfg = m.config
-    cfg.appearance = ThemeState.shared.selectedID
-    cfg.accentHex = ThemePalette.resolve(cfg.appearance).accentHex
-    m.config = cfg
-    let pr = Snapshots.Renderer(dir: r.dir, model: m)
     let id = ThemeState.shared.selectedID
 
     // The Settings window draws a system background, not the theme's.
-    pr.shot("settings-appearance-\(id)", CGSize(width: 660, height: 1600), settle: 0.3) {
+    r.shot("settings-appearance-\(id)", CGSize(width: 660, height: 1600), settle: 0.3) {
       AppearanceSettings()
         .background(Color(nsColor: .windowBackgroundColor))
     }
-    pr.shot("theme-picker-\(id)", CGSize(width: 600, height: 1300), settle: 0.3) {
+    r.shot("theme-picker-\(id)", CGSize(width: 600, height: 1300), settle: 0.3) {
       ThemePicker()
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .controlBackgroundColor))
     }
-    pr.shot("theme-mock-large-\(id)", CGSize(width: 480, height: 300)) {
+    r.shot("theme-mock-large-\(id)", CGSize(width: 480, height: 300)) {
       ThemeMock(palette: Theme.palette, accent: Theme.accent)
     }
   }

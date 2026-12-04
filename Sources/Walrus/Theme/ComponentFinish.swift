@@ -32,22 +32,22 @@ struct FinishedSurface: View {
       default: radius = 7
       }
       let shape = Path(roundedRect: rect, cornerRadius: radius)
-      let ink = emphasized ? accent : palette.borderStrong
-      let base = emphasized ? palette.selected : palette.panel
+      let ink = emphasized ? accent : palette.border
+      let base = role == .row ? palette.selected : palette.panel
       ctx.clip(to: shape)
-      ctx.fill(shape, with: .color(finish == .inlay ? Color(nsColor: NSColor(palette.bg).withAlphaComponent(1)) : base))
+      ctx.fill(shape, with: .color(base))
       switch finish {
       case .enamel:
-        ctx.fill(shape, with: .linearGradient(Gradient(colors: [.white.opacity(0.24), accent.opacity(0.10), .clear]),
+        ctx.fill(shape, with: .linearGradient(Gradient(colors: [.white.opacity(0.08), accent.opacity(0.035), .clear]),
           startPoint: .zero, endPoint: CGPoint(x: 0, y: rect.midY)))
-        ctx.fill(Path(CGRect(x: 0, y: rect.maxY - 3, width: rect.maxX, height: 3)), with: .color(ink))
+        ctx.fill(Path(CGRect(x: 0, y: rect.maxY - 2, width: rect.maxX, height: 2)), with: .color(ink))
       case .prism:
-        ctx.fill(shape, with: .linearGradient(Gradient(colors: [accent.opacity(0.28), .clear, palette.cyan.opacity(0.20)]),
+        ctx.fill(shape, with: .linearGradient(Gradient(colors: [accent.opacity(0.035), .clear, palette.cyan.opacity(0.025)]),
           startPoint: .zero, endPoint: CGPoint(x: rect.maxX, y: rect.maxY)))
-        ctx.stroke(shape, with: .linearGradient(Gradient(colors: [accent, palette.purple, palette.cyan]),
-          startPoint: .zero, endPoint: CGPoint(x: rect.maxX, y: 0)), lineWidth: 3)
+        ctx.stroke(shape, with: .linearGradient(Gradient(colors: [accent.opacity(0.65), palette.purple.opacity(0.35), palette.cyan.opacity(0.5)]),
+          startPoint: .zero, endPoint: CGPoint(x: rect.maxX, y: 0)), lineWidth: 1.5)
       case .paper:
-        ctx.stroke(shape, with: .color(ink), style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
+        ctx.stroke(shape, with: .color(ink), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
         var fold = Path()
         fold.move(to: CGPoint(x: rect.maxX - 8, y: rect.minY))
         fold.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + 8))
@@ -58,17 +58,18 @@ struct FinishedSurface: View {
         for x: CGFloat in [1, 5] {
           ctx.fill(Path(CGRect(x: x, y: 0, width: x == 1 ? 3 : 1, height: rect.maxY)), with: .color(accent))
         }
-        ctx.stroke(shape, with: .color(ink), lineWidth: 2)
+        ctx.stroke(shape, with: .color(ink), lineWidth: 1.5)
       case .matte:
         ctx.fill(shape, with: .color(palette.raised.opacity(0.50)))
-        ctx.stroke(shape, with: .color(ink), lineWidth: emphasized ? 4 : 2)
+        ctx.stroke(shape, with: .color(ink), lineWidth: emphasized ? 2 : 1.2)
       case .inlay:
-        ctx.stroke(shape, with: .color(ink), lineWidth: 3)
+        ctx.stroke(shape, with: .color(ink), lineWidth: 1.5)
         guard rect.width > 6, rect.height > 6 else { return }
         ctx.stroke(Path(roundedRect: rect.insetBy(dx: 3, dy: 3), cornerRadius: 7),
                    with: .color(palette.border), lineWidth: 1)
       case .classic: break
       }
+      if emphasized { ctx.stroke(shape, with: .color(accent), lineWidth: 3) }
     }
     .allowsHitTesting(false)
     .accessibilityHidden(true)

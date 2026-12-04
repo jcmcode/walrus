@@ -13,8 +13,9 @@ struct SidebarArtwork: View {
 
   var body: some View {
     Canvas { context, size in
-      let scale = size.width / 220
-      context.translateBy(x: 0, y: size.height - 108 * scale)
+      let scale = min(size.width / 260, 1)
+      context.opacity = 0.55
+      context.translateBy(x: size.width - 220 * scale, y: size.height - 108 * scale)
       context.scaleBy(x: scale, y: scale)
       switch motif {
       case .bubbles:

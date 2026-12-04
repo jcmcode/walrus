@@ -109,6 +109,27 @@ public enum SubagentWorktreePolicy: String, Codable, Hashable, Sendable, CaseIte
   case forbid = "forbid"
 }
 
+public enum WindowMaterial: String, CaseIterable, Codable, Sendable {
+  case opaque, transparent, foggy, glass
+}
+
+/// Each theme remembers its own adjustments when the user switches away and back.
+public struct ThemeSurfaceOptions: Codable, Hashable, Sendable {
+  public var material: WindowMaterial?
+  public var tintHex: String?
+
+  public init(material: WindowMaterial? = nil, tintHex: String? = nil) {
+    self.material = material
+    self.tintHex = tintHex
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try? decoder.container(keyedBy: CodingKeys.self)
+    material = try? c?.decode(WindowMaterial.self, forKey: .material)
+    tintHex = try? c?.decode(String.self, forKey: .tintHex)
+  }
+}
+
 public struct WalrusConfig: Codable, Hashable, Sendable {
   public var agents: [AgentSpec]
   public var defaultAgent: String {
@@ -153,6 +174,11 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   /// (empty → the font-family from the user's Ghostty config if present, else SF Mono), UI density.
   public var accentHex: String
   public var componentFinish = "automatic"
+  public var themeSurfaces: [String: ThemeSurfaceOptions] = [:]
+  public var currentSurface: ThemeSurfaceOptions {
+    get { themeSurfaces[appearance] ?? ThemeSurfaceOptions() }
+    set { themeSurfaces[appearance] = newValue == ThemeSurfaceOptions() ? nil : newValue }
+  }
   public var appearance: String
   public var monoFont: String
   public var compact: Bool
@@ -265,6 +291,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     usageRefresh = try c.decodeIfPresent(Double.self, forKey: .usageRefresh) ?? d.usageRefresh
     accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
     componentFinish = (try? c.decode(String.self, forKey: .componentFinish)) ?? "automatic"
+    themeSurfaces = (try? c.decode([String: ThemeSurfaceOptions].self, forKey: .themeSurfaces)) ?? [:]
     appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? d.appearance
     monoFont = try c.decodeIfPresent(String.self, forKey: .monoFont) ?? d.monoFont
     compact = try c.decodeIfPresent(Bool.self, forKey: .compact) ?? d.compact

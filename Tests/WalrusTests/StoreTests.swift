@@ -58,6 +58,20 @@ func configTests(_ t: T) throws {
   t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(finished)).componentFinish, "matte")
   let malformed = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"componentFinish":42}"#.utf8))
   t.eq(malformed.componentFinish, "automatic")
+  t.eq(cfg.currentSurface, ThemeSurfaceOptions())
+  var themed = cfg
+  themed.currentSurface = ThemeSurfaceOptions(material: .foggy, tintHex: "#518CDC")
+  themed.appearance = "abyss"
+  themed.currentSurface.material = .transparent
+  t.eq(themed.currentSurface.tintHex, nil)
+  let saved = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(themed))
+  t.eq(saved.currentSurface.material, .transparent)
+  t.eq(saved.themeSurfaces["dark"], ThemeSurfaceOptions(material: .foggy, tintHex: "#518CDC"))
+  let damaged = try JSONDecoder().decode(WalrusConfig.self, from: Data(
+    ##"{"themeSurfaces":{"dark":{"material":"unknown","tintHex":"#45AA98"},"frost":42}}"##.utf8))
+  t.eq(damaged.currentSurface, ThemeSurfaceOptions(tintHex: "#45AA98"))
+  themed.currentSurface = ThemeSurfaceOptions()
+  t.eq(themed.themeSurfaces["abyss"], nil)
   t.eq(cfg.agents.map(\.id), ["claude", "codex", "agy", "grok", "cursor"])
 
   // A config saved before Grok existed gets it appended once; a user-deleted legacy built-in

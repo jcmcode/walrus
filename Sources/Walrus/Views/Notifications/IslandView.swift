@@ -46,10 +46,12 @@ struct IslandView: View {
         .allowsHitTesting(island.expanded || activity.peek != nil)
       }
       .frame(width: size.width, height: size.height, alignment: .top)
-      .themedSurface(.popover, in: shape)
-      // Unlike an in-window popover, the panel can sit directly on any desktop color.
-      // The glass palette's translucent base keeps its text legible over the backdrop.
-      .background(Theme.isGlass ? Theme.bg : .clear, in: shape)
+      .background {
+        switch Theme.palette.material {
+        case .transparent, .foggy: WindowSurface()
+        case .opaque, .glass: Color.clear.themedSurface(.panel, in: shape)
+        }
+      }
       .overlay { shape.stroke(Theme.borderStrong, lineWidth: Theme.hairline).allowsHitTesting(false) }
       .clipShape(shape)
       .contentShape(shape)

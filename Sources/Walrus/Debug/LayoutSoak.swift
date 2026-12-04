@@ -143,6 +143,14 @@ enum LayoutSoakSnapshots {
       checkWorkspace(palette.id)
     }
     model.selectTheme(ThemePalette.walrus.id)
+    for material in WindowMaterial.allCases {
+      model.config.currentSurface = ThemeSurfaceOptions(material: material, tintHex: "#45AA98")
+      checkWorkspace("Walrus " + material.rawValue)
+      guard Theme.palette.material == material, Theme.palette.tintHex == "#45AA98",
+            window.isOpaque == (material == .opaque || NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+      else { print("theme-soak: window did not adopt " + material.rawValue); exit(1) }
+    }
+    model.config.currentSurface = ThemeSurfaceOptions()
     for finish in ComponentFinish.allCases {
       model.config.componentFinish = finish.rawValue
       checkWorkspace(finish.rawValue)

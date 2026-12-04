@@ -98,7 +98,7 @@ struct ComposerView: View {
       .finishedSurface(.composer, emphasized: focused) {
         let shape = RoundedRectangle(cornerRadius: Theme.corner(12))
         Color.clear.themedSurface(.panel, in: shape)
-          .overlay(shape.stroke(focused ? Theme.accent.opacity(0.6) : Theme.borderStrong, lineWidth: 1))
+          .overlay(shape.stroke(focused ? Theme.accent : Theme.borderStrong, lineWidth: focused ? 1.5 : 1))
       }
       .shadow(color: Theme.floatShadow(0.24), radius: 10, y: 3)
       .animation(.spring(response: 0.28, dampingFraction: 0.85), value: attachments.map(\.id))

@@ -29,8 +29,8 @@ struct ChromeIconButton: View {
           Image(systemName: symbol)
             .font(.system(size: iconSize, weight: .regular))
             .foregroundStyle(foreground)
-            .scaleEffect(springy && hover ? 1.18 : 1)
-            .animation(springy ? .spring(duration: 0.28, bounce: 0.45) : nil, value: hover)
+            .scaleEffect(springy && hover ? 1.06 : 1)
+            .animation(springy ? .spring(duration: 0.18, bounce: 0.18) : nil, value: hover)
         }
       }
       .frame(width: size, height: size)
@@ -64,7 +64,7 @@ struct ChromeBadge: View {
   var body: some View {
     Text(text)
       .font(Theme.mono(8.5, .semibold))
-      .foregroundStyle(Theme.onAccent)
+      .foregroundStyle(color.contrastingInk)
       .padding(.horizontal, 3).frame(minWidth: 13, minHeight: 12)
       .background(color, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
       .fixedSize()
