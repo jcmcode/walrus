@@ -131,6 +131,7 @@ struct WindowChrome: NSViewRepresentable {
     return v
   }
   func updateNSView(_ nsView: ChromeView, context: Context) {
+    guard nsView.glass != glass || nsView.background != background else { return }
     nsView.glass = glass
     nsView.background = background
     nsView.applyBackground()
@@ -199,13 +200,14 @@ struct WindowChrome: NSViewRepresentable {
       var f = container.frame
       f.size.height = height
       f.origin.y = w.frame.height - height
-      container.frame = f
-      titlebar.frame = container.bounds
+      if container.frame != f { container.frame = f }
+      if titlebar.frame != container.bounds { titlebar.frame = container.bounds }
       let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
       for (i, type) in buttons.enumerated() {
         guard let b = w.standardWindowButton(type) else { continue }
         let y = (height - b.frame.height) / 2
-        b.setFrameOrigin(NSPoint(x: 13 + CGFloat(i) * 20, y: y))
+        let origin = NSPoint(x: 13 + CGFloat(i) * 20, y: y)
+        if b.frame.origin != origin { b.setFrameOrigin(origin) }
       }
     }
 

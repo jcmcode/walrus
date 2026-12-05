@@ -87,16 +87,18 @@ enum FileActions {
 extension View {
   /// Context menu for a file path: open in default app, reveal in Finder, copy path.
   func fileContextMenu(path: String, cwd: String?) -> some View {
-    let abs = FileReference.resolve(path, cwd: cwd ?? "/")?.absolutePath ?? path
+    func absolutePath() -> String {
+      FileReference.resolve(path, cwd: cwd ?? "/")?.absolutePath ?? path
+    }
     return contextMenu {
-      Button("Open in Default App") { NSWorkspace.shared.open(URL(fileURLWithPath: abs)) }
+      Button("Open in Default App") { NSWorkspace.shared.open(URL(fileURLWithPath: absolutePath())) }
       Button("Reveal in Finder") {
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: abs)])
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: absolutePath())])
       }
       Divider()
       Button("Copy Path") {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(abs, forType: .string)
+        NSPasteboard.general.setString(absolutePath(), forType: .string)
       }
     }
   }
@@ -139,8 +141,8 @@ private struct FileLinkResolverModifier: ViewModifier {
       )
       .task(id: Key(text: text, base: ctx?.baseDir)) {
         guard let base = ctx?.baseDir else { return }
-        let found = await FileLinkCache.resolve(FileReference.candidates(inMarkdown: text), base: base)
-        if found != map { map = found }
+        let found = await FileLinkCache.resolve(in: text, base: base)
+        if !Task.isCancelled, found != map { map = found }
       }
   }
 
@@ -163,21 +165,20 @@ enum FileLinkCache {
   }
   nonisolated(unsafe) private static let cache = NSCache<NSString, Entry>()
 
-  static func resolve(_ raws: [String], base: String) async -> [String: String] {
-    guard !raws.isEmpty else { return [:] }
-    return await Task.detached(priority: .utility) {
-      var out: [String: String] = [:]
-      for raw in raws {
-        let key = "\(base)\u{0}\(raw)" as NSString
-        if let e = cache.object(forKey: key), Date().timeIntervalSince(e.at) < (e.abs == nil ? 3 : 30) {
-          if let abs = e.abs { out[raw] = abs }
-          continue
-        }
-        let abs = FileReference.existing(raw, cwd: base)?.absolutePath
-        cache.setObject(Entry(abs), forKey: key)
-        if let abs { out[raw] = abs }
+  @concurrent static func resolve(in text: String, base: String) async -> [String: String] {
+    guard !Task.isCancelled, text.contains("`") || text.contains("](") else { return [:] }
+    var out: [String: String] = [:]
+    for raw in FileReference.candidates(inMarkdown: text) {
+      guard !Task.isCancelled else { break }
+      let key = "\(base)\u{0}\(raw)" as NSString
+      if let e = cache.object(forKey: key), Date().timeIntervalSince(e.at) < (e.abs == nil ? 3 : 30) {
+        if let abs = e.abs { out[raw] = abs }
+        continue
       }
-      return out
-    }.value
+      let abs = FileReference.existing(raw, cwd: base)?.absolutePath
+      cache.setObject(Entry(abs), forKey: key)
+      if let abs { out[raw] = abs }
+    }
+    return out
   }
 }

@@ -823,6 +823,29 @@ func acpStreamingSubagentTests(_ t: T) {
       t.eq(s.subagents.first?.info.toolCount, 3)
       t.eq(s.subagentTool("c1")?.title, "Read f1")
       consistent(s, "claude nest")
+      let recentChanges = ObservationCount { _ = s.recentSubagents }
+      s.handleUpdate("", ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "!"]])
+      drain(s) { text.item.text == "waiting!" }
+      t.eq(text.item.text, "waiting!")
+      t.expect(recentChanges.count == 0, "ordinary tokens leave the subagent strip alone")
+      s.handleUpdate("", ["sessionUpdate": "tool_call_update", "toolCallId": "p", "status": "completed"])
+      s.handleUpdate("", ["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": "next"]])
+      drain(s) { s.rows.count == 4 }
+      t.expect(s.recentSubagents.isEmpty, "a new prompt clears the completed card from the strip")
+      t.eq(s.subagents.map(\.id), ["p"])
+    }
+
+    // A later update can identify an older tool as a subagent after another card already exists.
+    do {
+      let s = session()
+      s.handleUpdate("", ["sessionUpdate": "tool_call", "toolCallId": "a", "title": "Pending"])
+      s.handleUpdate("", ["sessionUpdate": "tool_call", "toolCallId": "b", "name": "Agent"])
+      drain(s) { s.rows.count == 2 }
+      s.handleUpdate("", ["sessionUpdate": "tool_call_update", "toolCallId": "a", "name": "Agent"])
+      drain(s) { s.subagents.count == 2 }
+      t.eq(s.subagents.map(\.id), ["a", "b"])
+      s.items = [ChatItem(kind: .user, text: "reset")]
+      t.eq(s.recentSubagents.count, 0)
     }
 
     // codex: "Complete subagent" folds into the "Start subagent" card in the same batch.

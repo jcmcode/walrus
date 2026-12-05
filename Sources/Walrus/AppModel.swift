@@ -96,6 +96,13 @@ final class AppModel {
   }
   var threads: [ThreadInfo] = [] {
     didSet {
+      let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+      for id in threadsByID.keys where indexed[id] == nil {
+        withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = nil }
+      }
+      for (id, thread) in indexed where threadsByID[id] != thread {
+        withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = thread }
+      }
       updateSidebarThreads()
       if let sessionHost {
         let before = Set(oldValue)
@@ -104,12 +111,30 @@ final class AppModel {
       }
     }
   }
+  @ObservationIgnored private var threadsByID: [UUID: ThreadInfo] = [:]
   @ObservationIgnored private var projectThreads: [UUID: [ThreadInfo]] = [:]
+  @ObservationIgnored private var sidebarOrderCache: [UUID: (order: [UUID]?, threads: [ThreadInfo])] = [:]
   @ObservationIgnored private var childThreadsByParent: [UUID: [ThreadInfo]] = [:]
   private(set) var archivedThreads: [ThreadInfo] = []
 
   /// One workspace layout per project; only the active project's is on screen.
-  private(set) var spaces = ProjectSpaces()
+  private(set) var spaces = ProjectSpaces() {
+    didSet {
+      let next = spaces.current.active
+      guard highlightedPaneID != next else { return }
+      if let previous = highlightedPaneID {
+        withMutation(keyPath: \Self.[selected: previous]) { highlightedPaneID = nil }
+      }
+      if let next { withMutation(keyPath: \Self.[selected: next]) { highlightedPaneID = next } }
+    }
+  }
+  @ObservationIgnored private var highlightedPaneID: UUID?
+
+  /// Each sidebar button observes only its own selection ring.
+  subscript(selected id: UUID) -> Bool {
+    access(keyPath: \Self.[selected: id])
+    return highlightedPaneID == id
+  }
   /// The active project's layout (what the workspace view shows).
   private(set) var workspace: WorkspaceLayout {
     get { spaces.current }
@@ -248,7 +273,8 @@ final class AppModel {
   var sidebarFilterRequested = false
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
-  var fileIndex: [String: [String]] = [:]
+  private(set) var fileIndex: [String: [String]] = [:]
+  @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   func openInspector(_ tab: InspectorTab) {
     kanbanProject = nil
@@ -287,11 +313,20 @@ final class AppModel {
   }
 
   func refreshFileIndex(for cwd: String) {
-    let dir = cwd
-    Task {
-      let files = await Task.detached(priority: .utility) { FileIndex.list(cwd: dir) }.value
-      self.fileIndex[dir] = files
+    Task { _ = await loadFileIndex(for: cwd) }
+  }
+
+  /// A palette, file picker and inspector in the same checkout share the disk scan.
+  func loadFileIndex(for cwd: String) async -> [String] {
+    if let pending = indexingDirectories[cwd] { return await pending.value }
+    let pending = Task {
+      let files = await Task.detached(priority: .utility) { FileIndex.list(cwd: cwd).sorted() }.value
+      if fileIndex[cwd] != files { fileIndex[cwd] = files }
+      indexingDirectories[cwd] = nil
+      return files
     }
+    indexingDirectories[cwd] = pending
+    return await pending.value
   }
 
   // Reactive activity summary (sessions aren't observable as a collection, so a light
@@ -355,8 +390,12 @@ final class AppModel {
   /// Projects fetched live this session (cached feeds have `fetchedAt` but may be stale).
   @ObservationIgnored private var githubFetchedLive: Set<UUID> = []
   @ObservationIgnored private var sessions: [UUID: ThreadSession] = [:]
+  private var sessionMembershipRevision = 0
+  @ObservationIgnored private var activitySummaryDirty = true
   @ObservationIgnored private var loadingSessions: [UUID: Task<ThreadSession?, Never>] = [:]
-  @ObservationIgnored private var prewarmTask: Task<Void, Never>?
+  @ObservationIgnored private var preloadID: UUID?
+  @ObservationIgnored private var preloadTask: Task<Void, Never>?
+  @ObservationIgnored private var preloadRead: Task<[ChatItem], Never>?
 
   // A sidebar row (or pane awaiting its session) observes only its own entry.
   private subscript(session id: UUID) -> ThreadSession? {
@@ -366,6 +405,7 @@ final class AppModel {
     }
     set {
       withMutation(keyPath: \Self.[session: id]) { sessions[id] = newValue }
+      sessionMembershipRevision += 1
     }
   }
 
@@ -417,7 +457,6 @@ final class AppModel {
       syncSubagentBridge()
       refreshReadyAgents()
       if sessionHost == nil, !DemoData.isEnabled { AdapterInstaller.prewarm(config.agents) }
-      prewarmActiveProject()
     }
     activityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
@@ -454,23 +493,32 @@ final class AppModel {
   func refreshActivity() {
     if !rambles.isEmpty && !Snapshots.isIsolatedRun { reconcileRambles() }
     if !Snapshots.isIsolatedRun && !DemoData.isEnabled { tickStatus() }
-    let a = attentionCount
-    let r = runningCount
-    let ids = threads.filter { !$0.isHidden && sessions[$0.id]?.isBusy == true }.map(\.id)
-    if a != attention {
-      attention = a
-      if !Snapshots.isIsolatedRun { NSApp.dockTile.badgeLabel = a > 0 ? "\(a)" : nil }
+    if activitySummaryDirty {
+      activitySummaryDirty = false
+      // A quiet workspace can contain thousands of indexed threads. Revisit their
+      // counts only when membership, status, or the notification feed changes.
+      let (a, r, ids, perProject) = withObservationTracking {
+        _ = sessionMembershipRevision
+        let ids = threads.compactMap { !$0.isHidden && sessions[$0.id]?.isBusy == true ? $0.id : nil }
+        let perProject = ProjectActivity.summarize(
+          threads: threads,
+          state: { id in self.sessions[id].map { ($0.isBusy, $0.status) } },
+          notifications: notifications)
+        return (attentionCount, runningCount, ids, perProject)
+      } onChange: { [weak self] in
+        MainActor.assumeIsolated { self?.activitySummaryDirty = true }
+      }
+      if a != attention {
+        attention = a
+        if !Snapshots.isIsolatedRun { NSApp.dockTile.badgeLabel = a > 0 ? "\(a)" : nil }
+      }
+      if r != running { running = r }
+      if ids != activeThreadIDs { activeThreadIDs = ids }
+      if perProject != projectActivity { projectActivity = perProject }
     }
-    if r != running { running = r }
-    if ids != activeThreadIDs { activeThreadIDs = ids }
-    let perProject = ProjectActivity.summarize(
-      threads: threads,
-      state: { id in self.sessions[id].map { ($0.isBusy, $0.status) } },
-      notifications: notifications)
-    if perProject != projectActivity { projectActivity = perProject }
     trackActivity()
     checkUsageNotifications()
-    island?.refresh()
+    island?.tick()
   }
 
   private func configureIsland() {
@@ -555,7 +603,7 @@ final class AppModel {
   /// The project whose workspace shows `id`: a thread's project, a terminal/note's, or the
   /// project of the thread whose browser it is.
   func paneProject(_ id: UUID) -> UUID? {
-    threads.first { $0.id == id }?.projectID ?? ScratchStore.shared.dockedProject(id)
+    threadInfo(for: id)?.projectID ?? ScratchStore.shared.dockedProject(id)
       ?? browsers.page(pane: id)?.thread.projectID
   }
 
@@ -586,8 +634,8 @@ final class AppModel {
   /// A thread can be dropped into the visible workspace: it exists, isn't archived and
   /// belongs to the active project.
   func canPlace(_ id: UUID) -> Bool {
-    threads.contains { $0.id == id && !$0.archived && $0.projectID == spaces.active }
-      || (ScratchStore.shared.isDocked(id) && ScratchStore.shared.dockedProject(id) == spaces.active)
+    if let thread = threadInfo(for: id) { return !thread.archived && thread.projectID == spaces.active }
+    return (ScratchStore.shared.isDocked(id) && ScratchStore.shared.dockedProject(id) == spaces.active)
       || browsers.page(pane: id)?.thread.projectID == spaces.active
   }
 
@@ -688,7 +736,7 @@ final class AppModel {
     spaces.activate(id, fallback: mostRecentThread(in: project)?.id)
     if let a = workspace.active { focusComposer(a) }
     persist()
-    prewarmActiveProject()
+    if let preloadID { cancelSessionPreload(for: preloadID) }
   }
 
   /// ⌃1–9: the Nth project.
@@ -813,6 +861,7 @@ final class AppModel {
     let groups = Dictionary(
       grouping: threads.filter { !$0.archived && !$0.isSubagent && !$0.isHidden }, by: \.projectID)
     for id in Set(projectThreads.keys).union(groups.keys) where groups[id] != projectThreads[id] {
+      sidebarOrderCache[id] = nil
       withMutation(keyPath: \Self.[project: id]) { projectThreads[id] = groups[id] }
     }
     let childGroups = Dictionary(
@@ -832,6 +881,11 @@ final class AppModel {
     return projectThreads[id] ?? []
   }
 
+  private subscript(thread id: UUID) -> ThreadInfo? {
+    access(keyPath: \Self.[thread: id])
+    return threadsByID[id]
+  }
+
   private subscript(childrenOf parentID: UUID) -> [ThreadInfo] {
     access(keyPath: \Self.[childrenOf: parentID])
     return childThreadsByParent[parentID] ?? []
@@ -843,20 +897,29 @@ final class AppModel {
 
   /// Total count of running descendant subagents (recursive) under `parentID`.
   func runningSubagentCount(under parentID: UUID) -> Int {
+    guard !self[childrenOf: parentID].isEmpty else { return 0 }
     var total = 0
-    for child in self[childrenOf: parentID] {
-      if self[session: child.id]?.isBusy == true { total += 1 }
-      total += runningSubagentCount(under: child.id)
+    var parents = [parentID]
+    var seen: Set<UUID> = [parentID]
+    while let parent = parents.popLast() {
+      for child in self[childrenOf: parent] where seen.insert(child.id).inserted {
+        if self[session: child.id]?.isBusy == true { total += 1 }
+        parents.append(child.id)
+      }
     }
     return total
   }
 
   // MARK: - Queries
 
-  var selectedThread: ThreadInfo? { threads.first { $0.id == selection } }
+  var selectedThread: ThreadInfo? { selection.flatMap(threadInfo(for:)) }
 
   func threads(in project: Project) -> [ThreadInfo] {
-    project.orderedThreads(self[project: project.id])
+    let members = self[project: project.id]
+    if let cached = sidebarOrderCache[project.id], cached.order == project.threadOrder { return cached.threads }
+    let ordered = project.orderedThreads(members)
+    sidebarOrderCache[project.id] = (project.threadOrder, ordered)
+    return ordered
   }
 
   func kanbanThreads(in project: Project) -> [ThreadInfo] {
@@ -1000,57 +1063,50 @@ final class AppModel {
     if let task = loadingSessions[thread.id] { return await task.value }
     let id = thread.id
     let store = self.store
+    let read = (preloadID == id ? preloadRead : nil) ?? Task.detached(priority: priority) {
+      store.loadTranscript(id)
+    }
     let task = Task<ThreadSession?, Never> { [weak self] in
-      let cached = await Task.detached(priority: priority) {
-        store.loadTranscript(id)
-      }.value
-      guard let self else { return nil }
+      let cached = await read.value
+      guard !Task.isCancelled, let self else { return nil }
       self.loadingSessions[id] = nil
-      guard let current = self.threads.first(where: { $0.id == id }) else { return nil }
+      guard let current = self.threadInfo(for: id) else { return nil }
       return self.session(for: current, cachedItems: cached)
     }
     loadingSessions[id] = task
     return await task.value
   }
 
-  /// Warm a thread's cached transcript and recent markdown blocks off the main thread
-  /// (without connecting its agent) so clicking it renders on the first frame.
+  /// Hovering can warm one disk read without constructing live sessions and observable
+  /// rows for every thread the pointer passes. A click can take over the pending read.
   func preloadSession(for thread: ThreadInfo) {
-    guard !Snapshots.isIsolatedRun else { return }
-    if let existing = sessions[thread.id] {
-      let items = existing.items
-      guard !items.isEmpty else { return }
-      Task.detached(priority: .utility) { MarkdownParser.prewarm(items) }
-      return
-    }
-    guard loadingSessions[thread.id] == nil else { return }
-    Task { [weak self] in
-      guard let self, let s = await self.loadSession(for: thread, priority: .utility) else { return }
-      let items = s.items
-      guard !items.isEmpty else { return }
-      Task.detached(priority: .utility) { MarkdownParser.prewarm(items) }
+    let id = thread.id
+    guard !Snapshots.isIsolatedRun, preloadID != id else { return }
+    if let preloadID { cancelSessionPreload(for: preloadID) }
+    guard selection != id else { return }
+    preloadID = id
+    preloadTask = Task { [weak self, store] in
+      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      guard let self, self.loadingSessions[id] == nil else { return }
+      let items: [ChatItem]
+      if let session = self.sessions[id] {
+        items = session.items
+      } else {
+        let read = Task.detached(priority: .utility) { store.loadTranscript(id) }
+        self.preloadRead = read
+        items = await read.value
+      }
+      guard !Task.isCancelled, !items.isEmpty else { return }
+      await Task.detached(priority: .utility) { MarkdownParser.prewarm(items) }.value
     }
   }
 
-  /// Background warm-up of the active project's sidebar threads so switching feels instant.
-  private func prewarmActiveProject() {
-    guard !Snapshots.isIsolatedRun else { return }
-    prewarmTask?.cancel()
-    guard let project = activeProject else { return }
-    let candidates = Array(threads(in: project).prefix(12))
-    guard !candidates.isEmpty else { return }
-    prewarmTask = Task { [weak self] in
-      for thread in candidates {
-        guard let self, !Task.isCancelled else { return }
-        if self.sessions[thread.id] == nil {
-          if let s = await self.loadSession(for: thread, priority: .utility), !s.items.isEmpty {
-            let items = s.items
-            await Task.detached(priority: .utility) { MarkdownParser.prewarm(items, limit: 4) }.value
-          }
-        }
-        await Task.yield()
-      }
-    }
+  func cancelSessionPreload(for id: UUID) {
+    guard preloadID == id else { return }
+    preloadTask?.cancel()
+    preloadTask = nil
+    preloadRead = nil
+    preloadID = nil
   }
 
   /// Synchronous variant (reads the cached transcript on the calling thread).
@@ -1364,7 +1420,6 @@ final class AppModel {
     guard threadInfo(for: info.id) != nil else { return }
     if !info.isHidden, !info.archived {
       island?.turnEnded(info.id, reason: reason)
-      if info.isSubagent { island?.refresh() }
     }
     if info.rambleID != nil { rambleTurnEnded(info, stopReason: reason, reply: reply) }
     if !info.isSubagent && !info.isHidden && reason != "cancelled" {
@@ -1614,7 +1669,7 @@ final class AppModel {
   }
 
   private func persistNotifications() {
-    notifications.save(to: Self.notificationsURL(store))
+    store.saveNotifications(notifications, to: Self.notificationsURL(store))
   }
 
   static func notificationsURL(_ store: Store) -> URL {
@@ -1759,7 +1814,7 @@ final class AppModel {
 
 extension AppModel: SubagentHost {
   func threadInfo(for id: UUID) -> ThreadInfo? {
-    threads.first { $0.id == id }
+    self[thread: id]
   }
 
   func allThreads() -> [ThreadInfo] {

@@ -28,13 +28,11 @@ enum MarkdownParser {
 
   private final class Document {
     let text: String
-    let hash: Int
     let blocks: [MDBlock]
     let checkpoint: Checkpoint
 
-    init(_ text: String, hash: Int, blocks: [MDBlock], checkpoint: Checkpoint) {
+    init(_ text: String, blocks: [MDBlock], checkpoint: Checkpoint) {
       self.text = text
-      self.hash = hash
       self.blocks = blocks
       self.checkpoint = checkpoint
     }
@@ -77,10 +75,9 @@ enum MarkdownParser {
   /// One version per message, including the highlighted code. On append, restart
   /// after the last completed blank line or closing fence outside a code block.
   static func blocks(_ text: String, messageID: String?) -> [MDBlock] {
-    let hash = text.hashValue
-    let key = "\(themeKey)/\(messageID.map { "message/\($0)" } ?? "text/\(hash)")" as NSString
+    let key = "\(themeKey)/\(messageID.map { "message/\($0)" } ?? "text/\(text.hashValue)")" as NSString
     let previous = cache.object(forKey: key)
-    if let previous, previous.hash == hash, previous.text == text { return previous.blocks }
+    if let previous, previous.text == text { return previous.blocks }
 
     var prefix = Checkpoint()
     var blocks: [MDBlock] = []
@@ -94,7 +91,7 @@ enum MarkdownParser {
     let source = prefix.bytes == 0 ? text : String(decoding: text.utf8.dropFirst(prefix.bytes), as: UTF8.self)
     blocks += parse(source, checkpoint: &tail)
     let end = Checkpoint(bytes: prefix.bytes + tail.bytes, blocks: prefix.blocks + tail.blocks)
-    cache.setObject(Document(text, hash: hash, blocks: blocks, checkpoint: end), forKey: key, cost: text.utf8.count)
+    cache.setObject(Document(text, blocks: blocks, checkpoint: end), forKey: key, cost: text.utf8.count)
     return blocks
   }
 
@@ -116,7 +113,7 @@ enum MarkdownParser {
     return a
   }
 
-  private static func parse(_ text: String, checkpoint: inout Checkpoint) -> [MDBlock] {
+  private static func parse(_ text: String, checkpoint: inout Checkpoint, quoteDepth: Int = 0) -> [MDBlock] {
     let raw = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
     let lines = raw.enumerated().map { i, bytes in
       String(decoding: i + 1 < raw.count && bytes.last == 13 ? bytes.dropLast() : bytes[...], as: UTF8.self)
@@ -221,7 +218,13 @@ enum MarkdownParser {
           i += 1
         }
         var nested = Checkpoint()
-        out.append(.quote(parse(q.joined(separator: "\n"), checkpoint: &nested)))
+        let contents = q.joined(separator: "\n")
+        // A line of thousands of ">" characters otherwise recurses through the parser
+        // and SwiftUI layout once per character. Preserve the remaining text literally.
+        let inner: [MDBlock] = quoteDepth < 24
+          ? parse(contents, checkpoint: &nested, quoteDepth: quoteDepth + 1)
+          : [.paragraph(AttributedString(contents))]
+        out.append(.quote(inner))
         continue
       }
       if let item = listItem(line) {

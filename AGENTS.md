@@ -19,6 +19,8 @@ The tests are **not** XCTest. `walrus-tests` is a plain executable (`Tests/Walru
 
 UI is checked with offscreen PNG snapshots rather than UI tests. `WALRUS_SNAPSHOT=/tmp/snaps swift run Walrus` renders every area in `Sources/Walrus/Debug/*Snapshots.swift` and exits; `WALRUS_SNAPSHOT_ONLY=Chat,Diff` narrows which areas render (prefix match on the enum name). Snapshot runs use a throwaway store. `WALRUS_SNAPSHOT_ONLY=LayoutSoak` (opt-in, never part of a full run) instead soaks a long transcript in a nearly invisible on-screen window and fails if the idle main thread stays busy; see `Debug/LayoutSoak.swift`. Other debug env vars: `WALRUS_DEMO=1` (sample transcript), `WALRUS_NO_USAGE_PROBE`, `WALRUS_NO_GITHUB_POLL`, `WALRUS_MCP_BIN` (override the walrus-mcp binary path).
 
+Set `WALRUS_SNAPSHOT_ONLY=NavigationSoak` with `WALRUS_SNAPSHOT` to exercise thread and project switching in a mounted workspace with 512 saved threads. It reports selection and synchronous layout times and checks idle main-thread CPU.
+
 ## Release pipeline (be careful with `main`)
 
 Every push to `main` runs `.github/workflows/release.yml`: it tests, builds, signs and publishes a GitHub release, and installed copies auto-update through Sparkle. Put `[skip release]` in the commit message to push without releasing. Pushes that only touch `*.md`, `docs/**` or `.gitignore` don't release. The version is `<VERSION file>.<commits since VERSION last changed>`, and the build number is a UTC timestamp (`scripts/bundle.sh`). `scripts/release.sh [X.Y.Z] [--dry-run]` does a release by hand.

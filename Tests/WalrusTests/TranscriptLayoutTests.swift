@@ -22,6 +22,14 @@ func transcriptLayoutTests(_ t: T) throws {
   }
   t.eq(moves, 11)
 
+  for height in [240, 700, 1600, 3200] {
+    let retained = max(32, Int(ceil(Double(height) / 16)))
+    for count in 0...400 {
+      let split = TranscriptLayout.historySplit(rowCount: count, paneHeight: Double(height))
+      t.expect(split % 16 == 0 && count - split >= min(count, retained) && count - split < retained + 16)
+    }
+  }
+
   // Following growing output or a resize is never a loop, however fast.
   var detector = FollowLoopDetector()
   for i in 0..<500 {

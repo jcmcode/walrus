@@ -51,6 +51,12 @@ func fileIndexTests(_ t: T) throws {
   t.eq(FileIndex.score("z", "abcdefghijklmnopqrst/z"), 2)
   t.eq(FileIndex.score("aa", "a"), nil)
   t.eq(FileTree.filter(["a"], query: "a", limit: -1), [])
+  let paths = (0..<200).map { "sources/\($0)/Feature.swift" } + ["sf", "sF", "SF"]
+  let sorted = paths.compactMap { path in FileIndex.score("sf", path).map { (path, $0) } }
+    .sorted { $0.1 > $1.1 }.map(\.0)
+  for limit in [1, 2, 8, 80, Int.max] {
+    t.eq(FileTree.filter(paths, query: "sf", limit: limit), Array(sorted.prefix(limit)))
+  }
 }
 
 func gitLiteralPathsTests(_ t: T) throws {

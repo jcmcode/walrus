@@ -26,6 +26,7 @@ public final class SessionHostClient {
   private var startingProcess: Process?
   private var sequence: Int
   private var listening: Task<Void, Never>?
+  private var draining = false
   private var browsing: Task<Void, Never>?
   public private(set) var closed = false
   private var lastConfig: WalrusConfig?
@@ -161,7 +162,12 @@ public final class SessionHostClient {
             // Coalesce token bursts without polling idle sessions.
             try await Task.sleep(for: .milliseconds(32))
             guard !self.closed else { return }
-            self.apply(try rpc.requestSync("host/drain", params: ["after": .int(self.sequence)]).unpack(SessionDelivery.self))
+            self.draining = true
+            defer { self.draining = false }
+            let batch = try await Self.drain(rpc, after: self.sequence)
+            guard !self.closed, !Task.isCancelled else { return }
+            // A control may already have consumed this batch while we were decoding it.
+            if batch.sequence > self.sequence { self.apply(batch) }
           }
         } catch {
           guard let self, !self.closed, !Task.isCancelled else { return }
@@ -170,6 +176,11 @@ public final class SessionHostClient {
         }
       }
     }
+  }
+
+  /// A full transcript can take much longer than a frame to transfer and decode.
+  private nonisolated static func drain(_ rpc: SubagentBridgeClient, after sequence: Int) async throws -> SessionDelivery {
+    try await rpc.request("host/drain", params: ["after": .int(sequence)]).unpack(SessionDelivery.self)
   }
 
   /// Long-poll the host for browser calls and answer each one from `browser`. Calls run
@@ -271,6 +282,12 @@ public final class SessionHostClient {
   }
 
   func perform(_ action: SessionAction, thread: ThreadInfo) throws {
+    if draining {
+      // The host replays its pending batch until acknowledged. Consume it first so
+      // the action still returns its own state immediately, whichever request arrives first.
+      let batch = try rpc.requestSync("host/drain", params: ["after": .int(sequence)]).unpack(SessionDelivery.self)
+      if batch.sequence > sequence { apply(batch) }
+    }
     apply(try rpc.requestSync("host/action", params: ["thread": try .packet(thread),
       "action": try .packet(action), "after": .int(sequence)]).unpack(SessionDelivery.self))
   }

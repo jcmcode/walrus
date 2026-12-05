@@ -7,19 +7,19 @@ struct DiffPanel: View {
   let cwd: String
   var threadID: UUID? = nil
   @Environment(AppModel.self) private var appModel
-  @StateObject private var model: DiffModel
+  @State private var model: DiffModel
 
   init(cwd: String, threadID: UUID? = nil) {
     self.cwd = cwd
     self.threadID = threadID
-    _model = StateObject(wrappedValue: DiffModel(cwd: cwd))
+    _model = State(initialValue: DiffModel(cwd: cwd))
   }
 
   /// Snapshot / preview initializer with pre-populated state.
   init(model: DiffModel, threadID: UUID? = nil) {
     self.cwd = model.cwd
     self.threadID = threadID
-    _model = StateObject(wrappedValue: model)
+    _model = State(initialValue: model)
   }
 
   var body: some View {
@@ -33,7 +33,7 @@ struct DiffPanel: View {
       } else {
         DiffHeader(model: model)
         Hairline()
-        if model.changes.isEmpty {
+        if model.status.files.isEmpty {
           placeholder("Working tree clean", systemImage: "checkmark.circle", detail: nil)
         } else {
           CommitBar(model: model)
@@ -48,6 +48,7 @@ struct DiffPanel: View {
     .task(id: cwd) {
       guard !model.isStaticPreview else { return }
       // Poll while visible; the task is cancelled when the view goes away.
+      do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
       await model.refresh(force: true)
       while !Task.isCancelled {
         try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -55,6 +56,7 @@ struct DiffPanel: View {
         await model.refresh()
       }
     }
+    .onDisappear { model.cancelDiffLoad() }
     .alert(
       "Discard changes?",
       isPresented: Binding(get: { model.pendingDiscard != nil }, set: { if !$0 { model.pendingDiscard = nil } }),
@@ -97,25 +99,31 @@ struct DiffPanel: View {
 // MARK: - Model
 
 @MainActor
-final class DiffModel: ObservableObject {
+@Observable
+final class DiffModel {
   let cwd: String
   var isStaticPreview = false
-  @Published var status = GitStatus()
-  @Published var loaded = false
-  @Published var notRepo = false
-  @Published var stats: [String: [Int]] = [:]  // "<area>:<path>" -> [added, removed]
-  @Published var selection: String?
-  @Published var diff: ParsedDiff?
-  @Published var diffLoading = false
-  @Published var pr: PullRequest?
-  @Published var refreshing = false
-  @Published var pendingDiscard: GitFileChange?
-  @Published var error: String?
-  @Published var commitMessage = ""
-  @Published var committing = false
-  @Published var commitSuccess: String?
+  var status = GitStatus() {
+    didSet {
+      sections = Dictionary(grouping: status.files, by: \.area)
+      dirtyCount = status.dirtyCount
+    }
+  }
+  var loaded = false
+  var notRepo = false
+  var stats: [String: [Int]] = [:]  // "<area>:<path>" -> [added, removed]
+  var selection: String?
+  var diff: DiffPresentation?
+  var diffLoading = false
+  var pr: PullRequest?
+  var refreshing = false
+  var pendingDiscard: GitFileChange?
+  var error: String?
+  var commitMessage = ""
+  var committing = false
+  var commitSuccess: String?
 
-  private var token: String?
+  private var token: Token?
   private var root: String?
   private let prPoller = BranchPullRequestPoller(interval: 60)
   private var diffTask: Task<Void, Never>?
@@ -123,18 +131,24 @@ final class DiffModel: ObservableObject {
 
   init(cwd: String) { self.cwd = cwd }
 
-  /// Changes in display order: staged, unstaged, untracked.
-  var changes: [GitFileChange] {
-    let order: [GitFileChange.Area] = [.staged, .unstaged, .untracked]
-    return order.flatMap { a in status.files.filter { $0.area == a } }
+  var selected: GitFileChange? {
+    guard let selection else { return nil }
+    return status.files.first { $0.id == selection }
   }
 
-  var stagedCount: Int { status.files.filter { $0.area == .staged }.count }
-  var unstagedCount: Int { status.files.filter { $0.area != .staged }.count }
-  var selected: GitFileChange? { changes.first { $0.id == selection } }
+  private(set) var sections: [GitFileChange.Area: [GitFileChange]] = [:]
+  private(set) var dirtyCount = 0
+  var stagedCount: Int { sections[.staged]?.count ?? 0 }
+  var firstChange: GitFileChange? {
+    sections[.staged]?.first ?? sections[.unstaged]?.first ?? sections[.untracked]?.first
+  }
 
+  private struct Token: Equatable {
+    var raw: String
+    var modified: [Date?]
+  }
   private struct Snapshot {
-    var token: String
+    var token: Token
     var status: GitStatus
     var stats: [String: [Int]]
     var root: String?
@@ -145,27 +159,35 @@ final class DiffModel: ObservableObject {
     let gen = refreshGeneration
     let cwd = cwd
     let last = force ? nil : token
+    let previousStatus = status
+    let selectedID = selection
     refreshing = true
     defer {
       if refreshGeneration == gen { refreshing = false }
     }
-    let snap: Snapshot?? = await Task.detached { () -> Snapshot?? in
-      guard let raw = Git.statusRaw(cwd, expandUntracked: true) else { return .some(nil) }  // not a repo
-      let root = Git.topLevel(cwd)
-      let st = Git.parseStatus(raw)
-      // Status output doesn't change when an already-modified file is edited again,
-      // so mix file mtimes into the change token.
-      var tok = raw
-      for f in st.files {
-        let p = (root ?? cwd) + "/" + f.path
-        if let d = (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date {
-          tok += "|\(d.timeIntervalSince1970)"
+    let snap: Snapshot?? = await Task.detached(priority: .utility) { () -> Snapshot?? in
+      guard let raw = Git.statusRaw(cwd, expandUntracked: true) else { return .some(nil) }
+      let sameStatus = raw == last?.raw
+      let st = sameStatus ? previousStatus : Git.parseStatus(raw)
+      if sameStatus, st.files.isEmpty { return .none }
+      let root = st.files.isEmpty ? nil : Git.topLevel(cwd)
+      // Porcelain includes the staged blob's ID. Worktree edits need an mtime
+      // check; an untracked file only has contents on screen when selected.
+      let modified = st.files.filter { $0.area == .unstaged || ($0.area == .untracked && $0.id == selectedID) }
+        .map { file -> Date? in
+          let path = (root ?? cwd) + "/" + file.path
+          return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        }
+      let tok = Token(raw: raw, modified: modified)
+      if sameStatus, modified == last?.modified { return .none }
+      var stats: [String: [Int]] = [:]
+      if let root {
+        for area in [GitFileChange.Area.staged, .unstaged] where st.files.contains(where: { $0.area == area }) {
+          for (path, counts) in Git.numstat(atRoot: root, staged: area == .staged) {
+            stats[area.rawValue + ":" + path] = counts
+          }
         }
       }
-      if tok == last { return .none }
-      var stats: [String: [Int]] = [:]
-      for (p, v) in Git.numstat(cwd, staged: true) { stats["staged:" + p] = v }
-      for (p, v) in Git.numstat(cwd, staged: false) { stats["unstaged:" + p] = v }
       return .some(Snapshot(token: tok, status: st, stats: stats, root: root))
     }.value
     guard refreshGeneration == gen, !Task.isCancelled else { return }
@@ -173,6 +195,7 @@ final class DiffModel: ObservableObject {
       updatePR()  // A PR can change while the working tree stays the same.
       return
     }
+    if snapshot == nil, notRepo { return }
     let previousBranch = status.branch
     notRepo = snapshot == nil
     token = snapshot?.token
@@ -181,7 +204,7 @@ final class DiffModel: ObservableObject {
     stats = snapshot?.stats ?? [:]
     loaded = true
     if selected == nil {
-      selection = changes.first?.id
+      selection = firstChange?.id
       diff = nil
     }
     if notRepo || status.branch != previousBranch {
@@ -202,9 +225,8 @@ final class DiffModel: ObservableObject {
   /// Cancel and replace the request synchronously, even when the new selection has the same ID.
   @discardableResult
   private func loadDiff() -> Task<Void, Never>? {
-    diffTask?.cancel()
+    cancelDiffLoad()
     guard let c = selected else {
-      diffTask = nil
       diff = nil
       diffLoading = false
       return nil
@@ -212,12 +234,16 @@ final class DiffModel: ObservableObject {
     let cwd = cwd
     diffLoading = diff == nil
     diffTask = Task {
-      let parsed = await Task.detached { Git.parseDiff(Git.fileDiff(cwd, change: c)) }.value
-      guard !Task.isCancelled else { return }
+      guard let parsed = await DiffPresentation.load(cwd: cwd, change: c), !Task.isCancelled else { return }
       diff = parsed
       diffLoading = false
     }
     return diffTask
+  }
+
+  func cancelDiffLoad() {
+    diffTask?.cancel()
+    diffTask = nil
   }
 
   private func updatePR() {
@@ -309,7 +335,7 @@ final class DiffModel: ObservableObject {
 // MARK: - Header
 
 private struct DiffHeader: View {
-  @ObservedObject var model: DiffModel
+  let model: DiffModel
 
   var body: some View {
     HStack(spacing: 7) {
@@ -341,8 +367,8 @@ private struct DiffHeader: View {
           .font(Theme.ui(10.5, .medium))
           .foregroundStyle(Theme.green)
       }
-      if model.status.dirtyCount > 0 {
-        Text("\(model.status.dirtyCount)")
+      if model.dirtyCount > 0 {
+        Text("\(model.dirtyCount)")
           .font(Theme.mono(10.5, .medium))
           .foregroundStyle(Theme.textDim)
           .padding(.horizontal, 5).padding(.vertical, 1.5)
@@ -404,7 +430,7 @@ private struct PRBadge: View {
 // MARK: - Inline Commit Bar
 
 private struct CommitBar: View {
-  @ObservedObject var model: DiffModel
+  @Bindable var model: DiffModel
 
   private var canCommit: Bool {
     !model.committing && !model.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -442,7 +468,7 @@ private struct CommitBar: View {
             .font(Theme.ui(11, .medium))
             .foregroundStyle(Theme.green)
         } else {
-          Text(model.stagedCount > 0 ? "\(model.stagedCount) staged" : "Will stage all \(model.status.dirtyCount)")
+          Text(model.stagedCount > 0 ? "\(model.stagedCount) staged" : "Will stage all \(model.dirtyCount)")
             .font(Theme.mono(10.5))
             .foregroundStyle(Theme.textMuted)
         }
@@ -476,7 +502,7 @@ private struct CommitBar: View {
 // MARK: - File list
 
 private struct FileListView: View {
-  @ObservedObject var model: DiffModel
+  let model: DiffModel
   let threadID: UUID?
   let appModel: AppModel
 
@@ -497,7 +523,7 @@ private struct FileListView: View {
   private func section(
     _ title: String, _ area: GitFileChange.Area, bulkTitle: String, bulkAction: @escaping () -> Void
   ) -> some View {
-    let items = model.changes.filter { $0.area == area }
+    let items = model.sections[area] ?? []
     if !items.isEmpty {
       HStack(spacing: 6) {
         Text(title.uppercased())
@@ -522,7 +548,7 @@ private struct FileListView: View {
 }
 
 private struct FileRow: View {
-  @ObservedObject var model: DiffModel
+  let model: DiffModel
   let change: GitFileChange
   let threadID: UUID?
   let appModel: AppModel
@@ -653,8 +679,47 @@ private let gutterWidth: CGFloat = 38
 private let rowCap = 5000
 private let maxLineChars = 1500
 
+/// The SwiftUI body reads this immutable layout as selection, hover, and poll state
+/// change. Splitting and measuring a large patch belongs on the diff-loading task.
+struct DiffPresentation: Sendable {
+  let rows: [DiffLine]
+  let isBinary: Bool
+  let added: Int
+  let removed: Int
+  var isEmpty: Bool { rows.isEmpty && !isBinary }
+  private var pageWidths: [Int] = []
+
+  @concurrent static func load(cwd: String, change: GitFileChange) async -> Self? {
+    guard !Task.isCancelled else { return nil }
+    let raw = Git.fileDiff(cwd, change: change)
+    guard !Task.isCancelled else { return nil }
+    return DiffPresentation(Git.parseDiff(raw))
+  }
+
+  init(_ diff: ParsedDiff) {
+    rows = diff.rows
+    isBinary = diff.isBinary
+    added = diff.added
+    removed = diff.removed
+    var width = 0
+    for (index, row) in rows.enumerated() {
+      if width < maxLineChars {
+        width = max(width, row.text.prefix(maxLineChars).count)
+      }
+      if (index + 1).isMultiple(of: rowCap) || index + 1 == rows.count {
+        pageWidths.append(width)
+      }
+    }
+  }
+
+  func columns(showing count: Int) -> Int {
+    guard count > 0 else { return 0 }
+    return pageWidths[(count - 1) / rowCap]
+  }
+}
+
 private struct DiffViewer: View {
-  @ObservedObject var model: DiffModel
+  let model: DiffModel
   let threadID: UUID?
   let appModel: AppModel
   @State private var limit = rowCap
@@ -727,19 +792,19 @@ private struct DiffViewer: View {
   }
 
   @ViewBuilder
-  private func content(_ d: ParsedDiff, _ c: GitFileChange) -> some View {
-    if d.isBinary && d.hunks.isEmpty {
+  private func content(_ d: DiffPresentation, _ c: GitFileChange) -> some View {
+    if d.isBinary && d.rows.isEmpty {
       note("Binary file")
     } else {
       let all = d.rows
-      let shown = all.prefix(limit)
-      let width = gutterWidth * 2 + 22 + charWidth * CGFloat(min(maxLineChars, shown.map { $0.text.count }.max() ?? 0))
+      let shown = min(limit, all.count)
+      let width = gutterWidth * 2 + 22 + charWidth * CGFloat(d.columns(showing: shown))
       GeometryReader { geo in
         let rowWidth = max(width, geo.size.width)
         ScrollView([.horizontal, .vertical]) {
           LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(shown.enumerated()), id: \.offset) { _, row in
-              DiffRowView(row: row, minWidth: rowWidth)
+            ForEach(0..<shown, id: \.self) { i in
+              DiffRowView(row: all[i], minWidth: rowWidth)
             }
             if all.count > limit {
               Button("Show \(min(rowCap, all.count - limit)) more lines (\(all.count - limit) hidden)") {
@@ -797,7 +862,7 @@ private struct DiffRowView: View {
   }
 
   private var display: String {
-    var t = row.text.replacingOccurrences(of: "\t", with: "    ")
+    var t = row.text.prefix(maxLineChars + 1).replacingOccurrences(of: "\t", with: "    ")
     if t.count > maxLineChars { t = String(t.prefix(maxLineChars)) + "…" }
     return t
   }

@@ -67,6 +67,7 @@ public class ThreadSession {
       withMutation(keyPath: \.items) {
         reducer.items = newValue  // keeps merge / subagent-fold state
         rows = TranscriptRow.reconcile(rows, with: newValue)
+        rebuildSubagentRows()
       }
       onRowEdits?(nil)
     }
@@ -204,6 +205,7 @@ public class ThreadSession {
     self.rows = TranscriptRow.rows(for: cached)
     self.currentModel = thread.model
     self.currentMode = thread.mode
+    rebuildSubagentRows()
   }
 
   /// Both the bundled host and direct sessions must enforce the same planner and subagent policy.
@@ -218,16 +220,54 @@ public class ThreadSession {
 
   // MARK: - Subagents
 
+  /// The strip observes only these cards. A token in an ordinary assistant or tool row
+  /// must not invalidate the strip or cause it to search the entire transcript again.
+  private var subagentRows: [(index: Int, row: TranscriptRow)] = []
+  private var lastUserIndex = -1
+
+  private func rebuildSubagentRows() {
+    subagentRows = rows.enumerated().compactMap { i, row in
+      row.item.tool?.subagent == nil ? nil : (i, row)
+    }
+    lastUserIndex = reducer.items.lastIndex { $0.kind == .user } ?? -1
+  }
+
+  private func indexSubagentRow(_ row: TranscriptRow, at i: Int, wasSubagent: Bool = false) {
+    if row.item.kind == .user, i > lastUserIndex { lastUserIndex = i }
+    let isSubagent = row.item.tool?.subagent != nil
+    guard isSubagent != wasSubagent else { return }
+    if isSubagent {
+      // A later tool update can reveal that an earlier row actually launched a subagent.
+      let insertion = subagentRows.firstIndex { $0.index > i } ?? subagentRows.count
+      subagentRows.insert((i, row), at: insertion)
+    } else {
+      subagentRows.removeAll { $0.index == i }
+    }
+  }
+
+  private func updateRow(_ item: ChatItem, at i: Int) {
+    let row = rows[i]
+    let wasSubagent = row.item.tool?.subagent != nil
+    row.item = item
+    indexSubagentRow(row, at: i, wasSubagent: wasSubagent)
+  }
+
   /// Every subagent launched in this thread (nested ones included), in launch order.
-  public var subagents: [SubagentEntry] { TranscriptReducer.subagents(in: items) }
+  public var subagents: [SubagentEntry] {
+    TranscriptReducer.subagents(in: subagentRows.map { $0.row.item })
+  }
   /// Running subagents plus those launched since the last user message.
-  public var recentSubagents: [SubagentEntry] { TranscriptReducer.recentSubagents(in: items) }
+  public var recentSubagents: [SubagentEntry] {
+    let start = subagentRows.firstIndex { $0.index > lastUserIndex } ?? subagentRows.count
+    return TranscriptReducer.recentSubagents(in: subagentRows.map { $0.row.item }, startingAt: start)
+  }
   /// The launching tool call (with its live `subagent`) for `toolID`.
   public func subagentTool(_ toolID: String) -> ToolInfo? {
     TranscriptReducer.findTool(toolID, in: items)
   }
 
   private func stopSubagents(includeAsync: Bool) {
+    guard !subagentRows.isEmpty else { return }
     var copy = items
     if TranscriptReducer.stopSubagents(in: &copy, includeAsync: includeAsync) { items = copy }
   }
@@ -1183,10 +1223,12 @@ public class ThreadSession {
         edited.allSatisfy({ rows[$0].id == items[$0].id }),
         oldCount == 0 || rows[oldCount - 1].id == items[oldCount - 1].id
       {
-        for i in edited { rows[i].item = items[i] }
+        for i in edited { updateRow(items[i], at: i) }
         if oldCount < items.count {
           rows.append(contentsOf: (oldCount..<items.count).map { i in
-            TranscriptRow(items[i], previousKind: i > 0 ? items[i - 1].kind : nil)
+            let row = TranscriptRow(items[i], previousKind: i > 0 ? items[i - 1].kind : nil)
+            indexSubagentRow(row, at: i)
+            return row
           })
         }
         if let onRowEdits {
@@ -1196,6 +1238,7 @@ public class ThreadSession {
         }
       } else {
         rows = TranscriptRow.reconcile(rows, with: items)
+        rebuildSubagentRows()
         onRowEdits?(nil)
       }
     }
@@ -1370,7 +1413,9 @@ public class ThreadSession {
   private func appendItem(_ item: ChatItem) {
     flushStream()
     withMutation(keyPath: \.items) {
-      rows.append(TranscriptRow(item, previousKind: reducer.items.last?.kind))
+      let row = TranscriptRow(item, previousKind: reducer.items.last?.kind)
+      indexSubagentRow(row, at: rows.count)
+      rows.append(row)
       reducer.append(item)
       reducer.breakMerge()
     }
@@ -1390,9 +1435,11 @@ public class ThreadSession {
         guard let item = change.edits[i] else { continue }
         if i < rows.count {
           reducer.replacePresentationItem(item, at: i)
-          rows[i].item = item
+          updateRow(item, at: i)
         } else if i == rows.count {
-          rows.append(TranscriptRow(item, previousKind: reducer.items.last?.kind))
+          let row = TranscriptRow(item, previousKind: reducer.items.last?.kind)
+          indexSubagentRow(row, at: i)
+          rows.append(row)
           reducer.append(item)
         }
       }

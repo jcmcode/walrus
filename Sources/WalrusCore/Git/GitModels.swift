@@ -260,7 +260,7 @@ extension Git {
 
   /// Summary polling can use Git's directory rollups. Per-file actions need individual paths.
   public static func statusRaw(_ cwd: String, expandUntracked: Bool = false) -> String? {
-    let flags = ["status", "--porcelain=v2", "--branch", "-z"]
+    let flags = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z"]
     let r = git(cwd, flags + (expandUntracked ? ["--untracked-files=all"] : []))
     return r.ok ? r.stdout : nil
   }
@@ -275,6 +275,10 @@ extension Git {
   /// +/- counts for tracked changes in one area, path -> [added, removed].
   public static func numstat(_ cwd: String, staged: Bool) -> [String: [Int]] {
     guard let root = topLevel(cwd) else { return [:] }
+    return numstat(atRoot: root, staged: staged)
+  }
+
+  package static func numstat(atRoot root: String, staged: Bool) -> [String: [Int]] {
     let r = git(root, ["diff", "--numstat", "-z"] + (staged ? ["--cached"] : []))
     return r.ok ? parseNumstat(r.stdout) : [:]
   }

@@ -52,6 +52,8 @@ public final class Store: @unchecked Sendable {
   public let stateURL: URL
   public let threadsDir: URL
   private let queue = DispatchQueue(label: "walrus.store")
+  private let lock = NSLock()
+  private var pending: [URL: (id: UUID, write: () -> Void)] = [:]
 
   public init(stateURL: URL = Paths.stateFile, threadsDir: URL = Paths.threadsDir) {
     self.stateURL = stateURL
@@ -84,7 +86,7 @@ public final class Store: @unchecked Sendable {
 
   public func save(_ state: AppState) {
     let url = stateURL
-    queue.async {
+    enqueue(at: url) {
       try? FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       if let data = try? Self.encoder.encode(state) { try? data.write(to: url, options: .atomic) }
@@ -109,7 +111,7 @@ public final class Store: @unchecked Sendable {
   public func saveTranscript(_ thread: UUID, _ items: [ChatItem]) {
     let url = transcriptURL(thread)
     let dir = threadsDir
-    queue.async {
+    enqueue(at: url) {
       try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
       if let data = try? Self.encoder.encode(items) { try? data.write(to: url, options: .atomic) }
     }
@@ -130,7 +132,27 @@ public final class Store: @unchecked Sendable {
 
   public func deleteTranscript(_ thread: UUID) {
     let url = transcriptURL(thread)
-    queue.async { try? FileManager.default.removeItem(at: url) }
+    enqueue(at: url) { try? FileManager.default.removeItem(at: url) }
+  }
+
+  public func saveNotifications(_ feed: NotificationFeed, to url: URL) {
+    enqueue(at: url) { feed.save(to: url) }
+  }
+
+  /// Rapid navigation and streaming can supersede a snapshot before the disk queue
+  /// reaches it. Retain just the newest snapshot per file, at its original queue position.
+  private func enqueue(at url: URL, write: @escaping () -> Void) {
+    let id = UUID()
+    lock.withLock {
+      pending[url] = (id, write)
+      queue.async { [self] in
+        let latest = lock.withLock { () -> (() -> Void)? in
+          guard pending[url]?.id == id else { return nil }
+          return pending.removeValue(forKey: url)?.write
+        }
+        latest?()
+      }
+    }
   }
 
   /// Block until pending writes finish (call on quit).

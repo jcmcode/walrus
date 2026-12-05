@@ -29,8 +29,12 @@ public enum FileIndex {
 
   /// Simple fuzzy score (subsequence match, bonuses for basename / consecutive chars). nil = no match.
   public static func score(_ query: String, _ path: String) -> Int? {
-    if query.isEmpty { return 0 }
-    var queryChars = query.lowercased().makeIterator()
+    score(lowercaseQuery: query.lowercased(), path: path)
+  }
+
+  private static func score(lowercaseQuery: String, path: String) -> Int? {
+    if lowercaseQuery.isEmpty { return 0 }
+    var queryChars = lowercaseQuery.makeIterator()
     var wanted = queryChars.next()
     var score = 0, basenameBonus = 0, last = -2, length = 0
     for c in path.lowercased() {
@@ -44,5 +48,31 @@ public enum FileIndex {
       length += 1
     }
     return wanted == nil ? score + basenameBonus - length / 20 : nil
+  }
+
+  package struct Match: Equatable, Sendable {
+    package let path: String
+    package let score: Int
+  }
+
+  /// Keep only the best requested hits and one batch of candidates. Stable sorting
+  /// preserves index order for ties, including when later batches score equally.
+  package static func matches(_ paths: [String], query: String, limit: Int) -> [Match] {
+    guard limit > 0, !query.isEmpty else { return [] }
+    let lowercase = query.lowercased()
+    var best: [Match] = []
+    var cutoff: Int?
+    for (i, path) in paths.enumerated() {
+      if i.isMultiple(of: 64), Task.isCancelled { return [] }
+      guard let score = score(lowercaseQuery: lowercase, path: path),
+        cutoff.map({ score > $0 }) ?? true else { continue }
+      best.append(Match(path: path, score: score))
+      if best.count - limit >= limit {
+        best.sort { $0.score > $1.score }
+        best.removeLast(best.count - limit)
+        cutoff = best.last?.score
+      }
+    }
+    return Array(best.sorted { $0.score > $1.score }.prefix(limit))
   }
 }

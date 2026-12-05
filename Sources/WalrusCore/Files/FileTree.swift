@@ -69,9 +69,7 @@ public enum FileTree {
 
   /// Fuzzy-filter paths with FileIndex.score, best first.
   public static func filter(_ paths: [String], query: String, limit: Int = 200) -> [String] {
-    guard !query.isEmpty, limit > 0 else { return [] }
-    return paths.compactMap { p in FileIndex.score(query, p).map { (p, $0) } }
-      .sorted { $0.1 > $1.1 }.prefix(limit).map(\.0)
+    FileIndex.matches(paths, query: query, limit: limit).map(\.path)
   }
 
   /// Ancestor directories of `path` ("a/b/c.txt" -> ["a", "a/b"]).

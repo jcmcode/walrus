@@ -1,0 +1,47 @@
+import SwiftUI
+import WalrusCore
+
+/// File search runs only when the query or its index changes. Keeping the request
+/// with its results prevents a late match from opening a path in a different checkout.
+struct FileSearch: Equatable, Sendable {
+  let cwd: String
+  let paths: [String]
+  let query: String
+  let limit: Int
+
+  init?(cwd: String, paths: [String], query: String?, limit: Int) {
+    guard let query, !query.isEmpty, !paths.isEmpty else { return nil }
+    self.cwd = cwd
+    self.paths = paths
+    self.query = query
+    self.limit = limit
+  }
+
+  @concurrent func run() async -> [FileIndex.Match] {
+    FileIndex.matches(paths, query: query, limit: limit)
+  }
+
+  struct Results {
+    var request: FileSearch?
+    var matches: [FileIndex.Match] = []
+
+    func matches(for current: FileSearch?) -> [FileIndex.Match] {
+      request == current ? matches : []
+    }
+  }
+}
+
+extension View {
+  func fileSearch(_ request: FileSearch?, results: Binding<FileSearch.Results>) -> some View {
+    task(id: request) {
+      guard !Task.isCancelled else { return }
+      guard let request else {
+        if results.wrappedValue.request != nil { results.wrappedValue = .init() }
+        return
+      }
+      let matches = await request.run()
+      guard !Task.isCancelled else { return }
+      results.wrappedValue = .init(request: request, matches: matches)
+    }
+  }
+}

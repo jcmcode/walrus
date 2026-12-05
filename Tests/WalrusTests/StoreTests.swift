@@ -15,6 +15,20 @@ func storeTests(_ t: T) throws {
   t.eq(loaded.projects, s.projects)
   t.eq(loaded.threads.first?.agent, "claude")
   t.eq(store.loadTranscript(s.threads[0].id).first?.text, "hi")
+
+  let id = s.threads[0].id, other = UUID()
+  for i in 0..<100 {
+    s.lastAgent = "\(i)"
+    store.save(s)
+    store.saveTranscript(id, [ChatItem(kind: .assistant, text: "\(i)")])
+    store.deleteTranscript(other)
+    store.saveTranscript(other, [ChatItem(kind: .assistant, text: "\(i)")])
+  }
+  store.deleteTranscript(id)
+  store.flush()
+  t.eq(store.load().lastAgent, "99")
+  t.eq(try store.loadTranscriptIfPresent(id), nil)
+  t.eq(store.loadTranscript(other).first?.text, "99")
 }
 
 func scratchSaveAsTests(_ t: T) throws {

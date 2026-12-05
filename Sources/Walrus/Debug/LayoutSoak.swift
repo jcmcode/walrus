@@ -30,7 +30,7 @@ enum LayoutSoakSnapshots {
       width: env["WALRUS_SOAK_WIDTH"].flatMap(Double.init) ?? 820,
       height: env["WALRUS_SOAK_HEIGHT"].flatMap(Double.init) ?? 700)
     let host = NSHostingView(
-      rootView: TranscriptView(session: session, overrideItems: items)
+      rootView: TranscriptView(session: session, paneHeight: size.height, overrideItems: items)
         .environment(r.model)
         .background(Theme.bg))
     host.frame = NSRect(origin: .zero, size: size)
@@ -162,6 +162,64 @@ enum LayoutSoakSnapshots {
       model.selectTheme(palette.id)
       checkIdle("picker " + palette.id)
     }
+  }
+
+  /// Drive real thread and project selections in a mounted workspace with a large
+  /// saved index. Record the synchronous layout cost and check that the window settles.
+  static func checkNavigation(_ r: Snapshots.Renderer) {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-navigation-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(stateURL: root.appendingPathComponent("state.json"), threadsDir: root.appendingPathComponent("threads"))
+    let projects = (0..<16).map { Project(name: "Project \($0)", path: r.dir.path) }
+    let groups = projects.map { project in
+      (0..<32).map { ThreadInfo(projectID: project.id, agent: "codex", title: "Session \($0)", cwd: project.path) }
+    }
+    var state = AppState()
+    state.projects = projects
+    state.threads = groups.flatMap { $0 }
+    store.save(state)
+    store.flush()
+    let model = AppModel(store: store)
+    guard model.threads(in: projects[0]).count == groups[0].count else {
+      print("navigation-soak: restored sidebar is incomplete"); exit(1)
+    }
+    let items = transcript(copies: 2)
+    let targets = groups.prefix(4).flatMap { $0.prefix(2) }
+    for t in targets { _ = model.session(for: t, cachedItems: items) }
+    model.selection = targets[0].id
+    let host = NSHostingView(rootView: RootView().environment(model))
+    let screen = NSScreen.main?.visibleFrame ?? .zero
+    let window = NSWindow(contentRect: CGRect(origin: screen.origin, size: CGSize(width: 1100, height: 700)),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.alphaValue = 0.08
+    window.ignoresMouseEvents = true
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    window.level = .floating
+    window.contentView = host
+    window.orderFrontRegardless()
+    defer { window.close() }
+    spin(0.5)
+    var samples: [Double] = []
+    for _ in 0..<3 {
+      for t in targets where model.selection != t.id {
+        let start = CACurrentMediaTime()
+        model.selection = t.id
+        host.layoutSubtreeIfNeeded()
+        samples.append((CACurrentMediaTime() - start) * 1000)
+        spin(0.12)
+        guard model.selectedThread?.id == t.id, model.activeProjectID == t.projectID else {
+          print("navigation-soak: selected the wrong session"); exit(1)
+        }
+      }
+    }
+    spin(1)
+    guard window.occlusionState.contains(.visible) else { print("navigation-soak: window occluded"); exit(1) }
+    let cpu = mainThreadCPU(during: 3)
+    samples.sort()
+    print(String(format: "navigation-soak: %d threads, select + layout median %.1f ms, p95 %.1f ms, idle main-thread CPU %.1f%%",
+      model.threads.count, samples[samples.count / 2], samples[Int(ceil(Double(samples.count) * 0.95)) - 1], cpu * 100))
+    if cpu > idleBudget { exit(1) }
   }
 
   /// Copies of the demo transcript with distinct ids and long, varied markdown, so rows

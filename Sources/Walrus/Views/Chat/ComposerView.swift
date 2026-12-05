@@ -8,6 +8,8 @@ struct ComposerView: View {
   @Bindable var session: ThreadSession
   @State private var text = ""
   @State private var popupIndex = 0
+  @State private var searchResults = FileSearch.Results()
+  @State private var pendingMentionKey: (key: ComposerKey, text: String)?
   @State private var historyCursor: Int? = nil
   @State private var focused = false
   @State private var editorHeight: CGFloat = 18
@@ -43,19 +45,23 @@ struct ComposerView: View {
     return (atIdx..<text.endIndex, tail)
   }
 
+  private var fileSearch: FileSearch? {
+    guard let query = mentionQuery?.query, !query.isEmpty else { return nil }
+    let cwd = session.thread.cwd
+    return FileSearch(cwd: cwd, paths: model.fileIndex[cwd] ?? [], query: query, limit: 8)
+  }
+
   private var fileMatches: [String] {
-    guard let mq = mentionQuery else { return [] }
-    let all = model.fileIndex[session.thread.cwd] ?? []
-    if mq.query.isEmpty { return Array(all.prefix(8)) }
-    return all.compactMap { p -> (String, Int)? in
-      FileIndex.score(mq.query, p).map { (p, $0) }
-    }
-    .sorted { $0.1 > $1.1 }
-    .prefix(8)
-    .map(\.0)
+    if mentionQuery?.query == "" { return Array((model.fileIndex[session.thread.cwd] ?? []).prefix(8)) }
+    return searchResults.matches(for: fileSearch).map(\.path)
   }
 
   private var hasPopup: Bool { !slashMatches.isEmpty || !fileMatches.isEmpty }
+
+  private var awaitingMention: Bool {
+    guard mentionQuery != nil else { return false }
+    return model.fileIndex[session.thread.cwd] == nil || fileSearch != searchResults.request
+  }
   private var popupCount: Int { !slashMatches.isEmpty ? min(slashMatches.count, 8) : fileMatches.count }
 
   var body: some View {
@@ -107,15 +113,25 @@ struct ComposerView: View {
     .frame(maxWidth: 832)
     .frame(maxWidth: .infinity)
     .themedSurface(.content)
+    .fileSearch(fileSearch, results: $searchResults)
+    .task(id: mentionQuery != nil) {
+      guard mentionQuery != nil, model.fileIndex[session.thread.cwd] == nil else { return }
+      _ = await model.loadFileIndex(for: session.thread.cwd)
+    }
+    .onChange(of: awaitingMention) { _, waiting in
+      guard !waiting, let pending = pendingMentionKey, pending.text == text else { return }
+      pendingMentionKey = nil
+      if focused, !handleKey(pending.key, []), pending.key == .tab {
+        NSApp.keyWindow?.selectNextKeyView(nil)
+      }
+    }
     .onAppear {
       text = model.drafts[session.thread.id] ?? ""
       focused = model.selection == session.thread.id
-      if model.fileIndex[session.thread.cwd] == nil {
-        model.refreshFileIndex(for: session.thread.cwd)
-      }
       applyPendingInsert()
     }
     .onChange(of: focused) { _, isFocused in
+      if !isFocused { pendingMentionKey = nil }
       if isFocused, model.workspace.threadIDs.contains(session.thread.id) { model.selection = session.thread.id }
     }
     .onChange(of: model.selection) { _, id in
@@ -125,6 +141,7 @@ struct ComposerView: View {
       if request?.thread == session.thread.id { focused = true }
     }
     .onChange(of: text) {
+      if pendingMentionKey?.text != text { pendingMentionKey = nil }
       popupIndex = 0
       model.drafts[session.thread.id] = text.isEmpty ? nil : text
     }
@@ -563,6 +580,12 @@ struct ComposerView: View {
     let files = fileMatches
     let plain = modifiers.isEmpty
     if key != .up && key != .down && !plain { return false }
+    // Enter may arrive before the last keystroke's search finishes. Resolve the
+    // completion first so it can't send a half-typed mention as a prompt.
+    if (key == .enter || key == .tab), awaitingMention {
+      pendingMentionKey = (key, text)
+      return true
+    }
     switch key {
     case .enter:
       if !slashes.isEmpty {
@@ -592,11 +615,12 @@ struct ComposerView: View {
       }
       return false
     case .escape:
+      pendingMentionKey = nil
       if !slashes.isEmpty {
         text = ""
         return true
       }
-      if !files.isEmpty, let mq = mentionQuery {
+      if !files.isEmpty || awaitingMention, let mq = mentionQuery {
         text.removeSubrange(mq.range)
         return true
       }

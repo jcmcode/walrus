@@ -47,12 +47,36 @@ enum Fuzzy {
 struct CommandPalette: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
+  @State private var notes: [ScratchNotes.Note] = []
+
+  var body: some View {
+    PaletteSearch(base: baseItems())
+      .task {
+        guard !Snapshots.isIsolatedRun else { return }
+        notes = await ScratchNotes.recent()
+      }
+      .onAppear {
+        if let t = model.selectedThread, model.fileIndex[t.cwd] == nil {
+          model.refreshFileIndex(for: t.cwd)
+        }
+      }
+  }
+}
+
+/// Typing only ranks the current catalog. Moving the selection only updates the panel.
+private struct PaletteSearch: View {
+  @Environment(AppModel.self) private var model
+  let base: [PaletteItem]
   @State private var query = ""
-  @State private var index = 0
-  @FocusState private var focused: Bool
+  @State private var searchResults = FileSearch.Results()
+
+  private var fileSearch: FileSearch? {
+    let q = query.trimmingCharacters(in: .whitespaces)
+    guard !q.isEmpty, let cwd = model.selectedThread?.cwd else { return nil }
+    return FileSearch(cwd: cwd, paths: model.fileIndex[cwd] ?? [], query: q, limit: 8)
+  }
 
   private var items: [PaletteItem] {
-    let base = baseItems()
     let q = query.trimmingCharacters(in: .whitespaces)
     if q.isEmpty { return base.filter { !$0.needsQuery } }
 
@@ -67,14 +91,10 @@ struct CommandPalette: View {
       return (item, s)
     }
     // Also fuzzy-search files in the active thread's working directory
-    if let t = model.selectedThread, let files = model.fileIndex[t.cwd], !files.isEmpty {
-      let fileHits = files.compactMap { path -> (String, Int)? in
-        FileIndex.score(q, path).map { (path, $0) }
-      }
-      .sorted { $0.1 > $1.1 }
-      .prefix(8)
-
-      for (path, s) in fileHits {
+    if let request = fileSearch {
+      let cwd = request.cwd
+      for hit in searchResults.matches(for: request) {
+        let path = hit.path
         let name = (path as NSString).lastPathComponent
         let dir = (path as NSString).deletingLastPathComponent
         scored.append((
@@ -85,9 +105,9 @@ struct CommandPalette: View {
             subtitle: dir,
             symbol: FileIcon.symbol(for: path),
             tint: FileIcon.color(for: path),
-            action: { [model] in model.openFile(path, in: t.cwd) }
+            action: { [model] in model.openFile(path, in: cwd) }
           ),
-          s
+          hit.score
         ))
       }
     }
@@ -98,7 +118,20 @@ struct CommandPalette: View {
   }
 
   var body: some View {
-    let items = items
+    PalettePanel(query: $query, items: items)
+      .fileSearch(fileSearch, results: $searchResults)
+  }
+}
+
+private struct PalettePanel: View {
+  @Environment(AppModel.self) private var model
+  @Binding var query: String
+  let items: [PaletteItem]
+  @State private var selectedID: String?
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    let index = selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
     ZStack {
       Theme.scrim
         .ignoresSafeArea()
@@ -114,7 +147,7 @@ struct CommandPalette: View {
             .font(Theme.ui(15))
             .foregroundStyle(Theme.text)
             .focused($focused)
-            .onSubmit { run(items) }
+            .onSubmit { if items.indices.contains(index) { run(items[index]) } }
           KeyHint("⎋")
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
@@ -145,8 +178,7 @@ struct CommandPalette: View {
                   row(item, selected: i == index)
                     .id(item.id)
                     .onTapGesture {
-                      index = i
-                      run(items)
+                      run(item)
                     }
                 }
               }
@@ -187,21 +219,14 @@ struct CommandPalette: View {
       .shadow(color: Theme.floatShadow(0.5), radius: 28, y: 12)
       .padding(.bottom, 64)
     }
-    .onAppear {
-      query = ""
-      index = 0
-      focused = true
-      if let t = model.selectedThread, model.fileIndex[t.cwd] == nil {
-        model.refreshFileIndex(for: t.cwd)
-      }
-    }
-    .onChange(of: query) { _, _ in index = 0 }
+    .onAppear { focused = true }
+    .onChange(of: query) { _, _ in selectedID = nil }
     .onKeyPress(.downArrow) {
-      index = min(index + 1, max(items.count - 1, 0))
+      moveSelection(to: index + 1)
       return .handled
     }
     .onKeyPress(.upArrow) {
-      index = max(index - 1, 0)
+      moveSelection(to: index - 1)
       return .handled
     }
     .onKeyPress(.escape) {
@@ -210,12 +235,12 @@ struct CommandPalette: View {
     }
     .onKeyPress(characters: CharacterSet(charactersIn: "nj"), phases: .down) { press in
       guard press.modifiers == .control else { return .ignored }
-      index = min(index + 1, max(items.count - 1, 0))
+      moveSelection(to: index + 1)
       return .handled
     }
     .onKeyPress(characters: CharacterSet(charactersIn: "pk"), phases: .down) { press in
       guard press.modifiers == .control else { return .ignored }
-      index = max(index - 1, 0)
+      moveSelection(to: index - 1)
       return .handled
     }
   }
@@ -259,18 +284,23 @@ struct CommandPalette: View {
     .contentShape(Rectangle())
   }
 
-  private func close() { model.showPalette = false }
-
-  private func run(_ items: [PaletteItem]) {
-    guard index < items.count else { return }
-    let action = items[index].action
-    close()
-    action()
+  private func moveSelection(to index: Int) {
+    guard !items.isEmpty else { return }
+    selectedID = items[min(max(0, index), items.count - 1)].id
   }
 
+  private func close() { model.showPalette = false }
+
+  private func run(_ item: PaletteItem) {
+    close()
+    item.action()
+  }
+}
+
+private extension CommandPalette {
   // MARK: Items
 
-  private func baseItems() -> [PaletteItem] {
+  func baseItems() -> [PaletteItem] {
     var out: [PaletteItem] = []
     // The active project's threads first; picking another project's thread switches to it.
     let active = model.activeProjectID
@@ -430,7 +460,7 @@ struct CommandPalette: View {
         subtitle: "Markdown scratchpad",
         symbol: "square.and.pencil", shortcut: "⌥⌘N", searchText: "markdown editor text",
         action: { [model] in model.newNote() }))
-    for note in ScratchNotes.list().prefix(50) {
+    for note in notes {
       out.append(
         PaletteItem(
           id: "note-" + note.url.lastPathComponent, category: "Notes",
@@ -475,7 +505,7 @@ struct CommandPalette: View {
   /// One entry per open issue/PR across all projects' feeds. Hidden until the user types, and
   /// biased below threads/commands so a short query doesn't bury them under 100s of titles;
   /// an exact "#N" still jumps straight to the item.
-  private func githubItems() -> [PaletteItem] {
+  func githubItems() -> [PaletteItem] {
     var out: [PaletteItem] = []
     for p in model.projects {
       guard let feed = model.githubFeeds[p.id] else { continue }

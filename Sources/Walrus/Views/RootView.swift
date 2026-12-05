@@ -46,6 +46,8 @@ struct RootView: View {
           SidebarResizer(width: $sidebarWidthStored)
         } else {
           SessionRail()
+            .modifier(SessionRailHoverOverlay())
+            .zIndex(1)
           if !glass { Hairline(vertical: true) }
         }
         detail
@@ -55,7 +57,7 @@ struct RootView: View {
           ActivityRail(git: git, thread: thread)
         }
       }
-      .modifier(SessionRailHoverOverlay())
+      .coordinateSpace(name: SessionRailHoverOverlay.workspace)
       Hairline().padding(.leading, cardLead)
       StatusBar(git: git)
     }

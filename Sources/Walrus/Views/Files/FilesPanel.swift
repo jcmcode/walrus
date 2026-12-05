@@ -13,6 +13,7 @@ struct FilesPanel: View {
   @State private var tree: [FileTreeNode]
   @State private var loading: Bool
   @State private var query = ""
+  @State private var searchResults = FileSearch.Results()
   @State private var expandedDirs: Set<String>
   @State private var selectedPath: String?
   @State private var content: String
@@ -25,6 +26,8 @@ struct FilesPanel: View {
   @State private var showTree = true
   @State private var viewMode: ViewerMode = .preview
   @State private var watcher: FileWatcher?
+  @State private var readTask: Task<Void, Never>?
+  @State private var openingFile = false
 
   enum ViewerMode: String, CaseIterable {
     case preview = "Preview"
@@ -59,28 +62,21 @@ struct FilesPanel: View {
     _expandedDirs = State(initialValue: Set(previewSelected.map(FileTree.ancestors) ?? []))
   }
 
-  private var filteredPaths: [String] {
-    let q = query.trimmingCharacters(in: .whitespaces)
-    guard !q.isEmpty else { return [] }
-    return files.compactMap { p -> (String, Int)? in
-      FileIndex.score(q, p).map { (p, $0) }
-    }
-    .sorted { $0.1 > $1.1 }
-    .prefix(80)
-    .map(\.0)
+  private var fileSearch: FileSearch? {
+    FileSearch(cwd: cwd, paths: files, query: query.trimmingCharacters(in: .whitespaces), limit: 80)
   }
 
   var body: some View {
     VStack(spacing: 0) {
       headerBar
       Hairline()
-      if loading && files.isEmpty {
+      if loading && files.isEmpty && selectedPath == nil {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else if files.isEmpty {
+      } else if files.isEmpty && selectedPath == nil {
         emptyPlaceholder("No files found", symbol: "folder")
       } else {
-        if showTree {
+        if showTree && !files.isEmpty {
           treeSection
             .frame(maxHeight: selectedPath == nil ? .infinity : 210)
           if selectedPath != nil { Hairline() }
@@ -93,15 +89,21 @@ struct FilesPanel: View {
       }
     }
     .background(Theme.sidebar)
+    .fileSearch(fileSearch, results: $searchResults)
     .task(id: cwd) {
       guard !isStaticPreview else { return }
-      await reloadFiles()
+      if watcher == nil, let path = selectedPath, let full = safeFileURL(path) {
+        startWatching(path, full)
+        reloadFromDisk(path, full)
+      }
       applyPendingOpen()
+      await reloadFiles()
     }
     .onChange(of: model.openFileRequest) { _, _ in
       applyPendingOpen()
     }
     .onDisappear {
+      readTask?.cancel()
       watcher?.cancel()
       watcher = nil
     }
@@ -176,6 +178,7 @@ struct FilesPanel: View {
       }
       .buttonStyle(.plain)
       .help("Refresh file list")
+      .disabled(loading)
     }
     .padding(.horizontal, 10).padding(.vertical, 7)
   }
@@ -186,14 +189,15 @@ struct FilesPanel: View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 1) {
         if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-          let matches = filteredPaths
+          let request = fileSearch
+          let matches = searchResults.matches(for: request)
           if matches.isEmpty {
-            Text("No matching files")
+            Text(request == searchResults.request ? "No matching files" : "Searching…")
               .font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
               .padding(.horizontal, 12).padding(.vertical, 14)
           } else {
-            ForEach(matches, id: \.self) { path in
-              flatFileRow(path)
+            ForEach(matches, id: \.path) { match in
+              flatFileRow(match.path)
             }
           }
         } else {
@@ -335,7 +339,7 @@ struct FilesPanel: View {
           .buttonStyle(.plain)
           .help("Insert @\(path) into message composer")
         }
-        if loadError == nil {
+        if loadError == nil, !openingFile {
           if isEditing {
             Button("Save") { _ = saveFile(path) }
               .font(Theme.ui(11, .medium))
@@ -423,7 +427,10 @@ struct FilesPanel: View {
 
       Hairline()
 
-      if let err = loadError {
+      if openingFile {
+        ProgressView().controlSize(.small)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if let err = loadError {
         VStack(spacing: 8) {
           Image(systemName: "doc.zipper").font(.system(size: 22)).foregroundStyle(Theme.textMuted)
           Text(err).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
@@ -495,13 +502,12 @@ struct FilesPanel: View {
   private func reloadFiles() async {
     loading = true
     let dir = cwd
-    let (list, builtTree) = await Task.detached(priority: .userInitiated) {
-      let sorted = FileIndex.list(cwd: dir).sorted()
-      return (sorted, FileTreeNode.build(from: sorted))
-    }.value
+    let list = await model.loadFileIndex(for: dir)
+    guard !Task.isCancelled else { return }
+    let builtTree = await Task.detached(priority: .userInitiated) { FileTreeNode.build(from: list) }.value
+    guard !Task.isCancelled else { return }
     files = list
     tree = builtTree
-    model.fileIndex[dir] = list
     loading = false
     if expandedDirs.isEmpty {
       let topDirs = Set(builtTree.filter(\.isDir).map(\.path))
@@ -513,6 +519,9 @@ struct FilesPanel: View {
     guard let req = model.openFileRequest, req.cwd == cwd else { return }
     model.openFileRequest = nil
     guard let rel = resolvedFile(req.path)?.relativePath else {
+      readTask?.cancel()
+      watcher?.cancel()
+      openingFile = false
       selectedPath = req.path
       loadError = "File is outside the working directory"
       content = ""
@@ -522,7 +531,7 @@ struct FilesPanel: View {
     expandAncestors(of: rel)
     requestSelectFile(rel, force: true)
     // A file the agent just created may not be in the index yet.
-    if !isStaticPreview, !files.contains(rel) {
+    if !isStaticPreview, !loading, !files.contains(rel) {
       Task { await reloadFiles() }
     }
   }
@@ -555,6 +564,9 @@ struct FilesPanel: View {
   }
 
   private func selectFile(_ relPath: String) {
+    readTask?.cancel()
+    watcher?.cancel()
+    openingFile = false
     selectedPath = relPath
     isEditing = false
     loadError = nil
@@ -567,28 +579,27 @@ struct FilesPanel: View {
       return
     }
     viewMode = FileReference.isMarkdown(relPath) ? .preview : .source
+    openingFile = true
     startWatching(relPath, full)
-    Task {
-      let result = await Task.detached(priority: .userInitiated) { Self.readTextFile(full) }.value
-      guard selectedPath == relPath else { return }
-      fileBytes = result.2
-      if let err = result.1 {
-        loadError = err
-        content = ""
-        originalContent = ""
-      } else {
-        content = result.0 ?? ""
-        originalContent = content
-      }
-    }
+    reloadFromDisk(relPath, full)
   }
 
   nonisolated private static func readTextFile(_ full: URL) -> (String?, String?, Int) {
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: full.path),
-      let size = attrs[.size] as? Int
-    else { return (nil, "Could not read file", 0) }
+    // A FIFO in the tree must not tie up a worker. Check the opened descriptor,
+    // and bound the read even if another process is still appending to the file.
+    let fd = open(full.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return (nil, "Could not read file", 0) }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0 else { return (nil, "Could not read file", 0) }
+    let size = Int(info.st_size)
+    guard info.st_mode & S_IFMT == S_IFREG else { return (nil, "Not a regular file", size) }
     if size > 512_000 { return (nil, "File is too large to preview inline", size) }
-    guard let data = try? Data(contentsOf: full) else { return (nil, "Unable to read file contents", size) }
+    let data: Data
+    do { data = try handle.read(upToCount: 512_001) ?? Data() }
+    catch { return (nil, "Unable to read file contents", size) }
+    if data.count > 512_000 { return (nil, "File is too large to preview inline", data.count) }
     if data.prefix(4096).contains(0) { return (nil, "Binary file", size) }
     guard let text = String(data: data, encoding: .utf8) else { return (nil, "Non-UTF-8 file", size) }
     return (text, nil, size)
@@ -597,7 +608,6 @@ struct FilesPanel: View {
   // MARK: - Live reload
 
   private func startWatching(_ relPath: String, _ full: URL) {
-    watcher?.cancel()
     guard !isStaticPreview else { return }
     watcher = FileWatcher(path: full.path) { [relPath] in
       Task { @MainActor in reloadFromDisk(relPath, full) }
@@ -607,9 +617,11 @@ struct FilesPanel: View {
   /// The file changed on disk (an agent wrote it): refresh unless the user has unsaved edits.
   private func reloadFromDisk(_ relPath: String, _ full: URL) {
     guard selectedPath == relPath, !isDirty else { return }
-    Task {
-      let r = await Task.detached(priority: .utility) { Self.readTextFile(full) }.value
-      guard selectedPath == relPath, !isDirty else { return }
+    readTask?.cancel()
+    readTask = Task {
+      let r = await Task.detached(priority: .userInitiated) { Self.readTextFile(full) }.value
+      guard !Task.isCancelled, selectedPath == relPath, !isDirty else { return }
+      openingFile = false
       fileBytes = r.2
       if let err = r.1 {
         loadError = err
@@ -666,14 +678,16 @@ struct FilesPanel: View {
 private struct CodePreviewView: View {
   let code: String
   let language: String
+  @State private var lines: [Substring] = []
 
   var body: some View {
-    let rawLines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    let rawLines = lines
     let gutterW = max(32, CGFloat(String(max(rawLines.count, 1)).count) * 8 + 14)
     GeometryReader { geo in
       ScrollView([.vertical, .horizontal]) {
         LazyVStack(alignment: .leading, spacing: 0) {
-          ForEach(Array(rawLines.enumerated()), id: \.offset) { i, line in
+          ForEach(rawLines.indices, id: \.self) { i in
+            let line = rawLines[i]
             HStack(alignment: .firstTextBaseline, spacing: 0) {
               Text("\(i + 1)")
                 .font(Theme.mono(11))
@@ -684,7 +698,7 @@ private struct CodePreviewView: View {
 
               Hairline(vertical: true)
 
-              Text(line.isEmpty ? AttributedString(" ") : SyntaxHighlight.highlight(line, language: language))
+              Text(line.isEmpty ? AttributedString(" ") : SyntaxHighlight.highlight(String(line), language: language))
                 .font(Theme.mono(11.5))
                 .padding(.horizontal, 12)
                 .fixedSize(horizontal: true, vertical: false)
@@ -699,6 +713,14 @@ private struct CodePreviewView: View {
       }
     }
     .background(Theme.bg)
+    .task(id: code) {
+      let split = await Self.splitLines(code)
+      if !Task.isCancelled { lines = split }
+    }
+  }
+
+  @concurrent private static func splitLines(_ code: String) async -> [Substring] {
+    code.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
   }
 }
 

@@ -1,8 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-struct EditDiffLine: Identifiable {
-  enum Kind { case context, add, del, gap }
+struct EditDiffLine: Identifiable, Sendable {
+  enum Kind: Sendable { case context, add, del, gap }
   let id: Int
   let kind: Kind
   let oldNo: Int?
@@ -11,10 +11,23 @@ struct EditDiffLine: Identifiable {
 }
 
 enum LineDiff {
+  struct Source: Equatable, Sendable {
+    let old: String?
+    let new: String
+  }
+
+  struct Result: Sendable {
+    let source: Source
+    var lines: [EditDiffLine] = []
+    var adds = 0
+    var dels = 0
+  }
+
   /// Unified-style diff with `context` lines around changes.
-  static func compute(old: String?, new: String, context: Int = 3) -> [EditDiffLine] {
-    let a = old.map { $0.isEmpty ? [] : $0.components(separatedBy: "\n") } ?? []
-    let b = new.isEmpty ? [] : new.components(separatedBy: "\n")
+  @concurrent static func compute(_ source: Source, context: Int = 3) async throws -> Result {
+    try Task.checkCancellation()
+    let a = source.old.map { $0.isEmpty ? [] : $0.components(separatedBy: "\n") } ?? []
+    let b = source.new.isEmpty ? [] : source.new.components(separatedBy: "\n")
     // trim common prefix/suffix
     var p = 0
     while p < a.count, p < b.count, a[p] == b[p] { p += 1 }
@@ -24,56 +37,47 @@ enum LineDiff {
     let mb = Array(b[p..<(b.count - s)])
 
     var ops: [(EditDiffLine.Kind, String)] = a[..<p].map { (.context, $0) }
-    ops += middle(ma, mb)
+    ops += try middle(ma, mb)
+    try Task.checkCancellation()
     ops += a[(a.count - s)...].map { (.context, $0) }
 
-    var nums: [(Int?, Int?)] = []
-    var o = 1
-    var n = 1
-    for (k, _) in ops {
-      switch k {
-      case .context:
-        nums.append((o, n))
-        o += 1
-        n += 1
-      case .del:
-        nums.append((o, nil))
-        o += 1
-      case .add:
-        nums.append((nil, n))
-        n += 1
-      case .gap: nums.append((nil, nil))
-      }
-    }
     var keep = [Bool](repeating: false, count: ops.count)
     for (i, op) in ops.enumerated() where op.0 != .context {
       for j in max(0, i - context)...min(ops.count - 1, i + context) { keep[j] = true }
     }
-    var rows: [EditDiffLine] = []
+    var result = Result(source: source)
+    var oldNo = 1
+    var newNo = 1
     var skipping = false
     for (i, op) in ops.enumerated() {
       if keep[i] {
         skipping = false
-        rows.append(
-          EditDiffLine(id: rows.count, kind: op.0, oldNo: nums[i].0, newNo: nums[i].1, text: op.1))
+        result.lines.append(EditDiffLine(id: result.lines.count, kind: op.0,
+          oldNo: op.0 == .add ? nil : oldNo, newNo: op.0 == .del ? nil : newNo, text: op.1))
       } else if !skipping {
         skipping = true
-        rows.append(EditDiffLine(id: rows.count, kind: .gap, oldNo: nil, newNo: nil, text: ""))
+        result.lines.append(EditDiffLine(id: result.lines.count, kind: .gap, oldNo: nil, newNo: nil, text: ""))
       }
+      if op.0 == .add { result.adds += 1 } else { oldNo += 1 }
+      if op.0 == .del { result.dels += 1 } else { newNo += 1 }
     }
-    return rows
+    return result
   }
 
-  private static func middle(_ a: [String], _ b: [String]) -> [(EditDiffLine.Kind, String)] {
+  private static func middle(_ a: [String], _ b: [String]) throws -> [(EditDiffLine.Kind, String)] {
     if a.isEmpty { return b.map { (.add, $0) } }
     if b.isEmpty { return a.map { (.del, $0) } }
-    if a.count * b.count > 4_000_000 { return a.map { (.del, $0) } + b.map { (.add, $0) } }
+    if a.count > 4_000_000 / b.count { return a.map { (.del, $0) } + b.map { (.add, $0) } }
     let n = a.count
     let m = b.count
-    var t = [[Int32]](repeating: [Int32](repeating: 0, count: m + 1), count: n + 1)
+    let width = m + 1
+    var t = [Int32](repeating: 0, count: (n + 1) * width)
     for i in stride(from: n - 1, through: 0, by: -1) {
+      try Task.checkCancellation()
+      let offset = i * width
       for j in stride(from: m - 1, through: 0, by: -1) {
-        t[i][j] = a[i] == b[j] ? t[i + 1][j + 1] + 1 : max(t[i + 1][j], t[i][j + 1])
+        let k = offset + j
+        t[k] = a[i] == b[j] ? t[k + width + 1] + 1 : max(t[k + width], t[k + 1])
       }
     }
     var out: [(EditDiffLine.Kind, String)] = []
@@ -84,7 +88,7 @@ enum LineDiff {
         out.append((.context, a[i]))
         i += 1
         j += 1
-      } else if t[i + 1][j] >= t[i][j + 1] {
+      } else if t[(i + 1) * width + j] >= t[i * width + j + 1] {
         out.append((.del, a[i]))
         i += 1
       } else {
@@ -105,6 +109,7 @@ enum LineDiff {
 }
 
 struct DiffView: View {
+  let cacheKey: String
   let path: String
   let oldText: String?
   let newText: String
@@ -112,11 +117,27 @@ struct DiffView: View {
   var maxHeight: CGFloat = 320
   var onOpenFile: ((String) -> Void)? = nil
   @State private var pathHover = false
+  @State private var result: LineDiff.Result?
+
+  private final class Cached {
+    let result: LineDiff.Result
+    init(_ result: LineDiff.Result) { self.result = result }
+  }
+
+  /// Remounting a history row should restore its final height on the first pass. Tool ids
+  /// can repeat across threads or edits, so verify the source before reusing a result.
+  private static let cache: NSCache<NSString, Cached> = {
+    let cache = NSCache<NSString, Cached>()
+    cache.countLimit = 120
+    cache.totalCostLimit = 12 * 1024 * 1024
+    return cache
+  }()
 
   var body: some View {
-    let lines = LineDiff.compute(old: oldText, new: newText)
-    let adds = lines.filter { $0.kind == .add }.count
-    let dels = lines.filter { $0.kind == .del }.count
+    let source = LineDiff.Source(old: oldText, new: newText)
+    let previous = result?.source == source ? result : Self.cache.object(forKey: cacheKey as NSString)?.result
+    let diff = previous?.source == source ? previous : nil
+    let lines = diff?.lines ?? []
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 7) {
         Image(systemName: FileIcon.symbol(for: path))
@@ -139,8 +160,8 @@ struct DiffView: View {
         }
         Spacer()
         HStack(spacing: 5) {
-          if adds > 0 { Text("+\(adds)").foregroundStyle(Theme.green) }
-          if dels > 0 { Text("−\(dels)").foregroundStyle(Theme.red) }
+          if let diff, diff.adds > 0 { Text("+\(diff.adds)").foregroundStyle(Theme.green) }
+          if let diff, diff.dels > 0 { Text("−\(diff.dels)").foregroundStyle(Theme.red) }
         }
       }
       .font(Theme.mono(11))
@@ -163,11 +184,24 @@ struct DiffView: View {
         }
       }
       .frame(height: contentHeight)
+      .overlay { if diff == nil { ProgressView().controlSize(.small) } }
       .background(Theme.bg)
     }
     .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
     .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
     .clipShape(RoundedRectangle(cornerRadius: Theme.corner(7)))
+    .task(id: source) {
+      guard result?.source != source else { return }
+      if let diff {
+        result = diff
+        return
+      }
+      guard let computed = try? await LineDiff.compute(source), !Task.isCancelled else { return }
+      let cost = (source.old?.utf8.count ?? 0) + source.new.utf8.count
+        + computed.lines.count * MemoryLayout<EditDiffLine>.stride
+      Self.cache.setObject(Cached(computed), forKey: cacheKey as NSString, cost: cost)
+      result = computed
+    }
   }
 
   @ViewBuilder

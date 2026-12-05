@@ -175,15 +175,19 @@ public struct TranscriptReducer: Sendable {
   private mutating func upsertTool(_ u: JSON, _ now: Date) -> Int? {
     guard let id = u["toolCallId"]?.string else { return nil }
     lastMessageID = nil
-    // Fast path: a plain update to a top-level call we've indexed.
+    // The index also tells us when a plain top-level call is new. Searching
+    // backward for every missing id makes replaying many calls quadratic.
     let parent = u["_meta"]?["claudeCode"]?["parentToolUseId"]?.string
     let completesSubagent = u["rawInput"]?["activityKind"]?.string == "completed"
-    if parent == nil || parent == id, !completesSubagent, !foldedToolIDs.contains(id),
-      let i = toolIndices[id], i < storage.count, storage[i].tool?.id == id
-    {
-      Self.merge(u, into: &storage[i].tool!)
-      Self.trackSubagent(u, in: &storage[i].tool!, now: now)
-      return i
+    guard !foldedToolIDs.contains(id) else { return nil }
+    if parent == nil || parent == id, !completesSubagent {
+      if let i = toolIndices[id] {
+        Self.merge(u, into: &storage[i].tool!)
+        Self.trackSubagent(u, in: &storage[i].tool!, now: now)
+        return i
+      }
+      append(Self.newToolItem(id, update: u, now: now))
+      return storage.count - 1
     }
     // Subagent-aware: child events nest under their parent (see Subagents.swift).
     let before = storage.count

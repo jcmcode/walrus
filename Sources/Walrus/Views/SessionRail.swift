@@ -75,7 +75,7 @@ private struct RailThreadButton: View {
   let group: ThreadGroup?
 
   var body: some View {
-    let selected = model.selection == thread.id && model.githubProject == nil && model.openRambleID == nil
+    let selected = model[selected: thread.id] && model.githubProject == nil && model.openRambleID == nil
     let status = model.status(of: thread)
     let details = details(status: status)
     Button {
@@ -142,16 +142,20 @@ private enum RailHoverKey: PreferenceKey {
   }
 }
 
-/// Resolve the button's anchor over the workspace so the card can extend beyond the scrolling rail.
+/// Read preferences from the rail alone so laying out the transcript never needs to
+/// traverse its descendants looking for a hovered rail button.
 struct SessionRailHoverOverlay: ViewModifier {
+  static let workspace = "walrus-rail-workspace"
+
   func body(content: Content) -> some View {
     content.overlayPreferenceValue(RailHoverKey.self) { hover in
       if let hover {
         GeometryReader { proxy in
           let button = proxy[hover.bounds]
           let x = button.maxX + 12
-          if button.maxY > 0, button.minY < proxy.size.height, x < proxy.size.width {
-            card(hover.details, width: min(320, proxy.size.width - x))
+          let right = proxy.bounds(of: .named(Self.workspace))?.maxX ?? proxy.size.width
+          if button.maxY > 0, button.minY < proxy.size.height, x < right {
+            card(hover.details, width: min(320, right - x))
               .alignmentGuide(.top) { card in
                 let bottomLimit = proxy.size.height - card.height - 4
                 return -max(4, min(button.midY - card.height / 2, bottomLimit))

@@ -29,6 +29,20 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   /// prewarmed, or reattached, none of which should announce that a turn finished.
   func turnEnded(_ id: UUID, reason: String?) {
     completions[id] = model.config.island.showCompletions && reason != "cancelled" ? Date() : nil
+    refresh()
+  }
+
+  /// Session observation drives content changes. The clock only expires finished
+  /// announcements and keeps the panel positioned when the display changes.
+  func tick(now: Date = Date()) {
+    let peekFinished = activity.peek.flatMap { completions[$0.id] }.map {
+      now.timeIntervalSince($0) >= IslandActivity.peekDuration
+    } ?? false
+    if peekFinished || completions.values.contains(where: { now.timeIntervalSince($0) >= IslandActivity.recentDuration }) {
+      refresh(now: now)
+    } else {
+      updatePanel()
+    }
   }
 
   func refresh(now: Date = Date()) {

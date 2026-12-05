@@ -84,7 +84,9 @@ struct WorkspaceView: View {
           .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
       }
     }
-    .background(ZoomEscape(active: model.workspace.zoomed != nil) { unzoomOnEscape() })
+    .background {
+      if model.workspace.zoomed != nil { ZoomEscape { unzoomOnEscape() } }
+    }
     .onDisappear { drop.clear() }
   }
 
@@ -125,7 +127,7 @@ private struct SessionPane: View {
           PaneHeader(session: session, active: model.selection == id, zoomed: zoomed)
         }
         ThreadView(session: session, paneHeight: size.height - (showsHeader ? PaneHeader.height : 0))
-      } else if model.threads.contains(where: { $0.id == id }) {
+      } else if model.threadInfo(for: id) != nil {
         ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if ScratchStore.shared.entry(id) != nil {
         // A terminal or note tab: it draws its own header (title, pop out, close).
@@ -139,9 +141,14 @@ private struct SessionPane: View {
     }
     .themedSurface(.content)
     .clipped()
-    .background(PaneMouseFocus {
-      if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
-    })
+    .background {
+      // Only a visible split needs clicks to activate a different pane.
+      if multiple && model.workspace.zoomed == nil {
+        PaneMouseFocus {
+          if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
+        }
+      }
+    }
     .overlay {
       if let target = drop.target, target.id == id {
         let rect = target.zone.highlight(in: size).insetBy(dx: 4, dy: 4)
@@ -162,7 +169,7 @@ private struct SessionPane: View {
         model.placeThread(source, beside: id, edge: edge)
       })
     .task(id: id) {
-      if let thread = model.threads.first(where: { $0.id == id }) {
+      if let thread = model.threadInfo(for: id) {
         _ = await model.loadSession(for: thread)
       }
     }
@@ -415,17 +422,17 @@ private struct PaneMouseFocus: NSViewRepresentable {
       }
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
   }
 }
 
 /// Esc handler for a zoomed pane. A local monitor sees the key before the focused
 /// view; `handle` decides whether to consume it.
 private struct ZoomEscape: NSViewRepresentable {
-  let active: Bool
   let handle: () -> Bool
   func makeNSView(context: Context) -> KeyView { KeyView() }
   func updateNSView(_ view: KeyView, context: Context) {
-    view.handle = active ? handle : nil
+    view.handle = handle
   }
 
   final class KeyView: NSView {
@@ -443,5 +450,6 @@ private struct ZoomEscape: NSViewRepresentable {
       }
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
   }
 }

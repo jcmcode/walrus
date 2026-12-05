@@ -337,23 +337,25 @@ extension AppModel {
   }
 }
 
-/// Saved notes, newest first (for the palette). Cached briefly: the palette rebuilds per keystroke.
-@MainActor
+/// Opening the palette loads titles off the main thread. Only its 50 newest notes need a read.
 enum ScratchNotes {
-  struct Note {
+  struct Note: Sendable {
     let url: URL
     let title: String
     let modified: Date
   }
 
-  private static var cache: (at: Date, notes: [Note])?
-
-  static func list() -> [Note] {
-    if let cache, Date().timeIntervalSince(cache.at) < 3 { return cache.notes }
+  @concurrent static func recent() async -> [Note] {
     let urls = (try? FileManager.default.contentsOfDirectory(
       at: ScratchWindows.notesDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-    let notes = urls.filter { $0.pathExtension == "md" }.map { url in
-      let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+    var files: [(url: URL, modified: Date)] = []
+    for url in urls where url.pathExtension == "md" {
+      guard !Task.isCancelled else { return [] }
+      let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+      files.append((url, values?.contentModificationDate ?? .distantPast))
+    }
+    return files.sorted { $0.modified > $1.modified }.prefix(50).compactMap { url, modified in
+      guard !Task.isCancelled else { return nil }
       let head = (try? FileHandle(forReadingFrom: url)).flatMap { h in
         defer { try? h.close() }
         return try? h.read(upToCount: 512)
@@ -361,9 +363,6 @@ enum ScratchNotes {
       let text = head.map { String(decoding: $0, as: UTF8.self) } ?? ""
       return Note(url: url, title: ScratchDocument.noteTitle(text), modified: modified)
     }
-    .sorted { $0.modified > $1.modified }
-    cache = (Date(), notes)
-    return notes
   }
 }
 
@@ -703,8 +702,8 @@ private struct WindowHook: NSViewRepresentable {
 /// Sidebar section listing the active project's terminals and notes.
 struct ScratchSidebarSection: View {
   @Environment(AppModel.self) private var model
-  @State private var hoveredID: UUID?
-  @State private var pressedID: UUID?
+  @State private var hover = SidebarHighlight()
+  @State private var press = SidebarHighlight()
   @Namespace private var selectionNS
 
   private var entries: [ScratchEntry] {
@@ -760,11 +759,11 @@ struct ScratchSidebarSection: View {
           ScratchRow(
             entry: entry,
             selected: isSelected,
-            hovered: hoveredID == entry.id,
-            pressed: pressedID == entry.id,
+            hovered: hover[entry.id],
+            pressed: press[entry.id],
             selectionNS: selectionNS,
             onHoverChanged: { inside in
-              if inside { hoveredID = entry.id } else if hoveredID == entry.id { hoveredID = nil }
+              hover.enter(entry.id, inside: inside)
             }
           )
           .zIndex(isSelected ? 0 : 1)
@@ -774,8 +773,8 @@ struct ScratchSidebarSection: View {
     .animation(.spring(duration: 0.17, bounce: 0), value: model.selection)
     .background(
       SidebarPointerObserver(
-        onPressStart: { pressedID = hoveredID },
-        onPressEnd: { pressedID = nil }
+        onPressStart: { press.set(hover.id) },
+        onPressEnd: { press.set(nil) }
       )
     )
   }

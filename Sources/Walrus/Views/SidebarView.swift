@@ -15,8 +15,8 @@ struct SidebarView: View {
   @State private var renameText = ""
   @State private var pendingDelete: ThreadInfo?
   @State private var showArchived = false
-  @State private var hoveredID: UUID?
-  @State private var pressedID: UUID?
+  @State private var hover = SidebarHighlight()
+  @State private var press = SidebarHighlight()
   @State private var drag = DragPreview<SidebarPlacement>()
   @State private var newGroupButtonID = UUID()
   private var targetingNewGroup: Bool { drag.target?.id == newGroupButtonID }
@@ -52,7 +52,6 @@ struct SidebarView: View {
             activeProjectThreads(project)
           }
         }
-        .animation(.spring(duration: 0.17, bounce: 0), value: model.selection)
         .padding(.horizontal, 8)
         .padding(.bottom, 10)
         // The illustration occupies spare space below the list, even as rows scroll past.
@@ -66,13 +65,8 @@ struct SidebarView: View {
       }
       .background(
         SidebarPointerObserver(
-          onPressStart: {
-            pressedID = hoveredID
-            if let id = hoveredID, let thread = model.threads.first(where: { $0.id == id }) {
-              model.preloadSession(for: thread)
-            }
-          },
-          onPressEnd: { pressedID = nil }
+          onPressStart: { press.set(hover.id) },
+          onPressEnd: { press.set(nil) }
         )
       )
       .onDeleteCommand {
@@ -171,9 +165,10 @@ struct SidebarView: View {
   /// "All projects": every project with its threads, grouped (the pre-spaces sidebar).
   @ViewBuilder private var groupedProjects: some View {
     ForEach(model.projects) { project in
-      let sections = project.sidebarSections(ordered: model.threads(in: project), matching: filter)
-      let count = sections.reduce(0) { $0 + $1.threads.count }
       let expanded = filtering || !model.collapsedProjects.contains(project.id)
+      let threads = model.threads(in: project)
+      let sections = expanded ? project.sidebarSections(ordered: threads, matching: filter) : []
+      let count = filtering ? sections.reduce(0) { $0 + $1.threads.count } : threads.count
       if !filtering || !sections.isEmpty {
         ProjectHeader(
           project: project,
@@ -243,23 +238,19 @@ struct SidebarView: View {
   }
 
   private func threadRow(_ thread: ThreadInfo) -> some View {
-    let isSelected = model.selection == thread.id
+    let isSelected = model[selected: thread.id]
     return ThreadRow(
       thread: thread,
       selected: isSelected,
-      hovered: hoveredID == thread.id,
-      pressed: pressedID == thread.id,
+      hovered: hover[thread.id],
+      pressed: press[thread.id],
       selectionNS: selectionNS,
       isRenaming: renaming == thread.id,
       text: $renameText,
       onDragStart: drag.trackDrag,
       onHoverChanged: { inside in
-        if inside {
-          hoveredID = thread.id
-          model.preloadSession(for: thread)
-        } else if hoveredID == thread.id {
-          hoveredID = nil
-        }
+        hover.enter(thread.id, inside: inside)
+        if inside { model.preloadSession(for: thread) } else { model.cancelSessionPreload(for: thread.id) }
       },
       select: { model.selection = thread.id },
       commit: { commitRename(thread) },
@@ -414,20 +405,16 @@ struct SidebarView: View {
 
       if showArchived {
         ForEach(archived) { thread in
-          let isSelected = model.selection == thread.id
+          let isSelected = model[selected: thread.id]
           ArchivedThreadRow(
             thread: thread,
             selected: isSelected,
-            hovered: hoveredID == thread.id,
-            pressed: pressedID == thread.id,
+            hovered: hover[thread.id],
+            pressed: press[thread.id],
             selectionNS: selectionNS,
             onHoverChanged: { inside in
-              if inside {
-                hoveredID = thread.id
-                model.preloadSession(for: thread)
-              } else if hoveredID == thread.id {
-                hoveredID = nil
-              }
+              hover.enter(thread.id, inside: inside)
+              if inside { model.preloadSession(for: thread) } else { model.cancelSessionPreload(for: thread.id) }
             },
             select: { model.selection = thread.id },
             restore: { model.unarchiveThread(thread) }
@@ -569,6 +556,26 @@ struct ProjectHeader: View {
   }
 }
 
+/// A pointer moving through the sidebar only invalidates the rows it enters and leaves.
+@Observable final class SidebarHighlight {
+  @ObservationIgnored private(set) var id: UUID?
+
+  subscript(_ row: UUID) -> Bool {
+    access(keyPath: \Self.[row])
+    return id == row
+  }
+
+  func set(_ next: UUID?) {
+    guard id != next else { return }
+    if let old = id { withMutation(keyPath: \Self.[old]) { id = nil } }
+    if let next { withMutation(keyPath: \Self.[next]) { id = next } }
+  }
+
+  func enter(_ row: UUID, inside: Bool) {
+    if inside { set(row) } else if id == row { set(nil) }
+  }
+}
+
 /// Observes hardware left-mouse press/release over a sidebar list without intercepting
 /// events (so `.draggable`, `.dropDestination`, and `.contextMenu` stay untouched).
 /// Gives immediate frame-0 press feedback even when `.draggable` is attached to rows.
@@ -706,6 +713,7 @@ struct SidebarRowBackground: View {
         }
       }
     }
+    .animation(.spring(duration: 0.17, bounce: 0), value: selected)
   }
 }
 

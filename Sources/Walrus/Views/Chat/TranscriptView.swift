@@ -6,6 +6,7 @@ import WalrusCore
 struct TranscriptView: View {
   @Environment(AppModel.self) private var model
   let session: ThreadSession
+  var paneHeight: CGFloat = .infinity
   var overrideItems: [ChatItem]? = nil
   var overridePermission: PermissionPrompt? = nil
 
@@ -45,7 +46,7 @@ struct TranscriptView: View {
     let rows = rows
     let cwd = session.thread.cwd
     // Older history is lazy, the newest rows eager: see TranscriptLayout for why.
-    let split = TranscriptLayout.historySplit(rowCount: rows.count)
+    let split = TranscriptLayout.historySplit(rowCount: rows.count, paneHeight: paneHeight)
     let lastID = rows.last?.id
     ScrollViewReader { proxy in
       ScrollView {

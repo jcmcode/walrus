@@ -152,13 +152,17 @@ extension TranscriptReducer {
       items[i].tool = t
       return i
     } else {
-      var t = ToolInfo(id: id, title: "")
-      merge(u, into: &t)
-      if t.title.isEmpty { t.title = u["name"]?.string ?? "Tool call" }
-      trackSubagent(u, in: &t, now: now)
-      items.append(ChatItem(id: "tool-\(id)-\(UUID().uuidString.prefix(8))", kind: .tool, tool: t, date: now))
+      items.append(newToolItem(id, update: u, now: now))
       return items.count - 1
     }
+  }
+
+  static func newToolItem(_ id: String, update: JSON, now: Date) -> ChatItem {
+    var tool = ToolInfo(id: id, title: "")
+    merge(update, into: &tool)
+    if tool.title.isEmpty { tool.title = update["name"]?.string ?? "Tool call" }
+    trackSubagent(update, in: &tool, now: now)
+    return ChatItem(id: "tool-\(id)-\(UUID().uuidString.prefix(8))", kind: .tool, tool: tool, date: now)
   }
 
   /// Child event bookkeeping on the parent subagent.
@@ -294,6 +298,10 @@ extension TranscriptReducer {
 
   /// All subagents in `items`, depth-first in launch order.
   public static func subagents(in items: [ChatItem], depth: Int = 0) -> [SubagentEntry] {
+    subagents(in: items[...], depth: depth)
+  }
+
+  private static func subagents(in items: ArraySlice<ChatItem>, depth: Int = 0) -> [SubagentEntry] {
     var out: [SubagentEntry] = []
     for item in items {
       guard let t = item.tool, let sa = t.subagent else { continue }
@@ -307,8 +315,14 @@ extension TranscriptReducer {
   /// (at top level) since the last user message.
   public static func recentSubagents(in items: [ChatItem]) -> [SubagentEntry] {
     let start = (items.lastIndex(where: { $0.kind == .user }) ?? -1) + 1
-    let recentIDs = Set(subagents(in: Array(items[start...])).map(\.id))
-    return subagents(in: items).filter { $0.info.isRunning || recentIDs.contains($0.id) }
+    return recentSubagents(in: items, startingAt: start)
+  }
+
+  static func recentSubagents(in items: [ChatItem], startingAt start: Int) -> [SubagentEntry] {
+    let recent = subagents(in: items[start...])
+    if start == 0 { return recent }
+    let recentIDs = Set(recent.map(\.id))
+    return subagents(in: items[..<start]).filter { $0.info.isRunning || recentIDs.contains($0.id) } + recent
   }
 
   /// The tool call `id`, wherever it is (top level or inside a subagent).

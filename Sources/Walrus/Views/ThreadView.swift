@@ -28,7 +28,7 @@ struct ThreadView: View {
         AgentTUIView(session: session)
       } else {
         VStack(spacing: 0) {
-          TranscriptView(session: session)
+          TranscriptView(session: session, paneHeight: paneHeight)
             // Inset (not overlay) so the first message starts below the switch; scrolled
             // content slides under it.
             .safeAreaInset(edge: .top, spacing: 0) {

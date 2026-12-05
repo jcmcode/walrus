@@ -16,17 +16,21 @@ import Foundation
 /// lazy. The boundary moves in whole chunks, so a row changes container (and remounts) once
 /// per `chunk` new rows rather than on every new row.
 package enum TranscriptLayout {
-  /// Always laid out eagerly. A hundred rows is several screens even when they are all
-  /// collapsed tool rows, so a pane at the bottom never reaches the lazy history.
+  /// Fallback for surfaces that don't supply their viewport size.
   package static let eagerTail = 100
   /// The boundary advances this many rows at a time.
   package static let chunk = 50
 
-  /// Index of the first eagerly laid-out row: rows before it go in the lazy history.
-  /// Zero (all eager) until there are `eagerTail + chunk` rows; after that the eager part
-  /// holds between `eagerTail` and `eagerTail + chunk - 1` rows.
-  package static func historySplit(rowCount: Int) -> Int {
+  /// Even a collapsed tool row occupies about 26 points. Budget one eager row per
+  /// 16 points of pane height, leaving the lazy boundary well above the viewport.
+  /// Round the boundary in batches so streaming and small resizes keep rows mounted.
+  package static func historySplit(rowCount: Int, paneHeight: Double = .infinity) -> Int {
     guard rowCount > 0 else { return 0 }
+    if paneHeight.isFinite, paneHeight > 0 {
+      guard paneHeight / 16 < Double(rowCount) else { return 0 }
+      let tail = max(32, Int(ceil(paneHeight / 16)))
+      return max(0, (rowCount - tail) / 16 * 16)
+    }
     return max(0, (rowCount - eagerTail) / chunk * chunk)
   }
 }

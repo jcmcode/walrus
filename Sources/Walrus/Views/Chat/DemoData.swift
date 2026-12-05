@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Sample transcript for UI checking: run with WALRUS_DEMO=1.
 enum DemoData {
-  static var isEnabled: Bool { ProcessInfo.processInfo.environment["WALRUS_DEMO"] == "1" }
+  static let isEnabled = ProcessInfo.processInfo.environment["WALRUS_DEMO"] == "1"
 
   static let items: [ChatItem] = [
     ChatItem(id: "d1", kind: .user, text: "Can you add a `--verbose` flag to the CLI and make the parser reject unknown options?"),

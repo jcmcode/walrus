@@ -37,6 +37,8 @@ final class ChromeGitMonitor {
       updatePR()
     }
     guard let cwd else { return }
+    // Crossed panes don't need a git subprocess apiece during keyboard navigation.
+    do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
     while !Task.isCancelled {
       await refresh(cwd)
       try? await Task.sleep(for: .seconds(4))
@@ -55,11 +57,16 @@ final class ChromeGitMonitor {
     guard self.cwd == cwd, !Task.isCancelled else { return }
     refreshGeneration += 1
     let generation = refreshGeneration
-    let raw = await Task.detached(priority: .utility) { Git.statusRaw(cwd) }.value
+    let previous = lastRaw
+    let snapshot = await Task.detached(priority: .utility) { () -> (String?, GitSyncSummary?)? in
+      let raw = Git.statusRaw(cwd)
+      guard raw != previous else { return nil }
+      return (raw, raw.map { GitSyncSummary(Git.parseStatus($0)) })
+    }.value
     guard self.cwd == cwd, refreshGeneration == generation, !Task.isCancelled else { return }
-    if raw != lastRaw || force {
+    if let (raw, next) = snapshot {
       lastRaw = raw
-      summary = raw.map { GitSyncSummary(Git.parseStatus($0)) }
+      if next != summary { summary = next }
     }
     updatePR(force: force)
   }

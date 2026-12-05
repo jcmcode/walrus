@@ -116,10 +116,6 @@ extension Project {
     let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
     let groups = threadGroups ?? []
     let showAll = query.isEmpty || name.localizedCaseInsensitiveContains(query)
-    let membership = Dictionary(
-      groups.flatMap { group in group.threadIDs.map { ($0, group.id) } },
-      uniquingKeysWith: { first, _ in first })
-    let buckets = Dictionary(grouping: threads, by: { membership[$0.id] })
     func matching(_ rows: [ThreadInfo]) -> [ThreadInfo] {
       if showAll { return rows }
       return rows.filter {
@@ -127,6 +123,14 @@ extension Project {
           || $0.branch?.localizedCaseInsensitiveContains(query) == true
       }
     }
+    // Ungrouped projects already have their final row order.
+    if groups.isEmpty {
+      return matching(threads).map { SidebarThreadSection(group: nil, threads: [$0], id: $0.id) }
+    }
+    let membership = Dictionary(
+      groups.flatMap { group in group.threadIDs.map { ($0, group.id) } },
+      uniquingKeysWith: { first, _ in first })
+    let buckets = Dictionary(grouping: threads, by: { membership[$0.id] })
     var sections: [UUID: SidebarThreadSection] = [:]
     for group in groups {
       let rows = buckets[group.id] ?? []

@@ -28,9 +28,9 @@ enum DiffSnapshots {
     dm.pr = PullRequest(
       number: 42, title: "Redesign dark dev-tool UI & add Files panel", state: "OPEN",
       url: "https://github.com/example/walrus/pull/42", ci: .passing)
-    dm.selection = dm.changes.first?.id
+    dm.selection = dm.firstChange?.id
     dm.commitMessage = "Polish dark theme tokens and Files panel"
-    dm.diff = Git.parseDiff(
+    dm.diff = DiffPresentation(Git.parseDiff(
       """
       diff --git a/Sources/Walrus/Theme/Theme.swift b/Sources/Walrus/Theme/Theme.swift
       @@ -31,9 +31,12 @@ enum Theme {
@@ -43,7 +43,7 @@ enum DiffSnapshots {
       +    get { ThemeState.shared.accent }
       +    set { ThemeState.shared.accent = newValue }
       +  }
-      """)
+      """))
 
     r.shot("diff", CGSize(width: 460, height: 740)) {
       DiffPanel(model: dm)

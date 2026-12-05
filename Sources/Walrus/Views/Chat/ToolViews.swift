@@ -56,13 +56,13 @@ struct ToolBody: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      ForEach(Array(tool.content.enumerated()), id: \.offset) { _, c in
+      ForEach(Array(tool.content.enumerated()), id: \.offset) { index, c in
         switch c {
         case .text(let t):
           if !t.isEmpty { OutputText(text: t) }
         case .diff(let path, let old, let new):
           DiffView(
-            path: path, oldText: old, newText: new, cwd: cwd,
+            cacheKey: "\(tool.id)/\(index)", path: path, oldText: old, newText: new, cwd: cwd,
             onOpenFile: onOpenFile.map { open in { open(normalizePath($0, cwd: cwd)) } }
           )
         case .terminal(let id):
@@ -82,13 +82,11 @@ struct ToolBody: View {
 }
 
 private func normalizePath(_ path: String, cwd: String?) -> String {
-  guard let cwd else { return path }
+  guard let cwd, path.hasPrefix("/") else { return path }
   let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath().path
   let prefix = base.hasSuffix("/") ? base : base + "/"
-  if path.hasPrefix("/") {
-    let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
-    if resolved.hasPrefix(prefix) { return String(resolved.dropFirst(prefix.count)) }
-  }
+  let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+  if resolved.hasPrefix(prefix) { return String(resolved.dropFirst(prefix.count)) }
   return path
 }
 
@@ -98,7 +96,8 @@ struct OutputText: View {
   @State private var copied = false
 
   var body: some View {
-    let lineCount = max(1, text.split(separator: "\n", omittingEmptySubsequences: false).count)
+    let maxLines = max(1, Int(ceil((maxHeight - 22) / 16)))
+    let lineCount = text.utf8.split(separator: 10, maxSplits: maxLines - 1, omittingEmptySubsequences: false).count
     let estimatedHeight = min(maxHeight, CGFloat(lineCount) * 16 + 22)
     ZStack(alignment: .topTrailing) {
       GeometryReader { geo in
@@ -187,10 +186,11 @@ struct ToolRow: View {
         .buttonStyle(.plain)
 
         if let loc = tool.locations.first, onOpenFile != nil || !tool.title.contains(lastComponent(loc)) {
-          let rel = normalizePath(loc, cwd: cwd)
           if let onOpenFile {
             Button {
-              FileActions.open(FileReference.resolve(loc, cwd: cwd ?? "/")?.absolutePath ?? loc, viewer: { _ in onOpenFile(rel) })
+              FileActions.open(FileReference.resolve(loc, cwd: cwd ?? "/")?.absolutePath ?? loc) { _ in
+                onOpenFile(normalizePath(loc, cwd: cwd))
+              }
             } label: {
               Text(lastComponent(loc))
                 .font(Theme.mono(11))
@@ -201,7 +201,7 @@ struct ToolRow: View {
             }
             .buttonStyle(.plain)
             .fileContextMenu(path: loc, cwd: cwd)
-            .help("Open \(rel) in the viewer (⌘-click: default app)")
+            .help("Open \(loc) in the viewer (⌘-click: default app)")
           } else {
             Text(lastComponent(loc))
               .font(Theme.mono(11))
