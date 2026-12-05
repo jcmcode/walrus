@@ -10,26 +10,34 @@ final class IslandPanel: NSPanel {
   private var acceptsFocus = false
   private var destination = CGRect.zero
   private var showing = false
+  private var currentDisplayID: UInt32?
   private var size = CGSize.zero
   private var velocity = CGSize.zero
   private var link: CADisplayLink?
   private var lastFrameTime: CFTimeInterval = 0
-  // The wings lead slightly, leaving room for the content as the lower edge unfurls.
-  private let horizontal = Spring(duration: 0.27, bounce: 0.10)
-  private let vertical = Spring(duration: 0.35, bounce: 0.09)
+  private(set) var isApplyingFrame = false
+
+  // Asymmetric springs: opening blooms with a subtle organic bounce; collapsing tucks cleanly.
+  private let horizontalOpen = Spring(duration: 0.30, bounce: 0.14)
+  private let verticalOpen = Spring(duration: 0.36, bounce: 0.11)
+  private let horizontalClose = Spring(duration: 0.24, bounce: 0.05)
+  private let verticalClose = Spring(duration: 0.26, bounce: 0.04)
 
   init(layout: IslandLayout, island: ActivityIslandController) {
     super.init(contentRect: layout.frame, styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered, defer: false)
     isFloatingPanel = true
     level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
     isOpaque = false
     backgroundColor = .clear
-    hasShadow = false
+    hasShadow = !layout.hasNotch
     hidesOnDeactivate = false
     isReleasedWhenClosed = false
     isRestorable = false
+    isMovable = false
+    isMovableByWindowBackground = false
+    animationBehavior = .none
     title = "Walrus Dynamic Island"
     let host = IslandHostingView(rootView: IslandView(island: island))
     host.sizingOptions = []
@@ -41,22 +49,60 @@ final class IslandPanel: NSPanel {
   // AppKit normally constrains windows to the area below the menu bar.
   override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
   override func cancelOperation(_ sender: Any?) {
-    (delegate as? ActivityIslandController)?.collapse()
+    (delegate as? ActivityIslandController)?.handleEscape()
   }
 
-  func present(_ layout: IslandLayout, on screen: NSScreen, visible: Bool, expanded: Bool, animated: Bool) {
+  func present(
+    _ layout: IslandLayout,
+    displayID: UInt32?,
+    visible: Bool,
+    expanded: Bool,
+    peeking: Bool,
+    animated: Bool,
+    forceSnap: Bool = false
+  ) {
     acceptsFocus = visible && expanded
     ignoresMouseEvents = !visible
+    let desiredShadow = visible && (!layout.hasNotch || expanded || peeking)
+    if hasShadow != desiredShadow { hasShadow = desiredShadow }
+
     let frame = layout.frame
-    let tuckedSize = layout.cutout > 0
-      ? CGSize(width: layout.cutout, height: screen.safeAreaInsets.top)
-      : CGSize(width: min(48, frame.width), height: min(9, frame.height))
+    let tuckedSize = layout.hasNotch
+      ? CGSize(width: layout.cutout, height: layout.headerHeight)
+      : CGSize(width: min(48, frame.width), height: min(10, frame.height))
     let tucked = anchored(tuckedSize, to: frame)
     let target = visible ? frame : tucked
     let entering = visible && !isVisible
-    let movedDisplay = !destination.isEmpty &&
-      (abs(target.midX - destination.midX) > 1 || abs(target.maxY - destination.maxY) > 1)
-    if !entering && showing == visible && destination == target && (animated || link == nil) { return }
+    let displayChanged = currentDisplayID != nil && displayID != nil && currentDisplayID != displayID
+    let anchorShifted = !destination.isEmpty
+      && (abs(target.midX - destination.midX) > 1 || abs(target.maxY - destination.maxY) > 1)
+    let movedDisplay = displayChanged || anchorShifted
+
+    let action = IslandPanelAction.decide(
+      entering: entering,
+      isVisible: isVisible,
+      wasShowing: showing,
+      visible: visible,
+      previousDestination: destination,
+      target: target,
+      actualFrame: self.frame,
+      hasActiveLink: link != nil,
+      movedDisplay: movedDisplay,
+      animated: animated,
+      forceSnap: forceSnap
+    )
+
+    switch action {
+    case .noop:
+      return
+    case .snapDrift:
+      applyFrame(destination)
+      return
+    case .settleImmediately, .animate:
+      break
+    }
+
+    currentDisplayID = displayID ?? currentDisplayID
     showing = visible
     destination = target
 
@@ -64,11 +110,13 @@ final class IslandPanel: NSPanel {
       stopLink()
       size = animated ? tuckedSize : target.size
       velocity = .zero
-      setFrame(anchored(size, to: target), display: false)
+      let initial = anchored(size, to: target)
+      applyFrame(initial)
       alphaValue = animated ? 0 : 1
       orderFrontRegardless()
+      if !IslandPanelAction.framesMatch(self.frame, initial) { applyFrame(initial) }
     }
-    if !animated || movedDisplay {
+    if action == .settleImmediately {
       settle()
       return
     }
@@ -82,24 +130,42 @@ final class IslandPanel: NSPanel {
     }
   }
 
+  /// Re-pin immediately if macOS shifted the window outside our own frame updates.
+  func reanchorIfDrifted() {
+    guard isVisible, !isApplyingFrame, link == nil, !destination.isEmpty else { return }
+    if !IslandPanelAction.framesMatch(frame, destination) {
+      applyFrame(destination)
+    }
+  }
+
   @objc private func tick(_ clock: CADisplayLink) {
-    let dt = max(0, clock.targetTimestamp - lastFrameTime)
+    let rawDT = max(0, clock.targetTimestamp - lastFrameTime)
     lastFrameTime = clock.targetTimestamp
-    if dt > 0.5 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    if rawDT > 0.5 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       settle()
       return
     }
-    horizontal.update(value: &size.width, velocity: &velocity.width, target: destination.width, deltaTime: dt)
-    vertical.update(value: &size.height, velocity: &velocity.height, target: destination.height, deltaTime: dt)
-    alphaValue = showing ? min(1, alphaValue + dt * 9) : max(0, alphaValue - dt * 7)
-    if abs(size.width - destination.width) < 0.25, abs(size.height - destination.height) < 0.25,
-      abs(velocity.width) < 8, abs(velocity.height) < 8, alphaValue == (showing ? 1 : 0)
+    // Clamp per-frame delta so a transient hitch never blows up spring velocity.
+    let dt = min(rawDT, 1.0 / 30.0)
+    let hSpring = destination.width >= size.width ? horizontalOpen : horizontalClose
+    let vSpring = destination.height >= size.height ? verticalOpen : verticalClose
+    hSpring.update(value: &size.width, velocity: &velocity.width, target: destination.width, deltaTime: dt)
+    vSpring.update(value: &size.height, velocity: &velocity.height, target: destination.height, deltaTime: dt)
+    size.width = max(1, size.width)
+    size.height = max(1, size.height)
+    alphaValue = showing ? min(1, alphaValue + dt * 10) : max(0, alphaValue - dt * 8)
+
+    if abs(size.width - destination.width) < 0.25,
+      abs(size.height - destination.height) < 0.25,
+      abs(velocity.width) < 8,
+      abs(velocity.height) < 8,
+      alphaValue == (showing ? 1 : 0)
     {
       settle()
       return
     }
     let next = anchored(size, to: destination)
-    if frame != next { setFrame(next, display: false) }
+    if !IslandPanelAction.framesMatch(frame, next) { applyFrame(next) }
   }
 
   private func anchored(_ size: CGSize, to target: CGRect) -> CGRect {
@@ -107,19 +173,29 @@ final class IslandPanel: NSPanel {
       width: size.width, height: size.height)
   }
 
+  private func applyFrame(_ rect: CGRect) {
+    isApplyingFrame = true
+    defer { isApplyingFrame = false }
+    setFrame(rect, display: false)
+  }
+
   private func settle() {
     stopLink()
     size = destination.size
     velocity = .zero
-    if frame != destination { setFrame(destination, display: false) }
+    if !IslandPanelAction.framesMatch(frame, destination) { applyFrame(destination) }
     alphaValue = showing ? 1 : 0
     if !showing {
       orderOut(nil)
-    } else if !acceptsFocus && isKeyWindow {
-      // A nonactivating panel hands keyboard input back when ordered out. Do this at
-      // the compact size so collapsing a key panel can finish its visible transition.
-      orderOut(nil)
-      orderFrontRegardless()
+    } else {
+      if !acceptsFocus && isKeyWindow {
+        // A nonactivating panel hands keyboard input back to the previously active app
+        // when ordered out. Re-pin afterward in case WindowServer adjusts the frame.
+        orderOut(nil)
+        orderFrontRegardless()
+        if !IslandPanelAction.framesMatch(frame, destination) { applyFrame(destination) }
+      }
+      if hasShadow { invalidateShadow() }
     }
   }
 

@@ -18,10 +18,33 @@ enum IslandSnapshots {
     let finished = ThreadInfo(projectID: studio.id, agent: "codex", title: "Fix tab switching", cwd: studio.path)
     model.projects = [studio, toolkit]
     model.threads = [working, waiting, finished]
-    model.session(for: working, cachedItems: []).status = .working
+
+    let workingSession = model.session(for: working, cachedItems: [
+      ChatItem(kind: .tool, tool: ToolInfo(
+        id: "t1",
+        title: "Editing CommandPalette.swift",
+        kind: "edit",
+        status: "in_progress"
+      ))
+    ])
+    workingSession.status = .working
+
     let paused = model.session(for: waiting, cachedItems: [])
     paused.status = .needsInput
-    model.session(for: finished, cachedItems: []).status = .idle
+    paused.permission = PermissionPrompt(
+      id: "perm-1",
+      tool: ToolInfo(id: "t2", title: "Run swift test --filter fixtures", kind: "execute", status: "pending"),
+      options: [
+        PermissionOption(id: "allow", name: "Allow once", kind: "allow_once"),
+        PermissionOption(id: "always", name: "Allow always", kind: "allow_always"),
+        PermissionOption(id: "deny", name: "Deny", kind: "reject_once"),
+      ]
+    )
+
+    let finishedSession = model.session(for: finished, cachedItems: [
+      ChatItem(kind: .assistant, text: "Updated tab restoration so pinned workspaces keep their order.")
+    ])
+    finishedSession.status = .idle
 
     let island = ActivityIslandController(model: model, screen: { nil })
     island.turnEnded(finished.id, reason: "end_turn")
@@ -53,6 +76,8 @@ enum IslandSnapshots {
       }
     }
 
+    shot("attention-peek-notch", notch: true)
+    island.dismissPeek()
     shot("attention-notch", notch: true)
     island.toggle()
     shot("sessions-notch", notch: true)
@@ -62,6 +87,7 @@ enum IslandSnapshots {
     shot("message", notch: false)
     island.back()
     island.collapse()
+    paused.permission = nil
     paused.status = .idle
     island.refresh()
     shot("completion", notch: false)

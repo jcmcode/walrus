@@ -1,77 +1,140 @@
 import SwiftUI
 import WalrusCore
 
+/// Pure hardware-black palette so the Dynamic Island fuses seamlessly into the physical
+/// MacBook notch bezel and stays legible regardless of whether Walrus uses a light or dark theme.
+private enum IslandPalette {
+  static let background = Color(red: 0, green: 0, blue: 0)
+  static let ink = Color.white.opacity(0.95)
+  static let inkSecondary = Color.white.opacity(0.62)
+  static let inkMuted = Color.white.opacity(0.42)
+  static let tile = Color.white.opacity(0.07)
+  static let tileHover = Color.white.opacity(0.11)
+  static let card = Color.white.opacity(0.055)
+  static let field = Color.white.opacity(0.08)
+  static let divider = Color.white.opacity(0.10)
+  static let rim = Color.white.opacity(0.15)
+
+  static let amber = Color(hex: 0xFFB020)
+  static let working = Color(hex: 0x58A6FF)
+  static let green = Color(hex: 0x30D158)
+  static let red = Color(hex: 0xFF453A)
+}
+
 struct IslandView: View {
   @Bindable var island: ActivityIslandController
   var previewLayout: IslandLayout?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var editing: Bool
   @State private var hoveredRow: UUID?
+
   private var layout: IslandLayout { previewLayout ?? island.layout }
   private var activity: IslandActivity { island.activity }
   private var reply: IslandActivity.Row? { activity.rows.first { $0.id == island.replyTo } }
-  private var transitionAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.18) }
+  private var transitionAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
 
   /// Window bounds follow the spring. Only the portion below the camera reveals content;
   /// keeping its final typesetting width avoids text reflow on each animation frame.
   var body: some View {
     GeometryReader { proxy in
       let size = proxy.size
-      let shape = IslandOutline(notched: layout.cutout > 0)
+      let openProgress = min(1, max(0, (size.height - layout.headerHeight) / 36))
+      let shoulder: CGFloat = layout.hasNotch
+        ? min(8 + 5 * openProgress, size.height / 2, size.width / 4)
+        : 0
+      let shape = IslandOutline(notched: layout.hasNotch, headerHeight: layout.headerHeight)
+
       VStack(spacing: 0) {
-        header(width: size.width)
+        header(width: size.width, shoulder: shoulder)
         ZStack(alignment: .top) {
+          let bodyPad: CGFloat = layout.hasNotch ? 13 : 0
           if island.expanded {
             if let reply {
               composer(reply)
+                .padding(.horizontal, bodyPad)
                 .frame(width: layout.expandedWidth)
                 .transition(contentTransition(x: 10))
             } else {
               sessions
+                .padding(.horizontal, bodyPad)
                 .frame(width: layout.expandedWidth)
                 .transition(contentTransition(x: -6))
             }
-          } else if let peek = activity.peek {
-            completion(peek)
-              .id(peek.id)
-              .frame(width: layout.peekWidth)
-              .transition(contentTransition(y: -5))
+          } else if let peek = activity.activePeek {
+            switch peek {
+            case .permission(let row):
+              permissionPeek(row)
+                .id("perm-\(row.id)")
+                .padding(.horizontal, bodyPad)
+                .frame(width: layout.peekWidth)
+                .transition(contentTransition(y: -6))
+            case .completion(let row):
+              completionPeek(row)
+                .id("done-\(row.id)")
+                .padding(.horizontal, bodyPad)
+                .frame(width: layout.peekWidth)
+                .transition(contentTransition(y: -6))
+            }
           }
         }
         .animation(transitionAnimation, value: island.expanded)
         .animation(transitionAnimation, value: island.replyTo)
-        .animation(transitionAnimation, value: activity.peek?.id)
+        .animation(transitionAnimation, value: activity.activePeek)
         .frame(width: size.width, height: max(0, size.height - layout.headerHeight), alignment: .top)
         .clipped()
-        .allowsHitTesting(island.expanded || activity.peek != nil)
+        .allowsHitTesting(island.expanded || activity.activePeek != nil)
       }
       .frame(width: size.width, height: size.height, alignment: .top)
-      .background {
-        switch Theme.palette.material {
-        case .transparent, .foggy: WindowSurface()
-        case .opaque, .glass: Color.clear.themedSurface(.panel, in: shape)
+      .background { shape.fill(IslandPalette.background) }
+      .overlay {
+        if layout.hasNotch {
+          if openProgress > 0.04 {
+            IslandNotchRim(headerHeight: layout.headerHeight)
+              .stroke(
+                LinearGradient(
+                  colors: [.clear, IslandPalette.rim.opacity(0.65 * openProgress), IslandPalette.rim.opacity(openProgress)],
+                  startPoint: .top,
+                  endPoint: .bottom
+                ),
+                lineWidth: 0.75
+              )
+              .allowsHitTesting(false)
+          }
+        } else {
+          shape.stroke(
+            LinearGradient(
+              colors: [Color.white.opacity(0.18), Color.white.opacity(0.08)],
+              startPoint: .top,
+              endPoint: .bottom
+            ),
+            lineWidth: 0.75
+          )
+          .allowsHitTesting(false)
         }
       }
-      .overlay { shape.stroke(Theme.borderStrong, lineWidth: Theme.hairline).allowsHitTesting(false) }
       .clipShape(shape)
       .contentShape(shape)
       .onHover { island.setHovered($0) }
     }
-    .foregroundStyle(Theme.text)
-    .tint(Theme.accent)
-    .environment(\.colorScheme, Theme.isLight ? .light : .dark)
-    .onExitCommand { island.collapse() }
+    .foregroundStyle(IslandPalette.ink)
+    .tint(IslandPalette.working)
+    .environment(\.colorScheme, .dark)
+    .onExitCommand { island.handleEscape() }
   }
 
   private func contentTransition(x: CGFloat = 0, y: CGFloat = 0) -> AnyTransition {
     reduceMotion ? .identity : .opacity.combined(with: .offset(x: x, y: y))
   }
 
+  private var primaryWorkingRow: IslandActivity.Row? {
+    activity.rows.first { $0.phase == .working || $0.phase == .starting }
+  }
+
   private var signal: (symbol: String, tint: Color) {
-    if activity.needsInput > 0 { return ("ellipsis.message.fill", IslandActivity.Phase.needsInput.tint) }
-    if activity.peek != nil { return ("checkmark.circle.fill", IslandActivity.Phase.finished.tint) }
-    if activity.running > 0 { return ("waveform", IslandActivity.Phase.working.tint) }
-    return ("terminal", Theme.textDim)
+    if activity.needsInput > 0 { return ("hand.raised.fill", IslandPalette.amber) }
+    if activity.peek != nil { return ("checkmark.circle.fill", IslandPalette.green) }
+    if activity.running > 0 { return ("waveform", IslandPalette.working) }
+    return ("terminal", IslandPalette.inkSecondary)
   }
 
   private var statusLabel: String? {
@@ -84,72 +147,129 @@ struct IslandView: View {
   private var count: Int { activity.needsInput > 0 ? activity.needsInput : activity.running }
   private var sessionCount: String { activity.rows.count == 1 ? "1 session" : "\(activity.rows.count) sessions" }
 
-  private var signalIcon: some View {
-    let working = activity.running > 0 && activity.needsInput == 0 && activity.peek == nil
-    return Image(systemName: signal.symbol)
-      .font(.system(size: 14, weight: .semibold))
-      .foregroundStyle(signal.tint)
-      .themeGlow(signal.tint, radius: 2)
-      .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-      .symbolEffect(.variableColor.iterative, options: .repeating, isActive: working && !reduceMotion && previewLayout == nil)
-      .frame(width: 18)
-      .accessibilityHidden(true)
+  private var isActivelyWorking: Bool {
+    activity.running > 0 && activity.needsInput == 0 && activity.peek == nil
   }
 
-  private func header(width: CGFloat) -> some View {
+  private var signalIcon: some View {
+    Group {
+      if isActivelyWorking, activity.running == 1, let single = primaryWorkingRow {
+        IslandAgentLogo(agent: single.thread.agent, size: 14)
+      } else {
+        Image(systemName: signal.symbol)
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(signal.tint)
+          .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+          .symbolEffect(
+            .variableColor.iterative,
+            options: .repeating,
+            isActive: isActivelyWorking && !reduceMotion && previewLayout == nil
+          )
+      }
+    }
+    .frame(width: 18, height: 18)
+    .accessibilityHidden(true)
+  }
+
+  private func header(width: CGFloat, shoulder: CGFloat) -> some View {
     let notch = min(width, layout.cutout)
     let wing = layout.notchWingWidth(at: width)
-    // Reveal the labels only as room opens up. The value reverses with the window
-    // even when a second click arrives in the middle of the spring.
-    let detail = min(1, max(0, notch > 0 ? (wing - 71) / 37 : (width - 238) / 124))
+    // Reveal expanded header labels only once the panel opens past the completion-peek size.
+    let detail = min(1, max(0, notch > 0 ? (wing - 92) / 30 : (width - 290) / 80))
+    let compactVisible = detail < 0.98
     return Button { island.toggle() } label: {
       HStack(spacing: 0) {
         if notch > 0 {
-          // Keep the signal and counter in the wings even halfway through a reversed spring.
-          HStack(spacing: 5 * detail) {
+          // Left wing (outside the camera cutout, inset cleanly from the concave ear).
+          HStack(spacing: 6 * detail) {
             signalIcon
             IslandLabelReveal(fraction: detail, anchor: .leading) {
-              Text("Walrus").font(Theme.ui(12, .semibold))
+              HStack(spacing: 6) {
+                Text("Walrus").font(Theme.ui(12, .semibold)).foregroundStyle(IslandPalette.ink)
+                if activity.needsInput > 0 {
+                  statusPill("\(activity.needsInput)", tint: IslandPalette.amber)
+                } else if activity.running > 0 {
+                  statusPill("\(activity.running)", tint: IslandPalette.working)
+                }
+              }
             }
             .clipped().opacity(detail)
           }
-          .frame(width: wing)
+          .padding(.leading, shoulder + 4 * detail)
+          .frame(width: wing, alignment: detail > 0.5 ? .leading : .center)
           .clipped()
+
           Color.clear.frame(width: notch)
-          ZStack {
-            Group {
-              if activity.peek != nil { Text("Done") }
-              else if count > 0 {
-                Text(count < 100 ? String(count) : "99+")
-                  .contentTransition(reduceMotion ? .identity : .numericText())
-              } else { chevron }
+
+          // Right wing (outside the camera cutout, inset cleanly from the concave ear).
+          ZStack(alignment: detail > 0.5 ? .trailing : .center) {
+            if compactVisible {
+              Group {
+                if activity.permissionPeek != nil {
+                  Text("Ask").foregroundStyle(IslandPalette.amber)
+                } else if activity.peek != nil {
+                  Text("Done").foregroundStyle(IslandPalette.green)
+                } else if activity.needsInput > 0 {
+                  Text(count < 100 ? String(count) : "99+")
+                    .foregroundStyle(IslandPalette.amber)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                } else if activity.running == 1 {
+                  IslandEqualizer(
+                    tint: IslandPalette.working,
+                    animate: !reduceMotion && previewLayout == nil
+                  )
+                } else if count > 0 {
+                  Text(count < 100 ? String(count) : "99+")
+                    .foregroundStyle(IslandPalette.ink)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                } else {
+                  chevron
+                }
+              }
+              .opacity(1 - detail)
             }
-            .opacity(1 - detail).foregroundStyle(Theme.text)
+
             HStack(spacing: 5) {
               Text(sessionCount)
               chevron
             }
-            .fixedSize().opacity(detail).foregroundStyle(Theme.textDim)
+            .fixedSize().opacity(detail).foregroundStyle(IslandPalette.inkSecondary)
           }
           .font(Theme.ui(11.5, .semibold)).monospacedDigit()
-          .frame(width: wing)
+          .padding(.trailing, shoulder + 6 * detail)
+          .frame(width: wing, alignment: detail > 0.5 ? .trailing : .center)
           .clipped()
         } else {
           HStack(spacing: 0) {
             signalIcon.padding(.trailing, 8)
             ZStack(alignment: .leading) {
-              Text(statusLabel ?? "Walrus").opacity(1 - detail)
-              Text("Walrus").opacity(detail)
+              Text(statusLabel ?? "Walrus")
+                .foregroundStyle(activity.needsInput > 0 ? IslandPalette.amber : IslandPalette.ink)
+                .opacity(1 - detail)
+              HStack(spacing: 6) {
+                Text("Walrus").foregroundStyle(IslandPalette.ink)
+                if activity.needsInput > 0 {
+                  statusPill("\(activity.needsInput)", tint: IslandPalette.amber)
+                } else if activity.running > 0 {
+                  statusPill("\(activity.running)", tint: IslandPalette.working)
+                }
+              }
+              .opacity(detail)
             }
             .font(Theme.ui(12, .semibold)).lineLimit(1)
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
+            if isActivelyWorking && detail < 0.2 {
+              IslandEqualizer(tint: IslandPalette.working, animate: !reduceMotion && previewLayout == nil)
+                .padding(.trailing, 6)
+                .opacity(1 - detail * 5)
+            }
             IslandLabelReveal(fraction: detail, anchor: .trailing) {
-              Text(sessionCount).font(Theme.ui(11, .medium)).foregroundStyle(Theme.textDim)
+              Text(sessionCount).font(Theme.ui(11, .medium)).foregroundStyle(IslandPalette.inkSecondary)
             }
             .clipped().opacity(detail).padding(.trailing, 6 * detail)
             chevron
           }
-          .padding(.horizontal, 13)
+          .padding(.horizontal, 14)
         }
       }
       .frame(width: width, height: layout.headerHeight)
@@ -164,49 +284,175 @@ struct IslandView: View {
     .help(island.expanded ? "Collapse" : "Show agent sessions")
   }
 
+  private func statusPill(_ text: String, tint: Color) -> some View {
+    Text(text)
+      .font(Theme.ui(10, .bold)).monospacedDigit()
+      .foregroundStyle(tint)
+      .padding(.horizontal, 5).frame(height: 16)
+      .background(tint.opacity(0.18), in: Capsule())
+  }
+
   private var chevron: some View {
     Image(systemName: "chevron.down")
-      .font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.textDim)
+      .font(.system(size: 8, weight: .bold)).foregroundStyle(IslandPalette.inkSecondary)
       .rotationEffect(.degrees(island.expanded ? 180 : 0))
       .animation(transitionAnimation, value: island.expanded)
   }
 
-  private func completion(_ row: IslandActivity.Row) -> some View {
-    Button { island.open(row) } label: {
-      HStack(spacing: 7) {
-        AgentLogo(agent: row.thread.agent, size: 12, color: Theme.textDim)
-        Text(row.thread.title).font(Theme.ui(12, .medium)).lineLimit(1)
-        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textDim)
+  // MARK: - Compact Peek Banners
+
+  private func permissionPeek(_ row: IslandActivity.Row) -> some View {
+    let prompt = island.model.existingSession(row.id)?.permission
+    let actions = prompt.map { IslandActivity.quickActions(for: $0) }
+    let summary = IslandActivity.permissionSummary(prompt)
+
+    return HStack(spacing: 8) {
+      Button { island.expand() } label: {
+        HStack(spacing: 8) {
+          IslandAgentLogo(agent: row.thread.agent, size: 14)
+            .frame(width: 24, height: 24)
+            .background(IslandPalette.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+          VStack(alignment: .leading, spacing: 1) {
+            Text(summary)
+              .font(Theme.ui(11.5, .semibold))
+              .foregroundStyle(IslandPalette.ink)
+              .lineLimit(1)
+            Text(row.thread.title)
+              .font(Theme.ui(10))
+              .foregroundStyle(IslandPalette.inkSecondary)
+              .lineLimit(1)
+          }
+          Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
       }
-      .padding(.horizontal, 15)
-      .frame(maxWidth: .infinity, minHeight: IslandLayout.peekHeight)
-      .contentShape(Rectangle())
+      .help("Expand to inspect permission request")
+
+      if let prompt, let allow = actions?.allow {
+        Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: allow.id) } label: {
+          Text("Allow")
+            .font(Theme.ui(11, .semibold))
+            .foregroundStyle(IslandPalette.background)
+            .padding(.horizontal, 10).frame(height: 24)
+            .background(IslandPalette.amber, in: Capsule())
+        }
+        .help(allow.name)
+      }
+      if let prompt, let deny = actions?.deny {
+        Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: deny.id) } label: {
+          Text("Deny")
+            .font(Theme.ui(11, .medium))
+            .foregroundStyle(IslandPalette.ink)
+            .padding(.horizontal, 9).frame(height: 24)
+            .background(IslandPalette.tileHover, in: Capsule())
+        }
+        .help(deny.name)
+      }
+      if prompt == nil || (actions?.allow == nil && actions?.deny == nil) {
+        Button { island.expand() } label: {
+          Text("Review")
+            .font(Theme.ui(11, .semibold))
+            .foregroundStyle(IslandPalette.background)
+            .padding(.horizontal, 10).frame(height: 24)
+            .background(IslandPalette.amber, in: Capsule())
+        }
+        .help("Inspect all permission options")
+      }
+      Button { island.dismissPeek() } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 9, weight: .bold))
+          .foregroundStyle(IslandPalette.inkMuted)
+          .frame(width: 20, height: 20)
+          .contentShape(Circle())
+      }
+      .accessibilityLabel("Dismiss banner")
+      .help("Hide banner")
     }
     .buttonStyle(IslandPressStyle())
-    .accessibilityLabel("Open finished session, \(row.thread.title)")
-    .help("Open \(row.thread.title)")
+    .padding(.horizontal, 14)
+    .frame(maxWidth: .infinity, minHeight: IslandLayout.permissionPeekHeight)
   }
+
+  private func completionPeek(_ row: IslandActivity.Row) -> some View {
+    HStack(spacing: 8) {
+      Button { island.open(row) } label: {
+        HStack(spacing: 8) {
+          IslandAgentLogo(agent: row.thread.agent, size: 13)
+          Text(row.thread.title)
+            .font(Theme.ui(12, .medium))
+            .foregroundStyle(IslandPalette.ink)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          Image(systemName: "arrow.up.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(IslandPalette.inkSecondary)
+        }
+        .contentShape(Rectangle())
+      }
+      .accessibilityLabel("Open finished session, \(row.thread.title)")
+      .help("Open \(row.thread.title)")
+
+      Button { island.dismissPeek() } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 8.5, weight: .bold))
+          .foregroundStyle(IslandPalette.inkMuted)
+          .frame(width: 18, height: 18)
+          .contentShape(Circle())
+      }
+      .accessibilityLabel("Dismiss completion notice")
+      .help("Dismiss")
+    }
+    .buttonStyle(IslandPressStyle())
+    .padding(.horizontal, 14)
+    .frame(maxWidth: .infinity, minHeight: IslandLayout.peekHeight)
+  }
+
+  // MARK: - Expanded Sessions List
 
   private var sessions: some View {
     VStack(spacing: 0) {
+      Color.clear.frame(height: IslandLayout.bodyTopPadding)
       if activity.rows.isEmpty {
-        Text("No active sessions").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
-          .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18)
-          .frame(height: IslandLayout.rowHeight)
+        HStack(spacing: 8) {
+          Image(systemName: "moon.zzz")
+            .font(.system(size: 12))
+            .foregroundStyle(IslandPalette.inkMuted)
+          Text("No active sessions")
+            .font(Theme.ui(12))
+            .foregroundStyle(IslandPalette.inkSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 18)
+        .frame(height: layout.bodyRowsHeight)
       } else {
         ScrollView {
           VStack(spacing: 0) {
-            ForEach(activity.rows) { row in sessionRow(row) }
+            ForEach(activity.rows) { row in
+              if row.phase == .needsInput {
+                permissionSessionRow(row)
+              } else {
+                IslandStandardRowView(
+                  island: island,
+                  row: row,
+                  isHovered: hoveredRow == row.id,
+                  transitionAnimation: transitionAnimation
+                ) { inside in
+                  if inside { hoveredRow = row.id } else if hoveredRow == row.id { hoveredRow = nil }
+                }
+              }
+            }
           }
         }
-        .scrollDisabled(activity.rows.count <= 4)
-        .frame(height: CGFloat(min(activity.rows.count, 4)) * IslandLayout.rowHeight)
+        .scrollDisabled(!layout.rowsScrollable)
+        .frame(height: layout.bodyRowsHeight)
       }
       HStack {
         Button { island.newThread() } label: {
           Label("New thread", systemImage: "plus")
-            .padding(.horizontal, 10).frame(height: 25)
-            .background(Theme.accent.opacity(0.15), in: RoundedRectangle(cornerRadius: Theme.corner(8)))
+            .foregroundStyle(IslandPalette.ink)
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(IslandPalette.tile, in: Capsule())
+            .overlay { Capsule().stroke(IslandPalette.divider, lineWidth: 0.75) }
         }
         .disabled(island.model.newThreadTarget == nil)
         Spacer()
@@ -218,127 +464,379 @@ struct IslandView: View {
             Text("Open Walrus")
             Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
           }
-          .foregroundStyle(Theme.textDim).frame(height: 25)
+          .foregroundStyle(IslandPalette.inkSecondary).frame(height: 26)
         }
       }
       .buttonStyle(IslandPressStyle())
       .font(Theme.ui(11, .medium))
       .padding(.horizontal, 16).frame(height: IslandLayout.footerHeight)
-      .overlay(alignment: .top) { Rectangle().fill(Theme.border).frame(height: Theme.hairline).padding(.horizontal, 16) }
+      .overlay(alignment: .top) {
+        Rectangle().fill(IslandPalette.divider).frame(height: 0.75).padding(.horizontal, 16)
+      }
     }
   }
 
-  private func sessionRow(_ row: IslandActivity.Row) -> some View {
-    HStack(spacing: 5) {
-      Button { island.open(row) } label: {
-        HStack(spacing: 10) {
-          AgentLogo(agent: row.thread.agent, size: 16)
-            .frame(width: 32, height: 32)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(8)))
-          VStack(alignment: .leading, spacing: 3) {
-            Text(row.thread.title).font(Theme.ui(12.5, .semibold)).lineLimit(1)
-            HStack(spacing: 5) {
-              Circle().fill(row.phase.tint).frame(width: 4, height: 4).themeGlow(row.phase.tint, radius: 2)
-              Text(row.phase.label).fixedSize()
-              if let project = island.model.project(for: row.thread) {
-                Text("·")
-                Text(project.name).lineLimit(1)
-              }
-              if let queued = island.model.existingSession(row.id)?.queued.count, queued > 0 {
-                Text("· \(queued) queued").fixedSize()
-              }
+  private func permissionSessionRow(_ row: IslandActivity.Row) -> some View {
+    let prompt = island.model.existingSession(row.id)?.permission
+    let summary = IslandActivity.permissionSummary(prompt)
+    let firstAllowID = prompt?.options.first(where: { $0.kind == "allow_once" })?.id
+      ?? prompt?.options.first(where: { $0.kind.hasPrefix("allow") })?.id
+    let partitioned = prompt.map { IslandActivity.partitionOptions($0.options, maxInline: 3) }
+
+    return VStack(alignment: .leading, spacing: 7) {
+      HStack(spacing: 8) {
+        IslandAgentLogo(agent: row.thread.agent, size: 14)
+          .frame(width: 24, height: 24)
+          .background(IslandPalette.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
+        VStack(alignment: .leading, spacing: 1) {
+          HStack(spacing: 5) {
+            Text(row.thread.title)
+              .font(Theme.ui(12, .semibold))
+              .foregroundStyle(IslandPalette.ink)
+              .lineLimit(1)
+            if let project = island.model.project(for: row.thread) {
+              Text("· \(project.name)")
+                .font(Theme.ui(10.5))
+                .foregroundStyle(IslandPalette.inkMuted)
+                .lineLimit(1)
             }
-            .font(Theme.ui(10.5)).foregroundStyle(hoveredRow == row.id ? Theme.text : Theme.textDim)
           }
-          Spacer(minLength: 0)
-          if row.phase == .needsInput {
-            HStack(spacing: 4) {
-              Text("Review")
-              Image(systemName: "arrow.up.right").font(.system(size: 8, weight: .bold))
-                .foregroundStyle(row.phase.tint)
-            }
-            .font(Theme.ui(11, .semibold)).foregroundStyle(Theme.text)
-            .padding(.horizontal, 9).frame(height: 24)
-            .background(row.phase.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.corner(8)))
+          HStack(spacing: 5) {
+            Circle().fill(IslandPalette.amber).frame(width: 5, height: 5)
+            Text(summary)
+              .font(Theme.ui(11))
+              .foregroundStyle(IslandPalette.inkSecondary)
+              .lineLimit(1)
           }
         }
-        .contentShape(Rectangle())
+        Spacer(minLength: 4)
+        Button { island.open(row) } label: {
+          Image(systemName: "arrow.up.right")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(IslandPalette.inkSecondary)
+            .frame(width: 24, height: 24)
+            .background(IslandPalette.tile, in: Circle())
+        }
+        .help("Open \(row.thread.title) in Walrus")
+        .accessibilityLabel("Open \(row.thread.title) in Walrus")
       }
-      .help("Open \(row.thread.title) in Walrus")
-      .accessibilityHint(row.phase == .needsInput ? "Review the permission request in Walrus" : "Open this session in Walrus")
-      if island.canMessage(row) {
-        Button { island.compose(row.id) } label: {
-          Image(systemName: "bubble.left").font(.system(size: 13, weight: .medium))
-            .foregroundStyle(hoveredRow == row.id ? Theme.text : Theme.textDim)
-            .frame(width: 30, height: 30).contentShape(Rectangle())
+
+      HStack(spacing: 6) {
+        if let prompt, let partitioned, (!partitioned.inline.isEmpty || !partitioned.overflow.isEmpty) {
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+              ForEach(partitioned.inline, id: \.option.id) { item in
+                let option = item.option
+                let isPrimary = option.id == firstAllowID
+                let isReject = option.kind.hasPrefix("reject")
+                Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: option.id) } label: {
+                  Text(item.label)
+                    .font(Theme.ui(11, isPrimary ? .semibold : .medium))
+                    .foregroundStyle(
+                      isPrimary ? IslandPalette.background
+                        : (isReject ? IslandPalette.red.opacity(0.95) : IslandPalette.ink)
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10).frame(height: 24)
+                    .background(
+                      isPrimary ? IslandPalette.amber
+                        : (isReject ? IslandPalette.red.opacity(0.14) : IslandPalette.tileHover),
+                      in: Capsule()
+                    )
+                }
+                .help(option.name)
+              }
+              if !partitioned.overflow.isEmpty {
+                permissionOptionsMenu(title: "More", options: partitioned.overflow, rowID: row.id, promptID: prompt.id)
+              }
+            }
+            permissionOptionsMenu(title: "Choose action", options: prompt.options, rowID: row.id, promptID: prompt.id, prominent: true)
+          }
+        } else {
+          Button { island.open(row) } label: {
+            HStack(spacing: 4) {
+              Text("Review in Walrus")
+              Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .bold))
+            }
+            .font(Theme.ui(11, .semibold))
+            .foregroundStyle(IslandPalette.background)
+            .padding(.horizontal, 10).frame(height: 24)
+            .background(IslandPalette.amber, in: Capsule())
+          }
         }
-        .accessibilityLabel("Message \(row.thread.title)")
-        .help("Message this session")
+        Spacer(minLength: 0)
       }
     }
     .buttonStyle(IslandPressStyle())
-    .padding(.horizontal, 8).frame(height: IslandLayout.rowHeight - 2)
-    .background(hoveredRow == row.id ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(8)))
-    .contentShape(Rectangle())
-    .onHover { inside in
-      if inside { hoveredRow = row.id } else if hoveredRow == row.id { hoveredRow = nil }
+    .padding(.horizontal, 11).padding(.vertical, 8)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(height: IslandLayout.permissionRowHeight - 6)
+    .background(IslandPalette.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .stroke(IslandPalette.amber.opacity(0.26), lineWidth: 0.75)
+        .allowsHitTesting(false)
     }
-    .animation(transitionAnimation, value: hoveredRow == row.id)
-    .padding(.horizontal, 8).frame(height: IslandLayout.rowHeight)
+    .padding(.horizontal, 12)
+    .frame(height: IslandLayout.permissionRowHeight)
   }
+
+  private func permissionOptionsMenu(
+    title: String,
+    options: [PermissionOption],
+    rowID: UUID,
+    promptID: String,
+    prominent: Bool = false
+  ) -> some View {
+    Menu {
+      ForEach(options) { option in
+        Button(option.name) {
+          island.respond(rowID: rowID, promptID: promptID, optionID: option.id)
+        }
+      }
+    } label: {
+      HStack(spacing: 4) {
+        Text(title)
+        Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+      }
+      .font(Theme.ui(11, prominent ? .semibold : .medium))
+      .foregroundStyle(prominent ? IslandPalette.background : IslandPalette.inkSecondary)
+      .fixedSize(horizontal: true, vertical: false)
+      .padding(.horizontal, 10).frame(height: 24)
+      .background(prominent ? IslandPalette.amber : IslandPalette.tile, in: Capsule())
+    }
+    .menuStyle(.borderlessButton)
+    .fixedSize()
+    .help("Choose a permission option")
+  }
+
+  // MARK: - Quick Reply Composer
 
   private func composer(_ row: IslandActivity.Row) -> some View {
     let draft = Binding(get: { island.drafts[row.id, default: ""] }, set: { island.drafts[row.id] = $0 })
     let queue = row.phase == .working || row.phase == .starting
-    let field = RoundedRectangle(cornerRadius: Theme.corner(9))
-    return VStack(alignment: .leading, spacing: 9) {
-      HStack(spacing: 7) {
+    let fieldShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+    return VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 8) {
         Button { island.back() } label: {
-          Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).frame(width: 23, height: 23)
-            .background(Theme.raised, in: Circle())
+          Image(systemName: "chevron.left")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(IslandPalette.ink)
+            .frame(width: 24, height: 24)
+            .background(IslandPalette.tile, in: Circle())
         }
         .accessibilityLabel("Back to sessions")
-        AgentLogo(agent: row.thread.agent, size: 13, color: Theme.textDim)
-        Text(row.thread.title).font(Theme.ui(12.5, .semibold)).lineLimit(1)
+        IslandAgentLogo(agent: row.thread.agent, size: 13)
+        Text(row.thread.title)
+          .font(Theme.ui(12.5, .semibold))
+          .foregroundStyle(IslandPalette.ink)
+          .lineLimit(1)
+        Spacer(minLength: 0)
+        Button { island.open(row) } label: {
+          Image(systemName: "arrow.up.right")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(IslandPalette.inkSecondary)
+            .frame(width: 24, height: 24)
+        }
+        .help("Open in Walrus")
       }
+
       if island.canMessage(row) {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
           TextField(queue ? "Queue a follow-up…" : "Write a message…", text: draft)
-            .font(Theme.ui(12.5)).textFieldStyle(.plain)
-            .tint(Theme.text)
+            .font(Theme.ui(12.5))
+            .foregroundStyle(IslandPalette.ink)
+            .textFieldStyle(.plain)
+            .tint(IslandPalette.ink)
             .focused($editing)
             .onSubmit { island.send() }
-            .onAppear { editing = true }
-            .onChange(of: Theme.text) { _, color in island.updateInsertionPoint(color) }
+            .onAppear {
+              editing = true
+              island.updateInsertionPoint(IslandPalette.ink)
+            }
           Button { island.send() } label: {
-            Text(queue ? "Queue" : "Send").font(Theme.ui(11, .semibold))
-              .padding(.horizontal, 9).frame(height: 24)
-              .background(Theme.accent.opacity(0.18), in: RoundedRectangle(cornerRadius: Theme.corner(7)))
+            Text(queue ? "Queue" : "Send")
+              .font(Theme.ui(11, .semibold))
+              .foregroundStyle(IslandPalette.background)
+              .padding(.horizontal, 10).frame(height: 25)
+              .background(IslandPalette.ink, in: Capsule())
           }
           .accessibilityLabel(queue ? "Queue follow-up" : "Send message")
           .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .padding(.leading, 11).padding(.trailing, 5).frame(height: 36)
-        .themedSurface(.field, in: field)
+        .padding(.leading, 12).padding(.trailing, 5).frame(height: 38)
+        .background(IslandPalette.field, in: fieldShape)
         .overlay {
-          ZStack {
-            field.strokeBorder(editing ? Theme.textDim : Theme.borderStrong)
-            if editing { field.inset(by: 1).strokeBorder(Theme.accent) }
-          }
+          fieldShape.strokeBorder(
+            editing ? IslandPalette.working.opacity(0.85) : IslandPalette.divider,
+            lineWidth: editing ? 1.25 : 0.75
+          )
           .allowsHitTesting(false)
         }
         if row.phase == .failed {
           Button("Session error · Open thread ↗") { island.open(row) }
-            .font(Theme.ui(11)).foregroundStyle(Theme.text)
+            .font(Theme.ui(11)).foregroundStyle(IslandPalette.red)
         }
       } else {
         Button(row.phase == .needsInput ? "Review permission request ↗" : "Open thread ↗") { island.open(row) }
-          .foregroundStyle(Theme.text)
+          .foregroundStyle(IslandPalette.amber)
       }
     }
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 16)
     .frame(maxWidth: .infinity, minHeight: IslandLayout.composerHeight, alignment: .leading)
+  }
+}
+
+// MARK: - Isolated Row Subview (scopes streaming observation to each row)
+
+private struct IslandStandardRowView: View {
+  let island: ActivityIslandController
+  let row: IslandActivity.Row
+  let isHovered: Bool
+  let transitionAnimation: Animation?
+  let onHoverChange: (Bool) -> Void
+
+  var body: some View {
+    let session = island.model.existingSession(row.id)
+    let detail = IslandActivity.liveSummary(
+      items: session?.items ?? [],
+      permission: nil,
+      phase: row.phase
+    )
+    let queuedCount = session?.queued.count ?? 0
+    let isWorking = row.phase == .working
+    let isBusy = row.phase == .working || row.phase == .starting
+
+    HStack(spacing: 6) {
+      Button { island.open(row) } label: {
+        HStack(spacing: 10) {
+          ZStack(alignment: .bottomTrailing) {
+            IslandAgentLogo(agent: row.thread.agent, size: 16)
+              .frame(width: 34, height: 34)
+              .background(IslandPalette.tile, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            Circle()
+              .fill(row.phase.tint)
+              .frame(width: 7, height: 7)
+              .overlay { Circle().stroke(IslandPalette.background, lineWidth: 1.5) }
+              .offset(x: 1, y: 1)
+          }
+          VStack(alignment: .leading, spacing: 2.5) {
+            HStack(spacing: 5) {
+              Text(row.thread.title)
+                .font(Theme.ui(12.5, .semibold))
+                .foregroundStyle(IslandPalette.ink)
+                .lineLimit(1)
+              if let project = island.model.project(for: row.thread) {
+                Text("· \(project.name)")
+                  .font(Theme.ui(10.5))
+                  .foregroundStyle(IslandPalette.inkMuted)
+                  .lineLimit(1)
+              }
+            }
+            HStack(spacing: 5) {
+              Text(detail ?? row.phase.label)
+                .lineLimit(1)
+              if queuedCount > 0 {
+                Text("· \(queuedCount) queued").fixedSize()
+              }
+            }
+            .font(Theme.ui(11))
+            .foregroundStyle(isHovered ? IslandPalette.ink.opacity(0.82) : IslandPalette.inkSecondary)
+          }
+          Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+      }
+      .help("Open \(row.thread.title) in Walrus")
+      .accessibilityHint("Open this session in Walrus")
+
+      if isWorking {
+        let stopLabel = queuedCount > 0
+          ? "Stop turn and clear \(queuedCount) queued"
+          : "Stop current turn"
+        Button { island.cancel(row.id) } label: {
+          Image(systemName: "stop.fill")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(isHovered ? IslandPalette.red : IslandPalette.inkMuted)
+            .frame(width: 26, height: 26)
+            .background(isHovered ? IslandPalette.red.opacity(0.14) : .clear, in: Circle())
+            .contentShape(Circle())
+        }
+        .accessibilityLabel("\(stopLabel) for \(row.thread.title)")
+        .help(stopLabel)
+      }
+      if island.canMessage(row) {
+        Button { island.compose(row.id) } label: {
+          Image(systemName: "bubble.left")
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(isHovered ? IslandPalette.ink : IslandPalette.inkSecondary)
+            .frame(width: 28, height: 28)
+            .background(isHovered ? IslandPalette.tileHover : .clear, in: Circle())
+            .contentShape(Circle())
+        }
+        .accessibilityLabel("Message \(row.thread.title)")
+        .help(isBusy ? "Queue a follow-up" : "Send a message")
+      }
+    }
+    .buttonStyle(IslandPressStyle())
+    .padding(.horizontal, 9).frame(height: IslandLayout.rowHeight - 6)
+    .background(
+      isHovered ? IslandPalette.card : .clear,
+      in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+    )
+    .contentShape(Rectangle())
+    .onHover(perform: onHoverChange)
+    .animation(transitionAnimation, value: isHovered)
+    .padding(.horizontal, 10)
+    .frame(height: IslandLayout.rowHeight)
+  }
+}
+
+// MARK: - Supporting Views & Shapes
+
+private struct IslandAgentLogo: View {
+  let agent: String
+  var size: CGFloat = 14
+  var monochrome: Color = IslandPalette.ink
+
+  var body: some View {
+    let tint: Color? = switch agent {
+    case "claude", "agy": nil
+    default: monochrome
+    }
+    AgentLogo(agent: agent, size: size, color: tint)
+  }
+}
+
+/// Compact 3-bar equalizer indicating live background agent work without distracting motion.
+private struct IslandEqualizer: View {
+  let tint: Color
+  let animate: Bool
+
+  var body: some View {
+    if animate {
+      TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
+        bars(at: context.date.timeIntervalSinceReferenceDate)
+      }
+    } else {
+      bars(at: 0.4)
+    }
+  }
+
+  private func bars(at t: TimeInterval) -> some View {
+    let phases: [Double] = [0.0, 2.1, 4.2]
+    return HStack(spacing: 2) {
+      ForEach(0..<3, id: \.self) { i in
+        let wave = animate ? (sin(t * 5.2 + phases[i]) + 1) / 2 : [0.45, 0.92, 0.62][i]
+        Capsule()
+          .fill(tint)
+          .frame(width: 2.2, height: 4.5 + CGFloat(wave) * 7.5)
+      }
+    }
+    .frame(width: 14, height: 14)
+    .accessibilityHidden(true)
   }
 }
 
@@ -359,29 +857,81 @@ private struct IslandLabelReveal: Layout {
   }
 }
 
-/// The tiny shoulders blend into the physical notch. The lower corners round as the
-/// panel opens, using its current size so a reversed transition keeps the same outline.
+/// Hardware-matched notch silhouette: smooth cubic concave top shoulders flow seamlessly
+/// out of the display bezel, while the bottom corners relax as the island expands.
 private struct IslandOutline: Shape {
   var notched: Bool
+  var headerHeight: CGFloat
 
   func path(in rect: CGRect) -> Path {
-    let radius = min(rect.height / 2, 20, rect.width / 2)
+    let progress = min(1, max(0, (rect.height - headerHeight) / 36))
     guard notched else {
+      let compactRadius = min(rect.height / 2, 16)
+      let radius = min(rect.height / 2, rect.width / 2, compactRadius + (22 - compactRadius) * progress)
       return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: rect)
     }
-    let shoulder = min(5, radius / 2)
-    let x = rect.minX, y = rect.minY, right = rect.maxX, bottom = rect.maxY
+    let s = min(8 + 5 * progress, rect.height / 2, rect.width / 4)
+    let r = min(11 + 11 * progress, max(0, rect.height - s), max(0, (rect.width - 2 * s) / 2))
+    let x0 = rect.minX, x1 = rect.maxX, y0 = rect.minY, y1 = rect.maxY
+
     var path = Path()
-    path.move(to: CGPoint(x: x, y: y))
-    path.addLine(to: CGPoint(x: right, y: y))
-    path.addQuadCurve(to: CGPoint(x: right - shoulder, y: y + shoulder), control: CGPoint(x: right - shoulder, y: y))
-    path.addLine(to: CGPoint(x: right - shoulder, y: bottom - radius))
-    path.addQuadCurve(to: CGPoint(x: right - shoulder - radius, y: bottom), control: CGPoint(x: right - shoulder, y: bottom))
-    path.addLine(to: CGPoint(x: x + shoulder + radius, y: bottom))
-    path.addQuadCurve(to: CGPoint(x: x + shoulder, y: bottom - radius), control: CGPoint(x: x + shoulder, y: bottom))
-    path.addLine(to: CGPoint(x: x + shoulder, y: y + shoulder))
-    path.addQuadCurve(to: CGPoint(x: x, y: y), control: CGPoint(x: x + shoulder, y: y))
+    path.move(to: CGPoint(x: x0, y: y0))
+    path.addLine(to: CGPoint(x: x1, y: y0))
+    path.addCurve(
+      to: CGPoint(x: x1 - s, y: y0 + s),
+      control1: CGPoint(x: x1 - s * 0.55, y: y0),
+      control2: CGPoint(x: x1 - s, y: y0 + s * 0.45)
+    )
+    path.addLine(to: CGPoint(x: x1 - s, y: y1 - r))
+    path.addCurve(
+      to: CGPoint(x: x1 - s - r, y: y1),
+      control1: CGPoint(x: x1 - s, y: y1 - r * 0.45),
+      control2: CGPoint(x: x1 - s - r * 0.45, y: y1)
+    )
+    path.addLine(to: CGPoint(x: x0 + s + r, y: y1))
+    path.addCurve(
+      to: CGPoint(x: x0 + s, y: y1 - r),
+      control1: CGPoint(x: x0 + s + r * 0.45, y: y1),
+      control2: CGPoint(x: x0 + s, y: y1 - r * 0.45)
+    )
+    path.addLine(to: CGPoint(x: x0 + s, y: y0 + s))
+    path.addCurve(
+      to: CGPoint(x: x0, y: y0),
+      control1: CGPoint(x: x0 + s, y: y0 + s * 0.45),
+      control2: CGPoint(x: x0 + s * 0.55, y: y0)
+    )
     path.closeSubpath()
+    return path
+  }
+}
+
+/// Open bottom-and-sides specular rim for expanded notched mode, leaving the top bezel
+/// junction 100% seamless pure black with no horizontal border line.
+private struct IslandNotchRim: Shape {
+  var headerHeight: CGFloat
+
+  func path(in rect: CGRect) -> Path {
+    let progress = min(1, max(0, (rect.height - headerHeight) / 36))
+    let s = min(8 + 5 * progress, rect.height / 2, rect.width / 4)
+    let r = min(11 + 11 * progress, max(0, rect.height - s), max(0, (rect.width - 2 * s) / 2))
+    let inset: CGFloat = 0.4
+    let x0 = rect.minX + inset, x1 = rect.maxX - inset, y0 = rect.minY, y1 = rect.maxY - inset
+
+    var path = Path()
+    path.move(to: CGPoint(x: x1 - s, y: y0 + s))
+    path.addLine(to: CGPoint(x: x1 - s, y: y1 - r))
+    path.addCurve(
+      to: CGPoint(x: x1 - s - r, y: y1),
+      control1: CGPoint(x: x1 - s, y: y1 - r * 0.45),
+      control2: CGPoint(x: x1 - s - r * 0.45, y: y1)
+    )
+    path.addLine(to: CGPoint(x: x0 + s + r, y: y1))
+    path.addCurve(
+      to: CGPoint(x: x0 + s, y: y1 - r),
+      control1: CGPoint(x: x0 + s + r * 0.45, y: y1),
+      control2: CGPoint(x: x0 + s, y: y1 - r * 0.45)
+    )
+    path.addLine(to: CGPoint(x: x0 + s, y: y0 + s))
     return path
   }
 }
@@ -392,8 +942,8 @@ private struct IslandPressStyle: ButtonStyle {
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.68 : 1)
-      .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
+      .opacity(!enabled ? 0.38 : configuration.isPressed ? 0.72 : 1)
+      .scaleEffect(configuration.isPressed && !reduceMotion ? 0.975 : 1)
       .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
   }
 }
@@ -412,11 +962,11 @@ private extension IslandActivity.Phase {
 
   var tint: Color {
     switch self {
-    case .needsInput: return Theme.amber
-    case .working: return Theme.blue
-    case .finished: return Theme.green
-    case .starting, .ready: return Theme.textDim
-    case .failed: return Theme.red
+    case .needsInput: return IslandPalette.amber
+    case .working: return IslandPalette.working
+    case .finished: return IslandPalette.green
+    case .starting, .ready: return IslandPalette.inkSecondary
+    case .failed: return IslandPalette.red
     }
   }
 }

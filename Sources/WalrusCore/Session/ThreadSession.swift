@@ -1279,6 +1279,17 @@ public class ThreadSession {
     }
   }
 
+  /// Parse ACP `session/request_permission` options, preserving missing or non-string kinds
+  /// as `"unknown"` so ambiguous options are never mistaken for one-time approvals.
+  nonisolated package static func parsePermissionOptions(from params: JSON) -> [PermissionOption] {
+    (params["options"]?.array ?? []).compactMap { o in
+      guard let oid = o["optionId"]?.string else { return nil }
+      let rawKind = o["kind"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let kind = (rawKind?.isEmpty == false) ? rawKind! : "unknown"
+      return PermissionOption(id: oid, name: o["name"]?.string ?? oid, kind: kind)
+    }
+  }
+
   package func handlePermission(_ id: RPCID, _ params: JSON) {
     var tool: ToolInfo?
     if var call = params["toolCall"], call["toolCallId"] != nil {
@@ -1292,11 +1303,7 @@ public class ThreadSession {
     }
     // The prompt's tool row must exist before the prompt shows: publish now.
     flushStream()
-    let opts: [PermissionOption] = (params["options"]?.array ?? []).compactMap { o in
-      guard let oid = o["optionId"]?.string else { return nil }
-      return PermissionOption(
-        id: oid, name: o["name"]?.string ?? oid, kind: o["kind"]?.string ?? "allow_once")
-    }
+    let opts = Self.parsePermissionOptions(from: params)
     // A restrictive mode blocks blanket auto-approval. Walrus's own bridge tools
     // stay auto-approved in the user's threads (they always were, whatever the
     // mode), but not for a restricted subagent, which could otherwise spawn an
