@@ -238,12 +238,10 @@ struct SidebarView: View {
   }
 
   private func threadRow(_ thread: ThreadInfo) -> some View {
-    let isSelected = model[selected: thread.id]
-    return ThreadRow(
+    ThreadRow(
       thread: thread,
-      selected: isSelected,
-      hovered: hover[thread.id],
-      pressed: press[thread.id],
+      hover: hover,
+      press: press,
       selectionNS: selectionNS,
       isRenaming: renaming == thread.id,
       text: $renameText,
@@ -257,7 +255,6 @@ struct SidebarView: View {
       cancel: { renaming = nil },
       beginRename: { beginRename(thread) }
     )
-    .zIndex(isSelected ? 0 : 1)
     .contextMenu { threadMenu(thread) }
   }
 
@@ -405,12 +402,10 @@ struct SidebarView: View {
 
       if showArchived {
         ForEach(archived) { thread in
-          let isSelected = model[selected: thread.id]
           ArchivedThreadRow(
             thread: thread,
-            selected: isSelected,
-            hovered: hover[thread.id],
-            pressed: press[thread.id],
+            hover: hover,
+            press: press,
             selectionNS: selectionNS,
             onHoverChanged: { inside in
               hover.enter(thread.id, inside: inside)
@@ -419,7 +414,6 @@ struct SidebarView: View {
             select: { model.selection = thread.id },
             restore: { model.unarchiveThread(thread) }
           )
-          .zIndex(isSelected ? 0 : 1)
           .contextMenu {
             Button("Restore Thread") { model.unarchiveThread(thread) }
             Button("Delete Thread…", role: .destructive) { pendingDelete = thread }
@@ -718,16 +712,18 @@ struct SidebarRowBackground: View {
 }
 
 private struct ArchivedThreadRow: View {
+  @Environment(AppModel.self) private var model
   let thread: ThreadInfo
-  let selected: Bool
-  let hovered: Bool
-  let pressed: Bool
+  let hover: SidebarHighlight
+  let press: SidebarHighlight
   let selectionNS: Namespace.ID
   let onHoverChanged: (Bool) -> Void
   let select: () -> Void
   let restore: () -> Void
 
   var body: some View {
+    let selected = model[selected: thread.id]
+    let hovered = hover[thread.id], pressed = press[thread.id]
     let emphasized = selected || hovered || pressed
     Button(action: select) {
       HStack(spacing: 7) {
@@ -758,15 +754,15 @@ private struct ArchivedThreadRow: View {
         .padding(.trailing, 8)
     }
     .onHover(perform: onHoverChanged)
+    .zIndex(selected ? 0 : 1)
   }
 }
 
 struct ThreadRow: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
-  var selected = false
-  var hovered = false
-  var pressed = false
+  let hover: SidebarHighlight
+  let press: SidebarHighlight
   let selectionNS: Namespace.ID
   var isRenaming = false
   @Binding var text: String
@@ -776,19 +772,21 @@ struct ThreadRow: View {
   var commit: () -> Void = {}
   var cancel: () -> Void = {}
   var beginRename: () -> Void = {}
-  @FocusState private var fieldFocused: Bool
   @State private var lastClickAt: Date?
 
   var body: some View {
+    let selected = model[selected: thread.id]
+    let hovered = hover[thread.id], pressed = press[thread.id]
+    let emphasized = selected || hovered || pressed
     let compact = Theme.compact
     let indicatorHeight: CGFloat = compact ? 16 : 22
     HStack(spacing: 0) {
       if isRenaming {
-        rowContent(compact: compact)
+        rowContent(compact: compact, selected: selected, emphasized: emphasized)
       } else {
         // A second click on the selected row enters rename mode.
         Button(action: handleClick) {
-          rowContent(compact: compact)
+          rowContent(compact: compact, selected: selected, emphasized: emphasized)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -809,11 +807,11 @@ struct ThreadRow: View {
     .onChange(of: selected) { _, isSelected in
       if !isSelected { lastClickAt = nil }
     }
+    .zIndex(selected ? 0 : 1)
   }
 
-  private func rowContent(compact: Bool) -> some View {
+  private func rowContent(compact: Bool, selected: Bool, emphasized: Bool) -> some View {
     let status = model.status(of: thread)
-    let emphasized = selected || hovered || pressed
     return HStack(spacing: 8) {
       if Theme.finish.agentTile {
         AgentLogo(agent: thread.agent, size: compact ? 12 : 15)
@@ -825,23 +823,7 @@ struct ThreadRow: View {
       }
       VStack(alignment: .leading, spacing: compact ? 1 : 2) {
         if isRenaming {
-          TextField("Title", text: $text)
-            .textFieldStyle(.plain)
-            .font(Theme.ui(12))
-            .foregroundStyle(Theme.text)
-            .padding(.horizontal, 5).padding(.vertical, 2)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
-            .overlay(RoundedRectangle(cornerRadius: Theme.corner(4)).stroke(Theme.accent, lineWidth: 1))
-            .focused($fieldFocused)
-            .onSubmit(commit)
-            .onChange(of: fieldFocused) { wasFocused, nowFocused in
-              if wasFocused && !nowFocused { commit() }
-            }
-            .onKeyPress(.escape) {
-              cancel()
-              return .handled
-            }
-            .onAppear { fieldFocused = true }
+          ThreadTitleEditor(text: $text, commit: commit, cancel: cancel)
         } else {
           HStack(spacing: 4) {
             Text(thread.title)
@@ -891,6 +873,34 @@ struct ThreadRow: View {
     }
     lastClickAt = now
     select()
+  }
+}
+
+/// Focus changes elsewhere in the sidebar only affect a thread while its title is being edited.
+private struct ThreadTitleEditor: View {
+  @Binding var text: String
+  let commit: () -> Void
+  let cancel: () -> Void
+  @FocusState private var fieldFocused: Bool
+
+  var body: some View {
+    TextField("Title", text: $text)
+      .textFieldStyle(.plain)
+      .font(Theme.ui(12))
+      .foregroundStyle(Theme.text)
+      .padding(.horizontal, 5).padding(.vertical, 2)
+      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
+      .overlay(RoundedRectangle(cornerRadius: Theme.corner(4)).stroke(Theme.accent, lineWidth: 1))
+      .focused($fieldFocused)
+      .onSubmit(commit)
+      .onChange(of: fieldFocused) { wasFocused, nowFocused in
+        if wasFocused && !nowFocused { commit() }
+      }
+      .onKeyPress(.escape) {
+        cancel()
+        return .handled
+      }
+      .onAppear { fieldFocused = true }
   }
 }
 

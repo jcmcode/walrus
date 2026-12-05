@@ -14,6 +14,14 @@ enum LineDiff {
   struct Source: Equatable, Sendable {
     let old: String?
     let new: String
+
+    /// Bound both the string work and the LCS matrix for a cold, visible history row.
+    var isCompact: Bool {
+      [old ?? "", new].allSatisfy { text in
+        text.utf8.count <= 4096
+          && text.utf8.split(separator: 10, maxSplits: 64, omittingEmptySubsequences: false).count <= 64
+      }
+    }
   }
 
   struct Result: Sendable {
@@ -25,6 +33,10 @@ enum LineDiff {
 
   /// Unified-style diff with `context` lines around changes.
   @concurrent static func compute(_ source: Source, context: Int = 3) async throws -> Result {
+    try render(source, context: context)
+  }
+
+  static func render(_ source: Source, context: Int = 3) throws -> Result {
     try Task.checkCancellation()
     let a = source.old.map { $0.isEmpty ? [] : $0.components(separatedBy: "\n") } ?? []
     let b = source.new.isEmpty ? [] : source.new.components(separatedBy: "\n")
@@ -109,6 +121,7 @@ enum LineDiff {
 }
 
 struct DiffView: View {
+  @Environment(\.isLazyTranscriptHistory) private var history
   let cacheKey: String
   let path: String
   let oldText: String?
@@ -133,10 +146,27 @@ struct DiffView: View {
     return cache
   }()
 
+  static func purgeCache() { cache.removeAllObjects() }
+  static func isCached(_ key: String) -> Bool { cache.object(forKey: key as NSString) != nil }
+
+  private func store(_ diff: LineDiff.Result) {
+    let cost = (diff.source.old?.utf8.count ?? 0) + diff.source.new.utf8.count
+      + diff.lines.count * MemoryLayout<EditDiffLine>.stride
+    Self.cache.setObject(Cached(diff), forKey: cacheKey as NSString, cost: cost)
+  }
+
+  private func availableDiff(_ source: LineDiff.Source, compactHistory: Bool) -> LineDiff.Result? {
+    if let result, result.source == source { return result }
+    if let hit = Self.cache.object(forKey: cacheKey as NSString)?.result, hit.source == source { return hit }
+    guard compactHistory, let compact = try? LineDiff.render(source) else { return nil }
+    store(compact)
+    return compact
+  }
+
   var body: some View {
     let source = LineDiff.Source(old: oldText, new: newText)
-    let previous = result?.source == source ? result : Self.cache.object(forKey: cacheKey as NSString)?.result
-    let diff = previous?.source == source ? previous : nil
+    let compactHistory = history && source.isCompact
+    let diff = availableDiff(source, compactHistory: compactHistory)
     let lines = diff?.lines ?? []
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 7) {
@@ -171,7 +201,10 @@ struct DiffView: View {
       Hairline()
 
       let rowCount = lines.count
-      let contentHeight = rowCount < 18 ? max(CGFloat(rowCount) * 19 + 8, 28) : maxHeight
+      // Large history diffs reserve their scroll viewport on the very first pass, even
+      // after cache eviction. Finishing a background diff cannot move the lazy boundary.
+      let contentHeight = (history && !compactHistory) || rowCount >= 18
+        ? maxHeight : max(CGFloat(rowCount) * 19 + 8, 28)
       GeometryReader { geo in
         ScrollView([.horizontal, .vertical]) {
           LazyVStack(alignment: .leading, spacing: 0) {
@@ -190,16 +223,10 @@ struct DiffView: View {
     .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
     .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
     .clipShape(RoundedRectangle(cornerRadius: Theme.corner(7)))
-    .task(id: source) {
-      guard result?.source != source else { return }
-      if let diff {
-        result = diff
-        return
-      }
+    .task(id: diff == nil ? source : nil) {
+      guard diff == nil else { return }
       guard let computed = try? await LineDiff.compute(source), !Task.isCancelled else { return }
-      let cost = (source.old?.utf8.count ?? 0) + source.new.utf8.count
-        + computed.lines.count * MemoryLayout<EditDiffLine>.stride
-      Self.cache.setObject(Cached(computed), forKey: cacheKey as NSString, cost: cost)
+      store(computed)
       result = computed
     }
   }

@@ -15,6 +15,33 @@ private struct SessionHandoff: Codable {
   let sequence: Int
 }
 
+/// The stream and an overlapping control must acknowledge the same delivery. Queue
+/// the read immediately so either caller can consume it without asking the host twice.
+private final class PendingSessionDrain {
+  private let queue: DispatchQueue
+  /// Assigned by the first block on the serial queue, before any reader can enter it.
+  private var result: Result<SessionDelivery, Error>!
+
+  init(on queue: DispatchQueue, rpc: SubagentBridgeClient, after sequence: Int) {
+    self.queue = queue
+    queue.async {
+      self.result = Result {
+        try rpc.requestSync("host/drain", params: ["after": .int(sequence)]).unpack(SessionDelivery.self)
+      }
+    }
+  }
+
+  func wait() async {
+    await withCheckedContinuation { continuation in
+      queue.async { continuation.resume() }
+    }
+  }
+
+  func delivery() throws -> SessionDelivery {
+    try queue.sync { try result.get() }
+  }
+}
+
 /// The foreground app is the only consumer. Controls and delivery acknowledgements are
 /// ordered on the main actor, while the idle wait holds no UI thread or store lock.
 @MainActor
@@ -26,7 +53,8 @@ public final class SessionHostClient {
   private var startingProcess: Process?
   private var sequence: Int
   private var listening: Task<Void, Never>?
-  private var draining = false
+  private let drainQueue = DispatchQueue(label: "walrus.host.delivery", qos: .userInitiated)
+  private var pendingDrain: PendingSessionDrain?
   private var browsing: Task<Void, Never>?
   public private(set) var closed = false
   private var lastConfig: WalrusConfig?
@@ -162,15 +190,14 @@ public final class SessionHostClient {
             // Coalesce token bursts without polling idle sessions.
             try await Task.sleep(for: .milliseconds(32))
             guard !self.closed else { return }
-            self.draining = true
-            defer { self.draining = false }
-            let batch = try await Self.drain(rpc, after: self.sequence)
+            self.startDrain()
+            await self.pendingDrain?.wait()
             guard !self.closed, !Task.isCancelled else { return }
-            // A control may already have consumed this batch while we were decoding it.
-            if batch.sequence > self.sequence { self.apply(batch) }
+            try self.consumePendingDrain()
           }
         } catch {
           guard let self, !self.closed, !Task.isCancelled else { return }
+          self.pendingDrain = nil
           self.onFailure?(error.localizedDescription)
           return
         }
@@ -178,9 +205,16 @@ public final class SessionHostClient {
     }
   }
 
-  /// A full transcript can take much longer than a frame to transfer and decode.
-  private nonisolated static func drain(_ rpc: SubagentBridgeClient, after sequence: Int) async throws -> SessionDelivery {
-    try await rpc.request("host/drain", params: ["after": .int(sequence)]).unpack(SessionDelivery.self)
+  package func startDrain() {
+    guard !closed, pendingDrain == nil else { return }
+    pendingDrain = PendingSessionDrain(on: drainQueue, rpc: rpc, after: sequence)
+  }
+
+  private func consumePendingDrain() throws {
+    guard let drain = pendingDrain else { return }
+    let batch = try drain.delivery()
+    pendingDrain = nil
+    if batch.sequence > sequence { apply(batch) }
   }
 
   /// Long-poll the host for browser calls and answer each one from `browser`. Calls run
@@ -287,12 +321,7 @@ public final class SessionHostClient {
   }
 
   func perform(_ action: SessionAction, thread: ThreadInfo) throws {
-    if draining {
-      // The host replays its pending batch until acknowledged. Consume it first so
-      // the action still returns its own state immediately, whichever request arrives first.
-      let batch = try rpc.requestSync("host/drain", params: ["after": .int(sequence)]).unpack(SessionDelivery.self)
-      if batch.sequence > sequence { apply(batch) }
-    }
+    try consumePendingDrain()
     apply(try rpc.requestSync("host/action", params: ["thread": try .packet(thread),
       "action": try .packet(action), "after": .int(sequence)]).unpack(SessionDelivery.self))
   }
@@ -372,6 +401,7 @@ public final class SessionHostClient {
     try? FileManager.default.removeItem(at: InstallerEndpoint.file(for: getpid()))
     listening?.cancel()
     listening = nil
+    pendingDrain = nil
     browsing?.cancel()
     browsing = nil
     rpc.close()

@@ -140,7 +140,7 @@ struct ToolRow: View {
   let tool: ToolInfo
   var cwd: String? = nil
   var onOpenFile: ((String) -> Void)? = nil
-  @State private var expanded = false
+  @State private var expansionOverride: Bool?
   @State private var hover = false
   @State private var chipHover = false
 
@@ -151,6 +151,9 @@ struct ToolRow: View {
   private var hasDiff: Bool {
     tool.content.contains { if case .diff = $0 { return true } else { return false } }
   }
+
+  /// A remounted historical edit starts at its expanded height on the first layout.
+  private var expanded: Bool { expansionOverride ?? (hasDiff || tool.status == "failed") }
 
   var body: some View {
     if tool.subagent != nil {
@@ -168,7 +171,7 @@ struct ToolRow: View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
         Button {
-          if hasDetail { withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() } }
+          if hasDetail { withAnimation(.easeOut(duration: 0.14)) { expansionOverride = !expanded } }
         } label: {
           HStack(spacing: 8) {
             Image(systemName: toolIcon(tool.kind))
@@ -214,7 +217,7 @@ struct ToolRow: View {
 
         if hasDetail {
           Button {
-            withAnimation(.easeOut(duration: 0.14)) { expanded.toggle() }
+            withAnimation(.easeOut(duration: 0.14)) { expansionOverride = !expanded }
           } label: {
             Image(systemName: "chevron.right")
               .font(.system(size: 8.5, weight: .semibold))
@@ -243,14 +246,11 @@ struct ToolRow: View {
           .padding(.bottom, 4)
       }
     }
-    .onAppear {
-      if hasDiff || tool.status == "failed" { expanded = true }
-    }
     .onChange(of: hasDiff) { _, nowHasDiff in
-      if nowHasDiff { expanded = true }
+      if nowHasDiff { expansionOverride = true }
     }
     .onChange(of: tool.status) { _, newStatus in
-      if newStatus == "failed" { expanded = true }
+      if newStatus == "failed" { expansionOverride = true }
     }
   }
 

@@ -24,6 +24,7 @@ final class ChromeGitMonitor {
 
   @ObservationIgnored private var lastRaw: String?
   @ObservationIgnored private var refreshGeneration = 0
+  @ObservationIgnored private var forcePRRefresh = false
   private let prPoller = BranchPullRequestPoller(interval: 90)
 
   /// Poll loop; run from `.task(id: cwd)` so it cancels when the selection changes.
@@ -33,6 +34,7 @@ final class ChromeGitMonitor {
       self.cwd = cwd
       summary = nil
       lastRaw = nil
+      forcePRRefresh = false
       message = nil
       updatePR()
     }
@@ -55,6 +57,7 @@ final class ChromeGitMonitor {
 
   func refresh(_ cwd: String, force: Bool = false) async {
     guard self.cwd == cwd, !Task.isCancelled else { return }
+    if force { forcePRRefresh = true }
     refreshGeneration += 1
     let generation = refreshGeneration
     let previous = lastRaw
@@ -68,7 +71,10 @@ final class ChromeGitMonitor {
       lastRaw = raw
       if next != summary { summary = next }
     }
-    updatePR(force: force)
+    // A periodic status tick can overtake an action's refresh while git runs.
+    // The newest status result still owes the branch a post-action PR lookup.
+    updatePR(force: forcePRRefresh)
+    forcePRRefresh = false
   }
 
   private func updatePR(force: Bool = false) {

@@ -140,7 +140,7 @@ public final class Store: @unchecked Sendable {
   }
 
   /// Rapid navigation and streaming can supersede a snapshot before the disk queue
-  /// reaches it. Retain just the newest snapshot per file, at its original queue position.
+  /// reaches it. Keep the most recent write for each file in submission order.
   private func enqueue(at url: URL, write: @escaping () -> Void) {
     let id = UUID()
     lock.withLock {

@@ -70,7 +70,10 @@ enum LayoutSoakSnapshots {
     for (i, height) in heights.enumerated() {
       for fraction in [0.0, 0.35, 0.7, 1.0] {
         scroll.scrollTo(fraction: fraction)
-        if i % 2 == 0 { MarkdownParser.purgeCache() }
+        if i % 2 == 0 {
+          MarkdownParser.purgeCache()
+          DiffView.purgeCache()
+        }
         spin(0.12)
       }
       window.setContentSize(NSSize(width: size.width, height: height))
@@ -88,6 +91,34 @@ enum LayoutSoakSnapshots {
     let verdict = cpu <= idleBudget ? "settled" : "SPINNING"
     print(String(format: "layout-soak transcript: idle main-thread CPU %.1f%% (%@)", cpu * 100, verdict))
     if cpu > idleBudget { exit(1) }
+    checkHistoryDiffHeights(window: window, model: r.model)
+  }
+
+  /// Exercise the complete tool card, including its initial expansion and a cold diff.
+  /// A placeholder that grows after the worker finishes can keep a lazy history row cycling.
+  private static func checkHistoryDiffHeights(window: NSWindow, model: AppModel) {
+    for lineCount in [6, 180] {
+      let id = "soak-history-diff-\(lineCount)"
+      let key = id + "/0"
+      let old = (0..<lineCount).map { "let value\($0) = 0" }.joined(separator: "\n")
+      let new = old.replacingOccurrences(of: "value3 = 0", with: "value3 = 4")
+      let tool = ToolInfo(id: id, title: "Edit Values.swift", kind: "edit", status: "completed",
+        content: [.diff(path: "Values.swift", oldText: old, newText: new)])
+      DiffView.purgeCache()
+      let host = NSHostingView(rootView: ToolRow(tool: tool)
+        .environment(model).environment(\.isLazyTranscriptHistory, true).frame(width: 600))
+      let first = host.fittingSize.height
+      window.contentView = host
+      let deadline = Date().addingTimeInterval(3)
+      while !DiffView.isCached(key), Date() < deadline { spin(0.02) }
+      host.layoutSubtreeIfNeeded()
+      let settled = host.fittingSize.height
+      guard DiffView.isCached(key), first > 50, abs(first - settled) <= 1 else {
+        print("layout-soak: \(lineCount)-line cold history edit changed height from \(first) to \(settled)")
+        exit(1)
+      }
+      print("layout-soak: \(lineCount)-line cold history edit held at \(Int(settled)) pt")
+    }
   }
 
   /// WALRUS_SNAPSHOT_ONLY=ThemeSoak keeps a single workspace mounted while switching
@@ -223,6 +254,25 @@ enum LayoutSoakSnapshots {
     print(String(format: "navigation-soak: %d threads, select + layout median %.1f ms, p95 %.1f ms, idle main-thread CPU %.1f%%",
       model.threads.count, samples[samples.count / 2], samples[Int(ceil(Double(samples.count) * 0.95)) - 1], cpu * 100))
     if cpu > idleBudget { exit(1) }
+
+    // Exercise the normal pane task too: an unopened session has to replace its
+    // loading indicator with the transcript saved for that particular thread.
+    let cold = groups[4][0]
+    let saved = items + [ChatItem(id: "cold-reply", kind: .assistant, text: "Restored from disk")]
+    store.saveTranscript(cold.id, saved)
+    store.flush()
+    guard model.existingSession(cold.id) == nil else { print("navigation-soak: cold session already loaded"); exit(1) }
+    let start = CACurrentMediaTime()
+    model.selection = cold.id
+    host.layoutSubtreeIfNeeded()
+    while model.existingSession(cold.id) == nil, CACurrentMediaTime() - start < 5 { spin(0.01) }
+    host.layoutSubtreeIfNeeded()
+    guard model.selection == cold.id, let loaded = model.existingSession(cold.id)?.items,
+      loaded.map(\.id) == saved.map(\.id), loaded.last?.text == saved.last?.text else {
+      print("navigation-soak: cold selection did not restore its transcript"); exit(1)
+    }
+    print(String(format: "navigation-soak: selected and restored %d items from disk in %.1f ms",
+      loaded.count, (CACurrentMediaTime() - start) * 1000))
   }
 
   /// Copies of the demo transcript with distinct ids and long, varied markdown, so rows

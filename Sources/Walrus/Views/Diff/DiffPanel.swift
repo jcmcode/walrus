@@ -153,33 +153,41 @@ final class DiffModel {
     var stats: [String: [Int]]
     var root: String?
   }
+  private enum Refresh {
+    case unchanged, untrackedFileChanged
+    case status(Snapshot?)
+  }
 
   func refresh(force: Bool = false) async {
+    guard force || !refreshing else { return }
     refreshGeneration += 1
     let gen = refreshGeneration
     let cwd = cwd
     let last = force ? nil : token
     let previousStatus = status
-    let selectedID = selection
-    refreshing = true
+    let shown = diff?.untracked
+    if force { refreshing = true }
     defer {
-      if refreshGeneration == gen { refreshing = false }
+      if force, refreshGeneration == gen { refreshing = false }
     }
-    let snap: Snapshot?? = await Task.detached(priority: .utility) { () -> Snapshot?? in
-      guard let raw = Git.statusRaw(cwd, expandUntracked: true) else { return .some(nil) }
+    let change = await Task.detached(priority: .utility) { () -> Refresh in
+      guard let raw = Git.statusRaw(cwd, expandUntracked: true) else { return .status(nil) }
       let sameStatus = raw == last?.raw
       let st = sameStatus ? previousStatus : Git.parseStatus(raw)
-      if sameStatus, st.files.isEmpty { return .none }
+      if sameStatus, st.files.isEmpty { return .unchanged }
       let root = st.files.isEmpty ? nil : Git.topLevel(cwd)
-      // Porcelain includes the staged blob's ID. Worktree edits need an mtime
-      // check; an untracked file only has contents on screen when selected.
-      let modified = st.files.filter { $0.area == .unstaged || ($0.area == .untracked && $0.id == selectedID) }
+      // Staged blob IDs are in porcelain. Only unstaged files have worktree
+      // changes that can affect numstat while the porcelain output stays equal.
+      let modified = st.files.filter { $0.area == .unstaged }
         .map { file -> Date? in
           let path = (root ?? cwd) + "/" + file.path
           return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
         }
       let tok = Token(raw: raw, modified: modified)
-      if sameStatus, modified == last?.modified { return .none }
+      if sameStatus, modified == last?.modified {
+        if let shown, DiffPresentation.Stamp(shown.url) != shown { return .untrackedFileChanged }
+        return .unchanged
+      }
       var stats: [String: [Int]] = [:]
       if let root {
         for area in [GitFileChange.Area.staged, .unstaged] where st.files.contains(where: { $0.area == area }) {
@@ -188,11 +196,14 @@ final class DiffModel {
           }
         }
       }
-      return .some(Snapshot(token: tok, status: st, stats: stats, root: root))
+      return .status(Snapshot(token: tok, status: st, stats: stats, root: root))
     }.value
     guard refreshGeneration == gen, !Task.isCancelled else { return }
-    guard let snapshot = snap else {
+    guard case .status(let snapshot) = change else {
       updatePR()  // A PR can change while the working tree stays the same.
+      if case .untrackedFileChanged = change, diff?.untracked == shown {
+        await loadDiff()?.value
+      }
       return
     }
     if snapshot == nil, notRepo { return }
@@ -232,9 +243,11 @@ final class DiffModel {
       return nil
     }
     let cwd = cwd
+    let untracked = c.area == .untracked ? fullURL(c) : nil
     diffLoading = diff == nil
     diffTask = Task {
-      guard let parsed = await DiffPresentation.load(cwd: cwd, change: c), !Task.isCancelled else { return }
+      guard let parsed = await DiffPresentation.load(cwd: cwd, change: c, untracked: untracked),
+        !Task.isCancelled else { return }
       diff = parsed
       diffLoading = false
     }
@@ -688,12 +701,25 @@ struct DiffPresentation: Sendable {
   let removed: Int
   var isEmpty: Bool { rows.isEmpty && !isBinary }
   private var pageWidths: [Int] = []
+  struct Stamp: Equatable, Sendable {
+    let url: URL
+    let modified: Date?
+    init(_ url: URL) {
+      self.url = url
+      modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+  }
+  private(set) var untracked: Stamp?
 
-  @concurrent static func load(cwd: String, change: GitFileChange) async -> Self? {
+  @concurrent static func load(cwd: String, change: GitFileChange, untracked: URL?) async -> Self? {
     guard !Task.isCancelled else { return nil }
+    // Take the sample before reading so a write during git diff is picked up by the next poll.
+    let before = untracked.map(Stamp.init)
     let raw = Git.fileDiff(cwd, change: change)
     guard !Task.isCancelled else { return nil }
-    return DiffPresentation(Git.parseDiff(raw))
+    var result = DiffPresentation(Git.parseDiff(raw))
+    result.untracked = before
+    return result
   }
 
   init(_ diff: ParsedDiff) {

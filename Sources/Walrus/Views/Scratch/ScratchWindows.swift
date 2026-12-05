@@ -755,22 +755,10 @@ struct ScratchSidebarSection: View {
         .buttonStyle(.plain)
       } else {
         ForEach(entries) { entry in
-          let isSelected = !entry.windowed && model.selection == entry.id
-          ScratchRow(
-            entry: entry,
-            selected: isSelected,
-            hovered: hover[entry.id],
-            pressed: press[entry.id],
-            selectionNS: selectionNS,
-            onHoverChanged: { inside in
-              hover.enter(entry.id, inside: inside)
-            }
-          )
-          .zIndex(isSelected ? 0 : 1)
+          ScratchRow(entry: entry, hover: hover, press: press, selectionNS: selectionNS)
         }
       }
     }
-    .animation(.spring(duration: 0.17, bounce: 0), value: model.selection)
     .background(
       SidebarPointerObserver(
         onPressStart: { press.set(hover.id) },
@@ -783,11 +771,9 @@ struct ScratchSidebarSection: View {
 private struct ScratchRow: View {
   @Environment(AppModel.self) private var model
   let entry: ScratchEntry
-  let selected: Bool
-  let hovered: Bool
-  let pressed: Bool
+  let hover: SidebarHighlight
+  let press: SidebarHighlight
   let selectionNS: Namespace.ID
-  let onHoverChanged: (Bool) -> Void
 
   private var title: String {
     let t = ScratchStore.shared.title(entry.id)
@@ -809,6 +795,8 @@ private struct ScratchRow: View {
   }
 
   var body: some View {
+    let selected = !entry.windowed && model[selected: entry.id]
+    let hovered = hover[entry.id], pressed = press[entry.id]
     let emphasized = selected || hovered || pressed
     Button { model.showScratch(entry.id) } label: {
       HStack(spacing: 7) {
@@ -848,28 +836,37 @@ private struct ScratchRow: View {
           .help("In its own window")
       }
     }
-    .onHover(perform: onHoverChanged)
+    .onHover { hover.enter(entry.id, inside: $0) }
+    .zIndex(selected ? 0 : 1)
     .modifier(RowDrag(entry: entry, title: title))
-    .contextMenu {
-      if entry.windowed {
-        Button("Move to Main Window") { model.dockScratch(entry.id) }
-      } else {
-        Button("Open in Window") { model.popOutScratch(entry.id) }
-        if let sel = model.selection, sel != entry.id, model.canPlace(entry.id) {
-          Button("Open in Split Right") { _ = model.placeThread(entry.id, beside: sel, edge: .trailing) }
-          Button("Open in Split Below") { _ = model.placeThread(entry.id, beside: sel, edge: .bottom) }
-        }
+    .contextMenu { ScratchRowMenu(entry: entry) }
+  }
+}
+
+/// The split actions track the active pane without invalidating every scratch row.
+private struct ScratchRowMenu: View {
+  @Environment(AppModel.self) private var model
+  let entry: ScratchEntry
+
+  var body: some View {
+    if entry.windowed {
+      Button("Move to Main Window") { model.dockScratch(entry.id) }
+    } else {
+      Button("Open in Window") { model.popOutScratch(entry.id) }
+      if let sel = model.selection, sel != entry.id, model.canPlace(entry.id) {
+        Button("Open in Split Right") { _ = model.placeThread(entry.id, beside: sel, edge: .trailing) }
+        Button("Open in Split Below") { _ = model.placeThread(entry.id, beside: sel, edge: .bottom) }
       }
-      if case .editor(_, let path) = entry.item {
-        Button("Reveal in Finder") {
-          let url = path.map { URL(fileURLWithPath: $0) }
-            ?? ScratchWindows.notesDir.appendingPathComponent(entry.id.uuidString.lowercased() + ".md")
-          NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
-      }
-      Divider()
-      Button(entry.item.isTerminal ? "Close Terminal" : "Close") { model.closeScratch(entry.id) }
     }
+    if case .editor(_, let path) = entry.item {
+      Button("Reveal in Finder") {
+        let url = path.map { URL(fileURLWithPath: $0) }
+          ?? ScratchWindows.notesDir.appendingPathComponent(entry.id.uuidString.lowercased() + ".md")
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+      }
+    }
+    Divider()
+    Button(entry.item.isTerminal ? "Close Terminal" : "Close") { model.closeScratch(entry.id) }
   }
 }
 

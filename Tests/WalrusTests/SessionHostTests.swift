@@ -70,6 +70,15 @@ func sessionHostTests(_ t: T) throws {
     try first.forget(tui.id)
     t.expect(prepareTUI() == "codex", "late TUI preparation leaves a deleted thread unregistered")
     let original = first.sessionForDelivery!(thread)!
+    // A foreground edit can overlap the delivery of an installer notice. The host
+    // must see the GUI acknowledge the notice before returning the edited state.
+    var overlappingNotices = 0
+    first.onInstallRequested = { overlappingNotices += 1 }
+    try SessionHostClient.requestUpdate(for: getpid())
+    first.startDrain()
+    original.updateThread { $0.title = "Edited during delivery" }
+    t.eq(original.thread.title, "Edited during delivery")
+    t.eq(overlappingNotices, 1)
     original.connect()
     t.expect(rig.wait { original.status == .error }, "the host rejects an old Node for an installed adapter")
     t.expect(original.lastError?.contains("v20.0.0") == true)

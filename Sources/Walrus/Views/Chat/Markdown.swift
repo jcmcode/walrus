@@ -329,7 +329,7 @@ struct MarkdownView: View, Equatable {
     lhs.messageID == rhs.messageID && lhs.text == rhs.text
   }
 
-  @Environment(\.markdownRendersSynchronously) private var synchronous
+  @Environment(\.isLazyTranscriptHistory) private var synchronous
 
   /// Rows the parse can't wait for. Off the main thread a message appears a pass later and
   /// its row grows from nothing; inside a lazy stack that jump at the viewport edge is what
@@ -370,15 +370,15 @@ private struct ChatFontSizeKey: EnvironmentKey {
   static let defaultValue: CGFloat = 13
 }
 
-private struct MarkdownRendersSynchronouslyKey: EnvironmentKey {
+private struct LazyTranscriptHistoryKey: EnvironmentKey {
   static let defaultValue = false
 }
 
 extension EnvironmentValues {
-  /// See `MarkdownView.synchronousLimit`.
-  var markdownRendersSynchronously: Bool {
-    get { self[MarkdownRendersSynchronouslyKey.self] }
-    set { self[MarkdownRendersSynchronouslyKey.self] = newValue }
+  /// Markdown and diffs in old history need a stable height on their first layout pass.
+  var isLazyTranscriptHistory: Bool {
+    get { self[LazyTranscriptHistoryKey.self] }
+    set { self[LazyTranscriptHistoryKey.self] = newValue }
   }
 
   var chatFontSize: CGFloat {

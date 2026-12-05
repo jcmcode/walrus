@@ -16,6 +16,7 @@ final class BranchPullRequestPoller {
   }
 
   private static var pending: [Branch: Task<Snapshot, Never>] = [:]
+  private static var refreshAfterLookup: Set<Branch> = []
   private static var cache: [Branch: Snapshot] = [:]
 
   private let interval: TimeInterval
@@ -38,7 +39,7 @@ final class BranchPullRequestPoller {
       if changed { publish(nil) }
       return
     }
-    if !force, let cached = Self.cache[key], Date().timeIntervalSince(cached.fetched) < interval {
+    if !force, Self.pending[key] == nil, let cached = Self.cache[key], Date().timeIntervalSince(cached.fetched) < interval {
       if delivered != cached.fetched {
         delivered = cached.fetched
         publish(cached.pr)
@@ -46,8 +47,9 @@ final class BranchPullRequestPoller {
       return
     }
     if changed { publish(nil) }
-    guard task == nil else { return }
-    let lookup = Self.lookup(key)
+    guard task == nil || force else { return }
+    task?.cancel()
+    let lookup = Self.lookup(key, force: force)
     task = Task {
       let result = await lookup.value
       guard !Task.isCancelled else { return }
@@ -57,12 +59,21 @@ final class BranchPullRequestPoller {
     }
   }
 
-  private static func lookup(_ key: Branch) -> Task<Snapshot, Never> {
-    if let task = pending[key] { return task }
+  private static func lookup(_ key: Branch, force: Bool) -> Task<Snapshot, Never> {
+    if let task = pending[key] {
+      if force { refreshAfterLookup.insert(key) }
+      return task
+    }
     let task = Task {
-      let pr = await Task.detached(priority: .utility) {
-        GitHub.prForBranch(repo: key.repo, branch: key.name)
-      }.value
+      var pr: PullRequest?
+      // A push or pull finishing during gh's request invalidates its result.
+      // Everyone waiting on this branch shares the post-mutation lookup too.
+      repeat {
+        refreshAfterLookup.remove(key)
+        pr = await Task.detached(priority: .utility) {
+          GitHub.prForBranch(repo: key.repo, branch: key.name)
+        }.value
+      } while refreshAfterLookup.contains(key)
       let result = Snapshot(pr: pr)
       if cache[key] == nil, cache.count >= 64, let oldest = cache.min(by: { $0.value.fetched < $1.value.fetched }) {
         cache.removeValue(forKey: oldest.key)

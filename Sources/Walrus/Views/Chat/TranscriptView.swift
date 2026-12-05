@@ -56,7 +56,7 @@ struct TranscriptView: View {
               ForEach(rows[..<split]) { row in messageRow(row, lastID: lastID, cwd: cwd) }
             }
             // A remounted history row lays out at its final height on its first pass.
-            .environment(\.markdownRendersSynchronously, true)
+            .environment(\.isLazyTranscriptHistory, true)
             // Rebuilt from scratch if the main thread has been pinned for a while anyway.
             .id(model.layoutRecoveries)
           }
