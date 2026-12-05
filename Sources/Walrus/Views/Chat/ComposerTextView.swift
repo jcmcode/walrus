@@ -61,7 +61,7 @@ struct ComposerTextView: NSViewRepresentable {
     tv.delegate = context.coordinator
     tv.registerForDraggedTypes(tv.acceptableDragTypes)
     scroll.documentView = tv
-    applyStyle(tv)
+    context.coordinator.applyStyleIfNeeded(tv)
     tv.string = text
     context.coordinator.recomputeHeight(tv)
     return scroll
@@ -69,9 +69,10 @@ struct ComposerTextView: NSViewRepresentable {
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     let coordinator = context.coordinator
+    var needsLayout = coordinator.parent.maxLines != maxLines
     coordinator.parent = self
     guard let tv = scroll.documentView as? ComposerNSTextView else { return }
-    applyStyle(tv)
+    if coordinator.applyStyleIfNeeded(tv) { needsLayout = true }
     if tv.isEditable != isEnabled {
       tv.isEditable = isEnabled
       tv.isSelectable = isEnabled
@@ -82,10 +83,11 @@ struct ComposerTextView: NSViewRepresentable {
       tv.breakUndoCoalescing()
       coordinator.undo.removeAllActions()
       tv.string = text
+      needsLayout = true
       tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
       tv.scrollRangeToVisible(tv.selectedRange())
     }
-    coordinator.recomputeHeight(tv)
+    if needsLayout { coordinator.recomputeHeight(tv) }
     if !isEnabled, let window = tv.window, window.firstResponder === tv {
       // Archived / handed off while focused: don't keep taking keys.
       DispatchQueue.main.async { if window.firstResponder === tv { window.makeFirstResponder(nil) } }
@@ -94,21 +96,6 @@ struct ComposerTextView: NSViewRepresentable {
       // responder (see `Coordinator.syncFocus`).
       coordinator.requestFocus(tv)
     }
-  }
-
-  /// Font and colors, re-applied so a theme switch (read under Observation) restyles.
-  private func applyStyle(_ tv: NSTextView) {
-    let font = Self.nsFont()
-    let color = NSColor(Theme.text)
-    let accent = NSColor(Theme.accent)
-    let para = NSMutableParagraphStyle()
-    para.lineSpacing = 2
-    if tv.font != font { tv.font = font }
-    tv.typingAttributes = [.font: font, .foregroundColor: color, .paragraphStyle: para]
-    tv.defaultParagraphStyle = para
-    if tv.textColor != color { tv.textColor = color }
-    tv.insertionPointColor = accent
-    tv.selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.28)]
   }
 
   /// The AppKit twin of `Theme.ui(13)`, honoring the theme's UI design (mono / rounded).
@@ -130,10 +117,33 @@ struct ComposerTextView: NSViewRepresentable {
     /// Per-editor undo. The window's shared manager would let ⌘Z in one split pane
     /// walk back into (and wipe) another pane's draft.
     let undo = UndoManager()
+    private var style: (design: Font.Design, text: Color, accent: Color)?
+    private var pendingHeight: CGFloat?
 
     init(_ parent: ComposerTextView) { self.parent = parent }
 
     func undoManager(for view: NSTextView) -> UndoManager? { undo }
+
+    /// AppKit keeps these attributes between updates. Reapplying them while typing
+    /// can invalidate text layout even when only the surrounding transcript changed.
+    @MainActor @discardableResult
+    func applyStyleIfNeeded(_ tv: NSTextView) -> Bool {
+      let next = (design: Theme.palette.uiDesign, text: Theme.text, accent: Theme.accent)
+      if let style, style == next { return false }
+      style = next
+      let font = ComposerTextView.nsFont()
+      let color = NSColor(next.text)
+      let accent = NSColor(next.accent)
+      let para = NSMutableParagraphStyle()
+      para.lineSpacing = 2
+      tv.font = font
+      tv.defaultParagraphStyle = para
+      tv.textColor = color
+      tv.typingAttributes = [.font: font, .foregroundColor: color, .paragraphStyle: para]
+      tv.insertionPointColor = accent
+      tv.selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.28)]
+      return true
+    }
 
     func textDidChange(_ notification: Notification) {
       guard let tv = notification.object as? NSTextView else { return }
@@ -149,8 +159,16 @@ struct ComposerTextView: NSViewRepresentable {
       let line = lm.defaultLineHeight(for: tv.font ?? ComposerTextView.nsFont()) + 2
       let used = max(lm.usedRect(for: tc).height, line)
       let h = ceil(min(used, line * CGFloat(parent.maxLines)))
-      if abs(h - parent.height) > 0.5 {
-        DispatchQueue.main.async { self.parent.height = h }
+      if pendingHeight != nil {
+        pendingHeight = h
+        return
+      }
+      guard abs(h - parent.height) > 0.5 else { return }
+      pendingHeight = h
+      DispatchQueue.main.async {
+        guard let latest = self.pendingHeight else { return }
+        self.pendingHeight = nil
+        if abs(latest - self.parent.height) > 0.5 { self.parent.height = latest }
       }
     }
 
@@ -216,13 +234,22 @@ enum AttachmentPayload: Sendable {
     .init(UTType.heic.identifier), .tiff,
   ]
 
+  /// A menu opening or drag entering the window should never materialize image bytes.
+  static func canAttach(from pb: NSPasteboard) -> Bool {
+    pb.availableType(from: imageTypes) != nil || !fileURLs(in: pb).isEmpty
+  }
+
+  private static func fileURLs(in pb: NSPasteboard) -> [URL] {
+    let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    return urls.filter(AttachmentStaging.isAttachableFile)
+  }
+
   /// The attachable content of a pasteboard: regular files first, else image data.
   /// With `preferText`, a pasteboard that also carries real text is left to the text
   /// path: Office and friends put a picture of copied text beside the text. A lone URL
   /// doesn't count as text, since browsers' "Copy Image" puts the image's address there.
   static func read(_ pb: NSPasteboard, preferText: Bool) -> AttachmentPayload? {
-    let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
-      .filter(AttachmentStaging.isAttachableFile)
+    let urls = fileURLs(in: pb)
     if !urls.isEmpty { return .files(urls) }
     guard let type = pb.availableType(from: imageTypes) else { return nil }
     if preferText, let s = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -331,7 +358,7 @@ final class ComposerNSTextView: NSTextView {
 
   override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
     if item.action == #selector(paste(_:)), isEditable,
-      AttachmentPayload.read(.general, preferText: true) != nil
+      AttachmentPayload.canAttach(from: .general)
     {
       return true
     }
@@ -343,7 +370,7 @@ final class ComposerNSTextView: NSTextView {
   // (text), decided once on entry so the AppKit callbacks stay paired.
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    interceptingDrag = AttachmentPayload.read(sender.draggingPasteboard, preferText: false) != nil
+    interceptingDrag = isEditable && AttachmentPayload.canAttach(from: sender.draggingPasteboard)
     guard interceptingDrag else { return isEditable ? super.draggingEntered(sender) : [] }
     guard isEditable else { return [] }
     coordinator?.setDropTargeted(true)

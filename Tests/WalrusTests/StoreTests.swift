@@ -286,5 +286,15 @@ func shellTests(_ t: T) throws {
   let r2 = Shell.run(["sh", "-c", "sleep 5 & echo hi"], timeout: 2)
   t.eq(r2.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "hi")
   t.expect(Date().timeIntervalSince(start) < 6, "descendant doesn't block")
+  let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+  t.eq(Shell.run(["/bin/echo"], cwd: missing).status, 126)
+  t.eq(Shell.runWithInput(missing, [], input: "unused", cwd: nil, timeout: 1).status, 126)
+  let input = String(repeating: "a long git entry\n", count: 16_384)
+  let copied = Shell.runWithInput("/bin/sh", ["-c", "cat; echo complete >&2"], input: input, cwd: nil, timeout: 5)
+  t.expect(copied.ok && copied.stdout == input && copied.stderr == "complete\n", "drain while feeding more than a pipe buffer")
+  let closed = Shell.runWithInput("/bin/sh", ["-c", "exec 0<&-; echo done"], input: input, cwd: nil, timeout: 2)
+  t.expect(closed.ok && closed.stdout == "done\n", "a tool may close its input before consuming a prompt")
+  let stalled = Shell.runWithInput("/bin/sleep", ["5"], input: input, cwd: nil, timeout: 0.15)
+  t.eq(stalled.status, 124)
   t.expect(Shell.environment["PATH"]?.contains("/opt/homebrew/bin") == true, "login PATH")
 }

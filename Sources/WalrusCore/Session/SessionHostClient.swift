@@ -258,6 +258,11 @@ public final class SessionHostClient {
     try rpc.requestSync("host/tui", params: ["command": .string(command), "thread": try .packet(thread)]).string ?? command
   }
 
+  public func tui(_ command: String, thread: ThreadInfo) async throws -> String {
+    try await rpc.request("host/tui", params: ["command": .string(command), "thread": try .packet(thread),
+      "requireExisting": true]).string ?? command
+  }
+
   public func offers() throws -> [AgentOffer] { try rpc.requestSync("host/offers").unpack([AgentOffer].self) }
   /// The same without blocking the main actor: the request waits on a background queue, so a
   /// stalled host leaves the caller's cached offers in place instead of freezing the UI.

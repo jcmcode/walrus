@@ -609,9 +609,7 @@ struct FilesPanel: View {
 
   private func startWatching(_ relPath: String, _ full: URL) {
     guard !isStaticPreview else { return }
-    watcher = FileWatcher(path: full.path) { [relPath] in
-      Task { @MainActor in reloadFromDisk(relPath, full) }
-    }
+    watcher = FileWatcher(path: full.path) { reloadFromDisk(relPath, full) }
   }
 
   /// The file changed on disk (an agent wrote it): refresh unless the user has unsaved edits.

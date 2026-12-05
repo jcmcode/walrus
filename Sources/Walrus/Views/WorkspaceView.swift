@@ -46,6 +46,7 @@ struct WorkspaceView: View {
               )
               .frame(width: frame.width, height: frame.height)
               .offset(x: frame.minX, y: frame.minY)
+              .environment(\.terminalPaneVisible, !hidden)
               .opacity(hidden ? 0 : 1)
               .allowsHitTesting(!hidden)
               .accessibilityHidden(hidden)

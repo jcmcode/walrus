@@ -306,10 +306,16 @@ final class SessionHost: SubagentHost {
       for t in try p["threads"].required([ThreadInfo].self) where sessions[t.id] == nil { threads[t.id] = t }
       return .null
     case "host/tui":
-      let t = try p["thread"].required(ThreadInfo.self)
-      threads[t.id] = sessions[t.id]?.thread ?? t
-      return .string(coordinator.tuiLaunchCommand(baseCommand: p["command"]?.string ?? "",
-        spec: resolvedSpec(t.agent), thread: t))
+      var thread = try p["thread"].required(ThreadInfo.self)
+      let base = p["command"]?.string ?? ""
+      if p["requireExisting"]?.bool == true {
+        // An asynchronous launch can arrive after its thread was deleted or archived.
+        guard let current = threads[thread.id], !current.archived else { return .string(base) }
+        thread = current
+      } else {
+        threads[thread.id] = sessions[thread.id]?.thread ?? thread
+      }
+      return .string(coordinator.tuiLaunchCommand(baseCommand: base, spec: resolvedSpec(thread.agent), thread: thread))
     case "host/browserNext":
       // The GUI long-polls for browser calls; nil tells it to poll again.
       let wait = min(max(p["wait"]?.double ?? 25, 1), 60)

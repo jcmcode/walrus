@@ -926,6 +926,12 @@ final class ScratchDocument {
     }
   }
 
+  deinit {
+    // Switching projects or moving the editor can release its view while the
+    // scratch entry remains open. Block observers stay registered until removed.
+    if let quitToken { NotificationCenter.default.removeObserver(quitToken) }
+  }
+
   var isDirty: Bool { text != savedText }
   private var canSave: Bool { loaded && loadError == nil && !retired }
   var isMarkdown: Bool { isNote || ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) }
@@ -955,14 +961,7 @@ final class ScratchDocument {
 
   private func readFromDisk() {
     do {
-      let s = try String(contentsOf: url, encoding: .utf8)
-      saveTask?.cancel()
-      savedText = s
-      if text != s {
-        text = s
-        reloads += 1
-      }
-      loadError = nil
+      acceptDiskText(try String(contentsOf: url, encoding: .utf8))
     } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
       if !isNote { loadError = "\(url.lastPathComponent) no longer exists" }
     } catch {
@@ -970,11 +969,19 @@ final class ScratchDocument {
     }
   }
 
+  private func acceptDiskText(_ disk: String) {
+    saveTask?.cancel()
+    savedText = disk
+    if text != disk {
+      text = disk
+      reloads += 1
+    }
+    loadError = nil
+  }
+
   private func watch() {
     watcher?.cancel()
-    watcher = FileWatcher(path: url.path) { [weak self] in
-      Task { @MainActor in self?.externalChange() }
-    }
+    watcher = FileWatcher(path: url.path) { [weak self] in self?.externalChange() }
   }
 
   /// Another program changed the file: take its version unless there are unsaved edits.
@@ -982,13 +989,13 @@ final class ScratchDocument {
     guard !retired, !isDirty,
       let disk = try? String(contentsOf: url, encoding: .utf8), disk != savedText
     else { return }
-    readFromDisk()
+    acceptDiskText(disk)
   }
 
   /// Autosave shortly after typing stops.
   private func scheduleSave() {
-    guard canSave else { return }
     saveTask?.cancel()
+    guard canSave, isDirty else { return }
     saveTask = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(600))
       guard !Task.isCancelled else { return }

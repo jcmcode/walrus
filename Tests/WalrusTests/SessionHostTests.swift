@@ -55,6 +55,20 @@ func sessionHostTests(_ t: T) throws {
     let first = try open("100")
     t.eq(first.hostBuild, "100")
     t.expect(!first.isStale)
+    let tui = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
+    @MainActor func prepareTUI() -> String? {
+      var command: String?
+      Task { command = try? await first.tui("codex", thread: tui) }
+      t.expect(rig.wait { command != nil }, "TUI preparation returned")
+      return command
+    }
+    try first.index([tui])
+    let prepared = prepareTUI()
+    if SubagentCoordinator.resolveHelperExecutable() != nil {
+      t.expect(prepared?.contains("mcp_servers.walrus") == true, "an indexed TUI receives its bridge")
+    }
+    try first.forget(tui.id)
+    t.expect(prepareTUI() == "codex", "late TUI preparation leaves a deleted thread unregistered")
     let original = first.sessionForDelivery!(thread)!
     original.connect()
     t.expect(rig.wait { original.status == .error }, "the host rejects an old Node for an installed adapter")

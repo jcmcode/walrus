@@ -177,10 +177,13 @@ enum LayoutSoakSnapshots {
     var state = AppState()
     state.projects = projects
     state.threads = groups.flatMap { $0 }
+    state.activeProject = projects[0].id
     store.save(state)
     store.flush()
     let model = AppModel(store: store)
-    guard model.threads(in: projects[0]).count == groups[0].count else {
+    guard model.activeProjectID == projects[0].id,
+      let restored = model.selection, model[selected: restored],
+      model.threads(in: projects[0]).count == groups[0].count else {
       print("navigation-soak: restored sidebar is incomplete"); exit(1)
     }
     let items = transcript(copies: 2)

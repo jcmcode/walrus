@@ -120,6 +120,7 @@ final class AppModel {
   /// One workspace layout per project; only the active project's is on screen.
   private(set) var spaces = ProjectSpaces() {
     didSet {
+      if activeProjectID != spaces.active { activeProjectID = spaces.active }
       let next = spaces.current.active
       guard highlightedPaneID != next else { return }
       if let previous = highlightedPaneID {
@@ -140,8 +141,9 @@ final class AppModel {
     get { spaces.current }
     set { spaces.current = newValue }
   }
-  var activeProjectID: UUID? { spaces.active }
-  var activeProject: Project? { spaces.active.flatMap { id in projects.first { $0.id == id } } }
+  /// Project lists and headers only need updates when navigation crosses a project boundary.
+  private(set) var activeProjectID: UUID?
+  var activeProject: Project? { activeProjectID.flatMap { id in projects.first { $0.id == id } } }
   /// The active pane's thread. Selecting a thread of another project switches to that
   /// project first, then opens the thread in its own workspace.
   var selection: UUID? {
@@ -402,6 +404,7 @@ final class AppModel {
   @ObservationIgnored private var loadingSessions: [UUID: Task<ThreadSession?, Never>] = [:]
   @ObservationIgnored private var preloadID: UUID?
   @ObservationIgnored private var preloadTask: Task<Void, Never>?
+  @ObservationIgnored private var preloadWorker: Task<Void, Never>?
   @ObservationIgnored private var preloadRead: Task<[ChatItem], Never>?
 
   // A sidebar row (or pane awaiting its session) observes only its own entry.
@@ -603,7 +606,7 @@ final class AppModel {
   }
 
   func isAvailable(_ id: UUID) -> Bool {
-    threads.contains { $0.id == id && !$0.archived } || ScratchStore.shared.isDocked(id)
+    threadInfo(for: id)?.archived == false || ScratchStore.shared.isDocked(id)
       || browsers.page(pane: id) != nil
   }
 
@@ -1098,17 +1101,22 @@ final class AppModel {
     preloadID = id
     preloadTask = Task { [weak self, store] in
       do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-      guard let self, self.loadingSessions[id] == nil else { return }
-      let items: [ChatItem]
-      if let session = self.sessions[id] {
-        items = session.items
+      // A decode already inside JSONDecoder can't be interrupted. Keep speculative
+      // reads and markdown parsing serial even when the pointer crosses large histories.
+      await self?.preloadWorker?.value
+      guard !Task.isCancelled, let self, self.loadingSessions[id] == nil else { return }
+      let read: Task<[ChatItem], Never>
+      if let items = self.sessions[id]?.items {
+        read = Task { items }
       } else {
-        let read = Task.detached(priority: .utility) { store.loadTranscript(id) }
+        read = Task.detached(priority: .utility) { store.loadTranscript(id) }
         self.preloadRead = read
-        items = await read.value
       }
-      guard !Task.isCancelled, !items.isEmpty else { return }
-      await Task.detached(priority: .utility) { MarkdownParser.prewarm(items) }.value
+      self.preloadWorker = Task.detached(priority: .utility) {
+        let items = await read.value
+        guard !Task.isCancelled, !items.isEmpty else { return }
+        MarkdownParser.prewarm(items)
+      }
     }
   }
 
@@ -1116,6 +1124,7 @@ final class AppModel {
     guard preloadID == id else { return }
     preloadTask?.cancel()
     preloadTask = nil
+    preloadWorker?.cancel()
     preloadRead = nil
     preloadID = nil
   }

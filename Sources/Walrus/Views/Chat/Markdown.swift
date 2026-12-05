@@ -64,6 +64,7 @@ enum MarkdownParser {
   static func prewarm(_ items: [ChatItem], limit: Int = 6) {
     var warmed = 0
     for item in items.reversed() where item.kind == .assistant && !item.text.isEmpty {
+      if Task.isCancelled { return }
       if cachedBlocks(item.text, messageID: item.id) == nil {
         _ = blocks(item.text, messageID: item.id)
       }

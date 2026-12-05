@@ -39,16 +39,16 @@ enum OpenInTerminal {
   }
 
   /// The command that starts the agent's TUI on this conversation (fresh when it has none yet).
-  static func command(for session: ThreadSession) -> String {
-    let t = session.thread
-    let tui = session.spec.tuiCommand ?? session.spec.id
+  nonisolated static func command(
+    for t: ThreadInfo, spec: AgentSpec, initialPrompt: String?, claudeHasSession: (String, String) -> Bool
+  ) -> String {
+    let tui = spec.tuiCommand ?? spec.id
     // `--` keeps a prompt like "- fix the list" from being parsed as an option.
-    let separator = endsOptionsBeforePrompt(session.spec) ? " --" : ""
-    let prompt = AgentTUIState.shared.initialPrompt[t.id].map { separator + " " + Shell.quote($0) } ?? ""
-    if let id = t.acpSessionID, let r = session.spec.resumeCommand {
-      // A chat that never got a message has an ACP session id Claude never saved: resuming it
-      // fails ("No conversation found"), so start the TUI on that same id instead.
-      if isClaude(session.spec), !ClaudeSessions.exists(id: id, cwd: t.cwd) {
+    let separator = endsOptionsBeforePrompt(spec) ? " --" : ""
+    let prompt = initialPrompt.map { separator + " " + Shell.quote($0) } ?? ""
+    if let id = t.acpSessionID, let r = spec.resumeCommand {
+      // Claude never saved an empty chat. Continue on the same id when the TUI first writes it.
+      if isClaude(spec), !claudeHasSession(id, t.cwd) {
         return tui + " --session-id " + Shell.quote(id) + prompt
       }
       return r.replacingOccurrences(of: "{id}", with: Shell.quote(id))
@@ -56,12 +56,22 @@ enum OpenInTerminal {
     return tui + prompt
   }
 
-  /// The actual command passed to tmux, injecting Walrus's per-session MCP bridge + skill.
-  static func launchCommand(for session: ThreadSession, model: AppModel) -> String {
-    let base = command(for: session)
-    if let host = model.sessionHost { return (try? host.tui(base, thread: session.thread)) ?? base }
-    return model.subagentCoordinator.tuiLaunchCommand(
-      baseCommand: base, spec: session.spec, thread: session.thread)
+  /// Resolve the displayed command and its private bridge flags once, when a terminal launches.
+  static func launchCommand(for session: ThreadSession, model: AppModel) async -> TerminalLaunch {
+    let thread = session.thread, spec = session.spec
+    let prompt = AgentTUIState.shared.initialPrompt[thread.id]
+    let base = await Task.detached(priority: .userInitiated) {
+      command(for: thread, spec: spec, initialPrompt: prompt) { ClaudeSessions.exists(id: $0, cwd: $1) }
+    }.value
+    var launch = base
+    if !Task.isCancelled {
+      if let host = model.sessionHost {
+        launch = (try? await host.tui(base, thread: thread)) ?? base
+      } else {
+        launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread)
+      }
+    }
+    return TerminalLaunch(label: base, command: launch)
   }
 
   /// Agents whose TUI takes a first prompt as a positional argument.
@@ -70,11 +80,11 @@ enum OpenInTerminal {
   }
 
   /// TUIs checked to accept `--` before the positional prompt.
-  static func endsOptionsBeforePrompt(_ spec: AgentSpec) -> Bool {
+  nonisolated static func endsOptionsBeforePrompt(_ spec: AgentSpec) -> Bool {
     ["grok", "cursor-agent", "agent"].contains(tuiExecutable(spec))
   }
 
-  private static func tuiExecutable(_ spec: AgentSpec) -> String {
+  private nonisolated static func tuiExecutable(_ spec: AgentSpec) -> String {
     let cmd = (spec.tuiCommand ?? spec.id).split(separator: " ").first.map(String.init) ?? ""
     return (cmd as NSString).lastPathComponent
   }
@@ -200,29 +210,26 @@ enum OpenInTerminal {
     let t = session.thread
     let state = AgentTUIState.shared
     guard !state.isReconciled(t.id) else { return }
-    guard session.handedOff, Tmux.available else {
+    guard session.handedOff else {
       state.reconciled.insert(t.id)
       return
     }
     let name = sessionName(t)
-    let alive = await Task.detached { () -> Bool in
+    let alive = await Task.detached { () -> Bool? in
+      guard Tmux.available else { return nil }
       guard Tmux.hasSession(name) else { return false }
       if Tmux.isDead(name) { Tmux.kill(name); return false }
       return true
     }.value
-    guard session.handedOff, state.started[t.id] == nil else {
-      state.reconciled.insert(t.id)
-      return
-    }
+    guard !Task.isCancelled, session.handedOff, !state.isReconciled(t.id) else { return }
     state.reconciled.insert(t.id)
     // The view only mounts the terminal after this returns, so a cleared session simply starts
     // fresh; one without a conversation id goes back to chat instead.
-    if !alive, t.acpSessionID == nil { resumeHere(session: session, model: model) }
+    if alive == false, t.acpSessionID == nil { resumeHere(session: session, model: model) }
   }
 
-  private static func isClaude(_ spec: AgentSpec) -> Bool {
-    let cmd = (spec.tuiCommand ?? spec.id).split(separator: " ").first.map(String.init) ?? ""
-    return (cmd as NSString).lastPathComponent == "claude"
+  private nonisolated static func isClaude(_ spec: AgentSpec) -> Bool {
+    tuiExecutable(spec) == "claude"
   }
 }
 
@@ -286,6 +293,9 @@ struct AgentTUIView: View {
     let name = OpenInTerminal.sessionName(t)
     let ended = cache.ended.contains(name)
     let reconciled = AgentTUIState.shared.isReconciled(t.id)
+    let label = cache.commandLabels[name] ?? (preview
+      ? OpenInTerminal.command(for: t, spec: session.spec, initialPrompt: nil, claudeHasSession: { _, _ in false })
+      : session.spec.tuiCommand ?? session.spec.id)
     VStack(spacing: 0) {
       HStack(spacing: 7) {
         AgentLogo(agent: session.spec.id, size: 12)
@@ -293,7 +303,7 @@ struct AgentTUIView: View {
           .font(Theme.ui(12, .medium))
           .foregroundStyle(Theme.text)
           .lineLimit(1)
-        Text(OpenInTerminal.command(for: session))
+        Text(label)
           .font(Theme.mono(10.5))
           .foregroundStyle(Theme.textFaint)
           .lineLimit(1).truncationMode(.middle)
@@ -312,7 +322,7 @@ struct AgentTUIView: View {
             .foregroundStyle(Theme.textMuted)
           Text("\(session.spec.name) exited")
             .font(Theme.ui(13, .medium)).foregroundStyle(Theme.text)
-          Text(OpenInTerminal.command(for: session))
+          Text(label)
             .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
           HStack(spacing: 8) {
             Button("Restart") { OpenInTerminal.restart(session: session) }
@@ -325,7 +335,7 @@ struct AgentTUIView: View {
       } else {
         TerminalPane(
           sessionName: name, cwd: t.cwd,
-          command: OpenInTerminal.launchCommand(for: session, model: model),
+          makeCommand: { await OpenInTerminal.launchCommand(for: session, model: model) },
           focusOnShow: true)
       }
       SubagentStrip(session: session)

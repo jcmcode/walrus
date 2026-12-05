@@ -4,13 +4,13 @@ import Foundation
 /// `onChange` on the main queue, debounced. Lightweight DispatchSource, no polling.
 final class FileWatcher: @unchecked Sendable {
   private let path: String
-  private let onChange: @Sendable () -> Void
+  @MainActor private var onChange: (@MainActor @Sendable () -> Void)?
   private let queue = DispatchQueue(label: "walrus.filewatcher", qos: .utility)
   private var source: DispatchSourceFileSystemObject?
   private var pending: DispatchWorkItem?
   private var cancelled = false
 
-  init(path: String, onChange: @escaping @Sendable () -> Void) {
+  @MainActor init(path: String, onChange: @escaping @MainActor @Sendable () -> Void) {
     self.path = path
     self.onChange = onChange
     queue.async { self.attach(retries: 20) }
@@ -23,7 +23,10 @@ final class FileWatcher: @unchecked Sendable {
     source?.cancel()
   }
 
-  func cancel() {
+  @MainActor func cancel() {
+    // A notification can already be waiting behind this pane's dismissal on the
+    // main queue. Invalidate delivery here before scheduling descriptor cleanup.
+    onChange = nil
     queue.async {
       self.cancelled = true
       self.pending?.cancel()
@@ -38,7 +41,7 @@ final class FileWatcher: @unchecked Sendable {
     guard fd >= 0 else {
       // File may be mid-replace (atomic write); try again shortly.
       if retries > 0 {
-        queue.asyncAfter(deadline: .now() + 0.15) { self.attach(retries: retries - 1) }
+        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.attach(retries: retries - 1) }
       }
       return
     }
@@ -52,7 +55,7 @@ final class FileWatcher: @unchecked Sendable {
         // The inode we watch is gone (editor/agent replaced the file): re-attach to the new one.
         src.cancel()
         self.source = nil
-        self.queue.asyncAfter(deadline: .now() + 0.1) { self.attach(retries: 20) }
+        self.queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.attach(retries: 20) }
       }
     }
     src.setCancelHandler { close(fd) }
@@ -62,10 +65,10 @@ final class FileWatcher: @unchecked Sendable {
 
   private func fire() {
     pending?.cancel()
-    let item = DispatchWorkItem { [onChange] in
-      DispatchQueue.main.async { onChange() }
+    let item = DispatchWorkItem { [weak self] in
+      MainActor.assumeIsolated { self?.onChange?() }
     }
     pending = item
-    queue.asyncAfter(deadline: .now() + 0.12, execute: item)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
   }
 }

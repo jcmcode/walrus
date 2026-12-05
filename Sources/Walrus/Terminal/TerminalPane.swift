@@ -3,6 +3,21 @@ import Observation
 import SwiftUI
 import WalrusCore
 
+/// Only the unadorned command is shown in the pane. The launch command can carry private bridge flags.
+struct TerminalLaunch {
+  let label: String
+  let command: String
+}
+
+private struct TerminalPaneVisibleKey: EnvironmentKey { static let defaultValue = true }
+
+extension EnvironmentValues {
+  var terminalPaneVisible: Bool {
+    get { self[TerminalPaneVisibleKey.self] }
+    set { self[TerminalPaneVisibleKey.self] = newValue }
+  }
+}
+
 /// Terminal states keyed by tmux session name, so a surface (and its ghostty
 /// controller) is built once per session instead of on every view init / ⌘J.
 /// The attach command (tmux lookup, conf write, login-shell env) is computed off the
@@ -15,7 +30,8 @@ final class TerminalCache {
   private(set) var states: [String: TerminalViewState] = [:]
   /// Sessions whose shell/attach process exited; the view offers a restart.
   private(set) var ended: Set<String> = []
-  @ObservationIgnored private var pending: [String: UUID] = [:]
+  private(set) var commandLabels: [String: String] = [:]
+  @ObservationIgnored private var pending: [String: Task<Void, Never>] = [:]
   /// The Ghostty config text every terminal uses (see `refresh`).
   @ObservationIgnored private var currentConfig: String?
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
@@ -55,17 +71,19 @@ final class TerminalCache {
   }
 
   /// Ensure a state exists (or is being built) for `name`.
-  func prepare(name: String, cwd: String, command: String?) {
+  func prepare(name: String, cwd: String, makeCommand: (@MainActor () async -> TerminalLaunch)?) {
     guard states[name] == nil, pending[name] == nil else { return }
-    let request = UUID()
-    pending[name] = request
     ended.remove(name)
-    Task {
+    pending[name] = Task {
+      guard !Task.isCancelled else { return }
+      let launch = await makeCommand?()
+      guard !Task.isCancelled else { return }
+      if let launch { commandLabels[name] = launch.label }
       let options = await Task.detached(priority: .userInitiated) {
-        Self.options(name: name, cwd: cwd, command: command)
+        Self.options(name: name, cwd: cwd, command: launch?.command)
       }.value
       let config = await self.configOffMain()
-      guard self.pending[name] == request else { return }  // removed or restarted meanwhile
+      guard !Task.isCancelled else { return }  // removed or restarted meanwhile
       self.pending[name] = nil
       let s = TerminalViewState(configSource: .generated(config), theme: TerminalTheme())
       s.configuration = options
@@ -86,8 +104,9 @@ final class TerminalCache {
 
   /// Forget a session's state (its surface is torn down when no view shows it).
   func remove(_ name: String) {
+    pending.removeValue(forKey: name)?.cancel()
     states[name] = nil
-    pending[name] = nil
+    commandLabels.removeValue(forKey: name)
     ended.remove(name)
   }
 
@@ -118,30 +137,32 @@ final class TerminalCache {
 struct TerminalPane: View {
   let sessionName: String
   let cwd: String
-  var command: String? = nil
+  var makeCommand: (@MainActor () async -> TerminalLaunch)? = nil
   /// False while kept mounted but hidden (e.g. the collapsed drawer): stops rendering and
   /// gives up keyboard focus, so a hidden terminal never keeps receiving keystrokes.
   var visible = true
   /// Take keyboard focus when the terminal appears or becomes visible again.
   var focusOnShow = false
 
+  @Environment(\.terminalPaneVisible) private var paneVisible
   private var cache: TerminalCache { .shared }
 
   var body: some View {
+    let showing = visible && paneVisible
     Group {
       if let state = cache.states[sessionName] {
         TerminalSurfaceView(context: state)
           .onAppear {
-            state.isSurfaceVisible = visible
-            if visible && focusOnShow { state.requestFocus() }
+            if state.isSurfaceVisible != showing { state.isSurfaceVisible = showing }
+            if showing && focusOnShow { state.requestFocus() }
           }
-          .onChange(of: visible) { _, v in
-            state.isSurfaceVisible = v
-            if !v {
-              Self.resignFocus(state)
-            } else if focusOnShow {
-              state.requestFocus()
-            }
+          .onChange(of: showing) { _, showing in
+            if state.isSurfaceVisible != showing { state.isSurfaceVisible = showing }
+            if !showing { Self.resignFocus(state) }
+          }
+          .onChange(of: visible) { _, visible in
+            // Unzooming reveals sibling panes without moving focus into them.
+            if visible && paneVisible && focusOnShow { state.requestFocus() }
           }
           .id(ObjectIdentifier(state))
       } else if cache.ended.contains(sessionName) {
@@ -158,7 +179,7 @@ struct TerminalPane: View {
   }
 
   private func prepare() {
-    cache.prepare(name: sessionName, cwd: cwd, command: command)
+    cache.prepare(name: sessionName, cwd: cwd, makeCommand: makeCommand)
   }
 
   /// Drop first responder if (and only if) this terminal holds it — other panes' terminals

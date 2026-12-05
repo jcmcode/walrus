@@ -82,11 +82,17 @@ public enum Shell {
     return capture(exe, Array(args.dropFirst()), env: env, cwd: cwd, timeout: timeout)
   }
 
-  /// Run with ONE deadline covering exit and output draining. On timeout the child
-  /// is terminated (then killed) and whatever output arrived is returned.
+  /// Feed a CLI its prompt or Git its index entries without blocking the caller on stdin.
+  public static func runWithInput(
+    _ exe: String, _ args: [String], input: String, cwd: String?, timeout: TimeInterval
+  ) -> Result {
+    capture(exe, args, env: environment, cwd: cwd, timeout: timeout, input: input)
+  }
+
+  /// On timeout the child is terminated (then killed) and whatever output arrived is returned.
   static func capture(
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
-    timeout: TimeInterval
+    timeout: TimeInterval, input: String? = nil
   ) -> Result {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
@@ -97,19 +103,40 @@ public enum Shell {
     let err = Pipe()
     p.standardOutput = out
     p.standardError = err
-    p.standardInput = FileHandle.nullDevice
+    let stdin = input.map { _ in Pipe() }
+    if let stdin {
+      p.standardInput = stdin
+      let fd = stdin.fileHandleForWriting.fileDescriptor
+      // A tool may exit before consuming its prompt. Keep EPIPE local to this writer,
+      // and let cancellation close it even if a descendant inherited the reading end.
+      let flags = fcntl(fd, F_GETFL)
+      guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1,
+        fcntl(fd, F_SETNOSIGPIPE, 1) != -1 else {
+        return Result(status: 126, stdout: "", stderr: String(cString: strerror(errno)))
+      }
+    } else {
+      p.standardInput = FileHandle.nullDevice
+    }
 
+    let exited = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in exited.signal() }
+    do { try p.run() } catch {
+      p.terminationHandler = nil
+      return Result(status: 126, stdout: "", stderr: error.localizedDescription)
+    }
+    let deadline = DispatchTime.now() + timeout
     let lock = NSLock()
     var outData = Data()
     var errData = Data()
-    let drained = DispatchGroup()
+    // EOF may never come when a grandchild inherits a writer. A semaphore can time out
+    // without leaving a group permanently entered by a cancelled readability handler.
+    let drained = DispatchSemaphore(value: 0)
     for (pipe, isOut) in [(out, true), (err, false)] {
-      drained.enter()
       pipe.fileHandleForReading.readabilityHandler = { h in
         let chunk = h.availableData
         if chunk.isEmpty {
           h.readabilityHandler = nil
-          drained.leave()
+          drained.signal()
           return
         }
         lock.lock()
@@ -117,14 +144,13 @@ public enum Shell {
         lock.unlock()
       }
     }
-    let exited = DispatchSemaphore(value: 0)
-    p.terminationHandler = { _ in exited.signal() }
-    do { try p.run() } catch {
-      out.fileHandleForReading.readabilityHandler = nil
-      err.fileHandleForReading.readabilityHandler = nil
-      return Result(status: 126, stdout: "", stderr: error.localizedDescription)
+    let writer: DispatchSourceWrite?
+    if let input, let stdin {
+      writer = write(input, to: stdin.fileHandleForWriting)
+    } else {
+      writer = nil
     }
-    let deadline = DispatchTime.now() + timeout
+    defer { writer?.cancel() }
     var timedOut = false
     if exited.wait(timeout: deadline) == .timedOut {
       timedOut = true
@@ -135,7 +161,8 @@ public enum Shell {
       }
     }
     // Descendants may hold the pipes open; don't wait on them forever.
-    _ = drained.wait(timeout: timedOut ? .now() + 0.2 : max(deadline, .now() + 0.5))
+    let drainDeadline = timedOut ? .now() + 0.2 : min(max(deadline, .now() + 0.2), .now() + 2)
+    for _ in 0..<2 { _ = drained.wait(timeout: drainDeadline) }
     out.fileHandleForReading.readabilityHandler = nil
     err.fileHandleForReading.readabilityHandler = nil
     lock.lock()
@@ -144,6 +171,33 @@ public enum Shell {
       status: timedOut ? 124 : p.terminationStatus,
       stdout: String(decoding: outData, as: UTF8.self),
       stderr: String(decoding: errData, as: UTF8.self))
+  }
+
+  private static func write(_ input: String, to handle: FileHandle) -> DispatchSourceWrite {
+    let fd = handle.fileDescriptor
+    let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: .global(qos: .utility))
+    let data = Data(input.utf8)
+    var offset = 0
+    source.setEventHandler {
+      data.withUnsafeBytes { bytes in
+        while offset < bytes.count, !source.isCancelled {
+          let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+          if n > 0 {
+            offset += n
+          } else if n == -1 && errno == EINTR {
+            continue
+          } else if n == -1 && errno == EAGAIN {
+            return  // resume on the next writable event
+          } else {
+            break
+          }
+        }
+        source.cancel()
+      }
+    }
+    source.setCancelHandler { try? handle.close() }
+    source.resume()
+    return source
   }
 
   public static func quote(_ s: String) -> String {
