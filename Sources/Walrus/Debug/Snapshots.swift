@@ -122,6 +122,7 @@ enum Snapshots {
     let areas: [(Any.Type, (Renderer) -> Void)] = [
       (ShellSnapshots.self, ShellSnapshots.render), (ChromeSnapshots.self, ChromeSnapshots.render),
       (ChatSnapshots.self, ChatSnapshots.render), (DiffSnapshots.self, DiffSnapshots.render),
+      (GitGraphSnapshots.self, GitGraphSnapshots.render),
       (GitHubSnapshots.self, GitHubSnapshots.render), (LogoSnapshots.self, LogoSnapshots.render),
       (ComposerSnapshots.self, ComposerSnapshots.render),
       (NotificationSnapshots.self, NotificationSnapshots.render),

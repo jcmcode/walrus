@@ -1,0 +1,281 @@
+import SwiftUI
+import WalrusCore
+
+/// Offscreen design snapshots for the educational Git Branch Graph screen and rail entry.
+@MainActor
+enum GitGraphSnapshots {
+  static func render(_ r: Snapshots.Renderer) {
+    let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
+    let (graph, details) = fixtureGraph()
+
+    // 1. Main view: offshoot branch tip selected (HEAD -> feat/oauth-pkce)
+    r.shot("git-graph-offshoot", CGSize(width: 1180, height: 740), settle: 0.2) {
+      GitGraphView(
+        project: project,
+        cwd: project.path,
+        previewGraph: graph,
+        previewDetails: details,
+        initialSelection: "a4f91c2000000000000000000000000000000001"
+      )
+    }
+
+    // 2. Merge commit on main spine selected
+    r.shot("git-graph-merge", CGSize(width: 1180, height: 740), settle: 0.2) {
+      GitGraphView(
+        project: project,
+        cwd: project.path,
+        previewGraph: graph,
+        previewDetails: details,
+        initialSelection: "8e7d6c5000000000000000000000000000000003"
+      )
+    }
+
+    // 3. Detached HEAD state
+    let detached = detachedFixture()
+    r.shot("git-graph-detached", CGSize(width: 1080, height: 640), settle: 0.2) {
+      GitGraphView(
+        project: project,
+        cwd: project.path,
+        previewGraph: detached.graph,
+        previewDetails: detached.details,
+        initialSelection: detached.graph.headHash
+      )
+    }
+
+    // 4. Empty repository state
+    let emptyGraph = GitGraphData(
+      state: .emptyRepo,
+      repoRoot: project.path,
+      mainBranch: "main",
+      currentBranch: "main"
+    )
+    r.shot("git-graph-empty", CGSize(width: 980, height: 540), settle: 0.2) {
+      GitGraphView(
+        project: project,
+        cwd: project.path,
+        previewGraph: emptyGraph
+      )
+    }
+
+    // 5. ActivityRail showing the Git Branch Graph icon below commit/push/pull
+    let thread = ThreadInfo(
+      projectID: project.id, agent: "claude",
+      title: "Add OAuth PKCE flow", cwd: project.path, branch: "feat/oauth-pkce"
+    )
+    let tmp = FileManager.default.temporaryDirectory
+      .appendingPathComponent("walrus-gitgraph-snap-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let railModel = AppModel(
+      store: Store(
+        stateURL: tmp.appendingPathComponent("state.json"),
+        threadsDir: tmp.appendingPathComponent("threads")
+      )
+    )
+    railModel.projects = [project]
+    railModel.threads = [thread]
+    railModel.selection = thread.id
+    railModel.gitGraphProject = project.id
+    railModel.gitGraphCWD = project.path
+
+    var st = GitStatus()
+    st.branch = "feat/oauth-pkce"
+    st.upstream = "origin/feat/oauth-pkce"
+    st.ahead = 2
+    st.behind = 0
+    st.files = [
+      GitFileChange(path: "Sources/Auth/PKCE.swift", area: .staged, status: "M"),
+      GitFileChange(path: "Sources/Auth/TokenStore.swift", area: .unstaged, status: "M"),
+    ]
+    let git = ChromeGitMonitor()
+    git.preview(cwd: project.path, summary: GitSyncSummary(st), pr: nil)
+
+    Snapshots.Renderer(dir: r.dir, model: railModel).shot(
+      "git-graph-with-rail", CGSize(width: 1240, height: 740), settle: 0.25
+    ) {
+      HStack(spacing: 0) {
+        GitGraphView(
+          project: project,
+          cwd: project.path,
+          previewGraph: graph,
+          previewDetails: details,
+          initialSelection: "a4f91c2000000000000000000000000000000001"
+        )
+        Hairline(vertical: true)
+        ActivityRail(git: git, thread: thread)
+      }
+    }
+  }
+
+  /// Fixture graph with linear `main`, 3 offshoot branches (one merged, two active), tags, remotes & HEAD.
+  static func fixtureGraph() -> (GitGraphData, [String: GitCommitDetail]) {
+    let now = Date()
+    func ago(_ hours: Double) -> Date { now.addingTimeInterval(-hours * 3600) }
+
+    let hAuth2 = "a4f91c2000000000000000000000000000000001"
+    let hAuth1 = "b7c3e10000000000000000000000000000000002"
+    let hMainMerge = "8e7d6c5000000000000000000000000000000003"
+    let hUi2 = "d2e4f68000000000000000000000000000000004"
+    let hUi1 = "9a1b3c5000000000000000000000000000000005"
+    let hFix1 = "5f4e3d2000000000000000000000000000000006"
+    let hMain3 = "4c3b2a1000000000000000000000000000000007"
+    let hMain2 = "2b1a9f8000000000000000000000000000000008"
+    let hMain1 = "1a0f8e7000000000000000000000000000000009"
+
+    let commits: [GitGraphCommit] = [
+      GitGraphCommit(
+        hash: hAuth2, shortHash: "a4f91c2", parents: [hAuth1],
+        subject: "Add PKCE verifier and token refresh retry",
+        body: "Uses S256 code challenge for desktop OAuth flows and retries once on 401 before prompting.",
+        author: "Maya Lin", date: ago(1.2),
+        refs: [
+          GitRef(kind: .local, name: "feat/oauth-pkce", isCurrent: true),
+          GitRef(kind: .remote, name: "origin/feat/oauth-pkce"),
+        ],
+        isHead: true
+      ),
+      GitGraphCommit(
+        hash: hAuth1, shortHash: "b7c3e10", parents: [hMainMerge],
+        subject: "Scaffold OAuth session store and keychain wrapper",
+        author: "Maya Lin", date: ago(3.5),
+        refs: []
+      ),
+      GitGraphCommit(
+        hash: hMainMerge, shortHash: "8e7d6c5", parents: [hMain3, hUi2],
+        subject: "Merge pull request #148 from feat/theme-polish",
+        body: "Brings crisp border contrast and theme-aware diff pills into main.",
+        author: "Alex Rivera", date: ago(6.0),
+        refs: [
+          GitRef(kind: .local, name: "main"),
+          GitRef(kind: .remote, name: "origin/main"),
+          GitRef(kind: .tag, name: "v0.9.4"),
+        ]
+      ),
+      GitGraphCommit(
+        hash: hUi2, shortHash: "d2e4f68", parents: [hUi1],
+        subject: "Tune light-mode contrast for branch badges",
+        author: "Sam Patel", date: ago(9.0),
+        refs: [GitRef(kind: .local, name: "feat/theme-polish")]
+      ),
+      GitGraphCommit(
+        hash: hUi1, shortHash: "9a1b3c5", parents: [hMain2],
+        subject: "Unify header pill spacing across panels",
+        author: "Sam Patel", date: ago(14.0),
+        refs: []
+      ),
+      GitGraphCommit(
+        hash: hFix1, shortHash: "5f4e3d2", parents: [hMain2],
+        subject: "Avoid ACP reconnect race when Mac wakes from sleep",
+        author: "Jordan Kim", date: ago(18.0),
+        refs: [
+          GitRef(kind: .local, name: "fix/acp-wake"),
+          GitRef(kind: .remote, name: "origin/fix/acp-wake"),
+        ]
+      ),
+      GitGraphCommit(
+        hash: hMain3, shortHash: "4c3b2a1", parents: [hMain2],
+        subject: "Cache file index scans per working directory",
+        author: "Alex Rivera", date: ago(26.0),
+        refs: []
+      ),
+      GitGraphCommit(
+        hash: hMain2, shortHash: "2b1a9f8", parents: [hMain1],
+        subject: "Add workspace split persistence in state.json",
+        author: "Maya Lin", date: ago(52.0),
+        refs: [GitRef(kind: .tag, name: "v0.9.3")]
+      ),
+      GitGraphCommit(
+        hash: hMain1, shortHash: "1a0f8e7", parents: [],
+        subject: "Initial Walrus workspace & ACP client architecture",
+        author: "Alex Rivera", date: ago(120.0),
+        refs: []
+      ),
+    ]
+
+    var dirty = GitStatus()
+    dirty.files = [
+      GitFileChange(path: "Sources/Auth/PKCE.swift", area: .staged, status: "M"),
+      GitFileChange(path: "Sources/Auth/TokenStore.swift", area: .unstaged, status: "M"),
+    ]
+
+    let graph = GitGraph.build(
+      commits: commits,
+      mainBranch: "main",
+      currentBranch: "feat/oauth-pkce",
+      headHash: hAuth2,
+      isDetachedHead: false,
+      repoRoot: "/Users/dev/Projects/walrus",
+      status: dirty,
+      commitCap: GitGraph.defaultCommitCap,
+      wasTruncated: false
+    )
+
+    let details: [String: GitCommitDetail] = [
+      hAuth2: GitCommitDetail(
+        hash: hAuth2,
+        files: [
+          GitCommitFileStat(path: "Sources/WalrusCore/Auth/PKCEChallenge.swift", status: "A", added: 84, removed: 0),
+          GitCommitFileStat(path: "Sources/WalrusCore/Auth/OAuthClient.swift", status: "M", added: 39, removed: 11),
+          GitCommitFileStat(path: "Tests/WalrusTests/OAuthTests.swift", status: "A", added: 62, removed: 0),
+        ],
+        containingBranches: ["feat/oauth-pkce"]
+      ),
+      hMainMerge: GitCommitDetail(
+        hash: hMainMerge,
+        files: [
+          GitCommitFileStat(path: "Sources/Walrus/Theme/Theme.swift", status: "M", added: 24, removed: 9),
+          GitCommitFileStat(path: "Sources/Walrus/Views/Chrome/TopBar.swift", status: "M", added: 15, removed: 12),
+          GitCommitFileStat(path: "Sources/Walrus/Views/Diff/DiffPanel.swift", status: "M", added: 8, removed: 4),
+        ],
+        containingBranches: ["main", "feat/oauth-pkce"]
+      ),
+    ]
+
+    return (graph, details)
+  }
+
+  private static func detachedFixture() -> (graph: GitGraphData, details: [String: GitCommitDetail]) {
+    let now = Date()
+    let h3 = "9c8b7a6000000000000000000000000000000010"
+    let h2 = "6f5e4d3000000000000000000000000000000011"
+    let h1 = "3c2b1a0000000000000000000000000000000012"
+
+    let commits = [
+      GitGraphCommit(
+        hash: h3, shortHash: "9c8b7a6", parents: [h2],
+        subject: "Ship streaming transcript reducer",
+        author: "Alex Rivera", date: now.addingTimeInterval(-3600),
+        refs: [GitRef(kind: .local, name: "main")]
+      ),
+      GitGraphCommit(
+        hash: h2, shortHash: "6f5e4d3", parents: [h1],
+        subject: "Add parser benchmarks",
+        author: "Maya Lin", date: now.addingTimeInterval(-7200),
+        refs: [GitRef(kind: .head, name: "HEAD", isCurrent: true)],
+        isHead: true
+      ),
+      GitGraphCommit(
+        hash: h1, shortHash: "3c2b1a0", parents: [],
+        subject: "Initial commit",
+        author: "Alex Rivera", date: now.addingTimeInterval(-86400),
+        refs: []
+      ),
+    ]
+
+    let graph = GitGraph.build(
+      commits: commits,
+      mainBranch: "main",
+      currentBranch: nil,
+      headHash: h2,
+      isDetachedHead: true,
+      repoRoot: "/Users/dev/Projects/walrus"
+    )
+    let details = [
+      h2: GitCommitDetail(
+        hash: h2,
+        files: [GitCommitFileStat(path: "Tests/WalrusTests/BenchmarkTests.swift", status: "A", added: 48, removed: 0)],
+        containingBranches: ["main"]
+      )
+    ]
+    return (graph, details)
+  }
+}

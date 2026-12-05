@@ -13,6 +13,7 @@ struct ActivityRail: View {
   var body: some View {
     let s = git.summary
     let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
+      && model.gitGraphProject == nil
     VStack(spacing: 4) {
       ChromeIconButton(
         symbol: "plusminus", help: changesHelp(s),
@@ -52,6 +53,20 @@ struct ActivityRail: View {
         badgeColor: Theme.blue, busy: git.busy == "pull"
       ) { git.pull() }
       .disabled(!(s?.canPull ?? false) || git.busy != nil)
+
+      divider
+
+      ChromeIconButton(
+        symbol: "arrow.triangle.merge",
+        help: "Git Branch Graph: visualize branches, HEAD & git commands (⇧⌘Y)",
+        active: model.gitGraphProject != nil
+      ) {
+        if model.gitGraphProject != nil {
+          model.closeGitGraph()
+        } else if let p = model.project(for: thread) {
+          model.openGitGraph(p, cwd: thread.cwd)
+        }
+      }
 
       Spacer(minLength: 8)
 

@@ -376,6 +376,15 @@ struct WalrusCommands: Commands {
       }
       .keyboardShortcut("g", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
+      Button("Git Branch Graph") {
+        if model.gitGraphProject != nil {
+          model.closeGitGraph()
+        } else if let p = model.gitGraphTargetProject {
+          model.openGitGraph(p)
+        }
+      }
+      .keyboardShortcut("y", modifiers: [.command, .shift])
+      .disabled(model.projects.isEmpty)
       if model.statusFeatureOn {
         Button(StatusFeature.name) {
           if model.showStatus {

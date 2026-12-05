@@ -128,6 +128,12 @@ struct RootView: View {
     {
       GitHubView(project: project)
         .id(pid)
+    } else if let pid = model.gitGraphProject,
+      let project = model.projects.first(where: { $0.id == pid })
+    {
+      let cwd = model.gitGraphCWD ?? project.path
+      GitGraphView(project: project, cwd: cwd)
+        .id("\(pid.uuidString)-\(cwd)")
     } else if let root = model.workspace.root {
       HSplitView {
         WorkspaceView(root: root)

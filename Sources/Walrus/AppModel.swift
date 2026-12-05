@@ -149,6 +149,7 @@ final class AppModel {
     set {
       if newValue != nil {  // Picking a session returns to the workspace.
         githubProject = nil
+        closeGitGraph()
         openRambleID = nil
         kanbanProject = nil
       }
@@ -227,6 +228,10 @@ final class AppModel {
   var githubProject: UUID?
   /// The board temporarily occupies the detail area while the project workspace stays saved.
   var kanbanProject: UUID?
+  /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
+  var gitGraphProject: UUID?
+  /// Working directory inspected by the open Git Branch Graph (defaults to the active thread's cwd or project path).
+  var gitGraphCWD: String?
   /// Item id (`GitHubItem.id`) the GitHub view should select (switching to its tab) when it
   /// shows `githubProject`. GitHubView consumes it and sets it back to nil.
   var githubFocusItem: String?
@@ -280,16 +285,18 @@ final class AppModel {
     kanbanProject = nil
     inspectorTab = tab
     showDiff = true
+    closeGitGraph()
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if kanbanProject == nil && showDiff && inspectorTab == tab {
+    if kanbanProject == nil && githubProject == nil && gitGraphProject == nil && showDiff && inspectorTab == tab {
       showDiff = false
     } else {
       kanbanProject = nil
       inspectorTab = tab
       showDiff = true
       githubProject = nil
+      closeGitGraph()
     }
   }
 
@@ -626,6 +633,7 @@ final class AppModel {
       spaces.place(id, of: projectID, beside: target, edge: edge)
     else { return false }
     githubProject = nil
+    closeGitGraph()
     focusComposer(id)
     persist()
     return true
@@ -731,6 +739,7 @@ final class AppModel {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     githubProject = nil
     kanbanProject = nil
+    closeGitGraph()
     if let d = openRambleID, rambles.first(where: { $0.id == d })?.projectID != id { openRambleID = nil }
     guard id != spaces.active || workspace.root == nil else { return }
     spaces.activate(id, fallback: mostRecentThread(in: project)?.id)
@@ -800,6 +809,7 @@ final class AppModel {
   func activatePane(_ id: UUID) {
     guard workspace.active != id, workspace.threadIDs.contains(id) else { return }
     githubProject = nil
+    closeGitGraph()
     workspace.focus(id)
     persist()
   }
@@ -929,6 +939,7 @@ final class AppModel {
   func openKanban(_ project: Project) {
     if project.id != activeProjectID { switchProject(project.id) }
     githubProject = nil
+    closeGitGraph()
     openRambleID = nil
     kanbanProject = project.id
   }
@@ -1221,6 +1232,7 @@ final class AppModel {
     githubCache.delete(project.id)
     if githubProject == project.id { closeGitHub() }
     if kanbanProject == project.id { kanbanProject = nil }
+    if gitGraphProject == project.id { closeGitGraph() }
     persist()
   }
 
@@ -1242,6 +1254,7 @@ final class AppModel {
     lastAgent = agent
     if let i = projects.firstIndex(where: { $0.id == project.id }) { projects[i].lastAgent = agent }
     kanbanProject = nil
+    closeGitGraph()
     spaces.open(t.id, in: project.id)
     persist()
     return t
@@ -1595,8 +1608,8 @@ final class AppModel {
     refreshActivity()
     let agent = config.agent(thread.agent)?.name ?? thread.agent
     let watchingNow =
-      NSApp.isActive && kanbanProject == nil && selection == thread.id && isMainWindowVisible
-      && mainWindow?.isKeyWindow == true
+      NSApp.isActive && kanbanProject == nil && gitGraphProject == nil && selection == thread.id
+      && isMainWindowVisible && mainWindow?.isKeyWindow == true
     // The in-app feed records everything except what you're looking at right now.
     if !watchingNow {
       postNotification(
@@ -1607,8 +1620,8 @@ final class AppModel {
     guard !Snapshots.isIsolatedRun, config.notifications else { return }
     // Skip only when the user is looking at this very thread.
     let watching =
-      NSApp.isActive && kanbanProject == nil && selection == thread.id && isMainWindowVisible
-      && mainWindow?.isKeyWindow == true
+      NSApp.isActive && kanbanProject == nil && gitGraphProject == nil && selection == thread.id
+      && isMainWindowVisible && mainWindow?.isKeyWindow == true
     guard !watching else { return }
     NSApp.requestUserAttention(.informationalRequest)
     // UNUserNotificationCenter only works inside a .app bundle (not `swift run`).
@@ -1782,6 +1795,7 @@ final class AppModel {
   func openGitHub(_ project: Project, item: GitHubItem? = nil) {
     openRambleID = nil
     kanbanProject = nil
+    closeGitGraph()
     if project.id != spaces.active { switchProject(project.id) }
     githubFocusItem = item?.id
     githubProject = project.id
@@ -1791,6 +1805,31 @@ final class AppModel {
 
   func closeGitHub() {
     githubProject = nil
+  }
+
+  /// Show a project's educational Git Branch Graph in the detail area.
+  func openGitGraph(_ project: Project, cwd: String? = nil) {
+    openRambleID = nil
+    kanbanProject = nil
+    githubProject = nil
+    if project.id != spaces.active { switchProject(project.id) }
+    let resolvedCWD = cwd
+      ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil)
+      ?? project.path
+    gitGraphCWD = resolvedCWD
+    gitGraphProject = project.id
+    showMainWindow()
+  }
+
+  func closeGitGraph() {
+    gitGraphProject = nil
+    gitGraphCWD = nil
+  }
+
+  /// Project whose Git Branch Graph should open: the open graph's, the active one, or the first.
+  var gitGraphTargetProject: Project? {
+    if let id = gitGraphProject, let p = projects.first(where: { $0.id == id }) { return p }
+    return activeProject ?? projects.first
   }
 
   /// Project whose GitHub view ⇧⌘G should open: the GitHub view's, the active one, or the first.
