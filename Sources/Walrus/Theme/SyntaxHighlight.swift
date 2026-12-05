@@ -72,6 +72,39 @@ enum SyntaxHighlight {
     return out
   }
 
+  /// Highlights a code block that is still streaming (its fence hasn't closed).
+  ///
+  /// The message is re-parsed on every flush, and highlighting the whole open block each
+  /// time made a long code block quadratic. Only the completed lines are highlighted, and
+  /// that result is reused until another line completes; the partial last line is
+  /// appended plain. The closed block is highlighted (and cached) as a whole.
+  static func highlightStreaming(_ lines: [String], language: String) -> AttributedString {
+    guard let partial = lines.last else { return AttributedString() }
+    let complete = lines.dropLast().joined(separator: "\n")
+    let key = "\(Theme.palette.id)|\(normalize(language))|\(complete.hashValue)|\(complete.utf8.count)" as NSString
+    var out: AttributedString
+    if complete.isEmpty {
+      out = AttributedString()
+    } else if let hit = streamingCache.object(forKey: key) {
+      out = hit.value
+    } else {
+      out = highlight(complete, language: language, cacheResult: false)
+      streamingCache.setObject(Box(out), forKey: key)
+    }
+    var tail = AttributedString((complete.isEmpty ? "" : "\n") + partial)
+    tail.foregroundColor = Theme.text
+    out.append(tail)
+    return out
+  }
+
+  /// Completed lines of open code blocks. Each new line supersedes the last entry, so a
+  /// few slots cover the blocks streaming at once without keeping every prefix.
+  nonisolated(unsafe) private static let streamingCache: NSCache<NSString, Box> = {
+    let c = NSCache<NSString, Box>()
+    c.countLimit = 16
+    return c
+  }()
+
   private static func normalize(_ raw: String) -> String {
     let l = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     switch l {

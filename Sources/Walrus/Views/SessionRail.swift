@@ -109,7 +109,7 @@ private struct RailThreadButton: View {
   }
 
   private func details(status: ThreadStatus) -> RailThreadDetails {
-    let agent = model.config.agent(thread.agent)?.name ?? thread.agent
+    let agent = model.agentName(thread.agent)
     var fields = [(label: "Project", value: project.name)]
     if let group { fields.append(("Group", group.name)) }
     let path = thread.isWorktree ? thread.effectiveWorktreePath : thread.cwd

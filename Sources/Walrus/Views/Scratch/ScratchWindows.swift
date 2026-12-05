@@ -909,6 +909,17 @@ final class ScratchDocument {
   private(set) var reloads = 0
   /// Moved elsewhere by Save As, or closed: this instance no longer writes anything.
   @ObservationIgnored private var retired = false
+  @ObservationIgnored private var loadStarted = false
+  /// Drops a disk read that a newer read or an edit has overtaken.
+  @ObservationIgnored private var readGeneration = 0
+  /// Orders write completions: a slow autosave mustn't mark older text as saved.
+  @ObservationIgnored private var writeSequence = 0
+  @ObservationIgnored private var finishedWrite = 0
+  /// Disk reads and writes run off the main thread; one serial queue keeps writes in order,
+  /// so a synchronous save at quit or close lands after any autosave still queued.
+  private static let writes = DispatchQueue(label: "walrus.scratch-writes", qos: .userInitiated)
+  /// Larger files aren't opened in the editor (like the Files panel's inline preview cap).
+  nonisolated static let maxBytes = 4_000_000
   @ObservationIgnored private var saveTask: Task<Void, Never>?
   @ObservationIgnored private var watcher: FileWatcher?
   @ObservationIgnored private var quitToken: NSObjectProtocol?
@@ -943,30 +954,67 @@ final class ScratchDocument {
     return "Untitled Note"
   }
 
+  /// Reads the file off the main thread; the editor appears once `loaded` is set. Snapshot
+  /// runs read inline so the first rendered frame already shows the text.
   func load() {
-    guard !loaded else { return }
-    loaded = true
-    readFromDisk()
+    guard !loadStarted else { return }
+    loadStarted = true
+    if Snapshots.requested != nil {
+      loaded = true
+      acceptRead(Self.read(url))
+    } else {
+      let url = url
+      Task { [weak self] in
+        let result = await Task.detached(priority: .userInitiated) { Self.read(url) }.value
+        guard let self, !self.retired else { return }
+        self.loaded = true
+        self.acceptRead(result)
+      }
+    }
     if !isNote { watch() }
     // Autosave waits a moment after typing; don't lose that moment on quit.
     quitToken = NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
     ) { [weak self] _ in
-      MainActor.assumeIsolated { self?.save() }
+      MainActor.assumeIsolated { self?.save(wait: true) }
     }
   }
 
-  private func readFromDisk() {
-    do {
-      acceptDiskText(try String(contentsOf: url, encoding: .utf8))
-    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-      if !isNote { loadError = "\(url.lastPathComponent) no longer exists" }
-    } catch {
-      loadError = "\(url.lastPathComponent) isn't a UTF-8 text file"
+  enum DiskRead: Sendable, Equatable {
+    case text(String)
+    case missing
+    case tooLarge
+    case unreadable
+  }
+
+  /// Bounded and FIFO-safe, like `FilesPanel.readTextFile`: checks the opened descriptor
+  /// and never reads past the cap even if another process is still appending.
+  nonisolated static func read(_ url: URL) -> DiskRead {
+    let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return errno == ENOENT ? .missing : .unreadable }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return .unreadable }
+    if info.st_size > maxBytes { return .tooLarge }
+    guard let data = try? handle.read(upToCount: maxBytes + 1) ?? Data() else { return .unreadable }
+    if data.count > maxBytes { return .tooLarge }
+    guard let text = String(data: data, encoding: .utf8) else { return .unreadable }
+    return .text(text)
+  }
+
+  private func acceptRead(_ result: DiskRead) {
+    let name = url.lastPathComponent
+    switch result {
+    case .text(let disk): acceptDiskText(disk)
+    case .missing: if !isNote { loadError = "\(name) no longer exists" }
+    case .tooLarge: loadError = "\(name) is too large to edit here (over \(Self.maxBytes / 1_000_000) MB)"
+    case .unreadable: loadError = "\(name) isn't a UTF-8 text file"
     }
   }
 
   private func acceptDiskText(_ disk: String) {
+    readGeneration += 1
     saveTask?.cancel()
     savedText = disk
     if text != disk {
@@ -982,11 +1030,19 @@ final class ScratchDocument {
   }
 
   /// Another program changed the file: take its version unless there are unsaved edits.
+  /// The read runs off the main thread, so the checks are repeated once it returns.
   private func externalChange() {
-    guard !retired, !isDirty,
-      let disk = try? String(contentsOf: url, encoding: .utf8), disk != savedText
-    else { return }
-    acceptDiskText(disk)
+    guard !retired, !isDirty else { return }
+    readGeneration += 1
+    let generation = readGeneration
+    let url = url
+    Task { [weak self] in
+      let result = await Task.detached(priority: .utility) { Self.read(url) }.value
+      guard let self, !self.retired, !self.isDirty, self.readGeneration == generation,
+        case .text(let disk) = result, disk != self.savedText
+      else { return }
+      self.acceptDiskText(disk)
+    }
   }
 
   /// Autosave shortly after typing stops.
@@ -1000,7 +1056,9 @@ final class ScratchDocument {
     }
   }
 
-  func save() {
+  /// Writes the text off the main thread. `wait` blocks until it is on disk (quit, close,
+  /// Save As), behind any autosave still queued.
+  func save(wait: Bool = false) {
     saveTask?.cancel()
     guard isDirty, canSave else { return }
     // Don't litter the notes folder with empty notes.
@@ -1008,14 +1066,42 @@ final class ScratchDocument {
       savedText = text
       return
     }
-    do {
-      try FileManager.default.createDirectory(
-        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try text.write(to: url, atomically: true, encoding: .utf8)
-      savedText = text
+    // An edit supersedes any external-change read still in flight.
+    readGeneration += 1
+    writeSequence += 1
+    let sequence = writeSequence
+    let snapshot = text
+    let url = url
+    let write: @Sendable () -> String? = {
+      do {
+        try FileManager.default.createDirectory(
+          at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try snapshot.write(to: url, atomically: true, encoding: .utf8)
+        return nil
+      } catch {
+        return "Couldn't save: \(error.localizedDescription)"
+      }
+    }
+    if wait {
+      finishWrite(sequence, snapshot, Self.writes.sync(execute: write))
+    } else {
+      Self.writes.async {
+        let failure = write()
+        DispatchQueue.main.async { [weak self] in
+          MainActor.assumeIsolated { self?.finishWrite(sequence, snapshot, failure) }
+        }
+      }
+    }
+  }
+
+  private func finishWrite(_ sequence: Int, _ snapshot: String, _ failure: String?) {
+    guard sequence > finishedWrite else { return }
+    finishedWrite = sequence
+    if let failure {
+      error = failure
+    } else {
+      savedText = snapshot
       error = nil
-    } catch {
-      self.error = "Couldn't save: \(error.localizedDescription)"
     }
   }
 
@@ -1023,6 +1109,8 @@ final class ScratchDocument {
   /// its old copy as last saved. This instance stops writing either way.
   func saveAs(_ dest: URL) -> Bool {
     guard canSave else { return false }
+    // A note moves from `url`: no queued autosave may recreate it afterwards.
+    Self.writes.sync {}
     do {
       try ScratchFile.saveAs(text, to: dest, movingNoteFrom: isNote ? url : nil)
     } catch {
@@ -1035,7 +1123,7 @@ final class ScratchDocument {
 
   /// Closed for good. Notes left empty are deleted.
   func closed() {
-    save()
+    save(wait: true)
     if isNote && canSave && !isDirty && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       try? FileManager.default.removeItem(at: url)
     }
@@ -1114,8 +1202,8 @@ struct ScratchEditorView: View {
       ScratchStore.shared.update(id) { $0.title = doc.title }
     }
     .onDisappear {
-      doc.save()
-      if ScratchStore.shared.entry(id) == nil { doc.closed() }  // closed, not just hidden or moved
+      // Closed, not just hidden or moved: `closed` saves synchronously before tidying up.
+      if ScratchStore.shared.entry(id) == nil { doc.closed() } else { doc.save() }
     }
     .task(id: doc.text) {
       guard previewText != doc.text else { return }
@@ -1198,6 +1286,9 @@ struct ScratchEditorView: View {
         Text(error).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else if !doc.loaded {
+      // The file is read off the main thread; typing before it arrives would be overwritten.
+      Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       // The editor keeps its identity across Source ⟷ Split, so the caret and undo survive.
       HSplitView {
@@ -1226,7 +1317,7 @@ struct ScratchEditorView: View {
   }
 
   private func saveAs() {
-    doc.save()
+    doc.save(wait: true)
     let panel = NSSavePanel()
     let base = doc.title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
     panel.nameFieldStringValue = doc.isNote ? base + ".md" : doc.url.lastPathComponent

@@ -21,7 +21,6 @@ struct RambleView: View {
   }
 
   private var planner: ThreadSession? { itemsOverride == nil ? model.plannerSession(for: ramble) : nil }
-  private var items: [ChatItem] { itemsOverride ?? planner?.items ?? [] }
   private var busy: Bool {
     busyOverride ?? (model.ramblePreparing.contains(ramble.id) || planner?.isBusy == true || planner?.queued.isEmpty == false)
   }
@@ -49,7 +48,7 @@ struct RambleView: View {
             Hairline()
           }
           panes {
-            RambleColumn(ramble: ramble, items: items, busy: busy, planner: planner) {
+            RambleColumn(ramble: ramble, itemsOverride: itemsOverride, busy: busy, planner: planner) {
               selectedPane = .conversation
             }
             .frame(width: compact ? nil : min(460, max(260, proxy.size.width * 0.35)))
@@ -199,7 +198,7 @@ private struct RambleHeader: View {
 private struct RambleColumn: View {
   @Environment(AppModel.self) private var model
   let ramble: Ramble
-  let items: [ChatItem]
+  let itemsOverride: [ChatItem]?
   let busy: Bool
   let planner: ThreadSession?
   let onComposerFocus: () -> Void
@@ -207,11 +206,16 @@ private struct RambleColumn: View {
   @FocusState private var focused: Bool
 
   private var isFirst: Bool { ramble.plannerThreadID == nil && ramble.entries.isEmpty }
+  /// The planner's rows, not its `items`: `rows` changes only when a row is added, and each
+  /// row invalidates only its own view as it streams. Reading `items` here (or in
+  /// `RambleView`) re-rendered the whole ramble, board included, and re-parsed every
+  /// message on each ~24 ms streaming flush.
+  private var rows: [TranscriptRow] { itemsOverride.map(TranscriptRow.rows(for:)) ?? planner?.rows ?? [] }
   private var canSend: Bool { !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
   var body: some View {
     VStack(spacing: 0) {
-      if items.isEmpty && ramble.entries.isEmpty {
+      if rows.isEmpty && ramble.entries.isEmpty {
         intro
       } else {
         timeline
@@ -282,56 +286,24 @@ private struct RambleColumn: View {
         // shape as the sidebar and subagent drawer, where LazyVStack's item-phase updates
         // looped forever and pinned the main thread (603b094, and the drawer after it).
         VStack(alignment: .leading, spacing: 12) {
-          if items.isEmpty {
+          let list = rows
+          if list.isEmpty {
             // Planner reset or not yet started: show what was rambled.
             ForEach(ramble.entries) { e in RambleBubble(text: e.text, date: e.date) }
           } else {
-            ForEach(items) { item in row(item) }
+            let agent = planner?.thread.agent ?? model.config.planner.agent
+            ForEach(list) { row in RambleItemRow(row: row, agent: agent) }
           }
           if busy {
-            HStack(spacing: 6) {
-              ProgressView().controlSize(.small)
-              Text(activity).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
-            }
-            .padding(.horizontal, 4)
+            RambleActivityLine(last: list.last, count: list.count, isFirst: isFirst)
           }
           Color.clear.frame(height: 1).id("end")
         }
         .padding(14)
       }
-      .onChange(of: items.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+      .onChange(of: rows.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
       .onAppear { proxy.scrollTo("end", anchor: .bottom) }
     }
-  }
-
-  @ViewBuilder private func row(_ item: ChatItem) -> some View {
-    switch item.kind {
-    case .user:
-      RambleBubble(text: RamblePlanner.rambleText(inMessage: item.text) ?? item.text, date: item.date)
-    case .assistant:
-      let prose = RamblePlanner.prose(item.text)
-      if !prose.isEmpty {
-        HStack(alignment: .top, spacing: 8) {
-          AgentLogo(agent: planner?.thread.agent ?? model.config.planner.agent, size: 11)
-            .padding(.top, 3)
-          MarkdownView(text: prose, messageID: item.id)
-            .font(Theme.ui(12.5))
-            .textSelection(.enabled)
-        }
-      }
-    case .error:
-      Label(item.text, systemImage: "exclamationmark.triangle")
-        .font(Theme.ui(11.5)).foregroundStyle(Theme.red)
-    default:
-      EmptyView()  // tool calls / thoughts: summarized by the activity line
-    }
-  }
-
-  private var activity: String {
-    if let tool = items.last(where: { $0.kind == .tool })?.tool, items.last?.kind == .tool {
-      return tool.title
-    }
-    return isFirst || items.count <= 2 ? "Untangling your ramble…" : "Revising the plan…"
   }
 
   private var composer: some View {
@@ -358,7 +330,7 @@ private struct RambleColumn: View {
             return .handled
           }
       }
-      .frame(minHeight: isFirst && items.isEmpty ? 180 : 72, maxHeight: isFirst ? 360 : 200)
+      .frame(minHeight: isFirst && rows.isEmpty ? 180 : 72, maxHeight: isFirst ? 360 : 200)
       HStack(spacing: 8) {
         Text("⌘↩")
           .font(Theme.mono(10.5))
@@ -431,5 +403,57 @@ private struct PlannerPermissionNotice: View {
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Theme.amber.opacity(0.08))
+  }
+}
+
+/// One planner row. Its own view so a streaming reply re-renders (and re-runs `prose`
+/// over) only this row.
+private struct RambleItemRow: View {
+  let row: TranscriptRow
+  let agent: String
+
+  var body: some View {
+    let item = row.item
+    switch item.kind {
+    case .user:
+      RambleBubble(text: RamblePlanner.rambleText(inMessage: item.text) ?? item.text, date: item.date)
+    case .assistant:
+      let prose = RamblePlanner.prose(item.text)
+      if !prose.isEmpty {
+        HStack(alignment: .top, spacing: 8) {
+          AgentLogo(agent: agent, size: 11)
+            .padding(.top, 3)
+          MarkdownView(text: prose, messageID: item.id)
+            .font(Theme.ui(12.5))
+            .textSelection(.enabled)
+        }
+      }
+    case .error:
+      Label(item.text, systemImage: "exclamationmark.triangle")
+        .font(Theme.ui(11.5)).foregroundStyle(Theme.red)
+    default:
+      EmptyView()  // tool calls / thoughts: summarized by the activity line
+    }
+  }
+}
+
+/// What the planner is doing. Observes only the newest row, which is the one streaming.
+private struct RambleActivityLine: View {
+  let last: TranscriptRow?
+  let count: Int
+  let isFirst: Bool
+
+  var body: some View {
+    HStack(spacing: 6) {
+      ProgressView().controlSize(.small)
+      Text(activity).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
+    }
+    .padding(.horizontal, 4)
+  }
+
+  private var activity: String {
+    // The newest row is a tool call: show what it's doing.
+    if let item = last?.item, item.kind == .tool, let tool = item.tool { return tool.title }
+    return isFirst || count <= 2 ? "Untangling your ramble…" : "Revising the plan…"
   }
 }

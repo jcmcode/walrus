@@ -261,7 +261,7 @@ private struct KanbanCard: View {
           .padding(.trailing, 20)
         HStack(spacing: 5) {
           AgentLogo(agent: thread.agent, size: 12)
-          Text(model.config.agent(thread.agent)?.name ?? thread.agent)
+          Text(model.agentName(thread.agent))
             .font(Theme.ui(11))
             .foregroundStyle(Theme.textDim)
             .lineLimit(1)

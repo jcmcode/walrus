@@ -700,11 +700,9 @@ private struct IslandStandardRowView: View {
 
   var body: some View {
     let session = island.model.existingSession(row.id)
-    let detail = IslandActivity.liveSummary(
-      items: session?.items ?? [],
-      permission: nil,
-      phase: row.phase
-    )
+    // The session's summary changes only when this line would; `items` changes on every
+    // streaming flush.
+    let detail = (session?.summary ?? TranscriptSummary()).islandDetail(phase: row.phase)
     let queuedCount = session?.queued.count ?? 0
     let isWorking = row.phase == .working
     let isBusy = row.phase == .working || row.phase == .starting
@@ -814,30 +812,35 @@ private struct IslandAgentLogo: View {
 private struct IslandEqualizer: View {
   let tint: Color
   let animate: Bool
+  @State private var raised = false
 
+  /// Each bar is a fixed-size capsule scaled by a `repeatForever` animation, so a long
+  /// turn costs no body or layout passes. A `TimelineView` redrew and re-laid out the
+  /// island 24 times a second for as long as one session was running.
   var body: some View {
-    if animate {
-      TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-        bars(at: context.date.timeIntervalSinceReferenceDate)
-      }
-    } else {
-      bars(at: 0.4)
-    }
-  }
-
-  private func bars(at t: TimeInterval) -> some View {
-    let phases: [Double] = [0.0, 2.1, 4.2]
-    return HStack(spacing: 2) {
+    let rest: [CGFloat] = [0.45, 0.92, 0.62]
+    HStack(spacing: 2) {
       ForEach(0..<3, id: \.self) { i in
-        let wave = animate ? (sin(t * 5.2 + phases[i]) + 1) / 2 : [0.45, 0.92, 0.62][i]
         Capsule()
           .fill(tint)
-          .frame(width: 2.2, height: 4.5 + CGFloat(wave) * 7.5)
+          .frame(width: 2.2, height: 12)
+          .scaleEffect(y: Self.scale(animate ? (raised ? 1 : 0) : rest[i]))
+          .animation(
+            animate
+              ? .easeInOut(duration: [0.62, 0.5, 0.71][i]).repeatForever(autoreverses: true)
+                .delay(Double(i) * 0.17)
+              : nil,
+            value: raised)
       }
     }
     .frame(width: 14, height: 14)
     .accessibilityHidden(true)
+    .onAppear { if animate { raised = true } }
+    .onChange(of: animate) { _, on in raised = on }
   }
+
+  /// Bar height as a share of the 12pt capsule, matching the old 4.5–12pt range.
+  private static func scale(_ wave: CGFloat) -> CGFloat { (4.5 + wave * 7.5) / 12 }
 }
 
 /// Reserve a fraction of the label's intrinsic width as the wings open. Theme fonts and

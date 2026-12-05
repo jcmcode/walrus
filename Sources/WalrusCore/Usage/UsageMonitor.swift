@@ -32,6 +32,19 @@ public final class UsageMonitor {
       if loop != nil { maybeProbe() }
     }
   }
+  /// Set while the app is in the background: each probe runs a CLI in hidden tmux and
+  /// polls its screen for up to 25s, which nobody sees until the app is back. Scheduled
+  /// probes wait and run on return if one came due; `refreshNow` still probes.
+  @ObservationIgnored public var probesPaused = false {
+    didSet {
+      guard probesPaused != oldValue, !probesPaused, loop != nil else { return }
+      Task { [weak self] in
+        guard let self else { return }
+        await self.readFiles()
+        self.maybeProbe()
+      }
+    }
+  }
   /// Probes run at most this often per agent (or the refresh interval if longer).
   nonisolated static let minProbeInterval: TimeInterval = 300
   public var probeInterval: TimeInterval { max(interval, Self.minProbeInterval) }
@@ -89,7 +102,8 @@ public final class UsageMonitor {
     loop = Task { [weak self] in
       while !Task.isCancelled {
         guard let self else { return }
-        await self.readFiles()
+        // Codex rollouts are reread on return; see `probesPaused`.
+        if !self.probesPaused { await self.readFiles() }
         self.maybeProbe()
         let secs = self.interval
         try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
@@ -138,7 +152,7 @@ public final class UsageMonitor {
   /// Start background `/usage` probes for agents that are due. Never runs two probes
   /// for the same agent at once; a failed probe also waits a full interval.
   private func maybeProbe(force: Bool = false) {
-    guard cacheLoaded || force else { return }
+    guard force || (cacheLoaded && !probesPaused) else { return }
     let now = Date()
     for agent in probeAgents where shownAgents?.contains(agent) ?? true {
       if force {

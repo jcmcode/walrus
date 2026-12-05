@@ -97,8 +97,10 @@ extension AppModel {
     guard let i = rambles.firstIndex(where: { $0.id == id }) else { return }
     var d = rambles[i]
     change(&d)
-    d.updated = Date()
+    // Compare before stamping the date: a fresh `updated` always differs, which made every
+    // no-op call rewrite `rambles` (re-rendering the board) and persist.
     guard d != rambles[i] else { return }
+    d.updated = Date()
     rambles[i] = d
     persist()
   }

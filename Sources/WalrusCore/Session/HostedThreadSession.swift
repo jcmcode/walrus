@@ -58,6 +58,28 @@ struct SessionChange: Codable {
   }
 }
 
+/// What a mirror already shows of its transcript, sent with each action. When the host has to
+/// create the session for that action, it loads the same cached file the GUI decoded; if the
+/// result matches, the first delivery leaves the rows out instead of packing, base64-ing and
+/// reconciling every one of them on the main actor. Hosts that predate it ignore the field.
+package struct TranscriptFingerprint: Codable, Equatable {
+  package var count: Int
+  package var lastID: String?
+  /// The last row is the one a stale cache would most likely differ in.
+  package var lastLength: Int?
+
+  package init(_ items: [ChatItem]) {
+    count = items.count
+    lastID = items.last?.id
+    lastLength = items.last.map { $0.text.utf8.count }
+  }
+
+  /// An empty transcript has nothing to skip.
+  package func matches(_ items: [ChatItem]) -> Bool {
+    count > 0 && Self(items) == self
+  }
+}
+
 enum SessionAction: Codable {
   case connect, send(String, [Attachment]), cancel, respond(String, String)
   case mode(String), model(String), setting(String, String), shutdown
@@ -108,6 +130,14 @@ final class HostedThreadSession: ThreadSession {
   private let remote = RemoteState()
   override var queued: [String] { remote.queued }
   override var agentPID: Int32? { remote.pid }
+  /// A connect is on its way: views call `connect()` on every appearance.
+  private var connecting = false
+  /// Edits shown optimistically whose reply hasn't arrived. Deliveries built before the
+  /// host saw them would put the old thread back, so they leave `thread` alone meanwhile.
+  private var pendingEdits = 0
+  /// Prompts answered whose reply hasn't arrived. The prompt goes away at once, and a
+  /// delivery built before the host saw the answer doesn't bring it back.
+  private var answered: Set<String> = []
 
   init(thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem], client: SessionHostClient) {
     self.client = client
@@ -128,35 +158,62 @@ final class HostedThreadSession: ThreadSession {
     perform(spec.enabled && !handedOff && !thread.archived ? .connect : .shutdown)
   }
 
-  private func perform(_ action: SessionAction) {
-    do { try client.perform(action, thread: thread) }
-    catch {
+  /// Controls go out in order behind the client's queue; the host's reply updates this
+  /// mirror when it arrives instead of holding the main actor until it does.
+  private func perform(_ action: SessionAction, prepare: @escaping @MainActor () -> Void = {},
+    failed: @escaping @MainActor () -> Void = {}) {
+    client.perform(action, thread: thread, cache: TranscriptFingerprint(items), prepare: prepare) { [weak self] error in
+      failed()
+      guard let self else { return }
       status = .error
       lastError = error.localizedDescription
       onError?(thread, error.localizedDescription)
     }
   }
 
-  override func connect() { if !handedOff && !isConnected { perform(.connect) } }
+  override func connect() {
+    guard !handedOff, !isConnected, !connecting else { return }
+    connecting = true
+    perform(.connect, prepare: { [weak self] in self?.connecting = false })
+  }
   override func send(_ text: String, attachments: [Attachment]) { perform(.send(text, attachments)) }
   override func cancel() { perform(.cancel) }
-  override func respond(promptID: String, optionID: String) { perform(.respond(promptID, optionID)) }
+  override func respond(promptID: String, optionID: String) {
+    guard answered.insert(promptID).inserted else { return }  // a second click on the same prompt
+    if permission?.id == promptID { permission = nil }
+    perform(.respond(promptID, optionID), prepare: { [weak self] in self?.answered.remove(promptID) })
+  }
   override func setMode(_ id: String) { perform(.mode(id)) }
   override func setModel(_ id: String) { perform(.model(id)) }
   override func setSetting(_ id: String, value: String) { perform(.setting(id, value)) }
   override func shutdown() { perform(.shutdown) }
+  /// Shown at once, as an in-process session does; the host merges it with changes the agent
+  /// made meanwhile and the reply brings back the result.
   override func updateThread(_ change: (inout ThreadInfo) -> Void) {
-    var edited = thread
+    let original = thread
+    var edited = original
     change(&edited)
-    if edited != thread { perform(.editThread(thread, edited)) }
+    guard edited != original else { return }
+    pendingEdits += 1
+    thread = edited
+    onThreadChange?(edited)
+    perform(.editThread(original, edited), prepare: { [weak self] in
+      self?.pendingEdits -= 1
+    }, failed: { [weak self] in
+      // Undo only if nothing newer replaced it.
+      guard let self, pendingEdits == 0, thread == edited else { return }
+      thread = original
+      onThreadChange?(original)
+    })
   }
 
   func apply(_ change: SessionChange) {
     let s = change.state
     applyHostedRows(change)
-    if thread != s.thread { thread = s.thread; onThreadChange?(thread) }
+    if pendingEdits == 0, thread != s.thread { thread = s.thread; onThreadChange?(thread) }
     if status != s.status { status = s.status }
-    if permission != s.permission { permission = s.permission }
+    let prompt = s.permission.flatMap { answered.contains($0.id) ? nil : $0 }
+    if permission != prompt { permission = prompt }
     if lastError != s.error { lastError = s.error }
     if modes != s.modes { modes = s.modes }
     if models != s.models { models = s.models }

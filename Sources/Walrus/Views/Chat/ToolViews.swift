@@ -53,6 +53,13 @@ struct ToolBody: View {
   var cwd: String? = nil
   var showRaw = true
   var onOpenFile: ((String) -> Void)? = nil
+  @State private var inputShown = false
+
+  /// A diff already shows what an edit does. For Claude's Edit and Write the raw input is
+  /// the whole file again as one escaped JSON line, so it starts behind "Show input".
+  private var inputCollapsed: Bool {
+    !inputShown && tool.content.contains { if case .diff = $0 { return true } else { return false } }
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -72,10 +79,25 @@ struct ToolBody: View {
         }
       }
       if showRaw, let raw = tool.rawInput, !raw.isEmpty {
-        Text("INPUT")
-          .font(Theme.mono(9.5, .semibold))
-          .foregroundStyle(Theme.textMuted)
-        OutputText(text: raw, maxHeight: 120)
+        if inputCollapsed {
+          Button {
+            inputShown = true
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: "chevron.right").font(.system(size: 7.5, weight: .semibold))
+              Text("SHOW INPUT")
+            }
+            .font(Theme.mono(9.5, .semibold))
+            .foregroundStyle(Theme.textMuted)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+        } else {
+          Text("INPUT")
+            .font(Theme.mono(9.5, .semibold))
+            .foregroundStyle(Theme.textMuted)
+          OutputText(text: raw, maxHeight: 120)
+        }
       }
     }
   }
@@ -90,19 +112,39 @@ private func normalizePath(_ path: String, cwd: String?) -> String {
   return path
 }
 
+/// Tool output in a small scrolling box.
+///
+/// The text is laid out in full inside the box, so very long output (a failed build's log,
+/// which expands on its own) shows its head and tail with "Show all" (`OutputPreview`).
+/// Copy always copies the whole text.
 struct OutputText: View {
   let text: String
   var maxHeight: CGFloat = 220
   @State private var copied = false
+  @State private var showAll = false
 
   var body: some View {
+    let preview = showAll ? nil : OutputPreview(text)
+    let shown = preview?.text ?? text
+    VStack(alignment: .leading, spacing: 4) {
+      box(shown)
+      if let preview, preview.truncated {
+        Button("Show all (\(preview.totalLines) lines)") { showAll = true }
+          .buttonStyle(.plain)
+          .font(Theme.ui(11, .medium))
+          .foregroundStyle(Theme.blue)
+      }
+    }
+  }
+
+  private func box(_ shown: String) -> some View {
     let maxLines = max(1, Int(ceil((maxHeight - 22) / 16)))
-    let lineCount = text.utf8.split(separator: 10, maxSplits: maxLines - 1, omittingEmptySubsequences: false).count
+    let lineCount = shown.utf8.split(separator: 10, maxSplits: maxLines - 1, omittingEmptySubsequences: false).count
     let estimatedHeight = min(maxHeight, CGFloat(lineCount) * 16 + 22)
-    ZStack(alignment: .topTrailing) {
+    return ZStack(alignment: .topTrailing) {
       GeometryReader { geo in
         ScrollView([.vertical, .horizontal]) {
-          Text(text)
+          Text(shown)
             .font(Theme.mono(11.5))
             .foregroundStyle(Theme.textDim)
             .textSelection(.enabled)

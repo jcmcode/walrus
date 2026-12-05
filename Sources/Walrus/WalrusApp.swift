@@ -82,6 +82,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     MainActor.assumeIsolated {
       let model = AppModel.shared
       model.syncUsageAgents()  // before the first probe, so switched-off agents never run
+      // Scheduled usage probes and GitHub polls wait while Walrus is in the background.
+      let activity = AppActivity.shared
+      model.usageMonitor.probesPaused = !activity.isForeground
+      activity.onChange { foreground in
+        model.usageMonitor.probesPaused = !foreground
+        if foreground { model.resumeGitHubPolling() }
+      }
       model.usageMonitor.start(interval: model.config.usageRefresh)
       model.startGitHubPolling()
       _ = AppUpdater.shared  // starts Sparkle's scheduled update checks

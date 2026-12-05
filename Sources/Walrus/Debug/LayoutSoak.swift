@@ -217,7 +217,13 @@ enum LayoutSoakSnapshots {
       model.threads(in: projects[0]).count == groups[0].count else {
       print("navigation-soak: restored sidebar is incomplete"); exit(1)
     }
-    let items = transcript(copies: 2)
+    // Narrow the transcript to find which rows cost the most to mount on a switch:
+    // WALRUS_NAV_COPIES (default 2), WALRUS_NAV_KIND (e.g. "tool"), WALRUS_NAV_ID (a
+    // DemoData id such as "d7", the edit card).
+    let navEnv = ProcessInfo.processInfo.environment
+    let items = transcript(copies: Int(navEnv["WALRUS_NAV_COPIES"] ?? "") ?? 2)
+      .filter { item in navEnv["WALRUS_NAV_KIND"].map { $0 == "\(item.kind)" } ?? true }
+      .filter { item in navEnv["WALRUS_NAV_ID"].map { item.id.hasPrefix($0 + "-") } ?? true }
     let targets = groups.prefix(4).flatMap { $0.prefix(2) }
     for t in targets { _ = model.session(for: t, cachedItems: items) }
     model.selection = targets[0].id
@@ -235,13 +241,18 @@ enum LayoutSoakSnapshots {
     defer { window.close() }
     spin(0.5)
     var samples: [Double] = []
+    // Main-thread CPU from the selection until the pane has settled, which also counts
+    // the passes after the first layout (scroll anchoring, async markdown, file links).
+    var settled: [Double] = []
     for _ in 0..<3 {
       for t in targets where model.selection != t.id {
+        let cpuStart = threadCPUTime()
         let start = CACurrentMediaTime()
         model.selection = t.id
         host.layoutSubtreeIfNeeded()
         samples.append((CACurrentMediaTime() - start) * 1000)
-        spin(0.12)
+        spin(0.4)
+        settled.append((threadCPUTime() - cpuStart) * 1000)
         guard model.selectedThread?.id == t.id, model.activeProjectID == t.projectID else {
           print("navigation-soak: selected the wrong session"); exit(1)
         }
@@ -251,8 +262,11 @@ enum LayoutSoakSnapshots {
     guard window.occlusionState.contains(.visible) else { print("navigation-soak: window occluded"); exit(1) }
     let cpu = mainThreadCPU(during: 3)
     samples.sort()
+    settled.sort()
     print(String(format: "navigation-soak: %d threads, select + layout median %.1f ms, p95 %.1f ms, idle main-thread CPU %.1f%%",
       model.threads.count, samples[samples.count / 2], samples[Int(ceil(Double(samples.count) * 0.95)) - 1], cpu * 100))
+    print(String(format: "navigation-soak: main-thread work until settled median %.1f ms, p95 %.1f ms",
+      settled[settled.count / 2], settled[Int(ceil(Double(settled.count) * 0.95)) - 1]))
     if cpu > idleBudget { exit(1) }
 
     // Exercise the normal pane task too: an unopened session has to replace its
@@ -311,16 +325,18 @@ enum LayoutSoakSnapshots {
     RunLoop.main.run(until: Date().addingTimeInterval(seconds))
   }
 
+  /// CPU seconds the calling (main) thread has used so far.
+  private static func threadCPUTime() -> Double {
+    var ts = timespec()
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)
+    return Double(ts.tv_sec) + Double(ts.tv_nsec) / 1e9
+  }
+
   /// Share of `seconds` the main thread spent on-CPU while the run loop ran.
   private static func mainThreadCPU(during seconds: TimeInterval) -> Double {
-    func now() -> Double {
-      var ts = timespec()
-      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)
-      return Double(ts.tv_sec) + Double(ts.tv_nsec) / 1e9
-    }
-    let start = now()
+    let start = threadCPUTime()
     spin(seconds)
-    return (now() - start) / seconds
+    return (threadCPUTime() - start) / seconds
   }
 }
 

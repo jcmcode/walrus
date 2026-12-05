@@ -39,9 +39,19 @@ final class AppModel {
   @ObservationIgnored private var nextHostUpdateCheck = Date.distantPast
   @ObservationIgnored private var didHandOff = false
 
+  /// Agent display names by id. Rows read these (`agentName`) rather than `config`, so a
+  /// Settings edit that renames nothing doesn't re-render every sidebar row and card.
+  private(set) var agentNames: [String: String] = [:]
+  func agentName(_ id: String) -> String { agentNames[id] ?? id }
+  private static func agentNames(_ config: WalrusConfig) -> [String: String] {
+    Dictionary(config.agents.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+  }
+
   var config: WalrusConfig {
     didSet {
       if oldValue.agents != config.agents {
+        let names = Self.agentNames(config)
+        if names != agentNames { agentNames = names }
         agentsChanged(from: oldValue.agents)
         statusOffersGeneration = UUID()
         statusOffersTask?.cancel()
@@ -100,14 +110,18 @@ final class AppModel {
       for id in threadsByID.keys where indexed[id] == nil {
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = nil }
       }
+      // The id map already holds the previous records, so finding what changed compares one
+      // record per id instead of hashing every full ThreadInfo in a set on each mutation.
+      var changed: Set<UUID> = []
       for (id, thread) in indexed where threadsByID[id] != thread {
+        changed.insert(id)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = thread }
       }
       updateSidebarThreads()
-      if let sessionHost {
-        let before = Set(oldValue)
-        let changed = threads.filter { $0.isStatusAgent != true && !before.contains($0) && sessions[$0.id] == nil }
-        try? sessionHost.index(changed)
+      if let sessionHost, !changed.isEmpty {
+        sessionHost.index(threads.filter {
+          changed.contains($0.id) && $0.isStatusAgent != true && sessions[$0.id] == nil
+        })
       }
     }
   }
@@ -255,6 +269,8 @@ final class AppModel {
   @ObservationIgnored var statusCorruptCaches: [UUID: [UUID: StatusDigest.CacheVersion]] = [:]
   @ObservationIgnored var lastStatusTick = Date.distantPast
   @ObservationIgnored var statusSwept = false
+  /// Projects whose transcript mtimes the scheduler is reading off the main thread.
+  @ObservationIgnored var statusActivityChecks: Set<UUID> = []
   /// Where Status sessions run (Walrus's own folder; a private one in the E2E harness).
   @ObservationIgnored var statusWorkDir: URL
   /// Agents' advertised models/efforts for the Status pickers, fetched off the main actor
@@ -433,6 +449,7 @@ final class AppModel {
     let config = WalrusConfig.load()
     let state = store.load()
     self.config = config
+    agentNames = Self.agentNames(config)
     self.lastAgent = state.lastAgent
     projects = state.projects
     threads = state.threads
@@ -845,7 +862,7 @@ final class AppModel {
       browsers.retire(thread: member.id)
       sessions[member.id]?.shutdown()
       // A checkout may still be preparing before its child session exists.
-      if let sessionHost { try? sessionHost.cancelSubagentSpawns(member.id) }
+      if let sessionHost { sessionHost.cancelSubagentSpawns(member.id) }
       else { subagentCoordinator.noteSessionCancelled(member.id) }
     }
     if let s = sessions[root.id] {
@@ -1324,7 +1341,7 @@ final class AppModel {
     let exclusive = ordinary.filter { !cleanup.sharedIDs.contains($0.id) }
     for thread in exclusive.reversed() {
       loadingSessions.removeValue(forKey: thread.id)?.cancel()
-      if let sessionHost { try? sessionHost.forget(thread.id) }
+      if let sessionHost { sessionHost.forget(thread.id) }
       else { sessions[thread.id]?.shutdown() }
       self[session: thread.id] = nil
       activity[thread.id] = nil
@@ -1753,10 +1770,21 @@ final class AppModel {
     guard githubPollingEnabled else { return }
     let interval = max(config.githubPollInterval, 30)
     githubTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.refreshAllGitHub() }
+      // In the background nobody sees the feed, and every poll churns `githubLoading`;
+      // `resumeGitHubPolling` catches up when the app comes back.
+      MainActor.assumeIsolated { if AppActivity.shared.isForeground { self?.refreshAllGitHub() } }
     }
     githubTimer?.tolerance = interval / 10
     refreshAllGitHub()
+  }
+
+  /// On return to the foreground, refresh the projects whose feed is older than one interval.
+  func resumeGitHubPolling() {
+    guard githubTimer != nil, githubPollingEnabled else { return }
+    let interval = max(config.githubPollInterval, 30)
+    for p in projects where (githubFeeds[p.id]?.fetchedAt).map({ Date().timeIntervalSince($0) >= interval }) ?? true {
+      refreshGitHub(p)
+    }
   }
 
   func refreshAllGitHub() {
@@ -1900,12 +1928,15 @@ extension AppModel: SubagentHost {
   func syncSubagentBridge() {
     guard !Snapshots.isIsolatedRun else { return }
     if let sessionHost {
-      do {
-        try sessionHost.configure(config, projects: projects)
-        subagentBridgeRunning = !sessionHost.bridgePath.isEmpty
-      } catch {
-        subagentBridgeRunning = false
-        postNotification(AppNotification(kind: .error, title: "Could not configure sessions", body: error.localizedDescription))
+      // Queued behind earlier controls rather than waited for: the host may be busy streaming.
+      sessionHost.configureAsync(config, projects: projects) { [weak self, weak sessionHost] error in
+        guard let self, let sessionHost, self.sessionHost === sessionHost else { return }
+        if let error {
+          subagentBridgeRunning = false
+          postNotification(AppNotification(kind: .error, title: "Could not configure sessions", body: error.localizedDescription))
+        } else {
+          subagentBridgeRunning = !sessionHost.bridgePath.isEmpty
+        }
       }
       return
     }

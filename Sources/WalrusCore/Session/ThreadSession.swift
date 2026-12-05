@@ -68,10 +68,14 @@ public class ThreadSession {
         reducer.items = newValue  // keeps merge / subagent-fold state
         rows = TranscriptRow.reconcile(rows, with: newValue)
         rebuildSubagentRows()
+        publishSummary()
       }
       onRowEdits?(nil)
     }
   }
+  /// Counts and previews for cards and headers. Unlike `items`, it changes only when one of
+  /// them does, not on every streaming flush.
+  public private(set) var summary = TranscriptSummary()
   public var status: ThreadStatus = .idle
   public var permission: PermissionPrompt?
   public var lastError: String?
@@ -206,6 +210,7 @@ public class ThreadSession {
     self.currentModel = thread.model
     self.currentMode = thread.mode
     rebuildSubagentRows()
+    publishSummary()
   }
 
   /// Both the bundled host and direct sessions must enforce the same planner and subagent policy.
@@ -224,16 +229,32 @@ public class ThreadSession {
   /// must not invalidate the strip or cause it to search the entire transcript again.
   private var subagentRows: [(index: Int, row: TranscriptRow)] = []
   private var lastUserIndex = -1
+  @ObservationIgnored private var lastToolIndex = -1
+  /// `summary` in progress: counts move as rows are indexed, and `publishSummary` assigns
+  /// it only when it differs, so unchanged previews don't invalidate readers.
+  @ObservationIgnored private var summaryDraft = TranscriptSummary()
 
   private func rebuildSubagentRows() {
     subagentRows = rows.enumerated().compactMap { i, row in
       row.item.tool?.subagent == nil ? nil : (i, row)
     }
     lastUserIndex = reducer.items.lastIndex { $0.kind == .user } ?? -1
+    lastToolIndex = reducer.items.lastIndex { $0.kind == .tool } ?? -1
+    summaryDraft.recount(reducer.items)
   }
 
-  private func indexSubagentRow(_ row: TranscriptRow, at i: Int, wasSubagent: Bool = false) {
+  /// `previousKind` is the row's kind before an in-place edit (nil for an appended row).
+  private func indexSubagentRow(
+    _ row: TranscriptRow, at i: Int, wasSubagent: Bool = false, previousKind: ChatItem.Kind? = nil
+  ) {
     if row.item.kind == .user, i > lastUserIndex { lastUserIndex = i }
+    if let previousKind { summaryDraft.count(previousKind, by: -1) }
+    summaryDraft.count(row.item.kind, by: 1)
+    if row.item.kind == .tool {
+      if i > lastToolIndex { lastToolIndex = i }
+    } else if i == lastToolIndex {
+      lastToolIndex = rows[..<i].lastIndex { $0.item.kind == .tool } ?? -1
+    }
     let isSubagent = row.item.tool?.subagent != nil
     guard isSubagent != wasSubagent else { return }
     if isSubagent {
@@ -248,8 +269,9 @@ public class ThreadSession {
   private func updateRow(_ item: ChatItem, at i: Int) {
     let row = rows[i]
     let wasSubagent = row.item.tool?.subagent != nil
+    let previousKind = row.item.kind
     row.item = item
-    indexSubagentRow(row, at: i, wasSubagent: wasSubagent)
+    indexSubagentRow(row, at: i, wasSubagent: wasSubagent, previousKind: previousKind)
   }
 
   /// Every subagent launched in this thread (nested ones included), in launch order.
@@ -1241,6 +1263,7 @@ public class ThreadSession {
         rebuildSubagentRows()
         onRowEdits?(nil)
       }
+      publishSummary()
     }
     scheduleSave()
   }
@@ -1425,6 +1448,7 @@ public class ThreadSession {
       rows.append(row)
       reducer.append(item)
       reducer.breakMerge()
+      publishSummary()
     }
     onRowEdits?(IndexSet(integer: rows.count - 1))
   }
@@ -1450,7 +1474,18 @@ public class ThreadSession {
           reducer.append(item)
         }
       }
+      publishSummary()
     }
+  }
+
+  /// Tests drive the mirror path with `source`'s rows, as the host would send them.
+  package func applyHostedRows(from source: ThreadSession, changedRows: IndexSet?) {
+    applyHostedRows(SessionChange(source, changedRows: changedRows))
+  }
+
+  private func publishSummary() {
+    summaryDraft.refreshTail(reducer.items, lastUserIndex: lastUserIndex, lastToolIndex: lastToolIndex)
+    if summaryDraft != summary { summary = summaryDraft }
   }
 
   private func setStatus(_ s: ThreadStatus) {

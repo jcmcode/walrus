@@ -57,6 +57,34 @@ func transcriptLayoutTests(_ t: T) throws {
   t.expect(!detector.record(height: 4000, resized: false, at: 0.5))
 }
 
+func outputPreviewTests(_ t: T) throws {
+  // Short output is shown as is.
+  let short = OutputPreview("a\nb\nc")
+  t.eq(short.text, "a\nb\nc")
+  t.eq(short.totalLines, 3)
+  t.expect(!short.truncated)
+
+  // Long output keeps the first and last lines and counts what it left out.
+  let log = (1...1000).map { "line \($0)" }.joined(separator: "\n")
+  let p = OutputPreview(log, maxLines: 300)
+  t.expect(p.truncated)
+  t.eq(p.totalLines, 1000)
+  let lines = p.text.components(separatedBy: "\n")
+  t.eq(lines.first, "line 1")
+  t.eq(lines[149], "line 150")
+  t.eq(lines[150], "… 700 more lines …")
+  t.eq(lines[151], "line 851")
+  t.eq(lines.last, "line 1000")
+
+  // One enormous line (a whole file as escaped JSON) is cut by size, never mid-character.
+  let wide = String(repeating: "é", count: 40_000)
+  let w = OutputPreview(wide, maxBytes: 1000)
+  t.expect(w.truncated)
+  t.expect(w.text.utf8.count < 1200, "bounded: \(w.text.utf8.count)")
+  t.expect(!w.text.contains("\u{FFFD}"), "no split scalars")
+  t.expect(w.text.hasPrefix("éé") && w.text.hasSuffix("éé"))
+}
+
 func busyStreakTests(_ t: T) throws {
   var s = BusyStreak(needed: 3)
   // Busy spells shorter than the streak, broken by a quiet sample, never trigger.

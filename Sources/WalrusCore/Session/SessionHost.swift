@@ -122,8 +122,24 @@ final class SessionHost: SubagentHost {
 
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
     if let s = sessions[thread.id] { return s }
+    return makeSession(thread, cached: store.loadTranscript(thread.id))
+  }
+
+  /// The session for a GUI action. A missing one is built from its cached transcript, read
+  /// and decoded off the main actor so a long history doesn't stall every other session's
+  /// streaming. `fresh` says it was built here, from that file.
+  private func sessionForAction(_ info: ThreadInfo) async -> (session: ThreadSession, fresh: Bool) {
+    if let s = sessions[info.id] { return (s, false) }
+    let store = store, id = info.id
+    let cached = await Task.detached(priority: .userInitiated) { store.loadTranscript(id) }.value
+    // Another request (a subagent spawn, an older GUI's overlapping control) may have built it meanwhile.
+    if let s = sessions[info.id] { return (s, false) }
+    return (makeSession(threads[info.id] ?? info, cached: cached), true)
+  }
+
+  private func makeSession(_ thread: ThreadInfo, cached: [ChatItem]) -> ThreadSession {
     let spec = resolvedSpec(thread.agent)
-    let s = ThreadSession(thread: thread, spec: spec, cachedItems: store.loadTranscript(thread.id))
+    let s = ThreadSession(thread: thread, spec: spec, cachedItems: cached)
     sessions[thread.id] = s
     threads[thread.id] = thread
     configure(s)
@@ -268,7 +284,12 @@ final class SessionHost: SubagentHost {
     case "host/action":
       let info = try p["thread"].required(ThreadInfo.self)
       let action = try p["action"].required(SessionAction.self)
-      let s = sessionForSubagent(threads[info.id] ?? info)
+      let (s, fresh) = await sessionForAction(info)
+      // The GUI already shows these rows (it decoded the same file): send none of them in
+      // the first delivery, only later edits. Without a match, a missing entry sends them all.
+      if fresh, let cache = try? p["cache"].required(TranscriptFingerprint.self), cache.matches(s.items) {
+        rowEdits[info.id] = []
+      }
       switch action {
       case .connect, .send:
         guard s.spec.enabled else {
@@ -294,7 +315,16 @@ final class SessionHost: SubagentHost {
       return .null
     case "host/delete":
       let id = try p["id"].required(UUID.self)
-      sessions.removeValue(forKey: id)?.terminateNow()
+      if let s = sessions.removeValue(forKey: id) {
+        // Nothing of a deleted thread is saved or reported again. Stop without waiting for the
+        // process to exit (SIGTERM now, SIGKILL later), so the GUI's queue isn't held up.
+        s.onItemsChange = nil
+        s.onRowEdits = nil
+        s.onNeedsInput = nil
+        s.onTurnEnd = nil
+        s.onError = nil
+        s.shutdown()
+      }
       coordinator.noteThreadDeleted(id)
       threads[id] = nil
       rowEdits[id] = nil

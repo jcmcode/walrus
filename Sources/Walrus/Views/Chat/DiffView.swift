@@ -207,13 +207,18 @@ struct DiffView: View {
         ? maxHeight : max(CGFloat(rowCount) * 19 + 8, 28)
       GeometryReader { geo in
         ScrollView([.horizontal, .vertical]) {
-          LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(lines) { l in
-              row(l, minWidth: geo.size.width)
+          if rowCount <= Self.blockLimit {
+            block(lines, minWidth: geo.size.width)
+              .frame(minWidth: geo.size.width, minHeight: contentHeight, alignment: .topLeading)
+          } else {
+            LazyVStack(alignment: .leading, spacing: 0) {
+              ForEach(lines) { l in
+                row(l, minWidth: geo.size.width)
+              }
             }
+            .frame(minWidth: geo.size.width, minHeight: contentHeight, alignment: .topLeading)
+            .textSelection(.enabled)
           }
-          .frame(minWidth: geo.size.width, minHeight: contentHeight, alignment: .topLeading)
-          .textSelection(.enabled)
         }
       }
       .frame(height: contentHeight)
@@ -231,6 +236,68 @@ struct DiffView: View {
     }
   }
 
+  /// Diffs up to this many lines render as one block (see `block`); longer ones keep a
+  /// lazy stack of per-line rows so a huge Write doesn't lay out every line at once.
+  static let blockLimit = 200
+
+  /// Extra space between lines, matching the per-line rows' 1.5pt top and bottom padding.
+  private static let lineGap: CGFloat = 3
+
+  /// The whole diff as two multi-line `Text`s (gutter and code) over a canvas of line
+  /// backgrounds. Edit cards are the costliest rows to mount when switching threads: as
+  /// one selectable `Text` per line, a 20-line edit built about 200 views and ~20
+  /// separate text selections. The code is now one selection, so several lines can be
+  /// copied at once, and still without the line numbers.
+  private func block(_ lines: [EditDiffLine], minWidth: CGFloat) -> some View {
+    let digits = max(3, String(lines.compactMap { max($0.oldNo ?? 0, $0.newNo ?? 0) }.max() ?? 0).count)
+    var gutter = AttributedString()
+    var code = AttributedString()
+    for (i, l) in lines.enumerated() {
+      let end = i == lines.count - 1 ? "" : "\n"
+      func number(_ n: Int?) -> String {
+        let s = n.map(String.init) ?? ""
+        return String(repeating: " ", count: max(0, digits - s.count)) + s + " "
+      }
+      var numbers = AttributedString(l.kind == .gap ? String(repeating: " ", count: 2 * (digits + 1)) : number(l.oldNo) + number(l.newNo))
+      numbers.foregroundColor = Theme.textFaint
+      var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
+      sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
+      gutter += numbers + sign
+      var text = AttributedString((l.kind == .gap ? "⋯" : l.text) + end)
+      text.foregroundColor = l.kind == .gap ? Theme.textFaint : l.kind == .del ? Theme.textDim : Theme.text
+      code += text
+    }
+    let kinds = lines.map(\.kind)
+    return HStack(alignment: .top, spacing: 0) {
+      Text(gutter)
+      Text(code)
+        .textSelection(.enabled)
+        .fixedSize()
+        .padding(.trailing, 12)
+      Spacer(minLength: 0)
+    }
+    .font(Theme.mono(11.5))
+    .lineSpacing(Self.lineGap)
+    .padding(.vertical, Self.lineGap / 2)
+    .frame(minWidth: minWidth, alignment: .leading)
+    .background {
+      // Sized from the laid-out text, so stripes stay on their lines with any font.
+      Canvas { ctx, size in
+        guard !kinds.isEmpty else { return }
+        let h = size.height / CGFloat(kinds.count)
+        for (i, k) in kinds.enumerated() {
+          let fill: Color? = switch k {
+          case .add: Theme.diffAddBg
+          case .del: Theme.diffDelBg
+          case .gap: Theme.sidebar
+          case .context: nil
+          }
+          if let fill { ctx.fill(Path(CGRect(x: 0, y: CGFloat(i) * h, width: size.width, height: h)), with: .color(fill)) }
+        }
+      }
+    }
+  }
+
   @ViewBuilder
   private func row(_ l: EditDiffLine, minWidth: CGFloat) -> some View {
     if l.kind == .gap {
@@ -240,17 +307,7 @@ struct DiffView: View {
         .background(Theme.sidebar)
     } else {
       HStack(spacing: 0) {
-        Text(l.oldNo.map(String.init) ?? "")
-          .frame(width: 34, alignment: .trailing)
-          .padding(.trailing, 4)
-          .foregroundStyle(Theme.textFaint)
-        Text(l.newNo.map(String.init) ?? "")
-          .frame(width: 34, alignment: .trailing)
-          .padding(.trailing, 4)
-          .foregroundStyle(Theme.textFaint)
-        Text(l.kind == .add ? "+" : l.kind == .del ? "−" : " ")
-          .frame(width: 16)
-          .foregroundStyle(l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear)
+        gutter(l)
         Text(l.text.isEmpty ? " " : l.text)
           .foregroundStyle(l.kind == .del ? Theme.textDim : Theme.text)
           .fixedSize()
@@ -262,6 +319,21 @@ struct DiffView: View {
       .frame(minWidth: minWidth, maxWidth: .infinity, alignment: .leading)
       .background(bg(l.kind))
     }
+  }
+
+  /// Both line numbers and the +/− sign as one monospaced `Text`. Edit cards are the
+  /// costliest rows to mount when switching threads, and three separately framed
+  /// columns per line tripled the views each card built.
+  private func gutter(_ l: EditDiffLine) -> Text {
+    func number(_ n: Int?) -> String {
+      let s = n.map(String.init) ?? ""
+      return String(repeating: " ", count: max(0, 5 - s.count)) + s + " "
+    }
+    var numbers = AttributedString(number(l.oldNo) + number(l.newNo))
+    numbers.foregroundColor = Theme.textFaint
+    var sign = AttributedString(l.kind == .add ? " + " : l.kind == .del ? " − " : "   ")
+    sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
+    return Text(numbers + sign)
   }
 
   private func bg(_ k: EditDiffLine.Kind) -> Color {

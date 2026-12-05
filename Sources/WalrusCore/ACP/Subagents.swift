@@ -253,6 +253,10 @@ extension TranscriptReducer {
     for i in items.indices.reversed() {
       guard items[i].kind == .tool, var t = items[i].tool else { continue }
       if t.id == id {
+        // Drop the array's reference too, so a body that edits `subagent.children` (every
+        // native child event) mutates them in place instead of copying the whole list
+        // whenever the reducer is their only owner (a load replay, for example).
+        items[i].tool = nil
         body(&t)
         items[i].tool = t
         return i

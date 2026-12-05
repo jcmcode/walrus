@@ -101,12 +101,11 @@ struct ComposerView: View {
         if Theme.finish != .racing { controlsRow }
       }
       .padding(.horizontal, 14).padding(.vertical, 11)
-      .finishedSurface(.composer, emphasized: focused) {
+      .finishedSurface(.composer, emphasized: focused, shadow: (Theme.floatShadow(0.24), 10, 3)) {
         let shape = RoundedRectangle(cornerRadius: Theme.corner(12))
         Color.clear.themedSurface(.panel, in: shape)
           .overlay(shape.stroke(focused ? Theme.accent : Theme.borderStrong, lineWidth: focused ? 1.5 : 1))
       }
-      .shadow(color: Theme.floatShadow(0.24), radius: 10, y: 3)
       .animation(.spring(response: 0.28, dampingFraction: 0.85), value: attachments.map(\.id))
     }
     .padding(.horizontal, 26).padding(.bottom, 14).padding(.top, 6)

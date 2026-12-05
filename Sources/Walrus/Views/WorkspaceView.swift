@@ -19,15 +19,25 @@ struct WorkspaceView: View {
   @Environment(AppModel.self) private var model
   let root: WorkspaceNode
   @State private var drop = DragPreview<DropZone>()
+  /// A divider drag in progress. It stays local until the drag ends: writing the model on
+  /// every frame re-rendered RootView and everything else that reads the workspace.
+  @State private var liveResize: LiveResize?
+
+  struct LiveResize: Equatable {
+    var divider: UUID
+    var fraction: Double
+  }
 
   var body: some View {
     GeometryReader { proxy in
       let zoomed = model.workspace.zoomed.flatMap { root.threadIDs.contains($0) ? $0 : nil }
-      let layout = WorkspaceGeometry(root: root, viewport: proxy.size) { id in
+      let shown = liveResize.map { root.resizing($0.divider, fraction: $0.fraction) } ?? root
+      let layout = WorkspaceGeometry(root: shown, viewport: proxy.size) { id in
         model.terminalThreads.contains(id)
           ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
       }
       let multiple = layout.panes.count > 1
+      let paneIDs = Set(layout.panes.map(\.id))
       let content = zoomed == nil ? layout.size : proxy.size
       let axes: Axis.Set = [
         content.width > proxy.size.width + 0.5 ? .horizontal : [],
@@ -42,7 +52,8 @@ struct WorkspaceView: View {
               let hidden = zoomed != nil && zoomed != pane.id
               let frame = zoomed == pane.id ? CGRect(origin: .zero, size: proxy.size) : pane.frame
               SessionPane(
-                id: pane.id, size: frame.size, multiple: multiple, zoomed: zoomed == pane.id, drop: drop
+                id: pane.id, size: frame.size, multiple: multiple, zoomed: zoomed == pane.id,
+                anyZoomed: zoomed != nil, paneIDs: paneIDs, drop: drop
               )
               .frame(width: frame.width, height: frame.height)
               .offset(x: frame.minX, y: frame.minY)
@@ -57,7 +68,9 @@ struct WorkspaceView: View {
               ForEach(layout.dividers) { divider in
                 let hit = WorkspaceDivider.hitInset
                 let vertical = divider.axis == .horizontal
-                WorkspaceDivider(divider: divider)
+                WorkspaceDivider(divider: divider) { fraction in
+                  liveResize = fraction.map { LiveResize(divider: divider.id, fraction: $0) }
+                }
                   .frame(
                     width: divider.frame.width + (vertical ? hit * 2 : 0),
                     height: divider.frame.height + (vertical ? 0 : hit * 2))
@@ -117,6 +130,10 @@ private struct SessionPane: View {
   let size: CGSize
   let multiple: Bool
   let zoomed: Bool
+  /// Layout facts passed down rather than read from `model.workspace`, which would make
+  /// every pane re-render on each selection change.
+  let anyZoomed: Bool
+  let paneIDs: Set<UUID>
   let drop: DragPreview<DropZone>
 
   private var showsHeader: Bool { multiple || zoomed }
@@ -125,26 +142,26 @@ private struct SessionPane: View {
     VStack(spacing: 0) {
       if let session = model.existingSession(id) {
         if showsHeader {
-          PaneHeader(session: session, active: model.selection == id, zoomed: zoomed)
+          PaneHeader(session: session, active: model[selected: id], zoomed: zoomed, paneIDs: paneIDs)
         }
         ThreadView(session: session, paneHeight: size.height - (showsHeader ? PaneHeader.height : 0))
       } else if model.threadInfo(for: id) != nil {
         ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if ScratchStore.shared.entry(id) != nil {
         // A terminal or note tab: it draws its own header (title, pop out, close).
-        ScratchPaneView(id: id, context: .pane(active: model.selection == id, multiple: multiple, zoomed: zoomed))
+        ScratchPaneView(id: id, context: .pane(active: model[selected: id], multiple: multiple, zoomed: zoomed))
       } else if let page = model.browsers.page(pane: id) {
         // An agent's browser: its own header (title, owner, zoom, close) and toolbar.
-        BrowserPaneView(page: page, context: .pane(active: model.selection == id, multiple: multiple, zoomed: zoomed))
+        BrowserPaneView(page: page, context: .pane(active: model[selected: id], multiple: multiple, zoomed: zoomed))
       } else {
-        MissingPane(id: id)
+        MissingPane(id: id, multiple: multiple)
       }
     }
     .themedSurface(.content)
     .clipped()
     .background {
       // Only a visible split needs clicks to activate a different pane.
-      if multiple && model.workspace.zoomed == nil {
+      if multiple && !anyZoomed {
         PaneMouseFocus {
           if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
         }
@@ -185,6 +202,7 @@ private struct PaneHeader: View {
   let session: ThreadSession
   let active: Bool
   let zoomed: Bool
+  let paneIDs: Set<UUID>
   @State private var hovered = false
 
   var body: some View {
@@ -216,7 +234,7 @@ private struct PaneHeader: View {
         .sessionDragSource(thread)
         .help(zoomed ? "Double-click to restore the split" : "Drag to a pane edge to split, or to its center to swap. Double-click to zoom.")
 
-        if let page = model.browsers.page(thread: thread.id), zoomed || !model.workspace.threadIDs.contains(page.id) {
+        if let page = model.browsers.page(thread: thread.id), zoomed || !paneIDs.contains(page.id) {
           ShowBrowserButton(page: page)
         }
         headerButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
@@ -224,7 +242,7 @@ private struct PaneHeader: View {
                      help: zoomed ? "Restore split (⇧⌘↩ or ⎋)" : "Zoom pane (⇧⌘↩)") {
           model.toggleZoom(thread.id)
         }
-        if model.workspace.threadIDs.count > 1 && !zoomed {
+        if paneIDs.count > 1 && !zoomed {
           headerButton("xmark", label: "Close pane", help: "Close pane and keep the thread") {
             model.closePane(thread.id)
           }
@@ -260,11 +278,12 @@ private struct PaneHeader: View {
 private struct MissingPane: View {
   @Environment(AppModel.self) private var model
   let id: UUID
+  let multiple: Bool
 
   var body: some View {
     VStack(spacing: 8) {
       Text("This thread is no longer available").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
-      if model.workspace.threadIDs.count > 1 {
+      if multiple {
         Button("Close Pane") { model.closePane(id) }.font(Theme.ui(11.5))
       }
     }
@@ -347,7 +366,10 @@ private struct WorkspaceDivider: View {
   static let hitInset: CGFloat = 3
   @Environment(AppModel.self) private var model
   let divider: WorkspaceGeometry.Divider
+  /// Live drag fraction for the parent to show, nil once the drag is committed.
+  let preview: (Double?) -> Void
   @State private var start: WorkspaceGeometry.Divider?
+  @State private var dragged: Double?
   @State private var hovered = false
 
   private var cursor: NSCursor { divider.axis == .horizontal ? .resizeLeftRight : .resizeUpDown }
@@ -382,14 +404,23 @@ private struct WorkspaceDivider: View {
         if start == nil { start = initial }
         cursor.set()
         let fraction = initial.fraction(after: value.translation)
-        if abs(fraction - currentFraction) > 0.0005 { model.resizeSplit(divider.id, fraction: fraction) }
+        if abs(fraction - currentFraction) > 0.0005 {
+          dragged = fraction
+          preview(fraction)
+        }
       }
       .onEnded { _ in
         start = nil
         if !hovered { NSCursor.arrow.set() }
+        if let dragged { model.resizeSplit(divider.id, fraction: dragged) }
+        dragged = nil
+        preview(nil)
         model.persist()
       })
-    .onDisappear { if hovered || start != nil { NSCursor.arrow.set() } }
+    .onDisappear {
+      if hovered || start != nil { NSCursor.arrow.set() }
+      if dragged != nil { preview(nil) }
+    }
     .accessibilityLabel("Resize split")
     .accessibilityAdjustableAction { direction in
       let step: CGFloat = direction == .increment ? 24 : -24

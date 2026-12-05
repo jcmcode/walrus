@@ -62,12 +62,12 @@ func sessionHostTests(_ t: T) throws {
       t.expect(rig.wait { command != nil }, "TUI preparation returned")
       return command
     }
-    try first.index([tui])
+    first.index([tui])
     let prepared = prepareTUI()
     if SubagentCoordinator.resolveHelperExecutable() != nil {
       t.expect(prepared?.contains("mcp_servers.walrus") == true, "an indexed TUI receives its bridge")
     }
-    try first.forget(tui.id)
+    first.forget(tui.id)
     t.expect(prepareTUI() == "codex", "late TUI preparation leaves a deleted thread unregistered")
     let original = first.sessionForDelivery!(thread)!
     // A foreground edit can overlap the delivery of an installer notice. The host
@@ -77,8 +77,11 @@ func sessionHostTests(_ t: T) throws {
     try SessionHostClient.requestUpdate(for: getpid())
     first.startDrain()
     original.updateThread { $0.title = "Edited during delivery" }
-    t.eq(original.thread.title, "Edited during delivery")
-    t.eq(overlappingNotices, 1)
+    t.eq(original.thread.title, "Edited during delivery")  // shown before the host answers
+    t.expect(rig.wait { overlappingNotices == 1 })
+    first.settle()
+    t.eq(original.thread.title, "Edited during delivery")  // the reply keeps the edit
+    t.eq(overlappingNotices, 1)  // the edit acknowledged the notice, not received it again
     original.connect()
     t.expect(rig.wait { original.status == .error }, "the host rejects an old Node for an installed adapter")
     t.expect(original.lastError?.contains("v20.0.0") == true)
@@ -131,6 +134,7 @@ func sessionHostTests(_ t: T) throws {
     t.eq(completions.count, 1)
     t.eq(try second.retireIfIdle(mirrorsIdle: true), false)
     restored.respond(optionID: "deny")
+    t.expect(rig.wait { restored.permission != nil }, "the second prompt replaces the answered one")
     restored.respond(optionID: "allow")
     t.expect(rig.wait { completions.filter { $0 == thread.id }.count == 2 })
     t.eq(restored.items.filter { $0.kind == .assistant }.map(\.text), ["a=deny,7=allow", "prompts=2"])
@@ -156,6 +160,27 @@ func sessionHostTests(_ t: T) throws {
     t.expect(dormant.agentPID == nil && !dormant.isConnected)
     dormant.updateThread { $0.title = "Edited after replacement" }
     t.eq(dormant.thread.title, "Edited after replacement")
+    // A first connect doesn't resend a transcript the mirror already shows. The mirror's
+    // first row differs from the file on purpose, to tell which side's rows it ends up with.
+    @MainActor func connectCached(_ shown: [ChatItem], saved: [ChatItem]) -> [String] {
+      let info = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
+      store.saveTranscript(info.id, saved)
+      store.flush()
+      let mirror = fresh.session(info, spec: parentSpec, cached: shown)
+      mirrors[info.id] = mirror
+      mirror.connect()
+      mirror.connect()  // views connect on every appearance; only one goes out
+      t.expect(rig.wait { mirror.isConnected && mirror.status == .idle })
+      mirror.shutdown()
+      fresh.settle()
+      return mirror.items.map(\.text)
+    }
+    let onDisk = [ChatItem(id: "u1", kind: .user, text: "from disk"), ChatItem(id: "a1", kind: .assistant, text: "reply")]
+    var shown = onDisk
+    shown[0].text = "from the mirror"
+    t.eq(connectCached(shown, saved: onDisk), ["from the mirror", "reply"])
+    t.eq(connectCached(shown + [ChatItem(id: "a2", kind: .assistant, text: "more")], saved: onDisk),
+      ["from disk", "reply"])
     let freshPID = restored.agentPID
     restored.send("perm2")
     t.expect(rig.wait { restored.permission != nil })
@@ -198,6 +223,7 @@ func sessionHostTests(_ t: T) throws {
     guard let reclaimed = mirrors[thread.id] else { return t.fail("legacy mirror missing") }
     t.eq(reclaimed.agentPID, busy.agentPID)
     reclaimed.respond(optionID: "deny")
+    t.expect(rig.wait { reclaimed.permission != nil }, "the second prompt replaces the answered one")
     reclaimed.respond(optionID: "allow")
     t.expect(rig.wait { reclaimed.status == .idle })
     t.eq(try legacy.retireIfIdle(mirrorsIdle: true), true)
@@ -233,6 +259,7 @@ func sessionHostTests(_ t: T) throws {
     t.eq(resumed.agentPID, workingPID)
     t.eq(resumed.status, .needsInput)
     resumed.respond(optionID: "deny")
+    t.expect(rig.wait { resumed.permission != nil }, "the second prompt replaces the answered one")
     resumed.respond(optionID: "allow")
     t.expect(rig.wait { resumed.status == .idle }, "the reattached turn finishes")
     try relaunched.quit()
@@ -247,6 +274,7 @@ func sessionHostTests(_ t: T) throws {
     t.expect(rig.wait { abandoned.permission != nil })
     let abandonedPID = abandoned.agentPID
     abandoned.updateThread { $0.title = "Renamed by the host" }  // a change only the host holds
+    doomed.settle()  // a crash loses controls that haven't left yet
     crash(doomed, owner)
     RunLoop.main.run(until: Date().addingTimeInterval(0.3))
     t.expect(FakeAgentRig.alive(abandonedPID), "still running inside the grace period")

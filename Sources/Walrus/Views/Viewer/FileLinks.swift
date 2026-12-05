@@ -3,11 +3,29 @@ import SwiftUI
 import WalrusCore
 
 /// Where file references in a piece of markdown resolve from, and what clicking one does.
-struct FileLinkContext {
+///
+/// Equatable by `baseDir` and `owner`, not by the closure: a transcript rebuilds the
+/// context on every pass, and a value that never compares equal invalidated every
+/// markdown row's resolver each time. Two contexts with the same owner must open files
+/// the same way.
+struct FileLinkContext: Equatable {
   /// Relative paths resolve against this directory (thread cwd, or the document's folder).
   var baseDir: String
+  /// Identifies what `open` does (a thread id, or the document path).
+  var owner: String
   /// Called with an absolute path of an existing file.
   var open: (String) -> Void
+
+  /// Without an `owner`, every context is distinct, as any closure would be.
+  init(baseDir: String, owner: String = UUID().uuidString, open: @escaping (String) -> Void) {
+    self.baseDir = baseDir
+    self.owner = owner
+    self.open = open
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.baseDir == rhs.baseDir && lhs.owner == rhs.owner
+  }
 }
 
 private struct FileLinkContextKey: EnvironmentKey {
@@ -123,11 +141,29 @@ extension View {
 private struct FileLinkResolverModifier: ViewModifier {
   let text: String
   @Environment(\.fileLinks) private var ctx
-  @State private var map: [String: String] = [:]
+  /// Nil until this view resolves anything itself; until then a remount shows the last
+  /// result for the same text, so its links are there on the first layout pass.
+  @State private var map: [String: String]?
+  @State private var history = History()
+
+  /// Not state: only the resolve task reads it, and changing it shouldn't redraw.
+  private final class History {
+    var resolved = false
+    /// The last result, kept for a streaming message whose new text isn't cached yet.
+    var last: [String: String]?
+  }
+
+  /// Streaming restarts the task on every token; wait this long for the text to settle
+  /// before rescanning it.
+  private static let debounce: Duration = .milliseconds(250)
+
+  private var shown: [String: String] {
+    map ?? ctx.flatMap { FileLinkCache.cachedResult(in: text, base: $0.baseDir) } ?? history.last ?? [:]
+  }
 
   func body(content: Content) -> some View {
     content
-      .environment(\.fileLinkMap, map)
+      .environment(\.fileLinkMap, shown)
       .environment(
         \.openURL,
         OpenURLAction { url in
@@ -141,8 +177,16 @@ private struct FileLinkResolverModifier: ViewModifier {
       )
       .task(id: Key(text: text, base: ctx?.baseDir)) {
         guard let base = ctx?.baseDir else { return }
+        // A first resolve runs at once; a changed text (a streaming message) waits a beat
+        // so a fast stream doesn't rescan the whole message per token.
+        if history.resolved {
+          do { try await Task.sleep(for: Self.debounce) } catch { return }
+        }
+        history.resolved = true
         let found = await FileLinkCache.resolve(in: text, base: base)
-        if !Task.isCancelled, found != map { map = found }
+        guard !Task.isCancelled else { return }
+        if found != shown { map = found }
+        history.last = found
       }
   }
 
@@ -165,7 +209,42 @@ enum FileLinkCache {
   }
   nonisolated(unsafe) private static let cache = NSCache<NSString, Entry>()
 
+  /// The last map resolved for a whole text, so a remounted message can show its links on
+  /// the first layout pass. The resolve that follows the mount still checks it.
+  private final class Result {
+    let text: String
+    let map: [String: String]
+    init(_ text: String, _ map: [String: String]) {
+      self.text = text
+      self.map = map
+    }
+  }
+  nonisolated(unsafe) private static let results: NSCache<NSString, Result> = {
+    let c = NSCache<NSString, Result>()
+    c.countLimit = 1000
+    c.totalCostLimit = 8 * 1024 * 1024
+    return c
+  }()
+
+  private static func resultKey(_ text: String, _ base: String) -> NSString {
+    "\(base)\u{0}\(text.hashValue)\u{0}\(text.utf8.count)" as NSString
+  }
+
+  /// The last resolved map for `text`, if any. Cheap enough for a view body.
+  static func cachedResult(in text: String, base: String) -> [String: String]? {
+    guard let hit = results.object(forKey: resultKey(text, base)), hit.text == text else { return nil }
+    return hit.map
+  }
+
   @concurrent static func resolve(in text: String, base: String) async -> [String: String] {
+    let out = await scan(text, base: base)
+    if !Task.isCancelled {
+      results.setObject(Result(text, out), forKey: resultKey(text, base), cost: text.utf8.count)
+    }
+    return out
+  }
+
+  @concurrent private static func scan(_ text: String, base: String) async -> [String: String] {
     guard !Task.isCancelled, text.contains("`") || text.contains("](") else { return [:] }
     var out: [String: String] = [:]
     for raw in FileReference.candidates(inMarkdown: text) {

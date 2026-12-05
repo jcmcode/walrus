@@ -838,7 +838,7 @@ struct ThreadRow: View {
         }
         HStack(spacing: 4) {
           if !Theme.finish.agentTile { AgentLogo(agent: thread.agent, size: 9) }
-          Text(model.config.agent(thread.agent)?.name ?? thread.agent)
+          Text(model.agentName(thread.agent))
             .font(Theme.ui(10.5))
             .foregroundStyle(emphasized ? Theme.textDim : Theme.textMuted)
           if let ref = thread.linkedItem {
@@ -909,6 +909,22 @@ struct StatusDot: View {
   @State private var pulse = false
 
   private var isAnimated: Bool { status == .working || status == .needsInput }
+  private var foreground: Bool { AppActivity.shared.isForeground }
+
+  /// Every pulse frame re-renders the sidebar, and a row can wait on the user for hours.
+  /// Needs-input dots pulse a few times and then hold the halo; working dots pulse until
+  /// the turn ends. In the background (and in snapshots) the halo holds still.
+  private var pulseAnimation: Animation? {
+    guard foreground else { return nil }
+    let base = Animation.easeInOut(duration: 1.1)
+    // Odd, so the last swing ends on the held state (`pulse == true`).
+    return status == .needsInput ? base.repeatCount(7, autoreverses: true) : base.repeatForever(autoreverses: true)
+  }
+
+  private struct PulseKey: Equatable {
+    var status: ThreadStatus
+    var foreground: Bool
+  }
 
   var body: some View {
     ZStack {
@@ -921,7 +937,7 @@ struct StatusDot: View {
         Circle()
           .fill(Self.color(for: status))
           .frame(width: 14, height: 14)
-          .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+          .animation(pulseAnimation) {
             $0.opacity(pulse ? 0.08 / 0.35 : 1).scaleEffect(pulse ? 1 : 9.0 / 14.0)
           }
           .opacity(0.35)
@@ -935,11 +951,12 @@ struct StatusDot: View {
     .onAppear {
       if isAnimated { pulse = true }
     }
-    .onChange(of: isAnimated) { _, animated in
+    .onChange(of: PulseKey(status: status, foreground: foreground)) { _, key in
+      // A running repeat only stops when the value changes without animation.
       var reset = Transaction()
       reset.disablesAnimations = true
       withTransaction(reset) { pulse = false }
-      if animated {
+      if key.status == .working || key.status == .needsInput {
         DispatchQueue.main.async { pulse = true }
       }
     }

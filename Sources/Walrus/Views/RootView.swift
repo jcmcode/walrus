@@ -52,10 +52,7 @@ struct RootView: View {
         }
         detail
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-        if let thread = model.selectedThread {
-          if !glass { Hairline(vertical: true) }
-          ActivityRail(git: git, thread: thread)
-        }
+        SelectedActivityRail(git: git, glass: glass)
       }
       .coordinateSpace(name: SessionRailHoverOverlay.workspace)
       Hairline().padding(.leading, cardLead)
@@ -79,7 +76,7 @@ struct RootView: View {
       WindowChrome(fullScreen: $fullScreen, glass: glass && !reduceTransparency,
                    background: Theme.bg)
     }
-    .task(id: model.selectedThread?.cwd) { await git.watch(model.selectedThread?.cwd) }
+    .background { ChromeGitWatch(git: git) }
     .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
       if requested { sidebarVisible = true }
     }
@@ -134,7 +131,21 @@ struct RootView: View {
       let cwd = model.gitGraphCWD ?? project.path
       GitGraphView(project: project, cwd: cwd)
         .id("\(pid.uuidString)-\(cwd)")
-    } else if let root = model.workspace.root {
+    } else {
+      WorkspaceDetail()
+    }
+  }
+}
+
+// The children below are the only parts of the window that read the selection or the
+// workspace layout, so switching threads doesn't re-evaluate RootView's whole body.
+
+/// The workspace with its inspector, or the empty state.
+private struct WorkspaceDetail: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    if let root = model.workspace.root {
       HSplitView {
         WorkspaceView(root: root)
         if model.showDiff, let thread = model.selectedThread {
@@ -146,6 +157,34 @@ struct RootView: View {
     } else {
       EmptyStateView()
     }
+  }
+}
+
+/// The selected thread's activity rail, with its divider.
+private struct SelectedActivityRail: View {
+  @Environment(AppModel.self) private var model
+  let git: ChromeGitMonitor
+  let glass: Bool
+
+  var body: some View {
+    if let thread = model.selectedThread {
+      if !glass { Hairline(vertical: true) }
+      ActivityRail(git: git, thread: thread)
+    }
+  }
+}
+
+/// Keeps the chrome's git poll on the selected thread's directory.
+private struct ChromeGitWatch: View {
+  @Environment(AppModel.self) private var model
+  let git: ChromeGitMonitor
+
+  var body: some View {
+    let cwd = model.selectedThread?.cwd
+    Color.clear
+      .frame(width: 0, height: 0)
+      .accessibilityHidden(true)
+      .task(id: cwd) { await git.watch(cwd) }
   }
 }
 

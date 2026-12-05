@@ -79,6 +79,8 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     case listenFailed(String)
     case connectFailed(String)
     case closed
+    /// A request got no answer in time. The caller decides whether the connection is lost.
+    case timedOut(String)
 
     public var description: String {
       switch self {
@@ -88,6 +90,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       case .listenFailed(let m): return "Bridge listen failed: \(m)"
       case .connectFailed(let m): return "Bridge connect failed: \(m)"
       case .closed: return "Bridge connection closed"
+      case .timedOut(let m): return "No reply to \(m) in time"
       }
     }
   }
@@ -495,10 +498,20 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     if let client { dropConnection(client) }
   }
 
+  /// Drop the current connection without closing the client: every pending request (a
+  /// long poll included) fails with `.closed`, and the next request dials again. Used when
+  /// a peer stops answering, so callers waiting on it learn the link is gone.
+  public func dropCurrentConnection() {
+    if let client = lock.withLock({ connection }) { dropConnection(client) }
+  }
+
   /// Synchronous JSON-RPC request; safe to invoke concurrently from multiple threads.
   /// Automatically reconnects if the socket dropped before writing (e.g. after Walrus restarted).
+  /// `timeout` bounds the wait for the reply (nil waits as long as the connection lasts).
+  /// A request that times out is forgotten, so a late reply is dropped; the connection stays.
   public func requestSync(
-    _ method: String, params: [String: JSON] = [:], retryOnDrop: Bool = false
+    _ method: String, params: [String: JSON] = [:], retryOnDrop: Bool = false,
+    timeout: TimeInterval? = nil
   ) throws -> JSON {
     for attempt in 0..<2 {
       let client = try ensureConnected()
@@ -528,7 +541,16 @@ public final class SubagentBridgeClient: @unchecked Sendable {
         throw SubagentBridgeServer.BridgeError.closed
       }
 
-      sem.wait()
+      if let timeout {
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+          // Unless the reply raced in, nobody will signal now: forget the request.
+          let forgotten = lock.withLock { pending.removeValue(forKey: id) != nil }
+          if forgotten { throw SubagentBridgeServer.BridgeError.timedOut(method) }
+          sem.wait()
+        }
+      } else {
+        sem.wait()
+      }
       switch outcome {
       case .success(let val):
         return val

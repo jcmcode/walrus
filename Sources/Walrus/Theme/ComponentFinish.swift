@@ -77,14 +77,24 @@ struct FinishedSurface: View {
 }
 
 extension View {
+  /// `shadow` falls from the surface alone. On the whole view it would be rendered from
+  /// every glyph and the text view's layer, offscreen, on each keystroke.
   func finishedSurface<Classic: View>(_ role: FinishedSurface.Role, emphasized: Bool = false,
+                                      shadow: (color: Color, radius: CGFloat, y: CGFloat)? = nil,
                                       @ViewBuilder classic: () -> Classic) -> some View {
-    background {
+    let surface = Group {
       if Theme.finish == .classic {
         classic()
       } else {
         FinishedSurface(finish: Theme.finish, role: role, palette: Theme.palette, accent: Theme.accent,
                         emphasized: emphasized)
+      }
+    }
+    return background {
+      if let shadow {
+        surface.shadow(color: shadow.color, radius: shadow.radius, y: shadow.y)
+      } else {
+        surface
       }
     }
   }

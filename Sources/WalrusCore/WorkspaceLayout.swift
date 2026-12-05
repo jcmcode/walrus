@@ -34,6 +34,13 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
     }
   }
 
+  /// The tree with one split's fraction changed (clamped like `WorkspaceLayout.resize`), for
+  /// showing a divider drag live before it is committed to the layout.
+  public func resizing(_ divider: UUID, fraction: Double) -> WorkspaceNode {
+    guard fraction.isFinite else { return self }
+    return resized(divider, to: min(1, max(0, fraction)))
+  }
+
   fileprivate func resized(_ divider: UUID, to value: Double) -> WorkspaceNode {
     guard case .split(let id, let axis, let fraction, let first, let second) = self else { return self }
     if id == divider {

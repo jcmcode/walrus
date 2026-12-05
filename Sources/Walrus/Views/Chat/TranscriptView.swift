@@ -45,6 +45,7 @@ struct TranscriptView: View {
   var body: some View {
     let rows = rows
     let cwd = session.thread.cwd
+    let threadID = session.thread.id
     // Older history is lazy, the newest rows eager: see TranscriptLayout for why.
     let split = TranscriptLayout.historySplit(rowCount: rows.count, paneHeight: paneHeight)
     let lastID = rows.last?.id
@@ -79,7 +80,9 @@ struct TranscriptView: View {
         }
         .font(.system(size: model.config.chatFontSize))
         .environment(\.chatFontSize, model.config.chatFontSize)
-        .environment(\.fileLinks, FileLinkContext(baseDir: cwd) { model.openFile($0, in: session.thread.id) })
+        .environment(\.fileLinks, FileLinkContext(baseDir: cwd, owner: threadID.uuidString) { [model] in
+          model.openFile($0, in: threadID)
+        })
         .padding(.horizontal, 26)
         .padding(.top, 20)
         .frame(maxWidth: 780)
@@ -112,6 +115,7 @@ struct TranscriptView: View {
           }
         }
       }
+      .modifier(BottomInitialAnchor(likelyOverflows: paneHeight / 16 < Double(rows.count)))
       .overlay {
         // Laid out against the visible height (not inside the scroll content) so it
         // can shrink to fit a short split pane instead of running under the composer.
@@ -157,8 +161,9 @@ struct TranscriptView: View {
   private func messageRow(_ row: TranscriptRow, lastID: String?, cwd: String) -> some View {
     TranscriptMessageRow(
       row: row, agentID: session.spec.id, cwd: cwd,
-      live: busy && row.id == lastID,
-      onOpenFile: { path in model.openFile(path, in: session.thread.id) })
+      live: busy && row.id == lastID, threadID: session.thread.id
+    )
+    .equatable()
   }
 
   private static func showsError(_ session: ThreadSession) -> Bool {
@@ -173,21 +178,66 @@ struct TranscriptView: View {
   }
 }
 
-private struct TranscriptMessageRow: View {
+/// Opens the transcript at its newest rows.
+///
+/// Without an anchor the scroll view first lays out at the top: it mounts the oldest
+/// (lazy) history, parses any markdown there that isn't cached, and only then does the
+/// follow logic jump to "bottom" on the next pass. Starting at the bottom skips that
+/// first pass and the jump. macOS 15 can limit the anchor to the initial offset. On 14
+/// the anchor also aligns content shorter than the pane, which would push a short
+/// transcript to the bottom, so it only applies when the rows likely fill the pane
+/// (the same rows-per-height estimate `TranscriptLayout` uses).
+private struct BottomInitialAnchor: ViewModifier {
+  let likelyOverflows: Bool
+
+  func body(content: Content) -> some View {
+    if #available(macOS 15, *) {
+      content.defaultScrollAnchor(.bottom, for: .initialOffset)
+    } else {
+      content.defaultScrollAnchor(likelyOverflows ? .bottom : nil)
+    }
+  }
+}
+
+/// One transcript row. Equatable so a transcript pass (a new row, the busy flag, a scroll)
+/// skips the body of every row that didn't change. It used to take an `onOpenFile`
+/// closure, which never compares equal, so every eager row re-ran its body on every
+/// pass; the action now comes from the model with the thread id.
+private struct TranscriptMessageRow: View, Equatable {
+  @Environment(AppModel.self) private var model
   let row: TranscriptRow
+  /// `row` is a reference whose item is updated in place, so the item is copied here to
+  /// tell an edited row from an unchanged one.
+  let item: ChatItem
   let agentID: String
   let cwd: String
   let live: Bool
-  let onOpenFile: (String) -> Void
+  let threadID: UUID
+
+  init(row: TranscriptRow, agentID: String, cwd: String, live: Bool, threadID: UUID) {
+    self.row = row
+    item = row.item
+    self.agentID = agentID
+    self.cwd = cwd
+    self.live = live
+    self.threadID = threadID
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.row === rhs.row && lhs.item == rhs.item && lhs.live == rhs.live && lhs.cwd == rhs.cwd
+      && lhs.agentID == rhs.agentID && lhs.threadID == rhs.threadID
+  }
 
   var body: some View {
-    ChatItemView(item: row.item, agentID: agentID, cwd: cwd, live: live, onOpenFile: onOpenFile)
-      .padding(.top, gap)
+    ChatItemView(item: item, agentID: agentID, cwd: cwd, live: live) { [model, threadID] path in
+      model.openFile(path, in: threadID)
+    }
+    .padding(.top, gap)
   }
 
   private var gap: CGFloat {
     guard let previous = row.previousKind else { return 0 }
-    let kind = row.item.kind
+    let kind = item.kind
     if kind == .tool && previous == .tool { return 3 }
     if kind == .tool && previous == .thought { return 6 }
     if kind == .thought { return 12 }

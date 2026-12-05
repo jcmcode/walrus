@@ -47,11 +47,15 @@ struct DiffPanel: View {
     .background(Theme.sidebar)
     .task(id: cwd) {
       guard !model.isStaticPreview else { return }
-      // Poll while visible; the task is cancelled when the view goes away.
+      // Poll while visible; the task is cancelled when the view goes away. Polling
+      // pauses while Walrus is in the background (refreshing on return) and eases off
+      // while the tree stays the same.
       do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+      GitStatusShare.panelAppeared(cwd)
+      defer { GitStatusShare.panelDisappeared(cwd) }
       await model.refresh(force: true)
       while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        await AppActivity.shared.pause(DiffModel.pollInterval(unchanged: model.unchangedPolls))
         if Task.isCancelled { break }
         await model.refresh()
       }
@@ -128,8 +132,15 @@ final class DiffModel {
   private let prPoller = BranchPullRequestPoller(interval: 60)
   private var diffTask: Task<Void, Never>?
   private var refreshGeneration = 0
+  /// Consecutive polls that found nothing new; stretches the poll interval.
+  @ObservationIgnored private(set) var unchangedPolls = 0
 
   init(cwd: String) { self.cwd = cwd }
+
+  /// 3s while files are changing, easing to 8s after about a minute of no change.
+  nonisolated static func pollInterval(unchanged: Int) -> Duration {
+    .seconds(min(3 + max(0, unchanged - 20), 8))
+  }
 
   var selected: GitFileChange? {
     guard let selection else { return nil }
@@ -200,13 +211,17 @@ final class DiffModel {
     }.value
     guard refreshGeneration == gen, !Task.isCancelled else { return }
     guard case .status(let snapshot) = change else {
+      unchangedPolls += 1
+      GitStatusShare.panelPolled(cwd, summary: nil)
       updatePR()  // A PR can change while the working tree stays the same.
       if case .untrackedFileChanged = change, diff?.untracked == shown {
         await loadDiff()?.value
       }
       return
     }
+    unchangedPolls = 0
     if snapshot == nil, notRepo { return }
+    if let snapshot { GitStatusShare.panelPolled(cwd, summary: GitSyncSummary(snapshot.status)) }
     let previousBranch = status.branch
     notRepo = snapshot == nil
     token = snapshot?.token

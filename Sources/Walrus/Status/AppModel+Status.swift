@@ -368,19 +368,45 @@ extension AppModel {
     }
     expireStatusRuns(now: now)
     guard statusFeatureOn, !statusUpdatePending else { return }
-    for project in projects where statusRuns[project.id] == nil && isStatusOn(for: project) {
+    for project in projects
+    where statusRuns[project.id] == nil && !statusActivityChecks.contains(project.id) && isStatusOn(for: project) {
       let settings = statusSettings(for: project)
       // The interval first: it is free, while activity stats every open thread's transcript.
       guard StatusSchedule.intervalElapsed(settings, lastRun: project.status?.lastRun, now: now) else { continue }
-      do {
+      checkStatusActivity(project.id, onlyWhenActive: settings.onlyWhenActive)
+    }
+  }
+
+  /// Stats the project's open transcripts off the main thread (once its interval is up, an
+  /// "only when active" schedule re-checks on every tick), then starts the run if still due.
+  private func checkStatusActivity(_ projectID: UUID, onlyWhenActive: Bool) {
+    statusActivityChecks.insert(projectID)
+    let open = StatusDigest.openThreads(threads, in: projectID)
+    let ignoring = onlyWhenActive ? statusCorruptCaches[projectID] ?? [:] : [:]
+    let store = store
+    Task {
+      let latest = await Task.detached(priority: .utility) { () -> Result<Date?, any Error> in
+        Result {
+          try StatusDigest.latestActivity(of: open, ignoring: ignoring, modified: { try store.transcriptModified($0) })
+            .map { Date(timeIntervalSince1970: $0.timeIntervalSince1970) }
+        }
+      }.value
+      statusActivityChecks.remove(projectID)
+      // The switches, an update or a manual run may have changed while the stats ran.
+      guard statusFeatureOn, !statusUpdatePending, statusRuns[projectID] == nil,
+        let project = projects.first(where: { $0.id == projectID }), isStatusOn(for: project)
+      else { return }
+      let settings = statusSettings(for: project)
+      let now = Date()
+      if case .success(let latestActivity) = latest {
         guard StatusSchedule.isDue(
-          settings, lastRun: project.status?.lastRun,
-          latestActivity: try statusLatestActivity(in: project.id, onlyWhenActive: settings.onlyWhenActive),
-          coveredActivity: project.status?.activityWatermark, now: now) else { continue }
-      } catch {
+          settings, lastRun: project.status?.lastRun, latestActivity: latestActivity,
+          coveredActivity: project.status?.activityWatermark, now: now) else { return }
+      } else {
         // A cached watermark cannot tell us whether an inaccessible transcript changed.
+        guard StatusSchedule.intervalElapsed(settings, lastRun: project.status?.lastRun, now: now) else { return }
       }
-      runStatus(project.id)
+      runStatus(projectID)
     }
   }
 

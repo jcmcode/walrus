@@ -33,7 +33,11 @@ func workspaceTests(_ t: T) throws {
   let xSplit = initial.dividers.first { $0.axis == .horizontal }!
   let ySplit = initial.dividers.first { $0.axis == .vertical }!
   let fraction = xSplit.fraction(after: CGSize(width: 100, height: 0))
+  // A live divider drag previews the same tree the committed resize produces.
+  let preview = layout.root!.resizing(xSplit.id, fraction: fraction)
+  t.eq(layout.root!.resizing(xSplit.id, fraction: .nan), layout.root!)
   layout.resize(xSplit.id, fraction: fraction)
+  t.eq(preview, layout.root!)
   t.eq(geometry().dividers.first { $0.id == xSplit.id }!.frame.minX, xSplit.frame.minX + 100)
   layout.resize(ySplit.id, fraction: ySplit.fraction(after: CGSize(width: 0, height: -1000)))
   t.eq(geometry().panes.first { $0.id == b }!.frame.height, 200)

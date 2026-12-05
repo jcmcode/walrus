@@ -230,19 +230,17 @@ private func activityLine(_ info: SubagentInfo) -> String? {
 @MainActor
 private func crossActivityLine(thread: ThreadInfo, session: ThreadSession?) -> String? {
   guard let session else { return nil }
+  // `summary`, not `items`: a streaming child would otherwise re-render this card in its
+  // parent's transcript on every flush and rescan the child's whole transcript each time.
+  let summary = session.summary
   if session.isBusy {
-    if let lastTool = session.items.last(where: { $0.kind == .tool })?.tool {
-      return lastTool.title
-    }
-    if let prompt = session.items.last(where: { $0.kind == .user })?.text {
-      return firstLine(prompt)
-    }
+    if let title = summary.lastToolTitle { return title }
+    if let prompt = summary.lastUserPrompt { return firstLine(prompt) }
     return "Working…"
   }
   if let err = session.lastError, !err.isEmpty { return firstLine(err) }
-  let reply = SubagentCoordinator.latestAssistantOutput(in: session.items, maxChars: 240)
-  if !reply.isEmpty { return firstLine(reply) }
-  return session.items.last(where: { $0.kind == .user }).map { firstLine($0.text) }
+  if let reply = summary.replyLine { return firstLine(reply) }
+  return summary.lastUserPrompt.map(firstLine)
 }
 
 /// First non-empty line, with light markdown markup removed (for one-line previews).
@@ -346,7 +344,7 @@ struct CrossSubagentCard: View {
     let running = liveSession?.isBusy == true
     let tint = threadStatusTint(status, agent: thread.agent)
     let agentName = model.config.agent(thread.agent)?.name ?? thread.agent
-    let toolCount = liveSession?.items.filter { $0.kind == .tool }.count ?? 0
+    let toolCount = liveSession?.summary.toolCount ?? 0
     let nested = model.childThreads(of: thread.id).count + (liveSession?.subagents.count ?? 0)
 
     Button {
@@ -931,8 +929,8 @@ private struct CrossSubagentDetailView: View {
     let running = session?.isBusy == true
     let tint = threadStatusTint(status, agent: childThread.agent)
     let agentName = model.config.agent(childThread.agent)?.name ?? childThread.agent
-    let toolCount = session?.items.filter { $0.kind == .tool }.count ?? 0
-    let turns = session?.items.filter { $0.kind == .user }.count ?? 0
+    let toolCount = session?.summary.toolCount ?? 0
+    let turns = session?.summary.userTurnCount ?? 0
     let nested = model.childThreads(of: childThread.id).count + (session?.subagents.count ?? 0)
 
     return VStack(alignment: .leading, spacing: 6) {

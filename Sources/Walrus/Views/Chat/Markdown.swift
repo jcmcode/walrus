@@ -59,17 +59,16 @@ enum MarkdownParser {
     return document.blocks
   }
 
-  /// Pre-parse the most recent assistant messages off the main thread so switching to a
-  /// thread renders cached markdown synchronously on the first frame.
-  static func prewarm(_ items: [ChatItem], limit: Int = 6) {
-    var warmed = 0
-    for item in items.reversed() where item.kind == .assistant && !item.text.isEmpty {
+  /// Pre-parse the assistant messages among the newest `tail` items off the main thread so
+  /// switching to a thread renders cached markdown synchronously on the first frame. The
+  /// default covers the transcript's eager rows (`TranscriptLayout`), which all mount at
+  /// once: a message missed here lays out empty first and grows a pass later.
+  static func prewarm(_ items: [ChatItem], tail: Int = TranscriptLayout.eagerTail) {
+    for item in items.suffix(tail).reversed() where item.kind == .assistant && !item.text.isEmpty {
       if Task.isCancelled { return }
       if cachedBlocks(item.text, messageID: item.id) == nil {
         _ = blocks(item.text, messageID: item.id)
       }
-      warmed += 1
-      if warmed >= limit { break }
     }
   }
 
@@ -156,7 +155,9 @@ enum MarkdownParser {
         let closed = i < lines.count
         i += 1
         let source = code.joined(separator: "\n")
-        let highlighted = SyntaxHighlight.highlight(source, language: lang, cacheResult: closed)
+        let highlighted = closed
+          ? SyntaxHighlight.highlight(source, language: lang)
+          : SyntaxHighlight.highlightStreaming(code, language: lang)
         out.append(.code(lang: lang, text: source, highlighted: highlighted))
         if i < raw.count {
           checkpoint = Checkpoint(bytes: text.utf8.distance(from: text.startIndex, to: raw[i].startIndex), blocks: out.count)
@@ -315,14 +316,33 @@ enum MarkdownParser {
 
 struct MarkdownView: View, Equatable {
   let text: String
-  var messageID: String? = nil
-  @State private var blocks: [MDBlock]?
+  var messageID: String?
+  @State private var rendered: Rendered?
   @State private var requests: AsyncStream<String>.Continuation?
 
   /// Re-parse when the theme changes: blocks bake in theme colors.
   private struct RenderKey: Equatable {
     let messageID: String?
     let theme: String
+  }
+
+  /// Blocks with the text and theme they were parsed from. `MDBlock` isn't Equatable, so
+  /// every assignment invalidates the view; knowing what is already shown lets the
+  /// parse task skip assigning the same blocks again.
+  private struct Rendered {
+    let text: String
+    let theme: String
+    let blocks: [MDBlock]
+  }
+
+  init(text: String, messageID: String? = nil) {
+    self.text = text
+    self.messageID = messageID
+    // Seeded from the cache so a mounted message lays out once at its final height,
+    // instead of laying out, then again when the parse task hands back the same blocks.
+    _rendered = State(initialValue: MarkdownParser.cachedBlocks(text, messageID: messageID).map {
+      Rendered(text: text, theme: Theme.palette.colorCacheKey, blocks: $0)
+    })
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
@@ -338,7 +358,7 @@ struct MarkdownView: View, Equatable {
   private static let synchronousLimit = 24_000
 
   var body: some View {
-    let blocks = self.blocks ?? MarkdownParser.cachedBlocks(text, messageID: messageID)
+    let blocks = rendered?.blocks ?? MarkdownParser.cachedBlocks(text, messageID: messageID)
       ?? (synchronous && text.utf8.count <= Self.synchronousLimit
         ? MarkdownParser.blocks(text, messageID: messageID) : [])
     VStack(alignment: .leading, spacing: 10) {
@@ -348,17 +368,25 @@ struct MarkdownView: View, Equatable {
     .frame(maxWidth: .infinity, alignment: .leading)
     .resolvingFileLinks(in: text)  // clickable file paths (Views/Viewer/FileLinks.swift)
     .task(id: RenderKey(messageID: messageID, theme: Theme.palette.colorCacheKey)) {
+      let theme = Theme.palette.colorCacheKey
       let (stream, input) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
       requests = input
       input.yield(text)
       defer { input.finish() }
       for await source in stream {
         guard !Task.isCancelled else { break }
-        let rendered = await Task.detached(priority: .userInitiated) { [messageID] in
-          MarkdownParser.blocks(source, messageID: messageID)
-        }.value
+        // Already showing these blocks (seeded from the cache on mount).
+        if let rendered, rendered.text == source, rendered.theme == theme { continue }
+        let blocks: [MDBlock]
+        if let cached = MarkdownParser.cachedBlocks(source, messageID: messageID) {
+          blocks = cached
+        } else {
+          blocks = await Task.detached(priority: .userInitiated) { [messageID] in
+            MarkdownParser.blocks(source, messageID: messageID)
+          }.value
+        }
         guard !Task.isCancelled else { break }
-        self.blocks = rendered
+        rendered = Rendered(text: source, theme: theme, blocks: blocks)
       }
     }
     .onChange(of: text) { _, text in requests?.yield(text) }
