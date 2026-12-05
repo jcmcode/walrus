@@ -10,6 +10,7 @@ struct RambleBoard: View {
   @State private var editing: RambleTask?
   @State private var showDismissed = false
   @State private var summaryExpanded = true
+  @State private var offers: [AgentOffer] = []
 
   private var visible: [RambleTask] { ramble.visibleTasks }
   private var proposed: [RambleTask] { visible.filter { $0.status == .proposed } }
@@ -34,11 +35,12 @@ struct RambleBoard: View {
             if let summary = ramble.summary, !summary.isEmpty { summaryCard(summary) }
             // Eager: a board holds a handful of variable-height cards, the shape that kept
             // lazy stacks re-laying themselves out (see TranscriptLayout).
-            AdaptiveGrid(minimum: 270, maximum: 420, spacing: 12) {
+            AdaptiveGrid(minimum: 310, maximum: 460, spacing: 12, fillsRows: true) {
               ForEach(visible) { task in
                 RambleTaskCard(
                   ramble: ramble, task: task, number: number(task.key),
-                  plannerBusy: busy, edit: { editing = task })
+                  plannerBusy: busy, offer: offers.first { $0.id == task.agent },
+                  edit: { editing = task })
               }
             }
             if !dismissed.isEmpty { dismissedSection }
@@ -51,6 +53,15 @@ struct RambleBoard: View {
       RambleTaskEditor(ramble: ramble, task: task, number: number(task.key))
         .environment(model)
     }
+    .task(id: !busy && !proposed.isEmpty) {
+      // Resizing cards measures both chip arrangements. Read the catalog once per plan,
+      // outside layout, so a slow session host can't stall a window resize.
+      guard !busy, !proposed.isEmpty else { return }
+      offers = model.availableAgents.map { model.subagentCoordinator.offer(for: $0) }
+      if let host = model.sessionHost, let fetched = try? await host.fetchOffers(), !Task.isCancelled {
+        offers = fetched
+      }
+    }
   }
 
   private var toolbar: some View {
@@ -58,6 +69,7 @@ struct RambleBoard: View {
       Text("Proposed sessions")
         .font(Theme.ui(12, .semibold))
         .foregroundStyle(Theme.textDim)
+        .fixedSize()
       if !visible.isEmpty {
         Text("\(visible.count)")
           .font(Theme.mono(10.5))
@@ -67,9 +79,13 @@ struct RambleBoard: View {
       }
       Spacer()
       if !proposed.isEmpty {
-        Text("Each runs in its own worktree, in auto mode")
-          .font(Theme.ui(10.5))
-          .foregroundStyle(Theme.textFaint)
+        ViewThatFits(in: .horizontal) {
+          Text("Each runs in its own worktree, in auto mode")
+            .font(Theme.ui(10.5))
+            .foregroundStyle(Theme.textFaint)
+            .fixedSize()
+          Color.clear.frame(width: 0, height: 0)
+        }
         Button {
           model.approveAll(in: ramble.id)
         } label: {
@@ -77,6 +93,7 @@ struct RambleBoard: View {
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
+        .fixedSize()
         .disabled(busy)
         .help(busy ? "Wait for the planner's revision; it may change these tasks" : "Start every proposed session now, each in its own worktree")
       }
@@ -171,13 +188,13 @@ struct RambleTaskCard: View {
   /// While the planner revises, proposals can't be edited, dismissed or approved: its reply
   /// would overwrite the change, or revise a task that already started.
   var plannerBusy = false
+  let offer: AgentOffer?
   let edit: () -> Void
   @State private var hover = false
 
   private var thread: ThreadInfo? { model.taskThread(task) }
   private var threadStatus: ThreadStatus? { thread.map { model.status(of: $0) } }
   private var editable: Bool { task.status == .proposed && !plannerBusy }
-  private var offer: AgentOffer? { model.rambleAgentOffers.first { $0.id == task.agent } }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -200,7 +217,7 @@ struct RambleTaskCard: View {
             .help("Edited by you")
         }
         Spacer(minLength: 4)
-        statusPill
+        statusPill.fixedSize()
       }
       Text(task.title)
         .font(Theme.ui(13, .semibold))
@@ -230,7 +247,7 @@ struct RambleTaskCard: View {
       footer
     }
     .padding(12)
-    .frame(maxWidth: .infinity, minHeight: 210, alignment: .topLeading)
+    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(9)))
     .overlay(
       RoundedRectangle(cornerRadius: Theme.corner(9))
@@ -317,56 +334,81 @@ struct RambleTaskCard: View {
   // MARK: Options
 
   private var optionChips: some View {
-    HStack(spacing: 5) {
-      Menu {
-        ForEach(model.availableAgents) { a in
-          Button(a.name) {
-            model.updateTask(task.key, in: ramble.id) {
-              guard $0.agent != a.id else { return }
-              $0.agent = a.id
-              $0.model = nil  // models and efforts differ per agent
-              $0.effort = nil
-              $0.userEdited = true
-            }
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 5) {
+        agentMenu
+        modelMenu
+        effortMenu
+      }
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 5) {
+          agentMenu
+          effortMenu
+        }
+        modelMenu
+      }
+    }
+    .menuStyle(.button)
+    .buttonStyle(.plain)
+    .menuIndicator(.hidden)
+    .disabled(!editable)
+    .help(task.rationale ?? "")
+  }
+
+  private var agentMenu: some View {
+    let name = model.config.agent(task.agent)?.name ?? task.agent
+    return Menu {
+      ForEach(model.availableAgents) { a in
+        Button(a.name) {
+          model.updateTask(task.key, in: ramble.id) {
+            guard $0.agent != a.id else { return }
+            $0.agent = a.id
+            $0.model = nil  // models and efforts differ per agent
+            $0.effort = nil
+            $0.userEdited = true
           }
         }
-      } label: {
-        chip {
-          AgentLogo(agent: task.agent, size: 9)
-          Text(model.config.agent(task.agent)?.name ?? task.agent)
-        }
       }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-      .disabled(!editable)
-
-      Menu {
-        Button("Agent default") { setModel(nil) }
-        ForEach(offer?.models ?? []) { m in Button(m.name) { setModel(m.id) } }
-      } label: {
-        chip {
-          Image(systemName: "cpu").font(.system(size: 8.5))
-          Text(task.model ?? "default")
-        }
+    } label: {
+      chip {
+        AgentLogo(agent: task.agent, size: 9)
+        Text(name)
       }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-      .disabled(!editable)
-
-      Menu {
-        Button("Agent default") { setEffort(nil) }
-        ForEach(offer?.efforts(for: task.model) ?? ["low", "medium", "high"], id: \.self) { e in
-          Button(e) { setEffort(e) }
-        }
-      } label: {
-        chip {
-          Image(systemName: "gauge.with.dots.needle.50percent").font(.system(size: 8.5))
-          Text(task.effort ?? "default")
-        }
-      }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-      .disabled(!editable)
-      Spacer(minLength: 0)
     }
-    .help(task.rationale ?? "")
+    .accessibilityLabel("Agent, \(name)")
+    .help(name)
+  }
+
+  private var modelMenu: some View {
+    let name = task.model ?? "default"
+    return Menu {
+      Button("Agent default") { setModel(nil) }
+      ForEach(offer?.models ?? []) { m in Button(m.name) { setModel(m.id) } }
+    } label: {
+      chip {
+        Image(systemName: "cpu").font(.system(size: 8.5))
+        Text(name)
+      }
+    }
+    .accessibilityLabel("Model, \(name)")
+    .help(name)
+  }
+
+  private var effortMenu: some View {
+    let name = task.effort ?? "default"
+    return Menu {
+      Button("Agent default") { setEffort(nil) }
+      ForEach(offer?.efforts(for: task.model) ?? ["low", "medium", "high"], id: \.self) { e in
+        Button(e) { setEffort(e) }
+      }
+    } label: {
+      chip {
+        Image(systemName: "gauge.with.dots.needle.50percent").font(.system(size: 8.5))
+        Text(name)
+      }
+    }
+    .accessibilityLabel("Effort, \(name)")
+    .help(name)
   }
 
   private func chip<C: View>(@ViewBuilder _ content: () -> C) -> some View {
@@ -474,11 +516,15 @@ struct AdaptiveGrid: Layout {
   var minimum: CGFloat
   var maximum: CGFloat
   var spacing: CGFloat
+  /// Task cards share a leading edge with the summary and align their action rows.
+  /// The theme picker centers its previews at their natural heights.
+  var fillsRows = false
 
-  private func columns(_ width: CGFloat) -> (count: Int, width: CGFloat) {
+  private func columns(_ width: CGFloat, items: Int) -> (count: Int, width: CGFloat) {
     let fits = (width + spacing) / (minimum + spacing)
     // Clamped before converting: an ideal-size query can propose an enormous finite width.
-    let count = fits.isFinite ? max(1, Int(min(fits, 1_000))) : 1
+    let capacity = fits.isFinite ? max(1, Int(min(fits, 1_000))) : 1
+    let count = fillsRows ? min(capacity, max(1, items)) : capacity
     return (count, min(maximum, max(0, (width - spacing * CGFloat(count - 1)) / CGFloat(count))))
   }
 
@@ -494,15 +540,15 @@ struct AdaptiveGrid: Layout {
     // Unspecified or unbounded (an ideal-size query): ask for two columns' worth, the
     // way the lazy grid sizes itself.
     let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? (minimum * 2 + spacing)
-    let (count, column) = columns(width)
+    let (count, column) = columns(width, items: subviews.count)
     let rows = rowHeights(subviews, count: count, width: column)
     return CGSize(width: width, height: rows.reduce(0, +) + spacing * CGFloat(max(0, rows.count - 1)))
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    let (count, column) = columns(bounds.width)
+    let (count, column) = columns(bounds.width, items: subviews.count)
     let used = CGFloat(count) * column + CGFloat(count - 1) * spacing
-    let x0 = bounds.minX + max(0, (bounds.width - used) / 2)
+    let x0 = bounds.minX + (fillsRows ? 0 : max(0, (bounds.width - used) / 2))
     var y = bounds.minY
     for (row, height) in rowHeights(subviews, count: count, width: column).enumerated() {
       for i in 0..<count {
@@ -510,7 +556,7 @@ struct AdaptiveGrid: Layout {
         guard index < subviews.count else { break }
         subviews[index].place(
           at: CGPoint(x: x0 + CGFloat(i) * (column + spacing) + column / 2, y: y + height / 2),
-          anchor: .center, proposal: ProposedViewSize(width: column, height: nil))
+          anchor: .center, proposal: ProposedViewSize(width: column, height: fillsRows ? height : nil))
       }
       y += height + spacing
     }

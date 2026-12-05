@@ -42,8 +42,7 @@ import WalrusCore
     let t4 = RambleTask(
       key: "settings-tidy", title: "Tidy the Settings tabs",
       prompt: "**Goal**\nGroup related settings and fix inconsistent labels.", agent: "agy",
-      effort: "low", phase: "Polish")
-    ramble.tasks = [t1, t2, t3, t4]
+      model: "gemini-4-neon[context=300k,reasoning_effort=high]", effort: "high", phase: "Polish")
 
     // Running/finished cards need real threads to show live status.
     var th1 = ThreadInfo(
@@ -54,8 +53,9 @@ import WalrusCore
       projectID: project.id, agent: "claude", title: t2.title, cwd: "/tmp/walrus.worktrees/ramble__onb",
       branch: "ramble/shorten-the-onboarding-9f8e7d", isWorktree: true)
     th2.rambleID = ramble.id
-    ramble.tasks[0].threadID = th1.id
-    ramble.tasks[1].threadID = th2.id
+    t1.threadID = th1.id
+    t2.threadID = th2.id
+    ramble.tasks = [t4, t3, t1, t2]
     r.model.threads = [th1, th2]
     r.model.rambles = [ramble]
 
@@ -71,13 +71,27 @@ import WalrusCore
     r.shot("ramble-board", CGSize(width: 1280, height: 800)) {
       RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
     }
+    r.shot("ramble-board-tight-columns", CGSize(width: 1024, height: 700)) {
+      RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
+    }
+    r.shot("ramble-board-single-column", CGSize(width: 840, height: 800)) {
+      RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
+    }
+    r.shot("ramble-board-compact", CGSize(width: 480, height: 700)) {
+      RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
+    }
+    var drafting = ramble
+    drafting.draft = "Keep the existing keyboard shortcuts."
+    r.shot("ramble-conversation-compact", CGSize(width: 480, height: 560)) {
+      RambleView(ramble: drafting, itemsOverride: items, busyOverride: false)
+    }
     var planning = Ramble(projectID: project.id)
     planning.entries = [RambleEntry(text: "make CI faster")]
     r.shot("ramble-busy", CGSize(width: 1180, height: 520)) {
       RambleView(ramble: planning, itemsOverride: Array(items.prefix(1)), busyOverride: true)
     }
     r.shot("ramble-editor", CGSize(width: 820, height: 600)) {
-      RambleTaskEditor(ramble: ramble, task: ramble.tasks[2], number: 3)
+      RambleTaskEditor(ramble: ramble, task: t3, number: 2)
     }
     r.shot("ramble-sidebar", CGSize(width: 260, height: 90)) {
       RambleSidebarSection(project: project).padding(8).frame(maxHeight: .infinity, alignment: .top)

@@ -9,6 +9,16 @@ struct RambleView: View {
   /// Snapshot overrides (the real view reads the planner session).
   var itemsOverride: [ChatItem]?
   var busyOverride: Bool?
+  private enum Pane { case conversation, sessions }
+  @State private var selectedPane: Pane
+
+  init(ramble: Ramble, itemsOverride: [ChatItem]? = nil, busyOverride: Bool? = nil) {
+    self.ramble = ramble
+    self.itemsOverride = itemsOverride
+    self.busyOverride = busyOverride
+    let hasDraft = ramble.draft?.isEmpty == false
+    _selectedPane = State(initialValue: ramble.tasks.isEmpty || hasDraft ? .conversation : .sessions)
+  }
 
   private var planner: ThreadSession? { itemsOverride == nil ? model.plannerSession(for: ramble) : nil }
   private var items: [ChatItem] { itemsOverride ?? planner?.items ?? [] }
@@ -20,12 +30,42 @@ struct RambleView: View {
     VStack(spacing: 0) {
       RambleHeader(ramble: ramble, busy: busy, planner: planner)
       Hairline()
-      HStack(spacing: 0) {
-        RambleColumn(ramble: ramble, items: items, busy: busy, planner: planner)
-          .frame(minWidth: 320, idealWidth: 400, maxWidth: 460)
-        Hairline(vertical: true)
-        RambleBoard(ramble: ramble, busy: busy)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      GeometryReader { proxy in
+        let compact = proxy.size.width < 640
+        let showConversation = !compact || selectedPane == .conversation
+        let showBoard = !compact || selectedPane == .sessions
+        // Keep both scroll positions, disclosures and the draft alive across a resize or tab switch.
+        let panes = compact ? AnyLayout(ZStackLayout()) : AnyLayout(HStackLayout(spacing: 0))
+        VStack(spacing: 0) {
+          if compact {
+            Picker("Ramble view", selection: $selectedPane) {
+              Text("Conversation").tag(Pane.conversation)
+              Text("Sessions (\(ramble.visibleTasks.count))").tag(Pane.sessions)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 260)
+            .padding(8)
+            Hairline()
+          }
+          panes {
+            RambleColumn(ramble: ramble, items: items, busy: busy, planner: planner) {
+              selectedPane = .conversation
+            }
+            .frame(width: compact ? nil : min(460, max(260, proxy.size.width * 0.35)))
+            .opacity(showConversation ? 1 : 0)
+            .disabled(!showConversation)
+            .allowsHitTesting(showConversation)
+            .accessibilityHidden(!showConversation)
+            if !compact { Hairline(vertical: true) }
+            RambleBoard(ramble: ramble, busy: busy)
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+              .opacity(showBoard ? 1 : 0)
+              .disabled(!showBoard)
+              .allowsHitTesting(showBoard)
+              .accessibilityHidden(!showBoard)
+          }
+        }
       }
     }
     .themedSurface(.content)
@@ -106,7 +146,7 @@ private struct RambleHeader: View {
     } label: {
       HStack(spacing: 4) {
         Image(systemName: "folder").font(.system(size: 10))
-        Text(name)
+        Text(name).lineLimit(1)
         Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
       }
       .font(Theme.ui(11))
@@ -115,8 +155,7 @@ private struct RambleHeader: View {
     .menuStyle(.button)
     .buttonStyle(.plain)
     .menuIndicator(.hidden)
-    .fixedSize()
-    .help("Project this ramble targets. Locked once the planner starts.")
+    .help("Project: \(name). Locked once the planner starts.")
   }
 
   private var subtitle: String {
@@ -141,6 +180,7 @@ private struct RambleHeader: View {
       Text([model.config.agent(agent)?.name ?? agent, modelName].compactMap { $0 }.joined(separator: " · "))
         .foregroundStyle(Theme.textMuted)
     }
+    .lineLimit(1)
     .font(Theme.ui(11))
     .padding(.horizontal, 8).padding(.vertical, 4)
     .background(Theme.raised, in: Capsule())
@@ -162,6 +202,7 @@ private struct RambleColumn: View {
   let items: [ChatItem]
   let busy: Bool
   let planner: ThreadSession?
+  let onComposerFocus: () -> Void
   @State private var text = ""
   @FocusState private var focused: Bool
 
@@ -193,6 +234,9 @@ private struct RambleColumn: View {
       if isFirst { focused = true }
     }
     .onDisappear { saveDraft() }
+    .onChange(of: focused) { _, focused in
+      if focused { onComposerFocus() }
+    }
   }
 
   private var intro: some View {
