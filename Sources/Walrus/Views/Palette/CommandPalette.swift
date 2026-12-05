@@ -329,6 +329,22 @@ struct CommandPalette: View {
         title: (model.showDiff && model.inspectorTab == .files) ? "Hide Files" : "Show Files",
         symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
         action: { [model] in model.toggleInspector(.files) }))
+    if let p = model.gitGraphTargetProject {
+      out.append(
+        PaletteItem(
+          id: "git-graph", category: "Actions",
+          title: model.gitGraphProject != nil ? "Close Git Branch Graph" : "Git Branch Graph — \(p.name)",
+          subtitle: "Visualize main, branches, HEAD & contextual git commands",
+          symbol: "arrow.triangle.merge", tint: Theme.accent, shortcut: "⇧⌘Y",
+          searchText: "git graph branch history commits tree",
+          action: { [model] in
+            if model.gitGraphProject != nil {
+              model.closeGitGraph()
+            } else {
+              model.openGitGraph(p)
+            }
+          }))
+    }
     if let source = model.selectedThread, model.canHandOff(source) {
       out.append(
         PaletteItem(

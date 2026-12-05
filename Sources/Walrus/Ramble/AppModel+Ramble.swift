@@ -47,6 +47,8 @@ extension AppModel {
     kanbanProject = nil
     // Reuse an untouched ramble instead of piling up empty ones.
     if let empty = rambles(in: project.id).first(where: { $0.entries.isEmpty && $0.tasks.isEmpty }) {
+      githubProject = nil
+      closeGitGraph()
       openRambleID = empty.id
       return empty
     }
@@ -54,6 +56,7 @@ extension AppModel {
     rambles.append(d)
     openRambleID = d.id
     githubProject = nil
+    closeGitGraph()
     persist()
     return d
   }
@@ -76,6 +79,7 @@ extension AppModel {
     if d.projectID != spaces.active { switchProject(d.projectID) }
     kanbanProject = nil
     githubProject = nil
+    closeGitGraph()
     openRambleID = id
     showMainWindow()
   }
