@@ -263,7 +263,7 @@ struct DiffView: View {
       var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
       sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
       gutter += numbers + sign
-      var text = AttributedString((l.kind == .gap ? "⋯" : l.text) + end)
+      var text = AttributedString((l.kind == .gap ? "⋯" : Self.singleLine(l.text)) + end)
       text.foregroundColor = l.kind == .gap ? Theme.textFaint : l.kind == .del ? Theme.textDim : Theme.text
       code += text
     }
@@ -298,6 +298,30 @@ struct DiffView: View {
     }
   }
 
+  /// Characters text layout treats as line breaks even inside one diff line.
+  private static let lineBreaks: Set<Unicode.Scalar> = ["\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"]
+
+  /// One diff line as exactly one visual line. `block` lays every line out in one `Text`
+  /// and sizes the gutter and stripes as `height / lineCount`, so a CR (from a CRLF file
+  /// or a bare one) or a Unicode separator would otherwise push every later line out of
+  /// step with its numbers and background. A trailing CR is dropped; others show as a symbol.
+  static func singleLine(_ text: String) -> String {
+    var scalars = Substring(text).unicodeScalars
+    if scalars.last == "\r" { scalars.removeLast() }
+    guard scalars.contains(where: lineBreaks.contains) else {
+      return scalars.count == text.unicodeScalars.count ? text : String(scalars)
+    }
+    var out = String.UnicodeScalarView()
+    for u in scalars {
+      if lineBreaks.contains(u) {
+        out.append(u == "\r" ? "\u{240D}" : "\u{2424}")
+      } else {
+        out.append(u)
+      }
+    }
+    return String(out)
+  }
+
   @ViewBuilder
   private func row(_ l: EditDiffLine, minWidth: CGFloat) -> some View {
     if l.kind == .gap {
@@ -308,7 +332,7 @@ struct DiffView: View {
     } else {
       HStack(spacing: 0) {
         gutter(l)
-        Text(l.text.isEmpty ? " " : l.text)
+        Text(l.text.isEmpty ? " " : Self.singleLine(l.text))
           .foregroundStyle(l.kind == .del ? Theme.textDim : Theme.text)
           .fixedSize()
           .padding(.trailing, 12)

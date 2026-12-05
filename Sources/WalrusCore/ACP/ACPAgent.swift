@@ -142,6 +142,19 @@ public final class ACPAgent {
     if let c = connection { launchQueue.sync { c.terminateNow(grace: grace) } }
   }
 
+  /// The same, awaited instead of blocking: returns once the process has exited (or was
+  /// killed after `grace`).
+  public func terminate(grace: TimeInterval = 1.5) async {
+    stopped = true
+    guard let c = connection else { return }
+    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+      launchQueue.async {
+        c.terminateNow(grace: grace)
+        done.resume()
+      }
+    }
+  }
+
   public var pid: Int32? { connection?.pid }
 
   // MARK: Session methods

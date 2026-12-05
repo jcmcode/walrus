@@ -10,20 +10,34 @@ enum GitStatusShare {
   /// Directory -> when an open DiffPanel last finished a status poll there.
   private static var polled: [String: Date] = [:]
   private static var panels: [String: Int] = [:]
+  /// Directory -> the summary of a panel's last changed status, so a chrome that starts
+  /// watching a covered checkout (or reset its own on a selection change) has one to show.
+  private static var latest: [String: GitSyncSummary] = [:]
   private static var listeners: [ObjectIdentifier: (String, GitSyncSummary) -> Void] = [:]
 
   static func panelAppeared(_ cwd: String) { panels[cwd, default: 0] += 1 }
   static func panelDisappeared(_ cwd: String) {
     let n = (panels[cwd] ?? 1) - 1
     panels[cwd] = n > 0 ? n : nil
-    if n <= 0 { polled[cwd] = nil }
+    if n <= 0 {
+      polled[cwd] = nil
+      latest[cwd] = nil
+    }
   }
 
   /// A panel finished polling `cwd`; `summary` is non-nil when the status changed.
   static func panelPolled(_ cwd: String, summary: GitSyncSummary?) {
     guard panels[cwd] != nil else { return }
     polled[cwd] = Date()
-    if let summary { for listener in listeners.values { listener(cwd, summary) } }
+    if let summary {
+      latest[cwd] = summary
+      for listener in listeners.values { listener(cwd, summary) }
+    }
+  }
+
+  /// The covering panel's latest summary for `cwd`, if a panel is open there.
+  static func summary(for cwd: String) -> GitSyncSummary? {
+    panels[cwd] != nil ? latest[cwd] : nil
   }
 
   /// True while a panel has polled `cwd` recently enough that the chrome can skip its own run.
@@ -72,6 +86,8 @@ final class ChromeGitMonitor {
       // Our own next poll must re-derive the summary rather than keep the panel's.
       self.lastRaw = nil
       self.unchangedPolls = 0
+      // The branch may have changed under an open DiffPanel; follow it to its PR.
+      self.updatePR()
     }
   }
 
@@ -97,10 +113,25 @@ final class ChromeGitMonitor {
     // Crossed panes don't need a git subprocess apiece during keyboard navigation.
     do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
     while !Task.isCancelled {
-      // An open DiffPanel on this checkout already polls it; reuse its result.
-      if !GitStatusShare.isCovered(cwd, within: 10) { await refresh(cwd) }
+      // An open DiffPanel on this checkout already polls it; reuse its result. Without a
+      // shared summary yet (a panel's unchanged polls carry none), run our own once.
+      if GitStatusShare.isCovered(cwd, within: 10), adoptShared(cwd) {
+        // The PR can change while the tree doesn't; the poller throttles the `gh` calls.
+        updatePR()
+      } else {
+        await refresh(cwd)
+      }
       await AppActivity.shared.pause(Self.pollInterval(unchanged: unchangedPolls))
     }
+  }
+
+  /// Takes the covering panel's summary when ours is missing; false if there is none.
+  private func adoptShared(_ cwd: String) -> Bool {
+    if summary != nil { return true }
+    guard let shared = GitStatusShare.summary(for: cwd) else { return false }
+    summary = shared
+    lastRaw = nil
+    return true
   }
 
   /// Sample state for design snapshots.

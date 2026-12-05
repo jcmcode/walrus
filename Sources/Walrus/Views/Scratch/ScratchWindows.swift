@@ -915,6 +915,10 @@ final class ScratchDocument {
   /// Orders write completions: a slow autosave mustn't mark older text as saved.
   @ObservationIgnored private var writeSequence = 0
   @ObservationIgnored private var finishedWrite = 0
+  /// The text of the newest write still queued or running, nil once it has finished.
+  /// `savedText` only moves when a write completes, so an edit undone back to it before
+  /// then isn't dirty, yet the queued write is about to replace it on disk.
+  @ObservationIgnored private var queuedText: String?
   /// Disk reads and writes run off the main thread; one serial queue keeps writes in order,
   /// so a synchronous save at quit or close lands after any autosave still queued.
   private static let writes = DispatchQueue(label: "walrus.scratch-writes", qos: .userInitiated)
@@ -941,6 +945,8 @@ final class ScratchDocument {
   }
 
   var isDirty: Bool { text != savedText }
+  /// The text differs from what disk will hold once queued writes finish.
+  private var needsWrite: Bool { text != (queuedText ?? savedText) }
   private var canSave: Bool { loaded && loadError == nil && !retired }
   var isMarkdown: Bool { isNote || ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) }
   var title: String { isNote ? Self.noteTitle(text) : url.lastPathComponent }
@@ -1032,13 +1038,15 @@ final class ScratchDocument {
   /// Another program changed the file: take its version unless there are unsaved edits.
   /// The read runs off the main thread, so the checks are repeated once it returns.
   private func externalChange() {
-    guard !retired, !isDirty else { return }
+    // Our own queued writes fire the watcher too; never take their text over the editor's.
+    guard !retired, !isDirty, queuedText == nil, !needsWrite else { return }
     readGeneration += 1
     let generation = readGeneration
     let url = url
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) { Self.read(url) }.value
-      guard let self, !self.retired, !self.isDirty, self.readGeneration == generation,
+      guard let self, !self.retired, !self.isDirty, self.queuedText == nil, !self.needsWrite,
+        self.readGeneration == generation,
         case .text(let disk) = result, disk != self.savedText
       else { return }
       self.acceptDiskText(disk)
@@ -1048,7 +1056,7 @@ final class ScratchDocument {
   /// Autosave shortly after typing stops.
   private func scheduleSave() {
     saveTask?.cancel()
-    guard canSave, isDirty else { return }
+    guard canSave, needsWrite else { return }
     saveTask = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(600))
       guard !Task.isCancelled else { return }
@@ -1060,9 +1068,9 @@ final class ScratchDocument {
   /// Save As), behind any autosave still queued.
   func save(wait: Bool = false) {
     saveTask?.cancel()
-    guard isDirty, canSave else { return }
-    // Don't litter the notes folder with empty notes.
-    if isNote && text.isEmpty && !FileManager.default.fileExists(atPath: url.path) {
+    guard needsWrite, canSave else { return }
+    // Don't litter the notes folder with empty notes (unless a queued write will create it).
+    if isNote && text.isEmpty && queuedText == nil && !FileManager.default.fileExists(atPath: url.path) {
       savedText = text
       return
     }
@@ -1071,6 +1079,7 @@ final class ScratchDocument {
     writeSequence += 1
     let sequence = writeSequence
     let snapshot = text
+    queuedText = snapshot
     let url = url
     let write: @Sendable () -> String? = {
       do {
@@ -1095,6 +1104,7 @@ final class ScratchDocument {
   }
 
   private func finishWrite(_ sequence: Int, _ snapshot: String, _ failure: String?) {
+    if sequence == writeSequence { queuedText = nil }
     guard sequence > finishedWrite else { return }
     finishedWrite = sequence
     if let failure {

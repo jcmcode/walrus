@@ -94,6 +94,7 @@ func hostControlChannelTests(_ t: T) throws {
     let items = [ChatItem(id: "a", kind: .user, text: "hi"), ChatItem(id: "b", kind: .assistant, text: "hello")]
     let mirror = TranscriptFingerprint(items)
     t.expect(mirror.matches(items))
+    t.expect(mirror.matches(TranscriptFingerprint(items.map { $0 })), "an identical transcript skips")
     t.expect(!mirror.matches(Array(items.prefix(1))), "a row count difference resends everything")
     var edited = items
     edited[1].text = "hello there"
@@ -101,9 +102,95 @@ func hostControlChannelTests(_ t: T) throws {
     edited = items
     edited[1].id = "c"
     t.expect(!mirror.matches(edited))
+    // Same count, same last row, same last length: only an earlier row differs.
+    edited = items
+    edited[0].text = "ho"
+    t.expect(!mirror.matches(edited), "a different earlier row resends everything")
+    var tool = ChatItem(id: "t", kind: .tool, text: "")
+    tool.tool = ToolInfo(id: "t", title: "Run", kind: "execute", status: "in_progress")
+    var finished = tool
+    finished.tool?.status = "completed"
+    t.expect(!TranscriptFingerprint([tool] + items).matches([finished] + items),
+      "an earlier tool row that finished resends everything")
     t.expect(!TranscriptFingerprint([]).matches([]), "an empty transcript has nothing to skip")
-    // Older hosts ignore the field; older GUIs omit it, and the host then sends every row.
+    // The digest is stable across processes (no per-process hash seed) and survives the wire.
     let decoded = try? JSONDecoder().decode(TranscriptFingerprint.self, from: JSONEncoder().encode(mirror))
     t.eq(decoded, mirror)
+    t.eq(mirror.digest.count, 64)
+    // A cache from before digests doesn't decode, and the host then sends every row.
+    let legacy = #"{"count":2,"lastID":"b","lastLength":5}"#
+    t.expect((try? JSONDecoder().decode(TranscriptFingerprint.self, from: Data(legacy.utf8))) == nil)
+  }
+
+  hostControlFailureTests(t)
+}
+
+/// A lost connection fails every later control; a call that waited too long never goes out.
+private func hostControlFailureTests(_ t: T) {
+  MainActor.assumeIsolated {
+    final class Wire: @unchecked Sendable {
+      let lock = NSLock()
+      var sent: [String] = []
+      var lost = 0
+    }
+    func spin(_ timeout: TimeInterval = 5, _ cond: () -> Bool) -> Bool {
+      let deadline = Date().addingTimeInterval(timeout)
+      while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+      return cond()
+    }
+    let wire = Wire()
+    let channel = HostControlChannel(sequence: 0) { method, _, _ in
+      wire.lock.withLock { wire.sent.append(method) }
+      if method == "refused" { throw RPCError(code: RPCError.invalidParams, message: "no") }
+      if method == "dropped" { throw SubagentBridgeServer.BridgeError.closed }
+      if method == "slow" { usleep(400_000) }
+      return .string(method)
+    }
+    channel.onConnectionLost = { _ in wire.lock.withLock { wire.lost += 1 } }
+    var results: [String: Bool] = [:]
+    func submit(_ method: String) {
+      channel.submit(method, timeout: 5, decode: { $0 }) { result in
+        if case .success = result { results[method] = true } else { results[method] = false }
+      }
+    }
+
+    // A host refusing one request is not a lost connection.
+    submit("refused")
+    submit("after refusal")
+    channel.settle(timeout: 5)
+    t.eq(results["refused"], false)
+    t.eq(results["after refusal"], true)
+    t.eq(wire.lock.withLock { wire.lost }, 0)
+
+    // Queued controls behind the drop (a send after a mode switch) fail without going out.
+    submit("dropped")
+    submit("mode")
+    submit("send")
+    channel.settle(timeout: 5)
+    t.eq(results["dropped"], false)
+    t.eq(results["mode"], false)
+    t.eq(results["send"], false)
+    submit("later")
+    channel.settle(timeout: 5)
+    t.eq(results["later"], false)
+    t.eq(wire.lock.withLock { wire.sent.suffix(1) }, ["dropped"])
+    t.eq(wire.lock.withLock { wire.lost }, 1)  // reported once
+    // Quit and handoff still go out: they are how the window lets go of its agents.
+    t.eq((try? channel.call("quit", timeout: 5))?.string, "quit")
+
+    // A call whose caller gave up before it reached the front of the queue is dropped.
+    let fresh = HostControlChannel(sequence: 0) { method, _, _ in
+      wire.lock.withLock { wire.sent.append(method) }
+      if method == "slow" { usleep(400_000) }
+      return .string(method)
+    }
+    var slowDone = false
+    fresh.submit("slow", timeout: 5, decode: { $0 }) { _ in slowDone = true }
+    let started = Date()
+    t.expect((try? fresh.call("handoff", timeout: 0.1)) == nil, "the wait times out")
+    t.expect(Date().timeIntervalSince(started) < 0.35)
+    t.expect(spin { slowDone })
+    fresh.settle(timeout: 5)
+    t.expect(!wire.lock.withLock { wire.sent.contains("handoff") }, "a timed-out call never reaches the host")
   }
 }

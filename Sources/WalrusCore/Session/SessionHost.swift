@@ -127,14 +127,22 @@ final class SessionHost: SubagentHost {
 
   /// The session for a GUI action. A missing one is built from its cached transcript, read
   /// and decoded off the main actor so a long history doesn't stall every other session's
-  /// streaming. `fresh` says it was built here, from that file.
-  private func sessionForAction(_ info: ThreadInfo) async -> (session: ThreadSession, fresh: Bool) {
-    if let s = sessions[info.id] { return (s, false) }
+  /// streaming. `fresh` says it was built here, from that file; `fingerprint` (only when
+  /// `fingerprinting`) is that file's, as the session shows it, computed off the main actor too.
+  private func sessionForAction(_ info: ThreadInfo, fingerprinting: Bool)
+    async -> (session: ThreadSession, fresh: Bool, fingerprint: TranscriptFingerprint?) {
+    if let s = sessions[info.id] { return (s, false, nil) }
     let store = store, id = info.id
-    let cached = await Task.detached(priority: .userInitiated) { store.loadTranscript(id) }.value
+    let (cached, fingerprint) = await Task.detached(priority: .userInitiated) {
+      var items = store.loadTranscript(id)
+      guard fingerprinting else { return (items, nil as TranscriptFingerprint?) }
+      // What the session's init will make of it, so the digest is of the rows it shows.
+      TranscriptReducer.stopSubagents(in: &items, includeAsync: true)
+      return (items, TranscriptFingerprint(items))
+    }.value
     // Another request (a subagent spawn, an older GUI's overlapping control) may have built it meanwhile.
-    if let s = sessions[info.id] { return (s, false) }
-    return (makeSession(threads[info.id] ?? info, cached: cached), true)
+    if let s = sessions[info.id] { return (s, false, nil) }
+    return (makeSession(threads[info.id] ?? info, cached: cached), true, fingerprint)
   }
 
   private func makeSession(_ thread: ThreadInfo, cached: [ChatItem]) -> ThreadSession {
@@ -284,10 +292,12 @@ final class SessionHost: SubagentHost {
     case "host/action":
       let info = try p["thread"].required(ThreadInfo.self)
       let action = try p["action"].required(SessionAction.self)
-      let (s, fresh) = await sessionForAction(info)
+      // A GUI from before digests sends no cache, or one this can't decode: every row goes.
+      let cache = try? p["cache"].required(TranscriptFingerprint.self)
+      let (s, fresh, fingerprint) = await sessionForAction(info, fingerprinting: cache != nil)
       // The GUI already shows these rows (it decoded the same file): send none of them in
       // the first delivery, only later edits. Without a match, a missing entry sends them all.
-      if fresh, let cache = try? p["cache"].required(TranscriptFingerprint.self), cache.matches(s.items) {
+      if fresh, let cache, let fingerprint, cache.matches(fingerprint) {
         rowEdits[info.id] = []
       }
       switch action {
@@ -315,22 +325,23 @@ final class SessionHost: SubagentHost {
       return .null
     case "host/delete":
       let id = try p["id"].required(UUID.self)
-      if let s = sessions.removeValue(forKey: id) {
-        // Nothing of a deleted thread is saved or reported again. Stop without waiting for the
-        // process to exit (SIGTERM now, SIGKILL later), so the GUI's queue isn't held up.
-        s.onItemsChange = nil
-        s.onRowEdits = nil
-        s.onNeedsInput = nil
-        s.onTurnEnd = nil
-        s.onError = nil
-        s.shutdown()
-      }
+      let s = sessions.removeValue(forKey: id)
+      // Nothing of a deleted thread is saved or reported again.
+      s?.onItemsChange = nil
+      s?.onRowEdits = nil
+      s?.onNeedsInput = nil
+      s?.onTurnEnd = nil
+      s?.onError = nil
       coordinator.noteThreadDeleted(id)
       threads[id] = nil
       rowEdits[id] = nil
       dirty.remove(id)
       notices.removeAll { $0.threadID == id }
       store.deleteTranscript(id)
+      // Reply only once the agent has exited: the GUI removes the thread's worktree after
+      // this, and an agent still running could write into it. This request runs in its own
+      // task, so other sessions keep streaming meanwhile.
+      await s?.terminate()
       return .null
     case "host/index":
       for t in try p["threads"].required([ThreadInfo].self) where sessions[t.id] == nil { threads[t.id] = t }

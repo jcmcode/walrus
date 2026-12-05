@@ -91,7 +91,9 @@ enum SyntaxHighlight {
       out = highlight(complete, language: language, cacheResult: false)
       streamingCache.setObject(Box(out), forKey: key)
     }
-    var tail = AttributedString((complete.isEmpty ? "" : "\n") + partial)
+    // By line count, not `complete.isEmpty`: a first completed line that is blank still
+    // needs its newline before the partial line.
+    var tail = AttributedString((lines.count > 1 ? "\n" : "") + partial)
     tail.foregroundColor = Theme.text
     out.append(tail)
     return out

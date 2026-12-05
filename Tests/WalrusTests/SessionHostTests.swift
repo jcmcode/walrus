@@ -160,8 +160,8 @@ func sessionHostTests(_ t: T) throws {
     t.expect(dormant.agentPID == nil && !dormant.isConnected)
     dormant.updateThread { $0.title = "Edited after replacement" }
     t.eq(dormant.thread.title, "Edited after replacement")
-    // A first connect doesn't resend a transcript the mirror already shows. The mirror's
-    // first row differs from the file on purpose, to tell which side's rows it ends up with.
+    // A first connect doesn't resend a transcript the mirror already shows. A mirror whose
+    // rows differ from the file anywhere, even in an earlier row, gets the file's rows.
     @MainActor func connectCached(_ shown: [ChatItem], saved: [ChatItem]) -> [String] {
       let info = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
       store.saveTranscript(info.id, saved)
@@ -178,9 +178,25 @@ func sessionHostTests(_ t: T) throws {
     let onDisk = [ChatItem(id: "u1", kind: .user, text: "from disk"), ChatItem(id: "a1", kind: .assistant, text: "reply")]
     var shown = onDisk
     shown[0].text = "from the mirror"
-    t.eq(connectCached(shown, saved: onDisk), ["from the mirror", "reply"])
+    t.eq(connectCached(onDisk, saved: onDisk), ["from disk", "reply"])
+    t.eq(connectCached(shown, saved: onDisk), ["from disk", "reply"])
     t.eq(connectCached(shown + [ChatItem(id: "a2", kind: .assistant, text: "more")], saved: onDisk),
       ["from disk", "reply"])
+    // A delete is answered once the agent has exited, so worktree cleanup can't race it.
+    let deletedInfo = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
+    let deleted = fresh.session(deletedInfo, spec: parentSpec, cached: [])
+    mirrors[deletedInfo.id] = deleted
+    deleted.connect()
+    t.expect(rig.wait { deleted.isConnected && deleted.agentPID != nil })
+    let deletedPID = deleted.agentPID
+    var deleteAnswered = false
+    let stopping = fresh.forget(deletedInfo.id)
+    Task { @MainActor in
+      await stopping.value
+      deleteAnswered = !FakeAgentRig.alive(deletedPID)
+    }
+    t.expect(rig.wait { deleteAnswered }, "the agent was gone when the delete was answered")
+    mirrors[deletedInfo.id] = nil
     let freshPID = restored.agentPID
     restored.send("perm2")
     t.expect(rig.wait { restored.permission != nil })
@@ -294,6 +310,28 @@ func sessionHostTests(_ t: T) throws {
     let restingPID = resting.agentPID
     crash(doomed, owner)
     t.expect(rig.wait(3) { !FakeAgentRig.alive(restingPID) }, "an idle host stops with its window")
+
+    // After the link is lost, later controls fail rather than run on a new connection in a
+    // context the user never saw, and optimistic state goes back to what the host confirmed.
+    mirrors.removeAll()
+    let lost = try open("106")
+    let asking = lost.sessionForDelivery!(thread)!
+    asking.send("perm2")
+    t.expect(rig.wait { asking.permission != nil })
+    let askingPID = asking.agentPID
+    let confirmedTitle = asking.thread.title
+    lost.simulateLostConnection()
+    asking.respond(optionID: "deny")
+    t.eq(asking.permission, nil)  // hidden at once
+    asking.updateThread { $0.title = "B" }
+    asking.updateThread { $0.title = "C" }
+    t.eq(asking.thread.title, "C")
+    lost.settle()
+    t.expect(asking.permission != nil, "a respond that never reached the host brings its prompt back")
+    t.eq(asking.thread.title, confirmedTitle)  // not "B", which the host never accepted
+    t.expect(FakeAgentRig.alive(askingPID), "nothing reached the host")
+    try lost.quit()  // lifecycle calls still go out
+    t.expect(rig.wait(3) { !FakeAgentRig.alive(askingPID) })
     try? FileManager.default.removeItem(at: handoffs)
   }
 }

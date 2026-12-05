@@ -61,14 +61,8 @@ struct AgentsSettings: View {
       Divider()
       Group {
         if let i = model.config.agents.firstIndex(where: { $0.id == selected }) {
-          AgentEditor(spec: model.config.agents[i], installed: installed(model.config.agents[i])) { edited in
-            // By id: the list may have changed (removed, reset) since the edit began.
-            guard let j = model.config.agents.firstIndex(where: { $0.id == edited.id }),
-              model.config.agents[j] != edited
-            else { return }
-            model.config.agents[j] = edited
-          }
-          .id(model.config.agents[i].id)
+          AgentEditor(spec: $model.config.agents[i], installed: installed(model.config.agents[i]))
+            .id(model.config.agents[i].id)
         } else {
           Text("Select an agent").foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -110,37 +104,23 @@ struct AgentsSettings: View {
   }
 }
 
-/// Edits a draft and writes it to the config once typing pauses: every config change
-/// re-probes the agents and resyncs the session host, which shouldn't happen per keystroke.
 private struct AgentEditor: View {
-  let spec: AgentSpec
+  @Binding var spec: AgentSpec
   let installed: Bool?
-  let save: (AgentSpec) -> Void
-  @State private var draft: AgentSpec
-  /// What this editor last wrote or adopted; a draft equal to it has no pending edits.
-  @State private var saved: AgentSpec
   @State private var command = ""
   @State private var env = ""
   @State private var testing = false
   @State private var result: (ok: Bool, text: String)?
 
-  init(spec: AgentSpec, installed: Bool?, save: @escaping (AgentSpec) -> Void) {
-    self.spec = spec
-    self.installed = installed
-    self.save = save
-    _draft = State(initialValue: spec)
-    _saved = State(initialValue: spec)
-  }
-
   var body: some View {
     Form {
       Section {
-        Toggle("Enabled", isOn: $draft.enabled)
+        Toggle("Enabled", isOn: $spec.enabled)
       } footer: {
         Text(statusText).font(.callout).foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
-      TextField("Name", text: $draft.name)
+      TextField("Name", text: $spec.name)
       TextField("ACP command", text: commandBinding, prompt: Text("agent acp"))
         .font(.system(.body, design: .monospaced))
       LabeledContent("Environment") {
@@ -150,14 +130,14 @@ private struct AgentEditor: View {
           .overlay(RoundedRectangle(cornerRadius: Theme.corner(4)).stroke(.separator))
       }
       TextField(
-        "Resume command", text: opt($draft.resumeCommand), prompt: Text("agent --resume {id}")
+        "Resume command", text: opt($spec.resumeCommand), prompt: Text("agent --resume {id}")
       )
       .font(.system(.body, design: .monospaced))
-      TextField("TUI command", text: opt($draft.tuiCommand), prompt: Text("agent"))
+      TextField("TUI command", text: opt($spec.tuiCommand), prompt: Text("agent"))
         .font(.system(.body, design: .monospaced))
       HStack {
         Button(testing ? "Testing…" : "Test") { runTest() }
-          .disabled(testing || draft.command.isEmpty)
+          .disabled(testing || spec.command.isEmpty)
         if let r = result {
           Image(systemName: r.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
             .foregroundStyle(r.ok ? .green : .red)
@@ -172,48 +152,21 @@ private struct AgentEditor: View {
       command = CommandLine.join(spec.command)
       env = formatEnv(spec.env)
     }
-    .task(id: draft) {
-      guard draft != saved else { return }
-      // A toggle is one discrete edit; text waits until typing pauses.
-      if draft.enabled == saved.enabled {
-        do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-      }
-      flush()
-    }
-    .onChange(of: spec) { _, new in
-      guard new != saved else { return }
-      // Changed elsewhere (the list's checkbox, Reset): adopt it, keeping unsaved text edits.
-      if draft == saved {
-        draft = new
-        command = CommandLine.join(new.command)
-        env = formatEnv(new.env)
-      } else {
-        draft.enabled = new.enabled
-      }
-      saved = new
-    }
-    .onDisappear { flush() }
-  }
-
-  private func flush() {
-    guard draft != saved else { return }
-    saved = draft
-    save(draft)
   }
 
   /// Built-ins are on by default but only offered where installed, so a fresh setup
   /// lists exactly the agents the user has.
   private var statusText: String {
-    let exe = CommandLine.split(draft.tuiCommand ?? "").first ?? draft.command.first ?? draft.id
-    switch (draft.enabled, installed) {
+    let exe = CommandLine.split(spec.tuiCommand ?? "").first ?? spec.command.first ?? spec.id
+    switch (spec.enabled, installed) {
     case (false, _):
       return "Off: hidden from new threads, subagents and usage."
     case (true, false?):
-      return "Not found on this Mac. Install \(exe) and \(draft.name) shows up automatically."
+      return "Not found on this Mac. Install \(exe) and \(spec.name) shows up automatically."
     case (true, true?):
       return "Installed and available in Walrus."
     case (true, nil):
-      return "Checking whether \(draft.name) is installed…"
+      return "Checking whether \(spec.name) is installed…"
     }
   }
 
@@ -223,7 +176,7 @@ private struct AgentEditor: View {
       set: {
         command = $0
         let args = CommandLine.split($0)
-        if args != draft.command { draft.command = args }
+        if args != spec.command { spec.command = args }
       })
   }
 
@@ -233,7 +186,7 @@ private struct AgentEditor: View {
       set: {
         env = $0
         let parsed = parseEnv($0)
-        if parsed != draft.env { draft.env = parsed }
+        if parsed != spec.env { spec.env = parsed }
       })
   }
 
@@ -247,7 +200,7 @@ private struct AgentEditor: View {
   private func runTest() {
     testing = true
     result = nil
-    let spec = draft
+    let spec = spec
     Task {
       let r = await Task.detached { Self.probe(spec) }.value
       result = r

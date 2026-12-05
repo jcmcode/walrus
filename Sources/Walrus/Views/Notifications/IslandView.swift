@@ -821,22 +821,32 @@ private struct IslandEqualizer: View {
     let rest: [CGFloat] = [0.45, 0.92, 0.62]
     HStack(spacing: 2) {
       ForEach(0..<3, id: \.self) { i in
+        // Scoped to the scale (like `StatusDot`): a plain `.animation(_:value:)` also takes
+        // any geometry change in the same transaction, so a bar mounted during the island's
+        // collapse could keep animating its position forever.
         Capsule()
           .fill(tint)
           .frame(width: 2.2, height: 12)
-          .scaleEffect(y: Self.scale(animate ? (raised ? 1 : 0) : rest[i]))
           .animation(
             animate
               ? .easeInOut(duration: [0.62, 0.5, 0.71][i]).repeatForever(autoreverses: true)
                 .delay(Double(i) * 0.17)
-              : nil,
-            value: raised)
+              : nil
+          ) {
+            $0.scaleEffect(y: Self.scale(animate ? (raised ? 1 : 0) : rest[i]))
+          }
       }
     }
     .frame(width: 14, height: 14)
     .accessibilityHidden(true)
     .onAppear { if animate { raised = true } }
-    .onChange(of: animate) { _, on in raised = on }
+    .onChange(of: animate) { _, on in
+      // A running repeat only stops when the value changes without animation.
+      var reset = Transaction()
+      reset.disablesAnimations = true
+      withTransaction(reset) { raised = false }
+      if on { DispatchQueue.main.async { raised = true } }
+    }
   }
 
   /// Bar height as a share of the 12pt capsule, matching the old 4.5–12pt range.

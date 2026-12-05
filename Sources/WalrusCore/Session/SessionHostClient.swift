@@ -31,6 +31,8 @@ public final class SessionHostClient {
   private var listening: Task<Void, Never>?
   private var browsing: Task<Void, Never>?
   public private(set) var closed = false
+  /// The host was reported disconnected; `onFailure` is called only once.
+  private var reportedFailure = false
   private var lastConfig: WalrusConfig?
   private var projectPaths: [UUID: String] = [:]
   public private(set) var bridgePath = ""
@@ -57,6 +59,8 @@ public final class SessionHostClient {
   /// is packing many reattached transcripts or stopping agents is slow but healthy.
   static let launchTimeout: TimeInterval = 20
   static let shutdownTimeout: TimeInterval = 30
+  /// How long the periodic idle check waits for queued controls before it gives up for now.
+  static let idleSettleTimeout: TimeInterval = 1
 
   /// Only tests pass `grace` (how long a host keeps busy agents running with no window,
   /// `SessionHost.defaultGrace` otherwise) and `owner` (a stand-in process to kill, playing
@@ -107,6 +111,12 @@ public final class SessionHostClient {
     // A host that stops answering would otherwise leave every later control queued behind
     // it. Dropping the connection fails the delivery loop's wait, which reports it.
     channel.onStall = { [weak rpc] in rpc?.dropCurrentConnection() }
+    // Every later control fails from here on (see `HostControlChannel`), so say so at once,
+    // the same way a failed delivery poll does, rather than as each one fails.
+    channel.onConnectionLost = { [weak self] error in
+      let message = error.localizedDescription
+      DispatchQueue.main.async { MainActor.assumeIsolated { self?.connectionLost(message) } }
+    }
     if recovered == nil {
       let input = Pipe()
       let child = Process()
@@ -185,11 +195,24 @@ public final class SessionHostClient {
           }
         } catch {
           guard let self, !self.closed, !Task.isCancelled else { return }
-          self.onFailure?(error.localizedDescription)
+          self.connectionLost(error.localizedDescription)
           return
         }
       }
     }
+  }
+
+  /// The link to the host is gone, with controls lost on it. Report it once and stop the
+  /// polling loops; only a new client (relaunch, update, host restart) reattaches.
+  private func connectionLost(_ message: String) {
+    guard !closed, !reportedFailure else { return }
+    reportedFailure = true
+    channel.connectionLost(SubagentBridgeServer.BridgeError.connectFailed(message))
+    listening?.cancel()
+    listening = nil
+    browsing?.cancel()
+    browsing = nil
+    onFailure?(message)
   }
 
   private func drain() async throws {
@@ -313,10 +336,27 @@ public final class SessionHostClient {
     send("host/cancelSpawns") { ["id": try .packet(id)] }
   }
 
-  /// The host stops the agent without waiting for it to exit, so deleting many threads
-  /// at once holds nothing up.
-  public func forget(_ id: UUID) {
-    send("host/delete") { ["id": try .packet(id)] }
+  /// Queued like any control, so the main actor never waits. The host replies once the agent
+  /// has exited (hosts from before that reply once it is told to stop), and the returned task
+  /// finishes with that reply, failed or not: worktree cleanup awaits it, so Git never races
+  /// an agent still writing to the checkout.
+  @discardableResult
+  public func forget(_ id: UUID) -> Task<Void, Never> {
+    let (stopped, finish) = AsyncStream<Void>.makeStream()
+    let done = Task { for await _ in stopped {} }
+    guard !closed else { finish.finish(); return done }
+    do {
+      channel.submit("host/delete", params: ["id": try .packet(id)], timeout: Self.controlTimeout,
+        decode: { $0 }) { result in
+        if case .failure(let error) = result {
+          NSLog("walrus: session host host/delete failed: %@", error.localizedDescription)
+        }
+        finish.finish()
+      }
+    } catch {
+      finish.finish()
+    }
+    return done
   }
 
   /// Queued like a control, so it sees the index and deletions issued before it.
@@ -361,23 +401,27 @@ public final class SessionHostClient {
 
   /// Queue an action behind every earlier control. `prepare` runs on the main actor just
   /// before the reply's delivery is applied (or `failed` is called), so a mirror can settle
-  /// its optimistic state first. `cache` lets the host skip resending a transcript the
-  /// mirror already shows; hosts that predate it ignore the field and send every row.
-  func perform(_ action: SessionAction, thread: ThreadInfo, cache: TranscriptFingerprint? = nil,
+  /// its optimistic state first. `shown` is the transcript the mirror already shows: its
+  /// fingerprint, computed on the control queue, lets the host skip resending identical rows.
+  /// Hosts that predate it ignore the field and send every row.
+  func perform(_ action: SessionAction, thread: ThreadInfo, shown: [ChatItem]? = nil,
     prepare: @escaping @MainActor () -> Void = {}, failed: @escaping @MainActor (Error) -> Void) {
     guard !closed else {
       prepare()
       return failed(SubagentBridgeServer.BridgeError.closed)
     }
-    var params: [String: JSON]
+    let params: [String: JSON]
     do {
       params = ["thread": try .packet(thread), "action": try .packet(action)]
-      if let cache { params["cache"] = try .packet(cache) }
     } catch {
       prepare()
       return failed(error)
     }
-    channel.submitDelivery("host/action", params: params, timeout: Self.controlTimeout) { [weak self] result in
+    var extra: (@Sendable () -> [String: JSON])?
+    if let items = shown {
+      extra = { @Sendable in (try? JSON.packet(TranscriptFingerprint(items))).map { ["cache": $0] } ?? [:] }
+    }
+    channel.submitDelivery("host/action", params: params, timeout: Self.controlTimeout, extra: extra) { [weak self] result in
       prepare()
       switch result {
       case .success(let batch): self?.apply(batch)
@@ -419,8 +463,10 @@ public final class SessionHostClient {
   /// A legacy handoff releases ownership even when it refuses to exit. Publish the
   /// recovery record for that gap and reclaim the same host before resuming GUI controls.
   public func retireIfIdle(mirrorsIdle: @autoclosure () -> Bool) throws -> Bool {
-    // A control still on its way could start work the host can't see yet.
-    channel.settle(timeout: Self.shutdownTimeout)
+    // A control still on its way could start work the host can't see yet. This runs on a
+    // timer while an update waits, so it gives queued controls only a moment and tries
+    // again later rather than holding the main thread behind a busy host.
+    channel.settle(timeout: Self.idleSettleTimeout)
     guard !channel.hasOutstanding else { return false }
     if hostBuild == nil {
       guard mirrorsIdle() else { return false }
@@ -482,6 +528,9 @@ public final class SessionHostClient {
 
   /// Drop the connection without telling the host, as a crash does. Tests only.
   package func abandon() { disconnect() }
+
+  /// Treat the link as lost, as a failed delivery poll does. Tests only.
+  package func simulateLostConnection() { connectionLost("Simulated disconnect") }
 
   /// Stop every agent now (Quit's "Stop Agents" choice, or retiring a host).
   public func quit() throws {

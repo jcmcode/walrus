@@ -397,6 +397,17 @@ extension AppModel {
         let project = projects.first(where: { $0.id == projectID }), isStatusOn(for: project)
       else { return }
       let settings = statusSettings(for: project)
+      // The stats describe the threads as they were. If one was archived or deleted, or the
+      // corrupt-cache filter changed meanwhile, the result may rest on a thread that no
+      // longer counts: check again rather than start a run (or move `lastRun`) on it.
+      let openNow = StatusDigest.openThreads(threads, in: projectID)
+      let ignoringNow = settings.onlyWhenActive ? statusCorruptCaches[projectID] ?? [:] : [:]
+      guard settings.onlyWhenActive == onlyWhenActive, ignoringNow == ignoring,
+        Set(openNow.map(\.id)) == Set(open.map(\.id))
+      else {
+        checkStatusActivity(projectID, onlyWhenActive: settings.onlyWhenActive)
+        return
+      }
       let now = Date()
       if case .success(let latestActivity) = latest {
         guard StatusSchedule.isDue(

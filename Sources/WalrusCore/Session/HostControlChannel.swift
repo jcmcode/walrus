@@ -35,6 +35,14 @@ package final class HostControlChannel: @unchecked Sendable {
   /// Called on the control queue when a request times out. The client drops its connection
   /// there, so the delivery loop's long poll fails and reports the host as disconnected.
   package var onStall: (@Sendable () -> Void)?
+  /// Set (on `queue`) by the first request that failed for want of a connection rather than
+  /// because the host refused it. Later controls were issued assuming the earlier ones
+  /// landed (a send after a Plan-mode switch), so they fail with it instead of quietly
+  /// running on a new connection in a context the user never saw. Only a new client (a
+  /// reattach) clears it.
+  private var lostConnection: Error?
+  /// Called once, on the control queue, when the connection is first found lost.
+  package var onConnectionLost: (@Sendable (Error) -> Void)?
 
   package init(sequence: Int, transport: @escaping Transport) {
     received = sequence
@@ -46,11 +54,15 @@ package final class HostControlChannel: @unchecked Sendable {
 
   /// Queue a request behind every earlier one. `decode` runs off the main actor;
   /// `completion` runs on it, after the completions of every earlier request.
+  /// `extra` adds parameters that are costly to build (a transcript digest), on the queue.
   package func submit<T>(_ method: String, params: [String: JSON] = [:], acknowledge: Bool = false,
-    timeout: TimeInterval?, decode: @escaping @Sendable (JSON) throws -> T,
+    timeout: TimeInterval?, extra: (@Sendable () -> [String: JSON])? = nil,
+    decode: @escaping @Sendable (JSON) throws -> T,
     completion: @escaping @MainActor (Result<T, Error>) -> Void) {
     lock.withLock { outstanding += 1 }
     queue.async { [self] in
+      var params = params
+      if let extra, lostConnection == nil { params.merge(extra()) { _, new in new } }
       let result = run(method, params, acknowledge, timeout, decode)
       post {
         completion(result)
@@ -60,21 +72,31 @@ package final class HostControlChannel: @unchecked Sendable {
 
   /// Queue a request whose reply is a session delivery.
   func submitDelivery(_ method: String, params: [String: JSON] = [:], timeout: TimeInterval?,
+    extra: (@Sendable () -> [String: JSON])? = nil,
     completion: @escaping @MainActor (Result<SessionDelivery, Error>) -> Void) {
-    submit(method, params: params, acknowledge: true, timeout: timeout,
+    submit(method, params: params, acknowledge: true, timeout: timeout, extra: extra,
       decode: { try $0.unpack(SessionDelivery.self) }, completion: completion)
   }
 
   /// Wait on the main actor for a request that has to answer synchronously (launch, Quit,
   /// update handoff). It still goes out after everything queued before it, and the main
-  /// actor applies those earlier replies before this one returns. The wait is bounded.
+  /// actor applies those earlier replies before this one returns. The wait is bounded, and so
+  /// is the request: one that reaches the front of the queue after its caller gave up is
+  /// dropped, and one sent late only gets what is left of the wait. Otherwise a handoff
+  /// stuck behind a stalled control could report failure and then release the host anyway.
+  /// Lifecycle calls go out even after the connection was lost: Quit and handoff are how
+  /// this window lets go of its agents, whatever state earlier controls left.
   @MainActor
   package func call<T>(_ method: String, params: [String: JSON] = [:], acknowledge: Bool = false,
     timeout: TimeInterval, decode: @escaping @Sendable (JSON) throws -> T) throws -> T {
     let box = Box<Result<T, Error>>()
     let done = DispatchSemaphore(value: 0)
+    let deadline = Date().addingTimeInterval(timeout)
     queue.async { [self] in
-      box.value = run(method, params, acknowledge, timeout, decode)
+      let left = deadline.timeIntervalSinceNow
+      if left > 0 {
+        box.value = run(method, params, acknowledge, left, decode, lifecycle: true)
+      }
       done.signal()
     }
     let answered = done.wait(timeout: .now() + timeout + 0.1) == .success
@@ -101,21 +123,40 @@ package final class HostControlChannel: @unchecked Sendable {
     flush()
   }
 
+  /// The link was found lost elsewhere (the delivery poll): fail later controls as well.
+  package func connectionLost(_ error: Error) {
+    queue.async { [self] in
+      if lostConnection == nil { lostConnection = error }
+    }
+  }
+
   /// The newest delivery sequence received, for requests that report it themselves.
   package func noteReceived(_ sequence: Int) {
     queue.async { [self] in received = max(received, sequence) }
   }
 
   private func run<T>(_ method: String, _ params: [String: JSON], _ acknowledge: Bool,
-    _ timeout: TimeInterval?, _ decode: (JSON) throws -> T) -> Result<T, Error> {
+    _ timeout: TimeInterval?, _ decode: (JSON) throws -> T, lifecycle: Bool = false) -> Result<T, Error> {
+    if let lostConnection, !lifecycle { return .failure(lostConnection) }
     var params = params
     if acknowledge { params["after"] = .int(received) }
+    let reply: JSON
     do {
-      let value = try decode(try transport(method, params, timeout))
+      reply = try transport(method, params, timeout)
+    } catch {
+      if case SubagentBridgeServer.BridgeError.timedOut = error { onStall?() }
+      // An RPC error is the host refusing this one request; anything else lost the link.
+      if !(error is RPCError), lostConnection == nil {
+        lostConnection = error
+        onConnectionLost?(error)
+      }
+      return .failure(error)
+    }
+    do {
+      let value = try decode(reply)
       if let delivery = value as? HostDeliveryReply { received = max(received, delivery.deliverySequence) }
       return .success(value)
     } catch {
-      if case SubagentBridgeServer.BridgeError.timedOut = error { onStall?() }
       return .failure(error)
     }
   }

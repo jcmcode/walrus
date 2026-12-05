@@ -728,6 +728,17 @@ public class ThreadSession {
     flushItems()
   }
 
+  /// `terminateNow` without blocking the caller: returns once the agent process has exited,
+  /// for callers that must not touch its checkout before then (deleting a worktree).
+  public func terminate(grace: TimeInterval = 1.5) async {
+    let a = agent
+    resetConnection()
+    queue.removeAll()
+    if status != .error { setStatus(.idle) }
+    flushItems()
+    await a?.terminate(grace: grace)
+  }
+
   /// Use a new launch spec from the next connect on (a running agent keeps going).
   public func updateSpec(_ spec: AgentSpec) {
     self.spec = spec

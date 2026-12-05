@@ -38,6 +38,9 @@ final class AppModel {
   var sessionHostUpdatePending = false
   @ObservationIgnored private var nextHostUpdateCheck = Date.distantPast
   @ObservationIgnored private var didHandOff = false
+  /// Threads deleted in this run. A host reply already on its way when a subagent was deleted
+  /// (its connect, an action, a wake) would otherwise read as a new child and save it again.
+  @ObservationIgnored private var deletedThreadIDs: Set<UUID> = []
 
   /// Agent display names by id. Rows read these (`agentName`) rather than `config`, so a
   /// Settings edit that renames nothing doesn't re-render every sidebar row and card.
@@ -49,7 +52,8 @@ final class AppModel {
 
   var config: WalrusConfig {
     didSet {
-      if oldValue.agents != config.agents {
+      let agentsEdited = oldValue.agents != config.agents
+      if agentsEdited {
         let names = Self.agentNames(config)
         if names != agentNames { agentNames = names }
         agentsChanged(from: oldValue.agents)
@@ -66,7 +70,14 @@ final class AppModel {
       previous.island = config.island
       previous.themeSurfaces = config.themeSurfaces
       if (sessionHost != nil && previous != config) || oldValue.bridgeEnabled != config.bridgeEnabled {
-        syncSubagentBridge()
+        // Agent edits arrive per keystroke from Settings; the host only needs the settled spec.
+        var otherThanAgents = previous
+        otherThanAgents.agents = config.agents
+        if agentsEdited, otherThanAgents == config {
+          scheduleAgentEditEffects(bridge: true)
+        } else {
+          syncSubagentBridge()
+        }
       }
       // Open pages follow the setting right away, not at the agent's next call.
       if oldValue.browserAllowExternal != config.browserAllowExternal {
@@ -1031,10 +1042,37 @@ final class AppModel {
       let spec = resolvedSpec(s.thread.agent, directStatus: s.thread.isStatusAgent == true)
       if spec != s.spec { s.updateSpec(spec) }
     }
-    refreshReadyAgents()
     syncUsageAgents()
-    if sessionHost == nil, !Snapshots.isIsolatedRun, !DemoData.isEnabled {
-      AdapterInstaller.prewarm(config.agents, replacing: old)
+    if agentEditBaseline == nil { agentEditBaseline = old }
+    scheduleAgentEditEffects(bridge: false)
+  }
+
+  @ObservationIgnored private var agentEditTask: Task<Void, Never>?
+  @ObservationIgnored private var agentEditNeedsBridge = false
+  /// The agent list before the current burst of edits, so prewarming compares the settled
+  /// spec with where the burst started rather than with the previous keystroke.
+  @ObservationIgnored private var agentEditBaseline: [AgentSpec]?
+
+  /// Settings edits an agent spec per keystroke, and every edit would otherwise spawn
+  /// readiness probes, start adapter installs for half-typed packages, and send the host a
+  /// config. Run those once typing pauses; they read `config` then, so the latest edit wins.
+  /// Persistence is unaffected: Settings saves the config on every change.
+  private func scheduleAgentEditEffects(bridge: Bool) {
+    if bridge { agentEditNeedsBridge = true }
+    agentEditTask?.cancel()
+    agentEditTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(400))
+      guard !Task.isCancelled, let self else { return }
+      self.agentEditTask = nil
+      let bridge = self.agentEditNeedsBridge
+      self.agentEditNeedsBridge = false
+      let old = self.agentEditBaseline ?? []
+      self.agentEditBaseline = nil
+      if bridge { self.syncSubagentBridge() }
+      self.refreshReadyAgents()
+      if self.sessionHost == nil, !Snapshots.isIsolatedRun, !DemoData.isEnabled {
+        AdapterInstaller.prewarm(self.config.agents, replacing: old)
+      }
     }
   }
 
@@ -1339,9 +1377,12 @@ final class AppModel {
       if !removeStatusThread(thread, cleanup: cleanup) { ordinary.append(thread) }
     }
     let exclusive = ordinary.filter { !cleanup.sharedIDs.contains($0.id) }
+    // The host replies to each delete once its agent has exited; Git waits for those replies.
+    var agentsStopped: [Task<Void, Never>] = []
     for thread in exclusive.reversed() {
       loadingSessions.removeValue(forKey: thread.id)?.cancel()
-      if let sessionHost { sessionHost.forget(thread.id) }
+      deletedThreadIDs.insert(thread.id)
+      if let sessionHost { agentsStopped.append(sessionHost.forget(thread.id)) }
       else { sessions[thread.id]?.shutdown() }
       self[session: thread.id] = nil
       activity[thread.id] = nil
@@ -1369,11 +1410,12 @@ final class AppModel {
     for thread in exclusive { forgetThread(thread) }
 
     guard !terminalNames.isEmpty else { return }
-    Task.detached { [weak self, terminalNames, tabPrefixes, projects] in
+    Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
       var names = terminalNames
       for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
       for name in names { Tmux.kill(name) }
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
+      for stopped in agentsStopped { await stopped.value }
       let directories = await self?.workingDirectories ?? []
       for thread in deletion.worktrees(protecting: directories).reversed()
       where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
@@ -1504,7 +1546,8 @@ final class AppModel {
       sessionHost = host
       host.browser = browsers
       host.sessionForDelivery = { [weak self] info in
-        guard let self else { return nil }
+        // Late deliveries and notices for a deleted thread go nowhere.
+        guard let self, !deletedThreadIDs.contains(info.id) else { return nil }
         if let s = sessions[info.id] { return s }
         if threadInfo(for: info.id) == nil {
           guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }

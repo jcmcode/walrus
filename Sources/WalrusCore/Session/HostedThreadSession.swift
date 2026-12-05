@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -58,25 +59,34 @@ struct SessionChange: Codable {
   }
 }
 
-/// What a mirror already shows of its transcript, sent with each action. When the host has to
-/// create the session for that action, it loads the same cached file the GUI decoded; if the
-/// result matches, the first delivery leaves the rows out instead of packing, base64-ing and
-/// reconciling every one of them on the main actor. Hosts that predate it ignore the field.
-package struct TranscriptFingerprint: Codable, Equatable {
+/// What a mirror already shows of its transcript, sent with its connect. When the host has to
+/// create the session for it, it loads the same cached file the GUI decoded; if the result is
+/// identical, the first delivery leaves the rows out instead of packing, base64-ing and
+/// reconciling every one of them on the main actor. Anything short of every field of every
+/// row can accept a different transcript (an earlier tool row that finished in the file but
+/// not on screen), so it is a digest of the whole encoding. `Hasher` is seeded per process,
+/// so it is SHA-256 over sorted-key JSON, which both processes produce identically.
+/// Hosts that predate it ignore the field; a cache without a digest resends every row.
+package struct TranscriptFingerprint: Codable, Equatable, Sendable {
   package var count: Int
-  package var lastID: String?
-  /// The last row is the one a stale cache would most likely differ in.
-  package var lastLength: Int?
+  package var digest: String
 
+  /// Costs a full encode of the transcript: build it off the main actor.
   package init(_ items: [ChatItem]) {
     count = items.count
-    lastID = items.last?.id
-    lastLength = items.last.map { $0.text.utf8.count }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    // An unencodable transcript gets no digest, which never matches.
+    digest = (try? encoder.encode(items)).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? ""
   }
 
   /// An empty transcript has nothing to skip.
+  package func matches(_ other: TranscriptFingerprint) -> Bool {
+    count > 0 && !digest.isEmpty && other == self
+  }
+
   package func matches(_ items: [ChatItem]) -> Bool {
-    count > 0 && Self(items) == self
+    matches(Self(items))
   }
 }
 
@@ -138,9 +148,14 @@ final class HostedThreadSession: ThreadSession {
   /// Prompts answered whose reply hasn't arrived. The prompt goes away at once, and a
   /// delivery built before the host saw the answer doesn't bring it back.
   private var answered: Set<String> = []
+  /// The thread as the host last reported it (or as the index had it before any delivery).
+  /// A failed edit goes back to this, not to whatever was on screen when it was made: with
+  /// A→B→C where both fail, B is a value the host never accepted.
+  private var confirmedThread: ThreadInfo
 
   init(thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem], client: SessionHostClient) {
     self.client = client
+    confirmedThread = thread
     super.init(thread: thread, spec: spec, cachedItems: cached)
   }
 
@@ -160,9 +175,14 @@ final class HostedThreadSession: ThreadSession {
 
   /// Controls go out in order behind the client's queue; the host's reply updates this
   /// mirror when it arrives instead of holding the main actor until it does.
+  /// Only a connect can be the one that creates the host's session, so only it carries the
+  /// rows for a fingerprint. The array is copy-on-write: capturing it here costs nothing, and
+  /// the digest is computed on the control queue.
   private func perform(_ action: SessionAction, prepare: @escaping @MainActor () -> Void = {},
     failed: @escaping @MainActor () -> Void = {}) {
-    client.perform(action, thread: thread, cache: TranscriptFingerprint(items), prepare: prepare) { [weak self] error in
+    var shown: [ChatItem]?
+    if case .connect = action { shown = items }
+    client.perform(action, thread: thread, shown: shown, prepare: prepare) { [weak self] error in
       failed()
       guard let self else { return }
       status = .error
@@ -180,8 +200,15 @@ final class HostedThreadSession: ThreadSession {
   override func cancel() { perform(.cancel) }
   override func respond(promptID: String, optionID: String) {
     guard answered.insert(promptID).inserted else { return }  // a second click on the same prompt
-    if permission?.id == promptID { permission = nil }
-    perform(.respond(promptID, optionID), prepare: { [weak self] in self?.answered.remove(promptID) })
+    let hidden = permission?.id == promptID ? permission : nil
+    if hidden != nil { permission = nil }
+    perform(.respond(promptID, optionID), prepare: { [weak self] in
+      self?.answered.remove(promptID)
+    }, failed: { [weak self] in
+      // The host never got the answer: put the question back so it can be answered again.
+      guard let self, let hidden, permission == nil else { return }
+      permission = hidden
+    })
   }
   override func setMode(_ id: String) { perform(.mode(id)) }
   override func setModel(_ id: String) { perform(.model(id)) }
@@ -200,16 +227,17 @@ final class HostedThreadSession: ThreadSession {
     perform(.editThread(original, edited), prepare: { [weak self] in
       self?.pendingEdits -= 1
     }, failed: { [weak self] in
-      // Undo only if nothing newer replaced it.
-      guard let self, pendingEdits == 0, thread == edited else { return }
-      thread = original
-      onThreadChange?(original)
+      // Undo once no other edit is still on its way, and only if nothing newer replaced it.
+      guard let self, pendingEdits == 0, thread == edited, thread != confirmedThread else { return }
+      thread = confirmedThread
+      onThreadChange?(thread)
     })
   }
 
   func apply(_ change: SessionChange) {
     let s = change.state
     applyHostedRows(change)
+    confirmedThread = s.thread
     if pendingEdits == 0, thread != s.thread { thread = s.thread; onThreadChange?(thread) }
     if status != s.status { status = s.status }
     let prompt = s.permission.flatMap { answered.contains($0.id) ? nil : $0 }

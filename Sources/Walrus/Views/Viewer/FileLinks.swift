@@ -142,13 +142,20 @@ private struct FileLinkResolverModifier: ViewModifier {
   let text: String
   @Environment(\.fileLinks) private var ctx
   /// Nil until this view resolves anything itself; until then a remount shows the last
-  /// result for the same text, so its links are there on the first layout pass.
-  @State private var map: [String: String]?
+  /// result for the same text, so its links are there on the first layout pass. Kept with
+  /// the base it was resolved against, so a changed base never shows the old base's links.
+  @State private var resolved: Resolved?
   @State private var history = History()
+
+  private struct Resolved: Equatable {
+    let base: String
+    let map: [String: String]
+  }
 
   /// Not state: only the resolve task reads it, and changing it shouldn't redraw.
   private final class History {
-    var resolved = false
+    /// The base of the last resolve, so only a changed text (not a changed base) debounces.
+    var base: String?
     /// The last result, kept for a streaming message whose new text isn't cached yet.
     var last: [String: String]?
   }
@@ -158,7 +165,10 @@ private struct FileLinkResolverModifier: ViewModifier {
   private static let debounce: Duration = .milliseconds(250)
 
   private var shown: [String: String] {
-    map ?? ctx.flatMap { FileLinkCache.cachedResult(in: text, base: $0.baseDir) } ?? history.last ?? [:]
+    guard let base = ctx?.baseDir else { return [:] }
+    if let resolved, resolved.base == base { return resolved.map }
+    if let cached = FileLinkCache.cachedResult(in: text, base: base) { return cached }
+    return history.base == base ? history.last ?? [:] : [:]
   }
 
   func body(content: Content) -> some View {
@@ -176,16 +186,24 @@ private struct FileLinkResolverModifier: ViewModifier {
         }
       )
       .task(id: Key(text: text, base: ctx?.baseDir)) {
-        guard let base = ctx?.baseDir else { return }
-        // A first resolve runs at once; a changed text (a streaming message) waits a beat
-        // so a fast stream doesn't rescan the whole message per token.
-        if history.resolved {
+        guard let base = ctx?.baseDir else {
+          if resolved != nil { resolved = nil }
+          return
+        }
+        // A first resolve (or one for a new base) runs at once; a changed text (a streaming
+        // message) waits a beat so a fast stream doesn't rescan the whole message per token.
+        if history.base == base {
           do { try await Task.sleep(for: Self.debounce) } catch { return }
         }
-        history.resolved = true
+        // Captured before the await: `resolve` caches its result, so `shown` read afterwards
+        // would already equal `found` and the first resolve would never redraw.
+        let displayed = shown
         let found = await FileLinkCache.resolve(in: text, base: base)
         guard !Task.isCancelled else { return }
-        if found != shown { map = found }
+        if found != displayed || (resolved != nil && resolved?.base != base) {
+          resolved = Resolved(base: base, map: found)
+        }
+        history.base = base
         history.last = found
       }
   }
