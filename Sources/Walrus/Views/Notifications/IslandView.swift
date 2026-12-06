@@ -32,13 +32,17 @@ struct IslandView: View {
   private var activity: IslandActivity { island.activity }
   private var reply: IslandActivity.Row? { activity.rows.first { $0.id == island.replyTo } }
   private var transitionAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
+  private var shellContentAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.24) }
+  private var chevronAnimation: Animation? { reduceMotion ? nil : .spring(duration: 0.44, bounce: 0.08) }
 
   /// Window bounds follow the spring. Only the portion below the camera reveals content;
   /// keeping its final typesetting width avoids text reflow on each animation frame.
   var body: some View {
     GeometryReader { proxy in
       let size = proxy.size
-      let openProgress = min(1, max(0, (size.height - layout.headerHeight) / 36))
+      let bodyVisibleHeight = max(0, size.height - layout.headerHeight)
+      let openProgress = islandSmoothstep(bodyVisibleHeight / 36)
+      let bodyReveal = islandSmoothstep(bodyVisibleHeight / 34)
       let shoulder: CGFloat = layout.hasNotch
         ? min(8 + 5 * openProgress, size.height / 2, size.width / 4)
         : 0
@@ -58,7 +62,11 @@ struct IslandView: View {
               sessions
                 .padding(.horizontal, bodyPad)
                 .frame(width: layout.expandedWidth)
-                .transition(contentTransition(x: -6))
+                .transition(
+                  reduceMotion
+                    ? .identity
+                    : .opacity.combined(with: .offset(y: -8)).combined(with: .scale(scale: 0.97, anchor: .top))
+                )
             }
           } else if let peek = activity.activePeek {
             switch peek {
@@ -77,10 +85,11 @@ struct IslandView: View {
             }
           }
         }
-        .animation(transitionAnimation, value: island.expanded)
-        .animation(transitionAnimation, value: island.replyTo)
-        .animation(transitionAnimation, value: activity.activePeek)
-        .frame(width: size.width, height: max(0, size.height - layout.headerHeight), alignment: .top)
+        .opacity(bodyReveal)
+        .animation(shellContentAnimation, value: island.expanded)
+        .animation(shellContentAnimation, value: island.replyTo)
+        .animation(shellContentAnimation, value: activity.activePeek)
+        .frame(width: size.width, height: bodyVisibleHeight, alignment: .top)
         .clipped()
         .allowsHitTesting(island.expanded || activity.activePeek != nil)
       }
@@ -175,69 +184,77 @@ struct IslandView: View {
     let notch = min(width, layout.cutout)
     let wing = layout.notchWingWidth(at: width)
     // Reveal expanded header labels only once the panel opens past the completion-peek size.
-    let detail = min(1, max(0, notch > 0 ? (wing - 92) / 30 : (width - 290) / 80))
+    let detail = islandSmoothstep(notch > 0 ? (wing - 92) / 30 : (width - 290) / 80)
     let compactVisible = detail < 0.98
     return Button { island.toggle() } label: {
       HStack(spacing: 0) {
         if notch > 0 {
           // Left wing (outside the camera cutout, inset cleanly from the concave ear).
-          HStack(spacing: 6 * detail) {
-            signalIcon
-            IslandLabelReveal(fraction: detail, anchor: .leading) {
-              HStack(spacing: 6) {
-                Text("Walrus").font(Theme.ui(12, .semibold)).foregroundStyle(IslandPalette.ink)
-                if activity.needsInput > 0 {
-                  statusPill("\(activity.needsInput)", tint: IslandPalette.amber)
-                } else if activity.running > 0 {
-                  statusPill("\(activity.running)", tint: IslandPalette.working)
+          IslandWingLayout(edgeAlignment: .leading, fraction: detail) {
+            HStack(spacing: 6 * detail) {
+              signalIcon
+              IslandLabelReveal(fraction: detail, anchor: .leading) {
+                HStack(spacing: 6) {
+                  Text("Walrus").font(Theme.ui(12, .semibold)).foregroundStyle(IslandPalette.ink)
+                  if activity.needsInput > 0 {
+                    statusPill("\(activity.needsInput)", tint: IslandPalette.amber)
+                  } else if activity.running > 0 {
+                    statusPill("\(activity.running)", tint: IslandPalette.working)
+                  }
                 }
               }
+              .clipped().opacity(detail)
             }
-            .clipped().opacity(detail)
           }
           .padding(.leading, shoulder + 4 * detail)
-          .frame(width: wing, alignment: detail > 0.5 ? .leading : .center)
+          .frame(width: wing, height: layout.headerHeight)
           .clipped()
 
           Color.clear.frame(width: notch)
 
           // Right wing (outside the camera cutout, inset cleanly from the concave ear).
-          ZStack(alignment: detail > 0.5 ? .trailing : .center) {
+          ZStack {
             if compactVisible {
-              Group {
-                if activity.permissionPeek != nil {
-                  Text("Ask").foregroundStyle(IslandPalette.amber)
-                } else if activity.peek != nil {
-                  Text("Done").foregroundStyle(IslandPalette.green)
-                } else if activity.needsInput > 0 {
-                  Text(count < 100 ? String(count) : "99+")
-                    .foregroundStyle(IslandPalette.amber)
-                    .contentTransition(reduceMotion ? .identity : .numericText())
-                } else if activity.running == 1 {
-                  IslandEqualizer(
-                    tint: IslandPalette.working,
-                    animate: !reduceMotion && previewLayout == nil
-                  )
-                } else if count > 0 {
-                  Text(count < 100 ? String(count) : "99+")
-                    .foregroundStyle(IslandPalette.ink)
-                    .contentTransition(reduceMotion ? .identity : .numericText())
-                } else {
-                  chevron
+              IslandWingLayout(edgeAlignment: .trailing, fraction: detail) {
+                Group {
+                  if activity.permissionPeek != nil {
+                    Text("Ask").foregroundStyle(IslandPalette.amber)
+                  } else if activity.peek != nil {
+                    Text("Done").foregroundStyle(IslandPalette.green)
+                  } else if activity.needsInput > 0 {
+                    Text(count < 100 ? String(count) : "99+")
+                      .foregroundStyle(IslandPalette.amber)
+                      .contentTransition(reduceMotion ? .identity : .numericText())
+                  } else if activity.running == 1 {
+                    IslandEqualizer(
+                      tint: IslandPalette.working,
+                      animate: !reduceMotion && previewLayout == nil
+                    )
+                  } else if count > 0 {
+                    Text(count < 100 ? String(count) : "99+")
+                      .foregroundStyle(IslandPalette.ink)
+                      .contentTransition(reduceMotion ? .identity : .numericText())
+                  } else {
+                    chevron
+                  }
                 }
+                .fixedSize()
               }
               .opacity(1 - detail)
             }
 
-            HStack(spacing: 5) {
-              Text(sessionCount)
-              chevron
+            IslandWingLayout(edgeAlignment: .trailing, fraction: detail) {
+              HStack(spacing: 5) {
+                Text(sessionCount)
+                chevron
+              }
+              .fixedSize()
             }
-            .fixedSize().opacity(detail).foregroundStyle(IslandPalette.inkSecondary)
+            .opacity(detail).foregroundStyle(IslandPalette.inkSecondary)
           }
           .font(Theme.ui(11.5, .semibold)).monospacedDigit()
           .padding(.trailing, shoulder + 6 * detail)
-          .frame(width: wing, alignment: detail > 0.5 ? .trailing : .center)
+          .frame(width: wing, height: layout.headerHeight)
           .clipped()
         } else {
           HStack(spacing: 0) {
@@ -296,7 +313,7 @@ struct IslandView: View {
     Image(systemName: "chevron.down")
       .font(.system(size: 8, weight: .bold)).foregroundStyle(IslandPalette.inkSecondary)
       .rotationEffect(.degrees(island.expanded ? 180 : 0))
-      .animation(transitionAnimation, value: island.expanded)
+      .animation(chevronAnimation, value: island.expanded)
   }
 
   // MARK: - Compact Peek Banners
@@ -853,6 +870,35 @@ private struct IslandEqualizer: View {
   private static func scale(_ wave: CGFloat) -> CGFloat { (4.5 + wave * 7.5) / 12 }
 }
 
+private func islandSmoothstep(_ t: CGFloat) -> CGFloat {
+  let x = min(1, max(0, t))
+  return x * x * (3 - 2 * x)
+}
+
+/// Smoothly glides wing content between centered (compact) and edge-aligned (expanded)
+/// without an abrupt alignment snap mid-transition.
+private struct IslandWingLayout: Layout {
+  let edgeAlignment: HorizontalAlignment
+  let fraction: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    guard let child = subviews.first else { return }
+    let size = child.sizeThatFits(ProposedViewSize(width: bounds.width, height: bounds.height))
+    let centeredX = bounds.midX - size.width / 2
+    let edgeX = edgeAlignment == .leading ? bounds.minX : bounds.maxX - size.width
+    let x = centeredX + (edgeX - centeredX) * fraction
+    child.place(
+      at: CGPoint(x: x, y: bounds.midY),
+      anchor: .leading,
+      proposal: ProposedViewSize(width: size.width, height: size.height)
+    )
+  }
+}
+
 /// Reserve a fraction of the label's intrinsic width as the wings open. Theme fonts and
 /// multi-digit session counts can both exceed the width of the default SF label.
 private struct IslandLabelReveal: Layout {
@@ -877,7 +923,7 @@ private struct IslandOutline: Shape {
   var headerHeight: CGFloat
 
   func path(in rect: CGRect) -> Path {
-    let progress = min(1, max(0, (rect.height - headerHeight) / 36))
+    let progress = islandSmoothstep((rect.height - headerHeight) / 36)
     guard notched else {
       let compactRadius = min(rect.height / 2, 16)
       let radius = min(rect.height / 2, rect.width / 2, compactRadius + (22 - compactRadius) * progress)
@@ -924,7 +970,7 @@ private struct IslandNotchRim: Shape {
   var headerHeight: CGFloat
 
   func path(in rect: CGRect) -> Path {
-    let progress = min(1, max(0, (rect.height - headerHeight) / 36))
+    let progress = islandSmoothstep((rect.height - headerHeight) / 36)
     let s = min(8 + 5 * progress, rect.height / 2, rect.width / 4)
     let r = min(11 + 11 * progress, max(0, rect.height - s), max(0, (rect.width - 2 * s) / 2))
     let inset: CGFloat = 0.4

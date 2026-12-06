@@ -44,5 +44,28 @@ enum NotificationSnapshots {
     s.shot("menubar-panel", CGSize(width: 320, height: 640), settle: 0.4) {
       MenuBarPanelView(onJump: { _ in }, onNewThread: {}, onOpen: {}, onQuit: {})
     }
+    let idleModel = AppModel(store: m.store)
+    s.shot("menubar-label", CGSize(width: 240, height: 110)) {
+      VStack(spacing: 10) {
+        HStack(spacing: 16) {
+          MenuBarLabel().environment(idleModel)
+          MenuBarLabel().environment(m)
+          Image(systemName: "terminal")
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14).frame(height: 28)
+        .background(Color(hex: 0x1E1F24), in: RoundedRectangle(cornerRadius: 6))
+
+        HStack(spacing: 16) {
+          MenuBarLabel().environment(idleModel)
+          MenuBarLabel().environment(m)
+          Image(systemName: "terminal")
+        }
+        .foregroundStyle(.black)
+        .padding(.horizontal, 14).frame(height: 28)
+        .background(Color(hex: 0xEAECEF), in: RoundedRectangle(cornerRadius: 6))
+      }
+      .padding(12)
+    }
   }
 }

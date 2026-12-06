@@ -1,20 +1,18 @@
 import SwiftUI
 import WalrusCore
 
-/// Menu bar icon: reflects idle / working / needs input (with count).
+/// Menu bar icon: the Walrus logo, with an attention count when a session needs input.
 struct MenuBarLabel: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openWindow) private var openWindow
 
   var body: some View {
     HStack(spacing: 3) {
+      Image(nsImage: WalrusLogo.menuBarIcon)
+        .renderingMode(.template)
+        .accessibilityLabel("Walrus")
       if model.attention > 0 {
-        Image(systemName: "bell.badge.fill")
         Text("\(model.attention)")
-      } else if model.running > 0 {
-        Image(systemName: "waveform")
-      } else {
-        Image(systemName: model.notifications.unread > 0 ? "terminal.fill" : "terminal")
       }
     }
     .onAppear { model.openMainWindow = { openWindow(id: "main") } }
