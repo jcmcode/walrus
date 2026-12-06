@@ -29,8 +29,9 @@ enum LayoutSoakSnapshots {
     let size = NSSize(
       width: env["WALRUS_SOAK_WIDTH"].flatMap(Double.init) ?? 820,
       height: env["WALRUS_SOAK_HEIGHT"].flatMap(Double.init) ?? 700)
+    session.items = items
     let host = NSHostingView(
-      rootView: TranscriptView(session: session, paneHeight: size.height, overrideItems: items)
+      rootView: TranscriptView(session: session)
         .environment(r.model)
         .background(Theme.bg))
     host.frame = NSRect(origin: .zero, size: size)
@@ -64,6 +65,7 @@ enum LayoutSoakSnapshots {
     guard let scroll = host.firstDescendant(of: NSScrollView.self) else {
       print("layout-soak: no scroll view found"); exit(1)
     }
+    checkScrollPosition(scroll, session: session, window: window)
 
     // Shake: jump around the history, evict parsed markdown, resize the pane.
     let heights: [CGFloat] = [1, 0.75, 1.1, 0.85, 1].map { size.height * $0 }
@@ -91,7 +93,172 @@ enum LayoutSoakSnapshots {
     let verdict = cpu <= idleBudget ? "settled" : "SPINNING"
     print(String(format: "layout-soak transcript: idle main-thread CPU %.1f%% (%@)", cpu * 100, verdict))
     if cpu > idleBudget { exit(1) }
+    checkRevealOrdering(window: window)
     checkHistoryDiffHeights(window: window, model: r.model)
+  }
+
+  /// AppKit posts these two changes synchronously. Drive both orders before yielding
+  /// to the follow controller, including the order async Markdown layout can produce.
+  private static func checkRevealOrdering(window: NSWindow) {
+    final class Document: NSView { override var isFlipped: Bool { true } }
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 400))
+    let doc = Document(frame: NSRect(x: 0, y: 0, width: 400, height: 4_000))
+    scroll.documentView = doc
+    window.contentView = scroll
+    let scrolling = TranscriptScrolling()
+    scrolling.attach(scroll)
+    for growthFirst in [false, true] {
+      scrolling.jumpToLatest()
+      spin(0.1)
+      let target = scroll.documentVisibleRect.offsetBy(dx: 0, dy: -300)
+      func grow() { doc.setFrameSize(NSSize(width: doc.frame.width, height: doc.frame.height + 200)) }
+      if growthFirst { grow() }
+      doc.scrollToVisible(target)
+      if !growthFirst { grow() }
+      spin(0.1)
+      guard !scrolling.following, abs(scroll.documentVisibleRect.minY - target.minY) <= 1 else {
+        print("layout-soak: reveal lost to document growth (growth first: \(growthFirst))"); exit(1)
+      }
+    }
+    scrolling.attach(nil)
+  }
+
+  /// A wheel step used to change the estimated height of the history above the reader
+  /// by more than the step itself. Exercise the native scroll view with live row updates.
+  private static func checkScrollPosition(_ scroll: NSScrollView, session: ThreadSession, window: NSWindow) {
+    guard let doc = scroll.documentView else { print("layout-soak: missing document"); exit(1) }
+    func bottomGap() -> CGFloat {
+      let visible = scroll.documentVisibleRect
+      return doc.isFlipped ? doc.bounds.maxY - visible.maxY : visible.minY - doc.bounds.minY
+    }
+    func checkLatest(_ label: String) {
+      // A resize or long jump can realize several pages over successive display passes.
+      let deadline = Date().addingTimeInterval(1)
+      while bottomGap() > 3 && Date() < deadline { spin(0.02) }
+      guard bottomGap() <= 3 else {
+        print("layout-soak: \(label) left the latest output \(Int(bottomGap())) pt outside the viewport"); exit(1)
+      }
+    }
+    func wheel(_ points: Int32, duringScroll: () -> Void = {}) {
+      guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                             wheel1: points, wheel2: 0, wheel3: 0), let event = NSEvent(cgEvent: cg)
+      else { print("layout-soak: could not create scroll event"); exit(1) }
+      scroll.scrollWheel(with: event)
+      duringScroll()
+      spin(0.4)
+    }
+    func appendPage(_ prefix: String) {
+      // Put the reply second in its page so the preceding row can reflow independently.
+      let size = TranscriptLayout.pageSize
+      let count = size + 1 + (size - session.rows.count % size) % size
+      var messages = (0..<count).map {
+        ChatItem(id: "\(prefix)-\($0)", kind: .user, text: "Message \($0)")
+      }
+      messages.append(ChatItem(id: "\(prefix)-reply", kind: .assistant, text: "A reply in progress."))
+      session.items += messages
+      spin(0.4)
+    }
+    // Even in a tall custom pane, the 360 pt wheel step should land inside this reply.
+    let paragraphs = max(50, Int(ceil((scroll.contentView.bounds.height + 440) / 20)))
+    let output = String(repeating: "\n\nAnother **paragraph** of output.", count: paragraphs)
+    func growReply() {
+      session.items[session.rows.count - 1].text += output
+      spin(0.4)
+    }
+    checkLatest("opening the transcript")
+    let saved = session.items
+    appendPage("soak-burst")
+    checkLatest("appending messages")
+    growReply()
+    checkLatest("growing a message in place")
+
+    wheel(360)
+    guard abs(bottomGap() - 360) <= 3 else {
+      print("layout-soak: a 360 pt wheel step landed \(Int(bottomGap())) pt from the bottom"); exit(1)
+    }
+    func checkReading(_ label: String, at position: CGFloat) {
+      let shift = scroll.documentVisibleRect.minY - position
+      guard abs(shift) <= 3 else {
+        print("layout-soak: \(label) moved the reader by \(Int(shift)) pt"); exit(1)
+      }
+    }
+    let gapBeforeEdit = bottomGap()
+    let heightBeforeEdit = doc.bounds.height
+    session.items[session.rows.count - 2].text += String(repeating: "\nEarlier tool output", count: 40)
+    spin(0.4)
+    guard doc.bounds.height > heightBeforeEdit + 100, abs(bottomGap() - gapBeforeEdit) <= 3 else {
+      print("layout-soak: an earlier row growing in the same page displaced the visible reply"); exit(1)
+    }
+    let position = scroll.documentVisibleRect.minY
+    growReply()
+    checkReading("streaming", at: position)
+    appendPage("soak-followup")
+    checkReading("appending a page", at: position)
+    wheel(-200_000)
+    checkLatest("scrolling back to the bottom")
+    growReply()
+    checkLatest("resuming follow after a user scroll")
+
+    let endPosition = scroll.documentVisibleRect.minY
+    wheel(360) { session.items[session.rows.count - 1].text += output }
+    let travel = (scroll.documentVisibleRect.minY - endPosition) * (doc.isFlipped ? -1 : 1)
+    guard abs(travel - 360) <= 3 else {
+      print("layout-soak: streaming during a 360 pt wheel step moved the reader by \(Int(travel)) pt"); exit(1)
+    }
+
+    // Scrub to older pages, then use the same button as the reader to reattach.
+    wheel(12_000)
+    guard bottomGap() > 100 else { print("layout-soak: could not reach older pages"); exit(1) }
+    let olderPosition = scroll.documentVisibleRect.minY
+    appendPage("soak-background")
+    checkReading("new output while reading older pages", at: olderPosition)
+    func click(at location: NSPoint) {
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        guard let click = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { exit(1) }
+        window.sendEvent(click)
+      }
+      spin(0.4)
+    }
+    click(at: NSPoint(x: window.frame.width / 2, y: 22))
+    checkLatest("Jump to latest")
+    growReply()
+    checkLatest("resuming follow after Jump to latest")
+
+    // Accessibility can reveal text without generating a live wheel gesture.
+    let target = scroll.documentVisibleRect.offsetBy(dx: 0, dy: doc.isFlipped ? -300 : 300)
+    doc.scrollToVisible(target)
+    let revealed = scroll.documentVisibleRect.minY
+    guard bottomGap() > 100 else { print("layout-soak: reveal did not move the viewport"); exit(1) }
+    session.items[session.rows.count - 1].text += output
+    window.contentView?.layoutSubtreeIfNeeded()
+    spin(0.4)
+    checkReading("output during a request to reveal text", at: revealed)
+
+    // Visit a thought, expand it, and remount its page. The next click must collapse it.
+    let thought = ChatItem(id: "soak-thought", kind: .thought, text: String(repeating: "Thought\n", count: 24))
+    session.items = [thought] + (0..<(8 * TranscriptLayout.pageSize)).map {
+      ChatItem(id: "soak-history-\($0)", kind: .user, text: "Message \($0)")
+    }
+    spin(0.4)
+    wheel(200_000)
+    func clickThought() {
+      let x = max(0, (doc.bounds.width - 780) / 2) + 48
+      let y = doc.isFlipped ? doc.bounds.minY + 29 : doc.bounds.maxY - 29
+      click(at: doc.convert(NSPoint(x: x, y: y), to: nil))
+    }
+    let collapsed = doc.bounds.height
+    clickThought()
+    guard doc.bounds.height > collapsed + 100 else { print("layout-soak: thought did not expand"); exit(1) }
+    wheel(-200_000)
+    wheel(200_000)
+    let expanded = doc.bounds.height
+    clickThought()
+    guard doc.bounds.height < expanded - 100 else { print("layout-soak: thought lost its disclosure state"); exit(1) }
+    session.items = saved
+    spin(0.3)
+    print("layout-soak: wheel scrolling, streaming and Jump to latest held their positions")
   }
 
   /// Exercise the complete tool card, including its initial expansion and a cold diff.

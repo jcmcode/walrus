@@ -1,37 +1,17 @@
 import Foundation
 
-/// How the transcript splits its rows between a lazy history and an eager tail, and how it
-/// notices that its stick-to-bottom scrolling has turned into a loop.
-///
-/// Every "Walrus is at 100% CPU" report so far (the sidebar in 603b094, the subagent drawer
-/// in 85f4a80, then the transcript) was a SwiftUI `LazyVStack` of variable-height rows that
-/// never settled: samples show `LazyLayoutViewCache.updateItemPhases` flipping a row's phase
-/// on every pass. A row near the viewport edge lands at one position when it is realized
-/// (its real height) and another when it isn't (the stack's estimate), so each layout undoes
-/// the last, with nothing streaming and the window not even on screen. An eager stack has no
-/// phases, but laying out a 700-row transcript eagerly takes about a second.
-///
-/// So the newest rows, where an idle transcript sits, are eager: the viewport and both its
-/// edges stay inside them, and no lazy row is near an edge to flip. Only older history is
-/// lazy. The boundary moves in whole chunks, so a row changes container (and remounts) once
-/// per `chunk` new rows rather than on every new row.
+/// Fixed groups keep a message in the same container as output arrives or the pane
+/// resizes. The transcript mounts nearby groups and retains each offscreen group's
+/// height, so measuring a tall reply cannot change the estimate for every other group.
 package enum TranscriptLayout {
-  /// Fallback for surfaces that don't supply their viewport size.
-  package static let eagerTail = 100
-  /// The boundary advances this many rows at a time.
-  package static let chunk = 50
+  package static let pageSize = 16
 
-  /// Even a collapsed tool row occupies about 26 points. Budget one eager row per
-  /// 16 points of pane height, leaving the lazy boundary well above the viewport.
-  /// Round the boundary in batches so streaming and small resizes keep rows mounted.
-  package static func historySplit(rowCount: Int, paneHeight: Double = .infinity) -> Int {
-    guard rowCount > 0 else { return 0 }
-    if paneHeight.isFinite, paneHeight > 0 {
-      guard paneHeight / 16 < Double(rowCount) else { return 0 }
-      let tail = max(32, Int(ceil(paneHeight / 16)))
-      return max(0, (rowCount - tail) / 16 * 16)
+  /// The empty transcript still needs a page for permission prompts and turn activity.
+  package static func pages(rowCount: Int) -> [Range<Int>] {
+    guard rowCount > 0 else { return [0..<0] }
+    return stride(from: 0, to: rowCount, by: pageSize).map { start in
+      start..<(start + min(pageSize, rowCount - start))
     }
-    return max(0, (rowCount - eagerTail) / chunk * chunk)
   }
 }
 

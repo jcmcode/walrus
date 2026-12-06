@@ -2,33 +2,15 @@ import Foundation
 import WalrusCore
 
 func transcriptLayoutTests(_ t: T) throws {
-  let tail = TranscriptLayout.eagerTail, chunk = TranscriptLayout.chunk
-
-  // Short and medium transcripts are entirely eager.
-  for n in [0, 1, tail, tail + chunk - 1] { t.eq(TranscriptLayout.historySplit(rowCount: n), 0) }
-
-  // Past that, the eager part always holds the newest eagerTail..<eagerTail+chunk rows, and
-  // the boundary lands on a chunk multiple, so it only moves once per chunk of new rows.
-  var moves = 0
-  var previous = TranscriptLayout.historySplit(rowCount: tail + chunk)
-  t.eq(previous, chunk)
-  for n in (tail + chunk)...(tail + chunk * 12) {
-    let split = TranscriptLayout.historySplit(rowCount: n)
-    t.expect(n - split >= tail && n - split < tail + chunk, "eager rows for \(n): \(n - split)")
-    t.eq(split % chunk, 0)
-    t.expect(split >= previous, "boundary never moves back")
-    if split != previous { moves += 1 }
-    previous = split
-  }
-  t.eq(moves, 11)
-
-  for height in [240, 700, 1600, 3200] {
-    let retained = max(32, Int(ceil(Double(height) / 16)))
-    for count in 0...400 {
-      let split = TranscriptLayout.historySplit(rowCount: count, paneHeight: Double(height))
-      t.expect(split % 16 == 0 && count - split >= min(count, retained) && count - split < retained + 16)
-    }
-  }
+  let size = TranscriptLayout.pageSize
+  t.eq(TranscriptLayout.pages(rowCount: 0), [0..<0])
+  t.eq(TranscriptLayout.pages(rowCount: 1), [0..<1])
+  t.eq(TranscriptLayout.pages(rowCount: size), [0..<size])
+  t.eq(TranscriptLayout.pages(rowCount: size + 1), [0..<size, size..<(size + 1)])
+  // Starting a third page leaves both older groups, and their scroll anchors, intact.
+  let twoPages = TranscriptLayout.pages(rowCount: size * 2)
+  t.eq(twoPages, [0..<size, size..<(2 * size)])
+  t.eq(TranscriptLayout.pages(rowCount: size * 2 + 1), twoPages + [(2 * size)..<(2 * size + 1)])
 
   // Following growing output or a resize is never a loop, however fast.
   var detector = FollowLoopDetector()

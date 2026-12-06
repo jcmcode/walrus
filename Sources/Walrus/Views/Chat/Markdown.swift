@@ -61,9 +61,8 @@ enum MarkdownParser {
 
   /// Pre-parse the assistant messages among the newest `tail` items off the main thread so
   /// switching to a thread renders cached markdown synchronously on the first frame. The
-  /// default covers the transcript's eager rows (`TranscriptLayout`), which all mount at
-  /// once: a message missed here lays out empty first and grows a pass later.
-  static func prewarm(_ items: [ChatItem], tail: Int = TranscriptLayout.eagerTail) {
+  /// default covers the last page and two nearby pages that can mount in the viewport.
+  static func prewarm(_ items: [ChatItem], tail: Int = 3 * TranscriptLayout.pageSize) {
     for item in items.suffix(tail).reversed() where item.kind == .assistant && !item.text.isEmpty {
       if Task.isCancelled { return }
       if cachedBlocks(item.text, messageID: item.id) == nil {

@@ -53,12 +53,12 @@ struct ToolBody: View {
   var cwd: String? = nil
   var showRaw = true
   var onOpenFile: ((String) -> Void)? = nil
-  @State private var inputShown = false
+  @State var disclosure = RowDisclosure()
 
   /// A diff already shows what an edit does. For Claude's Edit and Write the raw input is
   /// the whole file again as one escaped JSON line, so it starts behind "Show input".
   private var inputCollapsed: Bool {
-    !inputShown && tool.content.contains { if case .diff = $0 { return true } else { return false } }
+    !disclosure.inputShown && tool.content.contains { if case .diff = $0 { return true } else { return false } }
   }
 
   var body: some View {
@@ -66,7 +66,7 @@ struct ToolBody: View {
       ForEach(Array(tool.content.enumerated()), id: \.offset) { index, c in
         switch c {
         case .text(let t):
-          if !t.isEmpty { OutputText(text: t) }
+          if !t.isEmpty { OutputText(text: t, disclosure: disclosure, index: index) }
         case .diff(let path, let old, let new):
           DiffView(
             cacheKey: "\(tool.id)/\(index)", path: path, oldText: old, newText: new, cwd: cwd,
@@ -81,7 +81,7 @@ struct ToolBody: View {
       if showRaw, let raw = tool.rawInput, !raw.isEmpty {
         if inputCollapsed {
           Button {
-            inputShown = true
+            disclosure.inputShown = true
           } label: {
             HStack(spacing: 4) {
               Image(systemName: "chevron.right").font(.system(size: 7.5, weight: .semibold))
@@ -96,7 +96,7 @@ struct ToolBody: View {
           Text("INPUT")
             .font(Theme.mono(9.5, .semibold))
             .foregroundStyle(Theme.textMuted)
-          OutputText(text: raw, maxHeight: 120)
+          OutputText(text: raw, maxHeight: 120, disclosure: disclosure, index: nil)
         }
       }
     }
@@ -121,15 +121,16 @@ struct OutputText: View {
   let text: String
   var maxHeight: CGFloat = 220
   @State private var copied = false
-  @State private var showAll = false
+  let disclosure: RowDisclosure
+  let index: Int?
 
   var body: some View {
-    let preview = showAll ? nil : OutputPreview(text)
+    let preview = disclosure.fullOutputs.contains(index) ? nil : OutputPreview(text)
     let shown = preview?.text ?? text
     VStack(alignment: .leading, spacing: 4) {
       box(shown)
       if let preview, preview.truncated {
-        Button("Show all (\(preview.totalLines) lines)") { showAll = true }
+        Button("Show all (\(preview.totalLines) lines)") { disclosure.fullOutputs.insert(index) }
           .buttonStyle(.plain)
           .font(Theme.ui(11, .medium))
           .foregroundStyle(Theme.blue)
@@ -182,7 +183,7 @@ struct ToolRow: View {
   let tool: ToolInfo
   var cwd: String? = nil
   var onOpenFile: ((String) -> Void)? = nil
-  @State private var expansionOverride: Bool?
+  @State var disclosure = RowDisclosure()
   @State private var hover = false
   @State private var chipHover = false
 
@@ -195,7 +196,7 @@ struct ToolRow: View {
   }
 
   /// A remounted historical edit starts at its expanded height on the first layout.
-  private var expanded: Bool { expansionOverride ?? (hasDiff || tool.status == "failed") }
+  private var expanded: Bool { disclosure.expanded ?? (hasDiff || tool.status == "failed") }
 
   var body: some View {
     if tool.subagent != nil {
@@ -213,7 +214,7 @@ struct ToolRow: View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
         Button {
-          if hasDetail { withAnimation(.easeOut(duration: 0.14)) { expansionOverride = !expanded } }
+          if hasDetail { withAnimation(.easeOut(duration: 0.14)) { disclosure.expanded = !expanded } }
         } label: {
           HStack(spacing: 8) {
             Image(systemName: toolIcon(tool.kind))
@@ -259,7 +260,7 @@ struct ToolRow: View {
 
         if hasDetail {
           Button {
-            withAnimation(.easeOut(duration: 0.14)) { expansionOverride = !expanded }
+            withAnimation(.easeOut(duration: 0.14)) { disclosure.expanded = !expanded }
           } label: {
             Image(systemName: "chevron.right")
               .font(.system(size: 8.5, weight: .semibold))
@@ -283,16 +284,16 @@ struct ToolRow: View {
       .onHover { hover = $0 }
 
       if expanded && hasDetail {
-        ToolBody(tool: tool, cwd: cwd, onOpenFile: onOpenFile)
+        ToolBody(tool: tool, cwd: cwd, onOpenFile: onOpenFile, disclosure: disclosure)
           .padding(.leading, 18)
           .padding(.bottom, 4)
       }
     }
     .onChange(of: hasDiff) { _, nowHasDiff in
-      if nowHasDiff { expansionOverride = true }
+      if nowHasDiff { disclosure.expanded = true }
     }
     .onChange(of: tool.status) { _, newStatus in
-      if newStatus == "failed" { expansionOverride = true }
+      if newStatus == "failed" { disclosure.expanded = true }
     }
   }
 

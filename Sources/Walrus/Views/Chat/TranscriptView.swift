@@ -6,12 +6,10 @@ import WalrusCore
 struct TranscriptView: View {
   @Environment(AppModel.self) private var model
   let session: ThreadSession
-  var paneHeight: CGFloat = .infinity
   var overrideItems: [ChatItem]? = nil
   var overridePermission: PermissionPrompt? = nil
 
-  @State private var nearBottom = true
-  @State private var scrollHistory = ScrollHistory()
+  @StateObject private var scrolling = TranscriptScrolling()
   @State private var demoRows = DemoData.isEnabled ? TranscriptRow.rows(for: DemoData.items) : []
   @State private var demoPermission: PermissionPrompt? =
     DemoData.isEnabled ? DemoData.permission : nil
@@ -27,141 +25,109 @@ struct TranscriptView: View {
   private var busy: Bool { DemoData.isEnabled ? true : session.isBusy }
   private var working: Bool { DemoData.isEnabled ? false : session.status == .working }
 
-  // Keep pixel-by-pixel scroll positions out of SwiftUI state.
-  private struct ScrollMetrics: Equatable {
-    var height: CGFloat
-    var visible: CGRect
-    var atBottom: Bool { height - visible.maxY <= 2 }
-  }
-
-  private final class ScrollHistory {
-    var last: ScrollMetrics?
-    var loops = FollowLoopDetector()
-    /// Set when `loops` tripped: following stays off, even when the content passes the
-    /// bottom, until the user presses "Jump to latest".
-    var followSuspended = false
-  }
-
   var body: some View {
     let rows = rows
     let cwd = session.thread.cwd
     let threadID = session.thread.id
-    // Older history is lazy, the newest rows eager: see TranscriptLayout for why.
-    let split = TranscriptLayout.historySplit(rowCount: rows.count, paneHeight: paneHeight)
+    let pages = TranscriptLayout.pages(rowCount: rows.count)
     let lastID = rows.last?.id
-    ScrollViewReader { proxy in
-      ScrollView {
-        VStack(alignment: .leading, spacing: 0) {
-          if split > 0 {
-            LazyVStack(alignment: .leading, spacing: 0) {
-              ForEach(rows[..<split]) { row in messageRow(row, lastID: lastID, cwd: cwd) }
+    ScrollView {
+      VStack(alignment: .leading, spacing: 0) {
+        ForEach(pages, id: \.lowerBound) { page in
+          let isLastPage = page.upperBound == rows.count
+          TranscriptPage(rowCount: page.count, isLast: isLastPage) { disclosures in
+            VStack(alignment: .leading, spacing: 0) {
+              ForEach(rows[page]) { row in
+                messageRow(row, lastID: lastID, cwd: cwd, disclosures: disclosures)
+                  .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptSpace.page(page.lowerBound))) } action: { frame in
+                    scrolling.updateRow(row.id, in: page.lowerBound, frame: frame)
+                  }
+                  .onDisappear { scrolling.removeRow(row.id, in: page.lowerBound) }
+              }
+              if isLastPage { footer(rows: rows) }
             }
-            // A remounted history row lays out at its final height on its first pass.
-            .environment(\.isLazyTranscriptHistory, true)
-            // Rebuilt from scratch if the main thread has been pinned for a while anyway.
+            .environment(\.isLazyTranscriptHistory, !isLastPage)
             .id(model.layoutRecoveries)
           }
-          ForEach(rows[split...]) { row in messageRow(row, lastID: lastID, cwd: cwd) }
-          if let p = permission {
-            PermissionCard(prompt: p) { id in
-              if DemoData.isEnabled { demoPermission = nil } else { session.respond(promptID: p.id, optionID: id) }
-            }
-            .padding(.top, 16).id("permission")
+          .coordinateSpace(name: TranscriptSpace.page(page.lowerBound))
+          .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptSpace.content)) } action: { frame in
+            scrolling.updatePage(page.lowerBound, frame: frame)
           }
-          if working {
-            TranscriptActivity(last: rows.last, agentID: session.spec.id)
-          }
-          if let err = session.lastError, session.status == .error,
-            !rows.contains(where: { $0.item.kind == .error && $0.item.text == err })
-          {
-            ErrorItemCard(text: err).padding(.top, 14)
-          }
-          Color.clear.frame(height: 72).id("bottom")
-        }
-        .font(.system(size: model.config.chatFontSize))
-        .environment(\.chatFontSize, model.config.chatFontSize)
-        .environment(\.fileLinks, FileLinkContext(baseDir: cwd, owner: threadID.uuidString) { [model] in
-          model.openFile($0, in: threadID)
-        })
-        .padding(.horizontal, 26)
-        .padding(.top, 20)
-        .frame(maxWidth: 780)
-        .frame(maxWidth: .infinity)
-        .onGeometryChange(for: ScrollMetrics?.self) { geometry in
-          geometry.bounds(of: .scrollView).map { ScrollMetrics(height: geometry.size.height, visible: $0) }
-        } action: { metrics in
-          guard let metrics else { return }
-          let last = scrollHistory.last
-          scrollHistory.last = metrics
-          if metrics.atBottom {
-            if !nearBottom && !scrollHistory.followSuspended { nearBottom = true }
-          } else if let last, metrics.visible.minY < last.visible.minY - 0.5,
-            metrics.height >= last.height, metrics.visible.height == last.visible.height
-          {
-            if nearBottom { nearBottom = false }
-          } else if nearBottom, last?.height != metrics.height || last?.visible.height != metrics.visible.height {
-            let resized = metrics.visible.height != last?.visible.height
-            if scrollHistory.loops.record(
-              height: metrics.height, resized: resized, at: ProcessInfo.processInfo.systemUptime)
-            {
-              // Scrolling again is what keeps an oscillating height going. Stop following
-              // and offer "Jump to latest" instead (which follows again).
-              NSLog("walrus: transcript stopped following; its height kept returning to the same values")
-              scrollHistory.followSuspended = true
-              nearBottom = false
-            } else {
-              proxy.scrollTo("bottom", anchor: .bottom)
-            }
-          }
+          .onDisappear { scrolling.removePage(page.lowerBound) }
         }
       }
-      .modifier(BottomInitialAnchor(likelyOverflows: paneHeight / 16 < Double(rows.count)))
-      .overlay {
-        // Laid out against the visible height (not inside the scroll content) so it
-        // can shrink to fit a short split pane instead of running under the composer.
-        if rows.isEmpty && permission == nil && !working && !Self.showsError(session) {
-          EmptyTranscript(
-            agentID: session.spec.id,
-            name: session.spec.name,
-            cwd: cwd,
-            setupNote: session.installingAdapter ? "Setting up \(session.spec.name)…" : nil,
-            onSuggest: { prompt in
-              model.insertIntoComposer(prompt, thread: session.thread.id)
-            }
-          )
-        }
+      .font(.system(size: model.config.chatFontSize))
+      .environment(\.chatFontSize, model.config.chatFontSize)
+      .environment(\.fileLinks, FileLinkContext(baseDir: cwd, owner: threadID.uuidString) { [model] in
+        model.openFile($0, in: threadID)
+      })
+      .padding(.horizontal, 26)
+      .padding(.top, 20)
+      .frame(maxWidth: 780)
+      .frame(maxWidth: .infinity)
+      .coordinateSpace(name: TranscriptSpace.content)
+      .background {
+        TranscriptScrollInput(scrolling: scrolling).frame(width: 0, height: 0).accessibilityHidden(true)
       }
-      .overlay(alignment: .bottom) {
-        if !nearBottom && !rows.isEmpty {
-          Button {
-            nearBottom = true
-            scrollHistory.followSuspended = false
-            scrollHistory.loops.reset()
-            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
-          } label: {
-            HStack(spacing: 5) {
-              Image(systemName: "arrow.down").font(.system(size: 10, weight: .semibold))
-              Text("Jump to latest").font(Theme.ui(11.5, .medium))
-            }
-            .foregroundStyle(Theme.text)
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(Theme.panel, in: Capsule())
-            .overlay(Capsule().stroke(Theme.borderStrong, lineWidth: 1))
-            .shadow(color: Theme.shadow(0.35), radius: 8, y: 3)
+    }
+    .modifier(BottomInitialAnchor())
+    .overlay {
+      // Laid out against the visible height (not inside the scroll content) so it
+      // can shrink to fit a short split pane instead of running under the composer.
+      if rows.isEmpty && permission == nil && !working && !Self.showsError(session) {
+        EmptyTranscript(
+          agentID: session.spec.id,
+          name: session.spec.name,
+          cwd: cwd,
+          setupNote: session.installingAdapter ? "Setting up \(session.spec.name)…" : nil,
+          onSuggest: { prompt in
+            model.insertIntoComposer(prompt, thread: session.thread.id)
           }
-          .buttonStyle(.plain)
-          .padding(.bottom, 10)
-          .transition(.opacity.combined(with: .move(edge: .bottom)))
-        }
+        )
       }
-      .onDisappear { scrollHistory.last = nil }
+    }
+    .overlay(alignment: .bottom) {
+      if !scrolling.following && !rows.isEmpty {
+        Button(action: scrolling.jumpToLatest) {
+          HStack(spacing: 5) {
+            Image(systemName: "arrow.down").font(.system(size: 10, weight: .semibold))
+            Text("Jump to latest").font(Theme.ui(11.5, .medium))
+          }
+          .foregroundStyle(Theme.text)
+          .padding(.horizontal, 12).padding(.vertical, 6)
+          .background(Theme.panel, in: Capsule())
+          .overlay(Capsule().stroke(Theme.borderStrong, lineWidth: 1))
+          .shadow(color: Theme.shadow(0.35), radius: 8, y: 3)
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, 10)
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
+      }
     }
   }
 
-  private func messageRow(_ row: TranscriptRow, lastID: String?, cwd: String) -> some View {
+  private enum TranscriptSpace: Hashable { case content, page(Int) }
+
+  @ViewBuilder private func footer(rows: [TranscriptRow]) -> some View {
+    if let p = permission {
+      PermissionCard(prompt: p) { id in
+        if DemoData.isEnabled { demoPermission = nil } else { session.respond(promptID: p.id, optionID: id) }
+      }
+      .padding(.top, 16)
+    }
+    if working { TranscriptActivity(last: rows.last, agentID: session.spec.id) }
+    if let err = session.lastError, session.status == .error,
+      !rows.contains(where: { $0.item.kind == .error && $0.item.text == err })
+    {
+      ErrorItemCard(text: err).padding(.top, 14)
+    }
+    Color.clear.frame(height: 72)
+  }
+
+  private func messageRow(_ row: TranscriptRow, lastID: String?, cwd: String, disclosures: TranscriptDisclosures) -> some View {
     TranscriptMessageRow(
       row: row, agentID: session.spec.id, cwd: cwd,
-      live: busy && row.id == lastID, threadID: session.thread.id
+      live: busy && row.id == lastID, threadID: session.thread.id, disclosures: disclosures
     )
     .equatable()
   }
@@ -178,23 +144,62 @@ struct TranscriptView: View {
   }
 }
 
-/// Opens the transcript at its newest rows.
-///
-/// Without an anchor the scroll view first lays out at the top: it mounts the oldest
-/// (lazy) history, parses any markdown there that isn't cached, and only then does the
-/// follow logic jump to "bottom" on the next pass. Starting at the bottom skips that
-/// first pass and the jump. macOS 15 can limit the anchor to the initial offset. On 14
-/// the anchor also aligns content shorter than the pane, which would push a short
-/// transcript to the bottom, so it only applies when the rows likely fill the pane
-/// (the same rows-per-height estimate `TranscriptLayout` uses).
-private struct BottomInitialAnchor: ViewModifier {
-  let likelyOverflows: Bool
+/// A page keeps the reader's explicit choices when it releases its offscreen views.
+final class TranscriptDisclosures {
+  private var rows: [String: RowDisclosure] = [:]
 
+  subscript(id: String) -> RowDisclosure {
+    if let disclosure = rows[id] { return disclosure }
+    let disclosure = RowDisclosure()
+    rows[id] = disclosure
+    return disclosure
+  }
+}
+
+@Observable
+final class RowDisclosure {
+  var expanded: Bool?
+  var inputShown = false
+  /// A nil index identifies the raw input, which follows the tool's content blocks.
+  var fullOutputs: Set<Int?> = []
+}
+
+/// Reserve each offscreen group's own height. A LazyVStack extrapolates from the rows
+/// it just measured, which can shrink the entire document in the middle of a wheel step.
+private struct TranscriptPage<Content: View>: View {
+  let rowCount: Int
+  let isLast: Bool
+  @ViewBuilder let content: (TranscriptDisclosures) -> Content
+  @State private var disclosures = TranscriptDisclosures()
+  @State private var nearViewport = false
+  @State private var measuredHeight: CGFloat?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      if isLast || nearViewport {
+        content(disclosures)
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredHeight = $0 }
+      } else {
+        Color.clear.frame(height: measuredHeight ?? CGFloat(rowCount) * 80)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .onGeometryChange(for: Bool.self) { geometry in
+      guard let visible = geometry.bounds(of: .scrollView) else { return false }
+      // Prepare one viewport ahead, in either direction.
+      return visible.maxY >= -visible.height && visible.minY <= geometry.size.height + visible.height
+    } action: { nearViewport = $0 }
+  }
+}
+
+/// Start at the latest page before mounting older rows. On macOS 14 the default
+/// anchor also handles size changes, so TranscriptScrolling places the viewport there.
+private struct BottomInitialAnchor: ViewModifier {
   func body(content: Content) -> some View {
     if #available(macOS 15, *) {
       content.defaultScrollAnchor(.bottom, for: .initialOffset)
     } else {
-      content.defaultScrollAnchor(likelyOverflows ? .bottom : nil)
+      content
     }
   }
 }
@@ -213,23 +218,25 @@ private struct TranscriptMessageRow: View, Equatable {
   let cwd: String
   let live: Bool
   let threadID: UUID
+  let disclosures: TranscriptDisclosures
 
-  init(row: TranscriptRow, agentID: String, cwd: String, live: Bool, threadID: UUID) {
+  init(row: TranscriptRow, agentID: String, cwd: String, live: Bool, threadID: UUID, disclosures: TranscriptDisclosures) {
     self.row = row
     item = row.item
     self.agentID = agentID
     self.cwd = cwd
     self.live = live
     self.threadID = threadID
+    self.disclosures = disclosures
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.row === rhs.row && lhs.item == rhs.item && lhs.live == rhs.live && lhs.cwd == rhs.cwd
-      && lhs.agentID == rhs.agentID && lhs.threadID == rhs.threadID
+      && lhs.agentID == rhs.agentID && lhs.threadID == rhs.threadID && lhs.disclosures === rhs.disclosures
   }
 
   var body: some View {
-    ChatItemView(item: item, agentID: agentID, cwd: cwd, live: live) { [model, threadID] path in
+    ChatItemView(item: item, agentID: agentID, cwd: cwd, live: live, disclosures: disclosures) { [model, threadID] path in
       model.openFile(path, in: threadID)
     }
     .padding(.top, gap)
@@ -467,6 +474,7 @@ struct ChatItemView: View {
   var agentID: String = "claude"
   var cwd: String? = nil
   var live = false
+  var disclosures: TranscriptDisclosures?
   var onOpenFile: ((String) -> Void)? = nil
 
   var body: some View {
@@ -476,9 +484,11 @@ struct ChatItemView: View {
     case .assistant:
       AssistantMessage(id: item.id, text: item.text, date: item.date)
     case .thought:
-      ThoughtView(text: item.text, live: live)
+      ThoughtView(text: item.text, live: live, disclosure: disclosures?[item.id] ?? RowDisclosure())
     case .tool:
-      if let t = item.tool { ToolRow(tool: t, cwd: cwd, onOpenFile: onOpenFile) }
+      if let t = item.tool {
+        ToolRow(tool: t, cwd: cwd, onOpenFile: onOpenFile, disclosure: disclosures?[item.id] ?? RowDisclosure())
+      }
     case .plan:
       PlanCard(entries: item.plan ?? [])
     case .error:
@@ -605,12 +615,13 @@ private struct ErrorItemCard: View {
 struct ThoughtView: View {
   let text: String
   let live: Bool
-  @State private var open = false
+  @State var disclosure: RowDisclosure
+  private var open: Bool { disclosure.expanded ?? false }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       Button {
-        withAnimation(.easeOut(duration: 0.14)) { open.toggle() }
+        withAnimation(.easeOut(duration: 0.14)) { disclosure.expanded = !open }
       } label: {
         HStack(spacing: 6) {
           Image(systemName: "chevron.right")
