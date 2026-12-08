@@ -4,6 +4,12 @@ Guidance for coding agents working in this repository.
 
 Walrus is a native macOS (14+, Apple silicon) SwiftUI app that runs coding agents (Claude, Codex, Antigravity/agy, Grok, Cursor, any ACP agent) side by side through the [Agent Client Protocol](https://agentclientprotocol.com). SwiftPM only: no Xcode project, and the toolchain needs only the Command Line Tools.
 
+## Git authorship and pushes
+
+- The repository owner must be the sole author and committer on every commit you create. Before committing, check that both `git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT` match the owner's Git identity. If either is uncertain, leave the changes uncommitted.
+- Never add `Co-authored-by` trailers or credit an agent, bot, or collaborator in a commit.
+- Never push as a collaborator, agent, or bot. For a requested push, verify that the credentials used by the push remote belong to the owner. If you cannot verify them, leave the push to the owner.
+
 ## Commands
 
 ```sh
