@@ -35,25 +35,18 @@ extension AppModel {
     let path = thread.effectiveWorktreePath
     // Claimed even when there is nothing to run, so the checkout stops counting as new.
     guard FreshWorktrees.claim(path), let plan = worktreeSetup(forProject: thread.projectID) else { return }
-    let session = terminalSessionName(thread)
-    let title = "Worktree setup · \(projects.first { $0.id == thread.projectID }?.name ?? thread.title)"
+    let title = worktreeSetupTitle(thread)
     let id = thread.id
-    Task.detached(priority: .userInitiated) { [weak self] in
-      let done = plan.setup.run(from: plan.source, to: path, session: session)
-      var failures = done.report.problems
-      switch done.command {
-      case .none, .typed: break
-      case .failed(let why): failures.append(why)
-      case .started(let statusFile):
-        // Report the copy first: the command may run for minutes.
-        if !failures.isEmpty { await self?.worktreeSetupFailed(title, failures, thread: id) }
-        failures = []
-        if let status = WorktreeSetup.waitForExit(statusFile: statusFile, session: session), status != 0 {
-          failures = ["The setup command exited with status \(status). Its output is in the thread's terminal (⌘J)."]
-        }
-      }
-      if !failures.isEmpty { await self?.worktreeSetupFailed(title, failures, thread: id) }
+    // Tracked per thread: deleting the thread stops it (`deleteThreads`).
+    WorktreeSetupRuns.start(
+      thread: id, setup: plan.setup, from: plan.source, to: path, session: terminalSessionName(thread)
+    ) { [weak self] failures in
+      await self?.worktreeSetupFailed(title, failures, thread: id)
     }
+  }
+
+  private func worktreeSetupTitle(_ thread: ThreadInfo) -> String {
+    "Worktree setup · \(projects.first { $0.id == thread.projectID }?.name ?? thread.title)"
   }
 
   private func worktreeSetupFailed(_ title: String, _ lines: [String], thread: UUID) {
@@ -63,12 +56,31 @@ extension AppModel {
     postNotification(AppNotification(kind: .error, title: title, body: body, threadID: thread))
   }
 
+  /// A worktree for a pull request from a fork holds code its contributor wrote. Setup there
+  /// would copy the user's local files (`.env`) next to that code and then run it (`make deps`
+  /// runs the fork's Makefile) in the user's shell, outside any agent's permission prompts.
+  /// Call this before the thread is created: it takes the checkout's claim so nothing runs,
+  /// and is true when a setup was actually held back, for `noteWorktreeSetupSkipped`.
+  func withholdWorktreeSetup(at path: String, in project: Project) -> Bool {
+    FreshWorktrees.claim(path) && worktreeSetup(forProject: project.id) != nil
+  }
+
+  /// Tell the user their setup didn't run for this thread, and why.
+  func noteWorktreeSetupSkipped(for thread: ThreadInfo) {
+    postNotification(AppNotification(
+      kind: .github, title: worktreeSetupTitle(thread),
+      body: "Skipped: this pull request comes from a fork. The setup would copy your local files next to the "
+        + "contributor's code and run it. If you trust the changes, copy the files and run the command yourself.",
+      threadID: thread.id))
+  }
+
   // MARK: Sending pane contents to the composer
 
-  /// Insert a block under whatever the user has already typed. Never sends.
+  /// Put a block into the thread's composer, after whatever the user has typed. Never sends.
+  /// `insertIntoComposer` separates it from the existing text and reaches a thread whose
+  /// composer isn't on screen.
   func insertSnippet(_ text: String, thread: UUID) {
-    let draft = drafts[thread] ?? ""
-    insertIntoComposer((draft.isEmpty || draft.hasSuffix("\n") ? "" : "\n\n") + text, thread: thread)
+    insertIntoComposer(text, thread: thread)
     focusComposer(thread)
   }
 

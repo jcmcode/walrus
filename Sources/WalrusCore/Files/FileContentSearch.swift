@@ -66,7 +66,8 @@ package enum FileContentSearch {
   package static func gitArguments(query: String, regex: Bool = false) -> [String] {
     var args = [
       "git", "--no-pager", "grep", "-n", "-I", "-z", "--no-color", "--no-column", "--no-full-name",
-      "--untracked", regex ? "-E" : "-F",
+      // `submodule.recurse=true` can't be combined with `--untracked`: git would refuse to run.
+      "--untracked", "--no-recurse-submodules", regex ? "-E" : "-F",
     ]
     if ignoresCase(query) { args.append("-i") }
     return args + ["-e", query, "--"]
@@ -163,14 +164,37 @@ package enum FileContentSearch {
   ) -> Results {
     guard let query = normalized(query), limit > 0 else { return Results() }
     var r = run(gitArguments(query: query, regex: regex), cwd: cwd, limit: limit, timeout: timeout, cancel: cancel)
-    // 128 is git's "fatal", here: not a repository. 127: no git at all. 1 only means no match.
-    if r.status == 128 || r.status == 127, !cancel.isCancelled, !r.results.timedOut {
+    // 1 only means no match. Anything else is a failure, and only one kind of failure may
+    // fall back to plain grep: the folder not being a repository at all. Plain grep knows no
+    // .gitignore, so falling back inside a repository would list matches from `.env`.
+    if r.status > 1, !cancel.isCancelled, !r.results.timedOut, !isRepository(cwd) {
       r = run(grepArguments(query: query, regex: regex), cwd: cwd, limit: limit, timeout: timeout, cancel: cancel)
     }
     if r.results.hits.isEmpty, !r.results.timedOut, r.status > 1, !cancel.isCancelled {
       r.results.error = regex ? "Invalid pattern" : "Search failed"
     }
     return r.results
+  }
+
+  /// False only when `cwd` is known not to be in a repository: git itself says so, or there
+  /// is no git and no `.git` in the folder or above it. Any doubt (a repository git refuses
+  /// to open, a broken config, a timeout) counts as a repository.
+  package static func isRepository(_ cwd: String) -> Bool {
+    if let git = Shell.which("git") {
+      var env = Shell.environment
+      // The message is matched below, so it must not arrive translated.
+      env["LC_ALL"] = "C"
+      env["GIT_OPTIONAL_LOCKS"] = "0"
+      let r = Shell.capture(git, ["rev-parse", "--git-dir"], env: env, cwd: cwd, timeout: 5)
+      return !(r.status == 128 && r.stderr.contains("not a git repository"))
+    }
+    var folder = URL(fileURLWithPath: cwd).standardizedFileURL
+    while true {
+      if FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path) { return true }
+      let parent = folder.deletingLastPathComponent()
+      if parent.path == folder.path { return false }
+      folder = parent
+    }
   }
 
   /// Lets a cancelled task stop a process that is started later on another thread.
@@ -200,8 +224,17 @@ package enum FileContentSearch {
     }
   }
 
-  /// Run one search command, reading hits as they arrive. Blocks: call off the main thread.
-  static func run(
+  /// How long a search process gets to exit after SIGTERM before it is killed, and how long
+  /// its exit is waited for after that.
+  static let terminationGrace: TimeInterval = 0.5
+
+  /// Run one search command, reading hits as they arrive. Blocks, but never for much longer
+  /// than `timeout`: call off the main thread.
+  ///
+  /// Nothing here waits on the process without a deadline. A cancel or the timeout sends
+  /// SIGTERM, then SIGKILL after `terminationGrace`; the pipe is polled, never read blind, so
+  /// a `git` wrapper whose child kept the pipe open after the wrapper died can't hold it.
+  package static func run(
     _ argv: [String], cwd: String, limit: Int, timeout: TimeInterval, cancel: Cancellation = Cancellation()
   ) -> (results: Results, status: Int32) {
     guard let first = argv.first, let exe = Shell.which(first) else { return (Results(), 127) }
@@ -222,25 +255,37 @@ package enum FileContentSearch {
     if !cancel.adopt(p) { p.terminate() }
     defer { _ = cancel.adopt(nil) }
 
-    let timedOut = Flag()
-    let watchdog = DispatchWorkItem {
-      timedOut.set()
-      if p.isRunning { p.terminate() }
-    }
-    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
-    defer { watchdog.cancel() }
-
     var results = Results()
     var buffer: [UInt8] = []
     var total = 0
     let handle = out.fileHandleForReading
+    let fd = handle.fileDescriptor
+    let deadline = Date().addingTimeInterval(timeout)
+    var timedOut = false
     var stoppedEarly = false
+    /// Set once the process was told to stop: reading ends here even if the pipe stays open.
+    var drainUntil: Date?
+    var chunk = [UInt8](repeating: 0, count: 64 * 1024)
     while true {
-      // Blocks until output or EOF. The watchdog or a cancel ends the process, which closes the pipe.
-      let chunk = handle.availableData
-      if chunk.isEmpty { break }
-      total += chunk.count
-      buffer.append(contentsOf: chunk)
+      if drainUntil == nil {
+        if cancel.isCancelled {
+          drainUntil = Date().addingTimeInterval(terminationGrace)
+        } else if Date() >= deadline {
+          timedOut = true
+          drainUntil = Date().addingTimeInterval(terminationGrace)
+        }
+        if drainUntil != nil, p.isRunning { p.terminate() }
+      }
+      if let drainUntil, Date() >= drainUntil { break }
+      var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+      let ready = poll(&poller, 1, 50)
+      if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+      if ready < 0 { break }
+      let n = read(fd, &chunk, chunk.count)
+      if n < 0, errno == EINTR || errno == EAGAIN { continue }
+      if n <= 0 { break }
+      total += n
+      buffer.append(contentsOf: chunk[0..<n])
       // One past the cap tells "exactly the cap" from "more exist".
       let parsed = parse(buffer, complete: false, limit: limit + 1 - results.hits.count)
       results.hits.append(contentsOf: parsed.hits)
@@ -251,25 +296,39 @@ package enum FileContentSearch {
       }
     }
     if stoppedEarly {
-      if p.isRunning { p.terminate() }
       results.truncated = true
-    } else if !buffer.isEmpty {
+      if p.isRunning { p.terminate() }
+    } else if !buffer.isEmpty, drainUntil == nil {
       results.hits.append(contentsOf: parse(buffer, complete: true, limit: limit + 1 - results.hits.count).hits)
     }
     try? handle.close()
-    p.waitUntilExit()
+    let exited = stop(p, wasAsked: drainUntil != nil || stoppedEarly)
     if results.hits.count > limit {
       results.hits.removeLast(results.hits.count - limit)
       results.truncated = true
     }
-    results.timedOut = timedOut.isSet && !stoppedEarly
-    return (results, stoppedEarly ? 0 : p.terminationStatus)
+    results.timedOut = timedOut && !stoppedEarly
+    // A process that wouldn't even die to SIGKILL in time has no status to read.
+    return (results, stoppedEarly ? 0 : exited ? p.terminationStatus : 143)
   }
 
-  private final class Flag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    var isSet: Bool { lock.withLock { value } }
-    func set() { lock.withLock { value = true } }
+  /// End `p` and wait for it, within bounds: a process that finished on its own gets a
+  /// moment to be reaped, anything else SIGTERM, then SIGKILL. False if it is somehow still
+  /// there afterwards; it is then left to be reaped whenever it does exit.
+  private static func stop(_ p: Process, wasAsked: Bool) -> Bool {
+    func exits(within seconds: TimeInterval) -> Bool {
+      let until = Date().addingTimeInterval(seconds)
+      while p.isRunning {
+        if Date() >= until { return false }
+        usleep(5_000)
+      }
+      return true
+    }
+    // Its output ended, so it is exiting; only told to stop if it isn't.
+    if !wasAsked, exits(within: terminationGrace) { return true }
+    if p.isRunning { p.terminate() }
+    if exits(within: terminationGrace) { return true }
+    if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+    return exits(within: 2)
   }
 }

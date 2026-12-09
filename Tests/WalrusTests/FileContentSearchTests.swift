@@ -26,6 +26,7 @@ func fileContentSearchTests(_ t: T) throws {
   // The query is only ever the value of -e, and nothing follows it but the end of options.
   t.eq(Array(args.suffix(3)), ["-e", "-rf --no-index", "--"])
   t.eq(args.filter { $0 == "-rf --no-index" }.count, 1)
+  t.expect(args.contains("--no-recurse-submodules"), "the user's submodule.recurse can't change the search")
   t.expect(args.contains("-i"), "lowercase query ignores case")
   t.expect(!FileContentSearch.gitArguments(query: "Hello").contains("-i"), "an uppercase letter makes it exact")
   let regex = FileContentSearch.gitArguments(query: "a.*b", regex: true)
@@ -93,7 +94,9 @@ func fileContentSearchTests(_ t: T) throws {
       Set(plain.hits.map { "\($0.path):\($0.line)" }),
       ["src/main.swift:2", "src/main.swift:3", "notes with space.txt:2", "-dash.txt:1", "ignored/secret.txt:1"])
 
+    t.expect(!FileContentSearch.isRepository(dir.path), "known not to be a repository")
     try git(dir, "init", "-q")
+    t.expect(FileContentSearch.isRepository(dir.path) && FileContentSearch.isRepository(dir.appendingPathComponent("src").path))
     try write(".gitignore", "ignored/\nnode_modules/\n")
     try git(dir, "add", "--", "src/main.swift", ".gitignore")
     try git(dir, "commit", "-qm", "baseline")
@@ -131,6 +134,39 @@ func fileContentSearchTests(_ t: T) throws {
     let exact = FileContentSearch.searchBlocking("needle 4", cwd: dir.path, limit: 2)
     t.eq(exact.hits.map(\.line), [4, 40])
     t.expect(!exact.truncated, "exactly the cap is not truncated")
+
+    // A config that would make git refuse the search: still git, still honouring .gitignore.
+    try git(dir, "config", "submodule.recurse", "true")
+    let recursing = FileContentSearch.searchBlocking("needle", cwd: dir.path)
+    t.eq(recursing.error, nil)
+    t.expect(!recursing.hits.contains { $0.path.hasPrefix("ignored/") } && recursing.hits.contains { $0.path == "src/main.swift" },
+      "submodule.recurse changes nothing: \(recursing.hits.map(\.path))")
+    // A repository git can't search (a broken config: exit 128) is an error, never a plain
+    // grep that would show ignored files.
+    let config = dir.appendingPathComponent(".git/config")
+    let good = try String(contentsOf: config, encoding: .utf8)
+    try (good + "\n[broken\n").write(to: config, atomically: true, encoding: .utf8)
+    t.expect(FileContentSearch.isRepository(dir.path), "in doubt, a repository")
+    let broken = FileContentSearch.searchBlocking("needle", cwd: dir.path)
+    t.expect(broken.hits.isEmpty && broken.error != nil, "no fallback inside a repository: \(broken.hits.map(\.path))")
+    try good.write(to: config, atomically: true, encoding: .utf8)
+
+    // A search that ignores SIGTERM and keeps its pipe open is killed; nothing waits on it.
+    let stubborn = ["/bin/sh", "-c", "trap '' TERM; printf 'a\\0001\\000one\\n'; while :; do sleep 1; done"]
+    var began = Date()
+    let killed = FileContentSearch.run(stubborn, cwd: dir.path, limit: 10, timeout: 0.3)
+    t.expect(killed.results.timedOut && Date().timeIntervalSince(began) < 5, "a timeout is a hard deadline: \(Date().timeIntervalSince(began))")
+    t.eq(killed.results.hits.map(\.path), ["a"])
+    // The process exits but a child it started keeps the pipe open.
+    began = Date()
+    let orphan = FileContentSearch.run(["/bin/sh", "-c", "sleep 30 & exit 0"], cwd: dir.path, limit: 10, timeout: 0.3)
+    t.expect(Date().timeIntervalSince(began) < 5 && orphan.results.hits.isEmpty, "an inherited pipe can't hold the search: \(Date().timeIntervalSince(began))")
+    // Cancelled while running.
+    let midway = FileContentSearch.Cancellation()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { midway.cancel() }
+    began = Date()
+    _ = FileContentSearch.run(stubborn, cwd: dir.path, limit: 10, timeout: 30, cancel: midway)
+    t.expect(Date().timeIntervalSince(began) < 5, "a cancel is a hard deadline too: \(Date().timeIntervalSince(began))")
 
     // A cancelled search never reports.
     let cancel = FileContentSearch.Cancellation()
@@ -196,7 +232,51 @@ func externalEditorTests(_ t: T) throws {
   t.eq(ExternalEditor.split("  a   b\tc  "), ["a", "b", "c"])
   t.eq(ExternalEditor.split("a 'b c' d\"e f\"g"), ["a", "b c", "de fg"])
   t.eq(ExternalEditor.split(""), [])
-  t.eq(ExternalEditor.split("'unterminated quote"), ["unterminated quote"])
+  // Malformed: nothing is guessed, so nothing wrong can run.
+  t.eq(ExternalEditor.split("'unterminated quote"), nil)
+  t.eq(ExternalEditor.split(#"a "b c"#), nil)
+  t.eq(ExternalEditor.split(#"a b\"#), nil)
+  t.eq(ExternalEditor.split(#"a "b\"#), nil)
+  t.eq(ExternalEditor.split(#"a b\\"#), ["a", #"b\"#])
+  t.eq(ExternalEditor.launch(setting: "zed '{path}", path: path), .invalid)
+  t.eq(ExternalEditor.launch(setting: #"zed {path} --flag\"#, path: path, line: 2), .invalid)
+  t.eq(ExternalEditor.commandFallback(setting: "code 'oops", path: path), nil)
+  // An app's name is not a command: an apostrophe in it is fine.
+  t.eq(ExternalEditor.launch(setting: "Bob's Editor", path: path), .application("Bob's Editor"))
+
+  // With no editor to take a file, only a document goes to its default app.
+  try withDirectory { dir in
+    func make(_ name: String, _ data: Data = Data("echo hi\n".utf8), mode: Int = 0o644) throws -> String {
+      let url = dir.appendingPathComponent(name)
+      try data.write(to: url)
+      try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+      return url.path
+    }
+    typealias Open = ExternalEditor.DefaultOpen
+    t.eq(ExternalEditor.defaultOpen(path: try make("notes.md")), Open.defaultApp)
+    t.eq(ExternalEditor.defaultOpen(path: try make("Foo.swift")), Open.defaultApp)
+    t.eq(ExternalEditor.defaultOpen(path: try make("data.json", mode: 0o755)), Open.defaultApp)
+    t.eq(ExternalEditor.defaultOpen(path: try make("picture.png", Data([0x89, 0x50, 0, 0]))), Open.defaultApp)
+    t.eq(ExternalEditor.defaultOpen(path: try make("Makefile")), Open.defaultApp)
+    // Terminal would run these: shown as text instead.
+    t.eq(ExternalEditor.defaultOpen(path: try make("deploy.command", mode: 0o755)), Open.textEditor)
+    t.eq(ExternalEditor.defaultOpen(path: try make("deploy.COMMAND")), Open.textEditor)
+    t.eq(ExternalEditor.defaultOpen(path: try make("build.sh")), Open.textEditor)
+    t.eq(ExternalEditor.defaultOpen(path: try make("tool.py", mode: 0o755)), Open.textEditor)
+    t.eq(ExternalEditor.defaultOpen(path: try make("gradlew", mode: 0o755)), Open.textEditor)
+    // Not text: nothing safe to show.
+    t.eq(ExternalEditor.defaultOpen(path: try make("binary", Data([0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 1]), mode: 0o755)), Open.refuse)
+    t.eq(ExternalEditor.defaultOpen(path: try make("installer.pkg", Data([0x78, 0x61, 0x72, 0x21, 0, 0]))), Open.refuse)
+    for bundle in ["Evil.app", "Thing.workflow"] {
+      let url = dir.appendingPathComponent(bundle)
+      try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+      t.eq(ExternalEditor.defaultOpen(path: url.path), Open.refuse)
+    }
+    try FileManager.default.createDirectory(at: dir.appendingPathComponent("folder"), withIntermediateDirectories: true)
+    t.eq(ExternalEditor.defaultOpen(path: dir.appendingPathComponent("folder").path), Open.defaultApp)
+    t.eq(ExternalEditor.defaultOpen(path: dir.appendingPathComponent("missing.command").path), Open.refuse)
+    t.eq(ExternalEditor.defaultOpen(path: dir.appendingPathComponent("missing.txt").path), Open.defaultApp)
+  }
 
   // Config: optional, tolerant, round-trips.
   t.eq(WalrusConfig().externalEditor, "")

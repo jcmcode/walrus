@@ -4,11 +4,12 @@ import Foundation
 /// console errors), formatted for the composer. It is only ever inserted, never sent: the
 /// user reads it and adds their question first.
 public enum ComposerSnippet {
-  /// Terminal scrollback is capped at this many lines and bytes: enough for a stack trace or
+  /// Terminal scrollback is capped at this many lines and UTF-8 bytes: enough for a stack trace or
   /// a failing test, without one click costing the agent a whole build log.
   public static let terminalLines = 200
   public static let terminalBytes = 16_000
-  /// Console errors: the newest few, each cut short (a minified bundle logs whole lines).
+  /// Console errors: the newest few, each cut to this many bytes, marker included (a
+  /// minified bundle logs whole lines).
   public static let consoleErrors = 20
   public static let consoleErrorBytes = 1_000
 
@@ -30,7 +31,8 @@ public enum ComposerSnippet {
 
   /// A raw `capture-pane` dump made presentable: escape sequences and stray control
   /// characters removed, trailing spaces and the blank rows below the prompt dropped, then
-  /// the last `maxLines` lines, cut further (from the top, at a line break) to `maxBytes`.
+  /// the last `maxLines` lines, cut further (from the top, at a line break) to `maxBytes`
+  /// of UTF-8, the "trimmed" line included.
   public static func cleanTerminal(
     _ raw: String, maxLines: Int = terminalLines, maxBytes: Int = terminalBytes
   ) -> String {
@@ -44,19 +46,52 @@ public enum ComposerSnippet {
     while lines.last?.isEmpty == true { lines.removeLast() }
     while lines.first?.isEmpty == true { lines.removeFirst() }
     if lines.count > maxLines { lines.removeFirst(lines.count - maxLines) }
-    var bytes = lines.reduce(0) { $0 + $1.utf8.count + 1 }
-    var trimmed = false
-    while bytes > maxBytes, lines.count > 1 {
+    // Joined size: every line plus the newlines between them.
+    var bytes = lines.reduce(0) { $0 + $1.utf8.count } + max(0, lines.count - 1)
+    guard bytes > maxBytes else { return lines.joined(separator: "\n") }
+    // The marker line counts toward the cap too.
+    let budget = max(0, maxBytes - trimmedMarker.utf8.count - 1)
+    while bytes > budget, lines.count > 1 {
       bytes -= lines.removeFirst().utf8.count + 1
-      trimmed = true
     }
     // One enormous line (a progress bar that never broke): keep its end.
-    if let only = lines.first, lines.count == 1, only.utf8.count > maxBytes {
-      lines = [String(only.suffix(maxBytes / 4))]
-      trimmed = true
+    if let only = lines.first, lines.count == 1, only.utf8.count > budget {
+      lines = [String(suffix(only, maxBytes: budget))]
     }
-    if trimmed { lines.insert("… (earlier output trimmed)", at: 0) }
+    lines.insert(trimmedMarker, at: 0)
     return lines.joined(separator: "\n")
+  }
+
+  static let trimmedMarker = "… (earlier output trimmed)"
+  static let cutMarker = " … (cut)"
+
+  /// The longest start of `s` that fits `maxBytes` of UTF-8 without splitting a character
+  /// (an emoji is four bytes or, joined with others, many more).
+  package static func prefix(_ s: String, maxBytes: Int) -> Substring {
+    var used = 0
+    var end = s.startIndex
+    while end < s.endIndex {
+      let next = s.index(after: end)
+      let size = s[end..<next].utf8.count
+      if used + size > maxBytes { break }
+      used += size
+      end = next
+    }
+    return s[..<end]
+  }
+
+  /// The longest end of `s` that fits `maxBytes` of UTF-8 without splitting a character.
+  package static func suffix(_ s: String, maxBytes: Int) -> Substring {
+    var used = 0
+    var start = s.endIndex
+    while start > s.startIndex {
+      let previous = s.index(before: start)
+      let size = s[previous..<start].utf8.count
+      if used + size > maxBytes { break }
+      used += size
+      start = previous
+    }
+    return s[start...]
   }
 
   /// The composer text for a terminal's recent output, or nil when there is nothing to send.
@@ -96,7 +131,7 @@ public enum ComposerSnippet {
     guard !cleaned.isEmpty else { return nil }
     let shown = cleaned.suffix(consoleErrors).map { text -> String in
       guard text.utf8.count > consoleErrorBytes else { return text }
-      return String(text.prefix(consoleErrorBytes / 2)) + " … (cut)"
+      return String(prefix(text, maxBytes: consoleErrorBytes - cutMarker.utf8.count)) + cutMarker
     }
     var body = shown.joined(separator: "\n")
     let dropped = cleaned.count - shown.count

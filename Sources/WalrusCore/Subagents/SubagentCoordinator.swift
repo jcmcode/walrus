@@ -375,6 +375,7 @@ public final class SubagentCoordinator {
   }
 
   public func noteThreadDeleted(_ threadID: UUID) {
+    WorktreeSetupRuns.cancel([threadID])
     pendingSpawns.removeValue(forKey: threadID)
     bridge.unregister(threadID: threadID)
     SubagentSkill.cleanupStagedSession(threadID: threadID, baseDir: stagingBaseDir)
@@ -684,7 +685,10 @@ public final class SubagentCoordinator {
     if isWorktree, FreshWorktrees.claim(child.effectiveWorktreePath),
       let plan = host.worktreeSetup(forProject: child.projectID) {
       let (path, name) = (child.effectiveWorktreePath, Tmux.threadSessionName(child.id))
-      Task.detached(priority: .userInitiated) { _ = plan.setup.run(from: plan.source, to: path, session: name) }
+      // Tracked, so deleting the child stops it; its result is read, so no status file is left.
+      WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, session: name) { failures in
+        NSLog("walrus: worktree setup for subagent %@: %@", name, failures.joined(separator: " | "))
+      }
     }
     let session = host.sessionForSubagent(child)
     session.send(prompt)

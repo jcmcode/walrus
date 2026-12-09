@@ -47,7 +47,7 @@ struct WorktreeSetupSheet: View {
         .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
         .fixedSize(horizontal: false, vertical: true)
       if !refused.isEmpty {
-        Text("Won't be copied: \(refused.joined(separator: ", ")). Only paths inside the project, without \"..\" or .git, are allowed.")
+        Text("Won't be saved: \(refused.joined(separator: ", ")). Only paths inside the project, without \"..\" or .git, are allowed.")
           .font(Theme.ui(11)).foregroundStyle(Theme.amber)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -61,7 +61,8 @@ struct WorktreeSetupSheet: View {
         .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
       Text("Runs in your shell in the new thread's terminal (⌘J) while the agent starts; the first prompt doesn't wait for it. "
         + "This setup is kept in Walrus on this Mac, never in the repository. It also applies to subagent worktrees, "
-        + "except while an older session host is still running after an update.")
+        + "except while an older session host is still running after an update. "
+        + "It is skipped for a pull request from a fork, whose code isn't yours.")
         .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
         .fixedSize(horizontal: false, vertical: true)
 
@@ -69,7 +70,9 @@ struct WorktreeSetupSheet: View {
         Spacer()
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
         Button("Save") {
-          model.setWorktreeSetup(WorktreeSetup(copy: entries, command: command), for: project)
+          // What the sheet has just said it won't copy isn't kept either.
+          let allowed = entries.filter { WorktreeSetup.refusal(for: $0) == nil }
+          model.setWorktreeSetup(WorktreeSetup(copy: allowed, command: command), for: project)
           dismiss()
         }
         .keyboardShortcut(.defaultAction)
