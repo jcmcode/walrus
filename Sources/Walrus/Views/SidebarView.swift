@@ -459,6 +459,10 @@ struct SidebarView: View {
       if model.canHandOff(thread) {
         Button("Hand Off to Agent…") { model.openHandoff(thread) }
       }
+      if thread.isWorktree {
+        Button("Merge Branch into Base…") { model.mergeThreadBranch(thread) }
+          .disabled(!model.canMergeBranch(thread))
+      }
       Button("New Thread in Same Folder") {
         model.createThread(
           in: project, agent: thread.agent, cwd: thread.cwd, branch: thread.branch,

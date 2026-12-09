@@ -148,6 +148,7 @@ enum Snapshots {
       (UsageSnapshots.self, UsageSnapshots.render),
       (UsagePanelSnapshots.self, UsagePanelSnapshots.render),
       (BrowserSnapshots.self, BrowserSnapshots.render),
+      (LandingSnapshots.self, LandingSnapshots.render),
     ]
     for (area, render) in areas where want(area) { autoreleasepool { render(r) } }
     if only == ["HandoffFlow"] {

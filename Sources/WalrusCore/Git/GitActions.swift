@@ -69,18 +69,10 @@ extension Git {
   public static func mergeIntoBase(mainRepo: String, branch: String, base: String)
     -> Result<String, GitError>
   {
-    guard let cur = currentBranch(mainRepo) else {
-      return .failure(GitError("The main checkout is on a detached HEAD."))
-    }
-    guard cur == base else {
-      return .failure(
-        GitError(
-          "The main checkout is on '\(cur)', not '\(base)'. Switch it to '\(base)' (or merge via a pull request); walrus never changes your main checkout's branch."
-        ))
-    }
-    let dirty = g(mainRepo, ["status", "--porcelain", "--untracked-files=no"])
-    guard dirty.ok, dirty.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      return .failure(GitError("The main checkout has uncommitted changes; commit or stash them first."))
+    if let refusal = baseCheckoutRefusal(
+      base: base, current: currentBranch(mainRepo), dirty: hasTrackedChanges(mainRepo))
+    {
+      return .failure(refusal)
     }
     let r = g(mainRepo, ["merge", "--no-ff", "--no-edit", branch], timeout: 120)
     if r.ok { return .success(summary(r)) }

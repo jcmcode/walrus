@@ -329,6 +329,7 @@ struct GitHubItemDetailContent: View {
   @Environment(AppModel.self) private var model
   let project: Project
   let item: GitHubItem
+  @State private var checksShown = false
 
   var body: some View {
     let linked = model.thread(linkedTo: item, in: project)
@@ -407,11 +408,27 @@ struct GitHubItemDetailContent: View {
         .foregroundStyle(Theme.textDim)
       }
       if let ci = item.ci, ci != .none {
-        HStack(spacing: 5) {
-          GitHubCIDot(ci: ci)
-          Text(GitHubCIDot.label(ci))
+        // The list of checks is fetched when this is clicked, not with the feed.
+        Button {
+          checksShown.toggle()
+        } label: {
+          HStack(spacing: 5) {
+            GitHubCIDot(ci: ci)
+            Text(GitHubCIDot.label(ci))
+            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+          }
+          .font(.callout).foregroundStyle(Theme.textDim)
+          .contentShape(Rectangle())
         }
-        .font(.callout).foregroundStyle(Theme.textDim)
+        .buttonStyle(.plain)
+        .help("Show this pull request's checks")
+        .popover(isPresented: $checksShown, arrowEdge: .bottom) {
+          PRChecksPopover(
+            repo: project.path, number: item.number, title: item.title,
+            thread: model.thread(linkedTo: item, in: project)?.id
+          )
+          .id(item.number)
+        }
       }
       if let d = item.reviewDecision, !d.isEmpty {
         HStack(spacing: 5) {

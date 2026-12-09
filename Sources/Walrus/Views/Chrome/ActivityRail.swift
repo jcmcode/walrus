@@ -9,6 +9,9 @@ struct ActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
   let thread: ThreadInfo
+  @State private var branchMenu = false
+  @State private var checksShown = false
+  @State private var pullRequestSheet: CreatePullRequestRequest?
 
   var body: some View {
     let s = git.summary
@@ -84,6 +87,8 @@ struct ActivityRail: View {
       in: RoundedRectangle(cornerRadius: Theme.isGlass ? Theme.floatingRadius : 0, style: .continuous)
     )
     .padding(Theme.isGlass ? Theme.floatingInset : 0)
+    // On the rail, not the branch button: that button goes away once the PR exists.
+    .sheet(item: $pullRequestSheet) { CreatePullRequestSheet(git: git, request: $0) }
   }
 
   private var divider: some View {
@@ -98,14 +103,36 @@ struct ActivityRail: View {
       ) {
         if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) }
       }
+      if pr.ci != .none, let cwd = git.cwd {
+        // The roll-up says that something failed; this lists what, fetched on click.
+        ChromeIconButton(
+          symbol: "checklist", help: "\(GitHubCIDot.label(pr.ci)) · show checks", active: checksShown,
+          tint: checksShown ? nil : GitHubCIDot.color(pr.ci)
+        ) { checksShown.toggle() }
+        .popover(isPresented: $checksShown, arrowEdge: .leading) {
+          PRChecksPopover(repo: cwd, number: pr.number, title: pr.title, thread: thread.id)
+        }
+      }
     } else {
       ChromeIconButton(
         symbol: s?.detached == true ? "circle.dashed" : "arrow.triangle.branch",
         help: s.map { "On \($0.branch)\($0.syncLabel.isEmpty ? " · in sync" : " · \($0.syncLabel)") · no pull request" }
           ?? "Not a git repository",
-        tint: Theme.textMuted
-      ) { model.toggleInspector(.diff) }
+        active: branchMenu, tint: branchMenu ? nil : Theme.textMuted
+      ) {
+        // A detached HEAD has no branch to open a pull request from.
+        if s?.detached == false { branchMenu.toggle() } else { model.toggleInspector(.diff) }
+      }
       .disabled(s == nil)
+      .popover(isPresented: $branchMenu, arrowEdge: .leading) {
+        BranchLandingMenu(branch: s?.branch ?? "") {
+          branchMenu = false
+          if let cwd = git.cwd { pullRequestSheet = CreatePullRequestRequest(cwd: cwd, threadTitle: thread.title) }
+        } showChanges: {
+          branchMenu = false
+          model.toggleInspector(.diff)
+        }
+      }
     }
   }
 
