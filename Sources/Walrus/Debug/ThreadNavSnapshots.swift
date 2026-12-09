@@ -27,7 +27,11 @@ enum ThreadNavSnapshots {
       store: Store(stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
     model.projects = [p1, p2]
     model.threads = [quiet, unread, waiting, errored, unread2]
+    // No window here: stand in for "the main window has the keyboard", and run the hook the
+    // live app runs when the active pane changes (`threadBecameVisible`).
+    model.notificationPrefs.assumesKeyWindow = true
     model.selection = quiet.id
+    model.threadBecameVisible()
     model.session(for: waiting, cachedItems: []).status = .needsInput
     model.session(for: errored, cachedItems: []).status = .error
     for t in [unread, unread2] {
@@ -59,13 +63,55 @@ enum ThreadNavSnapshots {
       print("\(ok ? "PASS" : "FAIL") threadnav \(name)\(ok ? "" : " — \(detail())")")
     }
 
-    // Unread markers follow the feed, and any selection clears them.
+    // Unread markers follow the feed, and a thread coming into view clears its own.
     check("unread marker set", model[unread: unread.id] && model[unread: unread2.id] && !model[unread: quiet.id])
+    // Selecting is not seeing: with another window in front nothing is marked read, and
+    // the window taking the keyboard back is what marks the thread then in view.
+    model.notificationPrefs.assumesKeyWindow = false
+    model.selection = unread.id
+    model.threadBecameVisible()
+    check("not read while another window is in front", model[unread: unread.id] && model.watchedThread == nil)
+    model.selection = quiet.id
+    model.notificationPrefs.assumesKeyWindow = true
+    model.threadBecameVisible(force: true)
+    check("only the visible thread is read", model[unread: unread.id] && model[unread: unread2.id])
+    // A pane click goes through `activatePane`, not the selection setter.
+    model.placeThread(unread.id, beside: quiet.id, edge: .trailing)
+    model.selection = quiet.id
+    model.threadBecameVisible()
+    check("split pane keeps its dot until active", model[unread: unread.id])
+    model.activatePane(unread.id)
+    model.threadBecameVisible()
+    check("pane click marks read", !model[unread: unread.id])
+    model.postNotification(
+      AppNotification(kind: .finished, title: unread.title, body: "finished", threadID: unread.id, agent: unread.agent))
+    // Behind the Session Board the thread is not on screen.
+    model.openKanban(p1)
+    model.threadBecameVisible()
+    check("not read behind the Session Board", model[unread: unread.id] && model.watchedThread == nil)
+    check("no pane actions behind the board",
+      !model.canCloseActivePane && !model.canNavigate(.closePane, from: .palette)
+        && !model.canNavigate(.focus(.leading), from: .palette) && model.canNavigate(.cycle(1), from: .palette))
+    let boardTitles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
+    check("palette hides pane actions behind the board",
+      !boardTitles.contains("Close Pane") && !boardTitles.contains("Zoom Pane") && boardTitles.contains("Next Thread"))
+    let panesBefore = model.workspace.threadIDs
+    model.closeActivePane()
+    check("close pane does nothing behind the board", model.workspace.threadIDs == panesBefore)
+    model.toggleSessionBoard()
+    model.threadBecameVisible()
+    check("read once the board closes", !model[unread: unread.id])
+    model.postNotification(
+      AppNotification(kind: .finished, title: unread.title, body: "finished", threadID: unread.id, agent: unread.agent))
+    model.closePane(unread.id)
+    model.selection = quiet.id
+    model.threadBecameVisible()
     // Attention order: the permission, then the error (another project), then unread ones.
     var visited: [UUID] = []
     for _ in 0..<4 {
       guard let next = model.nextAttentionThread else { break }
       model.jumpToNextAttention()
+      model.threadBecameVisible()
       visited.append(next)
       if model.selection != next { break }
     }
@@ -73,9 +119,47 @@ enum ThreadNavSnapshots {
       "attention order", visited == [waiting.id, errored.id, unread.id, unread2.id],
       "\(visited.map { id in model.threadInfo(for: id)?.title ?? "?" })")
     check("attention switches project", model.activeProjectID == p2.id)
-    check("selection marks read", !model[unread: unread.id] && !model[unread: unread2.id] && model.notifications.unread == 0)
+    check("visiting marks read", !model[unread: unread.id] && !model[unread: unread2.id] && model.notifications.unread == 0)
     // Nothing unread is left, so the queue is the permission and the error again.
     check("attention wraps", model.nextAttentionThread == waiting.id)
+
+    // Leaving the thread a jump landed on forgets why it landed there (the next press
+    // starts from the most urgent again instead of resuming a stale walk).
+    check("jump remembered while in front", model.attentionJump?.thread == unread2.id)
+    model.selection = quiet.id
+    model.threadBecameVisible()
+    model.selection = unread2.id
+    model.threadBecameVisible()
+    check("jump forgotten after leaving", model.attentionJump == nil)
+
+    // A subagent blocked on a permission sends ⇧⌘J to its owner, and opens the subagent.
+    var child = thread(p1, "codex", "Run the migration", age: 30)
+    child.parentThreadID = quiet.id
+    model.threads.append(child)
+    let asking = model.session(for: child, cachedItems: [])
+    asking.permission = PermissionPrompt(
+      id: "0", tool: ToolInfo(id: "t", title: "swift test", kind: "execute"),
+      options: [PermissionOption(id: "a", name: "Allow", kind: "allow_once")])
+    model.selection = unread2.id
+    check("owner of a waiting subagent comes first", model.nextAttentionThread == quiet.id)
+    model.jumpToNextAttention()
+    check("jump opens the waiting subagent",
+      model.selection == quiet.id && SubagentNavigator.shared.path == [.session(threadID: child.id)]
+        && SubagentNavigator.shared.ownerThreadID == quiet.id)
+    SubagentNavigator.shared.close()
+    asking.permission = nil
+    check("owner leaves the queue once answered", model.nextAttentionThread == waiting.id)
+    model.threads.removeAll { $0.id == child.id }
+
+    // ⌘1–9 follow the same order as ⌃Tab and the sidebar.
+    let listed = model.navigationThreads.map(\.id)
+    model.selectThread(number: 2)
+    check("⌘2 is the second sidebar row", listed.count > 1 && model.selection == listed[1])
+    model.selectThread(number: 99)
+    check("⌘9 past the end does nothing", model.selection == listed[1])
+
+    // Shortcuts need the main window to have the keyboard; there is none here.
+    check("no shortcut without the main window", !model.canNavigate(.cycle(1)) && model.canNavigate(.cycle(1), from: .palette))
 
     // Stepping wraps through whatever the sidebar lists.
     let order = model.navigationThreads.map(\.id)

@@ -63,15 +63,20 @@ enum NavigationPalette {
     }
 
     // Moving around.
-    if model.navigationThreads.count > 1 {
+    // Listed by the same rule that enables the menu items and the keys (`canNavigate`).
+    if model.canNavigate(.cycle(1), from: .palette) {
       add("thread-next", "Next Thread", in: "Navigation", symbol: "chevron.down", shortcut: "⌃⇥") {
         model.cycleThread(by: 1)
       }
+    }
+    if model.canNavigate(.cycle(-1), from: .palette) {
       add("thread-prev", "Previous Thread", in: "Navigation", symbol: "chevron.up", shortcut: "⌃⇧⇥") {
         model.cycleThread(by: -1)
       }
     }
-    if let next = model.nextAttentionThread, let thread = model.threadInfo(for: next) {
+    if model.canNavigate(.attention, from: .palette), let next = model.nextAttentionThread,
+      let thread = model.threadInfo(for: next)
+    {
       add("attention", "Next Thread Needing Attention", in: "Navigation", subtitle: thread.title,
         symbol: "exclamationmark.bubble", tint: Theme.amber, shortcut: "⇧⌘J",
         search: "waiting permission error unread"
@@ -81,14 +86,14 @@ enum NavigationPalette {
       (.leading, "Left", "arrow.left", "⌥⌘←"), (.trailing, "Right", "arrow.right", "⌥⌘→"),
       (.top, "Up", "arrow.up", "⌥⌘↑"), (.bottom, "Down", "arrow.down", "⌥⌘↓"),
     ]
-    for (edge, name, symbol, shortcut) in directions where model.canFocusPane(toward: edge) {
+    for (edge, name, symbol, shortcut) in directions where model.canNavigate(.focus(edge), from: .palette) {
       add("focus-\(name)", "Focus Pane \(name)", in: "Navigation", symbol: symbol, shortcut: shortcut, search: "split move") {
         model.focusPane(toward: edge)
       }
     }
 
-    // Panes.
-    if let active = model.selection, model.workspace.threadIDs.count > 1 {
+    // Panes: only while they are what the window shows, not behind the Session Board.
+    if model.showingWorkspace, let active = model.selection, model.workspace.threadIDs.count > 1 {
       add(
         "zoom", model.workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane", in: "Navigation",
         symbol: model.workspace.zoomed != nil
@@ -96,7 +101,7 @@ enum NavigationPalette {
         shortcut: "⇧⌘↩", search: "maximize split fullscreen"
       ) { model.toggleZoom(active) }
     }
-    if model.canCloseActivePane {
+    if model.canNavigate(.closePane, from: .palette) {
       add("pane-close", "Close Pane", in: "Navigation", subtitle: "Keeps the thread", symbol: "xmark.square",
         shortcut: "⇧⌘W", search: "split hide"
       ) { model.closeActivePane() }

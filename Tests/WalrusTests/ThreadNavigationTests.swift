@@ -70,6 +70,45 @@ func threadNavigationTests(_ t: T) throws {
   t.eq(feed.unreadThreadIDs, [b])
   feed.markAllRead()
   t.expect(feed.unreadThreadIDs.isEmpty)
+
+  // A subagent blocked on a permission puts its owner at permission priority: whatever the
+  // owner's own status, and even after the owner was opened and its entry read.
+  let owner = UUID(), quietOne = UUID(), failed = UUID()
+  let withChild = [
+    ThreadNavigation.Candidate(id: quietOne, status: .idle),
+    ThreadNavigation.Candidate(id: failed, status: .error),
+    ThreadNavigation.Candidate(id: owner, status: .working, unread: false, subagentWaiting: true),
+  ]
+  t.eq(withChild[2].attention, .permission)
+  t.eq(ThreadNavigation.attentionQueue(withChild), [owner, failed])
+  t.eq(ThreadNavigation.nextAttention(from: quietOne, in: withChild), owner)
+  // It stays in the queue while the child waits, so the walk continues past it and wraps.
+  t.eq(ThreadNavigation.nextAttention(from: owner, in: withChild), failed)
+  t.eq(ThreadNavigation.nextAttention(from: failed, in: withChild), owner)
+  t.eq(ThreadNavigation.Candidate(id: owner, status: .error, subagentWaiting: true).attention, .permission)
+  t.eq(ThreadNavigation.Candidate(id: owner, status: .working).attention, nil)
+
+  // One rule for the key monitor, the menu items and the palette.
+  typealias Gate = NavigationGate
+  let front = Gate.State(mainWindowKey: true)
+  t.expect(Gate.allows(paneAction: false, possible: true, from: .shortcut, state: front))
+  t.expect(Gate.allows(paneAction: true, possible: true, from: .shortcut, state: front))
+  // Nothing to do: the key is left alone (⌃Tab with one thread), from anywhere.
+  t.expect(!Gate.allows(paneAction: false, possible: false, from: .shortcut, state: front))
+  t.expect(!Gate.allows(paneAction: false, possible: false, from: .palette, state: front))
+  // Another window has the keyboard, a sheet is up, or the palette is open.
+  t.expect(!Gate.allows(paneAction: true, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
+  t.expect(!Gate.allows(paneAction: false, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
+  t.expect(!Gate.allows(paneAction: false, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, sheetAttached: true)))
+  t.expect(!Gate.allows(paneAction: false, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
+  // The palette's own entries run with the palette open.
+  t.expect(Gate.allows(paneAction: false, possible: true, from: .palette, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
+  // Pane actions need the panes on screen; stepping threads from the Session Board is fine.
+  let board = Gate.State(mainWindowKey: true, workspaceShowing: false)
+  t.expect(!Gate.allows(paneAction: true, possible: true, from: .shortcut, state: board))
+  t.expect(!Gate.allows(paneAction: true, possible: true, from: .palette, state: board))
+  t.expect(Gate.allows(paneAction: false, possible: true, from: .shortcut, state: board))
+  t.expect(Gate.allows(paneAction: false, possible: true, from: .palette, state: board))
 }
 
 /// Keyboard pane focus: the neighbour is the pane visually beside the active one.

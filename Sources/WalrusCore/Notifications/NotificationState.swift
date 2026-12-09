@@ -29,17 +29,28 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
   /// below `rearmBelow` or when the reset it was alerted for has passed (the app may have
   /// been closed over the reset and reopened with the new window already nearly full).
   /// An agent missing from `snapshots` (a failed probe) keeps its state.
+  ///
+  /// A sample whose own reset time has passed describes a window that is over, not the
+  /// current one, so it is skipped: it neither alerts nor re-arms. This runs every second
+  /// against the last probe's result, and probes pause in the background, so such a sample
+  /// can stay around for hours.
   package mutating func check(_ snapshots: [UsageSnapshot], now: Date = Date()) -> [Alert] {
+    let now = now.timeIntervalSince1970
     var out: [Alert] = []
     for snap in snapshots {
       for g in snap.gauges {
+        let reset = g.resetsAt.map { max($0.timeIntervalSince1970, 1) }
+        if let reset, reset <= now { continue }
         let key = "\(snap.agent)/\(g.label)"
-        if let reset = alerted[key], reset > 0, reset <= now.timeIntervalSince1970 {
-          alerted[key] = nil
-        }
+        if let alertedFor = alerted[key], alertedFor > 0, alertedFor <= now { alerted[key] = nil }
         if g.percent >= Self.alertAt {
-          guard alerted[key] == nil else { continue }
-          alerted[key] = g.resetsAt.map { max($0.timeIntervalSince1970, 1) } ?? 0
+          if let alertedFor = alerted[key] {
+            // Alerted before the reset time was known: note it now, or this window's end
+            // would never re-arm the alert.
+            if alertedFor == 0, let reset { alerted[key] = reset }
+            continue
+          }
+          alerted[key] = reset ?? 0
           out.append(Alert(agent: snap.agent, label: g.label, percent: g.percent, resetsAt: g.resetsAt))
         } else if g.percent < Self.rearmBelow {
           alerted[key] = nil

@@ -18,10 +18,15 @@ public struct AppNotification: Codable, Identifiable, Hashable, Sendable {
   public var url: String?
   public var date: Date
   public var read: Bool
+  /// Set for what a session itself reports (needs input, finished, error), whose body says
+  /// what happened and so differs every time: `NotificationFeed.add` keeps one unread entry
+  /// of these per thread and kind. Optional so feeds saved before it existed still load.
+  public var threadEvent: Bool?
 
   public init(
     id: UUID = UUID(), kind: Kind, title: String, body: String = "", threadID: UUID? = nil,
-    agent: String? = nil, url: String? = nil, date: Date = Date(), read: Bool = false
+    agent: String? = nil, url: String? = nil, date: Date = Date(), read: Bool = false,
+    threadEvent: Bool? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -32,6 +37,7 @@ public struct AppNotification: Codable, Identifiable, Hashable, Sendable {
     self.url = url
     self.date = date
     self.read = read
+    self.threadEvent = threadEvent
   }
 }
 
@@ -51,19 +57,23 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
   }
 
   /// Add a notification. A repeat of the same unread event refreshes the existing entry
-  /// instead of stacking. Thread events carry what happened in their body ("wants to run
-  /// `swift test`", the end of a reply), so every one differs: a thread keeps one unread
-  /// entry per kind, showing the latest. Other events match on title and body.
+  /// instead of stacking. A session's own events (`threadEvent`) carry what happened in
+  /// their body ("wants to run: swift test", the end of a reply), so every one differs: a
+  /// thread keeps one unread entry of those per kind, showing the latest. Everything else
+  /// matches on title and body, so two different things said about one thread (a merge
+  /// result and the agent's "finished", two setup failures) each keep their own entry.
   public mutating func add(_ n: AppNotification) {
+    let collapses = n.threadEvent == true && n.threadID != nil
     if let i = items.firstIndex(where: {
       !$0.read && $0.kind == n.kind && $0.threadID == n.threadID
-        && (n.threadID != nil || ($0.title == n.title && $0.body == n.body))
+        && (collapses ? $0.threadEvent == true : $0.title == n.title && $0.body == n.body)
     }) {
       var e = items.remove(at: i)
       e.title = n.title
       e.body = n.body
       e.agent = n.agent
       e.date = n.date
+      e.threadEvent = n.threadEvent
       items.insert(e, at: 0)
     } else {
       items.insert(n, at: 0)

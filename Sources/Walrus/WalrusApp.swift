@@ -80,14 +80,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSApp.activate(ignoringOtherApps: true)
       }
     }
-    if Bundle.main.bundleIdentifier != nil {
+    if Bundle.main.bundleIdentifier != nil, !Snapshots.isIsolatedRun {
       UNUserNotificationCenter.current().delegate = self
     }
     MainActor.assumeIsolated {
       Theme.apply(AppModel.shared.config)
       if Snapshots.requested != nil { Snapshots.run(model: AppModel.shared) }
       if StatusE2E.requested != nil { StatusE2E.run(model: AppModel.shared) }
-      AppModel.shared.startNotificationHooks()  // no-op in isolated and unbundled runs
+      AppModel.shared.startNotificationHooks()  // no-op in isolated runs
     }
     // Resolve the login-shell environment (spawns a shell) before anything needs it.
     Task.detached(priority: .utility) { _ = Shell.environment }
@@ -118,9 +118,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   /// Pick up agent CLIs installed or removed while Walrus was in the background.
   @MainActor
   func applicationDidBecomeActive(_ notification: Notification) {
-    guard Snapshots.requested == nil else { return }
+    guard !Snapshots.isIsolatedRun else { return }
     AppModel.shared.refreshReadyAgents(throttled: true)
-    AppModel.shared.markVisibleThreadRead()
   }
 
   // Keep agents running when the window closes; reopen from the Dock.
@@ -274,11 +273,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     for (key, value) in response.notification.request.content.userInfo {
       if let key = key as? String, let value = value as? String { info[key] = value }
     }
+    // The system may suspend the app once this is called, so only after the click is handled.
+    nonisolated(unsafe) let done = completionHandler
     Task { @MainActor in
       AppModel.shared.handleBanner(
         action: action == UNNotificationDefaultActionIdentifier ? nil : action, userInfo: info)
+      done()
     }
-    completionHandler()
   }
 }
 
@@ -457,17 +458,12 @@ struct WalrusCommands: Commands {
 }
 
 extension AppModel {
-  /// ⌘1–9: the Nth thread in sidebar order: the active project's, or every project's when the
-  /// sidebar shows all projects.
+  /// ⌘1–9: the Nth thread as the sidebar lists them (`navigationThreads`, the order ⌃Tab
+  /// steps through): the active project's, or every project's when the sidebar shows all
+  /// projects.
   func selectThread(number n: Int) {
-    let ordered: [ThreadInfo]
-    if UserDefaults.standard.bool(forKey: "sidebarAllProjects") {
-      ordered = projects.flatMap { threads(in: $0) }
-    } else {
-      guard let project = activeProject else { return }
-      ordered = threads(in: project)
-    }
-    if n - 1 < ordered.count { selection = ordered[n - 1].id }
+    let ordered = navigationThreads
+    if n >= 1, n - 1 < ordered.count { selection = ordered[n - 1].id }
   }
 }
 
