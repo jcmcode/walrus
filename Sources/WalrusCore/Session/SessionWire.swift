@@ -60,6 +60,7 @@ package enum SessionWire {
     package var worked: [TimeInterval?]
     package var features: [String]?
     package var returned: [[String]]
+    package var returnedIDs: [String?] = []
   }
 
   /// A delivery as this build's host sends it on attach, carrying `session`'s state.
@@ -81,7 +82,8 @@ package enum SessionWire {
     let s = change.state
     return Decoded(queued: s.queued, queuedIDs: s.queuedIDs, retryItemID: s.retryItemID,
       turnStarted: s.turnStarted, worked: (0..<change.count).map { change.edits[$0]?.worked },
-      features: d.features, returned: (d.returned ?? []).map { $0.prompts.map(\.text) })
+      features: d.features, returned: (d.returned ?? []).map { $0.prompts.map(\.text) },
+      returnedIDs: (d.returned ?? []).flatMap { $0.prompts.map(\.id) })
   }
 
   /// Whether a window from before the additions can read `data` (it must: a newer host can
@@ -98,7 +100,23 @@ package enum SessionWire {
     return try all.map { try JSONEncoder().encode($0) }
   }
 
-  package static func retryAction() throws -> Data { try JSONEncoder().encode(SessionAction.retry) }
+  package static func retryAction(_ errorID: String? = "e1") throws -> Data {
+    try JSONEncoder().encode(SessionAction.retry(errorID))
+  }
+
+  /// Send a Retry for the error row `errorID`, as a window showing that row would: a test
+  /// can then play a click that reaches the host after its failed prompt changed.
+  @MainActor package static func retry(_ client: SessionHostClient, thread: ThreadInfo, errorID: String?) {
+    client.perform(.retry(errorID), thread: thread, failed: { _ in })
+  }
+
+  /// The error id the host reads from a retry action; nil when it carries none.
+  package static func retryErrorID(_ action: Data) throws -> String? {
+    guard case .retry(let id) = try JSONDecoder().decode(SessionAction.self, from: action) else {
+      throw RPCError(code: RPCError.invalidParams, message: "not a retry")
+    }
+    return id
+  }
   package static func unqueueAction() throws -> Data { try JSONEncoder().encode(SessionAction.unqueue("q1", true)) }
 
   /// Whether this build's host decodes the action.

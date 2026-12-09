@@ -105,7 +105,9 @@ enum SessionAction: Codable {
   case editThread(ThreadInfo, ThreadInfo)
   // An older host can't decode these and fails the action. They are only sent to a host
   // that lists the matching `SessionHostFeature`.
-  case retry
+  /// The error row Retry was shown under. The host resends only if that is still its
+  /// current retryable error.
+  case retry(String?)
   /// Queued prompt id, and whether its text goes back to the composer.
   case unqueue(String, Bool)
 }
@@ -129,8 +131,15 @@ struct SessionDelivery: Codable {
   var hostBuild: String?
   /// Only sent on attach: the host's `SessionHostFeature`s. Older hosts omit it.
   var features: [String]?
-  /// Prompts going back to composers, delivered like notices. Only sent to a window that
-  /// listed `promptReturn`.
+  /// Prompts going back to composers. Only sent to a window that listed `returnReceipts`,
+  /// and sent again on its next attach until it answers `host/returned`.
+  var returned: [PromptReturn]?
+}
+
+/// `host/quit`'s reply to a window that passed `returns`: the final thread index, and the
+/// prompts of the queues it stopped. Other windows get the bare thread list.
+struct SessionQuitReply: Codable {
+  var threads: [ThreadInfo]
   var returned: [PromptReturn]?
 }
 
@@ -187,6 +196,8 @@ final class HostedThreadSession: ThreadSession {
   /// leave preloaded transcripts and terminal handoffs dormant until opened again.
   func reconnect(to host: SessionHostClient) {
     client = host
+    // The failed prompt Retry would resend was the retired host's; the new one has none.
+    if retryItemID != nil { retryItemID = nil }
     guard isConnected || isBusy || !queued.isEmpty else { return }
     // These belong to the retired process even if the first action on the new host fails.
     isConnected = false
@@ -194,7 +205,6 @@ final class HostedThreadSession: ThreadSession {
     remote.pid = nil
     remote.queued = []
     remote.queuedIDs = nil
-    retryItemID = nil
     turnStarted = nil
     permission = nil
     perform(spec.enabled && !handedOff && !thread.archived ? .connect : .shutdown)
@@ -232,9 +242,9 @@ final class HostedThreadSession: ThreadSession {
     perform(.unqueue(id, edit))
   }
   override func retry() {
-    guard client.supports(.retry), retryItemID != nil else { return }
+    guard client.supports(.retry), spec.enabled, let shown = retryItemID else { return }
     retryItemID = nil  // a second click must not resend it twice
-    perform(.retry)
+    perform(.retry(shown))
   }
   override func respond(promptID: String, optionID: String) {
     guard answered.insert(promptID).inserted else { return }  // a second click on the same prompt
