@@ -46,4 +46,16 @@ func tmuxTests(_ t: T) throws {
   // A command that dies at once takes its session along; that ends quietly, not as a failure.
   let gone = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(name: "tui-2", cwd: "/tmp", command: "true", socket: socket)])
   t.expect(gone.ok, "an instantly-exiting command doesn't fail the launch")
+
+  // Session variables (Terminal UI agents' marker and PATH) reach the command but never the
+  // server's global environment, which the user's own panes inherit.
+  let out = NSTemporaryDirectory() + "walrus-tmux-env-\(UUID().uuidString)"
+  defer { try? FileManager.default.removeItem(atPath: out) }
+  _ = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(
+    name: "tui-3", cwd: "/tmp", command: "sh -c 'echo \"$WALRUS_AGENT|$WALRUS_T\" > \(out)'",
+    environment: ["WALRUS_AGENT": "1", "WALRUS_T": "a b'c"], socket: socket)])
+  for _ in 0..<50 where !FileManager.default.fileExists(atPath: out) { usleep(20_000) }
+  t.eq((try? String(contentsOfFile: out, encoding: .utf8))?.trimmingCharacters(in: .newlines), "1|a b'c")
+  let global = Shell.run([tmux, "-L", socket, "show-environment", "-g"]).stdout
+  t.expect(!global.contains("WALRUS_AGENT") && !global.contains("WALRUS_T="), "session-scoped only")
 }

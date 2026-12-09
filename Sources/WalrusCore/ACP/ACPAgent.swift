@@ -97,8 +97,8 @@ public final class ACPAgent {
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
       var env = Shell.environment
       for (k, v) in spec.env { env[k] = Paths.expand(v) }
-      // The agent's commands inherit this PATH: whatever it `open`s stays in the background.
-      env["PATH"] = AgentShims.prepending(to: env["PATH"])
+      // Whatever the agent `open`s from its commands stays in the background.
+      AgentShims.apply(to: &env)
       return RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd)
     }.value
     guard !stopped, !Task.isCancelled else { throw CancellationError() }

@@ -12,6 +12,10 @@ import Foundation
 public enum LaunchActivation {
   /// Explicit override: `0` brings a launch forward, any other non-empty value keeps it back.
   public static let backgroundOverride = "WALRUS_BACKGROUND"
+  /// Set on Terminal UI agents' tmux sessions only (`new-session -e`), for agent CLIs the name
+  /// list doesn't know: their process tree ends at the tmux server, not at Walrus. Session
+  /// scoped, it can't reach the server's global environment or the user's own panes.
+  public static let agentMarker = "WALRUS_AGENT"
 
   /// Executable (or script) names of coding agents and their ACP adapters. `walrus-mcp` is the
   /// session host that runs Walrus's own agents. Lowercased, without extension.
@@ -30,7 +34,9 @@ public enum LaunchActivation {
     switch env[backgroundOverride] {
     case "0": return true
     case let v? where !v.isEmpty: return false
-    default: return !ancestors.contains(where: isAgent)
+    default:
+      if let v = env[agentMarker], !v.isEmpty { return false }
+      return !ancestors.contains(where: isAgent)
     }
   }
 
@@ -126,6 +132,39 @@ public enum AgentShims {
     } catch {
       return nil
     }
+  }
+
+  /// Config key that pins Codex's command PATH. Codex runs each command in a login shell
+  /// (`zsh -lc`) that rebuilds PATH from the user's profile, dropping an inherited prefix; a
+  /// value set through its own `shell_environment_policy` survives. Dotted, so the rest of
+  /// the user's policy table is kept.
+  static let codexPathKey = "shell_environment_policy.set.PATH"
+
+  /// Give an agent process the shims: first on PATH for agents that keep the environment
+  /// they're given (Claude, …), and through `CODEX_CONFIG` (read by codex-acp, ignored by
+  /// everything else) for Codex. Any `CODEX_CONFIG` the user configured is kept.
+  public static func apply(to env: inout [String: String]) {
+    guard directory() != nil, let path = prepending(to: env["PATH"]) else { return }
+    env["PATH"] = path
+    var config: [String: Any] = [:]
+    if let raw = env["CODEX_CONFIG"], !raw.isEmpty {
+      // Unreadable user config is left exactly as it was rather than replaced.
+      guard let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return }
+      config = parsed
+    }
+    config[codexPathKey] = path
+    if let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]) {
+      env["CODEX_CONFIG"] = String(decoding: data, as: UTF8.self)
+    }
+  }
+
+  /// The same pin as `codex … -c` arguments, for Codex's own TUI.
+  public static func codexFlags(path: String) -> [String] {
+    ["-c", codexPathKey + "=" + tomlString(path)]
+  }
+
+  static func tomlString(_ s: String) -> String {
+    "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
   }
 
   /// `path` with the shim directory first (unchanged if the shims can't be written).

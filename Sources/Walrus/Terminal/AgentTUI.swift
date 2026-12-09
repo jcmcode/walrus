@@ -71,7 +71,19 @@ enum OpenInTerminal {
         launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread)
       }
     }
-    return TerminalLaunch(label: base, command: launch)
+    // Like chat agents (ACPAgent), the TUI gets the `open` shim and is marked as an agent, so
+    // nothing it opens or launches takes the user's focus. Codex rebuilds PATH in a login
+    // shell for each command, so its copy is pinned through its own config as well.
+    var environment = [LaunchActivation.agentMarker: "1"]
+    if let path = await Task.detached(operation: { AgentShims.prepending(to: Shell.environment["PATH"]) }).value {
+      environment["PATH"] = path
+      if tuiExecutable(spec) == "codex" {
+        let space = launch.firstIndex(of: " ") ?? launch.endIndex
+        let flags = AgentShims.codexFlags(path: path).map(Shell.quote).joined(separator: " ")
+        launch = String(launch[..<space]) + " " + flags + String(launch[space...])
+      }
+    }
+    return TerminalLaunch(label: base, command: launch, environment: environment)
   }
 
   /// Agents whose TUI takes a first prompt as a positional argument.
