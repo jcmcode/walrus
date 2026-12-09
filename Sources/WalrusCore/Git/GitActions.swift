@@ -1,5 +1,14 @@
 import Foundation
 
+/// Why `Git.mergeIntoBase` didn't merge, and what it left behind.
+public struct MergeFailure: Error, Sendable {
+  public var message: String
+  /// True when the main checkout was checked afterwards and is exactly as it was.
+  public var nothingChanged: Bool
+  /// The branch no longer points at the commit the user confirmed.
+  public var sourceMoved = false
+}
+
 /// Git write actions used by the diff panel: commit, push, merge, worktree cleanup, PRs.
 /// Synchronous: call off the main thread.
 extension Git {
@@ -35,6 +44,23 @@ extension Git {
     return r.ok ? .success(summary(r)) : .failure(fail(r))
   }
 
+  /// The push behind Create Pull Request: one commit to one branch of one named remote,
+  /// whatever `push.default`, `remote.pushDefault` or `push.followTags` say. A bare
+  /// `git push` can publish other branches (`push.default=matching`) or go somewhere the
+  /// user wasn't shown. Sets the upstream only when the branch has none.
+  public static func pushForPullRequest(_ cwd: String, branch: String, tip: String, remote: String)
+    -> Result<String, GitError>
+  {
+    let r = g(cwd, ["push", "--no-follow-tags", remote, "\(tip):refs/heads/\(branch)"], timeout: 120)
+    guard r.ok else { return .failure(fail(r)) }
+    let upstream = g(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "\(branch)@{upstream}"])
+    if !upstream.ok {
+      // Best effort: the push already made the remote-tracking ref `gh` looks for.
+      _ = g(cwd, ["branch", "--set-upstream-to=\(remote)/\(branch)", branch])
+    }
+    return .success(summary(r))
+  }
+
   private static func summary(_ r: Shell.Result) -> String {
     (r.stderr + r.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
   }
@@ -65,19 +91,124 @@ extension Git {
   }
 
   /// Merge `branch` into `base` inside the MAIN checkout, without ever switching its branch:
-  /// only runs when the main checkout is already on `base` and clean.
-  public static func mergeIntoBase(mainRepo: String, branch: String, base: String)
-    -> Result<String, GitError>
+  /// only runs when the main checkout is already on `base`, clean, and not in the middle of
+  /// another Git operation. `tip` is the commit the user confirmed: that commit is what gets
+  /// merged, and a branch that has moved since is refused (`sourceMoved`) so the caller asks
+  /// again. Merges into one main checkout run one at a time, across processes.
+  public static func mergeIntoBase(mainRepo: String, branch: String, base: String, tip confirmed: String? = nil)
+    -> Result<String, MergeFailure>
   {
-    if let refusal = baseCheckoutRefusal(
-      base: base, current: currentBranch(mainRepo), dirty: hasTrackedChanges(mainRepo))
-    {
-      return .failure(refusal)
+    func refuse(_ message: String) -> Result<String, MergeFailure> {
+      .failure(MergeFailure(message: message, nothingChanged: true))
     }
-    let r = g(mainRepo, ["merge", "--no-ff", "--no-edit", branch], timeout: 120)
-    if r.ok { return .success(summary(r)) }
-    _ = g(mainRepo, ["merge", "--abort"])
-    return .failure(fail(r))
+    guard let gitDir = absoluteGitDir(mainRepo) else { return refuse("The main checkout isn't a Git repository.") }
+    let lock = open(gitDir + "/walrus-merge.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    if lock >= 0 { flock(lock, LOCK_EX) }
+    defer {
+      if lock >= 0 {
+        flock(lock, LOCK_UN)
+        close(lock)
+      }
+    }
+    func mergeHead() -> String? {
+      (try? String(contentsOfFile: gitDir + "/MERGE_HEAD", encoding: .utf8))?
+        .split(whereSeparator: \.isNewline).first.map(String.init)
+    }
+
+    if let refusal = baseCheckoutRefusal(
+      base: base, current: currentBranch(mainRepo), dirty: hasTrackedChanges(mainRepo),
+      busy: operationInProgress(mainRepo))
+    {
+      return refuse(refusal.message)
+    }
+    guard let tip = commitID(mainRepo, "refs/heads/\(branch)") else {
+      return refuse("The branch '\(branch)' no longer exists.")
+    }
+    if let confirmed, confirmed != tip {
+      return .failure(
+        MergeFailure(
+          message: "'\(branch)' changed after you confirmed the merge.", nothingChanged: true, sourceMoved: true))
+    }
+    guard let before = commitID(mainRepo, "HEAD") else { return refuse("The main checkout has no commits yet.") }
+    let blocked = untrackedPathsInTheWay(mainRepo, incoming: tip)
+    if !blocked.isEmpty {
+      let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
+      return refuse(
+        "The merge would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first.")
+    }
+
+    // Merging the commit loses the branch name Git would put in the message, so say it.
+    // `--commit` and `--no-squash` override a `branch.<base>.mergeOptions` that would
+    // otherwise return success with the merge left uncommitted.
+    let into = ["main", "master"].contains(base) ? "" : " into \(base)"
+    let r = g(
+      mainRepo,
+      [
+        "merge", "--no-ff", "--no-squash", "--commit", "--no-edit", "--no-overwrite-ignore", "-m",
+        "Merge branch '\(branch)'\(into)", tip,
+      ], timeout: 120)
+    var pending = mergeHead()
+    let after = commitID(mainRepo, "HEAD")
+    if r.ok, pending == nil, let after,
+      after == before || g(mainRepo, ["merge-base", "--is-ancestor", tip, after]).ok
+    {
+      return .success(summary(r))
+    }
+
+    // Not merged. Undo only the merge this call started, and say what state that left.
+    let why = r.ok ? "Git stopped before committing the merge." : fail(r).message
+    if pending == tip {
+      _ = g(mainRepo, ["merge", "--abort"])
+      pending = mergeHead()
+    }
+    let restored = pending == nil && commitID(mainRepo, "HEAD") == before && !hasTrackedChanges(mainRepo)
+    if restored { return .failure(MergeFailure(message: why, nothingChanged: true)) }
+    return .failure(
+      MergeFailure(
+        message: "The main checkout was left partly merged and needs your attention: run `git status` in \(mainRepo). \(why)",
+        nothingChanged: false))
+  }
+
+  /// Untracked files in the checkout that sit where `incoming` adds a path HEAD doesn't
+  /// have. Git refuses to overwrite untracked files but silently replaces ignored ones (a
+  /// local `.env`), and `--no-overwrite-ignore` only protects fast-forwards, so this is
+  /// checked here. Assumes the index matches HEAD, which the caller has verified.
+  static func untrackedPathsInTheWay(_ cwd: String, incoming: String) -> [String] {
+    let r = g(cwd, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", incoming])
+    guard r.ok, let top = topLevel(cwd) else { return [] }
+    func kind(_ path: String) -> mode_t? {
+      var st = stat()
+      return lstat(path, &st) == 0 ? st.st_mode & S_IFMT : nil
+    }
+    // What is on disk at each added path, or at the first parent that isn't a folder (a
+    // file where the merge needs a folder is in the way too).
+    var obstacles: [String] = []
+    var seen: Set<String> = []
+    for path in r.stdout.split(separator: "\0") {
+      var prefix = ""
+      let parts = path.split(separator: "/")
+      for (i, part) in parts.enumerated() {
+        prefix += (prefix.isEmpty ? "" : "/") + part
+        guard let k = kind(top + "/" + prefix) else { break }
+        if i == parts.count - 1 || k != S_IFDIR {
+          if seen.insert(prefix).inserted { obstacles.append(prefix) }
+          break
+        }
+      }
+    }
+    // Git decides which of those are untracked, so a file tracked under another spelling
+    // on a case-insensitive disk (a rename that only changes case) doesn't block the merge.
+    var blocked: [String] = []
+    var rest = obstacles[...]
+    while !rest.isEmpty {
+      let chunk = rest.prefix(200)
+      rest = rest.dropFirst(200)
+      let l = g(top, ["--literal-pathspecs", "ls-files", "--others", "-z", "--"] + chunk)
+      // Unknown is treated as in the way: the cost of being wrong the other way is a lost file.
+      guard l.ok else { return Array(chunk) }
+      blocked += l.stdout.split(separator: "\0").map(String.init)
+    }
+    return blocked
   }
 
   /// Keep the original branch. A recovery branch anchors detached HEAD and saves the working
