@@ -5,6 +5,7 @@ import WalrusCore
 /// Command palette entries for things that otherwise need the mouse or a menu: the selected
 /// thread's own actions, pane and thread navigation, and app-wide toggles. Each calls the
 /// same model action as its menu item or button, so the palette can't drift from them.
+/// (Opening a thread in a split is ⌘⏎ on its own palette row, see `PaletteItem.split`.)
 @MainActor
 enum NavigationPalette {
   static func items(
@@ -34,6 +35,12 @@ enum NavigationPalette {
         "browser", model.isBrowserShown(for: thread) ? "Hide Browser" : "Show Browser",
         subtitle: thread.title, symbol: "globe", tint: Theme.blue, shortcut: "⇧⌘O", search: "toggle web page"
       ) { model.toggleBrowser() }
+    }
+    if !model.projects.isEmpty {
+      add(
+        "markdown", model.markdownDock?.isShown == true ? "Hide Markdown Panel" : "Show Markdown Panel",
+        symbol: "doc.richtext", shortcut: "⇧⌘M", search: "toggle md document plan"
+      ) { model.toggleMarkdownPanel() }
     }
     add(
       "sidebar", sidebarVisible ? "Collapse Sidebar" : "Expand Sidebar", symbol: "sidebar.left",
@@ -82,29 +89,27 @@ enum NavigationPalette {
         search: "waiting permission error unread"
       ) { model.jumpToNextAttention() }
     }
-    let directions: [(PaneEdge, String, String, String)] = [
-      (.leading, "Left", "arrow.left", "⌥⌘←"), (.trailing, "Right", "arrow.right", "⌥⌘→"),
-      (.top, "Up", "arrow.up", "⌥⌘↑"), (.bottom, "Down", "arrow.down", "⌥⌘↓"),
-    ]
-    for (edge, name, symbol, shortcut) in directions where model.canNavigate(.focus(edge), from: .palette) {
-      add("focus-\(name)", "Focus Pane \(name)", in: "Navigation", symbol: symbol, shortcut: shortcut, search: "split move") {
-        model.focusPane(toward: edge)
-      }
+    // Panes, through the same commands as their keys (`cyclePane`, `performCloseCommand`).
+    let panes = model.workspace.threadIDs.count
+    if panes > 1 {
+      add("pane-next", "Focus Next Pane", in: "Navigation", symbol: "arrow.right.square", shortcut: "⌥⌘→",
+          search: "split move") { model.cyclePane(by: 1) }
+      add("pane-prev", "Focus Previous Pane", in: "Navigation", symbol: "arrow.left.square", shortcut: "⌥⌘←",
+          search: "split move") { model.cyclePane(by: -1) }
     }
-
-    // Panes: only while they are what the window shows, not behind the Session Board.
-    if model.showingWorkspace, let active = model.selection, model.workspace.threadIDs.count > 1 {
+    // Zoom and close only while the panes are what the window shows, not behind the Session
+    // Board, where ⌘W closes the window and the layout would change unseen.
+    if model.showingWorkspace, let active = model.workspace.active, panes > 1 {
       add(
         "zoom", model.workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane", in: "Navigation",
         symbol: model.workspace.zoomed != nil
           ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
         shortcut: "⇧⌘↩", search: "maximize split fullscreen"
       ) { model.toggleZoom(active) }
-    }
-    if model.canNavigate(.closePane, from: .palette) {
-      add("pane-close", "Close Pane", in: "Navigation", subtitle: "Keeps the thread", symbol: "xmark.square",
-        shortcut: "⇧⌘W", search: "split hide"
-      ) { model.closeActivePane() }
+      // ⌘W's own rule decides what closing means for the pane (a terminal asks before ending
+      // a running process, a browser is hidden, a chat leaves with its companions).
+      add("pane-close", "Close Pane", in: "Navigation", symbol: "xmark.square", shortcut: "⌘W",
+          search: "split hide") { model.performCloseCommand() }
     }
 
     // The selected thread.
@@ -113,23 +118,6 @@ enum NavigationPalette {
     if let session = model.existingSession(thread.id), session.isBusy {
       add("stop", "Stop", in: category, subtitle: thread.title, symbol: "stop.circle", tint: Theme.red, shortcut: "⌘.",
           search: "cancel interrupt") { session.cancel() }
-    }
-    // Opens another thread beside this one, as the sidebar's "Open in Split" does: the
-    // project's most recent thread that isn't already on screen. Not behind the Session
-    // Board or another view covering the panes, where the split would change unseen.
-    let shown = Set(model.workspace.threadIDs)
-    if model.showingWorkspace, let project = model.project(for: thread),
-      let other = model.threads(in: project).filter({ !shown.contains($0.id) && model.canPlace($0.id) })
-        .max(by: { $0.updated < $1.updated })
-    {
-      add("split-right", "Split Right", in: category, subtitle: "Opens “\(other.title)” beside this thread",
-          symbol: "rectangle.split.2x1", search: "pane side by side") {
-        _ = model.placeThread(other.id, beside: thread.id, edge: .trailing)
-      }
-      add("split-below", "Split Below", in: category, subtitle: "Opens “\(other.title)” below this thread",
-          symbol: "rectangle.split.1x2", search: "pane stack") {
-        _ = model.placeThread(other.id, beside: thread.id, edge: .bottom)
-      }
     }
     guard !thread.archived else { return out }
     // Rename and Delete belong to the sidebar (its inline editor, its confirmation dialog),

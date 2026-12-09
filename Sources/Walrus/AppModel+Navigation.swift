@@ -2,9 +2,10 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Keyboard navigation: stepping through threads, jumping to the one that needs the user,
-/// and moving between split panes. The ordering rules live in `ThreadNavigation` and
-/// `WorkspaceLayout.neighbor(of:toward:)`; this applies them to the live model.
+/// Keyboard navigation between threads: stepping through them and jumping to the one that
+/// needs the user. The ordering rules live in `ThreadNavigation`; this applies them to the
+/// live model. Moving between split panes (⌥⌘←/→) and closing one (⌘W) are
+/// `AppModel.cyclePane` and `performCloseCommand`.
 extension AppModel {
   /// The panes are what the main window shows: not the Session Board, a Ramble, GitHub or
   /// the branch graph, each of which replaces the workspace (see `RootView.detail`).
@@ -99,63 +100,6 @@ extension AppModel {
     }
   }
 
-  /// ⌥⌘arrows: make the pane beside the active one active and give it the keyboard.
-  func focusPane(toward edge: PaneEdge) {
-    guard showingWorkspace, let current = workspace.active,
-      let next = workspace.neighbor(of: current, toward: edge)
-    else { return }
-    activatePane(next)
-    giveKeyboard(to: next)
-  }
-
-  /// Whether ⌥⌘arrow has somewhere to go. Not while another view covers the panes.
-  func canFocusPane(toward edge: PaneEdge) -> Bool {
-    showingWorkspace && workspace.active.flatMap { workspace.neighbor(of: $0, toward: edge) } != nil
-  }
-
-  /// Move first responder into a pane: a chat's composer, a terminal's surface, a browser's
-  /// page. Without this the pane would look active while typing still went to the old one.
-  private func giveKeyboard(to id: UUID) {
-    if let thread = threadInfo(for: id) {
-      if existingSession(id)?.handedOff == true,
-        let terminal = TerminalCache.shared.states[OpenInTerminal.sessionName(thread)]
-      {
-        terminal.requestFocus()
-      } else {
-        focusComposer(id)
-      }
-    } else if ScratchStore.shared.entry(id)?.item.isTerminal == true,
-      let terminal = TerminalCache.shared.states[ScratchWindows.sessionName(id)]
-    {
-      terminal.requestFocus()
-    } else if let page = browsers.page(pane: id), let window = page.webView.window {
-      window.makeFirstResponder(page.webView)
-    } else {
-      // A note, or a pane still loading: at least take the keyboard away from the old pane.
-      mainWindow?.makeFirstResponder(nil)
-    }
-  }
-
-  /// ⇧⌘W closes the active pane when another stays on screen. A thread keeps running and
-  /// stays in the sidebar; a browser pane is hidden and keeps its page. Terminals and notes
-  /// are left alone: closing their pane ends them, which their own close button confirms.
-  /// Never while the Session Board or another view covers the panes: the layout behind it
-  /// is not something the user can see changing.
-  var canCloseActivePane: Bool {
-    guard showingWorkspace, let id = workspace.active, workspace.threadIDs.count > 1 else { return false }
-    return threadInfo(for: id) != nil || browsers.page(pane: id) != nil
-  }
-
-  func closeActivePane() {
-    guard canCloseActivePane, let id = workspace.active else { return }
-    if threadInfo(for: id) != nil {
-      closePane(id)
-    } else {
-      removeFromWorkspace(id)
-    }
-    if let next = workspace.active { giveKeyboard(to: next) }
-  }
-
   /// Session Board for the project New Thread would use; again to go back to the workspace.
   func toggleSessionBoard() {
     if kanbanProject != nil {
@@ -166,10 +110,10 @@ extension AppModel {
     }
   }
 
-  /// Whether a navigation action may run right now: the one rule behind the key monitor,
-  /// the menu items and the palette entries (`NavigationGate`). From a shortcut that means
-  /// the main window has the keyboard with no sheet or palette over it; from anywhere it
-  /// means the action would do something, and for pane actions that the panes are showing.
+  /// Whether a thread navigation action may run right now: the one rule behind the menu
+  /// items, the key monitor and the palette entries (`NavigationGate`). From a shortcut that
+  /// means the main window has the keyboard with no sheet or palette over it; from anywhere
+  /// it means the action would do something.
   ///
   /// `focus` is what has the keyboard, read live when nil. The menu items pass `.other`:
   /// they can't observe the first responder (so would go stale), and they never receive
@@ -182,8 +126,7 @@ extension AppModel {
     // asks is re-evaluated when the keyboard moves to another window.
     let state = NavigationGate.State(
       mainWindowKey: MainWindowFocus.shared.isKey && mainWindowHasKeyboard,
-      sheetAttached: mainWindow?.attachedSheet != nil, paletteOpen: showPalette,
-      workspaceShowing: showingWorkspace, focus: focus ?? keyboardFocus)
+      sheetAttached: mainWindow?.attachedSheet != nil, paletteOpen: showPalette, focus: focus ?? keyboardFocus)
     let possible: Bool
     let kind: NavigationGate.Action
     switch action {
@@ -193,12 +136,6 @@ extension AppModel {
     case .attention:
       kind = .attention
       possible = nextAttentionThread != nil
-    case .focus(let edge):
-      kind = .pane
-      possible = canFocusPane(toward: edge)
-    case .closePane:
-      kind = .pane
-      possible = canCloseActivePane
     }
     return NavigationGate.allows(kind, possible: possible, from: source, state: state)
   }
@@ -212,13 +149,14 @@ extension AppModel {
   }
 }
 
-/// Navigation shortcuts are handled before the responder chain sees the key.
+/// ⌃Tab / ⌃⇧Tab in a text field that isn't a composer.
 ///
-/// The menu items carry the same shortcuts, but a focused terminal gets the key first:
-/// libghostty's view claims every key its config binds (`performKeyEquivalent`), and its
-/// defaults bind ⌃Tab, ⌃⇧Tab, ⌥⌘arrows, ⇧⌘W and ⇧⌘J to tab and split actions that mean
-/// nothing in an embedded surface. A web page can likewise swallow a key in a browser pane.
-/// Catching these few chords here makes them work whatever has focus.
+/// The shortcuts themselves are plain menu items (Thread › Next Thread…): the generated
+/// Ghostty config unbinds every chord the app uses (`TerminalThemeConfig.appShortcutUnbinds`),
+/// so a focused terminal no longer claims them first. What a menu item can't do is stand
+/// aside: ⌃Tab in an inline rename field, a find field or the sidebar filter belongs to the
+/// field, but the enabled Next Thread item would take the key equivalent before the field
+/// saw the key. This monitor hands exactly that key to the field.
 @MainActor
 enum NavigationKeys {
   private static var monitor: Any?
@@ -231,70 +169,44 @@ enum NavigationKeys {
     }
   }
 
-  /// What a key chord means, apart from any window state (so it can be checked on its own).
+  /// A thread navigation command, as its menu item and palette entry name it.
   enum Action: Equatable {
-    case cycle(Int), attention, focus(PaneEdge), closePane
+    case cycle(Int), attention
   }
 
-  static func action(keyCode: UInt16, characters: String?, modifiers: NSEvent.ModifierFlags) -> Action? {
-    let held = modifiers.intersection([.command, .option, .control, .shift])
-    let key = characters?.lowercased()
-    switch keyCode {
-    case 48 where held == [.control]: return .cycle(1)
-    case 48 where held == [.control, .shift]: return .cycle(-1)
-    case 123 where held == [.command, .option]: return .focus(.leading)
-    case 124 where held == [.command, .option]: return .focus(.trailing)
-    case 126 where held == [.command, .option]: return .focus(.top)
-    case 125 where held == [.command, .option]: return .focus(.bottom)
-    default: break
+  /// The thread step a key chord asks for (⌃Tab forward, ⌃⇧Tab back), apart from any window
+  /// state so it can be checked on its own.
+  static func cycle(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Int? {
+    guard keyCode == 48 else { return nil }
+    switch modifiers.intersection([.command, .option, .control, .shift]) {
+    case [.control]: return 1
+    case [.control, .shift]: return -1
+    default: return nil
     }
-    guard held == [.command, .shift] else { return nil }
-    if key == "j" { return .attention }
-    if key == "w" { return .closePane }
-    return nil
   }
 
-  /// Only in the main window with nothing over it, and only when the action would do
-  /// something (`AppModel.canNavigate`). Otherwise the key is not touched: sheets, the
-  /// palette's search field, Settings and standalone terminal windows keep it, and so does
-  /// whatever has focus when there is, say, no second thread for ⌃Tab to go to.
+  /// Only in the main window, with an editable text other than a composer holding the
+  /// keyboard, and only when Next / Previous Thread would otherwise act (`canNavigate`):
+  /// then the field gets the key directly. Everything else is not touched and reaches the
+  /// menu as usual.
   private static func handle(_ event: NSEvent, model: AppModel) -> Bool {
     // The chord first: it is the cheap test, and nearly every key press fails it.
-    guard
-      let action = action(
-        keyCode: event.keyCode, characters: event.charactersIgnoringModifiers,
-        modifiers: event.modifierFlags),
-      let window = event.window, window === model.mainWindow
-    else { return false }
-    if model.canNavigate(action) {
-      perform(action, model: model)
-      return true
-    }
-    if case .cycle = action, model.keyboardFocus == .otherText, model.canNavigate(action, focus: .other),
+    guard let offset = cycle(keyCode: event.keyCode, modifiers: event.modifierFlags),
+      let window = event.window, window === model.mainWindow,
+      model.keyboardFocus == .otherText, model.canNavigate(.cycle(offset), focus: .other),
       let field = window.firstResponder
-    {
-      // ⌃Tab in a text field (not the composer) is the field's, and only the field's being
-      // there stops it. Handed over directly: left to travel on, the enabled Next Thread
-      // menu item would claim the key equivalent before the field saw the key.
-      field.keyDown(with: event)
-      return true
-    }
-    return false
+    else { return false }
+    field.keyDown(with: event)
+    return true
   }
 
   /// A menu item's action. Checked again here: the item's disabled state follows the
   /// model, but AppKit may still deliver its key equivalent before the menu has caught up.
   static func run(_ action: Action, model: AppModel) {
     guard model.canNavigate(action, focus: .other) else { return }
-    perform(action, model: model)
-  }
-
-  private static func perform(_ action: Action, model: AppModel) {
     switch action {
     case .cycle(let offset): model.cycleThread(by: offset)
     case .attention: model.jumpToNextAttention()
-    case .focus(let edge): model.focusPane(toward: edge)
-    case .closePane: model.closeActivePane()
     }
   }
 }
@@ -320,32 +232,6 @@ struct ThreadNavigationCommands: View {
     Button("Next Thread Needing Attention") { NavigationKeys.run(.attention, model: model) }
       .keyboardShortcut("j", modifiers: [.command, .shift])
       .disabled(!model.canNavigate(.attention))
-    Divider()
-  }
-}
-
-/// View menu: moving between split panes and closing one. Like the thread commands above,
-/// each is enabled only where its shortcut would act (`AppModel.canNavigate`): in a note or
-/// terminal window ⇧⌘W must not close a pane of the main window behind it.
-struct PaneNavigationCommands: View {
-  let model: AppModel
-
-  var body: some View {
-    Button("Focus Pane Left") { NavigationKeys.run(.focus(.leading), model: model) }
-      .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-      .disabled(!model.canNavigate(.focus(.leading)))
-    Button("Focus Pane Right") { NavigationKeys.run(.focus(.trailing), model: model) }
-      .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-      .disabled(!model.canNavigate(.focus(.trailing)))
-    Button("Focus Pane Up") { NavigationKeys.run(.focus(.top), model: model) }
-      .keyboardShortcut(.upArrow, modifiers: [.command, .option])
-      .disabled(!model.canNavigate(.focus(.top)))
-    Button("Focus Pane Down") { NavigationKeys.run(.focus(.bottom), model: model) }
-      .keyboardShortcut(.downArrow, modifiers: [.command, .option])
-      .disabled(!model.canNavigate(.focus(.bottom)))
-    Button("Close Pane") { NavigationKeys.run(.closePane, model: model) }
-      .keyboardShortcut("w", modifiers: [.command, .shift])
-      .disabled(!model.canNavigate(.closePane))
     Divider()
   }
 }

@@ -86,21 +86,21 @@ enum ThreadNavSnapshots {
     model.postNotification(
       AppNotification(kind: .finished, title: unread.title, body: "finished", threadID: unread.id, agent: unread.agent))
     // Behind the Session Board the thread is not on screen.
-    let splitTitles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
-    check("palette offers splits over the workspace", splitTitles.contains("Split Right") && splitTitles.contains("Split Below"))
+    let paneTitles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
+    check("palette offers pane commands over the workspace",
+      ["Focus Next Pane", "Focus Previous Pane", "Zoom Pane", "Close Pane"].allSatisfy(paneTitles.contains)
+        && !paneTitles.contains("Split Right") && !paneTitles.contains { $0.hasPrefix("Focus Pane ") },
+      "\(paneTitles)")
     model.openKanban(p1)
     model.threadBecameVisible()
     check("not read behind the Session Board", model[unread: unread.id] && model.watchedThread == nil)
-    check("no pane actions behind the board",
-      !model.canCloseActivePane && !model.canNavigate(.closePane, from: .palette)
-        && !model.canNavigate(.focus(.leading), from: .palette) && model.canNavigate(.cycle(1), from: .palette))
+    check("threads still step behind the board", model.canNavigate(.cycle(1), from: .palette))
+    // Behind a board ⌘W closes the window, so the palette doesn't call it Close Pane there.
+    // Focus Next Pane stays, as in the menu: it leaves the board for the pane.
     let boardTitles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
-    check("palette hides pane actions behind the board",
+    check("palette hides close and zoom behind the board",
       !boardTitles.contains("Close Pane") && !boardTitles.contains("Zoom Pane") && boardTitles.contains("Next Thread")
-        && !boardTitles.contains("Split Right") && !boardTitles.contains("Split Below"))
-    let panesBefore = model.workspace.threadIDs
-    model.closeActivePane()
-    check("close pane does nothing behind the board", model.workspace.threadIDs == panesBefore)
+        && boardTitles.contains("Focus Next Pane"))
     model.toggleSessionBoard()
     model.threadBecameVisible()
     check("read once the board closes", !model[unread: unread.id])
@@ -244,28 +244,91 @@ enum ThreadNavSnapshots {
     model.cycleThread(by: -1)
     check("previous thread", model.selection == order.last)
 
-    // Pane focus and close, in a split of the first project.
+    // Pane focus (⌥⌘→ / ⌥⌘←, `cyclePane`) and close, in a split of the first project:
+    // quiet | (unread over waiting).
     model.selection = quiet.id
     model.placeThread(unread.id, beside: quiet.id, edge: .trailing)
     model.placeThread(waiting.id, beside: unread.id, edge: .bottom)
     model.selection = quiet.id
-    model.focusPane(toward: .trailing)
-    check("focus right", model.selection == unread.id)
-    model.focusPane(toward: .bottom)
-    check("focus down", model.selection == waiting.id)
-    model.focusPane(toward: .bottom)
-    check("focus stops at the border", model.selection == waiting.id)
-    model.focusPane(toward: .leading)
-    check("focus left", model.selection == quiet.id)
-    check("composer asked to focus", model.composerFocus?.thread == quiet.id)
-    model.closeActivePane()
+    model.cyclePane(by: 1)
+    check("focus next pane", model.selection == unread.id)
+    model.cyclePane(by: 1)
+    check("focus next again", model.selection == waiting.id)
+    check("composer asked to focus", model.composerFocus?.thread == waiting.id)
+    model.cyclePane(by: 1)
+    check("focus wraps", model.selection == quiet.id)
+    model.cyclePane(by: -1)
+    check("focus previous pane", model.selection == waiting.id)
+    model.cyclePane(by: 1)
+    // From a board, moving to a pane leaves the board (as the menu item does).
+    model.openKanban(p1)
+    model.cyclePane(by: 1)
+    check("focus next pane leaves the board", model.kanbanProject == nil && model.selection == unread.id)
+    model.cyclePane(by: -1)
+    // What ⌘W does to a chat pane (`performCloseCommand` needs a key window, so its pane step).
+    if let active = model.workspace.active { model.closePane(active) }
     check(
       "close pane keeps the thread",
       !model.workspace.threadIDs.contains(quiet.id) && model.threadInfo(for: quiet.id)?.archived == false
         && model.workspace.threadIDs.count == 2)
-    model.closeActivePane()
-    model.closeActivePane()
+    check("focus follows the closed pane", model.workspace.active.map(model.workspace.threadIDs.contains) == true
+      && model.composerFocus?.thread == model.workspace.active)
+    if let active = model.workspace.active { model.closePane(active) }
+    if let active = model.workspace.active { model.closePane(active) }
     check("last pane stays", model.workspace.threadIDs.count == 1)
+
+    // A chat's own terminal (⌘T): in it, the chat beside it is still the one being watched,
+    // so its news isn't news; zoomed on the terminal, or under the markdown panel, it is.
+    if let chat = model.workspace.active.flatMap({ model.threadInfo(for: $0) }) {
+      let store = ScratchStore.shared
+      let before = Set(store.entries.map(\.id))
+      model.threadBecameVisible()
+      model.openTerminal(beside: chat)
+      let terminal = model.workspace.active
+      model.threadBecameVisible()
+      check("chat watched from its own terminal",
+        terminal != chat.id && terminal.flatMap { model.workspace.owner(of: $0) } == chat.id
+          && model.watchedSessions == [chat.id] && model.watchedThread == chat.id)
+      check("insert output reads the focused chat terminal",
+        terminal.map { model.terminalOutputSource(for: chat).session == ScratchWindows.sessionName($0) } == true
+          && model.terminalOutputTarget?.id == chat.id)
+      model.notifyFinished(chat)
+      check("no notice for a chat watched from its terminal", !model[unread: chat.id])
+      if let terminal { model.toggleZoom(terminal) }
+      model.threadBecameVisible()
+      check("not watched behind its zoomed terminal", model.watchedSessions.isEmpty)
+      if let terminal { model.toggleZoom(terminal) }
+      model.markdownCoveredPanes = [chat.id]
+      model.threadBecameVisible()
+      check("not watched under the markdown panel", model.watchedSessions.isEmpty)
+      model.notifyFinished(chat)
+      check("news for a chat under the markdown panel", model[unread: chat.id])
+      model.markdownCoveredPanes = []
+      model.threadBecameVisible()
+      check("read once the panel uncovers it", !model[unread: chat.id] && model.watchedSessions == [chat.id])
+      // With the chat itself in focus the drawer's tab is read while it is open, else the
+      // terminal beside it.
+      model.cyclePane(by: 1)
+      check("insert output reads the terminal beside the chat",
+        model.selection == chat.id
+          && terminal.map { model.terminalOutputSource(for: chat).session == ScratchWindows.sessionName($0) } == true)
+      model.showTerminal = true
+      check("insert output reads the open drawer",
+        model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
+      model.showTerminal = false
+      // ⌘W on the terminal goes through its own close; the pane leaves and focus returns.
+      if let terminal { model.closeScratch(terminal) }
+      check("closing the terminal returns to the chat",
+        model.workspace.threadIDs == [chat.id] && model.workspace.active == chat.id)
+      for entry in store.entries where !before.contains(entry.id) { store.remove(entry.id) }
+    } else {
+      check("a chat pane is left", false)
+    }
+
+    // The terminal must not claim the app's shortcuts before the menu sees them.
+    if !TerminalShortcutCheck.run(check: { name, ok, detail in check(name, ok, detail) }) {
+      print("NOTE threadnav libghostty config could not be loaded in this run")
+    }
 
     // ⇧⌘G steps back in an open find bar only for that key press itself.
     func key(_ characters: String, code: UInt16, _ flags: NSEvent.ModifierFlags) -> NSEvent? {
@@ -279,23 +342,23 @@ enum ThreadNavSnapshots {
         && key("g", code: 5, [.command]).map(TranscriptCommands.isFindPreviousKey) == false
         && key("G", code: 5, [.command, .shift, .option]).map(TranscriptCommands.isFindPreviousKey) == false)
 
-    // Key chords, as the event monitor reads them.
+    // The one chord the event monitor still reads (⌃Tab for a text field); the rest are menu keys.
     typealias Keys = NavigationKeys
-    check("keys", Keys.action(keyCode: 48, characters: "\t", modifiers: [.control]) == .cycle(1)
-      && Keys.action(keyCode: 48, characters: "\u{19}", modifiers: [.control, .shift]) == .cycle(-1)
-      && Keys.action(keyCode: 38, characters: "J", modifiers: [.command, .shift]) == .attention
-      && Keys.action(keyCode: 13, characters: "W", modifiers: [.command, .shift]) == .closePane
-      && Keys.action(keyCode: 123, characters: nil, modifiers: [.command, .option, .numericPad, .function]) == .focus(.leading)
-      && Keys.action(keyCode: 13, characters: "w", modifiers: [.command]) == nil
-      && Keys.action(keyCode: 48, characters: "\t", modifiers: []) == nil
-      && Keys.action(keyCode: 123, characters: nil, modifiers: [.command]) == nil)
+    check("keys", Keys.cycle(keyCode: 48, modifiers: [.control]) == 1
+      && Keys.cycle(keyCode: 48, modifiers: [.control, .shift]) == -1
+      && Keys.cycle(keyCode: 48, modifiers: [.control, .capsLock]) == 1
+      && Keys.cycle(keyCode: 48, modifiers: []) == nil
+      && Keys.cycle(keyCode: 48, modifiers: [.control, .command]) == nil
+      && Keys.cycle(keyCode: 38, modifiers: [.command, .shift]) == nil
+      && Keys.cycle(keyCode: 123, modifiers: [.command, .option]) == nil)
 
     // The palette lists the new commands for this state.
     model.placeThread(quiet.id, beside: model.selection ?? waiting.id, edge: .leading)
     let titles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
     let expected = [
       "Collapse Sidebar", "Next Theme", "Previous Theme", "Open Note…", "Reload Terminal Config",
-      "Next Thread", "Previous Thread", "Next Thread Needing Attention", "Zoom Pane", "Close Pane",
+      "Next Thread", "Previous Thread", "Next Thread Needing Attention", "Focus Next Pane",
+      "Focus Previous Pane", "Zoom Pane", "Close Pane", "Show Markdown Panel",
       "Rename Thread…", "Archive Thread", "Delete Thread…",
     ]
     let missing = expected.filter { !titles.contains($0) }
@@ -314,8 +377,13 @@ enum ThreadNavSnapshots {
       let wanted: [(String, String, NSEvent.ModifierFlags)] = [
         ("Next Thread", "\t", [.control]), ("Previous Thread", "\t", [.control, .shift]),
         ("Next Thread Needing Attention", "j", [.command, .shift]),
-        ("Close Pane", "w", [.command, .shift]),
-        ("Focus Pane Left", String(UnicodeScalar(NSLeftArrowFunctionKey)!), [.command, .option]),
+        ("Close", "w", [.command]),
+        ("Focus Next Pane", String(UnicodeScalar(NSRightArrowFunctionKey)!), [.command, .option]),
+        ("Focus Previous Pane", String(UnicodeScalar(NSLeftArrowFunctionKey)!), [.command, .option]),
+        ("Toggle Markdown Panel", "m", [.command, .shift]),
+        ("Toggle Terminal Drawer", "j", [.command]),
+        ("Previous Prompt", String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command, .control]),
+        ("Filter Threads", "f", [.command, .shift]),
       ]
       for (title, key, modifiers) in wanted {
         guard let found = item(title, in: menu) else {
@@ -327,6 +395,25 @@ enum ThreadNavSnapshots {
               "key \(found.keyEquivalent.unicodeScalars.map(\.value)) mods \(held.rawValue)")
       }
       check("menu Session Board", item("Session Board", in: menu) != nil)
+      // One command per key: the directional pane items and ⇧⌘W Close Pane are gone.
+      let gone = ["Close Pane", "Focus Pane Left", "Focus Pane Right", "Focus Pane Up", "Focus Pane Down"]
+        .filter { item($0, in: menu) != nil }
+      check("menu has no second pane commands", gone.isEmpty, "\(gone)")
+      var byKey: [String: [String]] = [:]
+      func collect(_ menu: NSMenu) {
+        for entry in menu.items {
+          if let submenu = entry.submenu { collect(submenu) }
+          guard !entry.keyEquivalent.isEmpty, !entry.isAlternate else { continue }
+          let held = entry.keyEquivalentModifierMask.intersection([.command, .option, .control, .shift])
+          // An uppercase letter means Shift, as AppKit reads it.
+          let shifted = entry.keyEquivalent != entry.keyEquivalent.lowercased()
+          let mods = shifted ? held.union(.shift) : held
+          byKey["\(mods.rawValue):\(entry.keyEquivalent.lowercased())", default: []].append(entry.title)
+        }
+      }
+      collect(menu)
+      let clashes = byKey.values.filter { $0.count > 1 }.map { $0.joined(separator: " = ") }.sorted()
+      check("menu shortcuts are unique", clashes.isEmpty, "\(clashes)")
     } else {
       print("NOTE threadnav main menu not available in this run")
     }

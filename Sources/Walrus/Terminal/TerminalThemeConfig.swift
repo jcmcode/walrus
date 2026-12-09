@@ -101,6 +101,10 @@ enum TerminalThemeConfig {
   /// unbound in both spellings, and `,`, `[` and `]` match only by character (`comma` and
   /// `bracket_left` leave them bound). (⇧⌘E, ⇧⌘O, ⇧⌘B
   /// and ⇧⌘U aren't bound by default.)
+  /// The thread commands are here for the same reason: ⌃Tab / ⌃⇧Tab (next / previous tab) are
+  /// Next / Previous Thread, ⇧⌘J (write_screen_file) is Next Thread Needing Attention, and
+  /// ⌃⌘↑ / ⌃⌘↓ (resize_split) are Previous / Next Prompt. `WALRUS_SNAPSHOT_ONLY=ThreadNav`
+  /// loads this config into libghostty and fails if one of the app's chords is still bound.
   /// They come after a loaded Ghostty config (written for Ghostty.app's own tabs and splits) and
   /// before the `terminal.conf` include. Ghostty loads `config-file` includes last, after the
   /// file that names them, so a user's included file can still bind any of these on purpose.
@@ -112,6 +116,7 @@ enum TerminalThemeConfig {
       "super+n", "super+q", "super+f", "super+shift+f", "super+g", "super+e", "super+shift+p",
       "super+d", "super+[", "super+]", "super+shift+w", "super+alt+w", "super+alt+shift+w",
       "super+enter", "super+ctrl+f", "super+alt+arrow_up", "super+alt+arrow_down",
+      "ctrl+tab", "ctrl+shift+tab", "super+shift+j", "super+ctrl+arrow_up", "super+ctrl+arrow_down",
     ] + (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }
   ).map { "keybind = \($0)=unbind" }
 

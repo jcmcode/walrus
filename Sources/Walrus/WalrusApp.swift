@@ -383,7 +383,6 @@ struct WalrusCommands: Commands {
           .keyboardShortcut("t", modifiers: [.command, .control, .shift])
       }
       Divider()
-      PaneNavigationCommands(model: model)
     }
     CommandMenu("Project") {
       ForEach(Array(model.projects.prefix(9).enumerated()), id: \.element.id) { i, p in

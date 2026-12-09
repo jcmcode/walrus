@@ -88,28 +88,19 @@ func threadNavigationTests(_ t: T) throws {
   t.eq(ThreadNavigation.Candidate(id: owner, status: .error, subagentWaiting: true).attention, .permission)
   t.eq(ThreadNavigation.Candidate(id: owner, status: .working).attention, nil)
 
-  // One rule for the key monitor, the menu items and the palette.
+  // One rule for the menu items, the key monitor and the palette.
   typealias Gate = NavigationGate
   let front = Gate.State(mainWindowKey: true)
   t.expect(Gate.allows(.attention, possible: true, from: .shortcut, state: front))
-  t.expect(Gate.allows(.pane, possible: true, from: .shortcut, state: front))
   // Nothing to do: the key is left alone (⌃Tab with one thread), from anywhere.
   t.expect(!Gate.allows(.attention, possible: false, from: .shortcut, state: front))
   t.expect(!Gate.allows(.attention, possible: false, from: .palette, state: front))
   // Another window has the keyboard, a sheet is up, or the palette is open.
-  t.expect(!Gate.allows(.pane, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
   t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
   t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, sheetAttached: true)))
   t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
   // The palette's own entries run with the palette open.
   t.expect(Gate.allows(.attention, possible: true, from: .palette, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
-  // Pane actions need the panes on screen; stepping threads from the Session Board is fine.
-  let board = Gate.State(mainWindowKey: true, workspaceShowing: false)
-  t.expect(!Gate.allows(.pane, possible: true, from: .shortcut, state: board))
-  t.expect(!Gate.allows(.pane, possible: true, from: .palette, state: board))
-  t.expect(Gate.allows(.attention, possible: true, from: .shortcut, state: board))
-  t.expect(Gate.allows(.attention, possible: true, from: .palette, state: board))
-
   // ⌃Tab switches threads from the composer, and is left to any other text being edited.
   for focus in [Gate.Focus.composer, .other] {
     t.expect(Gate.allows(.cycleThreads, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: focus)))
@@ -118,10 +109,8 @@ func threadNavigationTests(_ t: T) throws {
   t.expect(!Gate.allows(.cycleThreads, possible: true, from: .shortcut, state: renaming))
   // Only ⌃Tab: the other chords mean nothing to a text field.
   t.expect(Gate.allows(.attention, possible: true, from: .shortcut, state: renaming))
-  t.expect(Gate.allows(.pane, possible: true, from: .shortcut, state: renaming))
   t.expect(Gate.allows(.cycleThreads, possible: true, from: .palette, state: renaming))
   t.expect(!Gate.allows(.cycleThreads, possible: false, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: .composer)))
-  t.expect(Gate.allows(.cycleThreads, possible: true, from: .shortcut, state: board))
 
   // The only thing waiting is a subagent of the thread already in front: it is its own
   // destination while that subagent is still to be opened, and nowhere once it is.
@@ -134,60 +123,4 @@ func threadNavigationTests(_ t: T) throws {
   // With somewhere else to go, the walk still moves on.
   t.eq(ThreadNavigation.nextAttention(from: owner, in: withChild, currentHasMore: true), failed)
   t.eq(ThreadNavigation.nextAttention(from: quietOne, in: alone, currentHasMore: true), owner)
-}
-
-/// Keyboard pane focus: the neighbour is the pane visually beside the active one.
-func workspacePaneFocusTests(_ t: T) {
-  let a = UUID(), b = UUID(), c = UUID(), d = UUID()
-  var layout = WorkspaceLayout()
-  layout.open(a)
-  t.eq(layout.neighbor(of: a, toward: .trailing), nil)
-  // a | b
-  layout.place(b, beside: a, edge: .trailing)
-  t.eq(layout.neighbor(of: a, toward: .trailing), b)
-  t.eq(layout.neighbor(of: b, toward: .leading), a)
-  t.eq(layout.neighbor(of: a, toward: .leading), nil)
-  t.eq(layout.neighbor(of: a, toward: .top), nil)
-  t.eq(layout.neighbor(of: a, toward: .bottom), nil)
-  t.eq(layout.neighbor(of: UUID(), toward: .leading), nil)
-  // (a over c) | (b over d): a 2x2 grid.
-  layout.place(c, beside: a, edge: .bottom)
-  layout.place(d, beside: b, edge: .bottom)
-  t.eq(layout.neighbor(of: a, toward: .bottom), c)
-  t.eq(layout.neighbor(of: c, toward: .top), a)
-  t.eq(layout.neighbor(of: c, toward: .trailing), d)  // the pane level with it, not b
-  t.eq(layout.neighbor(of: d, toward: .leading), c)
-  t.eq(layout.neighbor(of: b, toward: .leading), a)
-  t.eq(layout.neighbor(of: d, toward: .bottom), nil)
-  t.eq(layout.neighbor(of: d, toward: .trailing), nil)
-  // Zoomed: the neighbours aren't on screen.
-  layout.toggleZoom(a)
-  t.eq(layout.neighbor(of: a, toward: .trailing), nil)
-  layout.toggleZoom(a)
-  t.eq(layout.neighbor(of: a, toward: .trailing), b)
-
-  // a | (b over c), with the right column split unevenly: from a, the taller pane wins.
-  var uneven = WorkspaceLayout()
-  uneven.open(a)
-  uneven.place(b, beside: a, edge: .trailing)
-  uneven.place(c, beside: b, edge: .bottom)
-  t.eq(uneven.neighbor(of: a, toward: .trailing), b)  // tie: the first of them
-  if case .split(_, _, _, _, .split(let inner, _, _, _, _))? = uneven.root {
-    uneven.resize(inner, fraction: 0.25)
-    t.eq(uneven.neighbor(of: a, toward: .trailing), c)
-  } else {
-    t.expect(false, "expected a nested split")
-  }
-  t.eq(uneven.neighbor(of: b, toward: .leading), a)
-  t.eq(uneven.neighbor(of: c, toward: .leading), a)
-  t.eq(uneven.neighbor(of: b, toward: .bottom), c)
-
-  // Three columns: focus moves one column at a time.
-  var columns = WorkspaceLayout()
-  columns.open(a)
-  columns.place(b, beside: a, edge: .trailing)
-  columns.place(c, beside: b, edge: .trailing)
-  t.eq(columns.neighbor(of: a, toward: .trailing), b)
-  t.eq(columns.neighbor(of: b, toward: .trailing), c)
-  t.eq(columns.neighbor(of: c, toward: .leading), b)
 }

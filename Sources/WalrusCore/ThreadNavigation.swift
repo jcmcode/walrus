@@ -94,9 +94,10 @@ package enum ThreadNavigation {
   }
 }
 
-/// When a keyboard navigation action may run. The key monitor, the menu items and the
+/// When a thread navigation action may run. The menu items, the key monitor and the
 /// command palette all ask this one question, so a shortcut can't act where its menu item
-/// is disabled, or the other way round.
+/// is disabled, or the other way round. (Pane commands, ⌥⌘←/→ and ⌘W, have their own rules
+/// in `AppModel.cyclePane` and `performCloseCommand`.)
 package enum NavigationGate {
   package enum Source: Sendable {
     /// A key chord or its menu item: acts on whatever window has the keyboard.
@@ -109,8 +110,6 @@ package enum NavigationGate {
     /// ⌃Tab / ⌃⇧Tab, which are also how a text field moves the keyboard on.
     case cycleThreads
     case attention
-    /// Changes the split layout or moves within it; needs the panes on screen.
-    case pane
   }
 
   /// What has the keyboard inside the main window.
@@ -128,30 +127,25 @@ package enum NavigationGate {
     package var mainWindowKey: Bool
     package var sheetAttached: Bool
     package var paletteOpen: Bool
-    /// The workspace (the panes) is what the main window shows, not the Session Board,
-    /// GitHub, the branch graph or a Ramble.
-    package var workspaceShowing: Bool
     package var focus: Focus
 
     package init(
-      mainWindowKey: Bool, sheetAttached: Bool = false, paletteOpen: Bool = false, workspaceShowing: Bool = true,
-      focus: Focus = .other
+      mainWindowKey: Bool, sheetAttached: Bool = false, paletteOpen: Bool = false, focus: Focus = .other
     ) {
       self.mainWindowKey = mainWindowKey
       self.sheetAttached = sheetAttached
       self.paletteOpen = paletteOpen
-      self.workspaceShowing = workspaceShowing
       self.focus = focus
     }
   }
 
-  /// `possible` is whether the action would do anything (another thread to step to, a
-  /// neighbouring pane): a key that would do nothing is left for whatever has focus. A
-  /// shortcut also needs the main window to hold the keyboard with nothing over it: not a
-  /// sheet, not the palette, not another window. And ⌃Tab is left to an editable text
-  /// field that has the keyboard, except the composer.
+  /// `possible` is whether the action would do anything (another thread to step to, one
+  /// waiting): a key that would do nothing is left for whatever has focus. A shortcut also
+  /// needs the main window to hold the keyboard with nothing over it: not a sheet, not the
+  /// palette, not another window. And ⌃Tab is left to an editable text field that has the
+  /// keyboard, except the composer.
   package static func allows(_ action: Action, possible: Bool, from source: Source, state: State) -> Bool {
-    guard possible, action != .pane || state.workspaceShowing else { return false }
+    guard possible else { return false }
     switch source {
     case .palette: return true
     case .shortcut:
