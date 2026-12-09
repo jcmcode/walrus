@@ -89,11 +89,30 @@ public enum Shell {
     capture(exe, args, env: environment, cwd: cwd, timeout: timeout, input: input)
   }
 
+  /// `run`, with stdout as the bytes the program wrote. `Result.stdout` is decoded with
+  /// replacement characters, so it can't tell a file that isn't UTF-8 from one that really
+  /// contains U+FFFD.
+  package static func runBytes(_ args: [String], cwd: String? = nil, timeout: TimeInterval = 30)
+    -> (result: Result, stdout: Data)
+  {
+    guard let first = args.first, let exe = which(Paths.expand(first)) else {
+      return (Result(status: 127, stdout: "", stderr: "not found: \(args.first ?? "")"), Data())
+    }
+    return captureBytes(exe, Array(args.dropFirst()), env: environment, cwd: cwd, timeout: timeout)
+  }
+
   /// On timeout the child is terminated (then killed) and whatever output arrived is returned.
   static func capture(
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
     timeout: TimeInterval, input: String? = nil
   ) -> Result {
+    captureBytes(exe, args, env: env, cwd: cwd, timeout: timeout, input: input).result
+  }
+
+  private static func captureBytes(
+    _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
+    timeout: TimeInterval, input: String? = nil
+  ) -> (result: Result, stdout: Data) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
@@ -112,7 +131,7 @@ public enum Shell {
       let flags = fcntl(fd, F_GETFL)
       guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1,
         fcntl(fd, F_SETNOSIGPIPE, 1) != -1 else {
-        return Result(status: 126, stdout: "", stderr: String(cString: strerror(errno)))
+        return (Result(status: 126, stdout: "", stderr: String(cString: strerror(errno))), Data())
       }
     } else {
       p.standardInput = FileHandle.nullDevice
@@ -122,7 +141,7 @@ public enum Shell {
     p.terminationHandler = { _ in exited.signal() }
     do { try p.run() } catch {
       p.terminationHandler = nil
-      return Result(status: 126, stdout: "", stderr: error.localizedDescription)
+      return (Result(status: 126, stdout: "", stderr: error.localizedDescription), Data())
     }
     let deadline = DispatchTime.now() + timeout
     let lock = NSLock()
@@ -162,10 +181,11 @@ public enum Shell {
     err.fileHandleForReading.readabilityHandler = nil
     lock.lock()
     defer { lock.unlock() }
-    return Result(
+    let result = Result(
       status: timedOut ? 124 : p.terminationStatus,
       stdout: String(decoding: outData, as: UTF8.self),
       stderr: String(decoding: errData, as: UTF8.self))
+    return (result, outData)
   }
 
   private static func write(_ input: String, to handle: FileHandle) -> DispatchSourceWrite {

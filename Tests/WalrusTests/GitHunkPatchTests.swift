@@ -129,6 +129,59 @@ func gitHunkPatchTests(_ t: T) throws {
   t.expect(!Git.applyHunk(dir + "/definitely-missing", path: "f.txt", shown: raw, hunk: 0, action: .stage).ok)
   try gitHunkPlacementTests(t)
   try gitHunkPathTests(t)
+  try gitHunkContextTests(t)
+}
+
+/// `diff.context=0` must not reach the hunk buttons. A hunk with no context after it is one
+/// `git apply` anchors to the end of the file, so an insertion in the middle would be staged
+/// at the end and a discard could undo the last matching line instead of the one on show.
+private func gitHunkContextTests(_ t: T) throws {
+  let dir = makeRepo()
+  defer { try? FileManager.default.removeItem(atPath: dir) }
+  let original = "a\nb\nc\nd\ne\nf\ng\nh\ni\nsame\n"
+  write(dir, "f.txt", original)
+  try git(dir, ["add", "."])
+  try git(dir, ["commit", "-q", "-m", "init"])
+  try git(dir, ["config", "diff.context", "0"])
+  try git(dir, ["config", "diff.interHunkContext", "50"])
+
+  // An insertion in the middle is staged in the middle.
+  let inserted = original.replacingOccurrences(of: "b\n", with: "b\nNEW\n")
+  write(dir, "f.txt", inserted)
+  var raw = Git.fileDiff(dir, path: "f.txt", staged: false)
+  t.expect(raw.contains("\n a\n b\n+NEW\n c\n d\n e\n"), "three lines of context whatever the config: \(raw)")
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .stage).ok)
+  t.eq(try git(dir, ["show", ":f.txt"]), inserted)
+  // The staged side is read with the same shape, and unstaging puts the index back.
+  raw = Git.fileDiff(dir, path: "f.txt", staged: true)
+  t.expect(raw.contains("\n b\n+NEW\n c\n"))
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .unstage).ok)
+  t.eq(try git(dir, ["show", ":f.txt"]), original)
+
+  // An edit in the middle whose new text is also the file's last line: Discard undoes the
+  // edit, not the last line.
+  let edited = original.replacingOccurrences(of: "\ne\n", with: "\nsame\n")
+  write(dir, "f.txt", edited)
+  raw = Git.fileDiff(dir, path: "f.txt", staged: false)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .discard).ok)
+  t.eq(read(dir, "f.txt"), original)
+
+  // Two edits six lines apart stay two hunks (`diff.interHunkContext` would join them),
+  // and each is discarded on its own.
+  let twice = original.replacingOccurrences(of: "a\n", with: "A\n").replacingOccurrences(of: "i\n", with: "I\n")
+  write(dir, "f.txt", twice)
+  raw = Git.fileDiff(dir, path: "f.txt", staged: false)
+  t.eq(Git.parseDiff(raw).hunks.count, 2)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .discard).ok)
+  t.eq(read(dir, "f.txt"), original.replacingOccurrences(of: "a\n", with: "A\n"))
+
+  // A zero-context diff from anywhere else is not what is applied: the hunk is looked up
+  // in a diff read with context, where it doesn't exist.
+  write(dir, "f.txt", edited)
+  let zero = try git(dir, ["diff", "--no-ext-diff", "-U0", "--", "f.txt"])
+  t.expect(zero.contains("@@ -5 +5 @@"), zero)
+  t.expect(!Git.applyHunk(dir, path: "f.txt", shown: zero, hunk: 0, action: .discard).ok)
+  t.eq(read(dir, "f.txt"), edited)
 }
 
 /// A hunk applied without the hunks before it, in a file where the same block repeats.
@@ -249,9 +302,10 @@ private func gitHunkPathTests(_ t: T) throws {
   try git(dir, ["commit", "-q", "-am", "names"])
   let latin = Data("one\ncaf".utf8) + Data([0xE9]) + Data("\nthree\n".utf8)
   try latin.write(to: URL(fileURLWithPath: dir + "/latin.txt"))
+  let latinChange = GitFileChange(path: "latin.txt", area: .unstaged, status: "M")
   let raw = Git.fileDiff(dir, path: "latin.txt", staged: false)
   t.expect(raw.contains("+caf"), "shown as text")
-  t.eq(Git.hunkPatch(raw, hunk: 0), nil)
+  t.expect(!Git.fileDiffChecked(dir, change: latinChange).exact, "the text is not the file's bytes")
   t.expect(!Git.applyHunk(dir, path: "latin.txt", shown: raw, hunk: 0, action: .stage).ok)
   // Even when the diff on show is clean text, the one read at apply time is checked too.
   let clean = raw.replacingOccurrences(of: "\u{FFFD}", with: "e")
@@ -259,4 +313,18 @@ private func gitHunkPathTests(_ t: T) throws {
   t.expect(!Git.applyHunk(dir, path: "latin.txt", shown: clean, hunk: 0, action: .stage).ok)
   t.eq(try git(dir, ["diff", "--cached", "--name-only"]), "")
   t.eq(try Data(contentsOf: URL(fileURLWithPath: dir + "/latin.txt")), latin)
+
+  // A valid UTF-8 file that really contains U+FFFD (a Unicode fixture) is ordinary text:
+  // its hunks are offered and applied byte for byte.
+  let fixture = "one\ncaf\u{FFFD}\nthree\n"
+  write(dir, "latin.txt", fixture)
+  let valid = Git.fileDiffChecked(dir, change: latinChange)
+  t.expect(valid.exact && valid.text.contains("+caf\u{FFFD}"))
+  t.expect(Git.applyHunk(dir, path: "latin.txt", shown: valid.text, hunk: 0, action: .stage).ok)
+  t.eq(try git(dir, ["show", ":latin.txt"]), fixture)
+  // The earlier, inexact text names a hunk that looks the same. It is applied from the
+  // bytes read now, which are valid, so nothing can be corrupted by it.
+  try git(dir, ["reset", "-q", "--", "latin.txt"])
+  t.expect(Git.applyHunk(dir, path: "latin.txt", shown: raw, hunk: 0, action: .stage).ok)
+  t.eq(try git(dir, ["show", ":latin.txt"]), fixture)
 }

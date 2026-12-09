@@ -265,7 +265,9 @@ final class DiffModel {
       if sameStatus, st.files.isEmpty { return .unchanged }
       // Kept for a clean tree too: branch review rows are relative to the repository root,
       // and a thread may run in a subdirectory of it.
-      let root = knownRoot ?? Git.topLevel(cwd)
+      // A forced refresh asks Git again: the folder can become a repository of its own
+      // while the panel is open, and Open and Reveal would keep using the old root.
+      let root = force ? Git.topLevel(cwd) ?? knownRoot : knownRoot ?? Git.topLevel(cwd)
       // Staged blob IDs are in porcelain. Only unstaged files have worktree
       // changes that can affect numstat while the porcelain output stays equal.
       let modified = st.files.filter { $0.area == .unstaged }
@@ -1107,12 +1109,16 @@ struct DiffPresentation: Sendable {
     guard !Task.isCancelled else { return nil }
     // Take the sample before reading so a write during git diff is picked up by the next poll.
     let before = untracked.map(Stamp.init)
-    let raw = base.map { Git.fileDiff(cwd, change: change, base: $0) } ?? Git.fileDiff(cwd, change: change)
+    // A branch review has no hunk actions, so whether its text is exact doesn't matter.
+    let read = base.map { (text: Git.fileDiff(cwd, change: change, base: $0), exact: false) }
+      ?? Git.fileDiffChecked(cwd, change: change)
+    let raw = read.text
     guard !Task.isCancelled else { return nil }
     var result = DiffPresentation(Git.parseDiff(raw))
     result.untracked = before
     result.raw = raw
-    result.hunkable = !result.rows.contains { $0.kind == .hunk } || Git.hunkPatch(raw, hunk: 0) != nil
+    result.hunkable =
+      !result.rows.contains { $0.kind == .hunk } || (read.exact && Git.hunkPatch(raw, hunk: 0) != nil)
     return result
   }
 
