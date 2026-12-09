@@ -11,23 +11,21 @@ struct CreatePullRequestRequest: Identifiable {
 }
 
 extension ChromeGitMonitor {
-  /// Pushes the branch when it has to (the same `Git.push` as the rail's push button, and
-  /// under the same busy flag so the two can't overlap), opens the pull request with `gh`,
-  /// then refreshes status and the PR badge. Only ever called from the sheet's Create button.
-  func createPullRequest(cwd: String, title: String, body: String, base: String, draft: Bool) async
-    -> Result<String, GitHubError>
-  {
-    guard busy == nil else { return .failure(GitHubError("Another git action is still running.")) }
+  /// Runs `GitHub.createPullRequest` under the rail's busy flag (so it can't overlap the
+  /// push button), then refreshes status and the PR badge. `confirmed` is what the sheet
+  /// showed: nothing is pushed unless the checkout still matches it and every check that
+  /// can be made without writing has passed. Only ever called from the sheet's Create button.
+  func createPullRequest(
+    cwd: String, confirmed: PullRequestDefaults, title: String, body: String, base: String, draft: Bool
+  ) async -> PullRequestOutcome {
+    guard busy == nil else { return .failed(GitHubError("Another git action is still running.")) }
     busy = "push"
-    let result = await Task.detached(priority: .userInitiated) { () -> Result<String, GitHubError> in
-      if Git.needsPush(cwd), case .failure(let e) = Git.push(cwd) {
-        return .failure(GitHubError(GitHub.pushErrorForPR(e.message)))
-      }
-      return GitHub.createPR(repo: cwd, title: title, body: body, base: base, draft: draft)
+    let result = await Task.detached(priority: .userInitiated) {
+      GitHub.createPullRequest(cwd: cwd, confirmed: confirmed, title: title, body: body, base: base, draft: draft)
     }.value
     busy = nil
     guard self.cwd == cwd else { return result }
-    if case .success = result {
+    if case .created = result {
       let shown = Message(text: draft ? "Draft pull request created" : "Pull request created", isError: false)
       message = shown
       Task {
@@ -35,7 +33,9 @@ extension ChromeGitMonitor {
         if message == shown { message = nil }
       }
     }
-    // Even a failed create may have pushed; the forced refresh also looks the PR up again.
+    // Nothing ran. Otherwise even a failed create may have pushed, and the forced refresh
+    // also looks the PR up again.
+    if case .changed = result { return result }
     await refresh(cwd, force: true)
     return result
   }
@@ -86,9 +86,10 @@ private struct BranchLandingMenuItem: View {
   }
 }
 
-/// Create a pull request for the thread's branch: title, description, base and draft. Create
-/// pushes the branch if GitHub doesn't have its latest commits, then runs `gh pr create`.
-/// The description is sent exactly as typed. Sibling of AssignGitHubItemSheet.
+/// Create a pull request for the thread's branch: title, description, base and draft. The
+/// footer names where Create will push (one branch, one remote) or why it can't. Create
+/// validates first, pushes the branch if the remote lacks its latest commits, then runs
+/// `gh pr create`. The description is sent exactly as typed. Sibling of AssignGitHubItemSheet.
 struct CreatePullRequestSheet: View {
   @Environment(\.dismiss) private var dismiss
   let git: ChromeGitMonitor
@@ -102,7 +103,7 @@ struct CreatePullRequestSheet: View {
   @State private var working = false
 
   private var canCreate: Bool {
-    !working && defaults?.branch != nil
+    !working && defaults?.refusal(base: base) == nil && defaults != nil
       && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
@@ -153,7 +154,7 @@ struct CreatePullRequestSheet: View {
       ToolbarItem(placement: .confirmationAction) {
         HStack(spacing: 6) {
           if working { ProgressView().controlSize(.small) }
-          Button(defaults?.needsPush == true ? "Push & Create" : "Create") { create() }
+          Button(defaults?.needsPush == true && canCreate ? "Push & Create" : "Create") { create() }
             .keyboardShortcut(.defaultAction)
             .disabled(!canCreate)
         }
@@ -163,13 +164,7 @@ struct CreatePullRequestSheet: View {
   }
 
   /// Says up front what Create will do beyond opening the PR, or why it can't.
-  private var note: String? {
-    guard let d = defaults else { return nil }
-    guard let branch = d.branch else { return "This checkout is on a detached HEAD. Check out a branch first." }
-    if !d.hasRemote { return "This repository has no remote yet. Add a GitHub remote before creating a pull request." }
-    if d.needsPush { return "Create pushes '\(branch)' to the remote first. GitHub doesn't have its latest commits." }
-    return "'\(branch)' is already pushed. Nothing else is pushed or merged."
-  }
+  private var note: String? { defaults?.note(base: base) }
 
   private func load() async {
     guard defaults == nil else { return }
@@ -190,6 +185,7 @@ struct CreatePullRequestSheet: View {
   }
 
   private func create() {
+    guard let confirmed = defaults else { return }
     let cwd = request.cwd
     let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
     let b = base.trimmingCharacters(in: .whitespaces)
@@ -198,11 +194,17 @@ struct CreatePullRequestSheet: View {
     working = true
     error = nil
     Task {
-      let result = await git.createPullRequest(cwd: cwd, title: t, body: text, base: b, draft: asDraft)
+      let result = await git.createPullRequest(
+        cwd: cwd, confirmed: confirmed, title: t, body: text, base: b, draft: asDraft)
       working = false
       switch result {
-      case .success: dismiss()
-      case .failure(let e): error = e.message
+      case .created: dismiss()
+      case .changed(let now):
+        // The footer and the button now describe the new state; Create has to be pressed again.
+        defaults = now
+        error = "This checkout changed while the sheet was open, so nothing was pushed or created. "
+          + "Check the branch and where it will be pushed, then create again."
+      case .failed(let e): error = e.message
       }
     }
   }

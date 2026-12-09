@@ -69,6 +69,10 @@ final class AppModel {
       previous.status = config.status
       previous.island = config.island
       previous.themeSurfaces = config.themeSurfaces
+      previous.externalEditor = config.externalEditor
+      previous.notifyNeedsInput = config.notifyNeedsInput
+      previous.notifyFinished = config.notifyFinished
+      previous.notifyErrors = config.notifyErrors
       if (sessionHost != nil && previous != config) || oldValue.bridgeEnabled != config.bridgeEnabled {
         // Agent edits arrive per keystroke from Settings; the host only needs the settled spec.
         var otherThanAgents = previous
@@ -1367,8 +1371,9 @@ final class AppModel {
   }
 
   /// Delete All Archived: one batch, so a worktree two of the threads share is cleaned up once.
-  func deleteArchivedThreads(_ archived: [ThreadInfo]) {
-    let ids = archived.filter { $0.archived && !$0.isHidden }.map(\.id)
+  func deleteArchivedThreads(_ listed: [UUID]) {
+    // Read again: a thread restored while the confirmation was open is no longer archived.
+    let ids = ArchivedThreads.stillDeletable(listed, in: threads).map(\.id)
     deleteThreads(ThreadDeletion(deletingThreads: ids, from: threads, projects: projects))
     persist()
   }

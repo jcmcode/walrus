@@ -83,6 +83,21 @@ extension Project {
     return true
   }
 
+  /// A drop on a group's bubble. A pinned thread shows in the block whatever its group, so
+  /// it also leaves the block: otherwise the drop would change nothing the user can see.
+  @discardableResult
+  public mutating func dropThread(_ thread: ThreadInfo, onGroup id: UUID) -> Bool {
+    guard isSidebarThread(thread), threadGroups?.contains(where: { $0.id == id }) == true else { return false }
+    let wasPinned = isPinned(thread.id)
+    guard moveThread(thread, toGroup: id) || wasPinned else { return false }
+    unpin([thread.id])
+    return true
+  }
+
+  /// Whether dropping a thread on the middle of this loose row can start a group. A pinned
+  /// member is a loose row that already has a group, so the drop is a plain move instead.
+  public func canStartGroup(onto target: UUID) -> Bool { group(containing: target) == nil }
+
   /// Merge the picker selection with current membership because threads can change while the sheet is open.
   public mutating func addThreads(_ selected: Set<UUID>, toGroup id: UUID, threads: [ThreadInfo]) {
     guard let group = threadGroups?.first(where: { $0.id == id }) else { return }

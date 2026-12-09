@@ -23,6 +23,12 @@ package final class DraftStore: @unchecked Sendable {
   private var pending: [UUID: String]?
   private var scheduled = false
   private var submitted: [UUID: String]?
+  /// Ids of returned prompts already merged into a draft (see `takeReturns`), oldest
+  /// first. Nil until first needed, then read from the file once.
+  private var applied: [String]?
+  /// Receipts older than this many are forgotten: the session host stops resending a
+  /// return as soon as it hears of the save, long before so many newer ones exist.
+  package static let maxReturnReceipts = 256
 
   /// A nil `url` keeps everything in memory (isolated runs must not touch the disk).
   package init(url: URL?, delay: TimeInterval = 0.5) {
@@ -77,26 +83,72 @@ package final class DraftStore: @unchecked Sendable {
   /// Write anything still waiting, and return once it is on disk (call on quit).
   package func flush() { queue.sync { writePending() } }
 
+  // MARK: Returned prompts
+
+  /// Whether the returned prompt `id` is already in a saved draft.
+  package func hasTakenReturn(_ id: String) -> Bool {
+    lock.withLock { receipts().contains(id) }
+  }
+
+  /// Record that `drafts` now holds the returned prompts `ids`, and return only once both
+  /// are on disk, in the one file: the session host is told a return was saved right after
+  /// this, and stops keeping it. Written together, a crash leaves either neither (the host
+  /// sends the prompt again) or both (the repeat is skipped), never a second copy or none.
+  package func takeReturns(_ ids: [String], into drafts: [UUID: String]) {
+    lock.withLock {
+      submitted = drafts
+      applied = Array((receipts().filter { !ids.contains($0) } + ids).suffix(Self.maxReturnReceipts))
+      if url != nil { pending = drafts }
+    }
+    flush()
+  }
+
+  /// Call with `lock` held.
+  private func receipts() -> [String] {
+    if let applied { return applied }
+    var read: [String] = []
+    if let url, let data = Self.readable(url) { read = Self.decodeReturns(data) }
+    applied = read
+    return read
+  }
+
+  private static func readable(_ url: URL) -> Data? {
+    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue
+    guard let size, size <= maxFileBytes else { return nil }
+    return try? Data(contentsOf: url)
+  }
+
   private func writePending() {
-    let drafts = lock.withLock { () -> [UUID: String]? in
+    let (drafts, taken) = lock.withLock { () -> ([UUID: String]?, [String]) in
       scheduled = false
       defer { pending = nil }
-      return pending
+      // Every write carries the receipts, or a later keystroke's save would drop them.
+      return (pending, pending == nil ? [] : receipts())
     }
     guard let drafts, let url else { return }
     try? FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? Self.encode(drafts).write(to: url, options: .atomic)
+    try? Self.encode(drafts, returned: taken).write(to: url, options: .atomic)
   }
 
   // MARK: Format
 
-  /// `{"version": 1, "drafts": {"<thread uuid>": "text"}}`
-  package static func encode(_ drafts: [UUID: String]) -> Data {
+  /// `{"version": 1, "drafts": {"<thread uuid>": "text"}, "returned": ["<prompt id>"]}`.
+  /// `returned` is left out when empty; builds from before it ignore the key.
+  package static func encode(_ drafts: [UUID: String], returned: [String] = []) -> Data {
     var out: [String: String] = [:]
     for (id, text) in bounded(drafts) { out[id.uuidString] = text }
-    let object: [String: Any] = ["version": 1, "drafts": out]
+    var object: [String: Any] = ["version": 1, "drafts": out]
+    if !returned.isEmpty { object["returned"] = Array(returned.suffix(maxReturnReceipts)) }
     return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+  }
+
+  /// The returned-prompt receipts in a saved file. Never fails, like `decode`.
+  package static func decodeReturns(_ data: Data) -> [String] {
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let saved = object["returned"] as? [Any]
+    else { return [] }
+    return Array(saved.compactMap { $0 as? String }.suffix(maxReturnReceipts))
   }
 
   /// Never fails: a garbled file, or entries of the wrong shape, are skipped.

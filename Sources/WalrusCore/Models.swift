@@ -223,6 +223,9 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   /// Seconds the turn took, on the reply that ended it (additive; nil for older transcripts
   /// and for rows from a session host that predates the turn timer).
   public var worked: TimeInterval?
+  /// On a user message: how many more times Retry sent it to an agent that already had it
+  /// (additive; nil for nearly every row). See `ThreadSession.replayTail`.
+  public var resent: Int?
 
   public init(
     id: String = UUID().uuidString, kind: Kind, text: String = "", tool: ToolInfo? = nil,

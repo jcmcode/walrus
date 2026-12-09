@@ -465,9 +465,7 @@ public final class SessionHostClient {
       (sessionForDelivery?(change.state.thread) as? HostedThreadSession)?.apply(change)
     }
     defer { if batch.installRequested == true { onInstallRequested?() } }
-    for back in batch.returned ?? [] {
-      sessionForDelivery?(back.thread)?.onPromptsReturned?(back.thread, back.prompts)
-    }
+    takeBack(batch.returned ?? [])
     for event in batch.notices {
       switch event {
       case .permission(let info): sessionForDelivery?(info)?.onNeedsInput?(info)
@@ -475,6 +473,20 @@ public final class SessionHostClient {
       case .ended(let info, let reason, let reply): onTurnEnd?(info, reason, reply)
       }
     }
+  }
+
+  /// Hand returned prompts to their threads, then tell the host. `onPromptsReturned` has
+  /// each one in a saved draft by the time it returns and skips one it had already saved, so
+  /// the receipt only ever follows the save: a crash before it means the host sends the
+  /// prompt again and it is skipped, never applied twice or dropped.
+  private func takeBack(_ returned: [PromptReturn], receipt: Bool = true) {
+    guard !returned.isEmpty else { return }
+    for back in returned {
+      sessionForDelivery?(back.thread)?.onPromptsReturned?(back.thread, back.prompts)
+    }
+    let ids = returned.flatMap(\.prompts).compactMap(\.id)
+    guard receipt, !ids.isEmpty, supports(.returnReceipts) else { return }
+    send("host/returned") { ["ids": .array(ids.map { .string($0) })] }
   }
 
   /// A legacy handoff releases ownership even when it refuses to exit. Publish the
@@ -552,10 +564,17 @@ public final class SessionHostClient {
   /// Stop every agent now (Quit's "Stop Agents" choice, or retiring a host).
   public func quit() throws {
     guard !closed else { return }
-    let threads = try channel.call("host/quit", timeout: Self.shutdownTimeout) {
-      try $0.unpack([ThreadInfo].self)
+    // Only a host that lists it reads `returns` and answers in the wider shape.
+    let returns = supports(.returnReceipts)
+    let reply = try channel.call("host/quit", params: returns ? ["returns": true] : [:],
+      timeout: Self.shutdownTimeout) {
+      returns ? try $0.unpack(SessionQuitReply.self)
+        : SessionQuitReply(threads: try $0.unpack([ThreadInfo].self), returned: nil)
     }
     disconnect()
+    // The queues this stopped go back to their composers; the host is gone, so no receipt.
+    takeBack(reply.returned ?? [], receipt: false)
+    let threads = reply.threads
     for info in threads {
       if let s = sessionForDelivery?(info), s.thread != info {
         s.thread = info

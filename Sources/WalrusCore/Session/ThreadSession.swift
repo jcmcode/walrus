@@ -97,9 +97,11 @@ public class ThreadSession {
   /// True once an agent session exists (created or loaded) and the process is alive.
   public internal(set) var isConnected = false
   /// Messages sent while connecting / mid-turn, waiting to be sent.
+  /// A Retry attempt waiting to go out is not one of them: its bubble is history, not a
+  /// follow-up that can be edited or removed.
   public var queued: [String] {
     _ = queueRevision
-    return queue.map(\.text)
+    return queue.filter { !$0.isRetry }.map(\.text)
   }
   @ObservationIgnored private var queue: [QueuedMessage] = [] {
     didSet { queueRevision += 1 }
@@ -111,12 +113,22 @@ public class ThreadSession {
     var id: String
     var text: String
     var attachments: [Attachment]
+    /// A Retry attempt. Its bubble already has the failed attempt's output under it, so
+    /// dropping the attempt never removes the bubble or hands the text back.
+    var isRetry = false
+    /// The prompt was written to the agent, which may have recorded the turn.
+    var sent = false
+
+    /// As it goes back to the composer. The bubble's id names the return: a bubble leaves
+    /// the transcript once, so the window can tell a repeat delivery from a new prompt.
+    var returned: ReturnedPrompt { ReturnedPrompt(id: id, text: text, attachments: attachments) }
   }
   /// One id per `queued` entry, for removing or editing it. Nil when the queue can only be
-  /// shown (a session host from before queue editing).
+  /// shown: a session host from before queue editing, or a subagent, whose parent may be
+  /// waiting on the very prompt a removal would take away.
   public var queuedIDs: [String]? {
     _ = queueRevision
-    return queue.map(\.id)
+    return thread.isSubagent ? nil : queue.filter { !$0.isRetry }.map(\.id)
   }
   /// Prompts the agent never received (Stop, a crash, "edit" on a queued row) come back
   /// through here for the composer, after their bubbles have left the transcript.
@@ -128,6 +140,9 @@ public class ThreadSession {
   private var returnsPrompts: Bool { returnsUnsentPrompts && !thread.isSubagent && !thread.isHidden }
   /// The prompt of the turn in flight (written to the agent or not yet).
   @ObservationIgnored private var activeMessage: QueuedMessage?
+  /// The prompt of a turn that started but was provably never written to the agent (its
+  /// attachments were still being prepared).
+  private var unsentActive: QueuedMessage? { turnActive && !promptSent ? activeMessage : nil }
   /// The prompt a failure interrupted, kept for `retry()`. Its bubble stays in the transcript.
   @ObservationIgnored private var failedPrompt: QueuedMessage?
   /// The error row `retry()` answers: the view offers Retry under it while it is the last
@@ -328,7 +343,7 @@ public class ThreadSession {
   }
 
   var canRestartForUpdate: Bool {
-    modeChanges == 0 && pendingOptions == 0 && !turnActive
+    modeChanges == 0 && pendingOptions == 0 && !turnActive && queue.isEmpty
       && (!isConnected || agent?.supportsLoad == true) && !hasWorkForUpdate
   }
 
@@ -380,10 +395,23 @@ public class ThreadSession {
   /// `edit` hands its text and attachments back to the composer. Does nothing once the
   /// prompt has started (it is no longer in the queue).
   public func removeQueued(_ id: String, edit: Bool) {
-    guard let i = queue.firstIndex(where: { $0.id == id }) else { return }
+    guard !thread.isSubagent, let i = queue.firstIndex(where: { $0.id == id && !$0.isRetry }) else { return }
     let msg = queue.remove(at: i)
     removeBubbles([msg])
-    if edit { onPromptsReturned?(thread, [ReturnedPrompt(text: msg.text, attachments: msg.attachments)]) }
+    if edit { onPromptsReturned?(thread, [msg.returned]) }
+    flushItems()
+  }
+
+  /// Prompts that were on their way back to a composer when the window that was to take
+  /// them went away for good. Their bubbles left the transcript, so they go back in, marked
+  /// as unsent, rather than vanish.
+  package func putBack(_ prompts: [ReturnedPrompt]) {
+    guard !prompts.isEmpty else { return }
+    appendItem(ChatItem(kind: .info, text: "Not sent to the agent:"))
+    for p in prompts {
+      appendItem(ChatItem(id: p.id ?? UUID().uuidString, kind: .user, text: p.text,
+        attachments: p.attachments.isEmpty ? nil : p.attachments))
+    }
     flushItems()
   }
 
@@ -406,11 +434,15 @@ public class ThreadSession {
   /// without a second bubble. The agent runs it from the start: anything the failed turn
   /// already did may happen twice.
   public func retry() {
-    guard let msg = failedPrompt, !handedOff, !modeRestoreFailed else { return }
+    // Not with the agent switched off in Settings (the composer is disabled then too), and
+    // never in a subagent: its parent owns what it is asked.
+    guard var msg = failedPrompt, spec.enabled, !thread.isSubagent, !handedOff, !modeRestoreFailed
+    else { return }
     failedPrompt = nil
     retryItemID = nil
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }
+    msg.isRetry = true
     queue.insert(msg, at: 0)
     if !needsConnect { pump() }
   }
@@ -419,16 +451,21 @@ public class ThreadSession {
   /// their bubbles leave the transcript, so it never shows a message the agent didn't get.
   /// `first` is the prompt of a turn in flight that was never written to the agent.
   private func dropQueue(first: QueuedMessage? = nil) {
-    let unsent = (first.map { [$0] } ?? []) + queue
+    // A Retry attempt is only dropped: its bubble stays where the failed attempt left it.
+    let unsent = ((first.map { [$0] } ?? []) + queue).filter { !$0.isRetry }
     queue.removeAll()
     guard returnsPrompts, !unsent.isEmpty else { return }
     removeBubbles(unsent)
-    onPromptsReturned?(thread, unsent.map { ReturnedPrompt(text: $0.text, attachments: $0.attachments) })
+    onPromptsReturned?(thread, unsent.map(\.returned))
   }
 
   /// Removing rows isn't an in-place edit: the `items` setter re-syncs every row and
   /// tells a mirror to take a full snapshot.
   private func removeBubbles(_ messages: [QueuedMessage]) {
+    // Output still in the stream buffer must reach `items` first. The setter flushes too,
+    // but only after this has filtered the older copy, which it would then put back over
+    // the flushed rows.
+    flushStream()
     let ids = Set(messages.map(\.id))
     let kept = items.filter { !($0.kind == .user && ids.contains($0.id)) }
     if kept.count != items.count { items = kept }
@@ -445,7 +482,8 @@ public class ThreadSession {
       if failed == nil, returnsPrompts, !queue.isEmpty { failed = queue.removeFirst() }
       dropQueue()
     }
-    return thread.isHidden ? nil : failed
+    // A subagent's failure goes to its parent, which decides what to ask next.
+    return thread.isHidden || thread.isSubagent ? nil : failed
   }
 
   /// Cancel the running turn (and anything still queued while connecting).
@@ -462,9 +500,13 @@ public class ThreadSession {
         dropQueue(first: returnsPrompts ? activeMessage : nil)
         activeMessage = nil
       }
+      // The turn can run on for a while after Stop: save the transcript without the
+      // returned bubbles now, or a crash meanwhile brings them back beside the draft.
+      flushItems()
       setStatus(.working)
     } else if !queue.isEmpty {
-      let returned = returnsPrompts
+      // A dropped Retry attempt leaves its bubble, so it is said to be cancelled.
+      let returned = returnsPrompts && !queue.contains { $0.isRetry }
       dropQueue()
       // With the prompts back in the composer, nothing left in the transcript was cancelled.
       if !returned { appendItem(ChatItem(kind: .info, text: "Cancelled.")) }
@@ -802,9 +844,12 @@ public class ThreadSession {
   public func shutdown() {
     for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
     let a = agent
+    // A turn still preparing its attachments never reached the agent: it goes back with
+    // the queue instead of staying behind as a bubble that looks sent.
+    let unsent = unsentActive
     resetConnection()
     a?.stop()
-    dropQueue()
+    dropQueue(first: unsent)
     failedPrompt = nil
     if retryItemID != nil { retryItemID = nil }
     if status != .error { setStatus(.idle) }
@@ -816,8 +861,11 @@ public class ThreadSession {
   /// (`applicationWillTerminate`), where async cleanup would never run.
   public func terminateNow(grace: TimeInterval = 1.5) {
     let a = agent
+    let unsent = unsentActive
     resetConnection()
-    queue.removeAll()
+    // Back to the composer when something takes them (`onPromptsReturned` saves the draft
+    // before it returns); otherwise the bubbles stay, as they always did.
+    dropQueue(first: unsent)
     a?.terminateNow(grace: grace)
     if status != .error { setStatus(.idle) }
     flushItems()
@@ -948,9 +996,9 @@ public class ThreadSession {
           replay = nil
           let cache = items.filter { preConnectIDs.contains($0.id) }
           let tail = items.filter { !preConnectIDs.contains($0.id) }
-          let merged = TranscriptReducer.mergeReplay(cache: cache, replay: replayed)
-          if merged != cache {
-            items = merged + tail
+          let extra = Self.replayTail(cache: cache, replay: replayed)
+          if !extra.isEmpty {
+            items = cache + extra + tail
             reducer.breakMerge()
           }
         } catch {
@@ -1263,6 +1311,8 @@ public class ThreadSession {
           }
         }
         self.promptSent = true
+        self.activeMessage?.sent = true
+        if msg.isRetry, msg.sent { self.noteResent(msg.id) }
         let r = try await a.prompt(sid, blocks: blocks)
         guard self.isLive(gen, a) else { return }
         self.turnEnded(r.stopReason)
@@ -1321,6 +1371,31 @@ public class ThreadSession {
       updateRow(item, at: i)
     }
     onRowEdits?(IndexSet(integer: i))
+  }
+
+  /// A Retry of a prompt the agent had already been sent: its history may now hold that turn
+  /// twice under the one bubble shown here. The count lets a later `session/load` line the
+  /// replay up with the cache instead of appending the second attempt again.
+  private func noteResent(_ id: String) {
+    flushStream()
+    guard let i = reducer.items.lastIndex(where: { $0.kind == .user && $0.id == id }) else { return }
+    var item = reducer.items[i]
+    item.resent = (item.resent ?? 0) + 1
+    withMutation(keyPath: \.items) {
+      reducer.replacePresentationItem(item, at: i)
+      updateRow(item, at: i)
+    }
+    onRowEdits?(IndexSet(integer: i))
+  }
+
+  /// What a `session/load` replay adds after the cached transcript. A prompt that Retry sent
+  /// again counts once per attempt, as the agent's history has it.
+  package nonisolated static func replayTail(cache: [ChatItem], replay: [ChatItem]) -> [ChatItem] {
+    let counted = cache.flatMap { item -> [ChatItem] in
+      let again = item.kind == .user ? min(max(item.resent ?? 0, 0), 16) : 0
+      return Array(repeating: item, count: 1 + again)
+    }
+    return Array(TranscriptReducer.mergeReplay(cache: counted, replay: replay).dropFirst(counted.count))
   }
 
   // MARK: - Incoming

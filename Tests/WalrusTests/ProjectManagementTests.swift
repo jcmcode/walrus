@@ -54,6 +54,49 @@ func sidebarPinTests(_ t: T) throws {
   t.expect(project.setPinned(b, false))
   t.eq(rows(), [a.id, group, b.id, d.id, c.id])  // back inside its group, at its saved place
 
+  // Drags that involve a pinned member of a group.
+  t.expect(project.setPinned(b, true))
+  let savedOrder = project.threadOrder
+  // Its row is loose but cannot seed a new group, so a drop on its middle is a plain move.
+  t.expect(!project.canStartGroup(onto: b.id))
+  t.eq(project.newGroupMembers(dragging: c.id, onto: b.id, threads: threads), nil)
+  t.expect(project.canStartGroup(onto: a.id))
+  t.expect(project.moveThread(c.id, relativeTo: b.id, after: false, threads: threads))
+  t.eq(project.pinnedThreads, [a.id, c.id, b.id])
+  t.eq(project.group(containing: c.id)?.id, nil)
+  t.expect(project.setPinned(c, false))
+  // Dropped on a loose row it only unpins: still in its group, list order untouched.
+  t.expect(project.moveThread(b.id, relativeTo: c.id, after: true, threads: threads))
+  t.eq(project.pinnedThreads, [a.id])
+  t.eq(project.group(containing: b.id)?.id, group)
+  t.eq(project.threadOrder, savedOrder)
+  t.eq(rows(), [a.id, group, b.id, d.id, c.id])
+  // Dropped on its own group's bubble it leaves the block.
+  t.expect(project.setPinned(b, true))
+  t.expect(project.dropThread(b, onGroup: group))
+  t.eq(project.pinnedThreads, [a.id])
+  t.eq(project.group(containing: b.id)?.id, group)
+  t.expect(!project.dropThread(b, onGroup: group), "an unpinned member dropped on its own group changes nothing")
+  // A pinned thread from outside joins the group and leaves the block, so the drop shows.
+  t.expect(project.dropThread(a, onGroup: group))
+  t.eq(project.pinnedThreads, nil)
+  t.eq(project.group(containing: a.id)?.id, group)
+  t.expect(!project.dropThread(a, onGroup: UUID()))
+  t.expect(!project.dropThread(archived, onGroup: group))
+  t.expect(!project.dropThread(foreign, onGroup: group))
+  // A pinned member dropped on a row inside another group joins that group, as before.
+  guard let second = project.saveThreadGroup(id: nil, name: "Other", selected: [c.id], threads: threads)
+  else { return t.fail("could not create second group") }
+  t.expect(project.setPinned(b, true))
+  t.expect(project.moveThread(b.id, relativeTo: c.id, after: true, threads: threads))
+  t.eq(project.pinnedThreads, nil)
+  t.eq(project.group(containing: b.id)?.id, second)
+  // Restore the state the checks below start from.
+  project.removeThreadGroup(second)
+  t.expect(project.moveThread(a, toGroup: nil))
+  t.expect(project.moveThread(b, toGroup: group))
+  t.expect(project.setPinned(a, true))
+
   // Archiving keeps the pin for a later restore. Deleting clears it.
   var afterArchive = threads
   afterArchive[0].archived = true
@@ -95,6 +138,10 @@ func projectManagementTests(_ t: T) throws {
   let foreign = ThreadInfo(projectID: other.id, agent: "claude", cwd: other.path)
   let all = [plain, tree, old, child, planner, foreign]
   let running: Set<UUID> = [tree.id, planner.id, foreign.id]
+  // What `AppModel.removeProject` drops with the record: the dialog has to name it.
+  let alsoRemoved =
+    "Its Status report and settings, sidebar groups and pins, board, pane layout, worktree setup and cached "
+    + "GitHub data go with it. "
   let summary = ProjectRemovalSummary(project: project, threads: all, rambles: 1) { running.contains($0.id) }
   t.eq(summary.threads, 3)
   t.eq(summary.archived, 1)
@@ -104,16 +151,16 @@ func projectManagementTests(_ t: T) throws {
   t.eq(
     summary.message,
     "This removes the project from Walrus with 3 threads (1 archived) and 1 subagent session, their transcripts and "
-      + "terminal sessions. 1 ramble is removed too. 2 running agents are stopped. "
+      + "terminal sessions. " + alsoRemoved + "1 ramble is removed too. 2 running agents are stopped. "
       + "The project folder and 2 worktrees stay on disk, with their branches and files.")
   let single = ProjectRemovalSummary(project: project, threads: [plain]) { _ in false }
   t.eq(
     single.message,
-    "This removes the project from Walrus with 1 thread, its transcript and terminal sessions. "
+    "This removes the project from Walrus with 1 thread, its transcript and terminal sessions. " + alsoRemoved
       + "The project folder stays on disk.")
   t.eq(
     ProjectRemovalSummary(project: other, threads: [plain]) { _ in true }.message,
-    "This removes the project from Walrus. It has no threads. The project folder stays on disk.")
+    "This removes the project from Walrus. It has no threads. " + alsoRemoved + "The project folder stays on disk.")
   t.expect(
     ThreadDeletion(removingProject: project.id, from: all).worktrees().isEmpty,
     "the summary's promise: removing a project deletes no worktree")
@@ -147,6 +194,26 @@ func projectManagementTests(_ t: T) throws {
   t.eq(NewThreadBranch.derived(from: "Fix login", existing: ["main", "fix-login", "fix-login-2"]), "fix-login-3")
   t.eq(NewThreadBranch.derived(from: "  \n ", existing: []), nil)
   t.eq(NewThreadBranch.derived(from: "???", existing: []), nil)
+  // Nothing ASCII to slug: a generic name, still kept clear of existing branches.
+  t.eq(NewThreadBranch.derived(from: "修复登录流程\nmore", existing: [], fallbackID: "A1B2C3"), "thread-a1b2c3")
+  t.eq(NewThreadBranch.derived(from: "🚀🚀", existing: ["thread-a1b2c3"], fallbackID: "a1b2c3"), "thread-a1b2c3-2")
+  t.eq(NewThreadBranch.derived(from: "  \n ", existing: [], fallbackID: "a1b2c3"), nil)  // no message, no branch
+  t.eq(NewThreadBranch.derived(from: "Fix login", existing: [], fallbackID: "a1b2c3"), "fix-login")
+  // The sheet's branch list loads late: the name is derived again from the current list at create time.
+  t.eq(NewThreadBranch.derived(from: "Fix login", existing: ["fix-login"], fallbackID: "a1b2c3"), "fix-login-2")
+
+  // Delete All Archived deletes what is archived now, not what the dialog listed when it opened.
+  var gone = ThreadInfo(projectID: project.id, agent: "claude", title: "Gone", cwd: project.path)
+  gone.archived = true
+  var restoredMeanwhile = gone
+  restoredMeanwhile.id = UUID()
+  restoredMeanwhile.archived = false
+  var helper = gone
+  helper.id = UUID()
+  helper.isRamblePlanner = true
+  let listed = [gone.id, restoredMeanwhile.id, helper.id, UUID()]
+  t.eq(ArchivedThreads.stillDeletable(listed, in: [plain, gone, restoredMeanwhile, helper, old]).map(\.id), [gone.id])
+  t.expect(ArchivedThreads.stillDeletable([], in: [gone, old]).isEmpty)
   t.expect((NewThreadBranch.derived(from: String(repeating: "word ", count: 40), existing: []) ?? "").count <= 40)
 
   // Archived threads: filter and bulk delete.

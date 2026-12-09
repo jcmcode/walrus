@@ -16,7 +16,7 @@ import WalrusCore
       sheet(
         PullRequestDefaults(
           branch: "fix/acp-wake", base: "main", title: "Fix ACP reconnect race on wake", needsPush: true,
-          hasRemote: true))
+          hasRemote: true, remote: "origin", tip: "0"))
     }
     r.shot("landing-pr-sheet-no-remote", CGSize(width: 520, height: 470), settle: 0.4) {
       sheet(
