@@ -160,15 +160,25 @@ package enum FileContentSearch {
   /// The search itself. Blocks until it finishes, times out or is cancelled: call off the main thread.
   package static func searchBlocking(
     _ query: String, cwd: String, regex: Bool = false, limit: Int = defaultLimit,
-    timeout: TimeInterval = 10, cancel: Cancellation = Cancellation()
+    timeout: TimeInterval = 10, cancel: Cancellation = Cancellation(), path: String? = nil
   ) -> Results {
     guard let query = normalized(query), limit > 0 else { return Results() }
-    var r = run(gitArguments(query: query, regex: regex), cwd: cwd, limit: limit, timeout: timeout, cancel: cancel)
+    let deadline = Date().addingTimeInterval(timeout)
+    var r = run(
+      gitArguments(query: query, regex: regex), cwd: cwd, limit: limit,
+      timeout: max(0, deadline.timeIntervalSinceNow), cancel: cancel, path: path)
     // 1 only means no match. Anything else is a failure, and only one kind of failure may
     // fall back to plain grep: the folder not being a repository at all. Plain grep knows no
     // .gitignore, so falling back inside a repository would list matches from `.env`.
-    if r.status > 1, !cancel.isCancelled, !r.results.timedOut, !isRepository(cwd) {
-      r = run(grepArguments(query: query, regex: regex), cwd: cwd, limit: limit, timeout: timeout, cancel: cancel)
+    if r.status > 1, !cancel.isCancelled, !r.results.timedOut {
+      let probe = probeRepository(cwd, deadline: deadline, cancel: cancel, path: path)
+      if probe.timedOut {
+        r.results.timedOut = true
+      } else if !probe.isRepository, !cancel.isCancelled {
+        r = run(
+          grepArguments(query: query, regex: regex), cwd: cwd, limit: limit,
+          timeout: max(0, deadline.timeIntervalSinceNow), cancel: cancel, path: path)
+      }
     }
     if r.results.hits.isEmpty, !r.results.timedOut, r.status > 1, !cancel.isCancelled {
       r.results.error = regex ? "Invalid pattern" : "Search failed"
@@ -180,94 +190,111 @@ package enum FileContentSearch {
   /// link) in it or above it, and git, if there is one, says the same. A `.git` alone
   /// settles it: a linked checkout whose metadata is gone makes git say "not a git
   /// repository" too, and its ignored files must still not be searched. Any other doubt (a
-  /// broken config, a timeout) also counts as a repository.
-  package static func isRepository(_ cwd: String) -> Bool {
+  /// broken config, a timeout, cancellation) also counts as a repository.
+  package static func isRepository(
+    _ cwd: String, timeout: TimeInterval = 5, cancel: Cancellation = Cancellation(), path: String? = nil
+  ) -> Bool {
+    probeRepository(cwd, deadline: Date().addingTimeInterval(timeout), cancel: cancel, path: path).isRepository
+  }
+
+  private static func probeRepository(
+    _ cwd: String, deadline: Date, cancel: Cancellation, path: String?
+  ) -> (isRepository: Bool, timedOut: Bool) {
     var folder = URL(fileURLWithPath: cwd).standardizedFileURL
     while true {
       var st = stat()
-      if lstat(folder.appendingPathComponent(".git").path, &st) == 0 { return true }
+      if lstat(folder.appendingPathComponent(".git").path, &st) == 0 { return (true, false) }
       let parent = folder.deletingLastPathComponent()
       if parent.path == folder.path { break }
       folder = parent
     }
     // No marker, but git can be pointed at a repository in other ways (GIT_DIR, a bare one).
-    guard let git = Shell.which("git") else { return false }
+    guard let git = Shell.which("git", path: path) else { return (false, false) }
+    if cancel.isCancelled { return (true, false) }
+    if Date() >= deadline { return (true, true) }
     var env = Shell.environment
+    if let path { env["PATH"] = path }
     // The message is matched below, so it must not arrive translated.
     env["LC_ALL"] = "C"
     env["GIT_OPTIONAL_LOCKS"] = "0"
-    let r = Shell.capture(git, ["rev-parse", "--git-dir"], env: env, cwd: cwd, timeout: 5)
-    return !(r.status == 128 && r.stderr.contains("not a git repository"))
+    let r = captureStream(
+      executable: git, arguments: [git, "rev-parse", "--git-dir"],
+      environment: env, cwd: cwd, captureStderr: true,
+      maxBytes: 64 * 1024, deadline: deadline, cancel: cancel
+    )
+    if cancel.isCancelled { return (true, false) }
+    if r.timedOut { return (true, true) }
+    let stderr = String(decoding: r.bytes, as: UTF8.self)
+    return (!(r.status == 128 && stderr.contains("not a git repository")), false)
   }
 
-  /// Lets a cancelled task stop a process that is started later on another thread.
+  /// Lets a cancelled task stop a process group that is started later on another thread.
   package final class Cancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var process: Process?
+    private var pgid: pid_t?
 
     package init() {}
 
     package var isCancelled: Bool { lock.withLock { cancelled } }
 
     package func cancel() {
-      let p = lock.withLock { () -> Process? in
+      lock.withLock {
         cancelled = true
-        return process
+        // Signal inside the lock so `adopt(nil)` cannot return and reap the pid concurrently.
+        if let pgid { kill(-pgid, SIGTERM) }
       }
-      if let p, p.isRunning { p.terminate() }
     }
 
-    /// False when already cancelled: don't start.
-    func adopt(_ p: Process?) -> Bool {
+    /// False when already cancelled: caller should terminate the group immediately.
+    func adopt(_ group: pid_t?) -> Bool {
       lock.withLock {
-        process = p
+        pgid = group
         return !cancelled
       }
     }
   }
 
-  /// How long a search process gets to exit after SIGTERM before it is killed, and how long
-  /// its exit is waited for after that.
+  /// How long a search process group gets to exit after SIGTERM before it is killed, and how
+  /// long its exit is waited for after that.
   static let terminationGrace: TimeInterval = 0.5
 
   /// Run one search command, reading hits as they arrive. Blocks, but never for much longer
   /// than `timeout`: call off the main thread.
   ///
-  /// Nothing here waits on the process without a deadline. A cancel or the timeout sends
-  /// SIGTERM, then SIGKILL after `terminationGrace`; the pipe is polled, never read blind, so
-  /// a `git` wrapper whose child kept the pipe open after the wrapper died can't hold it.
+  /// The child runs in its own process group (`POSIX_SPAWN_SETPGROUP`), so cancel, timeout
+  /// or an early cap stop both a wrapper script and every grandchild it started. Nothing
+  /// waits on the process without a deadline: SIGTERM, then SIGKILL after `terminationGrace`;
+  /// the pipe is polled, never read blind.
   package static func run(
-    _ argv: [String], cwd: String, limit: Int, timeout: TimeInterval, cancel: Cancellation = Cancellation()
+    _ argv: [String], cwd: String, limit: Int, timeout: TimeInterval,
+    cancel: Cancellation = Cancellation(), path: String? = nil
   ) -> (results: Results, status: Int32) {
-    guard let first = argv.first, let exe = Shell.which(first) else { return (Results(), 127) }
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: exe)
-    p.arguments = Array(argv.dropFirst())
-    p.currentDirectoryURL = URL(fileURLWithPath: cwd)
+    if cancel.isCancelled { return (Results(), 143) }
+    if timeout <= 0 { return (Results(timedOut: true), 143) }
+    guard let first = argv.first, let exe = Shell.which(first, path: path) else { return (Results(), 127) }
     var env = Shell.environment
+    if let path { env["PATH"] = path }
     // A read-only search must never take a lock an agent's commit is waiting for.
     env["GIT_OPTIONAL_LOCKS"] = "0"
-    p.environment = env
-    let out = Pipe()
-    p.standardOutput = out
-    p.standardError = FileHandle.nullDevice
-    p.standardInput = FileHandle.nullDevice
-    do { try p.run() } catch { return (Results(), 127) }
-    // Adopted once running, so a cancel can always terminate it; one that came first stops it here.
-    if !cancel.adopt(p) { p.terminate() }
-    defer { _ = cancel.adopt(nil) }
+    let arguments = [exe] + Array(argv.dropFirst())
+    guard let spawned = spawnInNewProcessGroup(
+      executable: exe, arguments: arguments, environment: env, cwd: cwd, captureStderr: false)
+    else { return (Results(), 127) }
+    let pid = spawned.pid
+    let fd = spawned.readFD
+    // Adopted once running, so a cancel can always signal the group; one that came first stops it here.
+    if !cancel.adopt(pid) { kill(-pid, SIGTERM) }
 
     var results = Results()
     var buffer: [UInt8] = []
     var total = 0
-    let handle = out.fileHandleForReading
-    let fd = handle.fileDescriptor
     let deadline = Date().addingTimeInterval(timeout)
     var timedOut = false
     var stoppedEarly = false
-    /// Set once the process was told to stop: reading ends here even if the pipe stays open.
+    /// Set once the group was told to stop: reading ends here even if the pipe stays open.
     var drainUntil: Date?
+    var drainExpired = false
     var chunk = [UInt8](repeating: 0, count: 64 * 1024)
     while true {
       if drainUntil == nil {
@@ -277,9 +304,12 @@ package enum FileContentSearch {
           timedOut = true
           drainUntil = Date().addingTimeInterval(terminationGrace)
         }
-        if drainUntil != nil, p.isRunning { p.terminate() }
+        if drainUntil != nil { kill(-pid, SIGTERM) }
       }
-      if let drainUntil, Date() >= drainUntil { break }
+      if let drainUntil, Date() >= drainUntil {
+        drainExpired = true
+        break
+      }
       var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
       let ready = poll(&poller, 1, 50)
       if ready == 0 || (ready < 0 && errno == EINTR) { continue }
@@ -300,38 +330,200 @@ package enum FileContentSearch {
     }
     if stoppedEarly {
       results.truncated = true
-      if p.isRunning { p.terminate() }
+      kill(-pid, SIGTERM)
     } else if !buffer.isEmpty, drainUntil == nil {
       results.hits.append(contentsOf: parse(buffer, complete: true, limit: limit + 1 - results.hits.count).hits)
     }
-    try? handle.close()
-    let exited = stop(p, wasAsked: drainUntil != nil || stoppedEarly)
+    close(fd)
+    // Detach from `cancel` before reaping `pid` so a late cancel can never signal a reused pid.
+    _ = cancel.adopt(nil)
+    let status = stop(pid, wasAsked: drainUntil != nil || stoppedEarly, termElapsed: drainExpired)
     if results.hits.count > limit {
       results.hits.removeLast(results.hits.count - limit)
       results.truncated = true
     }
     results.timedOut = timedOut && !stoppedEarly
     // A process that wouldn't even die to SIGKILL in time has no status to read.
-    return (results, stoppedEarly ? 0 : exited ? p.terminationStatus : 143)
+    return (results, stoppedEarly ? 0 : status ?? 143)
   }
 
-  /// End `p` and wait for it, within bounds: a process that finished on its own gets a
-  /// moment to be reaped, anything else SIGTERM, then SIGKILL. False if it is somehow still
-  /// there afterwards; it is then left to be reaped whenever it does exit.
-  private static func stop(_ p: Process, wasAsked: Bool) -> Bool {
-    func exits(within seconds: TimeInterval) -> Bool {
-      let until = Date().addingTimeInterval(seconds)
-      while p.isRunning {
-        if Date() >= until { return false }
-        usleep(5_000)
+  /// Run a short probe command in its own process group, capturing up to `maxBytes` of its
+  /// output stream with the shared `deadline` and `cancel`.
+  private static func captureStream(
+    executable: String, arguments: [String], environment: [String: String], cwd: String,
+    captureStderr: Bool, maxBytes: Int, deadline: Date, cancel: Cancellation
+  ) -> (bytes: [UInt8], status: Int32, timedOut: Bool) {
+    guard let spawned = spawnInNewProcessGroup(
+      executable: executable, arguments: arguments, environment: environment,
+      cwd: cwd, captureStderr: captureStderr)
+    else { return ([], 127, false) }
+    let pid = spawned.pid
+    let fd = spawned.readFD
+    if !cancel.adopt(pid) { kill(-pid, SIGTERM) }
+
+    var bytes: [UInt8] = []
+    var timedOut = false
+    var capped = false
+    var drainUntil: Date?
+    var drainExpired = false
+    var chunk = [UInt8](repeating: 0, count: 8 * 1024)
+    while true {
+      if drainUntil == nil {
+        if cancel.isCancelled {
+          drainUntil = Date().addingTimeInterval(terminationGrace)
+        } else if Date() >= deadline {
+          timedOut = true
+          drainUntil = Date().addingTimeInterval(terminationGrace)
+        }
+        if drainUntil != nil { kill(-pid, SIGTERM) }
       }
-      return true
+      if let drainUntil, Date() >= drainUntil {
+        drainExpired = true
+        break
+      }
+      var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+      let ready = poll(&poller, 1, 50)
+      if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+      if ready < 0 { break }
+      let n = read(fd, &chunk, chunk.count)
+      if n < 0, errno == EINTR || errno == EAGAIN { continue }
+      if n <= 0 { break }
+      let room = maxBytes - bytes.count
+      if room > 0 { bytes.append(contentsOf: chunk[0..<min(n, room)]) }
+      if bytes.count >= maxBytes {
+        capped = true
+        break
+      }
     }
-    // Its output ended, so it is exiting; only told to stop if it isn't.
-    if !wasAsked, exits(within: terminationGrace) { return true }
-    if p.isRunning { p.terminate() }
-    if exits(within: terminationGrace) { return true }
-    if p.isRunning { kill(p.processIdentifier, SIGKILL) }
-    return exits(within: 2)
+    if capped { kill(-pid, SIGTERM) }
+    close(fd)
+    _ = cancel.adopt(nil)
+    let status = stop(pid, wasAsked: drainUntil != nil || capped, termElapsed: drainExpired)
+    return (bytes, status ?? 143, timedOut)
+  }
+
+  /// Spawn `executable` as the leader of a new process group (`pgid == pid`).
+  private static func spawnInNewProcessGroup(
+    executable: String, arguments: [String], environment: [String: String], cwd: String,
+    captureStderr: Bool
+  ) -> (pid: pid_t, readFD: Int32)? {
+    var fds: [Int32] = [-1, -1]
+    guard pipe(&fds) == 0 else { return nil }
+    let readFD = fds[0]
+    let writeFD = fds[1]
+    guard fcntl(readFD, F_SETFD, FD_CLOEXEC) != -1,
+      fcntl(writeFD, F_SETFD, FD_CLOEXEC) != -1
+    else {
+      close(readFD)
+      close(writeFD)
+      return nil
+    }
+
+    var actions: posix_spawn_file_actions_t?
+    guard posix_spawn_file_actions_init(&actions) == 0 else {
+      close(readFD)
+      close(writeFD)
+      return nil
+    }
+    defer { posix_spawn_file_actions_destroy(&actions) }
+
+    var attr: posix_spawnattr_t?
+    guard posix_spawnattr_init(&attr) == 0 else {
+      close(readFD)
+      close(writeFD)
+      return nil
+    }
+    defer { posix_spawnattr_destroy(&attr) }
+
+    let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+    guard posix_spawnattr_setflags(&attr, flags) == 0,
+      posix_spawnattr_setpgroup(&attr, 0) == 0,
+      posix_spawn_file_actions_addchdir_np(&actions, cwd) == 0,
+      posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+      posix_spawn_file_actions_adddup2(&actions, writeFD, captureStderr ? STDERR_FILENO : STDOUT_FILENO) == 0,
+      posix_spawn_file_actions_addopen(
+        &actions, captureStderr ? STDOUT_FILENO : STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
+    else {
+      close(readFD)
+      close(writeFD)
+      return nil
+    }
+
+    var cArgs: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) }
+    cArgs.append(nil)
+    defer { for p in cArgs { free(p) } }
+
+    var cEnv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+    cEnv.append(nil)
+    defer { for p in cEnv { free(p) } }
+
+    var pid: pid_t = 0
+    let rc = posix_spawn(&pid, executable, &actions, &attr, &cArgs, &cEnv)
+    close(writeFD)
+    guard rc == 0, pid > 0 else {
+      close(readFD)
+      return nil
+    }
+    return (pid, readFD)
+  }
+
+  /// End the process group `pid` and reap its leader within bounds: a group that finished on
+  /// its own gets a moment to drain, anything else SIGTERM, then SIGKILL. Checks both the
+  /// direct child (`waitpid`) and any remaining descendants (`kill(-pid, 0)`) so a wrapper
+  /// exiting early cannot leave a grandchild alive.
+  private static func stop(_ pid: pid_t, wasAsked: Bool, termElapsed: Bool) -> Int32? {
+    var reaped = false
+    var haveStatus = false
+    var rawStatus: Int32 = 0
+
+    func groupGone() -> Bool {
+      if !reaped {
+        while true {
+          let r = waitpid(pid, &rawStatus, WNOHANG)
+          if r == pid {
+            reaped = true
+            haveStatus = true
+            break
+          }
+          if r < 0 && errno == EINTR { continue }
+          if r < 0 && errno == ECHILD {
+            reaped = true
+            break
+          }
+          return false
+        }
+      }
+      // Leader is reaped; the group is gone only once no descendant remains in it.
+      return kill(-pid, 0) == -1 && errno == ESRCH
+    }
+
+    func waitUntilGone(_ seconds: TimeInterval) -> Bool {
+      if groupGone() { return true }
+      let until = Date().addingTimeInterval(seconds)
+      while Date() < until {
+        usleep(5_000)
+        if groupGone() { return true }
+      }
+      return groupGone()
+    }
+
+    func decodedStatus() -> Int32? {
+      guard haveStatus else { return nil }
+      let sig = rawStatus & 0x7F
+      return sig == 0 ? (rawStatus >> 8) & 0xFF : 128 + sig
+    }
+
+    // Its output ended, so it is exiting; only told to stop if it (or a grandchild) isn't.
+    if !wasAsked, waitUntilGone(terminationGrace) { return decodedStatus() }
+    if !termElapsed {
+      if groupGone() { return decodedStatus() }
+      kill(-pid, SIGTERM)
+      if waitUntilGone(terminationGrace) { return decodedStatus() }
+    }
+    if !groupGone() {
+      kill(-pid, SIGKILL)
+      _ = waitUntilGone(2)
+    }
+    return decodedStatus()
   }
 }
