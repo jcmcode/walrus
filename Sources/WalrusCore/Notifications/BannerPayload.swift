@@ -175,3 +175,16 @@ package final class BannerGenerations: @unchecked Sendable {
 
   package func isCurrent(_ generation: Int, for group: String) -> Bool { current(group) == generation }
 }
+
+/// Request ids of system banners. Each posting gets its own id under the banner's identifier
+/// (`identifier#n`, numbered per run), so a later run's numbers can repeat an earlier run's;
+/// builds before that used the identifier itself.
+package enum BannerRequestID {
+  package static func make(_ identifier: String, sequence: Int) -> String { "\(identifier)#\(sequence)" }
+
+  /// Whether `requestID` is a posting of the banner `identifier`, from this run or an earlier
+  /// one. `thread.A` doesn't claim `thread.A.B` (a subagent's banner under the same thread).
+  package static func belongs(_ requestID: String, to identifier: String) -> Bool {
+    requestID == identifier || requestID.hasPrefix(identifier + "#")
+  }
+}

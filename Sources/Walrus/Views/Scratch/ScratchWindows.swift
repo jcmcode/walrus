@@ -1637,7 +1637,37 @@ final class ScratchTextView: NSTextView {
   /// 1-based line marked by a `file.md:line` jump. Drawn in the background so it never
   /// touches text storage, undo history or markdown styling.
   var highlightedLine: Int? {
-    didSet { if oldValue != highlightedLine { needsDisplay = true } }
+    didSet {
+      guard oldValue != highlightedLine else { return }
+      if highlightedLine != nil { observeTextEdits() }
+      needsDisplay = true
+    }
+  }
+  /// The marked line's range, kept until the characters change (`textRevision`), so a
+  /// redraw doesn't walk the text from its start.
+  private var lineCache = MarkdownLineCache()
+  /// Bumped on every change to the characters (typing, undo, a replacement from disk);
+  /// restyling only changes attributes and keeps it.
+  private var textRevision = 0
+  nonisolated(unsafe) private var editObserver: NSObjectProtocol?
+
+  deinit {
+    if let editObserver { NotificationCenter.default.removeObserver(editObserver) }
+  }
+
+  private func observeTextEdits() {
+    guard editObserver == nil, let storage = textStorage else { return }
+    editObserver = NotificationCenter.default.addObserver(
+      forName: NSTextStorage.didProcessEditingNotification, object: storage, queue: nil
+    ) { [weak self] note in
+      guard (note.object as? NSTextStorage)?.editedMask.contains(.editedCharacters) == true else { return }
+      MainActor.assumeIsolated { self?.textRevision += 1 }
+    }
+  }
+
+  private func lineRange(_ line: Int) -> (location: Int, length: Int)? {
+    observeTextEdits()
+    return lineCache.range(ofLine: line, revision: textRevision) { string }
   }
 
   override func drawBackground(in rect: NSRect) {
@@ -1653,9 +1683,7 @@ final class ScratchTextView: NSTextView {
 
   /// Bounding rect of 1-based `line` in view coordinates (covers wrapped visual lines too).
   func rectForLine(_ line: Int) -> NSRect? {
-    guard let layoutManager, let textContainer,
-      let found = MarkdownLineLocation.utf16Range(ofLine: line, in: string)
-    else { return nil }
+    guard let layoutManager, let textContainer, let found = lineRange(line) else { return nil }
     let totalLength = (string as NSString).length
     let origin = textContainerOrigin
     if found.location >= totalLength {
@@ -1680,7 +1708,7 @@ final class ScratchTextView: NSTextView {
   /// Put the caret on 1-based `line` and scroll it to roughly 40% from the top of the viewport.
   @discardableResult
   func scrollToLine(_ line: Int) -> Bool {
-    guard let found = MarkdownLineLocation.utf16Range(ofLine: line, in: string) else { return false }
+    guard let found = lineRange(line) else { return false }
     setSelectedRange(NSRange(location: found.location, length: 0))
     guard let clip = enclosingScrollView?.contentView else { return false }
     let visible = clip.bounds.height

@@ -295,6 +295,20 @@ enum ThreadNavSnapshots {
           && model.terminalOutputTarget?.id == chat.id)
       model.notifyFinished(chat)
       check("no notice for a chat watched from its terminal", !model[unread: chat.id])
+      // ⇧⌘J walks on from the chat's own terminal exactly as from the chat itself.
+      if let terminal {
+        var same = true
+        for reason in [ThreadNavigation.Attention.permission, .error, .unread] {
+          model.attentionJump = (chat.id, reason)
+          let fromTerminal = model.nextAttentionThread
+          model.selection = chat.id
+          let fromChat = model.nextAttentionThread
+          model.selection = terminal
+          if fromTerminal != fromChat { same = false }
+        }
+        model.attentionJump = nil
+        check("attention walk continues from the chat's terminal", same && model.workspace.active == terminal)
+      }
       if let terminal { model.toggleZoom(terminal) }
       model.threadBecameVisible()
       check("not watched behind its zoomed terminal",
@@ -319,6 +333,18 @@ enum ThreadNavSnapshots {
       check("insert output reads the open drawer",
         model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
       model.showTerminal = false
+      // A terminal not on screen beside the chat is never read: behind the zoomed chat, or
+      // under the markdown panel. Then it falls back to the (closed) drawer's tab.
+      model.toggleZoom(chat.id)
+      check("insert output skips a terminal behind the zoomed chat",
+        model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
+      model.toggleZoom(chat.id)
+      if let terminal { model.markdownCoveredPanes = [terminal] }
+      check("insert output skips a terminal under the markdown panel",
+        model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
+      model.markdownCoveredPanes = []
+      check("insert output reads the terminal beside the chat again",
+        terminal.map { model.terminalOutputSource(for: chat).session == ScratchWindows.sessionName($0) } == true)
       // ⌘W on the terminal goes through its own close; the pane leaves and focus returns.
       if let terminal { model.closeScratch(terminal) }
       check("closing the terminal returns to the chat",
@@ -327,6 +353,32 @@ enum ThreadNavSnapshots {
     } else {
       check("a chat pane is left", false)
     }
+
+    // Opening a notification for a chat in another project whose markdown panel is up: the
+    // panel measures the new layout a view update later, so until it reports, the chat is
+    // not settled as seen (it may lie under the panel).
+    let selectedBefore = model.selection
+    model.selection = errored.id
+    model.newMarkdown()  // the other project's panel, shown
+    let otherDock = model.markdownDock
+    model.selection = quiet.id
+    model.markdownCoveredPanes = []
+    model.threadBecameVisible()
+    model.postNotification(
+      AppNotification(kind: .finished, title: errored.title, body: "finished", threadID: errored.id, agent: errored.agent))
+    model.select(errored.id)
+    check("project switch waits for its panel's coverage",
+      model.activeProjectID == p2.id && model.markdownCoveragePending && model[unread: errored.id]
+        && model.watchedSessions.isEmpty)
+    model.markdownCoveredPanes = [errored.id]
+    model.threadBecameVisible()
+    check("still unread under that panel", model[unread: errored.id] && model.watchedSessions.isEmpty)
+    model.markdownCoveredPanes = []
+    model.threadBecameVisible()
+    check("read once its panel reports it uncovered", !model[unread: errored.id])
+    if let otherDock { for doc in otherDock.docs { model.closeMarkdown(doc, in: otherDock) } }
+    model.selection = selectedBefore
+    model.threadBecameVisible()
 
     // The terminal must not claim the app's shortcuts before the menu sees them.
     if !TerminalShortcutCheck.run(check: { name, ok, detail in check(name, ok, detail) }) {

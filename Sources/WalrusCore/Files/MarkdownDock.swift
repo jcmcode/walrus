@@ -159,3 +159,38 @@ public enum MarkdownLineLocation {
     return (units.distance(from: units.startIndex, to: start), units.distance(from: start, to: end))
   }
 }
+
+/// Markdown link destinations that name a local file.
+public enum MarkdownLinkDestination {
+  /// Whether `raw`, a link destination that parsed with a URL scheme, is really a local
+  /// `name:line` reference: `notes.md:120` parses as the scheme `notes.md`. Only a file
+  /// candidate (`FileReference.isCandidate`: no `://`, no `mailto:`, a bare name needs an
+  /// extension) with a line qualifies, and callers still link it only once the file was
+  /// found to exist.
+  public static func isLocalLineReference(_ raw: String) -> Bool {
+    let s = raw.trimmingCharacters(in: .whitespaces)
+    guard !s.lowercased().hasPrefix("file:"), FileReference.isCandidate(s) else { return false }
+    return FileReference.line(of: s) != nil
+  }
+}
+
+/// The range of the marked line in an editor, kept until its text changes: drawing the
+/// mark on every pass would otherwise walk the text from its start each time.
+public struct MarkdownLineCache {
+  private var key: (line: Int, revision: Int)?
+  private var range: (location: Int, length: Int)?
+
+  public init() {}
+
+  /// The 1-based `line`'s UTF-16 range (`MarkdownLineLocation`). `revision` changes whenever
+  /// the text's characters do; `text` is only read when the cached range doesn't apply.
+  public mutating func range(
+    ofLine line: Int, revision: Int, in text: () -> String
+  ) -> (location: Int, length: Int)? {
+    if let key, key.line == line, key.revision == revision { return range }
+    let found = MarkdownLineLocation.utf16Range(ofLine: line, in: text())
+    key = (line, revision)
+    range = found
+    return found
+  }
+}

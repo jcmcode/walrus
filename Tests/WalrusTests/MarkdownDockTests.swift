@@ -141,3 +141,44 @@ private func lineLocationTests(_ t: T) {
   t.eq(range(1, in: "😀\nok"), [0, 2])
   t.eq(range(2, in: "😀\nok"), [3, 2])
 }
+
+func markdownLinkTests(_ t: T) {
+  markdownLinkDestinationTests(t)
+  markdownLineCacheTests(t)
+}
+
+/// The marked line's range is read once per text revision, and found again after a change.
+private func markdownLineCacheTests(_ t: T) {
+  var cache = MarkdownLineCache()
+  var reads = 0
+  func range(_ line: Int, _ revision: Int, _ text: String) -> [Int]? {
+    cache.range(ofLine: line, revision: revision) {
+      reads += 1
+      return text
+    }.map { [$0.location, $0.length] }
+  }
+  t.eq(range(2, 0, "one\ntwo\n"), [4, 3])
+  for _ in 0..<5 { t.eq(range(2, 0, "one\ntwo\n"), [4, 3]) }
+  t.eq(reads, 1)  // redraws reuse the range
+  t.eq(range(2, 1, "zero\none\ntwo\n"), [5, 3])  // lines inserted above
+  t.eq(range(3, 1, "zero\none\ntwo\n"), [9, 3])  // another line
+  t.eq(reads, 3)
+  t.eq(range(1, 2, ""), nil)
+  t.eq(range(1, 2, ""), nil)
+  t.eq(reads, 4)  // an empty text's answer is kept too
+}
+
+/// `[open](notes.md:120)` parses with the URL scheme `notes.md`; it is still a local file.
+private func markdownLinkDestinationTests(_ t: T) {
+  let local = MarkdownLinkDestination.isLocalLineReference
+  t.expect(URL(string: "notes.md:120")?.scheme != nil)  // why this check exists
+  t.expect(local("notes.md:120"))
+  t.expect(local("docs/notes.md:120:4"))
+  t.expect(local("Sources/App.swift#L12"))
+  t.expect(!local("notes.md"), "no line: an ordinary relative link already works")
+  t.expect(!local("https://example.com:8080"))
+  t.expect(!local("mailto:123"))
+  t.expect(!local("tel:123"), "a bare name needs an extension")
+  t.expect(!local("file:notes.md:3"), "file URLs go through their own path")
+  t.expect(!local("x-man-page:12"))
+}

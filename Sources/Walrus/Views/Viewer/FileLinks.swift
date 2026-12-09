@@ -88,9 +88,11 @@ enum FileLinkRewriter {
     for run in a.runs {
       if let link = run.link {
         let raw = link.relativeString
-        if link.scheme == nil || link.scheme == "file", let abs = map[raw] ?? map[raw.removingPercentEncoding ?? raw],
-          let u = url(forAbsolute: abs, line: FileReference.line(of: raw.removingPercentEncoding ?? raw))
-        {
+        let decoded = raw.removingPercentEncoding ?? raw
+        // `notes.md:120` parses with the scheme `notes.md`; the map verified it as a file.
+        let local = link.scheme == nil || link.scheme == "file"
+          || MarkdownLinkDestination.isLocalLineReference(decoded)
+        if local, let abs = map[raw] ?? map[decoded], let u = url(forAbsolute: abs, line: FileReference.line(of: decoded)) {
           out[run.range].link = u
         }
       } else if run.inlinePresentationIntent?.contains(.code) == true {

@@ -464,6 +464,8 @@ struct FilesPanel: View {
         MarkdownDocumentView(
           text: content,
           directory: safeFileURL(path)?.deletingLastPathComponent().path ?? cwd,
+          // `openFile` takes `path:line`, so a `notes.md:120` link keeps its line.
+          acceptsLine: true,
           open: { abs in
             if let tid = threadID { model.openFile(abs, in: tid) }
           }

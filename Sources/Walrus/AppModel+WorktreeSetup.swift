@@ -185,7 +185,12 @@ extension AppModel {
     if spaces.active == thread.projectID, let active = workspace.active, own.contains(active) {
       return companion(active)
     }
-    if !terminalThreads.contains(thread.id), let beside = own.last { return companion(beside) }
+    // "On screen" by the rules of `WorkspaceLayout.watchedPane`: not behind another zoomed
+    // pane, nor under the markdown panel.
+    let layout = spaces.layout(for: thread.projectID)
+    let covered = spaces.active == thread.projectID ? markdownCoveredPanes : []
+    let shown = own.filter { pane in (layout.zoomed.map { $0 == pane } ?? true) && !covered.contains(pane) }
+    if !terminalThreads.contains(thread.id), let beside = shown.last { return companion(beside) }
     let store = TerminalTabStore.shared
     let tabs = store.tabs(for: thread, model: self)
     let active = store.activeID(for: thread, model: self)

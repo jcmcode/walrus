@@ -407,9 +407,9 @@ final class AppModel {
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
-  /// Panes of the active workspace lying under the markdown panel right now, reported by
-  /// `MarkdownDockHost` (only it knows the geometry). A chat there isn't being watched.
-  var markdownCoveredPanes: Set<UUID> = []
+  /// Panes lying under the markdown panel, reported by `MarkdownDockHost` (only it knows the
+  /// geometry) for the layout it measured. Read through `markdownCoveredPanes`.
+  var markdownCoverage = MarkdownCoverage()
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]

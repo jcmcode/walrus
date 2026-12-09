@@ -25,7 +25,12 @@ final class MarkdownDocument: Identifiable {
   private(set) var untitledTitle: String
   /// Where Save puts a new document by default (the project folder).
   let defaultDirectory: URL?
-  var text = ""
+  /// Any change to the text once it is on screen (an edit, a replacement from disk) moves
+  /// lines, so a line jump made before it would mark, and scroll to, the wrong line when
+  /// the editor is next made (switching tabs back): it is dropped.
+  var text = "" {
+    didSet { if lineJump != nil, !jumpAwaitsLoad { lineJump = nil } }
+  }
   private(set) var savedText = ""
   private(set) var loaded = false
   /// The file couldn't be read (gone, too big, not text); the editor isn't shown.
@@ -44,12 +49,18 @@ final class MarkdownDocument: Identifiable {
   @ObservationIgnored private var overriddenDisk: String?
   var mode: EditorMode
   /// Target line from a `file.md:line` link, shown in Code and Split views.
-  var lineJump: MarkdownLineJump?
+  var lineJump: MarkdownLineJump? {
+    didSet { if lineJump == nil { jumpAwaitsLoad = false } }
+  }
+  /// The jump was asked for before the file's text was here (still loading, or a load that
+  /// failed being tried again), so the load that brings the text keeps it.
+  @ObservationIgnored private var jumpAwaitsLoad = false
 
   /// Show 1-based `line` in the source editor, switching out of Preview when needed.
   func jumpTo(line: Int) {
     if mode == .preview { mode = .edit }
     lineJump = MarkdownLineJump(line: max(1, line))
+    jumpAwaitsLoad = !loaded || loadError != nil
   }
 
   @ObservationIgnored private var watcher: FileWatcher?
@@ -159,6 +170,8 @@ final class MarkdownDocument: Identifiable {
       text = disk
       reloads += 1
     }
+    // The text a waiting jump was for is here now; a later change drops it.
+    jumpAwaitsLoad = false
   }
 
   /// Take the file's current contents, dropping unsaved edits.
