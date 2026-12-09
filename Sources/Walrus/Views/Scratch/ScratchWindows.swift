@@ -31,6 +31,11 @@ struct ScratchEntry: Codable, Identifiable, Equatable {
   var title: String
   /// Popped out into its own window instead of a workspace pane.
   var windowed: Bool
+  /// The chat this terminal was opened beside (⌘T). The layout's `owners` decides where it is
+  /// shown; this copy travels with the entry so the sidebar can leave it out and so a terminal
+  /// whose chat is gone (deleted, or archived across a relaunch) can be found and ended.
+  /// Cleared when it pops out into a window. Absent in older files.
+  var ownerThread: UUID? = nil
   var id: UUID { item.id }
 }
 
@@ -185,12 +190,15 @@ enum ScratchWindows {
     AppModel.shared.discardScratch(entry)
   }
 
-  /// Drop tabs of deleted projects, and kill scratch shells nothing refers to any more.
+  /// Drop tabs of deleted projects, end chat terminals whose chat is gone, and kill scratch
+  /// shells nothing refers to any more.
   static func reapOrphans() {
-    let projects = Set(AppModel.shared.projects.map(\.id))
+    let model = AppModel.shared
+    let projects = Set(model.projects.map(\.id))
     for entry in ScratchStore.shared.entries where entry.projectID.map({ !projects.contains($0) }) ?? false {
-      AppModel.shared.discardScratch(entry)
+      model.discardScratch(entry)
     }
+    reapCompanions(model)
     let keep = Set(ScratchStore.shared.entries.filter(\.item.isTerminal).map { sessionName($0.id) })
       .union(TerminalCache.shared.states.keys)
     Task.detached(priority: .utility) {
@@ -201,6 +209,38 @@ enum ScratchWindows {
         Tmux.kill(name)
       }
     }
+  }
+
+  /// A chat's terminal lives on screen beside the chat or stashed with it, and only ends when the
+  /// chat is deleted. Saved layouts drop what they hold for a chat that isn't offered on
+  /// relaunch (an archived one), so an archived chat's terminals stay in the scratch store with
+  /// `ownerThread` set and `unarchiveThread` puts them back. One whose chat is still around but
+  /// which no layout knows (an older build's state) is queued with that chat, never docked on
+  /// screen. One left on screen without its (unarchived) chat becomes a project terminal, listed
+  /// in the sidebar again. Only a terminal whose chat no longer exists is ended.
+  static func reapCompanions(_ model: AppModel) {
+    let reachable = model.spaces.allPaneIDs
+    var requeued = false
+    for entry in ScratchStore.shared.entries where !entry.windowed {
+      guard let ownerID = entry.ownerThread else { continue }
+      guard let owner = model.threadInfo(for: ownerID) else {
+        model.discardScratch(entry)
+        continue
+      }
+      if owner.archived { continue }
+      if reachable.contains(entry.id) {
+        if model.spaces.owner(of: entry.id) == nil {
+          ScratchStore.shared.update(entry.id) { $0.ownerThread = nil }
+        }
+      } else if owner.projectID == entry.projectID {
+        if model.reattachCompanion(entry.id, to: owner) { requeued = true }
+      } else {
+        // Its chat moved out of the project: keep the shell as a project terminal.
+        ScratchStore.shared.update(entry.id) { $0.ownerThread = nil }
+      }
+    }
+    if requeued { model.persist() }
+    model.refreshStashedTerminals()  // store-only changes (an archived chat's terminals)
   }
 
   static func chooseFiles(in directory: URL? = nil) -> [URL] {
@@ -217,19 +257,50 @@ enum ScratchWindows {
 // MARK: - Model actions
 
 extension AppModel {
-  /// New shell as a tab in the workspace (from a popped-out terminal window: a tab of that
-  /// window). These are general-purpose shells, so they always start in the home directory
-  /// rather than following whichever thread, project or terminal happens to be focused.
+  /// ⌘T and the top bar's terminal button. With a chat in focus (or one of its companion panes)
+  /// the new shell opens beside that chat, in its directory, and belongs to it: it leaves and
+  /// comes back with the chat, in Chat and Terminal UI mode alike. Each press adds another.
+  /// Without a chat it is a project terminal split beside the active pane, and from a
+  /// popped-out terminal window it is a tab of that window.
   func newTerminal() {
-    let cwd = Paths.home
-    if let key = ScratchWindows.keyTerminal, let window = ScratchWindows.window(for: key.id)
-    {
-      let item = ScratchItem.terminal(id: UUID(), cwd: cwd)
+    if let key = ScratchWindows.keyTerminal, let window = ScratchWindows.window(for: key.id) {
+      let item = ScratchItem.terminal(id: UUID(), cwd: Paths.home)
       ScratchStore.shared.add(ScratchEntry(item: item, projectID: key.projectID, title: "Terminal", windowed: true))
       ScratchWindows.openWindow(for: item, tabbingInto: window)
       return
     }
-    openScratch(.terminal(id: UUID(), cwd: cwd), title: "Terminal")
+    // Settings or a note window in front: ⌘T still means a terminal in the workspace, so bring
+    // the main window forward (not past a sheet, which is waiting on the user).
+    if !isMainWindowKey {
+      guard mainWindow?.attachedSheet == nil else { return }
+      showMainWindow()
+    }
+    if let thread = companionOwner {
+      // A terminal of this chat already on screen but not in focus: go to it rather than add.
+      if let terminal = unfocusedTerminal(of: thread) {
+        focusPane(terminal)
+      } else {
+        openTerminal(beside: thread)
+      }
+    } else {
+      newProjectTerminal()
+    }
+  }
+
+  /// A terminal that belongs to `thread`, split beside its chat (opening the chat if needed).
+  func openTerminal(beside thread: ThreadInfo) {
+    let item = ScratchItem.terminal(id: UUID(), cwd: thread.cwd)
+    ScratchStore.shared.add(ScratchEntry(
+      item: item, projectID: thread.projectID, title: (thread.cwd as NSString).lastPathComponent,
+      windowed: false, ownerThread: thread.id))
+    attachCompanion(item.id, to: thread)
+  }
+
+  /// A terminal of the project rather than of a chat (sidebar's Terminals & Notes section): it
+  /// stays on screen when the chat beside it changes. A general-purpose shell, so it starts in
+  /// the home directory rather than following whichever chat or terminal happens to be focused.
+  func newProjectTerminal() {
+    openScratch(.terminal(id: UUID(), cwd: Paths.home), title: "Terminal")
   }
 
   func newNote() {
@@ -267,25 +338,32 @@ extension AppModel {
   }
 
   /// Add a scratch pane to the active project's workspace (a window when there's no project).
+  /// A terminal splits beside the active pane so the chat you were in stays on screen; a note or
+  /// file takes the active pane's place like opening a thread.
   func openScratch(_ item: ScratchItem, title: String) {
     let project = activeProjectID
     ScratchStore.shared.add(ScratchEntry(item: item, projectID: project, title: title, windowed: project == nil))
-    if project == nil {
-      ScratchWindows.openWindow(for: item)
+    if let project {
+      if item.isTerminal {
+        dockBesideActive(item.id, in: project)
+      } else {
+        showMainWindow()
+        selection = item.id
+      }
     } else {
-      showMainWindow()
-      selection = item.id
+      ScratchWindows.openWindow(for: item)
     }
   }
 
-  /// Bring a terminal or note forward: its window, else its pane (switching project).
+  /// Bring a terminal or note forward: its window, else its pane (switching project, and
+  /// bringing a chat's own terminal back together with that chat).
   func showScratch(_ id: UUID) {
     guard let entry = ScratchStore.shared.entry(id) else { return }
     if entry.windowed {
       ScratchWindows.openWindow(for: entry.item)
     } else {
       showMainWindow()
-      selection = id
+      showPane(id)
     }
   }
 
@@ -299,6 +377,30 @@ extension AppModel {
     }
   }
 
+  /// The ✕ on a terminal pane (and ⌘W): ask before ending a terminal that is running
+  /// something other than its shell (a dev server, an editor, an agent). The tmux query runs off
+  /// the main thread with a short timeout; when tmux can't say, the terminal just closes.
+  /// A repeat while one is in flight (a double click, ⌘W held) is ignored, and a terminal that
+  /// went away during the query gets no alert.
+  func requestCloseScratch(_ id: UUID) {
+    guard let entry = ScratchStore.shared.entry(id), entry.item.isTerminal else { return closeScratch(id) }
+    guard pendingScratchCloses.insert(id).inserted else { return }
+    let name = ScratchWindows.sessionName(id)
+    Task {
+      defer { pendingScratchCloses.remove(id) }
+      let command = await Task.detached(priority: .userInitiated) { Tmux.foregroundCommand(name, timeout: 0.5) }.value
+      guard ScratchStore.shared.entry(id) != nil else { return }
+      guard let command, !Tmux.isShell(command) else { return closeScratch(id) }
+      let alert = NSAlert()
+      alert.alertStyle = .warning
+      alert.messageText = "End the running process “\(command)”?"
+      alert.informativeText = "Closing this terminal ends its shell and everything running in it."
+      alert.addButton(withTitle: "End Terminal")
+      alert.addButton(withTitle: "Cancel")
+      if alert.runModal() == .alertFirstButtonReturn { closeScratch(id) }
+    }
+  }
+
   func discardScratch(_ entry: ScratchEntry) {
     ScratchStore.shared.remove(entry.id)
     if !entry.windowed { removeFromWorkspace(entry.id) }
@@ -309,19 +411,25 @@ extension AppModel {
     }
   }
 
-  /// Move a pane into its own window.
+  /// Move a pane into its own window. A chat's terminal stops belonging to the chat: it is a
+  /// window of its own now, and docks back as a project terminal.
   func popOutScratch(_ id: UUID) {
     guard let entry = ScratchStore.shared.entry(id), !entry.windowed else { return }
-    ScratchStore.shared.update(id) { $0.windowed = true }
-    removeFromWorkspace(id)
+    ScratchStore.shared.update(id) {
+      $0.windowed = true
+      $0.ownerThread = nil
+    }
+    removeFromWorkspace(id)  // also forgets its owner in the layout
     // Let the pane unmount before the window mounts the same terminal surface.
     DispatchQueue.main.async { ScratchWindows.openWindow(for: entry.item) }
   }
 
   /// Move a popped-out window back into the workspace as a pane.
   func dockScratch(_ id: UUID) {
+    // A window outlives its project: one whose project was removed docks into the active one.
+    let known = Set(projects.map(\.id))
     guard let entry = ScratchStore.shared.entry(id), entry.windowed,
-      let project = entry.projectID ?? activeProjectID
+      let project = entry.projectID.flatMap({ known.contains($0) ? $0 : nil }) ?? activeProjectID
     else { return }
     ScratchStore.shared.update(id) {
       $0.windowed = false
@@ -329,8 +437,26 @@ extension AppModel {
     }
     ScratchWindows.window(for: id)?.close()  // no longer windowed: closing keeps it
     DispatchQueue.main.async {
-      self.showMainWindow()
-      self.selection = id
+      // Discarded meanwhile (its project was removed and reaped, say): nothing to show.
+      guard ScratchStore.shared.entry(id) != nil else { return }
+      // The window is already gone, so a project removed in the meantime mustn't leave the
+      // terminal nowhere: it docks into the active project instead, or, with none, gets its
+      // window back.
+      let known = Set(self.projects.map(\.id))
+      guard let project = known.contains(project) ? project : self.activeProjectID.flatMap({ known.contains($0) ? $0 : nil })
+      else {
+        ScratchStore.shared.update(id) { $0.windowed = true }
+        ScratchWindows.openWindow(for: entry.item)
+        return
+      }
+      ScratchStore.shared.update(id) { $0.projectID = project }
+      // A terminal splits beside what's on screen, like a new one; a note takes the pane.
+      if entry.item.isTerminal {
+        self.dockBesideActive(id, in: project)
+      } else {
+        self.showMainWindow()
+        self.selection = id
+      }
     }
   }
 }
@@ -475,11 +601,12 @@ private struct ScratchBar<Status: View, Controls: View>: View {
               .help(detail)
           }
           status
-          Spacer(minLength: 6)
         }
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .modifier(PaneDragAndZoom(id: id, title: title, context: context))
+        .layoutPriority(1)
+        PaneBarDragFill(id: id, title: title, context: context)
 
         controls
         switch context {
@@ -489,7 +616,7 @@ private struct ScratchBar<Status: View, Controls: View>: View {
                       help: zoomed ? "Restore split (⇧⌘↩)" : "Zoom pane (⇧⌘↩)") { model.toggleZoom(id) }
           }
           barButton("macwindow.badge.plus", help: "Open in a separate window") { model.popOutScratch(id) }
-          barButton("xmark", help: "Close") { model.closeScratch(id) }
+          barButton("xmark", help: "Close") { model.requestCloseScratch(id) }
         case .window:
           barButton("dock.arrow.down.rectangle", help: "Move back into the main window") { model.dockScratch(id) }
         }
@@ -497,12 +624,18 @@ private struct ScratchBar<Status: View, Controls: View>: View {
       .padding(.leading, 10).padding(.trailing, 5)
       .frame(height: 29)
       .background(active && !context.isWindow ? Theme.panel : Theme.sidebar)
+      .background(PaneBarMarker())
       .overlay(alignment: .top) {
         if !context.isWindow && active { Rectangle().fill(Theme.accent).frame(height: 2) }
       }
       Hairline()
     }
     .onHover { hovered = $0 }
+    .contextMenu {
+      if case .pane(_, let multiple, let zoomed) = context {
+        PaneBarMenu(id: id, multiple: multiple, zoomed: zoomed)
+      }
+    }
   }
 
   private func barButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
@@ -520,8 +653,52 @@ private struct ScratchBar<Status: View, Controls: View>: View {
   }
 }
 
-/// Pane bars drag into splits and double-click to zoom, like thread pane headers.
-/// Drag a pane by its bar to split, double-click to zoom. Shared with the browser pane.
+/// "🔗 Chat title" in a chat terminal's bar: which chat it leaves and returns with. Clicking it
+/// focuses that chat.
+private struct CompanionOwnerChip: View {
+  @Environment(AppModel.self) private var model
+  let owner: ThreadInfo
+
+  var body: some View {
+    Button {
+      // Never reopen a chat that was archived or deleted since this bar was drawn.
+      guard let current = model.threadInfo(for: owner.id), !current.archived else { return NSSound.beep() }
+      model.showPane(owner.id)
+    } label: {
+      HStack(spacing: 3) {
+        Image(systemName: "link").font(.system(size: 8.5, weight: .semibold))
+        Text(owner.title).font(Theme.ui(11)).lineLimit(1).truncationMode(.tail)
+      }
+      .foregroundStyle(Theme.textFaint)
+      .padding(.horizontal, 5).padding(.vertical, 2)
+      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help("Belongs to “\(owner.title)”: it leaves and comes back with that chat. Click to focus the chat.")
+  }
+}
+
+/// The blank rest of a terminal, note or browser bar (`PaneBarFill`): it moves the window along
+/// the top edge, else drags the pane like the title, and double-click zooms in a split.
+struct PaneBarDragFill: View {
+  @Environment(AppModel.self) private var model
+  let id: UUID
+  let title: String
+  let context: ScratchContext
+
+  var body: some View {
+    PaneBarFill {
+      if case .pane(_, let multiple, let zoomed) = context, multiple || zoomed { model.toggleZoom(id) }
+    } handle: {
+      Color.clear.contentShape(Rectangle()).modifier(PaneDragAndZoom(id: id, title: title, context: context))
+    }
+    .frame(minWidth: 6, maxWidth: .infinity, maxHeight: .infinity)
+  }
+}
+
+/// Drag a pane by its bar's title to move or swap it, double-click to zoom, like thread pane
+/// headers. Shared with the browser pane. The blank rest of the bar is `PaneBarDragFill`.
 struct PaneDragAndZoom: ViewModifier {
   @Environment(AppModel.self) private var model
   let id: UUID
@@ -553,20 +730,32 @@ private struct ScratchTerminalView: View {
     return t.isEmpty ? (cwd as NSString).lastPathComponent : t
   }
 
+  /// The chat this terminal belongs to. Read from the entry, not the layout, so the pane
+  /// doesn't re-render on every navigation (the two agree: see `ScratchEntry.ownerThread`).
+  private var owner: ThreadInfo? {
+    ScratchStore.shared.entry(id)?.ownerThread.flatMap { model.threadInfo(for: $0) }
+  }
+
   var body: some View {
+    let owner = owner
     VStack(spacing: 0) {
       if !context.isWindow {
         ScratchBar(
           id: id, symbol: "terminal", title: title,
-          detail: (cwd as NSString).abbreviatingWithTildeInPath, context: context
+          // A chat's terminal starts in the chat's directory: name the chat instead.
+          detail: owner == nil ? (cwd as NSString).abbreviatingWithTildeInPath : nil, context: context
         ) {
-          EmptyView()
+          if let owner { CompanionOwnerChip(owner: owner) }
         } controls: {
           EmptyView()
         }
       }
-      TerminalPane(sessionName: name, cwd: cwd, visible: true, focusOnShow: context.takesShortcuts)
-        .frame(minWidth: 300, minHeight: 160)
+      if Snapshots.requested != nil {
+        Theme.bg  // a snapshot must not start a real shell
+      } else {
+        TerminalPane(sessionName: name, cwd: cwd, visible: true, focusOnShow: context.takesShortcuts)
+          .frame(minWidth: 300, minHeight: 160)
+      }
     }
     .background(Theme.bg)
     .modifier(ShellTitleFeed(id: id, state: TerminalCache.shared.states[name]))
@@ -650,12 +839,17 @@ private struct WindowHook: NSViewRepresentable {
   /// Runs under Observation tracking, so a theme switch re-colors the window.
   func updateNSView(_ view: HookView, context: Context) {
     view.window?.backgroundColor = ScratchWindows.windowBackground(terminal: terminal)
+    view.installCloseGuard()  // SwiftUI may have set its own delegate again
   }
 
   final class HookView: NSView {
     let id: UUID
     let terminal: Bool
     private var token: NSObjectProtocol?
+    private var closeGuard: CloseGuard?
+    private weak var guardedWindow: NSWindow?
+    /// Set when the window posts willClose; cleared if this view lands in another window.
+    private var windowClosing = false
 
     init(id: UUID, terminal: Bool) {
       self.id = id
@@ -669,14 +863,46 @@ private struct WindowHook: NSViewRepresentable {
       super.viewDidMoveToWindow()
       if let token { NotificationCenter.default.removeObserver(token) }
       token = nil
+      removeCloseGuard()
       guard let window else { return }
+      windowClosing = false
       ScratchWindows.attach(window, id: id, terminal: terminal)
+      installCloseGuard()
       let id = id
       token = NotificationCenter.default.addObserver(
         forName: NSWindow.willCloseNotification, object: window, queue: .main
-      ) { _ in
+      ) { [weak self] _ in
+        self?.windowClosing = true
         MainActor.assumeIsolated { ScratchWindows.windowClosed(id) }
+        // After the notification: SwiftUI's delegate hears this one through ours.
+        DispatchQueue.main.async { self?.removeCloseGuard() }
       }
+    }
+
+    /// A terminal window's close button, its tab's ✕ and File › Close (all `performClose`, which
+    /// asks the delegate) go through the same "end the running process?" question as ⌘W and the
+    /// pane's ✕. SwiftUI owns the window's delegate, so ours stands in front of it and forwards
+    /// everything else. Quitting, docking and `closeScratch` call `close()`, which doesn't ask,
+    /// so they stay unprompted.
+    func installCloseGuard() {
+      // Never onto a window that is closing or closed: the guard holds SwiftUI's delegate, which
+      // holds the window, so a guard left on it would keep it alive.
+      guard terminal, !windowClosing, let window else { return }
+      if let closeGuard, window.delegate === closeGuard { return }
+      let guardian = CloseGuard(id: id, original: window.delegate)
+      closeGuard = guardian  // the window holds its delegate weakly
+      guardedWindow = window
+      window.delegate = guardian
+    }
+
+    /// Hand the window back to SwiftUI's delegate (it is closing, or this view left it), which
+    /// also lets go of that delegate so neither outlives the window.
+    private func removeCloseGuard() {
+      if let closeGuard, let window = guardedWindow, window.delegate === closeGuard {
+        window.delegate = closeGuard.original
+      }
+      closeGuard = nil
+      guardedWindow = nil
     }
 
     deinit {
@@ -685,11 +911,47 @@ private struct WindowHook: NSViewRepresentable {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
   }
+
+  /// A forwarding window delegate that turns a user's close into `requestCloseScratch`.
+  final class CloseGuard: NSObject, NSWindowDelegate {
+    let id: UUID
+    /// SwiftUI's own delegate. Strong: with ours installed nothing else may be holding it.
+    let original: NSWindowDelegate?
+
+    init(id: UUID, original: NSWindowDelegate?) {
+      self.id = id
+      self.original = original
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+      // Ours first: SwiftUI's delegate is only asked about a close that will really happen now,
+      // so it never does close bookkeeping for one we then veto.
+      if ScratchStore.shared.entry(id)?.item.isTerminal == true {
+        // It closes itself (`close()`, no second ask) if the user agrees or nothing is running.
+        AppModel.shared.requestCloseScratch(id)
+        return false
+      }
+      // A window whose terminal is already gone (or not one) closes as SwiftUI decides.
+      return original?.windowShouldClose?(sender) ?? true
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+      super.responds(to: aSelector) || (original?.responds(to: aSelector) ?? false)
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+      if let original, original.responds(to: aSelector) { return original }
+      return super.forwardingTarget(for: aSelector)
+    }
+  }
 }
 
 // MARK: - Sidebar
 
-/// Sidebar section listing the active project's terminals and notes.
+/// Sidebar section listing the active project's terminals and notes. A chat's own terminals
+/// (⌘T beside a chat) aren't listed: they belong to that chat and come and go with it, so
+/// listing every chat's shells here would only be clutter. The section's own "New terminal"
+/// makes a project terminal that stays put while chats change.
 struct ScratchSidebarSection: View {
   @Environment(AppModel.self) private var model
   @State private var hover = SidebarHighlight()
@@ -698,7 +960,9 @@ struct ScratchSidebarSection: View {
 
   private var entries: [ScratchEntry] {
     let active = model.activeProjectID
-    return ScratchStore.shared.entries.filter { $0.projectID == nil || $0.projectID == active }
+    return ScratchStore.shared.entries.filter {
+      ($0.projectID == nil || $0.projectID == active) && ($0.windowed || $0.ownerThread == nil)
+    }
   }
 
   var body: some View {
@@ -710,7 +974,7 @@ struct ScratchSidebarSection: View {
           .foregroundStyle(Theme.textFaint)
         Spacer()
         Menu {
-          Button("New Terminal") { model.newTerminal() }
+          Button("New Project Terminal") { model.newProjectTerminal() }
           Button("New Note") { model.newNote() }
           Divider()
           Button("Open File in Editor…") { model.openInEditor() }
@@ -725,18 +989,17 @@ struct ScratchSidebarSection: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("New terminal (⌘T), note (⌥⌘N) or file (⌥⌘O)")
+        .help("New project terminal, note (⌥⌘N) or file (⌥⌘O). ⌘T opens a terminal beside the chat.")
       }
       .padding(.leading, 6)
       .frame(height: 24)
 
       if entries.isEmpty {
-        Button { model.newTerminal() } label: {
+        Button { model.newProjectTerminal() } label: {
           HStack(spacing: 6) {
             Image(systemName: "terminal").font(.system(size: 9.5))
-            Text("New terminal").font(Theme.ui(11.5))
+            Text("New project terminal").font(Theme.ui(11.5))
             Spacer()
-            KeyHint("⌘T")
           }
           .foregroundStyle(Theme.textFaint)
           .padding(.horizontal, 8).padding(.vertical, 4)
@@ -1220,7 +1483,7 @@ struct ScratchEditorView: View {
     .onChange(of: doc.title) { _, t in ScratchStore.shared.update(id) { $0.title = t } }
     .onChange(of: mode) { _, m in lastMode = m.rawValue }
     .background {
-      if context.takesShortcuts {
+      if context.takesShortcuts && (context.isWindow || !AppModel.shared.markdownPanelFocused) {
         Group {
           Button("Save") { doc.save() }.keyboardShortcut("s", modifiers: .command)
           Button("Save As") { saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
@@ -1300,7 +1563,7 @@ struct ScratchEditorView: View {
       // The editor keeps its identity across Source ⟷ Split, so the caret and undo survive.
       HSplitView {
         if effectiveMode != .preview {
-          PlainTextEditor(text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts)
+          PlainTextEditor(paneID: id, text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if effectiveMode != .edit {
@@ -1342,17 +1605,39 @@ struct ScratchEditorView: View {
 }
 
 /// Marks the scratch editor's text view (⌘F goes to its find bar).
-final class ScratchTextView: NSTextView {}
+final class ScratchTextView: NSTextView {
+  /// The note or file pane it edits, so pane navigation can hand it the keyboard.
+  var paneID: UUID?
+
+  /// Make the editor of pane `id` in `window` first responder (⌥⌘←/→, a click on its bar).
+  /// A one-off walk of the window's views, so no registry has to track editors coming and going.
+  @MainActor static func focus(_ id: UUID, in window: NSWindow?) {
+    guard let window, let root = window.contentView else { return }
+    var stack = [root]
+    while let view = stack.popLast() {
+      if let tv = view as? ScratchTextView, tv.paneID == id, !tv.isHiddenOrHasHiddenAncestor {
+        if window.firstResponder !== tv { window.makeFirstResponder(tv) }
+        return
+      }
+      stack += view.subviews
+    }
+  }
+}
 
 /// Plain-text editor: monospaced, undo, find bar, no smart quotes/dashes or autocorrect.
-private struct PlainTextEditor: NSViewRepresentable {
+/// Shared with the markdown panel's Code view, which turns on markdown styling.
+struct PlainTextEditor: NSViewRepresentable {
+  /// The scratch pane it edits, so pane navigation can focus it (nil outside a pane).
+  var paneID: UUID? = nil
   @Binding var text: String
   /// Changes when the document was replaced from disk.
   let reloads: Int
   /// Take keyboard focus when shown.
   let focus: Bool
+  /// Color headings, code, links and list markers (`MarkdownSourceStyler`).
+  var markdownStyling = false
 
-  func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+  func makeCoordinator() -> Coordinator { Coordinator(text: $text, styling: markdownStyling) }
 
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = NSScrollView()
@@ -1361,6 +1646,7 @@ private struct PlainTextEditor: NSViewRepresentable {
     scroll.scrollerStyle = .overlay
     scroll.autohidesScrollers = true
     let tv = ScratchTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+    tv.paneID = paneID
     tv.minSize = .zero
     tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     tv.isVerticallyResizable = true
@@ -1387,11 +1673,14 @@ private struct PlainTextEditor: NSViewRepresentable {
     tv.font = font
     tv.defaultParagraphStyle = para
     tv.typingAttributes = [.font: font, .paragraphStyle: para]
-    Self.applyTheme(scroll, tv)
+    context.coordinator.baseFont = font
+    Self.applyTheme(scroll, tv, context.coordinator)
+    context.coordinator.themeKey = Self.themeKey
     tv.textContainerInset = NSSize(width: 16, height: 14)
     setText(tv, text)
     tv.delegate = context.coordinator
     context.coordinator.reloads = reloads
+    context.coordinator.restyle(tv)
     if focus {
       DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
     }
@@ -1402,13 +1691,19 @@ private struct PlainTextEditor: NSViewRepresentable {
     context.coordinator.text = $text
     guard let tv = scroll.documentView as? NSTextView else { return }
     // Runs under Observation tracking, so reading Theme here re-runs this on a theme switch.
-    Self.applyTheme(scroll, tv)
+    Self.applyTheme(scroll, tv, context.coordinator)
+    // Styled text keeps colors from the theme it was styled in.
+    if context.coordinator.themeKey != Self.themeKey {
+      context.coordinator.themeKey = Self.themeKey
+      context.coordinator.restyle(tv)
+    }
     let reloaded = context.coordinator.reloads != reloads
     context.coordinator.reloads = reloads
     guard tv.string != text else { return }
     // Replaced from disk: keep the caret roughly in place; old undo steps no longer apply.
     let selection = tv.selectedRange()
     setText(tv, text)
+    context.coordinator.restyle(tv)
     let len = (text as NSString).length
     tv.setSelectedRange(NSRange(location: min(selection.location, len), length: 0))
     if reloaded, let storage = tv.textStorage { tv.undoManager?.removeAllActions(withTarget: storage) }
@@ -1421,16 +1716,22 @@ private struct PlainTextEditor: NSViewRepresentable {
     tv.undoManager?.removeAllActions(withTarget: tv)
   }
 
+  /// Changes whenever the colors styled text uses change.
+  private static var themeKey: String { "\(Theme.palette.id)|\(NSColor(Theme.accent))|\(NSColor(Theme.text))" }
+
   /// (Re)apply theme colors; AppKit copies them, so a theme switch needs another pass.
-  private static func applyTheme(_ scroll: NSScrollView, _ tv: NSTextView) {
+  /// Compares against the color last applied, not `tv.textColor` (the first character's,
+  /// which in styled markdown is a heading's accent).
+  private static func applyTheme(_ scroll: NSScrollView, _ tv: NSTextView, _ coordinator: Coordinator) {
     let text = NSColor(Theme.text), bg = NSColor(Theme.bg), accent = NSColor(Theme.accent)
     scroll.backgroundColor = bg
     tv.backgroundColor = bg
     tv.insertionPointColor = accent
     tv.selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.28)]
-    guard tv.textColor != text else { return }
+    guard coordinator.appliedText != text else { return }
+    coordinator.appliedText = text
     tv.typingAttributes[.foregroundColor] = text
-    tv.textColor = text  // recolors existing text too
+    tv.textColor = text  // recolors existing text too (styled text is restyled after)
   }
 
   /// Replace all text with the editor's attributes (`string =` would keep stale ones).
@@ -1441,11 +1742,28 @@ private struct PlainTextEditor: NSViewRepresentable {
   final class Coordinator: NSObject, NSTextViewDelegate {
     var text: Binding<String>
     var reloads = 0
-    init(text: Binding<String>) { self.text = text }
+    let styling: Bool
+    /// The editor's own font. Not `tv.font`, which is the first character's (bold after a
+    /// leading heading is styled).
+    var baseFont: NSFont?
+    var themeKey = ""
+    var appliedText: NSColor?
+    init(text: Binding<String>, styling: Bool) {
+      self.text = text
+      self.styling = styling
+    }
 
     func textDidChange(_ notification: Notification) {
       guard let tv = notification.object as? NSTextView else { return }
       text.wrappedValue = tv.string
+      restyle(tv)
+    }
+
+    @MainActor func restyle(_ tv: NSTextView) {
+      guard styling, let storage = tv.textStorage, let font = baseFont else { return }
+      // Leave text being composed (an input method's marked text) alone until it's committed.
+      guard !tv.hasMarkedText() else { return }
+      MarkdownSourceStyler.apply(to: storage, font: font)
     }
   }
 }

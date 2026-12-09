@@ -135,11 +135,12 @@ private struct BrowserBar: View {
               .lineLimit(1).truncationMode(.tail)
           }
           .help("The browser of “\(page.thread.title)”")
-          Spacer(minLength: 6)
         }
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .modifier(PaneDragAndZoom(id: page.id, title: title, context: context))
+        .layoutPriority(1)
+        PaneBarDragFill(id: page.id, title: title, context: context)
 
         if case .pane(_, let multiple, let zoomed) = context, multiple || zoomed {
           barButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
@@ -151,12 +152,18 @@ private struct BrowserBar: View {
       .padding(.leading, 10).padding(.trailing, 5)
       .frame(height: 29)
       .background(active ? Theme.panel : Theme.sidebar)
+      .background(PaneBarMarker())
       .overlay(alignment: .top) {
         if active { Rectangle().fill(Theme.accent).frame(height: 2) }
       }
       Hairline()
     }
     .onHover { hovered = $0 }
+    .contextMenu {
+      if case .pane(_, let multiple, let zoomed) = context {
+        PaneBarMenu(id: page.id, multiple: multiple, zoomed: zoomed)
+      }
+    }
   }
 
   private func barButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {

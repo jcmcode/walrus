@@ -190,6 +190,7 @@ private struct TerminalDrawer: View {
       )
       TerminalTabs(thread: thread, visible: open)
         .frame(height: min(height, maximumHeight))
+        .background(DrawerFocusMarker(thread: thread.id, open: open))
     }
     .frame(height: open ? nil : 0, alignment: .top)
     .opacity(open ? 1 : 0)

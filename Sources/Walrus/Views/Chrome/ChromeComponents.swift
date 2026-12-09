@@ -14,6 +14,8 @@ struct ChromeIconButton: View {
   var size: CGFloat = 26
   var iconSize: CGFloat = 12.5
   var busy = false
+  /// Drawn instead of the SF Symbol (a custom mark), in the button's foreground color.
+  var glyph: AnyView? = nil
   let action: () -> Void
   @State private var hover = false
   @Environment(\.isEnabled) private var enabled
@@ -25,6 +27,11 @@ struct ChromeIconButton: View {
       ZStack {
         if busy {
           ProgressView().controlSize(.mini).scaleEffect(0.8)
+        } else if let glyph {
+          glyph
+            .foregroundStyle(foreground)
+            .scaleEffect(springy && hover ? 1.06 : 1)
+            .animation(springy ? .spring(duration: 0.18, bounce: 0.18) : nil, value: hover)
         } else {
           Image(systemName: symbol)
             .font(.system(size: iconSize, weight: .regular))

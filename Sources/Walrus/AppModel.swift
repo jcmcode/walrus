@@ -151,6 +151,17 @@ final class AppModel {
     didSet {
       if activeProjectID != spaces.active { activeProjectID = spaces.active }
       let next = spaces.current.active
+      if let next, recentPanes.first != next {
+        recentPanes.removeAll { $0 == next }
+        recentPanes.insert(next, at: 0)
+        if recentPanes.count > 32 { recentPanes.removeLast() }
+      }
+      // Focus and divider moves change the layouts too; only stash changes matter here.
+      let key = Self.stashKey(spaces)
+      if key != lastStashKey {
+        lastStashKey = key
+        refreshStashedTerminals()
+      }
       guard highlightedPaneID != next else { return }
       if let previous = highlightedPaneID {
         withMutation(keyPath: \Self.[selected: previous]) { highlightedPaneID = nil }
@@ -159,6 +170,66 @@ final class AppModel {
     }
   }
   @ObservationIgnored private var highlightedPaneID: UUID?
+  /// Panes the user was in, most recent first (any project), so opening a chat from a standalone
+  /// terminal can replace the chat they were in rather than the terminal.
+  @ObservationIgnored private var recentPanes: [UUID] = []
+  /// Browser pages the user moved away from their chat (dragged beside another pane, or "Detach
+  /// from Chat"). Hiding and re-showing one must not quietly make it the chat's companion again.
+  @ObservationIgnored private var detachedBrowsers = Set<UUID>()
+  /// Terminals whose close (`requestCloseScratch`) is waiting on tmux or its alert.
+  @ObservationIgnored var pendingScratchCloses = Set<UUID>()
+  /// Chats with terminals of their own waiting off screen (stashed with them), for the sidebar's
+  /// hint. Recomputed when layouts change; each row observes only its own entry.
+  @ObservationIgnored private var stashedTerminalOwners = Set<UUID>()
+
+  /// `id` has a terminal of its own that isn't on screen (the sidebar row's terminal glyph).
+  subscript(hasStashedTerminal id: UUID) -> Bool {
+    access(keyPath: \Self.[hasStashedTerminal: id])
+    return stashedTerminalOwners.contains(id)
+  }
+
+  /// What `refreshStashedTerminals` reads from the layouts: per project, the panes on screen
+  /// and the stashed arrangements, which together decide which terminals any layout can reach
+  /// and which owners are off screen. Cheap to build and compare (a walk over each layout's
+  /// pane IDs, no scratch-store lookups), unlike the layouts themselves, which change on every
+  /// focus change and divider drag. Kept from the last change (`lastStashKey`), so each change
+  /// builds one key, not two.
+  private struct StashKey: Equatable {
+    struct Layout: Equatable {
+      var shown: [UUID]
+      var stash: [UUID: WorkspaceNode]
+    }
+    var layouts: [UUID: Layout]
+  }
+  @ObservationIgnored private var lastStashKey: StashKey?
+
+  private static func stashKey(_ spaces: ProjectSpaces) -> StashKey {
+    StashKey(layouts: spaces.layouts.mapValues { StashKey.Layout(shown: $0.threadIDs, stash: $0.stash) })
+  }
+
+  /// Rebuild `stashedTerminalOwners`, notifying only the rows whose answer changed.
+  func refreshStashedTerminals() {
+    var next = Set<UUID>()
+    let store = ScratchStore.shared
+    for layout in spaces.layouts.values {
+      for owner in layout.stash.keys
+      where layout.stash[owner]?.threadIDs.contains(where: { $0 != owner && store.entry($0)?.item.isTerminal == true }) == true
+        && !layout.threadIDs.contains(owner) {
+        next.insert(owner)
+      }
+    }
+    // Terminals of an archived chat (kept for its return) live only in the scratch store.
+    let reachable = spaces.allPaneIDs
+    for entry in store.entries where !entry.windowed && entry.item.isTerminal {
+      if let owner = entry.ownerThread, !reachable.contains(entry.id), threadInfo(for: owner)?.archived == true {
+        next.insert(owner)
+      }
+    }
+    guard next != stashedTerminalOwners else { return }
+    let changed = next.symmetricDifference(stashedTerminalOwners)
+    stashedTerminalOwners = next
+    for id in changed { withMutation(keyPath: \Self.[hasStashedTerminal: id]) {} }
+  }
 
   /// Each sidebar button observes only its own selection ring.
   subscript(selected id: UUID) -> Bool {
@@ -188,11 +259,22 @@ final class AppModel {
         projects.contains(where: { $0.id == projectID }),
         id != workspace.active || projectID != spaces.active
       else { return }
-      spaces.open(id, in: projectID)
+      spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
       focusComposer(id)
       persist()
     }
   }
+  /// The visible pane whose group a newly opened pane replaces in `project`: the active pane
+  /// when it is a chat or a chat's companion, else (a standalone terminal, note or browser) the
+  /// chat the user was most recently in, so a project terminal stays beside the chats it serves.
+  private func navigationTarget(in project: UUID) -> UUID? {
+    let layout = spaces.layout(for: project)
+    let shown = layout.threadIDs
+    guard let active = layout.active, shown.contains(active) else { return layout.active }
+    if threadInfo(for: active) != nil || layout.owner(of: active) != nil { return active }
+    return recentPanes.first { shown.contains($0) && threadInfo(for: $0) != nil } ?? active
+  }
+
   /// Live running / needs-input / unread counts per project (refreshed with activity).
   var projectActivity: [UUID: ProjectActivity] = [:]
   /// Asks the composer of a pane to take keyboard focus (navigation, not pane clicks,
@@ -202,7 +284,10 @@ final class AppModel {
     let thread: UUID
     let token = UUID()
   }
-  func focusComposer(_ id: UUID) { composerFocus = ComposerFocusRequest(thread: id) }
+  func focusComposer(_ id: UUID) {
+    releaseMarkdownFocus()
+    composerFocus = ComposerFocusRequest(thread: id)
+  }
   var lastAgent: String?
   /// Enabled agent IDs detected as genuinely installed on this Mac (populated off-main at launch).
   private(set) var readyAgentIDs: Set<String>? = nil
@@ -320,6 +405,8 @@ final class AppModel {
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
+  /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
+  var markdownDocks: [UUID: MarkdownDock] = [:]
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
@@ -351,6 +438,11 @@ final class AppModel {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
+    // Markdown an agent wrote (a plan, a report) opens in the markdown panel, wherever it is.
+    if FileReference.isMarkdown(target.absolutePath) {
+      openMarkdown(target.absolutePath, project: thread.projectID)
+      return
+    }
     guard let rel = target.relativePath else {
       openInExternalEditor(URL(fileURLWithPath: target.absolutePath), line: target.line)
       return
@@ -528,6 +620,7 @@ final class AppModel {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
     }
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
+    refreshStashedTerminals()  // `spaces`' didSet doesn't run in init
     subagentCoordinator.host = self
     subagentCoordinator.browser = browsers
     browsers.allowExternal = config.browserAllowExternal
@@ -535,7 +628,10 @@ final class AppModel {
       guard let self, self.config.browserAutoOpen else { return }
       dockBrowser(page)
     }
-    browsers.onClose = { [weak self] page in self?.removeFromWorkspace(page.id) }
+    browsers.onClose = { [weak self] page in
+      self?.detachedBrowsers.remove(page.id)
+      self?.removeFromWorkspace(page.id)
+    }
     browsers.admit = { [weak self] thread in
       guard let self else { return .refuse("Walrus is closing.") }
       return await self.browserAdmission(thread)
@@ -664,6 +760,13 @@ final class AppModel {
     NSApp.windows.first { ($0.identifier?.rawValue ?? "").contains("main") && !($0 is NSPanel) }
   }
 
+  /// Keyboard shortcuts that act on the workspace (⌘T beside a chat, ⌥⌘←/→) apply: the main
+  /// window is the key window, or no window is (a menu used with the app in the background).
+  var isMainWindowKey: Bool {
+    guard let key = NSApp.keyWindow else { return true }
+    return key === mainWindow
+  }
+
   /// Main window is on screen (not closed, hidden or miniaturized).
   var isMainWindowVisible: Bool {
     guard let w = mainWindow else { return false }
@@ -708,20 +811,30 @@ final class AppModel {
   /// workspace falls back to the project's most recent thread.
   func removeFromWorkspace(_ id: UUID) {
     let wasActive = workspace.active == id
-    spaces.remove(thread: id)
+    // Forget, not just remove: a companion may be stashed with an off-screen chat.
+    spaces.forget(id)
     if workspace.root == nil, let project = activeProject {
       spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
     }
-    if wasActive, let next = workspace.active { focusComposer(next) }
+    if wasActive, let next = workspace.active { focusPaneContent(next) }  // any pane kind
     persist()
   }
 
   /// Split / swap within the active project. Threads of another project are refused.
   @discardableResult
   func placeThread(_ id: UUID, beside target: UUID, edge: PaneEdge?) -> Bool {
+    let owner = spaces.owner(of: id)
+    // A companion dropped beside a subagent of its own chat (a subagent's browser beside that
+    // subagent, say) is still the chat's: only the app knows thread lineage.
     guard canPlace(id), let projectID = paneProject(id),
-      spaces.place(id, of: projectID, beside: target, edge: edge)
+      spaces.place(id, of: projectID, beside: target, edge: edge, ownerRelated: { target, owner in
+        threadInfo(for: target).flatMap(companionOwner(for:))?.id == owner
+      })
     else { return false }
+    // Moved beside another chat: it's a project terminal now (listed in the sidebar again), or
+    // a browser that stays standalone.
+    if owner != nil, spaces.owner(of: id) == nil { markDetached(id) }
+    releaseStrandedCompanion(id)
     githubProject = nil
     closeGitGraph()
     focusComposer(id)
@@ -737,20 +850,174 @@ final class AppModel {
       || browsers.page(pane: id)?.thread.projectID == spaces.active
   }
 
+  // MARK: - Companion panes
+
+  /// The chat a new "terminal beside this chat" (⌘T) belongs to: the selected thread, or the
+  /// owner of the selected companion (a terminal or browser shown beside its chat). Hidden
+  /// helpers and archived threads get none.
+  /// A subagent's pane gives its top-level thread: a subagent pane comes and goes on its own,
+  /// so a terminal owned by it would vanish with it and never come back beside the chat.
+  var companionOwner: ThreadInfo? {
+    let thread = selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
+    return thread.flatMap(companionOwner(for:))
+  }
+
+  /// The chat a terminal opened beside `thread` belongs to (see `companionOwner`): its top-level
+  /// thread, or nil for a hidden helper or archived chat. Every "terminal beside chat" entry
+  /// point goes through this so none can attach a terminal to a subagent or helper.
+  func companionOwner(for thread: ThreadInfo) -> ThreadInfo? {
+    var thread: ThreadInfo? = threadInfo(for: thread.id) ?? thread
+    var seen = Set<UUID>()
+    while let t = thread, t.isSubagent, seen.insert(t.id).inserted {
+      thread = t.parentThreadID.flatMap { threadInfo(for: $0) }
+    }
+    guard let thread, !thread.isSubagent, !thread.isHidden, !thread.archived else { return nil }
+    return thread
+  }
+
+  /// `thread`'s terminal that is on screen but not the active pane (⌘T focuses it first).
+  func unfocusedTerminal(of thread: ThreadInfo) -> UUID? {
+    guard spaces.active == thread.projectID else { return nil }
+    let terminals = visibleTerminals(of: thread)
+    guard let active = workspace.active, !terminals.contains(active) else { return nil }
+    return terminals.last
+  }
+
+  /// `thread` has a terminal of its own on screen beside it (the top bar's terminal button).
+  func hasVisibleTerminal(_ thread: ThreadInfo) -> Bool { !visibleTerminals(of: thread).isEmpty }
+
+  /// `thread`'s own terminals on screen in its project's layout, in screen order.
+  private func visibleTerminals(of thread: ThreadInfo) -> [UUID] {
+    let layout = spaces.layout(for: thread.projectID)
+    return layout.threadIDs.filter {
+      layout.owner(of: $0) == thread.id && ScratchStore.shared.entry($0)?.item.isTerminal == true
+    }
+  }
+
+  /// The boards that temporarily replace the workspace give way to it.
+  private func leaveBoards() {
+    githubProject = nil
+    kanbanProject = nil
+    openRambleID = nil
+    closeGitGraph()
+  }
+
+  /// Show `pane` (a terminal just made for `owner`) beside that chat as its companion and give
+  /// it focus. A chat that is off screen is opened first so the two appear together.
+  func attachCompanion(_ pane: UUID, to owner: ThreadInfo) {
+    releaseMarkdownFocus()  // the new pane takes the keys, so the panel's shortcuts let go
+    leaveBoards()
+    showMainWindow()
+    if spaces.active != owner.projectID || !workspace.threadIDs.contains(owner.id) {
+      spaces.open(owner.id, in: owner.projectID, replacing: navigationTarget(in: owner.projectID))
+    }
+    spaces.attach(pane, to: owner.id, in: owner.projectID, edge: .trailing, focus: true)
+    persist()
+  }
+
+  /// Put a companion the layout lost track of (saved state from an older build, a hand-edited
+  /// file, an archived chat's terminal) back with its chat. It is only queued with the chat,
+  /// never docked on screen: a background repair mustn't rearrange the split the user is in,
+  /// so it shows the next time the chat is opened. Not persisted here: the caller repairs a
+  /// batch and saves once.
+  @discardableResult
+  func reattachCompanion(_ pane: UUID, to owner: ThreadInfo) -> Bool {
+    spaces.stashCompanion(pane, for: owner.id, in: owner.projectID)
+  }
+
+  /// Terminal bar's "Detach from Chat": the terminal stays where it is as a project terminal.
+  func detachCompanion(_ pane: UUID) {
+    spaces.detach(pane)  // false when the layout already forgot the owner (an archived chat's)
+    markDetached(pane)
+    persist()
+  }
+
+  /// Record that `pane` no longer belongs to a chat: a terminal's entry forgets its owner, and a
+  /// browser is remembered so showing it again doesn't re-attach it (`dockBrowser`).
+  private func markDetached(_ pane: UUID) {
+    if browsers.page(pane: pane) != nil { detachedBrowsers.insert(pane) }
+    ScratchStore.shared.update(pane) { $0.ownerThread = nil }
+  }
+
+  /// Show a standalone pane (a project terminal) split beside the active one, rather than in its
+  /// place, and give it focus.
+  /// A removed project gets no layout (it would never be shown or cleaned up).
+  func dockBesideActive(_ pane: UUID, in project: UUID) {
+    guard projects.contains(where: { $0.id == project }) else { return }
+    releaseMarkdownFocus()
+    leaveBoards()
+    showMainWindow()
+    if spaces.active != project { switchProject(project) }
+    spaces.dock(pane, in: project, beside: workspace.active, edge: .trailing)
+    workspace.open(pane)  // focus it; a zoomed pane gives way
+    releaseStrandedCompanion(pane)
+    persist()
+  }
+
+  /// A terminal still recording a chat (`ownerThread`) that the layouts don't (an archived
+  /// chat's, after a relaunch) has just been put on screen standalone: it is a project terminal
+  /// now, so it is listed in the sidebar again and `unarchiveThread` leaves it where it is. While
+  /// it stays off screen the record is kept so restoring the chat brings it back.
+  private func releaseStrandedCompanion(_ pane: UUID) {
+    guard spaces.owner(of: pane) == nil, ScratchStore.shared.entry(pane)?.ownerThread != nil else { return }
+    ScratchStore.shared.update(pane) { $0.ownerThread = nil }
+    refreshStashedTerminals()
+  }
+
+  /// Bring a docked pane forward. A companion whose chat is off screen comes back together with
+  /// that chat (and its other companions) instead of replacing it.
+  /// A standalone terminal or note that isn't on screen splits beside the active pane rather
+  /// than replacing the chat there.
+  func showPane(_ id: UUID) {
+    let onScreen = spaces.active == paneProject(id) && workspace.threadIDs.contains(id)
+    if !onScreen, let owner = spaces.owner(of: id).flatMap({ threadInfo(for: $0) }), !owner.archived {
+      selection = owner.id
+    } else if !onScreen, threadInfo(for: id) == nil, spaces.owner(of: id) == nil,
+      let project = ScratchStore.shared.dockedProject(id)
+    {
+      dockBesideActive(id, in: project)
+      return
+    }
+    selection = id
+  }
+
   // MARK: - Browser panes
 
-  /// An agent opened its browser: show it beside the agent's pane (or the nearest ancestor's,
-  /// for a subagent) in that thread's own project, without taking focus or switching projects.
-  private func dockBrowser(_ page: BrowserPage) {
+  /// Where an agent's browser goes. `owner` is the top-level thread of its lineage, which the
+  /// page belongs to (like a terminal's `companionOwner`): a subagent's pane comes and goes on
+  /// its own, so a browser owned by it would vanish with it and never come back beside the chat.
+  /// `anchor` is the nearest thread of the lineage on screen in its project (its own pane, or a
+  /// subagent's parent), which the pane docks beside; nil when none is shown.
+  private func browserPlacement(_ page: BrowserPage) -> (owner: ThreadInfo, anchor: UUID?) {
+    let shown = Set(spaces.layout(for: page.thread.projectID).threadIDs)
+    var current: ThreadInfo? = threadInfo(for: page.thread.id) ?? page.thread
+    var top = page.thread
+    var anchor: UUID?
+    var seen = Set<UUID>()
+    while let t = current, seen.insert(t.id).inserted {
+      if anchor == nil, shown.contains(t.id) { anchor = t.id }
+      top = t
+      current = t.parentThreadID.flatMap { threadInfo(for: $0) }
+    }
+    return (top, anchor)
+  }
+
+  /// Dock an agent's browser as a companion of the chat it belongs to, without taking focus or
+  /// switching projects: beside the nearest thread of its lineage on screen, else stashed with
+  /// its chat so it shows up when the user opens the chat. An agent opening a page on its own
+  /// (`explicit` false) never splits a background project's layout behind the user's back; the
+  /// globe there still shows the page.
+  private func dockBrowser(_ page: BrowserPage, explicit: Bool = false) {
     let project = page.thread.projectID
     guard projects.contains(where: { $0.id == project }) else { return }
-    let shown = Set(spaces.layout(for: project).threadIDs)
-    var anchor: ThreadInfo? = page.thread
-    var seen = Set<UUID>()
-    while let a = anchor, !shown.contains(a.id), seen.insert(a.id).inserted {
-      anchor = a.parentThreadID.flatMap { threadInfo(for: $0) }
-    }
-    spaces.dock(page.id, in: project, beside: anchor?.id, edge: .trailing)
+    let placement = browserPlacement(page)
+    if placement.anchor != nil && !explicit && project != spaces.active { return }
+    // One the user detached stays standalone: beside its chat if that's on screen, else the
+    // active pane.
+    let detached = detachedBrowsers.contains(page.id)
+    spaces.dock(
+      page.id, in: project, beside: placement.anchor ?? (detached ? nil : placement.owner.id), edge: .trailing,
+      owner: detached ? nil : placement.owner.id)
     persist()
   }
 
@@ -776,7 +1043,16 @@ final class AppModel {
   /// Showing a page explicitly also selects it, even if its project or split was out of view.
   func showBrowser(_ page: BrowserPage) {
     if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-    dockBrowser(page)
+    // Its chat first: opening an off-screen chat brings back a browser stashed with it.
+    // A detached page isn't the chat's any more, so the chat isn't opened for it. When a thread
+    // of its lineage is already in its project's layout (a subagent shown while the top-level
+    // chat isn't), that one is selected: opening the top-level chat there would replace the
+    // group the subagent is in, an unrelated pane as far as the user is concerned.
+    let placement = browserPlacement(page)
+    if !detachedBrowsers.contains(page.id), placement.anchor == nil || spaces.active != placement.owner.projectID {
+      select(placement.anchor ?? placement.owner.id)
+    }
+    dockBrowser(page, explicit: true)
     select(page.id)  // also brings the main window forward from Settings
   }
 
@@ -896,12 +1172,113 @@ final class AppModel {
   /// Fill the workspace with one pane, or restore the split layout.
   func toggleZoom(_ id: UUID) { workspace.toggleZoom(id) }
 
+  /// Close a pane, keeping its thread. A chat leaves with its companion panes, terminals or a
+  /// browser (they come back when it is reopened). Refused when that would leave nothing on
+  /// screen (`canClose`).
   func closePane(_ id: UUID) {
-    guard workspace.threadIDs.count > 1 else { return }
+    guard workspace.canClose(id) else { return }
     let wasActive = workspace.active == id
     workspace.remove(id)
-    if wasActive, let next = workspace.active { focusComposer(next) }
+    // Defensive, like `removeFromWorkspace`: never leave the workspace blank.
+    if workspace.root == nil, let project = activeProject {
+      spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
+    }
+    if wasActive, let next = workspace.active { focusPaneContent(next) }  // any pane kind
     persist()
+  }
+
+  /// Make a visible pane active and give it the keyboard (`focusPaneContent`). A zoomed pane
+  /// gives way.
+  func focusPane(_ id: UUID) {
+    guard workspace.threadIDs.contains(id) else { return }
+    leaveBoards()
+    workspace.open(id)
+    focusPaneContent(id)
+    persist()
+  }
+
+  /// Move the keyboard into pane `id`, whatever it shows: a chat's composer (or its agent's TUI
+  /// in Terminal UI mode), a terminal's shell, a note's editor, a browser's page. Keyboard
+  /// navigation and clicks on a pane's bar use it, so the highlighted pane and the one receiving
+  /// keys never diverge.
+  func focusPaneContent(_ id: UUID) {
+    // The keyboard leaves the markdown panel, so its ⌘S / ⇧⌘P / Esc must stop winning.
+    releaseMarkdownFocus()
+    if let thread = threadInfo(for: id) {
+      if let session = existingSession(id), OpenInTerminal.isTerminalUI(session) {
+        TerminalCache.shared.states[OpenInTerminal.sessionName(thread)]?.requestFocus()
+      } else {
+        focusComposer(id)
+      }
+    } else if let entry = ScratchStore.shared.entry(id) {
+      if entry.item.isTerminal {
+        TerminalCache.shared.states[ScratchWindows.sessionName(id)]?.requestFocus()
+      } else {
+        ScratchTextView.focus(id, in: mainWindow)
+      }
+    } else if let page = browsers.page(pane: id), let window = mainWindow, page.webView.window === window {
+      window.makeFirstResponder(page.webView)
+    }
+  }
+
+  /// ⌥⌘→ / ⌥⌘←: the next or previous visible pane, in screen order, wrapping around.
+  func cyclePane(by offset: Int) {
+    guard isMainWindowKey else { return }
+    let ids = workspace.threadIDs
+    guard ids.count > 1 else { return }
+    let index = workspace.active.flatMap { ids.firstIndex(of: $0) } ?? 0
+    focusPane(ids[((index + offset) % ids.count + ids.count) % ids.count])
+  }
+
+  /// ⌘W (File › Close). In the main window with several panes on screen it works on panes, like
+  /// VS Code, and never closes the window: with the focus in an open ⌘J drawer it hides the
+  /// drawer (its shells keep running, as with ⌘J), otherwise it closes the active pane (a
+  /// terminal through the same confirmation as its ✕, a browser is hidden, a chat closes with
+  /// its companions, and a chat whose companions are all that's left beeps, as it has no ✕).
+  /// A single pane or a board over the workspace closes the window as usual; the palette just
+  /// closes itself, and a focused markdown panel closes its selected tab. A popped-out terminal asks before ending a running process, like its pane's
+  /// ✕. A popover or other window without a close button (a settings popover's field has the
+  /// keyboard) is left alone: `performClose` would only beep, and nothing behind it may close.
+  func performCloseCommand() {
+    if let entry = ScratchWindows.keyTerminal {
+      requestCloseScratch(entry.id)
+      return
+    }
+    guard let key = NSApp.keyWindow else { return }
+    guard let main = mainWindow, key === main else {
+      if key.styleMask.contains(.closable) { key.performClose(nil) }
+      return
+    }
+    guard main.attachedSheet == nil else { return }
+    if showPalette {
+      showPalette = false
+      return
+    }
+    // The markdown panel floats over the panes: ⌘W there is its tab's close (asking about
+    // unsaved edits; the last tab hides the panel), never the pane or window underneath.
+    if markdownPanelFocused, let dock = markdownDock, MarkdownPanelHitArea.holdsKeyboard(in: main) {
+      if let doc = dock.selected { closeMarkdown(doc, in: dock) } else { hideMarkdownPanel() }
+      return
+    }
+    if let thread = DrawerFocusMarker.focusedDrawer(in: main), terminalThreads.contains(thread) {
+      terminalThreads.remove(thread)
+      return
+    }
+    let onBoard = githubProject != nil || kanbanProject != nil || gitGraphProject != nil || openRambleID != nil
+    guard !onBoard, workspace.threadIDs.count > 1 else {
+      main.performClose(nil)
+      return
+    }
+    guard let id = workspace.active, workspace.threadIDs.contains(id) else { return NSSound.beep() }
+    if ScratchStore.shared.entry(id) != nil {
+      requestCloseScratch(id)
+    } else if browsers.page(pane: id) != nil {
+      removeFromWorkspace(id)
+    } else if workspace.canClose(id) {
+      closePane(id)
+    } else {
+      NSSound.beep()
+    }
   }
 
   private func forgetThread(_ thread: ThreadInfo) {
@@ -942,6 +1319,16 @@ final class AppModel {
       threads[i].archived = false
       threads[i].updated = Date()
       persist()
+    }
+    // Its terminals were kept while it was archived (only deleting a chat ends them). After a
+    // relaunch the layout no longer knows them: queue them with it so they come back now.
+    // One left on screen meanwhile is re-owned where it is (no focus change).
+    for entry in ScratchStore.shared.entries where entry.ownerThread == thread.id && !entry.windowed {
+      if !spaces.allPaneIDs.contains(entry.id) {
+        spaces.stashCompanion(entry.id, for: thread.id, in: thread.projectID)
+      } else if spaces.owner(of: entry.id) == nil {
+        spaces.attach(entry.id, to: thread.id, in: thread.projectID, focus: false)
+      }
     }
     selection = thread.id
   }
@@ -1314,6 +1701,7 @@ final class AppModel {
   }
 
   func removeProject(_ project: Project) {
+    discardMarkdownDock(for: project.id)
     cancelStatus(project.id)
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
@@ -1459,6 +1847,15 @@ final class AppModel {
       }
     }
     for thread in exclusive { forgetThread(thread) }
+    // Terminals opened beside a deleted chat go with it, whether shown or stashed with it.
+    // (Archiving keeps them stashed so restoring the chat brings them back.)
+    for thread in exclusive { spaces.forget(thread.id) }
+    for entry in ScratchStore.shared.entries where entry.ownerThread.map(deleted.contains) == true {
+      // Stopped with the chat's other terminals below, before its worktree is removed: a shell
+      // still sitting in the checkout would keep files open there.
+      if entry.item.isTerminal, !Snapshots.isIsolatedRun { terminalNames.insert(ScratchWindows.sessionName(entry.id)) }
+      discardScratch(entry)
+    }
 
     guard !terminalNames.isEmpty else { return }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in

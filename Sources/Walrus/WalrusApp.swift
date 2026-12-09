@@ -154,6 +154,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     func decision() -> NSApplication.TerminateReply {
       if request == nil { return confirmQuit(model) }
+      // Markdown documents live only in memory until saved; a relaunch would drop them.
+      guard model.confirmUnsavedMarkdownBeforeQuit() else {
+        AppUpdater.shared.onSparkleRelaunchAborted = nil
+        model.statusUpdatePending = false
+        ScratchWindows.terminating = false
+        return .terminateCancel
+      }
       return prepareUpdate(model) ? .terminateNow : .terminateCancel
     }
     guard needsPreparation() else { return decision() }
@@ -181,6 +188,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
   @MainActor
   private func confirmQuit(_ model: AppModel) -> NSApplication.TerminateReply {
+    guard model.confirmUnsavedMarkdownBeforeQuit() else {
+      ScratchWindows.terminating = false
+      return .terminateCancel
+    }
     let busy = model.quitBusyCount
     guard busy > 0 else { return .terminateNow }
     let alert = NSAlert()
@@ -323,13 +334,35 @@ struct WalrusCommands: Commands {
       Button("Add Project…") { ProjectPicker.present(model) }
         .keyboardShortcut("o")
       Divider()
-      Button("New Terminal") { model.newTerminal() }
+      // ⌘T: a terminal that belongs to the focused chat, split beside it (a project terminal
+      // without one; a tab in a popped-out terminal window).
+      Button(
+        model.companionOwner != nil
+          ? "New Terminal Beside Chat" : model.activeProjectID != nil ? "New Project Terminal" : "New Terminal"
+      ) { model.newTerminal() }
         .keyboardShortcut("t")
       Button("New Note") { model.newNote() }
         .keyboardShortcut("n", modifiers: [.command, .option])
       Button("Open File in Editor…") { model.openInEditor() }
         .keyboardShortcut("o", modifiers: [.command, .option])
       Button("Open Note…") { model.openNote() }
+      Divider()
+      Button("New Markdown File") {
+        model.showMainWindow()
+        model.newMarkdown()
+      }
+      .disabled(model.projects.isEmpty)
+      Button("Open Markdown File…") {
+        model.showMainWindow()
+        model.openMarkdownWithPanel()
+      }
+      .disabled(model.projects.isEmpty)
+    }
+    // ⌘W closes the active pane of a split workspace (or hides a focused ⌘J drawer), else the
+    // key window as usual (a single pane, Settings, a popped-out terminal window or tab).
+    CommandGroup(replacing: .saveItem) {
+      Button("Close") { model.performCloseCommand() }
+      .keyboardShortcut("w")
     }
     CommandGroup(after: .textEditing) {
       Button("Find") { TranscriptCommands.shared.find(model) }
@@ -384,7 +417,7 @@ struct WalrusCommands: Commands {
         }
       }
       .disabled(model.selectedThread.map { model.canHandOff($0) } != true)
-      Button("Toggle Terminal") { model.showTerminal.toggle() }
+      Button("Toggle Terminal Drawer") { model.showTerminal.toggle() }
         .keyboardShortcut("j")
       Button(
         model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
@@ -392,10 +425,22 @@ struct WalrusCommands: Commands {
       ) { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
         .disabled(model.selectedThread == nil)
+      Button("Focus Next Pane") { model.cyclePane(by: 1) }
+        .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+        .disabled(model.workspace.threadIDs.count < 2)
+      Button("Focus Previous Pane") { model.cyclePane(by: -1) }
+        .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+        .disabled(model.workspace.threadIDs.count < 2)
       Button("Toggle Diff") { model.toggleInspector(.diff) }
         .keyboardShortcut("d", modifiers: [.command, .shift])
       Button("Toggle Files") { model.toggleInspector(.files) }
         .keyboardShortcut("e", modifiers: [.command, .shift])
+      Button("Toggle Markdown Panel") {
+        model.showMainWindow()
+        model.toggleMarkdownPanel()
+      }
+        .keyboardShortcut("m", modifiers: [.command, .shift])
+        .disabled(model.projects.isEmpty)
       Button("Toggle Browser") { model.toggleBrowser() }
         .keyboardShortcut("o", modifiers: [.command, .shift])
         .disabled(model.browserThread == nil)

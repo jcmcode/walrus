@@ -151,7 +151,7 @@ private struct WorkspaceDetail: View {
   var body: some View {
     if let root = model.workspace.root {
       HSplitView {
-        WorkspaceView(root: root)
+        MarkdownDockHost(root: root) { WorkspaceView(root: root) }
         if model.showDiff, let thread = model.selectedThread {
           InspectorPanel(cwd: thread.cwd, threadID: thread.id)
             .id(thread.cwd)
@@ -159,7 +159,7 @@ private struct WorkspaceDetail: View {
         }
       }
     } else {
-      EmptyStateView()
+      MarkdownDockHost(root: nil) { EmptyStateView() }
     }
   }
 }
@@ -291,7 +291,7 @@ struct EmptyStateView: View {
           shortcutPill("⇧⌘B", "Ramble")
           if model.projects.count > 1 { shortcutPill("⇧⌘]", "Next project") }
           shortcutPill("⌘K", "Palette")
-          shortcutPill("⌘J", "Terminal")
+          shortcutPill("⌘T", "Terminal")
           shortcutPill("⇧⌘D", "Changes")
         }
         .padding(.top, 4)

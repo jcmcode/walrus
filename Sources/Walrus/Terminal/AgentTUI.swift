@@ -71,7 +71,19 @@ enum OpenInTerminal {
         launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread)
       }
     }
-    return TerminalLaunch(label: base, command: launch)
+    // Like chat agents (ACPAgent), the TUI gets the `open` shim and is marked as an agent, so
+    // nothing it opens or launches takes the user's focus. Codex rebuilds PATH in a login
+    // shell for each command, so its copy is pinned through its own config as well.
+    var environment = [LaunchActivation.agentMarker: "1"]
+    if let path = await Task.detached(operation: { AgentShims.prepending(to: Shell.environment["PATH"]) }).value {
+      environment["PATH"] = path
+      if tuiExecutable(spec) == "codex" {
+        let space = launch.firstIndex(of: " ") ?? launch.endIndex
+        let flags = AgentShims.codexFlags(path: path).map(Shell.quote).joined(separator: " ")
+        launch = String(launch[..<space]) + " " + flags + String(launch[space...])
+      }
+    }
+    return TerminalLaunch(label: base, command: launch, environment: environment)
   }
 
   /// Agents whose TUI takes a first prompt as a positional argument.
@@ -235,7 +247,11 @@ struct ThreadModeSwitch: View {
       segment("Chat", symbol: "bubble.left", active: !tui) {
         OpenInTerminal.setTerminalUI(false, session: session, model: model)
       }
-      segment("Terminal UI", symbol: "terminal", active: tui) {
+      // Not the "terminal" glyph: that is the top bar's terminal beside the chat (⌘T), a
+      // different thing. This is the agent's own app running in place of the chat.
+      segment(
+        "Terminal UI", symbol: "text.and.command.macwindow", help: "Agent's own terminal UI (⇧⌘T)", active: tui
+      ) {
         OpenInTerminal.setTerminalUI(true, session: session, model: model)
       }
     }
@@ -251,7 +267,7 @@ struct ThreadModeSwitch: View {
   }
 
   private func segment(
-    _ title: String, symbol: String, active: Bool, action: @escaping () -> Void
+    _ title: String, symbol: String, help: String? = nil, active: Bool, action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
       Image(systemName: symbol)
@@ -262,7 +278,7 @@ struct ThreadModeSwitch: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .help(title)
+    .help(help ?? title)
     .accessibilityLabel(title)
     .accessibilityAddTraits(active ? .isSelected : [])
   }
