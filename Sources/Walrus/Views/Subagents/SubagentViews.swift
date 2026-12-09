@@ -865,7 +865,7 @@ struct SubagentDetailView: View {
     let tint = failed ? Theme.red : Theme.green
     return HStack(spacing: 0) {
       Rectangle().fill(tint.opacity(0.6)).frame(width: 2.5)
-      MarkdownView(text: text)
+      MarkdownView(text: text, selectableProse: true)
         .textSelection(.enabled)
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)

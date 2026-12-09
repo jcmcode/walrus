@@ -353,6 +353,18 @@ struct PlanCard: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
     .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+    // A menu rather than `.textSelection` on every entry: many small selectable Texts are
+    // the costliest thing to mount in a transcript (see DiffView.block).
+    .contextMenu {
+      Button("Copy Plan") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(planText, forType: .string)
+      }
+    }
+  }
+
+  private var planText: String {
+    entries.map { "- [\($0.status == "completed" ? "x" : " ")] \($0.content)" }.joined(separator: "\n")
   }
 
   private func icon(_ status: String) -> some View {

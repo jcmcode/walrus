@@ -18,7 +18,7 @@ struct MarkdownDocumentView: View {
         ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
           switch seg {
           case .markdown(let md):
-            MarkdownView(text: md)
+            MarkdownView(text: md, selectableProse: true)
           case .image(let alt, let src):
             DocumentImage(alt: alt, src: src, directory: directory)
           }

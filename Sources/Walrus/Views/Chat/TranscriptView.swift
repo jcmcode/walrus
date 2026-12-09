@@ -507,6 +507,13 @@ struct ChatItemView: View {
   }
 }
 
+enum MessageActions {
+  /// A message's Copy row stays faintly visible (and clickable) when the pointer is
+  /// elsewhere. At zero opacity SwiftUI also stops hit-testing it, so it could vanish
+  /// right as the pointer reached it.
+  static let restingOpacity = 0.35
+}
+
 private struct UserBubble: View {
   let text: String
   let date: Date
@@ -550,10 +557,13 @@ private struct UserBubble: View {
             .help("Copy prompt")
           }
         }
-        .opacity(hover || copied ? 1 : 0)
+        .opacity(hover || copied ? 1 : MessageActions.restingOpacity)
         .padding(.trailing, 4)
       }
     }
+    // The whole row, gaps included, counts as hovering; otherwise moving from the text
+    // down to the Copy button crossed empty space, the row hid, and the button with it.
+    .contentShape(Rectangle())
     .onHover { hover = $0 }
   }
 }
@@ -567,7 +577,7 @@ private struct AssistantMessage: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 5) {
-      MarkdownView(text: text, messageID: id).equatable().textSelection(.enabled)
+      MarkdownView(text: text, messageID: id, selectableProse: true).equatable().textSelection(.enabled)
       HStack(spacing: 8) {
         Button {
           NSPasteboard.general.clearContents()
@@ -582,12 +592,14 @@ private struct AssistantMessage: View {
           .foregroundStyle(copied ? Theme.green : Theme.textMuted)
         }
         .buttonStyle(.plain)
+        .help("Copy entire message")
         Text(date, format: .dateTime.hour().minute())
           .font(Theme.mono(9.5))
           .foregroundStyle(Theme.textFaint)
       }
-      .opacity(hover || copied ? 1 : 0)
+      .opacity(hover || copied ? 1 : MessageActions.restingOpacity)
     }
+    .contentShape(Rectangle())
     .onHover { hover = $0 }
   }
 }

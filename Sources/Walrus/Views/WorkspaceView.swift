@@ -113,7 +113,9 @@ struct WorkspaceView: View {
       model.existingSession(zoomed)?.permission == nil
     else { return false }
     let responder = NSApp.keyWindow?.firstResponder
-    if let text = responder as? NSTextView, !text.string.isEmpty { return false }
+    // A draft wants Escape; so does a selection in a chat message (it clears first).
+    if let text = responder as? NSTextView, text.isEditable, !text.string.isEmpty { return false }
+    if let prose = responder as? ProseTextView, prose.selectedRange().length > 0 { return false }
     if let responder, String(describing: type(of: responder)).localizedCaseInsensitiveContains("terminal") {
       return false
     }

@@ -315,6 +315,10 @@ enum MarkdownParser {
 struct MarkdownView: View, Equatable {
   let text: String
   var messageID: String?
+  /// Render runs of prose in one selectable text view (`SelectableProse`) so a drag can
+  /// select across paragraphs, headings and lists. Callers opt in where text is meant to
+  /// be selected; everything else keeps plain SwiftUI `Text`.
+  var selectableProse = false
   @State private var rendered: Rendered?
   @State private var requests: AsyncStream<String>.Continuation?
 
@@ -333,9 +337,10 @@ struct MarkdownView: View, Equatable {
     let blocks: [MDBlock]
   }
 
-  init(text: String, messageID: String? = nil) {
+  init(text: String, messageID: String? = nil, selectableProse: Bool = false) {
     self.text = text
     self.messageID = messageID
+    self.selectableProse = selectableProse
     // Seeded from the cache so a mounted message lays out once at its final height,
     // instead of laying out, then again when the parse task hands back the same blocks.
     _rendered = State(initialValue: MarkdownParser.cachedBlocks(text, messageID: messageID).map {
@@ -344,7 +349,7 @@ struct MarkdownView: View, Equatable {
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.messageID == rhs.messageID && lhs.text == rhs.text
+    lhs.messageID == rhs.messageID && lhs.text == rhs.text && lhs.selectableProse == rhs.selectableProse
   }
 
   @Environment(\.isLazyTranscriptHistory) private var synchronous
@@ -360,7 +365,19 @@ struct MarkdownView: View, Equatable {
       ?? (synchronous && text.utf8.count <= Self.synchronousLimit
         ? MarkdownParser.blocks(text, messageID: messageID) : [])
     VStack(alignment: .leading, spacing: 10) {
-      ForEach(blocks.indices, id: \.self) { i in MDBlockView(block: blocks[i]) }
+      if selectableProse {
+        let segments = ProseSegment.split(blocks)
+        ForEach(segments.indices, id: \.self) { i in
+          switch segments[i] {
+          case .prose(let run):
+            SelectableProse(blocks: run, contentKey: ProseSegment.key(run), messageText: messageID == nil ? nil : text)
+              .padding(.top, ProseSegment.leadingPadding(run))
+          case .block(let block): MDBlockView(block: block)
+          }
+        }
+      } else {
+        ForEach(blocks.indices, id: \.self) { i in MDBlockView(block: blocks[i]) }
+      }
     }
     .foregroundStyle(Theme.text)
     .frame(maxWidth: .infinity, alignment: .leading)
