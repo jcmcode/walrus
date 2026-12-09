@@ -176,7 +176,7 @@ private struct RambleHeader: View {
       }
       Text("Planner")
         .foregroundStyle(Theme.textDim)
-      Text([model.config.agent(agent)?.name ?? agent, modelName].compactMap { $0 }.joined(separator: " · "))
+      Text([model.agentName(agent), modelName].compactMap { $0 }.joined(separator: " · "))
         .foregroundStyle(Theme.textMuted)
     }
     .lineLimit(1)

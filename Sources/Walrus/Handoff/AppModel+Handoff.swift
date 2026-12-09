@@ -177,5 +177,4 @@ extension AppModel {
     }
     handoffDraft = nil
   }
-
 }

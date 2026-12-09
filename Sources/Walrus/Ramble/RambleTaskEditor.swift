@@ -102,17 +102,21 @@ struct RambleTaskEditor: View {
     .frame(width: 820, height: 600)
   }
 
+  private var modelChoices: [String] { Self.modelChoices(offer, current: draft.model) }
+  private var effortChoices: [String] { Self.effortChoices(offer, model: draft.model, current: draft.effort) }
+
   /// Offered models plus whatever is set now (it may be a name the agent hasn't advertised yet).
-  private var modelChoices: [String] {
+  /// Shared with Settings › Ramble's planner pickers.
+  static func modelChoices(_ offer: AgentOffer?, current: String?) -> [String] {
     var list = offer?.models.map(\.id) ?? []
-    if let m = draft.model, !list.contains(m) { list.insert(m, at: 0) }
+    if let current, !list.contains(current) { list.insert(current, at: 0) }
     return list
   }
 
-  private var effortChoices: [String] {
-    var list = offer?.efforts(for: draft.model) ?? []
+  static func effortChoices(_ offer: AgentOffer?, model: String?, current: String?) -> [String] {
+    var list = offer?.efforts(for: model) ?? []
     if list.isEmpty { list = ["low", "medium", "high"] }
-    if let e = draft.effort, !list.contains(e) { list.insert(e, at: 0) }
+    if let current, !list.contains(current) { list.insert(current, at: 0) }
     return list
   }
 

@@ -21,8 +21,7 @@ final class TerminalTabStore {
   /// never during `View.body`.
   func ensureInitialized(for thread: ThreadInfo, model: AppModel) {
     guard tabsByThread[thread.id]?.isEmpty != false else { return }
-    let first = TerminalTabItem(
-      id: thread.id, title: "Terminal 1", sessionName: model.terminalSessionName(thread, tabIndex: 0))
+    let first = Self.firstTab(thread, model: model)
     tabsByThread[thread.id] = [first]
     activeByThread[thread.id] = first.id
     counters[thread.id] = 1
@@ -31,10 +30,12 @@ final class TerminalTabStore {
   /// Pure read-only accessor safe to call inside `View.body`.
   func tabs(for thread: ThreadInfo, model: AppModel) -> [TerminalTabItem] {
     if let existing = tabsByThread[thread.id], !existing.isEmpty { return existing }
-    return [
-      TerminalTabItem(
-        id: thread.id, title: "Terminal 1", sessionName: model.terminalSessionName(thread, tabIndex: 0))
-    ]
+    return [Self.firstTab(thread, model: model)]
+  }
+
+  /// The default tab shares the thread's id, so it is the same tab before and after registration.
+  private static func firstTab(_ thread: ThreadInfo, model: AppModel) -> TerminalTabItem {
+    TerminalTabItem(id: thread.id, title: "Terminal 1", sessionName: model.terminalSessionName(thread))
   }
 
   /// Pure read-only accessor safe to call inside `View.body`.

@@ -53,15 +53,11 @@ struct RambleSettings: View {
   }
 
   private var modelChoices: [String] {
-    var list = offer?.models.map(\.id) ?? []
-    if let m = model.config.planner.model, !list.contains(m) { list.insert(m, at: 0) }
-    return list
+    RambleTaskEditor.modelChoices(offer, current: model.config.planner.model)
   }
 
   private var effortChoices: [String] {
-    var list = offer?.efforts(for: model.config.planner.model) ?? []
-    if list.isEmpty { list = ["low", "medium", "high"] }
-    if let e = model.config.planner.effort, !list.contains(e) { list.insert(e, at: 0) }
-    return list
+    let planner = model.config.planner
+    return RambleTaskEditor.effortChoices(offer, model: planner.model, current: planner.effort)
   }
 }
