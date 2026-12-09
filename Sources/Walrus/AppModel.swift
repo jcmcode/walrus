@@ -443,7 +443,7 @@ final class AppModel {
     else { return }
     // Markdown an agent wrote (a plan, a report) opens in the markdown panel, wherever it is.
     if FileReference.isMarkdown(target.absolutePath) {
-      openMarkdown(target.absolutePath, project: thread.projectID)
+      openMarkdown(target.absolutePath, project: thread.projectID, line: target.line)
       return
     }
     guard let rel = target.relativePath else {

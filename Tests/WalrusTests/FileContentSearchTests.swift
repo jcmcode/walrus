@@ -185,6 +185,129 @@ func fileContentSearchTests(_ t: T) throws {
     let cancel = FileContentSearch.Cancellation()
     cancel.cancel()
     t.eq(FileContentSearch.searchBlocking("needle", cwd: dir.path, cancel: cancel).hits, [])
+
+    // Process-group signalling: a wrapper script that spawns a long-running grandchild must
+    // take the grandchild down with it on cancel and on timeout (even if it ignores SIGTERM).
+    func waitForPID(_ url: URL) -> pid_t? {
+      let until = Date().addingTimeInterval(3)
+      while Date() < until {
+        if let raw = try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+          let pid = pid_t(raw), pid > 0
+        {
+          return pid
+        }
+        usleep(10_000)
+      }
+      return nil
+    }
+    func isGone(_ pid: pid_t) -> Bool {
+      kill(pid, 0) == -1 && errno == ESRCH
+    }
+
+    let wrapper = dir.appendingPathComponent("wrap-search.sh")
+    let childPIDFile = dir.appendingPathComponent("child.pid")
+    try """
+      #!/bin/sh
+      /bin/sleep 60 &
+      echo $! > '\(childPIDFile.path)'
+      wait
+      """.write(to: wrapper, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+
+    let cancelGroup = FileContentSearch.Cancellation()
+    var recordedPID: pid_t?
+    DispatchQueue.global().async {
+      recordedPID = waitForPID(childPIDFile)
+      cancelGroup.cancel()
+    }
+    began = Date()
+    _ = FileContentSearch.run([wrapper.path], cwd: dir.path, limit: 10, timeout: 30, cancel: cancelGroup)
+    t.expect(Date().timeIntervalSince(began) < 5, "wrapper cancel finishes promptly")
+    if let pid = recordedPID {
+      defer { if !isGone(pid) { kill(pid, SIGKILL) } }
+      t.expect(isGone(pid), "grandchild \(pid) is gone after cancel")
+    } else {
+      t.expect(false, "wrapper never wrote grandchild pid")
+    }
+
+    // Grandchild that ignores SIGTERM is killed by SIGKILL on the process group.
+    let stubbornPIDFile = dir.appendingPathComponent("stubborn-child.pid")
+    let stubbornWrapper = dir.appendingPathComponent("wrap-stubborn.sh")
+    try """
+      #!/bin/sh
+      /bin/sh -c 'trap "" TERM; while :; do /bin/sleep 1; done' &
+      echo $! > '\(stubbornPIDFile.path)'
+      wait
+      """.write(to: stubbornWrapper, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubbornWrapper.path)
+
+    let cancelStubborn = FileContentSearch.Cancellation()
+    var stubbornPID: pid_t?
+    DispatchQueue.global().async {
+      stubbornPID = waitForPID(stubbornPIDFile)
+      cancelStubborn.cancel()
+    }
+    began = Date()
+    _ = FileContentSearch.run([stubbornWrapper.path], cwd: dir.path, limit: 10, timeout: 30, cancel: cancelStubborn)
+    t.expect(Date().timeIntervalSince(began) < 5, "stubborn wrapper cancel finishes promptly")
+    if let pid = stubbornPID {
+      defer { if !isGone(pid) { kill(pid, SIGKILL) } }
+      t.expect(isGone(pid), "SIGTERM-ignoring grandchild \(pid) is gone after cancel")
+    } else {
+      t.expect(false, "stubborn wrapper never wrote grandchild pid")
+    }
+
+    // The `isRepository` probe shares the search's cancellation, deadline and process group.
+    try withDirectory { nonRepo in
+      let binDir = nonRepo.appendingPathComponent("bin")
+      try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+      let probePIDFile = nonRepo.appendingPathComponent("probe.pid")
+      let fakeGit = binDir.appendingPathComponent("git")
+      try """
+        #!/bin/sh
+        if [ "$1" = "rev-parse" ]; then
+          /bin/sleep 60 &
+          echo $! > '\(probePIDFile.path)'
+          wait
+          exit 128
+        fi
+        exit 128
+        """.write(to: fakeGit, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeGit.path)
+      let fakePath = "\(binDir.path):/usr/bin:/bin"
+
+      // Cancel during the `isRepository` probe stops it and kills its grandchild.
+      let cancelProbe = FileContentSearch.Cancellation()
+      var probePID: pid_t?
+      DispatchQueue.global().async {
+        probePID = waitForPID(probePIDFile)
+        cancelProbe.cancel()
+      }
+      began = Date()
+      let cancelledProbe = FileContentSearch.searchBlocking(
+        "needle", cwd: nonRepo.path, timeout: 30, cancel: cancelProbe, path: fakePath)
+      t.expect(Date().timeIntervalSince(began) < 5, "cancelling during isRepository stops promptly")
+      t.expect(cancelledProbe.hits.isEmpty && cancelledProbe.error == nil)
+      if let pid = probePID {
+        defer { if !isGone(pid) { kill(pid, SIGKILL) } }
+        t.expect(isGone(pid), "isRepository grandchild \(pid) is gone after cancel")
+      } else {
+        t.expect(false, "isRepository probe never wrote grandchild pid")
+      }
+
+      // Deadline expires during the `isRepository` probe: shares the search's timeout.
+      try? FileManager.default.removeItem(at: probePIDFile)
+      began = Date()
+      let timedOutProbe = FileContentSearch.searchBlocking(
+        "needle", cwd: nonRepo.path, timeout: 0.4, path: fakePath)
+      t.expect(timedOutProbe.timedOut && Date().timeIntervalSince(began) < 5, "isRepository shares the search deadline")
+      if let raw = try? String(contentsOf: probePIDFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+        let pid = pid_t(raw), pid > 0
+      {
+        defer { if !isGone(pid) { kill(pid, SIGKILL) } }
+        t.expect(isGone(pid), "isRepository grandchild \(pid) is gone after timeout")
+      }
+    }
   }
 }
 

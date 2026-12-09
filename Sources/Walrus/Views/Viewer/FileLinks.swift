@@ -31,7 +31,7 @@ struct FileLinkContext: Equatable {
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.baseDir == rhs.baseDir && lhs.owner == rhs.owner
+    lhs.baseDir == rhs.baseDir && lhs.owner == rhs.owner && lhs.acceptsLine == rhs.acceptsLine
   }
 }
 
@@ -110,11 +110,11 @@ enum FileLinkRewriter {
 /// Settings), plain click to the in-app viewer.
 enum FileActions {
   @MainActor
-  static func open(_ abs: String, line: Int? = nil, viewer: (String) -> Void) {
+  static func open(_ abs: String, line: Int? = nil, acceptsLine: Bool = true, viewer: (String) -> Void) {
     if NSEvent.modifierFlags.contains(.command) {
       AppModel.shared.openInExternalEditor(URL(fileURLWithPath: abs), line: line)
     } else {
-      viewer(line.map { "\(abs):\($0)" } ?? abs)
+      viewer(acceptsLine ? (line.map { "\(abs):\($0)" } ?? abs) : abs)
     }
   }
 }
@@ -196,7 +196,7 @@ private struct FileLinkResolverModifier: ViewModifier {
         OpenURLAction { url in
           if let abs = FileLinkRewriter.absolutePath(from: url), let ctx {
             FileActions.open(
-              abs, line: ctx.acceptsLine ? FileLinkRewriter.line(from: url) : nil, viewer: ctx.open)
+              abs, line: FileLinkRewriter.line(from: url), acceptsLine: ctx.acceptsLine, viewer: ctx.open)
             return .handled
           }
           // Unresolved relative links would otherwise be handed to the system.

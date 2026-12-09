@@ -67,8 +67,9 @@ extension AppModel {
   static let markdownAnimation = Animation.spring(response: 0.3, dampingFraction: 0.92)
 
   /// Open a markdown file in the panel of `project` (default: the active one), or show the
-  /// tab already open on it.
-  func openMarkdown(_ path: String, project: UUID? = nil) {
+  /// tab already open on it. When `line` is given, scroll to and mark that 1-based line
+  /// (switching out of Preview to Code view when needed; re-clicking scrolls again).
+  func openMarkdown(_ path: String, project: UUID? = nil, line: Int? = nil) {
     guard let pid = project ?? markdownProjectID else {
       NSWorkspace.shared.open(URL(fileURLWithPath: path))
       return
@@ -76,14 +77,22 @@ extension AppModel {
     if pid != activeProjectID, projects.contains(where: { $0.id == pid }) { switchProject(pid) }
     let dock = dock(for: pid)
     let url = URL(fileURLWithPath: path).standardizedFileURL
+    let doc: MarkdownDocument
     if let open = dock.docs.first(where: { $0.url.map { Self.sameFile($0, url) } ?? false }) {
       dock.selectedID = open.id
       if open.loadError != nil { open.reloadFromDisk() }
+      doc = open
     } else {
-      let doc = MarkdownDocument(url: url)
-      doc.load()
-      dock.docs.append(doc)
-      dock.selectedID = doc.id
+      let created = MarkdownDocument(url: url, mode: line != nil ? .edit : .preview)
+      created.load()
+      dock.docs.append(created)
+      dock.selectedID = created.id
+      doc = created
+    }
+    if let line {
+      doc.jumpTo(line: line)
+    } else {
+      doc.lineJump = nil
     }
     present(dock)
   }

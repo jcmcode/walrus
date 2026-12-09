@@ -123,6 +123,16 @@ enum MarkdownSnapshots {
       m.markdownDock?.expanded = true
     })
 
+    // Opening a `file.md:line` link switches to Code view, scrolls to the line and marks it.
+    let longURL = projectDir.appendingPathComponent("docs/notes.md")
+    let longText = (1...140).map { i in
+      i % 20 == 1 ? "## Section \(i / 20 + 1)" : "Line \(i): implementation detail for the split layout."
+    }.joined(separator: "\n") + "\n"
+    try? longText.write(to: longURL, atomically: true, encoding: .utf8)
+    shot("markdown-line", model(8) { m in
+      m.openFile("docs/notes.md:120", in: a)
+    })
+
     // The top bar's markdown button (shown in the Chrome area's full bar too).
     Snapshots.Renderer(dir: r.dir, model: model(6) { _ in }).shot("markdown-button", CGSize(width: 160, height: 44)) {
       HStack(spacing: 6) {
@@ -159,6 +169,20 @@ enum MarkdownSnapshots {
     try expect(doc.text == Self.plan && !doc.isDirty && doc.mode == .preview, "plan loaded clean in preview")
     m.openFile(plan.path, in: threadID)
     try expect(dock.docs.count == 1, "same file reuses its tab")
+
+    // Clicking a `file.md:line` link opens at that line, switching out of Preview to Code;
+    // re-clicking the same link mints a new jump id so it scrolls again; Split stays Split.
+    m.openFile("docs/plan.md:12", in: threadID)
+    guard let firstJump = doc.lineJump else { throw Failure(description: "line jump set") }
+    try expect(dock.docs.count == 1 && doc.mode == .edit && firstJump.line == 12, "preview switched to code at line 12")
+    m.openFile("docs/plan.md:12", in: threadID)
+    try expect(doc.lineJump?.line == 12 && doc.lineJump?.id != firstJump.id, "re-clicking same link mints a fresh jump")
+    doc.mode = .split
+    m.openFile("docs/plan.md:5", in: threadID)
+    try expect(doc.mode == .split && doc.lineJump?.line == 5, "split stays split at line 5")
+    m.openFile("docs/plan.md", in: threadID)
+    try expect(doc.lineJump == nil, "opening without a line clears the line jump")
+    doc.mode = .preview
 
     // An agent rewrites the file: a clean document follows it.
     spin(0.3)  // the watcher attaches on its own queue

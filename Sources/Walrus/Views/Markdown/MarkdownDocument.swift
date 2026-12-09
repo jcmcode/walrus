@@ -3,6 +3,13 @@ import Foundation
 import UniformTypeIdentifiers
 import WalrusCore
 
+/// A request to scroll to and mark a 1-based line in the markdown panel's Code editor.
+/// A new value (new `id`) for the same line scrolls again, so re-clicking a link re-centers it.
+struct MarkdownLineJump: Equatable {
+  let id = UUID()
+  let line: Int
+}
+
 /// One markdown file (or an unsaved new one) open in the markdown panel.
 ///
 /// Unlike notes, nothing is written until the user saves: an agent may still be writing its
@@ -36,6 +43,14 @@ final class MarkdownDocument: Identifiable {
   /// that version doesn't ask again.
   @ObservationIgnored private var overriddenDisk: String?
   var mode: EditorMode
+  /// Target line from a `file.md:line` link, shown in Code and Split views.
+  var lineJump: MarkdownLineJump?
+
+  /// Show 1-based `line` in the source editor, switching out of Preview when needed.
+  func jumpTo(line: Int) {
+    if mode == .preview { mode = .edit }
+    lineJump = MarkdownLineJump(line: max(1, line))
+  }
 
   @ObservationIgnored private var watcher: FileWatcher?
   @ObservationIgnored private var readGeneration = 0

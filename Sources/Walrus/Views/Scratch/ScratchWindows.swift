@@ -1620,6 +1620,72 @@ struct ScratchEditorView: View {
 final class ScratchTextView: NSTextView {
   /// The note or file pane it edits, so pane navigation can hand it the keyboard.
   var paneID: UUID?
+  /// 1-based line marked by a `file.md:line` jump. Drawn in the background so it never
+  /// touches text storage, undo history or markdown styling.
+  var highlightedLine: Int? {
+    didSet { if oldValue != highlightedLine { needsDisplay = true } }
+  }
+
+  override func drawBackground(in rect: NSRect) {
+    super.drawBackground(in: rect)
+    guard let line = highlightedLine, let lineRect = rectForLine(line) else { return }
+    let band = NSRect(x: 0, y: lineRect.minY, width: bounds.width, height: lineRect.height)
+    guard band.intersects(rect) else { return }
+    NSColor(Theme.accent).withAlphaComponent(0.16).setFill()
+    band.fill()
+    NSColor(Theme.accent).setFill()
+    NSRect(x: 0, y: lineRect.minY, width: 3, height: lineRect.height).fill()
+  }
+
+  /// Bounding rect of 1-based `line` in view coordinates (covers wrapped visual lines too).
+  func rectForLine(_ line: Int) -> NSRect? {
+    guard let layoutManager, let textContainer,
+      let found = MarkdownLineLocation.utf16Range(ofLine: line, in: string)
+    else { return nil }
+    let totalLength = (string as NSString).length
+    let origin = textContainerOrigin
+    if found.location >= totalLength {
+      layoutManager.ensureLayout(for: textContainer)
+      let extra = layoutManager.extraLineFragmentRect
+      guard !extra.isEmpty else { return nil }
+      return extra.offsetBy(dx: origin.x, dy: origin.y)
+    }
+    // Include at least one character (the newline on an empty line) so glyphRange is non-empty.
+    let charRange = NSRange(location: found.location, length: max(1, found.length))
+    let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+    guard glyphRange.length > 0 else { return nil }
+    layoutManager.ensureLayout(forGlyphRange: glyphRange)
+    var rect = NSRect.null
+    layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { fragment, _, _, _, _ in
+      rect = rect.union(fragment)
+    }
+    guard !rect.isNull else { return nil }
+    return rect.offsetBy(dx: origin.x, dy: origin.y)
+  }
+
+  /// Put the caret on 1-based `line` and scroll it to roughly 40% from the top of the viewport.
+  @discardableResult
+  func scrollToLine(_ line: Int) -> Bool {
+    guard let found = MarkdownLineLocation.utf16Range(ofLine: line, in: string) else { return false }
+    setSelectedRange(NSRange(location: found.location, length: 0))
+    guard let clip = enclosingScrollView?.contentView else { return false }
+    let visible = clip.bounds.height
+    guard visible > 0 else { return false }
+    if let layoutManager, let textContainer {
+      layoutManager.ensureLayout(for: textContainer)
+      let needed = layoutManager.usedRect(for: textContainer).height + textContainerInset.height * 2
+      if needed > frame.height {
+        setFrameSize(NSSize(width: frame.width, height: max(needed, visible)))
+      }
+    }
+    guard let lineRect = rectForLine(line) else { return false }
+    let maxY = max(0, frame.height - visible)
+    let targetY = min(maxY, max(0, lineRect.minY - visible * 0.4))
+    clip.scroll(to: NSPoint(x: 0, y: targetY))
+    enclosingScrollView?.reflectScrolledClipView(clip)
+    needsDisplay = true
+    return true
+  }
 
   /// Make the editor of pane `id` in `window` first responder (⌥⌘←/→, a click on its bar).
   /// A one-off walk of the window's views, so no registry has to track editors coming and going.
@@ -1648,6 +1714,8 @@ struct PlainTextEditor: NSViewRepresentable {
   let focus: Bool
   /// Color headings, code, links and list markers (`MarkdownSourceStyler`).
   var markdownStyling = false
+  /// Line to scroll to and mark (a new `id` for the same line scrolls again).
+  var lineJump: MarkdownLineJump? = nil
 
   func makeCoordinator() -> Coordinator { Coordinator(text: $text, styling: markdownStyling) }
 
@@ -1693,6 +1761,7 @@ struct PlainTextEditor: NSViewRepresentable {
     tv.delegate = context.coordinator
     context.coordinator.reloads = reloads
     context.coordinator.restyle(tv)
+    context.coordinator.apply(jump: lineJump, to: tv)
     if focus {
       DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
     }
@@ -1701,7 +1770,7 @@ struct PlainTextEditor: NSViewRepresentable {
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     context.coordinator.text = $text
-    guard let tv = scroll.documentView as? NSTextView else { return }
+    guard let tv = scroll.documentView as? ScratchTextView else { return }
     // Runs under Observation tracking, so reading Theme here re-runs this on a theme switch.
     Self.applyTheme(scroll, tv, context.coordinator)
     // Styled text keeps colors from the theme it was styled in.
@@ -1711,15 +1780,17 @@ struct PlainTextEditor: NSViewRepresentable {
     }
     let reloaded = context.coordinator.reloads != reloads
     context.coordinator.reloads = reloads
-    guard tv.string != text else { return }
-    // Replaced from disk: keep the caret roughly in place; old undo steps no longer apply.
-    let selection = tv.selectedRange()
-    setText(tv, text)
-    context.coordinator.restyle(tv)
-    let len = (text as NSString).length
-    tv.setSelectedRange(NSRange(location: min(selection.location, len), length: 0))
-    if reloaded, let storage = tv.textStorage { tv.undoManager?.removeAllActions(withTarget: storage) }
-    tv.undoManager?.removeAllActions(withTarget: tv)
+    if tv.string != text {
+      // Replaced from disk: keep the caret roughly in place; old undo steps no longer apply.
+      let selection = tv.selectedRange()
+      setText(tv, text)
+      context.coordinator.restyle(tv)
+      let len = (text as NSString).length
+      tv.setSelectedRange(NSRange(location: min(selection.location, len), length: 0))
+      if reloaded, let storage = tv.textStorage { tv.undoManager?.removeAllActions(withTarget: storage) }
+      tv.undoManager?.removeAllActions(withTarget: tv)
+    }
+    context.coordinator.apply(jump: lineJump, to: tv)
   }
 
   static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
@@ -1760,13 +1831,16 @@ struct PlainTextEditor: NSViewRepresentable {
     var baseFont: NSFont?
     var themeKey = ""
     var appliedText: NSColor?
+    /// The last line jump scrolled to (a new `id` for the same line scrolls again).
+    var lastJumpID: UUID?
     init(text: Binding<String>, styling: Bool) {
       self.text = text
       self.styling = styling
     }
 
     func textDidChange(_ notification: Notification) {
-      guard let tv = notification.object as? NSTextView else { return }
+      guard let tv = notification.object as? ScratchTextView else { return }
+      tv.highlightedLine = nil
       text.wrappedValue = tv.string
       restyle(tv)
     }
@@ -1776,6 +1850,27 @@ struct PlainTextEditor: NSViewRepresentable {
       // Leave text being composed (an input method's marked text) alone until it's committed.
       guard !tv.hasMarkedText() else { return }
       MarkdownSourceStyler.apply(to: storage, font: font)
+    }
+
+    @MainActor func apply(jump: MarkdownLineJump?, to tv: ScratchTextView) {
+      guard let jump else {
+        lastJumpID = nil
+        tv.highlightedLine = nil
+        return
+      }
+      guard jump.id != lastJumpID else { return }
+      lastJumpID = jump.id
+      tv.highlightedLine = jump.line
+      // Wait for layout when the editor just mounted and has no viewport height yet.
+      DispatchQueue.main.async { [weak tv, weak self] in
+        guard let tv, self?.lastJumpID == jump.id else { return }
+        if !tv.scrollToLine(jump.line) {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak tv, weak self] in
+            guard let tv, self?.lastJumpID == jump.id else { return }
+            _ = tv.scrollToLine(jump.line)
+          }
+        }
+      }
     }
   }
 }

@@ -351,7 +351,7 @@ private struct MarkdownDocumentPane: View {
         if doc.mode != .preview {
           PlainTextEditor(
             text: $doc.text, reloads: doc.reloads, focus: dock.focused,
-            markdownStyling: true)
+            markdownStyling: true, lineJump: doc.lineJump)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if doc.mode != .edit {
@@ -376,13 +376,15 @@ private struct MarkdownDocumentPane: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(Theme.bg)
     } else {
-      MarkdownDocumentView(text: previewText, directory: doc.baseDirectory) { path in
-        if FileReference.isMarkdown(path) {
-          model.openMarkdown(path)
+      MarkdownDocumentView(text: previewText, directory: doc.baseDirectory, acceptsLine: true) { path in
+        let target = FileReference.resolve(path, cwd: doc.baseDirectory)
+        let abs = target?.absolutePath ?? path
+        if FileReference.isMarkdown(abs) {
+          model.openMarkdown(abs, line: target?.line)
         } else {
           // Like a ⌘-clicked file link in chat: the configured editor, else the default app,
           // and never something that would run (`ExternalEditor.defaultOpen`).
-          model.openInExternalEditor(URL(fileURLWithPath: path))
+          model.openInExternalEditor(URL(fileURLWithPath: abs), line: target?.line)
         }
       }
     }
@@ -492,6 +494,7 @@ private struct MarkdownToolbar: View {
       ForEach(EditorMode.markdownOrder, id: \.self) { m in
         Button {
           doc.mode = m
+          if m == .preview { doc.lineJump = nil }
         } label: {
           HStack(spacing: 4) {
             Image(systemName: m.markdownSymbol).font(.system(size: 10, weight: .medium))

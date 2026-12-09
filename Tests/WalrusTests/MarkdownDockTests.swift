@@ -6,6 +6,7 @@ import WalrusCore
 func markdownDockTests(_ t: T) throws {
   placementTests(t)
   namingTests(t)
+  lineLocationTests(t)
 }
 
 private let A = UUID(uuidString: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")!
@@ -112,4 +113,31 @@ private func namingTests(_ t: T) {
   t.eq(N.headingTitle("Body first\n# Heading"), nil)
   t.eq(N.headingTitle("#\nText"), nil)
   t.eq(N.headingTitle(""), nil)
+}
+
+private func lineLocationTests(_ t: T) {
+  typealias L = MarkdownLineLocation
+  func range(_ line: Int, in text: String) -> [Int]? {
+    L.utf16Range(ofLine: line, in: text).map { [$0.location, $0.length] }
+  }
+  t.eq(range(1, in: ""), nil)
+  t.eq(range(1, in: "hello"), [0, 5])
+  t.eq(range(0, in: "hello"), [0, 5])
+  t.eq(range(99, in: "hello"), [0, 5])
+
+  let multi = "one\n\nthree\nfour"
+  t.eq(range(1, in: multi), [0, 3])
+  t.eq(range(2, in: multi), [4, 0])
+  t.eq(range(3, in: multi), [5, 5])
+  t.eq(range(4, in: multi), [11, 4])
+  t.eq(range(50, in: multi), [11, 4])
+
+  // CRLF strips the carriage return.
+  t.eq(range(1, in: "ab\r\ncd\r\n"), [0, 2])
+  t.eq(range(2, in: "ab\r\ncd\r\n"), [4, 2])
+  t.eq(range(3, in: "ab\r\ncd\r\n"), [8, 0])
+
+  // UTF-16 code units: emoji counts as 2 units, matching NSString / NSTextView.
+  t.eq(range(1, in: "😀\nok"), [0, 2])
+  t.eq(range(2, in: "😀\nok"), [3, 2])
 }
