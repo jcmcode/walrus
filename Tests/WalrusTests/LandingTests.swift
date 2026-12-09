@@ -977,6 +977,7 @@ func landingMergeSwitchSmudgeTests(_ t: T) throws {
   let dir = makeRepo()
   defer { try? fm.removeItem(atPath: dir) }
   commit(dir, "side", "original")
+  commit(dir, "omitted", "sparse file")
   let before = rev(dir, ["rev-parse", "HEAD"])
   try git(dir, ["switch", "-qc", "sibling"])
   commit(dir, "side", "sibling change")
@@ -991,23 +992,43 @@ func landingMergeSwitchSmudgeTests(_ t: T) throws {
   try git(dir, ["config", "filter.fail-switch.smudge", "false"])
   try git(dir, ["config", "filter.fail-switch.required", "true"])
 
-  let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
-    guard stage == .checkoutUpdated else { return }
-    let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
-    t.eq(switched.status, 128)
-    t.expect(switched.stderr.contains("zz-filtered"), switched.stderr)
+  try git(dir, ["config", "sparse.expectFilesOutsideOfPatterns", "true"])
+  for (flag, tag) in [("", "H"), ("--assume-unchanged", "h"), ("--skip-worktree", "S")] {
+    if !flag.isEmpty { try git(dir, ["update-index", flag, "--", "side"]) }
+    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+      guard stage == .checkoutUpdated else { return }
+      let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
+      t.eq(switched.status, 128)
+      t.expect(switched.stderr.contains("zz-filtered"), switched.stderr)
+      t.eq(rev(dir, ["write-tree"]), tree)
+    }
+    if case .failure(let e) = result {
+      t.expect(!e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
+    } else { t.fail("published with a partial sibling checkout") }
+    t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
     t.eq(rev(dir, ["write-tree"]), tree)
+    t.eq(rev(dir, ["show", ":side"]), "original")
+    t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "sibling change\n")
+    t.eq(try String(contentsOfFile: dir + "/feature", encoding: .utf8), "incoming change\n")
+    t.eq(rev(dir, ["ls-files", "-v", "--", "side"]), tag + " side")
+    try git(dir, ["update-index", "--no-assume-unchanged", "--", "side"])
+    try git(dir, ["update-index", "--no-skip-worktree", "--", "side"])
+    try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
   }
-  if case .failure(let e) = result {
-    t.expect(!e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
-  } else { t.fail("published with a partial sibling checkout") }
-  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
-  t.eq(rev(dir, ["rev-parse", "main"]), before)
-  t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
-  t.eq(rev(dir, ["write-tree"]), tree)
-  t.eq(rev(dir, ["show", ":side"]), "original")
-  t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "sibling change\n")
-  t.eq(try String(contentsOfFile: dir + "/feature", encoding: .utf8), "incoming change\n")
+
+  // A clean flagged file still allows publication. Its flags survive verification.
+  try git(dir, ["update-index", "--assume-unchanged", "--", "side"])
+  try git(dir, ["update-index", "--skip-worktree", "--", "side"])
+  try git(dir, ["update-index", "--skip-worktree", "--", "omitted"])
+  try fm.removeItem(atPath: dir + "/omitted")
+  let clean = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before)
+  if case .failure(let e) = clean { t.fail(e.message) }
+  t.eq(rev(dir, ["rev-parse", "main^2"]), tip)
+  t.eq(rev(dir, ["ls-files", "-v", "--", "side"]), "s side")
+  t.eq(rev(dir, ["ls-files", "-v", "--", "omitted"]), "S omitted")
+  t.expect(!fm.fileExists(atPath: dir + "/omitted"))
 }
 
 /// A value shared between test threads.
