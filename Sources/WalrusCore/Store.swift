@@ -52,19 +52,23 @@ public final class Store: @unchecked Sendable {
   public let stateURL: URL
   public let threadsDir: URL
   private let queue = DispatchQueue(label: "walrus.store")
-  private let lock = NSLock()
+  private let lock = NSCondition()
+  private let writeTranscript: (Data, URL) throws -> Void
   private var pending: [URL: (id: UUID, write: () -> Void)] = [:]
-  /// Outcome of the last transcript write per thread (see `transcriptSaved`).
-  private var transcriptWrites: [UUID: Bool] = [:]
   /// Numbers each thread's transcript saves in the order they were asked for, and the
   /// newest one written (with whether it reached the disk). A coalesced save writes the
   /// newest version, which then stands for every older one.
   private var transcriptVersions: [UUID: Int] = [:]
   private var transcriptWritten: [UUID: (version: Int, ok: Bool)] = [:]
 
-  public init(stateURL: URL = Paths.stateFile, threadsDir: URL = Paths.threadsDir) {
+  public convenience init(stateURL: URL = Paths.stateFile, threadsDir: URL = Paths.threadsDir) {
+    self.init(stateURL: stateURL, threadsDir: threadsDir) { try $0.write(to: $1, options: .atomic) }
+  }
+
+  package init(stateURL: URL, threadsDir: URL, writeTranscript: @escaping (Data, URL) throws -> Void) {
     self.stateURL = stateURL
     self.threadsDir = threadsDir
+    self.writeTranscript = writeTranscript
   }
 
   public func load() -> AppState {
@@ -118,22 +122,22 @@ public final class Store: @unchecked Sendable {
   public func saveTranscript(_ thread: UUID, _ items: [ChatItem]) {
     let url = transcriptURL(thread)
     let dir = threadsDir
-    let version = lock.withLock { () -> Int in
+    lock.withLock {
       transcriptVersions[thread, default: 0] += 1
-      return transcriptVersions[thread]!
-    }
-    enqueue(at: url) { [self] in
-      var ok = false
-      do {
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try Self.encoder.encode(items).write(to: url, options: .atomic)
-        ok = true
-      } catch {
-        NSLog("walrus: could not save transcript: %@", error.localizedDescription)
-      }
-      lock.withLock {
-        transcriptWrites[thread] = ok
-        if (transcriptWritten[thread]?.version ?? 0) < version { transcriptWritten[thread] = (version, ok) }
+      let version = transcriptVersions[thread]!
+      enqueueLocked(at: url) { [self] in
+        var ok = false
+        do {
+          try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+          try writeTranscript(Self.encoder.encode(items), url)
+          ok = true
+        } catch {
+          NSLog("walrus: could not save transcript: %@", error.localizedDescription)
+        }
+        lock.withLock {
+          transcriptWritten[thread] = (version, ok)
+          lock.broadcast()
+        }
       }
     }
   }
@@ -145,23 +149,24 @@ public final class Store: @unchecked Sendable {
 
   /// Blocks until a transcript save of `thread` at `version` or newer has run, and says
   /// whether it reached the disk. A plain `flush()` can return while a newer save that
-  /// replaced the one a caller depends on still waits behind it. False after `attempts`
-  /// rounds without one (saves keep replacing each other), or when none was asked for.
-  package func waitForTranscript(_ thread: UUID, version: Int, attempts: Int = 50) -> Bool {
-    for _ in 0..<attempts {
-      if let written = lock.withLock({ transcriptWritten[thread] }), written.version >= version { return written.ok }
-      let asked = lock.withLock { transcriptVersions[thread] ?? 0 }
-      guard asked >= version else { return false }
-      queue.sync {}
+  /// replaced the one a caller depends on still waits behind it. Wait off the main actor.
+  /// A single deadline covers both a stalled write and a succession of replacements.
+  package func waitForTranscript(_ thread: UUID, version: Int, timeout: TimeInterval = 5) -> Bool {
+    let deadline = Date(timeIntervalSinceNow: timeout)
+    return lock.withLock {
+      guard version > 0, (transcriptVersions[thread] ?? 0) >= version else { return false }
+      while (transcriptWritten[thread]?.version ?? 0) < version {
+        guard Date() < deadline, lock.wait(until: deadline) else { return false }
+      }
+      return transcriptWritten[thread]?.ok == true
     }
-    return false
   }
 
   /// Whether the last transcript write for `thread` that ran reached the disk; nil when
   /// none has run in this process. Call after `flush()`. Whatever a removed row's other
   /// copy is (a returned prompt's receipt) is kept until this says the removal is saved.
   package func transcriptSaved(_ thread: UUID) -> Bool? {
-    lock.withLock { transcriptWrites[thread] }
+    lock.withLock { transcriptWritten[thread]?.ok }
   }
 
   /// Only a missing path means there is no cache. Status must keep permission and other
@@ -189,16 +194,19 @@ public final class Store: @unchecked Sendable {
   /// Rapid navigation and streaming can supersede a snapshot before the disk queue
   /// reaches it. Keep the most recent write for each file in submission order.
   private func enqueue(at url: URL, write: @escaping () -> Void) {
+    lock.withLock { enqueueLocked(at: url, write: write) }
+  }
+
+  /// Transcript versions must be assigned under the same lock that orders the writes.
+  private func enqueueLocked(at url: URL, write: @escaping () -> Void) {
     let id = UUID()
-    lock.withLock {
-      pending[url] = (id, write)
-      queue.async { [self] in
-        let latest = lock.withLock { () -> (() -> Void)? in
-          guard pending[url]?.id == id else { return nil }
-          return pending.removeValue(forKey: url)?.write
-        }
-        latest?()
+    pending[url] = (id, write)
+    queue.async { [self] in
+      let latest = lock.withLock { () -> (() -> Void)? in
+        guard pending[url]?.id == id else { return nil }
+        return pending.removeValue(forKey: url)?.write
       }
+      latest?()
     }
   }
 

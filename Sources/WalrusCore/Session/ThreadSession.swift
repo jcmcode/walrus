@@ -79,6 +79,11 @@ public class ThreadSession {
   public var status: ThreadStatus = .idle
   public var permission: PermissionPrompt?
   public var lastError: String?
+  /// Shown beside a prompt restored by the host until the next send. A queued follow-up
+  /// can be refused while its preceding turn is still running or waiting for permission.
+  public package(set) var submissionNotice: String?
+  package static let transcriptSaveRefusal =
+    "Message not sent. Walrus couldn’t confirm the transcript was saved. Try sending again."
 
   public var modes: [SessionChoice] = []
   public var currentMode: String?

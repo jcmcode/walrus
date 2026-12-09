@@ -336,18 +336,16 @@ final class SessionHost: SubagentHost {
     return true
   }
 
-  /// `accepted`: the submission ids the action answered here queued. They go in this
-  /// reply only, even when it repeats the previous delivery.
-  private func deliver(after ack: Int, restoring: Bool, accepted: [String]? = nil) throws -> JSON {
+  /// Only replayable changes belong here. A send adds its own result to the reply,
+  /// even when it repeats a delivery the window hasn't acknowledged yet.
+  private func delivery(after ack: Int, restoring: Bool) -> SessionDelivery {
     if let last = pending, ack < last.sequence {
       // Its returned prompts are still in `returned`, waiting for their receipts.
       if restoring {
         notices = last.notices + notices
         if let prev = last.setupNotices { setupNotices = prev + setupNotices }
       } else {
-        var again = last
-        again.accepted = accepted
-        return try .packet(again)
+        return last
       }
     }
     if restoring {
@@ -365,15 +363,14 @@ final class SessionHost: SubagentHost {
     }.sorted { ($0.state.thread.subagentDepth ?? 0) < ($1.state.thread.subagentDepth ?? 0) }
     dirty.removeAll()
     sequence += 1
-    var batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
+    let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
       installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
       features: restoring ? features : nil, returned: back.isEmpty ? nil : back, setupNotices: setup)
     installRequested = false
     pending = batch
-    batch.accepted = accepted
     notices.removeAll()
     setupNotices.removeAll()
-    return try .packet(batch)
+    return batch
   }
 
   private func requestInstall(_ method: String, pid: Int?) throws -> JSON {
@@ -404,7 +401,7 @@ final class SessionHost: SubagentHost {
       if !takesPrompts, !returned.isEmpty { putBackReturns() }
       // A new GUI can fail to decode a newer host. Keep the update handoff live
       // until it has successfully applied the snapshot and claimed ownership.
-      return try deliver(after: ack, restoring: true)
+      return try .packet(delivery(after: ack, restoring: true))
     case "host/claim":
       guard let pid = p["pid"]?.int, pid > 1, pid <= Int(Int32.max),
         handingOff || owner == pid_t(pid) else {
@@ -414,7 +411,7 @@ final class SessionHost: SubagentHost {
       releaseGeneration += 1  // cancels the release timer
       watchOwner(pid_t(pid))
       return .null
-    case "host/drain": return try deliver(after: ack, restoring: false)
+    case "host/drain": return try .packet(delivery(after: ack, restoring: false))
     case "host/returned":
       // The window has these in a saved draft: only now are they no longer the host's to keep.
       let ids = Set(p["ids"]?.array?.compactMap(\.string) ?? [])
@@ -476,6 +473,7 @@ final class SessionHost: SubagentHost {
         rowEdits[info.id] = []
       }
       var accepted: [String]?
+      var submissionRefusal: String?
       switch action {
       case .connect, .send:
         guard s.spec.enabled else {
@@ -494,7 +492,11 @@ final class SessionHost: SubagentHost {
             let saved = await Task.detached(priority: .userInitiated) {
               version == 0 || store.waitForTranscript(thread, version: version)
             }.value
-            if saved || !s.withdraw(submission) { accepted = [submission] }
+            if saved || !s.withdraw(submission) {
+              accepted = [submission]
+            } else {
+              submissionRefusal = ThreadSession.transcriptSaveRefusal
+            }
           }
         } else { s.connect() }
       case .cancel: s.cancel()
@@ -517,7 +519,10 @@ final class SessionHost: SubagentHost {
         s.updateThread { $0 = merged }
       }
       dirty.insert(info.id)
-      return try deliver(after: ack, restoring: false, accepted: accepted)
+      var reply = delivery(after: ack, restoring: false)
+      reply.accepted = accepted
+      reply.submissionRefusal = submissionRefusal
+      return try .packet(reply)
     case "host/cancelSpawns":
       coordinator.noteSessionCancelled(try p["id"].required(UUID.self))
       return .null

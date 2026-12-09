@@ -142,6 +142,8 @@ struct SessionDelivery: Codable {
   var setupNotices: [WorktreeSetupNotice]? = nil
   /// The submission ids of sends this reply's action queued (`SessionHostFeature.submissionIDs`).
   var accepted: [String]? = nil
+  /// Why this send was withdrawn. Older hosts can return the prompt without an explanation.
+  var submissionRefusal: String? = nil
 }
 
 /// `host/quit`'s reply to a window that passed `returns`: the final thread index, and the
@@ -262,6 +264,7 @@ final class HostedThreadSession: ThreadSession {
   /// whether to send it again is the user's call. Nothing here resends it.
   override func send(_ text: String, attachments: [Attachment]) {
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
+    submissionNotice = nil
     perform(.send(text, attachments), failed: { [weak self] error in
       guard let self else { return nil }
       let reached = HostControlChannel.reachedHost(error)
@@ -285,6 +288,7 @@ final class HostedThreadSession: ThreadSession {
       return
     }
     let back = [ReturnedPrompt(id: submission, text: text, attachments: attachments)]
+    submissionNotice = nil
     perform(.send(text, attachments), params: ["submission": .string(submission)], applied: { [weak self] batch in
       guard let self else { return }
       if batch.accepted?.contains(submission) == true {
@@ -292,6 +296,7 @@ final class HostedThreadSession: ThreadSession {
       } else {
         // Answered without queueing it (a Terminal UI thread says so in its transcript).
         onPromptsReturned?(thread, back)
+        if let reason = batch.submissionRefusal { submissionNotice = reason }
       }
     }, failed: { [weak self] error in
       guard let self else { return nil }
