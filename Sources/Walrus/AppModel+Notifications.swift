@@ -115,10 +115,11 @@ extension AppModel {
 
   /// Whether Allow Once / Deny may be offered for this session's prompts. A direct session
   /// answers the exact pending request. A hosted one sends the session host only a prompt
-  /// id, which a reconnected adapter can reuse for a different request, so its banners
-  /// open the thread instead until the host guarantees unique prompt ids.
+  /// id. An older host uses the adapter's request id, which a reconnected adapter can reuse
+  /// for a different request, so its banners open the thread instead; a host that lists
+  /// `uniquePromptIDs` mints an id per prompt, which a stale answer can never match.
   func sessionSupportsBannerAnswers(_ session: ThreadSession) -> Bool {
-    sessionHost == nil  // hosted: `|| sessionHost supports unique prompt ids`, once it advertises that
+    session.hasUniquePromptIDs
   }
 
   /// Forget tickets whose prompt was answered some other way or whose session is gone.
