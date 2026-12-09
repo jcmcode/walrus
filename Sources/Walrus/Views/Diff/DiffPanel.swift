@@ -97,6 +97,17 @@ struct DiffPanel: View {
             : "Local changes to \(change.path) will be lost. This cannot be undone.")
       }
     }
+    .alert(
+      "Discard this hunk?",
+      isPresented: Binding(
+        get: { model.pendingHunkDiscard != nil }, set: { if !$0 { model.pendingHunkDiscard = nil } }),
+      presenting: model.pendingHunkDiscard
+    ) { hunk in
+      Button("Discard", role: .destructive) { model.discardHunk(hunk) }
+      Button("Cancel", role: .cancel) {}
+    } message: { hunk in
+      Text("The unstaged changes at \(hunk.reference) will be removed from the file. This cannot be undone.")
+    }
     .alert("Git error", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
       Button("OK") {}
     } message: {
@@ -141,6 +152,12 @@ final class DiffModel {
   var pr: PullRequest?
   var refreshing = false
   var pendingDiscard: GitFileChange?
+  /// A hunk waiting for the discard confirmation, with the patch built from the diff on show.
+  struct PendingHunk {
+    let reference: String
+    let patch: String
+  }
+  var pendingHunkDiscard: PendingHunk?
   var error: String?
   var commitMessage = ""
   var committing = false
@@ -289,6 +306,7 @@ final class DiffModel {
     }
     if notRepo || status.branch != previousBranch {
       pendingDiscard = nil
+      pendingHunkDiscard = nil
       diff = nil
     }
     updatePR()
@@ -349,6 +367,7 @@ final class DiffModel {
     mode = new
     diff = nil
     pendingDiscard = nil
+    pendingHunkDiscard = nil
     if new == .branch {
       diffLoading = true
       // Rebuild the list on every switch: it is a few Git calls, and it reloads the diff.
@@ -417,6 +436,46 @@ final class DiffModel {
 
   func discard(_ c: GitFileChange) {
     mutate { Git.discard($0, path: c.path, untracked: c.area == .untracked, renamedFrom: c.renamedFrom) }
+  }
+
+  /// Which per-hunk buttons a file's diff gets. A lone hunk is only safe to apply for a
+  /// plain modification: a new, deleted, renamed, copied, conflicted or binary file keeps
+  /// the whole-file buttons, and a branch review changes nothing.
+  enum HunkOps { case none, unstaged, staged }
+
+  func hunkOps(_ c: GitFileChange, _ d: DiffPresentation) -> HunkOps {
+    guard mode == .workingTree, c.status == "M", !d.isBinary else { return .none }
+    switch c.area {
+    case .unstaged: return .unstaged
+    case .staged: return .staged
+    case .untracked: return .none
+    }
+  }
+
+  /// Stage, unstage or (after confirming) discard the hunk whose header is row `index`.
+  /// The patch comes from the diff the user is looking at, so if the file has moved on Git
+  /// refuses it and nothing changes.
+  func applyHunk(at index: Int, _ action: HunkAction) {
+    guard let c = selected, let d = diff, let h = d.hunk(at: index) else { return }
+    let allowed: [HunkAction]
+    switch hunkOps(c, d) {
+    case .unstaged: allowed = [.stage, .discard]
+    case .staged: allowed = [.unstage]
+    case .none: allowed = []
+    }
+    guard allowed.contains(action), let patch = Git.hunkPatch(d.raw, hunk: h.ordinal) else {
+      error = "This hunk can't be changed on its own. Use the file's Stage, Unstage or Discard instead."
+      return
+    }
+    if action == .discard {
+      pendingHunkDiscard = PendingHunk(reference: DiffComment.reference(path: c.path, lines: h.lines), patch: patch)
+    } else {
+      mutate { Git.applyHunk($0, patch: patch, action: action) }
+    }
+  }
+
+  func discardHunk(_ hunk: PendingHunk) {
+    mutate { Git.applyHunk($0, patch: hunk.patch, action: .discard) }
   }
 
   func commit(stageAllIfNone: Bool = false) {
@@ -999,6 +1058,8 @@ struct DiffPresentation: Sendable {
     }
   }
   private(set) var untracked: Stamp?
+  /// The diff as Git printed it. A single-hunk patch needs the file header `rows` leaves out.
+  private(set) var raw = ""
 
   /// `base` is the commit a branch review starts from; nil shows the change's own area.
   @concurrent static func load(
@@ -1011,6 +1072,7 @@ struct DiffPresentation: Sendable {
     guard !Task.isCancelled else { return nil }
     var result = DiffPresentation(Git.parseDiff(raw))
     result.untracked = before
+    result.raw = raw
     return result
   }
 
@@ -1126,6 +1188,7 @@ private struct DiffViewer: View {
       note("Binary file")
     } else {
       let all = d.rows
+      let ops = model.hunkOps(c, d)
       let shown = min(limit, all.count)
       let width = gutterWidth * 2 + 22 + charWidth * CGFloat(d.columns(showing: shown))
       GeometryReader { geo in
@@ -1134,8 +1197,8 @@ private struct DiffViewer: View {
           LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(0..<shown, id: \.self) { i in
               DiffRowView(
-                row: all[i], minWidth: rowWidth, index: i, path: c.path, threadID: threadID, model: model,
-                appModel: appModel)
+                row: all[i], minWidth: rowWidth, index: i, path: c.path, threadID: threadID, hunkOps: ops,
+                model: model, appModel: appModel)
             }
             if all.count > limit {
               Button("Show \(min(rowCap, all.count - limit)) more lines (\(all.count - limit) hidden)") {
@@ -1163,6 +1226,8 @@ private struct DiffRowView: View {
   /// Repo-relative path of the file on show, for `path:line` references.
   let path: String
   let threadID: UUID?
+  /// Which stage / unstage / discard buttons a hunk header shows.
+  let hunkOps: DiffModel.HunkOps
   // References only: `body` reads nothing from them, so a row re-renders for its own hover
   // and never for the model's polls or another row's hover.
   let model: DiffModel
@@ -1221,7 +1286,51 @@ private struct DiffRowView: View {
       DiffComment.insertion(block, afterDraft: appModel.drafts[threadID] ?? ""), thread: threadID)
   }
 
+  @ViewBuilder private var hunkButtons: some View {
+    switch hunkOps {
+    case .unstaged:
+      hunkButton("Stage", Theme.green, help: "Stage this hunk") { model.applyHunk(at: index, .stage) }
+      hunkButton("Discard…", Theme.red, help: "Discard this hunk from the file") {
+        model.applyHunk(at: index, .discard)
+      }
+    case .staged:
+      hunkButton("Unstage", Theme.textDim, help: "Unstage this hunk") { model.applyHunk(at: index, .unstage) }
+    case .none:
+      EmptyView()
+    }
+  }
+
+  /// Shorter than the header text beside it, so the row's height stays what it was.
+  private func hunkButton(_ title: String, _ color: Color, help: String, _ action: @escaping () -> Void)
+    -> some View
+  {
+    Button(action: action) {
+      Text(title)
+        .font(Theme.ui(9.5, .medium))
+        .foregroundStyle(color)
+        .padding(.horizontal, 5)
+        .frame(height: 14)
+        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+        .overlay(RoundedRectangle(cornerRadius: Theme.corner(3)).stroke(Theme.border, lineWidth: 1))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(.trailing, 5)
+    .help(help)
+  }
+
   @ViewBuilder private var hunkMenu: some View {
+    switch hunkOps {
+    case .unstaged:
+      Button("Stage Hunk") { model.applyHunk(at: index, .stage) }
+      Button("Discard Hunk…", role: .destructive) { model.applyHunk(at: index, .discard) }
+      Divider()
+    case .staged:
+      Button("Unstage Hunk") { model.applyHunk(at: index, .unstage) }
+      Divider()
+    case .none:
+      EmptyView()
+    }
     if let threadID {
       Button("Ask Agent About This Hunk") {
         guard let h = model.diff?.hunk(at: index) else { return }
@@ -1240,6 +1349,7 @@ private struct DiffRowView: View {
         Text(verbatim: display)
           .foregroundStyle(row.kind == .hunk ? Theme.blue : Theme.textMuted)
           .padding(.horizontal, 8).padding(.vertical, 2)
+        if row.kind == .hunk { hunkButtons }
       } else {
         gutter(row.oldNo)
         gutter(row.newNo)
