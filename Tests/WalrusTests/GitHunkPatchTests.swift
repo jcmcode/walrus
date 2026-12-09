@@ -497,6 +497,20 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   if case .failure(let e) = r { t.expect(e.message.contains("left as it was"), e.message) } else { t.fail("wrote past the limit") }
   t.eq(bytes("h.txt"), shortText)
   t.eq(try fm.contentsOfDirectory(atPath: dir).filter { $0.contains("walrus-discard") }, [])
+  // Another program saves the file in place while the copy is being made: its save stays,
+  // nothing is discarded, and no copy is left.
+  let inPlace = shortText.replacingOccurrences(of: "short", with: "saved meanwhile")
+  r = Git.applyHunk(dir, path: "h.txt", shown: shown, hunk: 0, action: .discard, afterBackup: {
+    if let h = FileHandle(forUpdatingAtPath: dir + "/h.txt") {
+      h.truncateFile(atOffset: 0)
+      h.write(Data(inPlace.utf8))
+      h.closeFile()
+    }
+  })
+  if case .failure(let e) = r { t.expect(e.message.contains("no longer matches"), e.message) } else { t.fail("overwrote an in-place save") }
+  t.eq(bytes("h.txt"), inPlace)
+  t.eq(try fm.contentsOfDirectory(atPath: dir).filter { $0.contains("walrus-discard") }, [])
+  write(dir, "h.txt", shortText)
   // A file with another hard link: discarding in place would change both names. Refused.
   try fm.linkItem(atPath: dir + "/h.txt", toPath: dir + "/h-link.txt")
   r = Git.applyHunk(dir, path: "h.txt", shown: shown, hunk: 0, action: .discard)

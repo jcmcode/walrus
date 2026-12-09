@@ -305,9 +305,12 @@ public struct PullRequestDefaults: Equatable, Sendable {
     return same ? branch : "\(pushed.owner):\(branch)"
   }
 
-  /// True when the pull request comes from a fork `gh pr create` can't name the branch of:
-  /// one GitHub says an organization owns, or one it didn't say about.
-  public var headNeedsAPI: Bool { pushesToBaseRepository == false && pushOwnerIsOrganization != false }
+  /// True when the pull request comes from a fork. `gh pr create --head owner:branch` names
+  /// only an owner, which GitHub resolves to that owner's fork in the network, not
+  /// necessarily the repository that was pushed to (`alice/mirror` against the real fork
+  /// `alice/widget`), and can't name an organization's fork at all. So a fork's pull request
+  /// goes through the REST API with the head repository named (`GitHub.createPRAPIArgs`).
+  public var headNeedsAPI: Bool { pushesToBaseRepository == false }
 
   /// On in tests, whose remotes are local bare repositories standing in for GitHub.
   package nonisolated(unsafe) static var acceptsLocalPushes = false

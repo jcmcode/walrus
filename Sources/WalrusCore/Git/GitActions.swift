@@ -270,10 +270,23 @@ extension Git {
         "The merge would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first.")
     case .success: break
     }
-    // Bound to the expected HEAD, checked right before the files are touched: a checkout
+    stage(.updatingCheckout)
+    // What each path the merge touches is now, so a failed update can be undone without
+    // touching anything that wasn't this attempt's doing.
+    let snapshot: CheckoutSnapshot
+    switch CheckoutSnapshot.take(mainRepo, gitDir: gitDir, from: before, to: merge) {
+    case .failure(let e):
+      return refuse("Couldn't record the main checkout's files before updating them, so nothing was merged. \(e.message)")
+    case .success(let taken): snapshot = taken
+    }
+    // Keeping a file changes its ctime, which the index records: refreshed after, and before
+    // the HEAD check, so nothing runs between that check and `read-tree`.
+    _ = g(mainRepo, ["update-index", "-q", "--refresh"])
+    // Bound to the expected HEAD, checked last before the files are touched: a checkout
     // switched to another branch keeps that branch's files, and the merge still goes to `base`.
     let headNow = headRef()
     guard headNow == ref else {
+      snapshot.discard()
       guard g(mainRepo, ["update-ref", "-m", reason, ref, merge, before]).ok else { return baseMoved() }
       return .failure(
         MergeFailure(
@@ -281,14 +294,14 @@ extension Git {
             "'\(branch)' was merged into '\(base)' (merge commit \(short)), but the main checkout had switched to \(place(headNow)) by then, so its files were left as they are. Switch it to '\(base)' to see the merge.",
           nothingChanged: false, landed: true))
     }
-    guard commitID(mainRepo, "HEAD") == before, mergeHead() == nil else { return baseMoved() }
-    stage(.updatingCheckout)
-
-    _ = g(mainRepo, ["update-index", "-q", "--refresh"])
+    guard commitID(mainRepo, "HEAD") == before, mergeHead() == nil else {
+      snapshot.discard()
+      return baseMoved()
+    }
     let checkout = g(mainRepo, ["read-tree", "-m", "-u", before, merge], timeout: 120)
     guard checkout.ok else {
       let why = fail(checkout).message
-      switch undoCheckout(mainRepo, from: before, to: merge) {
+      switch snapshot.undo() {
       case .success(let leftAsFound):
         let note = leftAsFound.isEmpty ? "" : " Changes that weren't the merge's were left as found: \(leftAsFound.prefix(3).joined(separator: ", "))."
         return .failure(
@@ -304,6 +317,7 @@ extension Git {
             nothingChanged: false))
       }
     }
+    snapshot.discard()
     guard g(mainRepo, ["update-ref", "-m", reason, ref, merge, before]).ok else {
       // Something moved `base` during the update: take the files back to the confirmed commit.
       let back = g(mainRepo, ["read-tree", "-m", "-u", merge, before], timeout: 120)
@@ -358,77 +372,183 @@ extension Git {
     return r.ok ? .success(()) : .failure(fail(r))
   }
 
-  /// Undoes a `read-tree -m -u <from> <to>` that failed partway: Git checks everything before
+  /// The state, just before `read-tree -m -u <from> <to>`, of every path that update
+  /// touches, so that one failing partway can be undone. Git checks everything before
   /// writing, but then deletes and writes files one at a time, and a smudge filter or a full
-  /// disk can stop it in the middle, leaving the index at `from` and some files at `to`.
-  /// Only files that now hold exactly `to`'s version are put back (from the index) or, if
-  /// `from` didn't have them, removed: anything else is someone's own change and is left as
-  /// found, returned by name. Fails when the index isn't `from`'s or a file of ours stays.
-  private static func undoCheckout(_ cwd: String, from: String, to: String) -> Result<[String], GitError> {
-    let fromTree = objectID(cwd, "\(from)^{tree}")
-    guard g(cwd, ["write-tree"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines) == fromTree else {
-      return .failure(GitError("the index no longer matches the confirmed commit"))
+  /// disk can stop it in the middle, leaving the index at `from` and some files changed.
+  ///
+  /// Only a path that held exactly `from`'s version (clean against the index, or absent
+  /// where `from` has nothing) is ever put back, and only when it now shows something only
+  /// this attempt could have produced: absent, a new file where it was, or `to`'s version.
+  /// A path that was already the user's (an edit, even one equal to `to`'s version, or a
+  /// folder in place of a file) is never touched, nor is one that now holds neither. Each
+  /// clean file is kept as a hard link in the git dir: Git replaces a file rather than
+  /// rewriting it, so the link keeps the original, which goes back with its inode, mode and
+  /// times. Taken under the merge lock.
+  struct CheckoutSnapshot {
+    struct Entry {
+      var path: String
+      /// Not in `from`: the update would add it.
+      var added: Bool
+      /// It held `from`'s version.
+      var old: Bool
+      var device: dev_t = 0
+      var inode: ino_t = 0
+      var existed = false
+      /// The hard link that keeps it, when it existed and was `from`'s.
+      var kept: String?
     }
-    guard let top = topLevel(cwd) else { return .failure(GitError("the checkout's top folder is missing")) }
-    let lit = ["--literal-pathspecs"]
-    let listed = g(top, lit + ["diff", "--name-status", "-z", "--no-renames", from, to])
-    guard listed.ok else { return .failure(fail(listed)) }
-    let fields = listed.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
-    var restore: [String] = []
-    var leftAsFound: [String] = []
-    var stuck: [String] = []
-    var i = 0
-    while i + 1 < fields.count {
-      let (status, path) = (fields[i], fields[i + 1])
-      i += 2
+    let top: String
+    let from: String
+    let to: String
+    let keep: String
+    var entries: [Entry]
+
+    static func take(_ cwd: String, gitDir: String, from: String, to: String) -> Result<CheckoutSnapshot, GitError> {
+      guard let top = topLevel(cwd) else { return .failure(GitError("the checkout's top folder is missing")) }
+      let keep = gitDir + "/walrus-merge-undo"
+      try? FileManager.default.removeItem(atPath: keep)
+      guard mkdir(keep, 0o700) == 0 else { return .failure(GitError("can't make \(keep)")) }
+      let listed = g(top, ["--literal-pathspecs", "diff", "--name-status", "-z", "--no-renames", from, to])
+      guard listed.ok else { return .failure(fail(listed)) }
+      let fields = listed.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
+      var entries: [Entry] = []
+      var i = 0
+      while i + 1 < fields.count {
+        entries.append(Entry(path: fields[i + 1], added: fields[i] == "A", old: false))
+        i += 2
+      }
+      // Tracked paths whose file differs from the index (stat-refreshed just before).
+      var dirty: Set<String> = []
+      var rest = entries.filter { !$0.added }.map(\.path)[...]
+      while !rest.isEmpty {
+        let chunk = Array(rest.prefix(200))
+        rest = rest.dropFirst(200)
+        let d = g(top, ["--literal-pathspecs", "diff", "--name-only", "-z", "--"] + chunk)
+        guard d.ok else { return .failure(fail(d)) }
+        dirty.formUnion(d.stdout.split(separator: "\0").map(String.init))
+      }
+      for k in entries.indices {
+        let full = top + "/" + entries[k].path
+        var st = stat()
+        let exists = lstat(full, &st) == 0
+        let kind = exists ? st.st_mode & S_IFMT : 0
+        entries[k].existed = exists
+        if exists {
+          entries[k].device = st.st_dev
+          entries[k].inode = st.st_ino
+        }
+        if entries[k].added {
+          entries[k].old = !exists
+        } else {
+          entries[k].old = exists && (kind == S_IFREG || kind == S_IFLNK) && !dirty.contains(entries[k].path)
+          if entries[k].old {
+            let link = keep + "/\(k)"
+            if linkat(AT_FDCWD, full, AT_FDCWD, link, 0) == 0 { entries[k].kept = link }
+          }
+        }
+      }
+      return .success(CheckoutSnapshot(top: top, from: from, to: to, keep: keep, entries: entries))
+    }
+
+    func discard() { try? FileManager.default.removeItem(atPath: keep) }
+
+    /// Git's id for what is at `full` now (a file through the path's filters, or a link's
+    /// target), nil for anything else.
+    private func objectHere(_ path: String) -> String? {
       let full = top + "/" + path
       var st = stat()
-      let exists = lstat(full, &st) == 0
-      if status == "A" {
-        // Not in the index: ours only if it is exactly what the merge would have written.
-        guard exists else { continue }
-        let blob = objectID(top, "\(to):\(path)")
-        let here: String?
-        if st.st_mode & S_IFMT == S_IFLNK {
-          here = (try? FileManager.default.destinationOfSymbolicLink(atPath: full)).flatMap {
-            Shell.runWithInput(Shell.which("git") ?? "git", ["-C", top, "hash-object", "--stdin"], input: $0, cwd: nil, timeout: 30)
-              .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-          }
-        } else if st.st_mode & S_IFMT == S_IFREG {
-          here = g(top, ["hash-object", "--path=\(path)", "--", path]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-          here = nil
+      guard lstat(full, &st) == 0 else { return nil }
+      switch st.st_mode & S_IFMT {
+      case S_IFREG:
+        let r = g(top, ["hash-object", "--path=\(path)", "--", path])
+        return r.ok ? r.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+      case S_IFLNK:
+        return (try? FileManager.default.destinationOfSymbolicLink(atPath: full)).flatMap {
+          Shell.runWithInput(Shell.which("git") ?? "git", ["-C", top, "hash-object", "--stdin"], input: $0, cwd: nil, timeout: 30)
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let blob, here == blob {
+      default:
+        return nil
+      }
+    }
+
+    /// Puts back what this attempt changed. The paths that were already someone's own
+    /// changes, left alone, come back by name; a path of ours that can't be put back is a
+    /// failure, and then the kept copies stay in the git dir.
+    func undo() -> Result<[String], GitError> {
+      guard g(top, ["write-tree"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        == objectID(top, "\(from)^{tree}")
+      else {
+        return .failure(GitError("the index no longer matches the confirmed commit; copies of the files are in \(keep)"))
+      }
+      var leftAsFound: [String] = []
+      var stuck: [String] = []
+      var fromIndex: [String] = []
+      for e in entries {
+        guard e.old else {
+          leftAsFound.append(e.path)
+          continue
+        }
+        let full = top + "/" + e.path
+        var st = stat()
+        let exists = lstat(full, &st) == 0
+        let kind = exists ? st.st_mode & S_IFMT : 0
+        // As it was: the same file, or still nothing.
+        if e.existed ? (exists && st.st_dev == e.device && st.st_ino == e.inode) : !exists { continue }
+        // A folder is never anything this attempt wrote at a file's path, nor anything it removes.
+        if kind == S_IFDIR {
+          stuck.append(e.path)
+          continue
+        }
+        let here = exists ? objectHere(e.path) : nil
+        // Rewritten with the same contents: nothing to put back.
+        if !e.added, exists, here != nil, here == objectID(top, "\(from):\(e.path)") { continue }
+        let theirs = exists && here != objectID(top, "\(to):\(e.path)")
+        if theirs {
+          stuck.append(e.path)
+          continue
+        }
+        if e.added {
+          // It was absent and now holds the merge's file: this attempt's.
           if unlink(full) == 0 {
             var dir = (full as NSString).deletingLastPathComponent
             while dir.count > top.count, rmdir(dir) == 0 { dir = (dir as NSString).deletingLastPathComponent }
           } else {
-            stuck.append(path)
+            stuck.append(e.path)
           }
+        } else if let kept = e.kept {
+          // The original itself goes back over the merge's file, or into the empty place.
+          let parent = (full as NSString).deletingLastPathComponent
+          try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+          if rename(kept, full) != 0 { stuck.append(e.path) }
         } else {
-          leftAsFound.append(path)
+          fromIndex.append(e.path)
         }
-        continue
       }
-      // In the index: untouched if the file matches it, ours if it matches `to` (gone, for a
-      // file `to` deletes), anyone's otherwise.
-      if g(top, lit + ["diff", "--quiet", "--", path]).ok { continue }
-      if g(top, lit + ["diff", "--quiet", to, "--", path]).ok { restore.append(path) } else { leftAsFound.append(path) }
+      if !fromIndex.isEmpty {
+        let r = Shell.runWithInput(
+          Shell.which("git") ?? "git", ["-C", top, "checkout-index", "-f", "-u", "-z", "--stdin"],
+          input: fromIndex.joined(separator: "\0") + "\0", cwd: nil, timeout: 120)
+        if !r.ok { stuck += fromIndex }
+      }
+      // Verified, not assumed: each of ours is `from`'s version again.
+      for e in entries where e.old && !stuck.contains(e.path) {
+        var st = stat()
+        let exists = lstat(top + "/" + e.path, &st) == 0
+        let back = e.added ? !exists : (exists && objectHere(e.path) == objectID(top, "\(from):\(e.path)"))
+        if !back { stuck.append(e.path) }
+      }
+      if !stuck.isEmpty {
+        return .failure(GitError("still changed: \(stuck.prefix(3).joined(separator: ", ")); copies of the originals are in \(keep)"))
+      }
+      discard()
+      return .success(leftAsFound)
     }
-    if !restore.isEmpty {
-      let r = Shell.runWithInput(
-        Shell.which("git") ?? "git", ["-C", top, "checkout-index", "-f", "-u", "-z", "--stdin"],
-        input: restore.joined(separator: "\0") + "\0", cwd: nil, timeout: 120)
-      if !r.ok { return .failure(fail(r)) }
-      for path in restore where !g(top, lit + ["diff", "--quiet", "--", path]).ok { stuck.append(path) }
-    }
-    if !stuck.isEmpty { return .failure(GitError("still changed: \(stuck.prefix(3).joined(separator: ", "))")) }
-    return .success(leftAsFound)
   }
 
   /// The object `rev` (`<commit>:<path>`, `<commit>^{tree}`) names, nil when there is none.
-  private static func objectID(_ cwd: String, _ rev: String) -> String? {
+  fileprivate static func objectID(_ cwd: String, _ rev: String) -> String? {
     let r = g(cwd, ["rev-parse", "--verify", "--quiet", rev])
     let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     return r.ok && !s.isEmpty ? s : nil
