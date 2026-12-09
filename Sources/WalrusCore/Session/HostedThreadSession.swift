@@ -213,6 +213,7 @@ final class HostedThreadSession: ThreadSession {
   /// Views retain this mirror across a host swap. Restore previously live adapters and
   /// leave preloaded transcripts and terminal handoffs dormant until opened again.
   func reconnect(to host: SessionHostClient) {
+    cancelComposerFileCheck()
     client = host
     // The failed prompt Retry would resend was the retired host's; the new one has none.
     if retryItemID != nil { retryItemID = nil }
@@ -340,7 +341,10 @@ final class HostedThreadSession: ThreadSession {
   override func setMode(_ id: String) { perform(.mode(id)) }
   override func setModel(_ id: String) { perform(.model(id)) }
   override func setSetting(_ id: String, value: String) { perform(.setting(id, value)) }
-  override func shutdown() { perform(.shutdown) }
+  override func shutdown() {
+    cancelComposerFileCheck()
+    perform(.shutdown)
+  }
   /// Shown at once, as an in-process session does; the host merges it with changes the agent
   /// made meanwhile and the reply brings back the result.
   override func updateThread(_ change: (inout ThreadInfo) -> Void) {

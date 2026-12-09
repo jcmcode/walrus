@@ -418,7 +418,19 @@ public class ThreadSession {
 
   /// Bumped by every Stop (`cancel`), so something waiting to send (a composer checking
   /// its files) can tell the user stopped meanwhile.
-  @ObservationIgnored public internal(set) var stopCount = 0
+  @ObservationIgnored public internal(set) var stopCount = 0 {
+    didSet { cancelComposerFileCheck() }
+  }
+  /// A GUI submit can outlive the editor that started it. All editors of this session
+  /// share one check, and tearing down the session invalidates its result.
+  @ObservationIgnored package var composerFileCheck: Task<Void, Never>?
+  package func cancelComposerFileCheck() {
+    composerFileCheck?.cancel()
+    composerFileCheck = nil
+  }
+  /// Kept with the tray's session so a failed check is still visible on return.
+  package var missingComposerFiles = 0
+
   /// Whether a send would be taken now: not with the agent switched off, the thread
   /// archived, or the conversation open in the terminal (where `send` only explains).
   public var acceptsSends: Bool { spec.enabled && !thread.archived && !handedOff }
@@ -1083,6 +1095,7 @@ public class ThreadSession {
 
   /// Use a new launch spec from the next connect on (a running agent keeps going).
   public func updateSpec(_ spec: AgentSpec) {
+    if !spec.enabled { cancelComposerFileCheck() }
     self.spec = spec
   }
 
@@ -1111,6 +1124,7 @@ public class ThreadSession {
 
   /// Forget the current agent/session and invalidate in-flight work.
   private func resetConnection() {
+    cancelComposerFileCheck()
     flushStream()
     generation += 1
     connectTask?.cancel()

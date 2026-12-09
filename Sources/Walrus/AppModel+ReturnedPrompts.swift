@@ -33,6 +33,7 @@ extension AppModel {
       if !unsaved.isEmpty { existingSession(thread)?.returnsNotSaved(unsaved) }
     }
     guard !prompts.isEmpty else { return }
+    existingSession(thread)?.cancelComposerFileCheck()
     let merged = ReturnedPrompt.mergedDraft(drafts[thread], returning: prompts)
     var next = drafts
     next[thread] = merged.isEmpty ? nil : merged
@@ -42,7 +43,7 @@ extension AppModel {
     let tray = files.isEmpty ? draftAttachments[thread] : AttachmentStaging.merge(files, draftAttachments[thread] ?? [])
     draftStore.takeReturns(prompts.compactMap(\.id), thread: thread, into: next, tray: tray)
     drafts = next
-    if !files.isEmpty { draftAttachments[thread] = tray }
+    if !files.isEmpty { setComposerAttachments(tray, for: thread) }
     draftRestores[thread, default: 0] += 1
   }
 
