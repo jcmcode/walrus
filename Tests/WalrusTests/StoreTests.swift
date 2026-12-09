@@ -312,5 +312,10 @@ func shellTests(_ t: T) throws {
   t.expect(closed.ok && closed.stdout == "done\n", "a tool may close its input before consuming a prompt")
   let stalled = Shell.runWithInput("/bin/sleep", ["5"], input: input, cwd: nil, timeout: 0.15)
   t.eq(stalled.status, 124)
+  // A synchronous series of Git commands can run without a turn of the run loop.
+  let before = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
+  for _ in 0..<24 { _ = Shell.run(["/usr/bin/true"]) }
+  let after = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
+  t.expect(after < before + 12, "completed commands kept their pipes open: \(before) to \(after)")
   t.expect(Shell.environment["PATH"]?.contains("/opt/homebrew/bin") == true, "login PATH")
 }
