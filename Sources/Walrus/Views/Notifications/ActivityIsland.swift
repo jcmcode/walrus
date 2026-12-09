@@ -100,19 +100,22 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     // Track newly arrived permission prompts across both direct and hosted sessions.
     var activeNeedsInput: Set<UUID> = []
     var livePromptIDs: [UUID: String] = [:]
-    func readStatusesAndSnapshot(pinnedID: UUID?, suppressNew: Bool) -> IslandActivity {
-      var promptIDs: [UUID: String] = [:]
-      let snap = IslandActivity(
+    func snapshot(_ status: (UUID) -> ThreadStatus?) -> IslandActivity {
+      IslandActivity(
         threads: model.threads,
         completions: completions,
         permissionArrivals: permissionArrivals,
         dismissedPeeks: dismissedPeeks,
         showPermissionPeek: model.config.island.showPermissionPeek,
-        pinnedPeekID: pinnedID,
-        suppressNewPeek: suppressNew,
+        pinnedPeekID: hoveredPeek?.threadID,
+        suppressNewPeek: suppressPeekUntilHoverExit,
         replyingTo: replyTo,
-        now: now
-      ) { id in
+        now: now,
+        status: status)
+    }
+    func readStatusesAndSnapshot() -> IslandActivity {
+      var promptIDs: [UUID: String] = [:]
+      let snap = snapshot { id in
         guard let session = self.model.existingSession(id) else { return nil }
         let st = session.status
         if st == .needsInput {
@@ -134,11 +137,11 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
 
     var next: IslandActivity
     if observingSessions {
-      next = readStatusesAndSnapshot(pinnedID: hoveredPeek?.threadID, suppressNew: suppressPeekUntilHoverExit)
+      next = readStatusesAndSnapshot()
     } else {
       observingSessions = true
       next = withObservationTracking {
-        readStatusesAndSnapshot(pinnedID: hoveredPeek?.threadID, suppressNew: suppressPeekUntilHoverExit)
+        readStatusesAndSnapshot()
       } onChange: { [weak self] in
         Task { @MainActor [weak self] in
           guard let self else { return }
@@ -174,17 +177,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
 
     let arrivalUpdated = activeNeedsInput.contains(where: { permissionArrivals[$0] == now })
     if arrivalUpdated || hoverStateChanged {
-      next = IslandActivity(
-        threads: model.threads,
-        completions: completions,
-        permissionArrivals: permissionArrivals,
-        dismissedPeeks: dismissedPeeks,
-        showPermissionPeek: model.config.island.showPermissionPeek,
-        pinnedPeekID: hoveredPeek?.threadID,
-        suppressNewPeek: suppressPeekUntilHoverExit,
-        replyingTo: replyTo,
-        now: now
-      ) { self.model.existingSession($0)?.status }
+      next = snapshot { self.model.existingSession($0)?.status }
     }
 
     for row in next.rows where row.phase != .finished { completions[row.id] = nil }
@@ -371,36 +364,21 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   }
 
   private func installEnvironmentObservers() {
-    let screenToken = NotificationCenter.default.addObserver(
-      forName: NSApplication.didChangeScreenParametersNotification,
-      object: nil,
-      queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor [weak self] in
-        self?.cachedNotches.removeAll()
-        self?.repositionAfterEnvironmentChange()
+    /// Display changes and wake can move the notch, so they also drop its cached geometry.
+    func reposition(on name: Notification.Name, in center: NotificationCenter, forgetNotches: Bool) -> NSObjectProtocol {
+      center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          if forgetNotches { self?.cachedNotches.removeAll() }
+          self?.repositionAfterEnvironmentChange()
+        }
       }
     }
-    let spaceToken = NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.activeSpaceDidChangeNotification,
-      object: nil,
-      queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor [weak self] in
-        self?.repositionAfterEnvironmentChange()
-      }
-    }
-    let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.didWakeNotification,
-      object: nil,
-      queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor [weak self] in
-        self?.cachedNotches.removeAll()
-        self?.repositionAfterEnvironmentChange()
-      }
-    }
-    observers = [screenToken, spaceToken, wakeToken]
+    let workspace = NSWorkspace.shared.notificationCenter
+    observers = [
+      reposition(on: NSApplication.didChangeScreenParametersNotification, in: .default, forgetNotches: true),
+      reposition(on: NSWorkspace.activeSpaceDidChangeNotification, in: workspace, forgetNotches: false),
+      reposition(on: NSWorkspace.didWakeNotification, in: workspace, forgetNotches: true),
+    ]
   }
 
   /// Snap immediately on Space/display changes, then re-verify once macOS finishes

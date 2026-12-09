@@ -149,12 +149,7 @@ final class IslandPanel: NSPanel {
   }
 
   @objc private func tick(_ clock: CADisplayLink) {
-    let rawDT: CFTimeInterval
-    if lastFrameTime == 0 {
-      rawDT = max(0, clock.targetTimestamp - clock.timestamp)
-    } else {
-      rawDT = max(0, clock.targetTimestamp - lastFrameTime)
-    }
+    let rawDT = max(0, clock.targetTimestamp - (lastFrameTime == 0 ? clock.timestamp : lastFrameTime))
     lastFrameTime = clock.targetTimestamp
     if rawDT > 0.5 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       settle()

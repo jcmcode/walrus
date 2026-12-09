@@ -121,9 +121,7 @@ private struct ThemeCard: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
-    .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
-    .animation(.easeOut(duration: 0.15), value: selected)
+    .themeCardButton(hovering: $hovering, selected: selected)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("\(palette.name) theme")
     .accessibilityHint(palette.tagline)
@@ -163,9 +161,8 @@ private struct SystemThemeCard: View {
     Button(action: action) {
       HStack(spacing: 14) {
         ZStack {
-          ThemeMock(palette: ThemePalette.walrus.applying(surface), accent: resolved == .walrus ? (accent ?? ThemePalette.walrus.defaultAccent) : ThemePalette.walrus.defaultAccent)
-          ThemeMock(palette: ThemePalette.daylight.applying(surface), accent: resolved == .daylight ? (accent ?? ThemePalette.daylight.defaultAccent) : ThemePalette.daylight.defaultAccent)
-            .mask(DiagonalHalf())
+          mock(.walrus)
+          mock(.daylight).mask(DiagonalHalf())
         }
         .frame(width: 136, height: 85)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -192,12 +189,26 @@ private struct SystemThemeCard: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
-    .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
-    .animation(.easeOut(duration: 0.15), value: selected)
+    .themeCardButton(hovering: $hovering, selected: selected)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("Match System theme")
     .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+  }
+
+  /// Only the half showing the active appearance carries the live accent.
+  private func mock(_ palette: ThemePalette) -> some View {
+    ThemeMock(
+      palette: palette.applying(surface),
+      accent: resolved == palette ? (accent ?? palette.defaultAccent) : palette.defaultAccent)
+  }
+}
+
+extension View {
+  /// Plain button chrome with the cards' hover and selection animations.
+  fileprivate func themeCardButton(hovering: Binding<Bool>, selected: Bool) -> some View {
+    buttonStyle(.plain)
+      .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering.wrappedValue = h } }
+      .animation(.easeOut(duration: 0.15), value: selected)
   }
 }
 

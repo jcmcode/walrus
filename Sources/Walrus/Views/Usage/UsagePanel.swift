@@ -170,7 +170,7 @@ private struct UsageChip: View {
 }
 
 /// One agent in the expanded panel: a header row (tap to select) over its windows. The
-/// selected agent opens a detail area with exact reset times and `UsageAgentExtras`.
+/// selected agent opens a detail area with exact reset times and its banked resets.
 private struct UsageAgentDetail: View {
   let snapshot: UsageSnapshot
   let name: String
@@ -200,7 +200,7 @@ private struct UsageAgentDetail: View {
       if selected {
         VStack(alignment: .leading, spacing: 6) {
           Hairline()
-          UsageAgentExtras(snapshot: snapshot, name: name, now: now)
+          BankedResetRow(agent: snapshot.agent, name: name, usage: snapshot, now: now)
         }
         .padding(.horizontal, 8).padding(.bottom, 8)
         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -237,18 +237,6 @@ private struct UsageAgentDetail: View {
     }
     .padding(.horizontal, 8).padding(.vertical, 7)
     .contentShape(Rectangle())
-  }
-}
-
-/// Slot for per-agent extras shown in the selected agent's detail area (e.g. banked
-/// resets with an Apply action). Add agent-specific views here.
-private struct UsageAgentExtras: View {
-  let snapshot: UsageSnapshot
-  let name: String
-  let now: Date
-
-  var body: some View {
-    BankedResetRow(agent: snapshot.agent, name: name, usage: snapshot, now: now)
   }
 }
 

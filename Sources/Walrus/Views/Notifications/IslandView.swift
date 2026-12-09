@@ -193,16 +193,7 @@ struct IslandView: View {
           IslandWingLayout(edgeAlignment: .leading, fraction: detail) {
             HStack(spacing: 6 * detail) {
               signalIcon
-              IslandLabelReveal(fraction: detail, anchor: .leading) {
-                HStack(spacing: 6) {
-                  Text("Walrus").font(Theme.ui(12, .semibold)).foregroundStyle(IslandPalette.ink)
-                  if activity.needsInput > 0 {
-                    statusPill("\(activity.needsInput)", tint: IslandPalette.amber)
-                  } else if activity.running > 0 {
-                    statusPill("\(activity.running)", tint: IslandPalette.working)
-                  }
-                }
-              }
+              IslandLabelReveal(fraction: detail, anchor: .leading) { walrusTitle }
               .clipped().opacity(detail)
             }
           }
@@ -222,18 +213,14 @@ struct IslandView: View {
                   } else if activity.peek != nil {
                     Text("Done").foregroundStyle(IslandPalette.green)
                   } else if activity.needsInput > 0 {
-                    Text(count < 100 ? String(count) : "99+")
-                      .foregroundStyle(IslandPalette.amber)
-                      .contentTransition(reduceMotion ? .identity : .numericText())
+                    countText(IslandPalette.amber)
                   } else if activity.running == 1 {
                     IslandEqualizer(
                       tint: IslandPalette.working,
                       animate: !reduceMotion && previewLayout == nil
                     )
                   } else if count > 0 {
-                    Text(count < 100 ? String(count) : "99+")
-                      .foregroundStyle(IslandPalette.ink)
-                      .contentTransition(reduceMotion ? .identity : .numericText())
+                    countText(IslandPalette.ink)
                   } else {
                     chevron
                   }
@@ -263,15 +250,7 @@ struct IslandView: View {
               Text(statusLabel ?? "Walrus")
                 .foregroundStyle(activity.needsInput > 0 ? IslandPalette.amber : IslandPalette.ink)
                 .opacity(1 - detail)
-              HStack(spacing: 6) {
-                Text("Walrus").foregroundStyle(IslandPalette.ink)
-                if activity.needsInput > 0 {
-                  statusPill("\(activity.needsInput)", tint: IslandPalette.amber)
-                } else if activity.running > 0 {
-                  statusPill("\(activity.running)", tint: IslandPalette.working)
-                }
-              }
-              .opacity(detail)
+              walrusTitle.opacity(detail)
             }
             .font(Theme.ui(12, .semibold)).lineLimit(1)
             Spacer(minLength: 6)
@@ -299,6 +278,24 @@ struct IslandView: View {
     .accessibilityValue(island.expanded ? "Expanded, \(sessionCount)" : (statusLabel ?? "Idle"))
     .accessibilityHint(island.expanded ? "Collapse the Dynamic Island" : "Show agent sessions")
     .help(island.expanded ? "Collapse" : "Show agent sessions")
+  }
+
+  /// "Walrus" with the waiting (or else running) count, in the expanded header.
+  private var walrusTitle: some View {
+    HStack(spacing: 6) {
+      Text("Walrus").font(Theme.ui(12, .semibold)).foregroundStyle(IslandPalette.ink)
+      if activity.needsInput > 0 {
+        statusPill("\(activity.needsInput)", tint: IslandPalette.amber)
+      } else if activity.running > 0 {
+        statusPill("\(activity.running)", tint: IslandPalette.working)
+      }
+    }
+  }
+
+  private func countText(_ color: Color) -> some View {
+    Text(count < 100 ? String(count) : "99+")
+      .foregroundStyle(color)
+      .contentTransition(reduceMotion ? .identity : .numericText())
   }
 
   private func statusPill(_ text: String, tint: Color) -> some View {
@@ -875,6 +872,15 @@ private func islandSmoothstep(_ t: CGFloat) -> CGFloat {
   return x * x * (3 - 2 * x)
 }
 
+/// Shoulder size and bottom corner radius of the notched outline, both of which relax as
+/// the island opens. Shared by the fill and its rim so they stay in register.
+private func islandNotchCorners(_ rect: CGRect, headerHeight: CGFloat) -> (shoulder: CGFloat, radius: CGFloat) {
+  let progress = islandSmoothstep((rect.height - headerHeight) / 36)
+  let s = min(8 + 5 * progress, rect.height / 2, rect.width / 4)
+  let r = min(11 + 11 * progress, max(0, rect.height - s), max(0, (rect.width - 2 * s) / 2))
+  return (s, r)
+}
+
 /// Smoothly glides wing content between centered (compact) and edge-aligned (expanded)
 /// without an abrupt alignment snap mid-transition.
 private struct IslandWingLayout: Layout {
@@ -929,8 +935,7 @@ private struct IslandOutline: Shape {
       let radius = min(rect.height / 2, rect.width / 2, compactRadius + (22 - compactRadius) * progress)
       return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: rect)
     }
-    let s = min(8 + 5 * progress, rect.height / 2, rect.width / 4)
-    let r = min(11 + 11 * progress, max(0, rect.height - s), max(0, (rect.width - 2 * s) / 2))
+    let (s, r) = islandNotchCorners(rect, headerHeight: headerHeight)
     let x0 = rect.minX, x1 = rect.maxX, y0 = rect.minY, y1 = rect.maxY
 
     var path = Path()
@@ -970,9 +975,7 @@ private struct IslandNotchRim: Shape {
   var headerHeight: CGFloat
 
   func path(in rect: CGRect) -> Path {
-    let progress = islandSmoothstep((rect.height - headerHeight) / 36)
-    let s = min(8 + 5 * progress, rect.height / 2, rect.width / 4)
-    let r = min(11 + 11 * progress, max(0, rect.height - s), max(0, (rect.width - 2 * s) / 2))
+    let (s, r) = islandNotchCorners(rect, headerHeight: headerHeight)
     let inset: CGFloat = 0.4
     let x0 = rect.minX + inset, x1 = rect.maxX - inset, y0 = rect.minY, y1 = rect.maxY - inset
 

@@ -177,9 +177,7 @@ private struct PalettePanel: View {
                   }
                   row(item, selected: i == index)
                     .id(item.id)
-                    .onTapGesture {
-                      run(item)
-                    }
+                    .onTapGesture { run(item) }
                 }
               }
             }
@@ -193,14 +191,8 @@ private struct PalettePanel: View {
 
         Hairline()
         HStack(spacing: 14) {
-          HStack(spacing: 4) {
-            KeyHint("↑↓")
-            Text("navigate").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-          }
-          HStack(spacing: 4) {
-            KeyHint("⏎")
-            Text("select").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-          }
+          footerHint("↑↓", "navigate")
+          footerHint("⏎", "select")
           Spacer()
           if model.selectedThread != nil {
             Text("Type to search files, threads & actions")
@@ -242,6 +234,13 @@ private struct PalettePanel: View {
       guard press.modifiers == .control else { return .ignored }
       moveSelection(to: index - 1)
       return .handled
+    }
+  }
+
+  private func footerHint(_ key: String, _ label: String) -> some View {
+    HStack(spacing: 4) {
+      KeyHint(key)
+      Text(label).font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
     }
   }
 
