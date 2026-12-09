@@ -460,12 +460,11 @@ private extension CommandPalette {
     }
     out += githubItems()
 
-    let cwd = model.selectedThread?.cwd ?? Paths.home
     out.append(
       PaletteItem(
         id: "scratch-term", category: "Actions",
         title: "New Terminal",
-        subtitle: (cwd as NSString).abbreviatingWithTildeInPath,
+        subtitle: "~",
         symbol: "terminal", shortcut: "⌘T", searchText: "shell window",
         action: { [model] in model.newTerminal() }))
     out.append(
