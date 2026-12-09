@@ -120,6 +120,7 @@ runSuites([
   ("syntax", syntaxTests),
   ("file-ref", fileReferenceTests),
   ("markdown.dock", markdownDockTests),
+  ("markdown.links", markdownLinkTests),
   ("acp.subagents", subagentTests),
   ("subagents.bridge", subagentBridgeTests),
   ("subagents.modes", subagentModeTests),
