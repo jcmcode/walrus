@@ -61,11 +61,14 @@ final class TranscriptCommands {
 
   /// ⌘F. A note's own finder comes first, then the transcript in front; otherwise the
   /// main window comes forward and its transcript or, with none showing, the sidebar's
-  /// filter takes it. Under a sheet that has no transcript of its own, nothing does.
+  /// filter takes it. Under a sheet that has no transcript of its own, or while the
+  /// command palette is open, nothing does.
   func find(_ model: AppModel) {
+    if model.showPalette, NSApp.keyWindow === model.mainWindow { return }
     if Self.noteFinder(.showFindInterface) { return }
     if let controller = active(model) { return controller.openFind() }
-    guard NSApp.keyWindow?.sheetParent == nil, model.mainWindow?.attachedSheet == nil else { return }
+    guard !model.showPalette, NSApp.keyWindow?.sheetParent == nil, model.mainWindow?.attachedSheet == nil
+    else { return }
     model.showMainWindow()
     if let controller = active(model) {
       controller.openFind()

@@ -2114,6 +2114,7 @@ final class AppModel {
     persist()
     store.flush()
     draftStore.flush()
+    notificationPrefs.flush()
     githubCache.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()

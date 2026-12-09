@@ -40,19 +40,31 @@ func notificationTextTests(_ t: T) throws {
   func input(_ fields: [String: Any]) -> String {
     String(decoding: try! JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted]), as: UTF8.self)
   }
-  func run(_ command: String, title: String = "Tool call", key: String = "command", kind: String? = "execute") -> PermissionPrompt {
-    PermissionPrompt(
-      id: "7", tool: ToolInfo(id: "t", title: title, kind: kind, rawInput: input([key: command, "cwd": "/tmp/repo"])),
+  func run(
+    _ command: String, title: String = "Tool call", key: String = "command", kind: String? = "execute",
+    cwd: Any? = "/tmp/repo", extra: [String: Any] = [:]
+  ) -> PermissionPrompt {
+    var fields: [String: Any] = [key: command]
+    if let cwd { fields["cwd"] = cwd }
+    for (k, v) in extra { fields[k] = v }
+    return PermissionPrompt(
+      id: "7", tool: ToolInfo(id: "t", title: title, kind: kind, rawInput: input(fields)),
       options: [])
   }
   func titled(_ title: String, kind: String?, rawInput: String? = nil) -> PermissionPrompt {
     PermissionPrompt(id: "7", tool: ToolInfo(id: "t", title: title, kind: kind, rawInput: rawInput), options: [])
   }
-  func summary(_ prompt: PermissionPrompt?, subagent: Bool = false) -> NotificationText.PermissionSummary {
-    NotificationText.permission(agent: "Codex", permission: prompt, subagent: subagent)
+  func summary(
+    _ prompt: PermissionPrompt?, subagent: Bool = false,
+    threadCWD: String? = "/tmp/repo", sessionCWD: String? = nil
+  ) -> NotificationText.PermissionSummary {
+    NotificationText.permission(
+      agent: "Codex", permission: prompt, subagent: subagent, threadCWD: threadCWD, sessionCWD: sessionCWD)
   }
   let review = " Open the thread to review it."
   t.eq(summary(run("swift test")), .init(body: "Codex wants to run: swift test", complete: true))
+  t.eq(summary(run("swift test", cwd: "/tmp/repo/")), .init(body: "Codex wants to run: swift test", complete: true))
+  t.eq(summary(run("swift test", cwd: NSNull())), .init(body: "Codex wants to run: swift test", complete: true))
   // The title is display only: a placeholder, a shortened or a different one changes nothing.
   t.eq(summary(run("rm -rf build", title: "swift test")).body, "Codex wants to run: rm -rf build")
   t.eq(summary(run("ls", title: "ls", key: "CommandLine")), .init(body: "Codex wants to run: ls", complete: true))
@@ -60,6 +72,55 @@ func notificationTextTests(_ t: T) throws {
   // Quoted exactly: no markdown stripping, no whitespace folding.
   t.eq(summary(run("echo `whoami`  >  **out**")).body, "Codex wants to run: echo `whoami`  >  **out**")
   t.eq(summary(run("run tests.sh")).body, "Codex wants to run: run tests.sh")
+
+  // Working directory: a command outside the thread's checkout says where it runs, and
+  // two requests for the same command in different checkouts produce distinct banners.
+  let inOther = summary(run("rm -rf build", cwd: "/tmp/other"))
+  t.eq(inOther, .init(body: "Codex wants to run in /tmp/other: rm -rf build", complete: true))
+  let inThird = summary(run("rm -rf build", cwd: "/tmp/third"))
+  t.expect(inOther.body != inThird.body)
+  t.eq(summary(run("ls", cwd: nil, extra: ["Cwd": "/tmp/other"])),
+    .init(body: "Codex wants to run in /tmp/other: ls", complete: true))
+  t.eq(summary(run("ls", cwd: nil, extra: ["working_directory": "/tmp/other"])),
+    .init(body: "Codex wants to run in /tmp/other: ls", complete: true))
+  t.eq(summary(run("ls", cwd: "subdir")),
+    .init(body: "Codex wants to run in subdir: ls", complete: true))
+  t.eq(summary(run("ls", cwd: "/tmp/repo/../repo")),
+    .init(body: "Codex wants to run in /tmp/repo/../repo: ls", complete: true))
+  // Without a known thread checkout, a named directory is shown rather than assumed to match.
+  t.eq(summary(run("swift test", cwd: "/tmp/repo"), threadCWD: nil),
+    .init(body: "Codex wants to run in /tmp/repo: swift test", complete: true))
+  // Subagent banners are filed under their owner: keep the subagent label, and surface a
+  // subagent worktree when it differs from the owner's checkout.
+  t.eq(summary(run("swift test", cwd: nil), subagent: true, threadCWD: "/tmp/repo", sessionCWD: "/tmp/repo"),
+    .init(body: "Codex subagent wants to run: swift test", complete: true))
+  t.eq(summary(run("swift test", cwd: nil), subagent: true, threadCWD: "/tmp/repo", sessionCWD: "/tmp/wt-sub"),
+    .init(body: "Codex subagent wants to run in /tmp/wt-sub: swift test", complete: true))
+  t.eq(summary(run("swift test", cwd: "/tmp/other"), subagent: true, threadCWD: "/tmp/repo", sessionCWD: "/tmp/repo"),
+    .init(body: "Codex subagent wants to run in /tmp/other: swift test", complete: true))
+  t.eq(summary(run("swift test", cwd: "subdir"), subagent: true, threadCWD: "/tmp/repo", sessionCWD: "/tmp/wt-sub"),
+    .init(body: "Codex subagent wants to run a command in another directory." + review, complete: false))
+  // Length and safety checks apply to the whole displayed text (agent, directory, command).
+  let dirPrefix = "Codex wants to run in /tmp/other: "
+  let fitsDir = String(repeating: "a", count: NotificationText.bodyLimit - dirPrefix.count)
+  t.eq(summary(run(fitsDir, cwd: "/tmp/other")),
+    .init(body: dirPrefix + fitsDir, complete: true))
+  let overDir = summary(run(fitsDir + "b", cwd: "/tmp/other"))
+  t.expect(!overDir.complete && overDir.body.count == NotificationText.bodyLimit && overDir.body.hasSuffix("…"), overDir.body)
+  let hugeDir = "/" + String(repeating: "dir/", count: 40) + "leaf"
+  let overHugeDir = summary(run("ls", cwd: hugeDir))
+  t.expect(!overHugeDir.complete && overHugeDir.body.count == NotificationText.bodyLimit && overHugeDir.body.hasSuffix("…"), overHugeDir.body)
+  let longAgent = NotificationText.permission(
+    agent: String(repeating: "A", count: NotificationText.bodyLimit), permission: run("ls"), threadCWD: "/tmp/repo")
+  t.expect(!longAgent.complete && longAgent.body.count == NotificationText.bodyLimit)
+  for badDir in ["", " /tmp/other", "/tmp/other ", "/tmp/a\n/tmp/b", "/tmp/a\u{200B}b", "/tmp/a\tb"] {
+    let s = summary(run("ls", cwd: badDir))
+    t.eq(s, .init(body: "Codex wants to run a command in another directory." + review, complete: false))
+  }
+  t.eq(summary(run("ls", cwd: ["/tmp/other"])),
+    .init(body: "Codex wants to run a command in another directory." + review, complete: false))
+  t.eq(summary(run("ls", cwd: "/tmp/a", extra: ["workdir": "/tmp/b"])),
+    .init(body: "Codex wants to run a command in another directory." + review, complete: false))
 
   // No readable command, no buttons: the title alone never backs Allow Once.
   let placeholder = titled("Tool call", kind: "execute")
@@ -243,6 +304,33 @@ func bannerPayloadTests(_ t: T) throws {
   t.expect(!BannerPayload.thread(thread, prompt: PermissionPrompt(id: "1", tool: tool, options: [once, always]), ticket: "T").actionable)
   t.expect(!BannerPayload.thread(thread, prompt: PermissionPrompt(id: "1", tool: tool, options: [always, reject]), ticket: "T").actionable)
   t.eq(BannerPayload.thread(thread, prompt: twoAllows, ticket: "T").userInfo.count, 1)
+
+  // Duplicate or empty option ids get no buttons: Deny must never resolve to Allow Once,
+  // and Allow Once must never share an id with Allow Always or another option.
+  let dupCases: [[PermissionOption]] = [
+    [PermissionOption(id: "same", name: "Allow", kind: "allow_once"),
+     PermissionOption(id: "same", name: "Reject", kind: "reject_once")],
+    [PermissionOption(id: "same", name: "Allow", kind: "allow_once"),
+     PermissionOption(id: "same", name: "Always", kind: "allow_always"),
+     reject],
+    [once,
+     PermissionOption(id: "same", name: "Always", kind: "allow_always"),
+     PermissionOption(id: "same", name: "Reject", kind: "reject_once")],
+    [once,
+     PermissionOption(id: "same", name: "Reject", kind: "reject_once"),
+     PermissionOption(id: "same", name: "Always reject", kind: "reject_always")],
+    [once, reject, PermissionOption(id: once.id, name: "Other", kind: "custom")],
+    [PermissionOption(id: "", name: "Allow", kind: "allow_once"), reject],
+    [once, PermissionOption(id: "", name: "Reject", kind: "reject_once")],
+  ]
+  for opts in dupCases {
+    let prompt = PermissionPrompt(id: "1", tool: tool, options: opts)
+    t.expect(BannerPayload.quickAnswers(for: prompt) == nil)
+    t.expect(!BannerPayload.thread(thread, prompt: prompt, ticket: "T").actionable)
+    var dupTickets = BannerTickets()
+    let tk = dupTickets.issue(session: sub, prompt: prompt)
+    t.expect(dupTickets.redeem(session: sub, ticket: tk, optionID: opts[0].id, current: prompt) == nil)
+  }
 
   // Malformed button payloads are refused outright: no answer, no fallback to the owning
   // thread's session, no opening anything.
@@ -486,11 +574,11 @@ func notificationStateTests(_ t: T) throws {
   let group = DispatchGroup()
   for id in idsA {
     group.enter()
-    storeA.modifyAsync({ state in (state.setMuted(true, thread: id), ()) }) { _, _ in group.leave() }
+    storeA.modifyAsync({ state in (state.setMuted(true, thread: id), ()) }) { _ in group.leave() }
   }
   for id in idsB {
     group.enter()
-    storeB.modifyAsync({ state in (state.setMuted(true, thread: id), ()) }) { _, _ in group.leave() }
+    storeB.modifyAsync({ state in (state.setMuted(true, thread: id), ()) }) { _ in group.leave() }
   }
   t.expect(group.wait(timeout: .now() + 10) == .success)
   storeA.flush()
@@ -498,4 +586,91 @@ func notificationStateTests(_ t: T) throws {
   let merged = storeA.load()
   for id in idsA + idsB { t.expect(merged.isMuted(id), "concurrent mute survived") }
   t.expect(FileManager.default.fileExists(atPath: storeA.lockURL.path), "sibling lock file used")
+
+  // Opening a store when state.json is missing or unreadable (empty thread list) keeps saved mutes.
+  let emptyDir = FileManager.default.temporaryDirectory.appendingPathComponent("ns-empty-\(UUID())")
+  defer { try? FileManager.default.removeItem(at: emptyDir) }
+  try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+  try Data("{not json".utf8).write(to: emptyDir.appendingPathComponent("state.json"))
+  let emptyStateStore = Store(
+    stateURL: emptyDir.appendingPathComponent("state.json"),
+    threadsDir: emptyDir.appendingPathComponent("threads"))
+  let emptyNotifURL = emptyDir.appendingPathComponent("notification-state.json")
+  let keptMute = UUID()
+  let preStore = NotificationStateStore(url: emptyNotifURL)
+  t.expect(preStore.modify { $0.setMuted(true, thread: keptMute) }?.isMuted(keptMute) == true)
+  let loadedAppState = emptyStateStore.load()
+  t.expect(loadedAppState.threads.isEmpty)
+  let reopened = NotificationStateStore(url: emptyNotifURL)
+  t.expect(reopened.load().isMuted(keptMute), "mutes survive opening with an empty thread list")
+
+  // flush() drains pending async writes so a mute saved right before quit is on disk.
+  let flushMute = UUID()
+  reopened.modifyAsync({ state in (state.setMuted(true, thread: flushMute), ()) })
+  reopened.flush()
+  t.expect(NotificationState.load(from: emptyNotifURL).isMuted(flushMute), "flush persists queued mute")
+
+  // Write failure: save(to:) returns false, modify returns nil (never the proposed state),
+  // and modifyAsync reports .failed(onDisk:) with the intact state from disk.
+  let failDir = FileManager.default.temporaryDirectory.appendingPathComponent("ns-fail-\(UUID())")
+  defer {
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: failDir.path)
+    try? FileManager.default.removeItem(at: failDir)
+  }
+  let failURL = failDir.appendingPathComponent("notification-state.json")
+  let failStore = NotificationStateStore(url: failURL)
+  let savedMute = UUID(), failedMute = UUID()
+  t.expect(failStore.modify { $0.setMuted(true, thread: savedMute) }?.isMuted(savedMute) == true)
+
+  // Save failure when target path is a directory.
+  let dirTarget = failDir.appendingPathComponent("as-dir")
+  try FileManager.default.createDirectory(at: dirTarget, withIntermediateDirectories: true)
+  t.expect(!failStore.load().save(to: dirTarget))
+
+  // Write failure inside the lock: make parent directory read-only so lock opens, atomic write fails.
+  try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: failDir.path)
+  if geteuid() != 0 {
+    t.expect(!failStore.load().save(to: failURL), "read-only parent blocks atomic write")
+    t.expect(failStore.modify { $0.setMuted(true, thread: failedMute) } == nil, "write failure returns nil")
+    final class OutcomeBox: @unchecked Sendable {
+      var failedOnDisk: NotificationState?
+      var saved = false
+    }
+    let writeSem = DispatchSemaphore(value: 0)
+    let writeBox = OutcomeBox()
+    failStore.modifyAsync({ state in (state.setMuted(true, thread: failedMute), ()) }) { outcome in
+      switch outcome {
+      case .saved: writeBox.saved = true
+      case .failed(let onDisk): writeBox.failedOnDisk = onDisk
+      }
+      writeSem.signal()
+    }
+    t.expect(writeSem.wait(timeout: .now() + 5) == .success)
+    t.expect(!writeBox.saved)
+    t.expect(writeBox.failedOnDisk?.isMuted(savedMute) == true && writeBox.failedOnDisk?.isMuted(failedMute) == false,
+      "write failure reconciles with on-disk state")
+  }
+  try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: failDir.path)
+
+  // Lock failure: replace the lock file with a directory so open() fails with EISDIR.
+  try FileManager.default.removeItem(at: failStore.lockURL)
+  try FileManager.default.createDirectory(at: failStore.lockURL, withIntermediateDirectories: true)
+  t.expect(failStore.modify { $0.setMuted(true, thread: failedMute) } == nil, "lock failure returns nil")
+  final class LockOutcomeBox: @unchecked Sendable {
+    var failedOnDisk: NotificationState?
+    var saved = false
+  }
+  let lockSem = DispatchSemaphore(value: 0)
+  let lockBox = LockOutcomeBox()
+  failStore.modifyAsync({ state in (state.setMuted(true, thread: failedMute), ()) }) { outcome in
+    switch outcome {
+    case .saved: lockBox.saved = true
+    case .failed(let onDisk): lockBox.failedOnDisk = onDisk
+    }
+    lockSem.signal()
+  }
+  t.expect(lockSem.wait(timeout: .now() + 5) == .success)
+  t.expect(!lockBox.saved)
+  t.expect(lockBox.failedOnDisk?.isMuted(savedMute) == true && lockBox.failedOnDisk?.isMuted(failedMute) == false,
+    "lock failure reconciles with on-disk state")
 }

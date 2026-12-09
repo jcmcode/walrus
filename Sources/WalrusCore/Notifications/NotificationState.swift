@@ -108,11 +108,17 @@ package struct NotificationState: Codable, Equatable, Sendable {
     return (try? JSONDecoder().decode(NotificationState.self, from: data)) ?? NotificationState()
   }
 
-  package func save(to url: URL) {
-    guard let data = try? JSONEncoder().encode(self) else { return }
-    try? FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? data.write(to: url, options: .atomic)
+  @discardableResult
+  package func save(to url: URL) -> Bool {
+    do {
+      let data = try JSONEncoder().encode(self)
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try data.write(to: url, options: .atomic)
+      return true
+    } catch {
+      return false
+    }
   }
 }
 
@@ -121,6 +127,13 @@ package struct NotificationState: Codable, Equatable, Sendable {
 /// off the main thread and replaces the file atomically, so two Walrus processes sharing
 /// one store don't overwrite each other's mutes or usage alerts.
 package final class NotificationStateStore: @unchecked Sendable {
+  package enum ModifyOutcome<T: Sendable>: Sendable {
+    /// The locked read-modify-write succeeded; `state` is what is now on disk.
+    case saved(state: NotificationState, value: T)
+    /// Taking the lock or writing the updated file failed; `onDisk` is what is still on disk.
+    case failed(onDisk: NotificationState)
+  }
+
   package let url: URL
   package let lockURL: URL
   private let queue: DispatchQueue
@@ -146,6 +159,7 @@ package final class NotificationStateStore: @unchecked Sendable {
   /// Synchronous locked read-modify-write. Call off the main thread.
   /// `change` returns `(changed, value)`: the file is rewritten atomically only when
   /// `changed` is true, and the latest state (including other processes' changes) is returned.
+  /// Returns nil when the lock cannot be taken or writing the updated file fails.
   @discardableResult
   package func modify<T>(
     _ change: (inout NotificationState) -> (changed: Bool, value: T)
@@ -153,7 +167,7 @@ package final class NotificationStateStore: @unchecked Sendable {
     withFileLock {
       var latest = NotificationState.load(from: url)
       let result = change(&latest)
-      if result.changed { latest.save(to: url) }
+      if result.changed, !latest.save(to: url) { return nil }
       return (latest, result.value)
     }
   }
@@ -164,14 +178,18 @@ package final class NotificationStateStore: @unchecked Sendable {
   }
 
   /// Run `change` as a locked read-modify-write on this store's background queue, then call
-  /// `completion` with the resulting state and return value.
+  /// `completion` with either the persisted state and return value or the state still on disk
+  /// when locking or writing fails.
   package func modifyAsync<T: Sendable>(
     _ change: @escaping @Sendable (inout NotificationState) -> (changed: Bool, value: T),
-    completion: (@Sendable (NotificationState, T) -> Void)? = nil
+    completion: (@Sendable (ModifyOutcome<T>) -> Void)? = nil
   ) {
     queue.async { [self] in
-      guard let result = modify(change) else { return }
-      completion?(result.state, result.value)
+      if let result = modify(change) {
+        completion?(.saved(state: result.state, value: result.value))
+      } else {
+        completion?(.failed(onDisk: load()))
+      }
     }
   }
 
@@ -180,7 +198,7 @@ package final class NotificationStateStore: @unchecked Sendable {
     queue.sync {}
   }
 
-  private func withFileLock<T>(_ body: () -> T) -> T? {
+  private func withFileLock<T>(_ body: () -> T?) -> T? {
     try? FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
