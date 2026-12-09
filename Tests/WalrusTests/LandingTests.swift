@@ -822,6 +822,7 @@ func landingMergeSwitchTests(_ t: T) throws {
   try write("feature", "base\n")
   try write("side", "base\n")
   try write("notes", "base\n")
+  try write("empty", "")
   try git(dir, ["add", "."])
   try git(dir, ["commit", "-qm", "base"])
   let before = rev(dir, ["rev-parse", "HEAD"])
@@ -859,53 +860,86 @@ func landingMergeSwitchTests(_ t: T) throws {
     try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
   }
 
-  // Until a switch commits its index.lock the old index is still readable. A failed
-  // read-tree does not own a file removed by the writer holding that lock.
-  let busy = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
-    guard stage == .startingCheckout else { return }
+  // An intent-to-add entry for a tracked empty file can look identical in a diff.
+  // Git would commit a different tree, so the locked comparison must refuse it.
+  var intentTree: String?
+  let intent = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+    guard stage == .checkoutUpdated else { return }
     do {
-      try Data().write(to: URL(fileURLWithPath: dir + "/.git/index.lock"), options: .withoutOverwriting)
-      try fm.removeItem(atPath: dir + "/feature")
-    } catch { t.fail("stage concurrent checkout: \(error)") }
+      try git(dir, ["rm", "-q", "--cached", "--", "empty"])
+      try git(dir, ["add", "-N", "--", "empty"])
+      intentTree = try git(dir, ["write-tree"])
+    } catch { t.fail("stage intent to add: \(error)") }
   }
-  if case .failure(let e) = busy {
-    t.expect(!e.landed && !e.nothingChanged && e.message.contains("index"), e.message)
-  } else { t.fail("merged over a busy index") }
-  t.expect(!fm.fileExists(atPath: dir + "/feature"))
+  if case .failure(let e) = intent {
+    t.expect(!e.landed && !e.nothingChanged && e.message.contains("staged tree"), e.message)
+  } else { t.fail("published despite a different staged tree") }
   t.eq(rev(dir, ["rev-parse", "main"]), before)
-  try fm.removeItem(atPath: dir + "/.git/index.lock")
-  try git(dir, ["restore", "--", "feature"])
+  t.eq(try git(dir, ["write-tree"]), intentTree)
+  t.expect(fm.fileExists(atPath: dir + "/empty"))
+  try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
 
-  // A reference hook writes after the pre-publication check. Reset the worktree text
-  // alone so its contents match the merge while the index still contains another blob.
-  let restage = "echo concurrent > notes && git add -- notes && echo base > notes"
-  try hook("reference-transaction", "if test \"$1\" = committed && grep -q ' refs/heads/main$'; then \(restage); fi")
+  // While another writer still holds index.lock, neither undo nor publication may
+  // touch its working file or remove its lock. The old index may still be readable.
+  for when in [Git.MergeStage.startingCheckout, .checkoutUpdated] {
+    let busy = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+      guard stage == when else { return }
+      do {
+        try Data("writer".utf8).write(to: URL(fileURLWithPath: dir + "/.git/index.lock"), options: .withoutOverwriting)
+        try fm.removeItem(atPath: dir + "/feature")
+      } catch { t.fail("stage concurrent checkout: \(error)") }
+    }
+    if case .failure(let e) = busy {
+      t.expect(!e.landed && !e.nothingChanged, e.message)
+    } else { t.fail("merged over a busy index") }
+    t.expect(!fm.fileExists(atPath: dir + "/feature"))
+    t.eq(try String(contentsOfFile: dir + "/.git/index.lock", encoding: .utf8), "writer")
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    try fm.removeItem(atPath: dir + "/.git/index.lock")
+    try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+  }
+
+  // The committed reference hook runs before update-ref acknowledges publication. A
+  // real switch in that interval must fail on the index lock, before installing even
+  // the disjoint sibling file. An independent working-file edit must still survive.
+  try hook("reference-transaction", """
+    if test "$1" = committed && grep -q ' refs/heads/main$'; then
+      git switch -q sibling 2>.git/switch-error
+      echo "$?" > .git/switch-status
+      echo concurrent > notes
+    fi
+    """)
   let published = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before)
   if case .failure(let e) = published {
-    t.expect(e.landed && !e.nothingChanged && e.message.contains("staged"), e.message)
-  } else { t.fail("reported clean after the index changed during publication") }
+    t.expect(e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
+  } else { t.fail("reported clean after the hook edited a tracked file during publication") }
+  t.eq(try String(contentsOfFile: dir + "/.git/switch-status", encoding: .utf8), "128\n")
+  t.expect(try String(contentsOfFile: dir + "/.git/switch-error", encoding: .utf8).contains("index.lock"))
+  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
   t.eq(rev(dir, ["rev-parse", "main^1"]), before)
   t.eq(rev(dir, ["rev-parse", "main^2"]), tip)
-  t.eq(rev(dir, ["show", ":notes"]), "concurrent")
-  t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "base\n")
+  t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
+  t.eq(rev(dir, ["write-tree"]), rev(dir, ["rev-parse", "main^{tree}"]))
+  t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "base\n")
+  t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "concurrent\n")
   t.expect(!fm.fileExists(atPath: dir + "/.git/post-merge-ran"))
 
-  // The post-merge hook itself can leave an unstaged edit with the merge tree still staged.
+  // Normal post-merge hooks can stage changes once the publication lock is released.
   try fm.removeItem(atPath: dir + "/.git/hooks/reference-transaction")
-  try git(dir, ["restore", "--staged", "--", "notes"])
+  try git(dir, ["restore", "--", "notes"])
   let landed = rev(dir, ["rev-parse", "main"])
   try git(dir, ["switch", "-qc", "followup"])
   commit(dir, "feature", "followup")
   let followup = rev(dir, ["rev-parse", "HEAD"])
   try git(dir, ["switch", "-q", "main"])
-  try hook("post-merge", "echo unstaged > notes")
+  try hook("post-merge", "echo concurrent > notes && git add -- notes && echo base > notes")
   let afterHook = Git.mergeIntoBase(mainRepo: dir, branch: "followup", base: "main", tip: followup, baseTip: landed)
   if case .failure(let e) = afterHook {
-    t.expect(e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
-  } else { t.fail("reported clean after the hook edited a tracked file") }
+    t.expect(e.landed && !e.nothingChanged && e.message.contains("staged tree"), e.message)
+  } else { t.fail("reported clean after the hook staged a different tree") }
   t.eq(rev(dir, ["rev-parse", "main^2"]), followup)
-  t.eq(rev(dir, ["show", ":notes"]), "base")
-  t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "unstaged\n")
+  t.eq(rev(dir, ["show", ":notes"]), "concurrent")
+  t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "base\n")
 }
 
 /// A value shared between test threads.

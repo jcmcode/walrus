@@ -375,13 +375,16 @@ extension Git {
       }
     }
     stage(.checkoutUpdated)
-    guard indexMatches(mainRepo, result.tree) else {
+    do {
+      if let failure = try publishWithVerifiedIndex(mainRepo, tree: result.tree, scratch: snapshot.keep, publish: publish) {
+        return .failure(failure)
+      }
+    } catch {
       retainOriginals = true
       return .failure(MergeFailure(
-        message: "Couldn't verify the staged tree against the merge result. Nothing was published. Inspect the checkout with `git status`. Copies of the originals are in \(snapshot.keep).",
+        message: "Nothing was published. \(errorDetail(error)) Inspect the checkout with `git status`. Copies of the originals are in \(snapshot.keep).",
         nothingChanged: false))
     }
-    if let failure = publish() { return .failure(failure) }
     func checkPublishedCheckout() -> MergeFailure? {
       let reason: String
       if headRef() != ref || commitID(mainRepo, "HEAD") != merge {
@@ -404,9 +407,44 @@ extension Git {
 
   /// write-tree takes Git's index lock. A switch still writing its checkout may have the
   /// old tree on disk, so an unlocked comparison could authorize undo over its files.
-  private static func indexMatches(_ repo: String, _ tree: String) -> Bool {
-    let index = g(repo, ["-c", "core.hooksPath=/dev/null", "write-tree"])
+  private static func indexMatches(_ repo: String, _ tree: String, indexFile: String? = nil) -> Bool {
+    var environment = Shell.environment
+    if let indexFile { environment["GIT_INDEX_FILE"] = indexFile }
+    let index = Shell.runBytes(["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "write-tree"], env: environment).result
     return index.ok && index.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == tree
+  }
+
+  /// read-tree has released the index by now. Take Git's lock before reading it again
+  /// and keep it until the prepared ref transaction acknowledges publication. A switch
+  /// that won the lock first may already have installed a different tree.
+  private static func publishWithVerifiedIndex(
+    _ repo: String, tree: String, scratch: String, publish: () -> MergeFailure?
+  ) throws -> MergeFailure? {
+    let path = g(repo, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
+    guard path.ok, path.stdout.first == "/", path.stdout.last == "\n" else {
+      throw GitError("Couldn't locate the checkout's index.")
+    }
+    let index = URL(fileURLWithPath: String(path.stdout.dropLast())).resolvingSymlinksInPath().path
+    let lock = index + ".lock"
+    let fd = open(lock, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { throw GitError("Couldn't lock the staged tree (\(String(cString: strerror(errno)))).") }
+    defer {
+      var held = stat(), named = stat()
+      if fstat(fd, &held) == 0, lstat(lock, &named) == 0,
+        held.st_dev == named.st_dev, held.st_ino == named.st_ino {
+        unlink(lock)
+      }
+      close(fd)
+    }
+    // write-tree needs its own lock, so run it against a private copy of the locked
+    // index. A diff can hide a missing empty blob behind an intent-to-add entry.
+    let copy = scratch + "/publication-index"
+    defer { unlink(copy) }
+    guard copyfile(index, copy, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_CLONE | COPYFILE_EXCL)) == 0,
+      indexMatches(repo, tree, indexFile: copy) else {
+      throw GitError("Couldn't verify the staged tree against the merge result.")
+    }
+    return publish()
   }
 
   /// Fast-forwards `worktree`'s branch to `commit` (a pull request's head, possibly a fork's)
