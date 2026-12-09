@@ -32,11 +32,28 @@ struct DiffPanel: View {
           .background(Theme.sidebar)
       } else {
         DiffHeader(model: model)
+        if let base = model.branchBase { DiffModeBar(model: model, base: base) }
         Hairline()
-        if model.status.files.isEmpty {
-          placeholder("Working tree clean", systemImage: "checkmark.circle", detail: nil)
+        if model.mode == .branch {
+          if !model.branchLoaded {
+            ProgressView().controlSize(.small)
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+              .background(Theme.bg)
+          } else if model.branchFiles.isEmpty {
+            placeholder(
+              "No changes since \(model.branchBase?.label ?? "the base")", systemImage: "checkmark.circle",
+              detail: nil)
+          } else {
+            FileListView(model: model, threadID: threadID, appModel: appModel)
+            Hairline()
+            DiffViewer(model: model, threadID: threadID, appModel: appModel)
+          }
+        } else if model.status.files.isEmpty {
+          placeholder(
+            "Working tree clean", systemImage: "checkmark.circle",
+            detail: model.branchBase.map { "Switch to Branch to review the commits since \($0.label)" })
         } else {
-          CommitBar(model: model)
+          CommitBar(model: model, threadID: threadID, appModel: appModel)
           Hairline()
           FileListView(model: model, threadID: threadID, appModel: appModel)
           Hairline()
@@ -51,6 +68,8 @@ struct DiffPanel: View {
       // pauses while Walrus is in the background (refreshing on return) and eases off
       // while the tree stays the same.
       do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+      // Read here, not in `body`, so the panel doesn't re-render with the thread index.
+      model.pinnedBase = threadID.flatMap { appModel.threadInfo(for: $0)?.worktreeBaseSHA }
       GitStatusShare.panelAppeared(cwd)
       defer { GitStatusShare.panelDisappeared(cwd) }
       await model.refresh(force: true)
@@ -77,6 +96,17 @@ struct DiffPanel: View {
             ? "Git will delete untracked files at \(change.path). Ignored files and nested checkouts are kept. This cannot be undone."
             : "Local changes to \(change.path) will be lost. This cannot be undone.")
       }
+    }
+    .alert(
+      "Discard this hunk?",
+      isPresented: Binding(
+        get: { model.pendingHunkDiscard != nil }, set: { if !$0 { model.pendingHunkDiscard = nil } }),
+      presenting: model.pendingHunkDiscard
+    ) { hunk in
+      Button("Discard", role: .destructive) { model.discardHunk(hunk) }
+      Button("Cancel", role: .cancel) {}
+    } message: { hunk in
+      Text("The unstaged changes at \(hunk.reference) will be removed from the file. This cannot be undone.")
     }
     .alert("Git error", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
       Button("OK") {}
@@ -122,10 +152,43 @@ final class DiffModel {
   var pr: PullRequest?
   var refreshing = false
   var pendingDiscard: GitFileChange?
+  /// A hunk waiting for the discard confirmation, with the patch built from the diff on show.
+  struct PendingHunk {
+    let reference: String
+    let patch: String
+  }
+  var pendingHunkDiscard: PendingHunk?
   var error: String?
   var commitMessage = ""
   var committing = false
   var commitSuccess: String?
+  /// A generated commit message is on its way (one CLI run of the thread's agent).
+  var generatingMessage = false
+  /// Why the last generation failed, shown under the commit field.
+  var generateError: String?
+  /// A message that arrived after the user had started typing their own. It is offered
+  /// beside the field instead of replacing their text.
+  var generatedMessage: String?
+
+  /// What the list and viewer show. Working tree is the staging view. Branch is a read-only
+  /// review of everything since the branch left its base, so work an agent has already
+  /// committed can still be read here.
+  enum Mode { case workingTree, branch }
+  private(set) var mode = Mode.workingTree
+  /// Where the branch review starts. Nil hides the toggle: there is no base branch, this IS
+  /// the base branch, or nothing has been committed since.
+  var branchBase: BranchBase?
+  var branchFiles: [GitFileChange] = []
+  var branchStats: [String: [Int]] = [:]
+  var branchLoaded = false
+  /// The commit the thread's worktree was created from, when Walrus recorded one.
+  @ObservationIgnored var pinnedBase: String?
+  /// HEAD and branch the base was last resolved for. A merge-base only moves when HEAD does.
+  @ObservationIgnored private var branchBaseKey: String?
+  /// What the branch list was last built from; equal means nothing to redo.
+  @ObservationIgnored private var branchToken: BranchToken?
+  /// The row to return to in the mode that isn't showing.
+  @ObservationIgnored private var otherSelection: String?
 
   private var token: Token?
   private var root: String?
@@ -144,8 +207,11 @@ final class DiffModel {
 
   var selected: GitFileChange? {
     guard let selection else { return nil }
-    return status.files.first { $0.id == selection }
+    return (mode == .branch ? branchFiles : status.files).first { $0.id == selection }
   }
+
+  /// +/- counts for a row in the list that is showing.
+  func stat(_ c: GitFileChange) -> [Int]? { (mode == .branch ? branchStats : stats)[c.id] }
 
   private(set) var sections: [GitFileChange.Area: [GitFileChange]] = [:]
   private(set) var dirtyCount = 0
@@ -157,6 +223,10 @@ final class DiffModel {
   private struct Token: Equatable {
     var raw: String
     var modified: [Date?]
+  }
+  private struct BranchToken: Equatable {
+    var base: String
+    var token: Token
   }
   private struct Snapshot {
     var token: Token
@@ -217,6 +287,7 @@ final class DiffModel {
       if case .untrackedFileChanged = change, diff?.untracked == shown {
         await loadDiff()?.value
       }
+      await refreshBranch()
       return
     }
     unchangedPolls = 0
@@ -229,16 +300,83 @@ final class DiffModel {
     status = snapshot?.status ?? GitStatus()
     stats = snapshot?.stats ?? [:]
     loaded = true
-    if selected == nil {
+    if mode == .workingTree, selected == nil {
       selection = firstChange?.id
       diff = nil
     }
     if notRepo || status.branch != previousBranch {
       pendingDiscard = nil
+      pendingHunkDiscard = nil
       diff = nil
     }
     updatePR()
+    // The branch list reloads its own diff, and only when its token moved.
+    if mode == .workingTree { await loadDiff()?.value }
+    await refreshBranch(force: force)
+  }
+
+  /// The identity of HEAD inside a porcelain v2 status: its commit and branch name.
+  private nonisolated static func headKey(_ raw: String) -> String {
+    raw.split(separator: "\0").prefix { $0.hasPrefix("# ") }
+      .filter { $0.hasPrefix("# branch.oid ") || $0.hasPrefix("# branch.head ") }
+      .joined(separator: "\n")
+  }
+
+  /// Runs after every status poll and costs no Git call when nothing moved: the base is
+  /// resolved again only when HEAD changes, and the file list is rebuilt only while Branch
+  /// is showing and the status token (which carries HEAD) or the base changed.
+  private func refreshBranch(force: Bool = false) async {
+    guard !isStaticPreview else { return }
+    guard !notRepo, let token else {
+      branchBaseKey = nil
+      branchToken = nil
+      if branchBase != nil { branchBase = nil }
+      if mode == .branch { setMode(.workingTree) }
+      return
+    }
+    let cwd = cwd
+    let key = Self.headKey(token.raw)
+    if force || key != branchBaseKey {
+      let pinned = pinnedBase
+      let base = await Task.detached(priority: .utility) { Git.branchBase(cwd, pinned: pinned) }.value
+      guard self.token == token, !Task.isCancelled else { return }
+      branchBaseKey = key
+      if branchBase != base { branchBase = base }
+      if base == nil, mode == .branch { setMode(.workingTree) }
+    }
+    guard mode == .branch, let base = branchBase else { return }
+    let wanted = BranchToken(base: base.sha, token: token)
+    guard force || wanted != branchToken else { return }
+    let changes = await Task.detached(priority: .utility) { Git.branchChanges(cwd: cwd, base: base.sha) }.value
+    guard mode == .branch, branchBase == base, self.token == token, !Task.isCancelled else { return }
+    branchToken = wanted
+    branchFiles = changes?.files ?? []
+    branchStats = changes?.stats ?? [:]
+    branchLoaded = true
+    if selected == nil {
+      selection = branchFiles.first?.id
+      diff = nil
+    }
     await loadDiff()?.value
+  }
+
+  func setMode(_ new: Mode) {
+    guard mode != new, new == .workingTree || branchBase != nil else { return }
+    cancelDiffLoad()
+    (selection, otherSelection) = (otherSelection, selection)
+    mode = new
+    diff = nil
+    pendingDiscard = nil
+    pendingHunkDiscard = nil
+    if new == .branch {
+      diffLoading = true
+      // Rebuild the list on every switch: it is a few Git calls, and it reloads the diff.
+      branchToken = nil
+      Task { await refreshBranch() }
+    } else {
+      if selected == nil { selection = firstChange?.id }
+      loadDiff()
+    }
   }
 
   func select(_ c: GitFileChange) {
@@ -259,9 +397,10 @@ final class DiffModel {
     }
     let cwd = cwd
     let untracked = c.area == .untracked ? fullURL(c) : nil
+    let base = mode == .branch ? branchBase?.sha : nil
     diffLoading = diff == nil
     diffTask = Task {
-      guard let parsed = await DiffPresentation.load(cwd: cwd, change: c, untracked: untracked),
+      guard let parsed = await DiffPresentation.load(cwd: cwd, change: c, untracked: untracked, base: base),
         !Task.isCancelled else { return }
       diff = parsed
       diffLoading = false
@@ -299,6 +438,46 @@ final class DiffModel {
     mutate { Git.discard($0, path: c.path, untracked: c.area == .untracked, renamedFrom: c.renamedFrom) }
   }
 
+  /// Which per-hunk buttons a file's diff gets. A lone hunk is only safe to apply for a
+  /// plain modification: a new, deleted, renamed, copied, conflicted or binary file keeps
+  /// the whole-file buttons, and a branch review changes nothing.
+  enum HunkOps { case none, unstaged, staged }
+
+  func hunkOps(_ c: GitFileChange, _ d: DiffPresentation) -> HunkOps {
+    guard mode == .workingTree, c.status == "M", !d.isBinary else { return .none }
+    switch c.area {
+    case .unstaged: return .unstaged
+    case .staged: return .staged
+    case .untracked: return .none
+    }
+  }
+
+  /// Stage, unstage or (after confirming) discard the hunk whose header is row `index`.
+  /// The patch comes from the diff the user is looking at, so if the file has moved on Git
+  /// refuses it and nothing changes.
+  func applyHunk(at index: Int, _ action: HunkAction) {
+    guard let c = selected, let d = diff, let h = d.hunk(at: index) else { return }
+    let allowed: [HunkAction]
+    switch hunkOps(c, d) {
+    case .unstaged: allowed = [.stage, .discard]
+    case .staged: allowed = [.unstage]
+    case .none: allowed = []
+    }
+    guard allowed.contains(action), let patch = Git.hunkPatch(d.raw, hunk: h.ordinal) else {
+      error = "This hunk can't be changed on its own. Use the file's Stage, Unstage or Discard instead."
+      return
+    }
+    if action == .discard {
+      pendingHunkDiscard = PendingHunk(reference: DiffComment.reference(path: c.path, lines: h.lines), patch: patch)
+    } else {
+      mutate { Git.applyHunk($0, patch: patch, action: action) }
+    }
+  }
+
+  func discardHunk(_ hunk: PendingHunk) {
+    mutate { Git.applyHunk($0, patch: hunk.patch, action: .discard) }
+  }
+
   func commit(stageAllIfNone: Bool = false) {
     let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !msg.isEmpty, !committing else { return }
@@ -323,6 +502,30 @@ final class DiffModel {
       case .failure(let e):
         error = e.message
         if shouldStageAll { await refresh(force: true) }
+      }
+    }
+  }
+
+  /// Fill the commit field from the staged diff, or from every change when nothing is staged.
+  /// Only ever called from a click: it runs the agent's CLI once and spends tokens.
+  func generateCommitMessage(agent: String) {
+    guard !generatingMessage, !isStaticPreview, !Snapshots.isIsolatedRun else { return }
+    let cwd = cwd
+    let before = commitMessage
+    generatingMessage = true
+    generateError = nil
+    generatedMessage = nil
+    Task {
+      let res = await Task.detached { () -> Result<String, GitError> in
+        CommitMessageAI.generate(agent: agent, cwd: cwd, diff: Git.diffForCommitMessage(cwd))
+      }.value
+      generatingMessage = false
+      switch res {
+      case .success(let message):
+        // The CLI takes seconds. Text typed meanwhile is the user's and stays.
+        if commitMessage == before { commitMessage = message } else { generatedMessage = message }
+      case .failure(let e):
+        generateError = e.message
       }
     }
   }
@@ -404,6 +607,52 @@ private struct DiffHeader: View {
   }
 }
 
+/// The Working Tree / Branch switch. It sits under the header in its own row, and only when
+/// the branch has a base to compare with.
+private struct DiffModeBar: View {
+  let model: DiffModel
+  let base: BranchBase
+
+  var body: some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 0) {
+        segment("Working Tree", .workingTree, help: "Staged, unstaged and untracked changes")
+        segment(
+          "Branch", .branch,
+          help: "Everything changed since this branch left \(base.label), uncommitted work included. Read-only.")
+      }
+      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      if model.mode == .branch {
+        Text("since \(base.label)")
+          .font(Theme.mono(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .lineLimit(1).truncationMode(.middle)
+          .help("Compared with \(String(base.sha.prefix(7)))")
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 10).padding(.bottom, 7)
+    .background(Theme.sidebar)
+  }
+
+  private func segment(_ title: String, _ mode: DiffModel.Mode, help: String) -> some View {
+    let on = model.mode == mode
+    return Button {
+      model.setMode(mode)
+    } label: {
+      Text(title)
+        .font(Theme.ui(10.5, on ? .semibold : .regular))
+        .foregroundStyle(on ? Theme.text : Theme.textMuted)
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(on ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help(help)
+  }
+}
+
 private struct PRBadge: View {
   let pr: PullRequest
 
@@ -445,6 +694,77 @@ private struct PRBadge: View {
 
 private struct CommitBar: View {
   @Bindable var model: DiffModel
+  let threadID: UUID?
+  let appModel: AppModel
+
+  /// Read on click, not in `body`, so the bar doesn't re-render with the thread index.
+  private var agent: String {
+    threadID.flatMap { appModel.threadInfo(for: $0)?.agent } ?? appModel.config.defaultAgent
+  }
+
+  private var generateButton: some View {
+    Button {
+      model.generateCommitMessage(agent: agent)
+    } label: {
+      ZStack {
+        if model.generatingMessage {
+          ProgressView().controlSize(.mini)
+        } else {
+          Image(systemName: "sparkles")
+            .font(.system(size: 11.5))
+            .foregroundStyle(Theme.accent)
+        }
+      }
+      .frame(width: 16, height: 16)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(model.generatingMessage || model.committing || Snapshots.isIsolatedRun)
+    .help(
+      model.generatingMessage
+        ? "Writing a commit message…"
+        : "Write a commit message from \(model.stagedCount > 0 ? "the staged changes" : "all changes") (runs the agent once)")
+  }
+
+  /// Why generation failed, or a message that arrived after the user started typing.
+  @ViewBuilder private var generateNote: some View {
+    if let error = model.generateError {
+      HStack(alignment: .firstTextBaseline, spacing: 5) {
+        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9.5))
+        Text("Couldn't write a message: \(error)")
+          .font(Theme.ui(10.5))
+          .lineLimit(2)
+          .help(error)
+        Spacer(minLength: 4)
+        Button { model.generateError = nil } label: { Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)) }
+          .buttonStyle(.plain)
+          .help("Dismiss")
+      }
+      .foregroundStyle(Theme.amber)
+    } else if let message = model.generatedMessage {
+      HStack(spacing: 5) {
+        Image(systemName: "sparkles").font(.system(size: 9.5)).foregroundStyle(Theme.accent)
+        Text("A message arrived while you were typing.")
+          .font(Theme.ui(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .lineLimit(1)
+          .help(message)
+        Spacer(minLength: 4)
+        Button("Use It") {
+          model.commitMessage = message
+          model.generatedMessage = nil
+        }
+        .font(Theme.ui(10.5, .medium))
+        .foregroundStyle(Theme.accent)
+        .buttonStyle(.plain)
+        Button { model.generatedMessage = nil } label: {
+          Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help("Dismiss")
+      }
+    }
+  }
 
   private var canCommit: Bool {
     !model.committing && !model.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -471,10 +791,13 @@ private struct CommitBar: View {
             }
             return .ignored
           }
+        generateButton
       }
       .padding(.horizontal, 8).padding(.vertical, 6)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+
+      generateNote
 
       HStack(spacing: 6) {
         if let toast = model.commitSuccess {
@@ -523,14 +846,37 @@ private struct FileListView: View {
   var body: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 1) {
-        section("Staged", .staged, bulkTitle: "Unstage All", bulkAction: { model.unstageAll() })
-        section("Changes", .unstaged, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
-        section("Untracked", .untracked, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
+        if model.mode == .branch {
+          branchSection
+        } else {
+          section("Staged", .staged, bulkTitle: "Unstage All", bulkAction: { model.unstageAll() })
+          section("Changes", .unstaged, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
+          section("Untracked", .untracked, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
+        }
       }
       .padding(.vertical, 4)
     }
     .frame(maxHeight: 195)
     .background(Theme.sidebar)
+  }
+
+  /// One flat, read-only list: a branch review has no staging areas.
+  @ViewBuilder
+  private var branchSection: some View {
+    HStack(spacing: 6) {
+      Text("CHANGED ON BRANCH")
+        .font(Theme.mono(10, .semibold))
+        .foregroundStyle(Theme.textMuted)
+      Text("\(model.branchFiles.count)")
+        .font(Theme.mono(10))
+        .foregroundStyle(Theme.textFaint)
+      Spacer()
+    }
+    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
+
+    ForEach(model.branchFiles) { c in
+      FileRow(model: model, change: c, threadID: threadID, appModel: appModel, readOnly: true)
+    }
   }
 
   @ViewBuilder
@@ -566,12 +912,14 @@ private struct FileRow: View {
   let change: GitFileChange
   let threadID: UUID?
   let appModel: AppModel
+  /// Branch review rows: nothing to stage or discard.
+  var readOnly = false
   @State private var hover = false
 
   var body: some View {
     let name = (change.path as NSString).lastPathComponent
     let dir = (change.path as NSString).deletingLastPathComponent
-    let stat = model.stats["\(change.area.rawValue):\(change.path)"]
+    let stat = model.stat(change)
     let selected = model.selection == change.id
     HStack(spacing: 6) {
       Text(String(change.status))
@@ -610,15 +958,17 @@ private struct FileRow: View {
     .onTapGesture { model.select(change) }
     .onHover { hover = $0 }
     .contextMenu {
-      if change.area == .staged {
-        Button("Unstage") { model.unstage(change) }
-      } else {
-        Button("Stage") { model.stage(change) }
-        Button(change.area == .untracked ? "Delete File…" : "Discard Changes…", role: .destructive) {
-          model.pendingDiscard = change
+      if !readOnly {
+        if change.area == .staged {
+          Button("Unstage") { model.unstage(change) }
+        } else {
+          Button("Stage") { model.stage(change) }
+          Button(change.area == .untracked ? "Delete File…" : "Discard Changes…", role: .destructive) {
+            model.pendingDiscard = change
+          }
         }
+        Divider()
       }
-      Divider()
       if let tid = threadID {
         Button("Mention @\(name) in Chat") {
           appModel.insertIntoComposer("@\(change.path) ", thread: tid)
@@ -643,7 +993,9 @@ private struct FileRow: View {
         .buttonStyle(.plain)
         .help("Mention @\(change.path) in chat")
       }
-      if change.area == .staged {
+      if readOnly {
+        EmptyView()
+      } else if change.area == .staged {
         icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }
       } else {
         icon("plus.circle", "Stage", Theme.green) { model.stage(change) }
@@ -706,15 +1058,21 @@ struct DiffPresentation: Sendable {
     }
   }
   private(set) var untracked: Stamp?
+  /// The diff as Git printed it. A single-hunk patch needs the file header `rows` leaves out.
+  private(set) var raw = ""
 
-  @concurrent static func load(cwd: String, change: GitFileChange, untracked: URL?) async -> Self? {
+  /// `base` is the commit a branch review starts from; nil shows the change's own area.
+  @concurrent static func load(
+    cwd: String, change: GitFileChange, untracked: URL?, base: String? = nil
+  ) async -> Self? {
     guard !Task.isCancelled else { return nil }
     // Take the sample before reading so a write during git diff is picked up by the next poll.
     let before = untracked.map(Stamp.init)
-    let raw = Git.fileDiff(cwd, change: change)
+    let raw = base.map { Git.fileDiff(cwd, change: change, base: $0) } ?? Git.fileDiff(cwd, change: change)
     guard !Task.isCancelled else { return nil }
     var result = DiffPresentation(Git.parseDiff(raw))
     result.untracked = before
+    result.raw = raw
     return result
   }
 
@@ -737,6 +1095,15 @@ struct DiffPresentation: Sendable {
   func columns(showing count: Int) -> Int {
     guard count > 0 else { return 0 }
     return pageWidths[(count - 1) / rowCap]
+  }
+
+  /// The hunk whose header is row `index`: its place among the file's hunks, and its lines.
+  /// Worked out on a click, so rows don't each carry a copy of their hunk.
+  func hunk(at index: Int) -> (ordinal: Int, header: String, lines: [DiffLine])? {
+    guard rows.indices.contains(index), rows[index].kind == .hunk else { return nil }
+    let ordinal = rows[..<index].reduce(0) { $0 + ($1.kind == .hunk ? 1 : 0) }
+    let end = rows[(index + 1)...].firstIndex { $0.kind == .hunk } ?? rows.endIndex
+    return (ordinal, rows[index].text, Array(rows[(index + 1)..<end]))
   }
 }
 
@@ -782,17 +1149,19 @@ private struct DiffViewer: View {
         .font(Theme.mono(10.5))
       }
       Spacer(minLength: 4)
-      Button {
-        if c.area == .staged { model.unstage(c) } else { model.stage(c) }
-      } label: {
-        Text(c.area == .staged ? "Unstage" : "Stage")
-          .font(Theme.ui(10.5, .medium))
-          .foregroundStyle(c.area == .staged ? Theme.textDim : Theme.green)
-          .padding(.horizontal, 6).padding(.vertical, 2)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+      if model.mode == .workingTree {
+        Button {
+          if c.area == .staged { model.unstage(c) } else { model.stage(c) }
+        } label: {
+          Text(c.area == .staged ? "Unstage" : "Stage")
+            .font(Theme.ui(10.5, .medium))
+            .foregroundStyle(c.area == .staged ? Theme.textDim : Theme.green)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
       }
-      .buttonStyle(.plain)
       Button {
         appModel.openFile(model.fullURL(c).path, in: model.cwd)
       } label: {
@@ -819,6 +1188,7 @@ private struct DiffViewer: View {
       note("Binary file")
     } else {
       let all = d.rows
+      let ops = model.hunkOps(c, d)
       let shown = min(limit, all.count)
       let width = gutterWidth * 2 + 22 + charWidth * CGFloat(d.columns(showing: shown))
       GeometryReader { geo in
@@ -826,7 +1196,9 @@ private struct DiffViewer: View {
         ScrollView([.horizontal, .vertical]) {
           LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(0..<shown, id: \.self) { i in
-              DiffRowView(row: all[i], minWidth: rowWidth)
+              DiffRowView(
+                row: all[i], minWidth: rowWidth, index: i, path: c.path, threadID: threadID, hunkOps: ops,
+                model: model, appModel: appModel)
             }
             if all.count > limit {
               Button("Show \(min(rowCap, all.count - limit)) more lines (\(all.count - limit) hidden)") {
@@ -850,13 +1222,134 @@ private struct DiffViewer: View {
 private struct DiffRowView: View {
   let row: DiffLine
   let minWidth: CGFloat
+  let index: Int
+  /// Repo-relative path of the file on show, for `path:line` references.
+  let path: String
+  let threadID: UUID?
+  /// Which stage / unstage / discard buttons a hunk header shows.
+  let hunkOps: DiffModel.HunkOps
+  // References only: `body` reads nothing from them, so a row re-renders for its own hover
+  // and never for the model's polls or another row's hover.
+  let model: DiffModel
+  let appModel: AppModel
+  @State private var hover = false
+  @State private var commenting = false
 
   var body: some View {
+    switch row.kind {
+    case .hunk:
+      line.contextMenu { hunkMenu }
+    case .add, .del, .context:
+      if let threadID {
+        // An overlay and a popover: the row keeps its fixed height in the lazy stack.
+        line
+          .overlay(alignment: .leading) {
+            if hover || commenting { commentButton(threadID) }
+          }
+          .onHover { hover = $0 }
+      } else {
+        line
+      }
+    case .note:
+      line
+    }
+  }
+
+  private func commentButton(_ threadID: UUID) -> some View {
+    Button {
+      commenting = true
+    } label: {
+      Image(systemName: "plus")
+        .font(.system(size: 8.5, weight: .bold))
+        .foregroundStyle(Theme.onAccent)
+        .frame(width: 14, height: 14)
+        .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(.leading, 3)
+    .help("Comment on this line for the agent")
+    .popover(isPresented: $commenting, arrowEdge: .bottom) {
+      DiffCommentPopover(reference: DiffComment.reference(path: path, row: row), quoted: DiffComment.text(row)) {
+        comment in
+        commenting = false
+        let block = DiffComment.line(path: path, row: row, comment: comment)
+        // After the popover lets go of the keyboard, so the composer can take it.
+        DispatchQueue.main.async { insert(block, threadID) }
+      }
+    }
+  }
+
+  /// Puts a block in the thread's composer, on its own line, and focuses it. Never sends.
+  private func insert(_ block: String, _ threadID: UUID) {
+    appModel.insertIntoComposer(
+      DiffComment.insertion(block, afterDraft: appModel.drafts[threadID] ?? ""), thread: threadID)
+  }
+
+  @ViewBuilder private var hunkButtons: some View {
+    switch hunkOps {
+    case .unstaged:
+      hunkButton("Stage", Theme.green, help: "Stage this hunk") { model.applyHunk(at: index, .stage) }
+      hunkButton("Discard…", Theme.red, help: "Discard this hunk from the file") {
+        model.applyHunk(at: index, .discard)
+      }
+    case .staged:
+      hunkButton("Unstage", Theme.textDim, help: "Unstage this hunk") { model.applyHunk(at: index, .unstage) }
+    case .none:
+      EmptyView()
+    }
+  }
+
+  /// Shorter than the header text beside it, so the row's height stays what it was.
+  private func hunkButton(_ title: String, _ color: Color, help: String, _ action: @escaping () -> Void)
+    -> some View
+  {
+    Button(action: action) {
+      Text(title)
+        .font(Theme.ui(9.5, .medium))
+        .foregroundStyle(color)
+        .padding(.horizontal, 5)
+        .frame(height: 14)
+        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+        .overlay(RoundedRectangle(cornerRadius: Theme.corner(3)).stroke(Theme.border, lineWidth: 1))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(.trailing, 5)
+    .help(help)
+  }
+
+  @ViewBuilder private var hunkMenu: some View {
+    switch hunkOps {
+    case .unstaged:
+      Button("Stage Hunk") { model.applyHunk(at: index, .stage) }
+      Button("Discard Hunk…", role: .destructive) { model.applyHunk(at: index, .discard) }
+      Divider()
+    case .staged:
+      Button("Unstage Hunk") { model.applyHunk(at: index, .unstage) }
+      Divider()
+    case .none:
+      EmptyView()
+    }
+    if let threadID {
+      Button("Ask Agent About This Hunk") {
+        guard let h = model.diff?.hunk(at: index) else { return }
+        insert(DiffComment.hunk(path: path, header: h.header, lines: h.lines), threadID)
+      }
+    }
+    Button("Copy Hunk") {
+      guard let h = model.diff?.hunk(at: index) else { return }
+      NSPasteboard.copyText(DiffComment.hunkText(header: h.header, lines: h.lines))
+    }
+  }
+
+  private var line: some View {
     HStack(spacing: 0) {
       if row.kind == .hunk || row.kind == .note {
         Text(verbatim: display)
           .foregroundStyle(row.kind == .hunk ? Theme.blue : Theme.textMuted)
           .padding(.horizontal, 8).padding(.vertical, 2)
+        if row.kind == .hunk { hunkButtons }
       } else {
         gutter(row.oldNo)
         gutter(row.newNo)
@@ -907,5 +1400,67 @@ private struct DiffRowView: View {
     case .hunk: Theme.diffHunkBg
     default: .clear
     }
+  }
+}
+
+/// One line of comment for a diff line. Return or the button puts it in the composer.
+private struct DiffCommentPopover: View {
+  let reference: String
+  let quoted: String
+  let submit: (String) -> Void
+  @State private var text = ""
+  @FocusState private var focused: Bool
+
+  private var ready: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 7) {
+      Text(verbatim: reference)
+        .font(Theme.mono(10.5, .medium))
+        .foregroundStyle(Theme.textDim)
+        .lineLimit(1).truncationMode(.head)
+      Text(verbatim: String(quoted.prefix(200)))
+        .font(Theme.mono(10.5))
+        .foregroundStyle(Theme.textMuted)
+        .lineLimit(1).truncationMode(.tail)
+      HStack(spacing: 6) {
+        TextField("Comment for the agent…", text: $text)
+          .textFieldStyle(.plain)
+          .font(Theme.ui(12))
+          .foregroundStyle(Theme.text)
+          .focused($focused)
+          .onSubmit { if ready { submit(text) } }
+          .padding(.horizontal, 7).padding(.vertical, 5)
+          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        Button {
+          submit(text)
+        } label: {
+          Text("Add to Chat")
+            .font(Theme.ui(11, .semibold))
+            .foregroundStyle(ready ? Theme.onAccent : Theme.textMuted)
+            .padding(.horizontal, 8).padding(.vertical, 4.5)
+            .background(ready ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+      }
+      Text("Goes into the message box. Nothing is sent until you send it.")
+        .font(Theme.ui(10))
+        .foregroundStyle(Theme.textFaint)
+    }
+    .padding(10)
+    .frame(width: 360)
+    .background(Theme.panel)
+    .onAppear { focused = true }
+  }
+}
+
+/// Snapshot only: the comment popover's content (a popover itself can't render offscreen).
+struct DiffCommentPreview: View {
+  var body: some View {
+    DiffCommentPopover(
+      reference: "Sources/Walrus/Theme/Theme.swift:35", quoted: "+  @MainActor static var accent: Color {"
+    ) { _ in }
   }
 }
