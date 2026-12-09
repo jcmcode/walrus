@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import WalrusCore
 
 /// Keys the composer intercepts (popups, send, history). Everything else edits text.
-enum ComposerKey { case enter, tab, escape, up, down, deleteBackward }
+enum ComposerKey { case enter, tab, backtab, escape, up, down, deleteBackward }
 
 /// The composer's editor: a plain-text `NSTextView` that grows from one line to
 /// `maxLines` and then scrolls.
@@ -335,7 +335,7 @@ final class ComposerNSTextView: NSTextView {
   private static func key(for e: NSEvent) -> ComposerKey? {
     switch e.keyCode {
     case 36, 76: return .enter  // return, keypad enter
-    case 48: return .tab
+    case 48: return e.modifierFlags.contains(.shift) ? .backtab : .tab
     case 53: return .escape
     case 126: return .up
     case 125: return .down

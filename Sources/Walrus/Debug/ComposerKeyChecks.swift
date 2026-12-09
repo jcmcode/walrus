@@ -1,0 +1,101 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// Drives a real composer with key events in an offscreen window (part of
+/// `WALRUS_SNAPSHOT_ONLY=Composer`): drafts reach the draft store, ⌘↑ / ⌘↓ walk the
+/// history and give the draft back, and ⇧Tab steps the mode without reaching full access.
+/// Prints `composer keys: ok` or one line per failure.
+@MainActor
+enum ComposerKeyChecks {
+  static func run(_ r: Snapshots.Renderer, session s: ThreadSession) {
+    var failures: [String] = []
+    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.15)) }
+
+    // A second thread of the same project, loaded, whose prompt the first can recall.
+    let other = ThreadInfo(
+      projectID: s.thread.projectID, agent: s.thread.agent, title: "other", cwd: s.thread.cwd, branch: "main")
+    r.model.threads.append(other)
+    _ = r.model.session(
+      for: other,
+      cachedItems: [ChatItem(kind: .user, text: "from another thread", date: Date(timeIntervalSince1970: 10))])
+    s.items = [
+      ChatItem(kind: .user, text: "first prompt"), ChatItem(kind: .assistant, text: "Done."),
+      ChatItem(kind: .user, text: "second prompt"),
+    ]
+    defer {
+      r.model.threads.removeAll { $0.id == other.id }
+      r.model.drafts[s.thread.id] = nil
+    }
+
+    let size = CGSize(width: 700, height: 160)
+    let host = NSHostingView(
+      rootView: ComposerView(session: s).environment(r.model).frame(width: size.width, height: size.height))
+    host.frame = NSRect(origin: .zero, size: size)
+    let window = NSWindow(
+      contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
+      styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer {
+      window.contentView = nil
+      window.close()
+    }
+    window.contentView = host
+    window.orderBack(nil)
+    host.layoutSubtreeIfNeeded()
+    settle()
+
+    func find(_ view: NSView) -> ComposerNSTextView? {
+      if let tv = view as? ComposerNSTextView { return tv }
+      for sub in view.subviews { if let tv = find(sub) { return tv } }
+      return nil
+    }
+    guard let tv = find(host) else {
+      print("composer keys: FAILED: no editor in the composer")
+      return
+    }
+    func press(_ keyCode: UInt16, _ flags: NSEvent.ModifierFlags) {
+      guard let e = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+        isARepeat: false, keyCode: keyCode)
+      else { return }
+      tv.keyDown(with: e)
+      settle()
+    }
+    let up: UInt16 = 126, down: UInt16 = 125, tab: UInt16 = 48
+
+    // Typing reaches the model's drafts, and through `didSet` the draft store.
+    tv.insertText("my draft", replacementRange: tv.selectedRange())
+    settle()
+    expect(r.model.drafts[s.thread.id] == "my draft", "draft not recorded: \(r.model.drafts[s.thread.id] ?? "nil")")
+    expect(r.model.draftStore.latest?[s.thread.id] == "my draft", "draft not handed to the draft store")
+
+    // History: own prompts newest first, then the other thread's, then back to the draft.
+    var seen: [String] = []
+    for _ in 0..<4 { press(up, .command); seen.append(tv.string) }
+    expect(
+      seen == ["second prompt", "first prompt", "from another thread", "from another thread"],
+      "history older: \(seen)")
+    seen = []
+    for _ in 0..<4 { press(down, .command); seen.append(tv.string) }
+    expect(seen == ["first prompt", "second prompt", "my draft", "my draft"], "history newer: \(seen)")
+
+    // ⇧Tab walks every mode but the full-access one, and wraps.
+    let start = s.currentMode
+    var modes: [String] = []
+    for _ in 0..<s.modes.count { press(tab, .shift); modes.append(s.currentMode ?? "nil") }
+    let safe = ModeCycle.cycle(s.modes).map(\.id)
+    expect(Set(modes) == Set(safe), "⇧Tab visited \(modes), expected \(safe)")
+    expect(ThreadSession.fullAccessModeID(in: s.modes).map { !modes.contains($0) } ?? false, "⇧Tab reached full access")
+    expect(modes.count > 1 && modes[safe.count - 1] == start, "⇧Tab did not wrap to \(start ?? "nil"): \(modes)")
+    // Plain Tab still leaves the mode alone.
+    let before = s.currentMode
+    press(tab, [])
+    expect(s.currentMode == before, "Tab changed the mode")
+    expect(tv.string == "my draft", "keys changed the draft: \(tv.string)")
+
+    print(failures.isEmpty ? "composer keys: ok" : failures.map { "composer keys: FAILED: \($0)" }.joined(separator: "\n"))
+  }
+}

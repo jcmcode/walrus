@@ -236,7 +236,11 @@ private struct TranscriptMessageRow: View, Equatable {
   }
 
   var body: some View {
-    ChatItemView(item: item, agentID: agentID, cwd: cwd, live: live, disclosures: disclosures) { [model, threadID] path in
+    // Built here from the model and the thread id, as for `openFile`: a stored closure
+    // would make every row compare unequal.
+    ChatItemView(item: item, agentID: agentID, cwd: cwd, live: live, disclosures: disclosures,
+      onReuse: { [model, threadID] in model.insertIntoComposer($0, thread: threadID) }
+    ) { [model, threadID] path in
       model.openFile(path, in: threadID)
     }
     .padding(.top, gap)
@@ -475,12 +479,14 @@ struct ChatItemView: View {
   var cwd: String? = nil
   var live = false
   var disclosures: TranscriptDisclosures?
+  /// Puts a user prompt back into the composer. Nil (subagent drawers, previews) hides the action.
+  var onReuse: ((String) -> Void)? = nil
   var onOpenFile: ((String) -> Void)? = nil
 
   var body: some View {
     switch item.kind {
     case .user:
-      UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [])
+      UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [], onReuse: onReuse)
     case .assistant:
       AssistantMessage(id: item.id, text: item.text, date: item.date)
     case .thought:
@@ -518,6 +524,7 @@ private struct UserBubble: View {
   let text: String
   let date: Date
   var attachments: [Attachment] = []
+  var onReuse: ((String) -> Void)? = nil
   @State private var hover = false
   @State private var copied = false
 
@@ -555,6 +562,15 @@ private struct UserBubble: View {
             }
             .buttonStyle(.plain)
             .help("Copy prompt")
+            if let onReuse {
+              Button { onReuse(text) } label: {
+                Image(systemName: "arrow.uturn.down")
+                  .font(.system(size: 9.5))
+                  .foregroundStyle(Theme.textMuted)
+              }
+              .buttonStyle(.plain)
+              .help("Reuse: put this prompt in the message box")
+            }
           }
         }
         .opacity(hover || copied ? 1 : MessageActions.restingOpacity)

@@ -364,6 +364,8 @@ public enum Paths {
   public static var adaptersDir: URL { supportDir.appendingPathComponent("adapters") }
   public static var threadsDir: URL { supportDir.appendingPathComponent("threads") }
   public static var stateFile: URL { supportDir.appendingPathComponent("state.json") }
+  /// Unsent composer text (see `DraftStore`).
+  public static var draftsFile: URL { supportDir.appendingPathComponent("drafts.json") }
   public static var agentCatalogURL: URL { supportDir.appendingPathComponent("agent-catalog.json") }
   /// Pasted / dropped images that had no file of their own (see `AttachmentStaging`).
   public static var attachmentsDir: URL { supportDir.appendingPathComponent("attachments") }

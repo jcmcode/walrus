@@ -383,6 +383,11 @@ struct PermissionCard: View {
 
   private var firstAllow: PermissionOption? { prompt.options.first { $0.kind.hasPrefix("allow") } }
   private var firstReject: PermissionOption? { prompt.options.first { $0.kind.hasPrefix("reject") } }
+  /// ⌘⏎ in the message box picks this one. Hidden when it is already what ⏎ picks.
+  private var alwaysAllow: PermissionOption? {
+    let o = prompt.options.first { $0.kind == "allow_always" }
+    return o?.id == firstAllow?.id ? nil : o
+  }
 
   var body: some View {
     HStack(spacing: 0) {
@@ -428,6 +433,7 @@ struct PermissionCard: View {
           if firstAllow != nil || firstReject != nil {
             HStack(spacing: 6) {
               if firstAllow != nil { keyHint("⏎", "Allow") }
+              if alwaysAllow != nil { keyHint("⌘⏎", "Always") }
               if firstReject != nil { keyHint("⎋", "Reject") }
             }
             .help("When the message box is focused and empty")

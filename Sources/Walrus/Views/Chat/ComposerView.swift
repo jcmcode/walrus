@@ -10,7 +10,7 @@ struct ComposerView: View {
   @State private var popupIndex = 0
   @State private var searchResults = FileSearch.Results()
   @State private var pendingMentionKey: (key: ComposerKey, text: String)?
-  @State private var historyCursor: Int? = nil
+  @State private var history = PromptHistory()
   @State private var focused = false
   @State private var editorHeight: CGFloat = 18
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
@@ -131,6 +131,7 @@ struct ComposerView: View {
     }
     .onChange(of: focused) { _, isFocused in
       if !isFocused { pendingMentionKey = nil }
+      if isFocused { model.warmPromptRecall(for: session.thread) }
       if isFocused, model.workspace.threadIDs.contains(session.thread.id) { model.selection = session.thread.id }
     }
     .onChange(of: model.selection) { _, id in
@@ -376,6 +377,7 @@ struct ComposerView: View {
   private func modePill(iconOnly: Bool) -> some View {
     pill(
       "Mode", Self.modeIcon(session.currentMode ?? ""), session.modes, session.currentMode,
+      detail: "⇧⇥ in the message box steps to the next mode",
       choiceIcon: { Self.modeIcon($0.id) }, iconOnly: iconOnly
     ) { session.setMode($0) }
   }
@@ -569,6 +571,12 @@ struct ComposerView: View {
     let slashes = slashMatches
     let files = fileMatches
     let plain = modifiers.isEmpty
+    // ⇧Tab steps the permission mode, like the agents' own CLIs. With nowhere to step,
+    // it moves focus as before.
+    if key == .backtab { return modifiers == .shift && cycleMode() }
+    // ⌘⏎ answers a pending permission with "always allow". Only this explicit chord
+    // does: plain ⏎ keeps answering with the agent's first allow option.
+    if key == .enter, modifiers == .command { return allowAlways() }
     if key != .up && key != .down && !plain { return false }
     // Enter may arrive before the last keystroke's search finishes. Resolve the
     // completion first so it can't send a half-typed mention as a prompt.
@@ -637,6 +645,8 @@ struct ComposerView: View {
         return true
       }
       return false
+    case .backtab:
+      return false
     case .deleteBackward:
       // Backspace in an empty box takes back the last attachment, like a chip field.
       if text.isEmpty, let last = attachments.last {
@@ -647,22 +657,26 @@ struct ComposerView: View {
     }
   }
 
+  /// ⌘↑ / ⌘↓. What was typed is stashed and comes back after the newest prompt.
   private func stepHistory(older: Bool) {
-    let prompts = session.items.filter { $0.kind == .user }.map(\.text)
-    guard !prompts.isEmpty else { return }
-    if older {
-      let next = historyCursor.map { max(0, $0 - 1) } ?? (prompts.count - 1)
-      historyCursor = next
-      text = prompts[next]
-    } else if let cur = historyCursor {
-      if cur + 1 < prompts.count {
-        historyCursor = cur + 1
-        text = prompts[cur + 1]
-      } else {
-        historyCursor = nil
-        text = ""
-      }
-    }
+    let next = history.step(older: older, current: text) { model.recallablePrompts(for: session) }
+    if let next { text = next }
+  }
+
+  /// False when there is no other mode to step to (the key then moves focus).
+  private func cycleMode() -> Bool {
+    guard let next = ModeCycle.nextMode(after: session.currentMode, in: session.modes) else { return false }
+    session.setMode(next)
+    return true
+  }
+
+  /// Only with an empty box, like ⏎ and ⎋: with something to send the chord is left alone.
+  private func allowAlways() -> Bool {
+    guard !canSend, let p = session.permission,
+      let o = p.options.first(where: { $0.kind == "allow_always" })
+    else { return false }
+    session.respond(promptID: p.id, optionID: o.id)
+    return true
   }
 
   private func completeSlash(_ c: SessionChoice) {
@@ -680,7 +694,7 @@ struct ComposerView: View {
     let atts = attachments
     text = ""
     model.draftAttachments[session.thread.id] = nil
-    historyCursor = nil
+    history.reset()
     session.send(t, attachments: atts)
   }
 }

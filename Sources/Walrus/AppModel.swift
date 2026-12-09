@@ -379,8 +379,12 @@ final class AppModel {
     composerInsert = ComposerInsert(thread: thread, text: text)
   }
 
-  /// Unsent composer drafts, keyed by thread.
-  var drafts: [UUID: String] = [:]
+  /// Unsent composer drafts, keyed by thread. Every change is saved (debounced) so a
+  /// draft survives a quit, a crash and the relaunch after an update.
+  var drafts: [UUID: String] = [:] { didSet { draftStore.save(drafts) } }
+  @ObservationIgnored let draftStore: DraftStore
+  /// Prompts from threads without a live session, for the composer's history.
+  @ObservationIgnored let promptRecall = PromptRecall()
   /// Files and images waiting in a thread's composer tray, sent with the next message.
   var draftAttachments: [UUID: [Attachment]] = [:]
 
@@ -454,6 +458,8 @@ final class AppModel {
       statusWorkDir = Paths.statusDir
     }
     githubCache = GitHubFeedCache(dir: stateDir.appendingPathComponent("github"))
+    draftStore = DraftStore(
+      url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent(Paths.draftsFile.lastPathComponent))
     let config = WalrusConfig.load()
     let state = store.load()
     self.config = config
@@ -462,6 +468,7 @@ final class AppModel {
     projects = state.projects
     threads = state.threads
     rambles = state.rambles ?? []
+    drafts = draftStore.load(keeping: Set(state.threads.map(\.id)))
     spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
@@ -1624,6 +1631,7 @@ final class AppModel {
     subagentBridgeRunning = false
     persist()
     store.flush()
+    draftStore.flush()
     githubCache.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
