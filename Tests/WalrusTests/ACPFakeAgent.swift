@@ -49,6 +49,7 @@ while True:
         caps["promptCapabilities"] = {"image": "--image" in sys.argv, "embeddedContext": "--embedded" in sys.argv}
         res = {"protocolVersion": 1, "agentCapabilities": caps}
         if "--claude" in sys.argv: res["agentInfo"] = {"name": "@agentclientprotocol/claude-agent-acp", "version": "0.113.0"}
+        if "--codex" in sys.argv: res["agentInfo"] = {"name": "@agentclientprotocol/codex-acp", "version": "2.12.1"}
         reply(m["id"], res)
     elif meth in ("session/new", "session/load"):
         if "--gate-session" in sys.argv:

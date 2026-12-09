@@ -511,19 +511,49 @@ public class ThreadSession {
     return true
   }
 
-  /// An outbox entry can leave the window once a save took ownership. If the wait
-  /// failed and the prompt already left the queue, an earlier successful dispatch
-  /// save may still hold its bubble. Check that copy before acknowledging the id.
-  package func acceptsSubmission(_ id: String, transcriptSaved: Bool, in store: Store) async -> Bool {
-    // A superseding save can also be the removal of this submission. The host
-    // checks its journal separately for a return that already removed the bubble.
-    guard items.lastIndex(where: { $0.kind == .user && $0.id == id }) != nil else { return false }
-    if transcriptSaved { return true }
-    if withdraw(id) { return false }
-    let thread = thread.id
-    return await Task.detached(priority: .userInitiated) {
-      store.loadTranscript(thread).contains { $0.kind == .user && $0.id == id }
-    }.value
+  /// Concurrent host actions for one outbox entry share the same delivery evidence.
+  /// The host releases it once it knows whether the window can drop its copy.
+  package final class NamedSubmission {
+    fileprivate let id: String
+    fileprivate var written = false
+    package fileprivate(set) var accepted: Bool?
+
+    fileprivate init(_ id: String, accepted: Bool? = nil) {
+      self.id = id
+      self.accepted = accepted
+    }
+  }
+
+  @ObservationIgnored private var pendingSubmissions: [String: NamedSubmission] = [:]
+
+  package func submitNamed(_ text: String, attachments: [Attachment], id: String) -> NamedSubmission? {
+    guard !id.isEmpty, id.utf8.count <= 128 else { return nil }
+    if let pending = pendingSubmissions[id] { return pending }
+    // An existing bubble outside an outstanding action belongs to the session already,
+    // including legacy rows loaded from its cache. Never withdraw it for a duplicate.
+    if items.contains(where: { $0.kind == .user && $0.id == id }) { return NamedSubmission(id, accepted: true) }
+    guard submit(text, attachments: attachments, id: id) else { return nil }
+    let submission = NamedSubmission(id)
+    pendingSubmissions[id] = submission
+    return submission
+  }
+
+  /// A failed or stalled save cannot take back a message the writer already accepted.
+  /// Every waiter for this submission gets the same answer, even after a later retry.
+  package func acceptsSubmission(_ submission: NamedSubmission, transcriptSaved: Bool, returned: Bool = false) -> Bool {
+    if let accepted = submission.accepted { return accepted }
+    let id = submission.id
+    let present = items.contains { $0.kind == .user && $0.id == id }
+    let accepted = submission.written || returned || (transcriptSaved && present)
+    if !accepted, !withdraw(id), present {
+      // A subagent or an older window keeps a dropped prompt's bubble. The outbox
+      // is taking it back and the writer never took it, even if its turn already ended.
+      items = items.filter { !($0.kind == .user && $0.id == id) }
+      flushItems()
+    }
+    submission.accepted = accepted
+    pendingSubmissions.removeValue(forKey: id)
+    return accepted
   }
 
   /// Take one waiting follow-up out of the queue and its bubble out of the transcript.
@@ -1598,6 +1628,7 @@ public class ThreadSession {
         // Refused before anything was written (the connection closed meanwhile): the agent
         // never had it, so it is neither sent nor resent. `reply()` fails with the reason.
         if sent.accepted {
+          self.pendingSubmissions[msg.id]?.written = true
           self.promptSent = true
           self.activeMessage?.sent = true
           self.markWritten(msg.id)

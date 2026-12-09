@@ -49,6 +49,7 @@
 !/Tests/Fixtures/acp/codex/a_basic.jsonl
 !/Tests/Fixtures/acp/codex/b_tools.jsonl
 !/Tests/Fixtures/acp/codex/c_cancel.jsonl
+!/Tests/Fixtures/acp/codex/j_embedded_load.jsonl
 !/Tests/Fixtures/acp/codex/d_load.jsonl
 !/Tests/Fixtures/acp/codex/e_setters.jsonl
 !/Tests/Fixtures/acp/codex/f_perm.jsonl
