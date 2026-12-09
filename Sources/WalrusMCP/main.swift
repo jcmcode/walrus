@@ -59,209 +59,110 @@ private func spawnModeDescription(_ meta: JSON?) -> String {
   return agents.isEmpty ? description : description + " Known: " + agents.joined(separator: "; ") + "."
 }
 
+/// A schema property. Almost every tool argument is a described string, so the type defaults to that.
+private func prop(_ description: String, type: JSON = "string", oneOf values: [JSON]? = nil) -> JSON {
+  var p: [String: JSON] = ["type": type, "description": .string(description)]
+  if let values { p["enum"] = .array(values) }
+  return .object(p)
+}
+
+private func tool(_ name: String, _ description: String, required: [JSON] = [], _ properties: [String: JSON]) -> JSON {
+  var schema: [String: JSON] = ["type": "object", "properties": .object(properties)]
+  if !required.isEmpty { schema["required"] = .array(required) }
+  return ["name": .string(name), "description": .string(description), "inputSchema": .object(schema)]
+}
+
 private func buildTools(_ meta: JSON?) -> [JSON] {
   let agents = formatAgentSummary(meta)
   let agentIDs: [JSON] = (meta?["enabledAgents"]?.array ?? []).compactMap { $0["id"] }
-  var agentProp: [String: JSON] = [
-    "type": "string",
-    "description": .string("Target agent ID to launch. Enabled agents: \(agents)."),
-  ]
-  if !agentIDs.isEmpty {
-    agentProp["enum"] = .array(agentIDs)
-  }
+  let subagentID = prop("The subagent_id returned by spawn_agent or list_agents.")
 
   return [
-    [
-      "name": "list_agents",
-      "description": "List enabled Walrus agents, their known models, effort levels, modes and default spawn mode, plus subagents already spawned from this thread.",
-      "inputSchema": [
-        "type": "object",
-        "properties": [:],
-      ],
-    ],
-    [
-      "name": "spawn_agent",
-      "description": .string(
-        "Spawn a full interactive subagent session on any enabled Walrus agent (\(agents)). "
-          + "Set wait=false to launch in the background and run multiple agents (including alongside your own native subagents) in parallel, then collect results with wait_agents."
-      ),
-      "inputSchema": [
-        "type": "object",
-        "required": ["agent", "prompt"],
-        "properties": [
-          "agent": .object(agentProp),
-          "prompt": [
-            "type": "string",
-            "description": "Clear, actionable task instructions for the subagent.",
-          ],
-          "role": [
-            "type": "string",
-            "description": "Optional short label shown in Walrus's subagent bar (e.g. 'Codex code review', 'Antigravity UI pass').",
-          ],
-          "model": [
-            "type": "string",
-            "description": "Optional model for the subagent (e.g. 'opus', 'sonnet', 'gpt-6.2-sol'), matched to the agent's models by ID or name, ignoring case. list_agents shows the models each agent offers. If the agent doesn't offer it the task is not started and the error lists the models it offers. Omit to use the agent's default.",
-          ],
-          "effort": [
-            "type": "string",
-            "description": "Optional reasoning effort level for the subagent (e.g. 'low', 'medium', 'high'). Levels are agent- and model-specific; list_agents shows them. If the agent doesn't offer it the task is not started and the error lists the levels it offers. Omit to use the agent's default.",
-          ],
-          "mode": [
-            "type": "string",
-            "enum": ["auto", "full-access"],
-            "description": .string(spawnModeDescription(meta)),
-          ],
-          "workspace": [
-            "type": "string",
-            "enum": ["inherit", "worktree"],
-            "description": "Where the subagent runs: 'inherit' (default, shares your working directory; best for reviews, research, or sequential edits) or 'worktree' (creates a fresh linked git worktree starting from your current checkout's HEAD without uncommitted changes unless 'changes' is set; best for parallel writers or isolated experiments). Unknown values are rejected.",
-          ],
-          "base": [
-            "type": "string",
-            "description": "Worktree only. Optional git ref, branch, or commit SHA resolved in your checkout to branch the worktree from (default: your checkout's HEAD). Rejected when workspace is not 'worktree'.",
-          ],
-          "changes": [
-            "type": "string",
-            "enum": ["none", "tracked", "all"],
-            "description": "Worktree only. Whether to carry uncommitted edits from your checkout into the new worktree as a clean baseline commit without touching your index or working files: 'none' (default, clean commit at base), 'tracked' (staged + unstaged edits to tracked files), or 'all' (tracked + untracked non-ignored files). Ignored files are always excluded. Rejected when workspace is not 'worktree'.",
-          ],
-          "wait": [
-            "type": "boolean",
-            "description": "If true (default), wait for the subagent's turn to finish and return its reply. If false, return immediately with subagent_id so you can run agents in parallel.",
-          ],
-          "timeout_seconds": [
-            "type": "number",
-            "description": "Maximum seconds to wait when wait=true (default 600, max 1800).",
-          ],
+    tool(
+      "list_agents",
+      "List enabled Walrus agents, their known models, effort levels, modes and default spawn mode, plus subagents already spawned from this thread.",
+      [:]),
+    tool(
+      "spawn_agent",
+      "Spawn a full interactive subagent session on any enabled Walrus agent (\(agents)). "
+        + "Set wait=false to launch in the background and run multiple agents (including alongside your own native subagents) in parallel, then collect results with wait_agents.",
+      required: ["agent", "prompt"],
+      [
+        "agent": prop(
+          "Target agent ID to launch. Enabled agents: \(agents).", oneOf: agentIDs.isEmpty ? nil : agentIDs),
+        "prompt": prop("Clear, actionable task instructions for the subagent."),
+        "role": prop("Optional short label shown in Walrus's subagent bar (e.g. 'Codex code review', 'Antigravity UI pass')."),
+        "model": prop("Optional model for the subagent (e.g. 'opus', 'sonnet', 'gpt-6.2-sol'), matched to the agent's models by ID or name, ignoring case. list_agents shows the models each agent offers. If the agent doesn't offer it the task is not started and the error lists the models it offers. Omit to use the agent's default."),
+        "effort": prop("Optional reasoning effort level for the subagent (e.g. 'low', 'medium', 'high'). Levels are agent- and model-specific; list_agents shows them. If the agent doesn't offer it the task is not started and the error lists the levels it offers. Omit to use the agent's default."),
+        "mode": prop(spawnModeDescription(meta), oneOf: ["auto", "full-access"]),
+        "workspace": prop(
+          "Where the subagent runs: 'inherit' (default, shares your working directory; best for reviews, research, or sequential edits) or 'worktree' (creates a fresh linked git worktree starting from your current checkout's HEAD without uncommitted changes unless 'changes' is set; best for parallel writers or isolated experiments). Unknown values are rejected.",
+          oneOf: ["inherit", "worktree"]),
+        "base": prop("Worktree only. Optional git ref, branch, or commit SHA resolved in your checkout to branch the worktree from (default: your checkout's HEAD). Rejected when workspace is not 'worktree'."),
+        "changes": prop(
+          "Worktree only. Whether to carry uncommitted edits from your checkout into the new worktree as a clean baseline commit without touching your index or working files: 'none' (default, clean commit at base), 'tracked' (staged + unstaged edits to tracked files), or 'all' (tracked + untracked non-ignored files). Ignored files are always excluded. Rejected when workspace is not 'worktree'.",
+          oneOf: ["none", "tracked", "all"]),
+        "wait": prop("If true (default), wait for the subagent's turn to finish and return its reply. If false, return immediately with subagent_id so you can run agents in parallel.", type: "boolean"),
+        "timeout_seconds": prop("Maximum seconds to wait when wait=true (default 600, max 1800).", type: "number"),
+      ]),
+    tool(
+      "send_to_agent",
+      "Send a follow-up message to an existing Walrus subagent session, continuing its conversation with full context.",
+      required: ["subagent_id", "message"],
+      [
+        "subagent_id": subagentID,
+        "message": prop("Follow-up message or next instruction for the subagent."),
+        "wait": prop("If true (default), wait for the reply; if false, send asynchronously and return immediately.", type: "boolean"),
+        "timeout_seconds": prop("Maximum seconds to wait when wait=true (default 600).", type: "number"),
+      ]),
+    tool(
+      "wait_agents",
+      "Wait for one or more running background Walrus subagents to finish their current turn and return their outputs. Also returns when a subagent is blocked on a permission prompt only the user can answer (status 'needs_input').",
+      [
+        "subagent_ids": [
+          "type": "array",
+          "items": ["type": "string"],
+          "description": "Subagent IDs to wait for. Omit or pass empty array to wait for all currently running subagents.",
         ],
-      ],
-    ],
-    [
-      "name": "send_to_agent",
-      "description": "Send a follow-up message to an existing Walrus subagent session, continuing its conversation with full context.",
-      "inputSchema": [
-        "type": "object",
-        "required": ["subagent_id", "message"],
-        "properties": [
-          "subagent_id": [
-            "type": "string",
-            "description": "The subagent_id returned by spawn_agent or list_agents.",
-          ],
-          "message": [
-            "type": "string",
-            "description": "Follow-up message or next instruction for the subagent.",
-          ],
-          "wait": [
-            "type": "boolean",
-            "description": "If true (default), wait for the reply; if false, send asynchronously and return immediately.",
-          ],
-          "timeout_seconds": [
-            "type": "number",
-            "description": "Maximum seconds to wait when wait=true (default 600).",
-          ],
-        ],
-      ],
-    ],
-    [
-      "name": "wait_agents",
-      "description": "Wait for one or more running background Walrus subagents to finish their current turn and return their outputs. Also returns when a subagent is blocked on a permission prompt only the user can answer (status 'needs_input').",
-      "inputSchema": [
-        "type": "object",
-        "properties": [
-          "subagent_ids": [
-            "type": "array",
-            "items": ["type": "string"],
-            "description": "Subagent IDs to wait for. Omit or pass empty array to wait for all currently running subagents.",
-          ],
-          "mode": [
-            "type": "string",
-            "enum": ["all", "any"],
-            "description": "'all' (default) waits until every listed subagent finishes; 'any' returns as soon as the first finishes.",
-          ],
-          "timeout_seconds": [
-            "type": "number",
-            "description": "Maximum seconds to wait (default 600).",
-          ],
-        ],
-      ],
-    ],
-    [
-      "name": "agent_status",
-      "description": "Check live status, recent tool calls, latest output preview, and current model/effort/mode of one subagent or all subagents spawned from this thread without blocking. For a single subagent, also lists the models, effort levels and modes it can switch to.",
-      "inputSchema": [
-        "type": "object",
-        "properties": [
-          "subagent_id": [
-            "type": "string",
-            "description": "Optional subagent_id. Omit to get status for all subagents of this thread.",
-          ],
-        ],
-      ],
-    ],
-    [
-      "name": "set_agent_options",
-      "description": "Change an existing Walrus subagent's model, reasoning effort, and/or mode. The change applies to its next turn and persists for later turns. Values are validated against what the agent offers; on a mismatch nothing changes and the error lists the valid values. agent_status(subagent_id) shows the current and available values.",
-      "inputSchema": [
-        "type": "object",
-        "required": ["subagent_id"],
-        "properties": [
-          "subagent_id": [
-            "type": "string",
-            "description": "The subagent_id returned by spawn_agent or list_agents.",
-          ],
-          "model": [
-            "type": "string",
-            "description": "New model, by ID or name.",
-          ],
-          "effort": [
-            "type": "string",
-            "description": "New reasoning effort level (e.g. 'low', 'high').",
-          ],
-          "mode": [
-            "type": "string",
-            "enum": ["auto", "full-access"],
-            "description": "New permission mode: 'auto' (the agent's own auto mode) or 'full-access' (no permission prompts; not every agent has one).",
-          ],
-        ],
-      ],
-    ],
-    [
-      "name": "cancel_agent",
-      "description": "Cancel a running Walrus subagent's current turn (and optionally shut down its process).",
-      "inputSchema": [
-        "type": "object",
-        "required": ["subagent_id"],
-        "properties": [
-          "subagent_id": [
-            "type": "string",
-            "description": "The subagent_id to cancel.",
-          ],
-          "shutdown": [
-            "type": "boolean",
-            "description": "If true, also stop the subagent process (it can still be resumed later via send_to_agent).",
-          ],
-        ],
-      ],
-    ],
-    [
-      "name": "finish_agent_worktree",
-      "description": "Inspect, merge, or clean up a subagent's git worktree created with workspace='worktree'. 'inspect' lists commits and changed files since baseline plus uncommitted edits. 'merge' merges the subagent's branch into your own checkout (requires the subagent to be idle with all changes committed and your checkout clean; on conflict, reports conflicting files and aborts cleanly so nothing is broken). 'remove' removes the worktree directory while keeping its branch (saves any uncommitted edits to a walrus-wt-delete branch; refuses if the subagent is busy or another live thread uses that checkout).",
-      "inputSchema": [
-        "type": "object",
-        "required": ["subagent_id", "action"],
-        "properties": [
-          "subagent_id": [
-            "type": "string",
-            "description": "The subagent_id returned by spawn_agent or list_agents (must be a direct worktree subagent of this thread).",
-          ],
-          "action": [
-            "type": "string",
-            "enum": ["inspect", "merge", "remove"],
-            "description": "Action to perform: 'inspect' (commits/files since baseline + uncommitted edits), 'merge' (merge subagent branch into your checkout), or 'remove' (remove checkout directory while keeping the branch).",
-          ],
-        ],
-      ],
-    ],
+        "mode": prop(
+          "'all' (default) waits until every listed subagent finishes; 'any' returns as soon as the first finishes.",
+          oneOf: ["all", "any"]),
+        "timeout_seconds": prop("Maximum seconds to wait (default 600).", type: "number"),
+      ]),
+    tool(
+      "agent_status",
+      "Check live status, recent tool calls, latest output preview, and current model/effort/mode of one subagent or all subagents spawned from this thread without blocking. For a single subagent, also lists the models, effort levels and modes it can switch to.",
+      ["subagent_id": prop("Optional subagent_id. Omit to get status for all subagents of this thread.")]),
+    tool(
+      "set_agent_options",
+      "Change an existing Walrus subagent's model, reasoning effort, and/or mode. The change applies to its next turn and persists for later turns. Values are validated against what the agent offers; on a mismatch nothing changes and the error lists the valid values. agent_status(subagent_id) shows the current and available values.",
+      required: ["subagent_id"],
+      [
+        "subagent_id": subagentID,
+        "model": prop("New model, by ID or name."),
+        "effort": prop("New reasoning effort level (e.g. 'low', 'high')."),
+        "mode": prop(
+          "New permission mode: 'auto' (the agent's own auto mode) or 'full-access' (no permission prompts; not every agent has one).",
+          oneOf: ["auto", "full-access"]),
+      ]),
+    tool(
+      "cancel_agent",
+      "Cancel a running Walrus subagent's current turn (and optionally shut down its process).",
+      required: ["subagent_id"],
+      [
+        "subagent_id": prop("The subagent_id to cancel."),
+        "shutdown": prop("If true, also stop the subagent process (it can still be resumed later via send_to_agent).", type: "boolean"),
+      ]),
+    tool(
+      "finish_agent_worktree",
+      "Inspect, merge, or clean up a subagent's git worktree created with workspace='worktree'. 'inspect' lists commits and changed files since baseline plus uncommitted edits. 'merge' merges the subagent's branch into your own checkout (requires the subagent to be idle with all changes committed and your checkout clean; on conflict, reports conflicting files and aborts cleanly so nothing is broken). 'remove' removes the worktree directory while keeping its branch (saves any uncommitted edits to a walrus-wt-delete branch; refuses if the subagent is busy or another live thread uses that checkout).",
+      required: ["subagent_id", "action"],
+      [
+        "subagent_id": prop("The subagent_id returned by spawn_agent or list_agents (must be a direct worktree subagent of this thread)."),
+        "action": prop(
+          "Action to perform: 'inspect' (commits/files since baseline + uncommitted edits), 'merge' (merge subagent branch into your checkout), or 'remove' (remove checkout directory while keeping the branch).",
+          oneOf: ["inspect", "merge", "remove"]),
+      ]),
   ]
 }
 
@@ -324,6 +225,13 @@ func fetchMeta() -> JSON? {
 }
 
 func handleRequest(id: RPCID, method: String, params: JSON) {
+  func reply(_ result: JSON) { writeMessage(.response(id: id, result: result, error: nil)) }
+  func fail(_ code: Int, _ message: String) {
+    writeMessage(.response(id: id, result: nil, error: RPCError(code: code, message: message)))
+  }
+  /// A failed tool call is still a successful MCP response, so the agent sees the reason.
+  func toolError(_ text: String) { reply(["content": [["type": "text", "text": .string(text)]], "isError": true]) }
+
   switch method {
   case "initialize":
     let proto = params["protocolVersion"]?.string ?? "2025-11-25"
@@ -333,59 +241,34 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
       enabledAgentsSummary: formatAgentSummary(meta),
       subagents: meta?["subagentTools"]?.bool != false,
       browser: meta?["browser"]?.bool == true)
-    let result: JSON = [
+    reply([
       "protocolVersion": .string(proto),
       "capabilities": ["tools": [:], "prompts": [:]],
       "serverInfo": ["name": "walrus", "version": "0.1.0"],
       "instructions": .string(instructions),
-    ]
-    writeMessage(.response(id: id, result: result, error: nil))
+    ])
 
   case "ping":
-    writeMessage(.response(id: id, result: [:], error: nil))
+    reply([:])
 
   case "tools/list":
     let meta = fetchMeta()
     let tools = BridgeFeatures.tools(subagent: buildTools(meta), browser: BrowserTools.definitions, meta: meta)
-    writeMessage(.response(id: id, result: ["tools": .array(tools)], error: nil))
+    reply(["tools": .array(tools)])
 
   case "prompts/list":
-    let prompts: [JSON] = [
-      [
-        "name": .string(SubagentSkill.skillName),
-        "description": .string(SubagentSkill.skillDescription),
-      ]
-    ]
-    writeMessage(.response(id: id, result: ["prompts": .array(prompts)], error: nil))
+    reply(["prompts": [["name": .string(SubagentSkill.skillName), "description": .string(SubagentSkill.skillDescription)]]])
 
   case "prompts/get":
     let name = params["name"]?.string ?? ""
-    guard name == SubagentSkill.skillName else {
-      writeMessage(
-        .response(
-          id: id, result: nil,
-          error: RPCError(code: RPCError.invalidParams, message: "Unknown prompt: \(name)")))
-      return
-    }
-    let result: JSON = [
+    guard name == SubagentSkill.skillName else { return fail(RPCError.invalidParams, "Unknown prompt: \(name)") }
+    reply([
       "description": .string(SubagentSkill.skillDescription),
-      "messages": [
-        [
-          "role": "user",
-          "content": ["type": "text", "text": .string(SubagentSkill.skillMarkdown)],
-        ]
-      ],
-    ]
-    writeMessage(.response(id: id, result: result, error: nil))
+      "messages": [["role": "user", "content": ["type": "text", "text": .string(SubagentSkill.skillMarkdown)]]],
+    ])
 
   case "tools/call":
-    guard let name = params["name"]?.string else {
-      writeMessage(
-        .response(
-          id: id, result: nil,
-          error: RPCError(code: RPCError.invalidParams, message: "Missing tool name")))
-      return
-    }
+    guard let name = params["name"]?.string else { return fail(RPCError.invalidParams, "Missing tool name") }
     let arguments = params["arguments"] ?? .object([:])
     let retry = BrowserTools.isBrowserTool(name)
       ? BrowserTools.isRetrySafe(name, arguments: arguments) : idempotentTools.contains(name)
@@ -398,37 +281,21 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
         let reason = BridgeFeatures.unsupported(
           tool: name, arguments: arguments, supported: BridgeFeatures.advertised(in: meta))
       {
-        writeMessage(
-          .response(
-            id: id, result: ["content": [["type": "text", "text": .string("Error: \(reason)")]], "isError": true],
-            error: nil))
-        return
+        return toolError("Error: \(reason)")
       }
       do {
         let res = try client.requestSync(
           "bridge/call", params: ["tool": .string(name), "arguments": arguments],
           retryOnDrop: retry)
-        let isError = res["isError"]?.bool ?? false
         // Screenshots come back as an extra image block.
-        let mcpResult: JSON = [
-          "content": .array(BrowserReply.mcpContent(from: res)),
-          "isError": .bool(isError),
-        ]
-        writeMessage(.response(id: id, result: mcpResult, error: nil))
+        reply(["content": .array(BrowserReply.mcpContent(from: res)), "isError": .bool(res["isError"]?.bool ?? false)])
       } catch {
-        let mcpResult: JSON = [
-          "content": [["type": "text", "text": .string("Bridge error: \(error.localizedDescription)")]],
-          "isError": true,
-        ]
-        writeMessage(.response(id: id, result: mcpResult, error: nil))
+        toolError("Bridge error: \(error.localizedDescription)")
       }
     }
 
   default:
-    writeMessage(
-      .response(
-        id: id, result: nil,
-        error: RPCError(code: RPCError.methodNotFound, message: "Unknown method \(method)")))
+    fail(RPCError.methodNotFound, "Unknown method \(method)")
   }
 }
 

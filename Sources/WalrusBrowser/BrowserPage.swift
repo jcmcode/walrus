@@ -541,9 +541,10 @@ public final class BrowserPage {
     // A newer navigation replacing this one, or a policy cancel, isn't a failure.
     if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
     if ns.domain == "WebKitErrorDomain" && ns.code == 102 { return }
-    loadError = Self.clipped(ns.localizedDescription)
-    notice = Self.clipped(ns.localizedDescription)
-    log("error", "Navigation failed: \(Self.clipped(ns.localizedDescription))")
+    let message = Self.clipped(ns.localizedDescription)
+    loadError = message
+    notice = message
+    log("error", "Navigation failed: \(message)")
   }
 
   func committed(_ url: URL?) {
@@ -596,7 +597,7 @@ public final class BrowserPage {
   /// controls, and a loop of huge `data:` navigations must not hold 500 copies of megabytes.
   package func log(_ level: String, _ text: String, notable: Bool = false) {
     nextConsoleID += 1
-    let capped = text.count > Self.maxConsoleText ? String(text.prefix(Self.maxConsoleText - 1)) + "…" : text
+    let capped = Self.clipped(text, to: Self.maxConsoleText)
     console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: capped, notable: notable))
     if console.count > Self.maxConsoleEntries { console.removeFirst(console.count - Self.maxConsoleEntries) }
   }
@@ -694,8 +695,7 @@ public final class BrowserPage {
     do {
       return try await callAsync(body, [:], world: .page, limit: limit)
     } catch let error as BrowserArgumentError where error.message.hasPrefix("The script didn't finish") {
-      let current = webView.url
-      replaceWebView(restoring: current)
+      replaceWebView(restoring: webView.url)
       throw BrowserArgumentError(error.message
         + " The page was reset so it can't keep running (cookies and storage kept; the page reopened). Anything it did before then stays done.")
     }
@@ -943,8 +943,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     }
     let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
     if !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal, mainFrame: mainFrame) {
-      if mainFrame { page.navigationBlocked(url) }
-      else { page.log("navigation", "Blocked a frame from loading \(BrowserPage.shown(url)) (not a local address)") }
+      block(page, url, mainFrame: mainFrame)
       return decisionHandler(.cancel)
     }
     decisionHandler(.allow)
@@ -958,8 +957,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     if let page, let url = navigationResponse.response.url,
       !BrowserURLPolicy.permits(url, allowExternal: page.allowExternal, mainFrame: navigationResponse.isForMainFrame)
     {
-      if navigationResponse.isForMainFrame { page.navigationBlocked(url) }
-      else { page.log("navigation", "Blocked a frame from loading \(BrowserPage.shown(url)) (not a local address)") }
+      block(page, url, mainFrame: navigationResponse.isForMainFrame)
       return decisionHandler(.cancel)
     }
     if !navigationResponse.canShowMIMEType, navigationResponse.isForMainFrame {
@@ -971,6 +969,11 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     }
     if navigationResponse.isForMainFrame { page?.responseStatus = (navigationResponse.response as? HTTPURLResponse)?.statusCode }
     decisionHandler(.allow)
+  }
+
+  private func block(_ page: BrowserPage, _ url: URL, mainFrame: Bool) {
+    if mainFrame { page.navigationBlocked(url) }
+    else { page.log("navigation", "Blocked a frame from loading \(BrowserPage.shown(url)) (not a local address)") }
   }
 
   func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
