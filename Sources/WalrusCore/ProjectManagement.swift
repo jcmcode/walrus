@@ -46,6 +46,10 @@ public struct ProjectRemovalSummary: Equatable, Sendable {
         "This removes the project from Walrus with \(removed.joined(separator: " and ")), "
           + "\(several ? "their transcripts" : "its transcript") and terminal sessions.")
     }
+    // Everything saved on the project record, plus what `AppModel.removeProject` drops beside it.
+    parts.append(
+      "Its Status report and settings, sidebar groups and pins, board, pane layout, worktree setup and cached "
+        + "GitHub data go with it.")
     if rambles > 0 { parts.append("\(count(rambles, "ramble")) \(rambles == 1 ? "is" : "are") removed too.") }
     if running > 0 { parts.append("\(count(running, "running agent")) \(running == 1 ? "is" : "are") stopped.") }
     parts.append(
@@ -86,9 +90,15 @@ extension Project {
 public enum NewThreadBranch {
   /// Slug of the first message's first line, made distinct from `existing` branches: Git
   /// would otherwise check out a same-named branch that belongs to other work.
-  public static func derived(from message: String, existing: [String]) -> String? {
+  /// A message with nothing a branch name can use (CJK, emoji) takes `thread-<fallbackID>`,
+  /// so the sheet can still create the worktree. An empty message has no branch.
+  public static func derived(from message: String, existing: [String], fallbackID: String = "") -> String? {
     let line = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-    let base = GitHubAssignImpl.slug(line)
+    var base = GitHubAssignImpl.slug(line)
+    if base.isEmpty, !line.trimmingCharacters(in: .whitespaces).isEmpty {
+      let id = GitHubAssignImpl.slug(fallbackID)
+      if !id.isEmpty { base = "thread-\(id)" }
+    }
     guard !base.isEmpty else { return nil }
     let taken = Set(existing)
     guard taken.contains(base) else { return base }
@@ -97,6 +107,13 @@ public enum NewThreadBranch {
 }
 
 public enum ArchivedThreads {
+  /// Which of the threads a Delete All Archived confirmation listed may still go. The dialog
+  /// can stay open while a thread is restored, so the answer comes from the current index.
+  public static func stillDeletable(_ ids: [UUID], in threads: [ThreadInfo]) -> [ThreadInfo] {
+    let listed = Set(ids)
+    return threads.filter { listed.contains($0.id) && $0.archived && !$0.isHidden }
+  }
+
   /// Archived threads the sidebar filter reveals: by the thread's own text or its project's name.
   public static func matching(_ archived: [ThreadInfo], filter: String, projects: [Project]) -> [ThreadInfo] {
     let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)

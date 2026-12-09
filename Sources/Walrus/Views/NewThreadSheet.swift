@@ -26,6 +26,8 @@ struct NewThreadSheet: View {
   @State private var newWorktree = false
   @State private var branch = ""
   @State private var existingBranches: [String] = []
+  /// Names the branch when the first message has nothing a branch name can use (CJK, emoji).
+  @State private var fallbackBranchID = String(UUID().uuidString.prefix(6)).lowercased()
   @State private var firstMessage = ""
   @State private var error: String?
   @State private var working = false
@@ -45,7 +47,7 @@ struct NewThreadSheet: View {
   /// An empty field takes its branch from the first message, so naming one is optional.
   private var derivedBranch: String? {
     guard trimmedBranch.isEmpty, !promptDisabled else { return nil }
-    return NewThreadBranch.derived(from: firstMessage, existing: existingBranches)
+    return NewThreadBranch.derived(from: firstMessage, existing: existingBranches, fallbackID: fallbackBranchID)
   }
   private var worktreeBranch: String { trimmedBranch.isEmpty ? derivedBranch ?? "" : trimmedBranch }
 
@@ -166,6 +168,13 @@ struct NewThreadSheet: View {
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
                 .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.borderStrong, lineWidth: 1))
+
+              if let derivedBranch {
+                Text("New branch “\(derivedBranch)”, named from the first message")
+                  .font(Theme.ui(10.5))
+                  .foregroundStyle(Theme.textMuted)
+                  .lineLimit(1).truncationMode(.middle)
+              }
 
               if !existingBranches.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -430,7 +439,8 @@ struct NewThreadSheet: View {
     let msg = promptDisabled ? "" : firstMessage
     let tui = terminalUI
     let wt = newWorktree
-    let b = worktreeBranch
+    let typed = trimmedBranch
+    let fallbackID = fallbackBranchID
     let root = model.config.worktreeRoot
     let opts = launch
     // Without an offer the picks were never shown, so there is nothing new to remember.
@@ -446,7 +456,16 @@ struct NewThreadSheet: View {
     m.preparingThreadWorkspaces += 1
     Task {
       defer { m.preparingThreadWorkspaces -= 1 }
-      let result = await Task.detached { Git.addWorktree(repo: p.path, branch: b, root: root) }.value
+      let (b, result) = await Task.detached { () -> (String, Result<String, GitError>) in
+        // A derived name is settled against the branches that exist now. The sheet's list
+        // loads in the background and can be stale or still empty, and `addWorktree` checks
+        // out a branch that already has the name, which would be someone else's work.
+        let b =
+          typed.isEmpty
+          ? NewThreadBranch.derived(from: msg, existing: Git.branches(p.path), fallbackID: fallbackID) ?? "" : typed
+        guard !b.isEmpty else { return (b, .failure(GitError("Enter a branch name."))) }
+        return (b, Git.addWorktree(repo: p.path, branch: b, root: root))
+      }.value
       working = false
       switch result {
       case .success(let path):

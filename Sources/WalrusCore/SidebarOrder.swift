@@ -49,6 +49,12 @@ extension Project {
     else { return false }
     // A drop inside the pinned block pins the thread there and leaves its group alone.
     if isPinned(target) { return pin(source, relativeTo: target, after: after) }
+    // A pinned member dropped on a loose row only leaves the block. It returns to its group
+    // at its saved place, as Unpin does; leaving the group is a second, visible move.
+    if isPinned(source), group(containing: source) != nil, group(containing: target) == nil {
+      unpin([source])
+      return true
+    }
     guard moveSidebarItem(source, relativeTo: target, after: after, in: sidebarItemOrder(ordered: ordered))
     else { return false }
     // Dragging a pinned thread down into the list is how it leaves the block.
