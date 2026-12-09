@@ -16,6 +16,8 @@ struct ComposerView: View {
   /// `model.draftRestores` for this thread as of the last time `text` was loaded from the
   /// model. Behind it, the draft was rewritten from outside and the editor hasn't caught up.
   @State private var restoresSeen = 0
+  /// What the text view itself holds, which can lag `text` (see `ComposerEditorSync`).
+  @State private var editor = ComposerEditorSync()
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
   var dropTargeted: Binding<Bool> = .constant(false)
 
@@ -95,6 +97,7 @@ struct ComposerView: View {
           }
           ComposerTextView(
             text: editorText, focused: $focused, height: $editorHeight, dropTargeted: dropTargeted,
+            revision: restoresSeen, sync: editor,
             onKey: { handleKey($0, $1) },
             onAttach: { model.attach($0, to: session.thread.id) }
           )
@@ -159,7 +162,21 @@ struct ComposerView: View {
   /// text. Copied over later (in an `onChange`), a returned prompt merged in between would
   /// be overwritten by the older keystroke, or the keystroke by the merge.
   private var editorText: Binding<String> {
-    Binding(get: { text }, set: { setText($0) })
+    Binding(get: { text }, set: { nativeEdit($0) })
+  }
+
+  /// An edit made in the text view. Until the view has installed the newest revision of
+  /// the draft, it edits an older one: every such edit (not only the first, since an IME
+  /// composition keeps the view from installing for a while) is made to the model's draft
+  /// instead, from what the view held just before it.
+  private func nativeEdit(_ value: String) {
+    let id = session.thread.id
+    let current = model.draftRestores[id] ?? 0
+    guard editor.installed != current else { return setText(value) }
+    let rewritten = model.drafts[id] ?? ""
+    let placed = ReturnedPrompt.rebase(edit: value, of: editor.editedFrom, onto: rewritten) ?? rewritten
+    restoresSeen = current
+    setText(placed)
   }
 
   /// Every edit made here goes through this; text loaded from the model (`onAppear`, a
@@ -729,6 +746,18 @@ struct ComposerView: View {
 
   private func submit() {
     guard canSend else { return }
+    // Text and tray are sent as one revision. Prompts that just came back put their files
+    // in the tray at once but reach the editor's text only on its next update: show them
+    // first, and leave sending to the next press.
+    let id = session.thread.id
+    let current = model.draftRestores[id] ?? 0
+    if restoresSeen != current || editor.installed != current {
+      if restoresSeen != current {
+        text = model.drafts[id] ?? ""
+        restoresSeen = current
+      }
+      return
+    }
     let t = text
     let atts = attachments
     history.reset()

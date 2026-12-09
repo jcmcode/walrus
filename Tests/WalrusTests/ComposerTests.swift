@@ -95,6 +95,7 @@ func draftStoreTests(_ t: T) throws {
   t.eq(reopened.keepBadCopy(stamp: 43), nil)
 
   try draftTrayTests(t, dir: dir)
+  try draftLimitTests(t, dir: dir)
 }
 
 /// A composer tray is saved with the drafts: returned prompts' files and anything else
@@ -315,4 +316,78 @@ func composerInsertionTests(_ t: T) throws {
   t.eq(merged("  ", block), block)
   // Two blocks.
   t.eq(merged(merged("", block), block), block + "\n" + block)
+}
+
+/// What a write certifies is what the next launch reads: every write fits the loader's
+/// limits, and a draft or tray holding returned prompts is never cut or evicted while its
+/// receipt is outstanding.
+private func draftLimitTests(_ t: T, dir: URL) throws {
+  let file = dir.appendingPathComponent("limits.json")
+  func reload(_ limit: Int = DraftStore.maxFileBytes) -> DraftStore { DraftStore(url: file, maxFileBytes: limit) }
+  let a = UUID(), b = UUID()
+
+  // A returned text past the old 16 MiB limit is acknowledged only because a load reads it back whole.
+  let huge = String(repeating: "r", count: 17 << 20)
+  let store = DraftStore(url: file, delay: 60)
+  t.expect(store.takeReturns(["huge"], thread: a, into: [a: huge, b: "other"]))
+  t.eq(store.savedReturns(among: ["huge"]), ["huge"])
+  t.eq(reload().load(keeping: nil)[a]?.utf8.count, huge.utf8.count)
+  t.expect(reload().hasTakenReturn("huge"))
+  try FileManager.default.removeItem(at: file)
+
+  // Too large for the file even alone: never acknowledged, and the file written instead
+  // still loads, with its receipt left out and the draft cut like any other.
+  let small = 1 << 20
+  let tight = DraftStore(url: file, delay: 60, maxFileBytes: small)
+  let tooBig = String(repeating: "t", count: small + 4096)
+  t.expect(!tight.takeReturns(["big"], thread: a, into: [a: tooBig, b: "kept"]))
+  t.eq(tight.savedReturns(among: ["big"]), [])
+  let size = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? .max
+  t.expect(size <= small, "written within the limit: \(size)")
+  t.eq(reload(small).load(keeping: nil)[b], "kept")
+  t.eq(reload(small).load(keeping: nil)[a]?.utf8.count, DraftStore.maxDraftBytes)
+  t.expect(!reload(small).hasTakenReturn("big"), "no receipt without its whole draft")
+  try FileManager.default.removeItem(at: file)
+
+  // Ordinary drafts give way, largest first, so the returned one fits whole.
+  let fits = DraftStore(url: file, delay: 60, maxFileBytes: small)
+  var crowd: [UUID: String] = [a: String(repeating: "k", count: small / 2)]
+  for _ in 0..<8 { crowd[UUID()] = String(repeating: "o", count: DraftStore.maxDraftBytes) }
+  t.expect(fits.takeReturns(["fits"], thread: a, into: crowd))
+  t.eq(fits.savedReturns(among: ["fits"]), ["fits"])
+  let loaded = reload(small).load(keeping: nil)
+  t.eq(loaded[a]?.utf8.count, small / 2)
+  t.expect(loaded.count > 1 && loaded.count < crowd.count, "some ordinary drafts kept, some shed: \(loaded.count)")
+  try FileManager.default.removeItem(at: file)
+
+  // More drafts than the count limit: a short returned draft keeps its place through an
+  // ordinary save (its exemption holds while the receipt is outstanding).
+  let last = UUID(uuidString: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")!
+  var many: [UUID: String] = [last: "returned"]
+  for _ in 0..<(DraftStore.maxDrafts + 20) { many[UUID()] = "x" }
+  let counted = DraftStore(url: file, delay: 0)
+  t.expect(counted.takeReturns(["short"], thread: last, into: many))
+  counted.save(many.merging([UUID(): "typed"]) { $1 })
+  counted.flush()
+  t.eq(reload().load(keeping: nil)[last], "returned")
+  t.eq(counted.savedReturns(among: ["short"]), ["short"])
+  try FileManager.default.removeItem(at: file)
+
+  // A returned tray past the per-tray limit is saved and loaded whole, by the checked
+  // write and by every ordinary one after it.
+  let shot = dir.appendingPathComponent("limit-shot.png")
+  try Data("png".utf8).write(to: shot)
+  let tray = (0..<(DraftStore.maxTrayAttachments + 5)).map { Attachment(id: "a\($0)", kind: .image, path: shot.path) }
+  let trays = DraftStore(url: file, delay: 0)
+  t.expect(trays.takeReturns(["tray"], thread: a, into: [a: "see files"], tray: tray))
+  t.eq(trays.savedReturns(among: ["tray"]), ["tray"])
+  t.eq(reload().loadAttachments(keeping: nil)[a]?.count, tray.count)
+  trays.save([a: "see files", b: "typing"])
+  trays.flush()
+  t.eq(reload().loadAttachments(keeping: nil)[a]?.count, tray.count)
+  // An ordinary tray is still cut to the limit.
+  trays.confirmReturns(["tray"])
+  trays.save([a: "see files", b: "typed on"])
+  trays.flush()
+  t.eq(reload().loadAttachments(keeping: nil)[a]?.count, DraftStore.maxTrayAttachments)
 }

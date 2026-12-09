@@ -156,6 +156,12 @@ public class ThreadSession {
     flushItems()
     confirmed()
   }
+  /// The window could not save these returned prompts with their draft (the write failed
+  /// or would not keep them whole). In-process, their bubbles must not stay out of the
+  /// transcript on that account: they go back in, marked unsent, so a crash finds a copy
+  /// there (and a relaunch that finds the draft saved after all drops it again, see
+  /// `ReturnedPrompt.withoutReturned`). A session host keeps them and offers them again.
+  public func returnsNotSaved(_ prompts: [ReturnedPrompt]) { putBack(prompts) }
   /// Permission prompt ids are unique to one prompt (see `PermissionPrompt.id`), so an
   /// answer held outside the session, such as a notification banner's, is safe to deliver
   /// late. False only for a session host from before that.
@@ -434,7 +440,12 @@ public class ThreadSession {
   /// Prompts that were on their way back to a composer when the window that was to take
   /// them went away for good. Their bubbles left the transcript, so they go back in, marked
   /// as unsent, rather than vanish.
+  ///
+  /// By row id, at most once: a prompt whose row is already here (put back before, or its
+  /// original bubble still in a transcript saved before the return was) is not added again.
   package func putBack(_ prompts: [ReturnedPrompt]) {
+    let present = Set(items.map(\.id))
+    let prompts = prompts.filter { p in p.id.map { !present.contains($0) } ?? true }
     guard !prompts.isEmpty else { return }
     appendItem(ChatItem(kind: .info, text: "Not sent to the agent:"))
     for p in prompts {

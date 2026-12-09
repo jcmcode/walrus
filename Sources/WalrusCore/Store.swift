@@ -54,6 +54,8 @@ public final class Store: @unchecked Sendable {
   private let queue = DispatchQueue(label: "walrus.store")
   private let lock = NSLock()
   private var pending: [URL: (id: UUID, write: () -> Void)] = [:]
+  /// Outcome of the last transcript write per thread (see `transcriptSaved`).
+  private var transcriptWrites: [UUID: Bool] = [:]
 
   public init(stateURL: URL = Paths.stateFile, threadsDir: URL = Paths.threadsDir) {
     self.stateURL = stateURL
@@ -111,10 +113,24 @@ public final class Store: @unchecked Sendable {
   public func saveTranscript(_ thread: UUID, _ items: [ChatItem]) {
     let url = transcriptURL(thread)
     let dir = threadsDir
-    enqueue(at: url) {
-      try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-      if let data = try? Self.encoder.encode(items) { try? data.write(to: url, options: .atomic) }
+    enqueue(at: url) { [self] in
+      var ok = false
+      do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Self.encoder.encode(items).write(to: url, options: .atomic)
+        ok = true
+      } catch {
+        NSLog("walrus: could not save transcript: %@", error.localizedDescription)
+      }
+      lock.withLock { transcriptWrites[thread] = ok }
     }
+  }
+
+  /// Whether the last transcript write for `thread` that ran reached the disk; nil when
+  /// none has run in this process. Call after `flush()`. Whatever a removed row's other
+  /// copy is (a returned prompt's receipt) is kept until this says the removal is saved.
+  package func transcriptSaved(_ thread: UUID) -> Bool? {
+    lock.withLock { transcriptWrites[thread] }
   }
 
   /// Only a missing path means there is no cache. Status must keep permission and other

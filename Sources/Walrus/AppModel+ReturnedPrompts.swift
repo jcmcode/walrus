@@ -19,14 +19,18 @@ extension AppModel {
       let saved = draftStore.savedReturns(among: returned.compactMap(\.id))
       if !saved.isEmpty {
         // Forgotten only once the transcript without their bubbles is written (an
-        // in-process session hands it over just before this runs).
+        // in-process session hands it over just before this runs). A failed write keeps
+        // them: the next load of that transcript drops the bubbles against them.
         existingSession(thread)?.returnsSaved(saved) { [store, draftStore] in
           DispatchQueue.global(qos: .utility).async {
             store.flush()
-            draftStore.confirmReturns(saved)
+            if store.transcriptSaved(thread) != false { draftStore.confirmReturns(saved) }
           }
         }
       }
+      // Taken now but not on disk with their draft: the bubbles' copy must stay.
+      let unsaved = prompts.filter { p in p.id.map { !saved.contains($0) } ?? false }
+      if !unsaved.isEmpty { existingSession(thread)?.returnsNotSaved(unsaved) }
     }
     guard !prompts.isEmpty else { return }
     let merged = ReturnedPrompt.mergedDraft(drafts[thread], returning: prompts)
@@ -52,7 +56,8 @@ extension AppModel {
     store.saveTranscript(thread, kept)
     DispatchQueue.global(qos: .utility).async { [store, draftStore] in
       store.flush()
-      draftStore.confirmReturns(Array(found))
+      // Not written: the receipts are what drops the bubbles again on the next load.
+      if store.transcriptSaved(thread) == true { draftStore.confirmReturns(Array(found)) }
     }
     return kept
   }

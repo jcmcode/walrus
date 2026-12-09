@@ -224,10 +224,17 @@ final class SessionHost: SubagentHost {
     }
     s.onCancel = { [weak self] in self?.coordinator.noteSessionCancelled(thread.id) }
     s.returnsUnsentPrompts = takesPrompts
-    s.onPromptsReturned = { [weak self] info, prompts in
+    s.onPromptsReturned = { [weak self, weak s] info, prompts in
       guard let self else { return }
       returned += prompts.map { (info, $0, false) }
-      saveReturns()
+      guard saveReturns() else {
+        // Not on file, so the host is not their only keeper: they stay in the transcript,
+        // marked unsent, rather than live only in memory until a window takes them.
+        let ids = Set(prompts.compactMap(\.id))
+        returned.removeAll { $0.thread.id == info.id && $0.prompt.id.map(ids.contains) ?? false }
+        s?.putBack(prompts)
+        return
+      }
       wakeClient()
     }
     dirty.insert(thread.id)
@@ -275,19 +282,28 @@ final class SessionHost: SubagentHost {
   }
 
   /// The attached window can't take these back: their bubbles return to the transcripts,
-  /// marked unsent. One read from the file after a restart may have no session yet. The
-  /// file is cleared by the caller, once those transcripts are saved.
+  /// marked unsent (once: a transcript saved before the return still has them). One read
+  /// from the file after a restart may have no session yet. Each stays on file until its
+  /// transcript is saved with it.
   private func putBackReturns() {
+    var threadsPutBack: Set<UUID> = []
     for back in returnsToSend(all: true) {
       let s = sessions[back.thread.id]
         ?? threads[back.thread.id].map { makeSession($0, cached: store.loadTranscript($0.id)) }
       s?.putBack(back.prompts)
+      if s != nil { threadsPutBack.insert(back.thread.id) }
     }
-    returned.removeAll()
+    store.flush()
+    returned.removeAll { r in
+      threadsPutBack.contains(r.thread.id) ? store.transcriptSaved(r.thread.id) != false : threads[r.thread.id] == nil
+    }
+    saveReturns()
   }
 
-  /// Write what is still waiting for a receipt (see `returned`).
-  private func saveReturns() {
+  /// Write what is still waiting for a receipt (see `returned`). False when the file
+  /// could not be written or removed: it then still holds what it held before.
+  @discardableResult
+  private func saveReturns() -> Bool {
     var out: [PromptReturn] = []
     for entry in returned {
       if let last = out.indices.last, out[last].thread.id == entry.thread.id { out[last].prompts.append(entry.prompt) }
@@ -301,7 +317,9 @@ final class SessionHost: SubagentHost {
       }
     } catch {
       NSLog("walrus: could not save returned prompts: %@", error.localizedDescription)
+      return false
     }
+    return true
   }
 
   private func deliver(after ack: Int, restoring: Bool) throws -> JSON {
@@ -362,11 +380,7 @@ final class SessionHost: SubagentHost {
       for s in sessions.values { s.returnsUnsentPrompts = takesPrompts }
       // Prompts handed back while no window was attached, or to one that died before it
       // saved them, wait for this one. A window that can't take them gets the bubbles back.
-      if !takesPrompts, !returned.isEmpty {
-        putBackReturns()
-        store.flush()
-        saveReturns()
-      }
+      if !takesPrompts, !returned.isEmpty { putBackReturns() }
       // A new GUI can fail to decode a newer host. Keep the update handoff live
       // until it has successfully applied the snapshot and claimed ownership.
       return try deliver(after: ack, restoring: true)
@@ -383,8 +397,14 @@ final class SessionHost: SubagentHost {
     case "host/returned":
       // The window has these in a saved draft: only now are they no longer the host's to keep.
       let ids = Set(p["ids"]?.array?.compactMap(\.string) ?? [])
+      let before = returned
       returned.removeAll { $0.prompt.id.map(ids.contains) ?? false }
-      saveReturns()
+      guard saveReturns() else {
+        // The file still offers them to the next host. Answering would have the window
+        // forget its receipts, and then take them a second time.
+        returned = before
+        throw RPCError(code: RPCError.internalError, message: "Could not save returned prompts")
+      }
       return .null
     case "host/wake":
       if !dirty.isEmpty || !notices.isEmpty || (takesSetupNotices && !setupNotices.isEmpty)
