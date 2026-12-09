@@ -535,6 +535,76 @@ func rambleSetupRecoveryTests(_ t: T) throws {
   t.expect(FreshWorktrees.claim(volatile.freshToken, at: volatile.path))
 }
 
+/// A failed or superseded index save must leave both git and any earlier creation receipt
+/// alone. Repairing the index lets the same card retry the original checkout.
+func rambleSavedLaunchTests(_ t: T) throws {
+  let fm = FileManager.default
+  let repo = makeRepo()
+  let root = scratchDir("ramble-saved-launch")
+  defer {
+    try? fm.removeItem(atPath: repo)
+    try? fm.removeItem(atPath: root)
+  }
+  try git(repo, ["commit", "--allow-empty", "-m", "initial"])
+  let dir = URL(fileURLWithPath: root)
+  let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  let project = Project(name: "Fixture", path: repo)
+  var board = Ramble(projectID: project.id)
+  let branch = "ramble/saved"
+  let launchID = UUID()
+  let receipt = FreshWorktrees.Recovery(launchID: launchID, stateURL: store.stateURL)
+  var task = RambleTask(key: "k", title: "Task", prompt: "Work", agent: "claude", branch: branch, status: .launching)
+  task.worktreeLaunchID = launchID
+  func save(_ savedTask: RambleTask) {
+    board.tasks = [savedTask]
+    var state = AppState()
+    state.projects = [project]
+    state.rambles = [board]
+    store.save(state)
+  }
+  func launch() throws -> (worktree: Git.NewWorktree, reused: Bool)? {
+    try store.withSavedRambleLaunch(launchID, task: task.key, in: board.id, branch: branch, project: project) {
+      Git.addOrReuseWorktree(from: repo, newBranch: branch, root: root, recovery: receipt)
+    }?.get()
+  }
+
+  // A directory in place of state.json makes the real atomic write fail.
+  try fm.createDirectory(at: store.stateURL, withIntermediateDirectories: false)
+  save(task)
+  t.expect(try launch() == nil)
+  t.eq(try git(repo, ["branch", "--list", branch]), "")
+  try fm.removeItem(at: store.stateURL)
+
+  for change: (inout RambleTask) -> Void in [
+    { $0.worktreeLaunchID = UUID() }, { $0.key = "other" }, { $0.branch = "other" }, { $0.status = .proposed },
+  ] {
+    var superseding = task
+    change(&superseding)
+    save(task)
+    save(superseding)
+    t.expect(try launch() == nil, "only the matching persisted launch may start git")
+  }
+  t.eq(try git(repo, ["branch", "--list", branch]), "")
+
+  save(task)
+  guard let created = try launch(), !created.reused else { return t.fail("verified launch should create its worktree") }
+  try fm.removeItem(at: store.stateURL)
+  try fm.createDirectory(at: store.stateURL, withIntermediateDirectories: false)
+  save(task)
+  t.expect(try launch() == nil)
+  task.retryUnsavedLaunch(launchID, branch: branch)
+  t.eq(task.status, .proposed)
+  t.eq(task.worktreeLaunchID, launchID)
+  t.eq(task.branch, branch)
+  try fm.removeItem(at: store.stateURL)
+  task.status = .launching
+  save(task)
+  guard let retry = try launch(), retry.reused else { return t.fail("repaired save should reuse the checkout") }
+  guard let original = FreshWorktrees.Folder(created.worktree.path) else { return t.fail("missing original worktree") }
+  t.eq(FreshWorktrees.claimedFolder(retry.worktree.freshToken, at: retry.worktree.path), original)
+  t.expect(!FreshWorktrees.claim(created.worktree.freshToken, at: created.worktree.path))
+}
+
 /// The command runs in the thread's tmux session where the user can watch it, and leaves a
 /// shell behind; its exit status comes back for the failure notice.
 func worktreeSetupCommandTests(_ t: T) throws {

@@ -83,8 +83,38 @@ public final class Store: @unchecked Sendable {
   /// The index only if it exists and decodes. `load()` falls back to an empty state, which a
   /// caller merging into the file must never save back over it.
   package func loadIfReadable() -> AppState? {
+    readState(using: Self.decoder)
+  }
+
+  private func readState(using decoder: JSONDecoder) -> AppState? {
     guard let data = try? Data(contentsOf: stateURL) else { return nil }
-    return try? Self.decoder.decode(AppState.self, from: data)
+    return try? decoder.decode(AppState.self, from: data)
+  }
+
+  /// Only start git when a restart could find this launch. A newer state save can
+  /// supersede the launch's save and end up behind our read on the disk queue.
+  package func withSavedRambleLaunch<Value>(
+    _ launchID: UUID, task key: String, in rambleID: UUID, branch: String, project: Project,
+    perform: () -> Value
+  ) -> Value? {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = Self.decoder.dateDecodingStrategy
+    decoder.userInfo[Ramble.preserveLaunchStatus] = true
+    for _ in 0..<50 {
+      let saved = queue.sync { () -> Bool? in
+        let state = readState(using: decoder)
+        // A newer write is queued behind this read. Check again after it gets its turn.
+        guard lock.withLock({ pending[stateURL] == nil }) else { return nil }
+        guard let state, state.projects.contains(where: { $0.id == project.id && $0.path == project.path }),
+          let board = state.rambles?.first(where: { $0.id == rambleID }), board.projectID == project.id,
+          let task = board.task(key), task.status == .launching, task.threadID == nil
+        else { return false }
+        return task.worktreeLaunchID == launchID && task.branch == branch
+      }
+      // Git can take seconds. Let the store continue saving while it runs.
+      if let saved { return saved ? perform() : nil }
+    }
+    return nil
   }
 
   public func saveConfig(_ config: WalrusConfig) {

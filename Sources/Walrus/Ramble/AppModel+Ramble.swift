@@ -329,15 +329,15 @@ extension AppModel {
     let root = config.worktreeRoot
     let store = self.store
     Task {
-      let (made, start) = await Task.detached {
-        store.flush()  // let the queued branch and launch ID write finish before git runs
-        let made = Git.addOrReuseWorktree(
-          from: project.path, newBranch: plan.branch, root: root, recovery: recovery)
-        // The commit the branch was really created at. Nil for a checkout an interrupted
-        // launch left: its branch already existed.
-        let start = (try? made.get()).flatMap { $0.reused ? nil : $0.worktree.head }
-        return (made, start)
+      let savedLaunch = await Task.detached {
+        store.withSavedRambleLaunch(launchID, task: key, in: id, branch: plan.branch, project: project) {
+          Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root, recovery: recovery)
+        }
       }.value
+      guard let made = savedLaunch else {
+        updateTask(key, in: id) { $0.retryUnsavedLaunch(launchID, branch: plan.branch) }
+        return
+      }
       var created = made.map(\.worktree)
       let reused = (try? made.get().reused) ?? false
       // Only reuse a checkout nobody runs in: two cards given the same branch must not share one.
@@ -368,7 +368,7 @@ extension AppModel {
       case .success(let wt):
         var t = ThreadInfo(
           projectID: project.id, agent: task.agent, title: task.title, cwd: wt.path,
-          branch: wt.branch, isWorktree: true, worktreeBaseSHA: start)
+          branch: wt.branch, isWorktree: true, worktreeBaseSHA: reused ? nil : wt.head)
         t.model = task.model
         t.settings = task.effort.map { ["effort": $0] }
         t.rambleID = id
