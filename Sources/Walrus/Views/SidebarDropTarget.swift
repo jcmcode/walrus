@@ -24,6 +24,7 @@ struct SidebarDropTarget: ViewModifier, DropDelegate {
   @State private var members: [UUID: CGRect] = [:]
   let drag: DragPreview<SidebarPlacement>
 
+  private var project: Project? { model.projects.first { $0.id == projectID } }
   private var preview: SidebarPlacement? { drag.target?.id == section.id ? drag.target?.zone : nil }
 
   func body(content: Content) -> some View {
@@ -73,11 +74,17 @@ struct SidebarDropTarget: ViewModifier, DropDelegate {
         let after = y >= rect.midY
         return .moveThread(id, after: after, edge: after ? rect.maxY : rect.minY)
       }
-      if let source, group.threadIDs.contains(source) { return nil }
+      // A pinned member sits in the block above: dropping it on its own group takes it back there.
+      if let source, group.threadIDs.contains(source), project?.isPinned(source) != true { return nil }
       return .joinGroup
     }
     if y < 9 { return .moveThread(section.id, after: false, edge: 0) }
     if y > height - 9 { return .moveThread(section.id, after: true, edge: height) }
+    // A pinned row that already has a group cannot seed a new one, so its middle is a move too.
+    if project?.canStartGroup(onto: section.id) == false {
+      let after = y >= height / 2
+      return .moveThread(section.id, after: after, edge: after ? height : 0)
+    }
     return .newGroup
   }
 
@@ -112,7 +119,9 @@ struct SidebarDropTarget: ViewModifier, DropDelegate {
         Task { @MainActor in
           switch action {
           case .newGroup: _ = model.beginGroup(dragging: session.id, onto: section.id)
-          case .joinGroup: model.moveThread(session.id, toGroup: section.id, in: projectID)
+          case .joinGroup:
+            guard let thread = model.threadInfo(for: session.id) else { return }
+            model.editSidebar(in: projectID) { $0.dropThread(thread, onGroup: section.id) }
           case .moveThread(let target, let after, _):
             model.editSidebar(in: projectID) {
               $0.moveThread(session.id, relativeTo: target, after: after, threads: model.threads)

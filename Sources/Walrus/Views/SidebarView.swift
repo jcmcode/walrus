@@ -13,9 +13,13 @@ struct SidebarView: View {
   @State private var filter = ""
   @State private var renaming: UUID?
   @State private var renameText = ""
-  @State private var pendingDelete: ThreadInfo?
-  /// The archived threads one confirmation is about to delete together.
-  @State private var pendingArchivedDelete: [ThreadInfo]?
+  /// One dialog serves both deletions: of two chained on a view, SwiftUI presents only one.
+  private enum DeleteRequest {
+    case thread(ThreadInfo)
+    /// IDs, not records: the list is read again when the dialog draws and when it deletes.
+    case archived([UUID])
+  }
+  @State private var pendingDelete: DeleteRequest?
   @State private var showArchived = false
   @State private var hover = SidebarHighlight()
   @State private var press = SidebarHighlight()
@@ -75,7 +79,7 @@ struct SidebarView: View {
         )
       )
       .onDeleteCommand {
-        if let t = model.selectedThread { pendingDelete = t }
+        if let t = model.selectedThread { pendingDelete = .thread(t) }
       }
       .dropDestination(for: URL.self) { urls, _ in
         for u in urls where u.hasDirectoryPath { model.addProject(path: u.path) }
@@ -116,74 +120,80 @@ struct SidebarView: View {
     .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
       guard let id else { return }
       model.threadDeleteRequest = nil
-      pendingDelete = model.threadInfo(for: id)
+      pendingDelete = model.threadInfo(for: id).map { .thread($0) }
     }
     .confirmationDialog(
-      "Delete “\(pendingDelete?.title ?? "")”?",
+      deleteTitle,
       isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
       titleVisibility: .visible
     ) {
-      Button("Delete Thread", role: .destructive) {
-        if let t = pendingDelete { model.deleteThread(t) }
-        pendingDelete = nil
-      }
-      if pendingDelete?.archived == false {
-        Button("Archive Instead") {
-          if let t = pendingDelete { model.archiveThread(t) }
+      switch pendingDelete {
+      case .thread(let thread):
+        Button("Delete Thread", role: .destructive) {
+          model.deleteThread(thread)
           pendingDelete = nil
         }
+        if !thread.archived {
+          Button("Archive Instead") {
+            model.archiveThread(thread)
+            pendingDelete = nil
+          }
+        }
+      case .archived(let ids):
+        Button("Delete All Archived", role: .destructive) {
+          model.deleteArchivedThreads(ids)
+          pendingDelete = nil
+        }
+      case nil: EmptyView()
       }
       Button("Cancel", role: .cancel) { pendingDelete = nil }
     } message: {
-      // Same selection the deletion uses: the thread's own worktree plus its subagents'.
-      let targets = pendingDelete.map {
-        ThreadDeletion(deletingThread: $0.id, from: model.threads, projects: model.projects).worktrees()
-      } ?? []
-      if let t = pendingDelete, !targets.isEmpty {
-        // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
-        // kept; a subagent's is removed only when clean, and its branch only if merged.
-        let own = targets.first { $0.id == t.id }
-        let subagentCount = targets.filter(\.isSubagent).count
-        let ownText =
-          own.map { o in
-            o.isSubagent
-              ? "Its worktree is removed only if it has no uncommitted work; its branch is deleted only if already merged. "
-              : "The branch\(o.branch.map { " “\($0)”" } ?? "") is kept. Staged changes, working edits and untracked "
-                + "files are saved to a walrus-wt-delete branch. "
-          } ?? ""
-        let childText =
-          own?.isSubagent == true || subagentCount == 0
-            ? ""
-            : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
-              + "removed only if clean, and their branches deleted only if already merged. "
+      switch pendingDelete {
+      case .thread(let thread): Text(threadDeleteMessage(thread))
+      case .archived(let ids):
+        let archived = ArchivedThreads.stillDeletable(ids, in: model.threads)
         Text(
-          "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
-            + ownText + childText + "Ignored untracked files are deleted with a removed worktree.")
-      } else {
-        Text("This removes the transcript and its terminal sessions.")
+          ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
+            .bulkMessage(count: archived.count))
+      case nil: EmptyView()
       }
-    }
-    .confirmationDialog(
-      archivedDeleteTitle,
-      isPresented: Binding(get: { pendingArchivedDelete != nil }, set: { if !$0 { pendingArchivedDelete = nil } }),
-      titleVisibility: .visible
-    ) {
-      Button("Delete All Archived", role: .destructive) {
-        if let archived = pendingArchivedDelete { model.deleteArchivedThreads(archived) }
-        pendingArchivedDelete = nil
-      }
-      Button("Cancel", role: .cancel) { pendingArchivedDelete = nil }
-    } message: {
-      let archived = pendingArchivedDelete ?? []
-      Text(
-        ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
-          .bulkMessage(count: archived.count))
     }
   }
 
+  private var deleteTitle: String {
+    switch pendingDelete {
+    case .thread(let thread): return "Delete “\(thread.title)”?"
+    case .archived(let ids): return archivedDeleteTitle(ArchivedThreads.stillDeletable(ids, in: model.threads))
+    case nil: return ""
+    }
+  }
+
+  private func threadDeleteMessage(_ t: ThreadInfo) -> String {
+    // Same selection the deletion uses: the thread's own worktree plus its subagents'.
+    let targets = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects).worktrees()
+    guard !targets.isEmpty else { return "This removes the transcript and its terminal sessions." }
+    // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
+    // kept; a subagent's is removed only when clean, and its branch only if merged.
+    let own = targets.first { $0.id == t.id }
+    let subagentCount = targets.filter(\.isSubagent).count
+    let ownText =
+      own.map { o in
+        o.isSubagent
+          ? "Its worktree is removed only if it has no uncommitted work; its branch is deleted only if already merged. "
+          : "The branch\(o.branch.map { " “\($0)”" } ?? "") is kept. Staged changes, working edits and untracked "
+            + "files are saved to a walrus-wt-delete branch. "
+      } ?? ""
+    let childText =
+      own?.isSubagent == true || subagentCount == 0
+        ? ""
+        : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
+          + "removed only if clean, and their branches deleted only if already merged. "
+    return "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
+      + ownText + childText + "Ignored untracked files are deleted with a removed worktree."
+  }
+
   /// Names the project when the list holds only one, so the scope of "all" is never a guess.
-  private var archivedDeleteTitle: String {
-    let archived = pendingArchivedDelete ?? []
+  private func archivedDeleteTitle(_ archived: [ThreadInfo]) -> String {
     let noun = archived.count == 1 ? "1 archived thread" : "all \(archived.count) archived threads"
     let owners = Set(archived.map(\.projectID))
     if model.projects.count > 1, owners.count == 1, let name = model.projects.first(where: { owners.contains($0.id) })?.name {
@@ -449,14 +459,14 @@ struct SidebarView: View {
       .overlay(alignment: .trailing) {
         if showArchived && !filtering {
           ChromeIconButton(symbol: "trash", help: "Delete All Archived…", size: 20, iconSize: 10) {
-            pendingArchivedDelete = archived
+            pendingDelete = .archived(archived.map(\.id))
           }
           .accessibilityLabel("Delete All Archived")
         }
       }
       .contextMenu {
         if !filtering {
-          Button("Delete All Archived…", role: .destructive) { pendingArchivedDelete = archived }
+          Button("Delete All Archived…", role: .destructive) { pendingDelete = .archived(archived.map(\.id)) }
         }
       }
 
@@ -473,7 +483,7 @@ struct SidebarView: View {
           )
           .contextMenu {
             Button("Restore Thread") { model.unarchiveThread(thread) }
-            Button("Delete Thread…", role: .destructive) { pendingDelete = thread }
+            Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
           }
         }
       }
@@ -517,8 +527,11 @@ struct SidebarView: View {
     Button("Rename…") { beginRename(thread) }
     if let project = model.project(for: thread) {
       let pinned = project.isPinned(thread.id)
-      Button(pinned ? "Unpin" : "Pin") {
-        withAnimation(Theme.snappy) { model.setPinned(thread, !pinned) }
+      // An archived thread keeps its pin for a restore, but has no place in the block to change.
+      if !thread.archived {
+        Button(pinned ? "Unpin" : "Pin") {
+          withAnimation(Theme.snappy) { model.setPinned(thread, !pinned) }
+        }
       }
       Menu("Move to Group") {
         let current = project.group(containing: thread.id)?.id
@@ -570,7 +583,7 @@ struct SidebarView: View {
     } else {
       Button("Archive") { model.archiveThread(thread) }
     }
-    Button("Delete Thread…", role: .destructive) { pendingDelete = thread }
+    Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
   }
 }
 
@@ -928,6 +941,8 @@ struct ThreadRow: View {
             }
             Text(thread.updated, format: .relative(presentation: .named, unitsStyle: .narrow))
               .font(Theme.mono(9.5))
+              // The title gives way, never the time: a wrapped "15 mins ago" would grow the row.
+              .lineLimit(1).fixedSize()
               .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
           }
         }

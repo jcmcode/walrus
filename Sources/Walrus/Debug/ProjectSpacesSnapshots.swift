@@ -1,4 +1,5 @@
 import SwiftUI
+import WalrusBrowser
 import WalrusCore
 
 /// Project spaces: two projects with their own workspaces, the sidebar switcher (closed and
@@ -129,6 +130,28 @@ enum ProjectSpacesSnapshots {
     pr.shot("spaces-sidebar-filter-archived", CGSize(width: 270, height: 560)) {
       SidebarView(allProjectsOverride: false, initialFilter: "sidebar")
     }
+    // Every trailing glyph at once at the narrowest width: the row keeps one line of time and its height.
+    var crowded = ThreadInfo(
+      projectID: walrus.id, agent: "claude", title: "Check the coupon field in the browser", cwd: walrus.path)
+    crowded.updated = Date().addingTimeInterval(-900)
+    m.threads.append(crowded)
+    m.setPinned(crowded, true)
+    let finished = AppNotification(
+      kind: .finished, title: crowded.title, body: "Claude finished", threadID: crowded.id, agent: "claude")
+    m.postNotification(finished)
+    m.setMuted(true, thread: crowded.id)
+    let autoOpen = m.config.browserAutoOpen
+    m.config.browserAutoOpen = false  // the glyph only needs a page, not a docked pane
+    m.browsers.open(BrowserPage(thread: crowded))
+    pr.shot("spaces-sidebar-crowded-row", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) {
+      SidebarView(allProjectsOverride: false)
+    }
+    m.browsers.retire(thread: crowded.id)
+    m.config.browserAutoOpen = autoOpen
+    m.setMuted(false, thread: crowded.id)
+    m.markNotificationRead(finished.id)
+    m.threads.removeAll { $0.id == crowded.id }
+    m.editSidebar(in: walrus.id) { $0.unpin([crowded.id]) }
     m.setPinned(w3, false)
     m.setPinned(w2, false)
     m.threads.removeAll { $0.id == old.id }
