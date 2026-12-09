@@ -96,6 +96,13 @@ private struct RailThreadButton: View {
               .overlay { Circle().strokeBorder(Theme.panel, lineWidth: 1) }
           }
         }
+        .overlay(alignment: .topTrailing) {
+          if model[unread: thread.id] {
+            Circle().fill(Theme.accent)
+              .frame(width: 8, height: 8)
+              .overlay { Circle().strokeBorder(Theme.panel, lineWidth: 1) }
+          }
+        }
         .frame(width: 38, height: 36)
         .contentShape(Rectangle())
     }

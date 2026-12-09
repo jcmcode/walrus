@@ -48,6 +48,7 @@ struct CommandPalette: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
   @State private var notes: [ScratchNotes.Note] = []
+  @AppStorage("sidebarVisible") private var sidebarVisible = true
 
   var body: some View {
     PaletteSearch(base: baseItems())
@@ -501,6 +502,10 @@ private extension CommandPalette {
         title: "Open Settings",
         symbol: "gearshape", shortcut: "⌘,",
         action: { openSettings() }))
+
+    out += NavigationPalette.items(model: model, sidebarVisible: sidebarVisible) { visible in
+      withAnimation(Theme.snappy) { sidebarVisible = visible }
+    }
 
     for p in model.projects {
       out.append(

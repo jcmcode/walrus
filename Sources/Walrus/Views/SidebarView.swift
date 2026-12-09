@@ -100,6 +100,19 @@ struct SidebarView: View {
         model.sidebarFilterRequested = false
       }
     }
+    // The command palette's Rename and Delete use this sidebar's editor and confirmation.
+    .onChange(of: model.threadRenameRequest, initial: true) { _, id in
+      guard let id else { return }
+      model.threadRenameRequest = nil
+      guard let thread = model.threadInfo(for: id), !thread.archived else { return }
+      revealForRename(thread)
+      beginRename(thread)
+    }
+    .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
+      guard let id else { return }
+      model.threadDeleteRequest = nil
+      pendingDelete = model.threadInfo(for: id)
+    }
     .confirmationDialog(
       "Delete “\(pendingDelete?.title ?? "")”?",
       isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -419,6 +432,18 @@ struct SidebarView: View {
     { inside in
       hover.enter(thread.id, inside: inside)
       if inside { model.preloadSession(for: thread) } else { model.cancelSessionPreload(for: thread.id) }
+    }
+  }
+
+  /// The title editor is the thread's own row, so the row has to be listed: drop a filter
+  /// that hides it and open its group.
+  private func revealForRename(_ thread: ThreadInfo) {
+    filter = ""
+    if let project = model.project(for: thread), model.collapsedProjects.contains(project.id) {
+      model.setCollapsed(project, false)
+    }
+    if let group = model.project(for: thread)?.group(containing: thread.id), group.collapsed {
+      model.editSidebar(in: thread.projectID) { $0.setThreadGroupCollapsed(group.id, false) }
     }
   }
 
@@ -823,6 +848,11 @@ struct ThreadRow: View {
               .foregroundStyle(emphasized ? Theme.text : Theme.textDim)
               .lineLimit(1)
             Spacer(minLength: 4)
+            // Smaller than the line of text beside it, so the row keeps its height.
+            if model[unread: thread.id] {
+              Circle().fill(Theme.accent).frame(width: 6, height: 6)
+                .accessibilityLabel("Unread")
+            }
             Text(thread.updated, format: .relative(presentation: .named, unitsStyle: .narrow))
               .font(Theme.mono(9.5))
               .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)

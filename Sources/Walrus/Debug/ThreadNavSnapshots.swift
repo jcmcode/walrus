@@ -1,0 +1,168 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// Unread markers in the sidebar and the rail, plus a headless check of keyboard navigation
+/// against a real `AppModel` (`WALRUS_SNAPSHOT_ONLY=ThreadNav`). Prints `PASS`/`FAIL` lines.
+@MainActor
+enum ThreadNavSnapshots {
+  static func render(_ r: Snapshots.Renderer) {
+    let p1 = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
+    let p2 = Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk")
+    func thread(_ project: Project, _ agent: String, _ title: String, age: TimeInterval) -> ThreadInfo {
+      var t = ThreadInfo(projectID: project.id, agent: agent, title: title, cwd: project.path, branch: "main")
+      t.updated = Date().addingTimeInterval(-age)
+      t.created = t.updated
+      return t
+    }
+    let quiet = thread(p1, "claude", "Redesign sidebar & Files panel", age: 60)
+    let unread = thread(p1, "codex", "Fix ACP reconnect race on wake", age: 420)
+    let waiting = thread(p1, "claude", "Migrate settings storage", age: 900)
+    let errored = thread(p2, "agy", "Add streaming diff benchmarks", age: 3600)
+    let unread2 = thread(p2, "claude", "Tighten retry backoff", age: 7200)
+
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-nav-snap-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let model = AppModel(
+      store: Store(stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    model.projects = [p1, p2]
+    model.threads = [quiet, unread, waiting, errored, unread2]
+    model.selection = quiet.id
+    model.session(for: waiting, cachedItems: []).status = .needsInput
+    model.session(for: errored, cachedItems: []).status = .error
+    for t in [unread, unread2] {
+      model.postNotification(
+        AppNotification(kind: .finished, title: t.title, body: "finished", threadID: t.id, agent: t.agent))
+    }
+
+    let shots = Snapshots.Renderer(dir: r.dir, model: model)
+    // "All projects" mode, in a throwaway suite so the user's defaults are never written.
+    let suite = "walrus-nav-snap-\(UUID().uuidString)"
+    if let defaults = UserDefaults(suiteName: suite) {
+      defaults.set(true, forKey: "sidebarAllProjects")
+      shots.shot("threadnav-sidebar", CGSize(width: 270, height: 420)) {
+        SidebarView().defaultAppStorage(defaults)
+      }
+      defaults.removePersistentDomain(forName: suite)
+    }
+    shots.shot("threadnav-rail", CGSize(width: 120, height: 300)) {
+      HStack(spacing: 0) {
+        SessionRail()
+        Spacer(minLength: 0)
+      }
+    }
+
+    final class Tally { var failures = 0 }
+    let tally = Tally()
+    func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+      if !ok { tally.failures += 1 }
+      print("\(ok ? "PASS" : "FAIL") threadnav \(name)\(ok ? "" : " — \(detail())")")
+    }
+
+    // Unread markers follow the feed, and any selection clears them.
+    check("unread marker set", model[unread: unread.id] && model[unread: unread2.id] && !model[unread: quiet.id])
+    // Attention order: the permission, then the error (another project), then unread ones.
+    var visited: [UUID] = []
+    for _ in 0..<4 {
+      guard let next = model.nextAttentionThread else { break }
+      model.jumpToNextAttention()
+      visited.append(next)
+      if model.selection != next { break }
+    }
+    check(
+      "attention order", visited == [waiting.id, errored.id, unread.id, unread2.id],
+      "\(visited.map { id in model.threadInfo(for: id)?.title ?? "?" })")
+    check("attention switches project", model.activeProjectID == p2.id)
+    check("selection marks read", !model[unread: unread.id] && !model[unread: unread2.id] && model.notifications.unread == 0)
+    // Nothing unread is left, so the queue is the permission and the error again.
+    check("attention wraps", model.nextAttentionThread == waiting.id)
+
+    // Stepping wraps through whatever the sidebar lists.
+    let order = model.navigationThreads.map(\.id)
+    model.selection = order.first
+    var walked: [UUID] = []
+    for _ in order {
+      model.cycleThread(by: 1)
+      if let id = model.selection { walked.append(id) }
+    }
+    check("next thread wraps", order.count > 1 && walked == Array(order.dropFirst()) + [order[0]], "\(walked.count) of \(order.count)")
+    model.cycleThread(by: -1)
+    check("previous thread", model.selection == order.last)
+
+    // Pane focus and close, in a split of the first project.
+    model.selection = quiet.id
+    model.placeThread(unread.id, beside: quiet.id, edge: .trailing)
+    model.placeThread(waiting.id, beside: unread.id, edge: .bottom)
+    model.selection = quiet.id
+    model.focusPane(toward: .trailing)
+    check("focus right", model.selection == unread.id)
+    model.focusPane(toward: .bottom)
+    check("focus down", model.selection == waiting.id)
+    model.focusPane(toward: .bottom)
+    check("focus stops at the border", model.selection == waiting.id)
+    model.focusPane(toward: .leading)
+    check("focus left", model.selection == quiet.id)
+    check("composer asked to focus", model.composerFocus?.thread == quiet.id)
+    model.closeActivePane()
+    check(
+      "close pane keeps the thread",
+      !model.workspace.threadIDs.contains(quiet.id) && model.threadInfo(for: quiet.id)?.archived == false
+        && model.workspace.threadIDs.count == 2)
+    model.closeActivePane()
+    model.closeActivePane()
+    check("last pane stays", model.workspace.threadIDs.count == 1)
+
+    // Key chords, as the event monitor reads them.
+    typealias Keys = NavigationKeys
+    check("keys", Keys.action(keyCode: 48, characters: "\t", modifiers: [.control]) == .cycle(1)
+      && Keys.action(keyCode: 48, characters: "\u{19}", modifiers: [.control, .shift]) == .cycle(-1)
+      && Keys.action(keyCode: 38, characters: "J", modifiers: [.command, .shift]) == .attention
+      && Keys.action(keyCode: 13, characters: "W", modifiers: [.command, .shift]) == .closePane
+      && Keys.action(keyCode: 123, characters: nil, modifiers: [.command, .option, .numericPad, .function]) == .focus(.leading)
+      && Keys.action(keyCode: 13, characters: "w", modifiers: [.command]) == nil
+      && Keys.action(keyCode: 48, characters: "\t", modifiers: []) == nil
+      && Keys.action(keyCode: 123, characters: nil, modifiers: [.command]) == nil)
+
+    // The palette lists the new commands for this state.
+    model.placeThread(quiet.id, beside: model.selection ?? waiting.id, edge: .leading)
+    let titles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
+    let expected = [
+      "Collapse Sidebar", "Next Theme", "Previous Theme", "Open Note…", "Reload Terminal Config",
+      "Next Thread", "Previous Thread", "Next Thread Needing Attention", "Zoom Pane", "Close Pane",
+      "Rename Thread…", "Archive Thread", "Delete Thread…",
+    ]
+    let missing = expected.filter { !titles.contains($0) }
+    check("palette items", missing.isEmpty && titles.contains { $0.hasPrefix("Session Board") }, "missing \(missing) in \(titles)")
+    check("palette ids unique", Set(NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.id)).count == titles.count)
+
+    // The menu shortcuts, when AppKit has built the menu this early.
+    if let menu = NSApp.mainMenu {
+      func item(_ title: String, in menu: NSMenu) -> NSMenuItem? {
+        for entry in menu.items {
+          if entry.title == title { return entry }
+          if let found = entry.submenu.flatMap({ item(title, in: $0) }) { return found }
+        }
+        return nil
+      }
+      let wanted: [(String, String, NSEvent.ModifierFlags)] = [
+        ("Next Thread", "\t", [.control]), ("Previous Thread", "\t", [.control, .shift]),
+        ("Next Thread Needing Attention", "j", [.command, .shift]),
+        ("Close Pane", "w", [.command, .shift]),
+        ("Focus Pane Left", String(UnicodeScalar(NSLeftArrowFunctionKey)!), [.command, .option]),
+      ]
+      for (title, key, modifiers) in wanted {
+        guard let found = item(title, in: menu) else {
+          print("NOTE threadnav menu “\(title)” not built yet")
+          continue
+        }
+        let held = found.keyEquivalentModifierMask.intersection([.command, .option, .control, .shift])
+        check("menu \(title)", found.keyEquivalent.lowercased() == key && held == modifiers,
+              "key \(found.keyEquivalent.unicodeScalars.map(\.value)) mods \(held.rawValue)")
+      }
+      check("menu Session Board", item("Session Board", in: menu) != nil)
+    } else {
+      print("NOTE threadnav main menu not available in this run")
+    }
+    if tally.failures > 0 { exit(EXIT_FAILURE) }
+  }
+}

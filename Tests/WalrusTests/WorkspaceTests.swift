@@ -63,6 +63,7 @@ func workspaceTests(_ t: T) throws {
   t.eq(layout.root, .pane(d))
 
   workspaceNavigationTests(t)
+  workspacePaneFocusTests(t)
 }
 
 /// Closing, zooming and fitting typical layouts.

@@ -106,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       model.usageMonitor.start(interval: model.config.usageRefresh)
       model.startGitHubPolling()
       _ = AppUpdater.shared  // starts Sparkle's scheduled update checks
+      NavigationKeys.install(model)
     }
     // Scratch terminals whose windows weren't restored would otherwise run forever.
     DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
@@ -118,6 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   func applicationDidBecomeActive(_ notification: Notification) {
     guard Snapshots.requested == nil else { return }
     AppModel.shared.refreshReadyAgents(throttled: true)
+    AppModel.shared.markVisibleThreadRead()
   }
 
   // Keep agents running when the window closes; reopen from the Dock.
@@ -340,6 +342,7 @@ struct WalrusCommands: Commands {
           .keyboardShortcut("t", modifiers: [.command, .control, .shift])
       }
       Divider()
+      PaneNavigationCommands(model: model)
     }
     CommandMenu("Project") {
       ForEach(Array(model.projects.prefix(9).enumerated()), id: \.element.id) { i, p in
@@ -406,6 +409,7 @@ struct WalrusCommands: Commands {
       }
       .keyboardShortcut("y", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
+      ThreadNavigationCommands(model: model)
       if model.statusFeatureOn {
         Button(StatusFeature.name) {
           if model.showStatus {

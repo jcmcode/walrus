@@ -44,6 +44,12 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
 
   public var unread: Int { items.reduce(0) { $0 + ($1.read ? 0 : 1) } }
 
+  /// Threads with at least one unread entry: what the sidebar marks and what "next thread
+  /// needing attention" visits after permissions and errors.
+  public var unreadThreadIDs: Set<UUID> {
+    Set(items.lazy.filter { !$0.read }.compactMap(\.threadID))
+  }
+
   /// Add a notification. A repeat of the same unread (kind, thread, title, body) just
   /// refreshes the existing entry's time instead of stacking.
   public mutating func add(_ n: AppNotification) {
