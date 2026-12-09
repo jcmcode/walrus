@@ -9,6 +9,13 @@ public enum PaneEdge: CaseIterable, Sendable {
 
   var axis: SplitAxis { self == .leading || self == .trailing ? .horizontal : .vertical }
   var insertsFirst: Bool { self == .leading || self == .top }
+
+  /// A new even split showing `incoming` on this side of `existing`.
+  fileprivate func split(_ incoming: UUID, beside existing: UUID) -> WorkspaceNode {
+    .split(id: UUID(), axis: axis, fraction: 0.5,
+           first: .pane(insertsFirst ? incoming : existing),
+           second: .pane(insertsFirst ? existing : incoming))
+  }
 }
 
 public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
@@ -109,12 +116,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     guard id != target, ids.contains(target) else { return false }
     if let edge {
       let remainder = root?.mapPanes { $0 == id ? nil : .pane($0) }
-      root = remainder?.mapPanes { existing in
-        guard existing == target else { return .pane(existing) }
-        return .split(id: UUID(), axis: edge.axis, fraction: 0.5,
-                      first: .pane(edge.insertsFirst ? id : target),
-                      second: .pane(edge.insertsFirst ? target : id))
-      }
+      root = remainder?.mapPanes { $0 == target ? edge.split(id, beside: target) : .pane($0) }
     } else {
       root = root?.mapPanes { .pane($0 == target ? id : ($0 == id ? target : $0)) }
     }
@@ -134,12 +136,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
       active = id
       return
     }
-    root = root?.mapPanes { existing in
-      guard existing == anchor else { return .pane(existing) }
-      return .split(id: UUID(), axis: edge.axis, fraction: 0.5,
-                    first: .pane(edge.insertsFirst ? id : anchor),
-                    second: .pane(edge.insertsFirst ? anchor : id))
-    }
+    root = root?.mapPanes { $0 == anchor ? edge.split(id, beside: anchor) : .pane($0) }
     // A zoomed pane stays zoomed: the user chose to focus on it.
   }
 
@@ -160,8 +157,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
   }
 
   public mutating func resize(_ id: UUID, fraction: Double) {
-    guard fraction.isFinite else { return }
-    root = root?.resized(id, to: min(1, max(0, fraction)))
+    root = root?.resizing(id, fraction: fraction)
   }
 
   /// A copy keeping only the panes `keep` accepts. Splits around removed panes collapse

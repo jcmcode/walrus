@@ -3,7 +3,7 @@ import Foundation
 /// A synthetic project with a known answer key, for judging models and exercising the whole
 /// Status pipeline without anyone's real data (`acp-smoke --status`, `WALRUS_STATUS_E2E`).
 public enum StatusDemo {
-  /// A synthetic project with a known answer key, for judging models without real data:
+  /// The answer key:
   ///   T login   → needs_decision (agent asked a question)
   ///   T perms   → needs_decision (pending permission)
   ///   T ci      → needs_work (failing tests, unchecked plan)

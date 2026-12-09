@@ -118,10 +118,6 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
     self.worktreePath = worktreePath
     self.worktreeBaseSHA = worktreeBaseSHA
     self.worktreeBaselineSHA = worktreeBaselineSHA
-    self.acpSessionID = nil
-    self.model = nil
-    self.mode = nil
-    self.settings = nil
     self.created = Date()
     self.updated = Date()
     self.archived = false

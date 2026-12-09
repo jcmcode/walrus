@@ -259,7 +259,11 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     let d = WalrusConfig()
-    agents = try c.decodeIfPresent([AgentSpec].self, forKey: .agents) ?? d.agents
+    // A missing key takes the default; a mistyped one still fails the decode.
+    func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) throws -> T {
+      try c.decodeIfPresent(T.self, forKey: key) ?? fallback
+    }
+    agents = try value(.agents, d.agents)
     // Saved configs carry their own agent list, so append built-ins added since it was saved
     // (e.g. Grok). Ones the config has already seen stay deleted if the user removed them.
     // Ids compare ignoring case, as subagent dispatch does, so a custom "Cursor" isn't joined
@@ -278,54 +282,44 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     // Older configs always saved a default. Preserve it where its origin is ambiguous.
     let savedExplicit = try c.decodeIfPresent(Bool.self, forKey: .hasExplicitDefaultAgent)
     hasExplicitDefaultAgent = savedDefault != nil && (savedExplicit ?? true)
-    rememberLastAgent =
-      try c.decodeIfPresent(Bool.self, forKey: .rememberLastAgent) ?? d.rememberLastAgent
-    worktreeRoot = try c.decodeIfPresent(String.self, forKey: .worktreeRoot) ?? d.worktreeRoot
-    notifications = try c.decodeIfPresent(Bool.self, forKey: .notifications) ?? d.notifications
-    notifySound = try c.decodeIfPresent(Bool.self, forKey: .notifySound) ?? d.notifySound
-    notifyGitHub = try c.decodeIfPresent(Bool.self, forKey: .notifyGitHub) ?? d.notifyGitHub
-    notifyUsage = try c.decodeIfPresent(Bool.self, forKey: .notifyUsage) ?? d.notifyUsage
+    rememberLastAgent = try value(.rememberLastAgent, d.rememberLastAgent)
+    worktreeRoot = try value(.worktreeRoot, d.worktreeRoot)
+    notifications = try value(.notifications, d.notifications)
+    notifySound = try value(.notifySound, d.notifySound)
+    notifyGitHub = try value(.notifyGitHub, d.notifyGitHub)
+    notifyUsage = try value(.notifyUsage, d.notifyUsage)
     usageCompactWindow =
       (try? c.decodeIfPresent([String: String].self, forKey: .usageCompactWindow)) ?? [:]
-    chatFontSize = try c.decodeIfPresent(Double.self, forKey: .chatFontSize) ?? d.chatFontSize
-    usageRefresh = try c.decodeIfPresent(Double.self, forKey: .usageRefresh) ?? d.usageRefresh
-    accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
+    chatFontSize = try value(.chatFontSize, d.chatFontSize)
+    usageRefresh = try value(.usageRefresh, d.usageRefresh)
+    accentHex = try value(.accentHex, d.accentHex)
     componentFinish = (try? c.decode(String.self, forKey: .componentFinish)) ?? "automatic"
     themeSurfaces = (try? c.decode([String: ThemeSurfaceOptions].self, forKey: .themeSurfaces)) ?? [:]
-    appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? d.appearance
-    monoFont = try c.decodeIfPresent(String.self, forKey: .monoFont) ?? d.monoFont
-    compact = try c.decodeIfPresent(Bool.self, forKey: .compact) ?? d.compact
-    terminalUsesGhosttyConfig =
-      try c.decodeIfPresent(Bool.self, forKey: .terminalUsesGhosttyConfig)
-      ?? d.terminalUsesGhosttyConfig
-    terminalFontSize =
-      try c.decodeIfPresent(Double.self, forKey: .terminalFontSize) ?? d.terminalFontSize
-    githubPolling = try c.decodeIfPresent(Bool.self, forKey: .githubPolling) ?? d.githubPolling
-    githubPollInterval =
-      try c.decodeIfPresent(Double.self, forKey: .githubPollInterval) ?? d.githubPollInterval
-    subagentsEnabled =
-      try c.decodeIfPresent(Bool.self, forKey: .subagentsEnabled) ?? d.subagentsEnabled
-    subagentAutoApprove =
-      try c.decodeIfPresent(Bool.self, forKey: .subagentAutoApprove) ?? d.subagentAutoApprove
-    subagentMaxDepth =
-      try c.decodeIfPresent(Int.self, forKey: .subagentMaxDepth) ?? d.subagentMaxDepth
+    appearance = try value(.appearance, d.appearance)
+    monoFont = try value(.monoFont, d.monoFont)
+    compact = try value(.compact, d.compact)
+    terminalUsesGhosttyConfig = try value(.terminalUsesGhosttyConfig, d.terminalUsesGhosttyConfig)
+    terminalFontSize = try value(.terminalFontSize, d.terminalFontSize)
+    githubPolling = try value(.githubPolling, d.githubPolling)
+    githubPollInterval = try value(.githubPollInterval, d.githubPollInterval)
+    subagentsEnabled = try value(.subagentsEnabled, d.subagentsEnabled)
+    subagentAutoApprove = try value(.subagentAutoApprove, d.subagentAutoApprove)
+    subagentMaxDepth = try value(.subagentMaxDepth, d.subagentMaxDepth)
     // Tolerant: an unknown value (a typo, or a newer build's case after a downgrade)
     // must not fail the whole config, which would then be saved back as defaults.
     subagentWorktreePolicy =
       (try? c.decodeIfPresent(SubagentWorktreePolicy.self, forKey: .subagentWorktreePolicy))
       ?? d.subagentWorktreePolicy
-    subagentsSetupComplete =
-      try c.decodeIfPresent(Bool.self, forKey: .subagentsSetupComplete) ?? d.subagentsSetupComplete
+    subagentsSetupComplete = try value(.subagentsSetupComplete, d.subagentsSetupComplete)
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
-    planner = try c.decodeIfPresent(PlannerSettings.self, forKey: .planner) ?? d.planner
+    planner = try value(.planner, d.planner)
     status = (try? c.decodeIfPresent(StatusConfig.self, forKey: .status)) ?? d.status
     // Same tolerance as status: a bad island object must not fail the whole config,
     // which would then be saved back as defaults.
     island = (try? c.decodeIfPresent(IslandConfig.self, forKey: .island)) ?? d.island
-    browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? d.browserEnabled
-    browserAutoOpen = try c.decodeIfPresent(Bool.self, forKey: .browserAutoOpen) ?? d.browserAutoOpen
-    browserAllowExternal =
-      try c.decodeIfPresent(Bool.self, forKey: .browserAllowExternal) ?? d.browserAllowExternal
+    browserEnabled = try value(.browserEnabled, d.browserEnabled)
+    browserAutoOpen = try value(.browserAutoOpen, d.browserAutoOpen)
+    browserAllowExternal = try value(.browserAllowExternal, d.browserAllowExternal)
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }

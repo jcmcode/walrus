@@ -318,7 +318,9 @@ public enum RamblePlanner {
     FencedBlock.last(in: reply, tags: [fence, "json"]) { tag, body in tag != "json" || body.contains("\"tasks\"") }
   }
 
-  private static func string(_ o: [String: Any], _ key: String) -> String? {
+  /// A trimmed, non-empty string field; agents sometimes write numbers bare. `StatusParser`
+  /// reads its block the same way.
+  static func string(_ o: [String: Any], _ key: String) -> String? {
     let v: String?
     if let s = o[key] as? String { v = s } else if let n = o[key] as? NSNumber { v = n.stringValue } else { v = nil }
     let t = v?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -364,8 +366,8 @@ public enum RambleScheduler {
   public static func launchPlan(
     for task: RambleTask, suffix: String = String(UUID().uuidString.prefix(6)).lowercased()
   ) -> RambleLaunchPlan {
-    let branch = task.branch?.trimmingCharacters(in: .whitespaces).nilIfEmpty
-      ?? "ramble/\(slug(task.title))-\(suffix)"
+    let custom = task.branch?.trimmingCharacters(in: .whitespaces) ?? ""
+    let branch = custom.isEmpty ? "ramble/\(slug(task.title))-\(suffix)" : custom
     return RambleLaunchPlan(branch: branch, prompt: task.prompt.trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
@@ -383,10 +385,6 @@ public enum RambleScheduler {
     let s = String(cleaned).split(separator: "-").prefix(5).joined(separator: "-")
     return s.isEmpty ? "task" : s
   }
-}
-
-extension String {
-  fileprivate var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 @MainActor
@@ -409,8 +407,7 @@ extension ThreadSession {
 
   /// The assistant text after the last user message (a reply may be split by tool calls).
   public var latestAssistantReply: String {
-    let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
-    guard start < items.count else { return "" }
-    return items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
+    SubagentCoordinator.itemsSinceLastUser(items).filter { $0.kind == .assistant }.map(\.text)
+      .joined(separator: "\n\n")
   }
 }

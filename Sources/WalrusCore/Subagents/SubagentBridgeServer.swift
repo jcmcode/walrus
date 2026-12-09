@@ -65,6 +65,29 @@ private final class BridgeConnection: @unchecked Sendable {
   }
 }
 
+/// `sockaddr_un` for `path`, or nil when it doesn't fit (`sun_path` must keep its NUL).
+private func unixAddress(_ path: String) -> sockaddr_un? {
+  var addr = sockaddr_un()
+  addr.sun_family = sa_family_t(AF_UNIX)
+  let bytes = Array(path.utf8)
+  guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+  withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+    raw.initializeMemory(as: UInt8.self, repeating: 0)
+    for i in 0..<bytes.count { raw[i] = bytes[i] }
+  }
+  return addr
+}
+
+/// Runs `bind` or `connect` with `addr` passed as the generic `sockaddr` they take.
+private func withSockaddr(_ addr: sockaddr_un, _ body: (UnsafePointer<sockaddr>, socklen_t) -> Int32) -> Int32 {
+  var addr = addr
+  return withUnsafePointer(to: &addr) { ptr in
+    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+      body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
+    }
+  }
+}
+
 /// Local Unix-domain JSON-RPC server hosted by Walrus so the `walrus-mcp` stdio
 /// shim (spawned by ACP sessions and Terminal UI sessions) can invoke `SubagentCoordinator`.
 ///
@@ -117,21 +140,10 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     secretKey: Data? = nil,
     keyFileURL: URL? = nil
   ) {
-    if let socketPath {
-      self.preferredSocketPath = socketPath
-      self.boundPath = socketPath
-      self.allowPIDFallback = false
-    } else {
-      let path = Paths.defaultBridgeSocketPath
-      self.preferredSocketPath = path
-      self.boundPath = path
-      self.allowPIDFallback = true
-    }
-    if let secretKey {
-      self.secretKey = secretKey
-    } else {
-      self.secretKey = Self.loadOrCreateKey(at: keyFileURL ?? Paths.bridgeKeyFile)
-    }
+    preferredSocketPath = socketPath ?? Paths.defaultBridgeSocketPath
+    boundPath = preferredSocketPath
+    allowPIDFallback = socketPath == nil
+    self.secretKey = secretKey ?? Self.loadOrCreateKey(at: keyFileURL ?? Paths.bridgeKeyFile)
   }
 
   deinit {
@@ -195,11 +207,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       targetPath = "/tmp/walrus-\(getuid())-\(getpid())-\(tag).sock"
     }
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(targetPath.utf8)
-    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-    guard pathBytes.count < maxLen else { throw BridgeError.pathTooLong(targetPath) }
+    guard let addr = unixAddress(targetPath) else { throw BridgeError.pathTooLong(targetPath) }
 
     unlink(targetPath)
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -211,17 +219,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       throw BridgeError.socketFailed(err)
     }
 
-    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-      raw.initializeMemory(as: UInt8.self, repeating: 0)
-      for i in 0..<pathBytes.count { raw[i] = pathBytes[i] }
-    }
-    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let bound = withUnsafePointer(to: &addr) { ptr in
-      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        Darwin.bind(fd, $0, addrLen)
-      }
-    }
-    guard bound == 0 else {
+    guard withSockaddr(addr, { Darwin.bind(fd, $0, $1) }) == 0 else {
       let err = Self.errnoString()
       Darwin.close(fd)
       throw BridgeError.bindFailed(err)
@@ -297,16 +295,13 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     let method: String
     let params: JSON
     switch msg {
-    case .request(let rid, let m, let p):
-      id = rid
-      method = m
-      params = p
-    case .notification(let m, let p):
-      id = nil
-      method = m
-      params = p
-    case .response:
-      return
+    case .request(let rid, let m, let p): (id, method, params) = (rid, m, p)
+    case .notification(let m, let p): (id, method, params) = (nil, m, p)
+    case .response: return
+    }
+    // Notifications get no reply, not even an error.
+    let fail: @Sendable (RPCError) -> Void = { error in
+      if let id { send(.response(id: id, result: nil, error: error)) }
     }
     let (active, caller, handler) = lock.withLock {
       (clients[ObjectIdentifier(client)] != nil,
@@ -314,60 +309,29 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     }
     guard active else { return }
     guard let caller else {
-      if let id {
-        send(
-          .response(
-            id: id, result: nil,
-            error: RPCError(code: -32001, message: "Unauthorized bridge token")))
-      }
-      return
+      return fail(RPCError(code: -32001, message: "Unauthorized bridge token"))
     }
     guard let handler else {
-      if let id {
-        send(
-          .response(
-            id: id, result: nil,
-            error: RPCError(code: RPCError.internalError, message: "Bridge handler not ready")))
-      }
-      return
+      return fail(RPCError(code: RPCError.internalError, message: "Bridge handler not ready"))
     }
     Task {
       do {
         let result = try await handler(caller, method, params)
         if let id { send(.response(id: id, result: result, error: nil)) }
       } catch let err as RPCError {
-        if let id { send(.response(id: id, result: nil, error: err)) }
+        fail(err)
       } catch {
-        if let id {
-          send(
-            .response(
-              id: id, result: nil,
-              error: RPCError(code: RPCError.internalError, message: error.localizedDescription)))
-        }
+        fail(RPCError(code: RPCError.internalError, message: error.localizedDescription))
       }
     }
   }
 
   private static func isSocketActivelyListening(_ path: String) -> Bool {
-    guard FileManager.default.fileExists(atPath: path) else { return false }
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(path.utf8)
-    guard pathBytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return false }
+    guard FileManager.default.fileExists(atPath: path), let addr = unixAddress(path) else { return false }
     let sock = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard sock >= 0 else { return false }
     defer { Darwin.close(sock) }
-    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-      raw.initializeMemory(as: UInt8.self, repeating: 0)
-      for i in 0..<pathBytes.count { raw[i] = pathBytes[i] }
-    }
-    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let rc = withUnsafePointer(to: &addr) { ptr in
-      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        Darwin.connect(sock, $0, len)
-      }
-    }
-    return rc == 0
+    return withSockaddr(addr) { Darwin.connect(sock, $0, $1) } == 0
   }
 
   private static func loadOrCreateKey(at url: URL) -> Data {
@@ -424,11 +388,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     }
     if let current { return current }
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(socketPath.utf8)
-    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-    guard pathBytes.count < maxLen else {
+    guard let addr = unixAddress(socketPath) else {
       throw SubagentBridgeServer.BridgeError.pathTooLong(socketPath)
     }
 
@@ -437,18 +397,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
       throw SubagentBridgeServer.BridgeError.socketFailed(SubagentBridgeServer.errnoString())
     }
     let client = BridgeConnection(sock)
-
-    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-      raw.initializeMemory(as: UInt8.self, repeating: 0)
-      for i in 0..<pathBytes.count { raw[i] = pathBytes[i] }
-    }
-    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let rc = withUnsafePointer(to: &addr) { ptr in
-      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        Darwin.connect(sock, $0, addrLen)
-      }
-    }
-    guard rc == 0 else {
+    guard withSockaddr(addr, { Darwin.connect(sock, $0, $1) }) == 0 else {
       throw SubagentBridgeServer.BridgeError.connectFailed(SubagentBridgeServer.errnoString())
     }
 
