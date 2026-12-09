@@ -220,12 +220,17 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   public var date: Date
   /// Files / images attached to a user message (additive; nil for older transcripts).
   public var attachments: [Attachment]?
+  /// Seconds the turn took, on the reply that ended it (additive; nil for older transcripts
+  /// and for rows from a session host that predates the turn timer).
+  public var worked: TimeInterval?
 
   public init(
     id: String = UUID().uuidString, kind: Kind, text: String = "", tool: ToolInfo? = nil,
-    plan: [PlanEntry]? = nil, date: Date = Date(), attachments: [Attachment]? = nil
+    plan: [PlanEntry]? = nil, date: Date = Date(), attachments: [Attachment]? = nil,
+    worked: TimeInterval? = nil
   ) {
     self.attachments = attachments
+    self.worked = worked
     self.id = id
     self.kind = kind
     self.text = text

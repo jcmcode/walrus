@@ -426,6 +426,8 @@ final class AppModel {
   @ObservationIgnored let promptRecall = PromptRecall()
   /// Files and images waiting in a thread's composer tray, sent with the next message.
   var draftAttachments: [UUID: [Attachment]] = [:]
+  /// Bumped when a draft is rewritten from outside its composer (see `restoreDraft`).
+  var draftRestores: [UUID: Int] = [:]
 
   /// Add attachments to a thread's composer tray (paths already there are skipped).
   func attach(_ new: [Attachment], to thread: UUID) {
@@ -1258,6 +1260,7 @@ final class AppModel {
     s.onCancel = { [weak self] in
       self?.subagentCoordinator.noteSessionCancelled(thread.id)
     }
+    s.onPromptsReturned = { [weak self] info, prompts in self?.restoreDraft(info.id, prompts) }
     self[session: thread.id] = s
     activity[thread.id] = (s.status, s.items.count, Date())
     return s

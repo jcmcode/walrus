@@ -90,6 +90,28 @@ enum ChatSnapshots {
     }
     TranscriptController.previewQuery = nil
 
+    // A failed turn offers Retry under its error; a running one shows elapsed time, the
+    // finished reply's duration, and waiting follow-ups with edit and remove.
+    let history = [
+      ChatItem(kind: .user, text: "Add a --verbose flag"),
+      ChatItem(kind: .assistant, text: "Added `--verbose` and a test for it.", worked: 192),
+    ]
+    let failed = ThreadSession(thread: thread, spec: AgentSpec.defaults[0], cachedItems: history)
+    failed.stageForSnapshot(queued: [], failed: ("Now make unknown flags an error", "Claude exited unexpectedly (status 9)."))
+    let running = ThreadSession(thread: thread, spec: AgentSpec.defaults[0], cachedItems: history)
+    running.stageForSnapshot(queued: ["Also update the README", "Then run the tests"])
+    running.status = .working
+    running.turnStarted = Date().addingTimeInterval(-83)
+    for (name, s) in [("chat-retry", failed), ("chat-working-queue", running)] {
+      r.shot(name, CGSize(width: 820, height: 520), settle: 0.4) {
+        VStack(spacing: 0) {
+          TranscriptView(session: s)
+          ComposerView(session: s)
+        }
+        .background(Theme.bg)
+      }
+    }
+
     r.shot("chat-empty", CGSize(width: 820, height: 560)) {
       VStack(spacing: 0) {
         TranscriptView(session: session, overrideItems: [])

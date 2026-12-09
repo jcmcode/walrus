@@ -17,6 +17,12 @@ struct SessionPresentation: Codable, Equatable {
   var version: String?
   var queued: [String]
   var pid: Int32?
+  // Added after protocol v1. Optional both ways: an older host omits them (the mirror then
+  // hides what depends on them) and an older window ignores them.
+  /// One id per `queued` entry.
+  var queuedIDs: [String]?
+  var retryItemID: String?
+  var turnStarted: Date?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -37,6 +43,9 @@ struct SessionPresentation: Codable, Equatable {
     version = s.agentVersion
     queued = s.queued
     pid = s.agentPID
+    queuedIDs = s.queuedIDs
+    retryItemID = s.retryItemID
+    turnStarted = s.turnStarted
   }
 }
 
@@ -94,6 +103,11 @@ enum SessionAction: Codable {
   case connect, send(String, [Attachment]), cancel, respond(String, String)
   case mode(String), model(String), setting(String, String), shutdown
   case editThread(ThreadInfo, ThreadInfo)
+  // An older host can't decode these and fails the action. They are only sent to a host
+  // that lists the matching `SessionHostFeature`.
+  case retry
+  /// Queued prompt id, and whether its text goes back to the composer.
+  case unqueue(String, Bool)
 }
 
 enum SessionNotice: Codable {
@@ -113,6 +127,11 @@ struct SessionDelivery: Codable {
   var installRequested: Bool?
   /// Only sent on attach. Protocol v1 hosts predating build identity omit it.
   var hostBuild: String?
+  /// Only sent on attach: the host's `SessionHostFeature`s. Older hosts omit it.
+  var features: [String]?
+  /// Prompts going back to composers, delivered like notices. Only sent to a window that
+  /// listed `promptReturn`.
+  var returned: [PromptReturn]?
 }
 
 extension JSON {
@@ -135,10 +154,15 @@ final class HostedThreadSession: ThreadSession {
   private var client: SessionHostClient
   @Observable final class RemoteState {
     var queued: [String] = []
+    var queuedIDs: [String]?
     var pid: Int32?
   }
   private let remote = RemoteState()
   override var queued: [String] { remote.queued }
+  /// Nil (rows shown without controls) unless the host can take `unqueue`.
+  override var queuedIDs: [String]? {
+    client.supports(.queueEditing) ? remote.queuedIDs : nil
+  }
   override var agentPID: Int32? { remote.pid }
   /// A connect is on its way: views call `connect()` on every appearance.
   private var connecting = false
@@ -169,6 +193,9 @@ final class HostedThreadSession: ThreadSession {
     installingAdapter = false
     remote.pid = nil
     remote.queued = []
+    remote.queuedIDs = nil
+    retryItemID = nil
+    turnStarted = nil
     permission = nil
     perform(spec.enabled && !handedOff && !thread.archived ? .connect : .shutdown)
   }
@@ -198,6 +225,17 @@ final class HostedThreadSession: ThreadSession {
   }
   override func send(_ text: String, attachments: [Attachment]) { perform(.send(text, attachments)) }
   override func cancel() { perform(.cancel) }
+  /// The host removes it and, for an edit, sends the text back in a delivery: a prompt that
+  /// started meanwhile stays where it is instead of also landing in the composer.
+  override func removeQueued(_ id: String, edit: Bool) {
+    guard client.supports(.queueEditing) else { return }
+    perform(.unqueue(id, edit))
+  }
+  override func retry() {
+    guard client.supports(.retry), retryItemID != nil else { return }
+    retryItemID = nil  // a second click must not resend it twice
+    perform(.retry)
+  }
   override func respond(promptID: String, optionID: String) {
     guard answered.insert(promptID).inserted else { return }  // a second click on the same prompt
     let hidden = permission?.id == promptID ? permission : nil
@@ -256,6 +294,10 @@ final class HostedThreadSession: ThreadSession {
     if modeRestoreFailed != s.modeRestoreFailed { modeRestoreFailed = s.modeRestoreFailed }
     if agentVersion != s.version { agentVersion = s.version }
     if remote.queued != s.queued { remote.queued = s.queued }
+    if remote.queuedIDs != s.queuedIDs { remote.queuedIDs = s.queuedIDs }
     if remote.pid != s.pid { remote.pid = s.pid }
+    let retryID = client.supports(.retry) ? s.retryItemID : nil
+    if retryItemID != retryID { retryItemID = retryID }
+    if turnStarted != s.turnStarted { turnStarted = s.turnStarted }
   }
 }

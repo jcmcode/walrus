@@ -148,6 +148,10 @@ struct ComposerView: View {
     .onChange(of: model.composerInsert) { _, _ in
       applyPendingInsert()
     }
+    .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
+      // Unsent follow-ups came back into the draft (Stop, a crash, or "edit" on a queued row).
+      text = model.drafts[session.thread.id] ?? ""
+    }
   }
 
   private func applyPendingInsert() {
@@ -180,6 +184,15 @@ struct ComposerView: View {
             Text("\(session.queued.count) waiting")
               .font(Theme.mono(10))
               .foregroundStyle(Theme.textFaint)
+          }
+          // No ids from a session host that predates queue editing: the rows are display-only.
+          if let ids = session.queuedIDs, ids.indices.contains(idx) {
+            QueuedRowControls(
+              edit: {
+                session.removeQueued(ids[idx], edit: true)
+                focused = true
+              },
+              remove: { session.removeQueued(ids[idx], edit: false) })
           }
         }
       }

@@ -107,9 +107,34 @@ public class ThreadSession {
   /// Bumps with `queue` so observers of `queued` update.
   private var queueRevision = 0
   private struct QueuedMessage {
+    /// The id of this prompt's bubble in the transcript.
+    var id: String
     var text: String
     var attachments: [Attachment]
   }
+  /// One id per `queued` entry, for removing or editing it. Nil when the queue can only be
+  /// shown (a session host from before queue editing).
+  public var queuedIDs: [String]? {
+    _ = queueRevision
+    return queue.map(\.id)
+  }
+  /// Prompts the agent never received (Stop, a crash, "edit" on a queued row) come back
+  /// through here for the composer, after their bubbles have left the transcript.
+  @ObservationIgnored public var onPromptsReturned: ((ThreadInfo, [ReturnedPrompt]) -> Void)?
+  /// Off for a window that can't take prompts back (an older GUI on this host): the queue
+  /// is then dropped the way it always was, bubbles kept.
+  @ObservationIgnored package var returnsUnsentPrompts = true
+  /// Nobody reads a subagent's or a hidden helper's composer, so theirs are dropped as before.
+  private var returnsPrompts: Bool { returnsUnsentPrompts && !thread.isSubagent && !thread.isHidden }
+  /// The prompt of the turn in flight (written to the agent or not yet).
+  @ObservationIgnored private var activeMessage: QueuedMessage?
+  /// The prompt a failure interrupted, kept for `retry()`. Its bubble stays in the transcript.
+  @ObservationIgnored private var failedPrompt: QueuedMessage?
+  /// The error row `retry()` answers: the view offers Retry under it while it is the last
+  /// row. Nil when there is nothing to resend, and always nil from an older session host.
+  public internal(set) var retryItemID: String?
+  /// When the turn in flight started, for the elapsed time beside "Working…".
+  public var turnStarted: Date?
   /// Agent-reported name/version from `initialize`, e.g. "@agentclientprotocol/claude-agent-acp 0.113.0".
   public internal(set) var agentVersion: String?
   /// Set while the agent's ACP adapter is being installed before first launch.
@@ -335,8 +360,11 @@ public class ThreadSession {
     }
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
-    appendItem(
-      ChatItem(kind: .user, text: trimmed, attachments: attachments.isEmpty ? nil : attachments))
+    // A new message supersedes the failed one: Retry would run that one after this, out of order.
+    failedPrompt = nil
+    if retryItemID != nil { retryItemID = nil }
+    let bubble = ChatItem(kind: .user, text: trimmed, attachments: attachments.isEmpty ? nil : attachments)
+    appendItem(bubble)
     updateThread {
       if $0.title == "New thread" {
         let t = trimmed.isEmpty ? (attachments.first?.name ?? trimmed) : trimmed
@@ -344,8 +372,80 @@ public class ThreadSession {
       }
     }
     flushItems()
-    queue.append(QueuedMessage(text: trimmed, attachments: attachments))
+    queue.append(QueuedMessage(id: bubble.id, text: trimmed, attachments: attachments))
     if !needsConnect { pump() }
+  }
+
+  /// Take one waiting follow-up out of the queue and its bubble out of the transcript.
+  /// `edit` hands its text and attachments back to the composer. Does nothing once the
+  /// prompt has started (it is no longer in the queue).
+  public func removeQueued(_ id: String, edit: Bool) {
+    guard let i = queue.firstIndex(where: { $0.id == id }) else { return }
+    let msg = queue.remove(at: i)
+    removeBubbles([msg])
+    if edit { onPromptsReturned?(thread, [ReturnedPrompt(text: msg.text, attachments: msg.attachments)]) }
+    flushItems()
+  }
+
+  /// Snapshots only: a waiting queue and a failed turn, without starting an agent.
+  package func stageForSnapshot(queued texts: [String], failed: (prompt: String, error: String)? = nil) {
+    if let failed {
+      let bubble = ChatItem(kind: .user, text: failed.prompt)
+      appendItem(bubble)
+      status = .error
+      showError(failed.error, retrying: QueuedMessage(id: bubble.id, text: failed.prompt, attachments: []))
+    }
+    for text in texts {
+      let bubble = ChatItem(kind: .user, text: text)
+      appendItem(bubble)
+      queue.append(QueuedMessage(id: bubble.id, text: text, attachments: []))
+    }
+  }
+
+  /// Reconnect if needed and send the interrupted prompt again, with its attachments and
+  /// without a second bubble. The agent runs it from the start: anything the failed turn
+  /// already did may happen twice.
+  public func retry() {
+    guard let msg = failedPrompt, !handedOff, !modeRestoreFailed else { return }
+    failedPrompt = nil
+    retryItemID = nil
+    let needsConnect = agent == nil && connectTask == nil
+    if needsConnect { connect() }
+    queue.insert(msg, at: 0)
+    if !needsConnect { pump() }
+  }
+
+  /// Empty the queue. In a thread the user drives, the prompts go back to the composer and
+  /// their bubbles leave the transcript, so it never shows a message the agent didn't get.
+  /// `first` is the prompt of a turn in flight that was never written to the agent.
+  private func dropQueue(first: QueuedMessage? = nil) {
+    let unsent = (first.map { [$0] } ?? []) + queue
+    queue.removeAll()
+    guard returnsPrompts, !unsent.isEmpty else { return }
+    removeBubbles(unsent)
+    onPromptsReturned?(thread, unsent.map { ReturnedPrompt(text: $0.text, attachments: $0.attachments) })
+  }
+
+  /// Removing rows isn't an in-place edit: the `items` setter re-syncs every row and
+  /// tells a mirror to take a full snapshot.
+  private func removeBubbles(_ messages: [QueuedMessage]) {
+    let ids = Set(messages.map(\.id))
+    let kept = items.filter { !($0.kind == .user && ids.contains($0.id)) }
+    if kept.count != items.count { items = kept }
+  }
+
+  /// After a failure: keep the interrupted prompt for `retry()` and give the rest of the
+  /// queue back. A connection that failed before any turn interrupts the first one waiting.
+  private func holdForRetry(_ active: QueuedMessage?, clearingQueue: Bool) -> QueuedMessage? {
+    var failed = active
+    // An earlier failure's prompt is not what this error interrupted.
+    failedPrompt = nil
+    if retryItemID != nil { retryItemID = nil }
+    if clearingQueue {
+      if failed == nil, returnsPrompts, !queue.isEmpty { failed = queue.removeFirst() }
+      dropQueue()
+    }
+    return thread.isHidden ? nil : failed
   }
 
   /// Cancel the running turn (and anything still queued while connecting).
@@ -353,16 +453,21 @@ public class ThreadSession {
     onCancel?()
     declinePermissions()
     if turnActive {
-      queue.removeAll()
       if promptSent, let a = agent, let sid = sessionID {
+        dropQueue()
         a.cancel(sid)
       } else {
         turnDropped = true  // not sent yet: never send it
+        // The agent never got this one either, so it goes back with the queue.
+        dropQueue(first: returnsPrompts ? activeMessage : nil)
+        activeMessage = nil
       }
       setStatus(.working)
     } else if !queue.isEmpty {
-      queue.removeAll()
-      appendItem(ChatItem(kind: .info, text: "Cancelled."))
+      let returned = returnsPrompts
+      dropQueue()
+      // With the prompts back in the composer, nothing left in the transcript was cancelled.
+      if !returned { appendItem(ChatItem(kind: .info, text: "Cancelled.")) }
       flushItems()
       if status != .starting && status != .error { setStatus(.idle) }
     }
@@ -699,7 +804,9 @@ public class ThreadSession {
     let a = agent
     resetConnection()
     a?.stop()
-    queue.removeAll()
+    dropQueue()
+    failedPrompt = nil
+    if retryItemID != nil { retryItemID = nil }
     if status != .error { setStatus(.idle) }
     flushItems()
   }
@@ -769,6 +876,8 @@ public class ThreadSession {
     turnActive = false
     promptSent = false
     turnDropped = false
+    activeMessage = nil
+    if turnStarted != nil { turnStarted = nil }
     modeChanges = 0
     permissions.removeAll()
     permission = nil
@@ -1123,6 +1232,10 @@ public class ThreadSession {
     turnActive = true
     promptSent = false
     turnDropped = false
+    activeMessage = msg
+    failedPrompt = nil
+    if retryItemID != nil { retryItemID = nil }
+    turnStarted = Date()
     lastError = nil
     flushStream()
     reducer.breakMerge()
@@ -1168,6 +1281,11 @@ public class ThreadSession {
     turnActive = false
     promptSent = false
     turnDropped = false
+    activeMessage = nil
+    if let started = turnStarted {
+      turnStarted = nil
+      recordWorked(Date().timeIntervalSince(started), since: started)
+    }
     declinePermissions()
     // Foreground subagents end with their turn; background ones may keep going.
     stopSubagents(includeAsync: false)
@@ -1187,6 +1305,22 @@ public class ThreadSession {
     setStatus(.idle)
     onTurnEnd?(thread, stopReason)
     pump()
+  }
+
+  /// "Worked 3m 12s" goes on the turn's last reply. Follow-ups queued meanwhile put their
+  /// bubbles after it, so the reply is found by when it began, not by being last. The row
+  /// is edited in place (one row for a mirror, not a snapshot); a turn with no reply shows nothing.
+  private func recordWorked(_ seconds: TimeInterval, since started: Date) {
+    guard seconds >= 1, let i = reducer.items.lastIndex(where: { $0.kind == .assistant }),
+      reducer.items[i].date >= started
+    else { return }
+    var item = reducer.items[i]
+    item.worked = seconds
+    withMutation(keyPath: \.items) {
+      reducer.replacePresentationItem(item, at: i)
+      updateRow(item, at: i)
+    }
+    onRowEdits?(IndexSet(integer: i))
   }
 
   // MARK: - Incoming
@@ -1348,12 +1482,13 @@ public class ThreadSession {
 
   private func handleExit(_ status: Int32, _ tail: [String]) {
     // Invalidates the in-flight prompt/connect/setters, so this is the one error report.
+    let active = activeMessage
     resetConnection()
-    queue.removeAll()
+    let failed = holdForRetry(active, clearingQueue: true)
     var msg = "\(spec.name) exited unexpectedly (status \(status))."
     let t = tail.suffix(6).joined(separator: "\n")
     if !t.isEmpty { msg += "\n" + t }
-    showError(msg)
+    showError(msg, retrying: failed)
     flushItems()
     setStatus(.error)
     onError?(thread, msg)
@@ -1394,9 +1529,11 @@ public class ThreadSession {
       msg += "\n" + tail.suffix(5).joined(separator: "\n")
     }
     declinePermissions()
+    let active = activeMessage
+    activeMessage = nil
+    if turnStarted != nil { turnStarted = nil }
     if fatal {
       let a = agent
-      queue.removeAll()
       resetConnection()
       if isHandoffSummarizer {
         a?.terminateNow(grace: 0.1)
@@ -1404,7 +1541,8 @@ public class ThreadSession {
         a?.stop()
       }
     }
-    showError(msg)
+    let failed = holdForRetry(active, clearingQueue: fatal)
+    showError(msg, retrying: failed)
     flushItems()
     setStatus(.error)
     onError?(thread, msg)
@@ -1418,9 +1556,16 @@ public class ThreadSession {
     permission = nil
   }
 
-  private func showError(_ msg: String) {
+  /// `failed` is the prompt a failed turn or connection interrupted: what Retry would
+  /// resend, offered under this error row.
+  private func showError(_ msg: String, retrying failed: QueuedMessage? = nil) {
+    let item = ChatItem(kind: .error, text: msg)
     lastError = msg
-    appendItem(ChatItem(kind: .error, text: msg))
+    appendItem(item)
+    if let failed {
+      failedPrompt = failed
+      retryItemID = item.id
+    }
   }
 
   /// A mode the agent accepted releases prompts held by an earlier failed restore.

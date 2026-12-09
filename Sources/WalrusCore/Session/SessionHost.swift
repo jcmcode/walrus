@@ -30,6 +30,9 @@ struct SessionHostBootstrap: Codable {
   var grace: TimeInterval? = nil
   /// The window process to watch instead of the helper's parent. Tests only.
   var owner: Int32? = nil
+  /// The features to advertise instead of `SessionHostFeature.all`. Tests only: an empty
+  /// list plays a host from before the list existed.
+  var features: [String]? = nil
 }
 
 @MainActor
@@ -54,6 +57,13 @@ final class SessionHost: SubagentHost {
   private var notices: [SessionNotice] = [] {
     didSet { if !notices.isEmpty { wakeClient() } }
   }
+  /// Prompts on their way back to composers. Events like `notices`, and delivered the same way.
+  private var returned: [PromptReturn] = [] {
+    didSet { if !returned.isEmpty { wakeClient() } }
+  }
+  private let features: [String]
+  /// What the attached window listed. Empty for a window from before the list.
+  private var windowFeatures: Set<String> = []
   private var pending: SessionDelivery?
   private var sequence = 0
   private var ownerWatch: DispatchSourceProcess?
@@ -71,6 +81,7 @@ final class SessionHost: SubagentHost {
   init(_ boot: SessionHostBootstrap, owner: pid_t) throws {
     self.owner = owner
     hostBuild = boot.hostBuild
+    features = boot.features ?? SessionHostFeature.all
     grace = max(1, boot.grace ?? Self.defaultGrace)
     store = Store(stateURL: boot.stateURL, threadsDir: boot.threadsDir)
     let index = store.load()
@@ -184,6 +195,10 @@ final class SessionHost: SubagentHost {
       self?.notices.append(.error(info, error))
     }
     s.onCancel = { [weak self] in self?.coordinator.noteSessionCancelled(thread.id) }
+    s.returnsUnsentPrompts = windowFeatures.contains(SessionHostFeature.promptReturn.rawValue)
+    s.onPromptsReturned = { [weak self] info, prompts in
+      self?.returned.append(PromptReturn(thread: info, prompts: prompts))
+    }
     dirty.insert(thread.id)
     return s
   }
@@ -214,8 +229,10 @@ final class SessionHost: SubagentHost {
 
   private func deliver(after ack: Int, restoring: Bool) throws -> JSON {
     if let last = pending, ack < last.sequence {
-      if restoring { notices = last.notices + notices }
-      else { return try .packet(last) }
+      if restoring {
+        notices = last.notices + notices
+        returned = (last.returned ?? []) + returned
+      } else { return try .packet(last) }
     }
     if restoring {
       rowEdits.removeAll()
@@ -231,10 +248,12 @@ final class SessionHost: SubagentHost {
     dirty.removeAll()
     sequence += 1
     let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
-      installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil)
+      installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
+      features: restoring ? features : nil, returned: returned.isEmpty ? nil : returned)
     installRequested = false
     pending = batch
     notices.removeAll()
+    returned.removeAll()
     return try .packet(batch)
   }
 
@@ -258,6 +277,11 @@ final class SessionHost: SubagentHost {
       guard handingOff || owner == pid_t(pid) else {
         throw RPCError(code: RPCError.invalidParams, message: "Another Walrus window owns this host")
       }
+      // Each window says what it reads. One from before the list gets the old behaviour.
+      windowFeatures = Set(p["features"]?.array?.compactMap(\.string) ?? [])
+      let takesPrompts = windowFeatures.contains(SessionHostFeature.promptReturn.rawValue)
+      for s in sessions.values { s.returnsUnsentPrompts = takesPrompts }
+      if !takesPrompts { returned.removeAll() }
       // A new GUI can fail to decode a newer host. Keep the update handoff live
       // until it has successfully applied the snapshot and claimed ownership.
       return try deliver(after: ack, restoring: true)
@@ -272,7 +296,7 @@ final class SessionHost: SubagentHost {
       return .null
     case "host/drain": return try deliver(after: ack, restoring: false)
     case "host/wake":
-      if !dirty.isEmpty || !notices.isEmpty || installRequested || finished { return true }
+      if !dirty.isEmpty || !notices.isEmpty || !returned.isEmpty || installRequested || finished { return true }
       // A reattached GUI supersedes an outstanding wait from the previous connection.
       return await withCheckedContinuation { next in
         waiting?.resume(returning: false)
@@ -318,6 +342,12 @@ final class SessionHost: SubagentHost {
       case .model(let id): s.setModel(id)
       case .setting(let id, let value): s.setSetting(id, value: value)
       case .shutdown: s.shutdown()
+      case .retry:
+        guard s.spec.enabled else {
+          throw RPCError(code: RPCError.invalidParams, message: "Enable this agent in Settings before starting a turn.")
+        }
+        s.retry()
+      case .unqueue(let id, let edit): s.removeQueued(id, edit: edit)
       case .editThread(let original, let edit):
         // A GUI edit must preserve agent-assigned IDs and preferences changed since delivery.
         let merged = try ThreadInfo.mergingChanges(from: original, to: edit, into: s.thread)
@@ -337,11 +367,13 @@ final class SessionHost: SubagentHost {
       s?.onNeedsInput = nil
       s?.onTurnEnd = nil
       s?.onError = nil
+      s?.onPromptsReturned = nil
       coordinator.noteThreadDeleted(id)
       threads[id] = nil
       rowEdits[id] = nil
       dirty.remove(id)
       notices.removeAll { $0.threadID == id }
+      returned.removeAll { $0.thread.id == id }
       store.deleteTranscript(id)
       // Reply only once the agent has exited: the GUI removes the thread's worktree after
       // this, and an agent still running could write into it. This request runs in its own
@@ -393,8 +425,8 @@ final class SessionHost: SubagentHost {
   /// Only the host can tell whether an adapter can reload or a bridge caller is still waiting.
   /// Check and shut down in one main-actor turn so no new work can start between them.
   private func canRetire(after ack: Int) -> Bool {
-    dirty.isEmpty && notices.isEmpty && !installRequested && (pending == nil || pending?.sequence == ack)
-      && idleEnoughToStop
+    dirty.isEmpty && notices.isEmpty && returned.isEmpty && !installRequested
+      && (pending == nil || pending?.sequence == ack) && idleEnoughToStop
   }
 
   private func wakeClient() {
