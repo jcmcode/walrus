@@ -78,6 +78,8 @@ enum ComposerKeyChecks {
     expect(
       seen == ["second prompt", "first prompt", "from another thread", "from another thread"],
       "history older: \(seen)")
+    // A recalled prompt is not saved over what was typed.
+    expect(r.model.drafts[s.thread.id] == "my draft", "recall replaced the saved draft: \(r.model.drafts[s.thread.id] ?? "nil")")
     seen = []
     for _ in 0..<4 { press(down, .command); seen.append(tv.string) }
     expect(seen == ["first prompt", "second prompt", "my draft", "my draft"], "history newer: \(seen)")
@@ -95,6 +97,20 @@ enum ComposerKeyChecks {
     press(tab, [])
     expect(s.currentMode == before, "Tab changed the mode")
     expect(tv.string == "my draft", "keys changed the draft: \(tv.string)")
+
+    // Inserts go through the draft: the mounted composer shows them, and a thread with no
+    // composer on screen keeps every one.
+    r.model.insertIntoComposer("@Sources/App.swift ", thread: s.thread.id)
+    settle()
+    expect(tv.string == "my draft @Sources/App.swift ", "mention insert: \(tv.string)")
+    r.model.insertIntoComposer("\n\n```\nerror\n```\n", thread: s.thread.id)
+    settle()
+    expect(tv.string == "my draft @Sources/App.swift\n\n```\nerror\n```\n", "block insert: \(tv.string)")
+    expect(r.model.drafts[s.thread.id] == tv.string, "insert not saved as the draft")
+    r.model.insertIntoComposer("@a.swift ", thread: other.id)
+    r.model.insertIntoComposer("@b.swift ", thread: other.id)
+    expect(r.model.drafts[other.id] == "@a.swift @b.swift ", "inserts for an unmounted composer: \(r.model.drafts[other.id] ?? "nil")")
+    r.model.drafts[other.id] = nil
 
     print(failures.isEmpty ? "composer keys: ok" : failures.map { "composer keys: FAILED: \($0)" }.joined(separator: "\n"))
   }

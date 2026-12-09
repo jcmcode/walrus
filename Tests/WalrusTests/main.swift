@@ -102,6 +102,7 @@ runSuites([
   ("chat.staging", attachmentStagingTests),
   ("composer.drafts", draftStoreTests),
   ("composer.history", promptHistoryTests),
+  ("composer.insertion", composerInsertionTests),
   ("composer.modes", modeCycleTests),
   ("acp.optionMetadata", acpOptionMetadataTests),
   ("acp.session", acpSessionTests),

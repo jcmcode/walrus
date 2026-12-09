@@ -40,11 +40,31 @@ package final class DraftStore: @unchecked Sendable {
   package var latest: [UUID: String]? { lock.withLock { submitted } }
 
   /// The saved drafts of threads that still exist. Anything unreadable is an empty store.
-  package func load(keeping threads: Set<UUID>) -> [UUID: String] {
+  ///
+  /// Pass nil when the thread index itself could not be read: nothing is pruned then,
+  /// since "no threads" would otherwise drop every draft and the next save would write
+  /// that over the file.
+  package func load(keeping threads: Set<UUID>?) -> [UUID: String] {
     guard let url else { return [:] }
     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue
     guard let size, size <= Self.maxFileBytes, let data = try? Data(contentsOf: url) else { return [:] }
-    return Self.decode(data).filter { threads.contains($0.key) }
+    let drafts = Self.decode(data)
+    guard let threads else { return drafts }
+    return drafts.filter { threads.contains($0.key) }
+  }
+
+  /// Keep the drafts file aside as `drafts.json.bad-<stamp>`, the way `Store.load()` keeps
+  /// an unreadable index: the drafts belong to the threads that index listed.
+  @discardableResult
+  package func keepBadCopy(stamp: Int = Int(Date().timeIntervalSince1970)) -> URL? {
+    guard let url, FileManager.default.fileExists(atPath: url.path) else { return nil }
+    let backup = url.appendingPathExtension("bad-\(stamp)")
+    do {
+      try FileManager.default.copyItem(at: url, to: backup)
+      return backup
+    } catch {
+      return nil
+    }
   }
 
   /// Schedule a write of `drafts`. Calls inside the debounce window collapse into one

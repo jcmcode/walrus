@@ -72,6 +72,12 @@ enum LayoutSoakSnapshots {
     guard let scroll = host.firstDescendant(of: NSScrollView.self) else {
       print("layout-soak: no scroll view found"); exit(1)
     }
+    if session.status == .working {
+      // The pulse has to be a layer animation: one driven by SwiftUI costs a pass per frame.
+      guard let pulse = host.firstDescendant(of: Shimmer.PulseView.self), pulse.isPulsing else {
+        print("layout-soak: \"Working…\" is not pulsing in a layer"); exit(1)
+      }
+    }
     checkScrollPosition(scroll, session: session, window: window)
 
     // Shake: jump around the history, evict parsed markdown, resize the pane.

@@ -413,12 +413,17 @@ final class AppModel {
   var running = 0
   var activeThreadIDs: [UUID] = []
   var collapsedProjects: Set<UUID> = []
-  /// Request to insert text (e.g. an @file mention) into a thread's composer.
-  /// The composer observes this, inserts at the cursor, and sets it back to nil.
-  var composerInsert: ComposerInsert?
-
+  /// Add text (an @file mention, a reused prompt, a block of output) to the end of a
+  /// thread's draft and focus its composer. It goes into `drafts`, not a mounted view, so
+  /// it also reaches a thread whose composer isn't on screen (Terminal UI mode, a closed
+  /// pane) and two inserts in a row both land. `ComposerInsertion` picks the separator.
   func insertIntoComposer(_ text: String, thread: UUID) {
-    composerInsert = ComposerInsert(thread: thread, text: text)
+    let draft = drafts[thread] ?? ""
+    let merged = ComposerInsertion.merged(draft: draft, inserting: text)
+    guard merged != draft else { return }
+    drafts[thread] = merged
+    draftRestores[thread, default: 0] += 1
+    focusComposer(thread)
   }
 
   /// Unsent composer drafts, keyed by thread. Every change is saved (debounced) so a
@@ -505,14 +510,19 @@ final class AppModel {
     draftStore = DraftStore(
       url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent(Paths.draftsFile.lastPathComponent))
     let config = WalrusConfig.load()
-    let state = store.load()
+    // `load()` answers an unreadable index with an empty one (and keeps the file aside).
+    let readable = store.loadIfReadable()
+    let state = readable ?? store.load()
     self.config = config
     agentNames = Self.agentNames(config)
     self.lastAgent = state.lastAgent
     projects = state.projects
     threads = state.threads
     rambles = state.rambles ?? []
-    drafts = draftStore.load(keeping: Set(state.threads.map(\.id)))
+    // Prune only against an index that was read: an unreadable one lists no threads, and
+    // pruning against it would have the next keystroke save an empty drafts file.
+    drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
+    if readable == nil, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
     spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
@@ -1996,12 +2006,6 @@ struct GitHubAssignRequest: Identifiable {
   let project: Project
   let item: GitHubItem
   var agent: String?
-}
-
-struct ComposerInsert: Equatable {
-  let id = UUID()
-  let thread: UUID
-  let text: String
 }
 
 struct FileOpenRequest: Equatable {

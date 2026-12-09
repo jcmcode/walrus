@@ -116,6 +116,8 @@ struct WorkspaceView: View {
     // A draft wants Escape; so does a selection in a chat message (it clears first).
     if let text = responder as? NSTextView, text.isEditable, !text.string.isEmpty { return false }
     if let prose = responder as? ProseTextView, prose.selectedRange().length > 0 { return false }
+    // An open find bar closes first (its empty field passes the draft check above).
+    if TranscriptCommands.shared.closeFindOnEscape(model) { return true }
     if let responder, String(describing: type(of: responder)).localizedCaseInsensitiveContains("terminal") {
       return false
     }

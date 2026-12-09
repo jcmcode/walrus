@@ -175,6 +175,7 @@ extension AppModel {
     if let session = existingSession(thread.id), session.status == .error,
       !session.items.contains(where: { $0.kind == .user }) {
       drafts[thread.id] = brief
+      draftRestores[thread.id, default: 0] += 1
     }
     handoffDraft = nil
   }
