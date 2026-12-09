@@ -181,13 +181,15 @@ enum ComposerKeyChecks {
       try? FileManager.default.removeItem(at: file)
     }
     func wait(_ seconds: TimeInterval = 0.15) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
-    func mount() -> (NSWindow, ComposerNSTextView?) {
+    func mount(_ session: ThreadSession) -> (NSWindow, ComposerNSTextView?) {
       let size = CGSize(width: 600, height: 120)
-      let host = NSHostingView(rootView: ComposerView(session: c).environment(r.model).frame(width: size.width, height: size.height))
+      let host = NSHostingView(rootView: ComposerView(session: session).environment(r.model).frame(width: size.width, height: size.height))
       host.frame = NSRect(origin: .zero, size: size)
       let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
         styleMask: [.borderless], backing: .buffered, defer: false)
       window.isReleasedWhenClosed = false
+      window.alphaValue = 0
+      window.ignoresMouseEvents = true
       window.contentView = host
       window.orderBack(nil)
       host.layoutSubtreeIfNeeded()
@@ -215,7 +217,7 @@ enum ComposerKeyChecks {
     }
     func sent() -> [String] { c.items.filter { $0.kind == .user }.map(\.text) }
 
-    let (wa, a) = mount(), (wb, b) = mount()
+    let (wa, a) = mount(c), (wb, b) = mount(c)
     guard let a, let b else { return expect(false, "peers: no editors") }
     a.insertText("hello", replacementRange: a.selectedRange())
     wait()
@@ -261,5 +263,93 @@ enum ComposerKeyChecks {
     expect(r.model.drafts[thread.id] == "later" && r.model.draftAttachments[thread.id] == [attachment],
       "Terminal UI cleared the draft: \(r.model.drafts[thread.id] ?? "nil")")
     unmount(wb)
+
+    // Opt in with the matching walrus-mcp binary. The host, store and socket are private
+    // to this check. A child waiting for its fake adapter to initialize is busy on the host.
+    guard let helper = ProcessInfo.processInfo.environment["WALRUS_MCP_BIN"], !helper.isEmpty else { return }
+    do {
+      let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-stop-\(UUID())")
+      defer { try? FileManager.default.removeItem(at: dir) }
+      let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      let client = try SessionHostClient(helper: URL(fileURLWithPath: helper), store: store,
+        handoffs: dir.appendingPathComponent("handoffs"), bridgePath: "/tmp/walrus-stop-\(UUID()).sock")
+      defer {
+        try? client.quit()
+        client.sessionForDelivery = nil
+      }
+      let spec = AgentSpec(id: "check", name: "Check", command: ["/bin/sleep", "60"])
+      var config = WalrusConfig()
+      config.agents = [spec]
+      config.subagentsEnabled = false
+      config.browserEnabled = false
+      let childInfo = ThreadInfo(projectID: thread.projectID, agent: spec.id, cwd: dir.path,
+        parentThreadID: thread.id, subagentDepth: 1)
+      let parent = client.session(thread, spec: spec, cached: [])
+      let child = client.session(childInfo, spec: spec, cached: [])
+      var mirrors = [thread.id: parent, childInfo.id: child]
+      client.sessionForDelivery = { mirrors[$0.id] }
+      try client.start()
+      try client.configure(config, projects: [])
+      child.send("working")
+      client.settle()
+      let (w, view) = mount(child)
+      defer { unmount(w) }
+      guard let view, child.isBusy else { return expect(false, "hosted child did not start") }
+      view.insertText("follow-up", replacementRange: view.selectedRange())
+      r.model.draftAttachments[childInfo.id] = [attachment]
+      wait()
+      returnNow(view, w)
+      // Apply the host's cancellation before the probe can resume on the main actor.
+      parent.cancel()
+      client.settle()
+      client.startDrain()
+      client.settle()
+      expect(child.stopCount == 1, "hosted parent Stop did not reach the child mirror")
+      wait(0.6)
+      client.settle()
+      expect(child.items.filter { $0.kind == .user }.map(\.text) == ["working"], "hosted child sent after Stop")
+      expect(r.model.drafts[childInfo.id] == "follow-up" && r.model.draftAttachments[childInfo.id] == [attachment],
+        "hosted parent Stop cleared the child's draft or tray")
+
+      // Hold the next Stop's presentation in a second mirror. The host has processed
+      // Stop when that mirror sees it, while the mounted composer can still finish its
+      // file probe and submit with the previous count.
+      let delivered = client.session(childInfo, spec: spec, cached: child.items)
+      mirrors[childInfo.id] = delivered
+      var returned: [ReturnedPrompt] = []
+      child.onPromptsReturned = { info, prompts in
+        returned += prompts
+        r.model.restoreDraft(info.id, prompts)
+      }
+      child.onSubmissionAccepted = { _, id in r.model.draftStore.confirmSubmissions([id]) }
+      returnNow(view, w)
+      parent.cancel()
+      client.settle()
+      client.startDrain()
+      client.settle()
+      guard delivered.stopCount == 2, child.stopCount == 1 else {
+        return expect(false, "expected the host to have stopped the child before its mounted mirror saw Stop")
+      }
+      let returnDeadline = Date().addingTimeInterval(5)
+      while returned.isEmpty && Date() < returnDeadline { wait(0.02) }
+      expect(returned.count == 1 && returned.first?.id != nil && child.lastError == nil,
+        "the host did not return the stale composer's submission once")
+      expect(delivered.queued.isEmpty && delivered.items.filter { $0.kind == .user }.map(\.text) == ["working"],
+        "the host queued the follow-up after it processed Stop")
+      expect(r.model.drafts[childInfo.id] == "follow-up" && r.model.draftAttachments[childInfo.id] == [attachment]
+        && !r.model.draftStore.submissions.contains { $0.thread == childInfo.id },
+        "the host's refusal did not restore the draft and tray from the outbox")
+
+      // Now let the mounted mirror catch up. A new Return should use the new count.
+      mirrors[childInfo.id] = child
+      try SessionWire.replay(SessionWire.delivery(delivered, returned: []), to: child)
+      wait()
+      returnNow(view, w)
+      let deadline = Date().addingTimeInterval(5)
+      while child.queued.isEmpty && Date() < deadline { wait(0.02) }
+      expect(child.queued == ["follow-up"], "fresh Return after hosted Stop did not queue the follow-up")
+    } catch {
+      expect(false, "hosted composer check: \(error)")
+    }
   }
 }
