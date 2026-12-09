@@ -285,21 +285,46 @@ extension Git {
 
   /// The same patch text whatever the user's config says: `diff.noprefix`, mnemonic prefixes
   /// and external diff drivers would otherwise change what the parser and the hunk buttons see.
-  static let patchShapeFlags = ["--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
+  /// The context is pinned too. With `diff.context=0` a hunk has no lines around it, and
+  /// `git apply` reads a hunk with no trailing context as anchored to the end of the file:
+  /// an insertion in the middle would be staged at the end, and a discard could remove the
+  /// last matching line instead of the one on show. `diff.interHunkContext` merges hunks
+  /// the user sees as one.
+  static let patchShapeFlags = [
+    "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", "--inter-hunk-context=0",
+  ]
 
   /// Unified diff text for a change. Untracked files are shown as all-added.
   public static func fileDiff(_ cwd: String, change: GitFileChange) -> String {
-    guard let root = topLevel(cwd) else { return "" }
+    fileDiffChecked(cwd, change: change).text
+  }
+
+  /// `fileDiff`, plus whether the text holds exactly the bytes Git printed. It doesn't for a
+  /// file that isn't UTF-8: the text then has U+FFFD where the file has other bytes, and a
+  /// patch cut from it would write those into the file. The bytes decide, not the presence
+  /// of U+FFFD, which a valid file (a Unicode test fixture) can contain.
+  package static func fileDiffChecked(_ cwd: String, change: GitFileChange) -> (text: String, exact: Bool) {
+    guard let root = topLevel(cwd) else { return ("", true) }
     if change.area == .untracked {
-      return untrackedDiff(root, path: change.path)
+      return (untrackedDiff(root, path: change.path), false)
     }
     let flags =
       ["-c", "diff.suppressBlankEmpty=false", "diff"] + patchShapeFlags + (change.area == .staged ? ["--cached"] : [])
+    let paths: [String]
     if change.status == "C", let source = change.origPath {
       // Git needs the source to recognize a copy, but its own staged edit belongs to a separate row.
-      return git(root, flags + ["-C", "--diff-filter=C", "--", source, change.path]).stdout
+      paths = ["-C", "--diff-filter=C", "--", source, change.path]
+    } else {
+      paths = ["-M", "--"] + changePaths(change.path, renamedFrom: change.renamedFrom)
     }
-    return git(root, flags + ["-M", "--"] + changePaths(change.path, renamedFrom: change.renamedFrom)).stdout
+    let r = Shell.runBytes(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", root] + flags + paths)
+    return (r.result.stdout, Git.exactText(r.stdout) != nil)
+  }
+
+  /// `bytes` as text when they are valid UTF-8 and the text encodes back to the same bytes.
+  static func exactText(_ bytes: Data) -> String? {
+    guard let text = String(data: bytes, encoding: .utf8), Data(text.utf8) == bytes else { return nil }
+    return text
   }
 
   /// In a no-index diff a lone "-" means stdin, even after the option terminator.

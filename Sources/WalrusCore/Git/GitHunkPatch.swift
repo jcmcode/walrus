@@ -23,11 +23,9 @@ extension Git {
 
   /// `parseDiff` drops the file header, so a patch is rebuilt from the raw text. Nil for
   /// anything a lone hunk can't express safely: several files, a new or deleted file, a rename
-  /// or copy, a binary or combined diff. Also nil when Git's output was not valid UTF-8:
-  /// `Shell` decodes with replacement, and a patch built from that text would write U+FFFD
-  /// into the user's file in place of their bytes.
+  /// or copy, a binary or combined diff. `raw` must hold Git's bytes exactly: see
+  /// `fileDiffChecked` and `hunkSourceDiff` for a file that isn't UTF-8.
   private static func filePatch(_ raw: String) -> FilePatch? {
-    guard !raw.unicodeScalars.contains("\u{FFFD}") else { return nil }
     // Split on LF bytes: Swift treats CR LF as one Character, which would hide the break.
     var lines = raw.utf8.split(separator: 10, omittingEmptySubsequences: false)
     if lines.last?.isEmpty == true { lines.removeLast() }
@@ -158,11 +156,17 @@ extension Git {
   /// user's Git config says: `diff.noprefix` or `diff.mnemonicPrefix` would change the path
   /// `git apply` strips a component from, so a patch for `Sources/config` could land on a
   /// root-level `config`; an external diff or a textconv filter prints something that is not
-  /// a patch of the file's own bytes.
-  static func hunkSourceDiff(atRoot root: String, path: String, staged: Bool) -> Shell.Result {
-    Shell.run(
+  /// a patch of the file's own bytes; `diff.context=0` makes hunks `git apply` would anchor
+  /// to the end of the file (`patchShapeFlags`).
+  ///
+  /// `text` is nil when Git's output is not valid UTF-8. `Shell` decodes with replacement,
+  /// and a patch built from that text would write U+FFFD into the user's file in place of
+  /// their bytes. A file that really contains U+FFFD decodes exactly and is fine.
+  static func hunkSourceDiff(atRoot root: String, path: String, staged: Bool) -> (result: Shell.Result, text: String?) {
+    let r = Shell.runBytes(
       ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-c", "diff.suppressBlankEmpty=false", "-C", root, "diff"]
         + patchShapeFlags + ["--no-textconv", "--no-renames"] + (staged ? ["--cached"] : []) + ["--", path])
+    return (r.result, exactText(r.stdout))
   }
 
   private static let staleHunk = "This hunk no longer matches the file. Nothing was changed."
@@ -182,10 +186,11 @@ extension Git {
     guard let exe = Shell.which("git") else { return .failure(GitError("git not found in PATH")) }
     let alone = GitError("This hunk can't be changed on its own. Use the file's Stage, Unstage or Discard instead.")
     guard let wanted = filePatch(shown), wanted.hunks.indices.contains(index) else { return .failure(alone) }
-    let read = hunkSourceDiff(atRoot: root, path: path, staged: action == .unstage)
-    guard read.ok else { return .failure(fail(read)) }
-    guard !read.stdout.isEmpty else { return .failure(GitError(staleHunk)) }
-    guard let current = filePatch(read.stdout), let names = patchPaths(read.stdout) else { return .failure(alone) }
+    let source = hunkSourceDiff(atRoot: root, path: path, staged: action == .unstage)
+    guard source.result.ok else { return .failure(fail(source.result)) }
+    guard let now = source.text else { return .failure(alone) }
+    guard !now.isEmpty else { return .failure(GitError(staleHunk)) }
+    guard let current = filePatch(now), let names = patchPaths(now) else { return .failure(alone) }
     guard names.old == Array("a/\(path)".utf8), names.new == Array("b/\(path)".utf8) else {
       return .failure(GitError("Git described a different file than \(path). Nothing was changed."))
     }
@@ -193,7 +198,7 @@ extension Git {
     let matches = current.hunks.indices.filter { i in
       current.hunks[i].count == target.count && zip(current.hunks[i], target).allSatisfy { $0.elementsEqual($1) }
     }
-    guard matches.count == 1, let patch = hunkPatch(read.stdout, hunk: matches[0], for: action) else {
+    guard matches.count == 1, let patch = hunkPatch(now, hunk: matches[0], for: action) else {
       return .failure(GitError(staleHunk))
     }
     // No `--unidiff-zero` and no `-C<n>`: every context line has to match. `-p1` and the

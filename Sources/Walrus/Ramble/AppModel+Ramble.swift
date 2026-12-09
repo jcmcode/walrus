@@ -312,9 +312,11 @@ extension AppModel {
     let root = config.worktreeRoot
     Task {
       let (made, start) = await Task.detached {
-        // Nil for a checkout an interrupted launch left: its branch already exists.
-        let start = Git.newBranchStart(repo: project.path, branch: plan.branch)
-        return (Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root), start)
+        let made = Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root)
+        // The commit the branch was really created at. Nil for a checkout an interrupted
+        // launch left: its branch already existed.
+        let start = (try? made.get()).flatMap { $0.reused ? nil : $0.worktree.head }
+        return (made, start)
       }.value
       var created = made.map(\.worktree)
       let reused = (try? made.get().reused) ?? false

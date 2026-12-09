@@ -43,6 +43,25 @@ extension Git {
     return resolveCommit(repo)
   }
 
+  /// `addWorktree(repo:branch:root:)` for a new thread, with the commit to record as its
+  /// `worktreeBaseSHA`. A new branch is created AT the commit that is recorded: sampling
+  /// HEAD and then letting `git worktree add -b` read HEAD again lets a commit that lands
+  /// in between show up as the thread's own work. `start` is nil for a branch that already
+  /// existed and was checked out as it is. A name taken in the meantime fails (`-b`)
+  /// instead of checking out someone else's branch.
+  package static func addWorktreeRecordingStart(repo: String, branch: String, root: String)
+    -> Result<(path: String, start: String?), GitError>
+  {
+    guard let start = newBranchStart(repo: repo, branch: branch) else {
+      return addWorktree(repo: repo, branch: branch, root: root).map { ($0, nil) }
+    }
+    let path = worktreePath(repo: repo, branch: branch, root: root)
+    let r = g(repo, ["worktree", "add", "-b", branch, "--", path, start])
+    guard r.ok else { return .failure(fail(r)) }
+    FreshWorktrees.note(path)
+    return .success((path, start))
+  }
+
   /// The commit a branch review starts from, or nil when there is nothing to review: no base
   /// branch, the checkout is on the base branch, or nothing was committed since the base.
   ///

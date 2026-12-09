@@ -37,6 +37,7 @@ func landingMergePlanTests(_ t: T) throws {
   f.mainBranch = "other"
   f.ahead = 2
   f.tip = "1111"
+  f.baseTip = "9999"
   var plan = MergePlan(f)
   t.expect(plan.refusal?.contains("is on 'other', not 'main'") == true)
   t.eq(plan.title, "Can't merge 'feat/x' into 'main'")
@@ -57,6 +58,9 @@ func landingMergePlanTests(_ t: T) throws {
   f.tip = nil
   t.expect(MergePlan(f).refusal?.contains("Couldn't read the commit") == true)
   f.tip = "1111"
+  f.baseTip = nil
+  t.eq(MergePlan(f).refusal, "Couldn't read the commit 'main' points at.")
+  f.baseTip = "9999"
   f.ahead = 0
   t.eq(MergePlan(f).refusal, "'feat/x' has no commits that aren't already on 'main'.")
   f.branch = "main"
@@ -85,6 +89,10 @@ func landingMergePlanTests(_ t: T) throws {
   f.tip = "2222"
   t.expect(!MergePlan(f).sameConfirmation(as: plan), "a new commit on the branch")
   f.tip = "1111"
+  t.eq(plan.baseTip, "9999")
+  f.baseTip = "8888"
+  t.expect(!MergePlan(f).sameConfirmation(as: plan), "the base moved: a different merge")
+  f.baseTip = "9999"
   f.ahead = 4
   t.expect(!MergePlan(f).sameConfirmation(as: plan), "the count shown would be wrong")
   f.ahead = 3
@@ -143,13 +151,17 @@ func landingMergeRepoTests(_ t: T) throws {
   t.expect(Git.mergePlan(worktree: wt).refusal?.contains("uncommitted changes") == true)
   sh(dir, ["checkout", "--", "a.txt"])
 
-  // A conflict aborts and leaves the main checkout as it was.
+  // A conflict is found before the merge starts, and the main checkout is never touched.
   commit(dir, "one.txt", "main: conflicting one")
   let before = try git(dir, ["rev-parse", "HEAD"])
   plan = Git.mergePlan(worktree: wt)
-  t.expect(plan.canMerge, "a conflict is only found by merging")
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/land", base: "main") {
-    t.expect(e.nothingChanged && !e.sourceMoved, "the abort was verified")
+  t.expect(plan.canMerge, "the plan doesn't try the merge")
+  t.eq(plan.baseTip, before.trimmingCharacters(in: .whitespacesAndNewlines))
+  if case .failure(let e) = Git.mergeIntoBase(
+    mainRepo: dir, branch: "feat/land", base: "main", tip: plan.tip, baseTip: plan.baseTip)
+  {
+    t.expect(e.nothingChanged && !e.sourceMoved && !e.baseMoved)
+    t.expect(e.message.contains("conflicts with 'main' in one.txt"), e.message)
   } else {
     t.fail("conflict merged")
   }
@@ -165,7 +177,25 @@ func landingMergeRepoTests(_ t: T) throws {
   sh(dir, ["commit", "-q", "-m", "main: drop one"])
   plan = Git.mergePlan(worktree: wt)
   t.expect(plan.canMerge)
-  t.expect(Git.mergeIntoBase(mainRepo: plan.mainRepo, branch: plan.branch, base: plan.base).isOK)
+  // The base moved after the confirmation: asked again, nothing merged.
+  commit(dir, "later.txt", "main: one more")
+  if case .failure(let e) = Git.mergeIntoBase(
+    mainRepo: plan.mainRepo, branch: plan.branch, base: plan.base, tip: plan.tip, baseTip: plan.baseTip)
+  {
+    t.expect(e.baseMoved && e.nothingChanged && !e.sourceMoved, e.message)
+  } else {
+    t.fail("merged onto a base the user never saw")
+  }
+  t.expect(!Git.mergePlan(worktree: wt).sameConfirmation(as: plan))
+  plan = Git.mergePlan(worktree: wt)
+  t.expect(
+    Git.mergeIntoBase(
+      mainRepo: plan.mainRepo, branch: plan.branch, base: plan.base, tip: plan.tip, baseTip: plan.baseTip
+    ).isOK)
+  // The merge commit joins exactly the two confirmed commits, on the base branch.
+  t.eq(rev(dir, ["rev-parse", "HEAD^1"]), plan.baseTip)
+  t.eq(rev(dir, ["rev-parse", "HEAD^2"]), plan.tip)
+  t.eq(Git.currentBranch(dir), "main")
   t.expect(FileManager.default.fileExists(atPath: dir + "/two.txt"))
   t.expect(!FileManager.default.fileExists(atPath: dir + "/wip.txt"))
   t.expect(try git(dir, ["log", "-1", "--format=%s"]).contains("Merge branch 'feat/land'"))
@@ -289,6 +319,90 @@ func landingMergeSafetyTests(_ t: T) throws {
   }
   sh(dir, ["merge", "--abort"])
 
+  // The check looks at what the merge would write, not at what the branch adds. Main
+  // renamed a folder and the branch added a file under the old name: with
+  // `merge.directoryRenames` the file lands under the NEW name, on top of an ignored file.
+  try fm.createDirectory(atPath: dir + "/old", withIntermediateDirectories: true)
+  commit(dir, "old/one.txt", "a folder")
+  commit(dir, "old/two.txt", "with two files")
+  branch("feat/rename", adding: "old/local.cfg")
+  sh(dir, ["mv", "old", "new"])
+  sh(dir, ["commit", "-q", "-m", "main: rename the folder"])
+  try "*.cfg\n".write(toFile: dir + "/.git/info/exclude", atomically: true, encoding: .utf8)
+  try "mine\n".write(toFile: dir + "/new/local.cfg", atomically: true, encoding: .utf8)
+  sh(dir, ["config", "merge.directoryRenames", "true"])
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
+  before = head()
+  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/rename", base: "main") {
+    t.expect(e.message.contains("new/local.cfg") && e.message.contains("doesn't track"), e.message)
+    t.expect(e.nothingChanged)
+  } else {
+    t.fail("merged over an ignored file at a renamed folder")
+  }
+  t.eq(read("new/local.cfg"), "mine\n")
+  t.eq(head(), before)
+  t.expect(!merging())
+  try fm.removeItem(atPath: dir + "/new/local.cfg")
+  t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/rename", base: "main").isOK)
+  t.eq(read("new/local.cfg"), "from feat/rename\n")
+  sh(dir, ["config", "--unset", "merge.directoryRenames"])
+  // A scan that can't be done is a failure, not "nothing in the way".
+  if case .success = Git.untrackedPathsInTheWay(dir, head: head(), result: String(repeating: "0", count: 40)) {
+    t.fail("an unreadable merge result passed the scan")
+  }
+  if case .success = Git.prospectiveMerge(dir, onto: head(), incoming: String(repeating: "0", count: 40)) {
+    t.fail("an unreadable commit gave a merge result")
+  }
+
+  // The main checkout switched branch after the confirmation: nothing lands on that branch.
+  branch("feat/late", adding: "late.txt")
+  let lateTip = rev(dir, ["rev-parse", "feat/late"])
+  commit(dir, "e.txt", "main moves a fourth time")
+  let lateBase = head()
+  sh(dir, ["checkout", "-q", "-b", "elsewhere"])
+  if case .failure(let e) = Git.mergeIntoBase(
+    mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase)
+  {
+    t.expect(e.message.contains("is on 'elsewhere'") && e.nothingChanged, e.message)
+  } else {
+    t.fail("merged into whatever was checked out")
+  }
+  t.eq(rev(dir, ["rev-parse", "elsewhere"]), lateBase)
+  sh(dir, ["checkout", "-q", "main"])
+  sh(dir, ["branch", "-q", "-D", "elsewhere"])
+
+  // A merge Git starts and can't finish (a hook says no) is ours to undo, and is undone.
+  let hook = dir + "/.git/hooks/pre-merge-commit"
+  try fm.createDirectory(atPath: dir + "/.git/hooks", withIntermediateDirectories: true)
+  try "#!/bin/sh\nexit 1\n".write(toFile: hook, atomically: true, encoding: .utf8)
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+  before = head()
+  if case .failure(let e) = Git.mergeIntoBase(
+    mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase)
+  {
+    t.expect(e.nothingChanged, e.message)
+  } else {
+    t.fail("merged past a failing hook")
+  }
+  t.expect(!merging(), "our own unfinished merge was aborted")
+  t.eq(head(), before)
+  t.expect(!fm.fileExists(atPath: dir + "/late.txt"))
+  t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
+  try fm.removeItem(atPath: hook)
+
+  // The lock can't be taken: refused, not merged without it.
+  let lockPath = dir + "/.git/walrus-merge.lock"
+  try? fm.removeItem(atPath: lockPath)
+  try fm.createDirectory(atPath: lockPath, withIntermediateDirectories: true)
+  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/late", base: "main") {
+    t.expect(e.message.contains("merge lock") && e.nothingChanged, e.message)
+  } else {
+    t.fail("merged without the lock")
+  }
+  t.eq(head(), before)
+  try fm.removeItem(atPath: lockPath)
+  t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase).isOK)
+
   // Two merges into one main checkout wait for each other instead of colliding.
   let results = Locked<[Bool]>([])
   let group = DispatchGroup()
@@ -360,10 +474,20 @@ func landingPullRequestTests(_ t: T) throws {
   t.eq(d.remote, "origin")
   t.eq(d.destination, "origin/feat/pr")
   t.eq(d.tip, rev(dir, ["rev-parse", "HEAD"]))
+  t.eq(d.pushURLs, [remote])
+  t.eq(d.repository, nil)  // only `gh` knows, and reading the defaults doesn't ask it
   t.eq(d.refusal(base: "main"), nil)
   t.eq(
     d.note(base: "main"),
-    "Create pushes 'feat/pr' to origin/feat/pr first, then opens the pull request. No other branch is pushed.")
+    "Create pushes 'feat/pr' to origin/feat/pr (\(remote)) first, then opens the pull request. No other branch is pushed.")
+  // A second push address: the push would go to both, so Create refuses.
+  sh(dir, ["remote", "set-url", "--add", "--push", "origin", remote])
+  sh(dir, ["remote", "set-url", "--add", "--push", "origin", remote + "-mirror"])
+  d = Git.pullRequestDefaults(dir, threadTitle: "")
+  t.eq(d.pushURLs, [remote, remote + "-mirror"])
+  t.expect(d.refusal(base: "main")?.contains("pushes to 2 addresses") == true)
+  t.eq(d.pushRefusal, d.refusal(base: "main"))
+  sh(dir, ["config", "--unset-all", "remote.origin.pushurl"])
 
   // Where Create pushes: the upstream's remote, else origin, never a guess.
   t.eq(PullRequestDefaults.pushRemote(upstreamRemote: "fork", remotes: ["origin", "fork"]), "fork")
@@ -389,6 +513,64 @@ func landingPullRequestTests(_ t: T) throws {
   t.expect(p.refusal(base: "main")?.contains("no remote yet") == true)
   p.branch = nil
   t.expect(p.refusal(base: "main")?.contains("detached HEAD") == true)
+  // Owner and name out of a remote address, whatever its form.
+  func path(_ url: String) -> String? {
+    PullRequestDefaults.repositoryPath(remoteURL: url).map { "\($0.owner)/\($0.name)" }
+  }
+  t.eq(path("https://github.com/acme/widget.git"), "acme/widget")
+  t.eq(path("https://user:token@github.com/acme/widget/"), "acme/widget")
+  t.eq(path("git@github.com:acme/widget.git"), "acme/widget")
+  t.eq(path("work:acme/widget"), "acme/widget")  // an SSH alias
+  t.eq(path("ssh://git@ghe.example.com:2222/acme/widget.git"), "acme/widget")
+  t.eq(path("/srv/git/acme/widget.git"), "acme/widget")
+  t.eq(path("https://github.com/widget.git"), nil)
+  t.eq(path("git@github.com:widget"), nil)
+  t.eq(path(""), nil)
+
+  // With the repository known, the base rule is about repositories, not names.
+  let upstream = PullRequestRepository(nameWithOwner: "acme/widget", defaultBranch: "trunk", host: "github.com")
+  var r = PullRequestDefaults(
+    branch: "trunk", base: "", title: "T", needsPush: true, hasRemote: true, remote: "origin", tip: "1",
+    pushURLs: ["git@github.com:Acme/Widget.git"], repository: upstream)
+  t.eq(r.pushesToBaseRepository, true)
+  t.eq(r.head, "trunk")
+  t.eq(r.target(base: ""), "trunk")
+  t.expect(r.refusal(base: "")?.contains("base branch itself") == true, "an empty Base is the default branch, not nothing")
+  t.expect(r.refusal(base: "trunk")?.contains("base branch itself") == true)
+  t.eq(r.refusal(base: "release"), nil)
+  r.pushURLs = ["git@github.com:me/widget.git"]  // a fork
+  t.eq(r.pushesToBaseRepository, false)
+  t.eq(r.head, "me:trunk")
+  t.eq(r.refusal(base: ""), nil)  // fork:trunk into upstream:trunk is an ordinary pull request
+  t.eq(
+    r.note(base: ""),
+    "Create pushes 'trunk' to origin/trunk (git@github.com:me/widget.git) first, then opens the pull request in acme/widget, from me:trunk into trunk. No other branch is pushed.")
+  r.needsPush = false
+  t.eq(
+    r.note(base: "release"),
+    "'trunk' is already on origin/trunk (git@github.com:me/widget.git). Create opens the pull request in acme/widget, from me:trunk into release. Nothing is pushed or merged.")
+  r.repository?.defaultBranch = nil
+  t.expect(r.refusal(base: "")?.contains("Type the base branch") == true)
+  t.eq(r.refusal(base: "release"), nil)
+  r.pushURLs = ["nowhere"]
+  t.expect(r.refusal(base: "release")?.contains("Couldn't tell which GitHub repository") == true)
+  r.pushURLs = ["a:o/r", "b:o/r"]
+  t.expect(r.refusal(base: "release")?.contains("pushes to 2 addresses") == true)
+
+  t.eq(
+    GitHub.parseRepository(
+      "{\"defaultBranchRef\":{\"name\":\"trunk\"},\"nameWithOwner\":\"acme/widget\",\"url\":\"https://github.com/acme/widget\"}"),
+    upstream)
+  t.eq(GitHub.parseRepository("{\"nameWithOwner\":\"acme/widget\"}"), PullRequestRepository(nameWithOwner: "acme/widget"))
+  t.eq(GitHub.parseRepository("{\"nameWithOwner\":\"\"}"), nil)
+  t.eq(GitHub.parseRepository("not json"), nil)
+  t.eq(
+    GitHub.branchCheckArgs(upstream, branch: "release/1.0 beta#2"),
+    ["gh", "api", "--silent", "--hostname", "github.com", "repos/acme/widget/branches/release/1.0%20beta%232"])
+  t.eq(
+    GitHub.branchCheckArgs(PullRequestRepository(nameWithOwner: "o/r"), branch: "main"),
+    ["gh", "api", "--silent", "repos/o/r/branches/main"])
+
   var q = PullRequestDefaults(
     branch: "feat", base: "main", title: "T", needsPush: true, hasRemote: true, remote: "origin", tip: "1")
   let shown = q
@@ -405,6 +587,13 @@ func landingPullRequestTests(_ t: T) throws {
   q = shown
   q.needsPush = false
   t.expect(!q.sameConfirmation(as: shown))
+  q = shown
+  q.pushURLs = ["git@github.com:o/r.git"]
+  t.expect(!q.sameConfirmation(as: shown), "another address")
+  q = shown
+  q.repository = upstream
+  t.expect(!q.sameConfirmation(as: shown), "the pull request's repository wasn't shown")
+  t.expect(q.samePush(as: shown))
 
   t.eq(
     GitHub.createPRArgs(title: "T", body: "B", base: "main", draft: false),
@@ -448,24 +637,35 @@ func landingPullRequestTests(_ t: T) throws {
 func landingPullRequestCreateTests(_ t: T) throws {
   let fm = FileManager.default
   let dir = makeRepo()
-  let origin = dir + "-origin.git"
-  let backup = dir + "-backup.git"
-  defer { for path in [dir, origin, backup] { try? fm.removeItem(atPath: path) } }
-  sh(fm.temporaryDirectory.path, ["init", "-q", "--bare", origin])
-  sh(fm.temporaryDirectory.path, ["init", "-q", "--bare", backup])
+  // The remotes' paths end in owner/name, like a GitHub address: `o/r` is the repository
+  // the stand-in `gh` reports, `me/r` is a fork of it.
+  let remotes = dir + "-remotes"
+  let origin = remotes + "/o/r.git"
+  let backup = remotes + "/me/r.git"
+  defer { for path in [dir, remotes] { try? fm.removeItem(atPath: path) } }
+  for path in [origin, backup] {
+    try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
+    sh(path, ["init", "-q", "--bare"])
+  }
   func remoteRef(_ remote: String, _ branch: String) -> String? {
     let r = Shell.run(["git", "-C", remote, "rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"])
     return r.ok ? r.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
   }
   func head() -> String { rev(dir, ["rev-parse", "HEAD"]) }
+  let repository = PullRequestRepository(nameWithOwner: "o/r", defaultBranch: "main", host: "github.com")
 
   /// Records every `gh` argv and answers like a signed-in gh unless told otherwise.
   final class FakeGH: @unchecked Sendable {
     let lock = NSLock()
     var calls: [[String]] = []
     var installed = true
-    var repoCheck = Shell.Result(status: 0, stdout: "{\"nameWithOwner\":\"o/r\"}", stderr: "")
-    var onCreate: (() -> Void)?
+    var repoCheck = Shell.Result(
+      status: 0,
+      stdout: "{\"defaultBranchRef\":{\"name\":\"main\"},\"nameWithOwner\":\"o/r\",\"url\":\"https://github.com/o/r\"}",
+      stderr: "")
+    /// Branches of the base repository besides its default.
+    var branches: Set<String> = []
+    var branchCheckFails: Shell.Result?
     var tools: GitHub.PRTools {
       GitHub.PRTools(
         installed: { self.installed },
@@ -474,10 +674,20 @@ func landingPullRequestCreateTests(_ t: T) throws {
           self.calls.append(args)
           self.lock.unlock()
           if args == GitHub.repoCheckArgs { return self.repoCheck }
-          self.onCreate?()
+          if args.prefix(2) == ["gh", "api"] {
+            if let failure = self.branchCheckFails { return failure }
+            let name = args.last?.components(separatedBy: "/branches/").last ?? ""
+            return self.branches.contains(name)
+              ? Shell.Result(status: 0, stdout: "", stderr: "")
+              : Shell.Result(status: 1, stdout: "", stderr: "gh: Branch not found (HTTP 404)")
+          }
           return Shell.Result(status: 0, stdout: "https://github.com/o/r/pull/7\n", stderr: "")
         })
     }
+  }
+  /// What the sheet shows once it has loaded: the checkout, and gh's answer.
+  func shown(_ gh: FakeGH = FakeGH()) -> PullRequestDefaults {
+    GitHub.resolveRepository(Git.pullRequestDefaults(dir, threadTitle: ""), cwd: dir, tools: gh.tools)
   }
   func create(_ gh: FakeGH, _ confirmed: PullRequestDefaults, base: String = "main") -> PullRequestOutcome {
     GitHub.createPullRequest(
@@ -486,6 +696,9 @@ func landingPullRequestCreateTests(_ t: T) throws {
   func message(_ o: PullRequestOutcome) -> String {
     if case .failed(let e) = o { return e.message }
     return ""
+  }
+  func prArgs(base: String, head: String) -> [String] {
+    GitHub.createPRArgs(title: "T", body: "B", base: base, draft: false, head: head)
   }
 
   commit(dir, "a.txt", "first")
@@ -509,22 +722,40 @@ func landingPullRequestCreateTests(_ t: T) throws {
   // main into main: refused before any push, though local main is ahead of origin.
   commit(dir, "b.txt", "main: unpublished")
   let published = remoteRef(origin, "main")
-  plan = Git.pullRequestDefaults(dir, threadTitle: "")
+  plan = shown()
   t.eq(plan.branch, "main")
+  t.eq(plan.repository, repository)
+  t.eq(plan.pushesToBaseRepository, true)
   t.expect(plan.needsPush)
   gh = FakeGH()
   t.expect(message(create(gh, plan)).contains("base branch itself"))
   t.expect(message(create(gh, plan, base: "")).contains("base branch itself"))
   t.eq(remoteRef(origin, "main"), published)  // the base branch was not published
-  t.eq(gh.calls.count, 0)
+  t.eq(gh.calls, [GitHub.repoCheckArgs, GitHub.repoCheckArgs])  // asked where it goes, nothing else
+
+  // The same on a repository whose default branch isn't one of the usual names, with
+  // nothing local to guess it from: an empty Base still means that branch.
+  sh(dir, ["branch", "-q", "-m", "main", "trunk"])
+  gh = FakeGH()
+  gh.repoCheck.stdout = "{\"defaultBranchRef\":{\"name\":\"trunk\"},\"nameWithOwner\":\"o/r\",\"url\":\"https://github.com/o/r\"}"
+  plan = shown(gh)
+  t.eq(plan.base, "")  // no origin/HEAD, main or master here
+  t.eq(plan.target(base: ""), "trunk")
+  t.expect(message(create(gh, plan, base: "")).contains("base branch itself"))
+  t.eq(remoteRef(origin, "trunk"), nil)  // not published under its own name either
+  t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
+  sh(dir, ["branch", "-q", "-m", "trunk", "main"])
 
   // gh missing, signed out, or without a GitHub repository: found before the push.
   sh(dir, ["checkout", "-q", "feat/one"])
-  plan = Git.pullRequestDefaults(dir, threadTitle: "")
+  plan = shown()
   t.eq(plan.destination, "origin/feat/one")
+  t.eq(plan.head, "feat/one")
   gh = FakeGH()
   gh.installed = false
   if case .failed(let e) = create(gh, plan) { t.eq(e.kind, .ghMissing) } else { t.fail("gh missing") }
+  t.eq(GitHub.resolveRepository(plan, cwd: dir, tools: gh.tools).repository, nil)
+  t.expect(GitHub.resolveRepository(plan, cwd: dir, tools: gh.tools).repositoryError != nil)
   gh = FakeGH()
   gh.repoCheck = Shell.Result(status: 4, stdout: "", stderr: "To get started with GitHub CLI, please run:  gh auth login")
   if case .failed(let e) = create(gh, plan) { t.eq(e.kind, .notAuthed) } else { t.fail("signed out") }
@@ -534,12 +765,33 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(gh.calls, [GitHub.repoCheckArgs, GitHub.repoCheckArgs])  // no `gh pr create` either
   t.eq(remoteRef(origin, "feat/one"), nil)  // nothing was pushed
 
+  // The sheet never showed where the pull request goes (gh hadn't answered): Create
+  // shows it instead of acting on it.
+  gh = FakeGH()
+  if case .changed(let now) = create(gh, Git.pullRequestDefaults(dir, threadTitle: "")) {
+    t.eq(now.repository, repository)
+  } else {
+    t.fail("created a pull request in a repository the sheet never named")
+  }
+  t.eq(remoteRef(origin, "feat/one"), nil)
+  t.eq(gh.calls, [GitHub.repoCheckArgs])
+
+  // A base that isn't a branch of the repository: caught before the push.
+  gh = FakeGH()
+  t.expect(message(create(gh, plan, base: "mian")).contains("o/r has no branch named 'mian'"))
+  t.eq(gh.calls, [GitHub.repoCheckArgs, GitHub.branchCheckArgs(repository, branch: "mian")])
+  gh = FakeGH()
+  gh.branchCheckFails = Shell.Result(status: 1, stdout: "", stderr: "error connecting to api.github.com")
+  if case .failed = create(gh, plan, base: "release") {} else { t.fail("an unanswered base check let the push run") }
+  t.eq(remoteRef(origin, "feat/one"), nil)
+
   // The branch gained a commit after the sheet was shown: nothing runs, the new state comes back.
   commit(dir, "two.txt", "feat: two")
   gh = FakeGH()
   if case .changed(let now) = create(gh, plan) {
     t.eq(now.tip, head())
     t.eq(now.title, plan.title)
+    t.eq(now.repository, repository)  // same remote: still the destination that was shown
     plan = now
   } else {
     t.fail("pushed a commit the sheet never showed")
@@ -547,7 +799,23 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(remoteRef(origin, "feat/one"), nil)
   t.eq(gh.calls.count, 0)
 
-  // Confirmed and valid: exactly that branch goes to origin, whatever push.default says.
+  // A second push address appeared: nothing is pushed anywhere.
+  sh(dir, ["remote", "set-url", "--add", "--push", "origin", origin])
+  sh(dir, ["remote", "set-url", "--add", "--push", "origin", backup])
+  gh = FakeGH()
+  if case .changed(let now) = create(gh, plan) {
+    t.expect(now.refusal(base: "main")?.contains("pushes to 2 addresses") == true)
+    t.expect(message(create(gh, now)).contains("pushes to 2 addresses"))
+  } else {
+    t.fail("pushed to two addresses")
+  }
+  t.eq(remoteRef(origin, "feat/one"), nil)
+  t.eq(remoteRef(backup, "feat/one"), nil)
+  t.eq(gh.calls.count, 0)
+  sh(dir, ["config", "--unset-all", "remote.origin.pushurl"])
+
+  // Confirmed and valid: exactly that branch goes to origin, whatever push.default says,
+  // and gh is told the base and the head instead of working them out.
   sh(dir, ["config", "push.default", "matching"])
   sh(dir, ["config", "push.followTags", "true"])
   sh(dir, ["tag", "-a", "v1", "-m", "v1"])
@@ -557,21 +825,27 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(remoteRef(origin, "main"), published)  // local main is ahead and matches a remote branch, and stayed home
   t.eq(remoteRef(backup, "feat/one"), nil)
   t.eq(rev(origin, ["tag", "-l"]), "")  // no tags followed
-  t.eq(gh.calls, [GitHub.repoCheckArgs, GitHub.createPRArgs(title: "T", body: "B", base: "main", draft: false)])
+  t.eq(gh.calls, [GitHub.repoCheckArgs, prArgs(base: "main", head: "feat/one")])
   t.eq(Git.currentUpstream(dir), "origin/feat/one")  // a branch without an upstream gets one
-  plan = Git.pullRequestDefaults(dir, threadTitle: "")
+  plan = shown()
   t.expect(!plan.needsPush)
 
-  // Already pushed: Create only opens the pull request.
+  // Already pushed: Create only opens the pull request. An empty Base is sent as the
+  // repository's default branch, and another existing branch is accepted.
   gh = FakeGH()
-  if case .created = create(gh, plan) {} else { t.fail("create without push") }
-  t.eq(gh.calls.count, 2)
+  if case .created = create(gh, plan, base: "") {} else { t.fail("create without push") }
+  t.eq(gh.calls, [GitHub.repoCheckArgs, prArgs(base: "main", head: "feat/one")])
+  gh = FakeGH()
+  gh.branches = ["release"]
+  if case .created = create(gh, plan, base: "release") {} else { t.fail("create into another base") }
+  t.eq(gh.calls.last, prArgs(base: "release", head: "feat/one"))
 
   // A branch cut from origin/main tracks origin/main. It is pushed under its own name,
-  // never to its upstream, and keeps that upstream.
+  // never to its upstream, keeps that upstream, and the pull request is opened from the
+  // branch that was pushed, not from the upstream gh would look up.
   sh(dir, ["checkout", "-q", "--track", "-b", "feat/tracked", "origin/main"])
   commit(dir, "three.txt", "feat: three")
-  plan = Git.pullRequestDefaults(dir, threadTitle: "")
+  plan = shown()
   t.eq(plan.destination, "origin/feat/tracked")
   t.expect(plan.needsPush)
   gh = FakeGH()
@@ -579,23 +853,41 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(remoteRef(origin, "feat/tracked"), head())
   t.eq(remoteRef(origin, "main"), published)
   t.eq(Git.currentUpstream(dir), "origin/main")
+  t.eq(gh.calls.last, prArgs(base: "main", head: "feat/tracked"))
 
-  // The upstream's remote wins over origin.
+  // The upstream's remote wins over origin. It is a fork of the repository the pull
+  // request goes to, so the head names its owner.
   sh(dir, ["checkout", "-q", "-b", "feat/fork"])
   commit(dir, "four.txt", "feat: four")
   sh(dir, ["config", "branch.feat/fork.remote", "backup"])
   sh(dir, ["config", "branch.feat/fork.merge", "refs/heads/feat/fork"])
-  plan = Git.pullRequestDefaults(dir, threadTitle: "")
+  plan = shown()
   t.eq(plan.destination, "backup/feat/fork")
+  t.eq(plan.pushesToBaseRepository, false)
   gh = FakeGH()
   if case .created = create(gh, plan) {} else { t.fail("create fork") }
   t.eq(remoteRef(backup, "feat/fork"), head())
   t.eq(remoteRef(origin, "feat/fork"), nil)
+  t.eq(gh.calls.last, prArgs(base: "main", head: "me:feat/fork"))
 
-  // A checkout that switches branch during the push gets no pull request under the old title.
+  // The fork's own `main` into the upstream's `main` is an ordinary pull request.
+  sh(dir, ["checkout", "-q", "main"])
+  sh(dir, ["config", "branch.main.remote", "backup"])
+  plan = shown()
+  t.eq(plan.destination, "backup/main")
+  t.eq(plan.refusal(base: ""), nil)
+  gh = FakeGH()
+  if case .created = create(gh, plan, base: "") {} else { t.fail("fork main into upstream main") }
+  t.eq(remoteRef(backup, "main"), head())
+  t.eq(remoteRef(origin, "main"), published)  // the upstream's main was not pushed to
+  t.eq(gh.calls.last, prArgs(base: "main", head: "me:main"))
+  sh(dir, ["config", "branch.main.remote", "origin"])
+
+  // A checkout that switched branch since the sheet was shown gets no pull request under
+  // the old title.
   sh(dir, ["checkout", "-q", "-b", "feat/switch"])
   commit(dir, "five.txt", "feat: five")
-  plan = Git.pullRequestDefaults(dir, threadTitle: "")
+  plan = shown()
   sh(dir, ["checkout", "-q", "main"])
   gh = FakeGH()
   if case .changed(let now) = create(gh, plan) { t.eq(now.branch, "main") } else { t.fail("branch switch") }
@@ -618,6 +910,17 @@ func landingLogFetchTests(_ t: T) throws {
   let small = CIFailures.runKeepingTail(["/bin/sh", "-c", "printf 'a\\nb\\n'; exit 3"], cwd: nil, timeout: 30, keep: 4_000, fetch: nil)
   t.eq(small.stdout, "a\nb\n")
   t.eq(small.status, 3)
+  // One line longer than what is kept: its end, not an empty log. The newline at its
+  // end is the only one there is, so there is no whole line to start on.
+  let line = CIFailures.runKeepingTail(
+    ["/bin/sh", "-c", "head -c 20000 /dev/zero | tr '\\0' x; echo"], cwd: nil, timeout: 30, keep: 4_000, fetch: nil)
+  t.eq(line.stdout.utf8.count, 4_000)
+  t.expect(line.stdout.hasSuffix("xxx\n") && line.stdout.hasPrefix("xxx"))
+  // Cut inside a character: what is kept starts at the next one.
+  let wide = CIFailures.runKeepingTail(
+    ["/bin/sh", "-c", "i=0; while [ $i -lt 2000 ]; do printf '\\342\\202\\254'; i=$((i+1)); done"], cwd: nil,
+    timeout: 30, keep: 1_000, fetch: nil)
+  t.eq(wide.stdout, String(repeating: "\u{20AC}", count: 333))
   // Error output is bounded too.
   let noisy = CIFailures.runKeepingTail(
     ["/bin/sh", "-c", "seq 1 300000 >&2"], cwd: nil, timeout: 30, keep: 4_000, fetch: nil)

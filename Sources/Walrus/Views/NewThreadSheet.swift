@@ -464,9 +464,9 @@ struct NewThreadSheet: View {
           typed.isEmpty
           ? NewThreadBranch.derived(from: msg, existing: Git.branches(p.path), fallbackID: fallbackID) ?? "" : typed
         guard !b.isEmpty else { return (b, .failure(GitError("Enter a branch name.")), nil) }
-        // Read first: once the branch exists it no longer looks new.
-        let start = Git.newBranchStart(repo: p.path, branch: b)
-        return (b, Git.addWorktree(repo: p.path, branch: b, root: root), start)
+        // The start comes from the creation itself, so it is the commit the branch was cut at.
+        let made = Git.addWorktreeRecordingStart(repo: p.path, branch: b, root: root)
+        return (b, made.map(\.path), (try? made.get())?.start)
       }.value
       working = false
       switch result {
