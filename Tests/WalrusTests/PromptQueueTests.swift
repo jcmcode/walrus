@@ -844,7 +844,8 @@ func sessionWireTests(_ t: T) throws {
     ])
     s.stageForSnapshot(queued: ["next"], failed: ("again", "boom"))
     s.turnStarted = Date(timeIntervalSince1970: 1_700_000_000)
-    let current = try SessionWire.delivery(s, returned: [ReturnedPrompt(id: "r1", text: "back")])
+    let current = try SessionWire.delivery(s, returned: [ReturnedPrompt(id: "r1", text: "back")],
+      submissionRefusal: ThreadSession.transcriptSaveRefusal)
 
     // Newer host, this window.
     let now = try SessionWire.decode(current)
@@ -857,6 +858,7 @@ func sessionWireTests(_ t: T) throws {
     t.eq(now.features.map(Set.init), Set(SessionHostFeature.all))
     t.eq(now.returned, [["back"]])
     t.eq(now.returnedIDs, ["r1"])
+    t.eq(now.submissionRefusal, ThreadSession.transcriptSaveRefusal)
     // A return from a host that predates receipts has no id and still decodes.
     let bare = try SessionWire.decode(try SessionWire.delivery(s, returned: [ReturnedPrompt(text: "back")]))
     t.eq(bare.returned, [["back"]])
@@ -873,6 +875,7 @@ func sessionWireTests(_ t: T) throws {
     t.expect(old.worked.allSatisfy { $0 == nil })
     t.eq(old.features, nil)
     t.eq(old.returned, [])
+    t.eq(old.submissionRefusal, nil)
 
     // Newer host, older window: the extra fields are ignored.
     t.eq(try SessionWire.legacyQueue(current), ["next"])
@@ -1057,6 +1060,43 @@ func sessionHostQueueTests(_ t: T) throws {
       s.send("after quit", attachments: [], submission: "sub-3")
       t.eq(back.map(\.id), ["sub-3"])
       t.eq(accepted.count, 3)
+    }
+
+    // A transcript failure withdraws just the follow-up. Its composer gets the reason,
+    // text and tray while the preceding turn remains available to answer.
+    do {
+      let (client, s, _) = try open()
+      defer { try? client.quit() }
+      let threads = rig.dir.appendingPathComponent("round-\(round)/threads")
+      var accepted: [String] = []
+      var back: [ReturnedPrompt] = []
+      s.onSubmissionAccepted = { _, id in accepted.append(id) }
+      s.onPromptsReturned = { _, prompts in back += prompts }
+      s.send("perm2", attachments: [], submission: "turn")
+      t.expect(rig.wait { s.permission != nil && accepted == ["turn"] })
+      let permission = s.permission?.id
+      let tray = [Attachment(kind: .file, path: rig.script.path)]
+      let prompt = ReturnedPrompt(id: "follow-up", text: "count", attachments: tray)
+      try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: threads.path)
+      defer { chmod(threads.path, 0o755) }
+      s.send(prompt.text, attachments: tray, submission: "follow-up")
+      t.expect(rig.wait { back == [prompt] && s.queued.isEmpty && !s.items.contains { $0.id == "follow-up" } })
+      t.expect(s.submissionNotice?.contains("transcript") == true, "composer explains the refused send")
+      t.eq(s.permission?.id, permission)
+      t.eq(s.status, .needsInput)
+      t.eq(accepted, ["turn"])
+
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: threads.path)
+      s.respond(optionID: "allow")
+      t.expect(rig.wait { s.permission != nil && s.permission?.id != permission })
+      s.respond(optionID: "deny")
+      t.expect(rig.wait { s.status == .idle })
+      t.expect(s.submissionNotice != nil, "later turn updates preserve the explanation")
+      s.send(prompt.text, attachments: tray, submission: "explicit-resend")
+      t.eq(s.submissionNotice, nil)
+      t.expect(rig.wait { s.items.last?.text == "prompts=2" && accepted == ["turn", "explicit-resend"] })
+      t.eq(users(s), ["perm2", "count"])
+      t.eq(back, [prompt])
     }
     try? FileManager.default.removeItem(atPath: pidfile + ".crashed")
     do {

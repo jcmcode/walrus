@@ -92,6 +92,11 @@ struct ComposerView: View {
 
       VStack(spacing: 10) {
         if Theme.finish == .racing { controlsRow }
+        if let notice = session.submissionNotice {
+          Text(notice)
+            .font(Theme.ui(11)).foregroundStyle(Theme.amber)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
         if !attachments.isEmpty {
           AttachmentTray(attachments: attachments) { model.removeAttachments([$0], from: session.thread.id) }
           let missingFiles = session.missingComposerFiles
