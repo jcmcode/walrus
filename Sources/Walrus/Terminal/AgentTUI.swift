@@ -71,8 +71,7 @@ enum OpenInTerminal {
         launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread)
       }
     }
-    // Mark the TUI as an agent (see LaunchActivation). `env` works whatever the user's shell is.
-    return TerminalLaunch(label: base, command: "env \(LaunchActivation.agentMarker)=1 " + launch)
+    return TerminalLaunch(label: base, command: launch)
   }
 
   /// Agents whose TUI takes a first prompt as a positional argument.

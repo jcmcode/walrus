@@ -1,20 +1,43 @@
 import Foundation
 import WalrusCore
 
-func launchActivationTests(_ t: T) {
-  func activates(_ env: [String: String] = [:], bundled: Bool = false, tty: Bool = true) -> Bool {
-    LaunchActivation.shouldActivate(env: env, bundled: bundled, stdinIsTTY: tty, stdoutIsTTY: tty)
+func launchActivationTests(_ t: T) throws {
+  let human: [[String]] = [["swift-run", "Walrus"], ["-zsh"], ["tmux", "-L", "walrus"]]
+  func activates(_ ancestors: [[String]], env: [String: String] = [:], bundled: Bool = false) -> Bool {
+    LaunchActivation.shouldActivate(env: env, bundled: bundled, ancestors: ancestors)
   }
-  // A person running `swift run Walrus` in a terminal still gets the app in front.
-  t.eq(activates(), true)
-  // Agent tool calls have no terminal; Walrus-spawned agents carry the marker even in a PTY.
-  t.eq(activates(tty: false), false)
-  t.eq(activates([LaunchActivation.agentMarker: "1"]), false)
+  // A person running `swift run Walrus` (terminal, VS Code debugger, a Walrus tmux pane) gets it in front.
+  t.eq(activates(human), true)
+  t.eq(activates([["/Applications/Visual Studio Code.app/Contents/Resources/app/bin/lldb-dap"]]), true)
+  // Anything an agent started stays back, however deep and whichever agent.
+  for agent: [String] in [
+    ["/Users/u/.local/bin/claude", "--output-format", "stream-json"],
+    ["/Applications/Claude.app/Contents/MacOS/Claude"],
+    ["codex", "resume", "abc"], ["/opt/homebrew/bin/codex-acp"], ["cursor-agent", "acp"],
+    ["node", "--no-warnings", "/x/node_modules/@zed-industries/claude-code-acp/dist/index.js"],
+    ["node", "/x/node_modules/@openai/codex/bin/codex.js"],
+    ["/Applications/Walrus.app/Contents/MacOS/walrus-mcp", "--session-host"],
+  ] {
+    t.expect(!activates(human + [agent]), "\(agent)")
+  }
+  // Interpreters running something else, and names that merely contain an agent's, don't count.
+  t.eq(activates(human + [["node", "/x/server.js"], ["/usr/local/bin/claude-squad-notes"]]), true)
   // Bundles leave activation to LaunchServices, so `open -g` holds.
-  t.eq(activates(bundled: true), false)
+  t.eq(activates(human, bundled: true), false)
   // Explicit override wins both ways; an empty value means unset.
-  t.eq(activates([LaunchActivation.backgroundOverride: "1"]), false)
-  t.eq(activates([LaunchActivation.backgroundOverride: "0", LaunchActivation.agentMarker: "1"], tty: false), true)
-  t.eq(activates([LaunchActivation.backgroundOverride: ""]), true)
-  t.eq(activates([LaunchActivation.agentMarker: ""]), true)
+  t.eq(activates(human, env: [LaunchActivation.backgroundOverride: "1"]), false)
+  t.eq(activates(human + [["claude"]], env: [LaunchActivation.backgroundOverride: "0"]), true)
+  t.eq(activates(human, env: [LaunchActivation.backgroundOverride: ""]), true)
+  // The live process tree is readable (this test runner has at least a shell above it).
+  let live = LaunchActivation.ancestorCommands()
+  t.expect(!live.isEmpty && !(live.first ?? []).isEmpty, "ancestors: \(live.prefix(2))")
+
+  // The `open` shim adds -g once, goes first on PATH without duplicating itself.
+  let path = AgentShims.prepending(to: "/opt/homebrew/bin:/usr/bin")
+  guard let dir = AgentShims.directory() else { return t.fail("shim directory not writable") }
+  t.eq(path, dir + ":/opt/homebrew/bin:/usr/bin")
+  t.eq(AgentShims.prepending(to: path), path)
+  let script = try String(contentsOfFile: dir + "/open", encoding: .utf8)
+  t.expect(script.contains("exec /usr/bin/open -g \"$@\""))
+  t.expect(FileManager.default.isExecutableFile(atPath: dir + "/open"))
 }

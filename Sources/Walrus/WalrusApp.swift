@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       // LaunchActivation for why agent launches stay in the background.
       if LaunchActivation.shouldActivate(
         env: ProcessInfo.processInfo.environment, bundled: Bundle.main.bundleIdentifier != nil,
-        stdinIsTTY: isatty(STDIN_FILENO) != 0, stdoutIsTTY: isatty(STDOUT_FILENO) != 0)
+        ancestors: LaunchActivation.ancestorCommands())
       {
         NSApp.activate(ignoringOtherApps: true)
       }
