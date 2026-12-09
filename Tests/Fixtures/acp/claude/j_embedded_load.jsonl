@@ -1,0 +1,7 @@
+{"t":0,"dir":"out","msg":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
+{"t":0.1,"dir":"in","msg":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.113.0"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true}}}}}
+{"t":0.2,"dir":"out","msg":{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"/example","mcpServers":[]}}}
+{"t":0.3,"dir":"in","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"[@sample%20notes.txt](file:///example/sample%20notes.txt)"},"messageId":"fixture-user"}}}}
+{"t":0.4,"dir":"in","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"\n<context ref=\"file:///example/sample%20notes.txt\">\nfirst line\n  second line\n\n</context>"},"messageId":"fixture-user"}}}}
+{"t":0.5,"dir":"in","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"File received."},"messageId":"fixture-assistant"}}}}
+{"t":0.6,"dir":"in","msg":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}}

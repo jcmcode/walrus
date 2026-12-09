@@ -5,9 +5,9 @@ func dispatchReplayTests(_ t: T) throws {
   try MainActor.assumeIsolated {
     guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
     defer { rig.cleanup() }
-    let file = rig.dir.appendingPathComponent("notes.txt")
+    let file = rig.dir.appendingPathComponent("sample notes.txt")
     let attachment = Attachment(kind: .file, path: file.path)
-    let original = "  two words\nwith  spaces\n"
+    let original = "first line\n  second line\n"
     let store = Store(stateURL: rig.dir.appendingPathComponent("state.json"),
       threadsDir: rig.dir.appendingPathComponent("threads"))
 
@@ -15,7 +15,7 @@ func dispatchReplayTests(_ t: T) throws {
     // it receives and replays them on session/load, after the attachment is gone.
     do {
       try Data(original.utf8).write(to: file)
-      let (s, _) = rig.session(flags: ["--embedded", "--replay"])
+      let (s, _) = rig.session(flags: ["--embedded", "--replay", "--claude"])
       defer { s.terminateNow() }
       let id = s.thread.id
       var superseded = false
@@ -41,22 +41,47 @@ func dispatchReplayTests(_ t: T) throws {
       t.eq(row.awaitingSend, true)
       t.eq(row.attachments, [attachment])
       t.expect(row.promptDigests?.first?.count == 32)
-      t.expect(!String(decoding: try JSONEncoder().encode(row), as: UTF8.self).contains("two words"))
+      t.expect(!String(decoding: try JSONEncoder().encode(row), as: UTF8.self).contains("second line"))
       t.eq(crashRows.last?.text, "queued behind the file")
       t.eq(crashRows.last?.awaitingSend, true)
       let thread = s.thread, spec = s.spec
       s.terminateNow()
       try FileManager.default.removeItem(at: file)
-      let recovered = ThreadSession(thread: thread, spec: spec, cachedItems: crashRows)
-      defer { recovered.terminateNow() }
-      recovered.connect()
-      t.expect(rig.wait { recovered.isConnected && recovered.status == .idle })
-      t.eq(recovered.items.map(\.text), ["", ThreadSession.notSentHeader, "queued behind the file", "pong mode=auto"])
-      t.eq(recovered.items.first?.id, row.id)
-      t.eq(recovered.items.first?.unsent, nil)
-      t.eq(recovered.items.first?.dispatched, nil)
-      t.eq(recovered.items.first?.promptDigests, row.promptDigests)
-      t.eq(recovered.items.first { $0.text == "queued behind the file" }?.unsent, true)
+
+      // Claude 0.113.0's prompt-to-claude and sdk-to-acp produced the fixture's two
+      // user text chunks from this captionless file. Rebase its synthetic URI onto
+      // the file we just sent so the actual dispatch evidence must match on load.
+      let template = fixturesDir.appendingPathComponent("acp/claude/j_embedded_load.jsonl")
+      let fixture = rig.dir.appendingPathComponent("load.jsonl")
+      let relocated = try String(contentsOf: template, encoding: .utf8)
+        .replacingOccurrences(of: "file:///example/sample%20notes.txt", with: file.absoluteString)
+      try Data(relocated.utf8).write(to: fixture)
+      let player = rig.dir.appendingPathComponent("player.py")
+      try Data(fixturePlayer.utf8).write(to: player)
+      var claude = spec
+      claude.command = [rig.python, player.path, fixture.path]
+      for (source, reply) in [(spec, "pong mode=auto"), (claude, "File received.")] {
+        let recovered = ThreadSession(thread: thread, spec: source, cachedItems: crashRows)
+        defer { recovered.terminateNow() }
+        recovered.connect()
+        t.expect(rig.wait { recovered.isConnected && recovered.status == .idle })
+        t.eq(recovered.items.map(\.text), ["", ThreadSession.notSentHeader, "queued behind the file", reply])
+        t.eq(recovered.items.first?.id, row.id)
+        t.eq(recovered.items.first?.unsent, nil)
+        t.eq(recovered.items.first?.dispatched, nil)
+        t.eq(recovered.items.first?.promptDigests, row.promptDigests)
+        t.eq(recovered.items.first { $0.text == "queued behind the file" }?.unsent, true)
+      }
+
+      // The same link and wrapper with different embedded bytes is a separate turn.
+      try Data(relocated.replacingOccurrences(of: "  second line", with: " second line").utf8).write(to: fixture)
+      let changed = ThreadSession(thread: thread, spec: claude, cachedItems: crashRows)
+      defer { changed.terminateNow() }
+      changed.connect()
+      t.expect(rig.wait { changed.isConnected && changed.status == .idle })
+      t.eq(changed.items.first { $0.id == row.id }?.unsent, true)
+      t.eq(changed.items.filter { $0.kind == .user }.count, 3)
+      t.eq(changed.items.last?.text, "File received.")
     }
 
     // The volume disappears after the marked save. Keep the prepared bytes as evidence,

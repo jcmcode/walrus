@@ -47,7 +47,9 @@ while True:
     if meth == "initialize":
         caps = {"loadSession": True}
         caps["promptCapabilities"] = {"image": "--image" in sys.argv, "embeddedContext": "--embedded" in sys.argv}
-        reply(m["id"], {"protocolVersion": 1, "agentCapabilities": caps})
+        res = {"protocolVersion": 1, "agentCapabilities": caps}
+        if "--claude" in sys.argv: res["agentInfo"] = {"name": "@agentclientprotocol/claude-agent-acp", "version": "0.113.0"}
+        reply(m["id"], res)
     elif meth in ("session/new", "session/load"):
         if "--gate-session" in sys.argv:
             while not os.path.exists(pidfile + ".ready"): time.sleep(0.01)
