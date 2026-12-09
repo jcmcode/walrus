@@ -102,6 +102,94 @@ func worktreeSetupCopyTests(_ t: T) throws {
   t.eq(through.kept, [".env"])  // a dangling link is still something already there
   t.eq(through.problems.count, 1)
 
+  // The rules hold for where a path leads, not for how it is spelled: a link into .git has
+  // an innocent name, as a file and as a folder.
+  let fourth = scratchDir("setup-dst4")
+  defer { try? fm.removeItem(atPath: fourth) }
+  write("#!/bin/sh\n", src + "/.git/hooks/pre-commit")
+  try fm.createSymbolicLink(atPath: src + "/meta", withDestinationPath: ".git")
+  try fm.createSymbolicLink(atPath: src + "/settings.ini", withDestinationPath: ".git/config")
+  try fm.createSymbolicLink(atPath: src + "/vendor/pkg/gitcfg", withDestinationPath: "../../.git/config")
+  let aliased = WorktreeSetup(copy: ["meta", "meta/config", "meta/hooks", "settings.ini", "vendor/pkg/gitcfg", "vendor"])
+    .apply(from: src, to: fourth)
+  t.expect(!fm.fileExists(atPath: fourth + "/meta") && !fm.fileExists(atPath: fourth + "/settings.ini"),
+    "nothing reached through an alias of .git is copied")
+  var gitLink = stat()
+  t.expect(lstat(fourth + "/vendor/pkg/gitcfg", &gitLink) != 0, "nor a link into .git recreated")
+  // meta, meta/config, meta/hooks, settings.ini, vendor/pkg/gitcfg named directly, and again
+  // inside vendor, with vendor's two links that leave the project (abs, out).
+  t.eq(aliased.problems.count, 8)
+  t.expect(aliased.problems.contains { $0.hasPrefix("meta/config:") && $0.contains("Git's own files") }, "says why: \(aliased.problems)")
+  t.eq(read(fourth + "/vendor/pkg/a.txt"), "a\n")
+
+  // A relative link is judged from where it will live. `tools` is a real folder in the main
+  // checkout and a link to elsewhere in the worktree, so `../shared.txt` stays inside the
+  // project there and leaves the worktree here.
+  let fifth = scratchDir("setup-dst5")
+  let elsewhere = scratchDir("setup-elsewhere")
+  defer { for d in [fifth, elsewhere] { try? fm.removeItem(atPath: d) } }
+  write("shared\n", src + "/kit/shared.txt")
+  write("x\n", src + "/kit/tools/x.txt")
+  try fm.createSymbolicLink(atPath: src + "/kit/tools/up", withDestinationPath: "../shared.txt")
+  try fm.createSymbolicLink(atPath: src + "/kit/tools/side", withDestinationPath: "x.txt")
+  write("private\n", elsewhere + "/shared.txt")
+  try fm.createDirectory(atPath: elsewhere + "/deep", withIntermediateDirectories: true)
+  try fm.createDirectory(atPath: fifth + "/kit", withIntermediateDirectories: true)
+  try fm.createSymbolicLink(atPath: fifth + "/kit/tools", withDestinationPath: elsewhere + "/deep")
+  let moved = WorktreeSetup(copy: ["kit/tools"]).apply(from: src, to: fifth)
+  t.expect(moved.copied.isEmpty, "nothing is written through the worktree's link: \(moved.copied)")
+  t.eq((try? fm.contentsOfDirectory(atPath: elsewhere + "/deep")) ?? ["?"], [])
+  // The same link in a worktree where the folder is real is recreated and still works.
+  let sixth = scratchDir("setup-dst6")
+  defer { try? fm.removeItem(atPath: sixth) }
+  let plainLinks = WorktreeSetup(copy: ["kit"]).apply(from: src, to: sixth)
+  t.eq(read(sixth + "/kit/tools/up"), "shared\n")
+  t.eq(try? fm.destinationOfSymbolicLink(atPath: sixth + "/kit/tools/side"), "x.txt")
+  t.expect(plainLinks.problems.isEmpty, "\(plainLinks.problems)")
+  // Where a link would land, with the folder it lives in swapped for a link.
+  try fm.createDirectory(atPath: fifth + "/real/sub", withIntermediateDirectories: true)
+  try fm.createSymbolicLink(atPath: fifth + "/real/jump", withDestinationPath: elsewhere + "/deep")
+  t.eq(WorktreeSetup.resolve("../x.txt", from: fifth + "/real/sub"), fifth + "/real/x.txt")
+  t.eq(WorktreeSetup.resolve("./not/yet/../there", from: fifth + "/real"), fifth + "/real/not/there")
+  t.eq(WorktreeSetup.resolve("jump/../shared.txt", from: fifth + "/real"), try URL(fileURLWithPath: elsewhere).resourceValues(forKeys: [.canonicalPathKey]).canonicalPath.map { $0 + "/shared.txt" })
+
+  // The name is created, never opened: a link that appears at it is neither followed nor replaced.
+  let seventh = scratchDir("setup-dst7")
+  defer { try? fm.removeItem(atPath: seventh) }
+  try fm.createSymbolicLink(atPath: seventh + "/.env", withDestinationPath: outside + "/created-through-link")
+  try fm.createSymbolicLink(atPath: seventh + "/.env.local", withDestinationPath: outside + "/secret.txt")
+  let exclusive = WorktreeSetup(copy: [".env", ".env.local"]).apply(from: src, to: seventh)
+  t.eq(exclusive.kept, [".env", ".env.local"])
+  t.eq(read(outside + "/secret.txt"), "stolen\n")
+  t.expect(!fm.fileExists(atPath: outside + "/created-through-link"), "no file made through a dangling link")
+  // A copy keeps the file's mode.
+  write("#!/bin/sh\n", src + "/run.sh")
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: src + "/run.sh")
+  _ = WorktreeSetup(copy: ["run.sh"]).apply(from: src, to: seventh)
+  t.eq((try fm.attributesOfItem(atPath: seventh + "/run.sh")[.posixPermissions] as? NSNumber)?.intValue, 0o755)
+
+  // Without clones (another volume): the same rules and the same result.
+  WorktreeSetup.clonesFiles = false
+  defer { WorktreeSetup.clonesFiles = true }
+  let ninth = scratchDir("setup-dst9")
+  defer { try? fm.removeItem(atPath: ninth) }
+  try fm.createSymbolicLink(atPath: ninth + "/.env.local", withDestinationPath: outside + "/secret.txt")
+  write("mine\n", ninth + "/config/other.txt")
+  let plainCopy = WorktreeSetup(copy: [".env*", "run.sh", "config/other.txt", "kit"]).apply(from: src, to: ninth)
+  t.eq(read(ninth + "/.env"), "SECRET=1\n")
+  t.eq(Set(plainCopy.kept), [".env.local", "config/other.txt"])
+  t.eq(read(outside + "/secret.txt"), "stolen\n")
+  t.eq(read(ninth + "/config/other.txt"), "mine\n")
+  t.eq(read(ninth + "/kit/tools/up"), "shared\n")
+  t.eq((try fm.attributesOfItem(atPath: ninth + "/run.sh")[.posixPermissions] as? NSNumber)?.intValue, 0o755)
+  t.expect(plainCopy.problems.isEmpty, "\(plainCopy.problems)")
+
+  // A cancelled setup stops copying.
+  let eighth = scratchDir("setup-dst8")
+  defer { try? fm.removeItem(atPath: eighth) }
+  let stopped = WorktreeSetup(copy: [".env", "vendor"]).apply(from: src, to: eighth, cancelled: { true })
+  t.expect(stopped.copied.isEmpty && stopped.problems.isEmpty, "cancelled before the first file")
+
   // Missing trees report instead of trapping.
   t.eq(setup.apply(from: src + "/nope", to: dst).problems.count, 1)
   t.expect(WorktreeSetup().apply(from: src, to: dst) == WorktreeSetup.Report(), "an empty setup does nothing")
@@ -159,6 +247,19 @@ func worktreeSetupFreshTests(_ t: T) throws {
   // before a thread claims it.
   let third = try Git.addOrReuseWorktree(from: repo, newBranch: "task-three", root: root).get()
   if case .failure(let e) = Git.discardUnusedWorktree(third.worktree) { t.fail("unclaimed checkout stays pristine: \(e.message)") }
+  // …and its note goes with it: a checkout made later at the same path, outside Walrus, is
+  // not new to Walrus and must not get the setup the abandoned launch never ran.
+  try git(repo, ["worktree", "add", "-q", "-b", "task-three", third.worktree.path])
+  t.expect(!FreshWorktrees.claim(third.worktree.path), "a rolled-back launch leaves no claim behind")
+
+  // Even a note nobody removed is for the folder that was made, not for whatever is at its path.
+  let fourth = try Git.addWorktree(repo: repo, branch: "task-four", root: root).get()
+  try git(repo, ["worktree", "remove", "--force", fourth])
+  try git(repo, ["worktree", "add", "-q", fourth, "task-four"])
+  t.expect(!FreshWorktrees.claim(fourth), "a different checkout at the same path can't inherit the claim")
+  let fifth = try Git.addWorktree(repo: repo, branch: "task-five", root: root).get()
+  FreshWorktrees.forget(fifth)
+  t.expect(!FreshWorktrees.claim(fifth), "forgotten")
 }
 
 /// The command runs in the thread's tmux session where the user can watch it, and leaves a
@@ -180,37 +281,118 @@ func worktreeSetupCommandTests(_ t: T) throws {
   }
   write("SECRET=1\n", src + "/.env")
 
+  // Whatever the user's shell is, tmux must not hand it the wrapper to parse: fish reads
+  // quoting differently. A stand-in shell records how it is started; only the script's own
+  // two uses of `$SHELL` (run the command, leave a shell) may show up, never a `-c` from tmux.
+  let shellLog = src + "/shell.log"
+  let fakeShell = src + "/fakesh"
+  write("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '\(shellLog)'\nexec /bin/zsh \"$@\"\n", fakeShell)
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeShell)
+  Shell.run([tmux, "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "keepalive", "sleep", "600"])
+  Shell.run([tmux, "-L", socket, "set-option", "-g", "default-shell", fakeShell])
+
   let session = Tmux.threadSessionName(UUID())
-  let setup = WorktreeSetup(copy: [".env"], command: #"pwd > where.txt; echo "it's-setup-output"; exit 3"#)
+  // Quotes, a backslash and a trailing semicolon: all of it must reach the shell as typed.
+  let setup = WorktreeSetup(copy: [".env"], command: #"pwd > where.txt; echo "it's-setup-\output"; printf '%s' 'a\b' > raw.txt; (exit 3);"#)
   let run = setup.run(from: src, to: dst, session: session, socket: socket)
   t.eq(run.report.copied, [".env"])
-  guard case .started(let statusFile) = run.command else {
+  guard case .started(let statusFile, let window) = run.command else {
     t.fail("command started in a new session: \(run.command)")
     return
   }
-  t.eq(WorktreeSetup.waitForExit(statusFile: statusFile, session: session, timeout: 30, socket: socket), 3)
+  t.eq(WorktreeSetup.waitForExit(statusFile: statusFile, window: window, timeout: 30, socket: socket), 3)
   t.expect(!FileManager.default.fileExists(atPath: statusFile), "status file cleaned up")
   // The shell reports the real path (/private/var/… for /var/…).
   t.expect(read(dst + "/where.txt")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(dst) == true, "runs in the worktree")
+  t.eq(read(dst + "/raw.txt"), #"a\b"#)
   let shown = ComposerSnippet.cleanTerminal(Tmux.capture(session, socket: socket) ?? "")
-  t.expect(shown.contains("Copied .env.") && shown.contains("it's-setup-output") && shown.contains("exit status 3"),
+  t.expect(shown.contains("Copied .env.") && shown.contains("it's-setup-") && shown.contains("exit status 3"),
     "the terminal shows the copy, the output and the status: \(shown)")
+  t.expect(shown.contains("(exit 3);"), "the header shows the command whole: \(shown)")
   t.expect(Shell.run([tmux, "-L", socket, "has-session", "-t", "=" + session]).ok, "a shell stays behind")
+  t.eq(read(shellLog), "-lic\n-l\n")
+  t.eq(Tmux.argument("npm ci;"), #"npm ci\;"#)
+  t.eq(Tmux.argument(#"a\;"#), #"a\\;"#)
+  t.eq(Tmux.argument("a;b"), "a;b")
 
-  // The terminal already exists (the user opened it first): the command is typed into it.
-  let typed = WorktreeSetup(command: "touch typed-marker").startCommand(session: session, cwd: dst, socket: socket)
-  t.eq(typed, .typed)
-  let deadline = Date().addingTimeInterval(20)
-  while !FileManager.default.fileExists(atPath: dst + "/typed-marker"), Date() < deadline { Thread.sleep(forTimeInterval: 0.2) }
-  t.expect(FileManager.default.fileExists(atPath: dst + "/typed-marker"), "typed command ran in the existing shell")
+  // The terminal already exists (the user opened it first). Nothing is typed into its
+  // shell, which may be anywhere by now: setup gets its own window, in the worktree.
+  func panes() -> String {
+    Shell.run([tmux, "-L", socket, "list-panes", "-s", "-t", "=" + session, "-F", "#{window_id}"]).stdout
+  }
+  let userWindow = panes().trimmingCharacters(in: .whitespacesAndNewlines)
+  t.eq(userWindow, window)
+  // The user's shell has moved to another folder and has half a command on its line.
+  Shell.run([tmux, "-L", socket, "send-keys", "-t", "=" + session + ":", "-l", "cd / ; echo half-typed"])
+  let second = WorktreeSetup(command: "pwd > second.txt; touch second-marker").startCommand(session: session, cwd: dst, socket: socket)
+  guard case .started(let secondFile, let secondWindow) = second else { return t.fail("second window started: \(second)") }
+  t.expect(secondWindow != userWindow && panes().contains(secondWindow), "its own window: \(panes())")
+  t.eq(WorktreeSetup.waitForExit(statusFile: secondFile, window: secondWindow, timeout: 30, socket: socket), 0)
+  t.expect(read(dst + "/second.txt")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(dst) == true,
+    "runs in the worktree, not where the user's shell went")
+  let userPane = Shell.run([tmux, "-L", socket, "capture-pane", "-p", "-J", "-t", userWindow]).stdout
+  // (Their prompt may wrap the line.)
+  t.expect(userPane.filter { !$0.isNewline }.contains("half-typed") && !userPane.contains("second-marker"), "the user's line is untouched: \(userPane)")
+  // It ends as a shell of its own; leaving that returns to the user's window.
+  let setupPane = Shell.run([tmux, "-L", socket, "capture-pane", "-p", "-J", "-t", secondWindow]).stdout
+  t.expect(setupPane.contains("second-marker") && setupPane.contains("exit status 0") && setupPane.contains("Ctrl-D"),
+    "the setup window shows the run and how to leave: \(setupPane)")
+  Tmux.killWindow(secondWindow, socket: socket)
+  t.expect(!Tmux.hasWindow(secondWindow, socket: socket) && Tmux.hasWindow(userWindow, socket: socket), "the user's window stays")
 
-  // A session that goes away ends the wait.
+  // A window that goes away ends the wait.
   let gone = WorktreeSetup(command: "sleep 60").startCommand(session: "t-gone", cwd: dst, socket: socket)
-  guard case .started(let goneFile) = gone else { return t.fail("second session started: \(gone)") }
+  guard case .started(let goneFile, let goneWindow) = gone else { return t.fail("second session started: \(gone)") }
   Shell.run([tmux, "-L", socket, "kill-session", "-t", "=t-gone"])
-  t.expect(WorktreeSetup.waitForExit(statusFile: goneFile, session: "t-gone", timeout: 10, socket: socket) == nil, "nil when the terminal closed")
+  t.expect(WorktreeSetup.waitForExit(statusFile: goneFile, window: goneWindow, timeout: 10, socket: socket) == nil, "nil when the terminal closed")
+  t.expect(!FileManager.default.fileExists(atPath: goneFile), "and no status file left")
+
+  // Deleting the thread: its setup is cancelled and has ended before the terminal sweep,
+  // and takes the window it made with it. Nothing is reported for it.
+  let doomed = UUID()
+  let doomedSession = Tmux.threadSessionName(doomed)
+  let reported = Reported()
+  WorktreeSetupRuns.start(
+    thread: doomed, setup: WorktreeSetup(command: "sleep 60; exit 4"), from: src, to: dst,
+    session: doomedSession, socket: socket
+  ) { reported.add($0) }
+  let up = Date().addingTimeInterval(10)
+  while !Shell.run([tmux, "-L", socket, "has-session", "-t", "=" + doomedSession]).ok, Date() < up { Thread.sleep(forTimeInterval: 0.1) }
+  t.expect(WorktreeSetupRuns.isRunning(doomed), "tracked while it runs")
+  let waited = DispatchSemaphore(value: 0)
+  Task.detached {
+    await WorktreeSetupRuns.cancelAndWait([doomed])
+    waited.signal()
+  }
+  t.expect(waited.wait(timeout: .now() + 10) == .success, "the wait ends promptly")
+  t.expect(!WorktreeSetupRuns.isRunning(doomed), "and the setup has ended")
+  t.expect(!Shell.run([tmux, "-L", socket, "has-session", "-t", "=" + doomedSession]).ok, "its terminal is gone")
+  t.eq(reported.lines, [])
+
+  // A setup that runs to the end reports a failing command once, and leaves nothing tracked.
+  let failing = UUID()
+  WorktreeSetupRuns.start(
+    thread: failing, setup: WorktreeSetup(copy: ["../nope"], command: "exit 5"), from: src, to: dst,
+    session: Tmux.threadSessionName(failing), socket: socket
+  ) { reported.add($0) }
+  let ended = Date().addingTimeInterval(20)
+  while WorktreeSetupRuns.isRunning(failing), Date() < ended { Thread.sleep(forTimeInterval: 0.1) }
+  t.expect(!WorktreeSetupRuns.isRunning(failing), "finished")
+  t.expect(reported.lines.count == 2 && reported.lines.first?.hasPrefix("../nope:") == true
+    && reported.lines.last?.contains("status 5") == true, "copy problems, then the command's: \(reported.lines)")
+  let left = (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? []
+  for file in [statusFile, secondFile, goneFile] {
+    t.expect(!left.contains((file as NSString).lastPathComponent), "no status file left behind")
+  }
 
   t.expect(Tmux.capture("no-such-session", socket: socket) == nil, "capturing a missing session is nil")
+}
+
+private final class Reported: @unchecked Sendable {
+  private let lock = NSLock()
+  private var all: [String] = []
+  var lines: [String] { lock.withLock { all } }
+  func add(_ more: [String]) { lock.withLock { all += more } }
 }
 
 /// What the user sends to the composer from a terminal or the browser console.
@@ -226,9 +408,23 @@ func composerSnippetTests(_ t: T) throws {
   t.expect(tail.hasPrefix("line 301\n") && tail.hasSuffix("line 500"), "keeps the newest lines")
 
   let capped = ComposerSnippet.cleanTerminal(many, maxLines: 500, maxBytes: 100)
-  t.expect(capped.utf8.count <= 100 + 40 && capped.hasPrefix("… (earlier output trimmed)\n") && capped.hasSuffix("line 500"), "byte cap trims from the top: \(capped)")
+  t.expect(capped.utf8.count <= 100 && capped.hasPrefix("… (earlier output trimmed)\n") && capped.hasSuffix("line 500"), "byte cap trims from the top, marker included: \(capped)")
   let one = ComposerSnippet.cleanTerminal(String(repeating: "x", count: 5_000), maxBytes: 400)
-  t.expect(one.utf8.count < 400 && one.hasSuffix("xxx"), "a single huge line is cut too")
+  t.expect(one.utf8.count == 400 && one.hasSuffix("xxx"), "a single huge line is cut too")
+  // The caps are bytes, not characters: four-byte emoji, and one character made of many.
+  let emoji = ComposerSnippet.cleanTerminal(String(repeating: "🦭", count: 5_000), maxBytes: 400)
+  t.expect(emoji.utf8.count <= 400 && emoji.utf8.count > 390 && emoji.hasSuffix("🦭"), "cut by bytes: \(emoji.utf8.count)")
+  let family = "👨‍👩‍👧‍👦"
+  let families = ComposerSnippet.cleanTerminal(String(repeating: family, count: 400), maxBytes: 400)
+  t.expect(families.utf8.count <= 400 && families.hasSuffix(family), "on a character boundary: \(families.utf8.count)")
+  t.expect(ComposerSnippet.cleanTerminal(String(repeating: "é", count: 200), maxBytes: 400) == String(repeating: "é", count: 200), "exactly the cap is untouched")
+  let mixed = (1...300).map { "ligne \($0) é🦭" }.joined(separator: "\n")
+  t.expect(ComposerSnippet.cleanTerminal(mixed, maxLines: 500, maxBytes: 1_000).utf8.count <= 1_000, "many lines within the cap")
+  t.eq(String(ComposerSnippet.prefix("a🦭b", maxBytes: 4)), "a")
+  t.eq(String(ComposerSnippet.prefix("a🦭b", maxBytes: 5)), "a🦭")
+  t.eq(String(ComposerSnippet.suffix("a🦭b", maxBytes: 4)), "b")
+  t.eq(String(ComposerSnippet.suffix("a🦭b", maxBytes: 0)), "")
+  t.eq(String(ComposerSnippet.prefix(family + "x", maxBytes: 8)), "")
 
   t.expect(ComposerSnippet.terminal(" \n\n") == nil, "nothing to send from an empty terminal")
   t.eq(ComposerSnippet.terminal("a\nb\n", name: "Terminal 2"), "Terminal 2 output (last 2 lines):\n```\na\nb\n```\n\n")
@@ -243,4 +439,9 @@ func composerSnippetTests(_ t: T) throws {
   let text = ComposerSnippet.consoleErrors(flood, url: nil) ?? ""
   t.expect(text.hasPrefix("31 browser console errors:\n```\n… (11 earlier errors not shown)\nerror 12\n"), "keeps the newest: \(text.prefix(120))")
   t.expect(text.utf8.count < 2_000 && text.contains("… (cut)"), "long errors are cut")
+  let wide = ComposerSnippet.consoleErrors([String(repeating: "🦭", count: 500), String(repeating: "é", count: 500)], url: nil) ?? ""
+  let rows = wide.split(separator: "\n")
+  t.expect(rows.count == 5 && rows[2].utf8.count <= ComposerSnippet.consoleErrorBytes && rows[2].hasSuffix("🦭 … (cut)"),
+    "500 emoji are 2,000 bytes and are cut to the cap: \(rows.count > 2 ? rows[2].utf8.count : -1)")
+  t.eq(String(rows[3]), String(repeating: "é", count: 500))
 }

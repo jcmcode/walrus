@@ -120,10 +120,13 @@ struct AssignGitHubItemSheet: View {
       switch result {
       case .success(let ws):
         // Use the branch prepareWorkspace actually chose (e.g. `pr-<n>`); nil without a worktree.
-        m.startThread(
+        // A fork's code must not be set up (local files copied in, a command run) unasked.
+        let withheld = wt && it.isCrossRepository && m.withholdWorktreeSetup(at: ws.cwd, in: p)
+        let thread = m.startThread(
           in: p, agent: ag, cwd: ws.cwd, branch: wt ? ws.branch : nil, isWorktree: wt,
           firstMessage: msg,
           title: "#\(it.number) \(it.title)", linkedItem: it.ref)
+        if withheld { m.noteWorktreeSetupSkipped(for: thread) }
         dismiss()
       case .failure(let e):
         error = e.message

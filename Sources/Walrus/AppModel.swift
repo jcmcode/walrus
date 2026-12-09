@@ -1443,6 +1443,8 @@ final class AppModel {
 
     guard !terminalNames.isEmpty else { return }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
+      // A new worktree's setup still running would start a terminal after this sweep.
+      await WorktreeSetupRuns.cancelAndWait(deleted)
       var names = terminalNames
       for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
       for name in names { Tmux.kill(name) }

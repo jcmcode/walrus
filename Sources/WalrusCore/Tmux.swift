@@ -99,6 +99,24 @@ public enum Tmux {
     Shell.run(["tmux", "-L", socket, "kill-session", "-t", "=\(name)"])
   }
 
+  /// One argument of a program tmux is to run (`new-session prog arg…`), safe to pass as it
+  /// is. tmux reads an argument that ends in `;` as the end of its own command and turns a
+  /// final `\;` back into `;`, so a user's `npm ci;` would otherwise lose its semicolon and
+  /// everything after it.
+  package static func argument(_ s: String) -> String {
+    s.hasSuffix(";") ? String(s.dropLast()) + "\\;" : s
+  }
+
+  /// True while window `id` (`@3`) exists.
+  package static func hasWindow(_ id: String, socket: String = Tmux.socket) -> Bool {
+    let r = Shell.run(["tmux", "-L", socket, "list-windows", "-a", "-F", "#{window_id}"])
+    return r.ok && r.stdout.split(separator: "\n").contains { $0 == id }
+  }
+
+  package static func killWindow(_ id: String, socket: String = Tmux.socket) {
+    Shell.run(["tmux", "-L", socket, "kill-window", "-t", id])
+  }
+
   public static func sessions() -> [String] {
     let r = Shell.run(["tmux", "-L", socket, "list-sessions", "-F", "#{session_name}"])
     guard r.ok else { return [] }
