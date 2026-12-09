@@ -138,7 +138,7 @@ final class AppModel {
   }
   @ObservationIgnored private var threadsByID: [UUID: ThreadInfo] = [:]
   @ObservationIgnored private var projectThreads: [UUID: [ThreadInfo]] = [:]
-  @ObservationIgnored private var sidebarOrderCache: [UUID: (order: [UUID]?, threads: [ThreadInfo])] = [:]
+  @ObservationIgnored private var sidebarOrderCache: [UUID: (order: [UUID]?, pins: [UUID]?, threads: [ThreadInfo])] = [:]
   @ObservationIgnored private var childThreadsByParent: [UUID: [ThreadInfo]] = [:]
   private(set) var archivedThreads: [ThreadInfo] = []
 
@@ -303,6 +303,8 @@ final class AppModel {
   var githubLoading: Set<UUID> = []
   var handoffDraft: HandoffDraft?
   var newThreadProject: Project?  // non-nil → new-thread sheet open
+  /// Remove / rename prompts raised from the shared project context menu (`AppModel+Projects`).
+  var projectPrompts = ProjectPrompts()
   var threadGroupEditor: ThreadGroupEditRequest?
   var sidebarFilterRequested = false
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
@@ -508,6 +510,7 @@ final class AppModel {
       watchdog.start()
       self.watchdog = watchdog
     }
+    restoreInspectorState()
     let projectIDs = state.projects.map(\.id)
     Task { [githubCache] in
       let cached = await Task.detached(priority: .utility) { githubCache.loadAll(projectIDs) }.value
@@ -928,9 +931,11 @@ final class AppModel {
 
   func threads(in project: Project) -> [ThreadInfo] {
     let members = self[project: project.id]
-    if let cached = sidebarOrderCache[project.id], cached.order == project.threadOrder { return cached.threads }
+    if let cached = sidebarOrderCache[project.id], cached.order == project.threadOrder,
+      cached.pins == project.pinnedThreads
+    { return cached.threads }
     let ordered = project.orderedThreads(members)
-    sidebarOrderCache[project.id] = (project.threadOrder, ordered)
+    sidebarOrderCache[project.id] = (project.threadOrder, project.pinnedThreads, ordered)
     return ordered
   }
 
@@ -1302,6 +1307,13 @@ final class AppModel {
     persist()
   }
 
+  /// Delete All Archived: one batch, so a worktree two of the threads share is cleaned up once.
+  func deleteArchivedThreads(_ archived: [ThreadInfo]) {
+    let ids = archived.filter { $0.archived && !$0.isHidden }.map(\.id)
+    deleteThreads(ThreadDeletion(deletingThreads: ids, from: threads, projects: projects))
+    persist()
+  }
+
   /// The index, sessions and transcript files share an ID namespace. A damaged index gives
   /// Status ownership of only its validated record, even when another record shares its ID.
   @discardableResult
@@ -1373,6 +1385,7 @@ final class AppModel {
     for id in Set(exclusive.map(\.projectID)) {
       if let index = projects.firstIndex(where: { $0.id == id }) {
         projects[index].removeFromThreadGroups(deleted)
+        projects[index].unpin(deleted)
         projects[index].removeFromKanban(deleted)
       }
     }

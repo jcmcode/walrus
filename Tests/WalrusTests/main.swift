@@ -43,6 +43,8 @@ runSuites([
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
   ("sidebar-order", sidebarOrderTests),
+  ("sidebar-order.pins", sidebarPinTests),
+  ("projects.manage", projectManagementTests),
   ("session-kanban", sessionKanbanTests),
   ("transcript-layout", transcriptLayoutTests),
   ("transcript-layout.output-preview", outputPreviewTests),

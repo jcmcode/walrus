@@ -20,6 +20,11 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   public var status: ProjectStatus?
   /// Saved board order and manual columns. Older indexes derive the whole board from session state.
   public internal(set) var kanban: SessionKanban?
+  /// Threads kept in a block at the top of the sidebar, in block order. Stored here because
+  /// live sessions overwrite `ThreadInfo`. Older indexes omit it.
+  public internal(set) var pinnedThreads: [UUID]?
+  /// Model, effort and mode last chosen in the New Thread sheet, per agent ID. Older indexes omit it.
+  public internal(set) var lastLaunch: [String: ThreadLaunchOptions]?
 
   public init(id: UUID = UUID(), name: String, path: String) {
     self.id = id
@@ -40,6 +45,8 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     lastAgent = try c.decodeIfPresent(String.self, forKey: .lastAgent)
     status = try? c.decodeIfPresent(ProjectStatus.self, forKey: .status)
     kanban = try? c.decodeIfPresent(SessionKanban.self, forKey: .kanban)
+    pinnedThreads = try? c.decodeIfPresent([UUID].self, forKey: .pinnedThreads)
+    lastLaunch = try? c.decodeIfPresent([String: ThreadLaunchOptions].self, forKey: .lastLaunch)
   }
 }
 

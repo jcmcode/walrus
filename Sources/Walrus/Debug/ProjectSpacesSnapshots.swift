@@ -112,6 +112,22 @@ enum ProjectSpacesSnapshots {
       .background(Theme.sidebar)
     }
 
+    // Pins lift a grouped thread into the block at the top; a filter also finds archived threads.
+    var old = ThreadInfo(projectID: walrus.id, agent: "codex", title: "Sidebar drag experiments", cwd: walrus.path)
+    old.archived = true
+    m.threads.append(old)
+    m.setPinned(w3, true)
+    m.setPinned(w2, true)
+    pr.shot("spaces-sidebar-pinned", CGSize(width: 270, height: 560)) {
+      SidebarView(allProjectsOverride: false)
+    }
+    pr.shot("spaces-sidebar-filter-archived", CGSize(width: 270, height: 560)) {
+      SidebarView(allProjectsOverride: false, initialFilter: "sidebar")
+    }
+    m.setPinned(w3, false)
+    m.setPinned(w2, false)
+    m.threads.removeAll { $0.id == old.id }
+
     pr.shot("spaces-statusbar", CGSize(width: 1280, height: Theme.statusBarHeight)) {
       StatusBar(git: git)
     }

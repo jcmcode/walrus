@@ -13,7 +13,10 @@ struct NewThreadSheet: View {
   @State private var launches: [String: ThreadLaunchOptions] = [:]
 
   private var offer: AgentOffer? { (previewOffers ?? offers)?.first { $0.id == agent } }
-  private var launch: ThreadLaunchOptions { (launches[agent] ?? .init()).normalized(for: offer) }
+  /// An agent untouched in this sheet starts from what was last used with it in this project.
+  private var launch: ThreadLaunchOptions {
+    (launches[agent] ?? model.rememberedLaunch(agent: agent, in: project.id) ?? .init()).normalized(for: offer)
+  }
   private func updateLaunch(_ f: (inout ThreadLaunchOptions) -> Void) {
     var l = launch
     f(&l)
@@ -39,13 +42,20 @@ struct NewThreadSheet: View {
 
   private var trimmedBranch: String { branch.trimmingCharacters(in: .whitespaces) }
 
+  /// An empty field takes its branch from the first message, so naming one is optional.
+  private var derivedBranch: String? {
+    guard trimmedBranch.isEmpty, !promptDisabled else { return nil }
+    return NewThreadBranch.derived(from: firstMessage, existing: existingBranches)
+  }
+  private var worktreeBranch: String { trimmedBranch.isEmpty ? derivedBranch ?? "" : trimmedBranch }
+
   private var canCreate: Bool {
-    !working && !agent.isEmpty && !(newWorktree && trimmedBranch.isEmpty)
+    !working && !agent.isEmpty && !(newWorktree && worktreeBranch.isEmpty)
   }
 
   private var worktreePreviewPath: String? {
-    guard newWorktree, !trimmedBranch.isEmpty else { return nil }
-    let safe = trimmedBranch.replacingOccurrences(of: "/", with: "__")
+    guard newWorktree, !worktreeBranch.isEmpty else { return nil }
+    let safe = worktreeBranch.replacingOccurrences(of: "/", with: "__")
     let root = model.config.worktreeRoot
     let base =
       (root == "sibling" || root.isEmpty)
@@ -149,7 +159,7 @@ struct NewThreadSheet: View {
 
           if newWorktree {
             VStack(alignment: .leading, spacing: 6) {
-              TextField("Branch name (e.g. feat/auth)", text: $branch)
+              TextField(derivedBranch ?? "Branch name (optional with a first message)", text: $branch)
                 .textFieldStyle(.plain)
                 .font(Theme.mono(12))
                 .foregroundStyle(Theme.text)
@@ -420,9 +430,11 @@ struct NewThreadSheet: View {
     let msg = promptDisabled ? "" : firstMessage
     let tui = terminalUI
     let wt = newWorktree
-    let b = trimmedBranch
+    let b = worktreeBranch
     let root = model.config.worktreeRoot
     let opts = launch
+    // Without an offer the picks were never shown, so there is nothing new to remember.
+    if !tui, offer != nil { model.rememberLaunch(opts, agent: ag, in: p.id) }
     guard wt else {
       model.startThread(in: p, agent: ag, firstMessage: msg, terminalUI: tui, launch: opts)
       dismiss()

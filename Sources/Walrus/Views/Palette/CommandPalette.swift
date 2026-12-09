@@ -21,6 +21,8 @@ struct PaletteItem: Identifiable {
   var needsQuery = false
   /// Added to the fuzzy score; negative sinks bulk entries below threads/commands.
   var bias = 0
+  /// Archived threads read as set aside until picking one restores it.
+  var dimmed = false
   var action: @MainActor () -> Void
 }
 
@@ -270,6 +272,7 @@ private struct PalettePanel: View {
       if let st = item.status { StatusDot(status: st) }
       if let sc = item.shortcut { KeyHint(sc) }
     }
+    .opacity(item.dimmed ? 0.6 : 1)
     .padding(.horizontal, 10).padding(.vertical, 6.5)
     .background(selected ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
     .overlay(alignment: .leading) {
@@ -324,6 +327,19 @@ private extension CommandPalette {
           // The thread already working on #N outranks the bare item for "#N".
           number: t.linkedItem?.number,
           action: { [model] in model.selection = t.id }))
+    }
+
+    // Archived threads stay out of the empty list; a query finds them and Enter restores one.
+    for t in model.archivedThreads {
+      let proj = model.project(for: t)?.name ?? ""
+      let agent = model.config.agent(t.agent)?.name ?? t.agent
+      out.append(
+        PaletteItem(
+          id: "ta-" + t.id.uuidString, category: "Archived",
+          title: t.title, subtitle: "Archived · \(proj) · \(agent)\(t.branch.map { " · \($0)" } ?? "")",
+          symbol: "archivebox", agent: t.agent, searchText: "archived restore",
+          needsQuery: true, bias: -2, dimmed: true,
+          action: { [model] in model.unarchiveThread(t) }))
     }
 
     for (i, p) in model.projects.enumerated() where p.id != active {

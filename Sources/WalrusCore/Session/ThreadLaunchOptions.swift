@@ -7,7 +7,7 @@ import Foundation
 /// against what the agent really offers) as soon as it connects and before the
 /// first prompt is sent — the same path a pick in the chat pickers takes while
 /// disconnected. Nothing new is persisted: `ThreadInfo` keeps its existing fields.
-public struct ThreadLaunchOptions: Equatable, Sendable {
+public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
   public var model: String?
   public var mode: String?
   public var effort: String?
