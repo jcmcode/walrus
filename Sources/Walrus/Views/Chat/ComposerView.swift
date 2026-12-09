@@ -24,6 +24,9 @@ struct ComposerView: View {
   @State private var missingFiles = 0
   /// A submit is waiting on its tray files being checked (`submit`).
   @State private var checkingFiles = false
+  /// That submit, cancelled when the composer goes away, on Stop, and when the session
+  /// stops taking sends.
+  @State private var pendingSubmit: Task<Void, Never>?
 
   private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
   /// The draft revision this composer should show: rewrites from outside
@@ -166,7 +169,11 @@ struct ComposerView: View {
       }
       model.composerPeers.join(session.thread.id, editor)
     }
-    .onDisappear { model.composerPeers.leave(session.thread.id, editor) }
+    .onDisappear {
+      model.composerPeers.leave(session.thread.id, editor)
+      cancelPendingSubmit()
+    }
+    .onChange(of: session.acceptsSends) { _, accepts in if !accepts { cancelPendingSubmit() } }
     .onChange(of: focused) { _, isFocused in
       if !isFocused { pendingMentionKey = nil }
       if isFocused { model.warmPromptRecall(for: session.thread) }
@@ -295,7 +302,10 @@ struct ComposerView: View {
           .buttonStyle(.plain)
           .help("Queue follow-up (⏎)")
         }
-        Button { session.cancel() } label: {
+        Button {
+          cancelPendingSubmit()
+          session.cancel()
+        } label: {
           Image(systemName: "stop.fill")
             .font(.system(size: 10))
             .frame(width: 26, height: 26)
@@ -815,11 +825,19 @@ struct ComposerView: View {
     // meanwhile (text, tray, a restore), so text and tray still go as one revision.
     guard !checkingFiles else { return }
     checkingFiles = true
-    Task { @MainActor in
+    let draft = model.drafts[id], stops = session.stopCount
+    pendingSubmit = Task { @MainActor in
       let found = await DraftStore.probeAvailable(atts)
+      guard !Task.isCancelled else { return }
       checkingFiles = false
-      guard text == t, attachments == atts, session.thread.id == id, model.draftRestores[id] ?? 0 == current,
-        editor.installed == current
+      pendingSubmit = nil
+      // Sent only as the user left it: the same text, tray and draft revision (an edit in
+      // another composer of the thread moves it too), the model's draft untouched (this
+      // composer may be gone, and another typing), no Stop since, and a session still
+      // taking sends. Anything else wins, and nothing is cleared.
+      guard text == t, attachments == atts, session.thread.id == id, currentRevision == current,
+        editor.installed == current, model.drafts[id] == draft, session.stopCount == stops,
+        session.acceptsSends
       else { return }
       let missing = found.map { $0.filter { !$0 }.count } ?? atts.count
       if missing > 0 {
@@ -829,6 +847,12 @@ struct ComposerView: View {
       }
       send(t, attachments: atts)
     }
+  }
+
+  private func cancelPendingSubmit() {
+    pendingSubmit?.cancel()
+    pendingSubmit = nil
+    checkingFiles = false
   }
 
   private func send(_ t: String, attachments atts: [Attachment]) {

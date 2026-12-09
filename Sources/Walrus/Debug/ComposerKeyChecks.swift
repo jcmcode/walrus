@@ -148,6 +148,107 @@ enum ComposerKeyChecks {
     expect(tv.string.hasPrefix("with a file\n\n"), "returned text not shown: \(tv.string)")
     r.model.draftAttachments[s.thread.id] = nil
 
+    peerChecks(r, expect: expect)
+
     print(failures.isEmpty ? "composer keys: ok" : failures.map { "composer keys: FAILED: \($0)" }.joined(separator: "\n"))
+  }
+
+  /// Two composers of one thread (a subagent in a pane and in its parent's sheet) keep each
+  /// other's edits, sending with attachments still works after a shared edit, and a send
+  /// waiting on its file check never outlives a Stop, its composer, or the session taking
+  /// sends. The thread's agent is a command that exits at once, so a send starts nothing.
+  private static func peerChecks(_ r: Snapshots.Renderer, expect: (Bool, String) -> Void) {
+    let thread = ThreadInfo(projectID: UUID(), agent: "check", title: "peers", cwd: NSTemporaryDirectory())
+    let c = ThreadSession(thread: thread, spec: AgentSpec(id: "check", name: "Check", command: ["/usr/bin/false"]))
+    let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("walrus-peer-check-\(UUID().uuidString).txt")
+    try? Data("x".utf8).write(to: file)
+    let attachment = Attachment(kind: .file, path: file.path)
+    defer {
+      c.terminateNow()
+      r.model.drafts[thread.id] = nil
+      r.model.draftAttachments[thread.id] = nil
+      try? FileManager.default.removeItem(at: file)
+    }
+    func wait(_ seconds: TimeInterval = 0.15) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    func mount() -> (NSWindow, ComposerNSTextView?) {
+      let size = CGSize(width: 600, height: 120)
+      let host = NSHostingView(rootView: ComposerView(session: c).environment(r.model).frame(width: size.width, height: size.height))
+      host.frame = NSRect(origin: .zero, size: size)
+      let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
+        styleMask: [.borderless], backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.contentView = host
+      window.orderBack(nil)
+      host.layoutSubtreeIfNeeded()
+      wait()
+      func find(_ view: NSView) -> ComposerNSTextView? {
+        if let tv = view as? ComposerNSTextView { return tv }
+        for sub in view.subviews { if let tv = find(sub) { return tv } }
+        return nil
+      }
+      return (window, find(host))
+    }
+    func unmount(_ w: NSWindow) {
+      w.contentView = nil
+      w.close()
+      wait()
+    }
+    /// Return, without letting the run loop turn: the file check is still out.
+    func returnNow(_ tv: ComposerNSTextView, _ w: NSWindow) {
+      guard let e = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: w.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+        isARepeat: false, keyCode: 36)
+      else { return }
+      tv.keyDown(with: e)
+    }
+    func sent() -> [String] { c.items.filter { $0.kind == .user }.map(\.text) }
+
+    let (wa, a) = mount(), (wb, b) = mount()
+    guard let a, let b else { return expect(false, "peers: no editors") }
+    a.insertText("hello", replacementRange: a.selectedRange())
+    wait()
+    expect(b.string == "hello", "peer did not take the edit: \(b.string)")
+    b.insertText(" there", replacementRange: b.selectedRange())
+    wait()
+    expect(a.string == "hello there" && r.model.drafts[thread.id] == "hello there",
+      "edit in the second composer: \(a.string) / \(r.model.drafts[thread.id] ?? "nil")")
+
+    // Stop while the file check is out: nothing is sent and nothing cleared.
+    r.model.draftAttachments[thread.id] = [attachment]
+    wait()
+    returnNow(a, wa)
+    c.cancel()
+    wait(0.6)
+    expect(sent().isEmpty, "sent after Stop: \(sent())")
+    expect(r.model.drafts[thread.id] == "hello there" && r.model.draftAttachments[thread.id] == [attachment],
+      "Stop cleared the draft")
+
+    // The composer that pressed Return goes away and the other one types: the new text wins.
+    returnNow(a, wa)
+    unmount(wa)
+    b.insertText("!", replacementRange: b.selectedRange())
+    wait(0.6)
+    expect(sent().isEmpty, "a closed composer sent: \(sent())")
+    expect(b.string == "hello there!" && r.model.drafts[thread.id] == "hello there!", "the pane's text was cleared: \(b.string)")
+
+    // After those shared edits, a send with a file still goes out (and clears the composer).
+    returnNow(b, wb)
+    var waited = 0.0
+    while sent().isEmpty, waited < 3 { wait(0.1); waited += 0.1 }
+    expect(sent() == ["hello there!"], "a send with a file after a shared edit: \(sent())")
+    expect(r.model.drafts[thread.id] == nil && r.model.draftAttachments[thread.id] == nil, "not cleared after sending")
+
+    // Switched to Terminal UI while the check is out: the draft stays, nothing is sent.
+    b.insertText("later", replacementRange: b.selectedRange())
+    r.model.draftAttachments[thread.id] = [attachment]
+    wait()
+    returnNow(b, wb)
+    c.handedOff = true
+    wait(0.6)
+    expect(sent() == ["hello there!"], "sent to a Terminal UI thread: \(sent())")
+    expect(r.model.drafts[thread.id] == "later" && r.model.draftAttachments[thread.id] == [attachment],
+      "Terminal UI cleared the draft: \(r.model.drafts[thread.id] ?? "nil")")
+    unmount(wb)
   }
 }

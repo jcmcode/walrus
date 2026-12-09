@@ -56,6 +56,11 @@ public final class Store: @unchecked Sendable {
   private var pending: [URL: (id: UUID, write: () -> Void)] = [:]
   /// Outcome of the last transcript write per thread (see `transcriptSaved`).
   private var transcriptWrites: [UUID: Bool] = [:]
+  /// Numbers each thread's transcript saves in the order they were asked for, and the
+  /// newest one written (with whether it reached the disk). A coalesced save writes the
+  /// newest version, which then stands for every older one.
+  private var transcriptVersions: [UUID: Int] = [:]
+  private var transcriptWritten: [UUID: (version: Int, ok: Bool)] = [:]
 
   public init(stateURL: URL = Paths.stateFile, threadsDir: URL = Paths.threadsDir) {
     self.stateURL = stateURL
@@ -113,6 +118,10 @@ public final class Store: @unchecked Sendable {
   public func saveTranscript(_ thread: UUID, _ items: [ChatItem]) {
     let url = transcriptURL(thread)
     let dir = threadsDir
+    let version = lock.withLock { () -> Int in
+      transcriptVersions[thread, default: 0] += 1
+      return transcriptVersions[thread]!
+    }
     enqueue(at: url) { [self] in
       var ok = false
       do {
@@ -122,8 +131,30 @@ public final class Store: @unchecked Sendable {
       } catch {
         NSLog("walrus: could not save transcript: %@", error.localizedDescription)
       }
-      lock.withLock { transcriptWrites[thread] = ok }
+      lock.withLock {
+        transcriptWrites[thread] = ok
+        if (transcriptWritten[thread]?.version ?? 0) < version { transcriptWritten[thread] = (version, ok) }
+      }
     }
+  }
+
+  /// The version of the newest transcript save asked for `thread` (0 for none).
+  package func transcriptVersion(_ thread: UUID) -> Int {
+    lock.withLock { transcriptVersions[thread] ?? 0 }
+  }
+
+  /// Blocks until a transcript save of `thread` at `version` or newer has run, and says
+  /// whether it reached the disk. A plain `flush()` can return while a newer save that
+  /// replaced the one a caller depends on still waits behind it. False after `attempts`
+  /// rounds without one (saves keep replacing each other), or when none was asked for.
+  package func waitForTranscript(_ thread: UUID, version: Int, attempts: Int = 50) -> Bool {
+    for _ in 0..<attempts {
+      if let written = lock.withLock({ transcriptWritten[thread] }), written.version >= version { return written.ok }
+      let asked = lock.withLock { transcriptVersions[thread] ?? 0 }
+      guard asked >= version else { return false }
+      queue.sync {}
+    }
+    return false
   }
 
   /// Whether the last transcript write for `thread` that ran reached the disk; nil when

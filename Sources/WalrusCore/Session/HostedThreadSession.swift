@@ -305,7 +305,10 @@ final class HostedThreadSession: ThreadSession {
       return HostControlChannel.unsentNotice(error, reached: reached)
     })
   }
-  override func cancel() { perform(.cancel) }
+  override func cancel() {
+    stopCount += 1
+    perform(.cancel)
+  }
   /// The host removes it and, for an edit, sends the text back in a delivery: a prompt that
   /// started meanwhile stays where it is instead of also landing in the composer.
   override func removeQueued(_ id: String, edit: Bool) {
