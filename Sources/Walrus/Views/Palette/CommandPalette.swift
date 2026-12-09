@@ -381,6 +381,7 @@ private extension CommandPalette {
           subtitle: source.title, symbol: "arrowshape.turn.up.right", tint: Theme.accent,
           action: { [model] in model.openHandoff(source) }))
     }
+    out += model.transcriptPaletteItems()
     if let p = model.newThreadTarget {
       out.append(
         PaletteItem(

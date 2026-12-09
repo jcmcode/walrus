@@ -275,7 +275,7 @@ struct SidebarView: View {
         }
         .buttonStyle(.plain)
       } else if !filterFocused {
-        KeyHint("⌘F")
+        KeyHint("⇧⌘F")
       }
     }
     .padding(.horizontal, 7)
@@ -476,6 +476,7 @@ struct SidebarView: View {
     Button("Reveal in Finder") {
       NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
     }
+    TranscriptExportMenuItems(thread: thread)
     Divider()
     if thread.archived {
       Button("Restore") { model.unarchiveThread(thread) }
