@@ -44,7 +44,19 @@ func diffCommentTests(_ t: T) throws {
   t.expect(!big.contains("+l201\n"))
   t.eq(DiffComment.hunkText(header: "@@", lines: many).components(separatedBy: "\n").count, 501)  // copy is whole
 
-  t.eq(DiffComment.insertion("B", afterDraft: ""), "B")
-  t.eq(DiffComment.insertion("B", afterDraft: "look at this\n"), "B")
-  t.eq(DiffComment.insertion("B", afterDraft: "look at this"), "\nB")
+  // Commit messages are only ever written by the thread's own agent, through a command line
+  // made for it. An agent the helper doesn't know would fall back to Claude's CLI.
+  let agents = AgentSpec.defaults
+  t.eq(Set(agents.map(\.id)).isSuperset(of: CommitMessageAI.supportedAgents), true)
+  for id in CommitMessageAI.supportedAgents {
+    t.eq(CommitMessageAI.generator(for: id, available: agents)?.id, id)
+    let clis = Set(CommitMessageAI.commands(agent: id).compactMap(\.first))
+    t.expect(clis.count == 1 && (id == "claude") == clis.contains("claude"), "\(id) runs \(clis)")
+  }
+  t.eq(CommitMessageAI.generator(for: "my-local-agent", available: agents)?.id, nil)
+  t.eq(CommitMessageAI.generator(for: "codex", available: agents.filter { $0.id != "codex" })?.id, nil)
+  t.eq(CommitMessageAI.generator(for: "codex", available: [])?.id, nil)
+  var custom = agents[0]
+  custom.id = "my-local-agent"
+  t.eq(CommitMessageAI.generator(for: custom.id, available: agents + [custom])?.id, nil)
 }

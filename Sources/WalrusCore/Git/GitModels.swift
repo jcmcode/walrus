@@ -283,13 +283,18 @@ extension Git {
     return r.ok ? parseNumstat(r.stdout) : [:]
   }
 
+  /// The same patch text whatever the user's config says: `diff.noprefix`, mnemonic prefixes
+  /// and external diff drivers would otherwise change what the parser and the hunk buttons see.
+  static let patchShapeFlags = ["--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
+
   /// Unified diff text for a change. Untracked files are shown as all-added.
   public static func fileDiff(_ cwd: String, change: GitFileChange) -> String {
     guard let root = topLevel(cwd) else { return "" }
     if change.area == .untracked {
       return untrackedDiff(root, path: change.path)
     }
-    let flags = ["diff", "--no-color"] + (change.area == .staged ? ["--cached"] : [])
+    let flags =
+      ["-c", "diff.suppressBlankEmpty=false", "diff"] + patchShapeFlags + (change.area == .staged ? ["--cached"] : [])
     if change.status == "C", let source = change.origPath {
       // Git needs the source to recognize a copy, but its own staged edit belongs to a separate row.
       return git(root, flags + ["-C", "--diff-filter=C", "--", source, change.path]).stdout
@@ -453,5 +458,20 @@ public enum GitHub {
       }
     }
     return pending ? .pending : .passing
+  }
+}
+
+// MARK: - Who writes a commit message
+
+extension CommitMessageAI {
+  /// The agents `commands(agent:)` has a command line of their own for. Any other id gets
+  /// its fallback, which runs Claude: for a custom agent that would send the diff to a
+  /// provider the user did not pick, so callers must not ask for one.
+  package static let supportedAgents: Set<String> = ["claude", "codex", "agy", "grok", "cursor"]
+
+  /// The agent whose CLI may write a commit message for a thread running `agent`, or nil when
+  /// the button must not be offered. `available` is the agents that are on and installed.
+  package static func generator(for agent: String, available: [AgentSpec]) -> AgentSpec? {
+    supportedAgents.contains(agent) ? available.first { $0.id == agent } : nil
   }
 }
