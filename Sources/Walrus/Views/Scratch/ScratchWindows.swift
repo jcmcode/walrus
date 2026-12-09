@@ -848,6 +848,8 @@ private struct WindowHook: NSViewRepresentable {
     private var token: NSObjectProtocol?
     private var closeGuard: CloseGuard?
     private weak var guardedWindow: NSWindow?
+    /// Set when the window posts willClose; cleared if this view lands in another window.
+    private var windowClosing = false
 
     init(id: UUID, terminal: Bool) {
       self.id = id
@@ -863,12 +865,14 @@ private struct WindowHook: NSViewRepresentable {
       token = nil
       removeCloseGuard()
       guard let window else { return }
+      windowClosing = false
       ScratchWindows.attach(window, id: id, terminal: terminal)
       installCloseGuard()
       let id = id
       token = NotificationCenter.default.addObserver(
         forName: NSWindow.willCloseNotification, object: window, queue: .main
       ) { [weak self] _ in
+        self?.windowClosing = true
         MainActor.assumeIsolated { ScratchWindows.windowClosed(id) }
         // After the notification: SwiftUI's delegate hears this one through ours.
         DispatchQueue.main.async { self?.removeCloseGuard() }
@@ -881,7 +885,9 @@ private struct WindowHook: NSViewRepresentable {
     /// everything else. Quitting, docking and `closeScratch` call `close()`, which doesn't ask,
     /// so they stay unprompted.
     func installCloseGuard() {
-      guard terminal, let window else { return }
+      // Never onto a window that is closing or closed: the guard holds SwiftUI's delegate, which
+      // holds the window, so a guard left on it would keep it alive.
+      guard terminal, !windowClosing, let window else { return }
       if let closeGuard, window.delegate === closeGuard { return }
       let guardian = CloseGuard(id: id, original: window.delegate)
       closeGuard = guardian  // the window holds its delegate weakly
@@ -918,12 +924,15 @@ private struct WindowHook: NSViewRepresentable {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-      if original?.windowShouldClose?(sender) == false { return false }
-      // A window whose terminal is already gone (or not one) just closes.
-      guard ScratchStore.shared.entry(id)?.item.isTerminal == true else { return true }
-      // It closes itself (`close()`, no second ask) if the user agrees or nothing is running.
-      AppModel.shared.requestCloseScratch(id)
-      return false
+      // Ours first: SwiftUI's delegate is only asked about a close that will really happen now,
+      // so it never does close bookkeeping for one we then veto.
+      if ScratchStore.shared.entry(id)?.item.isTerminal == true {
+        // It closes itself (`close()`, no second ask) if the user agrees or nothing is running.
+        AppModel.shared.requestCloseScratch(id)
+        return false
+      }
+      // A window whose terminal is already gone (or not one) closes as SwiftUI decides.
+      return original?.windowShouldClose?(sender) ?? true
     }
 
     override func responds(to aSelector: Selector!) -> Bool {

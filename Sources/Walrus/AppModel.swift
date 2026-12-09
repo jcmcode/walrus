@@ -1192,7 +1192,7 @@ final class AppModel {
     }
     // The markdown panel floats over the panes: ⌘W there is its tab's close (asking about
     // unsaved edits; the last tab hides the panel), never the pane or window underneath.
-    if markdownPanelFocused, let dock = markdownDock {
+    if markdownPanelFocused, let dock = markdownDock, MarkdownPanelHitArea.holdsKeyboard(in: main) {
       if let doc = dock.selected { closeMarkdown(doc, in: dock) } else { hideMarkdownPanel() }
       return
     }

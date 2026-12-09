@@ -618,7 +618,7 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
 
     /// Whether `responder` is a view within the panel's area (this view only spans it as a
     /// background, so the panel's own views aren't its descendants).
-    private func responderInside(_ responder: NSResponder?) -> Bool {
+    fileprivate func responderInside(_ responder: NSResponder?) -> Bool {
       guard let view = responder as? NSView, view.window === window else { return false }
       if view === self { return true }
       let mine = convert(bounds, to: nil)
@@ -666,6 +666,15 @@ enum MarkdownPanelHitArea {
   fileprivate static weak var view: MarkdownPanelFocus.FocusView?
 
   static func contains(_ event: NSEvent) -> Bool { view?.contains(event) ?? false }
+
+  /// The keyboard is really in the panel: it is on screen in `window` and that window's first
+  /// responder lies within it. `MarkdownDock.focused` alone can be stale (a board unmounted the
+  /// panel, or a drawer or new terminal took the keys without a click), and ⌘W must not close
+  /// a document the user isn't in.
+  @MainActor static func holdsKeyboard(in window: NSWindow) -> Bool {
+    guard let view, view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
+    return view.responderInside(window.firstResponder)
+  }
 }
 
 // MARK: - Mark
