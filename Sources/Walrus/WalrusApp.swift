@@ -333,10 +333,11 @@ struct WalrusCommands: Commands {
       Button("Find") {
         if !ScratchWindows.findInKeyWindow() {
           model.showMainWindow()
-          model.sidebarFilterRequested = true
+          if !TranscriptCommands.shared.find(model) { model.sidebarFilterRequested = true }
         }
       }
         .keyboardShortcut("f")
+      TranscriptFindCommands(model: model)
     }
     CommandGroup(after: .sidebar) {
       Menu("Theme") {
@@ -408,7 +409,8 @@ struct WalrusCommands: Commands {
           model.openGitHub(p)
         }
       }
-      .keyboardShortcut("g", modifiers: [.command, .shift])
+      // ⇧⌘G is Find Previous while the active transcript's find bar is open.
+      .keyboardShortcut(TranscriptCommands.shared.isFinding(model) ? nil : KeyboardShortcut("g", modifiers: [.command, .shift]))
       .disabled(model.projects.isEmpty)
       Button("Git Branch Graph") {
         if model.gitGraphProject != nil {
@@ -438,6 +440,8 @@ struct WalrusCommands: Commands {
         if let t = model.selectedThread { model.existingSession(t.id)?.cancel() }
       }
       .keyboardShortcut(".")
+      Divider()
+      TranscriptThreadCommands(model: model)
       Divider()
       ForEach(1..<10) { n in
         Button("Thread \(n)") { model.selectThread(number: n) }

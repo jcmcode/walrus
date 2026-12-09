@@ -28,7 +28,32 @@ final class TranscriptScrolling: NSObject, ObservableObject {
     let page: Int
     let offset: CGFloat
     var row: (id: String, offset: CGFloat)?
+    /// Set while a requested row is still being brought into place (`reveal(row:)`).
+    var reveal: Reveal?
   }
+
+  /// A jump to a row that may sit in an unmounted page. Until its page and the pages
+  /// around it have mounted and measured, every pass aims at the row again; after that
+  /// the anchor holds an ordinary fixed offset like any reading position.
+  private struct Reveal {
+    /// How far into the row to aim, 0...1 of its height (0 puts the row's top in view).
+    let fraction: CGFloat
+    /// Extra room kept above the row, for a bar overlaid on the transcript.
+    let margin: CGFloat
+    let started: TimeInterval
+    let token: Int
+    /// The row has reported a frame, so the aim is no longer an estimate.
+    var seen = false
+
+    func offset(rowHeight: CGFloat, viewport: CGFloat, inset: CGFloat) -> CGFloat {
+      let lead = inset + margin
+      guard fraction > 0 else { return -lead }
+      return max(-lead, fraction * rowHeight - max(lead, viewport * 0.3))
+    }
+  }
+  private var reveals = 0
+  /// Prompt jumps and find for this pane (`TranscriptTools`).
+  var tools: TranscriptController?
 
   private struct Position {
     let document: CGSize
@@ -217,14 +242,26 @@ final class TranscriptScrolling: NSObject, ObservableObject {
         return
       }
       move(to: position.document.height - position.viewport.height, scroll: scroll, doc: doc)
-    } else if anchorMoved {
+    } else if anchorMoved || anchor?.reveal != nil {
       anchorMoved = false
       guard let anchor, let frame = pages[anchor.page] else { return }
-      let top: CGFloat
+      var top: CGFloat
       if let row = anchor.row, let rect = rows[anchor.page]?[row.id] {
-        top = frame.minY + rect.minY + min(row.offset, rect.height)
+        var offset = row.offset
+        if let reveal = anchor.reveal {
+          offset = reveal.offset(
+            rowHeight: rect.height, viewport: position.viewport.height, inset: scroll.contentInsets.top)
+          self.anchor?.row?.offset = offset
+          self.anchor?.reveal?.seen = true
+        }
+        top = frame.minY + rect.minY + min(offset, rect.height)
       } else {
         top = frame.minY + min(anchor.offset, frame.height)
+      }
+      if anchor.reveal != nil {
+        // A row near the end can't reach the top. `move` doesn't constrain the clip.
+        let limit = position.document.height - position.viewport.height
+        top = max(-scroll.contentInsets.top, min(top, limit))
       }
       if abs(position.top - top) > 1 { move(to: top, scroll: scroll, doc: doc) }
     }
@@ -238,6 +275,87 @@ final class TranscriptScrolling: NSObject, ObservableObject {
     scroll.reflectScrolledClipView(clip)
     movingClip = false
     last = Position(scroll, doc)
+  }
+}
+
+// MARK: - Jumping to a row
+
+extension TranscriptScrolling {
+  /// How long a jump keeps re-aiming before its position becomes an ordinary anchor.
+  /// Long enough for the target's page and its neighbours to mount and measure.
+  private static let revealSettle: TimeInterval = 0.5
+  /// A page that never reports the row (it left the transcript) gives up after this.
+  private static let revealLimit: TimeInterval = 3
+
+  /// Scroll so the row is at the top of the viewport, mounting its page if it is a
+  /// placeholder. `page` is the page's first row index and `estimate` how far down the
+  /// page the row starts (0...1), used until the row reports a real frame. A `fraction`
+  /// above zero aims that far into a tall row instead of at its top.
+  ///
+  /// It stops following first: the follow loop detector only counts scrolls made while
+  /// following, so a jump can never look like a layout loop to it.
+  func reveal(row id: String, page: Int, estimate: CGFloat, fraction: CGFloat = 0, margin: CGFloat = 0) {
+    guard let scroll, let doc = scroll.documentView, let frame = pages[page] else { return }
+    let position = Position(scroll, doc)
+    // Everything fits, so there is nowhere to scroll and nothing to stop following.
+    guard position.document.height > position.viewport.height else { return }
+    setFollowing(false)
+    pinRequested = false
+    reveals += 1
+    anchor = ReadingAnchor(
+      page: page, offset: frame.height * min(max(estimate, 0), 1), row: (id, 0),
+      reveal: Reveal(
+        fraction: min(max(fraction, 0), 1), margin: margin,
+        started: ProcessInfo.processInfo.systemUptime, token: reveals))
+    anchorMoved = true
+    schedule()
+    finishReveal(reveals, after: Self.revealSettle)
+  }
+
+  private func finishReveal(_ token: Int, after delay: TimeInterval) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self, let reveal = self.anchor?.reveal, reveal.token == token else { return }
+      let waited = ProcessInfo.processInfo.systemUptime - reveal.started
+      if !reveal.seen, waited < Self.revealLimit {
+        self.finishReveal(token, after: Self.revealSettle)
+        return
+      }
+      self.anchor?.reveal = nil
+      // A row at the very end lands at the bottom, where new output should be followed.
+      if let scroll = self.scroll, let doc = scroll.documentView, !self.suspended,
+        Position(scroll, doc).gap <= 2
+      {
+        self.jumpToLatest()
+      }
+    }
+  }
+
+  /// The row under the top edge of the viewport as an index into `ids` (the transcript's
+  /// rows in order), and whether it starts at that edge. Nil before the first layout.
+  func topRow(in ids: [String]) -> (index: Int, aligned: Bool)? {
+    guard let scroll, let doc = scroll.documentView, !pages.isEmpty, !ids.isEmpty else { return nil }
+    let edge = Position(scroll, doc).top + scroll.contentInsets.top
+    // Just inside the row, so a row pinned exactly at the edge is the one found.
+    let line = edge + 3
+    guard let (page, frame) = pages.first(where: { $0.value.minY <= line && line < $0.value.maxY }) else {
+      // Above the first page is its top padding; below the last there is nothing to be on.
+      return pages.values.allSatisfy({ line < $0.minY }) ? (0, true) : nil
+    }
+    let offset = line - frame.minY
+    let mounted = rows[page] ?? [:]
+    let under = mounted.first { $0.value.minY <= offset && offset < $0.value.maxY }
+      ?? mounted.filter { $0.value.minY <= offset }.max { $0.value.minY < $1.value.minY }
+    let slice = ids[min(page, ids.count)..<min(page + TranscriptLayout.pageSize, ids.count)]
+    guard let under, let index = slice.firstIndex(of: under.key) else { return (min(page, ids.count - 1), false) }
+    return (index, abs(frame.minY + under.value.minY - edge) <= 4)
+  }
+
+  /// Where a mounted row's top sits below the top of the visible transcript, for the
+  /// layout soak. Nil while its page is a placeholder.
+  func visibleOffset(ofRow id: String, in page: Int) -> CGFloat? {
+    guard let scroll, let doc = scroll.documentView, let frame = pages[page], let rect = rows[page]?[id]
+    else { return nil }
+    return frame.minY + rect.minY - Position(scroll, doc).top - scroll.contentInsets.top
   }
 }
 

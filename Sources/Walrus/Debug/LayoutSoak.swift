@@ -81,6 +81,7 @@ enum LayoutSoakSnapshots {
       window.setContentSize(NSSize(width: size.width, height: height))
       spin(0.12)
     }
+    TranscriptToolsSoak.check(scroll: scroll, session: session, idleBudget: idleBudget) { mainThreadCPU(during: $0) }
     // Back at the bottom, where the transcript follows new output.
     scroll.scrollTo(fraction: 1)
     MarkdownParser.purgeCache()

@@ -71,6 +71,7 @@ struct TranscriptView: View {
       }
     }
     .modifier(BottomInitialAnchor())
+    .modifier(TranscriptTools(thread: threadID, scrolling: scrolling, rows: rows))
     .overlay {
       // Laid out against the visible height (not inside the scroll content) so it
       // can shrink to fit a short split pane instead of running under the composer.
@@ -210,6 +211,7 @@ private struct BottomInitialAnchor: ViewModifier {
 /// pass; the action now comes from the model with the thread id.
 private struct TranscriptMessageRow: View, Equatable {
   @Environment(AppModel.self) private var model
+  @Environment(\.transcriptFind) private var find
   let row: TranscriptRow
   /// `row` is a reference whose item is updated in place, so the item is copied here to
   /// tell an edited row from an unchanged one.
@@ -243,6 +245,7 @@ private struct TranscriptMessageRow: View, Equatable {
     ) { [model, threadID] path in
       model.openFile(path, in: threadID)
     }
+    .transcriptFindMark(find, row: row.id, disclosures: disclosures)
     .padding(.top, gap)
   }
 

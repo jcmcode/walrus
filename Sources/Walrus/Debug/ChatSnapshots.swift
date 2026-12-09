@@ -78,6 +78,18 @@ enum ChatSnapshots {
     }
     checkProseCopy(r)
 
+    // Find in transcript: the bar, the current match (inside a tool row it had to open)
+    // and the other matching rows.
+    TranscriptController.previewQuery = "force"
+    r.shot("chat-find", CGSize(width: 860, height: 920), settle: 0.8) {
+      VStack(spacing: 0) {
+        TranscriptView(session: session, overrideItems: Array(items.prefix(8)))
+        ComposerView(session: session)
+      }
+      .background(Theme.bg)
+    }
+    TranscriptController.previewQuery = nil
+
     r.shot("chat-empty", CGSize(width: 820, height: 560)) {
       VStack(spacing: 0) {
         TranscriptView(session: session, overrideItems: [])
