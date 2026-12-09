@@ -13,6 +13,9 @@ extension AppModel {
     // An isolated run (snapshots, soaks) must not start the user's editor, or any other app.
     guard !Snapshots.isIsolatedRun else { return }
     if openInConfiguredEditor(url, line: line) { return }
+    // Judged and opened as the file it resolves to: a link's own name says nothing about
+    // what opening it starts.
+    let url = URL(fileURLWithPath: ExternalEditor.resolved(url.path))
     switch ExternalEditor.defaultOpen(path: url.path) {
     case .defaultApp:
       NSWorkspace.shared.open(url)

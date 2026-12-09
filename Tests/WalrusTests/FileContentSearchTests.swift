@@ -151,6 +151,19 @@ func fileContentSearchTests(_ t: T) throws {
     t.expect(broken.hits.isEmpty && broken.error != nil, "no fallback inside a repository: \(broken.hits.map(\.path))")
     try good.write(to: config, atomically: true, encoding: .utf8)
 
+    // A linked checkout whose metadata is gone: git itself says "not a git repository", and
+    // it is still not a folder to grep blind, ignored files and all.
+    let linked = dir.appendingPathComponent("linked")
+    try FileManager.default.createDirectory(at: linked.appendingPathComponent("sub"), withIntermediateDirectories: true)
+    try "gitdir: /nonexistent/walrus-test/.git/worktrees/gone\n".write(to: linked.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+    try "needle\n".write(to: linked.appendingPathComponent("sub/.env"), atomically: true, encoding: .utf8)
+    for folder in [linked, linked.appendingPathComponent("sub")] {
+      t.expect(FileContentSearch.isRepository(folder.path), "a .git entry settles it")
+      let orphaned = FileContentSearch.searchBlocking("needle", cwd: folder.path)
+      t.expect(orphaned.hits.isEmpty && orphaned.error == "Search failed", "no fallback in a broken checkout: \(orphaned.hits.map(\.path))")
+    }
+    try FileManager.default.removeItem(at: linked)
+
     // A search that ignores SIGTERM and keeps its pipe open is killed; nothing waits on it.
     let stubborn = ["/bin/sh", "-c", "trap '' TERM; printf 'a\\0001\\000one\\n'; while :; do sleep 1; done"]
     var began = Date()
@@ -265,13 +278,35 @@ func externalEditorTests(_ t: T) throws {
     t.eq(ExternalEditor.defaultOpen(path: try make("tool.py", mode: 0o755)), Open.textEditor)
     t.eq(ExternalEditor.defaultOpen(path: try make("gradlew", mode: 0o755)), Open.textEditor)
     // Not text: nothing safe to show.
-    t.eq(ExternalEditor.defaultOpen(path: try make("binary", Data([0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 1]), mode: 0o755)), Open.refuse)
+    // Nothing is read to tell a bare executable script from a binary: both are only shown.
+    t.eq(ExternalEditor.defaultOpen(path: try make("binary", Data([0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 1]), mode: 0o755)), Open.textEditor)
+    t.eq(ExternalEditor.defaultOpen(path: try make("archive.jar", Data([0x50, 0x4B, 3, 4]))), Open.refuse)
+    // A pipe named like a script is not a document, and deciding that doesn't wait on it.
+    for name in ["live.sh", "live.command", "live.txt", "live"] {
+      let pipe = dir.appendingPathComponent(name).path
+      t.eq(mkfifo(pipe, 0o755), 0)
+      let asked = Date()
+      t.eq(ExternalEditor.defaultOpen(path: pipe), Open.refuse)
+      t.expect(Date().timeIntervalSince(asked) < 2, "decided without reading")
+    }
     t.eq(ExternalEditor.defaultOpen(path: try make("installer.pkg", Data([0x78, 0x61, 0x72, 0x21, 0, 0]))), Open.refuse)
     for bundle in ["Evil.app", "Thing.workflow"] {
       let url = dir.appendingPathComponent(bundle)
       try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
       t.eq(ExternalEditor.defaultOpen(path: url.path), Open.refuse)
     }
+    // Judged as what it resolves to: an innocent name on a link changes nothing.
+    func link(_ name: String, to target: String) throws -> String {
+      let path = dir.appendingPathComponent(name).path
+      try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: target)
+      return path
+    }
+    t.eq(ExternalEditor.defaultOpen(path: try link("Guide.txt", to: "Evil.app")), Open.refuse)
+    t.eq(ExternalEditor.defaultOpen(path: try link("Readme.md", to: "deploy.command")), Open.textEditor)
+    t.eq(ExternalEditor.defaultOpen(path: try link("Hop.txt", to: "Guide.txt")), Open.refuse)
+    t.eq(ExternalEditor.defaultOpen(path: try link("notes-link.command", to: "notes.md")), Open.defaultApp)
+    t.eq(ExternalEditor.defaultOpen(path: try link("Dangling.txt", to: "nowhere")), Open.refuse)
+    t.expect(ExternalEditor.resolved(dir.appendingPathComponent("Guide.txt").path).hasSuffix("/Evil.app"), "and opened as that file")
     try FileManager.default.createDirectory(at: dir.appendingPathComponent("folder"), withIntermediateDirectories: true)
     t.eq(ExternalEditor.defaultOpen(path: dir.appendingPathComponent("folder").path), Open.defaultApp)
     t.eq(ExternalEditor.defaultOpen(path: dir.appendingPathComponent("missing.command").path), Open.refuse)
