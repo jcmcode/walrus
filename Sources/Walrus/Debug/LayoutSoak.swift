@@ -89,9 +89,16 @@ enum LayoutSoakSnapshots {
     MarkdownParser.purgeCache()
     spin(1.0)
 
-    if window.occlusionState.contains(.visible) == false {
-      print("layout-soak: window is occluded, so SwiftUI skips the passes that loop; result is meaningless")
+    if !window.occlusionState.contains(.visible) {
+      // Something passed over it (a Space switch, a full-screen app): bring it back first.
+      window.orderFrontRegardless()
+      spin(0.6)
     }
+    if !window.occlusionState.contains(.visible) {
+      print("layout-soak: window is occluded, so SwiftUI skips the passes that loop; result is meaningless")
+      exit(1)
+    }
+    requireDisplayFrames(host)
     let cpu = mainThreadCPU(during: 3.0)
     let verdict = cpu <= idleBudget ? "settled" : "SPINNING"
     print(String(format: "layout-soak transcript: idle main-thread CPU %.1f%% (%@)", cpu * 100, verdict))
@@ -118,6 +125,25 @@ enum LayoutSoakSnapshots {
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     window.level = .floating
     return window
+  }
+
+  /// The soak window is at alpha 0 on the bet that macOS still drives its display cycle.
+  /// Check that bet before measuring, so a macOS that stops doing so fails the soak instead
+  /// of letting it pass on an idle that was never driven.
+  static func requireDisplayFrames(_ view: NSView) {
+    final class Ticks: NSObject {
+      var count = 0
+      @objc func tick(_ link: CADisplayLink) { count += 1 }
+    }
+    let ticks = Ticks()
+    let link = view.displayLink(target: ticks, selector: #selector(Ticks.tick(_:)))
+    link.add(to: .main, forMode: .common)
+    spin(0.5)
+    link.invalidate()
+    guard ticks.count >= 15 else {
+      print("layout-soak: the soak window got \(ticks.count) display frames in 0.5 s; result is meaningless")
+      exit(1)
+    }
   }
 
   /// AppKit posts these two changes synchronously. Drive both orders before yielding

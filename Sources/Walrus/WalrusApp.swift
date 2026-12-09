@@ -49,7 +49,8 @@ struct WalrusApp: App {
       SettingsView().environment(model)
     }
 
-    MenuBarExtra(isInserted: .constant(StatusE2E.requested == nil)) {
+    // Isolated runs are headless checks: no menu-bar item for the user to find or click.
+    MenuBarExtra(isInserted: .constant(!Snapshots.isIsolatedRun)) {
       MenuBarContent().environment(model)
     } label: {
       MenuBarLabel().environment(model)
