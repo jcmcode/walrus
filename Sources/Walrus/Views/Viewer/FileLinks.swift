@@ -15,11 +15,18 @@ struct FileLinkContext: Equatable {
   var owner: String
   /// Called with an absolute path of an existing file.
   var open: (String) -> Void
+  /// `open` also takes `path:line` and shows that line. Off by default: an opener that
+  /// reads the path's extension must not be handed a suffix.
+  var acceptsLine = false
 
   /// Without an `owner`, every context is distinct, as any closure would be.
-  init(baseDir: String, owner: String = UUID().uuidString, open: @escaping (String) -> Void) {
+  init(
+    baseDir: String, owner: String = UUID().uuidString, acceptsLine: Bool = false,
+    open: @escaping (String) -> Void
+  ) {
     self.baseDir = baseDir
     self.owner = owner
+    self.acceptsLine = acceptsLine
     self.open = open
   }
 
@@ -51,12 +58,20 @@ extension EnvironmentValues {
 enum FileLinkRewriter {
   static let scheme = "walrus-file"
 
-  static func url(forAbsolute path: String) -> URL? {
+  static func url(forAbsolute path: String, line: Int? = nil) -> URL? {
     var c = URLComponents()
     c.scheme = scheme
     c.host = "open"
     c.queryItems = [URLQueryItem(name: "path", value: path)]
+    if let line { c.queryItems?.append(URLQueryItem(name: "line", value: String(line))) }
     return c.url
+  }
+
+  /// The line the reference named (`Foo.swift:120`), carried beside the resolved path.
+  static func line(from url: URL) -> Int? {
+    guard url.scheme == scheme else { return nil }
+    return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+      .first { $0.name == "line" }?.value.flatMap(Int.init)
   }
 
   static func absolutePath(from url: URL) -> String? {
@@ -74,13 +89,13 @@ enum FileLinkRewriter {
       if let link = run.link {
         let raw = link.relativeString
         if link.scheme == nil || link.scheme == "file", let abs = map[raw] ?? map[raw.removingPercentEncoding ?? raw],
-          let u = url(forAbsolute: abs)
+          let u = url(forAbsolute: abs, line: FileReference.line(of: raw.removingPercentEncoding ?? raw))
         {
           out[run.range].link = u
         }
       } else if run.inlinePresentationIntent?.contains(.code) == true {
         let raw = String(a[run.range].characters)
-        if let abs = map[raw], let u = url(forAbsolute: abs) {
+        if let abs = map[raw], let u = url(forAbsolute: abs, line: FileReference.line(of: raw)) {
           out[run.range].link = u
           out[run.range].underlineStyle = .single
           out[run.range].foregroundColor = Theme.blue
@@ -91,13 +106,15 @@ enum FileLinkRewriter {
   }
 }
 
-/// Opens file references: ⌘-click goes to the default app, plain click to the in-app viewer.
+/// Opens file references: ⌘-click goes to the editor (the default app unless one is set in
+/// Settings), plain click to the in-app viewer.
 enum FileActions {
-  static func open(_ abs: String, viewer: (String) -> Void) {
+  @MainActor
+  static func open(_ abs: String, line: Int? = nil, viewer: (String) -> Void) {
     if NSEvent.modifierFlags.contains(.command) {
-      NSWorkspace.shared.open(URL(fileURLWithPath: abs))
+      AppModel.shared.openInExternalEditor(URL(fileURLWithPath: abs), line: line)
     } else {
-      viewer(abs)
+      viewer(line.map { "\(abs):\($0)" } ?? abs)
     }
   }
 }
@@ -178,7 +195,8 @@ private struct FileLinkResolverModifier: ViewModifier {
         \.openURL,
         OpenURLAction { url in
           if let abs = FileLinkRewriter.absolutePath(from: url), let ctx {
-            FileActions.open(abs, viewer: ctx.open)
+            FileActions.open(
+              abs, line: ctx.acceptsLine ? FileLinkRewriter.line(from: url) : nil, viewer: ctx.open)
             return .handled
           }
           // Unresolved relative links would otherwise be handed to the system.

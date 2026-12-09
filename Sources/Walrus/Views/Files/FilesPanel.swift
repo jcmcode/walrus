@@ -14,6 +14,11 @@ struct FilesPanel: View {
   @State private var loading: Bool
   @State private var query = ""
   @State private var searchResults = FileSearch.Results()
+  @State private var searchMode: FileSearchMode
+  @State private var contentResults: ContentSearch.Results
+  /// The line the last open asked for (a chat link, a tool card, a content match). It stays
+  /// marked until another open; picking a file in the tree clears it.
+  @State private var jump: LineJump?
   @State private var expandedDirs: Set<String>
   @State private var selectedPath: String?
   @State private var content: String
@@ -46,7 +51,9 @@ struct FilesPanel: View {
   init(
     cwd: String, threadID: UUID? = nil,
     previewFiles: [String]? = nil, previewSelected: String? = nil, previewContent: String? = nil,
-    previewSource: Bool = false
+    previewSource: Bool = false, previewLine: Int? = nil,
+    previewQuery: String? = nil, previewHits: FileContentSearch.Results? = nil,
+    searchMode: FileSearchMode? = nil
   ) {
     self.cwd = cwd
     self.threadID = threadID
@@ -60,10 +67,20 @@ struct FilesPanel: View {
     _content = State(initialValue: previewContent ?? "")
     _originalContent = State(initialValue: previewContent ?? "")
     _expandedDirs = State(initialValue: Set(previewSelected.map(FileTree.ancestors) ?? []))
+    _jump = State(initialValue: previewLine.flatMap { line in previewSelected.map { LineJump(path: $0, line: line) } })
+    _query = State(initialValue: previewQuery ?? "")
+    _searchMode = State(initialValue: searchMode ?? (previewHits == nil ? .names : .contents))
+    _contentResults = State(initialValue: ContentSearch.Results(
+      request: previewQuery.flatMap { ContentSearch(cwd: cwd, query: $0) }, results: previewHits ?? .init()))
   }
 
   private var fileSearch: FileSearch? {
-    FileSearch(cwd: cwd, paths: files, query: query.trimmingCharacters(in: .whitespaces), limit: 80)
+    guard searchMode == .names else { return nil }
+    return FileSearch(cwd: cwd, paths: files, query: query.trimmingCharacters(in: .whitespaces), limit: 80)
+  }
+
+  private var contentSearch: ContentSearch? {
+    searchMode == .contents ? ContentSearch(cwd: cwd, query: query) : nil
   }
 
   var body: some View {
@@ -90,6 +107,7 @@ struct FilesPanel: View {
     }
     .background(Theme.sidebar)
     .fileSearch(fileSearch, results: $searchResults)
+    .contentSearch(contentSearch, results: $contentResults, live: !isStaticPreview)
     .task(id: cwd) {
       guard !isStaticPreview else { return }
       if watcher == nil, let path = selectedPath, let full = safeFileURL(path) {
@@ -140,7 +158,7 @@ struct FilesPanel: View {
         Image(systemName: "magnifyingglass")
           .font(.system(size: 10.5))
           .foregroundStyle(Theme.textMuted)
-        TextField("Filter files…", text: $query)
+        TextField(searchMode == .contents ? "Search in files…" : "Filter files…", text: $query)
           .textFieldStyle(.plain)
           .font(Theme.ui(12))
           .foregroundStyle(Theme.text)
@@ -156,6 +174,15 @@ struct FilesPanel: View {
       .padding(.horizontal, 7).padding(.vertical, 4)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+
+      Picker("Search", selection: $searchMode) {
+        ForEach(FileSearchMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+      }
+      .pickerStyle(.segmented)
+      .labelsHidden()
+      .controlSize(.small)
+      .fixedSize()
+      .help("Search file names, or the text inside files")
 
       if selectedPath != nil {
         iconButton(
@@ -177,7 +204,13 @@ struct FilesPanel: View {
   private var treeSection: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 1) {
-        if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let request = contentSearch {
+          ContentHitList(
+            results: contentResults.results(for: request),
+            isSelected: { selectedPath == $0.path && jump?.path == $0.path && jump?.line == $0.line },
+            onSelect: { show($0.path, line: $0.line) }
+          )
+        } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
           let request = fileSearch
           let matches = searchResults.matches(for: request)
           if matches.isEmpty {
@@ -356,7 +389,9 @@ struct FilesPanel: View {
             }
           }
         }
-        iconButton("arrow.up.forward.square", help: "Open in default editor") { openExternal(path) }
+        iconButton("arrow.up.forward.square", help: "Open in editor") {
+          openExternal(path, line: jump?.path == path ? jump?.line : nil)
+        }
         iconButton("folder", help: "Reveal in Finder") { reveal(path) }
         if !isStaticPreview {
           let wide = model.inspectorWide
@@ -433,7 +468,7 @@ struct FilesPanel: View {
           }
         )
       } else {
-        CodePreviewView(code: content, language: lang)
+        CodePreviewView(code: content, language: lang, jump: jump?.path == path ? jump : nil)
       }
     }
   }
@@ -505,12 +540,31 @@ struct FilesPanel: View {
       showLoadError("File is outside the working directory")
       return
     }
-    expandAncestors(of: rel)
-    requestSelectFile(rel, force: true)
+    show(rel, line: req.line)
     // A file the agent just created may not be in the index yet.
     if !isStaticPreview, !loading, !files.contains(rel) {
       Task { await reloadFiles() }
     }
+  }
+
+  /// Show `rel`, at `line` when one is known. Also the path a content match takes, so a
+  /// match and a chat link behave the same.
+  private func show(_ rel: String, line: Int?) {
+    var rel = rel, line = line
+    // Some callers hand over a tool location as it came (`Foo.swift:120`).
+    if line == nil, let full = safeFileURL(rel), !FileManager.default.fileExists(atPath: full.path),
+      let target = FileReference.resolve(rel, cwd: cwd), let n = target.line,
+      let stripped = resolvedFile(target.absolutePath)?.relativePath
+    {
+      rel = stripped
+      line = n
+    }
+    jump = line.map { LineJump(path: rel, line: max(1, $0)) }
+    expandAncestors(of: rel)
+    requestSelectFile(rel, force: true)
+    // Already open with unsaved edits: nothing reloads, but a markdown preview still has
+    // to give way to the source the line is in.
+    if jump != nil, selectedPath == rel, !isEditing { viewMode = .source }
   }
 
   private func expandAncestors(of path: String) {
@@ -518,6 +572,8 @@ struct FilesPanel: View {
   }
 
   private func requestSelectFile(_ relPath: String, force: Bool = false) {
+    // Picked by hand in the tree: the line an earlier open marked no longer applies.
+    if !force { jump = nil }
     if selectedPath == relPath {
       if force, !isDirty { selectFile(relPath) }  // re-open: refresh from disk
       return
@@ -553,7 +609,8 @@ struct FilesPanel: View {
       showLoadError("Path escapes working directory")
       return
     }
-    viewMode = FileReference.isMarkdown(relPath) ? .preview : .source
+    // A requested line only exists in the source.
+    viewMode = FileReference.isMarkdown(relPath) && jump?.path != relPath ? .preview : .source
     openingFile = true
     startWatching(relPath, full)
     reloadFromDisk(relPath, full)
@@ -639,9 +696,9 @@ struct FilesPanel: View {
     }
   }
 
-  private func openExternal(_ relPath: String) {
+  private func openExternal(_ relPath: String, line: Int? = nil) {
     guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
-    NSWorkspace.shared.open(u)
+    model.openInExternalEditor(u, line: line)
   }
 
   private func reveal(_ relPath: String) {
@@ -655,45 +712,73 @@ struct FilesPanel: View {
 private struct CodePreviewView: View {
   let code: String
   let language: String
+  /// Line to scroll to and mark. Nil shows the file from the top, unmarked.
+  var jump: LineJump? = nil
   @State private var lines: [Substring] = []
+  /// The text `lines` was split from, so a jump waits for the split of the file it is for.
+  @State private var splitCode: String?
+  /// The last jump scrolled to. A reload of the file (an agent edit) must not scroll again.
+  @State private var scrolled: UUID?
+
+  private struct Key: Equatable {
+    let code: String
+    let jump: UUID?
+  }
 
   var body: some View {
     let rawLines = lines
     let gutterW = max(32, CGFloat(String(max(rawLines.count, 1)).count) * 8 + 14)
+    let marked = jump.map { min($0.line, rawLines.count) - 1 }
     GeometryReader { geo in
-      ScrollView([.vertical, .horizontal]) {
-        LazyVStack(alignment: .leading, spacing: 0) {
-          ForEach(rawLines.indices, id: \.self) { i in
-            let line = rawLines[i]
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-              Text("\(i + 1)")
-                .font(Theme.mono(11))
-                .foregroundStyle(Theme.textFaint)
-                .padding(.trailing, 8)
-                .frame(width: gutterW, alignment: .trailing)
-                .background(Theme.sidebar.opacity(0.55))
+      ScrollViewReader { proxy in
+        ScrollView([.vertical, .horizontal]) {
+          LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(rawLines.indices, id: \.self) { i in
+              let line = rawLines[i]
+              HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text("\(i + 1)")
+                  .font(Theme.mono(11))
+                  .foregroundStyle(i == marked ? Theme.accent : Theme.textFaint)
+                  .padding(.trailing, 8)
+                  .frame(width: gutterW, alignment: .trailing)
+                  .background(Theme.sidebar.opacity(0.55))
 
-              Hairline(vertical: true)
+                Hairline(vertical: true)
 
-              Text(line.isEmpty ? AttributedString(" ") : SyntaxHighlight.highlight(String(line), language: language))
-                .font(Theme.mono(11.5))
-                .padding(.horizontal, 12)
-                .fixedSize(horizontal: true, vertical: false)
-              Spacer(minLength: 0)
+                Text(line.isEmpty ? AttributedString(" ") : SyntaxHighlight.highlight(String(line), language: language))
+                  .font(Theme.mono(11.5))
+                  .padding(.horizontal, 12)
+                  .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+              }
+              .padding(.vertical, 1.5)
+              .background(i == marked ? Theme.accent.opacity(0.16) : .clear)
             }
-            .padding(.vertical, 1.5)
+          }
+          .padding(.vertical, 6)
+          .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
+          .textSelection(.enabled)
+        }
+        .task(id: Key(code: code, jump: jump?.id)) {
+          if splitCode != code {
+            let split = await Self.splitLines(code)
+            if Task.isCancelled { return }
+            lines = split
+            splitCode = code
+          }
+          guard let jump, jump.id != scrolled, !lines.isEmpty else { return }
+          scrolled = jump.id
+          let row = min(jump.line, lines.count) - 1
+          // The rows of a just-split file exist only after the next layout pass. The second
+          // scroll corrects the first once the lazy stack has measured the rows around the target.
+          for delay in [20, 120] {
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+            proxy.scrollTo(row, anchor: UnitPoint(x: 0, y: 0.4))
           }
         }
-        .padding(.vertical, 6)
-        .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
-        .textSelection(.enabled)
       }
     }
     .background(Theme.bg)
-    .task(id: code) {
-      let split = await Self.splitLines(code)
-      if !Task.isCancelled { lines = split }
-    }
   }
 
   @concurrent private static func splitLines(_ code: String) async -> [Substring] {
@@ -754,7 +839,7 @@ private struct FileTreeLeafRow: View {
         Divider()
       }
       Button("Copy Relative Path") { NSPasteboard.copyText(path) }
-      Button("Open in Default Editor", action: onOpenExternal)
+      Button("Open in Editor", action: onOpenExternal)
       Button("Reveal in Finder", action: onReveal)
     }
   }

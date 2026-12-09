@@ -108,6 +108,12 @@ public enum FileReference {
     ["md", "markdown", "mdown", "mkd"].contains((path as NSString).pathExtension.lowercased())
   }
 
+  /// The 1-based line a reference names (`Foo.swift:120`, `Foo.swift#L120`), if any.
+  /// For callers that already resolved the path and kept only the raw text.
+  package static func line(of raw: String) -> Int? {
+    splitLineSuffix(raw.trimmingCharacters(in: .whitespaces)).1
+  }
+
   // MARK: Helpers
 
   static func splitLineSuffix(_ s: String) -> (String, Int?) {

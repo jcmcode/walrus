@@ -91,6 +91,8 @@ runSuites([
   ("acp.preferences", sessionPreferenceTests),
   ("file-tree", fileTreeTests),
   ("file-index", fileIndexTests),
+  ("file-content-search", fileContentSearchTests),
+  ("external-editor", externalEditorTests),
   ("git-literal-paths", gitLiteralPathsTests),
   ("git-untracked-discard", gitUntrackedDiscardTests),
   ("syntax", syntaxTests),

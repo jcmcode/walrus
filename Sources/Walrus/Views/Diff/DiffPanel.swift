@@ -333,7 +333,7 @@ final class DiffModel {
 
   func openInEditor(_ c: GitFileChange) {
     let u = fullURL(c)
-    if FileManager.default.fileExists(atPath: u.path) { NSWorkspace.shared.open(u) }
+    if FileManager.default.fileExists(atPath: u.path) { AppModel.shared.openInExternalEditor(u) }
   }
 
   func reveal(_ c: GitFileChange) {
