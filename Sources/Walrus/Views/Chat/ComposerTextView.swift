@@ -6,6 +6,20 @@ import WalrusCore
 /// Keys the composer intercepts (popups, send, history). Everything else edits text.
 enum ComposerKey { case enter, tab, backtab, escape, up, down, deleteBackward }
 
+/// What the `NSTextView` actually holds, for a composer whose draft can be rewritten from
+/// outside (`AppModel.draftRestores`). The view installs a new `text` only on its next
+/// update, and never over an IME composition, so for a while its edits are made to an
+/// older revision of the draft than the model has.
+@MainActor
+final class ComposerEditorSync {
+  /// The draft revision whose text the view last installed (or already showed).
+  var installed = 0
+  /// The view's contents as of the last install or edit.
+  var buffer = ""
+  /// The view's contents just before the edit being reported to the binding.
+  var editedFrom = ""
+}
+
 /// The composer's editor: a plain-text `NSTextView` that grows from one line to
 /// `maxLines` and then scrolls.
 ///
@@ -21,6 +35,9 @@ struct ComposerTextView: NSViewRepresentable {
   @Binding var height: CGFloat
   /// True while an attachable drag hovers the editor (the pane shows its drop overlay).
   @Binding var dropTargeted: Bool
+  /// The draft revision `text` belongs to, and where the view reports what it installed.
+  var revision = 0
+  var sync: ComposerEditorSync?
   var maxLines = 12
   /// Gets the key and its modifiers (only ⇧⌃⌥⌘); returns true if it consumed the key.
   var onKey: (ComposerKey, NSEvent.ModifierFlags) -> Bool
@@ -63,6 +80,8 @@ struct ComposerTextView: NSViewRepresentable {
     scroll.documentView = tv
     context.coordinator.applyStyleIfNeeded(tv)
     tv.string = text
+    sync?.installed = revision
+    sync?.buffer = text
     context.coordinator.recomputeHeight(tv)
     return scroll
   }
@@ -86,6 +105,10 @@ struct ComposerTextView: NSViewRepresentable {
       needsLayout = true
       tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
       tv.scrollRangeToVisible(tv.selectedRange())
+    }
+    if tv.string == text, let sync {
+      sync.installed = revision
+      sync.buffer = text
     }
     if needsLayout { coordinator.recomputeHeight(tv) }
     if !isEnabled, let window = tv.window, window.firstResponder === tv {
@@ -147,6 +170,10 @@ struct ComposerTextView: NSViewRepresentable {
 
     func textDidChange(_ notification: Notification) {
       guard let tv = notification.object as? NSTextView else { return }
+      if let sync = parent.sync {
+        sync.editedFrom = sync.buffer
+        sync.buffer = tv.string
+      }
       if parent.text != tv.string { parent.text = tv.string }
       recomputeHeight(tv)
     }

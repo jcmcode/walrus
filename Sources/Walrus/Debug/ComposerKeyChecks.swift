@@ -123,6 +123,31 @@ enum ComposerKeyChecks {
     expect(r.model.drafts[s.thread.id] == both, "keystroke and return: \(r.model.drafts[s.thread.id] ?? "nil")")
     expect(tv.string == both, "keystroke and return on screen: \(tv.string)")
 
+    // An IME composition keeps the view from installing a restored draft. Every edit until
+    // it does, not only the first, is made to the restored draft.
+    let composing = tv.string
+    tv.setMarkedText("k", selectedRange: NSRange(location: 1, length: 0), replacementRange: tv.selectedRange())
+    r.model.restoreDraft(s.thread.id, [ReturnedPrompt(text: "again")])
+    settle()
+    expect(tv.hasMarkedText(), "composition ended early")
+    tv.insertText("か", replacementRange: NSRange(location: NSNotFound, length: 0))
+    tv.insertText("!", replacementRange: tv.selectedRange())
+    settle()
+    let composed = "again\n\n" + composing + "か!"
+    expect(r.model.drafts[s.thread.id] == composed, "edits during a composition: \(r.model.drafts[s.thread.id] ?? "nil")")
+    expect(tv.string == composed, "edits during a composition on screen: \(tv.string)")
+
+    // Return pressed before the editor shows prompts that came back sends nothing: the
+    // tray already has their files, the editor not yet their text. It shows them instead.
+    let rows = s.items.count
+    let file = Attachment(kind: .file, path: "/tmp/walrus-composer-check.txt")
+    r.model.restoreDraft(s.thread.id, [ReturnedPrompt(text: "with a file", attachments: [file])])
+    press(36, [])
+    expect(s.items.count == rows && s.queued.isEmpty, "sent before the returned prompt was shown")
+    expect(r.model.draftAttachments[s.thread.id] == [file], "tray changed")
+    expect(tv.string.hasPrefix("with a file\n\n"), "returned text not shown: \(tv.string)")
+    r.model.draftAttachments[s.thread.id] = nil
+
     print(failures.isEmpty ? "composer keys: ok" : failures.map { "composer keys: FAILED: \($0)" }.joined(separator: "\n"))
   }
 }
