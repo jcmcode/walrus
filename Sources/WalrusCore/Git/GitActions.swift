@@ -335,7 +335,7 @@ extension Git {
     stage(.checkoutLocked)
     // A real switch can install its checkout before it discovers our HEAD lock. Its
     // staged files can be outside every path in the snapshot.
-    guard indexMatches(mainRepo, snapshot.baseTree) else {
+    guard stagedTree(mainRepo) == snapshot.baseTree else {
       return .failure(MergeFailure(
         message: "Couldn't verify the staged tree against the confirmed base. The merge stopped before updating the checkout. Inspect the staged changes with `git status`.",
         nothingChanged: false))
@@ -349,36 +349,55 @@ extension Git {
     if let changed = snapshot.changedPath() {
       return refuse("'\(changed)' changed while the main checkout was being recorded. Its files were left as found.")
     }
-    stage(.startingCheckout)
     var checkoutStart = timespec()
     guard clock_gettime(CLOCK_REALTIME, &checkoutStart) == 0 else {
       return refuse("Couldn't record when Git would start writing the checkout.")
     }
-    let checkout = g(mainRepo, ["read-tree", "-m", "-u", before, merge], timeout: 120)
+    stage(.startingCheckout)
+    let (checkout, enteredFileUpdates) = snapshot.update(from: before, to: merge)
     guard checkout.ok else {
       let why = fail(checkout).message
-      switch snapshot.undo(checkoutStart: checkoutStart) {
-      case .success(let leftAsFound):
+      guard enteredFileUpdates else {
+        retainOriginals = true
+        return .failure(MergeFailure(
+          message: "Nothing was merged. Git didn't confirm that it started updating files, so recovery left the checkout as found. Inspect it with `git status`. Copies of the originals are in \(snapshot.keep). \(why)",
+          nothingChanged: false))
+      }
+      do {
+        let leftAsFound = try withVerifiedIndex(mainRepo, tree: snapshot.baseTree, scratch: snapshot.keep) {
+          stage(.recoveringCheckout)
+          return try snapshot.undo(checkoutStart: checkoutStart)
+        }
         let note = leftAsFound.isEmpty ? "" : " Changes that weren't the merge's were left as found: \(leftAsFound.prefix(3).joined(separator: ", "))."
         return .failure(
           MergeFailure(
             message:
               "The main checkout's files couldn't be brought to the merge, so nothing was merged, and every file it had already changed was put back. \(why)\(note)",
             nothingChanged: true))
-      case .failure(let e):
+      } catch {
         retainOriginals = true
         return .failure(
           MergeFailure(
             message:
-              "Nothing was merged ('\(base)' is still at \(before.prefix(8))), but the main checkout's files couldn't be brought to the merge and not all of them could be put back (\(e.message)). \(why) Run `git status` in \(mainRepo).",
+              "Nothing was merged ('\(base)' is still at \(before.prefix(8))), but the main checkout's files couldn't be brought to the merge and not all of them could be put back (\(errorDetail(error)); copies of the originals are in \(snapshot.keep)). \(why) Run `git status` in \(mainRepo).",
             nothingChanged: false))
       }
     }
     stage(.checkoutUpdated)
     do {
-      if let failure = try publishWithVerifiedIndex(mainRepo, tree: result.tree, scratch: snapshot.keep, publish: publish) {
-        return .failure(failure)
+      let failure = try withVerifiedIndex(mainRepo, tree: result.tree, scratch: snapshot.keep) {
+        // A sibling switch can fail a smudge after writing files, before writing its
+        // index. Check for these unstaged changes while competing switches are excluded.
+        let files = g(snapshot.top, [
+          "--no-optional-locks", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=untracked", "--",
+        ])
+        guard files.ok else {
+          if files.status == 1 { throw GitError("The tracked files differ from the staged merge.") }
+          throw GitError("Couldn't verify the tracked files. \(fail(files).message)")
+        }
+        return publish()
       }
+      if let failure { return .failure(failure) }
     } catch {
       retainOriginals = true
       return .failure(MergeFailure(
@@ -389,7 +408,7 @@ extension Git {
       let reason: String
       if headRef() != ref || commitID(mainRepo, "HEAD") != merge {
         reason = "The main checkout changed again."
-      } else if !indexMatches(mainRepo, result.tree) {
+      } else if stagedTree(mainRepo) != result.tree {
         reason = "Couldn't verify the staged tree against that merge."
       } else if hasTrackedChanges(mainRepo) {
         reason = "Couldn't verify that the tracked files are clean."
@@ -406,20 +425,20 @@ extension Git {
   }
 
   /// write-tree takes Git's index lock. A switch still writing its checkout may have the
-  /// old tree on disk, so an unlocked comparison could authorize undo over its files.
-  private static func indexMatches(_ repo: String, _ tree: String, indexFile: String? = nil) -> Bool {
+  /// old tree on disk, so an unlocked comparison can miss a competing checkout.
+  private static func stagedTree(_ repo: String, indexFile: String? = nil) -> String? {
     var environment = Shell.environment
     if let indexFile { environment["GIT_INDEX_FILE"] = indexFile }
     let index = Shell.runBytes(["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "write-tree"], env: environment).result
-    return index.ok && index.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == tree
+    return index.ok ? index.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
   }
 
   /// read-tree has released the index by now. Take Git's lock before reading it again
-  /// and keep it until the prepared ref transaction acknowledges publication. A switch
-  /// that won the lock first may already have installed a different tree.
-  private static func publishWithVerifiedIndex(
-    _ repo: String, tree: String, scratch: String, publish: () -> MergeFailure?
-  ) throws -> MergeFailure? {
+  /// and keep it through recovery or ref publication. A switch that won the lock
+  /// first may already have installed a different tree.
+  private static func withVerifiedIndex<T>(
+    _ repo: String, tree: String, scratch: String, perform: () throws -> T
+  ) throws -> T {
     let path = g(repo, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
     guard path.ok, path.stdout.first == "/", path.stdout.last == "\n" else {
       throw GitError("Couldn't locate the checkout's index.")
@@ -438,13 +457,16 @@ extension Git {
     }
     // write-tree needs its own lock, so run it against a private copy of the locked
     // index. A diff can hide a missing empty blob behind an intent-to-add entry.
-    let copy = scratch + "/publication-index"
+    let copy = scratch + "/verified-index"
     defer { unlink(copy) }
     guard copyfile(index, copy, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_CLONE | COPYFILE_EXCL)) == 0,
-      indexMatches(repo, tree, indexFile: copy) else {
-      throw GitError("Couldn't verify the staged tree against the merge result.")
+      let actual = stagedTree(repo, indexFile: copy) else {
+      throw GitError("Couldn't read the staged tree while holding the index lock.")
     }
-    return publish()
+    guard actual == tree else {
+      throw GitError("The staged tree (\(actual.prefix(12))) differs from the expected tree (\(tree.prefix(12))).")
+    }
+    return try perform()
   }
 
   /// Fast-forwards `worktree`'s branch to `commit` (a pull request's head, possibly a fork's)
@@ -627,6 +649,51 @@ extension Git {
       }?.path
     }
 
+    /// The real read-tree repeats its preflight. If it refuses there, even a brand-new
+    /// inode with the incoming bytes belongs to someone else. Git starts its verbose
+    /// "Updating files" progress region inside check_updates, just before the first unlink.
+    func update(from: String, to: String) -> (Shell.Result, enteredFileUpdates: Bool) {
+      let trace = keep + "/checkout-trace"
+      defer { unlink(trace) }
+      var env = Shell.environment
+      env["GIT_TRACE2_EVENT"] = trace
+      env["GIT_TRACE2_EVENT_NESTING"] = "5"
+      env["GIT_TEXTDOMAINDIR"] = "/dev/null"  // Keep Git's label stable without changing a filter's locale.
+      let result = Shell.runBytes(
+        ["git", "-c", "core.quotepath=off", "-C", top, "read-tree", "-v", "-m", "-u", from, to],
+        timeout: 120, env: env
+      ).result
+      return (result, !result.ok && Self.enteredFileUpdates(trace))
+    }
+
+    /// Filters can run Git before the parent has accepted the checkout. Only the
+    /// parent read-tree's own event permits undo. Missing evidence keeps the backups.
+    private static func enteredFileUpdates(_ trace: String) -> Bool {
+      struct Event: Decodable {
+        let event, sid: String
+        let name, thread, category, label: String?
+      }
+      guard let file = FileHandle(forReadingAtPath: trace) else { return false }
+      defer { try? file.close() }
+      guard let data = try? file.read(upToCount: 1024 * 1024) else { return false }
+      let decoder = JSONDecoder()
+      var root: String?
+      var readTree = false
+      for line in data.split(separator: 10) {
+        guard let record = try? decoder.decode(Event.self, from: line) else { return false }
+        if root == nil {
+          guard record.event == "version", !record.sid.isEmpty else { return false }
+          root = record.sid
+        } else if record.sid == root && record.thread == "main" {
+          if record.event == "cmd_name" { readTree = record.name == "read-tree" }
+          if readTree && record.event == "region_enter" && record.category == "progress" && record.label == "Updating files" {
+            return true
+          }
+        }
+      }
+      return false
+    }
+
     /// Stage a copy on the checkout's volume before installing it. The saved copy survives
     /// a failed write. Check the destination again after the copy and never replace a file
     /// that appeared where Git had left a hole.
@@ -689,10 +756,7 @@ extension Git {
     /// Puts back what this attempt changed. The paths that were already someone's own
     /// changes, left alone, come back by name; a path of ours that can't be put back is a
     /// failure, and then the kept copies stay in the git dir.
-    func undo(checkoutStart: timespec) -> Result<[String], GitError> {
-      guard indexMatches(top, baseTree) else {
-        return .failure(GitError("couldn't verify the index against the confirmed commit; copies of the files are in \(keep)"))
-      }
+    func undo(checkoutStart: timespec) throws -> [String] {
       var leftAsFound: [String] = []
       var stuck: [String] = []
       for e in entries {
@@ -754,19 +818,16 @@ extension Git {
         if !back { stuck.append(e.path) }
       }
       if !stuck.isEmpty {
-        return .failure(GitError("still changed: \(stuck.prefix(3).joined(separator: ", ")); copies of the originals are in \(keep)"))
+        throw GitError("still changed: \(stuck.prefix(3).joined(separator: ", "))")
       }
-      guard indexMatches(top, baseTree) else {
-        return .failure(GitError("couldn't verify the staged tree after recovery; copies of the files are in \(keep)"))
-      }
-      return .success(leftAsFound)
+      return leftAsFound
     }
   }
 
   /// Where `mergeIntoBase` is between building the merge commit and finishing, for tests
   /// that put another process's change into exactly that gap.
   package enum MergeStage: Equatable, Sendable {
-    case publishing, updatingCheckout, recordedPath(String), observedHead, checkoutLocked, startingCheckout, checkoutUpdated
+    case publishing, updatingCheckout, recordedPath(String), observedHead, checkoutLocked, startingCheckout, recoveringCheckout, checkoutUpdated
   }
 
   /// The `pre-merge-commit` hook, run the way `git merge` runs it but with the merge result
