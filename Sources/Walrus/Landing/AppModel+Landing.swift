@@ -18,9 +18,10 @@ extension AppModel {
   /// Sidebar › "Merge Branch into Base…". Reads the repository off the main thread, asks,
   /// then merges in the main checkout. `Git.mergeIntoBase` keeps its refusals: the main
   /// checkout must already be on the base, clean and not mid-operation, a conflict is
-  /// aborted, and no branch is ever switched. What is merged is the commit the alert
-  /// described: if the branch (or anything else the alert said) changed while it was open,
-  /// the alert comes back with the new facts instead. The outcome goes to the notification feed.
+  /// refused before it starts, and no branch is ever switched. What is merged is the commit
+  /// the alert described, onto the commit it described: if either (or anything else the
+  /// alert said) changed while it was open, the alert comes back with the new facts
+  /// instead. The outcome goes to the notification feed.
   func mergeThreadBranch(_ thread: ThreadInfo) {
     guard canMergeBranch(thread), !Snapshots.isIsolatedRun else { return }
     mergesInFlight.insert(thread.id)
@@ -37,7 +38,9 @@ extension AppModel {
         changed = true
         guard plan.sameConfirmation(as: confirmed) else { continue }
         let result = await Task.detached(priority: .userInitiated) {
-          Git.mergeIntoBase(mainRepo: confirmed.mainRepo, branch: confirmed.branch, base: confirmed.base, tip: confirmed.tip)
+          Git.mergeIntoBase(
+            mainRepo: confirmed.mainRepo, branch: confirmed.branch, base: confirmed.base, tip: confirmed.tip,
+            baseTip: confirmed.baseTip)
         }.value
         switch result {
         case .success:
@@ -45,8 +48,8 @@ extension AppModel {
             AppNotification(
               kind: .finished, title: thread.title, body: confirmed.successSummary, threadID: thread.id,
               agent: thread.agent))
-        case .failure(let e) where e.sourceMoved:
-          // A commit landed between the re-read and the merge.
+        case .failure(let e) where e.sourceMoved || e.baseMoved:
+          // A commit landed on the branch or on the base between the re-read and the merge.
           plan = await read()
           continue
         case .failure(let e):

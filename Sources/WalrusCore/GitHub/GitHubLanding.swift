@@ -8,8 +8,8 @@ import Foundation
 
 extension GitHub {
   /// `gh pr create` with every field given, so gh never opens an editor or prompts. Nothing
-  /// is added to the body. Without `head`, gh takes the current branch and finds where it
-  /// was pushed from its upstream, which is also right for a fork.
+  /// is added to the body. Without `head`, gh takes the current branch and looks for where
+  /// it was pushed, which can be an upstream branch of another name; Create always gives it.
   package static func createPRArgs(
     title: String, body: String, base: String?, draft: Bool, head: String? = nil
   ) -> [String] {
@@ -92,26 +92,80 @@ extension GitHub {
 
   /// Asked before anything is pushed: it only succeeds when `gh` is signed in and can find
   /// this checkout's repository on GitHub, which is what `gh pr create` needs afterwards.
-  package static let repoCheckArgs = ["gh", "repo", "view", "--json", "nameWithOwner"]
+  /// The answer is the repository the pull request is opened in and its default branch.
+  package static let repoCheckArgs = ["gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef,url"]
 
-  /// Opens a PR for the current branch of `repo` (already pushed) and returns its URL.
+  /// Reads `repoCheckArgs`' output. Nil when it doesn't name a repository.
+  package static func parseRepository(_ json: String) -> PullRequestRepository? {
+    guard let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
+      let name = o["nameWithOwner"] as? String, name.split(separator: "/").count == 2
+    else { return nil }
+    let branch = (o["defaultBranchRef"] as? [String: Any])?["name"] as? String
+    let host = (o["url"] as? String).flatMap { URL(string: $0)?.host }
+    return PullRequestRepository(
+      nameWithOwner: name, defaultBranch: branch?.isEmpty == false ? branch : nil, host: host)
+  }
+
+  /// Asks GitHub for one branch of the base repository. It answers 404 for a branch that
+  /// isn't there, which is how a mistyped Base is caught before the push.
+  package static func branchCheckArgs(_ repository: PullRequestRepository, branch: String) -> [String] {
+    let path = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
+    return ["gh", "api", "--silent"] + (repository.host.map { ["--hostname", $0] } ?? [])
+      + ["repos/\(repository.nameWithOwner)/branches/\(path)"]
+  }
+
+  /// Fills in where the pull request goes (`PullRequestDefaults.repository`), or why `gh`
+  /// couldn't say. One read-only `gh` call. Synchronous: call off the main thread.
+  public static func resolveRepository(_ defaults: PullRequestDefaults, cwd: String) -> PullRequestDefaults {
+    resolveRepository(defaults, cwd: cwd, tools: .live)
+  }
+
+  package static func resolveRepository(_ defaults: PullRequestDefaults, cwd: String, tools: PRTools)
+    -> PullRequestDefaults
+  {
+    var d = defaults
+    switch repository(cwd: cwd, tools: tools) {
+    case .success(let r):
+      d.repository = r
+      d.repositoryError = nil
+    case .failure(let e):
+      d.repository = nil
+      d.repositoryError = e.message
+    }
+    return d
+  }
+
+  private static func repository(cwd: String, tools: PRTools) -> Result<PullRequestRepository, GitHubError> {
+    guard tools.installed() else { return .failure(GitHubErrors.ghMissing) }
+    let check = tools.run(repoCheckArgs, cwd)
+    guard check.ok else { return .failure(GitHubErrors.classify(check)) }
+    guard let repository = parseRepository(check.stdout) else {
+      return .failure(GitHubError("The GitHub CLI didn't say which repository this checkout belongs to."))
+    }
+    return .success(repository)
+  }
+
+  /// Opens a PR for `head` (already pushed) from `repo` and returns its URL.
   package static func createPR(
-    repo: String, title: String, body: String, base: String?, draft: Bool, tools: PRTools = .live
+    repo: String, title: String, body: String, base: String?, draft: Bool, head: String? = nil,
+    tools: PRTools = .live
   ) -> Result<String, GitHubError> {
     guard tools.installed() else { return .failure(GitHubErrors.ghMissing) }
-    let r = tools.run(createPRArgs(title: title, body: body, base: base, draft: draft), repo)
+    let r = tools.run(createPRArgs(title: title, body: body, base: base, draft: draft, head: head), repo)
     if let url = pullRequestURL(in: r.stdout + "\n" + r.stderr) { return .success(url) }
     if r.ok { return .success("") }
     return .failure(createPRError(r))
   }
 
   /// The sheet's Create button. `confirmed` is what the sheet showed. Order matters:
-  /// 1. Read the checkout again. A different branch, commit or destination goes back as
-  ///    `.changed` for the user to look at, and nothing runs.
-  /// 2. Check everything that can make the pull request fail without writing: the branch
-  ///    isn't the base, there is a remote to push to, `gh` is installed, signed in and
-  ///    knows the repository.
-  /// 3. Only then push that one commit to that one branch, and open the pull request.
+  /// 1. Read the checkout again and ask `gh` again which repository the pull request goes
+  ///    to. A different branch, commit, push address or repository goes back as `.changed`
+  ///    for the user to look at, and nothing runs.
+  /// 2. Check everything that can make the pull request fail without writing: there is one
+  ///    address to push to, the base is a branch that exists in that repository (an empty
+  ///    field means its default branch), and the branch isn't that base.
+  /// 3. Only then push that one commit to that one branch, and open the pull request with
+  ///    the base and the head both named, so `gh` chooses neither.
   /// Synchronous: call off the main thread.
   public static func createPullRequest(
     cwd: String, confirmed: PullRequestDefaults, title: String, body: String, base: String, draft: Bool
@@ -126,27 +180,46 @@ extension GitHub {
   ) -> PullRequestOutcome {
     var now = Git.pullRequestDefaults(cwd, threadTitle: "")
     now.title = confirmed.title
+    // The local half first: it costs no network, and `gh` isn't asked about a checkout
+    // that has to be looked at again anyway.
+    guard now.samePush(as: confirmed) else {
+      // Same remote, same repository: the sheet keeps showing where the pull request goes.
+      if now.remote == confirmed.remote, now.pushURLs == confirmed.pushURLs { now.repository = confirmed.repository }
+      return .changed(now)
+    }
+    // Not yet the base-branch rule: whether 'main' into 'main' is a mistake depends on the
+    // repository, which only `gh` knows.
+    if let refusal = now.pushRefusal { return .failed(GitHubError(refusal)) }
+
+    switch repository(cwd: cwd, tools: tools) {
+    case .failure(let e): return .failed(e)
+    case .success(let r): now.repository = r
+    }
+    // The destination the sheet showed, or it is shown now and Create is pressed again.
     guard now.sameConfirmation(as: confirmed) else { return .changed(now) }
     if let refusal = now.refusal(base: base) { return .failed(GitHubError(refusal)) }
-    guard let branch = now.branch, let remote = now.remote, let tip = now.tip else {
-      return .failed(GitHubError("Couldn't read this checkout's branch."))
+    guard let branch = now.branch, let remote = now.remote, let tip = now.tip, let repository = now.repository,
+      let head = now.head
+    else { return .failed(GitHubError("Couldn't read this checkout's branch.")) }
+    let target = now.target(base: base)
+    if target != repository.defaultBranch {
+      let found = tools.run(branchCheckArgs(repository, branch: target), cwd)
+      if !found.ok {
+        if found.stderr.contains("HTTP 404") {
+          return .failed(
+            GitHubError(
+              "\(repository.nameWithOwner) has no branch named '\(target)', so nothing was pushed. Check the Base field."))
+        }
+        return .failed(GitHubErrors.classify(found))
+      }
     }
-    guard tools.installed() else { return .failed(GitHubErrors.ghMissing) }
-    let check = tools.run(repoCheckArgs, cwd)
-    guard check.ok else { return .failed(GitHubErrors.classify(check)) }
 
     if now.needsPush {
       if case .failure(let e) = Git.pushForPullRequest(cwd, branch: branch, tip: tip, remote: remote) {
         return .failed(GitHubError(pushErrorForPR(e.message)))
       }
     }
-    // `gh` opens the pull request for whatever is checked out when it runs.
-    guard Git.currentBranch(cwd) == branch else {
-      return .failed(
-        GitHubError(
-          "This checkout switched away from '\(branch)' during the push, so no pull request was opened. '\(branch)' is on \(remote); switch back and try again."))
-    }
-    switch createPR(repo: cwd, title: title, body: body, base: base, draft: draft, tools: tools) {
+    switch createPR(repo: cwd, title: title, body: body, base: target, draft: draft, head: head, tools: tools) {
     case .success(let url): return .created(url)
     case .failure(let e): return .failed(e)
     }
@@ -340,13 +413,19 @@ extension CIFailures {
       dropped = true
     }
 
-    /// What was kept. After a cut it starts on a whole line, never inside a character.
+    /// What was kept. After a cut it starts on a whole line when one follows the cut, and
+    /// never inside a character.
     func text() -> String {
       trim()
       guard dropped else { return String(decoding: data, as: UTF8.self) }
-      // One enormous line: its end is still better than nothing.
-      guard let nl = data.firstIndex(of: 10) else { return String(decoding: data, as: UTF8.self) }
-      return String(decoding: data[data.index(after: nl)...], as: UTF8.self)
+      if let nl = data.firstIndex(of: 10), data.index(after: nl) < data.endIndex {
+        return String(decoding: data[data.index(after: nl)...], as: UTF8.self)
+      }
+      // One enormous line, with or without its newline: there is no whole line to start
+      // on, and its end is still better than an empty log. Skip the rest of a character
+      // the cut went through.
+      let start = data.prefix(3).firstIndex { $0 & 0xC0 != 0x80 } ?? data.startIndex
+      return String(decoding: data[start...], as: UTF8.self)
     }
   }
 

@@ -87,8 +87,8 @@ private struct BranchLandingMenuItem: View {
 }
 
 /// Create a pull request for the thread's branch: title, description, base and draft. The
-/// footer names where Create will push (one branch, one remote) or why it can't. Create
-/// validates first, pushes the branch if the remote lacks its latest commits, then runs
+/// footer names where Create will push (one branch, one address) and which repository and
+/// branches the pull request joins, or why it can't. Create validates first, pushes the branch if the remote lacks its latest commits, then runs
 /// `gh pr create`. The description is sent exactly as typed. Sibling of AssignGitHubItemSheet.
 struct CreatePullRequestSheet: View {
   @Environment(\.dismiss) private var dismiss
@@ -101,9 +101,12 @@ struct CreatePullRequestSheet: View {
   @State private var draft = false
   @State private var error: String?
   @State private var working = false
+  /// True while `gh` is asked where the pull request goes. Create waits for the answer, so
+  /// what it does is on show before it can be pressed.
+  @State private var resolving = false
 
   private var canCreate: Bool {
-    !working && defaults?.refusal(base: base) == nil && defaults != nil
+    !working && !resolving && defaults?.refusal(base: base) == nil && defaults != nil
       && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
@@ -124,7 +127,7 @@ struct CreatePullRequestSheet: View {
       }
       Section {
         TextField("Title", text: $title, prompt: Text("What this branch does"))
-        TextField("Base", text: $base, prompt: Text("main"))
+        TextField("Base", text: $base, prompt: Text(defaults?.repository?.defaultBranch ?? "main"))
           .font(Theme.mono(12))
         Toggle("Create as draft", isOn: $draft)
       } footer: {
@@ -182,6 +185,16 @@ struct CreatePullRequestSheet: View {
     if title.isEmpty { title = d.title }
     if base.isEmpty { base = d.base }
     defaults = d
+    guard request.preview == nil, d.pushRefusal == nil else { return }
+    resolving = true
+    let resolved = await Task.detached(priority: .userInitiated) { GitHub.resolveRepository(d, cwd: cwd) }.value
+    resolving = false
+    // Create may have run and replaced what is shown while `gh` answered.
+    guard defaults == d else { return }
+    // The local guess at the base can be wrong (a default branch named `trunk`); GitHub's
+    // answer replaces it unless the field was edited.
+    if let actual = resolved.repository?.defaultBranch, base == d.base { base = actual }
+    defaults = resolved
   }
 
   private func create() {
@@ -202,8 +215,8 @@ struct CreatePullRequestSheet: View {
       case .changed(let now):
         // The footer and the button now describe the new state; Create has to be pressed again.
         defaults = now
-        error = "This checkout changed while the sheet was open, so nothing was pushed or created. "
-          + "Check the branch and where it will be pushed, then create again."
+        error = "The checkout, or where its pull request goes, is not what this sheet showed, so nothing was "
+          + "pushed or created. Check the branch, where it will be pushed and the pull request below, then create again."
       case .failed(let e): error = e.message
       }
     }

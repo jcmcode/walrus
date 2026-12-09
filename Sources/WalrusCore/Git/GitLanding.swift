@@ -22,6 +22,8 @@ public struct MergePlan: Equatable, Sendable {
     public var mainBusy = false
     /// Commit the worktree's branch points at, nil when it can't be read.
     public var tip: String?
+    /// Commit the base branch points at, nil when it can't be read.
+    public var baseTip: String?
     public var ahead = 0
     /// Uncommitted or untracked files in the worktree. They are not part of the branch.
     public var worktreeDirty = false
@@ -38,6 +40,9 @@ public struct MergePlan: Equatable, Sendable {
   /// The commit `branch` pointed at when the plan was read. This, not whatever the branch
   /// points at later, is what the confirmed merge brings in.
   public var tip: String
+  /// The commit `base` pointed at when the plan was read: what the confirmed merge lands on.
+  /// A base that has moved since is a different merge, and is asked about again.
+  public var baseTip: String
   /// Commits on `branch` that `base` doesn't have.
   public var ahead: Int
   public var worktreeDirty: Bool
@@ -46,12 +51,12 @@ public struct MergePlan: Equatable, Sendable {
 
   public var canMerge: Bool { refusal == nil }
 
-  /// True when `other` describes the merge the user was shown: same branch, commit, target
-  /// and verdict. Uncommitted work in the worktree comes and goes while an agent runs and
+  /// True when `other` describes the merge the user was shown: same branch and commit, same
+  /// target and the commit it is at, same verdict. Uncommitted work in the worktree comes and goes while an agent runs and
   /// is never merged, so it doesn't count.
   public func sameConfirmation(as other: MergePlan) -> Bool {
     branch == other.branch && base == other.base && mainRepo == other.mainRepo && tip == other.tip
-      && ahead == other.ahead && refusal == other.refusal
+      && baseTip == other.baseTip && ahead == other.ahead && refusal == other.refusal
   }
 
   public init(_ f: Facts) {
@@ -59,6 +64,7 @@ public struct MergePlan: Equatable, Sendable {
     base = f.base ?? ""
     mainRepo = f.mainRepo ?? ""
     tip = f.tip ?? ""
+    baseTip = f.baseTip ?? ""
     ahead = f.ahead
     worktreeDirty = f.worktreeDirty
     refusal = Self.refusal(f)
@@ -83,6 +89,7 @@ public struct MergePlan: Equatable, Sendable {
       return e.message
     }
     if f.tip == nil { return "Couldn't read the commit '\(branch)' points at." }
+    if f.baseTip == nil { return "Couldn't read the commit '\(base)' points at." }
     if f.ahead == 0 { return "'\(branch)' has no commits that aren't already on '\(base)'." }
     return nil
   }
@@ -111,10 +118,30 @@ public struct MergePlan: Equatable, Sendable {
   private var commits: String { ahead == 1 ? "1 commit" : "\(ahead) commits" }
 }
 
+/// The repository a pull request is opened in, as `gh repo view` names it for this checkout.
+/// With a fork this is the upstream repository, not the remote the branch is pushed to.
+public struct PullRequestRepository: Equatable, Sendable {
+  /// "acme/widget".
+  public var nameWithOwner: String
+  /// Its default branch, nil when GitHub didn't say (an empty repository).
+  public var defaultBranch: String?
+  /// "github.com", or a GitHub Enterprise host. Nil when gh gave no address.
+  public var host: String?
+
+  public init(nameWithOwner: String, defaultBranch: String? = nil, host: String? = nil) {
+    self.nameWithOwner = nameWithOwner
+    self.defaultBranch = defaultBranch
+    self.host = host
+  }
+}
+
 /// Prefilled fields for the Create Pull Request sheet, and what its Create button will do:
-/// which commit goes to which branch of which remote. Create acts on exactly this.
+/// which commit goes to which branch of which remote, and which repository and branch the
+/// pull request is opened against. Create acts on exactly this.
 public struct PullRequestDefaults: Equatable, Sendable {
   public var branch: String?
+  /// A local guess at the base branch (origin's HEAD, main, master) to prefill the field.
+  /// What Create uses for an empty field is the repository's own default (`target`).
   public var base: String
   public var title: String
   /// True when `remote` doesn't have `tip` on the branch yet.
@@ -125,10 +152,17 @@ public struct PullRequestDefaults: Equatable, Sendable {
   public var remote: String?
   /// The commit the branch pointed at when this was read.
   public var tip: String?
+  /// Every address `git push <remote>` writes to. More than one is refused: the push would
+  /// publish to all of them, and only one can be shown and opened as a pull request.
+  public var pushURLs: [String]
+  /// Where the pull request goes. Nil until `gh` has been asked (`GitHub.resolveRepository`).
+  public var repository: PullRequestRepository?
+  /// Why `gh` couldn't say, for the sheet.
+  public var repositoryError: String?
 
   public init(
     branch: String?, base: String, title: String, needsPush: Bool, hasRemote: Bool, remote: String? = nil,
-    tip: String? = nil
+    tip: String? = nil, pushURLs: [String] = [], repository: PullRequestRepository? = nil
   ) {
     self.branch = branch
     self.base = base
@@ -137,6 +171,8 @@ public struct PullRequestDefaults: Equatable, Sendable {
     self.hasRemote = hasRemote
     self.remote = remote
     self.tip = tip
+    self.pushURLs = pushURLs
+    self.repository = repository
   }
 
   /// The remote of the branch's upstream when it names one of the repository's remotes
@@ -152,39 +188,130 @@ public struct PullRequestDefaults: Equatable, Sendable {
     return "\(remote)/\(branch)"
   }
 
-  /// Why Create can't run with `base` in the Base field. Checked before anything is
-  /// pushed. A pull request from the base branch into itself is refused here, because
-  /// pushing it would publish the base branch and only then fail on GitHub.
-  public func refusal(base typed: String) -> String? {
+  /// "acme/widget" out of a remote address: `https://github.com/acme/widget.git`,
+  /// `git@github.com:acme/widget.git`, `ssh://git@host:22/acme/widget`. The host is left
+  /// out on purpose: an SSH alias (`git@work:acme/widget`) names the same repository.
+  /// Nil when the address has no owner and name.
+  public static func repositoryPath(remoteURL: String) -> (owner: String, name: String)? {
+    var s = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let scheme = s.range(of: "://") {
+      s = String(s[scheme.upperBound...])
+      // Drop "user@host:port"; the path starts at the first slash.
+      guard let slash = s.firstIndex(of: "/") else { return nil }
+      s = String(s[slash...])
+    } else if let colon = s.firstIndex(of: ":"), !s[..<colon].contains("/") {
+      s = String(s[s.index(after: colon)...])  // scp-like "user@host:owner/name"
+    }
+    if let query = s.firstIndex(where: { $0 == "?" || $0 == "#" }) { s = String(s[..<query]) }
+    var parts = s.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    guard parts.count >= 2, var name = parts.popLast(), let owner = parts.popLast() else { return nil }
+    if name.hasSuffix(".git") { name = String(name.dropLast(4)) }
+    guard !name.isEmpty, !owner.isEmpty else { return nil }
+    return (owner, name)
+  }
+
+  /// Owner and name of the repository the branch is pushed to. Nil unless the remote has
+  /// exactly one push address and it names a repository.
+  public var pushRepository: (owner: String, name: String)? {
+    pushURLs.count == 1 ? Self.repositoryPath(remoteURL: pushURLs[0]) : nil
+  }
+
+  /// True when the branch is pushed to the repository the pull request is opened in, false
+  /// when it is pushed to another one (a fork). Nil while either is unknown.
+  public var pushesToBaseRepository: Bool? {
+    guard let repository, let pushed = pushRepository else { return nil }
+    return "\(pushed.owner)/\(pushed.name)".lowercased() == repository.nameWithOwner.lowercased()
+  }
+
+  /// The branch as `gh pr create --head` takes it: the name for a branch in the base
+  /// repository, `owner:name` for one in a fork. Given explicitly so `gh` can't pick a
+  /// differently named upstream branch instead of the one that was pushed.
+  public var head: String? {
+    guard let branch, let pushed = pushRepository, let same = pushesToBaseRepository else { return nil }
+    return same ? branch : "\(pushed.owner):\(branch)"
+  }
+
+  /// The base branch Create asks for: what is typed, else the repository's default branch.
+  /// Before `gh` has answered, the local guess stands in. Empty when there is none.
+  public func target(base typed: String) -> String {
+    let typed = typed.trimmingCharacters(in: .whitespaces)
+    if !typed.isEmpty { return typed }
+    if let repository { return repository.defaultBranch ?? "" }
+    return base
+  }
+
+  /// Why there is nothing Create could safely push, whatever the base: known from the
+  /// checkout alone, before `gh` is asked anything.
+  public var pushRefusal: String? {
     guard let branch else { return "This checkout is on a detached HEAD. Check out a branch first." }
     if !hasRemote {
       return "This repository has no remote yet. Add a GitHub remote before creating a pull request."
     }
-    guard remote != nil, tip != nil else {
+    guard let remote, tip != nil else {
       return "'\(branch)' has no upstream and there is no remote named 'origin', so there is no safe guess where to push it. Run `git push -u <remote> \(branch)` yourself, then try again."
     }
-    let typed = typed.trimmingCharacters(in: .whitespaces)
-    let target = typed.isEmpty ? base : typed
-    if branch == target {
+    if pushURLs.count > 1 {
+      return "The remote '\(remote)' pushes to \(pushURLs.count) addresses (\(pushURLs.joined(separator: ", "))), so a push would publish '\(branch)' to all of them. Push it yourself, or give '\(remote)' a single push URL, then try again."
+    }
+    return nil
+  }
+
+  /// Why Create can't run with `base` in the Base field. Checked before anything is
+  /// pushed. A pull request from the base branch into itself is refused here, because
+  /// pushing it would publish the base branch and only then fail on GitHub. The same name
+  /// in another repository is fine: a fork's `main` into the upstream's `main`.
+  public func refusal(base typed: String) -> String? {
+    if let pushRefusal { return pushRefusal }
+    guard let branch, let remote else { return nil }
+    let target = target(base: typed)
+    if repository != nil {
+      if target.isEmpty {
+        return "GitHub didn't name a default branch for this repository. Type the base branch in the Base field."
+      }
+      if pushRepository == nil {
+        return "Couldn't tell which GitHub repository the remote '\(remote)' pushes to (\(pushURLs.first ?? "no push URL")), so the pull request's branch can't be named."
+      }
+    }
+    // Unknown counts as the same repository: nothing may be pushed on a guess.
+    if branch == target, pushesToBaseRepository != false {
       return "'\(branch)' is the base branch itself. Put this work on its own branch first: a pull request can't go from '\(branch)' into '\(branch)', and pushing it would publish straight to the base."
     }
     return nil
   }
 
-  /// Says up front what Create will do beyond opening the pull request, or why it can't.
+  /// Says up front what Create will do beyond opening the pull request, or why it can't:
+  /// the ref and address pushed to, and the repository and branches of the pull request.
   public func note(base typed: String) -> String {
     if let refusal = refusal(base: typed) { return refusal }
     let branch = branch ?? ""
-    let destination = destination ?? ""
-    if needsPush {
-      return "Create pushes '\(branch)' to \(destination) first, then opens the pull request. No other branch is pushed."
+    var destination = destination ?? ""
+    if let url = pushURLs.first { destination += " (\(url))" }
+    var pullRequest = "the pull request"
+    if let repository, let head {
+      pullRequest += " in \(repository.nameWithOwner), from \(head) into \(target(base: typed))"
     }
-    return "'\(branch)' is already on \(destination). Nothing is pushed or merged."
+    var s: String
+    if needsPush {
+      s = "Create pushes '\(branch)' to \(destination) first, then opens \(pullRequest). No other branch is pushed."
+    } else if repository != nil {
+      s = "'\(branch)' is already on \(destination). Create opens \(pullRequest). Nothing is pushed or merged."
+    } else {
+      s = "'\(branch)' is already on \(destination). Nothing is pushed or merged."
+    }
+    if let repositoryError { s += "\n\nCouldn't ask GitHub where the pull request goes: \(repositoryError)" }
+    return s
   }
 
-  /// True when `other` is the same push the user was shown.
+  /// True when `other` is the same push and the same pull request destination the user was
+  /// shown.
   public func sameConfirmation(as other: PullRequestDefaults) -> Bool {
+    samePush(as: other) && repository == other.repository
+  }
+
+  /// The local half of `sameConfirmation`: what is pushed, and where to.
+  public func samePush(as other: PullRequestDefaults) -> Bool {
     branch == other.branch && tip == other.tip && remote == other.remote && needsPush == other.needsPush
+      && pushURLs == other.pushURLs
   }
 
   /// The last commit's subject describes the work only when the branch has commits of its
@@ -257,6 +384,7 @@ extension Git {
     f.mainBusy = operationInProgress(main)
     if let branch = f.branch, let base = f.base {
       f.tip = commitID(main, "refs/heads/\(branch)")
+      f.baseTip = commitID(main, "refs/heads/\(base)")
       // Counted from the commit, so the number shown belongs to what will be merged.
       f.ahead = f.tip.map { commitsAhead(main, base: "refs/heads/\(base)", branch: $0) } ?? 0
     }
@@ -301,11 +429,17 @@ extension Git {
       tip = commitID(cwd, "refs/heads/\(branch)")
       if let remote, let tip { needsPush = Self.needsPush(cwd, tip: tip, remote: remote, branch: branch) }
     }
+    var pushURLs: [String] = []
+    if let remote {
+      // After `pushurl` and `url.<base>.pushInsteadOf`: the addresses a push really uses.
+      pushURLs = g(cwd, ["remote", "get-url", "--push", "--all", remote]).stdout
+        .split(whereSeparator: \.isNewline).map(String.init)
+    }
     return PullRequestDefaults(
       branch: branch, base: base,
       title: PullRequestDefaults.title(
         lastSubject: lastCommitSubject(cwd), ahead: ahead, threadTitle: threadTitle, branch: branch),
-      needsPush: needsPush, hasRemote: !remotes.isEmpty, remote: remote, tip: tip)
+      needsPush: needsPush, hasRemote: !remotes.isEmpty, remote: remote, tip: tip, pushURLs: pushURLs)
   }
 
   /// True when `remote`'s copy of `branch`, as last seen by this repository, lacks `tip`.
