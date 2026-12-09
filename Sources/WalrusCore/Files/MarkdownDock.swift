@@ -1,0 +1,117 @@
+import CoreGraphics
+import Foundation
+
+/// Where the markdown panel sits over the workspace.
+///
+/// The panel is a slide-over, not a pane: it never edits the split tree, so closing it
+/// leaves every session exactly where it was. When the workspace is split left/right it
+/// covers the right-hand column exactly (lined up with the root divider), so a pair or a
+/// quartet keeps its left sessions in view. A single session (or a top/bottom split,
+/// or a zoomed pane) has no right-hand column to cover, so the panel pushes the sessions
+/// over and sits beside them instead.
+public enum MarkdownDockGeometry {
+  public enum Mode: Equatable, Sendable {
+    /// Laid over the workspace's right side; the panes underneath keep their size.
+    case cover
+    /// Beside the workspace, which narrows to make room.
+    case push
+  }
+
+  public struct Placement: Equatable, Sendable {
+    public let mode: Mode
+    public let width: CGFloat
+    public init(mode: Mode, width: CGFloat) {
+      self.mode = mode
+      self.width = width
+    }
+    /// Width left for the workspace's own layout (the full viewport when covering).
+    public func workspaceWidth(in viewport: CGFloat) -> CGFloat {
+      mode == .cover ? viewport : max(0, viewport - width)
+    }
+  }
+
+  public static let minimumWidth: CGFloat = 360
+  /// Room the sessions keep beside a pushed panel.
+  public static let minimumWorkspace: CGFloat = 320
+  /// A pushed panel's default share of the workspace.
+  public static let defaultFraction: Double = 0.5
+
+  /// - Parameters:
+  ///   - widthFraction: the user's own width (panel width / viewport width), from dragging
+  ///     the panel's edge; nil follows the layout.
+  ///   - expanded: the panel fills the whole workspace.
+  public static func placement(
+    root: WorkspaceNode?, viewport: CGSize, zoomed: Bool, expanded: Bool, widthFraction: Double?,
+    minimum: (UUID) -> CGSize = { _ in WorkspaceGeometry.minimumPane }
+  ) -> Placement {
+    let full = max(0, viewport.width)
+    if expanded || full < minimumWidth + minimumWorkspace {
+      return Placement(mode: .cover, width: full)
+    }
+    let column = zoomed ? nil : rightColumn(root: root, viewport: viewport, minimum: minimum)
+    let mode: Mode = column == nil ? .push : .cover
+    let upper = mode == .cover ? full : full - minimumWorkspace
+    func clamp(_ w: CGFloat) -> CGFloat { min(upper, max(minimumWidth, w.rounded())) }
+    if let widthFraction, widthFraction.isFinite, widthFraction > 0 {
+      return Placement(mode: mode, width: clamp(full * CGFloat(widthFraction)))
+    }
+    if let column { return Placement(mode: .cover, width: clamp(column)) }
+    return Placement(mode: .push, width: clamp(full * CGFloat(defaultFraction)))
+  }
+
+  /// Width of the right-hand column of a left/right split, when the layout fits the
+  /// viewport (a scrolled layout has no fixed right column to line up with).
+  static func rightColumn(root: WorkspaceNode?, viewport: CGSize, minimum: (UUID) -> CGSize) -> CGFloat? {
+    guard let root, case .split(_, .horizontal, _, _, _) = root else { return nil }
+    let geometry = WorkspaceGeometry(root: root, viewport: viewport, minimum: minimum)
+    guard geometry.size.width <= viewport.width + 0.5,
+      let divider = geometry.dividers.first  // the root's divider is laid out first
+    else { return nil }
+    return viewport.width - divider.frame.maxX
+  }
+
+  /// The width fraction after dragging the panel's leading edge by `dx` (negative widens).
+  public static func fraction(dragging start: CGFloat, by dx: CGFloat, viewport: CGFloat) -> Double {
+    guard viewport > 0 else { return defaultFraction }
+    let w = min(viewport, max(minimumWidth, start - dx))
+    return Double(w / viewport)
+  }
+}
+
+/// File naming for markdown documents made in the app.
+public enum MarkdownNaming {
+  public static let untitled = "Untitled"
+
+  /// "Untitled", "Untitled 2", … skipping titles already open.
+  public static func untitledTitle(taken: some Collection<String>) -> String {
+    let used = Set(taken)
+    if !used.contains(untitled) { return untitled }
+    var n = 2
+    while used.contains("\(untitled) \(n)") { n += 1 }
+    return "\(untitled) \(n)"
+  }
+
+  /// A file name for a document: its title with path separators removed and `.md` added
+  /// unless it already has a markdown extension.
+  public static func fileName(for title: String) -> String {
+    var base = title
+      .replacingOccurrences(of: "/", with: "-")
+      .replacingOccurrences(of: ":", with: "-")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if base.isEmpty || base.hasPrefix(".") { base = untitled + base }
+    return FileReference.isMarkdown(base) ? base : base + ".md"
+  }
+
+  /// A title from the first heading of a new document, for its suggested file name.
+  /// Nil when the text has no heading line before other content.
+  public static func headingTitle(_ text: String) -> String? {
+    for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      guard !trimmed.isEmpty else { continue }
+      guard trimmed.hasPrefix("#") else { return nil }
+      let title = trimmed.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces)
+      return title.isEmpty ? nil : String(title.prefix(80))
+    }
+    return nil
+  }
+}

@@ -337,7 +337,8 @@ struct FilesPanel: View {
               .background(isDirty ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
               .buttonStyle(.plain)
               .disabled(!isDirty)
-              .keyboardShortcut("s", modifiers: .command)
+              // The markdown panel's ⌘S wins while the user is working in it.
+              .keyboardShortcut(model.markdownPanelFocused ? nil : KeyboardShortcut("s", modifiers: .command))
             Button("Done") {
               if isDirty {
                 pendingUnsavedAction = .finishEditing

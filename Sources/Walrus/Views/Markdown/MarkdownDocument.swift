@@ -1,0 +1,288 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+import WalrusCore
+
+/// One markdown file (or an unsaved new one) open in the markdown panel.
+///
+/// Unlike notes, nothing is written until the user saves: an agent may still be writing its
+/// artifact, and an autosave would race it. A clean document follows the file as the agent
+/// rewrites it; one with unsaved edits keeps them and offers to reload instead.
+@MainActor
+@Observable
+final class MarkdownDocument: Identifiable {
+  let id = UUID()
+  /// Nil until a new document is saved.
+  private(set) var url: URL?
+  /// Shown for a document without a file, and suggests its file name.
+  private(set) var untitledTitle: String
+  /// Where Save puts a new document by default (the project folder).
+  let defaultDirectory: URL?
+  var text = ""
+  private(set) var savedText = ""
+  private(set) var loaded = false
+  /// The file couldn't be read (gone, too big, not text); the editor isn't shown.
+  private(set) var loadError: String?
+  /// The last save failed.
+  private(set) var saveError: String?
+  /// The file changed on disk while there were unsaved edits here.
+  private(set) var changedOnDisk = false
+  /// Bumped whenever the text is replaced from disk (the editor drops its undo history).
+  private(set) var reloads = 0
+  /// The file isn't there (not written yet, or deleted). Checked again while shown, since
+  /// the watcher gives up on a file that stays missing.
+  private(set) var missing = false
+  /// The disk text the user chose to keep their edits over ("Keep Mine"), so saving over
+  /// that version doesn't ask again.
+  @ObservationIgnored private var overriddenDisk: String?
+  var mode: EditorMode
+
+  @ObservationIgnored private var watcher: FileWatcher?
+  @ObservationIgnored private var readGeneration = 0
+
+  init(url: URL, mode: EditorMode = .preview) {
+    self.url = url.standardizedFileURL
+    untitledTitle = url.lastPathComponent
+    defaultDirectory = url.deletingLastPathComponent()
+    self.mode = mode
+  }
+
+  init(untitled title: String, directory: URL?) {
+    url = nil
+    untitledTitle = title
+    defaultDirectory = directory
+    mode = .edit
+    loaded = true
+  }
+
+  var isUntitled: Bool { url == nil }
+  /// The text on screen is the document's real content, so writing it can't blank a file
+  /// that failed to load or hasn't loaded yet.
+  var canSave: Bool { isUntitled || (loaded && loadError == nil) }
+  /// Unsaved edits. A new document counts once it has any text.
+  var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && text != savedText) }
+  var title: String { url?.lastPathComponent ?? untitledTitle }
+  var directory: URL? { url?.deletingLastPathComponent() ?? defaultDirectory }
+  /// Relative links in the preview resolve from here.
+  var baseDirectory: String { directory?.path ?? Paths.home }
+
+  /// Reads the file off the main thread (snapshot runs read inline so the first frame has it).
+  func load() {
+    guard let url, !loaded, watcher == nil else { return }
+    if Snapshots.requested != nil {
+      accept(ScratchDocument.read(url))
+    } else {
+      readGeneration += 1
+      let generation = readGeneration
+      Task { [weak self] in
+        let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
+        guard let self, self.readGeneration == generation else { return }
+        self.accept(result)
+      }
+    }
+    watch()
+  }
+
+  /// Stop watching (the tab closed).
+  func close() {
+    watcher?.cancel()
+    watcher = nil
+    readGeneration += 1
+  }
+
+  private func watch() {
+    guard let url else { return }
+    watcher?.cancel()
+    watcher = FileWatcher(path: url.path) { [weak self] in self?.diskChanged() }
+  }
+
+  private func diskChanged() {
+    guard let url, loaded else { return }
+    readGeneration += 1
+    let generation = readGeneration
+    Task { [weak self] in
+      let result = await Task.detached(priority: .utility) { ScratchDocument.read(url) }.value
+      guard let self, self.readGeneration == generation, self.url == url else { return }
+      guard case .text(let disk) = result else {
+        // Deleted or replaced by something unreadable: keep what's on screen, say so.
+        if case .missing = result {
+          self.missing = true
+          self.changedOnDisk = true
+        }
+        return
+      }
+      self.missing = false
+      // Our own saves fire the watcher too; they match what was saved.
+      guard disk != self.savedText else { return }
+      if self.isDirty {
+        self.changedOnDisk = true
+      } else {
+        self.replace(with: disk)
+      }
+    }
+  }
+
+  private func accept(_ result: ScratchDocument.DiskRead) {
+    loaded = true
+    let name = title
+    missing = result == .missing
+    switch result {
+    case .text(let disk):
+      replace(with: disk)
+    case .missing: loadError = "\(name) doesn't exist yet, or was deleted"
+    case .tooLarge: loadError = "\(name) is too large to open here (over \(ScratchDocument.maxBytes / 1_000_000) MB)"
+    case .unreadable: loadError = "\(name) isn't a UTF-8 text file"
+    }
+  }
+
+  private func replace(with disk: String) {
+    savedText = disk
+    loadError = nil
+    changedOnDisk = false
+    overriddenDisk = nil
+    if text != disk {
+      text = disk
+      reloads += 1
+    }
+  }
+
+  /// Take the file's current contents, dropping unsaved edits.
+  func reloadFromDisk() {
+    guard let url else { return }
+    readGeneration += 1
+    let generation = readGeneration
+    Task { [weak self] in
+      let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
+      guard let self, self.readGeneration == generation, self.url == url else { return }
+      self.accept(result)
+      // The watcher may have given up while the file was missing or being replaced.
+      if case .text = result { self.watch() }
+    }
+  }
+
+  /// A missing file came back (an agent wrote it after the link was clicked, or recreated
+  /// it): load it if there's nothing to lose, else start watching and flag the change.
+  func recheckMissing() {
+    guard missing, let url, FileManager.default.fileExists(atPath: url.path) else { return }
+    if loadError != nil || !isDirty {
+      reloadFromDisk()
+    } else {
+      missing = false
+      changedOnDisk = true
+      watch()
+    }
+  }
+
+  /// Keep the edits on screen and stop offering the disk version (the next save replaces it).
+  func keepMine() {
+    changedOnDisk = false
+    if let url, case .text(let disk) = ScratchDocument.read(url) { overriddenDisk = disk }
+  }
+
+  /// The file holds something other than what this document last loaded or saved (an agent
+  /// wrote it since), and the user hasn't chosen to keep their edits over that version.
+  func diskConflict() -> Bool {
+    guard let url else { return false }
+    switch ScratchDocument.read(url) {
+    case .text(let disk): return disk != savedText && disk != overriddenDisk
+    case .missing: return false  // saving recreates it
+    case .tooLarge, .unreadable: return true
+    }
+  }
+
+  /// Write to the document's file. Returns false (with `saveError` set) on failure; a new
+  /// document has no file yet, so callers go through `MarkdownPanelActions.save` instead.
+  @discardableResult
+  func write() -> Bool {
+    guard let url else { return false }
+    return write(to: url)
+  }
+
+  /// Write the text to `dest` and make it this document's file.
+  @discardableResult
+  func write(to dest: URL) -> Bool {
+    guard canSave else { return false }
+    let snapshot = text
+    // A read already in flight is older than this save; don't let it land afterwards.
+    readGeneration += 1
+    do {
+      try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try snapshot.write(to: dest, atomically: true, encoding: .utf8)
+    } catch {
+      saveError = "Couldn't save: \(error.localizedDescription)"
+      return false
+    }
+    saveError = nil
+    changedOnDisk = false
+    missing = false
+    overriddenDisk = nil
+    savedText = snapshot
+    let moved = url != dest.standardizedFileURL
+    url = dest.standardizedFileURL
+    loadError = nil
+    loaded = true
+    if moved { watch() }
+    return true
+  }
+
+  /// Suggested file name for Save: a new document's first heading, else its title.
+  var suggestedFileName: String {
+    if let url { return url.lastPathComponent }
+    return MarkdownNaming.fileName(for: MarkdownNaming.headingTitle(text) ?? untitledTitle)
+  }
+}
+
+/// Saving, with the save panel when a document has no file yet.
+@MainActor
+enum MarkdownPanelActions {
+  static var contentTypes: [UTType] {
+    [UTType(filenameExtension: "md", conformingTo: .plainText) ?? .plainText, .plainText]
+  }
+
+  /// Save in place, or ask where for a new document. `done` gets whether it was saved.
+  /// Nothing is written for a document without edits (so ⌘S can't revert an agent's newer
+  /// version), and overwriting a version the user hasn't seen asks first.
+  static func save(_ doc: MarkdownDocument, in window: NSWindow?, done: @escaping (Bool) -> Void = { _ in }) {
+    guard doc.canSave else { return done(false) }
+    if doc.isUntitled { return saveAs(doc, in: window, done: done) }
+    guard doc.isDirty else { return done(true) }
+    guard doc.diskConflict() else { return done(doc.write()) }
+    let alert = NSAlert()
+    alert.messageText = "\(doc.title) changed on disk"
+    alert.informativeText = "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours."
+    alert.addButton(withTitle: "Cancel")
+    let overwrite = alert.addButton(withTitle: "Overwrite")
+    overwrite.hasDestructiveAction = true
+    let handle: (NSApplication.ModalResponse) -> Void = { response in
+      if response == .alertSecondButtonReturn { done(doc.write()) } else { done(false) }
+    }
+    if let window, window.attachedSheet == nil {
+      alert.beginSheetModal(for: window, completionHandler: handle)
+    } else {
+      handle(alert.runModal())
+    }
+  }
+
+  /// Ask for a location (defaulting to the project folder) and save there. The panel is a
+  /// sheet on the window when there is one, so the rest of the app stays visible.
+  static func saveAs(_ doc: MarkdownDocument, in window: NSWindow?, done: @escaping (Bool) -> Void = { _ in }) {
+    guard doc.canSave else { return done(false) }
+    let panel = NSSavePanel()
+    panel.title = doc.isUntitled ? "Save Markdown File" : "Save As"
+    panel.nameFieldStringValue = doc.suggestedFileName
+    panel.directoryURL = doc.directory
+    panel.canCreateDirectories = true
+    panel.allowedContentTypes = contentTypes
+    panel.allowsOtherFileTypes = true
+    panel.isExtensionHidden = false
+    let finish: (NSApplication.ModalResponse) -> Void = { response in
+      guard response == .OK, let dest = panel.url else { return done(false) }
+      done(doc.write(to: dest))
+    }
+    if let window, window.attachedSheet == nil {
+      panel.beginSheetModal(for: window, completionHandler: finish)
+    } else {
+      finish(panel.runModal())
+    }
+  }
+}

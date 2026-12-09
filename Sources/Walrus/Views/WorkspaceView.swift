@@ -110,6 +110,7 @@ struct WorkspaceView: View {
   /// popup in the composer, a permission prompt, a terminal, the palette).
   private func unzoomOnEscape() -> Bool {
     guard let zoomed = model.workspace.zoomed, !model.showPalette, model.newThreadProject == nil,
+      !model.markdownPanelFocused,  // Esc there is the panel's (its find bar, say)
       model.existingSession(zoomed)?.permission == nil
     else { return false }
     let responder = NSApp.keyWindow?.firstResponder
@@ -450,7 +451,9 @@ private struct PaneMouseFocus: NSViewRepresentable {
       guard window != nil else { return }
       monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
         guard let self, event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
-          self.visibleRect.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
+          self.visibleRect.contains(self.convert(event.locationInWindow, from: nil)),
+          !MarkdownPanelHitArea.contains(event)  // the markdown panel lies over this pane
+        else { return event }
         self.action?()
         return event
       }

@@ -152,6 +152,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     func decision() -> NSApplication.TerminateReply {
       if request == nil { return confirmQuit(model) }
+      // Markdown documents live only in memory until saved; a relaunch would drop them.
+      guard model.confirmUnsavedMarkdownBeforeQuit() else {
+        AppUpdater.shared.onSparkleRelaunchAborted = nil
+        model.statusUpdatePending = false
+        ScratchWindows.terminating = false
+        return .terminateCancel
+      }
       return prepareUpdate(model) ? .terminateNow : .terminateCancel
     }
     guard needsPreparation() else { return decision() }
@@ -179,6 +186,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
   @MainActor
   private func confirmQuit(_ model: AppModel) -> NSApplication.TerminateReply {
+    guard model.confirmUnsavedMarkdownBeforeQuit() else {
+      ScratchWindows.terminating = false
+      return .terminateCancel
+    }
     let busy = model.quitBusyCount
     guard busy > 0 else { return .terminateNow }
     let alert = NSAlert()
@@ -316,6 +327,17 @@ struct WalrusCommands: Commands {
       Button("Open File in Editor…") { model.openInEditor() }
         .keyboardShortcut("o", modifiers: [.command, .option])
       Button("Open Note…") { model.openNote() }
+      Divider()
+      Button("New Markdown File") {
+        model.showMainWindow()
+        model.newMarkdown()
+      }
+      .disabled(model.projects.isEmpty)
+      Button("Open Markdown File…") {
+        model.showMainWindow()
+        model.openMarkdownWithPanel()
+      }
+      .disabled(model.projects.isEmpty)
     }
     CommandGroup(after: .textEditing) {
       Button("Find") {
@@ -385,6 +407,12 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("d", modifiers: [.command, .shift])
       Button("Toggle Files") { model.toggleInspector(.files) }
         .keyboardShortcut("e", modifiers: [.command, .shift])
+      Button("Toggle Markdown Panel") {
+        model.showMainWindow()
+        model.toggleMarkdownPanel()
+      }
+        .keyboardShortcut("m", modifiers: [.command, .shift])
+        .disabled(model.projects.isEmpty)
       Button("Toggle Browser") { model.toggleBrowser() }
         .keyboardShortcut("o", modifiers: [.command, .shift])
         .disabled(model.browserThread == nil)

@@ -470,7 +470,15 @@ struct SubagentStrip: View {
     .sheet(isPresented: presented) {
       SubagentDetailView(
         session: session,
-        onOpenFile: { model.openFile($0, in: session.thread.cwd) }
+        onOpenFile: { path in
+          let thread = session.thread
+          if let target = FileReference.resolve(path, cwd: thread.cwd), FileReference.isMarkdown(target.absolutePath) {
+            presented.wrappedValue = false
+            model.openMarkdown(target.absolutePath, project: thread.projectID)
+          } else {
+            model.openFile(path, in: thread.cwd)
+          }
+        }
       )
       .environment(model)
       .font(.system(size: model.config.chatFontSize))
