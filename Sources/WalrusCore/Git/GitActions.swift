@@ -385,18 +385,8 @@ extension Git {
     }
     stage(.checkoutUpdated)
     do {
-      let failure = try withVerifiedIndex(mainRepo, tree: result.tree, scratch: snapshot.keep) {
-        // A sibling switch can fail a smudge after writing files, before writing its
-        // index. Check for these unstaged changes while competing switches are excluded.
-        let files = g(snapshot.top, [
-          "--no-optional-locks", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=untracked", "--",
-        ])
-        guard files.ok else {
-          if files.status == 1 { throw GitError("The tracked files differ from the staged merge.") }
-          throw GitError("Couldn't verify the tracked files. \(fail(files).message)")
-        }
-        return publish()
-      }
+      let failure = try withVerifiedIndex(mainRepo, tree: result.tree, scratch: snapshot.keep, checkingFiles: true,
+        perform: publish)
       if let failure { return .failure(failure) }
     } catch {
       retainOriginals = true
@@ -408,11 +398,12 @@ extension Git {
       let reason: String
       if headRef() != ref || commitID(mainRepo, "HEAD") != merge {
         reason = "The main checkout changed again."
-      } else if stagedTree(mainRepo) != result.tree {
-        reason = "Couldn't verify the staged tree against that merge."
-      } else if hasTrackedChanges(mainRepo) {
-        reason = "Couldn't verify that the tracked files are clean."
-      } else { return nil }
+      } else {
+        do {
+          try withVerifiedIndex(mainRepo, tree: result.tree, scratch: snapshot.keep, checkingFiles: true) {}
+          return nil
+        } catch { reason = errorDetail(error) }
+      }
       return MergeFailure(
         message: "'\(branch)' was merged into '\(base)' (merge commit \(short)). \(reason) Inspect the checkout with `git status`.",
         nothingChanged: false, landed: true)
@@ -437,7 +428,7 @@ extension Git {
   /// and keep it through recovery or ref publication. A switch that won the lock
   /// first may already have installed a different tree.
   private static func withVerifiedIndex<T>(
-    _ repo: String, tree: String, scratch: String, perform: () throws -> T
+    _ repo: String, tree: String, scratch: String, checkingFiles: Bool = false, perform: () throws -> T
   ) throws -> T {
     let path = g(repo, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
     guard path.ok, path.stdout.first == "/", path.stdout.last == "\n" else {
@@ -465,6 +456,26 @@ extension Git {
     }
     guard actual == tree else {
       throw GitError("The staged tree (\(actual.prefix(12))) differs from the expected tree (\(tree.prefix(12))).")
+    }
+    if checkingFiles {
+      // A failed sibling switch can replace files without writing the index. Check
+      // even assume-unchanged entries. Git's sparse mode checks a skip-worktree
+      // entry when it is present and lets a genuinely absent sparse file stay out.
+      // Work only on the copy so the user's flags and filesystem-monitor state survive.
+      var environment = Shell.environment
+      environment["GIT_INDEX_FILE"] = copy
+      let git = ["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.sparseCheckout=true", "-c", "sparse.expectFilesOutsideOfPatterns=false"]
+      for args in [
+        ["update-index", "--ignore-submodules", "--really-refresh"],
+        ["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=untracked", "--"],
+      ] {
+        let files = Shell.runBytes(git + args, env: environment).result
+        guard files.ok else {
+          if files.status == 1 { throw GitError("The tracked files differ from the staged merge.") }
+          throw GitError("Couldn't verify the tracked files. \(fail(files).message)")
+        }
+      }
     }
     return try perform()
   }
