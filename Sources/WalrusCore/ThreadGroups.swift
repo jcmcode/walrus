@@ -112,20 +112,24 @@ extension Project {
   }
 
   /// Partition the existing sidebar order. A group-name match reveals every member.
+  /// Pinned threads come first as loose rows, lifted out of their groups: a collapsed
+  /// group must not hide a thread the user pinned to keep in view.
   public func sidebarSections(ordered threads: [ThreadInfo], matching filter: String) -> [SidebarThreadSection] {
     let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
     let groups = threadGroups ?? []
     let showAll = query.isEmpty || name.localizedCaseInsensitiveContains(query)
     func matching(_ rows: [ThreadInfo]) -> [ThreadInfo] {
       if showAll { return rows }
-      return rows.filter {
-        $0.title.localizedCaseInsensitiveContains(query) || $0.agent.localizedCaseInsensitiveContains(query)
-          || $0.branch?.localizedCaseInsensitiveContains(query) == true
-      }
+      return rows.filter { $0.matchesSidebarFilter(query) }
     }
+    let (pinned, threads) = splitPinned(threads)
+    let pinnedSections = pinned.filter { thread in
+      showAll || thread.matchesSidebarFilter(query)
+        || group(containing: thread.id)?.name.localizedCaseInsensitiveContains(query) == true
+    }.map { SidebarThreadSection(group: nil, threads: [$0], id: $0.id) }
     // Ungrouped projects already have their final row order.
     if groups.isEmpty {
-      return matching(threads).map { SidebarThreadSection(group: nil, threads: [$0], id: $0.id) }
+      return pinnedSections + matching(threads).map { SidebarThreadSection(group: nil, threads: [$0], id: $0.id) }
     }
     let membership = Dictionary(
       groups.flatMap { group in group.threadIDs.map { ($0, group.id) } },
@@ -143,6 +147,6 @@ extension Project {
     for thread in matching(buckets[nil] ?? []) {
       sections[thread.id] = SidebarThreadSection(group: nil, threads: [thread], id: thread.id)
     }
-    return sidebarItemOrder(ordered: threads).compactMap { sections[$0] }
+    return pinnedSections + sidebarItemOrder(ordered: threads).compactMap { sections[$0] }
   }
 }

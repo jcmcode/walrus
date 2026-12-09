@@ -91,6 +91,7 @@ struct RootView: View {
     .sheet(item: $model.newThreadProject) { project in
       NewThreadSheet(project: project)
     }
+    .modifier(ProjectDialogs())
     .sheet(item: Binding(get: { model.handoffDraft }, set: { if $0 == nil { model.dismissHandoff() } })) { draft in
       HandoffSheet(draft: draft)
     }

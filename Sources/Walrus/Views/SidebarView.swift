@@ -14,6 +14,8 @@ struct SidebarView: View {
   @State private var renaming: UUID?
   @State private var renameText = ""
   @State private var pendingDelete: ThreadInfo?
+  /// The archived threads one confirmation is about to delete together.
+  @State private var pendingArchivedDelete: [ThreadInfo]?
   @State private var showArchived = false
   @State private var hover = SidebarHighlight()
   @State private var press = SidebarHighlight()
@@ -25,7 +27,10 @@ struct SidebarView: View {
   /// Snapshots force a mode without touching user defaults.
   var allProjectsOverride: Bool?
 
-  init(allProjectsOverride: Bool? = nil) { self.allProjectsOverride = allProjectsOverride }
+  init(allProjectsOverride: Bool? = nil, initialFilter: String = "") {
+    self.allProjectsOverride = allProjectsOverride
+    _filter = State(initialValue: initialFilter)  // snapshots only
+  }
   private var allProjects: Bool {
     get { allProjectsOverride ?? allProjectsStored }
     nonmutating set { allProjectsStored = newValue }
@@ -145,6 +150,33 @@ struct SidebarView: View {
         Text("This removes the transcript and its terminal sessions.")
       }
     }
+    .confirmationDialog(
+      archivedDeleteTitle,
+      isPresented: Binding(get: { pendingArchivedDelete != nil }, set: { if !$0 { pendingArchivedDelete = nil } }),
+      titleVisibility: .visible
+    ) {
+      Button("Delete All Archived", role: .destructive) {
+        if let archived = pendingArchivedDelete { model.deleteArchivedThreads(archived) }
+        pendingArchivedDelete = nil
+      }
+      Button("Cancel", role: .cancel) { pendingArchivedDelete = nil }
+    } message: {
+      let archived = pendingArchivedDelete ?? []
+      Text(
+        ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
+          .bulkMessage(count: archived.count))
+    }
+  }
+
+  /// Names the project when the list holds only one, so the scope of "all" is never a guess.
+  private var archivedDeleteTitle: String {
+    let archived = pendingArchivedDelete ?? []
+    let noun = archived.count == 1 ? "1 archived thread" : "all \(archived.count) archived threads"
+    let owners = Set(archived.map(\.projectID))
+    if model.projects.count > 1, owners.count == 1, let name = model.projects.first(where: { owners.contains($0.id) })?.name {
+      return "Delete \(noun) in “\(name)”?"
+    }
+    return "Delete \(noun)?"
   }
 
   /// Default view: only the active project's threads (the switcher above is the header).
@@ -187,8 +219,12 @@ struct SidebarView: View {
         }
       }
     }
-    if !filtering && !model.archivedThreads.isEmpty {
-      archivedSection(model.archivedThreads).padding(.top, 12)
+    // A filter also finds archived threads, listed open in their own section.
+    let archived = filtering
+      ? ArchivedThreads.matching(model.archivedThreads, filter: filter, projects: model.projects)
+      : model.archivedThreads
+    if !archived.isEmpty {
+      archivedSection(archived, expanded: filtering || showArchived).padding(.top, 12)
     }
   }
 
@@ -214,7 +250,7 @@ struct SidebarView: View {
         .modifier(SidebarDropTarget(projectID: project.id, section: section, drag: drag))
         .padding(.vertical, 2)
       } else if let thread = section.threads.first {
-        threadRow(thread)
+        threadRow(thread, pinned: project.isPinned(thread.id))
           .modifier(SidebarDropTarget(projectID: project.id, section: section, drag: drag))
       }
     }
@@ -234,12 +270,13 @@ struct SidebarView: View {
     .buttonStyle(.plain)
   }
 
-  private func threadRow(_ thread: ThreadInfo) -> some View {
+  private func threadRow(_ thread: ThreadInfo, pinned: Bool = false) -> some View {
     ThreadRow(
       thread: thread,
       hover: hover,
       press: press,
       selectionNS: selectionNS,
+      pinned: pinned,
       isRenaming: renaming == thread.id,
       text: $renameText,
       onDragStart: drag.trackDrag,
@@ -367,10 +404,11 @@ struct SidebarView: View {
     .padding(.top, 48)
   }
 
-  private func archivedSection(_ archived: [ThreadInfo]) -> some View {
-    VStack(alignment: .leading, spacing: 2) {
+  private func archivedSection(_ archived: [ThreadInfo], expanded: Bool? = nil) -> some View {
+    let showArchived = expanded ?? self.showArchived
+    return VStack(alignment: .leading, spacing: 2) {
       Button {
-        withAnimation(Theme.snappy) { showArchived.toggle() }
+        withAnimation(Theme.snappy) { self.showArchived.toggle() }
       } label: {
         HStack(spacing: 5) {
           Image(systemName: "chevron.right")
@@ -393,6 +431,21 @@ struct SidebarView: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
+      .disabled(filtering)
+      // While filtering the list is a subset, and "all" would not mean what it says.
+      .overlay(alignment: .trailing) {
+        if showArchived && !filtering {
+          ChromeIconButton(symbol: "trash", help: "Delete All Archived…", size: 20, iconSize: 10) {
+            pendingArchivedDelete = archived
+          }
+          .accessibilityLabel("Delete All Archived")
+        }
+      }
+      .contextMenu {
+        if !filtering {
+          Button("Delete All Archived…", role: .destructive) { pendingArchivedDelete = archived }
+        }
+      }
 
       if showArchived {
         ForEach(archived) { thread in
@@ -438,6 +491,10 @@ struct SidebarView: View {
     SessionSplitMenu(thread: thread)
     Button("Rename…") { beginRename(thread) }
     if let project = model.project(for: thread) {
+      let pinned = project.isPinned(thread.id)
+      Button(pinned ? "Unpin" : "Pin") {
+        withAnimation(Theme.snappy) { model.setPinned(thread, !pinned) }
+      }
       Menu("Move to Group") {
         let current = project.group(containing: thread.id)?.id
         ForEach(project.threadGroups ?? []) { group in
@@ -756,6 +813,8 @@ struct ThreadRow: View {
   let hover: SidebarHighlight
   let press: SidebarHighlight
   let selectionNS: Namespace.ID
+  /// Passed in by the list: the row itself observes nothing about its project.
+  var pinned = false
   var isRenaming = false
   @Binding var text: String
   var onDragStart: () -> Void
@@ -822,6 +881,13 @@ struct ThreadRow: View {
               .font(Theme.ui(12, selected ? .semibold : .regular))
               .foregroundStyle(emphasized ? Theme.text : Theme.textDim)
               .lineLimit(1)
+            if pinned {
+              Image(systemName: "pin.fill")
+                .font(.system(size: 8))
+                .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
+                .rotationEffect(.degrees(45))
+                .accessibilityLabel("Pinned")
+            }
             Spacer(minLength: 4)
             Text(thread.updated, format: .relative(presentation: .named, unitsStyle: .narrow))
               .font(Theme.mono(9.5))

@@ -254,6 +254,12 @@ struct ProjectContextMenu: View {
       }
     }
     Divider()
+    Button("Rename…") { model.beginProjectRename(current) }
+    Button("Move Up") { withAnimation(Theme.snappy) { model.moveProject(current, by: -1) } }
+      .disabled(model.projects.first?.id == current.id)
+    Button("Move Down") { withAnimation(Theme.snappy) { model.moveProject(current, by: 1) } }
+      .disabled(model.projects.last?.id == current.id)
+    Divider()
     Button("Copy Path") {
       NSPasteboard.general.clearContents()
       NSPasteboard.general.setString(current.path, forType: .string)
@@ -262,7 +268,7 @@ struct ProjectContextMenu: View {
       NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: current.path)
     }
     Divider()
-    Button("Remove Project", role: .destructive) { model.removeProject(current) }
+    Button("Remove Project…", role: .destructive) { model.pendingProjectRemoval = current }
   }
 
   @ViewBuilder private func checkLabel(_ title: String, checked: Bool) -> some View {

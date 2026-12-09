@@ -3,14 +3,14 @@ import Foundation
 extension Project {
   public func orderedThreads(_ threads: [ThreadInfo]) -> [ThreadInfo] {
     let active = threads.filter(isSidebarThread)
-    guard let threadOrder else { return active.sorted { $0.updated > $1.updated } }
+    guard let threadOrder else { return pinnedFirst(active.sorted { $0.updated > $1.updated }) }
     let ranks = Dictionary(
       threadOrder.enumerated().map { index, id in (id, index) }, uniquingKeysWith: min)
-    return active.sorted { lhs, rhs in
+    return pinnedFirst(active.sorted { lhs, rhs in
       // Newly created threads appear above the saved order, newest first.
       let left = ranks[lhs.id] ?? -1, right = ranks[rhs.id] ?? -1
       return left == right ? lhs.created > rhs.created : left < right
-    }
+    })
   }
 
   /// Group IDs share the saved order with thread IDs. Older orders contain only threads
@@ -27,9 +27,14 @@ extension Project {
   public mutating func moveThreadGroup(
     _ source: UUID, relativeTo target: UUID, after: Bool, threads: [ThreadInfo]
   ) -> Bool {
-    guard threadGroups?.contains(where: { $0.id == source }) == true, group(containing: target) == nil
+    guard threadGroups?.contains(where: { $0.id == source }) == true, group(containing: target) == nil || isPinned(target)
     else { return false }
     let order = sidebarItemOrder(ordered: orderedThreads(threads))
+    // The pinned block holds only threads. A group dropped on it lands directly below.
+    if isPinned(target) {
+      threadOrder = [source] + order.filter { $0 != source }
+      return true
+    }
     return moveSidebarItem(source, relativeTo: target, after: after, in: order)
   }
 
@@ -40,9 +45,14 @@ extension Project {
   ) -> Bool {
     guard source != target else { return false }
     let ordered = orderedThreads(threads)
-    guard let sourceThread = ordered.first(where: { $0.id == source }), ordered.contains(where: { $0.id == target }),
-      moveSidebarItem(source, relativeTo: target, after: after, in: sidebarItemOrder(ordered: ordered))
+    guard let sourceThread = ordered.first(where: { $0.id == source }), ordered.contains(where: { $0.id == target })
     else { return false }
+    // A drop inside the pinned block pins the thread there and leaves its group alone.
+    if isPinned(target) { return pin(source, relativeTo: target, after: after) }
+    guard moveSidebarItem(source, relativeTo: target, after: after, in: sidebarItemOrder(ordered: ordered))
+    else { return false }
+    // Dragging a pinned thread down into the list is how it leaves the block.
+    unpin([source])
     moveThread(sourceThread, toGroup: group(containing: target)?.id)
     return true
   }
