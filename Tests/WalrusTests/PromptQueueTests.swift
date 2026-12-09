@@ -504,6 +504,11 @@ func promptQueueTests(_ t: T) throws {
       t.eq(DraftStore(url: url).load(keeping: nil)[a], both + " more")
       again.save([a: "short"])
       again.flush()
+      // Kept whole while its receipts are outstanding, an ordinary draft once they are not.
+      t.eq(DraftStore.decodeUncapped((try? Data(contentsOf: url)) ?? Data()), [a])
+      again.confirmReturns(["big1", "big2", "r2"])
+      again.save([a: "short"])
+      again.flush()
       t.eq(DraftStore.decodeUncapped((try? Data(contentsOf: url)) ?? Data()), [])
 
       // A write that fails is reported: the ids are remembered for this run (a repeat is
