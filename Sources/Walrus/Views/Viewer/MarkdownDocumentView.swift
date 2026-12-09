@@ -8,6 +8,8 @@ struct MarkdownDocumentView: View {
   let text: String
   /// Absolute directory containing the document (relative links/images resolve from here).
   let directory: String
+  /// Whether `open` accepts a `path:line` suffix (see `FileLinkContext.acceptsLine`).
+  var acceptsLine: Bool = false
   /// Called with an absolute path when a link to a local file is clicked.
   var open: (String) -> Void
 
@@ -26,7 +28,7 @@ struct MarkdownDocumentView: View {
       }
       .font(.system(size: 14))
       .environment(\.chatFontSize, 14)
-      .environment(\.fileLinks, FileLinkContext(baseDir: directory, open: open))
+      .environment(\.fileLinks, FileLinkContext(baseDir: directory, acceptsLine: acceptsLine, open: open))
       .textSelection(.enabled)
       .padding(.horizontal, 22).padding(.vertical, 18)
       .frame(maxWidth: 860, alignment: .leading)

@@ -128,3 +128,34 @@ public enum MarkdownNaming {
     return nil
   }
 }
+
+/// Locate a 1-based line in UTF-16 code units (for `NSTextView` / `NSString`).
+public enum MarkdownLineLocation {
+  /// UTF-16 offset and length of the 1-based `line` (excluding its trailing newline).
+  /// Clamps out-of-range lines to the first or last line; returns nil for empty text.
+  public static func utf16Range(ofLine line: Int, in text: String) -> (location: Int, length: Int)? {
+    let units = text.utf16
+    guard !units.isEmpty else { return nil }
+    let target = max(1, line)
+    var current = 1
+    var start = units.startIndex
+    var index = units.startIndex
+    while index < units.endIndex {
+      if units[index] == 0x0A {
+        if current == target {
+          var end = index
+          if end > start, units[units.index(before: end)] == 0x0D { end = units.index(before: end) }
+          return (units.distance(from: units.startIndex, to: start), units.distance(from: start, to: end))
+        }
+        current += 1
+        index = units.index(after: index)
+        start = index
+      } else {
+        index = units.index(after: index)
+      }
+    }
+    var end = units.endIndex
+    if end > start, units[units.index(before: end)] == 0x0D { end = units.index(before: end) }
+    return (units.distance(from: units.startIndex, to: start), units.distance(from: start, to: end))
+  }
+}
