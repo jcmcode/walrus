@@ -84,12 +84,21 @@ enum ComposerSnapshots {
     return path
   }
 
+  /// A real file for the tray's file chip: a chip whose file is missing renders as unavailable.
+  private static func sampleFile(_ name: String) -> String {
+    let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("walrus-snap-files")
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = (dir as NSString).appendingPathComponent(name)
+    try? Data("// swift-tools-version: 6.2\n".utf8).write(to: URL(fileURLWithPath: path))
+    return path
+  }
+
   static func render(_ r: Snapshots.Renderer) {
     let s = session("claude")
     let atts = [
       PromptBuilder.attachment(path: sampleImage("a", .systemTeal, .systemIndigo)),
       PromptBuilder.attachment(path: sampleImage("b", .systemOrange, .systemPink)),
-      Attachment(kind: .file, path: "/Users/dev/walrus/Package.swift"),
+      Attachment(kind: .file, path: sampleFile("Package.swift")),
     ]
     r.model.draftAttachments[s.thread.id] = atts
     r.model.drafts[s.thread.id] = "The sidebar overlaps the header at narrow widths.\nScreenshots attached."
