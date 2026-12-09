@@ -140,11 +140,17 @@ func sessionHostTests(_ t: T) throws {
     t.eq(restored.items.filter { $0.kind == .assistant }.map(\.text), ["a=deny,7=allow", "prompts=2"])
     t.eq(restored.items.filter { $0.kind == .user }.count, 2)
 
-    var retired = false
-    t.expect(rig.wait {
-      if !retired { retired = (try? second.retireIfIdle(mirrorsIdle: true)) == true }
-      return retired
-    }, "the host can retire once its last delivery is acknowledged")
+    // The mirror can show idle before the host's last delivery is acknowledged.
+    // Retry a deferred retirement as the GUI does, and surface any RPC error.
+    @MainActor func waitForRetirement(_ client: SessionHostClient) throws -> Bool {
+      let deadline = Date().addingTimeInterval(10)
+      repeat {
+        if try client.retireIfIdle(mirrorsIdle: true) { return true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      } while Date() < deadline
+      return false
+    }
+    t.expect(try waitForRetirement(second), "the host can retire once its last delivery is acknowledged")
     t.expect(!FakeAgentRig.alive(pid), "retirement stops the original adapter")
     index.threads = mirrors.values.map(\.thread)
     store.save(index)
@@ -242,7 +248,7 @@ func sessionHostTests(_ t: T) throws {
     t.expect(rig.wait { reclaimed.permission != nil }, "the second prompt replaces the answered one")
     reclaimed.respond(optionID: "allow")
     t.expect(rig.wait { reclaimed.status == .idle })
-    t.eq(try legacy.retireIfIdle(mirrorsIdle: true), true)
+    t.expect(try waitForRetirement(legacy), "the legacy host retires after its final delivery")
     t.expect((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).isEmpty)
 
     // A crash or force quit (the window process dies with no handoff) leaves busy agents
