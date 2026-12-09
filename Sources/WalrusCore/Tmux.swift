@@ -146,8 +146,9 @@ public enum Tmux {
     return r.stdout.split(separator: "\n").map(String.init)
   }
 
-  /// The session behind a thread's first terminal tab. Core needs the name too: a new
-  /// worktree's setup command starts there before the user has opened the terminal.
+  /// The session behind the first tab of a thread's terminal drawer (⌘J). Core needs the name
+  /// too: a new worktree's setup command starts there before the user has opened the drawer.
+  /// (A terminal opened beside a chat with ⌘T is a scratch pane with a session of its own.)
   public static func threadSessionName(_ thread: UUID) -> String {
     sessionName("t-" + thread.uuidString.lowercased())
   }

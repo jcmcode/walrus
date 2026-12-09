@@ -407,6 +407,9 @@ final class AppModel {
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
+  /// Panes of the active workspace lying under the markdown panel right now, reported by
+  /// `MarkdownDockHost` (only it knows the geometry). A chat there isn't being watched.
+  var markdownCoveredPanes: Set<UUID> = []
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
@@ -775,6 +778,8 @@ final class AppModel {
 
   /// Bring the main window forward, recreating it if it was closed.
   func showMainWindow() {
+    // An isolated run (snapshots, soaks) has no main window and must never take the user's focus.
+    guard !Snapshots.isIsolatedRun else { return }
     NSApp.activate(ignoringOtherApps: true)
     if let w = mainWindow, w.isVisible || w.isMiniaturized {
       if w.isMiniaturized { w.deminiaturize(nil) }
@@ -887,7 +892,7 @@ final class AppModel {
   func hasVisibleTerminal(_ thread: ThreadInfo) -> Bool { !visibleTerminals(of: thread).isEmpty }
 
   /// `thread`'s own terminals on screen in its project's layout, in screen order.
-  private func visibleTerminals(of thread: ThreadInfo) -> [UUID] {
+  func visibleTerminals(of thread: ThreadInfo) -> [UUID] {
     let layout = spaces.layout(for: thread.projectID)
     return layout.threadIDs.filter {
       layout.owner(of: $0) == thread.id && ScratchStore.shared.entry($0)?.item.isTerminal == true

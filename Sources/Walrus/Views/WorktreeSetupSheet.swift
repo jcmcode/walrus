@@ -59,7 +59,7 @@ struct WorktreeSetupSheet: View {
         .padding(.horizontal, 8).frame(height: 26)
         .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
         .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
-      Text("Runs in your shell in the new thread's terminal (⌘J) while the agent starts; the first prompt doesn't wait for it. "
+      Text("Runs in your shell in the new thread's terminal drawer (⌘J) while the agent starts; the first prompt doesn't wait for it. "
         + "This setup is kept in Walrus on this Mac, never in the repository. It also applies to subagent worktrees, "
         + "except while an older session host is still running after an update. "
         + "It is skipped for a pull request from a fork and worktrees cut from it.")

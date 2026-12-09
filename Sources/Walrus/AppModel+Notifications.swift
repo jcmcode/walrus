@@ -141,15 +141,19 @@ extension AppModel {
   }
 
   /// The sessions the user is looking at. With the main window holding the keyboard that
-  /// is the active pane (a thread, or a subagent docked as a pane). With the subagent
-  /// viewer sheet holding it, the subagent the sheet shows. Nothing while the Session
+  /// is the active pane (a thread, or a subagent docked as a pane), or the chat the active
+  /// pane belongs to when it is that chat's own terminal or browser beside it
+  /// (`WorkspaceLayout.watchedPane`). Wherever in the window the keyboard is (the sidebar,
+  /// the inspector, the markdown panel), that pane counts while it is in view: not when the
+  /// markdown panel lies over it, nor behind another zoomed pane. With the subagent
+  /// viewer sheet holding the keyboard, the subagent the sheet shows. Nothing while the Session
   /// Board, GitHub, the branch graph or a Ramble covers the workspace, while the command
   /// palette is open over it, or while another window (a note, Settings) or another app
   /// is in front. This one answer decides whether an event is news (`notifyThread`) and
   /// what `threadBecameVisible` marks read and clears.
   var watchedSessions: Set<UUID> {
     guard showingWorkspace, !showPalette else { return [] }
-    if mainWindowHasKeyboard { return workspace.active.map { [$0] } ?? [] }
+    if mainWindowHasKeyboard { return workspace.watchedPane(covered: markdownCoveredPanes).map { [$0] } ?? [] }
     if viewerSheetHasKeyboard, case .session(let child)? = SubagentNavigator.shared.path.last { return [child] }
     return []
   }
@@ -182,8 +186,11 @@ extension AppModel {
   /// even if it already was: news can arrive for it while the window is not key.
   func threadBecameVisible(force: Bool = false) {
     // "Next thread needing attention" only continues its walk while the thread it landed
-    // on stays in front.
-    if let jump = attentionJump, jump.thread != workspace.active { attentionJump = nil }
+    // on stays in front. (Its own terminal or browser taking the focus is not leaving it.)
+    if let jump = attentionJump {
+      let active = workspace.active
+      if jump.thread != active, jump.thread != active.flatMap({ workspace.owner(of: $0) }) { attentionJump = nil }
+    }
     let prefs = notificationPrefs
     let watched = watchedSessions
     let seen = force ? watched : watched.subtracting(prefs.visible)
@@ -321,6 +328,8 @@ extension AppModel {
   private func watchVisibleThread() {
     withObservationTracking {
       _ = workspace.active
+      _ = workspace.zoomed
+      _ = markdownCoveredPanes
       _ = showingWorkspace
       _ = showPalette
       _ = SubagentNavigator.shared.path

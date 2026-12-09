@@ -59,6 +59,19 @@ public enum MarkdownDockGeometry {
     return Placement(mode: .push, width: clamp(full * CGFloat(defaultFraction)))
   }
 
+  /// The panes a panel placed as `placement` hides: those lying wholly under it. None when it
+  /// sits beside the workspace (`push`); all of them when it is expanded. The same test that
+  /// hides the panel when the user picks a session beneath it.
+  public static func coveredPanes(
+    root: WorkspaceNode?, viewport: CGSize, placement: Placement,
+    minimum: (UUID) -> CGSize = { _ in WorkspaceGeometry.minimumPane }
+  ) -> Set<UUID> {
+    guard let root, placement.mode == .cover else { return [] }
+    let edge = viewport.width - placement.width
+    let geometry = WorkspaceGeometry(root: root, viewport: viewport, minimum: minimum)
+    return Set(geometry.panes.filter { $0.frame.minX >= edge - 1 }.map(\.id))
+  }
+
   /// Width of the right-hand column of a left/right split, when the layout fits the
   /// viewport (a scrolled layout has no fixed right column to line up with).
   static func rightColumn(root: WorkspaceNode?, viewport: CGSize, minimum: (UUID) -> CGSize) -> CGFloat? {

@@ -589,8 +589,10 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// The window's name, for the notice that tells the user where the command is running.
   public static let windowName = "setup"
 
-  /// Run the command in a tmux window of its own in the thread's terminal session on Walrus's
-  /// socket, so the user sees it by opening the thread's terminal. It doesn't wait: the
+  /// Run the command in a tmux window of its own in the thread's drawer session (⌘J,
+  /// `Tmux.threadSessionName`) on Walrus's socket, so the user sees it by opening the thread's
+  /// terminal drawer. Not a terminal beside the chat (⌘T): those are panes only the window
+  /// can make, and this also runs in the session host for subagents. It doesn't wait: the
   /// agent's first prompt goes out meanwhile. `intro` is printed first (what was copied).
   /// Synchronous but quick; call off the main thread.
   ///
@@ -762,18 +764,18 @@ public enum WorktreeSetupRuns {
         if started.inBackground, !run.isCancelled {
           await report(Update(
             lines: [
-              "The terminal was already open, so the setup command is running in a second tmux window "
+              "The terminal drawer was already open, so the setup command is running in a second tmux window "
                 + "(“\(WorktreeSetup.windowName)”) behind it, and nothing was typed into your shell. "
-                + "To see it, press Ctrl-B then N in the thread's terminal (⌘J)."
+                + "To see it, press Ctrl-B then N in the thread's terminal drawer (⌘J)."
             ], isFailure: false))
         }
         switch WorktreeSetup.waitForExit(started, timeout: commandTimeout, socket: socket, cancelled: cancelled) {
         case .exited(let status) where status != 0:
-          failures = ["The setup command exited with status \(status). Its output is in the thread's terminal (⌘J)."]
+          failures = ["The setup command exited with status \(status). Its output is in the thread's terminal drawer (⌘J)."]
         case .timedOut:
           failures = [
             "The setup command is still running after \(Int(commandTimeout / 60)) minutes. Walrus has stopped waiting "
-              + "for it and won't report how it ends; it is still in the thread's terminal (⌘J)."
+              + "for it and won't report how it ends; it is still in the thread's terminal drawer (⌘J)."
           ]
         case .exited, .windowClosed, .cancelled:
           break

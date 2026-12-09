@@ -3,6 +3,7 @@ import WalrusCore
 
 /// Companion panes (terminals, notes, browsers) follow their owner thread on and off screen.
 func workspaceCompanionTests(_ t: T) throws {
+  watchedPaneTests(t)
   let x = UUID(), y = UUID(), z = UUID(), t1 = UUID(), t2 = UUID(), u1 = UUID()
   let names = [x: "X", y: "Y", z: "Z", t1: "t1", t2: "t2", u1: "u1"]
   /// The tree as `h(a,v(b,c))`: h/v is the split axis, fractions are checked separately.
@@ -427,4 +428,45 @@ private func workspaceCompanionLenientDecodeTests(_ t: T) throws {
   t.eq(entryBad.owners, [t1: x])
   t.eq(entryBad.companions(of: x), [t1])
   t.eq(entryBad.stash.count, 1)
+}
+
+/// Which pane counts as being looked at (`WorkspaceLayout.watchedPane`), for notifications.
+private func watchedPaneTests(_ t: T) {
+  let chat = UUID(), terminal = UUID(), other = UUID(), loose = UUID()
+  var layout = WorkspaceLayout()
+  t.eq(layout.watchedPane(), nil)
+  layout.open(chat)
+  t.eq(layout.watchedPane(), chat)
+  // In the chat's own terminal, the chat beside it is still what is being watched.
+  layout.attach(terminal, to: chat)
+  t.eq(layout.active, terminal)
+  t.eq(layout.watchedPane(), chat)
+  // Another chat in a split is watched only while it is the active pane.
+  layout.place(other, beside: chat, edge: .leading)
+  t.eq(layout.watchedPane(), other)
+  layout.focus(terminal)
+  t.eq(layout.watchedPane(), chat)
+  // A standalone terminal stands for itself: no chat is watched from it.
+  layout.dock(loose, beside: other, edge: .bottom)
+  layout.focus(loose)
+  t.eq(layout.watchedPane(), loose)
+  // Zoomed on the terminal, its chat is off screen.
+  layout.focus(terminal)
+  layout.toggleZoom(terminal)
+  t.eq(layout.watchedPane(), nil)
+  layout.toggleZoom(terminal)
+  layout.toggleZoom(chat)
+  t.eq(layout.watchedPane(), chat)
+  layout.toggleZoom(chat)
+  // Under the markdown panel the chat isn't in view, from itself or from its terminal.
+  layout.focus(terminal)
+  t.eq(layout.watchedPane(covered: [chat]), nil)
+  t.eq(layout.watchedPane(covered: [terminal]), chat)
+  layout.focus(chat)
+  t.eq(layout.watchedPane(covered: [chat, terminal]), nil)
+  t.eq(layout.watchedPane(covered: [other]), chat)
+  // Detached, the terminal no longer speaks for the chat.
+  layout.detach(terminal)
+  layout.focus(terminal)
+  t.eq(layout.watchedPane(), terminal)
 }

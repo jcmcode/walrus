@@ -24,6 +24,10 @@ struct MarkdownDockHost<Content: View>: View {
         minimum: { id in
           model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
         })
+      let covered = shown
+        ? MarkdownDockGeometry.coveredPanes(root: root, viewport: proxy.size, placement: placement) { id in
+          model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
+        } : []
       ZStack(alignment: .topLeading) {
         content
           .frame(width: shown ? placement.workspaceWidth(in: proxy.size.width) : proxy.size.width,
@@ -40,6 +44,11 @@ struct MarkdownDockHost<Content: View>: View {
             .zIndex(3)
         }
       }
+      // Notifications treat a chat under the panel as out of view (`AppModel.watchedSessions`).
+      .onChange(of: covered, initial: true) { _, now in
+        if model.markdownCoveredPanes != now { model.markdownCoveredPanes = now }
+      }
+      .onDisappear { if !model.markdownCoveredPanes.isEmpty { model.markdownCoveredPanes = [] } }
       .onChange(of: model.selection) { old, id in
         // Picking a session the panel hides (from the sidebar or palette) brings it back.
         // Switching projects isn't picking one: each project keeps its own panel.
@@ -371,7 +380,9 @@ private struct MarkdownDocumentPane: View {
         if FileReference.isMarkdown(path) {
           model.openMarkdown(path)
         } else {
-          NSWorkspace.shared.open(URL(fileURLWithPath: path))
+          // Like a ⌘-clicked file link in chat: the configured editor, else the default app,
+          // and never something that would run (`ExternalEditor.defaultOpen`).
+          model.openInExternalEditor(URL(fileURLWithPath: path))
         }
       }
     }

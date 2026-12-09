@@ -232,6 +232,20 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return true
   }
 
+  /// The pane the user counts as looking at while the active pane holds the focus: the active
+  /// pane itself, or the chat it belongs to when it is that chat's terminal or browser shown
+  /// beside it (working in a chat's own terminal, its replies are in plain view). Nil when that
+  /// pane isn't actually in view: hidden behind another zoomed pane, or in `covered` (panes
+  /// under something laid over the workspace, the markdown panel). A companion on screen
+  /// without its owner stands for itself. Notifications ask this to decide what is news.
+  public func watchedPane(covered: Set<UUID> = []) -> UUID? {
+    let ids = threadIDs
+    guard let active, ids.contains(active) else { return nil }
+    let pane = owners[active].flatMap { ids.contains($0) ? $0 : nil } ?? active
+    if let zoomed, zoomed != pane { return nil }
+    return covered.contains(pane) ? nil : pane
+  }
+
   /// The visible panes that leave together with `pane` when something opens in its place:
   /// `anchor` is the owner (or `pane` itself) and `members` lists the group in screen order.
   public func group(containing pane: UUID) -> (anchor: UUID, members: [UUID]) {

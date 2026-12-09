@@ -38,6 +38,21 @@ private func placementTests(_ t: T) {
   t.eq(pair.width, 1200 - (598 + 5))  // first = round(1195 * 0.5) = 598
   t.eq(pair.workspaceWidth(in: 1200), 1200)
 
+  // What the panel hides (so a chat under it doesn't count as being watched): the right
+  // column of a pair, nothing when it sits beside a single session, everything when expanded.
+  func covered(_ root: WorkspaceNode, _ placement: G.Placement) -> Set<UUID> {
+    G.coveredPanes(root: root, viewport: viewport, placement: placement)
+  }
+  let pairRoot = split(.horizontal, 0.5, .pane(A), .pane(B))
+  t.eq(covered(pairRoot, place(pairRoot)), [B])
+  t.eq(covered(.pane(A), single), [])
+  t.eq(covered(pairRoot, place(pairRoot, expanded: true)), [A, B])
+  let grid = split(.horizontal, 0.5, split(.vertical, 0.5, .pane(A), .pane(C)), split(.vertical, 0.5, .pane(B), .pane(D)))
+  t.eq(covered(grid, place(grid)), [B, D])
+  // Dragged narrower than the column, it no longer hides the pane it only overlaps.
+  t.eq(covered(pairRoot, place(pairRoot, fraction: 0.35)), [])
+  t.eq(G.coveredPanes(root: nil, viewport: viewport, placement: pair), [])
+
   // Quartet (two columns of two rows): covers the right column.
   let quartet = place(split(.horizontal, 0.5, split(.vertical, 0.5, .pane(A), .pane(C)),
                             split(.vertical, 0.5, .pane(B), .pane(D))))

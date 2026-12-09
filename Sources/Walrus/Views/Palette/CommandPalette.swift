@@ -513,12 +513,16 @@ private extension CommandPalette {
             TerminalTabStore.shared.addTab(for: t, model: model)
             model.showTerminal = true
           }))
+    }
+    // From the chat or from one of its own terminals: the terminal in focus, else the open
+    // drawer's tab, else the one beside the chat (`terminalOutputSource`).
+    if let t = model.terminalOutputTarget, !t.isHidden, !t.archived {
       out.append(
         PaletteItem(
           id: "term-send", category: "Actions",
           title: "Insert Terminal Output into Message",
-          subtitle: "Last \(ComposerSnippet.terminalLines) lines · \(t.title)",
-          symbol: "text.insert", tint: Theme.accent,
+          subtitle: "Last \(ComposerSnippet.terminalLines) lines of “\(model.terminalOutputSource(for: t).title)” · \(t.title)",
+          symbol: "text.insert", tint: Theme.accent, searchText: "shell output paste send",
           action: { [model] in model.sendTerminalOutput(of: t) }))
     }
     for p in model.projects {

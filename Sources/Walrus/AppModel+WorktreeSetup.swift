@@ -35,8 +35,8 @@ extension AppModel {
 
   /// Call once a thread exists for a checkout. If Walrus has just created that worktree (and
   /// not merely reused one), copy the project's files into it and start its setup command in
-  /// the thread's terminal. Nothing waits for it: the agent connects and takes its first
-  /// prompt meanwhile, and the user can watch the command by opening the terminal.
+  /// the thread's terminal drawer (⌘J). Nothing waits for it: the agent connects and takes its
+  /// first prompt meanwhile, and the user can watch the command by opening the drawer.
   func runWorktreeSetup(for thread: ThreadInfo) {
     guard thread.isWorktree else { return }
     let path = thread.effectiveWorktreePath
@@ -139,20 +139,60 @@ extension AppModel {
     focusComposer(thread)
   }
 
-  /// Put the recent output of the thread's active terminal tab into its composer.
-  func sendTerminalOutput(of thread: ThreadInfo) {
+  /// The chat "Insert Terminal Output" writes to from the palette: the selected thread, or the
+  /// chat the selected terminal belongs to (a terminal opened beside it with ⌘T).
+  var terminalOutputTarget: ThreadInfo? {
+    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
+  }
+
+  /// Which of `thread`'s terminals "Insert Terminal Output" reads. A chat has two kinds: the
+  /// terminals opened beside it (⌘T, companion panes) and the tabs of its drawer (⌘J). The
+  /// one the user is in wins, then the drawer while it is open, then a terminal on screen
+  /// beside the chat, and last the drawer's tab even when closed (a new worktree's setup
+  /// command runs there).
+  func terminalOutputSource(for thread: ThreadInfo) -> (session: String, title: String) {
+    func companion(_ id: UUID) -> (session: String, title: String) {
+      let title = ScratchStore.shared.title(id)
+      return (ScratchWindows.sessionName(id), title.isEmpty ? "Terminal" : title)
+    }
+    let own = visibleTerminals(of: thread)
+    if spaces.active == thread.projectID, let active = workspace.active, own.contains(active) {
+      return companion(active)
+    }
+    if !terminalThreads.contains(thread.id), let beside = own.last { return companion(beside) }
     let store = TerminalTabStore.shared
     let tabs = store.tabs(for: thread, model: self)
     let active = store.activeID(for: thread, model: self)
-    guard let tab = tabs.first(where: { $0.id == active }) ?? tabs.first else { return }
-    let (session, name, id) = (tab.sessionName, tab.title, thread.id)
+    let tab = tabs.first { $0.id == active } ?? tabs[0]
+    return (tab.sessionName, tab.title)
+  }
+
+  /// Put the recent output of one of the thread's terminals (`terminalOutputSource`) into its
+  /// composer.
+  func sendTerminalOutput(of thread: ThreadInfo) {
+    let source = terminalOutputSource(for: thread)
+    insertTerminalOutput(session: source.session, title: source.title, into: thread.id)
+  }
+
+  /// Put the recent output of the terminal pane `pane` into the composer of the chat it
+  /// belongs to (the button in a chat terminal's bar).
+  func sendTerminalOutput(ofPane pane: UUID) {
+    guard let owner = ScratchStore.shared.entry(pane)?.ownerThread, threadInfo(for: owner) != nil else {
+      return NSSound.beep()
+    }
+    let title = ScratchStore.shared.title(pane)
+    insertTerminalOutput(
+      session: ScratchWindows.sessionName(pane), title: title.isEmpty ? "Terminal" : title, into: owner)
+  }
+
+  private func insertTerminalOutput(session: String, title: String, into thread: UUID) {
     Task {
       let text = await Task.detached(priority: .userInitiated) {
-        Tmux.capture(session, lines: ComposerSnippet.terminalLines).flatMap { ComposerSnippet.terminal($0, name: name) }
+        Tmux.capture(session, lines: ComposerSnippet.terminalLines).flatMap { ComposerSnippet.terminal($0, name: title) }
       }.value
       // Nothing to send: the terminal was never opened, or it is empty.
       guard let text else { return NSSound.beep() }
-      insertSnippet(text, thread: id)
+      insertSnippet(text, thread: thread)
     }
   }
 

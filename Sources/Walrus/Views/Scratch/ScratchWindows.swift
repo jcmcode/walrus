@@ -747,7 +747,19 @@ private struct ScratchTerminalView: View {
         ) {
           if let owner { CompanionOwnerChip(owner: owner) }
         } controls: {
-          EmptyView()
+          // Like the drawer's tab bar: hand what the shell printed to the chat it belongs to.
+          if owner != nil {
+            Button { model.sendTerminalOutput(ofPane: id) } label: {
+              Image(systemName: "text.insert")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.textMuted)
+                .frame(width: 22, height: 20)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Insert this terminal's recent output into the chat's message")
+            .accessibilityLabel("Insert terminal output into the chat's message")
+          }
         }
       }
       if Snapshots.requested != nil {
