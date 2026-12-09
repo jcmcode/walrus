@@ -6,15 +6,33 @@ A lightweight native macOS app for working with all your coding agents in one pl
   [Agent Client Protocol](https://agentclientprotocol.com), so they share the same clean chat:
   streaming markdown, thinking, tool calls, inline diffs, plans and permission prompts, with
   model / mode / effort pickers for whatever each agent offers. Add any other ACP agent in Settings.
-- **Projects → threads.** Add repos, start threads per agent, optionally in a fresh git worktree.
+- **A composer that keeps your words.** Drafts survive a quit or an update, ⌘↑ / ⌘↓ recall earlier
+  prompts (from the project's other threads too), and queued follow-ups can be edited or removed.
+  A prompt the agent never received (Stop, a crash) comes back to the composer, and a failed turn
+  offers **Retry last message**.
+- **Find your place.** ⌘F searches the transcript, ⌃⌘↑ / ⌃⌘↓ step between your prompts, and a
+  transcript can be copied or exported as Markdown.
+- **Projects → threads.** Add repos, start threads per agent, optionally in a fresh git worktree
+  that a per-project setup prepares (files to copy, a command to run).
 - **Real terminals underneath.** ⌘J opens an embedded terminal (libghostty, themed to match Walrus; no Ghostty install needed, or opt into your own Ghostty config in Settings › Terminal) backed by
   tmux on a private `walrus` socket, so terminals survive restarts. Each thread has a "Chat | Terminal UI"
   switch (⇧⌘T) that swaps the chat for the agent's own TUI, in the same pane, on the
   same conversation (`claude --resume`, `codex resume`, `agy --conversation`).
-- **Diff panel.** Changed files, unified diffs, stage / unstage / discard, PR + CI badge (via `gh`).
+- **Diff panel.** Changed files, unified diffs, stage / unstage / discard by file or by hunk, a
+  Working Tree / Branch switch to review everything a worktree branch changed, and line comments or
+  **Ask Agent About This Hunk** that land in the composer. The thread's agent can draft the commit message.
+- **Landing the work.** Create a pull request from the branch button, see its checks and send the
+  failing logs to the agent (PR + CI badge via `gh`), or merge a worktree branch into its base from
+  the thread's context menu. Every step shows what it will do first, and a merge never pushes.
+- **Files panel.** ⇧⌘E browses the checkout and searches file names or contents. File links in chat
+  open at the line they name, and **Open in Editor** uses the editor set in Settings › General.
+- **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
+  errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
   session logs).
-- Notifications + dock badge when a thread needs you, menu bar extra, ⌘K command palette.
+- Notifications that say what happened, with **Allow Once** / **Deny** on the banner when the whole
+  command fits on it, plus a dock badge, unread dots in the sidebar, a menu bar extra and the ⌘K
+  command palette. Choose which events notify in Settings › General, or mute a single thread.
 
 ## Install
 
@@ -81,7 +99,14 @@ threads waiting on you, unread notifications); the sidebar lists only the active
 threads (toggle "All projects" for the grouped view). Switching is instant and never stops the
 other projects' agents, terminals or TUIs. Opening a thread from another project (palette,
 notifications, menu bar) switches to that project first; dragging one onto a pane is refused.
-Right-click a project to pick its color or its default agent.
+Right-click a project to pick its color or its default agent, rename it, move it up or down,
+or edit its **New Worktree Setup…**. **Remove Project…** says what goes with it first and never
+touches a checkout.
+
+Right-click a thread to pin it to the top of its project or mute its notifications. The sidebar
+filter (⇧⌘F) also finds archived threads, and **Delete All Archived…** clears them in one step.
+The New Thread sheet remembers the model, effort and mode you last chose for each agent, and
+names a new worktree's branch from your first message when you leave the name empty.
 
 Click the board icon beside a project to open its **Session Board**. The icon stays visible at
 narrow sidebar widths. Long project names truncate so the thread count and row actions still fit.
@@ -138,16 +163,28 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⇧⌘T | Switch thread between Chat and the agent's Terminal UI |
 | ⇧⌘D | Toggle diff |
 | ⌘. | Stop |
-| ⌘1–9 | Jump to thread (in the active project) |
+| ⇧⌘E | Toggle files |
+| ⌘1–9 | Jump to thread, in sidebar order |
+| ⌃Tab / ⌃⇧Tab | Next / previous thread |
+| ⇧⌘J | Next thread needing attention (permission prompts, then errors, then unread) |
 | ⌃1–9 | Switch to project N |
 | ⇧⌘] / ⇧⌘[ | Next / previous project |
-| ⌘F | Filter threads |
+| ⌥⌘←→↑↓ | Focus the pane in that direction |
+| ⇧⌘⏎ | Zoom the active pane |
+| ⇧⌘W | Close the active pane (the thread keeps running) |
+| ⌘F | Find in the transcript (⌘G next, ⇧⌘G previous while the find bar is open) |
+| ⇧⌘F | Filter threads |
+| ⌃⌘↑ / ⌃⌘↓ | Previous / next prompt in the transcript |
 | ⏎ / ⇧⏎ | Send / newline (⏎ / ⎋ answer a permission prompt when the composer is empty) |
+| ⌥⌘⏎ | Always allow, for a pending permission prompt with the composer empty |
+| ⌘↑ / ⌘↓ | Older / newer prompt in the composer |
+| ⇧Tab | Next permission mode (never onto full access) |
 
 ## Configuration
 
 `~/.config/walrus/config.json` (also editable in Settings): agents (ACP command, env, resume
-commands), default agent, worktree location, notifications, chat font size. App state lives in
+commands), default agent, worktree location, notifications, chat font size, external editor
+(`externalEditor`: an app name or a command such as `zed {path}:{line}`). App state lives in
 `~/Library/Application Support/walrus`.
 
 Turn on **Settings › Island** to see active sessions across projects at the top of the primary
