@@ -130,6 +130,62 @@ func gitHunkPatchTests(_ t: T) throws {
   try gitHunkPlacementTests(t)
   try gitHunkPathTests(t)
   try gitHunkContextTests(t)
+  try gitHunkDiscardRaceTests(t)
+}
+
+/// Discard is applied to the exact content its diff was read from and written only if the
+/// file still is that content, so a writer racing it can't make Git undo an identical block
+/// elsewhere in the file.
+private func gitHunkDiscardRaceTests(_ t: T) throws {
+  let dir = makeRepo()
+  defer { try? FileManager.default.removeItem(atPath: dir) }
+  func block(_ tag: String, _ mid: String) -> String {
+    "ctx a\nctx b\nctx c\n\(mid)\nctx d\nctx e\nctx f\n" + (1...8).map { "\(tag) filler \($0)" }.joined(separator: "\n") + "\n"
+  }
+  let original = block("one", "old") + block("two", "old").replacingOccurrences(of: "two filler", with: "one filler")
+  // Two hunks with identical bodies: the only difference is where they are.
+  let edited = original.replacingOccurrences(of: "\nold\n", with: "\nnew\n")
+  write(dir, "r.txt", original)
+  try git(dir, ["add", "."])
+  try git(dir, ["commit", "-q", "-m", "init"])
+  write(dir, "r.txt", edited)
+  let raw = Git.fileDiff(dir, path: "r.txt", staged: false)
+  t.eq(Git.parseDiff(raw).hunks.count, 2)
+
+  // The agent drops the first block while the discard of that block is under way. Applied
+  // to the file, the patch would find the second, identical block and undo that one.
+  let racing = String(edited.dropFirst(block("one", "new").count))
+  if case .failure(let e) = Git.applyHunk(
+    dir, path: "r.txt", shown: raw, hunk: 0, action: .discard, beforeWrite: { write(dir, "r.txt", racing) })
+  {
+    t.expect(e.message.contains("no longer matches"), e.message)
+  } else {
+    t.fail("discarded into a file that changed underneath")
+  }
+  t.eq(read(dir, "r.txt"), racing)
+
+  // Undisturbed, the same discard changes the first block only, and keeps the file's mode.
+  write(dir, "r.txt", original)  // update-index reads the file too
+  try git(dir, ["update-index", "--chmod=+x", "r.txt"])
+  try git(dir, ["commit", "-q", "-m", "exec"])
+  write(dir, "r.txt", edited)
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/r.txt")
+  let undisturbed = Git.applyHunk(dir, path: "r.txt", shown: raw, hunk: 0, action: .discard, beforeWrite: {})
+  t.expect(undisturbed.ok, "\(undisturbed)")
+  t.eq(read(dir, "r.txt"), block("one", "old") + String(edited.dropFirst(block("one", "new").count)))
+  let mode = (try FileManager.default.attributesOfItem(atPath: dir + "/r.txt")[.posixPermissions] as? NSNumber)?.intValue
+  t.eq(mode.map { $0 & 0o100 }, 0o100)
+
+  // Line-ending conversion goes through Git both ways: a CRLF working copy of an LF blob.
+  try git(dir, ["config", "core.autocrlf", "true"])
+  write(dir, "w.txt", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n")
+  try git(dir, ["add", "w.txt"])
+  try git(dir, ["commit", "-q", "-m", "lf"])
+  write(dir, "w.txt", "a\r\nB\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nK\r\nl\r\n")
+  let crlf = Git.fileDiff(dir, path: "w.txt", staged: false)
+  t.eq(Git.parseDiff(crlf).hunks.count, 2)
+  t.expect(Git.applyHunk(dir, path: "w.txt", shown: crlf, hunk: 1, action: .discard).ok)
+  t.eq(read(dir, "w.txt"), "a\r\nB\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk\r\nl\r\n")
 }
 
 /// `diff.context=0` must not reach the hunk buttons. A hunk with no context after it is one

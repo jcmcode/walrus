@@ -159,6 +159,11 @@ public struct PullRequestDefaults: Equatable, Sendable {
   public var repository: PullRequestRepository?
   /// Why `gh` couldn't say, for the sheet.
   public var repositoryError: String?
+  /// The repository the branch is pushed to as GitHub names it now, when that differs from
+  /// the push address (a repository transferred or renamed since the remote was added).
+  /// Nil when `gh` wasn't asked, which is only when the address already names the
+  /// repository the pull request goes to, or couldn't say.
+  public var pushRepositoryName: String?
 
   public init(
     branch: String?, base: String, title: String, needsPush: Bool, hasRemote: Bool, remote: String? = nil,
@@ -213,7 +218,20 @@ public struct PullRequestDefaults: Equatable, Sendable {
   /// Owner and name of the repository the branch is pushed to. Nil unless the remote has
   /// exactly one push address and it names a repository.
   public var pushRepository: (owner: String, name: String)? {
-    pushURLs.count == 1 ? Self.repositoryPath(remoteURL: pushURLs[0]) : nil
+    guard pushURLs.count == 1, let path = Self.repositoryPath(remoteURL: pushURLs[0]) else { return nil }
+    let resolved = pushRepositoryName?.split(separator: "/").map(String.init)
+    if let resolved, resolved.count == 2 { return (resolved[0], resolved[1]) }
+    return path
+  }
+
+  /// True when `gh` should be asked what the push address's repository is called now: its
+  /// owner and name differ from the base repository's, which a fork and a transferred
+  /// repository look the same as.
+  public var needsPushRepositoryCheck: Bool {
+    guard let repository, pushURLs.count == 1, let path = Self.repositoryPath(remoteURL: pushURLs[0]) else {
+      return false
+    }
+    return "\(path.owner)/\(path.name)".lowercased() != repository.nameWithOwner.lowercased()
   }
 
   /// True when the branch is pushed to the repository the pull request is opened in, false
@@ -305,7 +323,7 @@ public struct PullRequestDefaults: Equatable, Sendable {
   /// True when `other` is the same push and the same pull request destination the user was
   /// shown.
   public func sameConfirmation(as other: PullRequestDefaults) -> Bool {
-    samePush(as: other) && repository == other.repository
+    samePush(as: other) && repository == other.repository && pushRepositoryName == other.pushRepositoryName
   }
 
   /// The local half of `sameConfirmation`: what is pushed, and where to.
@@ -442,13 +460,32 @@ extension Git {
       needsPush: needsPush, hasRemote: !remotes.isEmpty, remote: remote, tip: tip, pushURLs: pushURLs)
   }
 
-  /// True when `remote`'s copy of `branch`, as last seen by this repository, lacks `tip`.
-  /// The comparison is with the branch of the same name, which is where Create pushes, not
-  /// with the upstream: a branch cut from `origin/main` tracks `origin/main`.
+  /// False only when `remote`'s copy of `branch`, as last seen by this repository, is
+  /// exactly `tip`. A copy that is ahead of `tip` is not "already pushed": a pull request
+  /// from it would carry commits the user never saw here. The comparison is with the branch
+  /// of the same name, which is where Create pushes, not with the upstream: a branch cut from
+  /// `origin/main` tracks `origin/main`. Only a prefill: Create asks the remote itself
+  /// (`remoteBranchTip`).
   static func needsPush(_ cwd: String, tip: String, remote: String, branch: String) -> Bool {
-    guard let seen = commitID(cwd, "refs/remotes/\(remote)/\(branch)") else { return true }
-    if seen == tip { return false }
-    let r = g(cwd, ["rev-list", "--count", "\(seen)..\(tip)"])
-    return (Int(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1) > 0
+    commitID(cwd, "refs/remotes/\(remote)/\(branch)") != tip
+  }
+
+  /// The commit `branch` points at on the remote at `url`, asked of the remote now rather
+  /// than read from the last fetch. Nil when the remote has no such branch.
+  package static func remoteBranchTip(_ cwd: String, url: String, branch: String) -> Result<String?, GitError> {
+    let ref = "refs/heads/\(branch)"
+    let r = g(cwd, ["ls-remote", "--refs", "--", url, ref], timeout: 60)
+    guard r.ok else { return .failure(fail(r)) }
+    // The pattern matches any ref that ends with it, so pick the exact name.
+    for line in r.stdout.split(whereSeparator: \.isNewline) {
+      let cols = line.split(separator: "\t", maxSplits: 1)
+      if cols.count == 2, cols[1] == ref { return .success(String(cols[0])) }
+    }
+    return .success(nil)
+  }
+
+  /// True when `ancestor` is a commit this repository has and `tip` contains it.
+  static func contains(_ cwd: String, _ tip: String, ancestor: String) -> Bool {
+    commitID(cwd, ancestor) != nil && g(cwd, ["merge-base", "--is-ancestor", ancestor, tip]).ok
   }
 }

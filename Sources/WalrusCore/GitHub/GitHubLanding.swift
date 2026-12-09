@@ -10,10 +10,15 @@ extension GitHub {
   /// `gh pr create` with every field given, so gh never opens an editor or prompts. Nothing
   /// is added to the body. Without `head`, gh takes the current branch and looks for where
   /// it was pushed, which can be an upstream branch of another name; Create always gives it.
+  /// `repo` ("[host/]owner/name") is the repository `gh repo view` named when Create checked,
+  /// so gh can't settle on another one now. With it gh infers nothing from the checkout,
+  /// which is why `head` must come with it (`owner:branch` for a fork).
   package static func createPRArgs(
-    title: String, body: String, base: String?, draft: Bool, head: String? = nil
+    title: String, body: String, base: String?, draft: Bool, head: String? = nil, repo: String? = nil
   ) -> [String] {
-    var args = ["gh", "pr", "create", "--title", title, "--body", body]
+    var args = ["gh", "pr", "create"]
+    if let repo, !repo.isEmpty { args += ["--repo", repo] }
+    args += ["--title", title, "--body", body]
     if let base = base?.trimmingCharacters(in: .whitespaces), !base.isEmpty { args += ["--base", base] }
     if let head, !head.isEmpty { args += ["--head", head] }
     if draft { args.append("--draft") }
@@ -68,6 +73,9 @@ extension GitHub {
     {
       return "Git couldn't sign in to the remote. Run `gh auth login` (or fix your SSH key), then try again."
     }
+    if s.contains("[rejected]") || s.contains("non-fast-forward") || s.contains("fetch first") {
+      return "The remote's copy of the branch has commits this one doesn't, so nothing was pushed. Fetch and look at them, then try again."
+    }
     let first = message.split(whereSeparator: \.isNewline)
       .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
     return "Push failed: \(first ?? "unknown error")"
@@ -106,6 +114,18 @@ extension GitHub {
       nameWithOwner: name, defaultBranch: branch?.isEmpty == false ? branch : nil, host: host)
   }
 
+  /// `--repo` for `repository`: with its host when gh gave one, so a GitHub Enterprise
+  /// repository isn't looked up on github.com.
+  package static func repoArg(_ repository: PullRequestRepository) -> String {
+    (repository.host.map { "\($0)/" } ?? "") + repository.nameWithOwner
+  }
+
+  /// Asks GitHub what the repository a push address names is called now. It follows a
+  /// transfer or a rename, so a stale address isn't taken for a fork.
+  package static func pushRepoCheckArgs(owner: String, name: String, host: String?) -> [String] {
+    ["gh", "repo", "view", (host.map { "\($0)/" } ?? "") + "\(owner)/\(name)", "--json", "nameWithOwner"]
+  }
+
   /// Asks GitHub for one branch of the base repository. It answers 404 for a branch that
   /// isn't there, which is how a mistyped Base is caught before the push.
   package static func branchCheckArgs(_ repository: PullRequestRepository, branch: String) -> [String] {
@@ -132,7 +152,18 @@ extension GitHub {
       d.repository = nil
       d.repositoryError = e.message
     }
+    resolvePushRepository(&d, cwd: cwd, tools: tools)
     return d
+  }
+
+  /// Fills `pushRepositoryName` when the push address and the base repository have different
+  /// names. A failed answer leaves it nil, and the address's own owner and name stand.
+  private static func resolvePushRepository(_ d: inout PullRequestDefaults, cwd: String, tools: PRTools) {
+    d.pushRepositoryName = nil
+    guard d.needsPushRepositoryCheck, let repository = d.repository, let path = d.pushRepository else { return }
+    let r = tools.run(pushRepoCheckArgs(owner: path.owner, name: path.name, host: repository.host), cwd)
+    guard r.ok, let found = parseRepository(r.stdout) else { return }
+    d.pushRepositoryName = found.nameWithOwner
   }
 
   private static func repository(cwd: String, tools: PRTools) -> Result<PullRequestRepository, GitHubError> {
@@ -148,10 +179,11 @@ extension GitHub {
   /// Opens a PR for `head` (already pushed) from `repo` and returns its URL.
   package static func createPR(
     repo: String, title: String, body: String, base: String?, draft: Bool, head: String? = nil,
-    tools: PRTools = .live
+    repository: String? = nil, tools: PRTools = .live
   ) -> Result<String, GitHubError> {
     guard tools.installed() else { return .failure(GitHubErrors.ghMissing) }
-    let r = tools.run(createPRArgs(title: title, body: body, base: base, draft: draft, head: head), repo)
+    let r = tools.run(
+      createPRArgs(title: title, body: body, base: base, draft: draft, head: head, repo: repository), repo)
     if let url = pullRequestURL(in: r.stdout + "\n" + r.stderr) { return .success(url) }
     if r.ok { return .success("") }
     return .failure(createPRError(r))
@@ -184,7 +216,10 @@ extension GitHub {
     // that has to be looked at again anyway.
     guard now.samePush(as: confirmed) else {
       // Same remote, same repository: the sheet keeps showing where the pull request goes.
-      if now.remote == confirmed.remote, now.pushURLs == confirmed.pushURLs { now.repository = confirmed.repository }
+      if now.remote == confirmed.remote, now.pushURLs == confirmed.pushURLs {
+        now.repository = confirmed.repository
+        now.pushRepositoryName = confirmed.pushRepositoryName
+      }
       return .changed(now)
     }
     // Not yet the base-branch rule: whether 'main' into 'main' is a mistake depends on the
@@ -195,6 +230,7 @@ extension GitHub {
     case .failure(let e): return .failed(e)
     case .success(let r): now.repository = r
     }
+    resolvePushRepository(&now, cwd: cwd, tools: tools)
     // The destination the sheet showed, or it is shown now and Create is pressed again.
     guard now.sameConfirmation(as: confirmed) else { return .changed(now) }
     if let refusal = now.refusal(base: base) { return .failed(GitHubError(refusal)) }
@@ -214,12 +250,29 @@ extension GitHub {
       }
     }
 
-    if now.needsPush {
+    // Whether to push is the remote's answer now, not the last fetch's: the pull request
+    // is for the confirmed commit, so the branch there must end up exactly at it.
+    switch Git.remoteBranchTip(cwd, url: now.pushURLs.first ?? remote, branch: branch) {
+    case .failure(let e):
+      return .failed(GitHubError(pushErrorForPR(e.message)))
+    case .success(let there) where there == tip:
+      break
+    case .success(let there):
+      if let there, !Git.contains(cwd, tip, ancestor: there) {
+        return .failed(
+          GitHubError(
+            "\(remote)/\(branch) has commits that '\(branch)' doesn't (it is at \(there.prefix(8))), so a pull request from it would include work you haven't seen here. Nothing was pushed. Fetch and look at them, then try again."
+          ))
+      }
+      // Not forced: if the branch moves on the remote before this lands, the push is refused.
       if case .failure(let e) = Git.pushForPullRequest(cwd, branch: branch, tip: tip, remote: remote) {
         return .failed(GitHubError(pushErrorForPR(e.message)))
       }
     }
-    switch createPR(repo: cwd, title: title, body: body, base: target, draft: draft, head: head, tools: tools) {
+    switch createPR(
+      repo: cwd, title: title, body: body, base: target, draft: draft, head: head, repository: repoArg(repository),
+      tools: tools)
+    {
     case .success(let url): return .created(url)
     case .failure(let e): return .failed(e)
     }
