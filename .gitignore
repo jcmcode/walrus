@@ -6,3 +6,4 @@ build/
 scripts/acp-capture/.state.json
 .claude/
 docs/
+.vscode/

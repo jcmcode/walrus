@@ -112,52 +112,6 @@ struct PaneSplitMenu: View {
   }
 }
 
-private struct PaneBarMovesWindowKey: EnvironmentKey { static let defaultValue = true }
-
-extension EnvironmentValues {
-  /// The pane's bar runs along the workspace's top edge, right under the top bar: its blank
-  /// part moves the window there (see `PaneBarFill`).
-  var paneBarMovesWindow: Bool {
-    get { self[PaneBarMovesWindowKey.self] }
-    set { self[PaneBarMovesWindowKey.self] = newValue }
-  }
-}
-
-/// The empty part of a pane bar. Along the workspace's top edge it moves the window like the top
-/// bar right above it (people reach for it to do exactly that). Lower down, where no one expects
-/// to move the window, it is more of the pane's drag handle (`handle`), so dragging a pane is
-/// easy to find. Double-click zooms either way.
-struct PaneBarFill<Handle: View>: View {
-  @Environment(\.paneBarMovesWindow) private var movesWindow
-  var onDoubleClick: () -> Void
-  @ViewBuilder var handle: Handle
-
-  var body: some View {
-    if movesWindow {
-      PaneBarBlank(onDoubleClick: onDoubleClick)
-    } else {
-      handle
-    }
-  }
-}
-
-/// Window-moving blank bar area (see `PaneBarFill`): it doesn't start a pane drag that could
-/// drop onto another pane and rearrange the split. Double-click still zooms the pane.
-struct PaneBarBlank: NSViewRepresentable {
-  var onDoubleClick: () -> Void
-
-  final class BlankView: NSView {
-    var onDoubleClick: (() -> Void)?
-    override var mouseDownCanMoveWindow: Bool { true }
-    override func mouseDown(with event: NSEvent) {
-      if event.clickCount == 2 { onDoubleClick?() } else { window?.performDrag(with: event) }
-    }
-  }
-
-  func makeNSView(context: Context) -> BlankView { BlankView() }
-  func updateNSView(_ view: BlankView, context: Context) { view.onDoubleClick = onDoubleClick }
-}
-
 /// The drop preview over a pane: the area the dragged thread will take, labeled with what
 /// releasing does ("Split Right", "Open Here", "Swap Panes"…), so a split is never a surprise.
 /// A center drop that replaces a whole group (a chat and its terminals) highlights every pane

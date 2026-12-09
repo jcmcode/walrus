@@ -4,41 +4,56 @@ import WalrusCore
 
 func paneDropZoneTests(_ t: T) throws {
   let size = CGSize(width: 800, height: 600)
-  func zone(_ x: CGFloat, _ y: CGFloat, header: CGFloat = 0, outer: Set<PaneEdge> = []) -> PaneDropZone? {
-    PaneDropZone.zone(at: CGPoint(x: x, y: y), in: size, header: header, outer: outer)
+  func zone(_ x: CGFloat, _ y: CGFloat, header: CGFloat = 0, in size: CGSize = size) -> PaneDropZone? {
+    PaneDropZone.zone(at: CGPoint(x: x, y: y), in: size, header: header)
   }
 
-  // Bands are narrow: capped at 80pt, and at 20% of a small side.
-  t.eq(PaneDropZone.band(for: 800), 80)
-  t.eq(PaneDropZone.band(for: 200), 40)
-  t.eq(PaneDropZone.band(for: -5), 0)
-
-  // The old 25% rule split at x = 150 on an 800pt pane; now that's the middle.
-  t.eq(zone(150, 300), .center)
+  // The outer 30% of each side splits toward it; the middle opens here.
   t.eq(zone(400, 300), .center)
-  t.eq(zone(40, 300), .edge(.leading))
-  t.eq(zone(770, 300), .edge(.trailing))
-  t.eq(zone(400, 20), .edge(.top))
-  t.eq(zone(400, 590), .edge(.bottom))
-  // A corner goes to the side it is relatively closer to.
+  t.eq(zone(250, 300), .center)
+  t.eq(zone(230, 300), .edge(.leading))
+  t.eq(zone(600, 300), .edge(.trailing))
+  t.eq(zone(400, 150), .edge(.top))
+  t.eq(zone(400, 450), .edge(.bottom))
+  // The very edge of the workspace splits (no refused rim): people push all the way over.
+  t.eq(zone(0, 300), .edge(.leading))
+  t.eq(zone(800, 300), .edge(.trailing))
+  t.eq(zone(400, 600), .edge(.bottom))
+  // A point just outside the pane (a drag reported on its border) still maps to the nearest side.
+  t.eq(zone(-3, 300), .edge(.leading))
+  t.eq(zone(803, 300), .edge(.trailing))
+
+  // A corner of a wide pane splits it side by side, however close to the top or bottom.
   t.eq(zone(10, 70), .edge(.leading))
-  t.eq(zone(70, 10), .edge(.top))
+  t.eq(zone(70, 10), .edge(.leading))
+  t.eq(zone(780, 590), .edge(.trailing))
+  // A tall right pane (two side by side): its bottom-right corner gives the bottom-right
+  // quarter of the window, not a third column. Its middle right still splits right.
+  let column = CGSize(width: 400, height: 900)
+  t.eq(zone(200, 800, in: column), .edge(.bottom))
+  t.eq(zone(380, 800, in: column), .edge(.bottom))
+  t.eq(zone(390, 890, in: column), .edge(.bottom))
+  t.eq(zone(380, 450, in: column), .edge(.trailing))
+  // A roughly square pane's corner goes to the proportionally closer side.
+  let square = CGSize(width: 600, height: 580)
+  t.eq(zone(590, 500, in: square), .edge(.trailing))
+  t.eq(zone(500, 570, in: square), .edge(.bottom))
+  t.eq(PaneDropZone.edge(.bottom).highlight(in: column), CGRect(x: 0, y: 450, width: 400, height: 450))
+
+  // Bands scale with the pane: a small pane still has usable sides.
+  let small = CGSize(width: 200, height: 150)
+  t.eq(zone(180, 75, in: small), .edge(.trailing))
+  t.eq(zone(100, 75, in: small), .center)
 
   // The header strip opens/swaps rather than splitting above; the top band starts below it.
   t.eq(zone(400, 10, header: 29), .center)
-  t.eq(zone(400, 40, header: 29), .edge(.top))
-  t.eq(zone(400, 29 + 120, header: 29), .center)
-  // Left/right bands still apply below the header, and the header wins inside it.
   t.eq(zone(10, 10, header: 29), .center)
+  t.eq(zone(400, 40, header: 29), .edge(.top))
+  t.eq(zone(400, 29 + 0.3 * 571 + 5, header: 29), .center)
   t.eq(zone(10, 200, header: 29), .edge(.leading))
-
-  // Overshooting the sidebar into the leftmost pane by a few points is refused, not a split.
-  t.eq(zone(5, 300, outer: [.leading]), nil)
-  t.eq(zone(30, 300, outer: [.leading]), .edge(.leading))
-  // Inner sides (shared with another pane) have no guard.
-  t.eq(zone(5, 300, outer: [.trailing]), .edge(.leading))
-  t.eq(zone(795, 300, outer: [.trailing, .top]), nil)
-  t.eq(zone(400, 5, header: 29, outer: [.top]), nil)
+  // A header taller than the pane can't divide by zero.
+  t.eq(zone(400, 10, header: 900), .center)
+  t.expect(zone(400, 599, header: 600) != nil, "pane shorter than its header still answers")
 
   // Degenerate sizes refuse rather than divide by zero.
   t.eq(PaneDropZone.zone(at: .zero, in: .zero), nil)

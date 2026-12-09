@@ -3,53 +3,49 @@ import Foundation
 
 /// Where a pane or sidebar row dragged over a workspace pane would land.
 ///
-/// Splitting is deliberate: edges are a narrow band (`band(for:)`, at most `maxBand` points),
-/// so a sidebar drag that overshoots the sidebar a little, or a pane header dragged sideways
-/// along the header row, doesn't split the workspace by accident. The pane's own header strip
-/// means "here" rather than "split above", and the few points along the workspace's outer
-/// boundary (next to the sidebar, top bar and window edges) accept nothing at all, so an
-/// overshoot is refused instead of splitting.
+/// The pane is split like a picture frame: the outer `edgeFraction` of each side splits toward
+/// that side, and the middle opens or swaps. In a corner, where two bands overlap, the pane's
+/// longer dimension is split (the bottom-right corner of a tall column gives its bottom half,
+/// a square quarter of a side-by-side workspace); a roughly square pane goes to the side the
+/// pointer is proportionally closer to. The bands scale with the pane, so
+/// "drag to the right half" splits right whatever the pane's size, and the very edge of the
+/// workspace splits too (people push the pointer all the way to the side they want). Dropping
+/// on a pane's own header strip means "here" rather than "split above".
 public enum PaneDropZone: Equatable, Sendable {
   /// Open the dragged thread in this pane, or swap with it if it's already shown.
   case center
   /// Split this pane and put the dragged thread on `edge`.
   case edge(PaneEdge)
 
-  /// Upper bound of an edge band, in points.
-  public static let maxBand: CGFloat = 80
-  /// An edge band never takes more than this share of the pane's width or height.
-  public static let bandFraction: CGFloat = 0.2
-  /// Points along the workspace's outer boundary that refuse a drop.
-  public static let outerGuard: CGFloat = 14
+  /// Share of a pane's width or height, from each side, that splits toward that side.
+  public static let edgeFraction: CGFloat = 0.3
+  /// How much longer one dimension must be for a corner to always split it (see `zone`).
+  public static let cornerBias: CGFloat = 1.15
 
-  /// The split band for a pane side of `length` points.
-  public static func band(for length: CGFloat) -> CGFloat {
-    min(maxBand, max(0, length) * bandFraction)
-  }
-
-  /// The zone under `point` (in the pane's own coordinates), or nil where a drop is refused.
-  /// - Parameters:
-  ///   - header: height of the pane's title strip; a drop on it opens/swaps, never splits.
-  ///   - outer: sides of this pane that lie on the workspace's outer boundary.
-  public static func zone(
-    at point: CGPoint, in size: CGSize, header: CGFloat = 0, outer: Set<PaneEdge> = []
-  ) -> PaneDropZone? {
+  /// The zone under `point` (in the pane's own coordinates), or nil for a pane with no area.
+  /// - Parameter header: height of the pane's title strip; a drop on it opens/swaps, never splits.
+  public static func zone(at point: CGPoint, in size: CGSize, header: CGFloat = 0) -> PaneDropZone? {
     guard size.width > 0, size.height > 0 else { return nil }
-    let distances: [(PaneEdge, CGFloat, CGFloat)] = [
-      (.leading, point.x, size.width), (.trailing, size.width - point.x, size.width),
-      (.top, point.y, size.height), (.bottom, size.height - point.y, size.height),
-    ]
-    if distances.contains(where: { outer.contains($0.0) && $0.1 < outerGuard }) { return nil }
     if header > 0, point.y < header { return .center }
-    let candidates = distances.compactMap { edge, distance, length -> (PaneEdge, CGFloat)? in
-      // The top band starts below the header so it keeps its full depth.
-      let start = edge == .top ? max(0, header) : 0
-      let band = band(for: length - start)
-      let d = distance - start
-      return d < band && band > 0 ? (edge, d / band) : nil
+    // Below a header the top side starts at the header, so the top band keeps its full depth.
+    let top = min(max(0, header), max(0, size.height - 1))
+    let height = size.height - top
+    let x = min(max(point.x, 0), size.width), y = min(max(point.y, top), size.height)
+    let sides: [(PaneEdge, CGFloat)] = [(.leading, x / size.width), (.trailing, (size.width - x) / size.width)]
+    let ends: [(PaneEdge, CGFloat)] = [(.top, (y - top) / height), (.bottom, (size.height - y) / height)]
+    let side = sides.min(by: { $0.1 < $1.1 })!, end = ends.min(by: { $0.1 < $1.1 })!
+    switch (side.1 < edgeFraction, end.1 < edgeFraction) {
+    case (false, false): return .center
+    case (true, false): return .edge(side.0)
+    case (false, true): return .edge(end.0)
+    case (true, true):
+      // A corner, inside both bands. Split the pane's longer dimension, so the corner of a
+      // tall column gives a square quarter rather than a sliver of a third column (and a wide
+      // pane's corner a column). A roughly square pane goes to the proportionally closer side.
+      if height > size.width * cornerBias { return .edge(end.0) }
+      if size.width > height * cornerBias { return .edge(side.0) }
+      return .edge(side.1 <= end.1 ? side.0 : end.0)
     }
-    if let nearest = candidates.min(by: { $0.1 < $1.1 }) { return .edge(nearest.0) }
-    return .center
   }
 
   /// The part of the pane the drop would occupy: all of it, or the half it splits off.

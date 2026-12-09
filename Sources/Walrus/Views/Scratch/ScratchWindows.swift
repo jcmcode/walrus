@@ -679,22 +679,36 @@ private struct CompanionOwnerChip: View {
   }
 }
 
-/// The blank rest of a terminal, note or browser bar (`PaneBarFill`): it moves the window along
-/// the top edge, else drags the pane like the title, and double-click zooms in a split.
+/// The blank rest of a terminal, note or browser bar. In a split (or zoomed) it drags the pane
+/// like the title, and double-click zooms. Alone in the main window, or in a window of its own,
+/// there is nowhere to drop it, so it moves the window instead.
 struct PaneBarDragFill: View {
-  @Environment(AppModel.self) private var model
   let id: UUID
   let title: String
   let context: ScratchContext
 
   var body: some View {
-    PaneBarFill {
-      if case .pane(_, let multiple, let zoomed) = context, multiple || zoomed { model.toggleZoom(id) }
-    } handle: {
-      Color.clear.contentShape(Rectangle()).modifier(PaneDragAndZoom(id: id, title: title, context: context))
+    Group {
+      if case .pane(_, let multiple, let zoomed) = context, multiple || zoomed {
+        Color.clear.contentShape(Rectangle())
+          .modifier(PaneDragAndZoom(id: id, title: title, context: context))
+      } else {
+        WindowDragArea()
+      }
     }
     .frame(minWidth: 6, maxWidth: .infinity, maxHeight: .infinity)
   }
+}
+
+/// Moves the window when dragged (a pane bar with no pane drag to start).
+private struct WindowDragArea: NSViewRepresentable {
+  final class DragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+  }
+
+  func makeNSView(context: Context) -> DragView { DragView() }
+  func updateNSView(_ view: DragView, context: Context) {}
 }
 
 /// Drag a pane by its bar's title to move or swap it, double-click to zoom, like thread pane

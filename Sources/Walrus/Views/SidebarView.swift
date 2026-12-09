@@ -20,7 +20,8 @@ struct SidebarView: View {
     case archived([UUID])
   }
   @State private var pendingDelete: DeleteRequest?
-  @State private var showArchived = false
+  /// Projects whose archive is open. Per project, so opening one doesn't open them all.
+  @State private var openArchives: Set<UUID> = []
   @State private var hover = SidebarHighlight()
   @State private var press = SidebarHighlight()
   @State private var drag = DragPreview<SidebarPlacement>()
@@ -31,9 +32,10 @@ struct SidebarView: View {
   /// Snapshots force a mode without touching user defaults.
   var allProjectsOverride: Bool?
 
-  init(allProjectsOverride: Bool? = nil, initialFilter: String = "") {
+  init(allProjectsOverride: Bool? = nil, initialFilter: String = "", openArchives: Set<UUID> = []) {
     self.allProjectsOverride = allProjectsOverride
     _filter = State(initialValue: initialFilter)  // snapshots only
+    _openArchives = State(initialValue: openArchives)  // snapshots only
   }
   private var allProjects: Bool {
     get { allProjectsOverride ?? allProjectsStored }
@@ -208,9 +210,19 @@ struct SidebarView: View {
     RambleSidebarSection(project: project)
     sectionRows(project.sidebarSections(ordered: threads, matching: ""), in: project)
     if threads.isEmpty { newThreadButton(project).padding(.top, 2) }
-    let archived = model.archivedThreads.filter { $0.projectID == project.id }
-    if !filtering && !archived.isEmpty {
-      archivedSection(archived).padding(.top, 12)
+    projectArchive(project, archived: archivedThreads(in: project))
+  }
+
+  /// A project's archived threads, newest first; while filtering, only those the filter finds.
+  private func archivedThreads(in project: Project) -> [ThreadInfo] {
+    let own = model.archivedThreads.filter { $0.projectID == project.id }
+    return filtering ? ArchivedThreads.matching(own, filter: filter, projects: [project]) : own
+  }
+
+  /// The archive at the foot of a project's list. A filter opens it on its matches.
+  @ViewBuilder private func projectArchive(_ project: Project, archived: [ThreadInfo]) -> some View {
+    if !archived.isEmpty {
+      archivedSection(archived, in: project).padding(.top, 10)
     }
   }
 
@@ -221,7 +233,8 @@ struct SidebarView: View {
       let threads = model.threads(in: project)
       let sections = expanded ? project.sidebarSections(ordered: threads, matching: filter) : []
       let count = filtering ? sections.reduce(0) { $0 + $1.threads.count } : threads.count
-      if !filtering || !sections.isEmpty {
+      let archived = expanded ? archivedThreads(in: project) : []
+      if !filtering || !sections.isEmpty || !archived.isEmpty {
         ProjectHeader(
           project: project,
           threadCount: count,
@@ -239,15 +252,10 @@ struct SidebarView: View {
           sectionRows(sections, in: project)
             .padding(.leading, project.threadGroups?.isEmpty == false ? 8 : 0)
           if count == 0 && !filtering { newThreadButton(project) }
+          projectArchive(project, archived: archived)
+            .padding(.leading, 8)
         }
       }
-    }
-    // A filter also finds archived threads, listed open in their own section.
-    let archived = filtering
-      ? ArchivedThreads.matching(model.archivedThreads, filter: filter, projects: model.projects)
-      : model.archivedThreads
-    if !archived.isEmpty {
-      archivedSection(archived, expanded: filtering || showArchived).padding(.top, 12)
     }
   }
 
@@ -427,17 +435,19 @@ struct SidebarView: View {
     .padding(.top, 48)
   }
 
-  private func archivedSection(_ archived: [ThreadInfo], expanded: Bool? = nil) -> some View {
-    let showArchived = expanded ?? self.showArchived
+  private func archivedSection(_ archived: [ThreadInfo], in project: Project) -> some View {
+    let open = filtering || openArchives.contains(project.id)
     return VStack(alignment: .leading, spacing: 2) {
       Button {
-        withAnimation(Theme.snappy) { self.showArchived.toggle() }
+        withAnimation(Theme.snappy) {
+          if openArchives.contains(project.id) { openArchives.remove(project.id) } else { openArchives.insert(project.id) }
+        }
       } label: {
         HStack(spacing: 5) {
           Image(systemName: "chevron.right")
             .font(.system(size: 8, weight: .bold))
             .foregroundStyle(Theme.textFaint)
-            .rotationEffect(.degrees(showArchived ? 90 : 0))
+            .rotationEffect(.degrees(open ? 90 : 0))
             .frame(width: 10)
           Image(systemName: "archivebox")
             .font(.system(size: 10))
@@ -455,10 +465,11 @@ struct SidebarView: View {
       }
       .buttonStyle(.plain)
       .disabled(filtering)
+      .help(open ? "Hide archived threads in \(project.name)" : "Show archived threads in \(project.name)")
       // While filtering the list is a subset, and "all" would not mean what it says.
       .overlay(alignment: .trailing) {
-        if showArchived && !filtering {
-          ChromeIconButton(symbol: "trash", help: "Delete All Archived…", size: 20, iconSize: 10) {
+        if open && !filtering {
+          ChromeIconButton(symbol: "trash", help: "Delete All Archived in \(project.name)…", size: 20, iconSize: 10) {
             pendingDelete = .archived(archived.map(\.id))
           }
           .accessibilityLabel("Delete All Archived")
@@ -470,7 +481,7 @@ struct SidebarView: View {
         }
       }
 
-      if showArchived {
+      if open {
         ForEach(archived) { thread in
           ArchivedThreadRow(
             thread: thread,
@@ -479,7 +490,8 @@ struct SidebarView: View {
             selectionNS: selectionNS,
             onHoverChanged: rowHover(thread),
             select: { model.selection = thread.id },
-            restore: { model.unarchiveThread(thread) }
+            restore: { model.unarchiveThread(thread) },
+            delete: { pendingDelete = .thread(thread) }
           )
           .contextMenu {
             Button("Restore Thread") { model.unarchiveThread(thread) }
@@ -807,6 +819,8 @@ struct SidebarRowBackground: View {
   }
 }
 
+/// An archived thread in its project's archive: what it was (agent, model, last activity; the
+/// branch in its tooltip) and the two things to do with it.
 private struct ArchivedThreadRow: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -816,6 +830,7 @@ private struct ArchivedThreadRow: View {
   let onHoverChanged: (Bool) -> Void
   let select: () -> Void
   let restore: () -> Void
+  let delete: () -> Void
 
   var body: some View {
     let selected = model[selected: thread.id]
@@ -823,34 +838,69 @@ private struct ArchivedThreadRow: View {
     let emphasized = selected || hovered || pressed
     Button(action: select) {
       HStack(spacing: 7) {
-        AgentLogo(agent: thread.agent, size: 10)
+        AgentLogo(agent: thread.agent, size: 11)
           .opacity(emphasized ? 0.85 : 0.6)
-          .frame(width: 12)
-        Text(thread.title)
-          .font(Theme.ui(11.5, selected ? .semibold : .regular))
-          .foregroundStyle(emphasized ? Theme.text : Theme.textMuted)
-          .lineLimit(1)
-        Spacer(minLength: 48)
+          .frame(width: 14)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(thread.title)
+            .font(Theme.ui(11.5, selected ? .semibold : .regular))
+            .foregroundStyle(emphasized ? Theme.text : Theme.textMuted)
+            .lineLimit(1)
+          Text(details)
+            .font(Theme.ui(10))
+            .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
+            .lineLimit(1)
+        }
+        // Room for the buttons laid over the row's trailing edge.
+        Spacer(minLength: 76)
       }
       .padding(.horizontal, 8).padding(.vertical, 4)
       .background {
         SidebarRowBackground(
           selected: selected, hovered: hovered, pressed: pressed,
-          selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: 14
+          selectionNS: selectionNS, matchID: "thread-selection", indicatorHeight: 16
         )
       }
       .contentShape(RoundedRectangle(cornerRadius: Theme.radius))
     }
     .buttonStyle(.plain)
+    .help(help)
     .overlay(alignment: .trailing) {
-      Button("Restore", action: restore)
-        .font(Theme.ui(10.5, .medium))
-        .foregroundStyle(Theme.accent)
+      HStack(spacing: 2) {
+        Button(action: restore) {
+          Text("Restore")
+            .font(Theme.ui(10.5, .medium))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 4)
+            .frame(height: 20)
+            .contentShape(Rectangle())
+        }
         .buttonStyle(.plain)
-        .padding(.trailing, 8)
+        .help("Restore to the thread list")
+        ChromeIconButton(symbol: "trash", help: "Delete Thread…", size: 20, iconSize: 10, action: delete)
+          .accessibilityLabel("Delete Thread")
+      }
+      .padding(.trailing, 4)
     }
     .onHover(perform: onHoverChanged)
     .zIndex(selected ? 0 : 1)
+  }
+
+  /// Agent, model and when it was last active, on one line. The branch is too long to share the
+  /// line with the buttons, so it is in the tooltip.
+  private var details: String {
+    var parts = [model.agentName(thread.agent)]
+    if let m = thread.model, !m.isEmpty, m != "default" { parts.append(m) }
+    parts.append(thread.updated.formatted(.relative(presentation: .named, unitsStyle: .narrow)))
+    return parts.joined(separator: " · ")
+  }
+
+  private var help: String {
+    let started = thread.created.formatted(date: .abbreviated, time: .shortened)
+    var lines = [thread.title]
+    if let b = thread.branch, !b.isEmpty { lines.append("Branch \(b)") }
+    lines.append("Started \(started) · last active \(thread.updated.formatted(date: .abbreviated, time: .shortened))")
+    return lines.joined(separator: "\n")
   }
 }
 

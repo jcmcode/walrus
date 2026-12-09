@@ -130,6 +130,16 @@ enum ProjectSpacesSnapshots {
     pr.shot("spaces-sidebar-filter-archived", CGSize(width: 270, height: 560)) {
       SidebarView(allProjectsOverride: false, initialFilter: "sidebar")
     }
+    // Each project keeps its own archive at the foot of its list, opened here on two of them.
+    var oldSDK = ThreadInfo(projectID: sdk.id, agent: "claude", title: "Retry flaky stream test", cwd: sdk.path)
+    oldSDK.archived = true
+    oldSDK.model = "sonnet"
+    oldSDK.branch = "fix/stream-retry"
+    oldSDK.updated = Date().addingTimeInterval(-3 * 86_400)
+    m.threads.append(oldSDK)
+    pr.shot("spaces-sidebar-project-archives", CGSize(width: 290, height: 720)) {
+      SidebarView(allProjectsOverride: true, openArchives: [walrus.id, sdk.id])
+    }
     // Every trailing glyph at once at the narrowest width: the row keeps one line of time and its height.
     var crowded = ThreadInfo(
       projectID: walrus.id, agent: "claude", title: "Check the coupon field in the browser", cwd: walrus.path)
