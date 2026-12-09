@@ -55,7 +55,6 @@ struct WorkspaceView: View {
               SessionPane(
                 id: pane.id, size: frame.size, multiple: multiple, zoomed: zoomed == pane.id,
                 anyZoomed: zoomed != nil, paneIDs: paneIDs,
-                outerEdges: Self.outerEdges(of: frame, in: zoomed == pane.id ? proxy.size : content),
                 group: current.group(containing: pane.id), closeHelp: Self.closeHelp(pane.id, in: current), drop: drop
               )
               .frame(width: frame.width, height: frame.height)
@@ -124,17 +123,6 @@ struct WorkspaceView: View {
     return "Close pane and \(what), keeping the thread"
   }
 
-  /// Sides of a pane on the workspace's outer boundary (next to the sidebar, top bar or
-  /// window edge), where `PaneDropZone` refuses drops that merely overshoot into the pane.
-  static func outerEdges(of frame: CGRect, in content: CGSize) -> Set<PaneEdge> {
-    var edges = Set<PaneEdge>()
-    if frame.minX < 0.5 { edges.insert(.leading) }
-    if frame.maxX > content.width - 0.5 { edges.insert(.trailing) }
-    if frame.minY < 0.5 { edges.insert(.top) }
-    if frame.maxY > content.height - 0.5 { edges.insert(.bottom) }
-    return edges
-  }
-
   /// Esc restores a zoomed pane unless something in it wants the key (a draft or
   /// popup in the composer, a permission prompt, a terminal, the palette).
   private func unzoomOnEscape() -> Bool {
@@ -168,7 +156,6 @@ private struct SessionPane: View {
   /// every pane re-render on each selection change.
   let anyZoomed: Bool
   let paneIDs: Set<UUID>
-  let outerEdges: Set<PaneEdge>
   /// The panes that leave with this one when something opens in its place (it, or its chat and
   /// the chat's visible terminals): a sidebar drop onto any of them highlights them all.
   let group: (anchor: UUID, members: [UUID])
@@ -230,7 +217,6 @@ private struct SessionPane: View {
         }
       }
     }
-    .environment(\.paneBarMovesWindow, outerEdges.contains(.top))
     .overlay {
       if let target = drop.target {
         let moving = SessionDrag.source.map(paneIDs.contains) ?? false
@@ -250,9 +236,7 @@ private struct SessionPane: View {
       of: [.walrusSession],
       delegate: PaneDrop(
         pane: id, preview: drop, accepts: { model.canPlace($0) },
-        zone: { [size, headerHeight, outerEdges] in
-          PaneDropZone.zone(at: $0, in: size, header: headerHeight, outer: outerEdges)
-        }
+        zone: { [size, headerHeight] in PaneDropZone.zone(at: $0, in: size, header: headerHeight) }
       ) { source, edge in
         model.placeThread(source, beside: id, edge: edge)
       })
@@ -302,17 +286,13 @@ private struct PaneHeader: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { model.toggleZoom(thread.id) }
         .sessionDragSource(thread)
-        .help(zoomed ? "Double-click to restore the split" : "Drag the title to another pane to move or swap it. Double-click to zoom.")
+        .help(zoomed ? "Double-click to restore the split" : "Drag the bar onto another pane to move it beside or swap with it. Double-click to zoom.")
         .layoutPriority(1)
-        // The rest of the bar: moves the window along the top edge, else drags the pane.
-        PaneBarFill {
-          model.toggleZoom(thread.id)
-        } handle: {
-          Color.clear.contentShape(Rectangle())
-            .onTapGesture(count: 2) { model.toggleZoom(thread.id) }
-            .sessionDragSource(thread)
-        }
-        .frame(minWidth: 6, maxWidth: .infinity, maxHeight: .infinity)
+        // The rest of the bar drags the pane too, so any grab of the header moves it.
+        Color.clear.contentShape(Rectangle())
+          .onTapGesture(count: 2) { model.toggleZoom(thread.id) }
+          .sessionDragSource(thread)
+          .frame(minWidth: 6, maxWidth: .infinity, maxHeight: .infinity)
 
         if let page = model.browsers.page(thread: thread.id), zoomed || !paneIDs.contains(page.id) {
           ShowBrowserButton(page: page)
@@ -470,7 +450,7 @@ private struct PaneDrop: DropDelegate {
   let preview: DragPreview<PaneDropZone>
   /// Threads of another project (or archived ones) can't join this project's workspace.
   let accepts: @MainActor (UUID) -> Bool
-  /// The zone under a point in the pane, nil where a drop is refused (see `PaneDropZone`).
+  /// The zone under a point in the pane (see `PaneDropZone`); nil only for a pane with no area.
   let zone: @MainActor (CGPoint) -> PaneDropZone?
   let place: @MainActor (UUID, PaneEdge?) -> Bool
 
