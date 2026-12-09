@@ -157,6 +157,8 @@ struct WindowChrome: NSViewRepresentable {
     var glass = false
     var background = Theme.bg
     private var observers: [NSObjectProtocol] = []
+    /// Notices a full-screen exit that never finishes and cleans up after it.
+    private var exitGuard: FullScreenExitGuard?
 
     /// Opaque palette color for flat themes; clear + non-opaque for glass.
     func applyBackground() {
@@ -177,7 +179,9 @@ struct WindowChrome: NSViewRepresentable {
       super.viewDidMoveToWindow()
       observers.forEach(NotificationCenter.default.removeObserver)
       observers = []
+      exitGuard = nil
       guard let w = window else { return }
+      exitGuard = FullScreenExitGuard(window: w)
       w.titlebarAppearsTransparent = true
       w.titleVisibility = .hidden
       w.styleMask.insert(.fullSizeContentView)

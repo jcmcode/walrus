@@ -50,6 +50,7 @@ Logic that lives in the app target can't be reached by `walrus-tests`, so some s
 
 - `ThreadNav`: unread markers, plus keyboard navigation and the read rules (`PASS` / `FAIL` lines).
 - `Composer`: runs `ComposerKeyChecks` with real key events (drafts, ⌘↑ / ⌘↓ history, ⇧Tab, inserts) and prints `composer keys: ok`.
+- `Chrome`: `FullScreenExitChecks` stages a full-screen exit that never finishes (the main window hidden, AppKit's screen-sized picture of it left behind) and prints `ok full-screen exit` once `FullScreenExitGuard` has cleaned it up. It never enters full screen.
 - `Diff` with `WALRUS_DIFF_LIVE=1`: drives a real `DiffModel` (refresh, branch review, per-hunk actions) in a throwaway repo and prints `ok diff live`.
 - `Landing`: the branch menu, Create Pull Request sheet and checks list with sample data. It never runs git or `gh`.
 - `LayoutSoak` also checks prompt jumps and find on its long transcript (`TranscriptToolsSoak`). `WALRUS_SOAK_WORKING=1` soaks it mid-turn with the "Working…" indicator and its elapsed time (`untimed` leaves the timer out).

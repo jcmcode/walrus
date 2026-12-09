@@ -7,6 +7,7 @@ import WalrusCore
 @MainActor
 enum ChromeSnapshots {
   static func render(_ r: Snapshots.Renderer) {
+    FullScreenExitChecks.run()
     let p1 = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let p2 = Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk")
     let t1 = ThreadInfo(
