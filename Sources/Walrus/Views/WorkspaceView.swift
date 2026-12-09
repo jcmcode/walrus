@@ -18,7 +18,7 @@ struct SessionDrag: Codable, Transferable {
 struct WorkspaceView: View {
   @Environment(AppModel.self) private var model
   let root: WorkspaceNode
-  @State private var drop = DragPreview<DropZone>()
+  @State private var drop = DragPreview<PaneDropZone>()
   /// A divider drag in progress. It stays local until the drag ends: writing the model on
   /// every frame re-rendered RootView and everything else that reads the workspace.
   @State private var liveResize: LiveResize?
@@ -38,6 +38,7 @@ struct WorkspaceView: View {
       }
       let multiple = layout.panes.count > 1
       let paneIDs = Set(layout.panes.map(\.id))
+      let current = model.workspace
       let content = zoomed == nil ? layout.size : proxy.size
       let axes: Axis.Set = [
         content.width > proxy.size.width + 0.5 ? .horizontal : [],
@@ -53,7 +54,9 @@ struct WorkspaceView: View {
               let frame = zoomed == pane.id ? CGRect(origin: .zero, size: proxy.size) : pane.frame
               SessionPane(
                 id: pane.id, size: frame.size, multiple: multiple, zoomed: zoomed == pane.id,
-                anyZoomed: zoomed != nil, paneIDs: paneIDs, drop: drop
+                anyZoomed: zoomed != nil, paneIDs: paneIDs,
+                outerEdges: Self.outerEdges(of: frame, in: zoomed == pane.id ? proxy.size : content),
+                group: current.group(containing: pane.id), closeHelp: Self.closeHelp(pane.id, in: current), drop: drop
               )
               .frame(width: frame.width, height: frame.height)
               .offset(x: frame.minX, y: frame.minY)
@@ -106,6 +109,32 @@ struct WorkspaceView: View {
 
   private var multiple: Bool { root.threadIDs.count > 1 }
 
+  /// The chat header's ✕ tooltip, or nil for no ✕: closing must leave something on screen, so a
+  /// chat whose group (it and its terminals or browser) fills the workspace has none, like a
+  /// lone pane. Worded like `PaneDropZone.replaceTitle`, since the group can hold a browser.
+  static func closeHelp(_ id: UUID, in layout: WorkspaceLayout) -> String? {
+    guard layout.canClose(id) else { return nil }
+    let group = layout.group(containing: id)
+    guard group.anchor == id, group.members.count > 1 else { return "Close pane and keep the thread" }
+    let companions = group.members.filter { $0 != id }
+    let terminals = companions.filter { ScratchStore.shared.entry($0)?.item.isTerminal == true }.count
+    let what = terminals == companions.count
+      ? (terminals == 1 ? "its terminal" : "its terminals")
+      : (companions.count == 1 ? "its pane" : "its panes")
+    return "Close pane and \(what), keeping the thread"
+  }
+
+  /// Sides of a pane on the workspace's outer boundary (next to the sidebar, top bar or
+  /// window edge), where `PaneDropZone` refuses drops that merely overshoot into the pane.
+  static func outerEdges(of frame: CGRect, in content: CGSize) -> Set<PaneEdge> {
+    var edges = Set<PaneEdge>()
+    if frame.minX < 0.5 { edges.insert(.leading) }
+    if frame.maxX > content.width - 0.5 { edges.insert(.trailing) }
+    if frame.minY < 0.5 { edges.insert(.top) }
+    if frame.maxY > content.height - 0.5 { edges.insert(.bottom) }
+    return edges
+  }
+
   /// Esc restores a zoomed pane unless something in it wants the key (a draft or
   /// popup in the composer, a permission prompt, a terminal, the palette).
   private func unzoomOnEscape() -> Bool {
@@ -137,15 +166,38 @@ private struct SessionPane: View {
   /// every pane re-render on each selection change.
   let anyZoomed: Bool
   let paneIDs: Set<UUID>
-  let drop: DragPreview<DropZone>
+  let outerEdges: Set<PaneEdge>
+  /// The panes that leave with this one when something opens in its place (it, or its chat and
+  /// the chat's visible terminals): a sidebar drop onto any of them highlights them all.
+  let group: (anchor: UUID, members: [UUID])
+  /// The header ✕'s tooltip; nil hides it (see `WorkspaceView.closeHelp`).
+  let closeHelp: String?
+  let drop: DragPreview<PaneDropZone>
 
   private var showsHeader: Bool { multiple || zoomed }
+
+  /// Height of the title strip a drop treats as "open here" rather than "split above":
+  /// thread panes show one only in a split, terminal/note/browser bars always do.
+  private var headerHeight: CGFloat {
+    if model.existingSession(id) != nil { return showsHeader ? PaneHeader.height : 0 }
+    if ScratchStore.shared.entry(id) != nil || model.browsers.page(pane: id) != nil { return PaneHeader.height }
+    return 0
+  }
+
+  /// "Replace ‘Chat’ and its terminal" for a drop onto a chat's group; nil (plain "Open Here")
+  /// when the group is a standalone terminal, note or browser.
+  private var replaceTitle: String? {
+    guard let chat = model.threadInfo(for: group.anchor) else { return nil }
+    let companions = group.members.filter { $0 != group.anchor }
+    let terminals = companions.filter { ScratchStore.shared.entry($0)?.item.isTerminal == true }.count
+    return PaneDropZone.replaceTitle(chat: chat.title, terminals: terminals, others: companions.count - terminals)
+  }
 
   var body: some View {
     VStack(spacing: 0) {
       if let session = model.existingSession(id) {
         if showsHeader {
-          PaneHeader(session: session, active: model[selected: id], zoomed: zoomed, paneIDs: paneIDs)
+          PaneHeader(session: session, active: model[selected: id], zoomed: zoomed, paneIDs: paneIDs, closeHelp: closeHelp)
         }
         ThreadView(session: session, paneHeight: size.height - (showsHeader ? PaneHeader.height : 0))
       } else if model.threadInfo(for: id) != nil {
@@ -170,22 +222,30 @@ private struct SessionPane: View {
         }
       }
     }
+    .environment(\.paneBarMovesWindow, outerEdges.contains(.top))
+    .background(PaneFocusMarker(id: id))
     .overlay {
-      if let target = drop.target, target.id == id {
-        let rect = target.zone.highlight(in: size).insetBy(dx: 4, dy: 4)
-        RoundedRectangle(cornerRadius: Theme.radiusLarge).fill(Theme.accent.opacity(0.14))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).strokeBorder(Theme.accent.opacity(0.9), lineWidth: 1.5))
-          .frame(width: max(0, rect.width), height: max(0, rect.height))
-          .position(x: rect.midX, y: rect.midY)
-          .allowsHitTesting(false)
-          .transition(.opacity)
+      if let target = drop.target {
+        let moving = SessionDrag.source.map(paneIDs.contains) ?? false
+        // A sidebar thread dropped in the middle replaces the target's whole group.
+        let replacesGroup = target.zone == .center && !moving && group.members.contains(target.id)
+        if target.id == id {
+          PaneDropPreview(zone: target.zone, moving: moving, size: size, title: replacesGroup ? replaceTitle : nil)
+            .transition(.opacity)
+        } else if replacesGroup {
+          PaneDropPreview(zone: .center, moving: false, size: size, showsLabel: false)
+            .transition(.opacity)
+        }
       }
     }
     .animation(.easeOut(duration: 0.08), value: drop.target)
     .onDrop(
       of: [.walrusSession],
       delegate: PaneDrop(
-        pane: id, size: size, preview: drop, accepts: { model.canPlace($0) }
+        pane: id, preview: drop, accepts: { model.canPlace($0) },
+        zone: { [size, headerHeight, outerEdges] in
+          PaneDropZone.zone(at: $0, in: size, header: headerHeight, outer: outerEdges)
+        }
       ) { source, edge in
         model.placeThread(source, beside: id, edge: edge)
       })
@@ -206,6 +266,7 @@ private struct PaneHeader: View {
   let active: Bool
   let zoomed: Bool
   let paneIDs: Set<UUID>
+  let closeHelp: String?
   @State private var hovered = false
 
   var body: some View {
@@ -229,13 +290,22 @@ private struct PaneHeader: View {
           if thread.archived {
             Image(systemName: "archivebox").font(.system(size: 9.5)).foregroundStyle(Theme.textMuted)
           }
-          Spacer(minLength: 0)
         }
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { model.toggleZoom(thread.id) }
         .sessionDragSource(thread)
-        .help(zoomed ? "Double-click to restore the split" : "Drag to a pane edge to split, or to its center to swap. Double-click to zoom.")
+        .help(zoomed ? "Double-click to restore the split" : "Drag the title to another pane to move or swap it. Double-click to zoom.")
+        .layoutPriority(1)
+        // The rest of the bar: moves the window along the top edge, else drags the pane.
+        PaneBarFill {
+          model.toggleZoom(thread.id)
+        } handle: {
+          Color.clear.contentShape(Rectangle())
+            .onTapGesture(count: 2) { model.toggleZoom(thread.id) }
+            .sessionDragSource(thread)
+        }
+        .frame(minWidth: 6, maxWidth: .infinity, maxHeight: .infinity)
 
         if let page = model.browsers.page(thread: thread.id), zoomed || !paneIDs.contains(page.id) {
           ShowBrowserButton(page: page)
@@ -245,8 +315,8 @@ private struct PaneHeader: View {
                      help: zoomed ? "Restore split (⇧⌘↩ or ⎋)" : "Zoom pane (⇧⌘↩)") {
           model.toggleZoom(thread.id)
         }
-        if paneIDs.count > 1 && !zoomed {
-          headerButton("xmark", label: "Close pane", help: "Close pane and keep the thread") {
+        if let closeHelp, !zoomed {
+          headerButton("xmark", label: "Close pane", help: closeHelp) {
             model.closePane(thread.id)
           }
         }
@@ -260,6 +330,14 @@ private struct PaneHeader: View {
       Hairline()
     }
     .onHover { hovered = $0 }
+    .contextMenu {
+      PaneSplitMenu(target: session.thread.id)
+      Divider()
+      Button(zoomed ? "Restore Split" : "Zoom Pane") { model.toggleZoom(session.thread.id) }
+      if closeHelp != nil && !zoomed {
+        Button("Close Pane") { model.closePane(session.thread.id) }
+      }
+    }
   }
 
   private func headerButton(_ symbol: String, label: String, help: String, action: @escaping () -> Void) -> some View {
@@ -294,37 +372,77 @@ private struct MissingPane: View {
   }
 }
 
-enum DropZone: Equatable {
-  case center, edge(PaneEdge)
+/// An invisible view behind each workspace pane, so ⌘W can tell whether the keyboard focus is
+/// in the active pane before closing it: with focus in the ⌘J drawer, the inspector or a sidebar
+/// field, ⌘W must not close a pane the user isn't working in. SwiftUI doesn't nest the focused
+/// AppKit view under the marker, so containment is checked by frame in the window.
+struct PaneFocusMarker: NSViewRepresentable {
+  let id: UUID
+  /// Marks a thread's ⌘J drawer instead of a pane: it sits inside the chat's pane, and ⌘W there
+  /// should hide the drawer rather than close the chat (or the window).
+  var drawer = false
 
-  init(at point: CGPoint, in size: CGSize) {
-    let x = point.x / max(1, size.width), y = point.y / max(1, size.height)
-    let edges: [(PaneEdge, CGFloat)] = [(.leading, x), (.trailing, 1 - x), (.top, y), (.bottom, 1 - y)]
-    if let nearest = edges.min(by: { $0.1 < $1.1 }), nearest.1 < 0.25 {
-      self = .edge(nearest.0)
-    } else {
-      self = .center
+  final class MarkerView: NSView {
+    var paneID: UUID?
+    var isDrawer = false
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+
+  @MainActor private static let markers = NSHashTable<MarkerView>.weakObjects()
+
+  func makeNSView(context: Context) -> MarkerView {
+    let view = MarkerView()
+    Self.markers.add(view)
+    return view
+  }
+
+  func updateNSView(_ view: MarkerView, context: Context) {
+    view.paneID = id
+    view.isDrawer = drawer
+  }
+
+  /// `window`'s first responder is a view inside pane `id`. A text field's shared field editor
+  /// stands in for its field. The responder's visible part must lie within the pane, so the
+  /// window's own content view (focus nowhere in particular) never counts.
+  @MainActor static func holdsFocus(_ id: UUID, in window: NSWindow) -> Bool {
+    guard let focused = focusedRect(in: window), !drawerHolds(focused, in: window) else { return false }
+    return markers.allObjects.contains { marker in
+      !marker.isDrawer && marker.paneID == id && contains(marker, focused, in: window)
     }
   }
 
-  func highlight(in size: CGSize) -> CGRect {
-    let rect = CGRect(origin: .zero, size: size)
-    switch self {
-    case .center: return rect
-    case .edge(.leading): return rect.divided(atDistance: size.width / 2, from: .minXEdge).slice
-    case .edge(.trailing): return rect.divided(atDistance: size.width / 2, from: .maxXEdge).slice
-    case .edge(.top): return rect.divided(atDistance: size.height / 2, from: .minYEdge).slice
-    case .edge(.bottom): return rect.divided(atDistance: size.height / 2, from: .maxYEdge).slice
+  /// The thread whose open ⌘J drawer has the keyboard focus in `window`, if any.
+  @MainActor static func focusedDrawer(in window: NSWindow) -> UUID? {
+    guard let focused = focusedRect(in: window) else { return nil }
+    return markers.allObjects.first { $0.isDrawer && contains($0, focused, in: window) }?.paneID
+  }
+
+  @MainActor private static func drawerHolds(_ focused: CGRect, in window: NSWindow) -> Bool {
+    markers.allObjects.contains { $0.isDrawer && contains($0, focused, in: window) }
+  }
+
+  @MainActor private static func focusedRect(in window: NSWindow) -> CGRect? {
+    guard var responder = window.firstResponder as? NSView else { return nil }
+    if let editor = responder as? NSTextView, editor.isFieldEditor, let field = editor.delegate as? NSView {
+      responder = field
     }
+    let focused = responder.convert(responder.visibleRect, to: nil)
+    return focused.isEmpty ? nil : focused
+  }
+
+  @MainActor private static func contains(_ marker: MarkerView, _ focused: CGRect, in window: NSWindow) -> Bool {
+    marker.window === window && !marker.isHiddenOrHasHiddenAncestor && marker.bounds.height > 1
+      && marker.convert(marker.bounds, to: nil).insetBy(dx: -1, dy: -1).contains(focused)
   }
 }
 
 private struct PaneDrop: DropDelegate {
   let pane: UUID
-  let size: CGSize
-  let preview: DragPreview<DropZone>
+  let preview: DragPreview<PaneDropZone>
   /// Threads of another project (or archived ones) can't join this project's workspace.
   let accepts: @MainActor (UUID) -> Bool
+  /// The zone under a point in the pane, nil where a drop is refused (see `PaneDropZone`).
+  let zone: @MainActor (CGPoint) -> PaneDropZone?
   let place: @MainActor (UUID, PaneEdge?) -> Bool
 
   /// Dropping a pane onto itself does nothing, and threads from another project are
@@ -334,22 +452,25 @@ private struct PaneDrop: DropDelegate {
     return dragging == pane || !MainActor.assumeIsolated { accepts(dragging) }
   }
 
+  private func target(_ info: DropInfo) -> PaneDropZone? {
+    isSelf ? nil : MainActor.assumeIsolated { zone(info.location) }
+  }
+
   func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.walrusSession]) }
 
   func dropEntered(info: DropInfo) { update(info) }
 
   func dropUpdated(info: DropInfo) -> DropProposal? {
-    update(info)
-    return DropProposal(operation: isSelf ? .forbidden : .move)
+    DropProposal(operation: update(info) == nil ? .forbidden : .move)
   }
 
   func dropExited(info: DropInfo) { preview.exit(pane) }
 
   func performDrop(info: DropInfo) -> Bool {
-    let forbidden = isSelf
+    // The zone is taken from where the button was released, the same rule as the preview.
+    let zone = target(info)
     preview.clear()
-    guard !forbidden, let provider = info.itemProviders(for: [.walrusSession]).first else { return false }
-    let zone = DropZone(at: info.location, in: size)
+    guard let zone, let provider = info.itemProviders(for: [.walrusSession]).first else { return false }
     _ = provider.loadTransferable(type: SessionDrag.self) { result in
       guard case .success(let drag) = result else { return }
       Task { @MainActor in
@@ -359,8 +480,11 @@ private struct PaneDrop: DropDelegate {
     return true
   }
 
-  private func update(_ info: DropInfo) {
-    if isSelf { preview.exit(pane) } else { preview.show(DropZone(at: info.location, in: size), on: pane) }
+  @discardableResult
+  private func update(_ info: DropInfo) -> PaneDropZone? {
+    let zone = target(info)
+    if let zone { preview.show(zone, on: pane) } else { preview.exit(pane) }
+    return zone
   }
 }
 

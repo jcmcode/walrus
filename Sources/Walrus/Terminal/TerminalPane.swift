@@ -7,6 +7,8 @@ import WalrusCore
 struct TerminalLaunch {
   let label: String
   let command: String
+  /// Variables for this terminal's tmux session only.
+  var environment: [String: String] = [:]
 }
 
 private struct TerminalPaneVisibleKey: EnvironmentKey { static let defaultValue = true }
@@ -45,7 +47,9 @@ final class TerminalCache {
       refreshTask = Task {
         let c = await Task.detached(priority: .userInitiated) { GhosttyUserConfig.load() }.value
         guard !Task.isCancelled else { return }
-        self.install(c, force: force)
+        // The app's shortcuts win here: the user's file was written for Ghostty.app's own tabs.
+        let unbinds = TerminalThemeConfig.appShortcutUnbinds.joined(separator: "\n")
+        self.install(c + "\n" + unbinds + "\n", force: force)
       }
     } else {
       let t = ThemeState.shared
@@ -80,7 +84,7 @@ final class TerminalCache {
       guard !Task.isCancelled else { return }
       if let launch { commandLabels[name] = launch.label }
       let options = await Task.detached(priority: .userInitiated) {
-        Self.options(name: name, cwd: cwd, command: launch?.command)
+        Self.options(name: name, cwd: cwd, command: launch?.command, environment: launch?.environment ?? [:])
       }.value
       let config = await self.configOffMain()
       guard !Task.isCancelled else { return }  // removed or restarted meanwhile
@@ -116,12 +120,13 @@ final class TerminalCache {
     return currentConfig ?? ""
   }
 
-  nonisolated private static func options(name: String, cwd: String, command: String?)
-    -> TerminalSurfaceOptions
+  nonisolated private static func options(
+    name: String, cwd: String, command: String?, environment: [String: String] = [:]
+  ) -> TerminalSurfaceOptions
   {
     let cmd: String
     if Tmux.available {
-      cmd = Tmux.attachCommand(name: name, cwd: cwd, command: command)
+      cmd = Tmux.attachCommand(name: name, cwd: cwd, command: command, environment: environment)
     } else {
       cmd = command ?? (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh") + " -l"
     }

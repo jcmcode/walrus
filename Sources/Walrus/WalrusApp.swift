@@ -320,7 +320,12 @@ struct WalrusCommands: Commands {
       Button("Add Project…") { ProjectPicker.present(model) }
         .keyboardShortcut("o")
       Divider()
-      Button("New Terminal") { model.newTerminal() }
+      // ⌘T: a terminal that belongs to the focused chat, split beside it (a project terminal
+      // without one; a tab in a popped-out terminal window).
+      Button(
+        model.companionOwner != nil
+          ? "New Terminal Beside Chat" : model.activeProjectID != nil ? "New Project Terminal" : "New Terminal"
+      ) { model.newTerminal() }
         .keyboardShortcut("t")
       Button("New Note") { model.newNote() }
         .keyboardShortcut("n", modifiers: [.command, .option])
@@ -338,6 +343,14 @@ struct WalrusCommands: Commands {
         model.openMarkdownWithPanel()
       }
       .disabled(model.projects.isEmpty)
+    }
+    // ⌘W closes the active pane of a split workspace, else the key window as usual (a single
+    // pane, Settings, a popped-out terminal window or tab).
+    CommandGroup(replacing: .saveItem) {
+      Button("Close") {
+        if !model.closeActivePane() { NSApp.keyWindow?.performClose(nil) }
+      }
+      .keyboardShortcut("w")
     }
     CommandGroup(after: .textEditing) {
       Button("Find") {
@@ -395,7 +408,7 @@ struct WalrusCommands: Commands {
         }
       }
       .disabled(model.selectedThread.map { model.canHandOff($0) } != true)
-      Button("Toggle Terminal") { model.showTerminal.toggle() }
+      Button("Toggle Terminal Drawer") { model.showTerminal.toggle() }
         .keyboardShortcut("j")
       Button(
         model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
@@ -403,6 +416,12 @@ struct WalrusCommands: Commands {
       ) { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
         .disabled(model.selectedThread == nil)
+      Button("Focus Next Pane") { model.cyclePane(by: 1) }
+        .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+        .disabled(model.workspace.threadIDs.count < 2)
+      Button("Focus Previous Pane") { model.cyclePane(by: -1) }
+        .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+        .disabled(model.workspace.threadIDs.count < 2)
       Button("Toggle Diff") { model.toggleInspector(.diff) }
         .keyboardShortcut("d", modifiers: [.command, .shift])
       Button("Toggle Files") { model.toggleInspector(.files) }

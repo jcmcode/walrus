@@ -465,7 +465,10 @@ struct SidebarView: View {
           isWorktree: thread.isWorktree, worktreePath: thread.worktreePath)
       }
     }
-    Button("Open Terminal") {
+    if let owner = model.companionOwner(for: thread) {
+      Button("New Terminal Beside Chat") { model.openTerminal(beside: owner) }
+    }
+    Button("Open Terminal Drawer") {
       model.selection = thread.id
       model.showTerminal = true
     }
@@ -833,6 +836,13 @@ struct ThreadRow: View {
           Text(model.agentName(thread.agent))
             .font(Theme.ui(10.5))
             .foregroundStyle(emphasized ? Theme.textDim : Theme.textMuted)
+          // Its own terminals are waiting off screen; opening the chat brings them back.
+          if model[hasStashedTerminal: thread.id] {
+            Image(systemName: "terminal")
+              .font(.system(size: 8.5))
+              .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
+              .help("Has terminals that come back when you open this chat")
+          }
           if let ref = thread.linkedItem {
             GitHubRefChip(ref: ref)
           }

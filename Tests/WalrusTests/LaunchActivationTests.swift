@@ -28,6 +28,8 @@ func launchActivationTests(_ t: T) throws {
   t.eq(activates(human, env: [LaunchActivation.backgroundOverride: "1"]), false)
   t.eq(activates(human + [["claude"]], env: [LaunchActivation.backgroundOverride: "0"]), true)
   t.eq(activates(human, env: [LaunchActivation.backgroundOverride: ""]), true)
+  // Terminal UI agents' sessions carry the marker, for agent CLIs the name list doesn't know.
+  t.eq(activates(human, env: [LaunchActivation.agentMarker: "1"]), false)
   // The live process tree is readable (this test runner has at least a shell above it).
   let live = LaunchActivation.ancestorCommands()
   t.expect(!live.isEmpty && !(live.first ?? []).isEmpty, "ancestors: \(live.prefix(2))")
@@ -40,4 +42,16 @@ func launchActivationTests(_ t: T) throws {
   let script = try String(contentsOfFile: dir + "/open", encoding: .utf8)
   t.expect(script.contains("exec /usr/bin/open -g \"$@\""))
   t.expect(FileManager.default.isExecutableFile(atPath: dir + "/open"))
+
+  // Agents get the shim on PATH, and Codex (login shell per command) also through CODEX_CONFIG,
+  // merged into the user's own config; an unreadable user value is left untouched.
+  var env = ["PATH": "/usr/bin", "CODEX_CONFIG": #"{"model":"o3"}"#]
+  AgentShims.apply(to: &env)
+  t.eq(env["PATH"], dir + ":/usr/bin")
+  let config = (try? JSONSerialization.jsonObject(with: Data((env["CODEX_CONFIG"] ?? "").utf8))) as? [String: String]
+  t.eq(config, ["model": "o3", "shell_environment_policy.set.PATH": dir + ":/usr/bin"])
+  var odd = ["PATH": "/usr/bin", "CODEX_CONFIG": "not json"]
+  AgentShims.apply(to: &odd)
+  t.eq(odd["CODEX_CONFIG"], "not json")
+  t.eq(AgentShims.codexFlags(path: #"/a "b""#), ["-c", #"shell_environment_policy.set.PATH="/a \"b\"""#])
 }

@@ -39,7 +39,8 @@ public enum Tmux {
   /// session is created detached, given Walrus's options, and only then attached
   /// (commands chained after an attaching `new-session` wait until the client detaches).
   public static func attachCommand(
-    name: String, cwd: String, command: String? = nil, socket: String = Tmux.socket
+    name: String, cwd: String, command: String? = nil, environment: [String: String] = [:],
+    socket: String = Tmux.socket
   ) -> String {
     ensureConf()
     let tmux = "\(Shell.quote(Shell.which("tmux") ?? "tmux")) -L \(socket)"
@@ -48,7 +49,9 @@ public enum Tmux {
     // tmux expands formats in `-c`, so never pass the path there: cd first and let
     // new-session inherit the working directory. The options ride along in the same call,
     // so they're set before a command that exits at once could take the session down.
-    let new = "\(tmux) -f \(Shell.quote(confURL.path)) new-session -d -s \(Shell.quote(name))"
+    // `-e` sets variables on this session only, never the server's global environment.
+    let env = environment.sorted { $0.key < $1.key }.map { " -e " + Shell.quote($0.key + "=" + $0.value) }.joined()
+    let new = "\(tmux) -f \(Shell.quote(confURL.path)) new-session -d -s \(Shell.quote(name))\(env)"
     let run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
     // Start at the terminal's size when it reports one. Ghostty can launch before the pane
     // is laid out (0 columns), which tmux rejects; then use tmux's default size, and the
@@ -97,6 +100,23 @@ public enum Tmux {
 
   public static func kill(_ name: String) {
     Shell.run(["tmux", "-L", socket, "kill-session", "-t", "=\(name)"])
+  }
+
+  /// The program in the foreground of session `name`'s active pane (`zsh`, `vim`, `npm`…), or
+  /// nil when tmux can't say in `timeout` seconds. Blocks: call off the main thread.
+  public static func foregroundCommand(_ name: String, socket: String = socket, timeout: TimeInterval = 0.5) -> String? {
+    let r = Shell.run(
+      ["tmux", "-L", socket, "display-message", "-p", "-t", "=\(name):", "#{pane_current_command}"], timeout: timeout)
+    let command = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    return r.ok && !command.isEmpty ? command : nil
+  }
+
+  /// `command` is an interactive shell sitting at its prompt, so closing its terminal loses
+  /// nothing running. Login shells show up as `-zsh`; a path is compared by its last component.
+  public static func isShell(_ command: String) -> Bool {
+    var name = (command as NSString).lastPathComponent
+    if name.hasPrefix("-") { name.removeFirst() }
+    return ["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "login"].contains(name)
   }
 
   public static func sessions() -> [String] {

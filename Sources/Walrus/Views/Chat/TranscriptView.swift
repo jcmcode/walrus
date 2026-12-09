@@ -426,7 +426,7 @@ struct EmptyComposerFooter: View {
     HStack(spacing: 14) {
       hint("@", "mention file")
       hint("/", "commands")
-      hint("⌘J", "terminal")
+      hint("⌘T", "terminal")
     }
   }
 
