@@ -71,11 +71,11 @@ func chatMentionTests(_ t: T) throws {
   t.eq(a?.query, "src/ma")
   t.eq(a?.range, NSRange(location: 4, length: 7))
   t.eq(Mentions.active(in: "@", cursor: 1)?.query, "")
-  t.eq(Mentions.active(in: "mail me@x.com", cursor: 13)?.query, nil)  // not at word start
+  t.eq(Mentions.active(in: "mail me@example.com", cursor: 19)?.query, nil)  // not at word start
   t.expect(Mentions.active(in: "see @a b", cursor: 8) == nil)  // whitespace after the mention
   t.eq(Mentions.active(in: "a @b c", cursor: 4)?.query, "b")  // cursor mid-text
   t.eq(Mentions.extract("look at @a/b.swift, and @c.md. @a/b.swift"), ["a/b.swift", "c.md."])
-  t.eq(Mentions.extract("email me@x.com"), [])
+  t.eq(Mentions.extract("email me@example.com"), [])
 
   let dir = NSTemporaryDirectory() + "walrus-mention-\(UUID().uuidString)"
   try FileManager.default.createDirectory(atPath: dir + "/sub", withIntermediateDirectories: true)
