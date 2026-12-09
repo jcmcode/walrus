@@ -383,6 +383,8 @@ final class AppModel {
   var threadGroupEditor: ThreadGroupEditRequest?
   var sidebarFilterRequested = false
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
+  /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
+  var markdownDocks: [UUID: MarkdownDock] = [:]
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
@@ -414,6 +416,11 @@ final class AppModel {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
+    // Markdown an agent wrote (a plan, a report) opens in the markdown panel, wherever it is.
+    if FileReference.isMarkdown(target.absolutePath) {
+      openMarkdown(target.absolutePath, project: thread.projectID)
+      return
+    }
     guard let rel = target.relativePath else {
       NSWorkspace.shared.open(URL(fileURLWithPath: target.absolutePath))
       return
@@ -1604,6 +1611,7 @@ final class AppModel {
   }
 
   func removeProject(_ project: Project) {
+    discardMarkdownDock(for: project.id)
     cancelStatus(project.id)
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }

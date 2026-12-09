@@ -147,7 +147,7 @@ private struct WorkspaceDetail: View {
   var body: some View {
     if let root = model.workspace.root {
       HSplitView {
-        WorkspaceView(root: root)
+        MarkdownDockHost(root: root) { WorkspaceView(root: root) }
         if model.showDiff, let thread = model.selectedThread {
           InspectorPanel(cwd: thread.cwd, threadID: thread.id)
             .id(thread.cwd)
@@ -155,7 +155,7 @@ private struct WorkspaceDetail: View {
         }
       }
     } else {
-      EmptyStateView()
+      MarkdownDockHost(root: nil) { EmptyStateView() }
     }
   }
 }

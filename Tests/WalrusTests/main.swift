@@ -96,6 +96,7 @@ runSuites([
   ("git-untracked-discard", gitUntrackedDiscardTests),
   ("syntax", syntaxTests),
   ("file-ref", fileReferenceTests),
+  ("markdown.dock", markdownDockTests),
   ("acp.subagents", subagentTests),
   ("subagents.bridge", subagentBridgeTests),
   ("subagents.modes", subagentModeTests),

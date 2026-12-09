@@ -1410,7 +1410,7 @@ struct ScratchEditorView: View {
     .onChange(of: doc.title) { _, t in ScratchStore.shared.update(id) { $0.title = t } }
     .onChange(of: mode) { _, m in lastMode = m.rawValue }
     .background {
-      if context.takesShortcuts {
+      if context.takesShortcuts && (context.isWindow || !AppModel.shared.markdownPanelFocused) {
         Group {
           Button("Save") { doc.save() }.keyboardShortcut("s", modifiers: .command)
           Button("Save As") { saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
@@ -1552,15 +1552,19 @@ final class ScratchTextView: NSTextView {
 }
 
 /// Plain-text editor: monospaced, undo, find bar, no smart quotes/dashes or autocorrect.
-private struct PlainTextEditor: NSViewRepresentable {
-  let paneID: UUID
+/// Shared with the markdown panel's Code view, which turns on markdown styling.
+struct PlainTextEditor: NSViewRepresentable {
+  /// The scratch pane it edits, so pane navigation can focus it (nil outside a pane).
+  var paneID: UUID? = nil
   @Binding var text: String
   /// Changes when the document was replaced from disk.
   let reloads: Int
   /// Take keyboard focus when shown.
   let focus: Bool
+  /// Color headings, code, links and list markers (`MarkdownSourceStyler`).
+  var markdownStyling = false
 
-  func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+  func makeCoordinator() -> Coordinator { Coordinator(text: $text, styling: markdownStyling) }
 
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = NSScrollView()
@@ -1596,11 +1600,14 @@ private struct PlainTextEditor: NSViewRepresentable {
     tv.font = font
     tv.defaultParagraphStyle = para
     tv.typingAttributes = [.font: font, .paragraphStyle: para]
-    Self.applyTheme(scroll, tv)
+    context.coordinator.baseFont = font
+    Self.applyTheme(scroll, tv, context.coordinator)
+    context.coordinator.themeKey = Self.themeKey
     tv.textContainerInset = NSSize(width: 16, height: 14)
     setText(tv, text)
     tv.delegate = context.coordinator
     context.coordinator.reloads = reloads
+    context.coordinator.restyle(tv)
     if focus {
       DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
     }
@@ -1611,13 +1618,19 @@ private struct PlainTextEditor: NSViewRepresentable {
     context.coordinator.text = $text
     guard let tv = scroll.documentView as? NSTextView else { return }
     // Runs under Observation tracking, so reading Theme here re-runs this on a theme switch.
-    Self.applyTheme(scroll, tv)
+    Self.applyTheme(scroll, tv, context.coordinator)
+    // Styled text keeps colors from the theme it was styled in.
+    if context.coordinator.themeKey != Self.themeKey {
+      context.coordinator.themeKey = Self.themeKey
+      context.coordinator.restyle(tv)
+    }
     let reloaded = context.coordinator.reloads != reloads
     context.coordinator.reloads = reloads
     guard tv.string != text else { return }
     // Replaced from disk: keep the caret roughly in place; old undo steps no longer apply.
     let selection = tv.selectedRange()
     setText(tv, text)
+    context.coordinator.restyle(tv)
     let len = (text as NSString).length
     tv.setSelectedRange(NSRange(location: min(selection.location, len), length: 0))
     if reloaded, let storage = tv.textStorage { tv.undoManager?.removeAllActions(withTarget: storage) }
@@ -1630,16 +1643,22 @@ private struct PlainTextEditor: NSViewRepresentable {
     tv.undoManager?.removeAllActions(withTarget: tv)
   }
 
+  /// Changes whenever the colors styled text uses change.
+  private static var themeKey: String { "\(Theme.palette.id)|\(NSColor(Theme.accent))|\(NSColor(Theme.text))" }
+
   /// (Re)apply theme colors; AppKit copies them, so a theme switch needs another pass.
-  private static func applyTheme(_ scroll: NSScrollView, _ tv: NSTextView) {
+  /// Compares against the color last applied, not `tv.textColor` (the first character's,
+  /// which in styled markdown is a heading's accent).
+  private static func applyTheme(_ scroll: NSScrollView, _ tv: NSTextView, _ coordinator: Coordinator) {
     let text = NSColor(Theme.text), bg = NSColor(Theme.bg), accent = NSColor(Theme.accent)
     scroll.backgroundColor = bg
     tv.backgroundColor = bg
     tv.insertionPointColor = accent
     tv.selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.28)]
-    guard tv.textColor != text else { return }
+    guard coordinator.appliedText != text else { return }
+    coordinator.appliedText = text
     tv.typingAttributes[.foregroundColor] = text
-    tv.textColor = text  // recolors existing text too
+    tv.textColor = text  // recolors existing text too (styled text is restyled after)
   }
 
   /// Replace all text with the editor's attributes (`string =` would keep stale ones).
@@ -1650,11 +1669,28 @@ private struct PlainTextEditor: NSViewRepresentable {
   final class Coordinator: NSObject, NSTextViewDelegate {
     var text: Binding<String>
     var reloads = 0
-    init(text: Binding<String>) { self.text = text }
+    let styling: Bool
+    /// The editor's own font. Not `tv.font`, which is the first character's (bold after a
+    /// leading heading is styled).
+    var baseFont: NSFont?
+    var themeKey = ""
+    var appliedText: NSColor?
+    init(text: Binding<String>, styling: Bool) {
+      self.text = text
+      self.styling = styling
+    }
 
     func textDidChange(_ notification: Notification) {
       guard let tv = notification.object as? NSTextView else { return }
       text.wrappedValue = tv.string
+      restyle(tv)
+    }
+
+    @MainActor func restyle(_ tv: NSTextView) {
+      guard styling, let storage = tv.textStorage, let font = baseFont else { return }
+      // Leave text being composed (an input method's marked text) alone until it's committed.
+      guard !tv.hasMarkedText() else { return }
+      MarkdownSourceStyler.apply(to: storage, font: font)
     }
   }
 }

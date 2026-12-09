@@ -77,9 +77,9 @@ struct TopBar: View {
 
   /// Trailing cluster width for TopBarLayout (keep in sync with `trailing`).
   private func trailingWidth(search collapsed: Bool) -> CGFloat {
-    // diff, files, terminal, browser, ramble, status (when shown), GitHub (+ search when collapsed).
-    // Chat ⇄ Terminal UI lives in each chat pane (ThreadModeSwitch), not here.
-    let count: CGFloat = (collapsed ? 7 : 6) + (showsStatusButton ? 1 : 0)
+    // diff, files, terminal, browser, markdown, ramble, status (when shown), GitHub
+    // (+ search when collapsed). Chat ⇄ Terminal UI lives in each chat pane (ThreadModeSwitch).
+    let count: CGFloat = (collapsed ? 8 : 7) + (showsStatusButton ? 1 : 0)
     // + hairline separator and the notifications bell.
     let glassExtra: CGFloat = Theme.isGlass ? 2 * Self.glassPad - 3 : 0
     return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra
@@ -220,6 +220,7 @@ struct TopBar: View {
         active: browserThread.map(model.isBrowserShown) ?? false
       ) { model.toggleBrowser() }
       .disabled(browserThread == nil)
+      MarkdownChromeButton()
       ChromeIconButton(
         symbol: "megaphone", help: "Ramble: talk it out, get agent sessions (⇧⌘B)",
         active: model.openRambleID != nil
