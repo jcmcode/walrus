@@ -229,8 +229,12 @@ enum ChatSnapshots {
     let window = KeyWindow(contentRect: root.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     window.contentView = root
-    window.alphaValue = 0.01
-    window.makeKeyAndOrderFront(nil)
+    // Invisible and click-through, and never `makeKeyAndOrderFront`: this runs while the
+    // user works in other apps. The check sends its events straight to the window.
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    window.orderFrontRegardless()
+    window.makeKey()
     defer { window.close() }
     for _ in 0..<5 {
       host.layoutSubtreeIfNeeded()

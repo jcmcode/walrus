@@ -4,7 +4,7 @@ import SwiftUI
 import WalrusCore
 
 /// `WALRUS_SNAPSHOT=/tmp/x WALRUS_SNAPSHOT_ONLY=LayoutSoak swift run Walrus` hosts a long
-/// transcript in a nearly invisible window, shakes it the way a day of use does (scrolling, window resizes,
+/// transcript in an invisible on-screen window, shakes it the way a day of use does (scrolling, window resizes,
 /// the markdown cache being evicted under memory pressure), then lets it sit idle and
 /// measures how much CPU the main thread burns. A settled SwiftUI view costs nothing at
 /// idle, so anything above a few percent is a layout pass that keeps re-dirtying itself:
@@ -42,19 +42,8 @@ enum LayoutSoakSnapshots {
         .environment(r.model)
         .background(Theme.bg))
     host.frame = NSRect(origin: .zero, size: size)
-    // On screen on purpose: AppKit marks an offscreen window occluded and SwiftUI then
-    // skips the display-driven passes that loop. Nearly transparent and click-through
-    // so it doesn't get in the way while it runs.
-    let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-    let window = NSWindow(
-      contentRect: NSRect(x: screen.minX, y: screen.minY, width: size.width, height: size.height),
-      styleMask: [.borderless], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
+    let window = soakWindow(size: size, styleMask: [.borderless])
     window.contentView = host
-    window.alphaValue = 0.08
-    window.ignoresMouseEvents = true
-    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-    window.level = .floating
     window.orderFrontRegardless()
     defer { window.close() }
 
@@ -109,6 +98,26 @@ enum LayoutSoakSnapshots {
     if cpu > idleBudget { exit(1) }
     checkRevealOrdering(window: window)
     checkHistoryDiffHeights(window: window, model: r.model)
+  }
+
+  /// The window every soak runs in. It has to be on screen: AppKit marks an offscreen
+  /// window occluded, and SwiftUI then skips the display-driven passes that loop. But it
+  /// must not be seen. These runs go on while the user works in other apps, and a floating
+  /// window on every Space showed up as a ghost transcript over their apps and desktop.
+  /// At alpha 0 WindowServer still counts it visible (`occlusionState`) and still drives
+  /// its display link, so the soak measures the same passes with nothing drawn. It is
+  /// click-through, floats so other windows can't occlude it, and joins every Space so
+  /// switching Spaces doesn't either. Callers order it front with `orderFrontRegardless`.
+  static func soakWindow(size: NSSize, styleMask: NSWindow.StyleMask) -> NSWindow {
+    let origin = NSScreen.main?.visibleFrame.origin ?? .zero
+    let window = NSWindow(contentRect: NSRect(origin: origin, size: size), styleMask: styleMask,
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    window.level = .floating
+    return window
   }
 
   /// AppKit posts these two changes synchronously. Drive both orders before yielding
@@ -317,14 +326,7 @@ enum LayoutSoakSnapshots {
     for thread in model.threads.prefix(2) { _ = model.session(for: thread, cachedItems: transcript(copies: 2)) }
     model.selection = model.threads[0].id
     let size = NSSize(width: 1000, height: 660)
-    let origin = NSScreen.main?.visibleFrame.origin ?? .zero
-    let window = NSWindow(contentRect: NSRect(origin: origin, size: size), styleMask: [.titled],
-                          backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    window.alphaValue = 0.08
-    window.ignoresMouseEvents = true
-    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-    window.level = .floating
+    let window = soakWindow(size: size, styleMask: [.titled])
     window.contentView = NSHostingView(rootView: RootView().environment(model))
     window.orderFrontRegardless()
     defer { window.close() }
@@ -408,14 +410,7 @@ enum LayoutSoakSnapshots {
     for t in targets { _ = model.session(for: t, cachedItems: items) }
     model.selection = targets[0].id
     let host = NSHostingView(rootView: RootView().environment(model))
-    let screen = NSScreen.main?.visibleFrame ?? .zero
-    let window = NSWindow(contentRect: CGRect(origin: screen.origin, size: CGSize(width: 1100, height: 700)),
-      styleMask: [.titled], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    window.alphaValue = 0.08
-    window.ignoresMouseEvents = true
-    window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-    window.level = .floating
+    let window = soakWindow(size: NSSize(width: 1100, height: 700), styleMask: [.titled])
     window.contentView = host
     window.orderFrontRegardless()
     defer { window.close() }
