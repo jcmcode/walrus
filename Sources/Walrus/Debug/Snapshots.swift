@@ -166,7 +166,11 @@ enum Snapshots {
       (LandingSnapshots.self, LandingSnapshots.render),
       (MarkdownSnapshots.self, MarkdownSnapshots.render),
     ]
-    for (area, render) in areas where want(area) { autoreleasepool { render(r) } }
+    var strays: [String] = []
+    for (area, render) in areas where want(area) {
+      autoreleasepool { render(r) }
+      strays += closeStrayWindows(after: "\(area)")
+    }
     if only == ["HandoffFlow"] {
       do { try HandoffFlow.run(model) }
       catch {
@@ -179,7 +183,25 @@ enum Snapshots {
     if only?.contains("ThemeSoak") == true { LayoutSoakSnapshots.checkThemeSwitching() }
     if only == ["NavigationSoak"] { LayoutSoakSnapshots.checkNavigation(r) }
     if only?.contains("ThemeContrast") == true { ThemeSnapshots.checkContrast() }
-    exit(0)
+    strays += closeStrayWindows(after: "the run")
+    exit(strays.isEmpty ? 0 : EXIT_FAILURE)
+  }
+
+  /// A snapshot run draws only into windows that are far off screen or at alpha 0, because it
+  /// runs while the user works in other apps. A window they can see (the About panel that a
+  /// stray key event opened, an alert, a sheet's parent) is a bug in the area that just ran:
+  /// close it at once and fail the run, so it is fixed instead of left popping up.
+  private static func closeStrayWindows(after area: String) -> [String] {
+    let screens = NSScreen.screens.map(\.frame)
+    let strays = NSApp.windows.filter { w in
+      w.isVisible && w.alphaValue > 0 && screens.contains { $0.intersects(w.frame) }
+    }
+    return strays.map { w in
+      let what = "\(type(of: w)) \"\(w.title)\" \(Int(w.frame.width))x\(Int(w.frame.height))"
+      w.close()
+      print("FAIL window on screen after \(area): \(what)")
+      return what
+    }
   }
 }
 
