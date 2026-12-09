@@ -491,7 +491,8 @@ public class ThreadSession {
 
   /// Take back the prompt `id` the agent hasn't been sent (it waits in the queue, or its
   /// turn is still preparing it), bubble and all, without handing it to the composer: the
-  /// caller tells the window it wasn't queued. False when the agent may already have it.
+  /// caller tells the window it wasn't queued. A prompt that already left the queue
+  /// may have been written, returned, or removed.
   @discardableResult
   package func withdraw(_ id: String) -> Bool {
     // A failed dispatch save may have returned this submission before the host's
@@ -509,18 +510,40 @@ public class ThreadSession {
       flushItems()
       return true
     }
-    if let i = queue.firstIndex(where: { $0.id == id && !$0.isRetry }) {
+    if let i = queue.firstIndex(where: { $0.id == id && !$0.sent }) {
       let msg = queue.remove(at: i)
       removeBubbles([msg])
       flushItems()
       return true
     }
-    guard turnActive, !promptSent, let active = activeMessage, active.id == id, !active.isRetry else { return false }
+    if let failed = failedPrompt, failed.id == id, !failed.sent {
+      failedPrompt = nil
+      retryItemID = nil
+      removeBubbles([failed])
+      flushItems()
+      return true
+    }
+    guard turnActive, !promptSent, let active = activeMessage, active.id == id, !active.sent else { return false }
     turnDropped = true  // its turn ends, unsent, at its next step
     activeMessage = nil
     removeBubbles([active])
     flushItems()
     return true
+  }
+
+  /// An outbox entry can leave the window once a save took ownership. If the wait
+  /// failed and the prompt already left the queue, an earlier successful dispatch
+  /// save may still hold its bubble. Check that copy before acknowledging the id.
+  package func acceptsSubmission(_ id: String, transcriptSaved: Bool, in store: Store) async -> Bool {
+    // A superseding save can also be the removal of this submission. The host
+    // checks its journal separately for a return that already removed the bubble.
+    guard items.lastIndex(where: { $0.kind == .user && $0.id == id }) != nil else { return false }
+    if transcriptSaved { return true }
+    if withdraw(id) { return false }
+    let thread = thread.id
+    return await Task.detached(priority: .userInitiated) {
+      store.loadTranscript(thread).contains { $0.kind == .user && $0.id == id }
+    }.value
   }
 
   /// Take one waiting follow-up out of the queue and its bubble out of the transcript.
@@ -1840,7 +1863,12 @@ public class ThreadSession {
         }
       } else {
         let extra = min(max(turn.resent ?? 0, 0), said.count)
-        for (j, path) in reached where j < said.count && says(i, j) {
+        for (j, path) in reached where j < said.count {
+          // Old caches lack the embedded bytes. For a required turn in its original
+          // position, its recorded reply can corroborate the surviving prompt blocks.
+          // Extra retry copies and interrupted sends still need a prompt match.
+          guard says(i, j) || (!cached[i].isEmpty && cached[i] == replayed[j]
+            && PromptReplay.matchesLegacyEmbedded(turn, text: replay[at[j]].text)) else { continue }
           var cursor = cached[i].startIndex
           var taken = path
           taken.lastDispatched = nil

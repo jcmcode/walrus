@@ -496,7 +496,8 @@ final class SessionHost: SubagentHost {
             let saved = await Task.detached(priority: .userInitiated) {
               version == 0 || store.waitForTranscript(thread, version: version)
             }.value
-            if saved || !s.withdraw(submission) {
+            if await s.acceptsSubmission(submission, transcriptSaved: saved, in: store)
+              || returned.contains(where: { $0.thread.id == thread && $0.prompt.id == submission }) {
               accepted = [submission]
             } else {
               submissionRefusal = ThreadSession.transcriptSaveRefusal

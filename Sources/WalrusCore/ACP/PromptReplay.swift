@@ -44,10 +44,36 @@ package enum PromptReplay {
 
   /// Legacy transcripts have no fingerprint. Links and inline image placeholders can
   /// still be reconstructed from metadata alone. Embedded file bytes cannot.
-  static func legacyDigests(_ turn: ChatItem, attachments: [Attachment]) -> [Data] {
+  private static func legacyBlocks(_ turn: ChatItem, attachments: [Attachment]) -> [[JSON]] {
     let linked = PromptBuilder.blocks(text: turn.text, attachments: attachments, caps: PromptCapabilities())
     let inline: [JSON] = attachments.map { $0.kind == .image ? ["type": "image"] : PromptBuilder.link($0) }
     let caption: [JSON] = turn.text.isEmpty ? [] : [["type": "text", "text": .string(turn.text)]]
-    return digests(linked) + digests(caption + inline)
+    return [linked, caption + inline]
+  }
+
+  static func legacyDigests(_ turn: ChatItem, attachments: [Attachment]) -> [Data] {
+    legacyBlocks(turn, attachments: attachments).flatMap { digests($0) }
+  }
+
+  /// Only for an already delivered legacy turn whose reply also matches at this position.
+  /// An embedded file erased its own name, but the blocks before it are still recognizable.
+  static func matchesLegacyEmbedded(_ turn: ChatItem, text: String) -> Bool {
+    guard turn.promptDigests == nil, let files = turn.attachments,
+      let firstFile = files.firstIndex(where: { $0.kind == .file }) else { return false }
+    if firstFile == 0 {
+      // A caption followed by prose could be an unrelated TUI prompt. Require its
+      // own line or the adapter's mention and context for this file. Without a
+      // caption the matching reply at the expected position is all an old cache has.
+      if turn.text.isEmpty { return true }
+      let uri = URL(fileURLWithPath: files[0].path).absoluteString
+      return text.hasPrefix(turn.text + "\n") || (text.hasPrefix(turn.text + "[@")
+        && text.contains("\n<context ref=\"\(uri)\">\n"))
+    }
+    return legacyBlocks(turn, attachments: files).contains { blocks in
+      let lead = blocks.dropLast(files.count - firstFile).map { TranscriptReducer.text(of: $0) }
+      return [lead.joined(), lead.joined(separator: "\n")].contains { prefix in
+        text.hasPrefix(prefix) && text != prefix
+      }
+    }
   }
 }

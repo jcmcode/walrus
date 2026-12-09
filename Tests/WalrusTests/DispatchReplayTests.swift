@@ -128,6 +128,9 @@ func dispatchReplayTests(_ t: T) throws {
       let result = ThreadSession.replayAlignment(cache: [legacy], replay: later)
       t.eq(result.sent, [])
       t.eq(result.tail, later)
+      let sameReply = ThreadSession.replayAlignment(cache: [legacy, later[1]], replay: later)
+      t.eq(sameReply.sent, [])
+      t.eq(sameReply.tail, later)
     }
 
     // A failed versioned save cannot dispatch either the active message or its queued
@@ -158,27 +161,73 @@ func dispatchReplayTests(_ t: T) throws {
       if stop { t.eq(s.lastError, nil) } else { t.expect(s.lastError?.contains("transcript couldn't be saved") == true) }
     }
 
-    // Both host waits can fail. If acceptance fails first it withdraws the active send.
-    // If dispatch fails first and even the return journal fails, withdraw takes back its
-    // unsent fallback row. In either order the outbox owns it and the agent saw nothing.
+    @MainActor func accepts(_ s: ThreadSession, _ id: String, saved: Bool, in store: Store) -> Bool? {
+      var accepted: Bool?
+      Task { accepted = await s.acceptsSubmission(id, transcriptSaved: saved, in: store) }
+      t.expect(rig.wait { accepted != nil })
+      return accepted
+    }
+
+    // Both host waits can fail. If acceptance resumes first it withdraws the active send.
+    // If dispatch resumes first and the return journal fails, only putBack's in-memory
+    // fallback exists. In either order the outbox owns it and the agent saw nothing.
     for acceptanceFirst in [true, false] {
       let (s, pidfile) = rig.session(flags: ["--log"])
       defer { s.terminateNow() }
-      var waiting: CheckedContinuation<Bool, Never>?
-      s.itemsSaved = { await withCheckedContinuation { waiting = $0 } }
+      let blocked = Store(stateURL: store.stateURL, threadsDir: rig.script)
+      s.persistTranscript(in: blocked)
+      let waitForSave = s.itemsSaved!
+      var waiting: CheckedContinuation<Void, Never>?
+      s.itemsSaved = {
+        await withCheckedContinuation { waiting = $0 }
+        return await waitForSave()
+      }
       s.onPromptsReturned = { [unowned s] _, prompts in s.putBack(prompts) }
       let submission = "pending-submission"
       t.expect(s.submit("pending", attachments: [], id: submission))
       t.expect(rig.wait { waiting != nil })
-      if acceptanceFirst { t.expect(s.withdraw(submission)) }
-      waiting?.resume(returning: false)
+      if acceptanceFirst { t.eq(accepts(s, submission, saved: false, in: blocked), false) }
+      waiting?.resume()
       t.expect(rig.wait { s.status == (acceptanceFirst ? .idle : .error) })
       if !acceptanceFirst {
         t.eq(s.items.first { $0.id == submission }?.unsent, true)
-        t.expect(s.withdraw(submission))
+        t.eq(accepts(s, submission, saved: false, in: blocked), false)
       }
+      // A second outstanding action for the same id now finds no row to withdraw.
+      t.eq(accepts(s, submission, saved: false, in: blocked), false)
+      // A superseding write of the removal itself also cannot acknowledge the id.
+      t.eq(accepts(s, submission, saved: true, in: blocked), false)
+      t.eq(blocked.loadTranscript(s.thread.id), [])
       t.expect(!s.items.contains { $0.id == submission || $0.text == ThreadSession.notSentHeader })
       t.expect(!(try String(contentsOfFile: pidfile + ".log", encoding: .utf8)).contains("session/prompt"))
+    }
+
+    // A send that finished while the host was waiting has left its durable row. Even
+    // if the wait observed a failed save, that row can acknowledge the same id.
+    do {
+      let (s, _) = rig.session()
+      defer { s.terminateNow() }
+      s.persistTranscript(in: store)
+      let id = "delivered-submission"
+      t.expect(s.submit("delivered", attachments: [], id: id))
+      t.expect(rig.wait { s.status == .idle && s.items.last?.kind == .assistant })
+      t.eq(accepts(s, id, saved: false, in: store), true)
+    }
+
+    // A connection failure can move an unwritten submission from the queue to Retry
+    // before the acceptance wait resumes. Returning it must also withdraw that Retry.
+    do {
+      let (s, _) = rig.session()
+      defer { s.terminateNow() }
+      var missing = s.spec
+      missing.command = [rig.dir.appendingPathComponent("missing-agent").path]
+      s.updateSpec(missing)
+      let id = "unwritten-submission"
+      t.expect(s.submit("pending", attachments: [], id: id))
+      t.expect(rig.wait { s.status == .error && s.retryItemID != nil })
+      t.eq(accepts(s, id, saved: false, in: store), false)
+      t.eq(s.retryItemID, nil)
+      t.expect(!s.items.contains { $0.id == id })
     }
 
     // Claude moves all embedded contexts after their links. Codex keeps each context

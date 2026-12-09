@@ -612,9 +612,24 @@ func promptQueueTests(_ t: T) throws {
       var look = ChatItem(kind: .user, text: "look")
       look.attachments = [shot, Attachment(kind: .file, path: "/tmp/notes.txt")]
       t.eq(tail([look, said("ok")], [user("look[image][notes.txt](file:///tmp/notes.txt)"), said("ok")] + b), ["B", "b"])
-      // An older cache lacks the embedded text. Keep unfamiliar turns visible.
+      // An already delivered legacy turn lacks the embedded bytes. Its cached reply and
+      // the leading image identify the turn in place. Later turns still belong to the TUI.
       let embedded = [user("look[image]\nnotes text"), said("ok")] + b
-      t.eq(tail([look, said("ok")], embedded), embedded.map(\.text))
+      t.eq(tail([look, said("ok")], embedded), ["B", "b"])
+      var retried = look
+      retried.resent = 1
+      let similar = [user("look[image]\nother notes"), said("ok")]
+      t.eq(tail([retried, said("ok")], Array(embedded.prefix(2)) + similar), similar.map(\.text))
+      t.eq(tail([look, said("ok")], [user("look elsewhere"), said("ok")] + b),
+        ["look elsewhere", "ok", "B", "b"])
+      let notes = Attachment(kind: .file, path: "/tmp/notes.txt")
+      let review = ChatItem(kind: .user, text: "review", attachments: [notes])
+      let terminal = [user("review the tests"), said("ok")]
+      t.eq(tail([review, said("ok")], [user("review\nnotes text"), said("ok")] + terminal),
+        terminal.map(\.text))
+      t.eq(tail([review, said("ok")], terminal + b), (terminal + b).map(\.text))
+      let onlyFile = ChatItem(kind: .user, text: "", attachments: [notes])
+      t.eq(tail([onlyFile, said("ok")], [user("notes text"), said("ok")] + b), ["B", "b"])
       t.eq(tail([look, said("ok")], [user("looked elsewhere"), said("no")] + b).count, 0)  // not the same history
       // A prompt put back as unsent was never a turn: it doesn't stand in for B.
       let put = [user("A"), said("a"), ChatItem(kind: .info, text: "Not sent to the agent:"), user("Q", unsent: true)]
@@ -1261,6 +1276,41 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(rig.wait { m.items.contains { $0.text == "ok" } })
       t.expect(!m.items.contains { $0.id == "edited" || $0.text == ThreadSession.notSentHeader }, "and only there")
       t.expect(!store.loadTranscript(thread.id).contains { $0.id == "edited" })
+    }
+
+    // Without either host file, a named send must come back under its outbox id. The
+    // window can then move the last durable copy, including its tray, into the draft.
+    do {
+      let (client, s, _) = try open()
+      defer { try? client.quit() }
+      let dir = rig.dir.appendingPathComponent("round-\(round)")
+      try Data().write(to: dir.appendingPathComponent("threads"))
+      try FileManager.default.createDirectory(at: dir.appendingPathComponent("session-returns.json/blocked"),
+        withIntermediateDirectories: true)
+      s.connect()
+      t.expect(rig.wait { s.isConnected && s.status == .idle })
+      let url = dir.appendingPathComponent("drafts.json")
+      let drafts = DraftStore(url: url)
+      let thread = s.thread.id
+      let files = [Attachment(kind: .file, path: rig.script.path)]
+      let entry = DraftStore.Submission(id: "outbox-file", thread: thread, text: "", attachments: files)
+      t.expect(drafts.addSubmission(entry, clearing: [:]))
+      var accepted: [String] = [], back: [ReturnedPrompt] = []
+      s.onSubmissionAccepted = { _, id in accepted.append(id); drafts.confirmSubmissions([id]) }
+      s.onPromptsReturned = { _, prompts in
+        back += prompts
+        t.eq(DraftStore(url: url).submissions, [entry])
+        t.expect(drafts.takeReturns(prompts.compactMap(\.id), thread: thread, into: [:], tray: files))
+      }
+      s.send("", attachments: files, submission: entry.id)
+      t.expect(rig.wait { !accepted.isEmpty || !back.isEmpty })
+      client.settle()
+      t.eq(accepted, [])
+      t.eq(back, [ReturnedPrompt(id: entry.id, text: "", attachments: files)])
+      t.expect(!s.items.contains { $0.id == entry.id })
+      let reopened = DraftStore(url: url)
+      t.eq(reopened.submissions, [])
+      t.eq(reopened.loadAttachments(keeping: [thread])[thread], files)
     }
 
     // A host that can't write its journal keeps returned prompts in the transcript, marked
