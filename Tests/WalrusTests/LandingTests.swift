@@ -595,6 +595,80 @@ func landingMergeSafetyTests(_ t: T) throws {
   try fm.removeItem(atPath: dir + "/d.txt")
   sh(dir, ["checkout", "--", "d.txt"])
   t.eq(rev(dir, ["status", "--porcelain"]), "")
+  // 9. A merge that only flips a file's executable bit (in place, same inode) and then fails
+  // on a later file: the mode goes back too, not just the contents.
+  sh(dir, ["checkout", "-q", "-b", "feat/mode"])
+  sh(dir, ["update-index", "--chmod=+x", "a.txt"])
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/a.txt")
+  try "mode data\n".write(toFile: dir + "/zz4.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "zz4.dat"])
+  sh(dir, ["commit", "-q", "-m", "exec a"])
+  sh(dir, ["checkout", "-q", "main"])
+  let modeBefore = (try fm.attributesOfItem(atPath: dir + "/a.txt")[.posixPermissions] as? NSNumber)?.intValue
+  raced = race("feat/mode", at: .updatingCheckout) {}
+  if case .failure(let e) = raced { t.expect(e.nothingChanged, e.message) } else { t.fail("merged past a failing filter") }
+  t.eq((try fm.attributesOfItem(atPath: dir + "/a.txt")[.posixPermissions] as? NSNumber)?.intValue, modeBefore)
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
+  // 10. The merge turns a folder into a link pointing outside the checkout and then fails:
+  // nothing is put back through that link, and the place it points at stays untouched.
+  let outside = dir + "-outside"
+  try fm.createDirectory(atPath: outside, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(atPath: outside) }
+  try fm.createDirectory(atPath: dir + "/sub", withIntermediateDirectories: true)
+  commit(dir, "sub/f.txt", "inside")
+  before = head()
+  sh(dir, ["checkout", "-q", "-b", "feat/link"])
+  sh(dir, ["rm", "-q", "sub/f.txt"])
+  try fm.createSymbolicLink(atPath: dir + "/sub", withDestinationPath: outside)
+  try "link data\n".write(toFile: dir + "/zz5.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "-A"])
+  sh(dir, ["commit", "-q", "-m", "folder to link"])
+  sh(dir, ["checkout", "-q", "main"])
+  raced = race("feat/link", at: .updatingCheckout) {}
+  var keptIn = ""
+  if case .failure(let e) = raced {
+    t.expect(!e.landed && !e.nothingChanged && e.message.contains("sub/f.txt"), e.message)
+    keptIn = e.message.components(separatedBy: "copies of the originals are in ").last?
+      .components(separatedBy: ")").first ?? ""
+  } else {
+    t.fail("merged past a failing filter")
+  }
+  t.eq(try fm.contentsOfDirectory(atPath: outside), [])
+  t.eq(head(), before)
+  // The saved original is still there, in this attempt's own folder.
+  t.expect(keptIn.contains("/walrus-merge-undo/") && !keptIn.hasSuffix("/walrus-merge-undo"), keptIn)
+  let keptFiles = (try? fm.contentsOfDirectory(atPath: keptIn)) ?? []
+  t.expect(keptFiles.contains { (try? String(contentsOfFile: keptIn + "/" + $0, encoding: .utf8)) == "inside\n" }, "\(keptFiles)")
+  try? fm.removeItem(atPath: dir + "/sub")
+  // 11. Something appears where the merge adds a file after the obstacle scan, as late as
+  // the snapshot: the update is refused before anything is written.
+  sh(dir, ["checkout", "-q", "-f", "main"])
+  try "*.late\n".write(toFile: dir + "/.git/info/exclude", atomically: true, encoding: .utf8)
+  sh(dir, ["checkout", "-q", "-b", "feat/late-file"])
+  try "tracked\n".write(toFile: dir + "/cfg.late", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "-f", "cfg.late"])
+  sh(dir, ["commit", "-q", "-m", "late file"])
+  sh(dir, ["checkout", "-q", "main"])
+  before = head()
+  // Another attempt's kept copies, left by a failed undo: never removed by this one.
+  let otherAttempt = dir + "/.git/walrus-merge-undo/earlier-attempt"
+  try fm.createDirectory(atPath: otherAttempt, withIntermediateDirectories: true)
+  try "original\n".write(toFile: otherAttempt + "/0", atomically: true, encoding: .utf8)
+  raced = race("feat/late-file", at: .updatingCheckout) {
+    try? "mine\n".write(toFile: dir + "/cfg.late", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced {
+    t.expect(e.nothingChanged && e.message.contains("doesn't track"), e.message)
+  } else {
+    t.fail("overwrote a file that appeared after the scan")
+  }
+  t.eq(read("cfg.late"), "mine\n")
+  t.eq(head(), before)
+  try fm.removeItem(atPath: dir + "/cfg.late")
+  t.expect(race("feat/late-file", at: .updatingCheckout) {}.isOK)
+  t.eq(read(".git/walrus-merge-undo/earlier-attempt/0"), "original\n")
+  t.expect(try fm.contentsOfDirectory(atPath: dir + "/.git/walrus-merge-undo").contains("earlier-attempt"))
+  sh(dir, ["reset", "-q", "--keep", before])
   sh(dir, ["config", "--remove-section", "filter.walrusfail"])
   try fm.removeItem(atPath: dir + "/.git/info/attributes")
   // Out of the way, it lands, and the post-merge hook runs as after `git merge`.
