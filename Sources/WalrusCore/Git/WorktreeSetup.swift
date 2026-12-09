@@ -12,10 +12,17 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   public var copy: [String]
   /// Run in the new worktree by the user's login shell. Nil or blank runs nothing.
   public var command: String?
+  /// Threads whose worktrees never get this setup, nor any worktree derived from them (a
+  /// subagent's, a handoff's): threads started on a pull request from a fork. Their checkout
+  /// holds a contributor's code, and setup would copy the user's local files next to it and
+  /// run it. Kept here, with the setup it restricts, so it reaches the session host with
+  /// it. Recorded even while no setup is configured: one may be added later. Older builds omit it.
+  public var withheld: [UUID]?
 
-  public init(copy: [String] = [], command: String? = nil) {
+  public init(copy: [String] = [], command: String? = nil, withheld: [UUID]? = nil) {
     self.copy = copy
     self.command = command
+    self.withheld = withheld
   }
 
   /// A field another build wrote differently reads as unset; it must not cost the project.
@@ -23,6 +30,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     copy = ((try? c.decodeIfPresent([String].self, forKey: .copy)) ?? nil) ?? []
     command = (try? c.decodeIfPresent(String.self, forKey: .command)) ?? nil
+    withheld = (try? c.decodeIfPresent([UUID].self, forKey: .withheld)) ?? nil
   }
 
   /// Trimmed entries with blanks dropped, as the sheet saves them.
@@ -30,12 +38,46 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     let cmd = command?.trimmingCharacters(in: .whitespacesAndNewlines)
     return WorktreeSetup(
       copy: copy.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
-      command: cmd?.isEmpty == false ? cmd : nil)
+      command: cmd?.isEmpty == false ? cmd : nil,
+      withheld: withheld?.isEmpty == false ? withheld : nil)
   }
 
+  /// Nothing to copy and nothing to run.
   public var isEmpty: Bool {
     let n = normalized
     return n.copy.isEmpty && n.command == nil
+  }
+
+  /// Nothing worth storing at all.
+  public var isBlank: Bool { isEmpty && withheld?.isEmpty != false }
+
+  // MARK: Withholding
+
+  /// Enough for years of fork reviews; the oldest go first.
+  package static let maxWithheld = 2_000
+
+  public mutating func withhold(_ thread: UUID) {
+    var list = withheld ?? []
+    guard !list.contains(thread) else { return }
+    list.append(thread)
+    if list.count > Self.maxWithheld { list.removeFirst(list.count - Self.maxWithheld) }
+    withheld = list
+  }
+
+  /// True when `thread`, or any thread it descends from, had setup withheld. The owner
+  /// chain is followed by id, so a parent that was since deleted still counts.
+  public func isWithheld(for thread: ThreadInfo, lookup: (UUID) -> ThreadInfo?) -> Bool {
+    guard let list = withheld, !list.isEmpty else { return false }
+    var current = thread
+    // Bounded: a damaged index could make the chain a loop.
+    for _ in 0..<64 {
+      if list.contains(current.id) { return true }
+      guard let parent = current.parentThreadID else { return false }
+      if list.contains(parent) { return true }
+      guard let next = lookup(parent) else { return false }
+      current = next
+    }
+    return false
   }
 
   // MARK: Copying
@@ -89,6 +131,18 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
       return report
     }
     guard src != dst else { return report }
+    let trees = Trees(
+      src: open(src, O_RDONLY | O_DIRECTORY | O_CLOEXEC), srcPath: src,
+      dst: open(dst, O_RDONLY | O_DIRECTORY | O_CLOEXEC), dstPath: dst)
+    defer {
+      if trees.src >= 0 { close(trees.src) }
+      if trees.dst >= 0 { close(trees.dst) }
+    }
+    // The folders that were just resolved, and no others: a root swapped since is caught here.
+    guard trees.src >= 0, trees.dst >= 0, Self.path(of: trees.src) == src, Self.path(of: trees.dst) == dst else {
+      report.problems.append("The project folder or the new worktree is missing; nothing was copied.")
+      return report
+    }
     var budget = Self.maxFiles
     for entry in entries {
       if let refusal = Self.refusal(for: entry) {
@@ -97,7 +151,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
       }
       for match in Self.glob(entry, in: src) {
         guard budget > 0, !cancelled() else { break }
-        Self.copy(relative: match, src: src, dst: dst, budget: &budget, cancelled: cancelled, into: &report)
+        Self.copy(relative: match, trees: trees, budget: &budget, cancelled: cancelled, into: &report)
       }
       // Its thread was deleted: the rest is nobody's to report.
       if cancelled() { break }
@@ -147,113 +201,241 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// Off in tests, to exercise the plain copy that other volumes and file systems get.
   package nonisolated(unsafe) static var clonesFiles = true
 
-  /// Copy one match: a file, a symlink to something inside the project, or a folder's files.
-  private static func copy(
-    relative rel: String, src: String, dst: String, budget: inout Int, cancelled: () -> Bool,
-    into report: inout Report
-  ) {
-    let from = src + "/" + rel
-    // A dangling link, or one that vanished since the glob: the same as a missing file.
-    guard let real = realPath(from) else { return }
-    guard isInside(real, src) else {
-      report.problems.append("\(rel): it leads outside the project, so it wasn't copied")
-      return
+  /// The two trees a copy runs between, each held open. Everything is reached from these
+  /// descriptors one name at a time (`openat` with `O_NOFOLLOW`), so a folder swapped for a
+  /// link while the copy runs can't redirect a read or a write: the walk either stays under
+  /// the folder that was opened or stops.
+  private struct Trees {
+    let src: Int32
+    let srcPath: String
+    let dst: Int32
+    let dstPath: String
+  }
+
+  private enum WalkError: Error {
+    /// A name on the way doesn't exist.
+    case missing
+    /// A link on the way leaves the tree.
+    case outside
+    /// The way passes through `.git`.
+    case git
+    case failed(String)
+  }
+
+  /// A place in a tree: an open folder and a name in it, or the folder itself (`leaf` nil).
+  /// The owner closes `directory`.
+  private struct Place {
+    let directory: Int32
+    let leaf: String?
+  }
+
+  private static func isGit(_ name: some StringProtocol) -> Bool { name.lowercased() == ".git" }
+
+  private static func lastError() -> String { String(cString: strerror(errno)) }
+
+  /// Follow `path` down from `root` without ever leaving it. Links are followed by hand: a
+  /// relative one continues from where it is, an absolute one only if it points back into
+  /// the tree, and `..` never climbs above `root`. `.git` is refused wherever it turns up,
+  /// under its real name. With `create`, missing folders are made (`mkdirat`, so they too
+  /// can only appear inside the tree). The last name is followed when `followLast` (a
+  /// source to read), and left alone otherwise (a name about to be created).
+  private static func walk(
+    root: Int32, rootPath: String, _ path: String, create: Bool, followLast: Bool
+  ) -> Result<Place, WalkError> {
+    var stack = [dup(root)]
+    guard stack[0] >= 0 else { return .failure(.failed(lastError())) }
+    func fail(_ error: WalkError) -> Result<Place, WalkError> {
+      for fd in stack { close(fd) }
+      return .failure(error)
     }
-    // The name passed `refusal`, but a link along it (`alias -> .git`) decides where it really is.
-    guard !entersGit(real, under: src) else {
-      report.problems.append("\(rel): it leads into Git's own files, so it wasn't copied")
-      return
+    var queue = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)[...]
+    var hops = 0
+    /// Splice a link's target into the names still to walk; an error when it leaves the tree.
+    func follow(_ name: String) -> WalkError? {
+      hops += 1
+      guard hops <= 40 else { return .failed("too many links") }
+      var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
+      let n = readlinkat(stack[stack.count - 1], name, &buffer, Int(MAXPATHLEN))
+      guard n > 0 else { return .missing }
+      buffer[n] = 0
+      var target = String(cString: buffer)
+      if target.hasPrefix("/") {
+        // Only where it leads matters (`/var/…` and `/private/var/…` are one place). The
+        // walk then starts over from the root with what is left, so it is still taken
+        // name by name.
+        guard let real = realPath(target) else { return .missing }
+        guard real == rootPath || real.hasPrefix(rootPath + "/") else { return .outside }
+        target = String(real.dropFirst(rootPath.count))
+        while stack.count > 1 { close(stack.removeLast()) }
+      }
+      queue = (target.split(separator: "/", omittingEmptySubsequences: true).map(String.init) + queue)[...]
+      return nil
     }
-    var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: real, isDirectory: &isDir) else { return }
-    if !isDir.boolValue {
-      budget -= 1
-      copyFile(real, to: rel, dst: dst, into: &report)
-      return
-    }
-    // Walk the folder ourselves instead of one recursive copy: every file is checked against
-    // both trees, and files the worktree already has are kept while the rest still arrive.
-    guard let walker = FileManager.default.enumerator(atPath: real) else { return }
-    while let child = walker.nextObject() as? String {
-      guard budget > 0, !cancelled() else { return }
-      let childRel = rel + "/" + child
-      if refusal(for: childRel) != nil {
-        walker.skipDescendants()
+    while let name = queue.popFirst() {
+      let top = stack[stack.count - 1]
+      if name == "." { continue }
+      if name == ".." {
+        guard stack.count > 1 else { return fail(.outside) }
+        close(stack.removeLast())
         continue
       }
-      let type = walker.fileAttributes?[.type] as? FileAttributeType
-      if type == .typeDirectory { continue }
+      if isGit(name) { return fail(.git) }
+      var st = stat()
+      let found = fstatat(top, name, &st, AT_SYMLINK_NOFOLLOW) == 0
+      if queue.isEmpty {
+        // The last name.
+        if found, st.st_mode & S_IFMT == S_IFLNK, followLast {
+          if let error = follow(name) { return fail(error) }
+          continue
+        }
+        while stack.count > 1 { close(stack.removeFirst()) }
+        return .success(Place(directory: stack[0], leaf: name))
+      }
+      if found, st.st_mode & S_IFMT == S_IFLNK {
+        if let error = follow(name) { return fail(error) }
+        continue
+      }
+      if !found {
+        guard create else { return fail(.missing) }
+        // Lost a race to someone making the same folder: fine, it is opened (not followed) next.
+        if mkdirat(top, name, 0o755) != 0, errno != EEXIST { return fail(.failed(lastError())) }
+      }
+      let next = openat(top, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      // A link that appeared since the look above is not followed: ELOOP ends the walk.
+      guard next >= 0 else { return fail(errno == ENOENT ? .missing : errno == ELOOP ? .outside : .failed(lastError())) }
+      stack.append(next)
+    }
+    // The path named the folder it ended in (`a/..`, or a link to a folder's `.`).
+    while stack.count > 1 { close(stack.removeFirst()) }
+    return .success(Place(directory: stack[0], leaf: nil))
+  }
+
+  /// Copy one match: a file, a symlink to something inside the project, or a folder's files.
+  private static func copy(
+    relative rel: String, trees: Trees, budget: inout Int, cancelled: () -> Bool, into report: inout Report
+  ) {
+    let place: Place
+    switch walk(root: trees.src, rootPath: trees.srcPath, rel, create: false, followLast: true) {
+    case .success(let found): place = found
+    // A dangling link, or one that vanished since the glob: the same as a missing file.
+    case .failure(.missing): return
+    case .failure(.outside):
+      report.problems.append("\(rel): it leads outside the project, so it wasn't copied")
+      return
+    case .failure(.git):
+      // The name passed `refusal`, but a link along it (`alias -> .git`) decides where it really is.
+      report.problems.append("\(rel): it leads into Git's own files, so it wasn't copied")
+      return
+    case .failure(.failed(let why)):
+      report.problems.append("\(rel): \(why)")
+      return
+    }
+    defer { close(place.directory) }
+    guard let leaf = place.leaf else {
+      copyTree(place.directory, to: rel, trees: trees, budget: &budget, cancelled: cancelled, into: &report)
+      return
+    }
+    var st = stat()
+    guard fstatat(place.directory, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+    switch st.st_mode & S_IFMT {
+    case S_IFREG:
       budget -= 1
-      if type == .typeSymbolicLink {
-        copyLink(real + "/" + child, to: childRel, src: src, dst: dst, into: &report)
-      } else if type == .typeRegular {
-        copyFile(real + "/" + child, to: childRel, dst: dst, into: &report)
+      copyFile(in: place.directory, leaf, to: rel, trees: trees, into: &report)
+    case S_IFDIR:
+      let folder = openat(place.directory, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard folder >= 0 else { return }
+      defer { close(folder) }
+      copyTree(folder, to: rel, trees: trees, budget: &budget, cancelled: cancelled, into: &report)
+    default:
+      // A pipe, a socket, a device: nothing to copy, and never opened.
+      break
+    }
+  }
+
+  /// Copy the files under the open folder `folder` to `rel` in the worktree. Walked by hand
+  /// instead of one recursive copy: every file is checked against both trees, and files the
+  /// worktree already has are kept while the rest still arrive.
+  private static func copyTree(
+    _ folder: Int32, to rel: String, trees: Trees, budget: inout Int, cancelled: () -> Bool,
+    into report: inout Report
+  ) {
+    // The names first, so a deep tree doesn't keep a directory stream open per level.
+    let listing = dup(folder)
+    guard listing >= 0, let stream = fdopendir(listing) else {
+      if listing >= 0 { close(listing) }
+      return
+    }
+    var names: [String] = []
+    while let entry = readdir(stream) {
+      let name = withUnsafePointer(to: &entry.pointee.d_name) {
+        $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+      }
+      if name != ".", name != "..", !isGit(name) { names.append(name) }
+    }
+    closedir(stream)
+    for name in names.sorted() {
+      guard budget > 0, !cancelled() else { return }
+      let childRel = rel + "/" + name
+      var st = stat()
+      guard fstatat(folder, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+      switch st.st_mode & S_IFMT {
+      case S_IFDIR:
+        let sub = openat(folder, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard sub >= 0 else { continue }
+        copyTree(sub, to: childRel, trees: trees, budget: &budget, cancelled: cancelled, into: &report)
+        close(sub)
+      case S_IFREG:
+        budget -= 1
+        copyFile(in: folder, name, to: childRel, trees: trees, into: &report)
+      case S_IFLNK:
+        budget -= 1
+        copyLink(in: folder, name, to: childRel, trees: trees, into: &report)
+      default:
+        budget -= 1
       }
     }
   }
 
-  /// The folder `rel` will be created in, opened and verified, plus the name to create there.
-  /// Everything is then made relative to that descriptor (`openat`, `symlinkat`), so swapping
-  /// a folder on the way for a link after the check can't move the write somewhere else.
-  private struct Target {
-    let directory: Int32
-    let leaf: String
-  }
-
-  /// Where `rel` may be written in the worktree, with its folder made; nil (and a report
-  /// line) when it already exists or its folder leads out of the worktree. The caller closes
+  /// The folder `rel` will be created in, opened from the worktree's root with its missing
+  /// folders made on the way, plus the name to create there; nil (and a report line) when
+  /// the name already exists or its folder leads out of the worktree. The caller closes
   /// `directory`.
-  private static func target(_ rel: String, dst: String, into report: inout Report) -> Target? {
-    let to = dst + "/" + rel
-    // lstat, so a link that points nowhere still counts as something already there.
-    var st = stat()
-    if lstat(to, &st) == 0 {
-      report.kept.append(rel)
-      return nil
+  private static func target(_ rel: String, trees: Trees, into report: inout Report) -> (directory: Int32, leaf: String)? {
+    switch walk(root: trees.dst, rootPath: trees.dstPath, rel, create: true, followLast: false) {
+    case .success(let place):
+      guard let leaf = place.leaf else {
+        close(place.directory)
+        return nil
+      }
+      // lstat, so a link that points nowhere still counts as something already there.
+      var st = stat()
+      if fstatat(place.directory, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+        close(place.directory)
+        report.kept.append(rel)
+        return nil
+      }
+      return (place.directory, leaf)
+    case .failure(.failed(let why)):
+      report.problems.append("\(rel): \(why)")
+    case .failure:
+      // The checkout can contain a tracked symlink to anywhere.
+      report.problems.append("\(rel): its folder in the worktree leads outside the worktree")
     }
-    // The checkout can contain a tracked symlink to anywhere. Find the deepest folder that
-    // exists and make sure it really is inside the worktree before creating anything under it.
-    let parent = (to as NSString).deletingLastPathComponent
-    var existing = parent
-    while lstat(existing, &st) != 0, existing.count > dst.count {
-      existing = (existing as NSString).deletingLastPathComponent
-    }
-    let outside = "\(rel): its folder in the worktree leads outside the worktree"
-    guard let realParent = realPath(existing), isInside(realParent, dst), !entersGit(realParent, under: dst) else {
-      report.problems.append(outside)
-      return nil
-    }
-    do {
-      try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
-    } catch {
-      report.problems.append("\(rel): \(error.localizedDescription)")
-      return nil
-    }
-    // Checked again on the opened folder itself: that is the one the file is created in.
-    let fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-    guard fd >= 0 else {
-      report.problems.append("\(rel): \(String(cString: strerror(errno)))")
-      return nil
-    }
-    guard let opened = path(of: fd), isInside(opened, dst), !entersGit(opened, under: dst) else {
-      close(fd)
-      report.problems.append(outside)
-      return nil
-    }
-    return Target(directory: fd, leaf: (to as NSString).lastPathComponent)
+    return nil
   }
 
-  private static func copyFile(_ real: String, to rel: String, dst: String, into report: inout Report) {
-    // `real` is already resolved, so a link here means the file was swapped since.
-    let source = open(real, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+  private static func copyFile(in folder: Int32, _ name: String, to rel: String, trees: Trees, into report: inout Report) {
+    // Non-blocking: if the name became a pipe since it was looked at, opening it must not
+    // wait for a writer. Only a regular file is ever read.
+    let source = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     guard source >= 0 else {
-      if errno != ENOENT { report.problems.append("\(rel): \(String(cString: strerror(errno)))") }
+      if errno != ENOENT, errno != ELOOP { report.problems.append("\(rel): \(lastError())") }
       return
     }
     defer { close(source) }
     var st = stat()
     guard fstat(source, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return }
-    guard let target = target(rel, dst: dst, into: &report) else { return }
+    guard let target = target(rel, trees: trees, into: &report) else { return }
     defer { close(target.directory) }
     // A clone is instant and shares the blocks (`node_modules`). Like the plain copy below it
     // only ever creates: an existing name, even a dangling link, fails with EEXIST.
@@ -267,19 +449,35 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
         return
       }
     }
-    let out = openat(target.directory, target.leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    // Written under a name of our own and only then given its real one, which is never
+    // replaced. If anything fails, the only thing removed is that temporary file: whatever
+    // someone else put at the real name meanwhile is theirs.
+    let temporary = ".walrus-setup-\(UUID().uuidString.lowercased()).tmp"
+    let out = openat(target.directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard out >= 0 else {
-      if errno == EEXIST { report.kept.append(rel) } else { report.problems.append("\(rel): \(String(cString: strerror(errno)))") }
+      report.problems.append("\(rel): \(lastError())")
       return
     }
     defer { close(out) }
     // Contents, mode, times and extended attributes.
-    if fcopyfile(source, out, nil, copyfile_flags_t(COPYFILE_ALL)) == 0 {
+    guard fcopyfile(source, out, nil, copyfile_flags_t(COPYFILE_ALL)) == 0 else {
+      let why = lastError()
+      unlinkat(target.directory, temporary, 0)
+      report.problems.append("\(rel): \(why)")
+      return
+    }
+    var published = renameatx_np(target.directory, temporary, target.directory, target.leaf, UInt32(RENAME_EXCL)) == 0
+    if !published, errno != EEXIST {
+      // A file system without exclusive rename: a hard link is exclusive too.
+      published = linkat(target.directory, temporary, target.directory, target.leaf, 0) == 0
+      if published { unlinkat(target.directory, temporary, 0) }
+    }
+    if published {
       report.copied.append(rel)
     } else {
-      let why = String(cString: strerror(errno))
-      unlinkat(target.directory, target.leaf, 0)
-      report.problems.append("\(rel): \(why)")
+      let (code, why) = (errno, lastError())
+      unlinkat(target.directory, temporary, 0)
+      if code == EEXIST { report.kept.append(rel) } else { report.problems.append("\(rel): \(why)") }
     }
   }
 
@@ -288,18 +486,22 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// would hand the worktree a path into the rest of the disk. It is judged a second time
   /// from where it will live: the same `../x` can stay inside the project and still leave the
   /// worktree when a folder on the way is a link in one checkout and not in the other.
-  private static func copyLink(_ path: String, to rel: String, src: String, dst: String, into report: inout Report) {
-    guard let link = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return }
+  private static func copyLink(in folder: Int32, _ name: String, to rel: String, trees: Trees, into report: inout Report) {
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
+    let n = readlinkat(folder, name, &buffer, Int(MAXPATHLEN))
+    guard n > 0 else { return }
+    buffer[n] = 0
+    let link = String(cString: buffer)
     // Dangling links are dropped quietly, like any missing file.
-    guard let real = realPath(path) else { return }
-    guard !link.hasPrefix("/"), isInside(real, src), !entersGit(real, under: src) else {
+    guard let here = path(of: folder), let real = realPath(here + "/" + name) else { return }
+    guard !link.hasPrefix("/"), isInside(real, trees.srcPath), !entersGit(real, under: trees.srcPath) else {
       report.problems.append("\(rel): it links outside the project, so it wasn't copied")
       return
     }
-    guard let target = target(rel, dst: dst, into: &report) else { return }
+    guard let target = target(rel, trees: trees, into: &report) else { return }
     defer { close(target.directory) }
-    guard let folder = self.path(of: target.directory), let lands = resolve(link, from: folder),
-      isInside(lands, dst), !entersGit(lands, under: dst)
+    guard let folder = path(of: target.directory), let lands = resolve(link, from: folder),
+      isInside(lands, trees.dstPath), !entersGit(lands, under: trees.dstPath)
     else {
       report.problems.append("\(rel): in the worktree it would link outside the worktree, so it wasn't copied")
       return
@@ -310,7 +512,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     } else if errno == EEXIST {
       report.kept.append(rel)
     } else {
-      report.problems.append("\(rel): \(String(cString: strerror(errno)))")
+      report.problems.append("\(rel): \(lastError())")
     }
   }
 
@@ -368,11 +570,24 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   public enum CommandStart: Sendable, Equatable {
     /// No command configured.
     case none
-    /// Running in tmux window `window` (an id such as `@3`), which this call created; its
-    /// exit status will be written to `statusFile`.
-    case started(statusFile: String, window: String)
+    case started(Started)
     case failed(String)
   }
+
+  /// A running setup command: the tmux window this call created for it, named by its id
+  /// (`@3`) together with the session it is in. The id alone is only unique while the tmux
+  /// server lives; after a restart the same id can be another thread's window.
+  public struct Started: Sendable, Equatable {
+    /// The command's exit status will be written here.
+    public var statusFile: String
+    public var session: String
+    public var window: String
+    /// The user's terminal was open and showing another window, which was left in front.
+    public var inBackground: Bool
+  }
+
+  /// The window's name, for the notice that tells the user where the command is running.
+  public static let windowName = "setup"
 
   /// Run the command in a tmux window of its own in the thread's terminal session on Walrus's
   /// socket, so the user sees it by opening the thread's terminal. It doesn't wait: the
@@ -382,7 +597,9 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// Either way the window ends as a shell in the worktree. With no terminal yet, it is the
   /// session's first. If the user already opened the terminal, nothing is typed into it
   /// (their shell may be anywhere by now: another folder, ssh, an editor, half a command):
-  /// setup gets a second window in front of theirs, and leaving its shell returns to theirs.
+  /// setup gets a second window. That window is created behind theirs, and comes to the
+  /// front only if nobody is looking at the terminal: switching windows under someone who
+  /// is typing would send their keystrokes to the setup command.
   public func startCommand(
     session: String, cwd: String, intro: String = "", socket: String = Tmux.socket
   ) -> CommandStart {
@@ -392,12 +609,18 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     }
     let statusFile = FileManager.default.temporaryDirectory
       .appendingPathComponent("walrus-setup-\(UUID().uuidString.lowercased()).status").path
+    // Made now, empty: the command only ever fills in a file that is still there. Once the
+    // waiter has gone (and taken the file), a command that finishes late leaves nothing behind.
+    let placeholder = open(statusFile, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard placeholder >= 0 else { return .failed("The setup command couldn't start: \(String(cString: strerror(errno)))") }
+    close(placeholder)
     // `sh` drives it so the wrapper reads the same whatever the user's shell is; the command
     // itself runs in their own login shell, interactive so version managers set up in their
     // rc file (nvm, mise) are on PATH, exactly as if they had typed it.
     let script =
       #"cd -- "$4" || exit 1; printf '%s\n' "$3"; "${SHELL:-/bin/zsh}" -lic "$1"; s=$?; "#
-      + #"printf '\n[worktree setup finished with exit status %s]\n' "$s"; printf '%s\n' "$s" > "$2"; "#
+      + #"printf '\n[worktree setup finished with exit status %s]\n' "$s"; "#
+      + #"if [ -f "$2" ]; then printf '%s\n' "$s" > "$2"; fi; "#
       + #"if [ -n "$5" ]; then printf '%s\n' "$5"; fi; exec "${SHELL:-/bin/zsh}" -l"#
     let header = (["Walrus worktree setup", intro, "$ " + command] as [String])
       .filter { !$0.isEmpty }.joined(separator: "\n")
@@ -408,44 +631,69 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     let hint = exists ? "Setup ran in a window of its own. Exit this shell (Ctrl-D) to return to yours." : ""
     let program = ["/bin/sh", "-c", script, "walrus-setup", command, statusFile, header, cwd, hint]
       .map(Tmux.argument)
-    let window = ["-P", "-F", "#{window_id}"]
+    let printed = ["-P", "-F", "#{window_id} #{session_attached}"]
     let made: Shell.Result
     if exists {
-      made = Shell.run([tmux, "-L", socket, "new-window", "-t", "=" + session + ":", "-n", "setup"] + window + program, cwd: cwd)
+      made = Shell.run(
+        [tmux, "-L", socket, "new-window", "-d", "-t", "=" + session + ":", "-n", Self.windowName] + printed + program,
+        cwd: cwd)
     } else {
       Tmux.ensureConf()
       made = Shell.run(
-        [tmux, "-L", socket, "-f", Tmux.confURL.path, "new-session", "-d", "-s", session] + window + program, cwd: cwd)
+        [tmux, "-L", socket, "-f", Tmux.confURL.path, "new-session", "-d", "-s", session] + printed + program, cwd: cwd)
     }
-    let id = made.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard made.ok, id.hasPrefix("@") else {
+    let fields = made.stdout.split(whereSeparator: \.isWhitespace)
+    guard made.ok, let id = fields.first.map(String.init), id.hasPrefix("@") else {
+      try? FileManager.default.removeItem(atPath: statusFile)
       let why = made.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
       return .failed("The setup command couldn't start\(why.isEmpty ? "." : ": \(why)")")
     }
-    return .started(statusFile: statusFile, window: id)
+    var inBackground = false
+    if exists {
+      // Nobody attached: there is no one to interrupt, and whoever opens the terminal next
+      // should find the setup in front.
+      let attached = fields.count > 1 ? Int(fields[1]) ?? 1 : 1
+      if attached == 0 {
+        Shell.run([tmux, "-L", socket, "select-window", "-t", "=" + session + ":" + id])
+      } else {
+        inBackground = true
+      }
+    }
+    return .started(Started(statusFile: statusFile, session: session, window: id, inBackground: inBackground))
   }
 
-  /// Block until a `started` command writes its exit status. Nil when its window went away
-  /// first (the user closed it, the thread was deleted), `cancelled` turned true or `timeout`
-  /// passed. The status file is removed whichever way it ends.
+  /// How the wait for a started command ended.
+  public enum Exit: Sendable, Equatable {
+    case exited(Int32)
+    /// Its window went away first: the user closed it, or the thread was deleted.
+    case windowClosed
+    case cancelled
+    /// Still running at the deadline. It is left to finish; it no longer has a status file to write.
+    case timedOut
+  }
+
+  /// Block until a `started` command writes its exit status, its window goes away,
+  /// `cancelled` turns true or `timeout` passes. The status file is removed whichever way
+  /// it ends.
   public static func waitForExit(
-    statusFile: String, window: String, timeout: TimeInterval = 3600, socket: String = Tmux.socket,
+    _ started: Started, timeout: TimeInterval = 3600, socket: String = Tmux.socket,
     cancelled: () -> Bool = { false }
-  ) -> Int32? {
+  ) -> Exit {
     let deadline = Date().addingTimeInterval(timeout)
-    defer { try? FileManager.default.removeItem(atPath: statusFile) }
+    defer { try? FileManager.default.removeItem(atPath: started.statusFile) }
     var ticks = 0
-    while Date() < deadline, !cancelled() {
-      if let text = try? String(contentsOfFile: statusFile, encoding: .utf8),
+    while Date() < deadline {
+      if cancelled() { return .cancelled }
+      if let text = try? String(contentsOfFile: started.statusFile, encoding: .utf8),
         let status = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
-        return status
+        return .exited(status)
       }
       // Once a second is plenty for tmux; a cancel is noticed sooner.
-      if ticks % 5 == 0, !Tmux.hasWindow(window, socket: socket) { return nil }
+      if ticks % 5 == 0, !Tmux.hasWindow(started.window, in: started.session, socket: socket) { return .windowClosed }
       ticks += 1
       Thread.sleep(forTimeInterval: 0.2)
     }
-    return nil
+    return .timedOut
   }
 
   /// The whole setup for one new worktree: copy, then start the command. A cancelled setup
@@ -476,14 +724,24 @@ public enum WorktreeSetupRuns {
   private static let lock = NSLock()
   nonisolated(unsafe) private static var runs: [UUID: Run] = [:]
 
-  /// Copy, start the command and wait for it, off the caller's thread. `report` gets the
-  /// lines worth telling the user (refused entries, a command that failed), possibly twice:
-  /// the copy's problems as soon as the command starts, the command's when it ends. Nothing
-  /// is reported for a cancelled setup.
+  /// Something to tell the user about a setup.
+  public struct Update: Sendable, Equatable {
+    public var lines: [String]
+    /// False for a plain notice (where the command is running).
+    public var isFailure: Bool
+  }
+
+  /// How long a setup command is waited for. Tests shorten it.
+  package nonisolated(unsafe) static var commandTimeout: TimeInterval = 3600
+
+  /// Copy, start the command and wait for it, off the caller's thread. `report` gets what
+  /// is worth telling the user, possibly more than once: the copy's problems as soon as the
+  /// command starts, where the command went if it isn't in front, and how it ended if it
+  /// failed. Nothing is reported for a cancelled setup.
   public static func start(
     thread: UUID, setup: WorktreeSetup, from source: String, to worktree: String,
     session: String, socket: String = Tmux.socket,
-    report: @escaping @Sendable ([String]) async -> Void
+    report: @escaping @Sendable (Update) async -> Void
   ) {
     let run = Run()
     lock.lock()
@@ -497,19 +755,35 @@ public enum WorktreeSetupRuns {
       switch done.command {
       case .none: break
       case .failed(let why): failures.append(why)
-      case .started(let statusFile, let window):
+      case .started(let started):
         // Report the copy first: the command may run for minutes.
-        if !failures.isEmpty, !run.isCancelled { await report(failures) }
+        if !failures.isEmpty, !run.isCancelled { await report(Update(lines: failures, isFailure: true)) }
         failures = []
-        let status = WorktreeSetup.waitForExit(statusFile: statusFile, window: window, socket: socket, cancelled: cancelled)
+        if started.inBackground, !run.isCancelled {
+          await report(Update(
+            lines: [
+              "The terminal was already open, so the setup command is running in a second tmux window "
+                + "(“\(WorktreeSetup.windowName)”) behind it, and nothing was typed into your shell. "
+                + "To see it, press Ctrl-B then N in the thread's terminal (⌘J)."
+            ], isFailure: false))
+        }
+        switch WorktreeSetup.waitForExit(started, timeout: commandTimeout, socket: socket, cancelled: cancelled) {
+        case .exited(let status) where status != 0:
+          failures = ["The setup command exited with status \(status). Its output is in the thread's terminal (⌘J)."]
+        case .timedOut:
+          failures = [
+            "The setup command is still running after \(Int(commandTimeout / 60)) minutes. Walrus has stopped waiting "
+              + "for it and won't report how it ends; it is still in the thread's terminal (⌘J)."
+          ]
+        case .exited, .windowClosed, .cancelled:
+          break
+        }
         if run.isCancelled {
           // The deleter may have swept the thread's terminals before this window existed.
-          Tmux.killWindow(window, socket: socket)
-        } else if let status, status != 0 {
-          failures = ["The setup command exited with status \(status). Its output is in the thread's terminal (⌘J)."]
+          Tmux.killWindow(started.window, in: started.session, socket: socket)
         }
       }
-      if !failures.isEmpty, !run.isCancelled { await report(failures) }
+      if !failures.isEmpty, !run.isCancelled { await report(Update(lines: failures, isFailure: true)) }
     }
     lock.unlock()
     previous?.cancel()

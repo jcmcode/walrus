@@ -9,10 +9,17 @@ import WalrusCore
 extension AppModel {
   // MARK: New-worktree setup
 
+  /// Save what the sheet edits (files and command). The withheld list isn't the sheet's to change.
   func setWorktreeSetup(_ setup: WorktreeSetup?, for project: Project) {
     guard let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
-    let cleaned = setup?.normalized
-    projects[i].worktreeSetup = cleaned?.isEmpty == false ? cleaned : nil
+    var cleaned = (setup ?? WorktreeSetup()).normalized
+    cleaned.withheld = projects[i].worktreeSetup?.withheld
+    storeWorktreeSetup(cleaned, at: i)
+  }
+
+  private func storeWorktreeSetup(_ setup: WorktreeSetup, at i: Int) {
+    let cleaned = setup.normalized
+    projects[i].worktreeSetup = cleaned.isBlank ? nil : cleaned
     persist()
     // The session host creates subagent worktrees, so it needs the new setup too.
     syncSubagentBridge()
@@ -33,15 +40,27 @@ extension AppModel {
   func runWorktreeSetup(for thread: ThreadInfo) {
     guard thread.isWorktree else { return }
     let path = thread.effectiveWorktreePath
+    // A thread that joins a checkout setup was withheld from works on the same code, and
+    // so do the worktrees its subagents cut from it.
+    if !isWorktreeSetupWithheld(thread), threads.contains(where: {
+      $0.id != thread.id && $0.projectID == thread.projectID && $0.isWorktree
+        && $0.effectiveWorktreePath == path && isWorktreeSetupWithheld($0)
+    }) {
+      withholdWorktreeSetup(from: thread, skipped: false, why: .derived)
+    }
     // Claimed even when there is nothing to run, so the checkout stops counting as new.
     guard FreshWorktrees.claim(path), let plan = worktreeSetup(forProject: thread.projectID) else { return }
+    guard !isWorktreeSetupWithheld(thread) else {
+      postWorktreeSetupSkipped(thread, why: .derived)
+      return
+    }
     let title = worktreeSetupTitle(thread)
     let id = thread.id
     // Tracked per thread: deleting the thread stops it (`deleteThreads`).
     WorktreeSetupRuns.start(
       thread: id, setup: plan.setup, from: plan.source, to: path, session: terminalSessionName(thread)
-    ) { [weak self] failures in
-      await self?.worktreeSetupFailed(title, failures, thread: id)
+    ) { [weak self] update in
+      await self?.worktreeSetupReported(title, update, thread: id)
     }
   }
 
@@ -49,27 +68,63 @@ extension AppModel {
     "Worktree setup · \(projects.first { $0.id == thread.projectID }?.name ?? thread.title)"
   }
 
-  private func worktreeSetupFailed(_ title: String, _ lines: [String], thread: UUID) {
+  private func worktreeSetupReported(_ title: String, _ update: WorktreeSetupRuns.Update, thread: UUID) {
     // The thread may be gone by the time a long command fails.
     guard threadInfo(for: thread) != nil else { return }
+    let lines = update.lines
     let body = lines.prefix(4).joined(separator: "\n") + (lines.count > 4 ? "\n… and \(lines.count - 4) more" : "")
-    postNotification(AppNotification(kind: .error, title: title, body: body, threadID: thread))
+    postNotification(AppNotification(kind: update.isFailure ? .error : .finished, title: title, body: body, threadID: thread))
+  }
+
+  // MARK: Withholding setup from fork code
+
+  /// Why a thread's worktree got no setup.
+  enum WorktreeSetupWithheld {
+    /// A pull request from a fork.
+    case fork
+    /// A pull request Walrus can't tell the origin of (cached before it recorded that).
+    case unknownOrigin
+    /// Cut from, or sharing the checkout of, a thread that had setup withheld.
+    case derived
   }
 
   /// A worktree for a pull request from a fork holds code its contributor wrote. Setup there
   /// would copy the user's local files (`.env`) next to that code and then run it (`make deps`
   /// runs the fork's Makefile) in the user's shell, outside any agent's permission prompts.
   /// Call this before the thread is created: it takes the checkout's claim so nothing runs,
-  /// and is true when a setup was actually held back, for `noteWorktreeSetupSkipped`.
-  func withholdWorktreeSetup(at path: String, in project: Project) -> Bool {
+  /// and is true when a setup was actually held back. Then pass that to `withholdWorktreeSetup(from:)`.
+  func claimWithheldWorktree(at path: String, in project: Project) -> Bool {
     FreshWorktrees.claim(path) && worktreeSetup(forProject: project.id) != nil
   }
 
-  /// Tell the user their setup didn't run for this thread, and why.
-  func noteWorktreeSetupSkipped(for thread: ThreadInfo) {
+  /// True when `thread`, or a thread it descends from, had setup withheld.
+  func isWorktreeSetupWithheld(_ thread: ThreadInfo) -> Bool {
+    guard let setup = projects.first(where: { $0.id == thread.projectID })?.worktreeSetup else { return false }
+    return setup.isWithheld(for: thread) { id in threads.first { $0.id == id } }
+  }
+
+  /// Record that `thread` runs someone else's code, so no worktree derived from it (a
+  /// subagent's, a handoff's) is set up either, here or in the session host; and tell the
+  /// user if a setup was skipped just now.
+  func withholdWorktreeSetup(from thread: ThreadInfo, skipped: Bool, why: WorktreeSetupWithheld) {
+    if let i = projects.firstIndex(where: { $0.id == thread.projectID }) {
+      var setup = projects[i].worktreeSetup ?? WorktreeSetup()
+      setup.withhold(thread.id)
+      storeWorktreeSetup(setup, at: i)
+    }
+    if skipped { postWorktreeSetupSkipped(thread, why: why) }
+  }
+
+  private func postWorktreeSetupSkipped(_ thread: ThreadInfo, why: WorktreeSetupWithheld) {
+    let reason: String
+    switch why {
+    case .fork: reason = "this pull request comes from a fork"
+    case .unknownOrigin: reason = "Walrus couldn't confirm that this pull request comes from this repository, so it is treated as a fork's"
+    case .derived: reason = "this thread continues work on a pull request from a fork"
+    }
     postNotification(AppNotification(
       kind: .github, title: worktreeSetupTitle(thread),
-      body: "Skipped: this pull request comes from a fork. The setup would copy your local files next to the "
+      body: "Skipped: \(reason). The setup would copy your local files next to the "
         + "contributor's code and run it. If you trust the changes, copy the files and run the command yourself.",
       threadID: thread.id))
   }

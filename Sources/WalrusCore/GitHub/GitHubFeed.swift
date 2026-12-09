@@ -33,6 +33,10 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
   /// PR from a fork: its head branch name belongs to another repo, so it's never used as a
   /// local branch name. Optional in persisted JSON (false).
   public var isCrossRepository: Bool
+  /// False for an item cached by a build that didn't record `isCrossRepository` yet: its
+  /// `false` there means "not known", and a pull request is then treated as a fork's until
+  /// the next fetch says otherwise.
+  public var crossRepositoryKnown = true
 
   public init(
     kind: Kind, number: Int, title: String, body: String = "", url: String = "",
@@ -63,12 +67,15 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
     self.isCrossRepository = isCrossRepository
   }
 
+  /// A pull request whose code may be a contributor's: from a fork, or of unknown origin.
+  public var mayBeFromFork: Bool { kind == .pullRequest && (isCrossRepository || !crossRepositoryKnown) }
+
   public var ref: GitHubRef { GitHubRef(kind: kind, number: number, title: title, url: url) }
 
   private enum CodingKeys: String, CodingKey {
     case kind, number, title, body, url, state, author, labels, labelColors, assignees
     case commentCount, createdAt, updatedAt, isDraft, headBranch, baseBranch, ci, reviewDecision
-    case isCrossRepository
+    case isCrossRepository, crossRepositoryKnown
   }
 
   // Custom decode so fields added later (labelColors, isCrossRepository) don't invalidate older persisted JSON.
@@ -94,6 +101,8 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
     ci = try? c.decodeIfPresent(PullRequest.CI.self, forKey: .ci)
     reviewDecision = try c.decodeIfPresent(String.self, forKey: .reviewDecision)
     isCrossRepository = (try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? false
+    let recorded = ((try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? nil) != nil
+    crossRepositoryKnown = ((try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? nil) ?? recorded
   }
 }
 

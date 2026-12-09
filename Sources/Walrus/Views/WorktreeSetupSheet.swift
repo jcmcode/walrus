@@ -62,7 +62,7 @@ struct WorktreeSetupSheet: View {
       Text("Runs in your shell in the new thread's terminal (⌘J) while the agent starts; the first prompt doesn't wait for it. "
         + "This setup is kept in Walrus on this Mac, never in the repository. It also applies to subagent worktrees, "
         + "except while an older session host is still running after an update. "
-        + "It is skipped for a pull request from a fork, whose code isn't yours.")
+        + "It is skipped for a pull request from a fork and worktrees cut from it.")
         .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
         .fixedSize(horizontal: false, vertical: true)
 

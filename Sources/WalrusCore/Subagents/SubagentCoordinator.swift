@@ -685,9 +685,14 @@ public final class SubagentCoordinator {
     if isWorktree, FreshWorktrees.claim(child.effectiveWorktreePath),
       let plan = host.worktreeSetup(forProject: child.projectID) {
       let (path, name) = (child.effectiveWorktreePath, Tmux.threadSessionName(child.id))
-      // Tracked, so deleting the child stops it; its result is read, so no status file is left.
-      WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, session: name) { failures in
-        NSLog("walrus: worktree setup for subagent %@: %@", name, failures.joined(separator: " | "))
+      if plan.setup.isWithheld(for: child, lookup: { host.threadInfo(for: $0) }) {
+        // Cut from a fork pull request's thread, however many spawns ago: still the fork's code.
+        NSLog("walrus: worktree setup skipped for subagent %@: it descends from a fork pull request's thread", name)
+      } else {
+        // Tracked, so deleting the child stops it; its result is read, so no status file is left.
+        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, session: name) { update in
+          NSLog("walrus: worktree setup for subagent %@: %@", name, update.lines.joined(separator: " | "))
+        }
       }
     }
     let session = host.sessionForSubagent(child)

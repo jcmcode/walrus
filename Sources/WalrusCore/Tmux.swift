@@ -107,14 +107,17 @@ public enum Tmux {
     s.hasSuffix(";") ? String(s.dropLast()) + "\\;" : s
   }
 
-  /// True while window `id` (`@3`) exists.
-  package static func hasWindow(_ id: String, socket: String = Tmux.socket) -> Bool {
-    let r = Shell.run(["tmux", "-L", socket, "list-windows", "-a", "-F", "#{window_id}"])
+  /// True while window `id` (`@3`) exists in session `session`. Both are asked for: an id
+  /// is only unique while the server lives, and after a restart can be another session's window.
+  package static func hasWindow(_ id: String, in session: String, socket: String = Tmux.socket) -> Bool {
+    let r = Shell.run(["tmux", "-L", socket, "list-windows", "-t", "=" + session, "-F", "#{window_id}"])
     return r.ok && r.stdout.split(separator: "\n").contains { $0 == id }
   }
 
-  package static func killWindow(_ id: String, socket: String = Tmux.socket) {
-    Shell.run(["tmux", "-L", socket, "kill-window", "-t", id])
+  /// Kill window `id`, but only if it is one of `session`'s.
+  package static func killWindow(_ id: String, in session: String, socket: String = Tmux.socket) {
+    guard hasWindow(id, in: session, socket: socket) else { return }
+    Shell.run(["tmux", "-L", socket, "kill-window", "-t", "=" + session + ":" + id])
   }
 
   public static func sessions() -> [String] {
