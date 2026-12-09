@@ -467,22 +467,94 @@ struct WorkingIndicator: View {
   }
 }
 
-/// Text with a subtle pulsing opacity (cheap "shimmer").
+/// Text with a subtle pulsing opacity ("shimmer"), shown for as long as a turn runs.
 ///
-/// The repeating animation is scoped to the opacity alone. A plain `.animation(_:value:)`
-/// also animates any geometry change in the same transaction, so when the indicator
-/// appears mid-layout (lazy stack rows settling, the transcript scrolling to the bottom)
-/// its position can animate forever between where it first appeared and where it
-/// belongs, bouncing up and down the transcript.
+/// The pulse is a Core Animation on a text layer, so it runs in the render server and the
+/// main thread does nothing between frames. It used to be a SwiftUI `repeatForever`
+/// animation, which re-evaluates the hosting view on every display frame: 12 to 19% of
+/// the main thread for the whole of every turn, more with history mounted above it, even
+/// with the indicator scrolled out of sight (`WALRUS_SOAK_WORKING=1` in the layout soak).
+/// The size is fixed by the string, so the pulse can't move anything either.
 struct Shimmer: View {
   let text: String
-  @State private var on = false
+  /// Both callers sit in a `Theme.ui(12)` row.
+  var size: CGFloat = 12
+
   var body: some View {
-    Text(text).foregroundStyle(Theme.textMuted)
-      .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-        $0.opacity(on ? 0.45 : 1)
-      }
-      .onAppear { on = true }
+    PulsingText(text: text, font: Self.font(size), color: NSColor(Theme.textMuted))
+      .accessibilityLabel(text)
+  }
+
+  /// `Theme.ui` as an `NSFont`.
+  private static func font(_ size: CGFloat) -> NSFont {
+    let base = NSFont.systemFont(ofSize: size)
+    let design: NSFontDescriptor.SystemDesign
+    switch Theme.palette.uiDesign {
+    case .rounded: design = .rounded
+    case .serif: design = .serif
+    case .monospaced: design = .monospaced
+    default: return base
+    }
+    return base.fontDescriptor.withDesign(design).flatMap { NSFont(descriptor: $0, size: size) } ?? base
+  }
+
+  private struct PulsingText: NSViewRepresentable {
+    let text: String
+    let font: NSFont
+    let color: NSColor
+
+    func makeNSView(context: Context) -> PulseView { PulseView() }
+    func updateNSView(_ view: PulseView, context: Context) { view.show(text, font: font, color: color) }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PulseView, context: Context) -> CGSize? {
+      nsView.textSize
+    }
+  }
+
+  final class PulseView: NSView {
+    private let label = CATextLayer()
+    private var shown: (text: String, font: NSFont, color: NSColor)?
+    private(set) var textSize = CGSize.zero
+    /// For the layout soak.
+    var isPulsing: Bool { label.animation(forKey: "pulse") != nil }
+
+    init() {
+      super.init(frame: .zero)
+      wantsLayer = true
+      layerContentsRedrawPolicy = .never
+      label.actions = ["contents": NSNull(), "string": NSNull(), "bounds": NSNull(), "position": NSNull()]
+      layer?.addSublayer(label)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { textSize }
+
+    func show(_ text: String, font: NSFont, color: NSColor) {
+      if let shown, shown.text == text, shown.font == font, shown.color == color { return }
+      shown = (text, font, color)
+      let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+      let size = string.size()
+      textSize = CGSize(width: ceil(size.width), height: ceil(size.height))
+      label.string = string
+      label.frame = CGRect(origin: .zero, size: textSize)
+      invalidateIntrinsicContentSize()
+    }
+
+    /// A layer drops its animations when it leaves the window, so each arrival starts one.
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      label.removeAnimation(forKey: "pulse")
+      guard let window else { return }
+      label.contentsScale = window.backingScaleFactor
+      let pulse = CABasicAnimation(keyPath: "opacity")
+      pulse.fromValue = 1
+      pulse.toValue = 0.45
+      pulse.duration = 0.9
+      pulse.autoreverses = true
+      pulse.repeatCount = .infinity
+      pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+      label.add(pulse, forKey: "pulse")
+    }
   }
 }
 

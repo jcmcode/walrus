@@ -127,7 +127,6 @@ struct ComposerView: View {
     .onAppear {
       text = model.drafts[session.thread.id] ?? ""
       focused = model.selection == session.thread.id
-      applyPendingInsert()
     }
     .onChange(of: focused) { _, isFocused in
       if !isFocused { pendingMentionKey = nil }
@@ -143,25 +142,16 @@ struct ComposerView: View {
     .onChange(of: text) {
       if pendingMentionKey?.text != text { pendingMentionKey = nil }
       popupIndex = 0
-      model.drafts[session.thread.id] = text.isEmpty ? nil : text
-    }
-    .onChange(of: model.composerInsert) { _, _ in
-      applyPendingInsert()
+      // A prompt recalled with ⌘↑ is not the draft: what was typed before stays saved,
+      // so leaving the thread or quitting mid-recall can't lose it.
+      let draft = history.draft(showing: text)
+      model.drafts[session.thread.id] = draft.isEmpty ? nil : draft
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
-      // Unsent follow-ups came back into the draft (Stop, a crash, or "edit" on a queued row).
+      // The draft was rewritten from outside: unsent follow-ups came back (Stop, a crash,
+      // "edit" on a queued row), or something was inserted (`insertIntoComposer`).
       text = model.drafts[session.thread.id] ?? ""
     }
-  }
-
-  private func applyPendingInsert() {
-    guard let ins = model.composerInsert, ins.thread == session.thread.id else { return }
-    model.composerInsert = nil
-    if !text.isEmpty && !text.hasSuffix(" ") && !text.hasSuffix("\n") {
-      text += " "
-    }
-    text += ins.text
-    focused = true
   }
 
   // MARK: Pieces
@@ -587,9 +577,10 @@ struct ComposerView: View {
     // ⇧Tab steps the permission mode, like the agents' own CLIs. With nowhere to step,
     // it moves focus as before.
     if key == .backtab { return modifiers == .shift && cycleMode() }
-    // ⌘⏎ answers a pending permission with "always allow". Only this explicit chord
-    // does: plain ⏎ keeps answering with the agent's first allow option.
-    if key == .enter, modifiers == .command { return allowAlways() }
+    // ⌥⌘⏎ answers a pending permission with "always allow". Only this explicit chord
+    // does: plain ⏎ keeps answering with the agent's first allow option. Not ⌘⏎, which
+    // the diff panel shows for Commit: a slip there must not grant a standing permission.
+    if key == .enter, modifiers == [.command, .option] { return allowAlways() }
     if key != .up && key != .down && !plain { return false }
     // Enter may arrive before the last keystroke's search finishes. Resolve the
     // completion first so it can't send a half-typed mention as a prompt.

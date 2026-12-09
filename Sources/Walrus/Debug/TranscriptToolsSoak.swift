@@ -104,5 +104,82 @@ enum TranscriptToolsSoak {
     controller.closeFind()
     spin(0.3)
     if let marked, controller.find.mark(for: marked.id).state != .none { fail("closing find left a row marked") }
+
+    // Prompt jumps under an open bar. A jump lands its row below the bar, so the row
+    // "under the top edge" has to be read there too, or Next Prompt finds the same one.
+    controller.openFind()
+    controller.find.query = ""
+    scrolling.jumpToLatest()
+    spin(0.4)
+    var under: [Int] = []
+    for step in 1...3 {
+      controller.jumpToPrompt(.previous)
+      spin(0.75)
+      guard let index = controller.topRow()?.index, rows[index].item.kind == .user, index < under.last ?? rows.count else {
+        fail("previous prompt \(step) under the find bar landed on row \(controller.topRow().map { String($0.index) } ?? "?")")
+      }
+      under.append(index)
+    }
+    for expected in [under[1], under[0]] {
+      controller.jumpToPrompt(.next)
+      spin(0.75)
+      guard controller.topRow()?.index == expected else {
+        fail("next prompt under the find bar stayed on row \(controller.topRow().map { String($0.index) } ?? "?"), expected \(expected)")
+      }
+    }
+
+    // Output streaming into the last row is found though the row count doesn't change.
+    let saved = session.items
+    defer {
+      controller.closeFind()
+      session.items = saved
+      spin(0.3)
+    }
+    controller.find.query = "zebra crossing"
+    spin(0.8)
+    guard controller.find.matches.isEmpty else { fail("the transcript already has the streaming test phrase") }
+    session.items.append(ChatItem(id: "soak-find-reply", kind: .assistant, text: "A reply in progress."))
+    spin(1.0)
+    for word in [" It", " mentions", " a zebra", " crossing."] {
+      session.items[session.items.count - 1].text += word
+      spin(0.05)
+    }
+    spin(1.2)
+    guard controller.find.matches.map(\.id) == ["soak-find-reply"] else {
+      fail("find missed text streamed into the last row (\(controller.find.matches.count) matches)")
+    }
+
+    // A tool row opened to show the match inside it closes again when the match moves on.
+    let ids = ["soak-find-tool-0", "soak-find-tool-1"]
+    session.items = saved + ids.map { id in
+      ChatItem(id: id, kind: .tool, tool: ToolInfo(
+        id: id, title: "Run a step", kind: "execute", status: "completed",
+        content: [.text("first line\nokapi sighting\nthird line\nlast line")]))
+    } + [ChatItem(id: "soak-find-end", kind: .assistant, text: "Done.")]
+    spin(0.5)
+    func height(_ id: String) -> CGFloat {
+      scrolling.height(ofRow: id, in: TranscriptNavigation.location(of: session.rows.firstIndex { $0.id == id } ?? 0, rowCount: session.rows.count).page) ?? -1
+    }
+    let closed = ids.map(height)
+    guard closed.allSatisfy({ $0 > 0 }) else { fail("the tool rows for the find test never mounted") }
+    controller.find.query = "okapi sighting"
+    spin(1.2)
+    guard let first = controller.find.currentMatch?.id, let a = ids.firstIndex(of: first), controller.find.matches.count == 2 else {
+      fail("find didn't land on a tool row's output (\(controller.find.matches.count) matches)")
+    }
+    let b = 1 - a
+    guard height(ids[a]) > closed[a] + 20, abs(height(ids[b]) - closed[b]) <= 1 else {
+      fail("find didn't open the tool row holding its match")
+    }
+    controller.step(1)
+    spin(0.75)
+    guard controller.find.currentMatch?.id == ids[b], height(ids[b]) > closed[b] + 20 else {
+      fail("find didn't open the next tool row")
+    }
+    guard abs(height(ids[a]) - closed[a]) <= 1 else { fail("a tool row find opened stayed open after the match moved on") }
+    controller.closeFind()
+    spin(0.5)
+    guard abs(height(ids[b]) - closed[b]) <= 1 else { fail("a tool row find opened stayed open after the bar closed") }
+    print("layout-soak: find kept up with a streaming reply and closed the tool rows it opened; prompt jumps moved under the bar")
   }
 }

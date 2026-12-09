@@ -8,41 +8,42 @@ import WalrusCore
 /// A registry instead of model state so that opening a find bar or jumping to a prompt
 /// invalidates nothing that observes `AppModel`.
 @MainActor
-@Observable
 final class TranscriptCommands {
   static let shared = TranscriptCommands()
 
   private struct Weak { weak var controller: TranscriptController? }
-  @ObservationIgnored private var controllers: [UUID: Weak] = [:]
-  /// Threads whose find bar is open. The menu reads it to hand ⇧⌘G to Find Previous.
-  private(set) var finding: Set<UUID> = []
+  /// A list per thread: a subagent can be on screen twice, docked as a pane and open in
+  /// the viewer sheet, and closing one must leave the other reachable.
+  private var controllers: [UUID: [Weak]] = [:]
 
   func register(_ controller: TranscriptController) {
-    controllers[controller.thread] = Weak(controller: controller)
+    controllers[controller.thread] = others(than: controller) + [Weak(controller: controller)]
   }
 
   func unregister(_ controller: TranscriptController) {
-    guard controllers[controller.thread]?.controller === controller else { return }
-    controllers[controller.thread] = nil
-    setFinding(false, thread: controller.thread)
+    let rest = others(than: controller)
+    controllers[controller.thread] = rest.isEmpty ? nil : rest
   }
 
-  func setFinding(_ on: Bool, thread: UUID) {
-    guard finding.contains(thread) != on else { return }
-    if on { finding.insert(thread) } else { finding.remove(thread) }
+  private func others(than controller: TranscriptController) -> [Weak] {
+    (controllers[controller.thread] ?? []).filter { $0.controller != nil && $0.controller !== controller }
   }
 
   /// A mounted transcript by thread, for the debug harnesses.
-  func controller(for thread: UUID) -> TranscriptController? { controllers[thread]?.controller }
-
-  /// The transcript of the pane the user is in, when the workspace is what's showing.
-  func active(_ model: AppModel) -> TranscriptController? {
-    guard let id = activeThread(model) else { return nil }
-    return controllers[id]?.controller
+  func controller(for thread: UUID) -> TranscriptController? {
+    controllers[thread]?.last(where: { $0.controller != nil })?.controller
   }
 
-  func isFinding(_ model: AppModel) -> Bool {
-    activeThread(model).map(finding.contains) ?? false
+  /// The transcript the keyboard is in. Nil unless it is in the key window, so a command
+  /// never acts on a transcript behind a sheet or in a window the user has left: in the
+  /// main window that is the selected thread's pane, in a sheet (the subagent viewer) the
+  /// one transcript it shows.
+  func active(_ model: AppModel) -> TranscriptController? {
+    guard let key = NSApp.keyWindow, key.attachedSheet == nil else { return nil }
+    let mounted = controllers.values.joined().compactMap(\.controller).filter { $0.window === key }
+    if key.sheetParent != nil { return mounted.count == 1 ? mounted[0] : nil }
+    guard let id = activeThread(model) else { return nil }
+    return mounted.first { $0.thread == id }
   }
 
   private func activeThread(_ model: AppModel) -> UUID? {
@@ -52,10 +53,69 @@ final class TranscriptCommands {
     return model.selectedThread?.id
   }
 
-  /// ⌘F. False when no transcript is in front, so the caller can fall back.
-  func find(_ model: AppModel) -> Bool {
-    guard let controller = active(model) else { return false }
-    controller.openFind()
+  /// ⌘F. A note's own finder comes first, then the transcript in front; otherwise the
+  /// main window comes forward and its transcript or, with none showing, the sidebar's
+  /// filter takes it. Under a sheet that has no transcript of its own, nothing does.
+  func find(_ model: AppModel) {
+    if Self.noteFinder(.showFindInterface) { return }
+    if let controller = active(model) { return controller.openFind() }
+    guard NSApp.keyWindow?.sheetParent == nil, model.mainWindow?.attachedSheet == nil else { return }
+    model.showMainWindow()
+    if let controller = active(model) {
+      controller.openFind()
+    } else {
+      model.sidebarFilterRequested = true
+    }
+  }
+
+  /// ⌘G and Find Previous. With no bar open yet, the transcript opens one.
+  func step(_ delta: Int, _ model: AppModel) {
+    if Self.noteFinder(delta < 0 ? .previousMatch : .nextMatch) { return }
+    active(model)?.step(delta)
+  }
+
+  /// ⇧⌘G belongs to GitHub Issues & PRs and is Find Previous while a find bar is open.
+  /// The menu item keeps the key and asks here when it is pressed; re-keying two menu
+  /// items as bars open and close would depend on the menu being rebuilt in time. A
+  /// click on the menu item is never a find step.
+  func stepBackIfFinding(_ model: AppModel) -> Bool {
+    guard NSApp.currentEvent?.type == .keyDown else { return false }
+    if Self.noteEditor(findBarOnly: true) != nil { return Self.noteFinder(.previousMatch) }
+    guard let controller = active(model), controller.find.open else { return false }
+    controller.step(-1)
+    return true
+  }
+
+  /// ⎋ in a zoomed pane closes its find bar before the pane unzooms.
+  func closeFindOnEscape(_ model: AppModel) -> Bool {
+    guard let controller = active(model), controller.find.open else { return false }
+    controller.closeFind()
+    model.focusComposer(controller.thread)
+    return true
+  }
+
+  /// A note or scratch editor in the key window has the keyboard, in its text or in the
+  /// find bar AppKit put above it (whose field is then the first responder).
+  private static func noteEditor(findBarOnly: Bool = false) -> ScratchTextView? {
+    let responder = NSApp.keyWindow?.firstResponder
+    if let editor = responder as? ScratchTextView {
+      return !findBarOnly || editor.enclosingScrollView?.isFindBarVisible == true ? editor : nil
+    }
+    var view = (responder as? NSView)?.superview
+    while let current = view {
+      if let scroll = current as? NSScrollView, scroll.isFindBarVisible {
+        return scroll.documentView as? ScratchTextView
+      }
+      view = current.superview
+    }
+    return nil
+  }
+
+  private static func noteFinder(_ action: NSTextFinder.Action) -> Bool {
+    guard let editor = noteEditor() else { return false }
+    let item = NSMenuItem()
+    item.tag = action.rawValue
+    editor.performTextFinderAction(item)
     return true
   }
 }
@@ -74,6 +134,12 @@ final class TranscriptController {
   /// Refreshed by the view on each pass; plain storage, so nothing observes it.
   var rows: [TranscriptRow] = []
   private var search: Task<Void, Never>?
+  /// The scheduled search hasn't read the rows yet, so it will see a change made now.
+  private var waiting = false
+  /// A new query's search hasn't shown its match yet. A re-run before it does (output
+  /// arrived meanwhile) still has to pick a match and go to it.
+  private var pendingMove = false
+  private var watch = 0
 
   /// Room for the find bar, so a row jumped to isn't hidden under it.
   private static let findBarHeight: CGFloat = 44
@@ -87,8 +153,17 @@ final class TranscriptController {
 
   // MARK: Prompts
 
+  /// The window the pane is in.
+  var window: NSWindow? { scrolling?.window }
+
+  /// The row the reader is on. Under an open find bar that is the row below the bar,
+  /// which is where `reveal` puts one.
+  func topRow() -> (index: Int, aligned: Bool)? {
+    scrolling?.topRow(in: rows.map(\.id), margin: find.open ? Self.findBarHeight : 0)
+  }
+
   func jumpToPrompt(_ direction: TranscriptNavigation.Direction) {
-    let top = scrolling?.topRow(in: rows.map(\.id))
+    let top = topRow()
     let target = TranscriptNavigation.prompt(
       direction, isPrompt: rows.map { $0.item.kind == .user }, top: top?.index, aligned: top?.aligned ?? false)
     if let target {
@@ -109,19 +184,24 @@ final class TranscriptController {
   // MARK: Find
 
   func openFind() {
-    if !find.open {
-      find.open = true
-      TranscriptCommands.shared.setFinding(true, thread: thread)
-    }
+    if !find.open { find.open = true }
     find.focusRequests += 1
   }
 
   func closeFind() {
     guard find.open else { return }
-    search?.cancel()
+    stopSearch()
     find.open = false
+    find.searching = false
     find.show([], current: nil)
-    TranscriptCommands.shared.setFinding(false, thread: thread)
+  }
+
+  private func stopSearch() {
+    search?.cancel()
+    search = nil
+    waiting = false
+    pendingMove = false
+    watch += 1
   }
 
   func step(_ delta: Int) {
@@ -135,29 +215,60 @@ final class TranscriptController {
   /// scrolls to it (a new query); otherwise the current match is kept where it is (the
   /// transcript changed under an open bar).
   func runSearch(moving: Bool) {
-    search?.cancel()
+    let moving = moving || pendingMove
+    stopSearch()
     let query = find.query
     guard find.open, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       find.searching = false
       find.show([], current: nil)
       return
     }
-    let items = rows.map(\.item)
-    let wait = moving ? (items.count > Self.debounceAbove ? 160 : 0) : 400
+    let wait = moving ? (rows.count > Self.debounceAbove ? 160 : 0) : 400
     find.searching = true
+    pendingMove = moving
+    waiting = true
     search = Task { [weak self] in
       if wait > 0 { try? await Task.sleep(for: .milliseconds(wait)) }
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, let self else { return }
+      // Read after the wait, so everything that arrived during it is searched.
+      self.waiting = false
+      let items = self.rows.map(\.item)
       let found = await Self.matches(items: items, query: query)
-      guard !Task.isCancelled, let self, self.find.open, self.find.query == query else { return }
+      guard !Task.isCancelled, self.find.open, self.find.query == query else { return }
       self.find.searching = false
+      self.pendingMove = false
       if moving {
-        let top = self.scrolling?.topRow(in: self.rows.map(\.id))?.index
-        self.find.show(found, current: TranscriptSearch.initial(in: found, from: top))
+        self.find.show(found, current: TranscriptSearch.initial(in: found, from: self.topRow()?.index))
         self.showCurrent()
       } else {
         let kept = self.find.currentMatch.flatMap { current in found.firstIndex { $0.id == current.id } }
         self.find.show(found, current: kept)
+      }
+      self.watchLastRow()
+    }
+  }
+
+  /// The transcript changed under the open bar: search again without moving the reader.
+  /// A search still waiting to start is left alone, since it reads the rows when it
+  /// does; restarting its wait on every change would put it off for a whole busy turn.
+  func refresh() {
+    guard find.open, !waiting else { return }
+    runSearch(moving: false)
+  }
+
+  /// Text streams into the last row without the row count changing. Observation reports
+  /// the first change only, so a reply costs one callback per search, not one per token;
+  /// the watch is set again when that search has run.
+  private func watchLastRow() {
+    watch += 1
+    guard find.open, let last = rows.last else { return }
+    let token = watch
+    withObservationTracking {
+      _ = last.item
+    } onChange: { [weak self] in
+      Task { @MainActor in
+        guard let self, self.watch == token else { return }
+        self.refresh()
       }
     }
   }
@@ -196,6 +307,22 @@ final class TranscriptFind {
 
   @ObservationIgnored private var marks: [String: RowFindMark] = [:]
   @ObservationIgnored private var states: [String: RowFindMark.State] = [:]
+  /// Rows find opened to show a match, with the disclosure each had before.
+  @ObservationIgnored private var opened: [String: Bool?] = [:]
+
+  /// Open a collapsed row while the current match is inside it, and put it back when the
+  /// match moves on or the bar closes. Called as the row mounts too, so a row whose page
+  /// was released while it was open is put back when it returns.
+  func disclose(_ id: String, _ disclosure: RowDisclosure, expand: Bool) {
+    if expand {
+      guard disclosure.expanded != true else { return }
+      opened.updateValue(disclosure.expanded, forKey: id)
+      disclosure.expanded = true
+    } else if let before = opened.removeValue(forKey: id), disclosure.expanded == true {
+      // Not if the reader has closed it themselves since.
+      disclosure.expanded = before
+    }
+  }
 
   var currentMatch: TranscriptSearch.Match? {
     current.flatMap { matches.indices.contains($0) ? matches[$0] : nil }
@@ -255,11 +382,12 @@ extension View {
   /// when the current match is inside it. A background, so the row's own body and its
   /// text views are left alone.
   func transcriptFindMark(_ find: TranscriptFind?, row id: String, disclosures: TranscriptDisclosures?) -> some View {
-    background { if let find { RowFindTint(mark: find.mark(for: id), id: id, disclosures: disclosures) } }
+    background { if let find { RowFindTint(find: find, mark: find.mark(for: id), id: id, disclosures: disclosures) } }
   }
 }
 
 private struct RowFindTint: View {
+  let find: TranscriptFind
   let mark: RowFindMark
   let id: String
   let disclosures: TranscriptDisclosures?
@@ -279,7 +407,7 @@ private struct RowFindTint: View {
     .padding(.horizontal, -10).padding(.vertical, -4)
     .allowsHitTesting(false)
     .onChange(of: state == .current(expand: true), initial: true) { _, expand in
-      if expand { disclosures?[id].expanded = true }
+      if let disclosures { find.disclose(id, disclosures[id], expand: expand) }
     }
   }
 }
@@ -390,7 +518,7 @@ struct TranscriptFindBar: View {
     }
     .onChange(of: find.focusRequests) { focused = true }
     .onChange(of: find.query) { controller.runSearch(moving: true) }
-    .onChange(of: rowCount) { controller.runSearch(moving: false) }
+    .onChange(of: rowCount) { controller.refresh() }
   }
 
   static func status(_ find: TranscriptFind) -> String {
@@ -420,12 +548,11 @@ struct TranscriptFindCommands: View {
   let model: AppModel
 
   var body: some View {
-    // GitHub Issues & PRs owns ⇧⌘G; it gives the key up while a find bar is open.
-    let finding = TranscriptCommands.shared.isFinding(model)
-    Button("Find Next") { TranscriptCommands.shared.active(model)?.step(1) }
+    Button("Find Next") { TranscriptCommands.shared.step(1, model) }
       .keyboardShortcut("g")
-    Button("Find Previous") { TranscriptCommands.shared.active(model)?.step(-1) }
-      .keyboardShortcut(finding ? KeyboardShortcut("g", modifiers: [.command, .shift]) : nil)
+    // No key of its own: ⇧⌘G is on GitHub Issues & PRs, which steps back instead while
+    // a find bar is open (`stepBackIfFinding`).
+    Button("Find Previous") { TranscriptCommands.shared.step(-1, model) }
     Button("Filter Threads") {
       model.showMainWindow()
       model.sidebarFilterRequested = true
@@ -475,7 +602,7 @@ extension AppModel {
           id: "transcript-find", category: "Actions", title: "Find in Transcript",
           subtitle: thread.title, symbol: "magnifyingglass", tint: Theme.accent, shortcut: "⌘F",
           searchText: "search",
-          action: { [self] in _ = TranscriptCommands.shared.find(self) }))
+          action: { [self] in TranscriptCommands.shared.find(self) }))
     }
     out.append(
       PaletteItem(

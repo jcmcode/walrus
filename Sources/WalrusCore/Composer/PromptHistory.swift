@@ -52,6 +52,14 @@ package struct PromptHistory: Equatable, Sendable {
     return draft
   }
 
+  /// What to save as the thread's draft while the composer shows `text`. A recalled
+  /// prompt that hasn't been edited is not the user's writing, so the stash stays the
+  /// draft; once they change it (or step back out) the text is theirs.
+  package func draft(showing text: String) -> String {
+    guard let c = cursor, entries.indices.contains(c), entries[c] == text else { return text }
+    return stash
+  }
+
   /// The prompts to step through, newest first: this thread's own (`own`, in transcript
   /// order), then prompts from the project's other threads (`others`, newest first), so a
   /// fresh thread can recall something asked elsewhere. Blank prompts are skipped and a

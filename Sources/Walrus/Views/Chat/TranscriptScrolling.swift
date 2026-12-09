@@ -332,9 +332,11 @@ extension TranscriptScrolling {
 
   /// The row under the top edge of the viewport as an index into `ids` (the transcript's
   /// rows in order), and whether it starts at that edge. Nil before the first layout.
-  func topRow(in ids: [String]) -> (index: Int, aligned: Bool)? {
+  /// `margin` is the room `reveal` kept above a row (the find bar): the edge is taken
+  /// that far down, or the row a jump just landed on would read as the one after the top.
+  func topRow(in ids: [String], margin: CGFloat = 0) -> (index: Int, aligned: Bool)? {
     guard let scroll, let doc = scroll.documentView, !pages.isEmpty, !ids.isEmpty else { return nil }
-    let edge = Position(scroll, doc).top + scroll.contentInsets.top
+    let edge = Position(scroll, doc).top + scroll.contentInsets.top + margin
     // Just inside the row, so a row pinned exactly at the edge is the one found.
     let line = edge + 3
     guard let (page, frame) = pages.first(where: { $0.value.minY <= line && line < $0.value.maxY }) else {
@@ -350,6 +352,9 @@ extension TranscriptScrolling {
     return (index, abs(frame.minY + under.value.minY - edge) <= 4)
   }
 
+  /// The window this pane is in, for routing menu commands to the transcript in front.
+  var window: NSWindow? { scroll?.window }
+
   /// Where a mounted row's top sits below the top of the visible transcript, for the
   /// layout soak. Nil while its page is a placeholder.
   func visibleOffset(ofRow id: String, in page: Int) -> CGFloat? {
@@ -357,6 +362,9 @@ extension TranscriptScrolling {
     else { return nil }
     return frame.minY + rect.minY - Position(scroll, doc).top - scroll.contentInsets.top
   }
+
+  /// A mounted row's height, for the layout soak.
+  func height(ofRow id: String, in page: Int) -> CGFloat? { rows[page]?[id]?.height }
 }
 
 /// A zero-size view inside the transcript identifies its own scroll view in a split workspace.

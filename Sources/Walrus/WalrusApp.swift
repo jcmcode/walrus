@@ -330,12 +330,7 @@ struct WalrusCommands: Commands {
       Button("Open Note…") { model.openNote() }
     }
     CommandGroup(after: .textEditing) {
-      Button("Find") {
-        if !ScratchWindows.findInKeyWindow() {
-          model.showMainWindow()
-          if !TranscriptCommands.shared.find(model) { model.sidebarFilterRequested = true }
-        }
-      }
+      Button("Find") { TranscriptCommands.shared.find(model) }
         .keyboardShortcut("f")
       TranscriptFindCommands(model: model)
     }
@@ -403,14 +398,15 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("o", modifiers: [.command, .shift])
         .disabled(model.browserThread == nil)
       Button("GitHub Issues & PRs") {
+        // ⇧⌘G is Find Previous while a find bar is open, decided when the key is pressed.
+        if TranscriptCommands.shared.stepBackIfFinding(model) { return }
         if model.githubProject != nil {
           model.closeGitHub()
         } else if let p = model.githubTargetProject {
           model.openGitHub(p)
         }
       }
-      // ⇧⌘G is Find Previous while the active transcript's find bar is open.
-      .keyboardShortcut(TranscriptCommands.shared.isFinding(model) ? nil : KeyboardShortcut("g", modifiers: [.command, .shift]))
+      .keyboardShortcut("g", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
       Button("Git Branch Graph") {
         if model.gitGraphProject != nil {

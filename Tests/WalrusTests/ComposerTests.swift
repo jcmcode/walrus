@@ -68,6 +68,31 @@ func draftStoreTests(_ t: T) throws {
   memory.flush()
   t.eq(memory.latest, [a: "x"])
   t.eq(memory.load(keeping: [a]), [:])
+  t.eq(memory.keepBadCopy(), nil)
+
+  // The thread index could not be read (nil): every draft is kept, so the next save
+  // can't write an empty file over them, and a copy goes beside the index's own.
+  store.save([a: "kept", gone: "also kept"])
+  store.flush()
+  t.eq(reopened.load(keeping: nil), [a: "kept", gone: "also kept"])
+  let copy = reopened.keepBadCopy(stamp: 42)
+  t.eq(copy?.lastPathComponent, url.lastPathComponent + ".bad-42")
+  t.eq(copy.flatMap { try? Data(contentsOf: $0) }.map(DraftStore.decode), [a: "kept", gone: "also kept"])
+  // The launch sequence with a garbled index: `Store.load()` hands back no threads.
+  let dir = url.deletingLastPathComponent()
+  let index = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  try Data("{ not an index".utf8).write(to: index.stateURL)
+  let readable = index.loadIfReadable()
+  t.expect(readable == nil)
+  t.eq(index.load().threads.count, 0)
+  let launched = DraftStore(url: url, delay: 0.01)
+  let drafts = launched.load(keeping: readable.map { Set($0.threads.map(\.id)) })
+  launched.save(drafts.merging([b: "typed after launch"]) { $1 })
+  launched.flush()
+  t.eq(DraftStore(url: url).load(keeping: nil), [a: "kept", gone: "also kept", b: "typed after launch"])
+  // A missing drafts file has nothing to copy.
+  try FileManager.default.removeItem(at: url)
+  t.eq(reopened.keepBadCopy(stamp: 43), nil)
 }
 
 func promptHistoryTests(_ t: T) throws {
@@ -111,6 +136,21 @@ func promptHistoryTests(_ t: T) throws {
   t.eq(h.cursor, nil)
   t.eq(h.step(older: true, current: "fix the bug in the parser", source: source), "fix the bug")
   t.eq(h.step(older: false, current: "fix the bug", source: source), "fix the bug in the parser")
+
+  // While a recalled prompt is showing untouched, the saved draft is still what was
+  // typed before; an edit makes the text the draft, and so does stepping back out.
+  var r = PromptHistory()
+  t.eq(r.draft(showing: "half a thought"), "half a thought")
+  t.eq(r.step(older: true, current: "half a thought", source: source), "fix the bug")
+  t.eq(r.draft(showing: "fix the bug"), "half a thought")
+  t.eq(r.step(older: true, current: "fix the bug", source: source), "run tests")
+  t.eq(r.draft(showing: "run tests"), "half a thought")
+  t.eq(r.draft(showing: "run tests again"), "run tests again")
+  t.eq(r.step(older: false, current: "run tests", source: source), "fix the bug")
+  t.eq(r.step(older: false, current: "fix the bug", source: source), "half a thought")
+  t.eq(r.draft(showing: "half a thought"), "half a thought")
+  r.reset()
+  t.eq(r.draft(showing: ""), "")
 
   // The text already in the box is not offered back.
   t.eq(h.step(older: true, current: "fix the bug ", source: source), "run tests")
@@ -167,4 +207,37 @@ func modeCycleTests(_ t: T) throws {
   t.eq(ModeCycle.nextMode(after: "bypassPermissions", in: sub), "auto")
   t.eq(ModeCycle.nextMode(after: "default", in: []), nil)
   t.eq(ModeCycle.nextMode(after: "bypassPermissions", in: [ch("bypassPermissions", "Bypass")]), nil)
+}
+
+func composerInsertionTests(_ t: T) throws {
+  func merged(_ draft: String, _ text: String) -> String { ComposerInsertion.merged(draft: draft, inserting: text) }
+  // A mention or a one-line prompt joins the sentence being typed.
+  t.eq(merged("", "@Sources/App.swift "), "@Sources/App.swift ")
+  t.eq(merged("look at", "@Sources/App.swift "), "look at @Sources/App.swift ")
+  t.eq(merged("look at ", "@a.swift "), "look at @a.swift ")
+  t.eq(merged("first line\n", "@a.swift "), "first line\n@a.swift ")
+  t.eq(merged("draft", ""), "draft")
+  // Two inserts in a row both land.
+  t.eq(merged(merged("", "@a.swift "), "@b.swift "), "@a.swift @b.swift ")
+
+  // A block starts a new paragraph, whatever the draft ends with.
+  let block = "CI failed:\n```\nerror\n```\n"
+  t.eq(merged("", block), block)
+  t.eq(merged("please fix", block), "please fix\n\n" + block)
+  t.eq(merged("please fix\n", block), "please fix\n\n" + block)
+  t.eq(merged("please fix\n\n", block), "please fix\n\n" + block)
+  t.eq(merged("please fix\n\n\n", block), "please fix\n\n\n" + block)
+  // A caller that still sends its own separator gets the same draft.
+  t.eq(merged("please fix", "\n\n" + block), "please fix\n\n" + block)
+  t.eq(merged("please fix", "\n" + block), "please fix\n\n" + block)
+  t.eq(merged("please fix\n", "\n" + block), "please fix\n\n" + block)
+  t.eq(merged("", "\n\n" + block), block)
+  // A one-line block led by a separator is still a block.
+  t.eq(merged("please fix", "\nApp.swift:12: rename this"), "please fix\n\nApp.swift:12: rename this")
+  t.eq(merged("draft", "\n\n"), "draft")
+  // After a mention, whose trailing space would otherwise be left dangling.
+  t.eq(merged("see @a.swift ", block), "see @a.swift\n\n" + block)
+  t.eq(merged("  ", block), block)
+  // Two blocks.
+  t.eq(merged(merged("", block), block), block + "\n" + block)
 }

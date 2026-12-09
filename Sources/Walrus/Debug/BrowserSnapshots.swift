@@ -80,10 +80,10 @@ enum BrowserSnapshots {
 
     // The status line's error count and the toolbar's camera hand the page to the composer.
     m.sendConsoleErrors(of: page)
-    if m.composerInsert?.thread != thread.id || m.composerInsert?.text.contains("reading 'percent'") != true {
+    if m.drafts[thread.id]?.contains("reading 'percent'") != true {
       print("snapshot browser: console errors should be offered to the thread's composer")
     }
-    m.composerInsert = nil
+    m.drafts[thread.id] = nil
     m.attachScreenshot(of: page)
     let attachDeadline = Date().addingTimeInterval(10)
     while m.draftAttachments[thread.id] == nil && Date() < attachDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
