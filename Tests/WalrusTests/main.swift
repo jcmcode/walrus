@@ -114,6 +114,9 @@ runSuites([
   ("github", githubTests),
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),
+  ("notifications.text", notificationTextTests),
+  ("notifications.banner", bannerPayloadTests),
+  ("notifications.state", notificationStateTests),
   ("chrome", chromeTests),
   ("chrome.git-sync", chromeGitSyncTests),
 ])

@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       Theme.apply(AppModel.shared.config)
       if Snapshots.requested != nil { Snapshots.run(model: AppModel.shared) }
       if StatusE2E.requested != nil { StatusE2E.run(model: AppModel.shared) }
+      AppModel.shared.startNotificationHooks()  // no-op in isolated and unbundled runs
     }
     // Resolve the login-shell environment (spawns a shell) before anything needs it.
     Task.detached(priority: .utility) { _ = Shell.environment }
@@ -254,17 +255,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
-    completionHandler([.banner, .sound])
+    // `.list` keeps it in Notification Center, where opening the thread clears it.
+    completionHandler([.banner, .list, .sound])
   }
 
   nonisolated func userNotificationCenter(
     _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
-    let id = (response.notification.request.content.userInfo["thread"] as? String)
-      .flatMap(UUID.init(uuidString:))
+    // The banner body, or Allow Once / Deny (which run in the background and must not
+    // bring the app forward). Dismissing a banner is not an answer.
+    let action = response.actionIdentifier
+    guard action != UNNotificationDismissActionIdentifier else { return completionHandler() }
+    // Only strings travel in the payload; copy them out before leaving this thread.
+    var info: [String: String] = [:]
+    for (key, value) in response.notification.request.content.userInfo {
+      if let key = key as? String, let value = value as? String { info[key] = value }
+    }
     Task { @MainActor in
-      if let id { AppModel.shared.select(id) } else { AppModel.shared.showMainWindow() }
+      AppModel.shared.handleBanner(
+        action: action == UNNotificationDefaultActionIdentifier ? nil : action, userInfo: info)
     }
     completionHandler()
   }

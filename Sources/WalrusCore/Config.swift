@@ -152,6 +152,11 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   /// "sibling" → <repo>.worktrees/<branch>; otherwise an absolute directory.
   public var worktreeRoot: String
   public var notifications: Bool
+  /// Which thread events raise a system banner while `notifications` is on. The in-app feed
+  /// records all of them regardless.
+  public var notifyNeedsInput: Bool = true
+  public var notifyFinished: Bool = true
+  public var notifyErrors: Bool = true
   /// Play a sound with system notifications.
   public var notifySound: Bool = true
   /// Notify on GitHub PR CI / review changes.
@@ -285,6 +290,10 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     rememberLastAgent = try value(.rememberLastAgent, d.rememberLastAgent)
     worktreeRoot = try value(.worktreeRoot, d.worktreeRoot)
     notifications = try value(.notifications, d.notifications)
+    // Tolerant on their own: a garbled switch reads as on instead of failing the config.
+    notifyNeedsInput = (try? value(.notifyNeedsInput, d.notifyNeedsInput)) ?? d.notifyNeedsInput
+    notifyFinished = (try? value(.notifyFinished, d.notifyFinished)) ?? d.notifyFinished
+    notifyErrors = (try? value(.notifyErrors, d.notifyErrors)) ?? d.notifyErrors
     notifySound = try value(.notifySound, d.notifySound)
     notifyGitHub = try value(.notifyGitHub, d.notifyGitHub)
     notifyUsage = try value(.notifyUsage, d.notifyUsage)
