@@ -690,7 +690,7 @@ struct StatusSettingsFields: View {
     ) {
       ForEach(model.config.agents.filter(\.enabled)) { Text($0.name).tag($0.id) }
       if !model.config.agents.contains(where: { $0.enabled && $0.id == settings.agent }) {
-        Text("\(model.config.agent(settings.agent)?.name ?? settings.agent) (off)").tag(settings.agent)
+        Text("\(model.agentName(settings.agent)) (off)").tag(settings.agent)
       }
     }
     if let warning = model.statusAgentWarning(settings) {

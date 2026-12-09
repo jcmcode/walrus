@@ -121,19 +121,7 @@ struct RambleBoard: View {
 
   private func summaryCard(_ summary: String) -> some View {
     VStack(alignment: .leading, spacing: 6) {
-      Button {
-        withAnimation(Theme.snappy) { summaryExpanded.toggle() }
-      } label: {
-        HStack(spacing: 5) {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 8.5, weight: .semibold))
-            .rotationEffect(.degrees(summaryExpanded ? 90 : 0))
-          Text("Planner's read").font(Theme.ui(11, .semibold))
-        }
-        .foregroundStyle(Theme.textMuted)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
+      disclosure("Planner's read", expanded: $summaryExpanded)
       if summaryExpanded {
         Text(summary)
           .font(Theme.ui(12))
@@ -150,19 +138,7 @@ struct RambleBoard: View {
 
   private var dismissedSection: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Button {
-        withAnimation(Theme.snappy) { showDismissed.toggle() }
-      } label: {
-        HStack(spacing: 5) {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 8.5, weight: .semibold))
-            .rotationEffect(.degrees(showDismissed ? 90 : 0))
-          Text("Dismissed (\(dismissed.count))").font(Theme.ui(11, .semibold))
-        }
-        .foregroundStyle(Theme.textMuted)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
+      disclosure("Dismissed (\(dismissed.count))", expanded: $showDismissed)
       if showDismissed {
         ForEach(dismissed) { t in
           HStack {
@@ -175,6 +151,22 @@ struct RambleBoard: View {
         }
       }
     }
+  }
+
+  private func disclosure(_ title: String, expanded: Binding<Bool>) -> some View {
+    Button {
+      withAnimation(Theme.snappy) { expanded.wrappedValue.toggle() }
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "chevron.right")
+          .font(.system(size: 8.5, weight: .semibold))
+          .rotationEffect(.degrees(expanded.wrappedValue ? 90 : 0))
+        Text(title).font(Theme.ui(11, .semibold))
+      }
+      .foregroundStyle(Theme.textMuted)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
   }
 }
 
@@ -356,7 +348,7 @@ struct RambleTaskCard: View {
   }
 
   private var agentMenu: some View {
-    let name = model.config.agent(task.agent)?.name ?? task.agent
+    let name = model.agentName(task.agent)
     return Menu {
       ForEach(model.availableAgents) { a in
         Button(a.name) {
@@ -497,8 +489,6 @@ struct RambleTaskCard: View {
     if editable {
       Button("Edit…", action: edit)
       Button("Dismiss") { model.dismissTask(task.key, in: ramble.id) }
-    }
-    if editable {
       Button("Approve") { model.approveTask(task.key, in: ramble.id) }
     }
     if let t = thread { Button("Open Session") { model.selection = t.id } }

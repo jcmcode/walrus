@@ -53,9 +53,21 @@ extension AppModel {
   /// the index entry or the transcript cache, whichever changed last. Compare at the
   /// same Unix timestamp precision as the persisted watermark.
   func statusLatestActivity(in projectID: UUID, onlyWhenActive: Bool) throws -> Date? {
-    try StatusDigest.latestActivity(of: StatusDigest.openThreads(threads, in: projectID),
-      ignoring: onlyWhenActive ? statusCorruptCaches[projectID] ?? [:] : [:],
-      modified: store.transcriptModified).map { Date(timeIntervalSince1970: $0.timeIntervalSince1970) }
+    try Self.latestActivity(
+      StatusDigest.openThreads(threads, in: projectID),
+      ignoring: statusIgnoredCaches(projectID, onlyWhenActive: onlyWhenActive), store: store)
+  }
+
+  private nonisolated static func latestActivity(
+    _ open: [ThreadInfo], ignoring: [UUID: StatusDigest.CacheVersion], store: Store
+  ) throws -> Date? {
+    try StatusDigest.latestActivity(of: open, ignoring: ignoring, modified: store.transcriptModified)
+      .map { Date(timeIntervalSince1970: $0.timeIntervalSince1970) }
+  }
+
+  /// Only an "only when active" schedule skips caches it already found corrupt.
+  private func statusIgnoredCaches(_ projectID: UUID, onlyWhenActive: Bool) -> [UUID: StatusDigest.CacheVersion] {
+    onlyWhenActive ? statusCorruptCaches[projectID] ?? [:] : [:]
   }
 
   func isStatusRunning(_ projectID: UUID) -> Bool { statusRuns[projectID] != nil }
@@ -382,14 +394,11 @@ extension AppModel {
   private func checkStatusActivity(_ projectID: UUID, onlyWhenActive: Bool) {
     statusActivityChecks.insert(projectID)
     let open = StatusDigest.openThreads(threads, in: projectID)
-    let ignoring = onlyWhenActive ? statusCorruptCaches[projectID] ?? [:] : [:]
+    let ignoring = statusIgnoredCaches(projectID, onlyWhenActive: onlyWhenActive)
     let store = store
     Task {
-      let latest = await Task.detached(priority: .utility) { () -> Result<Date?, any Error> in
-        Result {
-          try StatusDigest.latestActivity(of: open, ignoring: ignoring, modified: { try store.transcriptModified($0) })
-            .map { Date(timeIntervalSince1970: $0.timeIntervalSince1970) }
-        }
+      let latest = await Task.detached(priority: .utility) {
+        Result { try Self.latestActivity(open, ignoring: ignoring, store: store) }
       }.value
       statusActivityChecks.remove(projectID)
       // The switches, an update or a manual run may have changed while the stats ran.
@@ -401,7 +410,7 @@ extension AppModel {
       // corrupt-cache filter changed meanwhile, the result may rest on a thread that no
       // longer counts: check again rather than start a run (or move `lastRun`) on it.
       let openNow = StatusDigest.openThreads(threads, in: projectID)
-      let ignoringNow = settings.onlyWhenActive ? statusCorruptCaches[projectID] ?? [:] : [:]
+      let ignoringNow = statusIgnoredCaches(projectID, onlyWhenActive: settings.onlyWhenActive)
       guard settings.onlyWhenActive == onlyWhenActive, ignoringNow == ignoring,
         Set(openNow.map(\.id)) == Set(open.map(\.id))
       else {

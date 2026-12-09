@@ -45,18 +45,16 @@ extension AppModel {
   func newRamble(in project: Project) -> Ramble {
     if project.id != spaces.active { switchProject(project.id) }
     kanbanProject = nil
+    githubProject = nil
+    closeGitGraph()
     // Reuse an untouched ramble instead of piling up empty ones.
     if let empty = rambles(in: project.id).first(where: { $0.entries.isEmpty && $0.tasks.isEmpty }) {
-      githubProject = nil
-      closeGitGraph()
       openRambleID = empty.id
       return empty
     }
     let d = Ramble(projectID: project.id)
     rambles.append(d)
     openRambleID = d.id
-    githubProject = nil
-    closeGitGraph()
     persist()
     return d
   }
@@ -277,13 +275,8 @@ extension AppModel {
 
   // MARK: - Tasks
 
-  /// Start a proposed task now, in its own worktree.
-  func approveTask(_ key: String, in id: UUID) {
-    launchRambleTask(key, in: id)
-  }
-
   func approveAll(in id: UUID) {
-    for t in ramble(id)?.tasks ?? [] where t.status == .proposed { launchRambleTask(t.key, in: id) }
+    for t in ramble(id)?.tasks ?? [] where t.status == .proposed { approveTask(t.key, in: id) }
   }
 
   func dismissTask(_ key: String, in id: UUID) {
@@ -295,7 +288,8 @@ extension AppModel {
     updateTask(key, in: id) { if $0.status == .dismissed { $0.status = .proposed } }
   }
 
-  private func launchRambleTask(_ key: String, in id: UUID) {
+  /// Start a proposed task now, in its own worktree.
+  func approveTask(_ key: String, in id: UUID) {
     guard let d = ramble(id), let task = d.task(key), task.status == .proposed,
       let project = projects.first(where: { $0.id == d.projectID })
     else { return }
@@ -303,7 +297,7 @@ extension AppModel {
     guard config.agent(task.agent)?.enabled == true else {
       updateTask(key, in: id) {
         $0.status = .proposed
-        $0.launchError = "\(config.agent(task.agent)?.name ?? task.agent) isn't enabled. Pick another agent."
+        $0.launchError = "\(agentName(task.agent)) isn't enabled. Pick another agent."
       }
       return
     }
@@ -337,7 +331,7 @@ extension AppModel {
         updateTask(key, in: id) {
           $0.status = .proposed
           $0.branch = nil
-          $0.launchError = "\(config.agent(task.agent)?.name ?? task.agent) was disabled. Pick another agent."
+          $0.launchError = "\(agentName(task.agent)) was disabled. Pick another agent."
         }
         return
       }

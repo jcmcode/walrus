@@ -101,12 +101,10 @@ enum OpenInTerminal {
   }
 
   /// True when the pane should show the TUI (not while it's handing back to chat).
-  @MainActor
   static func isTerminalUI(_ session: ThreadSession) -> Bool {
     session.handedOff && !AgentTUIState.shared.returning.contains(session.thread.id)
   }
 
-  @MainActor
   static func canSwitch(_ session: ThreadSession, model: AppModel) -> Bool {
     !session.thread.archived && model.unavailableAgentMessage(for: session.thread) == nil
       && !AgentTUIState.shared.returning.contains(session.thread.id)
@@ -114,7 +112,6 @@ enum OpenInTerminal {
 
   /// Switch the thread's pane to the agent's own TUI, continuing this conversation. Focuses the
   /// TUI if it's already showing.
-  @MainActor
   static func open(session: ThreadSession, model: AppModel) {
     let t = session.thread
     let name = sessionName(t)
@@ -130,7 +127,6 @@ enum OpenInTerminal {
   }
 
   /// Leave the TUI: stop its tmux session and reload the conversation in the app's agent.
-  @MainActor
   static func resumeHere(session: ThreadSession, model: AppModel) {
     let state = AgentTUIState.shared
     let id = session.thread.id
@@ -164,18 +160,15 @@ enum OpenInTerminal {
     }
   }
 
-  @MainActor
   static func setTerminalUI(_ on: Bool, session: ThreadSession, model: AppModel) {
     if on { open(session: session, model: model) } else { resumeHere(session: session, model: model) }
   }
 
-  @MainActor
   static func toggle(session: ThreadSession, model: AppModel) {
     setTerminalUI(!session.handedOff, session: session, model: model)
   }
 
   /// Menu / palette entry point: acts on the selected pane's thread at call time.
-  @MainActor
   static func toggleSelected(model: AppModel) {
     guard let t = model.selectedThread else { return }
     if let s = model.existingSession(t.id) { return toggle(session: s, model: model) }
@@ -183,7 +176,6 @@ enum OpenInTerminal {
   }
 
   /// The TUI process exited (e.g. `/exit`): go back to chat, unless it died right away.
-  @MainActor
   static func tuiEnded(session: ThreadSession, model: AppModel) {
     guard session.handedOff else { return }
     if let started = AgentTUIState.shared.started[session.thread.id],
@@ -194,7 +186,6 @@ enum OpenInTerminal {
     resumeHere(session: session, model: model)
   }
 
-  @MainActor
   static func restart(session: ThreadSession) {
     let name = sessionName(session.thread)
     AgentTUIState.shared.started[session.thread.id] = Date()
@@ -205,7 +196,6 @@ enum OpenInTerminal {
   /// A thread restored in Terminal UI mode: a TUI whose process already exited (dead pane) is
   /// cleared so it starts fresh; if there's also no conversation id it would only start an
   /// unrelated fresh TUI, so put the thread back in chat instead.
-  @MainActor
   static func reconcile(session: ThreadSession, model: AppModel) async {
     let t = session.thread
     let state = AgentTUIState.shared
