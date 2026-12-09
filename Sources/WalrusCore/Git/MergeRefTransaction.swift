@@ -45,6 +45,10 @@ final class MergeRefTransaction {
   func close() {
     guard !closed else { return }
     closed = true
+    defer {
+      try? output.fileHandleForReading.close()
+      try? errors.close()
+    }
     try? input.fileHandleForWriting.close()
     if exited.wait(timeout: .now() + 5) == .timedOut, process.isRunning {
       process.terminate()
