@@ -44,14 +44,19 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
 
   public var unread: Int { items.reduce(0) { $0 + ($1.read ? 0 : 1) } }
 
-  /// Add a notification. A repeat of the same unread (kind, thread, title, body) just
-  /// refreshes the existing entry's time instead of stacking.
+  /// Add a notification. A repeat of the same unread event refreshes the existing entry
+  /// instead of stacking. Thread events carry what happened in their body ("wants to run
+  /// `swift test`", the end of a reply), so every one differs: a thread keeps one unread
+  /// entry per kind, showing the latest. Other events match on title and body.
   public mutating func add(_ n: AppNotification) {
     if let i = items.firstIndex(where: {
-      !$0.read && $0.kind == n.kind && $0.threadID == n.threadID && $0.title == n.title
-        && $0.body == n.body
+      !$0.read && $0.kind == n.kind && $0.threadID == n.threadID
+        && (n.threadID != nil || ($0.title == n.title && $0.body == n.body))
     }) {
       var e = items.remove(at: i)
+      e.title = n.title
+      e.body = n.body
+      e.agent = n.agent
       e.date = n.date
       items.insert(e, at: 0)
     } else {

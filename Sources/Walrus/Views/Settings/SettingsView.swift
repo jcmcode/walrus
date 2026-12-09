@@ -94,6 +94,7 @@ private struct GeneralSettings: View {
       }
 
       Toggle("Notifications when an agent needs input or finishes", isOn: $model.config.notifications)
+      NotificationEventToggles()
       Toggle("Play a sound", isOn: $model.config.notifySound)
         .disabled(!model.config.notifications)
       Toggle("Notify on pull request CI and review changes", isOn: $model.config.notifyGitHub)

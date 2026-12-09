@@ -19,12 +19,12 @@ enum NotificationSnapshots {
     m.session(for: t3).status = .idle
     let now = Date()
     var feed = NotificationFeed()
-    feed.add(AppNotification(kind: .usage, title: "Claude usage at 92%", body: "5h window is nearly used up", agent: "claude", date: now.addingTimeInterval(-86400 * 2)))
+    feed.add(AppNotification(kind: .usage, title: "Claude usage at 92%", body: NotificationText.usage(label: "5h", resetsAt: now.addingTimeInterval(-86400 * 2 + 5400), now: now.addingTimeInterval(-86400 * 2)), agent: "claude", date: now.addingTimeInterval(-86400 * 2)))
     feed.add(AppNotification(kind: .review, title: "#142 Add notifications bell", body: "walrus: Approved", date: now.addingTimeInterval(-3 * 3600), read: true))
     feed.add(AppNotification(kind: .ci, title: "#142 Add notifications bell", body: "walrus: CI failing", date: now.addingTimeInterval(-40 * 60)))
     feed.add(AppNotification(kind: .error, title: t3.title, body: "Antigravity error: connection closed", threadID: t3.id, agent: "agy", date: now.addingTimeInterval(-12 * 60)))
-    feed.add(AppNotification(kind: .finished, title: t1.title, body: "Claude finished", threadID: t1.id, agent: "claude", date: now.addingTimeInterval(-5 * 60)))
-    feed.add(AppNotification(kind: .needsInput, title: t2.title, body: "Codex needs your input", threadID: t2.id, agent: "codex", date: now.addingTimeInterval(-40)))
+    feed.add(AppNotification(kind: .finished, title: t1.title, body: NotificationText.finished(agent: "Claude", items: [ChatItem(kind: .assistant, text: "Moved the Files panel into the sidebar.\n\nAll **212** tests pass and the snapshots match.")]), threadID: t1.id, agent: "claude", date: now.addingTimeInterval(-5 * 60)))
+    feed.add(AppNotification(kind: .needsInput, title: t2.title, body: NotificationText.needsInput(agent: "Codex", permission: PermissionPrompt(id: "1", tool: ToolInfo(id: "t", title: "swift test acp.reconnect", kind: "execute"), options: [])), threadID: t2.id, agent: "codex", date: now.addingTimeInterval(-40)))
     m.notifications = feed
 
     let s = Snapshots.Renderer(dir: r.dir, model: m)
@@ -35,6 +35,28 @@ enum NotificationSnapshots {
       }
     }
     s.shot("notif-popover", CGSize(width: 340, height: 420)) { NotificationList() }
+    // Settings: the per-event switches under the master toggle, and a muted sidebar row's glyph.
+    m.setMuted(true, thread: t3.id)
+    s.shot("notif-settings", CGSize(width: 460, height: 230)) {
+      @Bindable var model = m
+      Form {
+        Toggle("Notifications when an agent needs input or finishes", isOn: $model.config.notifications)
+        NotificationEventToggles()
+        Toggle("Play a sound", isOn: $model.config.notifySound)
+      }
+      .formStyle(.grouped)
+    }
+    s.shot("notif-muted-row", CGSize(width: 260, height: 70)) {
+      VStack(alignment: .leading, spacing: 8) {
+        ForEach([t2, t3]) { thread in
+          HStack(spacing: 0) {
+            Text(thread.title).font(Theme.ui(12)).lineLimit(1).padding(.leading, 12)
+            Spacer(minLength: 6)
+            ThreadMutedGlyph(thread: thread.id)
+          }
+        }
+      }
+    }
     s.shot("notif-empty", CGSize(width: 340, height: 180)) {
       NotificationList().environment(AppModel(store: m.store))
     }

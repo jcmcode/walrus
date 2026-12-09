@@ -369,7 +369,8 @@ final class AppModel {
   var attention = 0
   /// In-app notification feed behind the bell.
   var notifications = NotificationFeed()
-  @ObservationIgnored private var usageAlerted: Set<String> = []
+  /// Muted threads and usage alerts already raised (see `AppModel+Notifications.swift`).
+  @ObservationIgnored private(set) lazy var notificationPrefs = NotificationPrefs(url: Self.notificationStateURL(store))
   var running = 0
   var activeThreadIDs: [UUID] = []
   var collapsedProjects: Set<UUID> = []
@@ -637,6 +638,7 @@ final class AppModel {
       persistNotifications()
     }
     selection = id
+    clearBanners(thread: id)
     showMainWindow()
   }
 
@@ -1203,7 +1205,7 @@ final class AppModel {
       if info.isHidden, let s = self?.existingSession(info.id) {
         s.answerPlannerPermission()
       }
-      if !info.isSubagent && !info.isHidden { self?.notify(info, "needs your input", kind: .needsInput) }
+      if !info.isHidden { self?.notifyNeedsInput(info) }
       if info.isSubagent && !info.isHidden { self?.island?.refresh() }
       self?.subagentCoordinator.noteNeedsInput(info.id)
     }
@@ -1214,7 +1216,7 @@ final class AppModel {
     s.onError = { [weak self] info, msg in
       self?.subagentCoordinator.noteTurnError(info.id, message: msg)
       if !info.isSubagent && !info.isHidden {
-        self?.notify(info, msg.isEmpty ? "hit an error" : "error: \(msg.prefix(140))", kind: .error)
+        self?.notifyError(info, msg)
       }
     }
     s.onCancel = { [weak self] in
@@ -1370,6 +1372,7 @@ final class AppModel {
     for thread in exclusive.reversed() {
       loadingSessions.removeValue(forKey: thread.id)?.cancel()
       deletedThreadIDs.insert(thread.id)
+      notificationPrefs.update { $0.setMuted(false, thread: thread.id) }
       if let sessionHost { agentsStopped.append(sessionHost.forget(thread.id)) }
       else { sessions[thread.id]?.shutdown() }
       self[session: thread.id] = nil
@@ -1493,7 +1496,7 @@ final class AppModel {
     }
     if info.rambleID != nil { rambleTurnEnded(info, stopReason: reason, reply: reply) }
     if !info.isSubagent && !info.isHidden && reason != "cancelled" {
-      notify(info, "finished", kind: .finished)
+      notifyFinished(info)
     }
   }
 
@@ -1657,43 +1660,6 @@ final class AppModel {
     return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
   }
 
-  // MARK: - Notifications
-
-  func notify(_ thread: ThreadInfo, _ message: String, kind: AppNotification.Kind = .finished) {
-    refreshActivity()
-    let agent = agentName(thread.agent)
-    // The in-app feed and the system alert both skip only the thread you're looking at right now.
-    let watching =
-      NSApp.isActive && kanbanProject == nil && gitGraphProject == nil && selection == thread.id
-      && isMainWindowVisible && mainWindow?.isKeyWindow == true
-    guard !watching else { return }
-    postNotification(
-      AppNotification(
-        kind: kind, title: thread.title, body: "\(agent) \(message)", threadID: thread.id, agent: thread.agent))
-    guard !Snapshots.isIsolatedRun, config.notifications else { return }
-    NSApp.requestUserAttention(.informationalRequest)
-    // UNUserNotificationCenter only works inside a .app bundle (not `swift run`).
-    guard Bundle.main.bundleIdentifier != nil else { return }
-    let content = UNMutableNotificationContent()
-    content.title = thread.title
-    content.body = "\(agent) \(message)"
-    if config.notifySound { content.sound = .default }
-    content.userInfo = ["thread": thread.id.uuidString]
-    let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-    let center = UNUserNotificationCenter.current()
-    center.getNotificationSettings { settings in
-      switch settings.authorizationStatus {
-      case .notDetermined:
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { ok, _ in
-          if ok { center.add(req) }
-        }
-      case .authorized, .provisional:
-        center.add(req)
-      default: break
-      }
-    }
-  }
-
   // MARK: In-app notification feed
 
   /// Record an event in the bell's feed (persisted, capped).
@@ -1735,26 +1701,6 @@ final class AppModel {
 
   static func notificationsURL(_ store: Store) -> URL {
     store.stateURL.deletingLastPathComponent().appendingPathComponent("notifications.json")
-  }
-
-  /// Raise a feed entry when a usage window first crosses 90% (re-arms below 75%).
-  func checkUsageNotifications() {
-    guard config.notifyUsage else { return }
-    for snap in usageMonitor.snapshots {
-      for g in snap.gauges {
-        let key = "\(snap.agent)/\(g.label)"
-        if g.percent >= 90 {
-          if usageAlerted.insert(key).inserted {
-            postNotification(
-              AppNotification(
-                kind: .usage, title: "\(agentName(snap.agent)) usage at \(Int(g.percent.rounded()))%",
-                body: "\(g.label) window is nearly used up", agent: snap.agent))
-          }
-        } else if g.percent < 75 {
-          usageAlerted.remove(key)
-        }
-      }
-    }
   }
 
   /// Create a thread and immediately send a first message.
@@ -1831,8 +1777,7 @@ final class AppModel {
         if feed.fetchedAt != nil, config.notifyGitHub {
           let name = project.name
           for c in GitHubChanges.diff(old: feed.items, new: items) {
-            postNotification(
-              AppNotification(kind: c.kind, title: c.title, body: "\(name): \(c.body)", url: c.url))
+            notifyGitHub(c, project: name)
           }
         }
         feed.items = items

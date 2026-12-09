@@ -533,6 +533,7 @@ struct SidebarView: View {
     Button("Reveal in Finder") {
       NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
     }
+    ThreadMuteMenuItem(thread: thread)
     Divider()
     if thread.archived {
       Button("Restore") { model.unarchiveThread(thread) }
@@ -843,6 +844,7 @@ struct ThreadRow: View {
         .buttonStyle(.plain)
         .sessionDragSource(thread, onStart: onDragStart)
       }
+      ThreadMutedGlyph(thread: thread.id)
       if let page = model.browsers.page(thread: thread.id) {
         ShowBrowserButton(page: page, compact: true)
           .padding(.trailing, 6)
