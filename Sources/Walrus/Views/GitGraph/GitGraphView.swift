@@ -155,8 +155,7 @@ final class GitGraphModel {
   }
 
   func copyCommand(_ suggestion: GitCommandSuggestion) {
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(suggestion.command, forType: .string)
+    NSPasteboard.copyText(suggestion.command)
     copiedCommandID = suggestion.id
     copyResetTask?.cancel()
     copyResetTask = Task {
@@ -168,8 +167,7 @@ final class GitGraphModel {
   }
 
   func copyShortHash(_ hash: String) {
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(hash, forType: .string)
+    NSPasteboard.copyText(hash)
     copiedHash = true
     copyHashTask?.cancel()
     copyHashTask = Task {
@@ -238,15 +236,18 @@ struct GitGraphView: View {
       }
     }
     .onDisappear { model.cancel() }
-    .onKeyPress(.escape) {
-      if !model.query.isEmpty {
-        model.query = ""
-        listFocused = true
-      } else {
-        appModel.closeGitGraph()
-      }
-      return .handled
+    .onKeyPress(.escape) { escape(refocusList: true) }
+  }
+
+  /// Esc clears the filter first, then closes the graph.
+  private func escape(refocusList: Bool) -> KeyPress.Result {
+    if model.query.isEmpty {
+      appModel.closeGitGraph()
+    } else {
+      model.query = ""
+      if refocusList { listFocused = true }
     }
+    return .handled
   }
 
   // MARK: Header
@@ -332,22 +333,9 @@ struct GitGraphView: View {
             .textFieldStyle(.plain)
             .font(Theme.ui(11.5))
             .foregroundStyle(Theme.text)
-            .onKeyPress(.escape) {
-              if !model.query.isEmpty {
-                model.query = ""
-              } else {
-                appModel.closeGitGraph()
-              }
-              return .handled
-            }
-            .onKeyPress(.downArrow) {
-              _ = model.moveSelection(by: 1)
-              return .handled
-            }
-            .onKeyPress(.upArrow) {
-              _ = model.moveSelection(by: -1)
-              return .handled
-            }
+            .onKeyPress(.escape) { escape(refocusList: false) }
+            .onKeyPress(.downArrow) { _ = model.moveSelection(by: 1); return .handled }
+            .onKeyPress(.upArrow) { _ = model.moveSelection(by: -1); return .handled }
             .onSubmit { listFocused = true }
           if !model.query.isEmpty {
             Button { model.query = "" } label: {
@@ -524,14 +512,9 @@ struct GitGraphView: View {
     model.query = ""
     model.select(hash)
     listFocused = true
-    if hadFilter {
-      // Wait one tick for the unfiltered graph rows to mount before scrolling.
-      Task { @MainActor in
-        withAnimation(Theme.quick) { scrollProxy.scrollTo(hash, anchor: .center) }
-      }
-    } else {
-      withAnimation(Theme.quick) { scrollProxy.scrollTo(hash, anchor: .center) }
-    }
+    let scroll = { withAnimation(Theme.quick) { scrollProxy.scrollTo(hash, anchor: .center) } }
+    // Wait one tick for the unfiltered graph rows to mount before scrolling.
+    if hadFilter { Task { @MainActor in scroll() } } else { scroll() }
   }
 
   // MARK: Branch Quick-Jump & Educational Legend Bar
@@ -599,8 +582,8 @@ struct GitGraphView: View {
 
       HStack(spacing: 10) {
         legendItem(dot: Theme.accent, label: "\(graph.mainBranch ?? "main") spine")
-        legendHeadItem(tint: graph.isDetachedHead ? Theme.amber : Theme.accent)
-        legendMergeItem
+        legendRingItem("HEAD", tint: graph.isDetachedHead ? Theme.amber : Theme.accent, ring: 9, pip: 4)
+        legendRingItem("merge", tint: Theme.textDim, ring: 7.5, pip: 2.5)
         Text("newest on top")
           .font(Theme.ui(10))
           .foregroundStyle(Theme.textMuted)
@@ -633,23 +616,14 @@ struct GitGraphView: View {
     }
   }
 
-  private func legendHeadItem(tint: Color) -> some View {
+  /// A ring with a center pip, echoing how the canvas draws HEAD and merge commits.
+  private func legendRingItem(_ label: String, tint: Color, ring: CGFloat, pip: CGFloat) -> some View {
     HStack(spacing: 4) {
       ZStack {
-        Circle().stroke(tint, lineWidth: 1.5).frame(width: 9, height: 9)
-        Circle().fill(tint).frame(width: 4, height: 4)
+        Circle().stroke(tint, lineWidth: 1.5).frame(width: ring, height: ring)
+        Circle().fill(tint).frame(width: pip, height: pip)
       }
-      Text("HEAD").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-    }
-  }
-
-  private var legendMergeItem: some View {
-    HStack(spacing: 4) {
-      ZStack {
-        Circle().stroke(Theme.textDim, lineWidth: 1.5).frame(width: 7.5, height: 7.5)
-        Circle().fill(Theme.textDim).frame(width: 2.5, height: 2.5)
-      }
-      Text("merge").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+      Text(label).font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
     }
   }
 
@@ -698,43 +672,15 @@ struct GitGraphView: View {
           .padding(.top, 72)
         } else if filtering {
           VStack(spacing: 0) {
-            ForEach(rows) { node in
-              GitGraphRow(
-                node: node,
-                isSelected: activeSelectedHash == node.commit.hash,
-                showRemotes: model.showRemotes,
-                railWidth: 28,
-                drawInlineDot: true
-              ) {
-                model.select(node.commit.hash)
-                listFocused = true
-              }
-              .id(node.commit.hash)
-            }
+            ForEach(rows) { row($0, selected: activeSelectedHash, railWidth: 28, inlineDot: true) }
           }
         } else {
           // Eager VStack (capped at ~200 commits) avoids LazyVStack viewport-edge phase loops.
           ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
-              ForEach(graph.nodes) { node in
-                GitGraphRow(
-                  node: node,
-                  isSelected: activeSelectedHash == node.commit.hash,
-                  showRemotes: model.showRemotes,
-                  railWidth: railW,
-                  drawInlineDot: false
-                ) {
-                  model.select(node.commit.hash)
-                  listFocused = true
-                }
-                .id(node.commit.hash)
-              }
+              ForEach(graph.nodes) { row($0, selected: activeSelectedHash, railWidth: railW, inlineDot: false) }
             }
-
-            GitGraphCanvas(
-              graph: graph,
-              selectedHash: activeSelectedHash
-            )
+            GitGraphCanvas(graph: graph, selectedHash: activeSelectedHash)
           }
           .padding(.bottom, 12)
         }
@@ -756,19 +702,26 @@ struct GitGraphView: View {
       .focusable()
       .focusEffectDisabled()
       .focused($listFocused)
-      .onKeyPress(.downArrow) {
-        if let target = model.moveSelection(by: 1) {
-          scrollProxy.scrollTo(target)
-        }
-        return .handled
-      }
-      .onKeyPress(.upArrow) {
-        if let target = model.moveSelection(by: -1) {
-          scrollProxy.scrollTo(target)
-        }
-        return .handled
-      }
+      .onKeyPress(.downArrow) { step(1, scrollProxy) }
+      .onKeyPress(.upArrow) { step(-1, scrollProxy) }
     }
+  }
+
+  private func step(_ delta: Int, _ scrollProxy: ScrollViewProxy) -> KeyPress.Result {
+    if let target = model.moveSelection(by: delta) { scrollProxy.scrollTo(target) }
+    return .handled
+  }
+
+  /// Filtered rows draw their own dot; the full graph leaves the rail to `GitGraphCanvas`.
+  private func row(_ node: GitGraphNode, selected: String?, railWidth: CGFloat, inlineDot: Bool) -> some View {
+    GitGraphRow(
+      node: node, isSelected: selected == node.commit.hash, showRemotes: model.showRemotes,
+      railWidth: railWidth, drawInlineDot: inlineDot
+    ) {
+      model.select(node.commit.hash)
+      listFocused = true
+    }
+    .id(node.commit.hash)
   }
 
   // MARK: Right Pane — Commit Inspector & Educational Command Suggestions
@@ -888,10 +841,7 @@ private struct GitGraphRow: View {
   var body: some View {
     let c = node.commit
     let laneColor = GitGraphStyle.laneColor(node.colorIndex)
-    let visibleRefs = c.refs.filter { ref in
-      if ref.kind == .remote && !showRemotes { return false }
-      return true
-    }
+    let visibleRefs = c.refs.filter { showRemotes || $0.kind != .remote }
 
     HStack(spacing: 0) {
       ZStack {
@@ -987,51 +937,40 @@ private struct GitRefPill: View {
   let isHeadCommit: Bool
 
   var body: some View {
-    let tint: Color = {
-      switch ref.kind {
-      case .head: return Theme.amber
-      case .local: return laneColor
-      case .remote: return Theme.textDim
-      case .tag: return Theme.amber
-      }
-    }()
+    let tint = ref.kind == .local ? laneColor : ref.kind == .remote ? Theme.textDim : Theme.amber
+    // HEAD and the checked-out branch get a solid fill so they stand out among other refs.
+    let solid = ref.isCurrent || ref.kind == .head
+    let g = glyph
 
     HStack(spacing: 3) {
-      if ref.kind == .head {
-        Image(systemName: "circle.dashed").font(.system(size: 8.5, weight: .bold))
-        Text("HEAD")
-      } else if ref.kind == .local && ref.isCurrent {
-        Image(systemName: "arrow.triangle.branch").font(.system(size: 8.5, weight: .bold))
-        Text("HEAD → \(ref.name)")
-      } else if ref.kind == .tag {
-        Image(systemName: "tag.fill").font(.system(size: 8))
-        Text(ref.name)
-      } else if ref.kind == .remote {
-        Image(systemName: "cloud").font(.system(size: 8))
-        Text(ref.name)
-      } else {
-        Image(systemName: "arrow.triangle.branch").font(.system(size: 8.5))
-        Text(ref.name)
-      }
+      Image(systemName: g.symbol).font(.system(size: g.size, weight: g.weight))
+      Text(g.label)
     }
-    .font(Theme.mono(9.5, ref.isCurrent || ref.kind == .head ? .semibold : .medium))
-    .foregroundStyle(ref.isCurrent || ref.kind == .head ? tint.contrastingInk : tint)
+    .font(Theme.mono(9.5, solid ? .semibold : .medium))
+    .foregroundStyle(solid ? tint.contrastingInk : tint)
     .lineLimit(1)
     .truncationMode(.middle)
     .frame(maxWidth: 165)
     .padding(.horizontal, 5.5).padding(.vertical, 1.5)
     .background(
-      (ref.isCurrent || ref.kind == .head) ? tint : tint.opacity(ref.kind == .remote ? 0.08 : 0.14),
+      solid ? tint : tint.opacity(ref.kind == .remote ? 0.08 : 0.14),
       in: RoundedRectangle(cornerRadius: Theme.corner(4))
     )
     .overlay(
       RoundedRectangle(cornerRadius: Theme.corner(4))
-        .strokeBorder(
-          (ref.isCurrent || ref.kind == .head) ? .clear : tint.opacity(ref.kind == .remote ? 0.25 : 0.35),
-          lineWidth: 1
-        )
+        .strokeBorder(solid ? .clear : tint.opacity(ref.kind == .remote ? 0.25 : 0.35), lineWidth: 1)
     )
     .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private var glyph: (symbol: String, size: CGFloat, weight: Font.Weight?, label: String) {
+    switch ref.kind {
+    case .head: ("circle.dashed", 8.5, .bold, "HEAD")
+    case .local where ref.isCurrent: ("arrow.triangle.branch", 8.5, .bold, "HEAD → \(ref.name)")
+    case .local: ("arrow.triangle.branch", 8.5, nil, ref.name)
+    case .tag: ("tag.fill", 8, nil, ref.name)
+    case .remote: ("cloud", 8, nil, ref.name)
+    }
   }
 }
 
@@ -1063,6 +1002,8 @@ private struct GitGraphInspectorContent: View {
   var body: some View {
     let c = node.commit
     let laneColor = GitGraphStyle.laneColor(node.colorIndex)
+    let detachedHere = graph.isDetachedHead && c.isHead
+    let calloutTint = detachedHere ? Theme.amber : laneColor
 
     VStack(alignment: .leading, spacing: 11) {
       // 1. Commit header card
@@ -1156,9 +1097,9 @@ private struct GitGraphInspectorContent: View {
 
       // 2. Plain-English educational callout ("Where this commit sits")
       HStack(alignment: .top, spacing: 8) {
-        Image(systemName: graph.isDetachedHead && c.isHead ? "exclamationmark.triangle.fill" : "lightbulb.fill")
+        Image(systemName: detachedHere ? "exclamationmark.triangle.fill" : "lightbulb.fill")
           .font(.system(size: 11.5))
-          .foregroundStyle(graph.isDetachedHead && c.isHead ? Theme.amber : laneColor)
+          .foregroundStyle(calloutTint)
           .padding(.top, 1)
         InlineCodeText(
           GitGraphCommands.explain(node: node, in: graph),
@@ -1171,34 +1112,29 @@ private struct GitGraphInspectorContent: View {
       }
       .padding(9)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(
-        (graph.isDetachedHead && c.isHead ? Theme.amber : laneColor).opacity(0.08),
-        in: RoundedRectangle(cornerRadius: Theme.radius)
-      )
+      .background(calloutTint.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radius))
       .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius)
-          .strokeBorder(
-            (graph.isDetachedHead && c.isHead ? Theme.amber : laneColor).opacity(0.22),
-            lineWidth: 1
-          )
+        RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(calloutTint.opacity(0.22), lineWidth: 1)
       )
 
       // 3. Branches containing this commit
       if !containingBranches.isEmpty {
         VStack(alignment: .leading, spacing: 5) {
           sectionHeader("CONTAINED IN BRANCHES", detail: "\(containingBranches.count)")
-          FlowChips(items: containingBranches) { name in
-            let bSummary = graph.branches.first { $0.name == name }
-            let tint = bSummary.map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.textDim
-            HStack(spacing: 4) {
-              Circle().fill(tint).frame(width: 5.5, height: 5.5)
-              Text(name)
-                .font(Theme.mono(10.5, name == graph.mainBranch ? .semibold : .regular))
-                .foregroundStyle(Theme.text)
+          ChipFlowLayout {
+            ForEach(containingBranches, id: \.self) { name in
+              let tint = graph.branches.first { $0.name == name }
+                .map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.textDim
+              HStack(spacing: 4) {
+                Circle().fill(tint).frame(width: 5.5, height: 5.5)
+                Text(name)
+                  .font(Theme.mono(10.5, name == graph.mainBranch ? .semibold : .regular))
+                  .foregroundStyle(Theme.text)
+              }
+              .padding(.horizontal, 7).padding(.vertical, 2.5)
+              .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+              .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
             }
-            .padding(.horizontal, 7).padding(.vertical, 2.5)
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
           }
         }
       }
@@ -1211,10 +1147,7 @@ private struct GitGraphInspectorContent: View {
       // 5. Contextual Git Commands (Copy-Only)
       VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 6) {
-          Text("GIT COMMANDS")
-            .font(Theme.mono(10, .semibold))
-            .tracking(0.5)
-            .foregroundStyle(Theme.textMuted)
+          sectionTitle("GIT COMMANDS")
           Spacer()
           HStack(spacing: 3) {
             Image(systemName: "doc.on.clipboard").font(.system(size: 9))
@@ -1294,10 +1227,7 @@ private struct GitGraphInspectorContent: View {
   private var filesSection: some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
-        Text("FILES CHANGED")
-          .font(Theme.mono(10, .semibold))
-          .tracking(0.5)
-          .foregroundStyle(Theme.textMuted)
+        sectionTitle("FILES CHANGED")
         if let d = detail {
           Text("\(d.files.count)")
             .font(Theme.mono(10))
@@ -1359,10 +1289,7 @@ private struct GitGraphInspectorContent: View {
 
   private func sectionHeader(_ title: String, detail: String? = nil) -> some View {
     HStack(spacing: 5) {
-      Text(title)
-        .font(Theme.mono(10, .semibold))
-        .tracking(0.5)
-        .foregroundStyle(Theme.textMuted)
+      sectionTitle(title)
       if let detail {
         Text(detail)
           .font(Theme.mono(10))
@@ -1370,6 +1297,13 @@ private struct GitGraphInspectorContent: View {
       }
       Spacer()
     }
+  }
+
+  private func sectionTitle(_ title: String) -> some View {
+    Text(title)
+      .font(Theme.mono(10, .semibold))
+      .tracking(0.5)
+      .foregroundStyle(Theme.textMuted)
   }
 
   private func rolePill(text: String, tint: Color) -> some View {
@@ -1454,19 +1388,12 @@ private struct GitCommandCard: View {
         )
         .lineLimit(1)
         Spacer(minLength: 4)
-        if suggestion.isReadOnly {
-          Text("read-only")
-            .font(Theme.mono(9, .medium))
-            .foregroundStyle(Theme.green)
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(Theme.green.opacity(0.12), in: Capsule())
-        } else {
-          Text("changes repo")
-            .font(Theme.mono(9, .medium))
-            .foregroundStyle(Theme.amber)
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(Theme.amber.opacity(0.12), in: Capsule())
-        }
+        let effect = suggestion.isReadOnly ? Theme.green : Theme.amber
+        Text(suggestion.isReadOnly ? "read-only" : "changes repo")
+          .font(Theme.mono(9, .medium))
+          .foregroundStyle(effect)
+          .padding(.horizontal, 5).padding(.vertical, 1)
+          .background(effect.opacity(0.12), in: Capsule())
       }
 
       HStack(spacing: 6) {
@@ -1560,54 +1487,38 @@ private struct InlineCodeText: View {
 }
 
 /// Simple wrapping horizontal flow layout for branch chips (avoids LazyVGrid hangs).
-private struct FlowChips<Item: Hashable, Content: View>: View {
-  let items: [Item]
-  @ViewBuilder let content: (Item) -> Content
-
-  var body: some View {
-    ChipFlowLayout(spacing: 5) {
-      ForEach(items, id: \.self) { item in
-        content(item)
-      }
-    }
-  }
-}
-
 private struct ChipFlowLayout: Layout {
   var spacing: CGFloat = 5
 
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let maxW = proposal.width ?? .infinity
+  /// Each subview's size and wrapped origin, plus the overall size, within `maxWidth`.
+  private func arrange(_ subviews: Subviews, maxWidth: CGFloat) -> (frames: [CGRect], size: CGSize) {
+    var frames: [CGRect] = []
     var x: CGFloat = 0
     var y: CGFloat = 0
     var rowH: CGFloat = 0
     for view in subviews {
       let s = view.sizeThatFits(.unspecified)
-      if x > 0 && x + s.width > maxW {
+      if x > 0 && x + s.width > maxWidth {
         x = 0
         y += rowH + spacing
         rowH = 0
       }
+      frames.append(CGRect(origin: CGPoint(x: x, y: y), size: s))
       x += s.width + spacing
       rowH = max(rowH, s.height)
     }
-    return CGSize(width: min(maxW, x), height: y + rowH)
+    return (frames, CGSize(width: min(maxWidth, x), height: y + rowH))
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    arrange(subviews, maxWidth: proposal.width ?? .infinity).size
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    var x = bounds.minX
-    var y = bounds.minY
-    var rowH: CGFloat = 0
-    for view in subviews {
-      let s = view.sizeThatFits(.unspecified)
-      if x > bounds.minX && x + s.width > bounds.maxX {
-        x = bounds.minX
-        y += rowH + spacing
-        rowH = 0
-      }
-      view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
-      x += s.width + spacing
-      rowH = max(rowH, s.height)
+    let frames = arrange(subviews, maxWidth: bounds.width).frames
+    for (view, f) in zip(subviews, frames) {
+      view.place(
+        at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY), proposal: ProposedViewSize(f.size))
     }
   }
 }

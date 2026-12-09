@@ -47,16 +47,16 @@ struct GitGraphCanvas: View {
     let selectedBgColor = Theme.selected
     let headRingColor = graph.isDetachedHead ? Theme.amber : Theme.accent
     let selectedRingColor = Theme.accent
-    let palette: [Color] = (0...max(graph.laneCount + 8, 12)).map { GitGraphStyle.laneColor($0) }
-    let colorFor: (Int) -> Color = { idx in
-      if idx == 0 { return palette[0] }
-      let offshootCount = 6
-      return palette[1 + ((idx - 1) % offshootCount)]
-    }
+    // `laneColor` cycles six offshoot colors after the spine, so indices 0...6 cover every lane.
+    let palette: [Color] = (0...6).map { GitGraphStyle.laneColor($0) }
+    let colorFor: (Int) -> Color = { idx in idx == 0 ? palette[0] : palette[1 + (idx - 1) % 6] }
 
     Canvas { ctx, _ in
       func x(_ lane: Int) -> CGFloat { leftPad + CGFloat(lane) * spacing }
       func y(_ row: Int) -> CGFloat { CGFloat(row) * rowH + rowH / 2 }
+      func circle(_ center: CGPoint, _ r: CGFloat) -> Path {
+        Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+      }
 
       // 1. Draw pre-sorted edges (offshoots first, main spine on top).
       for edge in graph.edges {
@@ -138,7 +138,7 @@ struct GitGraphCanvas: View {
         // Subtle selection halo
         if isSelected {
           let haloR: CGFloat = isHead ? 10.5 : 9.0
-          let halo = Path(ellipseIn: CGRect(x: center.x - haloR, y: center.y - haloR, width: haloR * 2, height: haloR * 2))
+          let halo = circle(center, haloR)
           ctx.fill(halo, with: .color(selectedRingColor.opacity(0.16)))
           ctx.stroke(halo, with: .color(selectedRingColor.opacity(0.75)), lineWidth: 1.25)
         }
@@ -146,29 +146,20 @@ struct GitGraphCanvas: View {
         // HEAD double-ring indicator in the branch's own lane color (amber when detached)
         let activeHeadColor = graph.isDetachedHead ? headRingColor : color
         if isHead {
-          let outerR: CGFloat = 8.0
-          let outer = Path(ellipseIn: CGRect(x: center.x - outerR, y: center.y - outerR, width: outerR * 2, height: outerR * 2))
+          let outer = circle(center, 8)
           ctx.fill(outer, with: .color(rowBg))
           ctx.stroke(outer, with: .color(activeHeadColor), lineWidth: 2.0)
         }
 
         let baseR: CGFloat = node.isOnMainSpine ? 5.2 : 4.5
-        let cutoutR = baseR + 1.6
-        if !isHead {
-          let cutout = Path(ellipseIn: CGRect(x: center.x - cutoutR, y: center.y - cutoutR, width: cutoutR * 2, height: cutoutR * 2))
-          ctx.fill(cutout, with: .color(rowBg))
-        }
-
-        let dotRect = CGRect(x: center.x - baseR, y: center.y - baseR, width: baseR * 2, height: baseR * 2)
-        let dot = Path(ellipseIn: dotRect)
+        if !isHead { ctx.fill(circle(center, baseR + 1.6), with: .color(rowBg)) }
+        let dot = circle(center, baseR)
 
         if isMerge {
           // Hollow ring with a small center pip visually signals a merge commit.
           ctx.fill(dot, with: .color(rowBg))
           ctx.stroke(dot, with: .color(color), lineWidth: 2.2)
-          let pipR: CGFloat = 1.8
-          let pip = Path(ellipseIn: CGRect(x: center.x - pipR, y: center.y - pipR, width: pipR * 2, height: pipR * 2))
-          ctx.fill(pip, with: .color(color))
+          ctx.fill(circle(center, 1.8), with: .color(color))
         } else {
           ctx.fill(dot, with: .color(isHead ? activeHeadColor : color))
         }
