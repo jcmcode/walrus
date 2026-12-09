@@ -220,8 +220,7 @@ final class SessionHost: SubagentHost {
       else { rowEdits[thread.id] = nil }
       dirty.insert(thread.id)
     }
-    s.onItemsChange = { [weak self] items in self?.store.saveTranscript(thread.id, items) }
-    s.itemsSaved = { [store] in await Task.detached(priority: .userInitiated) { store.flush() }.value }
+    s.persistTranscript(in: store)
     s.onNeedsInput = { [weak self, weak s] info in
       if info.isHidden { s?.answerPlannerPermission() }
       else { self?.notices.append(.permission(info)) }
@@ -494,7 +493,10 @@ final class SessionHost: SubagentHost {
             let saved = await Task.detached(priority: .userInitiated) {
               version == 0 || store.waitForTranscript(thread, version: version)
             }.value
-            if saved || !s.withdraw(submission) { accepted = [submission] }
+            if await s.acceptsSubmission(submission, transcriptSaved: saved, in: store)
+              || returned.contains(where: { $0.thread.id == thread && $0.prompt.id == submission }) {
+              accepted = [submission]
+            }
           }
         } else { s.connect() }
       case .cancel: s.cancel()
