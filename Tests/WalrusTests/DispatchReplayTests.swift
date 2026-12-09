@@ -13,9 +13,9 @@ func dispatchReplayTests(_ t: T) throws {
 
     // Take the crash snapshot at the actual wire boundary. The fake records the blocks
     // it receives and replays them on session/load, after the attachment is gone.
-    do {
+    for agent in ["claude", "codex"] {
       try Data(original.utf8).write(to: file)
-      let (s, _) = rig.session(flags: ["--embedded", "--replay", "--claude"])
+      let (s, _) = rig.session(flags: ["--embedded", "--replay", "--" + agent])
       defer { s.terminateNow() }
       let id = s.thread.id
       var superseded = false
@@ -48,34 +48,40 @@ func dispatchReplayTests(_ t: T) throws {
       s.terminateNow()
       try FileManager.default.removeItem(at: file)
 
-      // Claude 0.113.0's prompt-to-claude and sdk-to-acp produced the fixture's two
-      // user text chunks from this captionless file. Rebase its synthetic URI onto
-      // the file we just sent so the actual dispatch evidence must match on load.
-      let template = fixturesDir.appendingPathComponent("acp/claude/j_embedded_load.jsonl")
+      // Replay chunks from Claude 0.113.0 and Codex 2.12.1's actual adapter
+      // conversions. Rebase the sanitized URI onto the attachment in this run.
+      let template = fixturesDir.appendingPathComponent("acp/\(agent)/j_embedded_load.jsonl")
       let fixture = rig.dir.appendingPathComponent("load.jsonl")
       let relocated = try String(contentsOf: template, encoding: .utf8)
         .replacingOccurrences(of: "file:///example/sample%20notes.txt", with: file.absoluteString)
       try Data(relocated.utf8).write(to: fixture)
       let player = rig.dir.appendingPathComponent("player.py")
       try Data(fixturePlayer.utf8).write(to: player)
-      var claude = spec
-      claude.command = [rig.python, player.path, fixture.path]
-      for (source, reply) in [(spec, "pong mode=auto"), (claude, "File received.")] {
-        let recovered = ThreadSession(thread: thread, spec: source, cachedItems: crashRows)
-        defer { recovered.terminateNow() }
-        recovered.connect()
-        t.expect(rig.wait { recovered.isConnected && recovered.status == .idle })
-        t.eq(recovered.items.map(\.text), ["", ThreadSession.notSentHeader, "queued behind the file", reply])
-        t.eq(recovered.items.first?.id, row.id)
-        t.eq(recovered.items.first?.unsent, nil)
-        t.eq(recovered.items.first?.dispatched, nil)
-        t.eq(recovered.items.first?.promptDigests, row.promptDigests)
-        t.eq(recovered.items.first { $0.text == "queued behind the file" }?.unsent, true)
-      }
+      var adapter = spec
+      adapter.command = [rig.python, player.path, fixture.path]
+      let recovered = ThreadSession(thread: thread, spec: adapter, cachedItems: crashRows)
+      defer { recovered.terminateNow() }
+      recovered.connect()
+      t.expect(rig.wait { recovered.isConnected && recovered.status == .idle })
+      t.eq(recovered.items.map(\.text), ["", ThreadSession.notSentHeader, "queued behind the file", "File received."])
+      t.eq(recovered.items.first?.id, row.id)
+      t.eq(recovered.items.first?.unsent, nil)
+      t.eq(recovered.items.first?.dispatched, nil)
+      t.eq(recovered.items.first?.promptDigests, row.promptDigests)
+      t.eq(recovered.items.first { $0.text == "queued behind the file" }?.unsent, true)
+
+      // The file's bare text could have been typed in the terminal.
+      let bare = ThreadSession(thread: thread, spec: spec, cachedItems: crashRows)
+      defer { bare.terminateNow() }
+      bare.connect()
+      t.expect(rig.wait { bare.isConnected && bare.status == .idle })
+      t.eq(bare.items.first { $0.id == row.id }?.unsent, true)
+      t.eq(bare.items.filter { $0.kind == .user }.count, 3)
+      t.eq(bare.items.last?.text, "pong mode=auto")
 
       // The same link and wrapper with different embedded bytes is a separate turn.
       try Data(relocated.replacingOccurrences(of: "  second line", with: " second line").utf8).write(to: fixture)
-      let changed = ThreadSession(thread: thread, spec: claude, cachedItems: crashRows)
+      let changed = ThreadSession(thread: thread, spec: adapter, cachedItems: crashRows)
       defer { changed.terminateNow() }
       changed.connect()
       t.expect(rig.wait { changed.isConnected && changed.status == .idle })
@@ -161,13 +167,6 @@ func dispatchReplayTests(_ t: T) throws {
       if stop { t.eq(s.lastError, nil) } else { t.expect(s.lastError?.contains("transcript couldn't be saved") == true) }
     }
 
-    @MainActor func accepts(_ s: ThreadSession, _ id: String, saved: Bool, in store: Store) -> Bool? {
-      var accepted: Bool?
-      Task { accepted = await s.acceptsSubmission(id, transcriptSaved: saved, in: store) }
-      t.expect(rig.wait { accepted != nil })
-      return accepted
-    }
-
     // Both host waits can fail. If acceptance resumes first it withdraws the active send.
     // If dispatch resumes first and the return journal fails, only putBack's in-memory
     // fallback exists. In either order the outbox owns it and the agent saw nothing.
@@ -184,34 +183,42 @@ func dispatchReplayTests(_ t: T) throws {
       }
       s.onPromptsReturned = { [unowned s] _, prompts in s.putBack(prompts) }
       let submission = "pending-submission"
-      t.expect(s.submit("pending", attachments: [], id: submission))
+      guard let pending = s.submitNamed("pending", attachments: [], id: submission),
+        let duplicate = s.submitNamed("pending", attachments: [], id: submission) else { return t.fail("submission refused") }
+      t.expect(pending === duplicate)
       t.expect(rig.wait { waiting != nil })
-      if acceptanceFirst { t.eq(accepts(s, submission, saved: false, in: blocked), false) }
+      if acceptanceFirst { t.eq(s.acceptsSubmission(pending, transcriptSaved: false), false) }
       waiting?.resume()
       t.expect(rig.wait { s.status == (acceptanceFirst ? .idle : .error) })
       if !acceptanceFirst {
         t.eq(s.items.first { $0.id == submission }?.unsent, true)
-        t.eq(accepts(s, submission, saved: false, in: blocked), false)
+        t.eq(s.acceptsSubmission(pending, transcriptSaved: false), false)
       }
       // A second outstanding action for the same id now finds no row to withdraw.
-      t.eq(accepts(s, submission, saved: false, in: blocked), false)
+      t.eq(s.acceptsSubmission(pending, transcriptSaved: false), false)
       // A superseding write of the removal itself also cannot acknowledge the id.
-      t.eq(accepts(s, submission, saved: true, in: blocked), false)
+      t.eq(s.acceptsSubmission(duplicate, transcriptSaved: true), false)
       t.eq(blocked.loadTranscript(s.thread.id), [])
       t.expect(!s.items.contains { $0.id == submission || $0.text == ThreadSession.notSentHeader })
       t.expect(!(try String(contentsOfFile: pidfile + ".log", encoding: .utf8)).contains("session/prompt"))
     }
 
-    // A send that finished while the host was waiting has left its durable row. Even
-    // if the wait observed a failed save, that row can acknowledge the same id.
+    // The writer accepted this send. Going offline after delivery cannot restore a
+    // second copy when an overlapping action's persistence wait fails.
     do {
       let (s, _) = rig.session()
       defer { s.terminateNow() }
       s.persistTranscript(in: store)
       let id = "delivered-submission"
-      t.expect(s.submit("delivered", attachments: [], id: id))
+      guard let pending = s.submitNamed("delivered", attachments: [], id: id),
+        let duplicate = s.submitNamed("delivered", attachments: [], id: id) else { return t.fail("submission refused") }
       t.expect(rig.wait { s.status == .idle && s.items.last?.kind == .assistant })
-      t.eq(accepts(s, id, saved: false, in: store), true)
+      store.flush()
+      let offline = rig.dir.appendingPathComponent("offline-transcripts")
+      try FileManager.default.moveItem(at: store.threadsDir, to: offline)
+      t.eq(s.acceptsSubmission(pending, transcriptSaved: false), true)
+      t.eq(s.acceptsSubmission(duplicate, transcriptSaved: false), true)
+      try FileManager.default.moveItem(at: offline, to: store.threadsDir)
     }
 
     // A connection failure can move an unwritten submission from the queue to Retry
@@ -223,11 +230,67 @@ func dispatchReplayTests(_ t: T) throws {
       missing.command = [rig.dir.appendingPathComponent("missing-agent").path]
       s.updateSpec(missing)
       let id = "unwritten-submission"
-      t.expect(s.submit("pending", attachments: [], id: id))
+      guard let pending = s.submitNamed("pending", attachments: [], id: id) else { return t.fail("submission refused") }
       t.expect(rig.wait { s.status == .error && s.retryItemID != nil })
-      t.eq(accepts(s, id, saved: false, in: store), false)
+      t.eq(s.acceptsSubmission(pending, transcriptSaved: false), false)
       t.eq(s.retryItemID, nil)
       t.expect(!s.items.contains { $0.id == id })
+    }
+
+    // A docked subagent keeps a cancelled bubble after its dispatch save fails.
+    // The writer never accepted it. Restoring the outbox must also remove that bubble.
+    do {
+      let (s, log) = rig.session(flags: ["--log"], subagent: true)
+      defer { s.terminateNow() }
+      let blocked = Store(stateURL: store.stateURL, threadsDir: rig.script)
+      s.persistTranscript(in: blocked)
+      let id = "docked-submission"
+      guard let pending = s.submitNamed("follow-up", attachments: [], id: id),
+        let duplicate = s.submitNamed("follow-up", attachments: [], id: id) else { return t.fail("submission refused") }
+      t.expect(rig.wait { s.status == .error })
+      t.expect(s.items.contains { $0.kind == .user && $0.id == id })
+      t.eq(s.acceptsSubmission(pending, transcriptSaved: false), false)
+      t.eq(s.acceptsSubmission(duplicate, transcriptSaved: true), false)
+      t.expect(!s.items.contains { $0.id == id })
+      t.expect(!(try String(contentsOfFile: log + ".log", encoding: .utf8)).contains("session/prompt"))
+    }
+
+    // Already-saved rows remain the session's even when disk access fails on a repeat.
+    do {
+      let (seed, _) = rig.session()
+      var rows = [ChatItem(id: "old-delivered", kind: .user, text: "delivered"),
+        ChatItem(id: "old-queued", kind: .user, text: "never delivered")]
+      rows[1].awaitingSend = true
+      let s = ThreadSession(thread: seed.thread, spec: seed.spec, cachedItems: rows)
+      defer { s.terminateNow() }
+      let settled = s.items
+      for row in rows {
+        guard let claim = s.submitNamed(row.text, attachments: [], id: row.id) else { return t.fail("repeat refused") }
+        t.eq(s.acceptsSubmission(claim, transcriptSaved: false), true)
+      }
+      t.eq(s.items, settled)
+      t.expect(!s.hasPendingPrompts)
+    }
+
+    // Neither adapter replays a file link as the reducer's plain Markdown link.
+    // Codex also preserves an image's data URI in its mention on replay.
+    let fileURI = "file:///example/notes.txt"
+    let resourceLink: JSON = ["type": "resource_link", "uri": .string(fileURI), "name": "notes.txt"]
+    for agent in ["@agentclientprotocol/codex-acp", "@agentclientprotocol/claude-agent-acp"] {
+      var row = ChatItem(kind: .user, text: "", attachments: [attachment])
+      row.unsent = true
+      row.dispatched = true
+      row.promptDigests = PromptReplay.digests([resourceLink], agentName: agent)
+      func matches(_ text: String) -> Set<String> {
+        ThreadSession.replayAlignment(cache: [row], replay: [ChatItem(kind: .user, text: text)]).sent
+      }
+      t.eq(matches("[@notes.txt](\(fileURI))"), [row.id])
+      t.eq(matches("[notes.txt](\(fileURI))"), [])
+      if agent == "@agentclientprotocol/codex-acp" {
+        row.promptDigests = PromptReplay.digests([["type": "image", "mimeType": "image/png", "data": "AQI="]], agentName: agent)
+        t.eq(matches("[@image](data:image/png;base64,AQI=)"), [row.id])
+        t.eq(matches("[image]"), [])
+      }
     }
 
     // Claude moves all embedded contexts after their links. Codex keeps each context
@@ -249,7 +312,8 @@ func dispatchReplayTests(_ t: T) throws {
         ThreadSession.replayAlignment(cache: [row], replay: [ChatItem(kind: .user, text: text)]).sent
       }
       t.eq(confirmed("review" + rendering), [row.id])
-      t.eq(confirmed("reviewonetwo"), [row.id])
+      t.eq(confirmed("reviewonetwo"), [])
+      t.eq(confirmed("review\none\ntwo"), [])
       t.eq(confirmed("review" + link + link2), [])
       t.eq(confirmed("review" + rendering + "!"), [])
     }

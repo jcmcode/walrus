@@ -482,26 +482,34 @@ final class SessionHost: SubagentHost {
           // A window that keeps an outbox names the prompt; the reply says it is queued.
           let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
           let expected = p["ifHostStopCount"]?.int
-          let queued = s.submit(text, attachments: files, id: submission, ifStopCount: expected)
-          if !queued, let expected, expected != s.stopCount {
-            submissionRefusal = "Your message wasn’t sent because the thread was stopped."
-          }
-          if queued, let submission {
-            // Said only once the save holding the bubble, which names the submission, is on
-            // disk: the window then lets go of its own copy. Not on disk, the prompt is taken
-            // back out of the queue before the refusal, so it can't both run here and go
-            // back to the composer; one the agent already has counts as accepted.
-            let version = store.transcriptVersion(info.id)
-            let store = store, thread = info.id
-            let saved = await Task.detached(priority: .userInitiated) {
-              version == 0 || store.waitForTranscript(thread, version: version)
-            }.value
-            if await s.acceptsSubmission(submission, transcriptSaved: saved, in: store)
-              || returned.contains(where: { $0.thread.id == thread && $0.prompt.id == submission }) {
-              accepted = [submission]
-            } else {
-              submissionRefusal = ThreadSession.transcriptSaveRefusal
+          let thread = info.id
+          if let submission {
+            func journaled() -> Bool {
+              returned.contains { $0.thread.id == thread && $0.prompt.id == submission }
             }
+            if journaled() {
+              accepted = [submission]
+            } else if let pending = s.submitNamed(text, attachments: files, id: submission, ifStopCount: expected) {
+              // The writer may take the prompt or Stop may return it while the wait
+              // for the transcript is outstanding. Resolve all copies of this action once.
+              let saved: Bool
+              if pending.accepted == nil {
+                let version = store.transcriptVersion(thread), store = store
+                saved = await Task.detached(priority: .userInitiated) {
+                  store.waitForTranscript(thread, version: version)
+                }.value
+              } else { saved = false }
+              if s.acceptsSubmission(pending, transcriptSaved: saved, returned: journaled()) {
+                accepted = [submission]
+              } else {
+                submissionRefusal = ThreadSession.transcriptSaveRefusal
+              }
+            } else if let expected, expected != s.stopCount {
+              submissionRefusal = "Your message wasn’t sent because the thread was stopped."
+            }
+          } else if !s.submit(text, attachments: files, id: nil, ifStopCount: expected),
+            let expected, expected != s.stopCount {
+            submissionRefusal = "Your message wasn’t sent because the thread was stopped."
           }
         } else { s.connect() }
       case .cancel: s.cancelTurn()  // the requesting mirror already counted this Stop

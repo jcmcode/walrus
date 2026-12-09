@@ -13,10 +13,11 @@ package enum PromptReplay {
     let parts = blocks.map { TranscriptReducer.text(of: $0) }
     // Separate ACP chunks concatenate in the reducer. A flattened prompt can instead
     // put newlines between its blocks. Whitespace inside each block is significant.
-    var hashes = [digest(parts.joined())]
-    if parts.count > 1 { hashes.append(digest(parts.joined(separator: "\n"))) }
     let claude = agentName == "@agentclientprotocol/claude-agent-acp"
-    guard claude || agentName == "@agentclientprotocol/codex-acp" else { return hashes }
+    guard claude || agentName == "@agentclientprotocol/codex-acp" else {
+      let joined = digest(parts.joined())
+      return parts.count > 1 ? [joined, digest(parts.joined(separator: "\n"))] : [joined]
+    }
 
     // Both adapters also replay file references as Markdown mentions. Claude appends all
     // embedded contexts after the references, while Codex keeps each with its reference.
@@ -37,9 +38,9 @@ package enum PromptReplay {
         body += part
       }
     }
-    let adapted = digest(body + contexts)
-    if !hashes.contains(adapted) { hashes.append(adapted) }
-    return hashes
+    // Known adapters preserve mentions in the text they replay. A bare resource,
+    // link or image placeholder can also be an unrelated prompt typed in the TUI.
+    return [digest(body + contexts)]
   }
 
   /// Legacy transcripts have no fingerprint. Links and inline image placeholders can
