@@ -7,6 +7,7 @@ import WalrusCore
 /// close one side of the transport while the process stays alive, "perm2"
 /// asks two permissions (ids "a" and 7) and echoes the answers, "count" reports
 /// how many prompts it has received, "opts" reports "model=<m> effort=<e>";
+/// "crashonce" exits mid-turn the first time and replies "recovered" after that;
 /// anything else replies "pong mode=<mode>". set_mode "bad" fails (and
 /// "full-access" with --refuse-full), "slow" answers; --no-modes advertises no modes (Grok)
 /// after 0.5s. Config options: `model` ("small" / "big", named "Small Model" /
@@ -66,6 +67,10 @@ while True:
         text = p["prompt"][0]["text"]; sid = p["sessionId"]
         if text == "crash":
             sys.stderr.write("boom crash\n"); sys.stderr.flush(); os._exit(9)
+        elif text == "crashonce" and not os.path.exists(pidfile + ".crashed"):
+            open(pidfile + ".crashed", "w").close(); os._exit(9)
+        elif text == "crashonce":
+            chunk(sid, "recovered"); reply(m["id"], {"stopReason": "end_turn"})
         elif text == "reject":
             send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "prompt refused"}})
         elif text == "closein":

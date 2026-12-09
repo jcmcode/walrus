@@ -115,7 +115,13 @@ struct TranscriptView: View {
       }
       .padding(.top, 16)
     }
-    if working { TranscriptActivity(last: rows.last, agentID: session.spec.id) }
+    if working { TranscriptActivity(last: rows.last, agentID: session.spec.id, started: session.turnStarted) }
+    // Only under the error that is still the last row, never on one further up the history.
+    if !DemoData.isEnabled, let id = session.retryItemID, rows.last?.id == id,
+      !session.modeRestoreFailed, !session.handedOff
+    {
+      RetryPromptBar { session.retry() }.padding(.top, 8)
+    }
     if let err = session.lastError, session.status == .error,
       !rows.contains(where: { $0.item.kind == .error && $0.item.text == err })
     {
@@ -256,10 +262,11 @@ private struct TranscriptMessageRow: View, Equatable {
 private struct TranscriptActivity: View {
   let last: TranscriptRow?
   let agentID: String
+  var started: Date? = nil
 
   var body: some View {
     if showsIndicator(last?.item) {
-      WorkingIndicator(agentColor: Theme.agentColor(agentID)).padding(.top, 14)
+      WorkingIndicator(agentColor: Theme.agentColor(agentID), started: started).padding(.top, 14)
     }
   }
 
@@ -440,11 +447,14 @@ struct EmptyComposerFooter: View {
 
 struct WorkingIndicator: View {
   var agentColor: Color = Theme.accent
+  /// When the turn started. Nil (no elapsed time) from a session host that doesn't report it.
+  var started: Date? = nil
   var body: some View {
     HStack(spacing: 8) {
       ProgressView().controlSize(.small).scaleEffect(0.75)
         .tint(agentColor)
       Shimmer(text: "Working…")
+      if let started { TurnElapsedLabel(started: started) }
     }
     .font(Theme.ui(12))
   }
@@ -482,7 +492,7 @@ struct ChatItemView: View {
     case .user:
       UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [])
     case .assistant:
-      AssistantMessage(id: item.id, text: item.text, date: item.date)
+      AssistantMessage(id: item.id, text: item.text, date: item.date, worked: item.worked)
     case .thought:
       ThoughtView(text: item.text, live: live, disclosure: disclosures?[item.id] ?? RowDisclosure())
     case .tool:
@@ -572,6 +582,8 @@ private struct AssistantMessage: View {
   let id: String
   let text: String
   let date: Date
+  /// Seconds the turn took, on its last reply.
+  var worked: TimeInterval? = nil
   @State private var hover = false
   @State private var copied = false
 
@@ -596,6 +608,11 @@ private struct AssistantMessage: View {
         Text(date, format: .dateTime.hour().minute())
           .font(Theme.mono(9.5))
           .foregroundStyle(Theme.textFaint)
+        if let worked {
+          Text("Worked \(TurnDuration.label(worked))")
+            .font(Theme.mono(9.5))
+            .foregroundStyle(Theme.textFaint)
+        }
       }
       .opacity(hover || copied ? 1 : MessageActions.restingOpacity)
     }

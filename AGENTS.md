@@ -59,6 +59,8 @@ The package has five targets (see `Package.swift`):
 
 Bundled builds run the live `ThreadSession`s and subagent bridge in `walrus-mcp --session-host`. The GUI mirrors rows and sends controls over a private socket. An update hands the connection to the relaunched GUI. So does a plain Quit, and so does the window dying (crash, force quit): if any turn, queued prompt or subagent call is in flight, the host keeps the agents running for `SessionHost.defaultGrace` (10 minutes) and the next launch reattaches through the recovery record in `session-updates/`, which is kept on disk while a window owns the host. With nothing in flight, or if no window returns in time, the host stops its agents. Quit's "Stop Agents and Quit" stops them at once, as does a host from an older build (which has no time limit). Unbundled builds, snapshots and ACP smoke tests use direct sessions.
 
+The host and the window can be different builds for a while (an update replaces the window first), so every field added to a host message is optional, and a new `SessionAction` case is only sent to a host that lists the matching `SessionHostFeature` (`Session/PromptReturn.swift`): an older host can't decode an unknown case and fails the action. The host lists its features in the attach reply and the window lists its own in the attach request; a side that predates the list supports none, and the control that needs it is hidden (queued-row edit/remove, Retry) or the old behaviour kept (a stopped queue is dropped with its bubbles left in place for a window that can't take prompts back). `swift run walrus-tests sessions.` covers both directions.
+
 ### Agent handoffs
 
 Thread → Hand Off to Agent, a sidebar thread’s context menu, and the command palette open the same sheet.

@@ -1,0 +1,63 @@
+import Foundation
+
+/// A prompt handed back to the composer because the agent never received it: the turn was
+/// stopped or the agent died while it waited in the queue, or the user chose to edit it.
+public struct ReturnedPrompt: Codable, Equatable, Sendable {
+  public var text: String
+  public var attachments: [Attachment]
+
+  public init(text: String, attachments: [Attachment] = []) {
+    self.text = text
+    self.attachments = attachments
+  }
+
+  /// The composer draft after `returned` come back. They were written before whatever is
+  /// being typed now, so they go first, in the order they were sent; the text already in
+  /// the composer is kept after them.
+  public static func mergedDraft(_ draft: String?, returning returned: [ReturnedPrompt]) -> String {
+    let parts = returned.map(\.text) + [draft ?? ""]
+    return parts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+      .joined(separator: "\n\n")
+  }
+}
+
+/// Returned prompts for one thread, as they cross from the session host to the window.
+struct PromptReturn: Codable {
+  var thread: ThreadInfo
+  var prompts: [ReturnedPrompt]
+}
+
+/// What one side of the session-host socket can do beyond protocol v1, by name.
+///
+/// The host and the window are separate processes and an update replaces only the window
+/// at first, so either can be the older build. `hostBuild` only says the builds differ; it
+/// can't say what the other side understands. So each side lists its features once per
+/// attach: the host in the attach reply (`SessionDelivery.features`), the window in the
+/// attach request (`features`). Both fields are optional and unknown names are ignored, so
+/// a side that predates the list reads as supporting none of them.
+///
+/// It matters because an older host fails to decode a `SessionAction` case it doesn't know
+/// and answers with an error: the window must not send one. Controls that need a newer
+/// host are hidden instead (see `HostedThreadSession`).
+package enum SessionHostFeature: String, CaseIterable, Sendable {
+  /// Host: understands `SessionAction.unqueue` and reports `SessionPresentation.queuedIDs`.
+  case queueEditing
+  /// Host: understands `SessionAction.retry` and reports `SessionPresentation.retryItemID`.
+  case retry
+  /// Window: reads `SessionDelivery.returned`. Without it the host drops a stopped queue
+  /// the old way (bubbles kept) rather than removing text nobody would put back.
+  case promptReturn
+
+  package static let all = allCases.map(\.rawValue)
+}
+
+/// "Worked 3m 12s" and the ticking label beside "Working…".
+public enum TurnDuration {
+  public static func label(_ seconds: TimeInterval) -> String {
+    let total = max(0, Int(seconds.rounded(.down)))
+    let (h, m, s) = (total / 3600, total / 60 % 60, total % 60)
+    if h > 0 { return "\(h)h \(String(format: "%02d", m))m" }
+    if m > 0 { return "\(m)m \(String(format: "%02d", s))s" }
+    return "\(s)s"
+  }
+}

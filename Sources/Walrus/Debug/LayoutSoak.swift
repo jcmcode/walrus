@@ -14,6 +14,7 @@ import WalrusCore
 /// Not part of a default snapshot run (it takes several seconds); name it in
 /// `WALRUS_SNAPSHOT_ONLY` to run it. `WALRUS_SOAK_TRANSCRIPT=<path to threads/<id>.json>`
 /// soaks a real cached transcript, `WALRUS_SOAK_WIDTH` / `WALRUS_SOAK_HEIGHT` size the pane.
+/// `WALRUS_SOAK_WORKING=1` soaks it mid-turn, with "Working…" and its ticking elapsed time.
 /// It also prints first-layout and re-layout times, worth checking after a transcript change.
 @MainActor
 enum LayoutSoakSnapshots {
@@ -30,6 +31,12 @@ enum LayoutSoakSnapshots {
       width: env["WALRUS_SOAK_WIDTH"].flatMap(Double.init) ?? 820,
       height: env["WALRUS_SOAK_HEIGHT"].flatMap(Double.init) ?? 700)
     session.items = items
+    if env["WALRUS_SOAK_WORKING"] != nil {
+      // The indicator shows after a prompt, before the reply starts.
+      session.items = items + [ChatItem(kind: .user, text: "Keep going")]
+      session.status = .working
+      if env["WALRUS_SOAK_WORKING"] != "untimed" { session.turnStarted = Date().addingTimeInterval(-55) }
+    }
     let host = NSHostingView(
       rootView: TranscriptView(session: session)
         .environment(r.model)

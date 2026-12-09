@@ -37,6 +37,12 @@ public final class SessionHostClient {
   private var projectPaths: [UUID: String] = [:]
   public private(set) var bridgePath = ""
   package private(set) var hostBuild: String?
+  /// What the attached host listed. Empty for a host from before the list, which also
+  /// can't decode the actions these gate.
+  package private(set) var hostFeatures: Set<String> = []
+  func supports(_ feature: SessionHostFeature) -> Bool { hostFeatures.contains(feature.rawValue) }
+  /// What this window tells the host it reads.
+  private let listedFeatures: [String]
   public var isStale: Bool {
     guard let guiBuild, !guiBuild.isEmpty, guiBuild != "dev" else { return false }
     return hostBuild != guiBuild
@@ -65,10 +71,13 @@ public final class SessionHostClient {
   /// Only tests pass `grace` (how long a host keeps busy agents running with no window,
   /// `SessionHost.defaultGrace` otherwise) and `owner` (a stand-in process to kill, playing
   /// a crashed window, instead of this one).
+  /// `hostFeatures` and `windowFeatures` are also tests only: what a host this starts
+  /// advertises, and what this window lists on attach, so either can play an older build.
   public init(helper: URL, store: Store, handoffs: URL, bridgePath: String? = nil,
     guiBuild: String? = nil, recoverHandoff: Bool = true, grace: TimeInterval? = nil,
-    owner: pid_t? = nil) throws {
+    owner: pid_t? = nil, hostFeatures: [String]? = nil, windowFeatures: [String]? = nil) throws {
     self.guiBuild = guiBuild
+    listedFeatures = windowFeatures ?? SessionHostFeature.all
     ownerPID = owner ?? getpid()
     try FileManager.default.createDirectory(at: handoffs, withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
@@ -126,7 +135,7 @@ public final class SessionHostClient {
       child.standardOutput = FileHandle.nullDevice
       child.standardError = FileHandle.standardError
       let boot = SessionHostBootstrap(endpoint: endpoint, stateURL: store.stateURL, threadsDir: store.threadsDir,
-        bridgePath: bridgePath, hostBuild: guiBuild, grace: grace, owner: owner)
+        bridgePath: bridgePath, hostBuild: guiBuild, grace: grace, owner: owner, features: hostFeatures)
       let data = try JSONEncoder().encode(boot)
       try child.run()
       do {
@@ -147,9 +156,12 @@ public final class SessionHostClient {
   /// Launch waits for this: the first frame needs to know whether the host is ours. The
   /// reattach snapshot is decoded on the control queue and only applied here.
   private func attachAndClaim() throws {
-    let batch = try channel.call("host/attach", params: ["version": 1, "pid": .int(Int(ownerPID))],
+    // An older host ignores `features`; a newer one learns what this window reads.
+    let batch = try channel.call("host/attach", params: ["version": 1, "pid": .int(Int(ownerPID)),
+      "features": .array(listedFeatures.map { .string($0) })],
       acknowledge: true, timeout: Self.launchTimeout) { try $0.unpack(SessionDelivery.self) }
     hostBuild = batch.hostBuild
+    hostFeatures = Set(batch.features ?? [])
     apply(batch, restoring: true)
     _ = try channel.call("host/claim", params: ["pid": .int(Int(ownerPID))], timeout: Self.launchTimeout)
   }
@@ -443,6 +455,9 @@ public final class SessionHostClient {
       (sessionForDelivery?(change.state.thread) as? HostedThreadSession)?.apply(change)
     }
     defer { if batch.installRequested == true { onInstallRequested?() } }
+    for back in batch.returned ?? [] {
+      sessionForDelivery?(back.thread)?.onPromptsReturned?(back.thread, back.prompts)
+    }
     for event in batch.notices {
       switch event {
       case .permission(let info): sessionForDelivery?(info)?.onNeedsInput?(info)
