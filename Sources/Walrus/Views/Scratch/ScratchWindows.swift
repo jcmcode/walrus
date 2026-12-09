@@ -437,6 +437,19 @@ extension AppModel {
     }
     ScratchWindows.window(for: id)?.close()  // no longer windowed: closing keeps it
     DispatchQueue.main.async {
+      // Discarded meanwhile (its project was removed and reaped, say): nothing to show.
+      guard ScratchStore.shared.entry(id) != nil else { return }
+      // The window is already gone, so a project removed in the meantime mustn't leave the
+      // terminal nowhere: it docks into the active project instead, or, with none, gets its
+      // window back.
+      let known = Set(self.projects.map(\.id))
+      guard let project = known.contains(project) ? project : self.activeProjectID.flatMap({ known.contains($0) ? $0 : nil })
+      else {
+        ScratchStore.shared.update(id) { $0.windowed = true }
+        ScratchWindows.openWindow(for: entry.item)
+        return
+      }
+      ScratchStore.shared.update(id) { $0.projectID = project }
       // A terminal splits beside what's on screen, like a new one; a note takes the pane.
       if entry.item.isTerminal {
         self.dockBesideActive(id, in: project)
@@ -611,6 +624,7 @@ private struct ScratchBar<Status: View, Controls: View>: View {
       .padding(.leading, 10).padding(.trailing, 5)
       .frame(height: 29)
       .background(active && !context.isWindow ? Theme.panel : Theme.sidebar)
+      .background(PaneBarMarker())
       .overlay(alignment: .top) {
         if !context.isWindow && active { Rectangle().fill(Theme.accent).frame(height: 2) }
       }
@@ -825,12 +839,15 @@ private struct WindowHook: NSViewRepresentable {
   /// Runs under Observation tracking, so a theme switch re-colors the window.
   func updateNSView(_ view: HookView, context: Context) {
     view.window?.backgroundColor = ScratchWindows.windowBackground(terminal: terminal)
+    view.installCloseGuard()  // SwiftUI may have set its own delegate again
   }
 
   final class HookView: NSView {
     let id: UUID
     let terminal: Bool
     private var token: NSObjectProtocol?
+    private var closeGuard: CloseGuard?
+    private weak var guardedWindow: NSWindow?
 
     init(id: UUID, terminal: Bool) {
       self.id = id
@@ -844,25 +861,42 @@ private struct WindowHook: NSViewRepresentable {
       super.viewDidMoveToWindow()
       if let token { NotificationCenter.default.removeObserver(token) }
       token = nil
+      removeCloseGuard()
       guard let window else { return }
       ScratchWindows.attach(window, id: id, terminal: terminal)
-      if terminal, let close = window.standardWindowButton(.closeButton) {
-        // The close button asks first, like ⌘W and the pane's ✕, when something other than the
-        // shell is running. Retargeting the button rather than the window's delegate (SwiftUI
-        // owns that) keeps quitting and `closeScratch` (which call `close()`) unprompted.
-        close.target = self
-        close.action = #selector(closeClicked)
-      }
+      installCloseGuard()
       let id = id
       token = NotificationCenter.default.addObserver(
         forName: NSWindow.willCloseNotification, object: window, queue: .main
-      ) { _ in
+      ) { [weak self] _ in
         MainActor.assumeIsolated { ScratchWindows.windowClosed(id) }
+        // After the notification: SwiftUI's delegate hears this one through ours.
+        DispatchQueue.main.async { self?.removeCloseGuard() }
       }
     }
 
-    @objc private func closeClicked() {
-      AppModel.shared.requestCloseScratch(id)
+    /// A terminal window's close button, its tab's ✕ and File › Close (all `performClose`, which
+    /// asks the delegate) go through the same "end the running process?" question as ⌘W and the
+    /// pane's ✕. SwiftUI owns the window's delegate, so ours stands in front of it and forwards
+    /// everything else. Quitting, docking and `closeScratch` call `close()`, which doesn't ask,
+    /// so they stay unprompted.
+    func installCloseGuard() {
+      guard terminal, let window else { return }
+      if let closeGuard, window.delegate === closeGuard { return }
+      let guardian = CloseGuard(id: id, original: window.delegate)
+      closeGuard = guardian  // the window holds its delegate weakly
+      guardedWindow = window
+      window.delegate = guardian
+    }
+
+    /// Hand the window back to SwiftUI's delegate (it is closing, or this view left it), which
+    /// also lets go of that delegate so neither outlives the window.
+    private func removeCloseGuard() {
+      if let closeGuard, let window = guardedWindow, window.delegate === closeGuard {
+        window.delegate = closeGuard.original
+      }
+      closeGuard = nil
+      guardedWindow = nil
     }
 
     deinit {
@@ -870,6 +904,36 @@ private struct WindowHook: NSViewRepresentable {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+
+  /// A forwarding window delegate that turns a user's close into `requestCloseScratch`.
+  final class CloseGuard: NSObject, NSWindowDelegate {
+    let id: UUID
+    /// SwiftUI's own delegate. Strong: with ours installed nothing else may be holding it.
+    let original: NSWindowDelegate?
+
+    init(id: UUID, original: NSWindowDelegate?) {
+      self.id = id
+      self.original = original
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+      if original?.windowShouldClose?(sender) == false { return false }
+      // A window whose terminal is already gone (or not one) just closes.
+      guard ScratchStore.shared.entry(id)?.item.isTerminal == true else { return true }
+      // It closes itself (`close()`, no second ask) if the user agrees or nothing is running.
+      AppModel.shared.requestCloseScratch(id)
+      return false
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+      super.responds(to: aSelector) || (original?.responds(to: aSelector) ?? false)
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+      if let original, original.responds(to: aSelector) { return original }
+      return super.forwardingTarget(for: aSelector)
+    }
   }
 }
 

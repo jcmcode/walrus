@@ -87,14 +87,19 @@ enum TerminalThemeConfig {
 
   /// Ghostty's default keybinds claim ⌘W (close_surface), ⌘T (new_tab), ⌥⌘←/→ (goto_split),
   /// ⇧⌘↩ (toggle_split_zoom), ⇧⌘D (split down), ⇧⌘[ / ⇧⌘] (previous/next tab), ⌘1…⌘9
-  /// (goto_tab), ⌘, (open config), ⇧⌘T, ⇧⌘G and ⌘J. A focused terminal view runs a bound key in
-  /// `performKeyEquivalent` before the menu bar sees it, and the embedded runtime has no tabs,
-  /// splits or config window of its own, so those shortcuts did nothing useful from inside a
-  /// terminal (⌘W ended the surface). Unbound, they reach the app's own commands as they do from
-  /// a chat. ⌘K (clear screen, the terminal convention), copy, paste, select all and font size
+  /// (goto_tab), ⌘, (open config), ⇧⌘T, ⇧⌘G and ⌘J, and also ⌘N (new window), ⌘Q (quit),
+  /// ⌘F / ⇧⌘F / ⌘G / ⌘E (search), ⇧⌘P (command palette), ⌘D (split right), ⌘[ / ⌘] (goto
+  /// split), ⇧⌘W / ⌥⌘W / ⌥⇧⌘W (close tab, window, all), ⌘↩ and ⌃⌘F (fullscreen) and ⌥⌘↑/↓
+  /// (goto split). A focused terminal view runs a bound key in `performKeyEquivalent` before
+  /// the menu bar sees it, and for actions meant for the app (quit, new window) libghostty-spm
+  /// reports it unhandled only after swallowing it, and the embedded runtime has no tabs,
+  /// splits, search or config window of its own, so those shortcuts did nothing from inside a
+  /// terminal (⌘W ended the surface, ⌘Q didn't quit). Unbound, they reach the app's own
+  /// commands as they do from a chat. ⌘K (clear screen, the terminal convention), copy, paste, select all and font size
   /// stay bound. Checked against libghostty with `ghostty_config_key_is_binding`, with no config
   /// diagnostics: Ghostty binds ⌘1…⌘8 both by character and by physical key, so each digit is
-  /// unbound in both spellings, and `,`, `[` and `]` match only by character. (⇧⌘E, ⇧⌘O, ⇧⌘B
+  /// unbound in both spellings, and `,`, `[` and `]` match only by character (`comma` and
+  /// `bracket_left` leave them bound). (⇧⌘E, ⇧⌘O, ⇧⌘B
   /// and ⇧⌘U aren't bound by default.)
   /// They come after a loaded Ghostty config (written for Ghostty.app's own tabs and splits) and
   /// before the `terminal.conf` include. Ghostty loads `config-file` includes last, after the
@@ -104,6 +109,9 @@ enum TerminalThemeConfig {
       "super+w", "super+t", "super+alt+arrow_left", "super+alt+arrow_right", "super+shift+enter",
       "super+shift+d", "super+shift+[", "super+shift+]", "super+,", "super+shift+t",
       "super+shift+g", "super+j",
+      "super+n", "super+q", "super+f", "super+shift+f", "super+g", "super+e", "super+shift+p",
+      "super+d", "super+[", "super+]", "super+shift+w", "super+alt+w", "super+alt+shift+w",
+      "super+enter", "super+ctrl+f", "super+alt+arrow_up", "super+alt+arrow_down",
     ] + (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }
   ).map { "keybind = \($0)=unbind" }
 

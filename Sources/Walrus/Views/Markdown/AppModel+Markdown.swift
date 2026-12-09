@@ -125,6 +125,14 @@ extension AppModel {
     }
   }
 
+  /// The keyboard is being moved into a pane (navigation, a composer focus request): the panel
+  /// stays on screen but stops claiming ⌘S, ⇧⌘P, Esc and ⌘W, which `focused` decides and which
+  /// would otherwise keep going to it until the user clicked into the panel and out again.
+  func releaseMarkdownFocus() {
+    guard let dock = markdownDock, dock.focused else { return }
+    dock.focused = false
+  }
+
   /// Slide the panel away. Its documents stay open (unsaved edits included).
   func hideMarkdownPanel() {
     guard let dock = markdownDock, dock.visible else { return }

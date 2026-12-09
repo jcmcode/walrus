@@ -50,12 +50,14 @@ public struct ProjectSpaces: Equatable, Sendable {
   }
 
   /// Split or swap within the active project. A thread of another project is refused.
+  /// `ownerRelated` as in `WorkspaceLayout.place`.
   @discardableResult
   public mutating func place(
-    _ thread: UUID, of project: UUID, beside target: UUID, edge: PaneEdge?
+    _ thread: UUID, of project: UUID, beside target: UUID, edge: PaneEdge?,
+    ownerRelated: (_ target: UUID, _ owner: UUID) -> Bool = { _, _ in false }
   ) -> Bool {
     guard let active, project == active, var layout = layouts[active] else { return false }
-    guard layout.place(thread, beside: target, edge: edge) else { return false }
+    guard layout.place(thread, beside: target, edge: edge, ownerRelated: ownerRelated) else { return false }
     layouts[active] = layout
     return true
   }

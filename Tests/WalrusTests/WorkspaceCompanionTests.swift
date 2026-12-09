@@ -114,6 +114,24 @@ func workspaceCompanionTests(_ t: T) throws {
   t.eq(shape(l.root), "h(Y,h(Z,t1))")
   t.eq(l.companions(of: x), [t2])
 
+  // A companion dropped beside a pane the app says is its owner's own (a subagent of the chat,
+  // which the layout can't know) keeps its owner, through the spaces wrapper too.
+  do {
+    let chat = UUID(), sub = UUID(), browser = UUID(), other = UUID(), project = UUID()
+    var spaces = ProjectSpaces()
+    spaces.open(chat, in: project)
+    spaces.attach(browser, to: chat, in: project, focus: false)
+    spaces.open(sub, in: project)  // the chat leaves with its browser…
+    spaces.place(other, of: project, beside: sub, edge: .trailing)
+    spaces.dock(browser, in: project, beside: sub, edge: .trailing, owner: chat)  // …which shows by the subagent
+    let related: (UUID, UUID) -> Bool = { target, owner in target == sub && owner == chat }
+    t.expect(spaces.place(browser, of: project, beside: sub, edge: .bottom, ownerRelated: related))
+    t.eq(spaces.owner(of: browser), chat)
+    // Beside an unrelated pane it becomes standalone, as before.
+    t.expect(spaces.place(browser, of: project, beside: other, edge: .bottom, ownerRelated: related))
+    t.eq(spaces.owner(of: browser), nil)
+  }
+
   // Zoom on a companion clears when its owner closes.
   l.open(x)
   l.toggleZoom(t2)

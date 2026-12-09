@@ -368,13 +368,20 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
   /// group like `open`). A thread brought in from the sidebar comes with its stashed companions.
   /// A companion moved to an edge of its own group keeps its owner; moved beside any other pane
   /// it becomes standalone there (the user put it with something else), so it no longer leaves
-  /// with its owner.
+  /// with its owner. `ownerRelated(target, owner)` names other panes that count as the owner's
+  /// own: the layout doesn't know thread lineage, and a chat's browser or terminal dragged beside
+  /// one of that chat's subagents is still the chat's.
   @discardableResult
-  public mutating func place(_ id: UUID, beside target: UUID, edge: PaneEdge?) -> Bool {
+  public mutating func place(
+    _ id: UUID, beside target: UUID, edge: PaneEdge?,
+    ownerRelated: (_ target: UUID, _ owner: UUID) -> Bool = { _, _ in false }
+  ) -> Bool {
     let ids = threadIDs
     guard id != target, ids.contains(target) else { return false }
     if let edge {
-      if owners[id] != nil, !groupMembers(of: id).members.contains(target) { owners[id] = nil }
+      if let owner = owners[id], !groupMembers(of: id).members.contains(target), !ownerRelated(target, owner) {
+        owners[id] = nil
+      }
       let incoming = ids.contains(id) ? .pane(id) : takeIncoming(id, visible: Set(ids))
       let remainder = root?.mapPanes { $0 == id ? nil : .pane($0) }
       root = remainder?.splitting(target, with: incoming, at: edge)

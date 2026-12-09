@@ -220,8 +220,8 @@ private struct SessionPane: View {
         PaneMouseFocus {
           if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
         } focusElsewhere: {
-          // The click left the keyboard outside this pane (its bar, the blank part of a chat):
-          // hand it to the pane's content so typing goes where the highlight is.
+          // A click on the pane's bar left the keyboard outside this pane: hand it to the
+          // pane's content so typing goes where the highlight is.
           if !model.showPalette, model.newThreadProject == nil, model.workspace.active == id {
             model.focusPaneContent(id)
           }
@@ -329,6 +329,7 @@ private struct PaneHeader: View {
       .padding(.leading, 10).padding(.trailing, 5)
       .frame(height: Self.height - 1)
       .background(active ? Theme.panel : Theme.sidebar)
+      .background(PaneBarMarker())
       .overlay(alignment: .top) {
         if active { Rectangle().fill(Theme.accent).frame(height: 2) }
       }
@@ -409,6 +410,36 @@ struct DrawerFocusMarker: NSViewRepresentable {
       marker.thread != nil && marker.window === window && !marker.isHiddenOrHasHiddenAncestor
         && marker.bounds.height > 1 && FocusedRect.contains(marker, focused)
     }?.thread
+  }
+}
+
+/// An invisible view behind a pane's bar (title, drag area and buttons), so a click there can
+/// move the keyboard into the pane (`PaneMouseFocus`) while clicks in its content don't. Like
+/// `DrawerFocusMarker`, it is found by frame: SwiftUI doesn't nest the pane under it.
+struct PaneBarMarker: NSViewRepresentable {
+  final class MarkerView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+
+  @MainActor private static let markers = NSHashTable<MarkerView>.weakObjects()
+
+  func makeNSView(context: Context) -> MarkerView {
+    let view = MarkerView()
+    Self.markers.add(view)
+    return view
+  }
+
+  func updateNSView(_ view: MarkerView, context: Context) {}
+
+  /// `event` landed on a pane bar inside `pane` (a view spanning the whole pane).
+  @MainActor static func contains(_ event: NSEvent, within pane: NSView) -> Bool {
+    guard let window = pane.window, event.window === window else { return false }
+    let point = event.locationInWindow
+    guard pane.convert(pane.visibleRect, to: nil).contains(point) else { return false }
+    return markers.allObjects.contains { marker in
+      marker.window === window && !marker.isHiddenOrHasHiddenAncestor
+        && marker.convert(marker.visibleRect, to: nil).contains(point)
+    }
   }
 }
 
@@ -557,9 +588,11 @@ private struct WorkspaceDivider: View {
 
 /// Observe the click before AppKit consumes it. This includes clicks inside a
 /// Ghostty surface or text editor, and leaves their first responder intact.
-/// After a left click has been handled, `focusElsewhere` runs if the keyboard focus isn't
-/// inside this pane: a click on the pane's bar or on something that doesn't take focus would
-/// otherwise leave typing going to the pane the user just left.
+/// After a left click on the pane's bar (`PaneBarMarker`) has been handled, `focusElsewhere`
+/// runs if the keyboard focus isn't inside this pane, so typing doesn't keep going to the pane
+/// the user just left. Clicks in the pane's content never move focus: a drag-select in
+/// selectable text (code blocks, tool output, diffs) mustn't be cut short by the composer
+/// taking the keyboard, and a click that lands on nothing focusable is the user's business.
 private struct PaneMouseFocus: NSViewRepresentable {
   var action: () -> Void
   var focusElsewhere: () -> Void
@@ -584,7 +617,7 @@ private struct PaneMouseFocus: NSViewRepresentable {
         else { return event }
         self.action?()
         // The monitor runs before AppKit delivers the click, so look once it has landed.
-        if event.type == .leftMouseDown {
+        if event.type == .leftMouseDown, PaneBarMarker.contains(event, within: self) {
           DispatchQueue.main.async { [weak self] in self?.checkFocus() }
         }
         return event
@@ -593,6 +626,9 @@ private struct PaneMouseFocus: NSViewRepresentable {
 
     private func checkFocus() {
       guard let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else { return }
+      // A bar menu is open or the title is being dragged (main-queue work runs during event
+      // tracking too): leave the keyboard alone rather than move it under the menu or drag.
+      guard RunLoop.current.currentMode != .eventTracking else { return }
       if let focused = FocusedRect.of(window), FocusedRect.contains(self, focused) { return }
       focusElsewhere?()
     }

@@ -152,6 +152,7 @@ private struct BrowserBar: View {
       .padding(.leading, 10).padding(.trailing, 5)
       .frame(height: 29)
       .background(active ? Theme.panel : Theme.sidebar)
+      .background(PaneBarMarker())
       .overlay(alignment: .top) {
         if active { Rectangle().fill(Theme.accent).frame(height: 2) }
       }
