@@ -149,7 +149,7 @@ private struct PalettePanel: View {
             .font(Theme.ui(15))
             .foregroundStyle(Theme.text)
             .focused($focused)
-            .onSubmit { if items.indices.contains(index) { run(items[index]) } }
+            .onSubmit { if items.indices.contains(index) { submit(items[index], split: Self.commandHeld) } }
           KeyHint("⎋")
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
@@ -240,10 +240,9 @@ private struct PalettePanel: View {
       return .handled
     }
     .onKeyPress(.return, phases: .down) { press in
-      guard press.modifiers == .command, items.indices.contains(index), let split = items[index].split
+      guard press.modifiers == .command, items.indices.contains(index), items[index].split != nil
       else { return .ignored }
-      close()
-      split(.trailing)
+      submit(items[index], split: true)
       return .handled
     }
     .onKeyPress(characters: CharacterSet(charactersIn: "nj"), phases: .down) { press in
@@ -314,6 +313,27 @@ private struct PalettePanel: View {
   private func run(_ item: PaletteItem) {
     close()
     item.action()
+  }
+
+  /// ⏎ runs the item; ⌘⏎ opens it split to the right when it can join the workspace. The
+  /// field's `onSubmit` is what reliably sees the return (the field editor takes it before an
+  /// ancestor's `onKeyPress` does), so it reads the modifier from the event. The `onKeyPress`
+  /// path stays for when it does fire first; whichever runs closes the palette, so the other
+  /// finds it closed and does nothing.
+  private func submit(_ item: PaletteItem, split: Bool) {
+    guard model.showPalette else { return }
+    if split, let action = item.split {
+      close()
+      action(.trailing)
+    } else {
+      run(item)
+    }
+  }
+
+  /// The return that submitted the field was ⌘⏎.
+  private static var commandHeld: Bool {
+    guard let event = NSApp.currentEvent, event.type == .keyDown else { return false }
+    return event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command)
   }
 }
 

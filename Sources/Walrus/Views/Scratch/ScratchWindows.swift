@@ -269,8 +269,12 @@ extension AppModel {
       ScratchWindows.openWindow(for: item, tabbingInto: window)
       return
     }
-    // Settings, a note window or a sheet in front: the workspace isn't what the user is in.
-    guard isMainWindowKey else { return }
+    // Settings or a note window in front: ⌘T still means a terminal in the workspace, so bring
+    // the main window forward (not past a sheet, which is waiting on the user).
+    if !isMainWindowKey {
+      guard mainWindow?.attachedSheet == nil else { return }
+      showMainWindow()
+    }
     if let thread = companionOwner {
       // A terminal of this chat already on screen but not in focus: go to it rather than add.
       if let terminal = unfocusedTerminal(of: thread) {
@@ -422,8 +426,10 @@ extension AppModel {
 
   /// Move a popped-out window back into the workspace as a pane.
   func dockScratch(_ id: UUID) {
+    // A window outlives its project: one whose project was removed docks into the active one.
+    let known = Set(projects.map(\.id))
     guard let entry = ScratchStore.shared.entry(id), entry.windowed,
-      let project = entry.projectID ?? activeProjectID
+      let project = entry.projectID.flatMap({ known.contains($0) ? $0 : nil }) ?? activeProjectID
     else { return }
     ScratchStore.shared.update(id) {
       $0.windowed = false
@@ -840,12 +846,23 @@ private struct WindowHook: NSViewRepresentable {
       token = nil
       guard let window else { return }
       ScratchWindows.attach(window, id: id, terminal: terminal)
+      if terminal, let close = window.standardWindowButton(.closeButton) {
+        // The close button asks first, like ⌘W and the pane's ✕, when something other than the
+        // shell is running. Retargeting the button rather than the window's delegate (SwiftUI
+        // owns that) keeps quitting and `closeScratch` (which call `close()`) unprompted.
+        close.target = self
+        close.action = #selector(closeClicked)
+      }
       let id = id
       token = NotificationCenter.default.addObserver(
         forName: NSWindow.willCloseNotification, object: window, queue: .main
       ) { _ in
         MainActor.assumeIsolated { ScratchWindows.windowClosed(id) }
       }
+    }
+
+    @objc private func closeClicked() {
+      AppModel.shared.requestCloseScratch(id)
     }
 
     deinit {
@@ -1473,7 +1490,7 @@ struct ScratchEditorView: View {
       // The editor keeps its identity across Source ⟷ Split, so the caret and undo survive.
       HSplitView {
         if effectiveMode != .preview {
-          PlainTextEditor(text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts)
+          PlainTextEditor(paneID: id, text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if effectiveMode != .edit {
@@ -1515,10 +1532,28 @@ struct ScratchEditorView: View {
 }
 
 /// Marks the scratch editor's text view (⌘F goes to its find bar).
-final class ScratchTextView: NSTextView {}
+final class ScratchTextView: NSTextView {
+  /// The note or file pane it edits, so pane navigation can hand it the keyboard.
+  var paneID: UUID?
+
+  /// Make the editor of pane `id` in `window` first responder (⌥⌘←/→, a click on its bar).
+  /// A one-off walk of the window's views, so no registry has to track editors coming and going.
+  @MainActor static func focus(_ id: UUID, in window: NSWindow?) {
+    guard let window, let root = window.contentView else { return }
+    var stack = [root]
+    while let view = stack.popLast() {
+      if let tv = view as? ScratchTextView, tv.paneID == id, !tv.isHiddenOrHasHiddenAncestor {
+        if window.firstResponder !== tv { window.makeFirstResponder(tv) }
+        return
+      }
+      stack += view.subviews
+    }
+  }
+}
 
 /// Plain-text editor: monospaced, undo, find bar, no smart quotes/dashes or autocorrect.
 private struct PlainTextEditor: NSViewRepresentable {
+  let paneID: UUID
   @Binding var text: String
   /// Changes when the document was replaced from disk.
   let reloads: Int
@@ -1534,6 +1569,7 @@ private struct PlainTextEditor: NSViewRepresentable {
     scroll.scrollerStyle = .overlay
     scroll.autohidesScrollers = true
     let tv = ScratchTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+    tv.paneID = paneID
     tv.minSize = .zero
     tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     tv.isVerticallyResizable = true

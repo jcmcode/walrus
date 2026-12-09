@@ -218,11 +218,16 @@ private struct SessionPane: View {
       if multiple && !anyZoomed {
         PaneMouseFocus {
           if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
+        } focusElsewhere: {
+          // The click left the keyboard outside this pane (its bar, the blank part of a chat):
+          // hand it to the pane's content so typing goes where the highlight is.
+          if !model.showPalette, model.newThreadProject == nil, model.workspace.active == id {
+            model.focusPaneContent(id)
+          }
         }
       }
     }
     .environment(\.paneBarMovesWindow, outerEdges.contains(.top))
-    .background(PaneFocusMarker(id: id))
     .overlay {
       if let target = drop.target {
         let moving = SessionDrag.source.map(paneIDs.contains) ?? false
@@ -371,19 +376,16 @@ private struct MissingPane: View {
   }
 }
 
-/// An invisible view behind each workspace pane, so ⌘W can tell whether the keyboard focus is
-/// in the active pane before closing it: with focus in the ⌘J drawer, the inspector or a sidebar
-/// field, ⌘W must not close a pane the user isn't working in. SwiftUI doesn't nest the focused
-/// AppKit view under the marker, so containment is checked by frame in the window.
-struct PaneFocusMarker: NSViewRepresentable {
-  let id: UUID
-  /// Marks a thread's ⌘J drawer instead of a pane: it sits inside the chat's pane, and ⌘W there
-  /// should hide the drawer rather than close the chat (or the window).
-  var drawer = false
+/// An invisible view behind a chat's ⌘J drawer, so ⌘W can tell the keyboard focus is in the
+/// drawer: there it hides the drawer rather than closing the chat's pane. SwiftUI doesn't nest
+/// the focused AppKit view under the marker, so containment is checked by frame in the window.
+/// A closed drawer stays mounted at zero height (clipped), so it is marked only while `open`.
+struct DrawerFocusMarker: NSViewRepresentable {
+  let thread: UUID
+  let open: Bool
 
   final class MarkerView: NSView {
-    var paneID: UUID?
-    var isDrawer = false
+    var thread: UUID?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
   }
 
@@ -396,32 +398,26 @@ struct PaneFocusMarker: NSViewRepresentable {
   }
 
   func updateNSView(_ view: MarkerView, context: Context) {
-    view.paneID = id
-    view.isDrawer = drawer
-  }
-
-  /// `window`'s first responder is a view inside pane `id`. A text field's shared field editor
-  /// stands in for its field. The responder's visible part must lie within the pane, so the
-  /// window's own content view (focus nowhere in particular) never counts.
-  @MainActor static func holdsFocus(_ id: UUID, in window: NSWindow) -> Bool {
-    guard let focused = focusedRect(in: window), !drawerHolds(focused, in: window) else { return false }
-    return markers.allObjects.contains { marker in
-      !marker.isDrawer && marker.paneID == id && contains(marker, focused, in: window)
-    }
+    view.thread = open ? thread : nil
   }
 
   /// The thread whose open ⌘J drawer has the keyboard focus in `window`, if any.
   @MainActor static func focusedDrawer(in window: NSWindow) -> UUID? {
-    guard let focused = focusedRect(in: window) else { return nil }
-    return markers.allObjects.first { $0.isDrawer && contains($0, focused, in: window) }?.paneID
+    guard let focused = FocusedRect.of(window) else { return nil }
+    return markers.allObjects.first { marker in
+      marker.thread != nil && marker.window === window && !marker.isHiddenOrHasHiddenAncestor
+        && marker.bounds.height > 1 && FocusedRect.contains(marker, focused)
+    }?.thread
   }
+}
 
-  @MainActor private static func drawerHolds(_ focused: CGRect, in window: NSWindow) -> Bool {
-    markers.allObjects.contains { $0.isDrawer && contains($0, focused, in: window) }
-  }
-
-  @MainActor private static func focusedRect(in window: NSWindow) -> CGRect? {
-    guard var responder = window.firstResponder as? NSView else { return nil }
+/// Where a window's keyboard focus is, for checks by frame (SwiftUI hosts AppKit views in
+/// sibling layers, so "is the focus inside this pane" can't be asked of the view tree).
+enum FocusedRect {
+  /// The first responder's visible rect in window coordinates. A text field's shared field
+  /// editor stands in for its field. Nil when no view has focus.
+  @MainActor static func of(_ window: NSWindow) -> CGRect? {
+    guard var responder = window.firstResponder as? NSView, responder !== window.contentView else { return nil }
     if let editor = responder as? NSTextView, editor.isFieldEditor, let field = editor.delegate as? NSView {
       responder = field
     }
@@ -429,9 +425,9 @@ struct PaneFocusMarker: NSViewRepresentable {
     return focused.isEmpty ? nil : focused
   }
 
-  @MainActor private static func contains(_ marker: MarkerView, _ focused: CGRect, in window: NSWindow) -> Bool {
-    marker.window === window && !marker.isHiddenOrHasHiddenAncestor && marker.bounds.height > 1
-      && marker.convert(marker.bounds, to: nil).insetBy(dx: -1, dy: -1).contains(focused)
+  /// `focused` lies within `view`'s frame (a point of slack for rounding).
+  @MainActor static func contains(_ view: NSView, _ focused: CGRect) -> Bool {
+    view.convert(view.bounds, to: nil).insetBy(dx: -1, dy: -1).contains(focused)
   }
 }
 
@@ -560,13 +556,21 @@ private struct WorkspaceDivider: View {
 
 /// Observe the click before AppKit consumes it. This includes clicks inside a
 /// Ghostty surface or text editor, and leaves their first responder intact.
+/// After a left click has been handled, `focusElsewhere` runs if the keyboard focus isn't
+/// inside this pane: a click on the pane's bar or on something that doesn't take focus would
+/// otherwise leave typing going to the pane the user just left.
 private struct PaneMouseFocus: NSViewRepresentable {
   var action: () -> Void
+  var focusElsewhere: () -> Void
   func makeNSView(context: Context) -> FocusView { FocusView() }
-  func updateNSView(_ view: FocusView, context: Context) { view.action = action }
+  func updateNSView(_ view: FocusView, context: Context) {
+    view.action = action
+    view.focusElsewhere = focusElsewhere
+  }
 
   final class FocusView: NSView {
     var action: (() -> Void)?
+    var focusElsewhere: (() -> Void)?
     private var monitor: Any?
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
@@ -576,9 +580,20 @@ private struct PaneMouseFocus: NSViewRepresentable {
         guard let self, event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
           self.visibleRect.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
         self.action?()
+        // The monitor runs before AppKit delivers the click, so look once it has landed.
+        if event.type == .leftMouseDown {
+          DispatchQueue.main.async { [weak self] in self?.checkFocus() }
+        }
         return event
       }
     }
+
+    private func checkFocus() {
+      guard let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else { return }
+      if let focused = FocusedRect.of(window), FocusedRect.contains(self, focused) { return }
+      focusElsewhere?()
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
   }

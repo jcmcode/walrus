@@ -121,10 +121,22 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     root = try c.decodeIfPresent(WorkspaceNode.self, forKey: .root)
     active = try c.decodeIfPresent(UUID.self, forKey: .active)
     // String keys: a `[UUID: _]` dictionary would encode as a flat array, not a JSON object.
-    let owners = try c.decodeIfPresent([String: UUID].self, forKey: .owners) ?? [:]
-    for (key, owner) in owners { if let id = UUID(uuidString: key) { self.owners[id] = owner } }
-    let stash = try c.decodeIfPresent([String: WorkspaceNode].self, forKey: .stash) ?? [:]
-    for (key, tree) in stash { if let id = UUID(uuidString: key) { self.stash[id] = tree } }
+    // Decoded leniently, key by key and entry by entry: a malformed value only loses that
+    // companion arrangement (`restore` repairs the rest), never the whole state file.
+    let owners = (try? c.decodeIfPresent([String: Lenient<UUID>].self, forKey: .owners)) ?? [:]
+    for (key, owner) in owners {
+      if let id = UUID(uuidString: key), let owner = owner.value { self.owners[id] = owner }
+    }
+    let stash = (try? c.decodeIfPresent([String: Lenient<WorkspaceNode>].self, forKey: .stash)) ?? [:]
+    for (key, tree) in stash {
+      if let id = UUID(uuidString: key), let tree = tree.value { self.stash[id] = tree }
+    }
+  }
+
+  /// A dictionary value that decodes to nil instead of failing its whole container.
+  private struct Lenient<Value: Decodable>: Decodable {
+    let value: Value?
+    init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -380,19 +392,25 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
   /// pane the app opens on its own, like an agent's browser, mustn't take the keyboard from
   /// whatever the user is typing in. An empty layout just shows it. No-op if already shown.
   /// With an `owner`, `id` becomes its companion: docked beside `target`, else the owner, when
-  /// the owner is visible, and stashed with the owner when it isn't. Without one, a pane waiting
-  /// in some owner's stash is taken out of it and stands alone, so it is never in two places.
+  /// the owner is visible, and stashed with the owner when it isn't. `target` may be another pane
+  /// than the owner (a subagent's pane, for its top-level chat's browser): when that pane is on
+  /// screen but the owner isn't, `id` shows beside it anyway, still the owner's, like a
+  /// companion left on screen without its owner (it rejoins the owner's arrangement when it
+  /// leaves the screen). Without an owner, a pane waiting in some owner's stash is taken out of
+  /// it and stands alone, so it is never in two places.
   public mutating func dock(_ id: UUID, beside target: UUID?, edge: PaneEdge, owner: UUID? = nil) {
     let ids = threadIDs
     var target = target
     if let requested = owner, canOwn(id, by: requested) {
       let owner = owners[requested] ?? requested
-      // A hidden owner queues it; one already on screen is just owned where it is.
-      guard ids.contains(owner), !ids.contains(id) else {
+      let anchored = target.map(ids.contains) ?? false
+      // A hidden owner with nothing of its own on screen queues it; one already on screen is
+      // just owned where it is.
+      guard ids.contains(owner) || anchored, !ids.contains(id) else {
         attach(id, to: owner, edge: edge, focus: false)
         return
       }
-      if target.map({ !ids.contains($0) }) ?? true { target = owner }
+      if !anchored { target = owner }
       unstash(id, except: nil)  // shown now, so it leaves even the owner's own queued stash
       owners[id] = owner
     } else if !ids.contains(id) {

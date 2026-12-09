@@ -322,12 +322,10 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("o", modifiers: [.command, .option])
       Button("Open Note…") { model.openNote() }
     }
-    // ⌘W closes the active pane of a split workspace, else the key window as usual (a single
-    // pane, Settings, a popped-out terminal window or tab).
+    // ⌘W closes the active pane of a split workspace (or hides a focused ⌘J drawer), else the
+    // key window as usual (a single pane, Settings, a popped-out terminal window or tab).
     CommandGroup(replacing: .saveItem) {
-      Button("Close") {
-        if !model.closeActivePane() { NSApp.keyWindow?.performClose(nil) }
-      }
+      Button("Close") { model.performCloseCommand() }
       .keyboardShortcut("w")
     }
     CommandGroup(after: .textEditing) {

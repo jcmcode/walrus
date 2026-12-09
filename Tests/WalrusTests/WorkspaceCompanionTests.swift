@@ -129,6 +129,8 @@ func workspaceCompanionTests(_ t: T) throws {
   try workspaceCompanionPersistenceTests(t)
   workspaceCompanionSpacesTests(t)
   try workspaceCompanionGuardTests(t)
+  workspaceCompanionAnchorTests(t)
+  try workspaceCompanionLenientDecodeTests(t)
 }
 
 /// Edge cases around groups: close guards, duplicate-free attach and dock, background stashing,
@@ -327,4 +329,84 @@ private func workspaceCompanionSpacesTests(_ t: T) {
   t.eq(spaces.allPaneIDs, [term, page])
   t.eq(Set(spaces.forget(x)), [term, page])
   t.eq(spaces.layouts[p], nil)
+}
+
+/// A browser owned by a top-level chat but opened by its subagent docks beside the subagent's
+/// pane (the anchor) while staying the chat's companion.
+private func workspaceCompanionAnchorTests(_ t: T) {
+  let top = UUID(), sub = UUID(), other = UUID(), page = UUID(), page2 = UUID()
+  // Owner and anchor both on screen: beside the anchor, owned by the top-level chat.
+  var l = WorkspaceLayout()
+  l.open(top)
+  l.place(sub, beside: top, edge: .trailing)
+  l.focus(top)
+  l.dock(page, beside: sub, edge: .trailing, owner: top)
+  t.eq(l.threadIDs, [top, sub, page])
+  t.eq(l.owner(of: page), top)
+  t.eq(l.active, top)  // docking never takes focus
+  // Closing the chat takes its browser with it (the subagent pane stays) and brings it back.
+  l.remove(top)
+  t.eq(l.threadIDs, [sub])
+  t.eq(l.stashedIDs, [page])
+  l.open(top, replacing: sub)
+  t.eq(Set(l.threadIDs), [top, page])
+
+  // Owner hidden, anchor on screen: shown beside the anchor, still the owner's.
+  var h = WorkspaceLayout()
+  h.open(sub)
+  h.dock(page2, beside: sub, edge: .trailing, owner: top)
+  t.eq(h.threadIDs, [sub, page2])
+  t.eq(h.owner(of: page2), top)
+  t.eq(h.stash, [:])
+  // When it leaves the screen it rejoins the owner's arrangement, and comes back with it.
+  h.focus(page2)
+  h.open(other)
+  t.eq(h.threadIDs, [sub, other])
+  t.eq(h.companions(of: top), [page2])
+  h.open(top, replacing: other)
+  t.eq(Set(h.threadIDs), [sub, top, page2])
+  t.eq(h.owner(of: page2), top)
+
+  // Owner hidden and no anchor on screen: queued with the owner, nothing on screen changes.
+  var q = WorkspaceLayout()
+  q.open(other)
+  q.dock(page, beside: sub, edge: .trailing, owner: top)
+  t.eq(q.threadIDs, [other])
+  t.eq(q.companions(of: top), [page])
+}
+
+/// A malformed `owners` or `stash` (hand-edited, or from a newer build) loses only what it
+/// can't read: the layout itself, and the rest of the file, still load.
+private func workspaceCompanionLenientDecodeTests(_ t: T) throws {
+  let x = UUID(), y = UUID(), t1 = UUID(), t2 = UUID()
+  var l = WorkspaceLayout()
+  l.open(x)
+  l.attach(t1, to: x)
+  l.open(y)
+  let data = try JSONEncoder().encode(l)
+  var json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+  func decode(_ object: [String: Any]) throws -> WorkspaceLayout {
+    try JSONDecoder().decode(WorkspaceLayout.self, from: JSONSerialization.data(withJSONObject: object))
+  }
+  // Whole keys of the wrong type.
+  json["owners"] = "garbage"
+  json["stash"] = [1, 2, 3]
+  let wholeBad = try decode(json)
+  t.eq(wholeBad.threadIDs, [y])
+  t.eq(wholeBad.owners, [:])
+  t.eq(wholeBad.stash, [:])
+  // One bad entry beside a good one keeps the good one.
+  let good = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+  var owners = good["owners"] as! [String: Any]
+  owners[t2.uuidString] = 42
+  owners["not-a-uuid"] = x.uuidString
+  var stash = good["stash"] as! [String: Any]
+  stash[t2.uuidString] = ["bogus": true]
+  json = good
+  json["owners"] = owners
+  json["stash"] = stash
+  let entryBad = try decode(json)
+  t.eq(entryBad.owners, [t1: x])
+  t.eq(entryBad.companions(of: x), [t1])
+  t.eq(entryBad.stash.count, 1)
 }

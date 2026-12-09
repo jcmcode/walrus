@@ -85,17 +85,27 @@ enum TerminalThemeConfig {
     return lines.joined(separator: "\n") + "\n"
   }
 
-  /// Ghostty's default keybinds claim ⌘W (close_surface), ⌘T (new_tab), ⌥⌘←/→ (goto_split) and
-  /// ⇧⌘↩ (toggle_split_zoom). A focused terminal view runs a bound key in `performKeyEquivalent`
-  /// before the menu bar sees it, and the embedded runtime has no tabs or splits of its own, so
-  /// those shortcuts did nothing useful from inside a terminal (⌘W ended the surface). Unbound,
-  /// they reach the app's Close, New Terminal, Focus Next/Previous Pane and Zoom commands as
-  /// they do from a chat. Checked against libghostty with `ghostty_config_key_is_binding`.
-  /// They come before the `terminal.conf` include, which may bind them again, and after a
-  /// loaded Ghostty config (written for Ghostty.app's own tabs and splits).
-  static let appShortcutUnbinds = [
-    "super+w", "super+t", "super+alt+arrow_left", "super+alt+arrow_right", "super+shift+enter",
-  ].map { "keybind = \($0)=unbind" }
+  /// Ghostty's default keybinds claim ⌘W (close_surface), ⌘T (new_tab), ⌥⌘←/→ (goto_split),
+  /// ⇧⌘↩ (toggle_split_zoom), ⇧⌘D (split down), ⇧⌘[ / ⇧⌘] (previous/next tab), ⌘1…⌘9
+  /// (goto_tab), ⌘, (open config), ⇧⌘T, ⇧⌘G and ⌘J. A focused terminal view runs a bound key in
+  /// `performKeyEquivalent` before the menu bar sees it, and the embedded runtime has no tabs,
+  /// splits or config window of its own, so those shortcuts did nothing useful from inside a
+  /// terminal (⌘W ended the surface). Unbound, they reach the app's own commands as they do from
+  /// a chat. ⌘K (clear screen, the terminal convention), copy, paste, select all and font size
+  /// stay bound. Checked against libghostty with `ghostty_config_key_is_binding`, with no config
+  /// diagnostics: Ghostty binds ⌘1…⌘8 both by character and by physical key, so each digit is
+  /// unbound in both spellings, and `,`, `[` and `]` match only by character. (⇧⌘E, ⇧⌘O, ⇧⌘B
+  /// and ⇧⌘U aren't bound by default.)
+  /// They come after a loaded Ghostty config (written for Ghostty.app's own tabs and splits) and
+  /// before the `terminal.conf` include. Ghostty loads `config-file` includes last, after the
+  /// file that names them, so a user's included file can still bind any of these on purpose.
+  static let appShortcutUnbinds = (
+    [
+      "super+w", "super+t", "super+alt+arrow_left", "super+alt+arrow_right", "super+shift+enter",
+      "super+shift+d", "super+shift+[", "super+shift+]", "super+,", "super+shift+t",
+      "super+shift+g", "super+j",
+    ] + (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }
+  ).map { "keybind = \($0)=unbind" }
 
   /// Ghostty wants a family name; the mono font setting may hold a PostScript name.
   private static func fontFamilyName(_ name: String) -> String? {
