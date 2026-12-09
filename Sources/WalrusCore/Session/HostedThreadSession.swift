@@ -140,6 +140,8 @@ struct SessionDelivery: Codable {
   /// Subagent worktree setup failures and fork-PR skips. Only sent to a window that listed
   /// `worktreeSetupNotices`.
   var setupNotices: [WorktreeSetupNotice]? = nil
+  /// The submission ids of sends this reply's action queued (`SessionHostFeature.submissionIDs`).
+  var accepted: [String]? = nil
 }
 
 /// `host/quit`'s reply to a window that passed `returns`: the final thread index, and the
@@ -204,7 +206,8 @@ final class HostedThreadSession: ThreadSession {
   init(thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem], client: SessionHostClient) {
     self.client = client
     confirmedThread = thread
-    super.init(thread: thread, spec: spec, cachedItems: cached)
+    // The host holds the queue, and may still be holding it: it settles rows it outlived.
+    super.init(thread: thread, spec: spec, cachedItems: cached, holdsQueue: false)
   }
 
   /// Views retain this mirror across a host swap. Restore previously live adapters and
@@ -232,11 +235,13 @@ final class HostedThreadSession: ThreadSession {
   /// rows for a fingerprint. The array is copy-on-write: capturing it here costs nothing, and
   /// the digest is computed on the control queue.
   /// `failed` may say what the failure means for the control (the error shown otherwise).
-  private func perform(_ action: SessionAction, prepare: @escaping @MainActor () -> Void = {},
+  private func perform(_ action: SessionAction, params: [String: JSON] = [:],
+    prepare: @escaping @MainActor () -> Void = {},
+    applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
     failed: @escaping @MainActor (Error) -> String? = { _ in nil }) {
     var shown: [ChatItem]?
     if case .connect = action { shown = items }
-    client.perform(action, thread: thread, shown: shown, prepare: prepare) { [weak self] error in
+    client.perform(action, thread: thread, shown: shown, params: params, prepare: prepare, applied: applied) { [weak self] error in
       let message = failed(error) ?? error.localizedDescription
       guard let self else { return }
       status = .error
@@ -262,6 +267,41 @@ final class HostedThreadSession: ThreadSession {
       let reached = HostControlChannel.reachedHost(error)
       if reached == true { return nil }
       onPromptsReturned?(thread, [ReturnedPrompt(text: text, attachments: attachments)])
+      return HostControlChannel.unsentNotice(error, reached: reached)
+    })
+  }
+
+  override var namesSubmissions: Bool { client.supports(.submissionIDs) }
+
+  /// As `send`, with the window's outbox in on it. The host names the bubble `submission`,
+  /// so the prompt goes back to the composer under that id whatever happens: here when the
+  /// host never got it or its reply was lost, and from the host if it queued it and later
+  /// hands it back. Whichever comes second is skipped (`DraftStore.hasTakenReturn`), so the
+  /// draft holds it once. A reply that lists it is the host's word that it is queued.
+  override func send(_ text: String, attachments: [Attachment], submission: String) {
+    guard namesSubmissions else { return send(text, attachments: attachments) }
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
+      onSubmissionAccepted?(thread, submission)  // nothing to keep
+      return
+    }
+    let back = [ReturnedPrompt(id: submission, text: text, attachments: attachments)]
+    perform(.send(text, attachments), params: ["submission": .string(submission)], applied: { [weak self] batch in
+      guard let self else { return }
+      if batch.accepted?.contains(submission) == true {
+        onSubmissionAccepted?(thread, submission)
+      } else {
+        // Answered without queueing it (a Terminal UI thread says so in its transcript).
+        onPromptsReturned?(thread, back)
+      }
+    }, failed: { [weak self] error in
+      guard let self else { return nil }
+      let reached = HostControlChannel.reachedHost(error)
+      if reached == true {
+        // Answered, but unreadably: it was taken as before, and the bubble will show.
+        onSubmissionAccepted?(thread, submission)
+        return nil
+      }
+      onPromptsReturned?(thread, back)
       return HostControlChannel.unsentNotice(error, reached: reached)
     })
   }

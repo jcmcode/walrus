@@ -180,8 +180,10 @@ final class SessionHost: SubagentHost {
     let (cached, fingerprint) = await Task.detached(priority: .userInitiated) {
       var items = store.loadTranscript(id)
       guard fingerprinting else { return (items, nil as TranscriptFingerprint?) }
-      // What the session's init will make of it, so the digest is of the rows it shows.
+      // What the session's init will make of it, so the digest is of the rows it shows: a
+      // window that still shows a dead queue's prompts as waiting gets the settled rows.
       TranscriptReducer.stopSubagents(in: &items, includeAsync: true)
+      if let settled = ThreadSession.settleOrphanedQueue(items) { items = settled }
       return (items, TranscriptFingerprint(items))
     }.value
     // Another request (a subagent spawn, an older GUI's overlapping control) may have built it meanwhile.
@@ -322,13 +324,19 @@ final class SessionHost: SubagentHost {
     return true
   }
 
-  private func deliver(after ack: Int, restoring: Bool) throws -> JSON {
+  /// `accepted`: the submission ids the action answered here queued. They go in this
+  /// reply only, even when it repeats the previous delivery.
+  private func deliver(after ack: Int, restoring: Bool, accepted: [String]? = nil) throws -> JSON {
     if let last = pending, ack < last.sequence {
       // Its returned prompts are still in `returned`, waiting for their receipts.
       if restoring {
         notices = last.notices + notices
         if let prev = last.setupNotices { setupNotices = prev + setupNotices }
-      } else { return try .packet(last) }
+      } else {
+        var again = last
+        again.accepted = accepted
+        return try .packet(again)
+      }
     }
     if restoring {
       rowEdits.removeAll()
@@ -345,11 +353,12 @@ final class SessionHost: SubagentHost {
     }.sorted { ($0.state.thread.subagentDepth ?? 0) < ($1.state.thread.subagentDepth ?? 0) }
     dirty.removeAll()
     sequence += 1
-    let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
+    var batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
       installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
       features: restoring ? features : nil, returned: back.isEmpty ? nil : back, setupNotices: setup)
     installRequested = false
     pending = batch
+    batch.accepted = accepted
     notices.removeAll()
     setupNotices.removeAll()
     return try .packet(batch)
@@ -441,13 +450,17 @@ final class SessionHost: SubagentHost {
       if fresh, let cache, let fingerprint, cache.matches(fingerprint) {
         rowEdits[info.id] = []
       }
+      var accepted: [String]?
       switch action {
       case .connect, .send:
         guard s.spec.enabled else {
           throw RPCError(code: RPCError.invalidParams, message: "Enable this agent in Settings before starting a turn.")
         }
-        if case .send(let text, let files) = action { s.send(text, attachments: files) }
-        else { s.connect() }
+        if case .send(let text, let files) = action {
+          // A window that keeps an outbox names the prompt; the reply says it is queued.
+          let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
+          if s.submit(text, attachments: files, id: submission), let submission { accepted = [submission] }
+        } else { s.connect() }
       case .cancel: s.cancel()
       case .respond(let id, let choice): s.respond(promptID: id, optionID: choice)
       case .mode(let id): s.setMode(id)
@@ -468,7 +481,7 @@ final class SessionHost: SubagentHost {
         s.updateThread { $0 = merged }
       }
       dirty.insert(info.id)
-      return try deliver(after: ack, restoring: false)
+      return try deliver(after: ack, restoring: false, accepted: accepted)
     case "host/cancelSpawns":
       coordinator.noteSessionCancelled(try p["id"].required(UUID.self))
       return .null

@@ -136,8 +136,11 @@ public final class RPCConnection: @unchecked Sendable {
 
   /// Queue a prepared request on the writer before returning; `done` gets its response on
   /// `deliveryQueue`. A request prepared by another connection, or one sent to a closed
-  /// one, fails without being written.
-  public func send(_ request: PreparedRequest, done: @escaping (Result<JSON, Error>) -> Void) {
+  /// one, fails without being written: the result says so at once (false), so a caller
+  /// never counts it as sent while its failure is still on its way. True only says it is
+  /// on the writer; a write that fails later still reports through `done`.
+  @discardableResult
+  public func send(_ request: PreparedRequest, done: @escaping (Result<JSON, Error>) -> Void) -> Bool {
     let accepted = lock.withLock {
       if closed || process == nil || request.connection !== self || pending[request.id] != nil { return false }
       pending[request.id] = done
@@ -146,7 +149,7 @@ public final class RPCConnection: @unchecked Sendable {
     guard accepted else {
       let error = closedError()
       deliveryQueue.async { done(.failure(error)) }
-      return
+      return false
     }
     let id = request.id
     write(line: request.line) { [weak self] ok in
@@ -155,6 +158,7 @@ public final class RPCConnection: @unchecked Sendable {
         self.deliveryQueue.async { c(.failure(self.closedError())) }
       }
     }
+    return true
   }
 
   public func notify(_ method: String, _ params: JSON) {

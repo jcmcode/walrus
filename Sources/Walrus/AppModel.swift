@@ -651,6 +651,7 @@ final class AppModel {
         }
       }
       startSessionHost()
+      resolveSubmissions()
       syncSubagentBridge()
       refreshReadyAgents()
       if sessionHost == nil, !DemoData.isEnabled { AdapterInstaller.prewarm(config.agents) }
@@ -1667,6 +1668,7 @@ final class AppModel {
       self?.subagentCoordinator.noteSessionCancelled(thread.id)
     }
     s.onPromptsReturned = { [weak self] info, prompts in self?.restoreDraft(info.id, prompts) }
+    s.onSubmissionAccepted = { [weak self] _, id in self?.draftStore.confirmSubmissions([id]) }
     self[session: thread.id] = s
     activity[thread.id] = (s.status, s.items.count, Date())
     return s

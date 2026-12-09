@@ -20,6 +20,8 @@ struct ComposerView: View {
   @State private var editor = ComposerEditorSync()
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
   var dropTargeted: Binding<Bool> = .constant(false)
+  /// A send was refused because a tray file can't be found: how many, until the tray changes.
+  @State private var missingFiles = 0
 
   private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var attachments: [Attachment] { model.draftAttachments[session.thread.id] ?? [] }
@@ -82,6 +84,13 @@ struct ComposerView: View {
         if Theme.finish == .racing { controlsRow }
         if !attachments.isEmpty {
           AttachmentTray(attachments: attachments) { model.removeAttachments([$0], from: session.thread.id) }
+          if missingFiles > 0 {
+            Text(missingFiles == 1
+              ? "Not sent: an attachment can't be found. Reconnect its volume, or remove it to send without it."
+              : "Not sent: \(missingFiles) attachments can't be found. Reconnect their volume, or remove them to send without them.")
+              .font(Theme.ui(11)).foregroundStyle(Theme.amber)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
         }
         ZStack(alignment: .topLeading) {
           if text.isEmpty {
@@ -113,6 +122,7 @@ struct ComposerView: View {
           .overlay(shape.stroke(focused ? Theme.accent : Theme.borderStrong, lineWidth: focused ? 1.5 : 1))
       }
       .animation(.spring(response: 0.28, dampingFraction: 0.85), value: attachments.map(\.id))
+      .onChange(of: attachments.map(\.id)) { missingFiles = 0 }
     }
     .padding(.horizontal, 26).padding(.bottom, 14).padding(.top, 6)
     .frame(maxWidth: 832)
@@ -760,10 +770,25 @@ struct ComposerView: View {
     }
     let t = text
     let atts = attachments
+    // A tray file that can't be found (a volume not mounted) is never sent in silence, as a
+    // link to nothing: the prompt stays put until it is back or removed.
+    let missing = atts.filter { !DraftStore.isAvailable($0) }.count
+    if missing > 0 {
+      missingFiles = missing
+      NSSound.beep()
+      return
+    }
     history.reset()
+    // With a session host that names submissions, the prompt is in the outbox, written with
+    // the composer already cleared, before the composer lets go of it.
+    let submission = model.recordSubmission(session, text: t, attachments: atts)
     setText("")
     model.draftAttachments[session.thread.id] = nil
-    session.send(t, attachments: atts)
+    if let submission {
+      session.send(t, attachments: atts, submission: submission)
+    } else {
+      session.send(t, attachments: atts)
+    }
   }
 }
 

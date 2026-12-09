@@ -192,7 +192,7 @@ public final class ACPAgent {
   public func send(_ prompt: RPCConnection.PreparedRequest) -> SentPrompt {
     let sent = SentPrompt()
     if let c = connection {
-      c.send(prompt) { sent.resolve($0) }
+      sent.accepted = c.send(prompt) { sent.resolve($0) }
     } else {
       sent.resolve(.failure(RPCConnection.Failure.notRunning))
     }
@@ -201,6 +201,9 @@ public final class ACPAgent {
 
   /// A prompt on its way: `reply()` waits for the agent's answer.
   public final class SentPrompt: @unchecked Sendable {
+    /// Whether the prompt is on the writer. False: it was refused before anything was
+    /// written (the connection had closed), and `reply()` fails with the reason.
+    public fileprivate(set) var accepted = false
     private let lock = NSLock()
     private var result: Result<JSON, Error>?
     private var waiter: CheckedContinuation<JSON, Error>?

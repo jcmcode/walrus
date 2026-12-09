@@ -392,6 +392,55 @@ func promptQueueTests(_ t: T) throws {
       t.eq(users(s), ["crash", "after"])
     }
 
+    // A queued prompt's row says it waits until the prompt is written, so a transcript
+    // saved meanwhile (and left by a crash) doesn't show it as sent.
+    do {
+      let (s, _) = rig.session()
+      var saved: [ChatItem] = []
+      s.onItemsChange = { saved = $0 }
+      s.send("sleep")
+      busy(s)
+      t.eq(s.items.first { $0.text == "sleep" }?.awaitingSend, nil)
+      s.send("waits")
+      t.eq(s.items.last?.awaitingSend, true)
+      t.eq(saved.last?.awaitingSend, true)  // on disk as waiting
+      // The process holding that queue dies: the next one to run the thread shows it as
+      // never sent, in place, under the line. A window mirroring a host leaves it alone.
+      let reopened = ThreadSession(thread: s.thread, spec: s.spec, cachedItems: saved)
+      t.eq(reopened.items.suffix(2).map(\.text), [ThreadSession.notSentHeader, "waits"])
+      t.eq(reopened.items.last?.unsent, true)
+      t.eq(reopened.items.last?.awaitingSend, nil)
+      t.eq(ThreadSession(thread: s.thread, spec: s.spec, cachedItems: saved, holdsQueue: false).items, saved)
+      t.eq(ThreadSession.settleOrphanedQueue(reopened.items), nil)  // nothing left to settle
+      t.eq(ThreadSession.settleOrphanedQueue(saved), ThreadSession.settleOrphanedQueue(saved))  // the same every read
+      // Written once its turn comes, and saved that way.
+      t.expect(rig.wait { s.items.first { $0.text == "waits" }?.awaitingSend == nil })
+      t.expect(rig.wait { saved.first { $0.text == "waits" }?.awaitingSend == nil })
+      t.expect(rig.wait { s.status == .idle })
+      // Dropped the old way (an older window), the bubble stays as cancelled, not waiting.
+      s.returnsUnsentPrompts = false
+      s.send("sleep")
+      busy(s)
+      s.send("dropped")
+      s.cancel()
+      t.eq(s.items.first { $0.text == "dropped" }?.awaitingSend, nil)
+      t.eq(saved.first { $0.text == "dropped" }?.awaitingSend, nil)
+      s.terminateNow()
+      // Consecutive waiting rows share one line; a row between them that isn't a prompt
+      // stays where it was.
+      func waiting(_ text: String) -> ChatItem {
+        var item = ChatItem(kind: .user, text: text)
+        item.awaitingSend = true
+        return item
+      }
+      let settled = ThreadSession.settleOrphanedQueue([ChatItem(kind: .user, text: "a"), waiting("b"), waiting("c"),
+        ChatItem(kind: .assistant, text: "late output"), waiting("d")]) ?? []
+      t.eq(settled.map(\.text), ["a", ThreadSession.notSentHeader, "b", "c", "late output", ThreadSession.notSentHeader, "d"])
+      t.eq(settled.filter { $0.unsent == true }.map(\.text), ["b", "c", "d"])
+      let decoded = try? JSONDecoder().decode(ChatItem.self, from: JSONEncoder().encode(waiting("x")))
+      t.eq(decoded?.awaitingSend, true)
+    }
+
     // A session/load replay after a Retry: the agent's history can hold the prompt twice
     // under the one bubble shown here, or only once. Either way no real turn is dropped or
     // shown twice.
@@ -415,16 +464,45 @@ func promptQueueTests(_ t: T) throws {
       let b = [user("B"), said("b")]
       t.eq(tail(cache, twice + b), ["B", "b"])
       t.eq(tail(cache, [user("A"), said("done")] + b), ["B", "b"])
-      // Many retries, all recorded: none comes back as a turn.
-      let often = [user("A", resent: 17), said("done")]
-      let all = (0..<18).flatMap { _ in [user("A"), said("x")] }
+      // Many retries, all recorded: none comes back as a turn. Each attempt's output is
+      // under the one bubble here.
+      let often = [user("A", resent: 17)] + (0..<18).flatMap { i in [said("x\(i)"), ChatItem(kind: .error, text: "boom")] }
+      let all = (0..<18).flatMap { i in [user("A"), said("x\(i)")] }
       t.eq(tail(often, all), [])
       t.eq(tail(often, all + b), ["B", "b"])
-      t.eq(tail([user("A", resent: .max)], twice), [])  // a damaged count can't trap
+      t.eq(tail([user("A", resent: .max), said("half"), said("done")], twice), [])  // a damaged count can't trap
       // A retried turn in the middle, and the same text sent on purpose after it.
       t.eq(tail([user("A", resent: 1), user("C")], [user("A"), user("A"), user("C")] + b), ["B", "b"])
       t.eq(tail([user("A", resent: 1), user("C")], [user("A"), user("C")] + b), ["B", "b"])
-      t.eq(tail([user("A", resent: 1), user("A")], [user("A"), user("A"), user("A")] + b), ["B", "b"])
+      let again = [user("A", resent: 1), said("1"), ChatItem(kind: .error, text: "boom"), said("2"), user("A"), said("3")]
+      t.eq(tail(again, [user("A"), said("1"), user("A"), said("2"), user("A"), said("3")] + b), ["B", "b"])
+      t.eq(tail(again, [user("A"), said("2"), user("A"), said("3")] + b), ["B", "b"])
+      // With no reply to tell them apart, a copy is not assumed: a prompt shown twice is
+      // better than a real turn hidden.
+      t.eq(tail([user("A", resent: 1), user("A")], [user("A"), user("A"), user("A")] + b), ["A", "B", "b"])
+
+      // The whole cache is lined up before a retried turn takes a copy. Two intentional
+      // "continue" turns, the first retried once and kept once by the agent; then the
+      // Terminal UI added "inspect the diff" and another "continue". Taking the second
+      // "continue" as the retry's copy would push the cache off the replay and drop them.
+      let continued = [user("continue", resent: 1), said("first try"), ChatItem(kind: .error, text: "boom"),
+        said("one"), user("continue"), said("two")]
+      let tui = [user("continue"), said("one"), user("continue"), said("two"), user("inspect the diff"),
+        said("diff"), user("continue"), said("three")]
+      t.eq(tail(continued, tui), ["inspect the diff", "diff", "continue", "three"])
+      // Kept twice: the copy is taken, and the same tail follows.
+      let both = [user("continue"), said("first try"), user("continue"), said("one")] + tui.dropFirst(2)
+      t.eq(tail(continued, Array(both)), ["inspect the diff", "diff", "continue", "three"])
+      // Replies decide between copies: a later "continue" whose reply is not the retried
+      // turn's is a real turn, not a copy.
+      t.eq(tail([user("continue", resent: 1), said("one")], [user("continue"), said("one"), user("continue"), said("new")]),
+        ["continue", "new"])
+      // The cached reply is the second copy's: it is the retry, whatever the first said.
+      t.eq(tail([user("continue", resent: 1), said("one")], [user("continue"), said("first try"), user("continue"), said("one")]), [])
+      // Not yet written when the cache was saved: never a turn.
+      var waiting = user("Q")
+      waiting.awaitingSend = true
+      t.eq(tail([user("A"), said("a"), waiting], [user("A"), said("a")] + b), ["B", "b"])
       // A prompt put back as unsent was never a turn: it doesn't stand in for B.
       let put = [user("A"), said("a"), ChatItem(kind: .info, text: "Not sent to the agent:"), user("Q", unsent: true)]
       t.eq(tail(put, [user("A"), said("a")] + b), ["B", "b"])
@@ -837,6 +915,94 @@ func sessionHostQueueTests(_ t: T) throws {
       // One that may have arrived goes back too, but says so.
       let unsure = HostControlChannel.unsentNotice(SubagentBridgeServer.BridgeError.closed, reached: nil)
       t.expect(unsure.contains("may have received") && unsure.contains("check the transcript"))
+    }
+
+    // A send the window keeps in its outbox: the host names the bubble after it, says in
+    // the reply that it queued it, and any later return carries the same id. A repeat of
+    // an id is queued once. Without the feature (an older host) it is a plain send.
+    do {
+      let (client, s, _) = try open()
+      t.expect(s.namesSubmissions)
+      var accepted: [String] = []
+      var back: [ReturnedPrompt] = []
+      s.onSubmissionAccepted = { _, id in accepted.append(id) }
+      s.onPromptsReturned = { _, prompts in back += prompts }
+      s.send("sleep", attachments: [], submission: "sub-1")
+      t.expect(rig.wait { accepted == ["sub-1"] }, "the reply lists it")
+      t.eq(s.items.first { $0.kind == .user }?.id, "sub-1")
+      t.expect(rig.wait { s.status == .working })
+      _ = rig.wait(0.3) { false }
+      s.send("waiting", attachments: [], submission: "sub-2")
+      s.send("again", attachments: [], submission: "sub-2")  // the same submission twice
+      t.expect(rig.wait { accepted == ["sub-1", "sub-2", "sub-2"] })
+      t.eq(s.queued, ["waiting"])
+      s.cancel()
+      t.expect(rig.wait { back.map(\.id) == ["sub-2"] }, "returned under its submission id")
+      t.eq(back.map(\.text), ["waiting"])
+      t.expect(rig.wait(15) { s.status == .idle })
+      try client.quit()
+      // The host is gone: the prompt comes back under its id, and is not taken as queued.
+      back = []
+      s.send("after quit", attachments: [], submission: "sub-3")
+      t.eq(back.map(\.id), ["sub-3"])
+      t.eq(accepted.count, 3)
+    }
+    try? FileManager.default.removeItem(atPath: pidfile + ".crashed")
+    do {
+      let (client, s, _) = try open(host: [])
+      defer { try? client.quit() }
+      t.expect(!s.namesSubmissions)
+      var accepted: [String] = []
+      s.onSubmissionAccepted = { _, id in accepted.append(id) }
+      s.send("count", attachments: [], submission: "sub-old")
+      t.expect(rig.wait { s.status == .idle && s.items.contains { $0.kind == .assistant } })
+      t.eq(accepted, [])
+      t.expect(s.items.first { $0.kind == .user }?.id != "sub-old", "an older host names its own bubbles")
+    }
+
+    // The host dies (a crash) with a follow-up waiting behind a permission prompt. Its
+    // queue was only in memory, but the saved row says the prompt was waiting: the next
+    // host shows it as never sent instead of as a bubble that looks sent.
+    do {
+      let (client, s, _) = try open()
+      let dir = rig.dir.appendingPathComponent("round-\(round)")
+      let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      s.send("perm2")
+      t.expect(rig.wait { s.permission != nil && s.agentPID != nil })
+      s.send("behind")
+      t.expect(rig.wait { s.queued == ["behind"] })
+      let ps = Process()
+      ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+      ps.arguments = ["-o", "ppid=", "-p", String(s.agentPID ?? 0)]
+      let out = Pipe()
+      ps.standardOutput = out
+      try ps.run()
+      ps.waitUntilExit()
+      let host = Int32(String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+      t.expect(host > 1 && host != getpid(), "found the host process")
+      if host > 1 && host != getpid() { kill(host, SIGKILL) }
+      if let agent = s.agentPID { kill(agent, SIGKILL) }
+      client.abandon()
+      t.expect(rig.wait { store.loadTranscript(s.thread.id).contains { $0.text == "behind" && $0.awaitingSend == true } })
+      // A fresh host, as the window starts when the recorded one can't be reached.
+      let next = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
+        bridgePath: "/tmp/walrus-queue-test-\(UUID()).sock", recoverHandoff: false)
+      defer { try? next.quit() }
+      var mirror: ThreadSession?
+      next.sessionForDelivery = { [weak next] info in
+        if let mirror { return mirror }
+        mirror = next?.session(info, spec: spec, cached: store.loadTranscript(info.id))
+        return mirror
+      }
+      try next.start()
+      try next.configure(config, projects: [project])
+      let m = next.sessionForDelivery!(s.thread)!
+      t.eq(m.items.last?.awaitingSend, true)  // the window alone does not decide
+      m.connect()
+      t.expect(rig.wait { m.items.last?.unsent == true }, "the new host settled it")
+      t.eq(m.items.suffix(2).map(\.text), [ThreadSession.notSentHeader, "behind"])
+      t.eq(m.queued, [])
     }
 
     // A host that can't write its journal keeps returned prompts in the transcript, marked
