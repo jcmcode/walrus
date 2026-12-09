@@ -97,6 +97,8 @@ public final class ACPAgent {
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
       var env = Shell.environment
       for (k, v) in spec.env { env[k] = Paths.expand(v) }
+      // Inherited by the agent's tool commands, so a Walrus it launches stays in the background.
+      env[LaunchActivation.agentMarker] = "1"
       return RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd)
     }.value
     guard !stopped, !Task.isCancelled else { throw CancellationError() }

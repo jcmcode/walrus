@@ -62,10 +62,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   @MainActor private var terminationWait: Task<Void, Never>?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    // When run as a bare binary (swift run), make it a regular foreground app.
-    let e2e = StatusE2E.requested != nil
-    NSApp.setActivationPolicy(e2e ? .accessory : .regular)  // no Dock icon or window in E2E
-    if e2e { NSApp.windows.forEach { $0.orderOut(nil) } } else { NSApp.activate(ignoringOtherApps: true) }
+    // Isolated runs (snapshots, soaks, Status E2E) are headless checks that agents launch while
+    // the user works elsewhere, so they get no Dock icon, no main window and never take focus
+    // (activating would also switch the user to the window's Space). They render into their own
+    // offscreen or translucent windows.
+    if Snapshots.isIsolatedRun {
+      NSApp.setActivationPolicy(.accessory)
+      NSApp.windows.forEach { $0.orderOut(nil) }
+    } else {
+      NSApp.setActivationPolicy(.regular)
+      // Only a bare binary that a person started in a terminal brings itself forward; see
+      // LaunchActivation for why agent launches stay in the background.
+      if LaunchActivation.shouldActivate(
+        env: ProcessInfo.processInfo.environment, bundled: Bundle.main.bundleIdentifier != nil,
+        stdinIsTTY: isatty(STDIN_FILENO) != 0, stdoutIsTTY: isatty(STDOUT_FILENO) != 0)
+      {
+        NSApp.activate(ignoringOtherApps: true)
+      }
+    }
     if Bundle.main.bundleIdentifier != nil {
       UNUserNotificationCenter.current().delegate = self
     }

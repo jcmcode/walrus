@@ -25,6 +25,15 @@ The tests are **not** XCTest. `walrus-tests` is a plain executable (`Tests/Walru
 
 UI is checked with offscreen PNG snapshots rather than UI tests. `WALRUS_SNAPSHOT=/tmp/snaps swift run Walrus` renders every area in `Sources/Walrus/Debug/*Snapshots.swift` and exits; `WALRUS_SNAPSHOT_ONLY=Chat,Diff` narrows which areas render (prefix match on the enum name). Snapshot runs use a throwaway store. `WALRUS_SNAPSHOT_ONLY=LayoutSoak` (opt-in, never part of a full run) instead soaks a long transcript in a nearly invisible on-screen window and fails if the idle main thread stays busy; see `Debug/LayoutSoak.swift`. Other debug env vars: `WALRUS_DEMO=1` (sample transcript), `WALRUS_NO_USAGE_PROBE`, `WALRUS_NO_GITHUB_POLL`, `WALRUS_MCP_BIN` (override the walrus-mcp binary path).
 
+### Don't steal the user's focus
+
+The user keeps working in other apps and Spaces while agents build and check Walrus. A test launch that comes to the front pulls them out of what they're doing and can switch them to another Space.
+
+- To see UI, render snapshots (above). Isolated runs (`WALRUS_SNAPSHOT`, the soaks and `WALRUS_STATUS_E2E`) run as background accessory apps: they have no Dock icon or main window and never activate. Keep it that way. A new debug harness must be an isolated run and must not call `NSApp.activate`, `makeKeyAndOrderFront` or `NSRunningApplication.activate`. If it needs a window on screen, use `orderFrontRegardless()` or `orderBack(nil)`, like the soaks.
+- A bare `swift run Walrus` decides for itself (`LaunchActivation`). It comes forward only when started from a terminal by a person. It stays in the background when started by an agent, which Walrus marks with `WALRUS_AGENT=1` on every ACP agent and Terminal UI agent it spawns, or by a command with no terminal attached. `WALRUS_BACKGROUND=1` or `0` overrides the choice. A non-snapshot launch uses the user's real state and config, so prefer snapshots.
+- Bundled builds never activate themselves; LaunchServices does. Open one only with `open -g` (background) or `open -g -j` (hidden), because a plain `open` brings it forward and LaunchServices doesn't pass the environment through. Don't launch a second bundle while the user's Walrus is running unless they ask: it shares the bundle ID, state and session host. `scripts/bundle.sh --install` copies the app and doesn't launch it.
+- Quit anything you launched when you're done.
+
 Set `WALRUS_SNAPSHOT_ONLY=NavigationSoak` with `WALRUS_SNAPSHOT` to exercise thread and project switching in a mounted workspace with 512 saved threads. It reports selection and synchronous layout times, main-thread work until the pane settles, and idle main-thread CPU. `WALRUS_NAV_KIND`, `WALRUS_NAV_ID` and `WALRUS_NAV_COPIES` narrow its transcript to find which rows are expensive to mount. In that soak, `.textSelection(.enabled)` on many small `Text`s was the largest single cost (see `DiffView.block`).
 
 ## Release pipeline (be careful with `main`)
