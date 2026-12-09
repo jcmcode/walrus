@@ -127,4 +127,8 @@ runSuites([
   ("notifications.state", notificationStateTests),
   ("chrome", chromeTests),
   ("chrome.git-sync", chromeGitSyncTests),
+  ("landing.merge-plan", landingMergePlanTests),
+  ("landing.merge-repo", landingMergeRepoTests),
+  ("landing.pull-request", landingPullRequestTests),
+  ("landing.checks", landingChecksTests),
 ])
