@@ -42,6 +42,7 @@ runSuites([
   ("session.summary", transcriptSummaryTests),
   ("sessions.update-handoff", sessionHostTests),
   ("sessions.queue", promptQueueTests),
+  ("sessions.dispatch-replay", dispatchReplayTests),
   ("sessions.wire", sessionWireTests),
   ("sessions.host-queue", sessionHostQueueTests),
   ("sessions.host-channel", hostControlChannelTests),
