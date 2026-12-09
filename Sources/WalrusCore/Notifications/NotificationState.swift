@@ -43,13 +43,12 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
         if let reset, reset <= now { continue }
         let key = "\(snap.agent)/\(g.label)"
         if let alertedFor = alerted[key], alertedFor > 0, alertedFor <= now { alerted[key] = nil }
+        // Alerted before the reset time was known: note it as soon as any sample of this
+        // window carries it (not only one still above the threshold), or the window's end
+        // would never re-arm the alert.
+        if alerted[key] == 0, let reset { alerted[key] = reset }
         if g.percent >= Self.alertAt {
-          if let alertedFor = alerted[key] {
-            // Alerted before the reset time was known: note it now, or this window's end
-            // would never re-arm the alert.
-            if alertedFor == 0, let reset { alerted[key] = reset }
-            continue
-          }
+          guard alerted[key] == nil else { continue }
           alerted[key] = reset ?? 0
           out.append(Alert(agent: snap.agent, label: g.label, percent: g.percent, resetsAt: g.resetsAt))
         } else if g.percent < Self.rearmBelow {

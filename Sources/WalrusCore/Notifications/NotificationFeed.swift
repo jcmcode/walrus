@@ -22,11 +22,15 @@ public struct AppNotification: Codable, Identifiable, Hashable, Sendable {
   /// what happened and so differs every time: `NotificationFeed.add` keeps one unread entry
   /// of these per thread and kind. Optional so feeds saved before it existed still load.
   public var threadEvent: Bool?
+  /// The session the event came from when that is not `threadID` itself: a subagent's
+  /// event is filed under the thread that owns it, and seeing that subagent (in the viewer
+  /// or a split pane) settles this entry without the owner being opened.
+  public var sessionID: UUID?
 
   public init(
     id: UUID = UUID(), kind: Kind, title: String, body: String = "", threadID: UUID? = nil,
     agent: String? = nil, url: String? = nil, date: Date = Date(), read: Bool = false,
-    threadEvent: Bool? = nil
+    threadEvent: Bool? = nil, sessionID: UUID? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -38,6 +42,7 @@ public struct AppNotification: Codable, Identifiable, Hashable, Sendable {
     self.date = date
     self.read = read
     self.threadEvent = threadEvent
+    self.sessionID = sessionID
   }
 }
 
@@ -59,14 +64,16 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
   /// Add a notification. A repeat of the same unread event refreshes the existing entry
   /// instead of stacking. A session's own events (`threadEvent`) carry what happened in
   /// their body ("wants to run: swift test", the end of a reply), so every one differs: a
-  /// thread keeps one unread entry of those per kind, showing the latest. Everything else
+  /// thread keeps one unread entry of those per kind and source session (so two subagents
+  /// asking under one owner each keep theirs), showing the latest. Everything else
   /// matches on title and body, so two different things said about one thread (a merge
   /// result and the agent's "finished", two setup failures) each keep their own entry.
   public mutating func add(_ n: AppNotification) {
     let collapses = n.threadEvent == true && n.threadID != nil
     if let i = items.firstIndex(where: {
       !$0.read && $0.kind == n.kind && $0.threadID == n.threadID
-        && (collapses ? $0.threadEvent == true : $0.title == n.title && $0.body == n.body)
+        && (collapses
+          ? $0.threadEvent == true && $0.sessionID == n.sessionID : $0.title == n.title && $0.body == n.body)
     }) {
       var e = items.remove(at: i)
       e.title = n.title
@@ -88,6 +95,18 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
   /// Mark everything for a thread read (it was opened).
   public mutating func markRead(thread: UUID) {
     for i in items.indices where items[i].threadID == thread { items[i].read = true }
+  }
+
+  /// Mark what one subagent raised under its owning thread read (that subagent was seen).
+  /// Returns whether anything changed.
+  @discardableResult
+  public mutating func markRead(thread: UUID, session: UUID) -> Bool {
+    var changed = false
+    for i in items.indices where items[i].threadID == thread && items[i].sessionID == session && !items[i].read {
+      items[i].read = true
+      changed = true
+    }
+    return changed
   }
 
   public mutating func markAllRead() {

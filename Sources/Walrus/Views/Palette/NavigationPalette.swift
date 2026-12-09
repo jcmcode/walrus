@@ -115,9 +115,10 @@ enum NavigationPalette {
           search: "cancel interrupt") { session.cancel() }
     }
     // Opens another thread beside this one, as the sidebar's "Open in Split" does: the
-    // project's most recent thread that isn't already on screen.
+    // project's most recent thread that isn't already on screen. Not behind the Session
+    // Board or another view covering the panes, where the split would change unseen.
     let shown = Set(model.workspace.threadIDs)
-    if let project = model.project(for: thread),
+    if model.showingWorkspace, let project = model.project(for: thread),
       let other = model.threads(in: project).filter({ !shown.contains($0.id) && model.canPlace($0.id) })
         .max(by: { $0.updated < $1.updated })
     {

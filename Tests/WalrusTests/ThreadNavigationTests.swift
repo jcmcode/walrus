@@ -91,24 +91,49 @@ func threadNavigationTests(_ t: T) throws {
   // One rule for the key monitor, the menu items and the palette.
   typealias Gate = NavigationGate
   let front = Gate.State(mainWindowKey: true)
-  t.expect(Gate.allows(paneAction: false, possible: true, from: .shortcut, state: front))
-  t.expect(Gate.allows(paneAction: true, possible: true, from: .shortcut, state: front))
+  t.expect(Gate.allows(.attention, possible: true, from: .shortcut, state: front))
+  t.expect(Gate.allows(.pane, possible: true, from: .shortcut, state: front))
   // Nothing to do: the key is left alone (⌃Tab with one thread), from anywhere.
-  t.expect(!Gate.allows(paneAction: false, possible: false, from: .shortcut, state: front))
-  t.expect(!Gate.allows(paneAction: false, possible: false, from: .palette, state: front))
+  t.expect(!Gate.allows(.attention, possible: false, from: .shortcut, state: front))
+  t.expect(!Gate.allows(.attention, possible: false, from: .palette, state: front))
   // Another window has the keyboard, a sheet is up, or the palette is open.
-  t.expect(!Gate.allows(paneAction: true, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
-  t.expect(!Gate.allows(paneAction: false, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
-  t.expect(!Gate.allows(paneAction: false, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, sheetAttached: true)))
-  t.expect(!Gate.allows(paneAction: false, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
+  t.expect(!Gate.allows(.pane, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
+  t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
+  t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, sheetAttached: true)))
+  t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
   // The palette's own entries run with the palette open.
-  t.expect(Gate.allows(paneAction: false, possible: true, from: .palette, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
+  t.expect(Gate.allows(.attention, possible: true, from: .palette, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
   // Pane actions need the panes on screen; stepping threads from the Session Board is fine.
   let board = Gate.State(mainWindowKey: true, workspaceShowing: false)
-  t.expect(!Gate.allows(paneAction: true, possible: true, from: .shortcut, state: board))
-  t.expect(!Gate.allows(paneAction: true, possible: true, from: .palette, state: board))
-  t.expect(Gate.allows(paneAction: false, possible: true, from: .shortcut, state: board))
-  t.expect(Gate.allows(paneAction: false, possible: true, from: .palette, state: board))
+  t.expect(!Gate.allows(.pane, possible: true, from: .shortcut, state: board))
+  t.expect(!Gate.allows(.pane, possible: true, from: .palette, state: board))
+  t.expect(Gate.allows(.attention, possible: true, from: .shortcut, state: board))
+  t.expect(Gate.allows(.attention, possible: true, from: .palette, state: board))
+
+  // ⌃Tab switches threads from the composer, and is left to any other text being edited.
+  for focus in [Gate.Focus.composer, .other] {
+    t.expect(Gate.allows(.cycleThreads, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: focus)))
+  }
+  let renaming = Gate.State(mainWindowKey: true, focus: .otherText)
+  t.expect(!Gate.allows(.cycleThreads, possible: true, from: .shortcut, state: renaming))
+  // Only ⌃Tab: the other chords mean nothing to a text field.
+  t.expect(Gate.allows(.attention, possible: true, from: .shortcut, state: renaming))
+  t.expect(Gate.allows(.pane, possible: true, from: .shortcut, state: renaming))
+  t.expect(Gate.allows(.cycleThreads, possible: true, from: .palette, state: renaming))
+  t.expect(!Gate.allows(.cycleThreads, possible: false, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: .composer)))
+  t.expect(Gate.allows(.cycleThreads, possible: true, from: .shortcut, state: board))
+
+  // The only thing waiting is a subagent of the thread already in front: it is its own
+  // destination while that subagent is still to be opened, and nowhere once it is.
+  let alone = [
+    ThreadNavigation.Candidate(id: quietOne, status: .idle),
+    ThreadNavigation.Candidate(id: owner, status: .working, subagentWaiting: true),
+  ]
+  t.eq(ThreadNavigation.nextAttention(from: owner, in: alone), nil)
+  t.eq(ThreadNavigation.nextAttention(from: owner, in: alone, currentHasMore: true), owner)
+  // With somewhere else to go, the walk still moves on.
+  t.eq(ThreadNavigation.nextAttention(from: owner, in: withChild, currentHasMore: true), failed)
+  t.eq(ThreadNavigation.nextAttention(from: quietOne, in: alone, currentHasMore: true), owner)
 }
 
 /// Keyboard pane focus: the neighbour is the pane visually beside the active one.

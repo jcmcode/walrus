@@ -36,47 +36,96 @@ func notificationTextTests(_ t: T) throws {
     ChatItem(kind: .assistant, text: String(repeating: "long ", count: 100))
   ]).count <= NotificationText.bodyLimit)
 
-  // Needs input names the permission.
-  func prompt(_ title: String, kind: String?) -> PermissionPrompt {
-    PermissionPrompt(id: "7", tool: ToolInfo(id: "t", title: title, kind: kind), options: [])
+  // Needs input: a command is read from the request's input, never from its title.
+  func input(_ fields: [String: Any]) -> String {
+    String(decoding: try! JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted]), as: UTF8.self)
   }
-  // The request is quoted exactly as sent: no markdown stripping, no whitespace folding.
-  func summary(_ title: String, kind: String? = "execute", subagent: Bool = false) -> NotificationText.PermissionSummary {
-    NotificationText.permission(agent: "Codex", permission: prompt(title, kind: kind), subagent: subagent)
+  func run(_ command: String, title: String = "Tool call", key: String = "command", kind: String? = "execute") -> PermissionPrompt {
+    PermissionPrompt(
+      id: "7", tool: ToolInfo(id: "t", title: title, kind: kind, rawInput: input([key: command, "cwd": "/tmp/repo"])),
+      options: [])
   }
-  t.eq(summary("swift test"), .init(body: "Codex wants to run: swift test", complete: true))
-  t.eq(summary("`swift test`").body, "Codex wants to run: `swift test`")
-  t.eq(summary("echo `whoami`  >  **out**").body, "Codex wants to run: echo `whoami`  >  **out**")
-  t.eq(summary("Run swift test"), .init(body: "Codex needs approval: Run swift test", complete: true))
-  // A real command that happens to start with "run" keeps its first word.
-  t.eq(summary("run tests.sh").body, "Codex wants to run: run tests.sh")
-  t.eq(summary("  swift test\n"), .init(body: "Codex wants to run: swift test", complete: true))
-  t.eq(summary("Edit Sources/App.swift", kind: "edit"),
-    .init(body: "Codex needs approval: Edit Sources/App.swift", complete: true))
-  t.eq(NotificationText.needsInput(agent: "Claude", permission: prompt("Edit Sources/App.swift", kind: "edit")),
+  func titled(_ title: String, kind: String?, rawInput: String? = nil) -> PermissionPrompt {
+    PermissionPrompt(id: "7", tool: ToolInfo(id: "t", title: title, kind: kind, rawInput: rawInput), options: [])
+  }
+  func summary(_ prompt: PermissionPrompt?, subagent: Bool = false) -> NotificationText.PermissionSummary {
+    NotificationText.permission(agent: "Codex", permission: prompt, subagent: subagent)
+  }
+  let review = " Open the thread to review it."
+  t.eq(summary(run("swift test")), .init(body: "Codex wants to run: swift test", complete: true))
+  // The title is display only: a placeholder, a shortened or a different one changes nothing.
+  t.eq(summary(run("rm -rf build", title: "swift test")).body, "Codex wants to run: rm -rf build")
+  t.eq(summary(run("ls", title: "ls", key: "CommandLine")), .init(body: "Codex wants to run: ls", complete: true))
+  t.eq(NotificationText.command(of: run("swift test").tool!), "swift test")
+  // Quoted exactly: no markdown stripping, no whitespace folding.
+  t.eq(summary(run("echo `whoami`  >  **out**")).body, "Codex wants to run: echo `whoami`  >  **out**")
+  t.eq(summary(run("run tests.sh")).body, "Codex wants to run: run tests.sh")
+
+  // No readable command, no buttons: the title alone never backs Allow Once.
+  let placeholder = titled("Tool call", kind: "execute")
+  t.eq(summary(placeholder), .init(body: "Codex needs approval: Tool call", complete: false))
+  t.expect(!summary(titled("swift test", kind: "execute")).complete)
+  t.expect(!summary(titled("swift test", kind: "execute", rawInput: "swift test")).complete)  // not an object
+  t.expect(!summary(titled("swift test", kind: "execute", rawInput: input(["command": ["zsh", "-lc", "swift test"]]))).complete)
+  t.expect(!summary(titled("swift test", kind: "execute", rawInput: input(["command": "a", "cmd": "b"]))).complete)
+  t.expect(!summary(titled("swift test", kind: "execute", rawInput: input(["script": "swift test"]))).complete)
+  // Only execute requests: an edit's title names the file, not what is written to it.
+  let edit = titled(
+    "File NOTES.md", kind: "edit", rawInput: input(["Content": "hi\n", "Overwrite": true, "Path": "/tmp/acp-repo/NOTES.md"]))
+  t.eq(summary(edit), .init(body: "Codex needs approval: File NOTES.md", complete: false))
+  t.expect(!summary(run("curl example.com", kind: "fetch")).complete)
+  t.expect(!summary(run("swift test", kind: nil)).complete)
+  t.eq(NotificationText.needsInput(agent: "Claude", permission: titled("Edit Sources/App.swift", kind: "edit")),
     "Claude needs approval: Edit Sources/App.swift")
+
   // Several lines are never shown as one command, and never get one-click answers.
-  let multi = summary("set -C\nprintf x > f", subagent: true)
-  t.eq(multi, .init(body: "Codex subagent wants to run a 2-line command. Open the thread to review it.", complete: false))
+  let multi = summary(run("set -C\nprintf x > f", title: "set -C"), subagent: true)
+  t.eq(multi, .init(body: "Codex subagent wants to run a 2-line command." + review, complete: false))
   t.expect(!multi.body.contains("printf"))
-  t.eq(summary("a\r\nb\nc", kind: "edit").body, "Codex needs approval for a 3-line request. Open the thread to review it.")
+  t.eq(summary(titled("a\r\nb\nc", kind: "edit")).body, "Codex needs approval for a 3-line request." + review)
+  // Checked before any trimming: whitespace at the ends is part of what would run
+  // ("cat a\\ " names a file ending in a space), so it is never tidied away.
+  for edged in ["cat a\\ ", " swift test", "swift test\n", "swift test "] {
+    let s = summary(run(edged))
+    t.expect(!s.complete && !s.body.contains("wants to run: "), s.body)
+  }
+  t.eq(summary(run("")), .init(body: "Codex wants to run a command." + review, complete: false))
   // Too long to show whole: visibly cut, and not answerable from the banner.
   let longCommand = "make " + String(repeating: "target ", count: 40) + "&& rm -rf build"
-  let cut = summary(longCommand)
+  let cut = summary(run(longCommand))
   t.expect(!cut.complete && cut.body.hasSuffix("…") && cut.body.count <= NotificationText.bodyLimit, cut.body)
   t.expect(cut.body.hasPrefix("Codex wants to run: make target target"), cut.body)
   let fits = String(repeating: "x", count: NotificationText.bodyLimit - "Codex wants to run: ".count)
-  t.expect(summary(fits).complete && summary(fits).body.count == NotificationText.bodyLimit)
-  t.expect(!summary(fits + "y").complete)
+  t.expect(summary(run(fits)).complete && summary(run(fits)).body.count == NotificationText.bodyLimit)
+  t.expect(!summary(run(fits + "y")).complete)
   // Characters a banner draws nothing for: tabs, escapes, zero-width and direction marks.
   for hidden in ["ls\t-la", "echo a\u{1B}[2K", "rm \u{202E}fdp.exe", "git\u{200B} push"] {
-    let s = summary(hidden)
-    t.expect(!s.complete && s.body == "Codex wants to run a command with hidden characters. Open the thread to review it.", s.body)
+    let s = summary(run(hidden))
+    t.expect(!s.complete && s.body == "Codex wants to run a command with hidden characters." + review, s.body)
   }
   // Nothing to show.
-  t.eq(NotificationText.permission(agent: "Claude", permission: nil), .init(body: "Claude needs your input", complete: false))
-  t.eq(summary("  "), .init(body: "Codex needs your input", complete: false))
-  t.eq(NotificationText.permission(agent: "Claude", permission: PermissionPrompt(id: "1", tool: nil, options: [])).complete, false)
+  t.eq(summary(nil), .init(body: "Codex needs your input", complete: false))
+  t.eq(summary(titled("  ", kind: "execute")), .init(body: "Codex needs your input", complete: false))
+  t.eq(summary(PermissionPrompt(id: "1", tool: nil, options: [])).complete, false)
+
+  // The real captures: Codex's two-line command and agy's file write get no buttons;
+  // agy's `ls` does, and shows the command from its input.
+  func captured(_ agent: String, _ scenario: String) throws -> [ToolInfo] {
+    let url = fixturesDir.appendingPathComponent("acp/\(agent)/\(scenario).jsonl")
+    return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").compactMap { line in
+      guard let json = try? JSON.parse(String(line)), json["msg"]?["method"]?.string == "session/request_permission",
+        let call = json["msg"]?["params"]?["toolCall"]
+      else { return nil }
+      return TranscriptReducer.tool(from: call)
+    }
+  }
+  let codex = try captured("codex", "f_perm")
+  t.expect(!codex.isEmpty && codex.allSatisfy { !summary(PermissionPrompt(id: "0", tool: $0, options: [])).complete })
+  let agy = try captured("agy", "b_tools")
+  let agyBodies = agy.map { summary(PermissionPrompt(id: "0", tool: $0, options: [])) }
+  t.expect(agyBodies.contains(.init(body: "Codex wants to run: ls", complete: true)), "\(agyBodies)")
+  t.expect(agyBodies.contains(.init(body: "Codex needs approval: File NOTES.md", complete: false)), "\(agyBodies)")
+  t.eq(agyBodies.filter(\.complete).count, agy.filter { $0.kind == "execute" }.count)
   t.eq(NotificationText.error(agent: "Grok", message: ""), "Grok hit an error")
   t.eq(NotificationText.error(agent: "Grok", message: "connection\nclosed"), "Grok error: connection closed")
 
@@ -128,13 +177,31 @@ func notificationTextTests(_ t: T) throws {
   g.add(AppNotification(kind: .finished, title: "t", body: "Claude: Really done.", threadID: th, threadEvent: true))
   t.eq(g.items.filter { $0.kind == .finished }.map(\.body),
     ["Claude: Really done.", "Merged into main, again", "Merged into main"])
+  // A subagent's event is filed under its owner with the subagent as its source. Two
+  // subagents asking keep an entry each, and seeing one settles only its own.
+  var kids = NotificationFeed()
+  let childA = UUID(), childB = UUID()
+  kids.add(AppNotification(kind: .needsInput, title: "t", body: "own", threadID: th, threadEvent: true))
+  kids.add(AppNotification(kind: .needsInput, title: "t", body: "A 1", threadID: th, threadEvent: true, sessionID: childA))
+  kids.add(AppNotification(kind: .needsInput, title: "t", body: "B 1", threadID: th, threadEvent: true, sessionID: childB))
+  kids.add(AppNotification(kind: .needsInput, title: "t", body: "A 2", threadID: th, threadEvent: true, sessionID: childA))
+  t.eq(kids.items.map(\.body), ["A 2", "B 1", "own"])
+  t.expect(kids.markRead(thread: th, session: childA))
+  t.expect(!kids.markRead(thread: th, session: childA))
+  t.eq(kids.items.filter { !$0.read }.map(\.body), ["B 1", "own"])
+  t.eq(kids.unreadThreadIDs, [th])
+  t.expect(!kids.markRead(thread: childB, session: childB))  // filed under the owner, not the child
+  kids.markRead(thread: th)
+  t.eq(kids.unread, 0)
+
   // The flag survives a save, and a feed saved before it existed still loads.
   let round = try JSONDecoder().decode(NotificationFeed.self, from: JSONEncoder().encode(g))
   t.eq(round, g)
   let legacy = #"{"items":[{"id":"\#(UUID().uuidString)","kind":"finished","title":"t","body":"b","date":0,"read":false}]}"#
   let old = try JSONDecoder().decode(NotificationFeed.self, from: Data(legacy.utf8))
   t.eq(old.items.count, 1)
-  t.expect(old.items.first?.threadEvent == nil)
+  t.expect(old.items.first?.threadEvent == nil && old.items.first?.sessionID == nil)
+  t.eq(try JSONDecoder().decode(NotificationFeed.self, from: JSONEncoder().encode(kids)), kids)
 }
 
 func bannerPayloadTests(_ t: T) throws {
@@ -214,7 +281,24 @@ func bannerPayloadTests(_ t: T) throws {
   t.expect(tickets.redeem(session: sub, ticket: stale2, optionID: "a1", current: other) == nil)
   t.expect(tickets.redeem(session: sub, ticket: "guess", optionID: "a1", current: other) == nil)
   t.expect(tickets.redeem(session: thread, ticket: fresh, optionID: "a1", current: other) == nil)  // another session
-  t.expect(tickets.redeem(session: sub, ticket: fresh, optionID: "r1", current: other) == reject)  // stale presses left it live
+  // Those stale presses left the live banner alone, and so does the notice being replayed
+  // or the banner being raised again for the same prompt: it keeps its ticket.
+  t.expect(tickets.isLive(session: sub, prompt: other) && !tickets.isLive(session: sub, prompt: asked))
+  tickets.sync(session: sub, current: other)
+  t.eq(tickets.issue(session: sub, prompt: other), fresh)
+  t.expect(tickets.redeem(session: sub, ticket: fresh, optionID: "r1", current: other) == reject)
+  t.expect(!tickets.isLive(session: sub, prompt: other) && tickets.isEmpty)
+
+  // A ticket does not outlive its prompt: answered elsewhere, replaced, or the session gone.
+  let a = UUID(), b = UUID(), c = UUID()
+  _ = tickets.issue(session: a, prompt: asked)
+  _ = tickets.issue(session: b, prompt: asked)
+  _ = tickets.issue(session: c, prompt: asked)
+  tickets.prune { $0 == a ? asked : $0 == b ? other : nil }
+  t.expect(tickets.isLive(session: a, prompt: asked) && !tickets.isLive(session: b, prompt: asked)
+    && !tickets.isLive(session: c, prompt: asked))
+  tickets.sync(session: a, current: nil)
+  t.expect(tickets.isEmpty)
 
   // Same id, same command, but the option now means "always": the kind is checked live.
   let live = tickets.issue(session: sub, prompt: asked)
@@ -302,6 +386,12 @@ func notificationStateTests(_ t: T) throws {
   t.expect(late.check(snap(94, reset: resetAt.addingTimeInterval(60)), now: now).isEmpty)
   t.eq(late, filled)  // a known reset is kept
   t.eq(late.check(snap(95, reset: nextReset), now: afterReset).count, 1)
+  // Learned from a sample that has dipped under the alert line (but not re-armed): the
+  // reset still has to be noted, or the next window's alert would be swallowed.
+  var dipped = unknown
+  t.expect(dipped.check(snap(82, reset: resetAt), now: now).isEmpty)
+  t.expect(dipped != unknown)
+  t.eq(dipped.check(snap(94, reset: nextReset), now: afterReset).count, 1)
   // Without the reset ever being learned it stays latched until it reads low.
   var never = unknown
   t.expect(never.check(snap(95), now: afterReset).isEmpty)

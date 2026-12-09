@@ -22,8 +22,10 @@ package enum NotificationText {
   /// What a permission banner says, and whether it says all of it.
   package struct PermissionSummary: Equatable, Sendable {
     package var body: String
-    /// The body shows the whole request exactly as the agent sent it. Only then may Allow
-    /// Once / Deny sit beside it: a button must never approve more than the banner shows.
+    /// The body shows the whole operation exactly: a shell command, taken from the
+    /// request's own input, on one line and in full. Only then may Allow Once / Deny sit
+    /// beside it: a button must never approve more than the banner shows. Every other
+    /// request (edits, fetches, anything whose input can't be read) is not `complete`.
     package var complete: Bool
 
     package init(body: String, complete: Bool) {
@@ -32,39 +34,67 @@ package enum NotificationText {
     }
   }
 
-  /// "Codex wants to run: swift test". Names what the prompt is about so the banner can be
-  /// answered without opening the thread; "needs your input" when it has no title.
+  /// The shell command an execute request would run, read from the request's input. Never
+  /// from its title, which is for display: agents shorten it, and a request without one
+  /// gets the placeholder "Tool call". Nil unless the input is an object carrying exactly
+  /// one of the known command fields as a string (Claude and Codex `command`, agy
+  /// `CommandLine`); an argument list or an unknown shape is not guessed at.
+  package static func command(of tool: ToolInfo) -> String? {
+    guard tool.kind == "execute", let raw = tool.rawInput, let data = raw.data(using: .utf8),
+      let input = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    else { return nil }
+    let found = ["command", "CommandLine", "cmd"].compactMap { input[$0] }
+    return found.count == 1 ? found[0] as? String : nil
+  }
+
+  /// "Codex wants to run: swift test", so the banner can be answered without opening the
+  /// thread; otherwise what the request is called, or "needs your input".
   ///
-  /// The request is quoted literally: no markdown stripping, no whitespace folding, since
-  /// either can change what a shell command means (two lines read as one, a backtick
-  /// substitution vanishing). One that can't be shown whole on one line (several lines,
-  /// too long, characters that don't display) is described instead, and is not `complete`.
+  /// A command is quoted literally and checked before anything is done to it: no markdown
+  /// stripping, no whitespace folding, no trimming, since each can change what a shell
+  /// runs (two lines read as one, a backtick substitution vanishing, an escaped trailing
+  /// space). One that can't be shown whole on one line is described instead.
   package static func permission(agent: String, permission: PermissionPrompt?, subagent: Bool = false)
     -> PermissionSummary
   {
     let who = subagent ? "\(agent) subagent" : agent
-    let title = permission?.tool?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    guard let tool = permission?.tool, !title.isEmpty else {
+    func described(_ what: String) -> PermissionSummary {
+      PermissionSummary(body: "\(who) \(what). Open the thread to review it.", complete: false)
+    }
+    guard let tool = permission?.tool else {
       return PermissionSummary(body: "\(who) needs your input", complete: false)
     }
-    let execute = tool.kind == "execute"
+    if let command = command(of: tool) {
+      let lines = command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+      if lines > 1 { return described("wants to run a \(lines)-line command") }
+      if command.unicodeScalars.contains(where: isUndisplayed) {
+        return described("wants to run a command with hidden characters")
+      }
+      guard let first = command.first, let last = command.last, !first.isWhitespace, !last.isWhitespace else {
+        return described(command.isEmpty ? "wants to run a command" : "wants to run a command with spaces at its ends")
+      }
+      let lead = "\(who) wants to run: "
+      let room = max(20, bodyLimit - lead.count)
+      guard command.count <= room else {
+        return PermissionSummary(body: lead + command.prefix(room - 1) + "…", complete: false)
+      }
+      return PermissionSummary(body: lead + command, complete: true)
+    }
+    // Anything else is named by its title and answered in the thread: a title says which
+    // file or page, not what will be written to it or sent.
+    let title = tool.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !title.isEmpty else { return PermissionSummary(body: "\(who) needs your input", complete: false) }
     let lines = title.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
     if lines > 1 {
-      let what = execute ? "wants to run a \(lines)-line command" : "needs approval for a \(lines)-line request"
-      return PermissionSummary(body: "\(who) \(what). Open the thread to review it.", complete: false)
+      return described(tool.kind == "execute" ? "wants to run a \(lines)-line command" : "needs approval for a \(lines)-line request")
     }
     if title.unicodeScalars.contains(where: isUndisplayed) {
-      let what = execute ? "wants to run a command" : "needs approval for a request"
-      return PermissionSummary(
-        body: "\(who) \(what) with hidden characters. Open the thread to review it.", complete: false)
+      return described("needs approval for a request with hidden characters")
     }
-    // Some agents already title a command "Run swift test".
-    let lead = execute && !title.hasPrefix("Run ") ? "\(who) wants to run: " : "\(who) needs approval: "
+    let lead = "\(who) needs approval: "
     let room = max(20, bodyLimit - lead.count)
-    guard title.count <= room else {
-      return PermissionSummary(body: lead + title.prefix(room - 1) + "…", complete: false)
-    }
-    return PermissionSummary(body: lead + title, complete: true)
+    let shown = title.count <= room ? title : title.prefix(room - 1) + "…"
+    return PermissionSummary(body: lead + shown, complete: false)
   }
 
   package static func needsInput(agent: String, permission: PermissionPrompt?, subagent: Bool = false) -> String {

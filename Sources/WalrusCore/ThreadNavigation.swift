@@ -72,12 +72,16 @@ package enum ThreadNavigation {
   /// is the reason the last jump landed on `current`: the walk then carries on from where
   /// that thread stood instead of starting over, or a second unread thread would only be
   /// reached after going round every permission and error again.
+  ///
+  /// `currentHasMore`: the current thread still has something to show that isn't on screen
+  /// (a subagent waiting on a permission, not yet opened). When it is the only thread in
+  /// the queue it is then its own destination, instead of there being nowhere to go.
   package static func nextAttention(
-    from current: UUID?, in order: [Candidate], arrivedAs: Attention? = nil
+    from current: UUID?, in order: [Candidate], arrivedAs: Attention? = nil, currentHasMore: Bool = false
   ) -> UUID? {
     let queue = ranked(order)
     if let current, queue.contains(where: { $0.id == current }) {
-      return step(from: current, in: queue.map(\.id), by: 1)
+      return step(from: current, in: queue.map(\.id), by: 1) ?? (currentHasMore ? current : nil)
     }
     if let arrivedAs, let position = order.firstIndex(where: { $0.id == current }),
       let later = queue.first(where: {
@@ -101,6 +105,24 @@ package enum NavigationGate {
     case palette
   }
 
+  package enum Action: Sendable {
+    /// ⌃Tab / ⌃⇧Tab, which are also how a text field moves the keyboard on.
+    case cycleThreads
+    case attention
+    /// Changes the split layout or moves within it; needs the panes on screen.
+    case pane
+  }
+
+  /// What has the keyboard inside the main window.
+  package enum Focus: Sendable {
+    /// A thread's composer. ⌃Tab switching threads from here is the main use of the key.
+    case composer
+    /// Any other editable text: an inline rename field, a find field, the sidebar filter.
+    case otherText
+    /// A transcript, a terminal, a web page, nothing.
+    case other
+  }
+
   /// What the window is doing right now.
   package struct State: Equatable, Sendable {
     package var mainWindowKey: Bool
@@ -109,25 +131,32 @@ package enum NavigationGate {
     /// The workspace (the panes) is what the main window shows, not the Session Board,
     /// GitHub, the branch graph or a Ramble.
     package var workspaceShowing: Bool
+    package var focus: Focus
 
-    package init(mainWindowKey: Bool, sheetAttached: Bool = false, paletteOpen: Bool = false, workspaceShowing: Bool = true) {
+    package init(
+      mainWindowKey: Bool, sheetAttached: Bool = false, paletteOpen: Bool = false, workspaceShowing: Bool = true,
+      focus: Focus = .other
+    ) {
       self.mainWindowKey = mainWindowKey
       self.sheetAttached = sheetAttached
       self.paletteOpen = paletteOpen
       self.workspaceShowing = workspaceShowing
+      self.focus = focus
     }
   }
 
-  /// `paneAction` is one that changes the split layout or moves within it; it needs the
-  /// panes on screen. `possible` is whether the action would do anything (another thread
-  /// to step to, a neighbouring pane): a key that would do nothing is left for whatever
-  /// has focus. A shortcut also needs the main window to hold the keyboard with nothing
-  /// over it: not a sheet, not the palette, not another window.
-  package static func allows(paneAction: Bool, possible: Bool, from source: Source, state: State) -> Bool {
-    guard possible, !paneAction || state.workspaceShowing else { return false }
+  /// `possible` is whether the action would do anything (another thread to step to, a
+  /// neighbouring pane): a key that would do nothing is left for whatever has focus. A
+  /// shortcut also needs the main window to hold the keyboard with nothing over it: not a
+  /// sheet, not the palette, not another window. And ⌃Tab is left to an editable text
+  /// field that has the keyboard, except the composer.
+  package static func allows(_ action: Action, possible: Bool, from source: Source, state: State) -> Bool {
+    guard possible, action != .pane || state.workspaceShowing else { return false }
     switch source {
     case .palette: return true
-    case .shortcut: return state.mainWindowKey && !state.sheetAttached && !state.paletteOpen
+    case .shortcut:
+      guard state.mainWindowKey, !state.sheetAttached, !state.paletteOpen else { return false }
+      return !(action == .cycleThreads && state.focus == .otherText)
     }
   }
 }

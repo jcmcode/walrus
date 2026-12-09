@@ -86,6 +86,8 @@ enum ThreadNavSnapshots {
     model.postNotification(
       AppNotification(kind: .finished, title: unread.title, body: "finished", threadID: unread.id, agent: unread.agent))
     // Behind the Session Board the thread is not on screen.
+    let splitTitles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
+    check("palette offers splits over the workspace", splitTitles.contains("Split Right") && splitTitles.contains("Split Below"))
     model.openKanban(p1)
     model.threadBecameVisible()
     check("not read behind the Session Board", model[unread: unread.id] && model.watchedThread == nil)
@@ -94,7 +96,8 @@ enum ThreadNavSnapshots {
         && !model.canNavigate(.focus(.leading), from: .palette) && model.canNavigate(.cycle(1), from: .palette))
     let boardTitles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
     check("palette hides pane actions behind the board",
-      !boardTitles.contains("Close Pane") && !boardTitles.contains("Zoom Pane") && boardTitles.contains("Next Thread"))
+      !boardTitles.contains("Close Pane") && !boardTitles.contains("Zoom Pane") && boardTitles.contains("Next Thread")
+        && !boardTitles.contains("Split Right") && !boardTitles.contains("Split Below"))
     let panesBefore = model.workspace.threadIDs
     model.closeActivePane()
     check("close pane does nothing behind the board", model.workspace.threadIDs == panesBefore)
@@ -147,6 +150,74 @@ enum ThreadNavSnapshots {
       model.selection == quiet.id && SubagentNavigator.shared.path == [.session(threadID: child.id)]
         && SubagentNavigator.shared.ownerThreadID == quiet.id)
     SubagentNavigator.shared.close()
+
+    // With that subagent the only thing waiting and its owner already in front, ⇧⌘J still
+    // has somewhere to go: the subagent.
+    let waitingSession = model.session(for: waiting, cachedItems: [])
+    let erroredSession = model.session(for: errored, cachedItems: [])
+    waitingSession.status = .idle
+    erroredSession.status = .idle
+    check("selected owner's waiting subagent is a destination",
+      model.selection == quiet.id && model.nextAttentionThread == quiet.id && model.canNavigate(.attention, from: .palette))
+    model.jumpToNextAttention()
+    check("jump from the owner opens its subagent",
+      model.selection == quiet.id && SubagentNavigator.shared.path == [.session(threadID: child.id)])
+    check("nothing further once it is open", model.nextAttentionThread == nil)
+    SubagentNavigator.shared.close()
+    waitingSession.status = .needsInput
+    erroredSession.status = .error
+
+    // The subagent's prompt is filed under its owner, with the subagent as its source.
+    model.threadBecameVisible()
+    model.notifyNeedsInput(child)
+    let filed = model.notifications.items.first
+    check("subagent prompt filed under its owner",
+      model[unread: quiet.id] && filed?.threadID == quiet.id && filed?.sessionID == child.id
+        && filed?.body == "Codex subagent needs approval: swift test")
+    // Seeing the subagent in the viewer sheet settles that entry, and a notice replayed
+    // while it is on screen is not news.
+    SubagentNavigator.shared.open(.session(threadID: child.id), owner: quiet.id)
+    model.notificationPrefs.assumesViewerSheet = true
+    model.threadBecameVisible()
+    check("seeing the subagent in the viewer marks its entry read",
+      !model[unread: quiet.id] && model.watchedSessions == [child.id] && model.watchedThread == nil)
+    model.notifyNeedsInput(child)
+    check("no notice for a subagent on screen", !model[unread: quiet.id])
+    model.notificationPrefs.assumesViewerSheet = false
+    SubagentNavigator.shared.close()
+    // Docked as a split pane and made active, it is watched the same way; its owner's own
+    // entry is not touched by that.
+    model.threadBecameVisible()
+    model.notifyNeedsInput(child)
+    model.selection = unread2.id
+    model.threadBecameVisible()
+    model.postNotification(
+      AppNotification(kind: .finished, title: quiet.title, body: "finished", threadID: quiet.id, threadEvent: true))
+    model.selection = quiet.id
+    model.notificationPrefs.assumesKeyWindow = false
+    model.placeThread(child.id, beside: quiet.id, edge: .trailing)
+    model.activatePane(child.id)
+    model.notificationPrefs.assumesKeyWindow = true
+    model.threadBecameVisible()
+    let left = model.notifications.items.filter { $0.threadID == quiet.id && !$0.read }
+    check("seeing the subagent in a pane settles only its own entry",
+      model.watchedSessions == [child.id] && left.count == 1 && left.first?.sessionID == nil,
+      "\(left.map { "\($0.kind) \($0.sessionID?.uuidString ?? "own")" })")
+    model.closePane(child.id)
+    model.selection = quiet.id
+    model.threadBecameVisible()
+
+    // The command palette covers the workspace: the thread beneath it is not being watched.
+    model.showPalette = true
+    model.threadBecameVisible()
+    model.postNotification(
+      AppNotification(kind: .finished, title: quiet.title, body: "finished", threadID: quiet.id, threadEvent: true))
+    model.threadBecameVisible(force: true)
+    check("not read under the palette", model[unread: quiet.id] && model.watchedSessions.isEmpty)
+    model.showPalette = false
+    model.threadBecameVisible()
+    check("read once the palette closes", !model[unread: quiet.id])
+
     asking.permission = nil
     check("owner leaves the queue once answered", model.nextAttentionThread == waiting.id)
     model.threads.removeAll { $0.id == child.id }
@@ -195,6 +266,18 @@ enum ThreadNavSnapshots {
     model.closeActivePane()
     model.closeActivePane()
     check("last pane stays", model.workspace.threadIDs.count == 1)
+
+    // ⇧⌘G steps back in an open find bar only for that key press itself.
+    func key(_ characters: String, code: UInt16, _ flags: NSEvent.ModifierFlags) -> NSEvent? {
+      NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+        characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
+    }
+    check("find previous key",
+      key("G", code: 5, [.command, .shift]).map(TranscriptCommands.isFindPreviousKey) == true
+        && key("\r", code: 36, []).map(TranscriptCommands.isFindPreviousKey) == false
+        && key("g", code: 5, [.command]).map(TranscriptCommands.isFindPreviousKey) == false
+        && key("G", code: 5, [.command, .shift, .option]).map(TranscriptCommands.isFindPreviousKey) == false)
 
     // Key chords, as the event monitor reads them.
     typealias Keys = NavigationKeys
