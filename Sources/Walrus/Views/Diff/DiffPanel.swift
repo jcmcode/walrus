@@ -32,9 +32,26 @@ struct DiffPanel: View {
           .background(Theme.sidebar)
       } else {
         DiffHeader(model: model)
+        if let base = model.branchBase { DiffModeBar(model: model, base: base) }
         Hairline()
-        if model.status.files.isEmpty {
-          placeholder("Working tree clean", systemImage: "checkmark.circle", detail: nil)
+        if model.mode == .branch {
+          if !model.branchLoaded {
+            ProgressView().controlSize(.small)
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+              .background(Theme.bg)
+          } else if model.branchFiles.isEmpty {
+            placeholder(
+              "No changes since \(model.branchBase?.label ?? "the base")", systemImage: "checkmark.circle",
+              detail: nil)
+          } else {
+            FileListView(model: model, threadID: threadID, appModel: appModel)
+            Hairline()
+            DiffViewer(model: model, threadID: threadID, appModel: appModel)
+          }
+        } else if model.status.files.isEmpty {
+          placeholder(
+            "Working tree clean", systemImage: "checkmark.circle",
+            detail: model.branchBase.map { "Switch to Branch to review the commits since \($0.label)" })
         } else {
           CommitBar(model: model, threadID: threadID, appModel: appModel)
           Hairline()
@@ -51,6 +68,8 @@ struct DiffPanel: View {
       // pauses while Walrus is in the background (refreshing on return) and eases off
       // while the tree stays the same.
       do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+      // Read here, not in `body`, so the panel doesn't re-render with the thread index.
+      model.pinnedBase = threadID.flatMap { appModel.threadInfo(for: $0)?.worktreeBaseSHA }
       GitStatusShare.panelAppeared(cwd)
       defer { GitStatusShare.panelDisappeared(cwd) }
       await model.refresh(force: true)
@@ -134,6 +153,26 @@ final class DiffModel {
   /// beside the field instead of replacing their text.
   var generatedMessage: String?
 
+  /// What the list and viewer show. Working tree is the staging view. Branch is a read-only
+  /// review of everything since the branch left its base, so work an agent has already
+  /// committed can still be read here.
+  enum Mode { case workingTree, branch }
+  private(set) var mode = Mode.workingTree
+  /// Where the branch review starts. Nil hides the toggle: there is no base branch, this IS
+  /// the base branch, or nothing has been committed since.
+  var branchBase: BranchBase?
+  var branchFiles: [GitFileChange] = []
+  var branchStats: [String: [Int]] = [:]
+  var branchLoaded = false
+  /// The commit the thread's worktree was created from, when Walrus recorded one.
+  @ObservationIgnored var pinnedBase: String?
+  /// HEAD and branch the base was last resolved for. A merge-base only moves when HEAD does.
+  @ObservationIgnored private var branchBaseKey: String?
+  /// What the branch list was last built from; equal means nothing to redo.
+  @ObservationIgnored private var branchToken: BranchToken?
+  /// The row to return to in the mode that isn't showing.
+  @ObservationIgnored private var otherSelection: String?
+
   private var token: Token?
   private var root: String?
   private let prPoller = BranchPullRequestPoller(interval: 60)
@@ -151,8 +190,11 @@ final class DiffModel {
 
   var selected: GitFileChange? {
     guard let selection else { return nil }
-    return status.files.first { $0.id == selection }
+    return (mode == .branch ? branchFiles : status.files).first { $0.id == selection }
   }
+
+  /// +/- counts for a row in the list that is showing.
+  func stat(_ c: GitFileChange) -> [Int]? { (mode == .branch ? branchStats : stats)[c.id] }
 
   private(set) var sections: [GitFileChange.Area: [GitFileChange]] = [:]
   private(set) var dirtyCount = 0
@@ -164,6 +206,10 @@ final class DiffModel {
   private struct Token: Equatable {
     var raw: String
     var modified: [Date?]
+  }
+  private struct BranchToken: Equatable {
+    var base: String
+    var token: Token
   }
   private struct Snapshot {
     var token: Token
@@ -224,6 +270,7 @@ final class DiffModel {
       if case .untrackedFileChanged = change, diff?.untracked == shown {
         await loadDiff()?.value
       }
+      await refreshBranch()
       return
     }
     unchangedPolls = 0
@@ -236,7 +283,7 @@ final class DiffModel {
     status = snapshot?.status ?? GitStatus()
     stats = snapshot?.stats ?? [:]
     loaded = true
-    if selected == nil {
+    if mode == .workingTree, selected == nil {
       selection = firstChange?.id
       diff = nil
     }
@@ -245,7 +292,72 @@ final class DiffModel {
       diff = nil
     }
     updatePR()
+    // The branch list reloads its own diff, and only when its token moved.
+    if mode == .workingTree { await loadDiff()?.value }
+    await refreshBranch(force: force)
+  }
+
+  /// The identity of HEAD inside a porcelain v2 status: its commit and branch name.
+  private nonisolated static func headKey(_ raw: String) -> String {
+    raw.split(separator: "\0").prefix { $0.hasPrefix("# ") }
+      .filter { $0.hasPrefix("# branch.oid ") || $0.hasPrefix("# branch.head ") }
+      .joined(separator: "\n")
+  }
+
+  /// Runs after every status poll and costs no Git call when nothing moved: the base is
+  /// resolved again only when HEAD changes, and the file list is rebuilt only while Branch
+  /// is showing and the status token (which carries HEAD) or the base changed.
+  private func refreshBranch(force: Bool = false) async {
+    guard !isStaticPreview else { return }
+    guard !notRepo, let token else {
+      branchBaseKey = nil
+      branchToken = nil
+      if branchBase != nil { branchBase = nil }
+      if mode == .branch { setMode(.workingTree) }
+      return
+    }
+    let cwd = cwd
+    let key = Self.headKey(token.raw)
+    if force || key != branchBaseKey {
+      let pinned = pinnedBase
+      let base = await Task.detached(priority: .utility) { Git.branchBase(cwd, pinned: pinned) }.value
+      guard self.token == token, !Task.isCancelled else { return }
+      branchBaseKey = key
+      if branchBase != base { branchBase = base }
+      if base == nil, mode == .branch { setMode(.workingTree) }
+    }
+    guard mode == .branch, let base = branchBase else { return }
+    let wanted = BranchToken(base: base.sha, token: token)
+    guard force || wanted != branchToken else { return }
+    let changes = await Task.detached(priority: .utility) { Git.branchChanges(cwd: cwd, base: base.sha) }.value
+    guard mode == .branch, branchBase == base, self.token == token, !Task.isCancelled else { return }
+    branchToken = wanted
+    branchFiles = changes?.files ?? []
+    branchStats = changes?.stats ?? [:]
+    branchLoaded = true
+    if selected == nil {
+      selection = branchFiles.first?.id
+      diff = nil
+    }
     await loadDiff()?.value
+  }
+
+  func setMode(_ new: Mode) {
+    guard mode != new, new == .workingTree || branchBase != nil else { return }
+    cancelDiffLoad()
+    (selection, otherSelection) = (otherSelection, selection)
+    mode = new
+    diff = nil
+    pendingDiscard = nil
+    if new == .branch {
+      diffLoading = true
+      // Rebuild the list on every switch: it is a few Git calls, and it reloads the diff.
+      branchToken = nil
+      Task { await refreshBranch() }
+    } else {
+      if selected == nil { selection = firstChange?.id }
+      loadDiff()
+    }
   }
 
   func select(_ c: GitFileChange) {
@@ -266,9 +378,10 @@ final class DiffModel {
     }
     let cwd = cwd
     let untracked = c.area == .untracked ? fullURL(c) : nil
+    let base = mode == .branch ? branchBase?.sha : nil
     diffLoading = diff == nil
     diffTask = Task {
-      guard let parsed = await DiffPresentation.load(cwd: cwd, change: c, untracked: untracked),
+      guard let parsed = await DiffPresentation.load(cwd: cwd, change: c, untracked: untracked, base: base),
         !Task.isCancelled else { return }
       diff = parsed
       diffLoading = false
@@ -432,6 +545,52 @@ private struct DiffHeader: View {
     }
     .padding(.horizontal, 10).padding(.vertical, 7)
     .background(Theme.sidebar)
+  }
+}
+
+/// The Working Tree / Branch switch. It sits under the header in its own row, and only when
+/// the branch has a base to compare with.
+private struct DiffModeBar: View {
+  let model: DiffModel
+  let base: BranchBase
+
+  var body: some View {
+    HStack(spacing: 8) {
+      HStack(spacing: 0) {
+        segment("Working Tree", .workingTree, help: "Staged, unstaged and untracked changes")
+        segment(
+          "Branch", .branch,
+          help: "Everything changed since this branch left \(base.label), uncommitted work included. Read-only.")
+      }
+      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      if model.mode == .branch {
+        Text("since \(base.label)")
+          .font(Theme.mono(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .lineLimit(1).truncationMode(.middle)
+          .help("Compared with \(String(base.sha.prefix(7)))")
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 10).padding(.bottom, 7)
+    .background(Theme.sidebar)
+  }
+
+  private func segment(_ title: String, _ mode: DiffModel.Mode, help: String) -> some View {
+    let on = model.mode == mode
+    return Button {
+      model.setMode(mode)
+    } label: {
+      Text(title)
+        .font(Theme.ui(10.5, on ? .semibold : .regular))
+        .foregroundStyle(on ? Theme.text : Theme.textMuted)
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(on ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help(help)
   }
 }
 
@@ -628,14 +787,37 @@ private struct FileListView: View {
   var body: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 1) {
-        section("Staged", .staged, bulkTitle: "Unstage All", bulkAction: { model.unstageAll() })
-        section("Changes", .unstaged, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
-        section("Untracked", .untracked, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
+        if model.mode == .branch {
+          branchSection
+        } else {
+          section("Staged", .staged, bulkTitle: "Unstage All", bulkAction: { model.unstageAll() })
+          section("Changes", .unstaged, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
+          section("Untracked", .untracked, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
+        }
       }
       .padding(.vertical, 4)
     }
     .frame(maxHeight: 195)
     .background(Theme.sidebar)
+  }
+
+  /// One flat, read-only list: a branch review has no staging areas.
+  @ViewBuilder
+  private var branchSection: some View {
+    HStack(spacing: 6) {
+      Text("CHANGED ON BRANCH")
+        .font(Theme.mono(10, .semibold))
+        .foregroundStyle(Theme.textMuted)
+      Text("\(model.branchFiles.count)")
+        .font(Theme.mono(10))
+        .foregroundStyle(Theme.textFaint)
+      Spacer()
+    }
+    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
+
+    ForEach(model.branchFiles) { c in
+      FileRow(model: model, change: c, threadID: threadID, appModel: appModel, readOnly: true)
+    }
   }
 
   @ViewBuilder
@@ -671,12 +853,14 @@ private struct FileRow: View {
   let change: GitFileChange
   let threadID: UUID?
   let appModel: AppModel
+  /// Branch review rows: nothing to stage or discard.
+  var readOnly = false
   @State private var hover = false
 
   var body: some View {
     let name = (change.path as NSString).lastPathComponent
     let dir = (change.path as NSString).deletingLastPathComponent
-    let stat = model.stats["\(change.area.rawValue):\(change.path)"]
+    let stat = model.stat(change)
     let selected = model.selection == change.id
     HStack(spacing: 6) {
       Text(String(change.status))
@@ -715,15 +899,17 @@ private struct FileRow: View {
     .onTapGesture { model.select(change) }
     .onHover { hover = $0 }
     .contextMenu {
-      if change.area == .staged {
-        Button("Unstage") { model.unstage(change) }
-      } else {
-        Button("Stage") { model.stage(change) }
-        Button(change.area == .untracked ? "Delete File…" : "Discard Changes…", role: .destructive) {
-          model.pendingDiscard = change
+      if !readOnly {
+        if change.area == .staged {
+          Button("Unstage") { model.unstage(change) }
+        } else {
+          Button("Stage") { model.stage(change) }
+          Button(change.area == .untracked ? "Delete File…" : "Discard Changes…", role: .destructive) {
+            model.pendingDiscard = change
+          }
         }
+        Divider()
       }
-      Divider()
       if let tid = threadID {
         Button("Mention @\(name) in Chat") {
           appModel.insertIntoComposer("@\(change.path) ", thread: tid)
@@ -748,7 +934,9 @@ private struct FileRow: View {
         .buttonStyle(.plain)
         .help("Mention @\(change.path) in chat")
       }
-      if change.area == .staged {
+      if readOnly {
+        EmptyView()
+      } else if change.area == .staged {
         icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }
       } else {
         icon("plus.circle", "Stage", Theme.green) { model.stage(change) }
@@ -812,11 +1000,14 @@ struct DiffPresentation: Sendable {
   }
   private(set) var untracked: Stamp?
 
-  @concurrent static func load(cwd: String, change: GitFileChange, untracked: URL?) async -> Self? {
+  /// `base` is the commit a branch review starts from; nil shows the change's own area.
+  @concurrent static func load(
+    cwd: String, change: GitFileChange, untracked: URL?, base: String? = nil
+  ) async -> Self? {
     guard !Task.isCancelled else { return nil }
     // Take the sample before reading so a write during git diff is picked up by the next poll.
     let before = untracked.map(Stamp.init)
-    let raw = Git.fileDiff(cwd, change: change)
+    let raw = base.map { Git.fileDiff(cwd, change: change, base: $0) } ?? Git.fileDiff(cwd, change: change)
     guard !Task.isCancelled else { return nil }
     var result = DiffPresentation(Git.parseDiff(raw))
     result.untracked = before
@@ -887,17 +1078,19 @@ private struct DiffViewer: View {
         .font(Theme.mono(10.5))
       }
       Spacer(minLength: 4)
-      Button {
-        if c.area == .staged { model.unstage(c) } else { model.stage(c) }
-      } label: {
-        Text(c.area == .staged ? "Unstage" : "Stage")
-          .font(Theme.ui(10.5, .medium))
-          .foregroundStyle(c.area == .staged ? Theme.textDim : Theme.green)
-          .padding(.horizontal, 6).padding(.vertical, 2)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+      if model.mode == .workingTree {
+        Button {
+          if c.area == .staged { model.unstage(c) } else { model.stage(c) }
+        } label: {
+          Text(c.area == .staged ? "Unstage" : "Stage")
+            .font(Theme.ui(10.5, .medium))
+            .foregroundStyle(c.area == .staged ? Theme.textDim : Theme.green)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+            .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
       }
-      .buttonStyle(.plain)
       Button {
         appModel.openFile(model.fullURL(c).path, in: model.cwd)
       } label: {

@@ -45,8 +45,42 @@ enum DiffSnapshots {
       +  }
       """))
 
+    dm.branchBase = BranchBase(sha: "3f9c2d17a4b85e6019c7d2f4a8b3e5c6d7f80912", label: "main")
+
     r.shot("diff", CGSize(width: 460, height: 740)) {
       DiffPanel(model: dm)
+    }
+
+    // Branch review: the working tree is clean, the agent's commits are still readable.
+    let bm = DiffModel(cwd: "/Users/dev/walrus")
+    bm.isStaticPreview = true
+    bm.loaded = true
+    bm.status = GitStatus()
+    bm.status.branch = "feat/ui-polish"
+    bm.status.ahead = 3
+    bm.branchBase = dm.branchBase
+    bm.setMode(.branch)
+    bm.branchFiles = [
+      GitFileChange(path: "Sources/Walrus/Theme/Theme.swift", area: .unstaged, status: "M"),
+      GitFileChange(path: "Sources/Walrus/Views/Files/FilesPanel.swift", area: .unstaged, status: "A"),
+      GitFileChange(
+        path: "Sources/Walrus/Views/Chat/ComposerBar.swift", origPath: "Sources/Walrus/Views/Chat/Composer.swift",
+        area: .unstaged, status: "R"),
+      GitFileChange(path: "Sources/Walrus/Views/OldPanel.swift", area: .unstaged, status: "D"),
+      GitFileChange(path: "notes/todo.md", area: .untracked, status: "?"),
+    ]
+    bm.branchStats = [
+      "unstaged:Sources/Walrus/Theme/Theme.swift": [34, 8],
+      "unstaged:Sources/Walrus/Views/Files/FilesPanel.swift": [290, 0],
+      "unstaged:Sources/Walrus/Views/Chat/ComposerBar.swift": [12, 4],
+      "unstaged:Sources/Walrus/Views/OldPanel.swift": [0, 118],
+    ]
+    bm.branchLoaded = true
+    bm.selection = bm.branchFiles.first?.id
+    bm.diff = dm.diff
+    bm.diffLoading = false
+    r.shot("diff-branch", CGSize(width: 460, height: 560)) {
+      DiffPanel(model: bm)
     }
 
     let sampleFiles = [

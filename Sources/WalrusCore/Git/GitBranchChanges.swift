@@ -1,0 +1,110 @@
+import Foundation
+
+// MARK: - Branch changes
+
+/// Where a branch left its base, for reviewing everything an agent did since then.
+package struct BranchBase: Equatable, Sendable {
+  /// Full commit SHA the diff starts from.
+  package var sha: String
+  /// What to call it in the UI: the base branch's name, or a short SHA for a recorded base.
+  package var label: String
+
+  package init(sha: String, label: String) {
+    self.sha = sha
+    self.label = label
+  }
+}
+
+/// Every file that differs between a base commit and the working tree.
+package struct BranchChanges: Equatable, Sendable {
+  /// Tracked changes use `.unstaged` (there is no staging in this view); untracked files follow.
+  package var files: [GitFileChange] = []
+  /// `GitFileChange.id` -> [added, removed], the same keys the working tree list uses.
+  package var stats: [String: [Int]] = [:]
+}
+
+extension Git {
+  /// Paths here come from Git's own output, so they are passed literally (a file named
+  /// `*.txt` or `:(top)` must not be read as a pathspec pattern).
+  private static func lg(_ cwd: String, _ args: [String]) -> Shell.Result {
+    Shell.run(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd] + args)
+  }
+
+  private static func commitSHA(_ cwd: String, _ rev: String) -> String? {
+    // A leading dash would be read as an option; no ref or SHA Walrus passes starts with one.
+    guard !rev.isEmpty, !rev.hasPrefix("-") else { return nil }
+    let r = lg(cwd, ["rev-parse", "--verify", "--quiet", "\(rev)^{commit}"])
+    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    return r.ok && !s.isEmpty ? s : nil
+  }
+
+  private static func isAncestor(_ cwd: String, _ a: String, of b: String) -> Bool {
+    lg(cwd, ["merge-base", "--is-ancestor", a, b]).ok
+  }
+
+  /// The commit a branch review starts from, or nil when there is nothing to review: no base
+  /// branch, the checkout is on the base branch, or nothing was committed since the base.
+  ///
+  /// `pinned` is the commit a Walrus worktree was created from (`ThreadInfo.worktreeBaseSHA`).
+  /// It wins while it is still an ancestor of HEAD, because a worktree cut from a feature
+  /// branch should not show that branch's own history. After a rebase it no longer is, and
+  /// the merge-base with the base branch takes over. The local and the `origin/` copy of the
+  /// base branch are both tried and the later merge-base is used, so a stale local `main`
+  /// does not drag other people's commits into the review.
+  package static func branchBase(_ cwd: String, pinned: String? = nil) -> BranchBase? {
+    guard let head = commitSHA(cwd, "HEAD") else { return nil }
+    if let pinned, pinned.allSatisfy(\.isHexDigit), let sha = commitSHA(cwd, pinned),
+      isAncestor(cwd, sha, of: head)
+    {
+      return sha == head ? nil : BranchBase(sha: sha, label: String(sha.prefix(7)))
+    }
+    guard let name = baseBranch(cwd), currentBranch(cwd) != name else { return nil }
+    var best: String?
+    for ref in ["refs/heads/\(name)", "refs/remotes/origin/\(name)"] {
+      let r = lg(cwd, ["merge-base", ref, head])
+      let mb = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard r.ok, !mb.isEmpty else { continue }
+      if let b = best {
+        if isAncestor(cwd, b, of: mb) { best = mb }
+      } else {
+        best = mb
+      }
+    }
+    guard let best, best != head else { return nil }
+    return BranchBase(sha: best, label: name)
+  }
+
+  /// Files changed from `base` through to the working tree: commits, staged and unstaged
+  /// edits together, plus untracked files (which `git diff` leaves out, though a new file an
+  /// agent has not added yet is part of its work). Nil when Git can't diff against `base`.
+  package static func branchChanges(cwd: String, base: String) -> BranchChanges? {
+    guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return nil }
+    let names = lg(root, ["diff", "--name-status", "-z", "-M", base, "--"])
+    guard names.ok else { return nil }
+    var out = BranchChanges()
+    out.files = parseNameStatusZ(names.stdout).map {
+      GitFileChange(path: $0.path, origPath: $0.origPath, area: .unstaged, status: $0.status.first ?? "M")
+    }
+    let counts = lg(root, ["diff", "--numstat", "-z", "-M", base, "--"])
+    if counts.ok {
+      for (path, c) in parseNumstat(counts.stdout) {
+        out.stats[GitFileChange.Area.unstaged.rawValue + ":" + path] = c
+      }
+    }
+    let others = lg(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    if others.ok {
+      for path in others.stdout.split(separator: "\0") {
+        out.files.append(GitFileChange(path: String(path), area: .untracked, status: "?"))
+      }
+    }
+    return out
+  }
+
+  /// One file's diff from `base` to the working tree (see `branchChanges`).
+  package static func fileDiff(_ cwd: String, change: GitFileChange, base: String) -> String {
+    guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return "" }
+    if change.area == .untracked { return untrackedDiff(root, path: change.path) }
+    let paths = (change.renamedFrom.map { [$0] } ?? []) + [change.path]
+    return lg(root, ["diff", "--no-color", "-M", base, "--"] + paths).stdout
+  }
+}
