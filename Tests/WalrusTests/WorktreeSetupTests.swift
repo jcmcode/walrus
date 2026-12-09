@@ -407,30 +407,202 @@ func worktreeSetupFreshTests(_ t: T) throws {
   let sixth = try Git.addWorktreeWithReceipt(repo: repo, branch: "task-six", root: root).get()
   t.eq(FreshWorktrees.claimedFolder(sixth.freshToken, at: sixth.path), FreshWorktrees.Folder(sixth.path))
 
-  // A Ramble launch killed after `git worktree add` and before its thread claimed the setup:
-  // the relaunch reuses the checkout with no token, and recovers one only for a folder made
-  // after the launch began.
-  let began = Date()
-  let killed = try Git.addOrReuseWorktree(from: repo, newBranch: "task-killed", root: root).get()
-  FreshWorktrees.forget(killed.worktree.path)  // the process that held the note is gone
-  let relaunch = try Git.addOrReuseWorktree(from: repo, newBranch: "task-killed", root: root).get()
-  t.expect(relaunch.reused && relaunch.worktree.freshToken == nil)
-  t.eq(FreshWorktrees.noteRecovered(relaunch.worktree.path, bornAfter: Date().addingTimeInterval(60)), nil)
-  let recovered = FreshWorktrees.noteRecovered(relaunch.worktree.path, bornAfter: began.addingTimeInterval(-1))
-  t.expect(FreshWorktrees.claim(recovered, at: relaunch.worktree.path), "the interrupted launch's checkout is claimed")
-  // A link at the path is not the folder: nothing to recover.
-  let linkPath = root + "/link-to-killed"
-  try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: relaunch.worktree.path)
-  t.eq(FreshWorktrees.noteRecovered(linkPath, bornAfter: began.addingTimeInterval(-1)), nil)
-  // The launch's start is saved with the task; a value another build wrote reads as unset.
-  var task = RambleTask(key: "k", title: "T", prompt: "P", agent: "claude")
-  task.launchStarted = began
-  let decoded = try JSONDecoder().decode(RambleTask.self, from: JSONEncoder().encode(task))
-  t.eq(decoded.launchStarted.map { Int($0.timeIntervalSince1970) }, Int(began.timeIntervalSince1970))
-  let odd = try JSONDecoder().decode(RambleTask.self, from: Data(#"{"key":"k","launchStarted":"soon"}"#.utf8))
-  t.eq(odd.launchStarted, nil)
-
   try subagentWorktreeSetupNoticeTests(t)
+}
+
+/// Exercise approval's git entry point against a private state directory. A claim is the
+/// observable setup decision, so these cases never copy project files or start a command.
+func rambleSetupRecoveryTests(_ t: T) throws {
+  let fm = FileManager.default
+  let repo = makeRepo()
+  let root = scratchDir("ramble-recovery")
+  let stateURL = URL(fileURLWithPath: root).appendingPathComponent("state.json")
+  defer {
+    try? fm.removeItem(atPath: repo)
+    try? fm.removeItem(atPath: root)
+  }
+  try git(repo, ["commit", "--allow-empty", "-m", "initial"])
+
+  func checkout(_ branch: String, _ recovery: FreshWorktrees.Recovery) throws -> (worktree: Git.NewWorktree, reused: Bool) {
+    try Git.addOrReuseWorktree(from: repo, newBranch: branch, root: root, recovery: recovery).get()
+  }
+  let launchID = UUID()
+  let recovery = FreshWorktrees.Recovery(launchID: launchID, stateURL: stateURL)
+  let other = FreshWorktrees.Recovery(launchID: UUID(), stateURL: stateURL)
+  let branch = "ramble/interrupted"
+  var board = Ramble(projectID: UUID())
+  var task = RambleTask(key: "k", title: "Task", prompt: "Work", agent: "claude", branch: branch, status: .launching)
+  task.worktreeLaunchID = launchID
+  board.tasks = [task]
+  let store = Store(stateURL: stateURL, threadsDir: stateURL.deletingLastPathComponent().appendingPathComponent("threads"))
+  var state = AppState()
+  state.rambles = [board]
+  store.save(state)
+  store.flush()
+  let original = try checkout(branch, recovery)
+  t.expect(!original.reused && original.worktree.freshToken != nil)
+  let path = original.worktree.path
+  guard let folder = FreshWorktrees.Folder(path) else { return t.fail("missing original folder") }
+  FreshWorktrees.forget(path)  // lose all in-process notes
+
+  guard var restored = store.load().rambles?.first else { return t.fail("interrupted Ramble was not saved") }
+  t.eq(restored.task("k")?.status, .proposed)
+  t.eq(restored.task("k")?.worktreeLaunchID, launchID)
+  RamblePlanner.apply(RambleProposal(tasks: [RambleTask(key: "k", title: "Task", prompt: "Work", agent: "claude")]),
+    to: &restored, agents: ["claude"], defaultAgent: "claude")
+  guard let retryID = restored.task("k")?.worktreeLaunchID else { return t.fail("retry lost its launch ID") }
+  let retry = FreshWorktrees.Recovery(launchID: retryID, stateURL: stateURL)
+  let recovered = try checkout(branch, retry)
+  t.expect(recovered.reused && recovered.worktree.freshToken != nil)
+  t.expect(try checkout(branch, other).worktree.freshToken == nil, "another approval cannot steal this receipt")
+  t.eq(retry.recover(at: repo, branch: branch), nil)
+  t.eq(retry.recover(at: path, branch: "other"), nil)
+  let link = root + "/alias"
+  try fm.createSymbolicLink(atPath: link, withDestinationPath: path)
+  t.expect(retry.recover(at: link, branch: branch) == nil, "a symlink to the original directory cannot claim it")
+  t.eq(FreshWorktrees.claimedFolder(recovered.worktree.freshToken, at: path), folder)
+  t.expect(!FreshWorktrees.claim(original.worktree.freshToken, at: path), "the creator shares the same single use")
+  t.expect(try checkout(branch, retry).worktree.freshToken == nil, "even a stale copy of the task cannot replay setup")
+
+  // The saved launch preceded git. A manual checkout at exactly the expected branch and
+  // path must remain usable by the task, including tasks migrated from timestamp-only state.
+  let legacy = try JSONDecoder().decode(RambleTask.self, from: Data(
+    #"{"key":"manual","branch":"manual","status":"launching","launchStarted":"2001-01-01T00:00:00Z"}"#.utf8))
+  t.eq(legacy.worktreeLaunchID, nil)
+  let malformed = try JSONDecoder().decode(RambleTask.self, from: Data(#"{"key":"k","worktreeLaunchID":1}"#.utf8))
+  t.eq(malformed.worktreeLaunchID, nil)
+  let manualPath = (path as NSString).deletingLastPathComponent + "/manual"
+  try git(repo, ["worktree", "add", "-b", "manual", manualPath])
+  let manual = try checkout("manual", other)
+  t.expect(manual.reused && manual.worktree.freshToken == nil, "an interrupted launch ID alone proves nothing")
+
+  // Replace a receipted checkout while Walrus is down, after another retry already read
+  // the receipt. Both recovery and the later claim must check the original identity.
+  let replaced = try checkout("replace", other).worktree
+  let previouslyRead = try checkout("replace", other).worktree.freshToken
+  t.expect(previouslyRead != nil)
+  try git(repo, ["worktree", "remove", replaced.path])
+  try git(repo, ["worktree", "add", replaced.path, "replace"])
+  let replacement = try checkout("replace", other)
+  t.expect(replacement.reused && replacement.worktree.freshToken == nil)
+  t.eq(FreshWorktrees.claimedFolder(previouslyRead, at: replaced.path), nil)
+
+  // A retry that actually creates a new checkout gets normal setup, even after an earlier
+  // git failure. Abandoning it before the setup claim revokes live and recovered tokens.
+  try git(repo, ["branch", "retry"])
+  t.expect((try? checkout("retry", other)) == nil)
+  try git(repo, ["branch", "-d", "retry"])
+  let fresh = try checkout("retry", other)
+  t.expect(!fresh.reused)
+  let secondReader = try checkout("retry", other).worktree.freshToken
+  let claimants = [fresh.worktree.freshToken, secondReader]
+  let lock = NSLock()
+  var claims = 0
+  DispatchQueue.concurrentPerform(iterations: 8) { i in
+    if FreshWorktrees.claim(claimants[i % claimants.count], at: fresh.worktree.path) {
+      lock.withLock { claims += 1 }
+    }
+  }
+  t.eq(claims, 1)
+  t.eq(try checkout("retry", other).worktree.freshToken, nil)
+  let abandoned = try checkout("abandon", other).worktree
+  other.discard()
+  t.eq(FreshWorktrees.claimedFolder(abandoned.freshToken, at: abandoned.path), nil)
+  t.eq(try checkout("abandon", other).worktree.freshToken, nil)
+
+  // A partial or unreadable receipt cannot be reconstructed from the live checkout.
+  let damagedID = UUID()
+  let damaged = FreshWorktrees.Recovery(launchID: damagedID, stateURL: stateURL)
+  _ = try checkout("damaged", damaged)
+  let records = stateURL.deletingLastPathComponent()
+    .appendingPathComponent("ramble-worktree-receipts").appendingPathComponent(damagedID.uuidString)
+  guard let record = try fm.contentsOfDirectory(at: records, includingPropertiesForKeys: nil).first else {
+    return t.fail("missing creation receipt")
+  }
+  try Data("{".utf8).write(to: record)
+  let reused = try checkout("damaged", damaged)
+  t.expect(reused.reused && reused.worktree.freshToken == nil)
+
+  // Storage unavailable at creation: the live creator can claim, but there is no
+  // authority for a later retry even if private state becomes writable again.
+  let obstruction = URL(fileURLWithPath: root).appendingPathComponent("regular-file")
+  try Data().write(to: obstruction)
+  let blocked = obstruction.appendingPathComponent("state.json")
+  let unavailable = FreshWorktrees.Recovery(launchID: UUID(), stateURL: blocked)
+  let volatile = try checkout("volatile", unavailable).worktree
+  try fm.removeItem(at: obstruction)
+  t.eq(try checkout("volatile", unavailable).worktree.freshToken, nil)
+  t.expect(FreshWorktrees.claim(volatile.freshToken, at: volatile.path))
+}
+
+/// A failed or superseded index save must leave both git and any earlier creation receipt
+/// alone. Repairing the index lets the same card retry the original checkout.
+func rambleSavedLaunchTests(_ t: T) throws {
+  let fm = FileManager.default
+  let repo = makeRepo()
+  let root = scratchDir("ramble-saved-launch")
+  defer {
+    try? fm.removeItem(atPath: repo)
+    try? fm.removeItem(atPath: root)
+  }
+  try git(repo, ["commit", "--allow-empty", "-m", "initial"])
+  let dir = URL(fileURLWithPath: root)
+  let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  let project = Project(name: "Fixture", path: repo)
+  var board = Ramble(projectID: project.id)
+  let branch = "ramble/saved"
+  let launchID = UUID()
+  let receipt = FreshWorktrees.Recovery(launchID: launchID, stateURL: store.stateURL)
+  var task = RambleTask(key: "k", title: "Task", prompt: "Work", agent: "claude", branch: branch, status: .launching)
+  task.worktreeLaunchID = launchID
+  func save(_ savedTask: RambleTask) {
+    board.tasks = [savedTask]
+    var state = AppState()
+    state.projects = [project]
+    state.rambles = [board]
+    store.save(state)
+  }
+  func launch() throws -> (worktree: Git.NewWorktree, reused: Bool)? {
+    try store.withSavedRambleLaunch(launchID, task: task.key, in: board.id, branch: branch, project: project) {
+      Git.addOrReuseWorktree(from: repo, newBranch: branch, root: root, recovery: receipt)
+    }?.get()
+  }
+
+  // A directory in place of state.json makes the real atomic write fail.
+  try fm.createDirectory(at: store.stateURL, withIntermediateDirectories: false)
+  save(task)
+  t.expect(try launch() == nil)
+  t.eq(try git(repo, ["branch", "--list", branch]), "")
+  try fm.removeItem(at: store.stateURL)
+
+  for change: (inout RambleTask) -> Void in [
+    { $0.worktreeLaunchID = UUID() }, { $0.key = "other" }, { $0.branch = "other" }, { $0.status = .proposed },
+  ] {
+    var superseding = task
+    change(&superseding)
+    save(task)
+    save(superseding)
+    t.expect(try launch() == nil, "only the matching persisted launch may start git")
+  }
+  t.eq(try git(repo, ["branch", "--list", branch]), "")
+
+  save(task)
+  guard let created = try launch(), !created.reused else { return t.fail("verified launch should create its worktree") }
+  try fm.removeItem(at: store.stateURL)
+  try fm.createDirectory(at: store.stateURL, withIntermediateDirectories: false)
+  save(task)
+  t.expect(try launch() == nil)
+  task.retryUnsavedLaunch(launchID, branch: branch)
+  t.eq(task.status, .proposed)
+  t.eq(task.worktreeLaunchID, launchID)
+  t.eq(task.branch, branch)
+  try fm.removeItem(at: store.stateURL)
+  task.status = .launching
+  save(task)
+  guard let retry = try launch(), retry.reused else { return t.fail("repaired save should reuse the checkout") }
+  guard let original = FreshWorktrees.Folder(created.worktree.path) else { return t.fail("missing original worktree") }
+  t.eq(FreshWorktrees.claimedFolder(retry.worktree.freshToken, at: retry.worktree.path), original)
+  t.expect(!FreshWorktrees.claim(created.worktree.freshToken, at: created.worktree.path))
 }
 
 /// The command runs in the thread's tmux session where the user can watch it, and leaves a

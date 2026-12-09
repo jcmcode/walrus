@@ -37,8 +37,7 @@ extension AppModel {
   /// not merely reused one), copy the project's files into it and start its setup command in
   /// the thread's terminal drawer (⌘J). Nothing waits for it: the agent connects and takes its
   /// first prompt meanwhile, and the user can watch the command by opening the drawer.
-  func runWorktreeSetup(for thread: ThreadInfo, freshWorktree: FreshWorktrees.Token? = nil) {
-    guard thread.isWorktree else { return }
+  func runWorktreeSetup(for thread: ThreadInfo, claimedFolder: FreshWorktrees.Folder?) {
     let path = thread.effectiveWorktreePath
     // A thread that joins a checkout setup was withheld from works on the same code, and
     // so do the worktrees its subagents cut from it.
@@ -48,10 +47,7 @@ extension AppModel {
     }) {
       withholdWorktreeSetup(from: thread, skipped: false, why: .derived)
     }
-    // Claimed even when there is nothing to run, so the checkout stops counting as new.
-    guard let folder = FreshWorktrees.claimedFolder(freshWorktree, at: path),
-      let plan = worktreeSetup(forProject: thread.projectID)
-    else { return }
+    guard let folder = claimedFolder, let plan = worktreeSetup(forProject: thread.projectID) else { return }
     guard !isWorktreeSetupWithheld(thread) else {
       postWorktreeSetupSkipped(thread, why: .derived)
       return
@@ -77,8 +73,8 @@ extension AppModel {
     if let command = plan.setup.normalized.command { steps.append("run `\(command)` in the thread's terminal (⌘J)") }
     postNotification(AppNotification(
       kind: .error, title: worktreeSetupTitle(thread),
-      body: "Not run: this task reuses the worktree an interrupted launch left, and Walrus can't tell it is the "
-        + "one that launch made. To set it up, \(steps.joined(separator: ", then ")).",
+      body: "Not run: Walrus couldn't verify that it created this worktree for this task. "
+        + "To set it up, \(steps.joined(separator: ", then ")).",
       threadID: thread.id))
   }
 

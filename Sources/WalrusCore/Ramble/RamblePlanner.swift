@@ -344,7 +344,10 @@ public enum RamblePlanner {
     for var t in proposal.tasks where !lockedKeys.contains(t.key) {
       if !agents.contains(t.agent) { t.agent = agents.contains(defaultAgent) ? defaultAgent : (agents.first ?? defaultAgent) }
       // Only the user sets a proposed task's branch; it isn't the planner's to drop.
-      if let old = ramble.task(t.key), let b = old.branch { t.branch = b }
+      if let old = ramble.task(t.key), let b = old.branch {
+        t.branch = b
+        t.worktreeLaunchID = old.worktreeLaunchID
+      }
       incoming.append(t)
     }
     let incomingKeys = Set(incoming.map(\.key))

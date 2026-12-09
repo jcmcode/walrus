@@ -44,7 +44,8 @@ public enum Git {
   /// `commit` starts the branch elsewhere (a subagent's requested base); it must already
   /// be a resolved SHA, never a user string that could read as an option.
   package static func addWorktree(
-    from cwd: String, newBranch branch: String, root: String, at commit: String? = nil
+    from cwd: String, newBranch branch: String, root: String, at commit: String? = nil,
+    recovery: FreshWorktrees.Recovery? = nil
   ) -> Result<NewWorktree, GitError> {
     guard let repo = mainWorktreePath(cwd) else { return .failure(GitError("No Git worktree at \(cwd).")) }
     let rev = g(cwd, ["rev-parse", "--verify", "\(commit ?? "HEAD")^{commit}"])
@@ -71,7 +72,7 @@ public enum Git {
       }
       return .failure(error)
     }
-    created.freshToken = FreshWorktrees.note(path)
+    created.freshToken = FreshWorktrees.note(path, branch: branch, recovery: recovery)
     return .success(created)
   }
 
@@ -80,16 +81,20 @@ public enum Git {
   /// Only a checkout at the exact path Walrus would have made counts: a branch the user
   /// already has checked out elsewhere (their main checkout, their own worktree) is never
   /// handed to an autonomous agent; creation then fails on the branch and the card says so.
-  package static func addOrReuseWorktree(from cwd: String, newBranch branch: String, root: String)
-    -> Result<(worktree: NewWorktree, reused: Bool), GitError>
-  {
+  package static func addOrReuseWorktree(
+    from cwd: String, newBranch branch: String, root: String, recovery: FreshWorktrees.Recovery? = nil
+  ) -> Result<(worktree: NewWorktree, reused: Bool), GitError> {
     if let repo = mainWorktreePath(cwd) {
-      let expected = ClientFS.canonical(worktreePath(repo: repo, branch: branch, root: root))
+      let path = worktreePath(repo: repo, branch: branch, root: root)
+      let expected = ClientFS.canonical(path)
       if let w = worktrees(cwd).first(where: { $0.branch == branch && ClientFS.canonical($0.path) == expected }) {
-        return .success((NewWorktree(repo: repo, path: w.path, branch: branch, head: w.head ?? ""), true))
+        let token = recovery?.recover(at: path, branch: branch)
+        return .success((NewWorktree(repo: repo, path: w.path, branch: branch, head: w.head ?? "", freshToken: token), true))
       }
     }
-    return addWorktree(from: cwd, newBranch: branch, root: root).map { ($0, false) }
+    // No checkout to retry. A fresh creation must supersede any abandoned receipt.
+    recovery?.discard()
+    return addWorktree(from: cwd, newBranch: branch, root: root, recovery: recovery).map { ($0, false) }
   }
 
   package struct NewWorktree: Sendable, Equatable {

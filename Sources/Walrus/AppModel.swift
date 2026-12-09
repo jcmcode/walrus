@@ -1716,6 +1716,7 @@ final class AppModel {
   func removeProject(_ project: Project) {
     discardMarkdownDock(for: project.id)
     cancelStatus(project.id)
+    for d in rambles where d.projectID == project.id { discardRambleReceipts(in: d) }
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
@@ -1762,7 +1763,10 @@ final class AppModel {
     closeGitGraph()
     spaces.open(t.id, in: project.id)
     persist()
-    runWorktreeSetup(for: t, freshWorktree: freshWorktree)
+    if t.isWorktree {
+      let folder = FreshWorktrees.claimedFolder(freshWorktree, at: t.effectiveWorktreePath)
+      runWorktreeSetup(for: t, claimedFolder: folder)
+    }
     return t
   }
 
