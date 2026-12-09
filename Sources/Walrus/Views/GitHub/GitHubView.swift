@@ -163,7 +163,7 @@ struct GitHubView: View {
           .frame(minWidth: 300, idealWidth: 380, maxWidth: 520)
         Group {
           if let item = selectedItem {
-            GitHubItemDetail(project: project, item: item)
+            ScrollView { GitHubItemDetailContent(project: project, item: item) }
               .id(item.id)
           } else {
             GitHubEmptyState(symbol: "tray", title: "Nothing selected", message: "")
@@ -240,8 +240,8 @@ struct GitHubView: View {
     }
     Divider()
     Button("Open on GitHub") { GitHubLinks.open(item.url) }
-    Button("Copy Link") { GitHubLinks.copy(item.url) }
-    if let b = item.headBranch { Button("Copy Branch Name") { GitHubLinks.copy(b) } }
+    Button("Copy Link") { NSPasteboard.copyText(item.url) }
+    if let b = item.headBranch { Button("Copy Branch Name") { NSPasteboard.copyText(b) } }
   }
 }
 
@@ -324,16 +324,7 @@ struct GitHubItemRow: View {
 
 // MARK: - Detail
 
-struct GitHubItemDetail: View {
-  let project: Project
-  let item: GitHubItem
-
-  var body: some View {
-    ScrollView { GitHubItemDetailContent(project: project, item: item) }
-  }
-}
-
-/// Detail body without the scroll view (also used by the snapshot harness).
+/// Detail body; the view wraps it in a scroll view, the snapshot harness renders it bare.
 struct GitHubItemDetailContent: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -341,44 +332,44 @@ struct GitHubItemDetailContent: View {
 
   var body: some View {
     let linked = model.thread(linkedTo: item, in: project)
-      VStack(alignment: .leading, spacing: 14) {
-        HStack(spacing: 8) {
-          GitHubStateBadge(item: item)
-          Text("#\(item.number)").font(Theme.mono(12)).foregroundStyle(Theme.textDim)
-          Spacer()
-        }
-        Text(item.title)
-          .font(.system(size: 19, weight: .semibold))
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-        meta
-        if !item.labels.isEmpty || !item.assignees.isEmpty {
-          HStack(spacing: 5) {
-            ForEach(item.labels, id: \.self) { GitHubLabelChip(name: $0, hex: item.labelColors[$0]) }
-            if !item.assignees.isEmpty {
-              Image(systemName: "person.2").imageScale(.small).foregroundStyle(Theme.textMuted)
-                .padding(.leading, item.labels.isEmpty ? 0 : 6)
-              Text(item.assignees.joined(separator: ", "))
-                .font(.caption).foregroundStyle(Theme.textDim)
-            }
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(spacing: 8) {
+        GitHubStateBadge(item: item)
+        Text("#\(item.number)").font(Theme.mono(12)).foregroundStyle(Theme.textDim)
+        Spacer()
+      }
+      Text(item.title)
+        .font(.system(size: 19, weight: .semibold))
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+      meta
+      if !item.labels.isEmpty || !item.assignees.isEmpty {
+        HStack(spacing: 5) {
+          ForEach(item.labels, id: \.self) { GitHubLabelChip(name: $0, hex: item.labelColors[$0]) }
+          if !item.assignees.isEmpty {
+            Image(systemName: "person.2").imageScale(.small).foregroundStyle(Theme.textMuted)
+              .padding(.leading, item.labels.isEmpty ? 0 : 6)
+            Text(item.assignees.joined(separator: ", "))
+              .font(.caption).foregroundStyle(Theme.textDim)
           }
         }
-        if item.kind == .pullRequest { prStatus }
-        if let t = linked { linkedBanner(t) }
-        actions(linked: linked)
-        Divider()
-        let body = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if body.isEmpty {
-          Text("No description provided.").italic().foregroundStyle(Theme.textMuted)
-        } else {
-          MarkdownView(text: body)
-            .environment(\.chatFontSize, CGFloat(model.config.chatFontSize))
-            .textSelection(.enabled)
-        }
       }
-      .padding(.horizontal, 22).padding(.vertical, 18)
-      .frame(maxWidth: 820, alignment: .leading)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      if item.kind == .pullRequest { prStatus }
+      if let t = linked { linkedBanner(t) }
+      actions(linked: linked)
+      Divider()
+      let body = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
+      if body.isEmpty {
+        Text("No description provided.").italic().foregroundStyle(Theme.textMuted)
+      } else {
+        MarkdownView(text: body)
+          .environment(\.chatFontSize, CGFloat(model.config.chatFontSize))
+          .textSelection(.enabled)
+      }
+    }
+    .padding(.horizontal, 22).padding(.vertical, 18)
+    .frame(maxWidth: 820, alignment: .leading)
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private var meta: some View {
@@ -491,11 +482,6 @@ extension GitHubFeed {
 enum GitHubLinks {
   @MainActor static func open(_ url: String) {
     if let u = URL(string: url), !url.isEmpty { NSWorkspace.shared.open(u) }
-  }
-
-  @MainActor static func copy(_ s: String) {
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(s, forType: .string)
   }
 }
 

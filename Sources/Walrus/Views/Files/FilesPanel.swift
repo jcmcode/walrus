@@ -158,27 +158,16 @@ struct FilesPanel: View {
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
 
       if selectedPath != nil {
-        Button {
+        iconButton(
+          showTree ? "rectangle.topthird.inset.filled" : "sidebar.squares.leading", size: 11.5,
+          tint: showTree ? Theme.accent : Theme.textMuted, help: showTree ? "Maximize editor" : "Show file tree"
+        ) {
           withAnimation(.easeOut(duration: 0.14)) { showTree.toggle() }
-        } label: {
-          Image(systemName: showTree ? "rectangle.topthird.inset.filled" : "sidebar.squares.leading")
-            .font(.system(size: 11.5))
-            .foregroundStyle(showTree ? Theme.accent : Theme.textMuted)
         }
-        .buttonStyle(.plain)
-        .help(showTree ? "Maximize editor" : "Show file tree")
       }
 
-      Button {
-        Task { await reloadFiles() }
-      } label: {
-        Image(systemName: "arrow.clockwise")
-          .font(.system(size: 11))
-          .foregroundStyle(Theme.textMuted)
-      }
-      .buttonStyle(.plain)
-      .help("Refresh file list")
-      .disabled(loading)
+      iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles() } }
+        .disabled(loading)
     }
     .padding(.horizontal, 10).padding(.vertical, 7)
   }
@@ -360,44 +349,23 @@ struct FilesPanel: View {
             .foregroundStyle(Theme.textDim)
             .buttonStyle(.plain)
           } else {
-            Button {
+            iconButton("pencil", tint: Theme.textDim, help: "Edit file") {
               saveError = nil
               viewMode = .source
               isEditing = true
-            } label: {
-              Image(systemName: "pencil")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.textDim)
             }
-            .buttonStyle(.plain)
-            .help("Edit file")
           }
         }
-        Button { openExternal(path) } label: {
-          Image(systemName: "arrow.up.forward.square")
-            .font(.system(size: 11))
-            .foregroundStyle(Theme.textMuted)
-        }
-        .buttonStyle(.plain)
-        .help("Open in default editor")
-        Button { reveal(path) } label: {
-          Image(systemName: "folder")
-            .font(.system(size: 11))
-            .foregroundStyle(Theme.textMuted)
-        }
-        .buttonStyle(.plain)
-        .help("Reveal in Finder")
+        iconButton("arrow.up.forward.square", help: "Open in default editor") { openExternal(path) }
+        iconButton("folder", help: "Reveal in Finder") { reveal(path) }
         if !isStaticPreview {
-          Button {
+          let wide = model.inspectorWide
+          iconButton(
+            wide ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+            tint: wide ? Theme.accent : Theme.textMuted, help: wide ? "Narrow viewer" : "Widen viewer"
+          ) {
             withAnimation(.easeOut(duration: 0.18)) { model.inspectorWide.toggle() }
-          } label: {
-            Image(systemName: model.inspectorWide
-              ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-              .font(.system(size: 11))
-              .foregroundStyle(model.inspectorWide ? Theme.accent : Theme.textMuted)
           }
-          .buttonStyle(.plain)
-          .help(model.inspectorWide ? "Narrow viewer" : "Widen viewer")
         }
       }
       .padding(.horizontal, 10).padding(.vertical, 6)
@@ -470,6 +438,17 @@ struct FilesPanel: View {
     }
   }
 
+  private func iconButton(
+    _ symbol: String, size: CGFloat = 11, tint: Color = Theme.textMuted, help: String,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol).font(.system(size: size)).foregroundStyle(tint)
+    }
+    .buttonStyle(.plain)
+    .help(help)
+  }
+
   private func emptyPlaceholder(_ text: String, symbol: String) -> some View {
     VStack(spacing: 8) {
       Image(systemName: symbol).font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
@@ -523,9 +502,7 @@ struct FilesPanel: View {
       watcher?.cancel()
       openingFile = false
       selectedPath = req.path
-      loadError = "File is outside the working directory"
-      content = ""
-      originalContent = ""
+      showLoadError("File is outside the working directory")
       return
     }
     expandAncestors(of: rel)
@@ -573,15 +550,19 @@ struct FilesPanel: View {
     saveError = nil
     fileBytes = 0
     guard let full = safeFileURL(relPath) else {
-      loadError = "Path escapes working directory"
-      content = ""
-      originalContent = ""
+      showLoadError("Path escapes working directory")
       return
     }
     viewMode = FileReference.isMarkdown(relPath) ? .preview : .source
     openingFile = true
     startWatching(relPath, full)
     reloadFromDisk(relPath, full)
+  }
+
+  private func showLoadError(_ message: String) {
+    loadError = message
+    content = ""
+    originalContent = ""
   }
 
   nonisolated private static func readTextFile(_ full: URL) -> (String?, String?, Int) {
@@ -622,9 +603,7 @@ struct FilesPanel: View {
       openingFile = false
       fileBytes = r.2
       if let err = r.1 {
-        loadError = err
-        content = ""
-        originalContent = ""
+        showLoadError(err)
       } else {
         loadError = nil
         if r.0 != content {
@@ -774,10 +753,7 @@ private struct FileTreeLeafRow: View {
         Button("Mention @\(name) in Chat", action: onMention)
         Divider()
       }
-      Button("Copy Relative Path") {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(path, forType: .string)
-      }
+      Button("Copy Relative Path") { NSPasteboard.copyText(path) }
       Button("Open in Default Editor", action: onOpenExternal)
       Button("Reveal in Finder", action: onReveal)
     }
