@@ -174,7 +174,6 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
-      if let newValue { markThreadRead(newValue) }
       if newValue != nil {  // Picking a session returns to the workspace.
         githubProject = nil
         closeGitGraph()
@@ -398,8 +397,8 @@ final class AppModel {
     }
   }
 
-  /// The thread is on screen: clear its unread notifications. Every way of selecting a
-  /// thread ends in the `selection` setter, which calls this.
+  /// Clear a thread's unread notifications. Only `threadBecameVisible` decides when a
+  /// thread has been seen; nothing else should call this.
   func markThreadRead(_ id: UUID) {
     guard unreadThreads.contains(id) else { return }
     notifications.markRead(thread: id)
@@ -671,13 +670,11 @@ final class AppModel {
 
   func select(_ id: UUID) {
     guard isAvailable(id) else { showMainWindow(); return }
-    if notifications.items.contains(where: { $0.threadID == id && !$0.read }) {
-      notifications.markRead(thread: id)
-      persistNotifications()
-    }
     selection = id
-    clearBanners(thread: id)
     showMainWindow()
+    // Asked for by name: seen now if the window already has the keyboard (otherwise when
+    // it gets it), even when it was the thread in front all along.
+    threadBecameVisible(force: true)
   }
 
   func isAvailable(_ id: UUID) -> Bool {

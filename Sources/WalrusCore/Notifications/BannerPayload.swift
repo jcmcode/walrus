@@ -2,7 +2,8 @@ import Foundation
 
 /// What a system banner carries in `userInfo`, and what a click on it means. Kept apart from
 /// UserNotifications so the rules that matter are tested: which prompts get Allow / Deny
-/// buttons, and that a button can only ever answer the exact prompt it was shown for.
+/// buttons, and that a button can only ever answer the exact prompt it was shown for
+/// (`BannerTickets`).
 package enum BannerPayload {
   /// Category whose banners show the two buttons.
   package static let permissionCategory = "walrus.permission"
@@ -11,27 +12,35 @@ package enum BannerPayload {
 
   private static let threadKey = "thread"
   private static let sessionKey = "session"
-  private static let promptKey = "prompt"
+  private static let ticketKey = "ticket"
   private static let allowKey = "allow"
   private static let denyKey = "deny"
   private static let urlKey = "url"
 
-  /// A thread banner. `thread` is what a click opens; `session` is whose prompt the buttons
-  /// answer (a subagent's banner is filed under its owning thread).
+  /// The one-time options a banner may offer for `prompt`, or nil when it gets no buttons.
   /// Buttons are offered only when the prompt has exactly one allow-once and exactly one
   /// reject-once option (`IslandActivity.quickActions`): "always allow" is never one click
   /// away, and a prompt with several variants is answered in the thread.
-  package static func thread(_ thread: UUID, session: UUID? = nil, prompt: PermissionPrompt? = nil)
-    -> (userInfo: [String: String], actionable: Bool)
-  {
-    var info = [threadKey: thread.uuidString]
-    guard let prompt else { return (info, false) }
+  package static func quickAnswers(for prompt: PermissionPrompt?) -> (allow: PermissionOption, deny: PermissionOption)? {
+    guard let prompt else { return nil }
     let quick = IslandActivity.quickActions(for: prompt)
-    guard let allow = quick.allow, let deny = quick.deny else { return (info, false) }
+    guard let allow = quick.allow, let deny = quick.deny else { return nil }
+    return (allow, deny)
+  }
+
+  /// A thread banner. `thread` is what a click opens; `session` is whose prompt the buttons
+  /// answer (a subagent's banner is filed under its owning thread). It is actionable only
+  /// with a `ticket` (see `BannerTickets`) for a prompt that has quick answers; the prompt's
+  /// own id never travels, because it is not unique over time.
+  package static func thread(
+    _ thread: UUID, session: UUID? = nil, prompt: PermissionPrompt? = nil, ticket: String? = nil
+  ) -> (userInfo: [String: String], actionable: Bool) {
+    var info = [threadKey: thread.uuidString]
+    guard let ticket, !ticket.isEmpty, let quick = quickAnswers(for: prompt) else { return (info, false) }
     info[sessionKey] = (session ?? thread).uuidString
-    info[promptKey] = prompt.id
-    info[allowKey] = allow.id
-    info[denyKey] = deny.id
+    info[ticketKey] = ticket
+    info[allowKey] = quick.allow.id
+    info[denyKey] = quick.deny.id
     return (info, true)
   }
 
@@ -42,21 +51,25 @@ package enum BannerPayload {
     case open(UUID)
     case openURL(String)
     /// Answer one prompt, in the background. `thread` is the banner's owning thread.
-    case answer(session: UUID, thread: UUID, promptID: String, optionID: String)
+    case answer(session: UUID, thread: UUID, ticket: String, optionID: String)
     case showApp
+    /// A button press the payload cannot back. Nothing happens: a malformed action is never
+    /// turned into an answer, another session's answer, or a reason to come forward.
+    case ignore
   }
 
-  /// `action` is nil for a click on the banner body. An action the payload cannot back
-  /// (missing ids, unknown action) falls back to opening the thread: never to an answer.
+  /// `action` is nil for a click on the banner body, which opens what the banner is about.
+  /// Any other action must be Allow or Deny with every id present and well formed.
   package static func response(action: String?, userInfo: [AnyHashable: Any]) -> Response {
     func string(_ key: String) -> String? { userInfo[key] as? String }
     let thread = string(threadKey).flatMap(UUID.init(uuidString:))
-    if let action, let thread, action == allowAction || action == denyAction,
-      let prompt = string(promptKey), !prompt.isEmpty,
-      let option = string(action == allowAction ? allowKey : denyKey), !option.isEmpty
-    {
-      let session = string(sessionKey).flatMap(UUID.init(uuidString:)) ?? thread
-      return .answer(session: session, thread: thread, promptID: prompt, optionID: option)
+    if let action {
+      guard action == allowAction || action == denyAction, let thread,
+        let session = string(sessionKey).flatMap(UUID.init(uuidString:)),
+        let ticket = string(ticketKey), !ticket.isEmpty,
+        let option = string(action == allowAction ? allowKey : denyKey), !option.isEmpty
+      else { return .ignore }
+      return .answer(session: session, thread: thread, ticket: ticket, optionID: option)
     }
     if let thread { return .open(thread) }
     if let url = string(urlKey), let parsed = URL(string: url),
@@ -66,4 +79,70 @@ package enum BannerPayload {
     }
     return .showApp
   }
+}
+
+/// Which permission banner may still answer, per session.
+///
+/// A banner outlives the prompt it was posted for, and a prompt's id is the adapter's
+/// JSON-RPC request id: unique only among the requests pending at one moment, so after a
+/// reconnect a different command can arrive under the same id with the same option ids.
+/// Walrus therefore mints its own unguessable ticket each time it posts a banner with
+/// buttons, and keeps (in memory only) the one live ticket per session together with the
+/// exact prompt it was shown for. A button is honoured only when its ticket is that live
+/// one, the session is still asking that very prompt, and the option is one of its
+/// one-time answers. Anything else answers nothing. Banners left over from an earlier run
+/// of the app have no live ticket at all.
+package struct BannerTickets {
+  private var live: [UUID: (ticket: String, prompt: PermissionPrompt)] = [:]
+
+  package init() {}
+
+  /// A new ticket for `prompt`, replacing the session's earlier one.
+  package mutating func issue(session: UUID, prompt: PermissionPrompt) -> String {
+    let ticket = UUID().uuidString
+    live[session] = (ticket, prompt)
+    return ticket
+  }
+
+  /// The session is asking something new (or its banner is gone): the old ticket is dead.
+  package mutating func revoke(session: UUID) { live[session] = nil }
+
+  /// The option to answer `current` with, if `ticket` is the live one for exactly that
+  /// prompt. A matching ticket is used up either way; a stale one leaves the live one alone.
+  package mutating func redeem(
+    session: UUID, ticket: String, optionID: String, current: PermissionPrompt?
+  ) -> PermissionOption? {
+    guard let entry = live[session], entry.ticket == ticket else { return nil }
+    live[session] = nil
+    guard let current, current == entry.prompt, let quick = BannerPayload.quickAnswers(for: current) else {
+      return nil
+    }
+    return [quick.allow, quick.deny].first { $0.id == optionID }
+  }
+}
+
+/// Lets a banner that is still being posted be called back. Posting waits on Notification
+/// Center (settings, perhaps the permission dialog) off the main thread; if the thread is
+/// opened or muted meanwhile, clearing finds nothing delivered yet and the banner would
+/// appear afterwards. Each clear starts a new generation for its group, and a post goes
+/// ahead only if its group's generation is still the one it started under.
+package final class BannerGenerations: @unchecked Sendable {
+  private let lock = NSLock()
+  private var generations: [String: Int] = [:]
+
+  package init() {}
+
+  package func current(_ group: String) -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return generations[group] ?? 0
+  }
+
+  package func invalidate(_ group: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    generations[group, default: 0] += 1
+  }
+
+  package func isCurrent(_ generation: Int, for group: String) -> Bool { current(group) == generation }
 }

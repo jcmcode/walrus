@@ -1,8 +1,9 @@
 import Foundation
 
 /// The words a notification carries, for both the system banner and the in-app feed.
-/// A banner is plain text of a line or two, so everything here is flattened: markdown
+/// A banner is plain text of a line or two, so prose (replies, errors) is flattened: markdown
 /// markers removed, whitespace collapsed, and capped to a length a banner shows in full.
+/// A permission request is the exception: it is quoted literally (`permission`).
 package enum NotificationText {
   /// Banners truncate around two lines; longer bodies only cost feed width.
   package static let bodyLimit = 140
@@ -18,19 +19,66 @@ package enum NotificationText {
     return ending.isEmpty ? "\(agent) finished" : "\(agent): \(ending)"
   }
 
-  /// "Codex wants to run `swift test`". Names the tool the prompt is about so the banner
-  /// can be answered without opening the thread; "needs your input" when it has no title.
-  package static func needsInput(agent: String, permission: PermissionPrompt?, subagent: Bool = false) -> String {
-    let who = subagent ? "\(agent) subagent" : agent
-    guard let tool = permission?.tool else { return "\(who) needs your input" }
-    var title = plain(tool.title, maxLength: max(20, bodyLimit - who.count - 16))
-    guard !title.isEmpty else { return "\(who) needs your input" }
-    if tool.kind == "execute" {
-      // Some agents already title a command "Run swift test".
-      if title.lowercased().hasPrefix("run ") { title = String(title.dropFirst(4)) }
-      return "\(who) wants to run `\(title)`"
+  /// What a permission banner says, and whether it says all of it.
+  package struct PermissionSummary: Equatable, Sendable {
+    package var body: String
+    /// The body shows the whole request exactly as the agent sent it. Only then may Allow
+    /// Once / Deny sit beside it: a button must never approve more than the banner shows.
+    package var complete: Bool
+
+    package init(body: String, complete: Bool) {
+      self.body = body
+      self.complete = complete
     }
-    return "\(who) needs approval: \(title)"
+  }
+
+  /// "Codex wants to run: swift test". Names what the prompt is about so the banner can be
+  /// answered without opening the thread; "needs your input" when it has no title.
+  ///
+  /// The request is quoted literally: no markdown stripping, no whitespace folding, since
+  /// either can change what a shell command means (two lines read as one, a backtick
+  /// substitution vanishing). One that can't be shown whole on one line (several lines,
+  /// too long, characters that don't display) is described instead, and is not `complete`.
+  package static func permission(agent: String, permission: PermissionPrompt?, subagent: Bool = false)
+    -> PermissionSummary
+  {
+    let who = subagent ? "\(agent) subagent" : agent
+    let title = permission?.tool?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard let tool = permission?.tool, !title.isEmpty else {
+      return PermissionSummary(body: "\(who) needs your input", complete: false)
+    }
+    let execute = tool.kind == "execute"
+    let lines = title.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+    if lines > 1 {
+      let what = execute ? "wants to run a \(lines)-line command" : "needs approval for a \(lines)-line request"
+      return PermissionSummary(body: "\(who) \(what). Open the thread to review it.", complete: false)
+    }
+    if title.unicodeScalars.contains(where: isUndisplayed) {
+      let what = execute ? "wants to run a command" : "needs approval for a request"
+      return PermissionSummary(
+        body: "\(who) \(what) with hidden characters. Open the thread to review it.", complete: false)
+    }
+    // Some agents already title a command "Run swift test".
+    let lead = execute && !title.hasPrefix("Run ") ? "\(who) wants to run: " : "\(who) needs approval: "
+    let room = max(20, bodyLimit - lead.count)
+    guard title.count <= room else {
+      return PermissionSummary(body: lead + title.prefix(room - 1) + "…", complete: false)
+    }
+    return PermissionSummary(body: lead + title, complete: true)
+  }
+
+  package static func needsInput(agent: String, permission: PermissionPrompt?, subagent: Bool = false) -> String {
+    self.permission(agent: agent, permission: permission, subagent: subagent).body
+  }
+
+  /// Control and format characters (tabs, escapes, zero-width and direction marks): a
+  /// banner draws nothing for them, so the text would not be what runs.
+  private static func isUndisplayed(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.properties.generalCategory {
+    case .control, .format, .privateUse, .surrogate, .unassigned, .lineSeparator, .paragraphSeparator:
+      return true
+    default: return false
+    }
   }
 
   package static func error(agent: String, message: String) -> String {

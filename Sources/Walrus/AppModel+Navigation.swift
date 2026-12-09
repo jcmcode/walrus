@@ -6,9 +6,15 @@ import WalrusCore
 /// and moving between split panes. The ordering rules live in `ThreadNavigation` and
 /// `WorkspaceLayout.neighbor(of:toward:)`; this applies them to the live model.
 extension AppModel {
+  /// The panes are what the main window shows: not the Session Board, a Ramble, GitHub or
+  /// the branch graph, each of which replaces the workspace (see `RootView.detail`).
+  var showingWorkspace: Bool {
+    kanbanProject == nil && openRambleID == nil && githubProject == nil && gitGraphProject == nil
+  }
+
   /// Threads in the order the sidebar lists them (groups keep their members together):
-  /// the active project's, or every project's when the sidebar shows all projects, the same
-  /// rule ⌘1–9 follows.
+  /// the active project's, or every project's when the sidebar shows all projects. ⌃Tab
+  /// and ⌘1–9 (`selectThread(number:)`) both read this.
   var navigationThreads: [ThreadInfo] {
     if UserDefaults.standard.bool(forKey: "sidebarAllProjects") { return allSidebarThreads }
     guard let project = activeProject else { return [] }
@@ -30,45 +36,70 @@ extension AppModel {
     selection = next
   }
 
-  private var attentionCandidates: [ThreadNavigation.Candidate] {
-    allSidebarThreads.map {
-      ThreadNavigation.Candidate(id: $0.id, status: status(of: $0), unread: self[unread: $0.id])
+  /// Sidebar thread → one of its subagents that is blocked on a permission. A subagent has
+  /// no row of its own, so its owner is where the user is sent.
+  private var waitingSubagents: [UUID: UUID] {
+    var out: [UUID: UUID] = [:]
+    for thread in threads where thread.isSubagent && !thread.isHidden {
+      guard existingSession(thread.id)?.permission != nil,
+        let owner = IslandActivity.owner(of: thread, in: threads), owner != thread.id, out[owner] == nil
+      else { continue }
+      out[owner] = thread.id
     }
+    return out
+  }
+
+  private func attentionCandidates(waiting: [UUID: UUID]) -> [ThreadNavigation.Candidate] {
+    allSidebarThreads.map {
+      ThreadNavigation.Candidate(
+        id: $0.id, status: status(of: $0), unread: self[unread: $0.id], subagentWaiting: waiting[$0.id] != nil)
+    }
+  }
+
+  private func nextAttention(in candidates: [ThreadNavigation.Candidate]) -> UUID? {
+    let arrived = attentionJump.flatMap { $0.thread == selection ? $0.reason : nil }
+    return ThreadNavigation.nextAttention(from: selection, in: candidates, arrivedAs: arrived)
   }
 
   /// The thread ⇧⌘J would open, or nil when nothing else is waiting. Opening an unread
   /// thread marks it read, so the reason for the last jump is remembered while that thread
-  /// stays selected: the next press continues past it rather than starting over.
-  var nextAttentionThread: UUID? {
-    let arrived = attentionJump.flatMap { $0.thread == selection ? $0.reason : nil }
-    return ThreadNavigation.nextAttention(from: selection, in: attentionCandidates, arrivedAs: arrived)
-  }
+  /// stays in front (`threadBecameVisible` forgets it once another thread is): the next
+  /// press continues past it rather than starting over.
+  var nextAttentionThread: UUID? { nextAttention(in: attentionCandidates(waiting: waitingSubagents)) }
 
-  /// ⇧⌘J: the next thread waiting on a permission, then errored ones, then unread ones, in
-  /// any project. Always looks across projects: what needs you is rarely in the one on screen.
+  /// ⇧⌘J: the next thread waiting on a permission (its own or a subagent's), then errored
+  /// ones, then unread ones, in any project. Always looks across projects: what needs you
+  /// is rarely in the one on screen.
   func jumpToNextAttention() {
-    let candidates = attentionCandidates
-    guard let next = nextAttentionThread else {
+    let waiting = waitingSubagents
+    let candidates = attentionCandidates(waiting: waiting)
+    guard let next = nextAttention(in: candidates) else {
       NSSound.beep()
       return
     }
     let reason = candidates.first { $0.id == next }?.attention
+    SubagentNavigator.shared.close()
     selection = next
     attentionJump = reason.map { (next, $0) }
+    // The thread's own prompt comes first; otherwise go straight to the subagent that is
+    // asking, as the island does, rather than leave the user to find it.
+    if let child = waiting[next], existingSession(next)?.permission == nil {
+      SubagentNavigator.shared.open(.session(threadID: child), owner: next)
+    }
   }
 
   /// ⌥⌘arrows: make the pane beside the active one active and give it the keyboard.
   func focusPane(toward edge: PaneEdge) {
-    guard kanbanProject == nil, githubProject == nil, gitGraphProject == nil, openRambleID == nil,
-      let current = workspace.active, let next = workspace.neighbor(of: current, toward: edge)
+    guard showingWorkspace, let current = workspace.active,
+      let next = workspace.neighbor(of: current, toward: edge)
     else { return }
     activatePane(next)
     giveKeyboard(to: next)
   }
 
-  /// Whether ⌥⌘arrow has somewhere to go (menu and palette state).
+  /// Whether ⌥⌘arrow has somewhere to go. Not while another view covers the panes.
   func canFocusPane(toward edge: PaneEdge) -> Bool {
-    workspace.active.flatMap { workspace.neighbor(of: $0, toward: edge) } != nil
+    showingWorkspace && workspace.active.flatMap { workspace.neighbor(of: $0, toward: edge) } != nil
   }
 
   /// Move first responder into a pane: a chat's composer, a terminal's surface, a browser's
@@ -97,8 +128,10 @@ extension AppModel {
   /// ⇧⌘W closes the active pane when another stays on screen. A thread keeps running and
   /// stays in the sidebar; a browser pane is hidden and keeps its page. Terminals and notes
   /// are left alone: closing their pane ends them, which their own close button confirms.
+  /// Never while the Session Board or another view covers the panes: the layout behind it
+  /// is not something the user can see changing.
   var canCloseActivePane: Bool {
-    guard let id = workspace.active, workspace.threadIDs.count > 1 else { return false }
+    guard showingWorkspace, let id = workspace.active, workspace.threadIDs.count > 1 else { return false }
     return threadInfo(for: id) != nil || browsers.page(pane: id) != nil
   }
 
@@ -122,13 +155,34 @@ extension AppModel {
     }
   }
 
-  /// App came forward with a thread on screen: the user is looking at it now, so a
-  /// notification that arrived while they were away is no longer news.
-  func markVisibleThreadRead() {
-    guard isMainWindowVisible, kanbanProject == nil, gitGraphProject == nil, githubProject == nil,
-      openRambleID == nil, let id = selection
-    else { return }
-    markThreadRead(id)
+  /// Whether a navigation action may run right now: the one rule behind the key monitor,
+  /// the menu items and the palette entries (`NavigationGate`). From a shortcut that means
+  /// the main window has the keyboard with no sheet or palette over it; from anywhere it
+  /// means the action would do something, and for pane actions that the panes are showing.
+  func canNavigate(_ action: NavigationKeys.Action, from source: NavigationGate.Source = .shortcut) -> Bool {
+    // The window state is read first, and through `MainWindowFocus`, so a menu item that
+    // asks is re-evaluated when the keyboard moves to another window.
+    let state = NavigationGate.State(
+      mainWindowKey: MainWindowFocus.shared.isKey && mainWindowHasKeyboard,
+      sheetAttached: mainWindow?.attachedSheet != nil, paletteOpen: showPalette,
+      workspaceShowing: showingWorkspace)
+    let possible: Bool
+    let paneAction: Bool
+    switch action {
+    case .cycle(let offset):
+      paneAction = false
+      possible = ThreadNavigation.step(from: selection, in: navigationThreads.map(\.id), by: offset) != nil
+    case .attention:
+      paneAction = false
+      possible = nextAttentionThread != nil
+    case .focus(let edge):
+      paneAction = true
+      possible = canFocusPane(toward: edge)
+    case .closePane:
+      paneAction = true
+      possible = canCloseActivePane
+    }
+    return NavigationGate.allows(paneAction: paneAction, possible: possible, from: source, state: state)
   }
 }
 
@@ -174,21 +228,30 @@ enum NavigationKeys {
     return nil
   }
 
-  /// Only in the main window with nothing modal over it: sheets, Settings and standalone
-  /// terminal windows keep these keys.
+  /// Only in the main window with nothing over it, and only when the action would do
+  /// something (`AppModel.canNavigate`). Otherwise the key is not touched: sheets, the
+  /// palette's search field, Settings and standalone terminal windows keep it, and so does
+  /// whatever has focus when there is, say, no second thread for ⌃Tab to go to.
   private static func handle(_ event: NSEvent, model: AppModel) -> Bool {
     // The chord first: it is the cheap test, and nearly every key press fails it.
     guard
       let action = action(
         keyCode: event.keyCode, characters: event.charactersIgnoringModifiers,
         modifiers: event.modifierFlags),
-      let window = event.window, window === model.mainWindow, window.attachedSheet == nil
+      let window = event.window, window === model.mainWindow, model.canNavigate(action)
     else { return false }
     perform(action, model: model)
     return true
   }
 
-  static func perform(_ action: Action, model: AppModel) {
+  /// A menu item's action. Checked again here: the item's disabled state follows the
+  /// model, but AppKit may still deliver its key equivalent before the menu has caught up.
+  static func run(_ action: Action, model: AppModel) {
+    guard model.canNavigate(action) else { return }
+    perform(action, model: model)
+  }
+
+  private static func perform(_ action: Action, model: AppModel) {
     switch action {
     case .cycle(let offset): model.cycleThread(by: offset)
     case .attention: model.jumpToNextAttention()
@@ -206,40 +269,41 @@ struct ThreadNavigationCommands: View {
     Button("Session Board") { model.toggleSessionBoard() }
       .disabled(model.projects.isEmpty)
     Divider()
-    Button("Next Thread") { model.cycleThread(by: 1) }
+    Button("Next Thread") { NavigationKeys.run(.cycle(1), model: model) }
       .keyboardShortcut(.tab, modifiers: .control)
-      .disabled(model.projects.isEmpty)
-    Button("Previous Thread") { model.cycleThread(by: -1) }
+      .disabled(!model.canNavigate(.cycle(1)))
+    Button("Previous Thread") { NavigationKeys.run(.cycle(-1), model: model) }
       .keyboardShortcut(.tab, modifiers: [.control, .shift])
-      .disabled(model.projects.isEmpty)
-    Button("Next Thread Needing Attention") { model.jumpToNextAttention() }
+      .disabled(!model.canNavigate(.cycle(-1)))
+    Button("Next Thread Needing Attention") { NavigationKeys.run(.attention, model: model) }
       .keyboardShortcut("j", modifiers: [.command, .shift])
-      .disabled(model.projects.isEmpty)
+      .disabled(!model.canNavigate(.attention))
     Divider()
   }
 }
 
-/// View menu: moving between split panes and closing one.
+/// View menu: moving between split panes and closing one. Like the thread commands above,
+/// each is enabled only where its shortcut would act (`AppModel.canNavigate`): in a note or
+/// terminal window ⇧⌘W must not close a pane of the main window behind it.
 struct PaneNavigationCommands: View {
   let model: AppModel
 
   var body: some View {
-    let multiple = model.workspace.threadIDs.count > 1 && model.workspace.zoomed == nil
-    Button("Focus Pane Left") { model.focusPane(toward: .leading) }
+    Button("Focus Pane Left") { NavigationKeys.run(.focus(.leading), model: model) }
       .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-      .disabled(!multiple)
-    Button("Focus Pane Right") { model.focusPane(toward: .trailing) }
+      .disabled(!model.canNavigate(.focus(.leading)))
+    Button("Focus Pane Right") { NavigationKeys.run(.focus(.trailing), model: model) }
       .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-      .disabled(!multiple)
-    Button("Focus Pane Up") { model.focusPane(toward: .top) }
+      .disabled(!model.canNavigate(.focus(.trailing)))
+    Button("Focus Pane Up") { NavigationKeys.run(.focus(.top), model: model) }
       .keyboardShortcut(.upArrow, modifiers: [.command, .option])
-      .disabled(!multiple)
-    Button("Focus Pane Down") { model.focusPane(toward: .bottom) }
+      .disabled(!model.canNavigate(.focus(.top)))
+    Button("Focus Pane Down") { NavigationKeys.run(.focus(.bottom), model: model) }
       .keyboardShortcut(.downArrow, modifiers: [.command, .option])
-      .disabled(!multiple)
-    Button("Close Pane") { model.closeActivePane() }
+      .disabled(!model.canNavigate(.focus(.bottom)))
+    Button("Close Pane") { NavigationKeys.run(.closePane, model: model) }
       .keyboardShortcut("w", modifiers: [.command, .shift])
-      .disabled(!model.canCloseActivePane)
+      .disabled(!model.canNavigate(.closePane))
     Divider()
   }
 }

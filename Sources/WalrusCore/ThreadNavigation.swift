@@ -14,19 +14,25 @@ package enum ThreadNavigation {
     package static func < (lhs: Attention, rhs: Attention) -> Bool { lhs.rawValue < rhs.rawValue }
   }
 
-  /// One thread in sidebar order with the two facts attention ranking needs.
+  /// One thread in sidebar order with the facts attention ranking needs.
   package struct Candidate: Equatable, Sendable {
     package var id: UUID
     package var status: ThreadStatus
     package var unread: Bool
+    /// One of its subagents is blocked on a permission. The subagent has no sidebar row of
+    /// its own, so its owner stands in for it: the agent tree can't continue without the
+    /// user, whatever the owner's own status says and whether or not it was read.
+    package var subagentWaiting: Bool
 
-    package init(id: UUID, status: ThreadStatus, unread: Bool = false) {
+    package init(id: UUID, status: ThreadStatus, unread: Bool = false, subagentWaiting: Bool = false) {
       self.id = id
       self.status = status
       self.unread = unread
+      self.subagentWaiting = subagentWaiting
     }
 
     package var attention: Attention? {
+      if subagentWaiting { return .permission }
       switch status {
       case .needsInput: return .permission
       case .error: return .error
@@ -81,5 +87,47 @@ package enum ThreadNavigation {
       return later.id
     }
     return queue.first?.id
+  }
+}
+
+/// When a keyboard navigation action may run. The key monitor, the menu items and the
+/// command palette all ask this one question, so a shortcut can't act where its menu item
+/// is disabled, or the other way round.
+package enum NavigationGate {
+  package enum Source: Sendable {
+    /// A key chord or its menu item: acts on whatever window has the keyboard.
+    case shortcut
+    /// An entry chosen in the command palette, which is itself part of the main window.
+    case palette
+  }
+
+  /// What the window is doing right now.
+  package struct State: Equatable, Sendable {
+    package var mainWindowKey: Bool
+    package var sheetAttached: Bool
+    package var paletteOpen: Bool
+    /// The workspace (the panes) is what the main window shows, not the Session Board,
+    /// GitHub, the branch graph or a Ramble.
+    package var workspaceShowing: Bool
+
+    package init(mainWindowKey: Bool, sheetAttached: Bool = false, paletteOpen: Bool = false, workspaceShowing: Bool = true) {
+      self.mainWindowKey = mainWindowKey
+      self.sheetAttached = sheetAttached
+      self.paletteOpen = paletteOpen
+      self.workspaceShowing = workspaceShowing
+    }
+  }
+
+  /// `paneAction` is one that changes the split layout or moves within it; it needs the
+  /// panes on screen. `possible` is whether the action would do anything (another thread
+  /// to step to, a neighbouring pane): a key that would do nothing is left for whatever
+  /// has focus. A shortcut also needs the main window to hold the keyboard with nothing
+  /// over it: not a sheet, not the palette, not another window.
+  package static func allows(paneAction: Bool, possible: Bool, from source: Source, state: State) -> Bool {
+    guard possible, !paneAction || state.workspaceShowing else { return false }
+    switch source {
+    case .palette: return true
+    case .shortcut: return state.mainWindowKey && !state.sheetAttached && !state.paletteOpen
+    }
   }
 }
