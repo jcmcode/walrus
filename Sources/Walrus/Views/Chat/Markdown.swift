@@ -134,6 +134,16 @@ enum MarkdownParser {
         list = []
       }
     }
+    func flush() {
+      flushPara()
+      flushList()
+    }
+    /// A later append can resume parsing from line `i` without re-reading what came before.
+    func markCheckpoint() {
+      if i < raw.count {
+        checkpoint = Checkpoint(bytes: text.utf8.distance(from: text.startIndex, to: raw[i].startIndex), blocks: out.count)
+      }
+    }
 
     while i < lines.count {
       let line = lines[i]
@@ -141,8 +151,7 @@ enum MarkdownParser {
 
       // fenced code (also tolerates an unterminated fence while streaming)
       if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-        flushPara()
-        flushList()
+        flush()
         let fence = String(trimmed.prefix(3))
         let lang = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
         var code: [String] = []
@@ -158,24 +167,18 @@ enum MarkdownParser {
           ? SyntaxHighlight.highlight(source, language: lang)
           : SyntaxHighlight.highlightStreaming(code, language: lang)
         out.append(.code(lang: lang, text: source, highlighted: highlighted))
-        if i < raw.count {
-          checkpoint = Checkpoint(bytes: text.utf8.distance(from: text.startIndex, to: raw[i].startIndex), blocks: out.count)
-        }
+        markCheckpoint()
         continue
       }
       if trimmed.isEmpty {
-        flushPara()
-        flushList()
+        flush()
         i += 1
-        if i < raw.count {
-          checkpoint = Checkpoint(bytes: text.utf8.distance(from: text.startIndex, to: raw[i].startIndex), blocks: out.count)
-        }
+        markCheckpoint()
         continue
       }
       // GFM table: header row with '|' followed by separator row like | --- | --- |
       if i + 1 < lines.count, trimmed.contains("|"), isTableSeparator(lines[i + 1]) {
-        flushPara()
-        flushList()
+        flush()
         let headers = splitTableRow(trimmed).map { inline($0) }
         i += 2
         var rows: [[AttributedString]] = []
@@ -191,8 +194,7 @@ enum MarkdownParser {
         continue
       }
       if let h = heading(trimmed) {
-        flushPara()
-        flushList()
+        flush()
         out.append(.heading(h.0, inline(h.1)))
         i += 1
         continue
@@ -200,15 +202,13 @@ enum MarkdownParser {
       if trimmed.count >= 3, trimmed.allSatisfy({ $0 == "-" || $0 == "*" || $0 == "_" }),
         Set(trimmed).count == 1
       {
-        flushPara()
-        flushList()
+        flush()
         out.append(.rule)
         i += 1
         continue
       }
       if trimmed.hasPrefix(">") {
-        flushPara()
-        flushList()
+        flush()
         var q: [String] = []
         while i < lines.count {
           let t = lines[i].trimmingCharacters(in: .whitespaces)
@@ -246,8 +246,7 @@ enum MarkdownParser {
       para.append(line)
       i += 1
     }
-    flushPara()
-    flushList()
+    flush()
     return out
   }
 

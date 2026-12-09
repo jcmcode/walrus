@@ -108,10 +108,10 @@ private struct TrayItem: View {
         .help("Remove \(attachment.name)")
       }
       .onHover { hover = $0 }
-      .onTapGesture(count: 2) { NSWorkspace.shared.open(URL(fileURLWithPath: attachment.path)) }
+      .onTapGesture(count: 2, perform: open)
       .help(attachment.name + "\nDouble-click to open")
       .contextMenu {
-        Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: attachment.path)) }
+        Button("Open", action: open)
         Button("Show in Finder") {
           NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: attachment.path)])
         }
@@ -119,6 +119,8 @@ private struct TrayItem: View {
         Button("Remove", action: onRemove)
       }
   }
+
+  private func open() { NSWorkspace.shared.open(URL(fileURLWithPath: attachment.path)) }
 
   @ViewBuilder
   private var content: some View {

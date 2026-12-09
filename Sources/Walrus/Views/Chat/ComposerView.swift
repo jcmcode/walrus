@@ -231,33 +231,61 @@ struct ComposerView: View {
   }
 
   private var slashPopup: some View {
-    let matches = Array(slashMatches.prefix(8))
-    return VStack(alignment: .leading, spacing: 1) {
+    popup("COMMANDS") {
+      ForEach(Array(slashMatches.prefix(8).enumerated()), id: \.element.id) { i, c in
+        popupRow(i, onTap: { completeSlash(c) }) {
+          HStack(spacing: 8) {
+            Text("/" + c.name.trimmingPrefix("/"))
+              .font(Theme.mono(12, .medium))
+              .foregroundStyle(i == popupIndex ? Theme.accent : Theme.text)
+            if let d = c.detail {
+              Text(d).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
+            }
+            Spacer()
+          }
+        }
+      }
+    }
+  }
+
+  private var mentionPopup: some View {
+    popup("FILES") {
+      ForEach(Array(fileMatches.enumerated()), id: \.element) { i, path in
+        let name = (path as NSString).lastPathComponent
+        let dir = (path as NSString).deletingLastPathComponent
+        popupRow(i, onTap: { completeMention(path) }) {
+          HStack(spacing: 7) {
+            Image(systemName: FileIcon.symbol(for: path))
+              .font(.system(size: 11))
+              .foregroundStyle(FileIcon.color(for: path))
+              .frame(width: 14)
+            Text(name)
+              .font(Theme.ui(12, .medium))
+              .foregroundStyle(Theme.text)
+              .lineLimit(1)
+            if !dir.isEmpty {
+              Text(dir)
+                .font(Theme.mono(10.5))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(1).truncationMode(.head)
+            }
+            Spacer()
+          }
+        }
+      }
+    }
+  }
+
+  /// The floating completion list above the editor, shared by `/` commands and `@` files.
+  private func popup(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
+    VStack(alignment: .leading, spacing: 1) {
       HStack {
-        Text("COMMANDS").font(Theme.mono(9.5, .semibold)).foregroundStyle(Theme.textMuted)
+        Text(title).font(Theme.mono(9.5, .semibold)).foregroundStyle(Theme.textMuted)
         Spacer()
         KeyHint("⇥")
       }
       .padding(.horizontal, 10).padding(.top, 5).padding(.bottom, 3)
-
-      ForEach(Array(matches.enumerated()), id: \.element.id) { i, c in
-        HStack(spacing: 8) {
-          Text("/" + c.name.trimmingPrefix("/"))
-            .font(Theme.mono(12, .medium))
-            .foregroundStyle(i == popupIndex ? Theme.accent : Theme.text)
-          if let d = c.detail {
-            Text(d).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
-          }
-          Spacer()
-        }
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(
-          i == popupIndex ? Theme.selected : .clear,
-          in: RoundedRectangle(cornerRadius: Theme.corner(5))
-        )
-        .contentShape(Rectangle())
-        .onTapGesture { completeSlash(c) }
-      }
+      rows()
     }
     .padding(4)
     .themedSurface(.popover, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
@@ -266,50 +294,15 @@ struct ComposerView: View {
     .padding(.bottom, 6)
   }
 
-  private var mentionPopup: some View {
-    let matches = fileMatches
-    return VStack(alignment: .leading, spacing: 1) {
-      HStack {
-        Text("FILES").font(Theme.mono(9.5, .semibold)).foregroundStyle(Theme.textMuted)
-        Spacer()
-        KeyHint("⇥")
-      }
-      .padding(.horizontal, 10).padding(.top, 5).padding(.bottom, 3)
-
-      ForEach(Array(matches.enumerated()), id: \.element) { i, path in
-        let name = (path as NSString).lastPathComponent
-        let dir = (path as NSString).deletingLastPathComponent
-        HStack(spacing: 7) {
-          Image(systemName: FileIcon.symbol(for: path))
-            .font(.system(size: 11))
-            .foregroundStyle(FileIcon.color(for: path))
-            .frame(width: 14)
-          Text(name)
-            .font(Theme.ui(12, .medium))
-            .foregroundStyle(Theme.text)
-            .lineLimit(1)
-          if !dir.isEmpty {
-            Text(dir)
-              .font(Theme.mono(10.5))
-              .foregroundStyle(Theme.textMuted)
-              .lineLimit(1).truncationMode(.head)
-          }
-          Spacer()
-        }
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(
-          i == popupIndex ? Theme.selected : .clear,
-          in: RoundedRectangle(cornerRadius: Theme.corner(5))
-        )
-        .contentShape(Rectangle())
-        .onTapGesture { completeMention(path) }
-      }
-    }
-    .padding(4)
-    .themedSurface(.popover, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.borderStrong, lineWidth: 1))
-    .shadow(color: Theme.floatShadow(0.35), radius: 12, y: 4)
-    .padding(.bottom, 6)
+  private func popupRow(_ i: Int, onTap: @escaping () -> Void, @ViewBuilder content: () -> some View) -> some View {
+    content()
+      .padding(.horizontal, 10).padding(.vertical, 5)
+      .background(
+        i == popupIndex ? Theme.selected : .clear,
+        in: RoundedRectangle(cornerRadius: Theme.corner(5))
+      )
+      .contentShape(Rectangle())
+      .onTapGesture(perform: onTap)
   }
 
   // MARK: Option pills
@@ -350,7 +343,7 @@ struct ComposerView: View {
   private func controls(_ d: Density) -> some View {
     HStack(spacing: 6) {
       if !session.models.isEmpty {
-        pill("Model", "cpu", session.models, session.currentModel, header: "Model") {
+        pill("Model", "cpu", session.models, session.currentModel) {
           session.setModel($0)
         }
       }
@@ -383,7 +376,7 @@ struct ComposerView: View {
   private func modePill(iconOnly: Bool) -> some View {
     pill(
       "Mode", Self.modeIcon(session.currentMode ?? ""), session.modes, session.currentMode,
-      header: "Mode", choiceIcon: { Self.modeIcon($0.id) }, iconOnly: iconOnly
+      choiceIcon: { Self.modeIcon($0.id) }, iconOnly: iconOnly
     ) { session.setMode($0) }
   }
 
@@ -393,17 +386,15 @@ struct ComposerView: View {
       toggleChip(s)
     } else {
       pill(
-        Self.settingLabel(s), Self.categoryIcon(s), s.choices, s.current,
-        prefix: Self.settingPrefix(s), header: s.name, detail: s.detail
+        s.name, Self.categoryIcon(s), s.choices, s.current,
+        prefix: Self.settingPrefix(s), detail: s.detail
       ) { session.setSetting(s.id, value: $0) }
     }
   }
 
   private func toggleChip(_ s: SessionSetting) -> some View {
     let on = s.isOn
-    return Button {
-      if let c = on ? s.offChoice : s.onChoice { session.setSetting(s.id, value: c.id) }
-    } label: {
+    return Button { toggle(s) } label: {
       HStack(spacing: 4) {
         Image(systemName: Self.categoryIcon(s))
           .font(.system(size: 9.5))
@@ -421,6 +412,10 @@ struct ComposerView: View {
     .help((s.detail.map { $0 + "\n" } ?? "") + "\(s.name): \(on ? "on" : "off") (click to turn \(on ? "off" : "on"))")
   }
 
+  private func toggle(_ s: SessionSetting) {
+    if let c = s.isOn ? s.offChoice : s.onChoice { session.setSetting(s.id, value: c.id) }
+  }
+
   private func overflowMenu(_ items: [SessionSetting], includeMode: Bool) -> some View {
     Menu {
       if includeMode {
@@ -435,9 +430,7 @@ struct ComposerView: View {
       }
       ForEach(items) { s in
         if s.isToggle {
-          Button {
-            if let c = s.isOn ? s.offChoice : s.onChoice { session.setSetting(s.id, value: c.id) }
-          } label: {
+          Button { toggle(s) } label: {
             Label(s.name, systemImage: s.isOn ? "checkmark.circle.fill" : "circle")
           }
           .help(s.detail ?? "")
@@ -500,13 +493,13 @@ struct ComposerView: View {
 
   private func pill(
     _ title: String, _ icon: String, _ choices: [SessionChoice], _ current: String?,
-    prefix: String? = nil, header: String? = nil, detail: String? = nil,
+    prefix: String? = nil, detail: String? = nil,
     choiceIcon: ((SessionChoice) -> String)? = nil, iconOnly: Bool = false,
     _ set: @escaping (String) -> Void
   ) -> some View {
     let value = choices.first { $0.id == current }?.name ?? title
     return Menu {
-      Section(header ?? title) {
+      Section(title) {
         choiceButtons(choices, current, icon: choiceIcon, set)
       }
     } label: {
@@ -528,7 +521,7 @@ struct ComposerView: View {
     .padding(.horizontal, 8).padding(.vertical, 3.5)
     .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
     .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
-    .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(header ?? title): \(value)" : (header ?? title)))
+    .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
   }
 
   /// "Effort" for thought-level options, else nil (the value alone is clear, e.g. model).
@@ -539,8 +532,6 @@ struct ComposerView: View {
     }
     return s.name
   }
-
-  static func settingLabel(_ s: SessionSetting) -> String { s.name }
 
   static func categoryIcon(_ s: SessionSetting) -> String {
     let key = ((s.category ?? "") + " " + s.id + " " + s.name).lowercased()
@@ -585,16 +576,20 @@ struct ComposerView: View {
       pendingMentionKey = (key, text)
       return true
     }
-    switch key {
-    case .enter:
+    /// Enter and Tab accept the highlighted completion when a popup is open.
+    func completeHighlighted() -> Bool {
       if !slashes.isEmpty {
         completeSlash(slashes[min(popupIndex, slashes.count - 1)])
-        return true
-      }
-      if !files.isEmpty {
+      } else if !files.isEmpty {
         completeMention(files[min(popupIndex, files.count - 1)])
-        return true
+      } else {
+        return false
       }
+      return true
+    }
+    switch key {
+    case .enter:
+      if completeHighlighted() { return true }
       if let p = session.permission, !canSend {
         if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) {
           session.respond(promptID: p.id, optionID: o.id)
@@ -604,15 +599,7 @@ struct ComposerView: View {
       submit()
       return true
     case .tab:
-      if !slashes.isEmpty {
-        completeSlash(slashes[min(popupIndex, slashes.count - 1)])
-        return true
-      }
-      if !files.isEmpty {
-        completeMention(files[min(popupIndex, files.count - 1)])
-        return true
-      }
-      return false
+      return completeHighlighted()
     case .escape:
       pendingMentionKey = nil
       if !slashes.isEmpty {
@@ -659,7 +646,6 @@ struct ComposerView: View {
       return false
     }
   }
-
 
   private func stepHistory(older: Bool) {
     let prompts = session.items.filter { $0.kind == .user }.map(\.text)
