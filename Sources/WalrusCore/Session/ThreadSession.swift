@@ -351,9 +351,7 @@ public class ThreadSession {
   /// Cancel the running turn (and anything still queued while connecting).
   public func cancel() {
     onCancel?()
-    for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
-    permissions.removeAll()
-    permission = nil
+    declinePermissions()
     if turnActive {
       queue.removeAll()
       if promptSent, let a = agent, let sid = sessionID {
@@ -429,11 +427,7 @@ public class ThreadSession {
       options.currentMode = id
       currentMode = id
       if thread.mode != id { updateThread { $0.mode = id } }
-      if modeRestoreFailed {
-        modeRestoreFailed = false
-        lastError = nil
-        if status == .error { setStatus(.idle) }
-      }
+      clearModeRestoreFailure()
       return true
     } catch {
       guard isLive(gen, a) else { return false }
@@ -459,13 +453,12 @@ public class ThreadSession {
   }
 
   public func setSetting(_ id: String, value: String) {
+    if let i = settings.firstIndex(where: { $0.id == id }) { settings[i].current = value }
     guard let a = agent, let sid = sessionID, isConnected else {
       // Not connected: remember it; applied (and validated) on connect.
-      if let i = settings.firstIndex(where: { $0.id == id }) { settings[i].current = value }
       rememberSetting(id, value)
       return
     }
-    if let i = settings.firstIndex(where: { $0.id == id }) { settings[i].current = value }
     let gen = generation
     pendingOptions += 1
     Task {
@@ -567,15 +560,7 @@ public class ThreadSession {
     // A model change can change the levels on offer (effort differs per model),
     // so values are then checked again once the new model's options are in.
     let modelChanging = modelID != nil && modelID != options.currentModel
-    for key in requested.keys.sorted() where !modelChanging {
-      guard let s = Self.matchSetting(key, in: self.settings) else {
-        problems.append(Self.unknownSetting(key, in: self.settings))
-        continue
-      }
-      if Self.matchChoice(requested[key]!, in: s.choices) == nil {
-        problems.append(Self.unavailable(s.name, requested[key]!, offered: s.choices))
-      }
-    }
+    if !modelChanging { problems += matchRequestedSettings(requested).problems }
     if !problems.isEmpty { throw OptionsError(problems.joined(separator: " ")) }
 
     let gen = generation
@@ -590,19 +575,7 @@ public class ThreadSession {
     }
     // Settings are checked against the new model's options; if one isn't
     // offered there, put the old model back so a refused request changes nothing.
-    var settingsToApply: [(SessionSetting, String)] = []
-    var settingProblems: [String] = []
-    for key in requested.keys.sorted() {
-      guard let s = Self.matchSetting(key, in: self.settings) else {
-        settingProblems.append(Self.unknownSetting(key, in: self.settings))
-        continue
-      }
-      guard let v = Self.matchChoice(requested[key]!, in: s.choices) else {
-        settingProblems.append(Self.unavailable(s.name, requested[key]!, offered: s.choices))
-        continue
-      }
-      settingsToApply.append((s, v))
-    }
+    let (settingsToApply, settingProblems) = matchRequestedSettings(requested)
     if !settingProblems.isEmpty {
       if modelChanging, let previousModel, isLive(gen, a),
         await applyModel(previousModel, agent: a, session: sid, gen: gen)
@@ -643,13 +616,28 @@ public class ThreadSession {
       // successful applyMode, release prompts held by an earlier failed mode.
       if thread.mode != nil { updateThread { $0.mode = nil } }
       currentMode = options.currentMode
-      if modeRestoreFailed {
-        modeRestoreFailed = false
-        lastError = nil
-        if status == .error { setStatus(.idle) }
-        pump()
-      }
+      if clearModeRestoreFailure() { pump() }
     }
+  }
+
+  /// Each requested setting resolved against the advertised options, in key order, or why it can't be.
+  private func matchRequestedSettings(
+    _ requested: [String: String]
+  ) -> (matched: [(SessionSetting, String)], problems: [String]) {
+    var matched: [(SessionSetting, String)] = []
+    var problems: [String] = []
+    for (key, value) in requested.sorted(by: { $0.key < $1.key }) {
+      guard let s = Self.matchSetting(key, in: settings) else {
+        problems.append(Self.unknownSetting(key, in: settings))
+        continue
+      }
+      guard let v = Self.matchChoice(value, in: s.choices) else {
+        problems.append(Self.unavailable(s.name, value, offered: s.choices))
+        continue
+      }
+      matched.append((s, v))
+    }
+    return (matched, problems)
   }
 
   /// Store a requested value while disconnected under the option's real id when
@@ -907,11 +895,11 @@ public class ThreadSession {
     }
   }
 
+  /// Drop the task: a preference or read-only mode it depends on couldn't be applied.
   private func failReadOnly(_ msg: String) {
     preferencesFailed = true
     queue.removeAll()
-    lastError = msg
-    appendItem(ChatItem(kind: .error, text: msg))
+    showError(msg)
   }
 
   /// Check the original cost choices before releasing a scheduled prompt. Applying a later
@@ -987,13 +975,8 @@ public class ThreadSession {
       guard isLive(gen, a) else { return }
     }
     if !problems.isEmpty {
-      preferencesFailed = true
-      queue.removeAll()
-      let msg =
-        problems.joined(separator: " ")
-        + " The task wasn't started; the unavailable choices were cleared, so a follow-up runs on \(spec.name)'s current setting."
-      lastError = msg
-      appendItem(ChatItem(kind: .error, text: msg))
+      failReadOnly(problems.joined(separator: " ")
+        + " The task wasn't started; the unavailable choices were cleared, so a follow-up runs on \(spec.name)'s current setting.")
     }
     // A read-only session (ramble planner) never runs a prompt in a mode that can edit:
     // no plan/read-only mode, or a failed switch, stops the turn instead.
@@ -1185,9 +1168,7 @@ public class ThreadSession {
     turnActive = false
     promptSent = false
     turnDropped = false
-    for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
-    permissions.removeAll()
-    permission = nil
+    declinePermissions()
     // Foreground subagents end with their turn; background ones may keep going.
     stopSubagents(includeAsync: false)
     switch stopReason {
@@ -1372,8 +1353,7 @@ public class ThreadSession {
     var msg = "\(spec.name) exited unexpectedly (status \(status))."
     let t = tail.suffix(6).joined(separator: "\n")
     if !t.isEmpty { msg += "\n" + t }
-    lastError = msg
-    appendItem(ChatItem(kind: .error, text: msg))
+    showError(msg)
     flushItems()
     setStatus(.error)
     onError?(thread, msg)
@@ -1413,9 +1393,7 @@ public class ThreadSession {
     } else if !tail.isEmpty {
       msg += "\n" + tail.suffix(5).joined(separator: "\n")
     }
-    for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
-    permissions.removeAll()
-    permission = nil
+    declinePermissions()
     if fatal {
       let a = agent
       queue.removeAll()
@@ -1426,18 +1404,38 @@ public class ThreadSession {
         a?.stop()
       }
     }
-    lastError = msg
-    appendItem(ChatItem(kind: .error, text: msg))
+    showError(msg)
     flushItems()
     setStatus(.error)
     onError?(thread, msg)
     if !fatal { pump() }
   }
 
-  private func reportSetterError(_ what: String, _ error: Error) {
-    let msg = "Couldn't change \(what): \(Self.describe(error))"
+  /// Answer every pending permission prompt with a refusal, as a turn ends or stops.
+  private func declinePermissions() {
+    for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
+    permissions.removeAll()
+    permission = nil
+  }
+
+  private func showError(_ msg: String) {
     lastError = msg
     appendItem(ChatItem(kind: .error, text: msg))
+  }
+
+  /// A mode the agent accepted releases prompts held by an earlier failed restore.
+  /// Returns whether one was held.
+  @discardableResult
+  private func clearModeRestoreFailure() -> Bool {
+    guard modeRestoreFailed else { return false }
+    modeRestoreFailed = false
+    lastError = nil
+    if status == .error { setStatus(.idle) }
+    return true
+  }
+
+  private func reportSetterError(_ what: String, _ error: Error) {
+    showError("Couldn't change \(what): \(Self.describe(error))")
     flushItems()
   }
 
@@ -1454,10 +1452,7 @@ public class ThreadSession {
   private func appendItem(_ item: ChatItem) {
     flushStream()
     withMutation(keyPath: \.items) {
-      let row = TranscriptRow(item, previousKind: reducer.items.last?.kind)
-      indexSubagentRow(row, at: rows.count)
-      rows.append(row)
-      reducer.append(item)
+      appendRow(item)
       reducer.breakMerge()
       publishSummary()
     }
@@ -1479,14 +1474,19 @@ public class ThreadSession {
           reducer.replacePresentationItem(item, at: i)
           updateRow(item, at: i)
         } else if i == rows.count {
-          let row = TranscriptRow(item, previousKind: reducer.items.last?.kind)
-          indexSubagentRow(row, at: i)
-          rows.append(row)
-          reducer.append(item)
+          appendRow(item)
         }
       }
       publishSummary()
     }
+  }
+
+  /// Callers wrap this in `withMutation(keyPath: \.items)`.
+  private func appendRow(_ item: ChatItem) {
+    let row = TranscriptRow(item, previousKind: reducer.items.last?.kind)
+    indexSubagentRow(row, at: rows.count)
+    rows.append(row)
+    reducer.append(item)
   }
 
   /// Tests drive the mirror path with `source`'s rows, as the host would send them.
@@ -1532,7 +1532,7 @@ public class ThreadSession {
     if let id = matchChoice(requested, in: modes) {
       return isRestrictiveMode(id) == isRestrictiveMode(requested) ? id : nil
     }
-    let want = requested.lowercased().filter { $0.isLetter || $0.isNumber }
+    let want = norm(requested)
     if autoModeAliases.contains(want) { return preferredAutoModeID(in: modes) }
     if fullAccessModeAliases.contains(want) { return fullAccessModeID(in: modes) }
     return nil
@@ -1541,7 +1541,7 @@ public class ThreadSession {
   /// A generic "auto" for an agent that advertises no modes at all (Grok): it already runs as
   /// its own default, so there is nothing to switch. Full-access still has nothing to map to.
   nonisolated static func isDefaultAutoRequest(_ requested: String, modes: [SessionChoice]) -> Bool {
-    modes.isEmpty && autoModeAliases.contains(requested.lowercased().filter { $0.isLetter || $0.isNumber })
+    modes.isEmpty && autoModeAliases.contains(norm(requested))
   }
 
   nonisolated static let autoModeAliases: Set<String> = ["auto", "automode", "autoreview", "approveforme"]
@@ -1549,11 +1549,15 @@ public class ThreadSession {
     "fullaccess", "bypass", "bypasspermissions", "yolo", "dangerouslyskippermissions", "nopermissions",
   ]
 
+  /// Ignores case and punctuation, so "Accept Edits" and "accept-edits" compare equal.
+  private nonisolated static func norm(_ s: String) -> String {
+    s.lowercased().filter { $0.isLetter || $0.isNumber }
+  }
+
   /// Resolve a requested value (model, effort level, …) to one `choices` offers:
   /// exact id first, then id or name ignoring case and punctuation.
   public nonisolated static func matchChoice(_ requested: String, in choices: [SessionChoice]) -> String? {
     if let exact = choices.first(where: { $0.id == requested }) { return exact.id }
-    func norm(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
     let want = norm(requested)
     guard !want.isEmpty else { return nil }
     return choices.first { norm($0.id) == want || norm($0.name) == want }?.id
@@ -1564,7 +1568,6 @@ public class ThreadSession {
   /// `thought_level` option, which each agent ids differently (claude `effort`,
   /// codex `reasoning_effort`, agy `thought_level`).
   public nonisolated static func matchSetting(_ key: String, in settings: [SessionSetting]) -> SessionSetting? {
-    func norm(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
     let want = norm(key)
     guard !want.isEmpty else { return nil }
     if let hit = settings.first(where: { norm($0.id) == want || norm($0.name) == want }) {
@@ -1579,8 +1582,7 @@ public class ThreadSession {
 
   /// Names callers use for the reasoning-effort option across agents.
   nonisolated static func isEffortKey(_ key: String) -> Bool {
-    let want = key.lowercased().filter { $0.isLetter || $0.isNumber }
-    return ["effort", "reasoningeffort", "reasoning", "thinking", "thoughtlevel"].contains(want)
+    ["effort", "reasoningeffort", "reasoning", "thinking", "thoughtlevel"].contains(norm(key))
   }
 
   nonisolated static func unavailable(_ what: String, _ requested: String, offered: [SessionChoice]) -> String {
@@ -1606,9 +1608,7 @@ public class ThreadSession {
   /// The agent's own auto mode: Claude and agy `auto`, Codex `agent` ("Approve for me").
   /// Falls back to accept-edits for other ACP agents; nil keeps the agent's default.
   nonisolated public static func preferredAutoModeID(in modes: [SessionChoice]) -> String? {
-    func labels(_ mode: SessionChoice) -> [String] {
-      [mode.id, mode.name].map { $0.lowercased().filter { $0.isLetter || $0.isNumber } }
-    }
+    func labels(_ mode: SessionChoice) -> [String] { [mode.id, mode.name].map(norm) }
     let eligible = modes.filter { mode in
       !isRestrictiveMode(mode.id) && !isRestrictiveMode(mode.name)
         && !labels(mode).contains { $0.contains("bypass") || $0.contains("fullaccess") }
@@ -1623,9 +1623,8 @@ public class ThreadSession {
   /// Codex `agent-full-access`). Nil when the agent has none (agy).
   nonisolated public static func fullAccessModeID(in modes: [SessionChoice]) -> String? {
     modes.first { mode in
-      [mode.id, mode.name].contains { label in
-        let l = label.lowercased().filter { $0.isLetter || $0.isNumber }
-        return l.contains("bypass") || l.contains("fullaccess") || l.contains("yolo") || l.contains("dangerous")
+      [mode.id, mode.name].map(norm).contains { l in
+        l.contains("bypass") || l.contains("fullaccess") || l.contains("yolo") || l.contains("dangerous")
       }
     }?.id
   }
@@ -1666,7 +1665,7 @@ public class ThreadSession {
   /// punctuation). Loose matching would accept modes like "Plan and execute".
   nonisolated public static func isReadOnlyMode(_ mode: SessionChoice) -> Bool {
     let known: Set<String> = ["plan", "planmode", "readonly", "readonlymode"]
-    return [mode.id, mode.name].contains { known.contains($0.lowercased().filter { $0.isLetter || $0.isNumber }) }
+    return [mode.id, mode.name].contains { known.contains(norm($0)) }
   }
 
   /// A mode that plans or reads without editing (plan first). Nil when none is offered.

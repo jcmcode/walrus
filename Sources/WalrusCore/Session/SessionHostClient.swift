@@ -377,11 +377,6 @@ public final class SessionHostClient {
     defer { client.close() }
     return try client.requestSync("host/offers", timeout: 1).unpack([AgentOffer].self)
   }
-  /// The same without blocking the main actor: the request waits on a background queue, so a
-  /// stalled host leaves the caller's cached offers in place instead of freezing the UI.
-  public func offersAsync() async throws -> [AgentOffer] {
-    try await rpc.request("host/offers").unpack([AgentOffer].self)
-  }
 
   /// Give the sheet a bounded wait on its own connection so timing out can't interrupt session controls.
   public func fetchOffers() async throws -> [AgentOffer] {
@@ -432,9 +427,6 @@ public final class SessionHostClient {
 
   /// Wait (bounded) for every queued control to reach the host and its reply to be applied.
   package func settle() { channel.settle(timeout: Self.controlTimeout) }
-
-  /// Whether a control is still on its way to the host or back.
-  public var hasQueuedControls: Bool { channel.hasOutstanding }
 
   /// Deliveries reach the main actor in sequence (see `HostControlChannel`), so one that isn't
   /// newer than the last applied repeats it. Only a reattach snapshot resets the count.

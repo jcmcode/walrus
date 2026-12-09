@@ -38,8 +38,7 @@ public enum Language: String, Sendable, CaseIterable {
   /// Indent width (spaces) for the Tab key.
   public var indentWidth: Int {
     switch self {
-    case .go: 4
-    case .python, .rust, .swift: 4
+    case .go, .python, .rust, .swift: 4
     default: 2
     }
   }

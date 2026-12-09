@@ -27,10 +27,8 @@ public enum FileReference {
     // Bare name needs a real extension ("beach.html"), not "1.5" or "e.g."
     let name = path as NSString
     let ext = name.pathExtension
-    guard !ext.isEmpty, ext.count <= 8, ext.allSatisfy({ $0.isLetter || $0.isNumber }),
-      ext.contains(where: { $0.isLetter }), !name.deletingPathExtension.isEmpty
-    else { return false }
-    return true
+    return !ext.isEmpty && ext.count <= 8 && ext.allSatisfy({ $0.isLetter || $0.isNumber })
+      && ext.contains(where: { $0.isLetter }) && !name.deletingPathExtension.isEmpty
   }
 
   /// Pure path resolution (no filesystem access): handles `file://`, `~`, relative paths,

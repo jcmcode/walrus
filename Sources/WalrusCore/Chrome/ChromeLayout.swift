@@ -64,9 +64,10 @@ public struct GitSyncSummary: Equatable, Sendable {
   public init(_ s: GitStatus) {
     branch = s.displayBranch
     changed = s.dirtyCount
-    staged = Set(s.files.filter { $0.area == .staged }.map(\.path)).count
-    unstaged = Set(s.files.filter { $0.area == .unstaged }.map(\.path)).count
-    untracked = Set(s.files.filter { $0.area == .untracked }.map(\.path)).count
+    func paths(in area: GitFileChange.Area) -> Int { Set(s.files.filter { $0.area == area }.map(\.path)).count }
+    staged = paths(in: .staged)
+    unstaged = paths(in: .unstaged)
+    untracked = paths(in: .untracked)
     ahead = s.ahead
     behind = s.behind
     hasUpstream = s.upstream != nil

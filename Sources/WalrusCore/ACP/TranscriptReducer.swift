@@ -295,22 +295,17 @@ public struct TranscriptReducer: Sendable {
   /// Claude's `_meta["_claude/rateLimit"]` → gauges (percent 0–100).
   public static func rateLimitGauges(_ j: JSON?) -> [UsageGauge] {
     guard let j else { return [] }
-    var out: [UsageGauge] = []
-    if let windows = j["unifiedWindows"]?.object {
-      for (name, w) in windows.sorted(by: { $0.key < $1.key }) {
-        guard let u = w["utilization"]?.double else { continue }
-        out.append(
-          UsageGauge(
-            label: windowLabel(name), percent: u * 100,
-            resetsAt: w["resetsAt"]?.double.map { Date(timeIntervalSince1970: $0) }))
-      }
-    } else if let u = j["utilization"]?.double, let type = j["rateLimitType"]?.string {
-      out.append(
-        UsageGauge(
-          label: windowLabel(type), percent: u * 100,
-          resetsAt: j["resetsAt"]?.double.map { Date(timeIntervalSince1970: $0) }))
+    func gauge(_ name: String, _ w: JSON) -> UsageGauge? {
+      guard let u = w["utilization"]?.double else { return nil }
+      return UsageGauge(
+        label: windowLabel(name), percent: u * 100,
+        resetsAt: w["resetsAt"]?.double.map { Date(timeIntervalSince1970: $0) })
     }
-    return out
+    if let windows = j["unifiedWindows"]?.object {
+      return windows.sorted(by: { $0.key < $1.key }).compactMap { gauge($0.key, $0.value) }
+    }
+    if let type = j["rateLimitType"]?.string, let g = gauge(type, j) { return [g] }
+    return []
   }
 
   public static func windowLabel(_ name: String) -> String {
@@ -343,12 +338,8 @@ extension TranscriptReducer {
     guard replayUsers.count > cachedUsers.count else { return cache }
     if cachedUsers.isEmpty { return cache + replay }  // cache held only notices
     // Index (into replayUsers) of the last cached user turn found in the replay.
-    var matched: Int?
-    if !cachedUsers.isEmpty, Array(replayUsers.prefix(cachedUsers.count)) == cachedUsers {
-      matched = cachedUsers.count - 1
-    } else if let last = cachedUsers.last {
-      matched = replayUsers.lastIndex(of: last)
-    }
+    let matched = replayUsers.prefix(cachedUsers.count).elementsEqual(cachedUsers)
+      ? cachedUsers.count - 1 : replayUsers.lastIndex(of: cachedUsers[cachedUsers.count - 1])
     guard let m = matched, m + 1 < replayUserIdx.count else { return cache }
     return cache + replay[replayUserIdx[m + 1]...]
   }

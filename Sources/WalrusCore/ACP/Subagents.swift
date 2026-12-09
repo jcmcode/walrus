@@ -231,18 +231,10 @@ extension TranscriptReducer {
     }
 
     // The launching call's own status ends a foreground subagent.
-    if !sa.isAsync, sa.status == .running {
-      switch u["status"]?.string {
-      case "completed":
-        sa.status = .done
-        sa.endedAt = now
-        if sa.result == nil, let out = t.rawOutput, !out.isEmpty { sa.result = out }
-      case "failed":
-        sa.status = .failed
-        sa.endedAt = now
-        if sa.result == nil, let out = t.rawOutput, !out.isEmpty { sa.result = out }
-      default: break
-      }
+    if !sa.isAsync, sa.status == .running, let s = u["status"]?.string, s == "completed" || s == "failed" {
+      sa.status = s == "completed" ? .done : .failed
+      sa.endedAt = now
+      if sa.result == nil, let out = t.rawOutput, !out.isEmpty { sa.result = out }
     }
   }
 

@@ -173,10 +173,6 @@ public final class ACPAgent {
     return ACPSessionSetup(sessionID: id, result: r)
   }
 
-  public func prompt(_ sessionID: String, text: String) async throws -> ACPPromptResult {
-    try await prompt(sessionID, blocks: [["type": "text", "text": .string(text)]])
-  }
-
   /// Prompt with explicit content blocks (text, image, resource, resource_link).
   public func prompt(_ sessionID: String, blocks: [JSON]) async throws -> ACPPromptResult {
     let r = try await call(

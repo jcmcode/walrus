@@ -389,7 +389,7 @@ final class SessionHost: SubagentHost {
   /// Check and shut down in one main-actor turn so no new work can start between them.
   private func canRetire(after ack: Int) -> Bool {
     dirty.isEmpty && notices.isEmpty && !installRequested && (pending == nil || pending?.sequence == ack)
-      && !coordinator.hasActiveCalls && sessions.values.allSatisfy(\.canRestartForUpdate)
+      && idleEnoughToStop
   }
 
   private func wakeClient() {
