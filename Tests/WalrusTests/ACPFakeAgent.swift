@@ -8,6 +8,7 @@ import WalrusCore
 /// asks two permissions (ids "a" and 7) and echoes the answers, "count" reports
 /// how many prompts it has received, "opts" reports "model=<m> effort=<e>";
 /// "crashonce" exits mid-turn the first time and replies "recovered" after that;
+/// --image advertises inline images; --log appends each method received to <pidfile>.log;
 /// anything else replies "pong mode=<mode>". set_mode "bad" fails (and
 /// "full-access" with --refuse-full), "slow" answers; --no-modes advertises no modes (Grok)
 /// after 0.5s. Config options: `model` ("small" / "big", named "Small Model" /
@@ -41,8 +42,12 @@ while True:
         if "--linger" in sys.argv: time.sleep(30)
         break
     m = json.loads(line); meth = m.get("method"); p = m.get("params") or {}
+    if "--log" in sys.argv:
+        with open(pidfile + ".log", "a") as f: f.write("%s\n" % meth)
     if meth == "initialize":
-        reply(m["id"], {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
+        caps = {"loadSession": True}
+        if "--image" in sys.argv: caps["promptCapabilities"] = {"image": True}
+        reply(m["id"], {"protocolVersion": 1, "agentCapabilities": caps})
     elif meth in ("session/new", "session/load"):
         if "--gate-session" in sys.argv:
             while not os.path.exists(pidfile + ".ready"): time.sleep(0.01)

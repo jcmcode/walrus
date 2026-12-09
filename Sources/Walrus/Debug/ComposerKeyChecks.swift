@@ -112,6 +112,17 @@ enum ComposerKeyChecks {
     expect(r.model.drafts[other.id] == "@a.swift @b.swift ", "inserts for an unmounted composer: \(r.model.drafts[other.id] ?? "nil")")
     r.model.drafts[other.id] = nil
 
+    // Keystrokes and returned prompts that land before the view catches up (no settle in
+    // between) keep each other: the model's draft is what both write to.
+    let typed = tv.string
+    tv.insertText("!", replacementRange: tv.selectedRange())
+    r.model.restoreDraft(s.thread.id, [ReturnedPrompt(text: "came back")])
+    tv.insertText("?", replacementRange: tv.selectedRange())
+    settle()
+    let both = "came back\n\n" + typed + "!?"
+    expect(r.model.drafts[s.thread.id] == both, "keystroke and return: \(r.model.drafts[s.thread.id] ?? "nil")")
+    expect(tv.string == both, "keystroke and return on screen: \(tv.string)")
+
     print(failures.isEmpty ? "composer keys: ok" : failures.map { "composer keys: FAILED: \($0)" }.joined(separator: "\n"))
   }
 }

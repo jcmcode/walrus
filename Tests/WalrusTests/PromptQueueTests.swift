@@ -95,6 +95,39 @@ func promptQueueTests(_ t: T) throws {
       s.terminateNow()
     }
 
+    // A large image takes a while to encode. Stop meanwhile either withdraws the prompt or is
+    // written after it: never a cancel the idle agent ignores, followed by the prompt.
+    do {
+      let (s, pidfile) = rig.session(flags: ["--image", "--log"])
+      let inbox = watch(s)
+      s.send("hello")
+      t.expect(rig.wait { s.status == .idle && replies(s).count == 1 })
+      let big = rig.dir.appendingPathComponent("big.png")
+      var bytes = Data(count: 24 << 20)
+      bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
+      try? bytes.write(to: big)
+      let image = Attachment(kind: .image, path: big.path, mimeType: "image/png")
+      @MainActor func methods() -> [String] {
+        ((try? String(contentsOfFile: pidfile + ".log", encoding: .utf8)) ?? "")
+          .split(separator: "\n").map(String.init).filter { $0.hasPrefix("session/prompt") || $0 == "session/cancel" }
+      }
+      // Stopped while it is still being prepared: withdrawn and returned, never written.
+      s.send("withdrawn", attachments: [image])
+      s.cancel()
+      t.eq(inbox.texts, ["withdrawn"])
+      t.eq(inbox.prompts.first?.attachments, [image])
+      t.expect(rig.wait { s.status == .idle })
+      // Stopped the moment it counts as sent: the cancel follows it on the wire.
+      s.send("count", attachments: [image])
+      t.expect(rig.wait(20) { s.promptWritten })
+      s.cancel()
+      t.expect(rig.wait(20) { s.status == .idle })
+      t.expect(rig.wait(5) { methods().count == 3 })
+      t.eq(methods(), ["session/prompt", "session/prompt", "session/cancel"])
+      t.eq(inbox.texts, ["withdrawn"])
+      s.terminateNow()
+    }
+
     // A crash with a queue: the interrupted prompt keeps its bubble and can be retried,
     // the ones behind it go back to the composer.
     do {
@@ -498,6 +531,43 @@ func promptQueueTests(_ t: T) throws {
       t.eq(memory.latest, [a: "x"])
     }
 
+    // In-process: the draft is written before the transcript that dropped the bubbles. A
+    // crash in between leaves both, and the next load of the cached transcript drops the
+    // bubbles the saved receipts name. The receipts are let go only after that transcript
+    // is handed over.
+    do {
+      let (s, _) = rig.session()
+      let url = rig.dir.appendingPathComponent("crash-drafts.json")
+      let drafts = DraftStore(url: url, delay: 60)
+      var cached: [ChatItem] = []
+      var saves: [[ChatItem]] = []
+      var savedBeforeConfirm: [ChatItem]?
+      s.onItemsChange = { saves.append($0) }
+      s.onPromptsReturned = { info, back in
+        let ids = back.compactMap(\.id)
+        drafts.takeReturns(ids, thread: info.id, into: [info.id: ReturnedPrompt.mergedDraft(nil, returning: back)])
+        cached = saves.last ?? []  // what a crash right now leaves in the transcript cache
+        s.returnsSaved(ids) { savedBeforeConfirm = saves.last }
+      }
+      s.send("sleep")
+      busy(s)
+      s.send("queued one")
+      s.send("queued two")
+      t.expect(rig.wait { saves.last?.contains { $0.text == "queued two" } == true })
+      s.cancel()
+      t.eq(users(s), ["sleep"])
+      t.eq(cached.filter { $0.kind == .user }.map(\.text), ["sleep", "queued one", "queued two"])
+      t.eq(savedBeforeConfirm?.filter { $0.kind == .user }.map(\.text), ["sleep"])
+      let receipts = DraftStore(url: url).returnReceipts
+      t.eq(receipts.count, 2)
+      let reconciled = ReturnedPrompt.withoutReturned(cached, receipts: receipts)
+      t.eq(reconciled?.filter { $0.kind == .user }.map(\.text), ["sleep"])
+      t.eq(reconciled?.count, cached.count - 2)
+      t.expect(ReturnedPrompt.withoutReturned(s.items, receipts: receipts) == nil, "nothing to drop")
+      t.expect(ReturnedPrompt.withoutReturned(cached, receipts: []) == nil)
+      s.terminateNow()
+    }
+
     t.eq(ReturnedPrompt.mergedDraft("typing", returning: [.init(text: "one"), .init(text: ""), .init(text: "two")]),
       "one\n\ntwo\n\ntyping")
     t.eq(ReturnedPrompt.mergedDraft(nil, returning: [.init(text: "one")]), "one")
@@ -691,6 +761,21 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(rig.wait { s.queued == ["at quit"] })
       try client.quit()
       t.eq(window.returned, ["a", "b", "tail", "at quit"])
+
+      // A send the host never gets goes back to the composer, attachments and all,
+      // rather than vanishing with the cleared composer.
+      var back: [ReturnedPrompt] = []
+      s.onPromptsReturned = { _, prompts in back += prompts }
+      let file = Attachment(kind: .file, path: rig.script.path)
+      s.send("after quit", attachments: [file])
+      t.eq(back, [ReturnedPrompt(text: "after quit", attachments: [file])])
+      t.eq(s.status, .error)
+      t.expect(s.lastError?.hasPrefix("Not sent: ") == true, s.lastError ?? "no error")
+      s.send("  ", attachments: [])
+      t.eq(back.count, 1)
+      // One that may have arrived goes back too, but says so.
+      let unsure = HostControlChannel.unsentNotice(SubagentBridgeServer.BridgeError.closed, reached: nil)
+      t.expect(unsure.contains("may have received") && unsure.contains("check the transcript"))
     }
 
     // A returned prompt stays with the host until the window says it saved it. A window

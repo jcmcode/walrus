@@ -226,16 +226,17 @@ final class HostedThreadSession: ThreadSession {
   /// Only a connect can be the one that creates the host's session, so only it carries the
   /// rows for a fingerprint. The array is copy-on-write: capturing it here costs nothing, and
   /// the digest is computed on the control queue.
+  /// `failed` may say what the failure means for the control (the error shown otherwise).
   private func perform(_ action: SessionAction, prepare: @escaping @MainActor () -> Void = {},
-    failed: @escaping @MainActor () -> Void = {}) {
+    failed: @escaping @MainActor (Error) -> String? = { _ in nil }) {
     var shown: [ChatItem]?
     if case .connect = action { shown = items }
     client.perform(action, thread: thread, shown: shown, prepare: prepare) { [weak self] error in
-      failed()
+      let message = failed(error) ?? error.localizedDescription
       guard let self else { return }
       status = .error
-      lastError = error.localizedDescription
-      onError?(thread, error.localizedDescription)
+      lastError = message
+      onError?(thread, message)
     }
   }
 
@@ -244,7 +245,21 @@ final class HostedThreadSession: ThreadSession {
     connecting = true
     perform(.connect, prepare: { [weak self] in self?.connecting = false })
   }
-  override func send(_ text: String, attachments: [Attachment]) { perform(.send(text, attachments)) }
+  /// The composer has already let go of the prompt, so it is held here until the host
+  /// takes it. One the host never got (or refused) goes back to the composer like any
+  /// unsent prompt. One whose fate is unknown (written, then the link dropped) goes back
+  /// too, but saying so: it may also be in the transcript once the host is back, and
+  /// whether to send it again is the user's call. Nothing here resends it.
+  override func send(_ text: String, attachments: [Attachment]) {
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
+    perform(.send(text, attachments), failed: { [weak self] error in
+      guard let self else { return nil }
+      let reached = HostControlChannel.reachedHost(error)
+      if reached == true { return nil }
+      onPromptsReturned?(thread, [ReturnedPrompt(text: text, attachments: attachments)])
+      return HostControlChannel.unsentNotice(error, reached: reached)
+    })
+  }
   override func cancel() { perform(.cancel) }
   /// The host removes it and, for an edit, sends the text back in a delivery: a prompt that
   /// started meanwhile stays where it is instead of also landing in the composer.
@@ -263,10 +278,10 @@ final class HostedThreadSession: ThreadSession {
     if hidden != nil { permission = nil }
     perform(.respond(promptID, optionID), prepare: { [weak self] in
       self?.answered.remove(promptID)
-    }, failed: { [weak self] in
+    }, failed: { [weak self] _ in
       // The host never got the answer: put the question back so it can be answered again.
-      guard let self, let hidden, permission == nil else { return }
-      permission = hidden
+      if let self, let hidden, permission == nil { permission = hidden }
+      return nil
     })
   }
   override func setMode(_ id: String) { perform(.mode(id)) }
@@ -285,11 +300,12 @@ final class HostedThreadSession: ThreadSession {
     onThreadChange?(edited)
     perform(.editThread(original, edited), prepare: { [weak self] in
       self?.pendingEdits -= 1
-    }, failed: { [weak self] in
+    }, failed: { [weak self] _ in
       // Undo once no other edit is still on its way, and only if nothing newer replaced it.
-      guard let self, pendingEdits == 0, thread == edited, thread != confirmedThread else { return }
+      guard let self, pendingEdits == 0, thread == edited, thread != confirmedThread else { return nil }
       thread = confirmedThread
       onThreadChange?(thread)
+      return nil
     })
   }
 

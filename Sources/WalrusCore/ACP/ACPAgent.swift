@@ -175,11 +175,57 @@ public final class ACPAgent {
     return ACPSessionSetup(sessionID: id, result: r)
   }
 
-  /// Prompt with explicit content blocks (text, image, resource, resource_link).
-  public func prompt(_ sessionID: String, blocks: [JSON]) async throws -> ACPPromptResult {
-    let r = try await call(
-      "session/prompt", ["sessionId": .string(sessionID), "prompt": .array(blocks)])
-    return ACPPromptResult(r)
+  /// Encodes `session/prompt` requests off the main thread for `send(_:)`. Nil when no
+  /// agent process is connected.
+  public var promptEncoder: PromptEncoder? { connection.map(PromptEncoder.init) }
+
+  public struct PromptEncoder: Sendable {
+    fileprivate let connection: RPCConnection
+    public func encode(_ sessionID: String, blocks: [JSON]) -> RPCConnection.PreparedRequest {
+      connection.prepare("session/prompt", ["sessionId": .string(sessionID), "prompt": .array(blocks)])
+    }
+  }
+
+  /// Write a prompt encoded by `promptEncoder`. Its place on the wire is taken before this
+  /// returns, so a `cancel` issued after it always follows the prompt; `reply` waits for
+  /// the turn's end.
+  public func send(_ prompt: RPCConnection.PreparedRequest) -> SentPrompt {
+    let sent = SentPrompt()
+    if let c = connection {
+      c.send(prompt) { sent.resolve($0) }
+    } else {
+      sent.resolve(.failure(RPCConnection.Failure.notRunning))
+    }
+    return sent
+  }
+
+  /// A prompt on its way: `reply()` waits for the agent's answer.
+  public final class SentPrompt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<JSON, Error>?
+    private var waiter: CheckedContinuation<JSON, Error>?
+
+    fileprivate func resolve(_ r: Result<JSON, Error>) {
+      let w: CheckedContinuation<JSON, Error>? = lock.withLock {
+        guard result == nil else { return nil }
+        result = r
+        defer { waiter = nil }
+        return waiter
+      }
+      w?.resume(with: r)
+    }
+
+    public func reply() async throws -> ACPPromptResult {
+      let r = try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSON, Error>) in
+        let ready: Result<JSON, Error>? = lock.withLock {
+          if let result { return result }
+          waiter = c
+          return nil
+        }
+        if let ready { c.resume(with: ready) }
+      }
+      return ACPPromptResult(r)
+    }
   }
 
   /// What content types the agent accepts in prompts.

@@ -24,6 +24,37 @@ public struct ReturnedPrompt: Codable, Equatable, Sendable {
     return parts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
       .joined(separator: "\n\n")
   }
+
+  /// `items` without the bubbles of prompts already returned to a draft (`receipts`, the
+  /// returned-prompt ids `DraftStore` keeps), or nil when there are none. An in-process
+  /// session writes the draft before the transcript that dropped those bubbles, so a crash
+  /// in between leaves the prompt in both; the cached transcript loses it on the next load.
+  public static func withoutReturned(_ items: [ChatItem], receipts: Set<String>) -> [ChatItem]? {
+    guard !receipts.isEmpty else { return nil }
+    let kept = items.filter { !($0.kind == .user && receipts.contains($0.id)) }
+    return kept.count == items.count ? nil : kept
+  }
+
+  /// The draft after an edit that turned `old` into `edited`, made while the draft had
+  /// already been rewritten to `draft` from outside (prompts returned ahead of it, or text
+  /// inserted after it) and the editor still showed `old`. Such a rewrite keeps `old`
+  /// whole at the draft's end or start, so the edit replaces it there. Nil when `old` is
+  /// at neither: the edit can't be placed without losing part of one of them.
+  public static func rebase(edit edited: String, of old: String, onto draft: String) -> String? {
+    if old == draft { return edited }
+    if old.isEmpty {
+      // Nothing was typed before: the rewrite is all there is, and the edit follows it.
+      return draft.isEmpty || edited.isEmpty ? draft + edited : draft + "\n\n" + edited
+    }
+    if draft.hasSuffix(old) {
+      let kept = String(draft.dropLast(old.count))
+      // Everything typed was cleared (or sent): no separator left dangling after the rest.
+      if edited.isEmpty { return String(kept.reversed().drop { $0.isWhitespace }.reversed()) }
+      return kept + edited
+    }
+    if draft.hasPrefix(old) { return edited + String(draft.dropFirst(old.count)) }
+    return nil
+  }
 }
 
 /// Returned prompts for one thread, as they cross from the session host to the window.
