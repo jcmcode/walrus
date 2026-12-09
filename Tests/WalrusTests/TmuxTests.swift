@@ -21,6 +21,10 @@ func tmuxTests(_ t: T) throws {
   t.expect(cmd.hasSuffix("attach-session -t '=s-abc' 2>/dev/null || true; }"), "attaches last, exactly that session")
   t.expect(!cmd.contains(" =s-abc"), "targets are quoted (zsh expands a bare =word)")
 
+  // Closing a terminal asks first only when something other than the shell is running.
+  for shell in ["zsh", "-zsh", "bash", "fish", "sh", "login", "/bin/zsh"] { t.expect(Tmux.isShell(shell), shell) }
+  for busy in ["vim", "npm", "node", "zshdb", "ssh", "claude"] { t.expect(!Tmux.isShell(busy), busy) }
+
   // Run it for real the way Ghostty does (`zsh -lc`), on a private socket whose server was
   // started by "another tool" with a status bar and remain-on-exit. There's no terminal
   // here, so the attach fails (as at a 0×0 launch, tput reports nothing) — the session
@@ -42,6 +46,17 @@ func tmuxTests(_ t: T) throws {
   t.eq(shown.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "off off 1")
   let other = Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=other:", "#{status} #{remain-on-exit}"])
   t.eq(other.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "on on")
+
+  // The foreground command of a live session; nil for one that doesn't exist.
+  Shell.run([tmux, "-L", socket, "new-session", "-d", "-s", "busy", "sleep 30"])
+  var busy: String?
+  for _ in 0..<40 {  // the session's shell needs a moment to exec the command
+    busy = Tmux.foregroundCommand("busy", socket: socket, timeout: 5)
+    if busy == "sleep" { break }
+    Thread.sleep(forTimeInterval: 0.05)
+  }
+  t.eq(busy, "sleep")
+  t.eq(Tmux.foregroundCommand("missing", socket: socket, timeout: 5), nil)
 
   // A command that dies at once takes its session along; that ends quietly, not as a failure.
   let gone = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(name: "tui-2", cwd: "/tmp", command: "true", socket: socket)])

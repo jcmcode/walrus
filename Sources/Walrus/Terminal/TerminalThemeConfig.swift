@@ -79,10 +79,23 @@ enum TerminalThemeConfig {
       lines.append("font-family = \"\(family)\"")
     }
     for (i, c) in ansi.enumerated() { lines.append("palette = \(i)=\(c.hex)") }
+    lines += appShortcutUnbinds
     // `?` makes the include optional: no error when the file doesn't exist.
     lines.append("config-file = \"?\(overridesPath)\"")
     return lines.joined(separator: "\n") + "\n"
   }
+
+  /// Ghostty's default keybinds claim ⌘W (close_surface), ⌘T (new_tab), ⌥⌘←/→ (goto_split) and
+  /// ⇧⌘↩ (toggle_split_zoom). A focused terminal view runs a bound key in `performKeyEquivalent`
+  /// before the menu bar sees it, and the embedded runtime has no tabs or splits of its own, so
+  /// those shortcuts did nothing useful from inside a terminal (⌘W ended the surface). Unbound,
+  /// they reach the app's Close, New Terminal, Focus Next/Previous Pane and Zoom commands as
+  /// they do from a chat. Checked against libghostty with `ghostty_config_key_is_binding`.
+  /// They come before the `terminal.conf` include, which may bind them again, and after a
+  /// loaded Ghostty config (written for Ghostty.app's own tabs and splits).
+  static let appShortcutUnbinds = [
+    "super+w", "super+t", "super+alt+arrow_left", "super+alt+arrow_right", "super+shift+enter",
+  ].map { "keybind = \($0)=unbind" }
 
   /// Ghostty wants a family name; the mono font setting may hold a PostScript name.
   private static func fontFamilyName(_ name: String) -> String? {

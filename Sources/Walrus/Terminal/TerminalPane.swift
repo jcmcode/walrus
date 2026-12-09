@@ -45,7 +45,9 @@ final class TerminalCache {
       refreshTask = Task {
         let c = await Task.detached(priority: .userInitiated) { GhosttyUserConfig.load() }.value
         guard !Task.isCancelled else { return }
-        self.install(c, force: force)
+        // The app's shortcuts win here: the user's file was written for Ghostty.app's own tabs.
+        let unbinds = TerminalThemeConfig.appShortcutUnbinds.joined(separator: "\n")
+        self.install(c + "\n" + unbinds + "\n", force: force)
       }
     } else {
       let t = ThemeState.shared

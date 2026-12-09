@@ -77,7 +77,8 @@ struct TopBar: View {
 
   /// Trailing cluster width for TopBarLayout (keep in sync with `trailing`).
   private func trailingWidth(search collapsed: Bool) -> CGFloat {
-    // diff, files, terminal, TUI-switch, ramble, status (when shown), GitHub (+ search when collapsed).
+    // diff, files, terminal, browser, ramble, status (when shown), GitHub (+ search when collapsed).
+    // Chat ⇄ Terminal UI lives in each chat pane (ThreadModeSwitch), not here.
     let count: CGFloat = (collapsed ? 7 : 6) + (showsStatusButton ? 1 : 0)
     // + hairline separator and the notifications bell.
     let glassExtra: CGFloat = Theme.isGlass ? 2 * Self.glassPad - 3 : 0
@@ -181,7 +182,6 @@ struct TopBar: View {
 
   private func trailing(searchCollapsed: Bool) -> some View {
     let thread = model.selectedThread
-    let session = thread.flatMap { model.existingSession($0.id) }
     let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
       && model.gitGraphProject == nil
     return HStack(spacing: Self.spacing) {
@@ -196,19 +196,24 @@ struct TopBar: View {
         symbol: "folder", help: "Files (⇧⌘E)", active: inspector && model.inspectorTab == .files
       ) { model.toggleInspector(.files) }
       .disabled(thread == nil)
-      ChromeIconButton(symbol: "terminal", help: "Terminal (⌘J)", active: model.showTerminal) {
-        model.showTerminal.toggle()
-      }
-      .disabled(thread == nil)
+      // ⌘T (`newTerminal`): a terminal of the chat's own, split beside it, that stays with that
+      // chat. One of its terminals on screen but not focused gets focus first; once focused,
+      // each press adds another. Without a chat, a project terminal beside the active pane.
+      let owner = model.companionOwner
+      let hasTerminal = owner.map(model.hasVisibleTerminal) ?? false
+      let focusesTerminal = owner.flatMap(model.unfocusedTerminal) != nil
       ChromeIconButton(
-        symbol: "arrow.left.arrow.right.square",
-        help: session.map { OpenInTerminal.isTerminalUI($0)
-          ? "Back to chat (⇧⌘T)" : "Switch to \($0.spec.name)'s terminal UI (⇧⌘T)" } ?? "Switch to terminal UI",
-        active: session.map(OpenInTerminal.isTerminalUI) ?? false
-      ) {
-        if let session { OpenInTerminal.toggle(session: session, model: model) }
-      }
-      .disabled(session.map { !OpenInTerminal.canSwitch($0, model: model) } ?? true)
+        symbol: "terminal",
+        help: owner == nil
+          ? "New project terminal beside this pane (⌘T)"
+          : focusesTerminal
+            ? "Focus this chat's terminal (⌘T)"
+            : hasTerminal
+              ? "Open another terminal beside this chat (⌘T)"
+              : "Open a terminal beside this chat (⌘T)",
+        active: hasTerminal
+      ) { model.newTerminal() }
+      .disabled(model.activeProjectID == nil)
       let browserThread = model.browserThread
       ChromeIconButton(
         symbol: "globe", help: "Browser (⇧⌘O): a page you and this thread's agent share",

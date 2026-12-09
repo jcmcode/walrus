@@ -99,6 +99,23 @@ public enum Tmux {
     Shell.run(["tmux", "-L", socket, "kill-session", "-t", "=\(name)"])
   }
 
+  /// The program in the foreground of session `name`'s active pane (`zsh`, `vim`, `npm`…), or
+  /// nil when tmux can't say in `timeout` seconds. Blocks: call off the main thread.
+  public static func foregroundCommand(_ name: String, socket: String = socket, timeout: TimeInterval = 0.5) -> String? {
+    let r = Shell.run(
+      ["tmux", "-L", socket, "display-message", "-p", "-t", "=\(name):", "#{pane_current_command}"], timeout: timeout)
+    let command = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    return r.ok && !command.isEmpty ? command : nil
+  }
+
+  /// `command` is an interactive shell sitting at its prompt, so closing its terminal loses
+  /// nothing running. Login shells show up as `-zsh`; a path is compared by its last component.
+  public static func isShell(_ command: String) -> Bool {
+    var name = (command as NSString).lastPathComponent
+    if name.hasPrefix("-") { name.removeFirst() }
+    return ["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "login"].contains(name)
+  }
+
   public static func sessions() -> [String] {
     let r = Shell.run(["tmux", "-L", socket, "list-sessions", "-F", "#{session_name}"])
     guard r.ok else { return [] }

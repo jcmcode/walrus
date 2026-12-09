@@ -120,6 +120,7 @@ Status (`StatusFeature.name` in `WalrusCore/Status/StatusSettings.swift`, the on
 - User config is `~/.config/walrus/config.json` (`WalrusConfig` / `AgentSpec`, with `Paths` for locations).
 - Every built-in agent ships enabled, but pickers, subagents and usage only offer agents that are on *and* installed (`WalrusConfig.availableAgents`, `AgentSpec.isInstalled`). Claude and Codex count as installed by their own CLI, because Walrus pre-installs their adapters.
 - `ProjectSpaces` keeps one `WorkspaceLayout` (a split tree of panes) per project. Invariant: a project's layout only holds that project's threads, plus its non-thread panes such as terminals and notes. Background projects keep running.
+- Companion panes: a terminal opened with ⌘T (or the top bar's terminal button), and an agent's browser, belong to a chat (`WorkspaceLayout.owners`). When the chat leaves the screen they go with it into `stash` and come back in the same arrangement when it reopens; dragging one beside another chat detaches it. `ScratchEntry.ownerThread` mirrors ownership so a deleted chat's shells can be ended. Drop targeting (narrow edge bands, refused outer rim, preview labels) is `PaneDropZone`. Run `swift run walrus-tests workspace` for both.
 - Old state formats must keep loading. The legacy single `workspace` layout is still written for older builds and is migrated from when `workspaces` is missing (see `Tests/Fixtures/state/legacy-workspace.json`).
 
 ### Other subsystems in WalrusCore

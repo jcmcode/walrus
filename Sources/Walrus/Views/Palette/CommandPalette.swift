@@ -22,6 +22,8 @@ struct PaletteItem: Identifiable {
   /// Added to the fuzzy score; negative sinks bulk entries below threads/commands.
   var bias = 0
   var action: @MainActor () -> Void
+  /// ⌘⏎ (or the row's context menu): open beside the active pane instead of in it.
+  var split: (@MainActor (PaneEdge) -> Void)? = nil
 }
 
 /// Subsequence fuzzy matcher: higher is better, nil = no match.
@@ -180,6 +182,13 @@ private struct PalettePanel: View {
                     .onTapGesture {
                       run(item)
                     }
+                    .contextMenu {
+                      if let split = item.split {
+                        Button("Open") { run(item) }
+                        Button("Split Right") { close(); split(.trailing) }
+                        Button("Split Below") { close(); split(.bottom) }
+                      }
+                    }
                 }
               }
             }
@@ -200,6 +209,12 @@ private struct PalettePanel: View {
           HStack(spacing: 4) {
             KeyHint("⏎")
             Text("select").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+          }
+          if items.indices.contains(index), items[index].split != nil {
+            HStack(spacing: 4) {
+              KeyHint("⌘⏎")
+              Text("split right").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+            }
           }
           Spacer()
           if model.selectedThread != nil {
@@ -231,6 +246,13 @@ private struct PalettePanel: View {
     }
     .onKeyPress(.escape) {
       close()
+      return .handled
+    }
+    .onKeyPress(.return, phases: .down) { press in
+      guard press.modifiers == .command, items.indices.contains(index), let split = items[index].split
+      else { return .ignored }
+      close()
+      split(.trailing)
       return .handled
     }
     .onKeyPress(characters: CharacterSet(charactersIn: "nj"), phases: .down) { press in
@@ -300,6 +322,12 @@ private struct PalettePanel: View {
 private extension CommandPalette {
   // MARK: Items
 
+  /// Opening a thread beside the active pane, when it can join this workspace.
+  func splitAction(_ id: UUID) -> (@MainActor (PaneEdge) -> Void)? {
+    guard model.canPlace(id), let target = model.selection, target != id else { return nil }
+    return { [model] edge in _ = model.placeThread(id, beside: target, edge: edge) }
+  }
+
   func baseItems() -> [PaletteItem] {
     var out: [PaletteItem] = []
     // The active project's threads first; picking another project's thread switches to it.
@@ -324,7 +352,8 @@ private extension CommandPalette {
           searchText: t.linkedItem.map { "#\($0.number)" } ?? "",
           // The thread already working on #N outranks the bare item for "#N".
           number: t.linkedItem?.number,
-          action: { [model] in model.selection = t.id }))
+          action: { [model] in model.selection = t.id },
+          split: splitAction(t.id)))
     }
 
     for (i, p) in model.projects.enumerated() where p.id != active {
@@ -344,8 +373,8 @@ private extension CommandPalette {
     out.append(
       PaletteItem(
         id: "term", category: "Actions",
-        title: model.showTerminal ? "Hide Terminal" : "Show Terminal",
-        symbol: "terminal", tint: Theme.accent, shortcut: "⌘J",
+        title: model.showTerminal ? "Hide Terminal Drawer" : "Show Terminal Drawer",
+        symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom panel",
         action: { [model] in model.showTerminal.toggle() }))
     out.append(
       PaletteItem(
@@ -441,7 +470,7 @@ private extension CommandPalette {
       out.append(
         PaletteItem(
           id: "term-new", category: "Actions",
-          title: "New Terminal Tab",
+          title: "New Terminal Drawer Tab",
           subtitle: t.title,
           symbol: "plus.rectangle", tint: Theme.accent,
           action: { [model] in
@@ -461,14 +490,24 @@ private extension CommandPalette {
     }
     out += githubItems()
 
-    let cwd = model.selectedThread?.cwd ?? Paths.home
+    if let owner = model.companionOwner {
+      out.append(
+        PaletteItem(
+          id: "scratch-term", category: "Actions",
+          title: "New Terminal Beside Chat",
+          subtitle: "\(owner.title) · \((owner.cwd as NSString).abbreviatingWithTildeInPath)",
+          symbol: "terminal", shortcut: "⌘T", searchText: "shell split pane",
+          action: { [model] in model.openTerminal(beside: owner) }))
+    }
+    // A project terminal stays on screen while chats change (a window when there's no project).
+    let cwd = model.selectedThread?.cwd ?? model.activeProject?.path ?? Paths.home
     out.append(
       PaletteItem(
-        id: "scratch-term", category: "Actions",
-        title: "New Terminal",
+        id: "scratch-term-project", category: "Actions",
+        title: model.activeProjectID == nil ? "New Terminal" : "New Project Terminal",
         subtitle: (cwd as NSString).abbreviatingWithTildeInPath,
-        symbol: "terminal", shortcut: "⌘T", searchText: "shell window",
-        action: { [model] in model.newTerminal() }))
+        symbol: "terminal", shortcut: model.companionOwner == nil ? "⌘T" : nil, searchText: "shell split pane window",
+        action: { [model] in model.newProjectTerminal() }))
     out.append(
       PaletteItem(
         id: "scratch-note", category: "Actions",

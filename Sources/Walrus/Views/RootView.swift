@@ -319,7 +319,7 @@ struct EmptyStateView: View {
           shortcutPill("⇧⌘B", "Ramble")
           if model.projects.count > 1 { shortcutPill("⇧⌘]", "Next project") }
           shortcutPill("⌘K", "Palette")
-          shortcutPill("⌘J", "Terminal")
+          shortcutPill("⌘T", "Terminal")
           shortcutPill("⇧⌘D", "Changes")
         }
         .padding(.top, 4)

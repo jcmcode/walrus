@@ -24,6 +24,10 @@ public struct ProjectSpaces: Equatable, Sendable {
   /// Every thread shown in any project's layout, background projects included.
   public var allThreadIDs: Set<UUID> { Set(layouts.values.flatMap(\.threadIDs)) }
 
+  /// Every pane any layout can still show: visible ones plus companions stashed with an
+  /// off-screen owner. A terminal outside this set is unreachable from the workspace.
+  public var allPaneIDs: Set<UUID> { Set(layouts.values.flatMap { $0.threadIDs + $0.stashedIDs }) }
+
   /// Make `project` active. An empty layout opens `fallback` (e.g. its most recent thread).
   public mutating func activate(_ project: UUID, fallback: UUID? = nil) {
     active = project
@@ -36,6 +40,13 @@ public struct ProjectSpaces: Equatable, Sendable {
   public mutating func open(_ thread: UUID, in project: UUID) {
     active = project
     layouts[project, default: WorkspaceLayout()].open(thread)
+  }
+
+  /// `open`, replacing `target`'s group when it is on screen in that project (see
+  /// `WorkspaceLayout.open(_:replacing:)`).
+  public mutating func open(_ thread: UUID, in project: UUID, replacing target: UUID?) {
+    active = project
+    layouts[project, default: WorkspaceLayout()].open(thread, replacing: target)
   }
 
   /// Split or swap within the active project. A thread of another project is refused.
@@ -51,15 +62,62 @@ public struct ProjectSpaces: Equatable, Sendable {
 
   /// Show a pane the app opened by itself (an agent's browser) in `project`'s own layout,
   /// beside `target` when that pane is there. Neither the active project nor its focus moves.
-  public mutating func dock(_ pane: UUID, in project: UUID, beside target: UUID?, edge: PaneEdge = .trailing) {
-    layouts[project, default: WorkspaceLayout()].dock(pane, beside: target, edge: edge)
+  /// With an `owner`, the pane becomes that thread's companion (stashed with it while hidden).
+  public mutating func dock(
+    _ pane: UUID, in project: UUID, beside target: UUID?, edge: PaneEdge = .trailing, owner: UUID? = nil
+  ) {
+    layouts[project, default: WorkspaceLayout()].dock(pane, beside: target, edge: edge, owner: owner)
   }
 
-  /// Drop a thread from whichever layout shows it.
+  /// Make `pane` (a new terminal or note) a companion of `owner` in `project`'s layout: docked
+  /// beside the owner when it is shown, else remembered until the owner is opened.
+  @discardableResult
+  public mutating func attach(
+    _ pane: UUID, to owner: UUID, in project: UUID, edge: PaneEdge = .trailing, focus: Bool = true
+  ) -> Bool {
+    layouts[project, default: WorkspaceLayout()].attach(pane, to: owner, edge: edge, focus: focus)
+  }
+
+  /// Queue an off-screen `pane` with `owner` without touching what's on screen (see
+  /// `WorkspaceLayout.stashCompanion`).
+  @discardableResult
+  public mutating func stashCompanion(_ pane: UUID, for owner: UUID, in project: UUID) -> Bool {
+    layouts[project, default: WorkspaceLayout()].stashCompanion(pane, for: owner)
+  }
+
+  /// Make a visible companion standalone, in whichever layout shows it.
+  @discardableResult
+  public mutating func detach(_ pane: UUID) -> Bool {
+    for (pid, var layout) in layouts where layout.detach(pane) {
+      layouts[pid] = layout
+      return true
+    }
+    return false
+  }
+
+  /// The thread `pane` belongs to, in whichever layout records it.
+  public func owner(of pane: UUID) -> UUID? {
+    layouts.values.lazy.compactMap { $0.owner(of: pane) }.first
+  }
+
+  /// Forget a discarded pane or deleted thread everywhere. Returns the stashed companions it
+  /// owned, which nothing can show any more, so the app can discard them too.
+  @discardableResult
+  public mutating func forget(_ pane: UUID) -> [UUID] {
+    var orphaned: [UUID] = []
+    for (pid, var layout) in layouts {
+      orphaned += layout.forget(pane)
+      layouts[pid] = layout.isEmpty ? nil : layout
+    }
+    return orphaned
+  }
+
+  /// Drop a thread from whichever layout shows it. A layout that still remembers stashed
+  /// companions is kept even when nothing is on screen.
   public mutating func remove(thread: UUID) {
     for (pid, var layout) in layouts where layout.threadIDs.contains(thread) {
       layout.remove(thread)
-      layouts[pid] = layout.root == nil ? nil : layout
+      layouts[pid] = layout.isEmpty ? nil : layout
     }
   }
 
@@ -122,7 +180,7 @@ public struct ProjectSpaces: Equatable, Sendable {
       let mine = byProject[pid] ?? []
       var layout = saved[pid] ?? WorkspaceLayout()
       layout.restore(available: Set(mine.map(\.id)).union(extra[pid] ?? []), fallback: mine.max { $0.updated < $1.updated }?.id)
-      if layout.root != nil { spaces.layouts[pid] = layout }
+      if !layout.isEmpty { spaces.layouts[pid] = layout }
     }
     if let a = active, projectIDs.contains(a) {
       spaces.active = a
