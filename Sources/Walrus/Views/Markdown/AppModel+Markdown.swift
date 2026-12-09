@@ -24,9 +24,42 @@ final class MarkdownDock {
   var hasUnsaved: Bool { docs.contains(where: \.isDirty) }
 }
 
+/// What the markdown panel covers, with the layout it was measured on (`MarkdownDockHost`
+/// reports it a view update after the layout changes). A report for another project or
+/// another arrangement of panes says nothing about this one.
+struct MarkdownCoverage: Equatable {
+  struct Layout: Equatable {
+    var project: UUID?
+    var root: WorkspaceNode?
+    var zoomed: UUID?
+  }
+  var layout: Layout?
+  var panes: Set<UUID> = []
+}
+
 extension AppModel {
   /// The active project's markdown panel, if it has ever had one.
   var markdownDock: MarkdownDock? { markdownProjectID.flatMap { markdownDocks[$0] } }
+
+  /// The layout the window shows now, as `MarkdownCoverage` keys it.
+  var markdownCoverageLayout: MarkdownCoverage.Layout {
+    MarkdownCoverage.Layout(project: markdownProjectID, root: workspace.root, zoomed: workspace.zoomed)
+  }
+
+  /// Panes of the active workspace lying under the markdown panel right now. A chat there
+  /// isn't being watched. Empty while the panel hasn't measured the current layout (see
+  /// `markdownCoveragePending`). Setting it reports coverage for the current layout.
+  var markdownCoveredPanes: Set<UUID> {
+    get { markdownCoverage.layout == markdownCoverageLayout ? markdownCoverage.panes : [] }
+    set { markdownCoverage = MarkdownCoverage(layout: markdownCoverageLayout, panes: newValue) }
+  }
+
+  /// The panel is up over a layout it hasn't reported on yet (just after a project switch, a
+  /// pane opening or a zoom), so which panes it hides is unknown. Visibility isn't settled
+  /// until it reports: a chat under it must not be marked read in the meantime.
+  var markdownCoveragePending: Bool {
+    markdownDock?.isShown == true && markdownCoverage.layout != markdownCoverageLayout
+  }
 
   /// The panel has the user's attention (its ⌘S, not a note pane's).
   var markdownPanelFocused: Bool { markdownDock.map { $0.isShown && $0.focused } ?? false }

@@ -45,10 +45,15 @@ struct MarkdownDockHost<Content: View>: View {
         }
       }
       // Notifications treat a chat under the panel as out of view (`AppModel.watchedSessions`).
-      .onChange(of: covered, initial: true) { _, now in
-        if model.markdownCoveredPanes != now { model.markdownCoveredPanes = now }
+      // Reported with the layout it was measured on, so a project switch (whose panel may
+      // cover the same panes, or none) is reported too, and nothing is settled before it is.
+      .onChange(of: MarkdownCoverage(layout: model.markdownCoverageLayout, panes: covered), initial: true) { _, now in
+        if model.markdownCoverage != now { model.markdownCoverage = now }
       }
-      .onDisappear { if !model.markdownCoveredPanes.isEmpty { model.markdownCoveredPanes = [] } }
+      .onDisappear {
+        // Only this host's own report: the host for the other branch may have reported already.
+        if model.markdownCoverage.layout?.root == root { model.markdownCoverage = MarkdownCoverage() }
+      }
       .onChange(of: model.selection) { old, id in
         // Picking a session the panel hides (from the sidebar or palette) brings it back.
         // Switching projects isn't picking one: each project keeps its own panel.
