@@ -49,11 +49,15 @@ extension Git {
   /// The push behind Create Pull Request: one commit to one branch of one named remote,
   /// whatever `push.default`, `remote.pushDefault` or `push.followTags` say. A bare
   /// `git push` can publish other branches (`push.default=matching`) or go somewhere the
-  /// user wasn't shown. Sets the upstream only when the branch has none.
+  /// user wasn't shown, and `push.recurseSubmodules` (or `submodule.recurse`) would push
+  /// every submodule's commits to their own remotes as well. Sets the upstream only when the
+  /// branch has none.
   public static func pushForPullRequest(_ cwd: String, branch: String, tip: String, remote: String)
     -> Result<String, GitError>
   {
-    let r = g(cwd, ["push", "--no-follow-tags", remote, "\(tip):refs/heads/\(branch)"], timeout: 120)
+    let r = g(
+      cwd, ["push", "--no-follow-tags", "--recurse-submodules=no", remote, "\(tip):refs/heads/\(branch)"],
+      timeout: 120)
     guard r.ok else { return .failure(fail(r)) }
     let upstream = g(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "\(branch)@{upstream}"])
     if !upstream.ok {
@@ -187,25 +191,50 @@ extension Git {
     }
 
     // Merging the commit loses the branch name Git would put in the message, so say it.
-    // `--commit` and `--no-squash` override a `branch.<base>.mergeOptions` that would
-    // otherwise return success with the merge left uncommitted. The strategy is the one
-    // the prospective merge used.
+    // `branch.<base>.mergeOptions` is emptied for this merge: `git merge-tree` never reads
+    // it, and options such as `-X no-renames` or `-X subtree` would make the merge write a
+    // different result from the one checked above. `--commit` and `--no-squash` stay as a
+    // second guard against a merge left uncommitted. The strategy is the one the prospective
+    // merge used. A branch name with "=" can't be named in `-c`, so its options are refused.
+    let optionsKey = "branch.\(base).mergeOptions"
+    if base.contains("=") || base.contains("\n") {
+      if !g(mainRepo, ["config", "--get-all", optionsKey]).stdout.isEmpty {
+        return refuse("'\(base)' has merge options set (\(optionsKey)), so the merge can't be checked in advance.")
+      }
+    }
+    let neutral = base.contains("=") || base.contains("\n") ? [] : ["-c", "\(optionsKey)="]
     let into = ["main", "master"].contains(base) ? "" : " into \(base)"
     let r = g(
       mainRepo,
-      [
+      neutral + [
         "merge", "--strategy=ort", "--no-ff", "--no-squash", "--commit", "--no-edit", "--no-overwrite-ignore", "-m",
         "Merge branch '\(branch)'\(into)", tip,
       ], timeout: 120)
     var pending = mergeHead()
     let after = commitID(mainRepo, "HEAD")
-    let onBase = currentBranch(mainRepo) == base
+    let current = currentBranch(mainRepo)
+    let onBase = current == base
     if r.ok, pending == nil, onBase, let after {
       // Nothing to do, or a merge commit of exactly the two confirmed commits on the base.
       if after == before, g(mainRepo, ["merge-base", "--is-ancestor", tip, after]).ok { return .success(summary(r)) }
       if commitID(mainRepo, "\(after)^1") == before, commitID(mainRepo, "\(after)^2") == tip {
         return .success(summary(r))
       }
+    }
+    // The checks just before the merge leave a few milliseconds before Git reads HEAD, and
+    // Git then moves HEAD's branch only if it is still at the commit it read. So a switch
+    // or a commit that slips into that gap gets a merge commit of its own: say exactly
+    // where it went instead of calling the checkout "partly merged".
+    if r.ok, pending == nil, let after, after != before, commitID(mainRepo, "\(after)^2") == tip,
+      let parent = commitID(mainRepo, "\(after)^1"), !hasTrackedChanges(mainRepo)
+    {
+      let place = current.map { "'\($0)'" } ?? "a detached HEAD"
+      let onto = onBase ? "on top of \(parent.prefix(8)), a commit you didn't confirm" : "instead of '\(base)'"
+      return .failure(
+        MergeFailure(
+          message:
+            "The main checkout changed as the merge started, so '\(branch)' was merged into \(place) \(onto) (merge commit \(after.prefix(8))). Nothing else was touched. If it doesn't belong there, run `git reset --keep \(parent.prefix(8))` on that branch in \(mainRepo).",
+          nothingChanged: false))
     }
 
     // Not merged as confirmed. Undo only a merge this call demonstrably started: no merge

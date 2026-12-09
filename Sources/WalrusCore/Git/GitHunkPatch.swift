@@ -179,13 +179,30 @@ extension Git {
   /// must still hold the hunk byte for byte, header included, or nothing is applied. So a
   /// confirmation that sat open while the file changed can't discard a different block that
   /// happens to look the same. Git then checks the whole patch before changing anything.
+  ///
+  /// Discard is the one that can't be undone, and the agent may be writing the file at the
+  /// same time. `git apply` on the file would look for the hunk again in whatever the file
+  /// holds by then and could undo an identical block elsewhere, so the patch is applied to a
+  /// copy of the exact bytes the diff was read from (`discardHunk`), and the result is written
+  /// only if the file still hashes the same. `beforeWrite` is for the tests: it runs between
+  /// working out the result and that last check.
   package static func applyHunk(
-    _ cwd: String, path: String, shown: String, hunk index: Int, action: HunkAction
+    _ cwd: String, path: String, shown: String, hunk index: Int, action: HunkAction,
+    beforeWrite: (() -> Void)? = nil
   ) -> Result<Void, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     guard let exe = Shell.which("git") else { return .failure(GitError("git not found in PATH")) }
     let alone = GitError("This hunk can't be changed on its own. Use the file's Stage, Unstage or Discard instead.")
     guard let wanted = filePatch(shown), wanted.hunks.indices.contains(index) else { return .failure(alone) }
+    // For a discard, the file's content (as Git stores it) before and after the diff is read:
+    // equal means the diff describes exactly that content. `-w` keeps it for the copy.
+    var preimage: (blob: String, mode: String)?
+    if action == .discard {
+      switch workingBlob(exe, root: root, path: path, write: true) {
+      case .failure(let e): return .failure(e)
+      case .success(let b): preimage = b
+      }
+    }
     let source = hunkSourceDiff(atRoot: root, path: path, staged: action == .unstage)
     guard source.result.ok else { return .failure(fail(source.result)) }
     guard let now = source.text else { return .failure(alone) }
@@ -200,6 +217,11 @@ extension Git {
     }
     guard matches.count == 1, let patch = hunkPatch(now, hunk: matches[0], for: action) else {
       return .failure(GitError(staleHunk))
+    }
+    if let preimage {
+      guard case .success(let again) = workingBlob(exe, root: root, path: path, write: false), again == preimage
+      else { return .failure(GitError(staleHunk)) }
+      return discardHunk(exe, root: root, path: path, patch: patch, preimage: preimage, beforeWrite: beforeWrite)
     }
     // No `--unidiff-zero` and no `-C<n>`: every context line has to match. `-p1` and the
     // `apply.*` settings are pinned for the same reason the diff's prefixes are.
@@ -219,5 +241,55 @@ extension Git {
       return .failure(GitError("\(staleHunk)\n\n\(e.message)"))
     }
     return .failure(e)
+  }
+
+  /// The blob id of `path`'s working copy after Git's clean filters, and the mode a checkout
+  /// of it should have. Only a regular file: anything else isn't a hunk Discard can write.
+  private static func workingBlob(_ exe: String, root: String, path: String, write: Bool)
+    -> Result<(blob: String, mode: String), GitError>
+  {
+    var st = stat()
+    guard lstat(root + "/" + path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+      return .failure(GitError(staleHunk))
+    }
+    let r = Shell.run([exe, "-C", root, "hash-object"] + (write ? ["-w"] : []) + ["--", path])
+    let blob = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard r.ok, blob.count >= 40, blob.allSatisfy(\.isHexDigit) else { return .failure(fail(r)) }
+    return .success((blob, st.st_mode & S_IXUSR != 0 ? "100755" : "100644"))
+  }
+
+  /// Discard on a copy: a scratch index holds `path` at the verified preimage blob, the
+  /// reversed hunk is applied there (to exactly the content it was cut from, so at the line
+  /// it names), and the result is checked out over the file only if the file still hashes
+  /// to the preimage. What remains is the moment between that hash and the write, against
+  /// a writer that changes the file in between; no file system offers a compare-and-swap.
+  private static func discardHunk(
+    _ exe: String, root: String, path: String, patch: String, preimage: (blob: String, mode: String),
+    beforeWrite: (() -> Void)?
+  ) -> Result<Void, GitError> {
+    let index = FileManager.default.temporaryDirectory
+      .appendingPathComponent("walrus-hunk-index-\(UUID().uuidString)").path
+    defer { try? FileManager.default.removeItem(atPath: index) }
+    let scratch = ["GIT_INDEX_FILE=\(index)", exe, "-c", "core.hooksPath=/dev/null", "-C", root]
+    func run(_ args: [String]) -> Shell.Result { Shell.run(["/usr/bin/env"] + scratch + args, timeout: 30) }
+    let add = run(["update-index", "--add", "--cacheinfo", "\(preimage.mode),\(preimage.blob),\(path)"])
+    guard add.ok else { return .failure(fail(add)) }
+    let apply = Shell.runWithInput(
+      "/usr/bin/env",
+      scratch + [
+        "-c", "apply.ignoreWhitespace=no", "-c", "apply.whitespace=nowarn", "apply", "--cached", "-R",
+        "--whitespace=nowarn", "-p1", "-",
+      ], input: patch, cwd: root, timeout: 30)
+    guard apply.ok else {
+      let e = fail(apply)
+      return .failure(GitError("\(staleHunk)\n\n\(e.message)"))
+    }
+    beforeWrite?()
+    guard case .success(let now) = workingBlob(exe, root: root, path: path, write: false), now == preimage else {
+      return .failure(GitError(staleHunk))
+    }
+    // Writes the result through Git's smudge filters and line-ending rules, like a checkout.
+    let out = run(["checkout-index", "-f", "--", path])
+    return out.ok ? .success(()) : .failure(fail(out))
   }
 }
