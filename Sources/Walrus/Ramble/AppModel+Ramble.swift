@@ -311,8 +311,10 @@ extension AppModel {
     }
     let root = config.worktreeRoot
     Task {
-      let made = await Task.detached {
-        Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root)
+      let (made, start) = await Task.detached {
+        // Nil for a checkout an interrupted launch left: its branch already exists.
+        let start = Git.newBranchStart(repo: project.path, branch: plan.branch)
+        return (Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root), start)
       }.value
       var created = made.map(\.worktree)
       let reused = (try? made.get().reused) ?? false
@@ -339,7 +341,7 @@ extension AppModel {
       case .success(let wt):
         var t = ThreadInfo(
           projectID: project.id, agent: task.agent, title: task.title, cwd: wt.path,
-          branch: wt.branch, isWorktree: true)
+          branch: wt.branch, isWorktree: true, worktreeBaseSHA: start)
         t.model = task.model
         t.settings = task.effort.map { ["effort": $0] }
         t.rambleID = id

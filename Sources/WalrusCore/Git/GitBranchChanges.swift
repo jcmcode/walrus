@@ -34,6 +34,15 @@ extension Git {
     lg(cwd, ["merge-base", "--is-ancestor", a, b]).ok
   }
 
+  /// The commit a branch Walrus is about to cut from `repo`'s HEAD will start at, to record as
+  /// `ThreadInfo.worktreeBaseSHA`. Without it a thread cut from another feature branch is
+  /// reviewed against the base branch, and the parent's commits show up as its own. Nil when
+  /// `branch` already exists: that checkout carries on older work, and all of it is the review.
+  package static func newBranchStart(repo: String, branch: String) -> String? {
+    guard !lg(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).ok else { return nil }
+    return resolveCommit(repo)
+  }
+
   /// The commit a branch review starts from, or nil when there is nothing to review: no base
   /// branch, the checkout is on the base branch, or nothing was committed since the base.
   ///

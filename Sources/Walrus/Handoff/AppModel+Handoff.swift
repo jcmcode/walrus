@@ -159,7 +159,8 @@ extension AppModel {
         let title = source.title.hasPrefix("Handoff · ") ? source.title : "Handoff · \(source.title)"
         let thread = startThread(in: project, agent: recipient, cwd: space.cwd, branch: space.branch,
           isWorktree: space.isWorktree, worktreePath: space.worktreePath,
-          firstMessage: brief, title: title, linkedItem: source.linkedItem)
+          firstMessage: brief, title: title, linkedItem: source.linkedItem,
+          worktreeBaseSHA: space.worktreeBaseSHA)
         finishHandoff(to: thread, brief: brief)
       } catch {
         draft.error = (error as? GitError)?.message ?? error.localizedDescription

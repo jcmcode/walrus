@@ -446,12 +446,17 @@ struct NewThreadSheet: View {
     m.preparingThreadWorkspaces += 1
     Task {
       defer { m.preparingThreadWorkspaces -= 1 }
-      let result = await Task.detached { Git.addWorktree(repo: p.path, branch: b, root: root) }.value
+      let (result, start) = await Task.detached {
+        // Read first: once the branch exists it no longer looks new.
+        let start = Git.newBranchStart(repo: p.path, branch: b)
+        return (Git.addWorktree(repo: p.path, branch: b, root: root), start)
+      }.value
       working = false
       switch result {
       case .success(let path):
         m.startThread(
-          in: p, agent: ag, cwd: path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui, launch: opts)
+          in: p, agent: ag, cwd: path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui, launch: opts,
+          worktreeBaseSHA: start)
         dismiss()
       case .failure(let e):
         error = e.message
