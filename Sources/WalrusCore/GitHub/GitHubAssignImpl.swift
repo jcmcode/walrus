@@ -200,7 +200,9 @@ package enum GitHubAssignImpl {
         // the caller asked, only once it has marked who works there.
         if ffable && tip != head {
           if deferUpdate { return .success((wt, cand, nil, head)) }
-          _ = git(wt, ["merge", "--ff-only", "--quiet", head])
+          if case .failure(let e) = Git.fastForwardWithoutHooks(wt, to: head) {
+            return .failure(GitHubError("Couldn't bring the existing worktree for PR #\(n) up to date: \(e.message)"))
+          }
         }
         return .success((wt, cand, nil, nil))
       }

@@ -243,7 +243,11 @@ extension Git {
 
   /// Repo top-level directory, or nil when `cwd` isn't in a git work tree.
   public static func topLevel(_ cwd: String) -> String? {
-    let r = git(cwd, ["rev-parse", "--show-toplevel"])
+    // An inherited GIT_DIR or GIT_WORK_TREE would name another repository's top.
+    let r = Shell.runBytes(
+      ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd, "rev-parse", "--show-toplevel"],
+      env: Shell.gitEnvironment()
+    ).result
     // rev-parse appends one LF, even when the directory name itself ends in whitespace.
     guard r.ok, r.stdout.utf8.last == 10 else { return nil }
     return String(decoding: r.stdout.utf8.dropLast(), as: UTF8.self)

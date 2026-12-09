@@ -487,7 +487,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.expect(!fm.fileExists(atPath: dir + "/race2.txt"))
   t.expect(!merging())
   // 3. An ignored file appears where the merge puts one, after the scan for them: bringing
-  // the checkout along refuses instead of overwriting it, and 'main' is put back.
+  // the checkout along refuses instead of overwriting it, before anything is written.
   try "*.local\n".write(toFile: dir + "/.git/info/exclude", atomically: true, encoding: .utf8)
   branch("feat/race3", adding: "cfg.local", force: true)
   before = head()
@@ -495,7 +495,7 @@ func landingMergeSafetyTests(_ t: T) throws {
     try? "mine\n".write(toFile: dir + "/cfg.local", atomically: true, encoding: .utf8)
   }
   if case .failure(let e) = raced {
-    t.expect(e.nothingChanged && !e.landed && e.message.contains("put back"), e.message)
+    t.expect(e.nothingChanged && !e.landed && e.message.contains("doesn't track"), e.message)
   } else {
     t.fail("merged over an ignored file that appeared after the scan")
   }
@@ -504,7 +504,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
   try fm.removeItem(atPath: dir + "/cfg.local")
   // 4. An edit to a file the merge changes, made once 'main' has moved: refused, not
-  // overwritten, and 'main' is put back under the user's edit.
+  // overwritten, and 'main' never moves.
   sh(dir, ["checkout", "-q", "-b", "feat/race4"])
   try "branch edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
   sh(dir, ["commit", "-q", "-am", "edit a"])
@@ -513,7 +513,7 @@ func landingMergeSafetyTests(_ t: T) throws {
     try? "my edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
   }
   if case .failure(let e) = raced {
-    t.expect(!e.landed && e.message.contains("put back"), e.message)
+    t.expect(!e.landed && e.nothingChanged && e.message.contains("put back"), e.message)
   } else {
     t.fail("merged over an uncommitted edit")
   }
@@ -521,6 +521,44 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.eq(head(), before)
   t.eq(rev(dir, ["rev-parse", "main"]), before)
   sh(dir, ["checkout", "--", "a.txt"])
+  // 5. 'main' moves while the files are being brought along: the merge isn't published, and
+  // the files go back to the confirmed commit.
+  before = head()
+  let foreign5 = rev(dir, ["commit-tree", "\(before)^{tree}", "-p", before, "-m", "someone else again"])
+  raced = race("feat/race4", at: .updatingCheckout) { sh(dir, ["update-ref", "refs/heads/main", foreign5]) }
+  if case .failure(let e) = raced { t.expect(e.baseMoved && e.nothingChanged, e.message) } else { t.fail("published over a moved base") }
+  t.eq(rev(dir, ["rev-parse", "main"]), foreign5)
+  t.eq(read("a.txt"), "first\n")
+  t.eq(rev(dir, ["write-tree"]), rev(dir, ["rev-parse", "\(before)^{tree}"]))
+  sh(dir, ["update-ref", "refs/heads/main", before])
+  // 6. The checkout update fails partway (a required smudge filter fails on a file the merge
+  // adds, after Git has already deleted and rewritten others): every file it changed is put
+  // back, and nothing is merged.
+  try "*.dat filter=walrusfail\n".write(toFile: dir + "/.git/info/attributes", atomically: true, encoding: .utf8)
+  sh(dir, ["config", "filter.walrusfail.clean", "cat"])
+  sh(dir, ["config", "filter.walrusfail.required", "true"])
+  sh(dir, ["checkout", "-q", "-b", "feat/smudge"])
+  try "smudged edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  sh(dir, ["rm", "-q", "b.txt"])
+  try "data\n".write(toFile: dir + "/zz.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "-A"])
+  sh(dir, ["commit", "-q", "-m", "smudge"])
+  sh(dir, ["checkout", "-q", "main"])
+  sh(dir, ["config", "filter.walrusfail.smudge", "false"])
+  before = head()
+  let smudged = Git.mergeIntoBase(mainRepo: dir, branch: "feat/smudge", base: "main", tip: nil, baseTip: before)
+  if case .failure(let e) = smudged {
+    t.expect(e.nothingChanged && !e.landed && e.message.contains("put back"), e.message)
+  } else {
+    t.fail("a checkout update that failed partway was reported as merged")
+  }
+  t.eq(head(), before)
+  t.eq(read("a.txt"), "first\n")
+  t.eq(read("b.txt"), "main moves on\n")
+  t.expect(!fm.fileExists(atPath: dir + "/zz.dat"))
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
+  sh(dir, ["config", "--remove-section", "filter.walrusfail"])
+  try fm.removeItem(atPath: dir + "/.git/info/attributes")
   // Out of the way, it lands, and the post-merge hook runs as after `git merge`.
   try "#!/bin/sh\necho \"$1\" > .git/post-merge-ran\n".write(
     toFile: dir + "/.git/hooks/post-merge", atomically: true, encoding: .utf8)
@@ -549,6 +587,9 @@ private final class Locked<Value>: @unchecked Sendable {
 /// Create Pull Request: prefills from a temp repo with a local bare remote, the argv, and
 /// the error wording. No `gh` runs.
 func landingPullRequestTests(_ t: T) throws {
+  // Local paths stand in for GitHub addresses here; the rule itself is checked below.
+  PullRequestDefaults.acceptsLocalPushes = true
+  defer { PullRequestDefaults.acceptsLocalPushes = false }
   t.eq(PullRequestDefaults.title(lastSubject: "feat: x", ahead: 2, threadTitle: "Thread", branch: "b"), "feat: x")
   t.eq(PullRequestDefaults.title(lastSubject: "base commit", ahead: 0, threadTitle: " Thread ", branch: "b"), "Thread")
   t.eq(PullRequestDefaults.title(lastSubject: "base commit", ahead: 0, threadTitle: "", branch: "b"), "base commit")
@@ -783,7 +824,7 @@ func landingPullRequestTests(_ t: T) throws {
       repository: upstream, title: "T", body: "", base: "trunk", head: "acme:feat", headRepo: "acme/widget-fork",
       draft: false
     ).suffix(6),
-    ["-f", "head_repo=acme/widget-fork", "-F", "draft=false", "--jq", ".html_url"])
+    ["-f", "head_repo=widget-fork", "-F", "draft=false", "--jq", ".html_url"])
   var orgFork = r
   orgFork.pushURLs = ["git@github.com:org/widget.git"]
   orgFork.pushRepositoryName = "org/widget"
@@ -889,6 +930,8 @@ func landingRemoteAccessTests(_ t: T) throws {
 /// The Create button end to end against local bare remotes, with a stand-in for `gh`:
 /// nothing reaches a remote until every check has passed, and then exactly one ref does.
 func landingPullRequestCreateTests(_ t: T) throws {
+  PullRequestDefaults.acceptsLocalPushes = true
+  defer { PullRequestDefaults.acceptsLocalPushes = false }
   let fm = FileManager.default
   let dir = makeRepo()
   // The remotes' paths end in owner/name, like a GitHub address: `o/r` is the repository
@@ -925,6 +968,10 @@ func landingPullRequestCreateTests(_ t: T) throws {
     /// `isInOrganization` per repository; left out of the answer for the rest.
     var organizations = ["me/r": false, "org/r": true]
     var branchCheckFails: Shell.Result?
+    /// Where the bare repositories standing in for GitHub's are.
+    var remotesRoot = ""
+    /// Answers every head check with this commit instead.
+    var headOverride: String?
     var tools: GitHub.PRTools {
       GitHub.PRTools(
         installed: { self.installed },
@@ -939,6 +986,15 @@ func landingPullRequestCreateTests(_ t: T) throws {
             }
             let org = self.organizations[name].map { ",\"isInOrganization\":\($0)" } ?? ""
             return Shell.Result(status: 0, stdout: "{\"nameWithOwner\":\"\(name)\"\(org)}", stderr: "")
+          }
+          // GitHub's copy of a branch: the stand-in remote of that owner/name.
+          if args.prefix(2) == ["gh", "api"], let path = args.first(where: { $0.contains("/git/ref/heads/") }) {
+            let parts = path.components(separatedBy: "/git/ref/heads/")
+            let repoPath = self.remotesRoot + "/" + parts[0].dropFirst("repos/".count) + ".git"
+            let branch = parts[1].removingPercentEncoding ?? parts[1]
+            let r = Shell.run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"])
+            if let headOverride = self.headOverride { return Shell.Result(status: 0, stdout: headOverride + "\n", stderr: "") }
+            return r.ok ? r : Shell.Result(status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)")
           }
           if args.prefix(4) == ["gh", "api", "--method", "POST"] {
             return Shell.Result(status: 0, stdout: "https://github.com/o/r/pull/8\n", stderr: "")
@@ -959,12 +1015,16 @@ func landingPullRequestCreateTests(_ t: T) throws {
     GitHub.resolveRepository(Git.pullRequestDefaults(dir, threadTitle: ""), cwd: dir, tools: gh.tools)
   }
   func create(_ gh: FakeGH, _ confirmed: PullRequestDefaults, base: String = "main") -> PullRequestOutcome {
-    GitHub.createPullRequest(
+    gh.remotesRoot = remotes
+    return GitHub.createPullRequest(
       cwd: dir, confirmed: confirmed, title: "T", body: "B", base: base, draft: false, tools: gh.tools)
   }
   func message(_ o: PullRequestOutcome) -> String {
     if case .failed(let e) = o { return e.message }
     return ""
+  }
+  func headCheck(_ branch: String, owner: String = "o") -> [String] {
+    GitHub.headCheckArgs(host: "github.com", owner: owner, name: "r", branch: branch)
   }
   func prArgs(base: String, head: String) -> [String] {
     GitHub.createPRArgs(title: "T", body: "B", base: base, draft: false, head: head, repo: "github.com/o/r")
@@ -1094,7 +1154,7 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(remoteRef(origin, "main"), published)  // local main is ahead and matches a remote branch, and stayed home
   t.eq(remoteRef(backup, "feat/one"), nil)
   t.eq(rev(origin, ["tag", "-l"]), "")  // no tags followed
-  t.eq(gh.calls, [GitHub.repoCheckArgs, prArgs(base: "main", head: "feat/one")])
+  t.eq(gh.calls, [GitHub.repoCheckArgs, headCheck("feat/one"), prArgs(base: "main", head: "feat/one")])
   t.eq(Git.currentUpstream(dir), "origin/feat/one")  // a branch without an upstream gets one
   plan = shown()
   t.expect(!plan.needsPush)
@@ -1103,7 +1163,7 @@ func landingPullRequestCreateTests(_ t: T) throws {
   // repository's default branch, and another existing branch is accepted.
   gh = FakeGH()
   if case .created = create(gh, plan, base: "") {} else { t.fail("create without push") }
-  t.eq(gh.calls, [GitHub.repoCheckArgs, prArgs(base: "main", head: "feat/one")])
+  t.eq(gh.calls, [GitHub.repoCheckArgs, headCheck("feat/one"), prArgs(base: "main", head: "feat/one")])
   gh = FakeGH()
   gh.branches = ["release"]
   if case .created = create(gh, plan, base: "release") {} else { t.fail("create into another base") }
@@ -1296,6 +1356,41 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(remoteRef(origin, "feat/sub"), head())
   t.expect(!Shell.run(["git", "-C", subRemote, "cat-file", "-e", subTip + "^{commit}"]).ok, "the submodule's commit stayed home")
   sh(dir, ["config", "--unset", "push.recurseSubmodules"])
+
+  // A `pushInsteadOf` rule would send a push of the resolved address to a mirror: Create
+  // refuses before anything is pushed, rather than push where the sheet didn't say.
+  let mirror = remotes + "/mirror"
+  try fm.createDirectory(atPath: mirror + "/o/r.git", withIntermediateDirectories: true)
+  sh(mirror + "/o/r.git", ["init", "-q", "--bare"])
+  sh(dir, ["checkout", "-q", "-b", "feat/rewrite"])
+  commit(dir, "rw.txt", "feat: rewrite")
+  // An explicit pushurl isn't rewritten by `pushInsteadOf`, so the sheet shows origin; the
+  // same address given to `git push` on its own would be.
+  sh(dir, ["config", "remote.origin.pushurl", origin])
+  sh(dir, ["config", "url.\(mirror)/.pushInsteadOf", remotes + "/"])
+  plan = shown()
+  t.eq(plan.pushURLs, [origin])
+  t.eq(Git.rewrittenURLs(dir, origin).push, mirror + "/o/r.git")
+  gh = FakeGH()
+  t.expect(message(create(gh, plan)).contains("pushInsteadOf"), message(create(gh, plan)))
+  t.eq(remoteRef(origin, "feat/rewrite"), nil)
+  t.eq(remoteRef(mirror + "/o/r.git", "feat/rewrite"), nil)
+  t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
+  sh(dir, ["config", "--remove-section", "url.\(mirror)/"])
+  sh(dir, ["config", "--unset", "remote.origin.pushurl"])
+  t.eq(Git.rewrittenURLs(dir, origin).push, origin)
+
+  // GitHub's copy of the branch isn't the checked commit (the push went elsewhere): pushed,
+  // but no pull request is opened from it.
+  gh = FakeGH()
+  gh.headOverride = String(repeating: "e", count: 40)
+  t.expect(message(create(gh, plan)).contains("not the commit that was checked"), message(create(gh, plan)))
+  t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
+  // And a push address with no GitHub host (a local path here) is refused outright when
+  // local stand-ins aren't allowed.
+  PullRequestDefaults.acceptsLocalPushes = false
+  t.expect(plan.refusal(base: "main")?.contains("isn't an address on github.com") == true, plan.refusal(base: "main") ?? "")
+  PullRequestDefaults.acceptsLocalPushes = true
 
   // A checkout that switched branch since the sheet was shown gets no pull request under
   // the old title.

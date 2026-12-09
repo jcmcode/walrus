@@ -386,6 +386,40 @@ extension Git {
     Shell.environment.keys.filter { Shell.gitEnvironment([$0: ""]).isEmpty }.sorted().flatMap { ["-u", $0] }
   }
 
+  /// Writes all of `bytes` over the file from the start and cuts it to their length. Nil when
+  /// it worked, else why not.
+  private static func overwrite(_ fd: Int32, with bytes: [UInt8]) -> String? {
+    var written = 0
+    while written < bytes.count {
+      let n = bytes.withUnsafeBytes { pwrite(fd, $0.baseAddress! + written, $0.count - written, off_t(written)) }
+      if n < 0, errno == EINTR { continue }
+      guard n > 0 else { return n == 0 ? "nothing was written" : String(cString: strerror(errno)) }
+      written += n
+    }
+    guard ftruncate(fd, off_t(bytes.count)) == 0, fsync(fd) == 0 else { return String(cString: strerror(errno)) }
+    return nil
+  }
+
+  /// A private copy of `bytes` beside `file`, read back before it is trusted. Its path.
+  private static func writeBackup(_ bytes: [UInt8], beside file: String) -> Result<String, GitError> {
+    let name = (file as NSString).lastPathComponent
+    let path = (file as NSString).deletingLastPathComponent + "/.\(name).walrus-discard-\(UUID().uuidString.prefix(8)).bak"
+    let fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+      return .failure(GitError("Couldn't save a copy of \(name) before changing it (\(String(cString: strerror(errno)))). Nothing was changed."))
+    }
+    defer { close(fd) }
+    if let why = overwrite(fd, with: bytes) {
+      unlink(path)
+      return .failure(GitError("Couldn't save a copy of \(name) before changing it (\(why)). Nothing was changed."))
+    }
+    guard WorkingFile.read(fd: fd)?.bytes == bytes else {
+      unlink(path)
+      return .failure(GitError("The copy of \(name) saved before changing it didn't read back the same. Nothing was changed."))
+    }
+    return .success(path)
+  }
+
   /// Discard by rewriting the file through one descriptor, changing only the hunk's bytes.
   ///
   /// Proofs, in order: the file read before the diff and again now are the same bytes, so
@@ -399,6 +433,13 @@ extension Git {
   /// What remains: a writer that changes the same file between that last read and the
   /// write (microseconds) is overwritten. A writer that replaces the file (most editors'
   /// save) in that moment keeps its version, and this reports that nothing was discarded.
+  ///
+  /// The write keeps the inode (and so the owner, flags, extended attributes and anyone's
+  /// open descriptor) rather than swapping in a new file, so it can't be atomic. Instead a
+  /// copy of the old bytes is written next to the file and read back before the file is
+  /// touched; a write that fails partway (a full disk) puts the old bytes back, and if even
+  /// that fails the message names the copy. The copy is removed once the file is right. A
+  /// file with more than one hard link is refused: rewriting it would change every name.
   private static func discardInPlace(
     _ exe: String, root: String, path: String, hunk: [[UInt8]], before: WorkingFile, beforeWrite: (() -> Void)?
   ) -> Result<Void, GitError> {
@@ -429,19 +470,30 @@ extension Git {
     let fd = open(file, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     guard fd >= 0 else { return .failure(GitError(staleHunk)) }
     defer { close(fd) }
+    var links = stat()
+    guard fstat(fd, &links) == 0, links.st_nlink <= 1 else {
+      return .failure(
+        GitError(
+          "\(path) has other hard links, and discarding a hunk in place would change every one of them. Use the file's Discard instead."))
+    }
     guard let now = WorkingFile.read(fd: fd), now == before else { return .failure(GitError(staleHunk)) }
-    var written = 0
-    while written < result.count {
-      let n = result.withUnsafeBytes { pwrite(fd, $0.baseAddress! + written, $0.count - written, off_t(written)) }
-      if n < 0, errno == EINTR { continue }
-      guard n > 0 else {
-        return .failure(GitError("Couldn't write \(path) (\(String(cString: strerror(errno)))). Check the file."))
+    let backup: String
+    switch Self.writeBackup(before.bytes, beside: file) {
+    case .failure(let e): return .failure(e)
+    case .success(let made): backup = made
+    }
+    let why = { String(cString: strerror(errno)) }
+    if let failure = Self.overwrite(fd, with: result) {
+      // Partly written: the old bytes go back, from memory, then the copy is no longer needed.
+      if Self.overwrite(fd, with: before.bytes) == nil, WorkingFile.read(fd: fd)?.bytes == before.bytes {
+        unlink(backup)
+        return .failure(GitError("Couldn't write \(path) (\(failure)), so it was left as it was."))
       }
-      written += n
+      return .failure(
+        GitError(
+          "Couldn't write \(path) (\(failure)), and couldn't put it back as it was (\(why())). Its old contents are saved in \(backup)."))
     }
-    guard ftruncate(fd, off_t(result.count)) == 0 else {
-      return .failure(GitError("Couldn't write \(path) (\(String(cString: strerror(errno)))). Check the file."))
-    }
+    unlink(backup)
     var st = stat()
     guard lstat(file, &st) == 0, st.st_dev == before.device, st.st_ino == before.inode else {
       return .failure(GitError("\(path) was replaced while the hunk was being discarded, so the new file was left as it is."))

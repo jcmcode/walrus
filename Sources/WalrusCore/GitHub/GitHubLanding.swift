@@ -161,8 +161,10 @@ extension GitHub {
     args += ["repos/\(repository.nameWithOwner)/pulls", "-f", "title=\(title)", "-f", "body=\(body)"]
     args += ["-f", "base=\(base)", "-f", "head=\(head)"]
     let baseOwner = repository.nameWithOwner.split(separator: "/").first.map(String.init)?.lowercased()
-    if let headRepo, headRepo.split(separator: "/").first.map(String.init)?.lowercased() == baseOwner {
-      args += ["-f", "head_repo=\(headRepo)"]
+    let parts = headRepo?.split(separator: "/").map(String.init) ?? []
+    if parts.count == 2, parts[0].lowercased() == baseOwner {
+      // GitHub wants the repository's own name here, its owner is the base's.
+      args += ["-f", "head_repo=\(parts[1])"]
     }
     args += ["-F", "draft=\(draft)", "--jq", ".html_url"]
     return args
@@ -311,6 +313,15 @@ extension GitHub {
     // is for the confirmed commit, so the branch there must end up exactly at it. Asked of,
     // and pushed to, the one address that was shown and checked (`pushRefusal` allows one).
     guard let url = now.pushURLs.first else { return .failed(GitHubError("Couldn't read where '\(remote)' pushes to.")) }
+    // The check and the push go to `url` and nowhere else.
+    let routed = Git.rewrittenURLs(cwd, url)
+    if routed.fetch != url || routed.push != url {
+      let elsewhere = routed.push != url ? routed.push : routed.fetch
+      return .failed(
+        GitHubError(
+          "A `url.<…>.insteadOf` or `pushInsteadOf` rule in your Git config sends \(url) to \(elsewhere), so Create can't push where the sheet says. Nothing was pushed. Push the branch yourself, or narrow the rule, then try again."
+        ))
+    }
     switch Git.remoteBranchTip(cwd, url: url, branch: branch) {
     case .failure(let e):
       return .failed(GitHubError(pushErrorForPR(e.message)))
@@ -334,6 +345,13 @@ extension GitHub {
         return .failed(GitHubError(pushErrorForPR(e.message)))
       }
     }
+    // The pull request is opened from GitHub's copy of the branch: it must be the confirmed
+    // commit, whatever the push address was.
+    if let pushed = now.pushRepository {
+      if let refusal = verifyHead(repository: repository, owner: pushed.owner, name: pushed.name, branch: branch, tip: tip, cwd: cwd, tools: tools, pushed: now.needsPush) {
+        return .failed(refusal)
+      }
+    }
     if now.headNeedsAPI {
       let pushed = now.pushRepository.map { "\($0.owner)/\($0.name)" }
       let r = tools.run(
@@ -351,6 +369,42 @@ extension GitHub {
     case .success(let url): return .created(url)
     case .failure(let e): return .failed(e)
     }
+  }
+}
+
+extension GitHub {
+  /// Asks GitHub which commit a branch of `owner/name` is at.
+  package static func headCheckArgs(host: String?, owner: String, name: String, branch: String) -> [String] {
+    let path = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
+    return ["gh", "api"] + (host.map { ["--hostname", $0] } ?? [])
+      + ["repos/\(owner)/\(name)/git/ref/heads/\(path)", "--jq", ".object.sha"]
+  }
+
+  /// Nil when GitHub's `owner/name` has `branch` at `tip`; otherwise why no pull request is
+  /// opened. Asked a few times over a couple of seconds after a push, which GitHub can take
+  /// a moment to show.
+  fileprivate static func verifyHead(
+    repository: PullRequestRepository, owner: String, name: String, branch: String, tip: String, cwd: String,
+    tools: PRTools, pushed: Bool
+  ) -> GitHubError? {
+    var seen = ""
+    var last = Shell.Result(status: 0, stdout: "", stderr: "")
+    for attempt in 0..<3 {
+      if attempt > 0 { Thread.sleep(forTimeInterval: 1) }
+      last = tools.run(headCheckArgs(host: repository.host, owner: owner, name: name, branch: branch), cwd)
+      seen = last.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+      if last.ok, seen == tip { return nil }
+    }
+    let done = pushed ? "The branch was pushed, but no" : "No"
+    if last.ok, !seen.isEmpty {
+      return GitHubError(
+        "On GitHub, \(owner)/\(name)'s '\(branch)' is at \(seen.prefix(8)), not the commit that was checked (\(tip.prefix(8))). \(done) pull request was opened: check where the remote pushes to.")
+    }
+    if last.stderr.contains("HTTP 404") || last.ok {
+      return GitHubError(
+        "GitHub has no branch '\(branch)' in \(owner)/\(name). \(done) pull request was opened: the push may have gone to another repository. Check where the remote pushes to.")
+    }
+    return GitHubError("Couldn't ask GitHub which commit '\(branch)' is at, so no pull request was opened. \(GitHubErrors.classify(last).message)")
   }
 }
 

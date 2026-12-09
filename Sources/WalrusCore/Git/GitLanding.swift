@@ -309,6 +309,9 @@ public struct PullRequestDefaults: Equatable, Sendable {
   /// one GitHub says an organization owns, or one it didn't say about.
   public var headNeedsAPI: Bool { pushesToBaseRepository == false && pushOwnerIsOrganization != false }
 
+  /// On in tests, whose remotes are local bare repositories standing in for GitHub.
+  package nonisolated(unsafe) static var acceptsLocalPushes = false
+
   /// The base branch Create asks for: what is typed, else the repository's default branch.
   /// Before `gh` has answered, the local guess stands in. Empty when there is none.
   public func target(base typed: String) -> String {
@@ -348,6 +351,11 @@ public struct PullRequestDefaults: Equatable, Sendable {
       }
       if pushRepository == nil {
         return "Couldn't tell which GitHub repository the remote '\(remote)' pushes to (\(pushURLs.first ?? "no push URL")), so the pull request's branch can't be named."
+      }
+      // A local path or an address with no readable host can't be the GitHub repository the
+      // head names, however its path ends.
+      if !Self.acceptsLocalPushes, pushHost == nil || repository?.host == nil {
+        return "The remote '\(remote)' pushes to \(pushURLs.first ?? "an address with no host"), which isn't an address on \(repository?.host ?? "GitHub"), so the pull request's branch can't be checked there. Nothing was pushed."
       }
       if pushesToOtherHost, let pushHost, let host = repository?.host {
         return "The remote '\(remote)' pushes to \(pushHost), but the pull request would be opened on \(host). A repository on another host is a different repository, so nothing was pushed."

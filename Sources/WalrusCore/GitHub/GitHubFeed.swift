@@ -289,8 +289,9 @@ public enum GitHubAssign {
   }
 
   /// The update `prepareWorkspace(deferUpdate: true)` left for the caller: a fast-forward
-  /// only, so nothing in the worktree can be lost. Blocking; call off the main thread.
-  public static func fastForward(_ worktree: String, to commit: String) {
-    _ = Shell.run(["git", "-C", worktree, "merge", "--ff-only", "--quiet", commit], timeout: 60)
+  /// only, refused rather than overwrite a local file, with no hooks run
+  /// (`Git.fastForwardWithoutHooks`). Blocking; call off the main thread.
+  public static func fastForward(_ worktree: String, to commit: String) -> Result<Void, GitHubError> {
+    Git.fastForwardWithoutHooks(worktree, to: commit).mapError { GitHubError($0.message) }
   }
 }

@@ -137,7 +137,8 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   public var dispatched: Bool
   /// When this task first began launching, saved before its worktree is made. A relaunch
   /// that reuses the checkout an interrupted launch left claims its setup only for a folder
-  /// made after this (`FreshWorktrees.noteRecovered`). Older builds omit it.
+  /// made after this (`FreshWorktrees.noteRecovered`). Cleared by every launch that ends while
+  /// Walrus runs, so it survives only a launch whose process died. Older builds omit it.
   public var launchStarted: Date?
 
   public var id: String { key }

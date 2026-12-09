@@ -306,7 +306,10 @@ extension AppModel {
       $0.status = .launching
       $0.launchError = nil
       // Saved before git runs, so a quit mid-launch retries the same branch and reuses the
-      // checkout it may already have made, and can still claim its setup.
+      // checkout it may already have made, and can still claim its setup. Every launch that
+      // ends in this process clears it, so one still set here is from a launch whose
+      // process died: only that checkout can be recovered, never one the user made after
+      // an ordinary failure.
       $0.branch = plan.branch
       if $0.launchStarted == nil { $0.launchStarted = Date() }
     }
@@ -334,6 +337,7 @@ extension AppModel {
       // The ramble may have been deleted, or the task dismissed, while git ran.
       guard self.ramble(id)?.task(key)?.status == .launching else {
         if case .success(let wt) = created, !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
+        updateTask(key, in: id) { $0.launchStarted = nil }
         return
       }
       // Disabled while git ran: don't start it on an inert agent; hand the card back.
@@ -342,6 +346,7 @@ extension AppModel {
         updateTask(key, in: id) {
           $0.status = .proposed
           $0.branch = nil
+          $0.launchStarted = nil
           $0.launchError = "\(agentName(task.agent)) was disabled. Pick another agent."
         }
         return
@@ -371,6 +376,7 @@ extension AppModel {
       case .failure(let e):
         updateTask(key, in: id) {
           $0.status = .proposed
+          $0.launchStarted = nil
           $0.launchError = e.message
         }
       }
