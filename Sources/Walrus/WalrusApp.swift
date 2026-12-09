@@ -453,7 +453,9 @@ struct WalrusCommands: Commands {
         }
       }
       .keyboardShortcut("g", modifiers: [.command, .shift])
-      .disabled(model.projects.isEmpty)
+      // Stay enabled while a standalone note/editor window exists with no projects so ⇧⌘G
+      // still reaches `stepBackIfFinding` for the note's find bar.
+      .disabled(model.projects.isEmpty && ScratchStore.shared.entries.allSatisfy(\.item.isTerminal))
       Button("Git Branch Graph") {
         if model.gitGraphProject != nil {
           model.closeGitGraph()

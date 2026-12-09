@@ -48,11 +48,15 @@ final class TranscriptCommands {
     return mounted.first { $0.thread == id }
   }
 
-  private func activeThread(_ model: AppModel) -> UUID? {
+  /// The thread whose transcript is in view for the active pane: the selected chat, or the
+  /// chat owning the focused companion pane (a ⌘T terminal or browser shown beside it),
+  /// unless hidden behind a zoomed pane or the markdown panel (`WorkspaceLayout.watchedPane`).
+  func activeThread(_ model: AppModel) -> UUID? {
     guard model.githubProject == nil, model.gitGraphProject == nil, model.kanbanProject == nil,
       model.openRambleID == nil
     else { return nil }
-    return model.selectedThread?.id
+    return model.workspace.watchedPane(covered: model.markdownCoveredPanes)
+      .flatMap { model.threadInfo(for: $0)?.id }
   }
 
   /// ⌘F. A note's own finder comes first, then the transcript in front; otherwise the
@@ -577,12 +581,13 @@ struct TranscriptThreadCommands: View {
 
   var body: some View {
     let thread = model.selectedThread
+    let hasPromptTarget = TranscriptCommands.shared.activeThread(model) != nil || thread != nil
     Button("Previous Prompt") { TranscriptCommands.shared.active(model)?.jumpToPrompt(.previous) }
       .keyboardShortcut(.upArrow, modifiers: [.control, .command])
-      .disabled(thread == nil)
+      .disabled(!hasPromptTarget)
     Button("Next Prompt") { TranscriptCommands.shared.active(model)?.jumpToPrompt(.next) }
       .keyboardShortcut(.downArrow, modifiers: [.control, .command])
-      .disabled(thread == nil)
+      .disabled(!hasPromptTarget)
     Button("Copy Transcript as Markdown") { if let thread { model.copyTranscript(thread) } }
       .disabled(thread == nil)
     Button("Export Transcript…") { if let thread { model.exportTranscript(thread) } }
@@ -602,30 +607,36 @@ struct TranscriptExportMenuItems: View {
 }
 
 extension AppModel {
-  /// Command palette entries for the selected thread's transcript.
+  /// Command palette entries for the selected thread's (or focused companion's) transcript.
   func transcriptPaletteItems() -> [PaletteItem] {
-    guard let thread = selectedThread else { return [] }
+    let watched = TranscriptCommands.shared.activeThread(self).flatMap(threadInfo(for:))
+    guard let target = selectedThread ?? watched else { return [] }
     var out: [PaletteItem] = []
-    if TranscriptCommands.shared.active(self, underPalette: true) != nil {
+    if let findThread = watched ?? selectedThread,
+      TranscriptCommands.shared.active(self, underPalette: true) != nil
+    {
       out.append(
         PaletteItem(
           id: "transcript-find", category: "Actions", title: "Find in Transcript",
-          subtitle: thread.title, symbol: "magnifyingglass", tint: Theme.accent, shortcut: "⌘F",
+          subtitle: findThread.title, symbol: "magnifyingglass", tint: Theme.accent, shortcut: "⌘F",
           searchText: "search",
           action: { [self] in TranscriptCommands.shared.find(self) }))
     }
-    out.append(
-      PaletteItem(
-        id: "transcript-copy", category: "Actions", title: "Copy Transcript as Markdown",
-        subtitle: thread.title, symbol: "doc.on.doc", tint: Theme.accent,
-        searchText: "export conversation clipboard",
-        action: { [self] in copyTranscript(thread) }))
-    out.append(
-      PaletteItem(
-        id: "transcript-export", category: "Actions", title: "Export Transcript…",
-        subtitle: thread.title, symbol: "square.and.arrow.up", tint: Theme.accent,
-        searchText: "save markdown conversation file",
-        action: { [self] in exportTranscript(thread) }))
+    if let thread = selectedThread {
+      out.append(
+        PaletteItem(
+          id: "transcript-copy", category: "Actions", title: "Copy Transcript as Markdown",
+          subtitle: thread.title, symbol: "doc.on.doc", tint: Theme.accent,
+          searchText: "export conversation clipboard",
+          action: { [self] in copyTranscript(thread) }))
+      out.append(
+        PaletteItem(
+          id: "transcript-export", category: "Actions", title: "Export Transcript…",
+          subtitle: thread.title, symbol: "square.and.arrow.up", tint: Theme.accent,
+          searchText: "save markdown conversation file",
+          action: { [self] in exportTranscript(thread) }))
+    }
+    _ = target
     return out
   }
 }

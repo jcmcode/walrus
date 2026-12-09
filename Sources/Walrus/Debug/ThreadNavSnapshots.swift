@@ -288,7 +288,8 @@ enum ThreadNavSnapshots {
       model.threadBecameVisible()
       check("chat watched from its own terminal",
         terminal != chat.id && terminal.flatMap { model.workspace.owner(of: $0) } == chat.id
-          && model.watchedSessions == [chat.id] && model.watchedThread == chat.id)
+          && model.watchedSessions == [chat.id] && model.watchedThread == chat.id
+          && TranscriptCommands.shared.activeThread(model) == chat.id)
       check("insert output reads the focused chat terminal",
         terminal.map { model.terminalOutputSource(for: chat).session == ScratchWindows.sessionName($0) } == true
           && model.terminalOutputTarget?.id == chat.id)
@@ -296,11 +297,13 @@ enum ThreadNavSnapshots {
       check("no notice for a chat watched from its terminal", !model[unread: chat.id])
       if let terminal { model.toggleZoom(terminal) }
       model.threadBecameVisible()
-      check("not watched behind its zoomed terminal", model.watchedSessions.isEmpty)
+      check("not watched behind its zoomed terminal",
+        model.watchedSessions.isEmpty && TranscriptCommands.shared.activeThread(model) == nil)
       if let terminal { model.toggleZoom(terminal) }
       model.markdownCoveredPanes = [chat.id]
       model.threadBecameVisible()
-      check("not watched under the markdown panel", model.watchedSessions.isEmpty)
+      check("not watched under the markdown panel",
+        model.watchedSessions.isEmpty && TranscriptCommands.shared.activeThread(model) == nil)
       model.notifyFinished(chat)
       check("news for a chat under the markdown panel", model[unread: chat.id])
       model.markdownCoveredPanes = []
