@@ -69,11 +69,16 @@ final class NotificationPrefs {
     }
     generation += 1
     let gen = generation
-    store.modifyAsync(change) { [weak self] latest, value in
+    store.modifyAsync(change) { [weak self] outcome in
       Task { @MainActor [weak self] in
         guard let self else { return }
-        if self.generation == gen { self.publish(latest) }
-        completion?(value)
+        switch outcome {
+        case .saved(let latest, let value):
+          if self.generation == gen { self.publish(latest) }
+          completion?(value)
+        case .failed(let onDisk):
+          if self.generation == gen { self.publish(onDisk) }
+        }
       }
     }
   }
@@ -81,6 +86,12 @@ final class NotificationPrefs {
   /// `change` returns whether it changed anything; only then is the file rewritten.
   func update(_ change: @escaping @Sendable (inout NotificationState) -> Bool) {
     update { state in (change(&state), ()) }
+  }
+
+  /// Wait for queued writes to finish before termination.
+  func flush() {
+    guard !Snapshots.isIsolatedRun else { return }
+    store.flush()
   }
 
   /// Re-read the file off the main thread to pick up changes another Walrus process saved.
@@ -137,21 +148,25 @@ extension AppModel {
     notificationPrefs.tickets.sync(session: info.id, current: prompt)
     // Hidden helpers (Ramble planner, Status) answer their own prompts; they never notify.
     guard !info.isHidden, info.isRamblePlanner != true, info.isStatusAgent != true else { return }
-    let agent = agentName(info.agent)
-    let summary = NotificationText.permission(agent: agent, permission: prompt, subagent: info.isSubagent)
-    // Buttons only beside a banner that shows the whole command (see `PermissionSummary`),
-    // and only where an answer is sure to reach the prompt it was shown for.
-    let answerable = summary.complete && session.map(sessionSupportsBannerAnswers) == true ? prompt : nil
+    let target: ThreadInfo
     if info.isSubagent {
       guard let ownerID = IslandActivity.owner(of: info, in: threads), ownerID != info.id,
         let owner = threadInfo(for: ownerID), !isWatching(info.id)
       else { return }
-      notifyThread(
-        owner, kind: .needsInput, body: summary.body, session: info.id, prompt: answerable,
-        evenIfWatching: true)
+      target = owner
     } else {
-      notifyThread(info, kind: .needsInput, body: summary.body, session: info.id, prompt: answerable)
+      target = info
     }
+    let agent = agentName(info.agent)
+    let summary = NotificationText.permission(
+      agent: agent, permission: prompt, subagent: info.isSubagent,
+      threadCWD: target.cwd, sessionCWD: info.cwd)
+    // Buttons only beside a banner that shows the whole command (see `PermissionSummary`),
+    // and only where an answer is sure to reach the prompt it was shown for.
+    let answerable = summary.complete && session.map(sessionSupportsBannerAnswers) == true ? prompt : nil
+    notifyThread(
+      target, kind: .needsInput, body: summary.body, session: info.id, prompt: answerable,
+      evenIfWatching: info.isSubagent)
   }
 
   /// Whether Allow Once / Deny may be offered for this session's prompts. A direct session
@@ -360,8 +375,6 @@ extension AppModel {
       UNNotificationCategory(
         identifier: BannerPayload.permissionCategory, actions: [allow, deny], intentIdentifiers: [])
     ])
-    let keep = Set(threads.map(\.id))
-    notificationPrefs.update { $0.prune(keeping: keep) }
   }
 
   /// Some window took or lost the keyboard. The main window taking it is the user looking

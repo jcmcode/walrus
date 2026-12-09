@@ -19,12 +19,18 @@ package enum BannerPayload {
 
   /// The one-time options a banner may offer for `prompt`, or nil when it gets no buttons.
   /// Buttons are offered only when the prompt has exactly one allow-once and exactly one
-  /// reject-once option (`IslandActivity.quickActions`): "always allow" is never one click
-  /// away, and a prompt with several variants is answered in the thread.
+  /// reject-once option (`IslandActivity.quickActions`), both carry non-empty ids, and each
+  /// id occurs once across all of the prompt's options: "always allow" is never one click
+  /// away, duplicate ids can't conflate Deny with Allow (or Allow Once with Allow Always),
+  /// and a prompt with several variants is answered in the thread.
   package static func quickAnswers(for prompt: PermissionPrompt?) -> (allow: PermissionOption, deny: PermissionOption)? {
     guard let prompt else { return nil }
     let quick = IslandActivity.quickActions(for: prompt)
-    guard let allow = quick.allow, let deny = quick.deny else { return nil }
+    guard let allow = quick.allow, let deny = quick.deny,
+      !allow.id.isEmpty, !deny.id.isEmpty,
+      prompt.options.filter({ $0.id == allow.id }).count == 1,
+      prompt.options.filter({ $0.id == deny.id }).count == 1
+    else { return nil }
     return (allow, deny)
   }
 

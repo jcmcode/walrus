@@ -34,15 +34,63 @@ package enum NotificationText {
     }
   }
 
+  private static let directoryKeys: Set<String> = [
+    "cwd", "workdir", "working_dir", "workingdir", "working_directory", "workingdirectory", "dir", "directory",
+  ]
+
+  private enum InputDirectory {
+    case none
+    case named(String)
+    case unreadable
+  }
+
+  private static func executeInput(of tool: ToolInfo) -> [String: Any]? {
+    guard tool.kind == "execute", let raw = tool.rawInput, let data = raw.data(using: .utf8),
+      let input = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    else { return nil }
+    return input
+  }
+
+  private static func directory(in input: [String: Any]) -> InputDirectory {
+    let found = input.compactMap { key, value -> Any? in
+      guard directoryKeys.contains(key.lowercased()), !(value is NSNull) else { return nil }
+      return value
+    }
+    if found.isEmpty { return .none }
+    guard found.count == 1, let dir = found[0] as? String else { return .unreadable }
+    return .named(dir)
+  }
+
+  /// True when `dir` clearly names the same checkout as `checkout`. Only clean absolute
+  /// paths without `.` or `..` segments match (symlinks make lexical `..` unreliable),
+  /// differing at most by trailing slashes.
+  private static func sameDirectory(_ dir: String, as checkout: String?) -> Bool {
+    guard let checkout, isCleanAbsolutePath(dir), isCleanAbsolutePath(checkout) else { return false }
+    return trimTrailingSlashes(dir) == trimTrailingSlashes(checkout)
+  }
+
+  private static func isCleanAbsolutePath(_ path: String) -> Bool {
+    guard path.hasPrefix("/"),
+      !path.unicodeScalars.contains(where: isUndisplayed),
+      !path.contains(where: \.isNewline),
+      path.last?.isWhitespace != true
+    else { return false }
+    return !path.split(separator: "/").contains { $0 == "." || $0 == ".." }
+  }
+
+  private static func trimTrailingSlashes(_ path: String) -> String {
+    var s = path
+    while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+    return s
+  }
+
   /// The shell command an execute request would run, read from the request's input. Never
   /// from its title, which is for display: agents shorten it, and a request without one
   /// gets the placeholder "Tool call". Nil unless the input is an object carrying exactly
   /// one of the known command fields as a string (Claude and Codex `command`, agy
   /// `CommandLine`); an argument list or an unknown shape is not guessed at.
   package static func command(of tool: ToolInfo) -> String? {
-    guard tool.kind == "execute", let raw = tool.rawInput, let data = raw.data(using: .utf8),
-      let input = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    else { return nil }
+    guard let input = executeInput(of: tool) else { return nil }
     let found = ["command", "CommandLine", "cmd"].compactMap { input[$0] }
     return found.count == 1 ? found[0] as? String : nil
   }
@@ -53,10 +101,15 @@ package enum NotificationText {
   /// A command is quoted literally and checked before anything is done to it: no markdown
   /// stripping, no whitespace folding, no trimming, since each can change what a shell
   /// runs (two lines read as one, a backtick substitution vanishing, an escaped trailing
-  /// space). One that can't be shown whole on one line is described instead.
-  package static func permission(agent: String, permission: PermissionPrompt?, subagent: Bool = false)
-    -> PermissionSummary
-  {
+  /// space). One that can't be shown whole on one line is described instead. When the
+  /// command would run outside `threadCWD` (the checkout of the thread the banner is filed
+  /// under, via a directory field in the input or a subagent's own `sessionCWD`), that
+  /// directory is shown in the banner and checked with the same completeness and length
+  /// rules across the whole displayed text.
+  package static func permission(
+    agent: String, permission: PermissionPrompt?, subagent: Bool = false,
+    threadCWD: String? = nil, sessionCWD: String? = nil
+  ) -> PermissionSummary {
     let who = subagent ? "\(agent) subagent" : agent
     func described(_ what: String) -> PermissionSummary {
       PermissionSummary(body: "\(who) \(what). Open the thread to review it.", complete: false)
@@ -64,7 +117,13 @@ package enum NotificationText {
     guard let tool = permission?.tool else {
       return PermissionSummary(body: "\(who) needs your input", complete: false)
     }
-    if let command = command(of: tool) {
+    if let input = executeInput(of: tool),
+      let found = { () -> String? in
+        let values = ["command", "CommandLine", "cmd"].compactMap { input[$0] }
+        return values.count == 1 ? values[0] as? String : nil
+      }()
+    {
+      let command = found
       let lines = command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
       if lines > 1 { return described("wants to run a \(lines)-line command") }
       if command.unicodeScalars.contains(where: isUndisplayed) {
@@ -73,12 +132,43 @@ package enum NotificationText {
       guard let first = command.first, let last = command.last, !first.isWhitespace, !last.isWhitespace else {
         return described(command.isEmpty ? "wants to run a command" : "wants to run a command with spaces at its ends")
       }
-      let lead = "\(who) wants to run: "
-      let room = max(20, bodyLimit - lead.count)
-      guard command.count <= room else {
-        return PermissionSummary(body: lead + command.prefix(room - 1) + "…", complete: false)
+      let extraDir: String?
+      switch directory(in: input) {
+      case .unreadable:
+        return described("wants to run a command in another directory")
+      case .named(let dir):
+        if sameDirectory(dir, as: threadCWD) {
+          extraDir = nil
+        } else if !dir.hasPrefix("/"), let sessionCWD, !sameDirectory(sessionCWD, as: threadCWD) {
+          return described("wants to run a command in another directory")
+        } else {
+          extraDir = dir
+        }
+      case .none:
+        if let sessionCWD, !sameDirectory(sessionCWD, as: threadCWD) {
+          extraDir = sessionCWD
+        } else {
+          extraDir = nil
+        }
       }
-      return PermissionSummary(body: lead + command, complete: true)
+      let lead: String
+      if let dir = extraDir {
+        guard !dir.isEmpty,
+          !dir.contains(where: \.isNewline),
+          !dir.unicodeScalars.contains(where: isUndisplayed),
+          dir.first?.isWhitespace != true, dir.last?.isWhitespace != true
+        else {
+          return described("wants to run a command in another directory")
+        }
+        lead = "\(who) wants to run in \(dir): "
+      } else {
+        lead = "\(who) wants to run: "
+      }
+      let full = lead + command
+      guard full.count <= bodyLimit else {
+        return PermissionSummary(body: String(full.prefix(bodyLimit - 1)) + "…", complete: false)
+      }
+      return PermissionSummary(body: full, complete: true)
     }
     // Anything else is named by its title and answered in the thread: a title says which
     // file or page, not what will be written to it or sent.
@@ -97,8 +187,14 @@ package enum NotificationText {
     return PermissionSummary(body: lead + shown, complete: false)
   }
 
-  package static func needsInput(agent: String, permission: PermissionPrompt?, subagent: Bool = false) -> String {
-    self.permission(agent: agent, permission: permission, subagent: subagent).body
+  package static func needsInput(
+    agent: String, permission: PermissionPrompt?, subagent: Bool = false,
+    threadCWD: String? = nil, sessionCWD: String? = nil
+  ) -> String {
+    self.permission(
+      agent: agent, permission: permission, subagent: subagent,
+      threadCWD: threadCWD, sessionCWD: sessionCWD
+    ).body
   }
 
   /// Control and format characters (tabs, escapes, zero-width and direction marks): a

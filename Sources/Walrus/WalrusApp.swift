@@ -424,12 +424,12 @@ struct WalrusCommands: Commands {
       ) { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
         .disabled(model.selectedThread == nil)
-      Button("Focus Next Pane") { model.cyclePane(by: 1) }
+      Button("Focus Next Pane") { if !model.showPalette { model.cyclePane(by: 1) } }
         .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-        .disabled(model.workspace.threadIDs.count < 2)
-      Button("Focus Previous Pane") { model.cyclePane(by: -1) }
+        .disabled(model.showPalette || model.workspace.threadIDs.count < 2)
+      Button("Focus Previous Pane") { if !model.showPalette { model.cyclePane(by: -1) } }
         .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-        .disabled(model.workspace.threadIDs.count < 2)
+        .disabled(model.showPalette || model.workspace.threadIDs.count < 2)
       Button("Toggle Diff") { model.toggleInspector(.diff) }
         .keyboardShortcut("d", modifiers: [.command, .shift])
       Button("Toggle Files") { model.toggleInspector(.files) }
