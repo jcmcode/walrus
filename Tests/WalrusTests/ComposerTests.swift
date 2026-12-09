@@ -179,6 +179,34 @@ private func draftOutboxTests(_ t: T, dir: URL) throws {
   t.eq(refused.submissions, [])
   t.eq(refused.loadAttachments(keeping: nil), [a: [image]])  // the tray stays with the unsent prompt
 
+  // A save of the typed text due while the submission is written can't put the text back
+  // beside the outbox entry: the cleared draft replaced it in the same step.
+  let racing = DraftStore(url: dir.appendingPathComponent("outbox-race.json"), delay: 0.05)
+  racing.save([a: "typed"])
+  t.expect(racing.addSubmission(DraftStore.Submission(id: "s5", thread: a, text: "typed", attachments: []), clearing: [:]))
+  Thread.sleep(forTimeInterval: 0.2)
+  racing.flush()
+  let raced = DraftStore(url: dir.appendingPathComponent("outbox-race.json"))
+  t.eq(raced.load(keeping: nil), [:])
+  t.eq(raced.submissions.map(\.id), ["s5"])
+
+  // More files than a tray's usual limit: a tray-only return is kept whole (and only then
+  // acknowledged), and so is an outbox entry.
+  let many = (0..<(DraftStore.maxTrayAttachments + 5)).map { Attachment(id: "f\($0)", kind: .file, path: "/tmp/many-\($0)") }
+  let wide = dir.appendingPathComponent("outbox-wide.json")
+  let trayOnly = DraftStore(url: wide, delay: 60)
+  t.expect(trayOnly.takeReturns(["wide"], thread: b, into: [:], tray: many))
+  t.eq(trayOnly.savedReturns(among: ["wide"]), ["wide"])
+  t.eq(DraftStore(url: wide).loadAttachments(keeping: nil)[b]?.count, many.count)
+  trayOnly.confirmReturns(["wide"])
+  trayOnly.save([:])
+  trayOnly.flush()
+  t.eq(DraftStore(url: wide).loadAttachments(keeping: nil)[b]?.count, many.count)  // after the receipt too
+  let wideOut = DraftStore(url: dir.appendingPathComponent("outbox-wide2.json"), delay: 60)
+  let bulky = DraftStore.Submission(id: "bulk", thread: a, text: "", attachments: many)
+  t.expect(wideOut.addSubmission(bulky, clearing: [:]))
+  t.eq(DraftStore(url: dir.appendingPathComponent("outbox-wide2.json")).submissions, [bulky])
+
   // Tolerant decoding: entries of the wrong shape are skipped one by one.
   let entry = #"{"id":"ok","thread":"\#(a.uuidString)","text":"t","attachments":[{"kind":"image","path":"\#(shot.path)"},{"kind":"x"}]}"#
   let mixed = #"{"drafts":{},"outbox":[\#(entry),{"id":"","thread":"\#(a.uuidString)","text":"t"},{"id":"n","thread":"nope","text":"t"},7],"restoredSubmissions":["r",3]}"#
@@ -502,9 +530,14 @@ private func draftLimitTests(_ t: T, dir: URL) throws {
   trays.save([a: "see files", b: "typing"])
   trays.flush()
   t.eq(reload().loadAttachments(keeping: nil)[a]?.count, tray.count)
-  // An ordinary tray is still cut to the limit.
+  // Still whole once the receipt is confirmed: the returned files are in no other place.
   trays.confirmReturns(["tray"])
   trays.save([a: "see files", b: "typed on"])
   trays.flush()
-  t.eq(reload().loadAttachments(keeping: nil)[a]?.count, DraftStore.maxTrayAttachments)
+  t.eq(reload().loadAttachments(keeping: nil)[a]?.count, tray.count)
+  // An ordinary tray is still cut to the limit.
+  let plain = DraftStore(url: file, delay: 0)
+  plain.saveAttachments([b: tray])
+  plain.flush()
+  t.eq(reload().loadAttachments(keeping: nil)[b]?.count, DraftStore.maxTrayAttachments)
 }

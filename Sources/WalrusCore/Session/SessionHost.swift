@@ -124,6 +124,17 @@ final class SessionHost: SubagentHost {
         returned += back.prompts.map { (threads[back.thread.id] ?? back.thread, $0, false) }
       }
     }
+    // The journal is written before the transcript that drops the bubbles; a host that died
+    // in between left both. The journal is the copy that goes back to a composer, so the
+    // bubbles go now, before any window or session sees them.
+    var journaled: [UUID: Set<String>] = [:]
+    for entry in returned { if let id = entry.prompt.id { journaled[entry.thread.id, default: []].insert(id) } }
+    for (thread, ids) in journaled {
+      let items = store.loadTranscript(thread)
+      let kept = items.filter { !($0.kind == .user && ids.contains($0.id)) }
+      if kept.count != items.count { store.saveTranscript(thread, kept) }
+    }
+    store.flush()
     coordinator.host = self
     coordinator.browser = browser
     try control.start()
@@ -210,6 +221,7 @@ final class SessionHost: SubagentHost {
       dirty.insert(thread.id)
     }
     s.onItemsChange = { [weak self] items in self?.store.saveTranscript(thread.id, items) }
+    s.itemsSaved = { [store] in await Task.detached(priority: .userInitiated) { store.flush() }.value }
     s.onNeedsInput = { [weak self, weak s] info in
       if info.isHidden { s?.answerPlannerPermission() }
       else { self?.notices.append(.permission(info)) }
@@ -406,6 +418,14 @@ final class SessionHost: SubagentHost {
     case "host/returned":
       // The window has these in a saved draft: only now are they no longer the host's to keep.
       let ids = Set(p["ids"]?.array?.compactMap(\.string) ?? [])
+      // Only once the transcripts without their bubbles are on disk: the journal entry is
+      // what removes a bubble a crash left behind (see `init`).
+      let owners = Set(returned.filter { $0.prompt.id.map(ids.contains) ?? false }.map(\.thread.id))
+      let store = store
+      await Task.detached(priority: .utility) { store.flush() }.value
+      guard owners.allSatisfy({ store.transcriptSaved($0) != false }) else {
+        throw RPCError(code: RPCError.internalError, message: "Could not save the transcript")
+      }
       let before = returned
       returned.removeAll { $0.prompt.id.map(ids.contains) ?? false }
       guard saveReturns() else {
@@ -459,7 +479,13 @@ final class SessionHost: SubagentHost {
         if case .send(let text, let files) = action {
           // A window that keeps an outbox names the prompt; the reply says it is queued.
           let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
-          if s.submit(text, attachments: files, id: submission), let submission { accepted = [submission] }
+          if s.submit(text, attachments: files, id: submission), let submission {
+            // Said only once the bubble, which names the submission, is on disk: the window
+            // then lets go of its own copy.
+            let store = store
+            await Task.detached(priority: .userInitiated) { store.flush() }.value
+            if store.transcriptSaved(info.id) != false { accepted = [submission] }
+          }
         } else { s.connect() }
       case .cancel: s.cancel()
       case .respond(let id, let choice): s.respond(promptID: id, optionID: choice)

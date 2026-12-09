@@ -363,6 +363,8 @@ package final class DraftStore: @unchecked Sendable {
   /// outbox, and never in both the outbox and the draft. False, with nothing recorded,
   /// when the write failed or would not fit: the caller then sends without an outbox.
   package func addSubmission(_ submission: Submission, clearing drafts: [UUID: String]) -> Bool {
+    // The outbox, the cleared draft and the emptied tray are published in one step: a
+    // debounced write due meanwhile must never carry the entry beside the typed text.
     let (before, extras) = lock.withLock { () -> (Extras, Extras) in
       let before = loaded()
       var next = before
@@ -370,22 +372,20 @@ package final class DraftStore: @unchecked Sendable {
       next.outbox.append(submission)
       next.trays[submission.thread] = nil
       self.extras = next
+      submitted = drafts
+      if pending != nil { pending = drafts }
       return (before, next)
     }
-    guard url != nil else {
-      lock.withLock { submitted = drafts }
-      return true
-    }
+    guard url != nil else { return true }
     let ok = queue.sync { () -> Bool in
-      guard Self.fileContents(drafts, extras, limit: fileLimit).data.count <= fileLimit else { return false }
+      // Written only if the file reads it back whole, attachments and all.
+      let data = Self.fileContents(drafts, extras, limit: fileLimit).data
+      guard data.count <= fileLimit, Self.decodeOutbox(data).contains(submission) else { return false }
       return write(drafts, extras, checking: nil)
     }
-    lock.withLock {
-      if ok {
-        submitted = drafts
-        // A save still waiting would carry the composer's text back over this write.
-        if pending != nil { pending = drafts }
-      } else {
+    if !ok {
+      // The caller sends without an outbox and clears the composer itself.
+      lock.withLock {
         var next = loaded()
         next.outbox.removeAll { $0.id == submission.id }
         next.trays[submission.thread] = before.trays[submission.thread]
@@ -457,7 +457,9 @@ package final class DraftStore: @unchecked Sendable {
       // Every write carries the receipts, or a later keystroke's save would drop them.
       // A draft that is back under the limit no longer needs its exemption.
       var next = loaded()
-      next.uncapped = next.uncapped.filter { (pending[$0]?.utf8.count ?? 0) > Self.maxDraftBytes }
+      next.uncapped = next.uncapped.filter {
+        (pending[$0]?.utf8.count ?? 0) > Self.maxDraftBytes || (next.trays[$0]?.count ?? 0) > Self.maxTrayAttachments
+      }
       self.extras = next
       return (pending, next)
     }
@@ -494,6 +496,8 @@ package final class DraftStore: @unchecked Sendable {
     lock.withLock {
       unsaved = unsaved.subtracting(receipts).union(Set(extras.returned).subtracting(receipts))
         .subtracting(extras.restored)
+      // Not read back whole: none of these may be acknowledged on the strength of this write.
+      if let checking, !whole { unsaved.formUnion(checking.ids) }
     }
     return whole
   }
@@ -576,7 +580,8 @@ package final class DraftStore: @unchecked Sendable {
     for (id, text) in bounded(drafts, uncapped: uncapped) { out[id.uuidString] = text }
     var object: [String: Any] = ["version": 1, "drafts": out]
     if !returned.isEmpty { object["returned"] = returned }
-    let whole = uncapped.filter { out[$0.uuidString] != nil }.map(\.uuidString).sorted()
+    // A tray-only return is kept whole too: the marker goes with a draft or a tray.
+    let whole = uncapped.filter { out[$0.uuidString] != nil || !(trays[$0] ?? []).isEmpty }.map(\.uuidString).sorted()
     if !whole.isEmpty { object["uncapped"] = whole }
     var files: [String: Any] = [:]
     for (id, tray) in boundedTrays(trays, whole: uncapped) {
@@ -621,7 +626,8 @@ package final class DraftStore: @unchecked Sendable {
       guard let e = value as? [String: Any], let id = e["id"] as? String, !id.isEmpty,
         let thread = (e["thread"] as? String).flatMap(UUID.init(uuidString:)), let text = e["text"] as? String
       else { return nil }
-      let files = (e["attachments"] as? [Any] ?? []).prefix(maxTrayAttachments).compactMap(attachment)
+      // Never cut: an entry is the only copy of its prompt (`maxOutbox` bounds how many).
+      let files = (e["attachments"] as? [Any] ?? []).compactMap(attachment)
       return Submission(id: id, thread: thread, text: text, attachments: files)
     }
     return Array(entries.suffix(maxOutbox))

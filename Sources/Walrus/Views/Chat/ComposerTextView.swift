@@ -18,6 +18,9 @@ final class ComposerEditorSync {
   var buffer = ""
   /// The view's contents just before the edit being reported to the binding.
   var editedFrom = ""
+  /// Reloads this composer from the model's draft after another composer of the same
+  /// thread edited it (`ComposerPeers`).
+  var adopt: (() -> Void)?
 }
 
 /// The composer's editor: a plain-text `NSTextView` that grows from one line to

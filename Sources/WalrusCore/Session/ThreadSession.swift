@@ -416,6 +416,10 @@ public class ThreadSession {
     send(text, attachments: attachments)
   }
 
+  /// "Edit" on a queued prompt was asked for and its text hasn't come back yet. In-process
+  /// it comes back at once; a session host's mirror waits for the reply.
+  public var returningEdit: Bool { false }
+
   /// The session host queued the submission (see `send(_:attachments:submission:)`).
   @ObservationIgnored public var onSubmissionAccepted: ((ThreadInfo, String) -> Void)?
 
@@ -524,17 +528,41 @@ public class ThreadSession {
   /// The prompt `id` is on its way to the agent: its bubble no longer waits. Saved at once,
   /// so a crash from here on doesn't show it as never sent.
   private func markWritten(_ id: String) {
+    editWaitingRow(id) {
+      $0.awaitingSend = nil
+      $0.dispatched = nil
+    }
+  }
+
+  /// The waiting prompt `id` is about to be handed to the agent (`dispatching`), or was
+  /// refused before anything was written. False when it isn't waiting (a Retry of a
+  /// prompt the agent already had).
+  @discardableResult
+  private func markDispatched(_ id: String, _ dispatching: Bool) -> Bool {
+    editWaitingRow(id) { $0.dispatched = dispatching ? true : nil }
+  }
+
+  /// Edit the bubble of the waiting prompt `id` in place and save the transcript.
+  @discardableResult
+  private func editWaitingRow(_ id: String, _ change: (inout ChatItem) -> Void) -> Bool {
     flushStream()
-    guard let i = reducer.items.lastIndex(where: { $0.id == id && $0.awaitingSend == true }) else { return }
+    guard let i = reducer.items.lastIndex(where: { $0.id == id && $0.awaitingSend == true }) else { return false }
     var item = reducer.items[i]
-    item.awaitingSend = nil
+    change(&item)
+    guard item != reducer.items[i] else { return true }
     withMutation(keyPath: \.items) {
       reducer.replacePresentationItem(item, at: i)
       updateRow(item, at: i)
     }
     onRowEdits?(IndexSet(integer: i))
     flushItems()
+    return true
   }
+
+  /// Returns once what `onItemsChange` was last handed is on disk. Set by whatever saves
+  /// transcripts; a prompt is marked `dispatched` and saved through this before it is
+  /// written to the agent, so a crash can't leave a delivered prompt looking unsent.
+  @ObservationIgnored package var itemsSaved: (() async -> Void)?
 
   /// Queued prompts dropped the old way (bubbles kept, as cancelled) no longer wait.
   private func settleKept(_ ids: [String]) {
@@ -1140,9 +1168,9 @@ public class ThreadSession {
           replay = nil
           let cache = items.filter { preConnectIDs.contains($0.id) }
           let tail = items.filter { !preConnectIDs.contains($0.id) }
-          let extra = Self.replayTail(cache: cache, replay: replayed)
-          if !extra.isEmpty {
-            items = cache + extra + tail
+          let (extra, sent) = Self.replayAlignment(cache: cache, replay: replayed)
+          if !extra.isEmpty || !sent.isEmpty {
+            items = Self.confirmingSent(sent, in: cache) + extra + tail
             reducer.breakMerge()
           }
         } catch {
@@ -1420,6 +1448,10 @@ public class ThreadSession {
     // A read-only session only ever prompts while the agent reports a read-only mode, so a
     // failed switch (or the agent changing mode) holds prompts instead of running them.
     if preferReadOnlyMode && !inReadOnlyMode { return }
+    if let first = queue.first, let missing = Self.missingFiles(first) {
+      queue.removeFirst()
+      return refuseMissing(first, missing)
+    }
     let msg = queue.removeFirst()
     turnActive = true
     promptSent = false
@@ -1456,6 +1488,22 @@ public class ThreadSession {
             self.turnEnded("cancelled")
             return
           }
+          // A file can go while it is read (a volume ejected): not sent as a dead link.
+          if let missing = Self.missingFiles(msg) {
+            self.turnActive = false
+            self.activeMessage = nil
+            return self.refuseMissing(msg, missing)
+          }
+        }
+        // On disk as being handed over before it is: a crash from here on leaves a row a
+        // later replay can confirm, not one that says the agent never got it.
+        if self.markDispatched(msg.id, true), let saved = self.itemsSaved {
+          await saved()
+          guard self.isLive(gen, a) else { return }
+          if self.turnDropped {
+            self.turnEnded("cancelled")
+            return
+          }
         }
         // Queued on the writer in the same main-actor step that marks it sent: a cancel
         // after this is written after the prompt, never ahead of it.
@@ -1467,6 +1515,8 @@ public class ThreadSession {
           self.activeMessage?.sent = true
           self.markWritten(msg.id)
           if msg.isRetry, msg.sent { self.noteResent(msg.id) }
+        } else {
+          self.markDispatched(msg.id, false)
         }
         let r = try await sent.reply()
         guard self.isLive(gen, a) else { return }
@@ -1479,6 +1529,36 @@ public class ThreadSession {
         self.fail(error, fatal: !canContinue)
       }
     }
+  }
+
+  /// The attachments of `msg` whose files can't be found, or nil when all are there.
+  private static func missingFiles(_ msg: QueuedMessage) -> [Attachment]? {
+    let missing = msg.attachments.filter { !DraftStore.isAvailable($0) }
+    return missing.isEmpty ? nil : missing
+  }
+
+  /// A prompt whose files can't be found (a volume ejected while it waited) is never sent
+  /// with a link to nothing. It goes back to the composer with its tray, and the rest of
+  /// the queue behind it so their order holds; a Retry stays offered for when the file is
+  /// back. Where nothing takes prompts back, the bubbles stay, under the error.
+  private func refuseMissing(_ msg: QueuedMessage, _ missing: [Attachment]) {
+    if turnStarted != nil { turnStarted = nil }
+    let names = missing.map(\.name).joined(separator: ", ")
+    let back = returnsPrompts && !msg.isRetry
+    let note = "Not sent: \(names) can't be found. Reconnect its volume, or remove it to send without it."
+      + (back ? " Your message is back in the composer." : "")
+    if msg.isRetry {
+      dropQueue()
+      var again = msg
+      again.isRetry = false
+      showError(note, retrying: thread.isHidden || thread.isSubagent ? nil : again)
+    } else {
+      dropQueue(first: msg)
+      showError(note)
+    }
+    flushItems()
+    setStatus(.error)
+    onError?(thread, note)
   }
 
   private func turnEnded(_ stopReason: String) {
@@ -1544,31 +1624,46 @@ public class ThreadSession {
   }
 
   /// What a `session/load` replay adds after the cached transcript: the turns that
-  /// continued elsewhere (the agent's own TUI). The cache is authoritative for what it
-  /// has; turns are lined up by user-message text, as `TranscriptReducer.mergeReplay` does,
-  /// with two differences. A row marked `unsent` (or still `awaitingSend`) was never a turn
-  /// and is left out. A prompt Retry sent again (`resent`) may be in the agent's history
-  /// once per attempt or only once, so each cached turn takes one copy of its prompt plus
-  /// up to that many more, and the copies it takes are chosen for the whole cache at once.
-  ///
-  /// Taking every copy a turn may have, turn by turn, would let a retried "continue" take
-  /// a later, real "continue" as its copy and push the rest of the cache off the replay.
-  /// So every way of lining the whole cache up is weighed: a replay prompt whose reply is
-  /// part of the cached turn's replies counts for that pairing, one whose reply is not
-  /// counts against it, and one without a reply on either side is neutral. The best
-  /// weighed alignment wins, and among equals the one that keeps the most replay turns: a
-  /// prompt shown twice is better than a real turn hidden.
+  /// continued elsewhere (the agent's own TUI). See `replayAlignment`.
   package nonisolated static func replayTail(cache: [ChatItem], replay: [ChatItem]) -> [ChatItem] {
-    if cache.isEmpty { return replay }
+    replayAlignment(cache: cache, replay: replay).tail
+  }
+
+  /// How a `session/load` replay lines up with the cached transcript: `tail` is what it
+  /// adds after the cache (turns continued in the agent's own TUI), and `sent` the cached
+  /// rows shown as never sent that the replay shows the agent did get.
+  ///
+  /// The cache is authoritative for what it has; turns are lined up by user-message text,
+  /// as `TranscriptReducer.mergeReplay` does, with these differences. A row marked `unsent`
+  /// (or still `awaitingSend`) was never a turn and is left out, unless it was `dispatched`:
+  /// its process died while handing it to the agent, so it may or may not be a turn, and it
+  /// is one exactly when the replay has it there. A prompt Retry sent again (`resent`) may
+  /// be in the agent's history once per attempt or only once, so each cached turn takes
+  /// one copy of its prompt plus up to that many more.
+  ///
+  /// The copies are chosen for the whole cache at once: taking every copy a turn may have,
+  /// turn by turn, would let a retried "continue" take a later, real "continue" as its copy
+  /// and push the rest of the cache off the replay. Every way of lining the whole cache up
+  /// is weighed. Each replay prompt a cached turn takes must find its reply in that turn's
+  /// replies after the previous copy's (one cached reply is evidence for one attempt only):
+  /// found, it counts for the pairing; not found, against; with no reply on either side, it
+  /// is neutral. The best weighed alignment wins, then the one that confirms more dispatched
+  /// rows, then the one that keeps the most replay turns: a prompt shown twice is better
+  /// than a real turn hidden.
+  package nonisolated static func replayAlignment(cache: [ChatItem], replay: [ChatItem])
+    -> (tail: [ChatItem], sent: Set<String>) {
+    if cache.isEmpty { return (replay, []) }
     func norm(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+    func maybeSent(_ item: ChatItem) -> Bool { item.unsent == true && item.dispatched == true }
     let turnIndices = cache.indices.filter {
-      cache[$0].kind == .user && cache[$0].unsent != true && cache[$0].awaitingSend != true
+      cache[$0].kind == .user && cache[$0].awaitingSend != true && (cache[$0].unsent != true || maybeSent(cache[$0]))
     }
     let turns = turnIndices.map { cache[$0] }
+    let required = turns.filter { !maybeSent($0) }
     let at = replay.indices.filter { replay[$0].kind == .user }
     let said = at.map { norm(replay[$0].text) }
-    guard said.count > turns.count else { return [] }
-    if turns.isEmpty { return replay }  // the cache held only notices
+    guard said.count > required.count else { return ([], []) }
+    if turns.isEmpty { return (replay, []) }  // the cache held only notices
     func from(_ next: Int) -> [ChatItem] { next < at.count ? Array(replay[at[next]...]) : [] }
 
     // What each turn's agent said, whitespace aside: the replies after its prompt, up to
@@ -1585,40 +1680,95 @@ public class ThreadSession {
     }
     let cached = turnIndices.map { replies(cache, after: $0) }
     let replayed = at.map { replies(replay, after: $0) }
-    func weight(_ turn: Int, _ prompt: Int) -> Int {
+    /// The weight of turn `turn` taking replay prompt `prompt`, its reply looked for in the
+    /// cached replies from `cursor` on; a match moves `cursor` past it.
+    func weight(_ turn: Int, _ prompt: Int, _ cursor: inout String.Index) -> Int {
       let c = cached[turn], r = replayed[prompt]
       if c.isEmpty || r.isEmpty { return 0 }
-      return c.contains(r) ? 1 : -1
+      guard let found = c.range(of: r, range: cursor..<c.endIndex) else { return -1 }
+      cursor = found.upperBound
+      return 1
     }
 
-    // The best weight of lining up the first `i` turns so that they end before replay
-    // prompt `j`, for every `j` that can be reached (rolled over `i`).
-    var reached: [Int: Int] = [0: 0]
+    struct Path {
+      var score = 0
+      var sent: [String] = []
+      /// The replay prompt a dispatched row took last, if no turn followed it.
+      var lastDispatched: (prompt: Int, turn: Int)?
+      func beats(_ other: Path) -> Bool { (score, sent.count) > (other.score, other.sent.count) }
+    }
+    // The best way of lining up the first `i` turns so that they end before replay prompt
+    // `j`, for every `j` that can be reached (rolled over `i`).
+    var reached: [Int: Path] = [0: Path()]
     for (i, turn) in turns.enumerated() {
       let text = norm(turn.text)
-      let extra = min(max(turn.resent ?? 0, 0), said.count)
-      var next: [Int: Int] = [:]
-      for (j, score) in reached where j < said.count && said[j] == text {
-        var total = score + weight(i, j)
-        var end = j + 1
-        var again = 0
-        while true {
-          if next[end].map({ total > $0 }) ?? true { next[end] = total }
-          guard again < extra, end < said.count, said[end] == text else { break }
-          total += weight(i, end)
-          end += 1
-          again += 1
+      var next: [Int: Path] = [:]
+      func offer(_ end: Int, _ path: Path) {
+        if next[end].map({ path.beats($0) }) ?? true { next[end] = path }
+      }
+      if maybeSent(turn) {
+        for (j, path) in reached {
+          offer(j, path)  // never reached the agent
+          guard j < said.count, said[j] == text else { continue }
+          var taken = path
+          taken.sent.append(turn.id)
+          taken.lastDispatched = (j, i)
+          offer(j + 1, taken)
+        }
+      } else {
+        let extra = min(max(turn.resent ?? 0, 0), said.count)
+        for (j, path) in reached where j < said.count && said[j] == text {
+          var cursor = cached[i].startIndex
+          var taken = path
+          taken.lastDispatched = nil
+          taken.score += weight(i, j, &cursor)
+          var end = j + 1
+          var again = 0
+          while true {
+            offer(end, taken)
+            guard again < extra, end < said.count, said[end] == text else { break }
+            taken.score += weight(i, end, &cursor)
+            end += 1
+            again += 1
+          }
         }
       }
       reached = next
       if reached.isEmpty { break }
     }
-    guard let best = reached.min(by: { ($1.value, $0.key) < ($0.value, $1.key) }) else {
+    guard let best = reached.min(by: { a, b in
+      a.value.beats(b.value) || (!b.value.beats(a.value) && a.key < b.key)
+    }) else {
       // Not the same history from the start: continue after the last cached turn, if
       // the replay has it at all.
-      return said.lastIndex(of: norm(turns[turns.count - 1].text)).map { from($0 + 1) } ?? []
+      guard let last = required.last else { return (replay, []) }
+      return (said.lastIndex(of: norm(last.text)).map { from($0 + 1) } ?? [], [])
     }
-    return from(best.key)
+    // A dispatched row the agent got, last and with nothing under it here: its process
+    // died before the reply arrived, so the replay's reply follows it.
+    if let (prompt, turn) = best.value.lastDispatched, cached[turn].isEmpty {
+      let start = at[prompt] + 1
+      return (start < replay.count ? Array(replay[start...]) : [], Set(best.value.sent))
+    }
+    return (from(best.key), Set(best.value.sent))
+  }
+
+  /// `items` with the rows in `ids` shown as sent after all (a replay has them), and the
+  /// "Not sent to the agent:" lines left with nothing under them removed.
+  package nonisolated static func confirmingSent(_ ids: Set<String>, in items: [ChatItem]) -> [ChatItem] {
+    guard !ids.isEmpty else { return items }
+    var out = items.map { item -> ChatItem in
+      guard ids.contains(item.id) else { return item }
+      var row = item
+      row.unsent = nil
+      row.dispatched = nil
+      return row
+    }
+    out = out.enumerated().filter { i, item in
+      guard item.kind == .info, item.text == notSentHeader else { return true }
+      return i + 1 < out.count && out[i + 1].kind == .user && out[i + 1].unsent == true
+    }.map(\.element)
+    return out
   }
 
   // MARK: - Incoming
