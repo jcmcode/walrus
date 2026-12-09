@@ -218,20 +218,18 @@ enum ScratchWindows {
 
 extension AppModel {
   /// New shell as a tab in the workspace (from a popped-out terminal window: a tab of that
-  /// window). Starts in the focused terminal's, thread's or project's directory.
+  /// window). These are general-purpose shells, so they always start in the home directory
+  /// rather than following whichever thread, project or terminal happens to be focused.
   func newTerminal() {
-    let store = ScratchStore.shared
-    if let key = ScratchWindows.keyTerminal, case .terminal(_, let cwd) = key.item,
-      let window = ScratchWindows.window(for: key.id)
+    let cwd = Paths.home
+    if let key = ScratchWindows.keyTerminal, let window = ScratchWindows.window(for: key.id)
     {
       let item = ScratchItem.terminal(id: UUID(), cwd: cwd)
-      store.add(ScratchEntry(item: item, projectID: key.projectID, title: (cwd as NSString).lastPathComponent, windowed: true))
+      ScratchStore.shared.add(ScratchEntry(item: item, projectID: key.projectID, title: "Terminal", windowed: true))
       ScratchWindows.openWindow(for: item, tabbingInto: window)
       return
     }
-    var cwd = selectedThread?.cwd ?? activeProject?.path ?? Paths.home
-    if let active = selection, case .terminal(_, let c)? = store.entry(active)?.item { cwd = c }
-    openScratch(.terminal(id: UUID(), cwd: cwd), title: (cwd as NSString).lastPathComponent)
+    openScratch(.terminal(id: UUID(), cwd: cwd), title: "Terminal")
   }
 
   func newNote() {
