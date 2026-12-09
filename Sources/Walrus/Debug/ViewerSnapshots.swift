@@ -71,6 +71,7 @@ enum ViewerSnapshots {
         cwd: dir.path, threadID: UUID(), previewFiles: files, previewSelected: "docs/plan.md",
         previewContent: markdown, previewSource: true)
     }
+    FilesSnapshots.render(r)
 
     // Transcript with clickable file paths.
     let thread = ThreadInfo(

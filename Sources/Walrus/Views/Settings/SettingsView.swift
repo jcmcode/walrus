@@ -133,6 +133,7 @@ private struct GeneralSettings: View {
       }
       .disabled(!model.config.githubPolling)
 
+      ExternalEditorSettingsSection()
       UpdateSettingsSection()
     }
     .formStyle(.grouped)
@@ -300,6 +301,7 @@ private struct TerminalSettings: View {
 
   @MainActor
   static func openInEditor(_ url: URL) {
+    if AppModel.shared.openInConfiguredEditor(url) { return }
     if let editor = NSWorkspace.shared.urlForApplication(toOpen: .plainText) {
       NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
     } else {

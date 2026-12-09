@@ -328,8 +328,8 @@ final class AppModel {
     }
   }
 
-  func openFile(_ relativePath: String, in cwd: String) {
-    openFileRequest = FileOpenRequest(cwd: cwd, path: relativePath)
+  func openFile(_ relativePath: String, in cwd: String, line: Int? = nil) {
+    openFileRequest = FileOpenRequest(cwd: cwd, path: relativePath, line: line)
     openInspector(.files)
   }
 
@@ -340,11 +340,11 @@ final class AppModel {
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
     guard let rel = target.relativePath else {
-      NSWorkspace.shared.open(URL(fileURLWithPath: target.absolutePath))
+      openInExternalEditor(URL(fileURLWithPath: target.absolutePath), line: target.line)
       return
     }
     if selection != threadID { select(threadID) }
-    openFile(rel, in: thread.cwd)
+    openFile(rel, in: thread.cwd, line: target.line)
   }
 
   func refreshFileIndex(for cwd: String) {
@@ -2011,4 +2011,6 @@ struct FileOpenRequest: Equatable {
   let id = UUID()
   let cwd: String
   let path: String
+  /// 1-based line to scroll to and mark, when the reference named one.
+  var line: Int? = nil
 }

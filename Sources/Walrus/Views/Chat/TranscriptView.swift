@@ -58,7 +58,7 @@ struct TranscriptView: View {
       }
       .font(.system(size: model.config.chatFontSize))
       .environment(\.chatFontSize, model.config.chatFontSize)
-      .environment(\.fileLinks, FileLinkContext(baseDir: cwd, owner: threadID.uuidString) { [model] in
+      .environment(\.fileLinks, FileLinkContext(baseDir: cwd, owner: threadID.uuidString, acceptsLine: true) { [model] in
         model.openFile($0, in: threadID)
       })
       .padding(.horizontal, 26)

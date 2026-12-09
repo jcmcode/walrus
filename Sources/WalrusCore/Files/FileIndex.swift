@@ -12,7 +12,7 @@ public enum FileIndex {
     }
     // Outside a repository, skip hidden and expensive directories.
     var out: [String] = []
-    let skip: Set<String> = [".git", "node_modules", ".build", "target", "build", "dist", ".venv"]
+    let skip = skippedDirectories
     let base = URL(fileURLWithPath: cwd)
     guard let e = FileManager.default.enumerator(
       at: base, includingPropertiesForKeys: [.isDirectoryKey],
@@ -26,6 +26,11 @@ public enum FileIndex {
     }
     return out
   }
+
+  /// Directories not worth walking outside a repository, where no ignore rules say so.
+  package static let skippedDirectories: Set<String> = [
+    ".git", "node_modules", ".build", "target", "build", "dist", ".venv",
+  ]
 
   /// Simple fuzzy score (subsequence match, bonuses for basename / consecutive chars). nil = no match.
   public static func score(_ query: String, _ path: String) -> Int? {

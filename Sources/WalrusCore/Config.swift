@@ -215,6 +215,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var browserAutoOpen: Bool = true
   /// Let the Walrus browser open sites other than local addresses (localhost, 127.0.0.1, …).
   public var browserAllowExternal: Bool = false
+  /// Editor for "Open in Editor": an app name or bundle id, or a command template such as
+  /// `zed {path}:{line}` (see `ExternalEditor`). Empty opens files in their default app.
+  public var externalEditor: String = ""
   /// Built-in agent ids this config has been offered, so new built-ins get added to saved
   /// agent lists once without resurrecting ones the user deleted.
   public var knownDefaultAgents: [String] = AgentSpec.defaults.map(\.id)
@@ -320,6 +323,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     browserEnabled = try value(.browserEnabled, d.browserEnabled)
     browserAutoOpen = try value(.browserAutoOpen, d.browserAutoOpen)
     browserAllowExternal = try value(.browserAllowExternal, d.browserAllowExternal)
+    // Tolerant: a non-string here must not fail the whole config.
+    externalEditor = (try? c.decodeIfPresent(String.self, forKey: .externalEditor)) ?? d.externalEditor
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }

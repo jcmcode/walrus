@@ -1,0 +1,220 @@
+import Foundation
+import WalrusCore
+
+private func withDirectory(_ body: (URL) throws -> Void) throws {
+  let dir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+    .appendingPathComponent("walrus-grep-\(UUID())")
+  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: dir) }
+  try body(dir)
+}
+
+private func git(_ dir: URL, _ args: String...) throws {
+  let r = Shell.run(["git", "--literal-pathspecs", "-C", dir.path,
+    "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"] + args)
+  guard r.ok else { throw GitError(r.stderr) }
+}
+
+func fileContentSearchTests(_ t: T) throws {
+  typealias Hit = FileContentSearch.Hit
+
+  // MARK: argv
+  let args = FileContentSearch.gitArguments(query: "-rf --no-index")
+  t.eq(args.first, "git")
+  t.expect(args.contains("-F") && !args.contains("-E"))
+  t.expect(args.contains("-I") && args.contains("-n") && args.contains("-z") && args.contains("--untracked"))
+  // The query is only ever the value of -e, and nothing follows it but the end of options.
+  t.eq(Array(args.suffix(3)), ["-e", "-rf --no-index", "--"])
+  t.eq(args.filter { $0 == "-rf --no-index" }.count, 1)
+  t.expect(args.contains("-i"), "lowercase query ignores case")
+  t.expect(!FileContentSearch.gitArguments(query: "Hello").contains("-i"), "an uppercase letter makes it exact")
+  let regex = FileContentSearch.gitArguments(query: "a.*b", regex: true)
+  t.expect(regex.contains("-E") && !regex.contains("-F"))
+  let grep = FileContentSearch.grepArguments(query: "-e")
+  t.eq(Array(grep.suffix(3)), ["-e", "-e", "."])
+  t.expect(grep.contains("--exclude-dir=node_modules") && grep.contains("--exclude-dir=.git"))
+  t.eq(FileContentSearch.normalized("  two words \nsecond line"), "two words")
+  t.eq(FileContentSearch.normalized(" \t "), nil)
+
+  // MARK: parser
+  t.eq(
+    FileContentSearch.parse("a/b.swift\u{0}12\u{0}  let x = 1\nc d.txt\u{0}3\u{0}x: y\n"),
+    [Hit(path: "a/b.swift", line: 12, text: "let x = 1"), Hit(path: "c d.txt", line: 3, text: "x: y")])
+  // grep's shape: NUL after the path only, a colon after the line, "./" in front.
+  t.eq(
+    FileContentSearch.parse("./sub/f.txt\u{0}2:hello: there\n"),
+    [Hit(path: "sub/f.txt", line: 2, text: "hello: there")])
+  // A newline or colon in a file name belongs to the path.
+  t.eq(
+    FileContentSearch.parse("odd\nna:me.txt\u{0}7\u{0}\tmatch\there\r\n"),
+    [Hit(path: "odd\nna:me.txt", line: 7, text: "match here")])
+  // Last line without a newline, empty text, and junk lines that are skipped.
+  t.eq(
+    FileContentSearch.parse("a\u{0}1\u{0}\nwarning\u{0}no number\nb\u{0}2\u{0}end"),
+    [Hit(path: "a", line: 1, text: ""), Hit(path: "b", line: 2, text: "end")])
+  t.eq(FileContentSearch.parse(""), [])
+  t.eq(FileContentSearch.parse("no separators at all\n"), [])
+
+  // Streaming: an unfinished record is left for the next chunk.
+  let stream = Array("a\u{0}1\u{0}one\nb\u{0}22\u{0}tw".utf8)
+  let part = FileContentSearch.parse(stream, complete: false)
+  t.eq(part.hits, [Hit(path: "a", line: 1, text: "one")])
+  t.eq(part.consumed, Array("a\u{0}1\u{0}one\n".utf8).count)
+  for cut in 0..<stream.count {
+    let head = FileContentSearch.parse(Array(stream[..<cut]), complete: false)
+    let tail = FileContentSearch.parse(Array(stream[head.consumed...]), complete: true)
+    t.eq(head.hits + tail.hits, [Hit(path: "a", line: 1, text: "one"), Hit(path: "b", line: 22, text: "tw")])
+  }
+  t.eq(FileContentSearch.parse(stream, complete: true, limit: 1).hits.count, 1)
+
+  // Long lines are cut for display.
+  let long = FileContentSearch.parse("min.js\u{0}1\u{0}" + String(repeating: "é", count: 5000) + "\n")
+  t.eq(long.first?.text.count, FileContentSearch.maxTextLength + 1)
+  t.expect(long.first?.text.hasSuffix("…") == true)
+
+  // MARK: a real checkout
+  try withDirectory { dir in
+    func write(_ name: String, _ contents: String) throws {
+      let url = dir.appendingPathComponent(name)
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try contents.write(to: url, atomically: false, encoding: .utf8)
+    }
+    try write("src/main.swift", "import Foundation\nlet needle = 1\nprint(needle)\n")
+    try write("notes with space.txt", "nothing\n  a Needle in a haystack\n")
+    try write("-dash.txt", "needle --untracked -e\n")
+    try write("ignored/secret.txt", "needle\n")
+    try write("node_modules/pkg/index.js", "needle\n")
+    try Data([0x6E, 0x65, 0x65, 0x64, 0x6C, 0x65, 0x00, 0x01]).write(to: dir.appendingPathComponent("blob.bin"))
+
+    // Not a repository yet: the grep fallback, which has its own skip list.
+    let plain = FileContentSearch.searchBlocking("needle", cwd: dir.path)
+    t.eq(plain.error, nil)
+    t.eq(
+      Set(plain.hits.map { "\($0.path):\($0.line)" }),
+      ["src/main.swift:2", "src/main.swift:3", "notes with space.txt:2", "-dash.txt:1", "ignored/secret.txt:1"])
+
+    try git(dir, "init", "-q")
+    try write(".gitignore", "ignored/\nnode_modules/\n")
+    try git(dir, "add", "--", "src/main.swift", ".gitignore")
+    try git(dir, "commit", "-qm", "baseline")
+
+    let found = FileContentSearch.searchBlocking("needle", cwd: dir.path)
+    t.eq(found.error, nil)
+    t.expect(!found.truncated && !found.timedOut)
+    // Tracked and untracked files, not ignored ones, not binaries.
+    t.eq(
+      Set(found.hits.map { "\($0.path):\($0.line)" }),
+      ["src/main.swift:2", "src/main.swift:3", "notes with space.txt:2", "-dash.txt:1"])
+    t.eq(found.hits.first { $0.path == "notes with space.txt" }?.text, "a Needle in a haystack")
+
+    // Smart case, and a fixed string that looks like a pattern or an option.
+    t.eq(FileContentSearch.searchBlocking("Needle", cwd: dir.path).hits.map(\.path), ["notes with space.txt"])
+    t.eq(FileContentSearch.searchBlocking("--untracked -e", cwd: dir.path).hits.map(\.path), ["-dash.txt"])
+    t.eq(FileContentSearch.searchBlocking("print(needle)", cwd: dir.path).hits.map(\.line), [3])
+    t.eq(FileContentSearch.searchBlocking("n.*e", cwd: dir.path).hits, [])
+    t.eq(FileContentSearch.searchBlocking("le[t] ne+dle", cwd: dir.path, regex: true).hits.map(\.line), [2])
+    let bad = FileContentSearch.searchBlocking("(unclosed", cwd: dir.path, regex: true)
+    t.expect(bad.hits.isEmpty && bad.error != nil)
+    t.eq(FileContentSearch.searchBlocking("no such text anywhere", cwd: dir.path), FileContentSearch.Results())
+    t.eq(FileContentSearch.searchBlocking("   ", cwd: dir.path), FileContentSearch.Results())
+
+    // Searching from a subdirectory stays inside it, with paths relative to it.
+    t.eq(
+      FileContentSearch.searchBlocking("needle", cwd: dir.appendingPathComponent("src").path).hits.map(\.path),
+      ["main.swift", "main.swift"])
+
+    // The cap, and the note that more exist.
+    try write("many.txt", (1...40).map { "needle \($0)" }.joined(separator: "\n") + "\n")
+    let capped = FileContentSearch.searchBlocking("needle", cwd: dir.path, limit: 10)
+    t.eq(capped.hits.count, 10)
+    t.expect(capped.truncated)
+    let exact = FileContentSearch.searchBlocking("needle 4", cwd: dir.path, limit: 2)
+    t.eq(exact.hits.map(\.line), [4, 40])
+    t.expect(!exact.truncated, "exactly the cap is not truncated")
+
+    // A cancelled search never reports.
+    let cancel = FileContentSearch.Cancellation()
+    cancel.cancel()
+    t.eq(FileContentSearch.searchBlocking("needle", cwd: dir.path, cancel: cancel).hits, [])
+  }
+}
+
+func externalEditorTests(_ t: T) throws {
+  typealias Launch = ExternalEditor.Launch
+  let path = "/tmp/pro ject/Foo.swift"
+
+  // Unset: the caller keeps the default app.
+  t.eq(ExternalEditor.launch(setting: nil, path: path), nil)
+  t.eq(ExternalEditor.launch(setting: "  \n", path: path, line: 3), nil)
+
+  // No placeholder: an application, kept whole even with spaces.
+  t.eq(ExternalEditor.launch(setting: " Visual Studio Code ", path: path, line: 3), .application("Visual Studio Code"))
+  t.eq(ExternalEditor.launch(setting: "dev.zed.Zed", path: path), .application("dev.zed.Zed"))
+  // …which can still run as a command when no such app exists.
+  t.eq(ExternalEditor.commandFallback(setting: "code -g", path: path, line: 3), ["code", "-g", path])
+  t.eq(ExternalEditor.commandFallback(setting: "", path: path), nil)
+
+  // Templates.
+  t.eq(ExternalEditor.launch(setting: "zed {path}:{line}", path: path, line: 120), .command(["zed", path + ":120"]))
+  t.eq(ExternalEditor.launch(setting: "zed {path}:{line}", path: path), .command(["zed", path]))
+  t.eq(
+    ExternalEditor.launch(setting: "code -g {path}:{line}:{column}", path: path, line: 7),
+    .command(["code", "-g", path + ":7:1"]))
+  t.eq(
+    ExternalEditor.launch(setting: "code -g {path}:{line}:{column}", path: path),
+    .command(["code", "-g", path]))
+  t.eq(
+    ExternalEditor.launch(setting: "idea --line {line} {path}", path: path),
+    .command(["idea", "--line", "1", path]))
+  t.eq(
+    ExternalEditor.launch(setting: "xed --line {line} {path}", path: path, line: 9),
+    .command(["xed", "--line", "9", path]))
+  t.eq(
+    ExternalEditor.launch(setting: "'/Applications/My Editor.app/Contents/MacOS/edit' \"--goto={path}\"", path: path, line: 2),
+    .command(["/Applications/My Editor.app/Contents/MacOS/edit", "--goto=" + path]))
+  t.eq(
+    ExternalEditor.launch(setting: #"/opt/my\ tools/ed "a \"b\" c" '' {path}"#, path: path),
+    .command(["/opt/my tools/ed", #"a "b" c"#, "", path]))
+
+  // No shell: whatever the file is called, it is exactly one argument, and the program and
+  // argument count never change.
+  let hostile = [
+    "/tmp/a b; rm -rf ~.txt", "/tmp/$(touch pwned).txt", "/tmp/`id`.txt", "/tmp/x' 'y\" \"z.txt",
+    "/tmp/-rf", "/tmp/new\nline.txt", "/tmp/{line}{path}{column}.txt", "/tmp/a:{line}.txt",
+    "/tmp/&& open -a Calculator",
+  ]
+  for name in hostile {
+    t.eq(
+      ExternalEditor.launch(setting: "edit --wait {path}:{line}", path: name, line: 4),
+      .command(["edit", "--wait", name + ":4"]))
+    t.eq(ExternalEditor.launch(setting: "edit {path}", path: name), .command(["edit", name]))
+    t.eq(ExternalEditor.commandFallback(setting: "edit", path: name), ["edit", name])
+  }
+  // A placeholder in the program position is not expanded: a file can't choose what runs.
+  t.eq(ExternalEditor.launch(setting: "{path} {path}", path: path), .command(["{path}", path]))
+
+  t.eq(ExternalEditor.split("  a   b\tc  "), ["a", "b", "c"])
+  t.eq(ExternalEditor.split("a 'b c' d\"e f\"g"), ["a", "b c", "de fg"])
+  t.eq(ExternalEditor.split(""), [])
+  t.eq(ExternalEditor.split("'unterminated quote"), ["unterminated quote"])
+
+  // Config: optional, tolerant, round-trips.
+  t.eq(WalrusConfig().externalEditor, "")
+  let legacy = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"compact": true}"#.utf8))
+  t.eq(legacy.externalEditor, "")
+  t.expect(legacy.compact)
+  let garbled = try JSONDecoder().decode(
+    WalrusConfig.self, from: Data(#"{"externalEditor": {"app": 1}, "compact": true}"#.utf8))
+  t.eq(garbled.externalEditor, "")
+  t.expect(garbled.compact, "a bad editor value doesn't reset the rest")
+  var config = WalrusConfig()
+  config.externalEditor = "zed {path}:{line}"
+  let saved = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(config))
+  t.eq(saved.externalEditor, "zed {path}:{line}")
+
+  // The line a raw reference names, for links that only kept the text.
+  t.eq(FileReference.line(of: "Sources/Foo.swift:120"), 120)
+  t.eq(FileReference.line(of: "Foo.swift:120:8"), 120)
+  t.eq(FileReference.line(of: "docs/plan.md#L12"), 12)
+  t.eq(FileReference.line(of: "Foo.swift"), nil)
+}
