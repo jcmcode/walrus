@@ -97,6 +97,9 @@ struct RootView: View {
     .sheet(item: $model.threadGroupEditor) { request in
       ThreadGroupEditor(request: request)
     }
+    .sheet(item: $model.worktreeSetupEditor) { project in
+      WorktreeSetupSheet(project: project)
+    }
     .sheet(item: $model.githubAssign) { req in
       AssignGitHubItemSheet(request: req)
     }

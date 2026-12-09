@@ -157,6 +157,19 @@ struct TerminalTabs: View {
 
         Spacer(minLength: 4)
 
+        Button {
+          model.sendTerminalOutput(of: thread)
+        } label: {
+          Image(systemName: "text.insert")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(Theme.textMuted)
+            .frame(width: 24, height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Insert this terminal's recent output into the thread's message")
+        .accessibilityLabel("Insert terminal output into the thread's message")
+
         Text((thread.cwd as NSString).abbreviatingWithTildeInPath)
           .font(Theme.mono(10))
           .foregroundStyle(Theme.textFaint)

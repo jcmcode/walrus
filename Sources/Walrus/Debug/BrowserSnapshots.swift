@@ -78,6 +78,21 @@ enum BrowserSnapshots {
       BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
     }
 
+    // The status line's error count and the toolbar's camera hand the page to the composer.
+    m.sendConsoleErrors(of: page)
+    if m.composerInsert?.thread != thread.id || m.composerInsert?.text.contains("reading 'percent'") != true {
+      print("snapshot browser: console errors should be offered to the thread's composer")
+    }
+    m.composerInsert = nil
+    m.attachScreenshot(of: page)
+    let attachDeadline = Date().addingTimeInterval(10)
+    while m.draftAttachments[thread.id] == nil && Date() < attachDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    if let shots = m.draftAttachments[thread.id], shots.count == 1, shots[0].kind == .image {
+      m.removeAttachments(shots, from: thread.id)
+    } else {
+      print("snapshot browser: the camera should attach one image to the thread's composer")
+    }
+
     let apply = BrowserTarget(selector: "button", element: "Apply coupon button")
     m.removeFromWorkspace(page.id)
     guard perform(.click(target: apply, double: false), for: thread), case .click = page.actionHighlight,

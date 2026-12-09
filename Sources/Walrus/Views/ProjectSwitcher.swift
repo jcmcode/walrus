@@ -253,6 +253,7 @@ struct ProjectContextMenu: View {
         }
       }
     }
+    Button("New Worktree Setup…") { model.worktreeSetupEditor = current }
     Divider()
     Button("Copy Path") {
       NSPasteboard.general.clearContents()

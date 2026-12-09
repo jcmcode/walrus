@@ -447,6 +447,13 @@ private extension CommandPalette {
             TerminalTabStore.shared.addTab(for: t, model: model)
             model.showTerminal = true
           }))
+      out.append(
+        PaletteItem(
+          id: "term-send", category: "Actions",
+          title: "Insert Terminal Output into Message",
+          subtitle: "Last \(ComposerSnippet.terminalLines) lines · \(t.title)",
+          symbol: "text.insert", tint: Theme.accent,
+          action: { [model] in model.sendTerminalOutput(of: t) }))
     }
     for p in model.projects {
       let feed = model.githubFeeds[p.id]

@@ -20,6 +20,9 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   public var status: ProjectStatus?
   /// Saved board order and manual columns. Older indexes derive the whole board from session state.
   public internal(set) var kanban: SessionKanban?
+  /// Files to copy and a command to run in each worktree Walrus creates for this project.
+  /// Only ever set by the user in the app, never read from the repository. Older indexes omit it.
+  public var worktreeSetup: WorktreeSetup?
 
   public init(id: UUID = UUID(), name: String, path: String) {
     self.id = id
@@ -40,6 +43,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     lastAgent = try c.decodeIfPresent(String.self, forKey: .lastAgent)
     status = try? c.decodeIfPresent(ProjectStatus.self, forKey: .status)
     kanban = try? c.decodeIfPresent(SessionKanban.self, forKey: .kanban)
+    worktreeSetup = try? c.decodeIfPresent(WorktreeSetup.self, forKey: .worktreeSetup)
   }
 }
 

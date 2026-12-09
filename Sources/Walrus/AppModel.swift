@@ -304,6 +304,8 @@ final class AppModel {
   var handoffDraft: HandoffDraft?
   var newThreadProject: Project?  // non-nil → new-thread sheet open
   var threadGroupEditor: ThreadGroupEditRequest?
+  /// Project whose new-worktree setup sheet is open.
+  var worktreeSetupEditor: Project?
   var sidebarFilterRequested = false
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
@@ -1290,6 +1292,7 @@ final class AppModel {
     closeGitGraph()
     spaces.open(t.id, in: project.id)
     persist()
+    runWorktreeSetup(for: t)
     return t
   }
 
@@ -1632,7 +1635,7 @@ final class AppModel {
   // MARK: - Terminals
 
   func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int = 0) -> String {
-    let base = Tmux.sessionName("t-" + thread.id.uuidString.lowercased())
+    let base = Tmux.threadSessionName(thread.id)
     return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
   }
 

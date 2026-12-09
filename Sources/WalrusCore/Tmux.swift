@@ -105,6 +105,24 @@ public enum Tmux {
     return r.stdout.split(separator: "\n").map(String.init)
   }
 
+  /// The session behind a thread's first terminal tab. Core needs the name too: a new
+  /// worktree's setup command starts there before the user has opened the terminal.
+  public static func threadSessionName(_ thread: UUID) -> String {
+    sessionName("t-" + thread.uuidString.lowercased())
+  }
+
+  /// The last `lines` lines of session `name`'s active pane, scrollback included, as plain
+  /// text (wrapped lines rejoined, no colors). Nil when the session doesn't exist. Raw: pass
+  /// it through `ComposerSnippet.cleanTerminal`. Synchronous: call off the main thread.
+  public static func capture(_ name: String, lines: Int = 200, socket: String = Tmux.socket) -> String? {
+    // `-S -N` starts N lines above the visible screen, so the dump is the history plus the
+    // screen; the caller keeps the tail once the blank rows under the prompt are gone.
+    let r = Shell.run(
+      ["tmux", "-L", socket, "capture-pane", "-p", "-J", "-S", "-\(max(1, lines))", "-t", "=\(name):"],
+      timeout: 5)
+    return r.ok ? r.stdout : nil
+  }
+
   /// tmux session names can't contain '.' or ':'.
   public static func sessionName(_ raw: String) -> String {
     String(raw.map { ".:".contains($0) ? "_" : $0 })

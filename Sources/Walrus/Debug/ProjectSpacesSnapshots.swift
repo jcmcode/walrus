@@ -88,6 +88,11 @@ enum ProjectSpacesSnapshots {
       pr.shot("spaces-add-threads", CGSize(width: 400, height: 155)) {
         ThreadGroupEditor(request: ThreadGroupEditRequest(projectID: walrus.id, action: .addThreads(group)))
       }
+      var configured = walrus
+      configured.worktreeSetup = WorktreeSetup(copy: [".env*", "config/local.json", "../shared/.env"], command: "npm install")
+      pr.shot("spaces-worktree-setup", CGSize(width: 440, height: 480)) {
+        WorktreeSetupSheet(project: configured)
+      }
       m.editSidebar(in: walrus.id) { $0.setThreadGroupCollapsed(group.id, true) }
       pr.shot("spaces-sidebar-narrow", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 720)) {
         SidebarView(allProjectsOverride: true)
