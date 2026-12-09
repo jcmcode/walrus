@@ -30,14 +30,6 @@ extension Git {
     Shell.run(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd] + args)
   }
 
-  private static func commitSHA(_ cwd: String, _ rev: String) -> String? {
-    // A leading dash would be read as an option; no ref or SHA Walrus passes starts with one.
-    guard !rev.isEmpty, !rev.hasPrefix("-") else { return nil }
-    let r = lg(cwd, ["rev-parse", "--verify", "--quiet", "\(rev)^{commit}"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
-  }
-
   private static func isAncestor(_ cwd: String, _ a: String, of b: String) -> Bool {
     lg(cwd, ["merge-base", "--is-ancestor", a, b]).ok
   }
@@ -52,8 +44,8 @@ extension Git {
   /// base branch are both tried and the later merge-base is used, so a stale local `main`
   /// does not drag other people's commits into the review.
   package static func branchBase(_ cwd: String, pinned: String? = nil) -> BranchBase? {
-    guard let head = commitSHA(cwd, "HEAD") else { return nil }
-    if let pinned, pinned.allSatisfy(\.isHexDigit), let sha = commitSHA(cwd, pinned),
+    guard let head = resolveCommit(cwd) else { return nil }
+    if let pinned, pinned.allSatisfy(\.isHexDigit), let sha = resolveCommit(cwd, ref: pinned),
       isAncestor(cwd, sha, of: head)
     {
       return sha == head ? nil : BranchBase(sha: sha, label: String(sha.prefix(7)))
