@@ -55,9 +55,8 @@ public struct MarkdownTable: Equatable, Sendable {
     guard !cs.isEmpty else { return nil }
     var out: [Align] = []
     for c in cs {
-      let t = c
-      guard t.count >= 1, t.allSatisfy({ $0 == "-" || $0 == ":" }), t.contains("-") else { return nil }
-      let l = t.hasPrefix(":"), r = t.hasSuffix(":")
+      guard c.allSatisfy({ $0 == "-" || $0 == ":" }), c.contains("-") else { return nil }
+      let l = c.hasPrefix(":"), r = c.hasSuffix(":")
       out.append(l && r ? .center : r ? .right : .left)
     }
     return out

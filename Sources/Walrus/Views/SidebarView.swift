@@ -117,33 +117,30 @@ struct SidebarView: View {
       }
       Button("Cancel", role: .cancel) { pendingDelete = nil }
     } message: {
-      if let t = pendingDelete {
-        // Same selection the deletion uses: the thread's own worktree plus its subagents'.
-        let targets = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects)
-          .worktrees()
+      // Same selection the deletion uses: the thread's own worktree plus its subagents'.
+      let targets = pendingDelete.map {
+        ThreadDeletion(deletingThread: $0.id, from: model.threads, projects: model.projects).worktrees()
+      } ?? []
+      if let t = pendingDelete, !targets.isEmpty {
         // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
         // kept; a subagent's is removed only when clean, and its branch only if merged.
         let own = targets.first { $0.id == t.id }
         let subagentCount = targets.filter(\.isSubagent).count
-        if !targets.isEmpty {
-          let ownText =
-            own.map { o in
-              o.isSubagent
-                ? "Its worktree is removed only if it has no uncommitted work; its branch is deleted only if already merged. "
-                : "The branch\(o.branch.map { " “\($0)”" } ?? "") is kept. Staged changes, working edits and untracked "
-                  + "files are saved to a walrus-wt-delete branch. "
-            } ?? ""
-          let childText =
-            own?.isSubagent == true || subagentCount == 0
-              ? ""
-              : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
-                + "removed only if clean, and their branches deleted only if already merged. "
-          Text(
-            "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
-              + ownText + childText + "Ignored untracked files are deleted with a removed worktree.")
-        } else {
-          Text("This removes the transcript and its terminal sessions.")
-        }
+        let ownText =
+          own.map { o in
+            o.isSubagent
+              ? "Its worktree is removed only if it has no uncommitted work; its branch is deleted only if already merged. "
+              : "The branch\(o.branch.map { " “\($0)”" } ?? "") is kept. Staged changes, working edits and untracked "
+                + "files are saved to a walrus-wt-delete branch. "
+          } ?? ""
+        let childText =
+          own?.isSubagent == true || subagentCount == 0
+            ? ""
+            : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
+              + "removed only if clean, and their branches deleted only if already merged. "
+        Text(
+          "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
+            + ownText + childText + "Ignored untracked files are deleted with a removed worktree.")
       } else {
         Text("This removes the transcript and its terminal sessions.")
       }
@@ -246,10 +243,7 @@ struct SidebarView: View {
       isRenaming: renaming == thread.id,
       text: $renameText,
       onDragStart: drag.trackDrag,
-      onHoverChanged: { inside in
-        hover.enter(thread.id, inside: inside)
-        if inside { model.preloadSession(for: thread) } else { model.cancelSessionPreload(for: thread.id) }
-      },
+      onHoverChanged: rowHover(thread),
       select: { model.selection = thread.id },
       commit: { commitRename(thread) },
       cancel: { renaming = nil },
@@ -407,10 +401,7 @@ struct SidebarView: View {
             hover: hover,
             press: press,
             selectionNS: selectionNS,
-            onHoverChanged: { inside in
-              hover.enter(thread.id, inside: inside)
-              if inside { model.preloadSession(for: thread) } else { model.cancelSessionPreload(for: thread.id) }
-            },
+            onHoverChanged: rowHover(thread),
             select: { model.selection = thread.id },
             restore: { model.unarchiveThread(thread) }
           )
@@ -420,6 +411,14 @@ struct SidebarView: View {
           }
         }
       }
+    }
+  }
+
+  /// Highlights the row and warms its session while the pointer rests on it.
+  private func rowHover(_ thread: ThreadInfo) -> (Bool) -> Void {
+    { inside in
+      hover.enter(thread.id, inside: inside)
+      if inside { model.preloadSession(for: thread) } else { model.cancelSessionPreload(for: thread.id) }
     }
   }
 
@@ -664,36 +663,10 @@ struct SidebarRowBackground: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(.leading, 2)
       } else if selected {
-        ZStack {
-          shape.fill(Theme.selected)
-          if pressed { shape.fill(Theme.accent.opacity(0.05)) }
-        }
-        .overlay {
-          shape.strokeBorder(Theme.accent.opacity(pressed ? 0.65 : (hovered ? 0.48 : 0.36)), lineWidth: 1)
-        }
-        .overlay(alignment: .leading) {
-          RoundedRectangle(cornerRadius: Theme.corner(1.5))
-            .fill(Theme.accent)
-            .frame(width: 3, height: indicatorHeight)
-            .padding(.leading, 1)
-            .themeGlow(Theme.accent, radius: 4)
-        }
-        .matchedGeometryEffect(id: matchID, in: selectionNS)
+        accentCard(stroke: pressed ? 0.65 : (hovered ? 0.48 : 0.36))
+          .matchedGeometryEffect(id: matchID, in: selectionNS)
       } else if pressed {
-        ZStack {
-          shape.fill(Theme.selected)
-          shape.fill(Theme.accent.opacity(0.05))
-        }
-        .overlay {
-          shape.strokeBorder(Theme.accent.opacity(0.70), lineWidth: 1)
-        }
-        .overlay(alignment: .leading) {
-          RoundedRectangle(cornerRadius: Theme.corner(1.5))
-            .fill(Theme.accent)
-            .frame(width: 3, height: indicatorHeight)
-            .padding(.leading, 1)
-            .themeGlow(Theme.accent, radius: 4)
-        }
+        accentCard(stroke: 0.70)
       } else if hovered {
         ZStack {
           shape.fill(Theme.raised)
@@ -711,6 +684,25 @@ struct SidebarRowBackground: View {
       }
     }
     .animation(.spring(duration: 0.17, bounce: 0), value: selected)
+  }
+
+  /// The selected or pressed card: accent border and a glowing leading indicator.
+  private func accentCard(stroke: Double) -> some View {
+    let shape = RoundedRectangle(cornerRadius: Theme.radius)
+    return ZStack {
+      shape.fill(Theme.selected)
+      if pressed { shape.fill(Theme.accent.opacity(0.05)) }
+    }
+    .overlay {
+      shape.strokeBorder(Theme.accent.opacity(stroke), lineWidth: 1)
+    }
+    .overlay(alignment: .leading) {
+      RoundedRectangle(cornerRadius: Theme.corner(1.5))
+        .fill(Theme.accent)
+        .frame(width: 3, height: indicatorHeight)
+        .padding(.leading, 1)
+        .themeGlow(Theme.accent, radius: 4)
+    }
   }
 }
 

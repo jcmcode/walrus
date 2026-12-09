@@ -144,14 +144,7 @@ struct ActivityRail: View {
   }
 
   private func prHelp(_ pr: PullRequest) -> String {
-    let ci: String
-    switch pr.ci {
-    case .passing: ci = "checks passing"
-    case .failing: ci = "checks failing"
-    case .pending: ci = "checks running"
-    case .none: ci = "no checks"
-    }
-    return "#\(pr.number) \(pr.title) · \(pr.state.lowercased()) · \(ci)"
+    "#\(pr.number) \(pr.title) · \(pr.state.lowercased()) · \(GitHubCIDot.label(pr.ci).lowercased())"
   }
 
   private func prColor(_ pr: PullRequest) -> Color {

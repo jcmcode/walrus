@@ -134,6 +134,16 @@ enum MarkdownParser {
         list = []
       }
     }
+    func flush() {
+      flushPara()
+      flushList()
+    }
+    /// A later append can resume parsing from line `i` without re-reading what came before.
+    func markCheckpoint() {
+      if i < raw.count {
+        checkpoint = Checkpoint(bytes: text.utf8.distance(from: text.startIndex, to: raw[i].startIndex), blocks: out.count)
+      }
+    }
 
     while i < lines.count {
       let line = lines[i]
@@ -141,8 +151,7 @@ enum MarkdownParser {
 
       // fenced code (also tolerates an unterminated fence while streaming)
       if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-        flushPara()
-        flushList()
+        flush()
         let fence = String(trimmed.prefix(3))
         let lang = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
         var code: [String] = []
@@ -158,24 +167,18 @@ enum MarkdownParser {
           ? SyntaxHighlight.highlight(source, language: lang)
           : SyntaxHighlight.highlightStreaming(code, language: lang)
         out.append(.code(lang: lang, text: source, highlighted: highlighted))
-        if i < raw.count {
-          checkpoint = Checkpoint(bytes: text.utf8.distance(from: text.startIndex, to: raw[i].startIndex), blocks: out.count)
-        }
+        markCheckpoint()
         continue
       }
       if trimmed.isEmpty {
-        flushPara()
-        flushList()
+        flush()
         i += 1
-        if i < raw.count {
-          checkpoint = Checkpoint(bytes: text.utf8.distance(from: text.startIndex, to: raw[i].startIndex), blocks: out.count)
-        }
+        markCheckpoint()
         continue
       }
       // GFM table: header row with '|' followed by separator row like | --- | --- |
       if i + 1 < lines.count, trimmed.contains("|"), isTableSeparator(lines[i + 1]) {
-        flushPara()
-        flushList()
+        flush()
         let headers = splitTableRow(trimmed).map { inline($0) }
         i += 2
         var rows: [[AttributedString]] = []
@@ -191,8 +194,7 @@ enum MarkdownParser {
         continue
       }
       if let h = heading(trimmed) {
-        flushPara()
-        flushList()
+        flush()
         out.append(.heading(h.0, inline(h.1)))
         i += 1
         continue
@@ -200,15 +202,13 @@ enum MarkdownParser {
       if trimmed.count >= 3, trimmed.allSatisfy({ $0 == "-" || $0 == "*" || $0 == "_" }),
         Set(trimmed).count == 1
       {
-        flushPara()
-        flushList()
+        flush()
         out.append(.rule)
         i += 1
         continue
       }
       if trimmed.hasPrefix(">") {
-        flushPara()
-        flushList()
+        flush()
         var q: [String] = []
         while i < lines.count {
           let t = lines[i].trimmingCharacters(in: .whitespaces)
@@ -246,8 +246,7 @@ enum MarkdownParser {
       para.append(line)
       i += 1
     }
-    flushPara()
-    flushList()
+    flush()
     return out
   }
 
@@ -316,6 +315,10 @@ enum MarkdownParser {
 struct MarkdownView: View, Equatable {
   let text: String
   var messageID: String?
+  /// Render runs of prose in one selectable text view (`SelectableProse`) so a drag can
+  /// select across paragraphs, headings and lists. Callers opt in where text is meant to
+  /// be selected; everything else keeps plain SwiftUI `Text`.
+  var selectableProse = false
   @State private var rendered: Rendered?
   @State private var requests: AsyncStream<String>.Continuation?
 
@@ -334,9 +337,10 @@ struct MarkdownView: View, Equatable {
     let blocks: [MDBlock]
   }
 
-  init(text: String, messageID: String? = nil) {
+  init(text: String, messageID: String? = nil, selectableProse: Bool = false) {
     self.text = text
     self.messageID = messageID
+    self.selectableProse = selectableProse
     // Seeded from the cache so a mounted message lays out once at its final height,
     // instead of laying out, then again when the parse task hands back the same blocks.
     _rendered = State(initialValue: MarkdownParser.cachedBlocks(text, messageID: messageID).map {
@@ -345,7 +349,7 @@ struct MarkdownView: View, Equatable {
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.messageID == rhs.messageID && lhs.text == rhs.text
+    lhs.messageID == rhs.messageID && lhs.text == rhs.text && lhs.selectableProse == rhs.selectableProse
   }
 
   @Environment(\.isLazyTranscriptHistory) private var synchronous
@@ -361,7 +365,19 @@ struct MarkdownView: View, Equatable {
       ?? (synchronous && text.utf8.count <= Self.synchronousLimit
         ? MarkdownParser.blocks(text, messageID: messageID) : [])
     VStack(alignment: .leading, spacing: 10) {
-      ForEach(blocks.indices, id: \.self) { i in MDBlockView(block: blocks[i]) }
+      if selectableProse {
+        let segments = ProseSegment.split(blocks)
+        ForEach(segments.indices, id: \.self) { i in
+          switch segments[i] {
+          case .prose(let run):
+            SelectableProse(blocks: run, contentKey: ProseSegment.key(run), messageText: messageID == nil ? nil : text)
+              .padding(.top, ProseSegment.leadingPadding(run))
+          case .block(let block): MDBlockView(block: block)
+          }
+        }
+      } else {
+        ForEach(blocks.indices, id: \.self) { i in MDBlockView(block: blocks[i]) }
+      }
     }
     .foregroundStyle(Theme.text)
     .frame(maxWidth: .infinity, alignment: .leading)

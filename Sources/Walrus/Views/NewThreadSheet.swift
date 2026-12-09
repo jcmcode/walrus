@@ -78,9 +78,7 @@ struct NewThreadSheet: View {
       VStack(alignment: .leading, spacing: 14) {
         // Agent selector cards
         VStack(alignment: .leading, spacing: 6) {
-          Text("AGENT")
-            .font(Theme.mono(10, .semibold))
-            .foregroundStyle(Theme.textMuted)
+          sectionLabel("AGENT")
           HStack(spacing: 8) {
             ForEach(enabledAgents) { spec in
               let active = agent == spec.id
@@ -113,9 +111,7 @@ struct NewThreadSheet: View {
 
         // Project selector
         VStack(alignment: .leading, spacing: 6) {
-          Text("PROJECT")
-            .font(Theme.mono(10, .semibold))
-            .foregroundStyle(Theme.textMuted)
+          sectionLabel("PROJECT")
           HStack {
             Image(systemName: "folder")
               .font(.system(size: 11.5))
@@ -191,9 +187,7 @@ struct NewThreadSheet: View {
 
         // Interface
         VStack(alignment: .leading, spacing: 6) {
-          Text("OPEN IN")
-            .font(Theme.mono(10, .semibold))
-            .foregroundStyle(Theme.textMuted)
+          sectionLabel("OPEN IN")
           HStack(spacing: 6) {
             interfaceOption("Chat", symbol: "bubble.left", detail: "Walrus chat", selected: !terminalUI) {
               terminalUI = false
@@ -207,9 +201,7 @@ struct NewThreadSheet: View {
 
         // First prompt
         VStack(alignment: .leading, spacing: 6) {
-          Text("FIRST MESSAGE (OPTIONAL)")
-            .font(Theme.mono(10, .semibold))
-            .foregroundStyle(Theme.textMuted)
+          sectionLabel("FIRST MESSAGE (OPTIONAL)")
           ZStack(alignment: .topLeading) {
             if firstMessage.isEmpty {
               Text(promptDisabled
@@ -267,8 +259,11 @@ struct NewThreadSheet: View {
 
         Button { create() } label: {
           HStack(spacing: 6) {
-            if working { ProgressView().controlSize(.mini).scaleEffect(0.7) }
-            if !working { Image(systemName: terminalUI ? "terminal" : "bubble.left").font(.system(size: 11)) }
+            if working {
+              ProgressView().controlSize(.mini).scaleEffect(0.7)
+            } else {
+              Image(systemName: terminalUI ? "terminal" : "bubble.left").font(.system(size: 11))
+            }
             Text(working ? "Creating…" : "Create Thread")
               .font(Theme.ui(12, .semibold))
           }
@@ -302,9 +297,7 @@ struct NewThreadSheet: View {
   /// Everything stays on Default, and can still be changed in chat afterwards.
   @ViewBuilder private var optionsSection: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text("OPTIONS")
-        .font(Theme.mono(10, .semibold))
-        .foregroundStyle(Theme.textMuted)
+      sectionLabel("OPTIONS")
       let efforts = offer?.efforts(for: launch.model) ?? []
       if let offer, !offer.models.isEmpty || !efforts.isEmpty || !offer.modes.isEmpty {
         HStack(spacing: 8) {
@@ -332,6 +325,12 @@ struct NewThreadSheet: View {
           .foregroundStyle(Theme.textFaint)
       }
     }
+  }
+
+  private func sectionLabel(_ title: String) -> some View {
+    Text(title)
+      .font(Theme.mono(10, .semibold))
+      .foregroundStyle(Theme.textMuted)
   }
 
   private func optionMenu(

@@ -280,37 +280,23 @@ final class DiffModel {
 
   // MARK: Actions
 
-  private func mutate(_ op: @escaping @Sendable () -> Result<Void, GitError>) {
+  /// Runs a git operation on `cwd` off the main actor, then refreshes.
+  private func mutate(_ op: @escaping @Sendable (String) -> Result<Void, GitError>) {
+    let cwd = cwd
     Task {
-      let r = await Task.detached { op() }.value
+      let r = await Task.detached { op(cwd) }.value
       if case .failure(let e) = r { error = e.message }
       await refresh(force: true)
     }
   }
 
-  func stage(_ c: GitFileChange) {
-    let cwd = cwd
-    mutate { Git.stage(cwd, path: c.path, renamedFrom: c.renamedFrom) }
-  }
-
-  func stageAll() {
-    let cwd = cwd
-    mutate { Git.stageAll(cwd) }
-  }
-
-  func unstage(_ c: GitFileChange) {
-    let cwd = cwd
-    mutate { Git.unstage(cwd, path: c.path, origPath: c.renamedFrom) }
-  }
-
-  func unstageAll() {
-    let cwd = cwd
-    mutate { Git.unstageAll(cwd) }
-  }
+  func stage(_ c: GitFileChange) { mutate { Git.stage($0, path: c.path, renamedFrom: c.renamedFrom) } }
+  func stageAll() { mutate { Git.stageAll($0) } }
+  func unstage(_ c: GitFileChange) { mutate { Git.unstage($0, path: c.path, origPath: c.renamedFrom) } }
+  func unstageAll() { mutate { Git.unstageAll($0) } }
 
   func discard(_ c: GitFileChange) {
-    let cwd = cwd
-    mutate { Git.discard(cwd, path: c.path, untracked: c.area == .untracked, renamedFrom: c.renamedFrom) }
+    mutate { Git.discard($0, path: c.path, untracked: c.area == .untracked, renamedFrom: c.renamedFrom) }
   }
 
   func commit(stageAllIfNone: Bool = false) {
@@ -628,8 +614,6 @@ private struct FileRow: View {
         Button("Unstage") { model.unstage(change) }
       } else {
         Button("Stage") { model.stage(change) }
-      }
-      if change.area != .staged {
         Button(change.area == .untracked ? "Delete File…" : "Discard Changes…", role: .destructive) {
           model.pendingDiscard = change
         }
@@ -641,10 +625,7 @@ private struct FileRow: View {
         }
       }
       Button("Open in Files Panel") { appModel.openFile(model.fullURL(change).path, in: model.cwd) }
-      Button("Copy Relative Path") {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(change.path, forType: .string)
-      }
+      Button("Copy Relative Path") { NSPasteboard.copyText(change.path) }
       Divider()
       Button("Open in Editor") { model.openInEditor(change) }
       Button("Reveal in Finder") { model.reveal(change) }
@@ -877,14 +858,8 @@ private struct DiffRowView: View {
           .foregroundStyle(row.kind == .hunk ? Theme.blue : Theme.textMuted)
           .padding(.horizontal, 8).padding(.vertical, 2)
       } else {
-        Text(verbatim: row.oldNo.map(String.init) ?? "")
-          .frame(width: gutterWidth, alignment: .trailing)
-          .padding(.trailing, 4)
-          .foregroundStyle(Theme.textFaint)
-        Text(verbatim: row.newNo.map(String.init) ?? "")
-          .frame(width: gutterWidth, alignment: .trailing)
-          .padding(.trailing, 4)
-          .foregroundStyle(Theme.textFaint)
+        gutter(row.oldNo)
+        gutter(row.newNo)
         Text(verbatim: sign)
           .frame(width: 16)
           .foregroundStyle(signColor)
@@ -900,6 +875,13 @@ private struct DiffRowView: View {
     .padding(.vertical, 1.5)
     .frame(minWidth: minWidth, maxWidth: .infinity, alignment: .leading)
     .background(background)
+  }
+
+  private func gutter(_ line: Int?) -> some View {
+    Text(verbatim: line.map(String.init) ?? "")
+      .frame(width: gutterWidth, alignment: .trailing)
+      .padding(.trailing, 4)
+      .foregroundStyle(Theme.textFaint)
   }
 
   private var display: String {

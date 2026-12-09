@@ -195,14 +195,13 @@ struct StatusBar: View {
         Button {
           update { $0.configuredDefaultAgent = nil }
         } label: {
-          if cfg.configuredDefaultAgent == nil { Label("Automatic", systemImage: "checkmark") }
-          else { Text("Automatic") }
+          checkLabel("Automatic", checked: cfg.configuredDefaultAgent == nil)
         }
         ForEach(model.agentChoices(keeping: cfg.configuredDefaultAgent)) { a in
           Button {
             update { $0.defaultAgent = a.id }
           } label: {
-            if a.id == cfg.configuredDefaultAgent { Label(a.name, systemImage: "checkmark") } else { Text(a.name) }
+            checkLabel(a.name, checked: a.id == cfg.configuredDefaultAgent)
           }
         }
       } label: {
@@ -232,11 +231,7 @@ struct StatusBar: View {
           Button {
             update { $0.accentHex = preset.hex }
           } label: {
-            if preset.hex.caseInsensitiveCompare(cfg.accentHex) == .orderedSame {
-              Label(preset.name, systemImage: "checkmark")
-            } else {
-              Text(preset.name)
-            }
+            checkLabel(preset.name, checked: preset.hex.caseInsensitiveCompare(cfg.accentHex) == .orderedSame)
           }
         }
       } label: {
@@ -259,6 +254,10 @@ struct StatusBar: View {
       .buttonStyle(.plain)
       .help("Settings (⌘,)")
     }
+  }
+
+  @ViewBuilder private func checkLabel(_ title: String, checked: Bool) -> some View {
+    if checked { Label(title, systemImage: "checkmark") } else { Text(title) }
   }
 
   private func update(_ change: (inout WalrusConfig) -> Void) {

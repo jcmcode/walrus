@@ -373,12 +373,7 @@ public enum StatusParser {
     return clip(ref, maxTitle)
   }
 
-  private static func string(_ o: [String: Any], _ key: String) -> String? {
-    let v: String?
-    if let s = o[key] as? String { v = s } else if let n = o[key] as? NSNumber { v = n.stringValue } else { v = nil }
-    let t = v?.trimmingCharacters(in: .whitespacesAndNewlines)
-    return (t?.isEmpty == false) ? t : nil
-  }
+  private static func string(_ o: [String: Any], _ key: String) -> String? { RamblePlanner.string(o, key) }
 }
 
 // MARK: - Display labels

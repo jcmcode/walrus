@@ -161,18 +161,7 @@ public enum SubagentSkill {
     ]
     try writeSecretFile(manifest.pretty, to: manifestDir.appendingPathComponent("plugin.json"), secret: false)
 
-    let mcpConfig: JSON = [
-      "mcpServers": [
-        "walrus": [
-          "command": .string(helperExecutable),
-          "args": [],
-          "env": [
-            "WALRUS_BRIDGE_SOCK": .string(socketPath),
-            "WALRUS_BRIDGE_TOKEN": .string(token),
-          ],
-        ]
-      ]
-    ]
+    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable)
     try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent(".mcp.json"), secret: true)
     try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
     return pluginDir
@@ -195,7 +184,15 @@ public enum SubagentSkill {
     let manifest: JSON = ["name": "walrus"]
     try writeSecretFile(manifest.pretty, to: pluginDir.appendingPathComponent("plugin.json"), secret: false)
 
-    let mcpConfig: JSON = [
+    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable)
+    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent("mcp_config.json"), secret: true)
+    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    return rootDir
+  }
+
+  /// The `mcpServers` file both plugin layouts use; it carries the token, so it's written `0600`.
+  private static func mcpServersFile(socketPath: String, token: String, helperExecutable: String) -> JSON {
+    [
       "mcpServers": [
         "walrus": [
           "command": .string(helperExecutable),
@@ -207,9 +204,6 @@ public enum SubagentSkill {
         ]
       ]
     ]
-    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent("mcp_config.json"), secret: true)
-    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
-    return rootDir
   }
 
   /// Codex `-c` TOML override pairs injecting the `walrus` stdio MCP server per session.
@@ -305,11 +299,7 @@ public enum SubagentSkill {
 
   private static func writeSecretFile(_ content: String, to url: URL, secret: Bool) throws {
     let data = Data(content.utf8)
-    if let existing = try? Data(contentsOf: url), existing == data {
-      if secret { chmod(url.path, 0o600) }
-      return
-    }
-    try data.write(to: url, options: .atomic)
+    if (try? Data(contentsOf: url)) != data { try data.write(to: url, options: .atomic) }
     if secret { chmod(url.path, 0o600) }
   }
 

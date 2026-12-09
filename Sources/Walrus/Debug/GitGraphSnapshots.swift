@@ -7,54 +7,34 @@ enum GitGraphSnapshots {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let (graph, details) = fixtureGraph()
+    let authTip = "a4f91c2000000000000000000000000000000001"
+    func graphView(
+      _ graph: GitGraphData, _ details: [String: GitCommitDetail] = [:], selecting selection: String? = nil
+    ) -> GitGraphView {
+      GitGraphView(
+        project: project, cwd: project.path, previewGraph: graph, previewDetails: details, initialSelection: selection)
+    }
 
     // 1. Main view: offshoot branch tip selected (HEAD -> feat/oauth-pkce)
     r.shot("git-graph-offshoot", CGSize(width: 1180, height: 740), settle: 0.2) {
-      GitGraphView(
-        project: project,
-        cwd: project.path,
-        previewGraph: graph,
-        previewDetails: details,
-        initialSelection: "a4f91c2000000000000000000000000000000001"
-      )
+      graphView(graph, details, selecting: authTip)
     }
 
     // 2. Merge commit on main spine selected
     r.shot("git-graph-merge", CGSize(width: 1180, height: 740), settle: 0.2) {
-      GitGraphView(
-        project: project,
-        cwd: project.path,
-        previewGraph: graph,
-        previewDetails: details,
-        initialSelection: "8e7d6c5000000000000000000000000000000003"
-      )
+      graphView(graph, details, selecting: "8e7d6c5000000000000000000000000000000003")
     }
 
     // 3. Detached HEAD state
     let detached = detachedFixture()
     r.shot("git-graph-detached", CGSize(width: 1080, height: 640), settle: 0.2) {
-      GitGraphView(
-        project: project,
-        cwd: project.path,
-        previewGraph: detached.graph,
-        previewDetails: detached.details,
-        initialSelection: detached.graph.headHash
-      )
+      graphView(detached.graph, detached.details, selecting: detached.graph.headHash)
     }
 
     // 4. Empty repository state
-    let emptyGraph = GitGraphData(
-      state: .emptyRepo,
-      repoRoot: project.path,
-      mainBranch: "main",
-      currentBranch: "main"
-    )
+    let emptyGraph = GitGraphData(state: .emptyRepo, repoRoot: project.path, mainBranch: "main", currentBranch: "main")
     r.shot("git-graph-empty", CGSize(width: 980, height: 540), settle: 0.2) {
-      GitGraphView(
-        project: project,
-        cwd: project.path,
-        previewGraph: emptyGraph
-      )
+      graphView(emptyGraph)
     }
 
     // 5. ActivityRail showing the Git Branch Graph icon below commit/push/pull
@@ -65,12 +45,7 @@ enum GitGraphSnapshots {
     let tmp = FileManager.default.temporaryDirectory
       .appendingPathComponent("walrus-gitgraph-snap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
-    let railModel = AppModel(
-      store: Store(
-        stateURL: tmp.appendingPathComponent("state.json"),
-        threadsDir: tmp.appendingPathComponent("threads")
-      )
-    )
+    let railModel = Snapshots.scratchModel(in: tmp)
     railModel.projects = [project]
     railModel.threads = [thread]
     railModel.selection = thread.id
@@ -93,13 +68,7 @@ enum GitGraphSnapshots {
       "git-graph-with-rail", CGSize(width: 1240, height: 740), settle: 0.25
     ) {
       HStack(spacing: 0) {
-        GitGraphView(
-          project: project,
-          cwd: project.path,
-          previewGraph: graph,
-          previewDetails: details,
-          initialSelection: "a4f91c2000000000000000000000000000000001"
-        )
+        graphView(graph, details, selecting: authTip)
         Hairline(vertical: true)
         ActivityRail(git: git, thread: thread)
       }

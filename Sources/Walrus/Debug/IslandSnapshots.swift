@@ -6,8 +6,7 @@ enum IslandSnapshots {
   static func render(_ r: Snapshots.Renderer) {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-island-\(UUID())")
     defer { try? FileManager.default.removeItem(at: dir) }
-    let model = AppModel(store: Store(stateURL: dir.appendingPathComponent("state.json"),
-      threadsDir: dir.appendingPathComponent("threads")))
+    let model = Snapshots.scratchModel(in: dir)
     // Seed the demo agents without reapplying appearance or accent to the snapshot process.
     model.config.agents = AgentSpec.defaults
     model.config.island = IslandConfig(enabled: true)

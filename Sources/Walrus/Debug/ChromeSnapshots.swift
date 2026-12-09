@@ -23,9 +23,7 @@ enum ChromeSnapshots {
 
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-chrome-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = AppModel(
-      store: Store(
-        stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    let m = Snapshots.scratchModel(in: tmp)
     m.projects = [p1, p2]
     m.threads = [t1, t2, t3]
     m.selection = t1.id
@@ -100,9 +98,7 @@ enum ChromeSnapshots {
     git.message = nil
 
     // Empty state (no selection).
-    let empty = AppModel(
-      store: Store(
-        stateURL: tmp.appendingPathComponent("e/state.json"), threadsDir: tmp.appendingPathComponent("e/threads")))
+    let empty = Snapshots.scratchModel(in: tmp, prefix: "e/")
     empty.projects = [p1, p2]
     Snapshots.Renderer(dir: r.dir, model: empty).shot(
       "chrome-window-empty", CGSize(width: 1100, height: 640), settle: 0.3

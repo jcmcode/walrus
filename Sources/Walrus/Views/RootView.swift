@@ -248,29 +248,12 @@ struct EmptyStateView: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: 340)
         }
-        Button { ProjectPicker.present(model) } label: {
-          HStack(spacing: 6) {
-            Image(systemName: "folder.badge.plus").font(.system(size: 12))
-            Text("Add Project…").font(Theme.ui(12.5, .semibold))
-          }
-          .foregroundStyle(Theme.onAccent)
-          .padding(.horizontal, 14).padding(.vertical, 7)
-          .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
+        primaryButton("Add Project…", icon: Image(systemName: "folder.badge.plus").font(.system(size: 12))) {
+          ProjectPicker.present(model)
         }
-        .buttonStyle(.plain)
-        .keyboardShortcut(.defaultAction)
-
-        Button { model.showSubagentSetup = true } label: {
-          HStack(spacing: 5) {
-            Image(systemName: "point.3.connected.trianglepath.dotted").font(.system(size: 11))
-            Text("Set Up Cross-Agent Subagents…").font(Theme.ui(11.5, .medium))
-          }
-          .foregroundStyle(Theme.textDim)
-          .padding(.horizontal, 11).padding(.vertical, 5)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        secondaryButton("Set Up Cross-Agent Subagents…", symbol: "point.3.connected.trianglepath.dotted") {
+          model.showSubagentSetup = true
         }
-        .buttonStyle(.plain)
       } else {
         let project = model.newThreadTarget
         VStack(spacing: 6) {
@@ -288,30 +271,15 @@ struct EmptyStateView: View {
           }
         }
 
-        Button { model.newThreadProject = project } label: {
-          HStack(spacing: 6) {
-            Image(systemName: "plus").font(.system(size: 11.5, weight: .bold))
-            Text(project.map { "New Thread in \($0.name)" } ?? "New Thread").font(Theme.ui(12.5, .semibold))
-          }
-          .foregroundStyle(Theme.onAccent)
-          .padding(.horizontal, 14).padding(.vertical, 7)
-          .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
-        }
-        .buttonStyle(.plain)
-        .keyboardShortcut(.defaultAction)
+        primaryButton(
+          project.map { "New Thread in \($0.name)" } ?? "New Thread",
+          icon: Image(systemName: "plus").font(.system(size: 11.5, weight: .bold))
+        ) { model.newThreadProject = project }
 
         if let project {
-          Button { model.newRamble(in: project) } label: {
-            HStack(spacing: 6) {
-              Image(systemName: "megaphone").font(.system(size: 11))
-              Text("Or Ramble: talk it out, get agent sessions").font(Theme.ui(11.5, .medium))
-            }
-            .foregroundStyle(Theme.textDim)
-            .padding(.horizontal, 11).padding(.vertical, 5)
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          secondaryButton("Or Ramble: talk it out, get agent sessions", symbol: "megaphone", spacing: 6) {
+            model.newRamble(in: project)
           }
-          .buttonStyle(.plain)
         }
 
         HStack(spacing: 14) {
@@ -327,6 +295,37 @@ struct EmptyStateView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .themedSurface(.content)
+  }
+
+  /// The empty state's default action (Return).
+  private func primaryButton(_ title: String, icon: some View, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 6) {
+        icon
+        Text(title).font(Theme.ui(12.5, .semibold))
+      }
+      .foregroundStyle(Theme.onAccent)
+      .padding(.horizontal, 14).padding(.vertical, 7)
+      .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
+    }
+    .buttonStyle(.plain)
+    .keyboardShortcut(.defaultAction)
+  }
+
+  private func secondaryButton(
+    _ title: String, symbol: String, spacing: CGFloat = 5, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: spacing) {
+        Image(systemName: symbol).font(.system(size: 11))
+        Text(title).font(Theme.ui(11.5, .medium))
+      }
+      .foregroundStyle(Theme.textDim)
+      .padding(.horizontal, 11).padding(.vertical, 5)
+      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
+      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    }
+    .buttonStyle(.plain)
   }
 
   private func shortcutPill(_ key: String, _ label: String) -> some View {

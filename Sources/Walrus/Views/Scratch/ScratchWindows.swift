@@ -263,12 +263,9 @@ extension AppModel {
   /// Without a chat it is a project terminal split beside the active pane, and from a
   /// popped-out terminal window it is a tab of that window.
   func newTerminal() {
-    if let key = ScratchWindows.keyTerminal, case .terminal(_, let cwd) = key.item,
-      let window = ScratchWindows.window(for: key.id)
-    {
-      let item = ScratchItem.terminal(id: UUID(), cwd: cwd)
-      ScratchStore.shared.add(
-        ScratchEntry(item: item, projectID: key.projectID, title: (cwd as NSString).lastPathComponent, windowed: true))
+    if let key = ScratchWindows.keyTerminal, let window = ScratchWindows.window(for: key.id) {
+      let item = ScratchItem.terminal(id: UUID(), cwd: Paths.home)
+      ScratchStore.shared.add(ScratchEntry(item: item, projectID: key.projectID, title: "Terminal", windowed: true))
       ScratchWindows.openWindow(for: item, tabbingInto: window)
       return
     }
@@ -296,13 +293,10 @@ extension AppModel {
   }
 
   /// A terminal of the project rather than of a chat (sidebar's Terminals & Notes section): it
-  /// stays on screen when the chat beside it changes. Starts in the focused terminal's,
-  /// thread's or project's directory.
+  /// stays on screen when the chat beside it changes. A general-purpose shell, so it starts in
+  /// the home directory rather than following whichever chat or terminal happens to be focused.
   func newProjectTerminal() {
-    let store = ScratchStore.shared
-    var cwd = selectedThread?.cwd ?? activeProject?.path ?? Paths.home
-    if let active = selection, case .terminal(_, let c)? = store.entry(active)?.item { cwd = c }
-    openScratch(.terminal(id: UUID(), cwd: cwd), title: (cwd as NSString).lastPathComponent)
+    openScratch(.terminal(id: UUID(), cwd: Paths.home), title: "Terminal")
   }
 
   func newNote() {
@@ -564,10 +558,8 @@ private struct ScratchBar<Status: View, Controls: View>: View {
   @ViewBuilder var controls: Controls
   @State private var hovered = false
 
-  private var active: Bool {
-    if case .pane(let a, _, _) = context { return a }
-    return true
-  }
+  /// The active pane, or a window (always active).
+  private var active: Bool { context.takesShortcuts }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -697,13 +689,7 @@ struct PaneDragAndZoom: ViewModifier {
     if case .pane(_, let multiple, let zoomed) = context {
       content
         .onTapGesture(count: 2) { if multiple || zoomed { model.toggleZoom(id) } }
-        .draggable({
-          SessionDrag.source = id
-          return SessionDrag(id: id)
-        }()) {
-          Text(title).font(Theme.ui(12)).padding(8)
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
-        }
+        .sessionDraggable(id: id, title: title)
     } else {
       content
     }
@@ -1055,13 +1041,20 @@ private struct RowDrag: ViewModifier {
     if entry.windowed {
       content
     } else {
-      content.draggable({
-        SessionDrag.source = entry.id
-        return SessionDrag(id: entry.id)
-      }()) {
-        Text(title).font(Theme.ui(12)).padding(8)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
-      }
+      content.sessionDraggable(id: entry.id, title: title)
+    }
+  }
+}
+
+extension View {
+  /// Drags a pane or row into the workspace to split, previewed as its title.
+  fileprivate func sessionDraggable(id: UUID, title: String) -> some View {
+    draggable({
+      SessionDrag.source = id
+      return SessionDrag(id: id)
+    }()) {
+      Text(title).font(Theme.ui(12)).padding(8)
+        .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
     }
   }
 }
@@ -1538,7 +1531,6 @@ private struct PlainTextEditor: NSViewRepresentable {
     let scroll = NSScrollView()
     scroll.hasVerticalScroller = true
     scroll.drawsBackground = true
-    scroll.backgroundColor = NSColor(Theme.bg)
     scroll.scrollerStyle = .overlay
     scroll.autohidesScrollers = true
     let tv = ScratchTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))

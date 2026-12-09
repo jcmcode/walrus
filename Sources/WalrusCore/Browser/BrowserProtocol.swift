@@ -385,10 +385,11 @@ public struct BrowserReply: Codable, Equatable, Sendable {
   /// The `bridge/call` result. `text` and `isError` are what every walrus tool returns;
   /// `content` holds MCP content blocks when there is more than text (an image).
   public var bridgeResult: JSON {
-    var out: [String: JSON] = ["text": .string(Self.capped(text)), "isError": .bool(isError)]
+    let text = Self.capped(text)
+    var out: [String: JSON] = ["text": .string(text), "isError": .bool(isError)]
     if let image {
       out["content"] = [
-        ["type": "text", "text": .string(Self.capped(text))],
+        ["type": "text", "text": .string(text)],
         ["type": "image", "data": .string(image.base64EncodedString()), "mimeType": "image/png"],
       ]
     }
@@ -578,6 +579,11 @@ public enum BrowserTools {
     ],
   ]
 
+  /// Schema properties from several groups (their keys never overlap).
+  private static func merged(_ groups: [String: JSON]...) -> [String: JSON] {
+    groups.reduce(into: [:]) { $0.merge($1) { a, _ in a } }
+  }
+
   private static func tool(_ name: String, _ description: String, properties: [String: JSON] = [:], required: [String] = [])
     -> JSON
   {
@@ -591,13 +597,13 @@ public enum BrowserTools {
       tool(
         navigate,
         "Open a URL in your own Walrus browser (a WebKit page the user can watch in a Walrus pane), or go back, forward or reload. Use it to check web UIs you are building, e.g. a dev server at http://localhost:3000. Only local addresses open unless the user has allowed other sites. Waits for the page to load and returns its title and URL. The browser has a fresh private profile (no cookies from the user's browsers).",
-        properties: [
+        properties: merged([
           "url": ["type": "string", "description": "URL to open. 'localhost:5173/path' gets http:// added."],
           "action": [
             "type": "string", "enum": ["back", "forward", "reload"],
             "description": "History action instead of a URL.",
           ],
-        ].merging(dialogProperties) { a, _ in a }),
+        ], dialogProperties)),
       tool(
         snapshot,
         "Read the current page as an accessibility-style outline: roles, names, values and states, with a ref (e.g. [ref=e12]) on each element you can act on. Prefer this over screenshots to find elements and check text. Take a new snapshot after the page changes; old refs stop working. On big pages, pass a 'selector' (e.g. 'main', '#content', 'form') or a 'ref' to outline only that element and its contents. A scoped snapshot still replaces all refs, so refs outside the scope stop working too.",
@@ -618,9 +624,9 @@ public enum BrowserTools {
       tool(
         click,
         "Click an element: scrolls it into view, moves the pointer onto it (as browser_hover does) and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate), plus any dialog, popup or download it caused. confirm()/prompt() dialogs are dismissed unless you pass dialog: 'accept'.",
-        properties: targetProperties.merging([
+        properties: merged(targetProperties, [
           "double_click": ["type": "boolean", "description": "Double-click instead (default false)."]
-        ]) { a, _ in a }.merging(dialogProperties) { a, _ in a }),
+        ], dialogProperties)),
       tool(
         hover,
         "Move the pointer over an element without clicking, to reveal hover-only UI such as menus, tooltips and row actions: scrolls it into view and moves a pointer to its center, firing pointer and mouse over/enter/move events (and out/leave on what it leaves) and applying CSS :hover styles. The hover lasts until another hover or click moves the pointer, or the user's own mouse crosses the page; the user's real cursor isn't moved. Fails if another element covers it. Take a browser_snapshot afterwards to see what appeared.",
@@ -628,17 +634,17 @@ public enum BrowserTools {
       tool(
         type,
         "Type text into an input, textarea, contenteditable element or select (picks the option whose label or value matches). Without ref/selector, types into the focused element. Replaces the current value unless clear=false.",
-        properties: targetProperties.merging([
+        properties: merged(targetProperties, [
           "text": ["type": "string", "description": "Text to enter. An empty string clears the field."],
           "clear": ["type": "boolean", "description": "Replace the existing value (default true); false appends."],
           "submit": ["type": "boolean", "description": "Press Enter afterwards, e.g. to submit a form (default false)."],
-        ]) { a, _ in a }.merging(dialogProperties) { a, _ in a },
+        ], dialogProperties),
         required: ["text"]),
       tool(
         pressKey,
         "Press a key on the focused element: Enter, Escape, Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character, optionally with modifiers like 'Shift+Tab' or 'Meta+a'.",
-        properties: ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]]
-          .merging(dialogProperties) { a, _ in a },
+        properties: merged(
+          ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]], dialogProperties),
         required: ["key"]),
       tool(
         waitFor,
@@ -653,8 +659,9 @@ public enum BrowserTools {
       tool(
         evaluate,
         "Run JavaScript in the page and return the result as JSON text. Pass an expression ('document.title', which may 'await'), a function ('() => [...document.links].length'), or statements that 'return' their result. Runs with the page's own globals, also on pages whose CSP forbids eval.",
-        properties: ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]]
-          .merging(dialogProperties) { a, _ in a },
+        properties: merged(
+          ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]],
+          dialogProperties),
         required: ["script"]),
       tool(
         console,

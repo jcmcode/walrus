@@ -45,7 +45,7 @@ public enum SyntaxHighlighter {
       keywords: words("true false null"), lineComment: [], blockComment: nil, quotes: ["\""],
       typesCapitalized: false, functions: false)
     var m: [String: Lang] = [:]
-    for k in ["swift"] { m[k] = swift }
+    m["swift"] = swift
     for k in ["ts", "typescript", "tsx", "js", "javascript", "jsx", "mjs"] { m[k] = ts }
     for k in ["py", "python"] { m[k] = py }
     for k in ["rs", "rust"] { m[k] = rust }
@@ -74,8 +74,7 @@ public enum SyntaxHighlighter {
     while i < s.count {
       let c = s[i]
       // comments
-      if let lc = l.lineComment.first(where: { has($0, at: i) }) {
-        _ = lc
+      if l.lineComment.contains(where: { has($0, at: i) }) {
         var j = i
         while j < s.count, s[j] != "\n" { j += 1 }
         emit(.comment, String(s[i..<j]))
@@ -92,8 +91,8 @@ public enum SyntaxHighlighter {
       }
       // strings
       if l.quotes.contains(c) {
-        if l.tripleQuote, has(String(repeating: c, count: 3), at: i) {
-          let q = String(repeating: c, count: 3)
+        let q = String(repeating: c, count: 3)
+        if l.tripleQuote, has(q, at: i) {
           var j = i + 3
           while j < s.count, !has(q, at: j) { j += 1 }
           j = min(s.count, j + 3)

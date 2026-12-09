@@ -18,7 +18,7 @@ struct MarkdownDocumentView: View {
         ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
           switch seg {
           case .markdown(let md):
-            MarkdownView(text: md)
+            MarkdownView(text: md, selectableProse: true)
           case .image(let alt, let src):
             DocumentImage(alt: alt, src: src, directory: directory)
           }
@@ -41,7 +41,6 @@ private struct DocumentImage: View {
   let src: String
   let directory: String
   @State private var image: NSImage?
-  @State private var failed = false
 
   var body: some View {
     Group {
@@ -67,9 +66,7 @@ private struct DocumentImage: View {
       guard let path = FileReference.resolve(src, cwd: directory)?.absolutePath,
         !src.contains("://")
       else { return }
-      let img = await Task.detached(priority: .utility) { NSImage(contentsOfFile: path) }.value
-      image = img
-      failed = img == nil
+      image = await Task.detached(priority: .utility) { NSImage(contentsOfFile: path) }.value
     }
   }
 

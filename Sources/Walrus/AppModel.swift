@@ -389,11 +389,8 @@ final class AppModel {
     if kanbanProject == nil && githubProject == nil && gitGraphProject == nil && showDiff && inspectorTab == tab {
       showDiff = false
     } else {
-      kanbanProject = nil
-      inspectorTab = tab
-      showDiff = true
+      openInspector(tab)
       githubProject = nil
-      closeGitGraph()
     }
   }
 
@@ -1004,11 +1001,6 @@ final class AppModel {
     if let preloadID { cancelSessionPreload(for: preloadID) }
   }
 
-  /// ⌃1–9: the Nth project.
-  func selectProject(number n: Int) {
-    if n - 1 < projects.count { switchProject(projects[n - 1].id) }
-  }
-
   /// ⇧⌘] / ⇧⌘[: the next / previous project, wrapping.
   func cycleProject(by offset: Int) {
     if let id = ProjectSpaces.cycle(from: spaces.active, order: projects.map(\.id), by: offset) {
@@ -1030,18 +1022,12 @@ final class AppModel {
     threads(in: project).max { $0.updated < $1.updated }
   }
 
-  func projectColorKey(_ project: Project) -> String { ProjectColors.key(for: project) }
-
   func setProjectColor(_ project: Project, _ key: String?) {
-    guard let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
-    projects[i].color = key
-    persist()
+    editSidebar(in: project.id) { $0.color = key }
   }
 
   func setProjectDefaultAgent(_ project: Project, _ agent: String?) {
-    guard let i = projects.firstIndex(where: { $0.id == project.id }) else { return }
-    projects[i].defaultAgent = agent
-    persist()
+    editSidebar(in: project.id) { $0.defaultAgent = agent }
   }
 
   /// Agent preselected for a new thread in `project` (per-project default, last used when
@@ -1231,21 +1217,6 @@ final class AppModel {
     self[childrenOf: parentID]
   }
 
-  /// Total count of running descendant subagents (recursive) under `parentID`.
-  func runningSubagentCount(under parentID: UUID) -> Int {
-    guard !self[childrenOf: parentID].isEmpty else { return 0 }
-    var total = 0
-    var parents = [parentID]
-    var seen: Set<UUID> = [parentID]
-    while let parent = parents.popLast() {
-      for child in self[childrenOf: parent] where seen.insert(child.id).inserted {
-        if self[session: child.id]?.isBusy == true { total += 1 }
-        parents.append(child.id)
-      }
-    }
-    return total
-  }
-
   // MARK: - Queries
 
   var selectedThread: ThreadInfo? { selection.flatMap(threadInfo(for:)) }
@@ -1315,16 +1286,14 @@ final class AppModel {
   /// placeholder (never another agent): the thread view says so and won't connect.
   func resolvedSpec(_ agentID: String, directStatus: Bool = false) -> AgentSpec {
     if directStatus || sessionHostError == nil, let a = config.agent(agentID), a.enabled { return a }
-    return AgentSpec(
-      id: agentID, name: config.agent(agentID)?.name ?? agentID, command: [], enabled: false)
+    return AgentSpec(id: agentID, name: agentName(agentID), command: [], enabled: false)
   }
 
   /// Non-nil when the thread's agent can't be started.
   func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
     if let sessionHostError { return sessionHostError }
     if let a = config.agent(thread.agent), a.enabled { return nil }
-    let name = config.agent(thread.agent)?.name ?? thread.agent
-    return "Agent ‘\(name)’ is missing or disabled — enable it in Settings"
+    return "Agent ‘\(agentName(thread.agent))’ is missing or disabled — enable it in Settings"
   }
 
   /// Push edited agent specs (Settings) to live sessions; they apply on next connect.
@@ -1963,36 +1932,25 @@ final class AppModel {
 
   // MARK: - Terminals
 
-  func terminalSessionName(_ thread: ThreadInfo) -> String {
-    Tmux.sessionName("t-" + thread.id.uuidString.lowercased())
+  func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int = 0) -> String {
+    let base = Tmux.sessionName("t-" + thread.id.uuidString.lowercased())
+    return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
   }
 
-  func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int) -> String {
-    if tabIndex == 0 { return terminalSessionName(thread) }
-    return Tmux.sessionName("t-" + thread.id.uuidString.lowercased() + "-\(tabIndex)")
-  }
-
-  // MARK: - Notifications (filled in by the notifications work)
+  // MARK: - Notifications
 
   func notify(_ thread: ThreadInfo, _ message: String, kind: AppNotification.Kind = .finished) {
     refreshActivity()
-    let agent = config.agent(thread.agent)?.name ?? thread.agent
-    let watchingNow =
-      NSApp.isActive && kanbanProject == nil && gitGraphProject == nil && selection == thread.id
-      && isMainWindowVisible && mainWindow?.isKeyWindow == true
-    // The in-app feed records everything except what you're looking at right now.
-    if !watchingNow {
-      postNotification(
-        AppNotification(
-          kind: kind, title: thread.title, body: "\(agent) \(message)", threadID: thread.id,
-          agent: thread.agent))
-    }
-    guard !Snapshots.isIsolatedRun, config.notifications else { return }
-    // Skip only when the user is looking at this very thread.
+    let agent = agentName(thread.agent)
+    // The in-app feed and the system alert both skip only the thread you're looking at right now.
     let watching =
       NSApp.isActive && kanbanProject == nil && gitGraphProject == nil && selection == thread.id
       && isMainWindowVisible && mainWindow?.isKeyWindow == true
     guard !watching else { return }
+    postNotification(
+      AppNotification(
+        kind: kind, title: thread.title, body: "\(agent) \(message)", threadID: thread.id, agent: thread.agent))
+    guard !Snapshots.isIsolatedRun, config.notifications else { return }
     NSApp.requestUserAttention(.informationalRequest)
     // UNUserNotificationCenter only works inside a .app bundle (not `swift run`).
     guard Bundle.main.bundleIdentifier != nil else { return }
@@ -2067,10 +2025,9 @@ final class AppModel {
         let key = "\(snap.agent)/\(g.label)"
         if g.percent >= 90 {
           if usageAlerted.insert(key).inserted {
-            let name = config.agent(snap.agent)?.name ?? snap.agent
             postNotification(
               AppNotification(
-                kind: .usage, title: "\(name) usage at \(Int(g.percent.rounded()))%",
+                kind: .usage, title: "\(agentName(snap.agent)) usage at \(Int(g.percent.rounded()))%",
                 body: "\(g.label) window is nearly used up", agent: snap.agent))
           }
         } else if g.percent < 75 {
@@ -2194,10 +2151,7 @@ final class AppModel {
     kanbanProject = nil
     githubProject = nil
     if project.id != spaces.active { switchProject(project.id) }
-    let resolvedCWD = cwd
-      ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil)
-      ?? project.path
-    gitGraphCWD = resolvedCWD
+    gitGraphCWD = cwd ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil) ?? project.path
     gitGraphProject = project.id
     showMainWindow()
   }
@@ -2208,16 +2162,10 @@ final class AppModel {
   }
 
   /// Project whose Git Branch Graph should open: the open graph's, the active one, or the first.
-  var gitGraphTargetProject: Project? {
-    if let id = gitGraphProject, let p = projects.first(where: { $0.id == id }) { return p }
-    return activeProject ?? projects.first
-  }
+  var gitGraphTargetProject: Project? { projects.first { $0.id == gitGraphProject } ?? newThreadTarget }
 
   /// Project whose GitHub view ⇧⌘G should open: the GitHub view's, the active one, or the first.
-  var githubTargetProject: Project? {
-    if let id = githubProject, let p = projects.first(where: { $0.id == id }) { return p }
-    return activeProject ?? projects.first
-  }
+  var githubTargetProject: Project? { projects.first { $0.id == githubProject } ?? newThreadTarget }
 
   /// Non-archived thread already working on `item` in `project`.
   func thread(linkedTo item: GitHubItem, in project: Project) -> ThreadInfo? {
@@ -2296,8 +2244,8 @@ extension AppModel: SubagentHost {
 
   /// Apply current cross-agent subagent settings immediately: sync bridge, save config,
   /// and reconnect connected idle Chat sessions so their `mcpServers` refresh right away.
-  @discardableResult
   /// `includeSubagents`: browser settings change subagents' tools too, so they reconnect as well.
+  @discardableResult
   func applySubagentConfigToSessions(includeSubagents: Bool = false) -> (reconnected: Int, deferred: Int) {
     saveConfig()
     syncSubagentBridge()
@@ -2332,7 +2280,6 @@ struct GitHubAssignRequest: Identifiable {
   let item: GitHubItem
   var agent: String?
 }
-
 
 struct ComposerInsert: Equatable {
   let id = UUID()

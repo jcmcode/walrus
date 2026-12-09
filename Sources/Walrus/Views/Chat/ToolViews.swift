@@ -34,16 +34,14 @@ struct ToolStatusIcon: View {
     switch status {
     case "in_progress":
       ProgressView().controlSize(.mini).scaleEffect(0.75).frame(width: 14, height: 14)
-    case "completed":
-      Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold))
-        .foregroundStyle(Theme.green).frame(width: 14, height: 14)
-    case "failed":
-      Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold))
-        .foregroundStyle(Theme.red).frame(width: 14, height: 14)
-    default:
-      Image(systemName: "circle.dotted").font(.system(size: 10.5))
-        .foregroundStyle(Theme.textMuted).frame(width: 14, height: 14)
+    case "completed": mark("checkmark", .system(size: 9.5, weight: .bold), Theme.green)
+    case "failed": mark("xmark", .system(size: 9.5, weight: .bold), Theme.red)
+    default: mark("circle.dotted", .system(size: 10.5), Theme.textMuted)
     }
+  }
+
+  private func mark(_ symbol: String, _ font: Font, _ color: Color) -> some View {
+    Image(systemName: symbol).font(font).foregroundStyle(color).frame(width: 14, height: 14)
   }
 }
 
@@ -57,9 +55,7 @@ struct ToolBody: View {
 
   /// A diff already shows what an edit does. For Claude's Edit and Write the raw input is
   /// the whole file again as one escaped JSON line, so it starts behind "Show input".
-  private var inputCollapsed: Bool {
-    !disclosure.inputShown && tool.content.contains { if case .diff = $0 { return true } else { return false } }
-  }
+  private var inputCollapsed: Bool { !disclosure.inputShown && tool.hasDiff }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -100,6 +96,12 @@ struct ToolBody: View {
         }
       }
     }
+  }
+}
+
+extension ToolInfo {
+  fileprivate var hasDiff: Bool {
+    content.contains { if case .diff = $0 { return true } else { return false } }
   }
 }
 
@@ -191,12 +193,12 @@ struct ToolRow: View {
     !tool.content.isEmpty || !(tool.rawInput ?? "").isEmpty
   }
 
-  private var hasDiff: Bool {
-    tool.content.contains { if case .diff = $0 { return true } else { return false } }
-  }
-
   /// A remounted historical edit starts at its expanded height on the first layout.
-  private var expanded: Bool { disclosure.expanded ?? (hasDiff || tool.status == "failed") }
+  private var expanded: Bool { disclosure.expanded ?? (tool.hasDiff || tool.status == "failed") }
+
+  private func toggleExpanded() {
+    withAnimation(.easeOut(duration: 0.14)) { disclosure.expanded = !expanded }
+  }
 
   var body: some View {
     if tool.subagent != nil {
@@ -214,7 +216,7 @@ struct ToolRow: View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
         Button {
-          if hasDetail { withAnimation(.easeOut(duration: 0.14)) { disclosure.expanded = !expanded } }
+          if hasDetail { toggleExpanded() }
         } label: {
           HStack(spacing: 8) {
             Image(systemName: toolIcon(tool.kind))
@@ -259,9 +261,7 @@ struct ToolRow: View {
         ToolStatusIcon(status: tool.status)
 
         if hasDetail {
-          Button {
-            withAnimation(.easeOut(duration: 0.14)) { disclosure.expanded = !expanded }
-          } label: {
+          Button(action: toggleExpanded) {
             Image(systemName: "chevron.right")
               .font(.system(size: 8.5, weight: .semibold))
               .foregroundStyle(Theme.textFaint)
@@ -289,7 +289,7 @@ struct ToolRow: View {
           .padding(.bottom, 4)
       }
     }
-    .onChange(of: hasDiff) { _, nowHasDiff in
+    .onChange(of: tool.hasDiff) { _, nowHasDiff in
       if nowHasDiff { disclosure.expanded = true }
     }
     .onChange(of: tool.status) { _, newStatus in
@@ -353,18 +353,27 @@ struct PlanCard: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
     .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+    // A menu rather than `.textSelection` on every entry: many small selectable Texts are
+    // the costliest thing to mount in a transcript (see DiffView.block).
+    .contextMenu {
+      Button("Copy Plan") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(planText, forType: .string)
+      }
+    }
   }
 
-  @ViewBuilder
+  private var planText: String {
+    entries.map { "- [\($0.status == "completed" ? "x" : " ")] \($0.content)" }.joined(separator: "\n")
+  }
+
   private func icon(_ status: String) -> some View {
-    switch status {
-    case "completed":
-      Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(Theme.green)
-    case "in_progress":
-      Image(systemName: "circle.lefthalf.filled").font(.system(size: 12)).foregroundStyle(Theme.accent)
-    default:
-      Image(systemName: "circle").font(.system(size: 12)).foregroundStyle(Theme.textFaint)
+    let (symbol, color) = switch status {
+    case "completed": ("checkmark.circle.fill", Theme.green)
+    case "in_progress": ("circle.lefthalf.filled", Theme.accent)
+    default: ("circle", Theme.textFaint)
     }
+    return Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(color)
   }
 }
 
@@ -373,9 +382,7 @@ struct PermissionCard: View {
   let respond: (String) -> Void
 
   private var firstAllow: PermissionOption? { prompt.options.first { $0.kind.hasPrefix("allow") } }
-  private var firstReject: PermissionOption? {
-    prompt.options.first { $0.kind.hasPrefix("reject") }
-  }
+  private var firstReject: PermissionOption? { prompt.options.first { $0.kind.hasPrefix("reject") } }
 
   var body: some View {
     HStack(spacing: 0) {
@@ -420,18 +427,8 @@ struct PermissionCard: View {
           Spacer()
           if firstAllow != nil || firstReject != nil {
             HStack(spacing: 6) {
-              if firstAllow != nil {
-                HStack(spacing: 3) {
-                  KeyHint("⏎")
-                  Text("Allow").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-                }
-              }
-              if firstReject != nil {
-                HStack(spacing: 3) {
-                  KeyHint("⎋")
-                  Text("Reject").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-                }
-              }
+              if firstAllow != nil { keyHint("⏎", "Allow") }
+              if firstReject != nil { keyHint("⎋", "Reject") }
             }
             .help("When the message box is focused and empty")
           }
@@ -442,5 +439,12 @@ struct PermissionCard: View {
     .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
     .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.amber.opacity(0.38), lineWidth: 1))
     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
+  }
+
+  private func keyHint(_ key: String, _ label: String) -> some View {
+    HStack(spacing: 3) {
+      KeyHint(key)
+      Text(label).font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+    }
   }
 }

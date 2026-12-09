@@ -33,11 +33,9 @@ public enum FileTree {
       guard !parts.isEmpty else { continue }
       var cur = root
       for d in parts.dropLast() {
-        if let n = cur.dirs[d] { cur = n } else {
-          let n = Box()
-          cur.dirs[d] = n
-          cur = n
-        }
+        let n = cur.dirs[d] ?? Box()
+        cur.dirs[d] = n
+        cur = n
       }
       cur.files.append(parts.last!)
     }

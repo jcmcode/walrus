@@ -97,6 +97,8 @@ public final class ACPAgent {
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
       var env = Shell.environment
       for (k, v) in spec.env { env[k] = Paths.expand(v) }
+      // Whatever the agent `open`s from its commands stays in the background.
+      AgentShims.apply(to: &env)
       return RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd)
     }.value
     guard !stopped, !Task.isCancelled else { throw CancellationError() }
@@ -171,10 +173,6 @@ public final class ACPAgent {
     let r = try await call(
       "session/load", ["sessionId": .string(id), "cwd": .string(cwd), "mcpServers": .array(mcpServers)])
     return ACPSessionSetup(sessionID: id, result: r)
-  }
-
-  public func prompt(_ sessionID: String, text: String) async throws -> ACPPromptResult {
-    try await prompt(sessionID, blocks: [["type": "text", "text": .string(text)]])
   }
 
   /// Prompt with explicit content blocks (text, image, resource, resource_link).

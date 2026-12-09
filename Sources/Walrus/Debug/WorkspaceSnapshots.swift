@@ -20,9 +20,7 @@ enum WorkspaceSnapshots {
     defer { try? FileManager.default.removeItem(at: tmp) }
 
     func model(_ n: Int, build: (AppModel) -> Void) -> AppModel {
-      let m = AppModel(store: Store(
-        stateURL: tmp.appendingPathComponent("\(n)-state.json"),
-        threadsDir: tmp.appendingPathComponent("\(n)-threads")))
+      let m = Snapshots.scratchModel(in: tmp, prefix: "\(n)-")
       m.projects = [project]
       m.threads = threads
       m.selection = threads[0].id

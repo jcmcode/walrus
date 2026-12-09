@@ -35,8 +35,6 @@ public final class RPCConnection: @unchecked Sendable {
   public var onExit: ((Int32, [String]) -> Void)?
   /// Every raw message line in either direction (`true` = from agent), for logging.
   public var onTrace: ((Bool, String) -> Void)?
-  /// Each stderr line as it arrives (called on a background queue).
-  public var onStderr: ((String) -> Void)?
 
   private let lock = NSLock()
   private var process: Process?
@@ -92,9 +90,9 @@ public final class RPCConnection: @unchecked Sendable {
       guard let self else { return }
       if data.isEmpty {
         h.readabilityHandler = nil
-        return
+      } else {
+        self.receiveStderr(data)
       }
-      self.receiveStderr(data)
     }
     p.terminationHandler = { [weak self] _ in
       // If something else still holds stdout open, don't wait forever for EOF.
@@ -215,11 +213,8 @@ public final class RPCConnection: @unchecked Sendable {
   }
 
   private func receiveStderr(_ data: Data) {
-    let lines = lock.withLock { stderrBuffer.feed(data) }
-    for l in lines {
-      let s = String(decoding: l, as: UTF8.self)
-      lock.withLock { stderrRing.append(s) }
-      onStderr?(s)
+    lock.withLock {
+      for l in stderrBuffer.feed(data) { stderrRing.append(String(decoding: l, as: UTF8.self)) }
     }
   }
 

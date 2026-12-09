@@ -96,6 +96,14 @@ struct ChromeChip: View {
   }
 }
 
+extension NSPasteboard {
+  /// Replaces the general pasteboard with plain text, for the panels' copy buttons and menus.
+  @MainActor static func copyText(_ s: String) {
+    general.clearContents()
+    general.setString(s, forType: .string)
+  }
+}
+
 /// Makes a region drag the window (the system title bar is hidden); double-click zooms.
 struct ChromeDragArea: NSViewRepresentable {
   final class DragView: NSView {

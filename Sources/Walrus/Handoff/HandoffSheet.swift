@@ -124,9 +124,7 @@ struct HandoffSheet: View {
 
   private var sourceDetail: String {
     var parts = [(draft.source.cwd as NSString).abbreviatingWithTildeInPath]
-    if let branch = draft.sourceBranch {
-      parts.append(branch)
-    }
+    if let branch = draft.sourceBranch { parts.append(branch) }
     if draft.source.isWorktree { parts.append("worktree") }
     return parts.joined(separator: " · ")
   }
@@ -169,7 +167,7 @@ struct HandoffSheet: View {
     }
   }
 
-  private func agentName(_ id: String) -> String { model.config.agent(id)?.name ?? id }
+  private func agentName(_ id: String) -> String { model.agentName(id) }
 
   private var primaryTitle: String {
     switch draft.phase {
@@ -201,26 +199,10 @@ struct HandoffSheet: View {
     }
   }
 
-  private var isSetup: Bool {
-    if case .setup = draft.phase { return true }
-    return false
-  }
-  private var isBusy: Bool {
-    switch draft.phase {
-    case .summarizing, .launching: return true
-    case .setup, .review: return false
-    }
-  }
-  private var isLaunching: Bool {
-    if case .launching = draft.phase { return true }
-    return false
-  }
-  private var showsBrief: Bool {
-    switch draft.phase {
-    case .review, .launching: return true
-    case .setup, .summarizing: return false
-    }
-  }
+  private var isSetup: Bool { draft.phase == .setup }
+  private var isBusy: Bool { draft.phase == .summarizing || draft.phase == .launching }
+  private var isLaunching: Bool { draft.phase == .launching }
+  private var showsBrief: Bool { draft.phase == .review || draft.phase == .launching }
 
   private var errorText: String? {
     guard let error = draft.error?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty else { return nil }

@@ -8,11 +8,24 @@ enum SyntaxHighlight {
     let value: AttributedString
     init(_ v: AttributedString) { value = v }
   }
-  nonisolated(unsafe) private static let cache: NSCache<NSString, Box> = {
+  nonisolated(unsafe) private static let cache = makeCache(limit: 600)
+
+  private static func makeCache(limit: Int) -> NSCache<NSString, Box> {
     let c = NSCache<NSString, Box>()
-    c.countLimit = 600
+    c.countLimit = limit
     return c
-  }()
+  }
+
+  /// Colors are baked into the result, so key by theme too (no stale colors after a switch).
+  private static func cacheKey(_ lang: String, _ code: String) -> NSString {
+    "\(Theme.palette.id)|\(lang)|\(code.hashValue)|\(code.utf8.count)" as NSString
+  }
+
+  private static func plain(_ text: String) -> AttributedString {
+    var a = AttributedString(text)
+    a.foregroundColor = Theme.text
+    return a
+  }
 
   /// Token colors for the active theme. Dark themes keep the original pastels (tuned to
   /// Theme.raised / Theme.bg); light themes get deeper, GitHub-light-style tones.
@@ -56,19 +69,14 @@ enum SyntaxHighlight {
 
   static func highlight(_ code: String, language rawLang: String, cacheResult: Bool = true) -> AttributedString {
     // Avoid expensive work on massive files
-    if code.isEmpty || code.utf8.count > 80_000 {
-      var a = AttributedString(code)
-      a.foregroundColor = Theme.text
-      return a
-    }
+    if code.isEmpty || code.utf8.count > 80_000 { return plain(code) }
     let lang = normalize(rawLang)
     if !cacheResult { return render(code, lang: lang) }
-    // Colors are baked into the result, so key by theme too (no stale colors after a switch).
-    let cacheKey = "\(Theme.palette.id)|\(lang)|\(code.hashValue)|\(code.utf8.count)" as NSString
-    if let hit = cache.object(forKey: cacheKey) { return hit.value }
+    let key = cacheKey(lang, code)
+    if let hit = cache.object(forKey: key) { return hit.value }
 
     let out = render(code, lang: lang)
-    cache.setObject(Box(out), forKey: cacheKey)
+    cache.setObject(Box(out), forKey: key)
     return out
   }
 
@@ -81,7 +89,7 @@ enum SyntaxHighlight {
   static func highlightStreaming(_ lines: [String], language: String) -> AttributedString {
     guard let partial = lines.last else { return AttributedString() }
     let complete = lines.dropLast().joined(separator: "\n")
-    let key = "\(Theme.palette.id)|\(normalize(language))|\(complete.hashValue)|\(complete.utf8.count)" as NSString
+    let key = cacheKey(normalize(language), complete)
     var out: AttributedString
     if complete.isEmpty {
       out = AttributedString()
@@ -93,19 +101,13 @@ enum SyntaxHighlight {
     }
     // By line count, not `complete.isEmpty`: a first completed line that is blank still
     // needs its newline before the partial line.
-    var tail = AttributedString((lines.count > 1 ? "\n" : "") + partial)
-    tail.foregroundColor = Theme.text
-    out.append(tail)
+    out.append(plain((lines.count > 1 ? "\n" : "") + partial))
     return out
   }
 
   /// Completed lines of open code blocks. Each new line supersedes the last entry, so a
   /// few slots cover the blocks streaming at once without keeping every prefix.
-  nonisolated(unsafe) private static let streamingCache: NSCache<NSString, Box> = {
-    let c = NSCache<NSString, Box>()
-    c.countLimit = 16
-    return c
-  }()
+  nonisolated(unsafe) private static let streamingCache = makeCache(limit: 16)
 
   private static func normalize(_ raw: String) -> String {
     let l = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -194,12 +196,8 @@ enum SyntaxHighlight {
   }
 
   private static func render(_ code: String, lang: String) -> AttributedString {
-    var result = AttributedString(code)
-    result.foregroundColor = Theme.text
+    var result = plain(code)
     let colors = Colors.current
-    let keywordColor = colors.keyword, stringColor = colors.string, commentColor = colors.comment
-    let numberColor = colors.number, typeColor = colors.type, attrColor = colors.attr
-    let keyColor = colors.key
 
     let kw = keywords(for: lang)
     let hashComments = ["python", "sh", "yaml", "toml", "ruby"].contains(lang)
@@ -222,16 +220,21 @@ enum SyntaxHighlight {
     while idx < endIdx {
       let c = code[idx]
 
-      // Line comment //
-      if slashComments, c == "/", code.index(after: idx) < endIdx, code[code.index(after: idx)] == "/" {
+      func nextIs(_ ch: Character) -> Bool {
+        let n = code.index(after: idx)
+        return n < endIdx && code[n] == ch
+      }
+
+      // Line comments: //, #, SQL --
+      if (slashComments && c == "/" && nextIs("/")) || (hashComments && c == "#") || (dashComments && c == "-" && nextIs("-")) {
         let start = idx
         while idx < endIdx, code[idx] != "\n" { idx = code.index(after: idx) }
-        colorRange(start..<idx, commentColor)
+        colorRange(start..<idx, colors.comment)
         continue
       }
 
       // Block comment /* ... */
-      if slashComments, c == "/", code.index(after: idx) < endIdx, code[code.index(after: idx)] == "*" {
+      if slashComments, c == "/", nextIs("*") {
         let start = idx
         idx = code.index(idx, offsetBy: 2)
         while idx < endIdx {
@@ -241,23 +244,7 @@ enum SyntaxHighlight {
           }
           idx = code.index(after: idx)
         }
-        colorRange(start..<idx, commentColor)
-        continue
-      }
-
-      // Hash comment #
-      if hashComments, c == "#" {
-        let start = idx
-        while idx < endIdx, code[idx] != "\n" { idx = code.index(after: idx) }
-        colorRange(start..<idx, commentColor)
-        continue
-      }
-
-      // SQL -- comment
-      if dashComments, c == "-", code.index(after: idx) < endIdx, code[code.index(after: idx)] == "-" {
-        let start = idx
-        while idx < endIdx, code[idx] != "\n" { idx = code.index(after: idx) }
-        colorRange(start..<idx, commentColor)
+        colorRange(start..<idx, colors.comment)
         continue
       }
 
@@ -288,9 +275,9 @@ enum SyntaxHighlight {
             peek = code.index(after: peek)
           }
           let isKey = peek < endIdx && code[peek] == ":"
-          colorRange(start..<idx, isKey ? keyColor : stringColor)
+          colorRange(start..<idx, isKey ? colors.key : colors.string)
         } else {
-          colorRange(start..<idx, stringColor)
+          colorRange(start..<idx, colors.string)
         }
         continue
       }
@@ -303,7 +290,7 @@ enum SyntaxHighlight {
           idx = code.index(after: idx)
         }
         if code.distance(from: start, to: idx) > 1 {
-          colorRange(start..<idx, attrColor)
+          colorRange(start..<idx, colors.attr)
         }
         continue
       }
@@ -317,7 +304,7 @@ enum SyntaxHighlight {
         {
           idx = code.index(after: idx)
         }
-        colorRange(start..<idx, numberColor)
+        colorRange(start..<idx, colors.number)
         continue
       }
 
@@ -329,11 +316,11 @@ enum SyntaxHighlight {
         }
         let word = String(code[start..<idx])
         if kw.contains(word) {
-          colorRange(start..<idx, keywordColor)
+          colorRange(start..<idx, colors.keyword)
         } else if let first = word.first, first.isUppercase, word.count > 1,
           word.contains(where: { $0.isLowercase })
         {
-          colorRange(start..<idx, typeColor)
+          colorRange(start..<idx, colors.type)
         }
         continue
       }

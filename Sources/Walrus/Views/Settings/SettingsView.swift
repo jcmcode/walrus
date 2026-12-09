@@ -48,6 +48,16 @@ struct SettingsView: View {
   }
 }
 
+/// A point-size slider with its value beside it.
+private func fontSizeRow(_ title: String, value: Binding<Double>, in range: ClosedRange<Double>) -> some View {
+  LabeledContent(title) {
+    HStack {
+      Slider(value: value, in: range, step: 1).frame(width: 170)
+      Text("\(Int(value.wrappedValue)) pt").monospacedDigit().frame(width: 44)
+    }
+  }
+}
+
 private struct GeneralSettings: View {
   @Environment(AppModel.self) private var model
 
@@ -131,9 +141,7 @@ private struct GeneralSettings: View {
   private func compactBinding(_ agent: String) -> Binding<String> {
     Binding(
       get: { model.config.usageCompactWindow[agent] ?? "auto" },
-      set: { v in
-        if v == "auto" { model.config.usageCompactWindow[agent] = nil } else { model.config.usageCompactWindow[agent] = v }
-      })
+      set: { model.config.usageCompactWindow[agent] = $0 == "auto" ? nil : $0 })
   }
 
   @MainActor
@@ -210,12 +218,7 @@ struct AppearanceSettings: View {
       Section("Theme") { ThemePicker() }
 
       Section("Typography") {
-        LabeledContent("Chat font size") {
-          HStack {
-            Slider(value: $model.config.chatFontSize, in: 10...20, step: 1).frame(width: 170)
-            Text("\(Int(model.config.chatFontSize)) pt").monospacedDigit().frame(width: 44)
-          }
-        }
+        fontSizeRow("Chat font size", value: $model.config.chatFontSize, in: 10...20)
 
         TextField(
           "Monospace font",
@@ -251,12 +254,7 @@ private struct TerminalSettings: View {
 
       if !model.config.terminalUsesGhosttyConfig {
         Section("Font") {
-          LabeledContent("Font size") {
-            HStack {
-              Slider(value: $model.config.terminalFontSize, in: 9...22, step: 1).frame(width: 170)
-              Text("\(Int(model.config.terminalFontSize)) pt").monospacedDigit().frame(width: 44)
-            }
-          }
+          fontSizeRow("Font size", value: $model.config.terminalFontSize, in: 9...22)
         }
         Section("Advanced") {
           Text("Optional overrides in Ghostty config syntax, applied on top of the theme.")
@@ -319,11 +317,6 @@ private struct TerminalSettings: View {
       path = dir + "/config.ghostty"
       fm.createFile(atPath: path!, contents: Data())
     }
-    let url = URL(fileURLWithPath: path!)
-    if let editor = NSWorkspace.shared.urlForApplication(toOpen: .plainText) {
-      NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
-    } else {
-      NSWorkspace.shared.open(url)
-    }
+    openInEditor(URL(fileURLWithPath: path!))
   }
 }

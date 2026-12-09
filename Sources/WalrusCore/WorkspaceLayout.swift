@@ -443,7 +443,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
 
   public mutating func resize(_ id: UUID, fraction: Double) {
     guard fraction.isFinite else { return }
-    root = root?.resized(id, to: min(1, max(0, fraction)))
+    root = root?.resizing(id, fraction: fraction)
   }
 
   // MARK: Repair

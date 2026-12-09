@@ -1,5 +1,14 @@
 import Foundation
 
+/// A reply that is a delivery: acknowledging requests after it name its sequence.
+package protocol HostDeliveryReply {
+  var deliverySequence: Int { get }
+}
+
+extension SessionDelivery: HostDeliveryReply {
+  package var deliverySequence: Int { sequence }
+}
+
 /// Every request the GUI makes of its session host, deliveries included, crosses the socket
 /// one at a time on a background queue, in the order the main actor issued it. The host
 /// answers each request in its own task, so sending the next one only after the previous
@@ -11,15 +20,6 @@ import Foundation
 /// The host only builds delivery N+1 once a request acknowledges N, so deliveries reach the
 /// main actor strictly in sequence and one that is not newer than the last applied is a
 /// repeat that can be skipped.
-/// A reply that is a delivery: acknowledging requests after it name its sequence.
-package protocol HostDeliveryReply {
-  var deliverySequence: Int { get }
-}
-
-extension SessionDelivery: HostDeliveryReply {
-  package var deliverySequence: Int { sequence }
-}
-
 package final class HostControlChannel: @unchecked Sendable {
   package typealias Transport = @Sendable (_ method: String, _ params: [String: JSON],
     _ timeout: TimeInterval?) throws -> JSON
@@ -64,9 +64,7 @@ package final class HostControlChannel: @unchecked Sendable {
       var params = params
       if let extra, lostConnection == nil { params.merge(extra()) { _, new in new } }
       let result = run(method, params, acknowledge, timeout, decode)
-      post {
-        completion(result)
-      }
+      post { completion(result) }
     }
   }
 
@@ -128,11 +126,6 @@ package final class HostControlChannel: @unchecked Sendable {
     queue.async { [self] in
       if lostConnection == nil { lostConnection = error }
     }
-  }
-
-  /// The newest delivery sequence received, for requests that report it themselves.
-  package func noteReceived(_ sequence: Int) {
-    queue.async { [self] in received = max(received, sequence) }
   }
 
   private func run<T>(_ method: String, _ params: [String: JSON], _ acknowledge: Bool,

@@ -202,19 +202,10 @@ private struct PalettePanel: View {
 
         Hairline()
         HStack(spacing: 14) {
-          HStack(spacing: 4) {
-            KeyHint("↑↓")
-            Text("navigate").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-          }
-          HStack(spacing: 4) {
-            KeyHint("⏎")
-            Text("select").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-          }
+          footerHint("↑↓", "navigate")
+          footerHint("⏎", "select")
           if items.indices.contains(index), items[index].split != nil {
-            HStack(spacing: 4) {
-              KeyHint("⌘⏎")
-              Text("split right").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-            }
+            footerHint("⌘⏎", "split right")
           }
           Spacer()
           if model.selectedThread != nil {
@@ -264,6 +255,13 @@ private struct PalettePanel: View {
       guard press.modifiers == .control else { return .ignored }
       moveSelection(to: index - 1)
       return .handled
+    }
+  }
+
+  private func footerHint(_ key: String, _ label: String) -> some View {
+    HStack(spacing: 4) {
+      KeyHint(key)
+      Text(label).font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
     }
   }
 
@@ -500,12 +498,11 @@ private extension CommandPalette {
           action: { [model] in model.openTerminal(beside: owner) }))
     }
     // A project terminal stays on screen while chats change (a window when there's no project).
-    let cwd = model.selectedThread?.cwd ?? model.activeProject?.path ?? Paths.home
     out.append(
       PaletteItem(
         id: "scratch-term-project", category: "Actions",
         title: model.activeProjectID == nil ? "New Terminal" : "New Project Terminal",
-        subtitle: (cwd as NSString).abbreviatingWithTildeInPath,
+        subtitle: "~",
         symbol: "terminal", shortcut: model.companionOwner == nil ? "⌘T" : nil, searchText: "shell split pane window",
         action: { [model] in model.newProjectTerminal() }))
     out.append(

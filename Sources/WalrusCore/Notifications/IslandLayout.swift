@@ -35,8 +35,7 @@ package struct IslandScreen: Equatable, Sendable {
   }
 
   package var hasValidNotch: Bool {
-    guard safeTop > 0, let left, let right, !left.isEmpty, !right.isEmpty else { return false }
-    return left.maxX >= frame.minX && right.minX <= frame.maxX && right.minX > left.maxX
+    IslandLayout.notch(screenFrame: frame, safeTop: safeTop, left: left, right: right) != nil
   }
 }
 
@@ -152,6 +151,16 @@ package struct IslandLayout: Equatable {
     return rows.prefix(4).reduce(0) { $0 + height(for: $1) }
   }
 
+  /// The menu-bar areas beside the camera housing, when they describe a usable notch.
+  fileprivate static func notch(screenFrame: CGRect, safeTop: CGFloat, left: CGRect?, right: CGRect?)
+    -> (left: CGRect, right: CGRect)?
+  {
+    guard safeTop > 0, let left, let right, !left.isEmpty, !right.isEmpty,
+      left.maxX >= screenFrame.minX, right.minX <= screenFrame.maxX, right.minX > left.maxX
+    else { return nil }
+    return (left, right)
+  }
+
   /// The header uses the current spring width to keep both wings outside the camera.
   package func notchWingWidth(at width: CGFloat) -> CGFloat {
     cutout > 0 ? max(0, (width - cutout) / 2) : 0
@@ -173,11 +182,9 @@ package struct IslandLayout: Equatable {
     let center: CGFloat
     let top: CGFloat
     let horizontalBounds: CGRect
-    if safeTop > 0, let left, let right, !left.isEmpty, !right.isEmpty,
-      left.maxX >= screenFrame.minX, right.minX <= screenFrame.maxX, right.minX > left.maxX
-    {
-      cutout = right.minX - left.maxX
-      center = left.maxX + cutout / 2
+    if let notch = Self.notch(screenFrame: screenFrame, safeTop: safeTop, left: left, right: right) {
+      cutout = notch.right.minX - notch.left.maxX
+      center = notch.left.maxX + cutout / 2
       top = screenFrame.maxY
       horizontalBounds = screenFrame
       headerHeight = safeTop

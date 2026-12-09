@@ -23,6 +23,11 @@ func arg(_ v: String?) -> String {
   return v
 }
 
+func fail(_ message: String) -> Never {
+  FileHandle.standardError.write(Data((message + "\n").utf8))
+  exit(2)
+}
+
 func usage() -> Never {
   FileHandle.standardError.write(
     Data(
@@ -83,17 +88,13 @@ if !cwd.hasPrefix("/") { cwd = FileManager.default.currentDirectoryPath + "/" + 
 cwd = URL(fileURLWithPath: cwd).standardizedFileURL.path
 
 if rambleMode && (mode != nil || enableSubagents || enableBrowser) {
-  FileHandle.standardError.write(
-    Data("--ramble runs the planner read-only and without Walrus tools; drop --mode / --subagents / --browser.\n".utf8))
-  exit(2)
+  fail("--ramble runs the planner read-only and without Walrus tools; drop --mode / --subagents / --browser.")
 }
 if statusMode && resume != nil {
-  FileHandle.standardError.write(Data("--status can't resume a conversation (--session): the Status prompt would be sent into it.\n".utf8))
-  exit(2)
+  fail("--status can't resume a conversation (--session): the Status prompt would be sent into it.")
 }
 if statusMode && (rambleMode || mode != nil || enableSubagents) {
-  FileHandle.standardError.write(Data("--status runs read-only and without Walrus tools; drop --ramble / --mode / --subagents.\n".utf8))
-  exit(2)
+  fail("--status runs read-only and without Walrus tools; drop --ramble / --mode / --subagents.")
 }
 var config = WalrusConfig.load()
 if enableBrowser {
@@ -139,6 +140,8 @@ func describe(_ u: JSON) -> String {
     return "\(kind): \(short(u.compact, 120))"
   }
 }
+
+func shortID(_ thread: ThreadInfo) -> String { String(thread.id.uuidString.lowercased().prefix(8)) }
 
 func dump(_ items: [ChatItem]) {
   print("\n=== transcript (\(items.count) items) ===")
@@ -199,7 +202,7 @@ final class SmokeSubagentHost: SubagentHost {
     t.mode = mode
     t.settings = settings
     threads.append(t)
-    print("  [subagent spawned] \(agent) id=\(t.id.uuidString.lowercased().prefix(8)) role=\(role ?? title)")
+    print("  [subagent spawned] \(agent) id=\(shortID(t)) role=\(role ?? title)")
     return t
   }
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
@@ -214,11 +217,11 @@ final class SmokeSubagentHost: SubagentHost {
     s.autoApprovePermissions = true
     s.onOptionsChange = { [weak self] s in self?.coordinator.noteOptions(from: s) }
     s.onTurnEnd = { [weak self] info, reason in
-      print("  [subagent finished] \(info.agent) id=\(info.id.uuidString.lowercased().prefix(8)) reason=\(reason ?? "-")")
+      print("  [subagent finished] \(info.agent) id=\(shortID(info)) reason=\(reason ?? "-")")
       self?.coordinator.noteTurnFinished(info.id, stopReason: reason)
     }
     s.onError = { [weak self] info, msg in
-      print("  [subagent error] \(info.agent) id=\(info.id.uuidString.lowercased().prefix(8)) err=\(msg)")
+      print("  [subagent error] \(info.agent) id=\(shortID(info)) err=\(msg)")
       self?.coordinator.noteTurnError(info.id, message: msg)
     }
     s.onNeedsInput = { [weak self] info in self?.coordinator.noteNeedsInput(info.id) }
@@ -234,11 +237,11 @@ final class SmokeSubagentHost: SubagentHost {
 
 MainActor.assumeIsolated {
   // Like the app, a ramble planner runs outside the project (`--cwd` is the project).
-  let plannerDir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-ramble-smoke")
-  if rambleMode { try? FileManager.default.createDirectory(at: plannerDir, withIntermediateDirectories: true) }
-  let helperDir = statusMode ? FileManager.default.temporaryDirectory.appendingPathComponent("walrus-status-smoke") : plannerDir
-  if statusMode { try? FileManager.default.createDirectory(at: helperDir, withIntermediateDirectories: true) }
-  var thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: (rambleMode || statusMode) ? helperDir.path : cwd)
+  let isHelper = rambleMode || statusMode
+  let helperDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent(statusMode ? "walrus-status-smoke" : "walrus-ramble-smoke")
+  if isHelper { try? FileManager.default.createDirectory(at: helperDir, withIntermediateDirectories: true) }
+  var thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: isHelper ? helperDir.path : cwd)
   thread.isRamblePlanner = rambleMode ? true : nil
   thread.isStatusAgent = statusMode ? true : nil
   thread.settings = effort.map { ["effort": $0] }
@@ -276,7 +279,7 @@ MainActor.assumeIsolated {
   session.onNeedsInput = { _ in
     guard let p = session.permission else { return }
     // A ramble planner may read (the project is outside its folder) and nothing else, like the app.
-    let allowThis = (rambleMode || statusMode) ? ["read", "search"].contains(p.tool?.kind ?? "") : allow
+    let allowThis = isHelper ? ["read", "search"].contains(p.tool?.kind ?? "") : allow
     let pick =
       p.options.first { $0.kind == (allowThis ? "allow_once" : "reject_once") }
       ?? p.options.first { $0.kind.hasPrefix(allowThis ? "allow" : "reject") }
@@ -285,6 +288,11 @@ MainActor.assumeIsolated {
       // Answer exactly the prompt we looked at (a later one may be visible by now).
       if let pick { session.respond(promptID: p.id, optionID: pick.id) } else { session.cancel() }
     }
+  }
+  @MainActor func finish(_ code: Int32) -> Never {
+    smokeHost?.shutdownAll()
+    session.shutdown()
+    exit(code)
   }
   session.onTurnEnd = { _, reason in
     print("\n--- turn ended: \(reason ?? "-")")
@@ -299,23 +307,17 @@ MainActor.assumeIsolated {
     if rambleMode { printPlan(session.items) }
     if statusMode { printReport(session.items) }
     print("session id: \(session.thread.acpSessionID ?? "-")  agent: \(session.agentVersion ?? "-")")
-    smokeHost?.shutdownAll()
-    session.shutdown()
-    exit(reason == "end_turn" ? 0 : 3)
+    finish(reason == "end_turn" ? 0 : 3)
   }
   session.onError = { _, msg in
     print("\n!!! error: \(msg)")
     dump(session.items)
-    smokeHost?.shutdownAll()
-    session.shutdown()
-    exit(1)
+    finish(1)
   }
   DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
     print("\n!!! timeout after \(Int(timeout))s (status \(session.status))")
     dump(session.items)
-    smokeHost?.shutdownAll()
-    session.shutdown()
-    exit(4)
+    finish(4)
   }
   if let cancelAfter {
     DispatchQueue.main.asyncAfter(deadline: .now() + cancelAfter) {
@@ -378,13 +380,15 @@ final class SmokeBrowser: BrowserDriver {
     return reply
   }
 }
-
+/// The assistant text after the last user message: the reply the plan or report is parsed from.
+func lastReply(_ items: [ChatItem]) -> String {
+  let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
+  return items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
+}
 
 /// The plan parsed from the last reply (`--ramble`).
 func printPlan(_ items: [ChatItem]) {
-  let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
-  let reply = items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
-  guard let plan = RamblePlanner.parse(reply) else {
+  guard let plan = RamblePlanner.parse(lastReply(items)) else {
     print("\n!!! no parseable walrus-plan block in the reply")
     return
   }
@@ -395,12 +399,8 @@ func printPlan(_ items: [ChatItem]) {
     print(t.prompt.split(separator: "\n").map { "  | " + $0 }.joined(separator: "\n"))
   }
 }
-
-
 func printReport(_ items: [ChatItem]) {
-  let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
-  let reply = items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
-  let report = StatusParser.parse(reply, refs: currentStatusRefs, threadCount: currentStatusRefs.count)
+  let report = StatusParser.parse(lastReply(items), refs: currentStatusRefs, threadCount: currentStatusRefs.count)
   if let text = report.fallbackText { print("\n!!! no parseable walrus-status block; fallback text:\n\(text)") }
   print("\n=== status: \(report.summary ?? "-")")
   for item in report.items {

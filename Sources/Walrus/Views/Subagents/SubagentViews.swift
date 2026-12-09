@@ -30,19 +30,9 @@ final class SubagentNavigator {
     }
   }
 
-  func open(_ target: SubagentTarget, owner: UUID) {
+  func open(_ target: SubagentTarget, owner: UUID?) {
     ownerThreadID = owner
     path = [target]
-  }
-
-  /// Backwards-compatible helpers for native subagent cards / chips.
-  func show(_ id: String, owner: UUID? = nil) {
-    show(.native(toolID: id, ownerThreadID: owner), owner: owner)
-  }
-
-  func open(_ id: String, owner: UUID? = nil) {
-    ownerThreadID = owner
-    path = [.native(toolID: id, ownerThreadID: owner)]
   }
 
   func back() {
@@ -136,20 +126,19 @@ struct SubagentStatusIcon: View {
   var size: CGFloat = 10
 
   var body: some View {
-    switch status {
-    case .running:
-      ProgressView().controlSize(.mini).scaleEffect(0.7).tint(Theme.purple)
-        .frame(width: size + 4, height: size + 4)
-    case .done:
-      Image(systemName: "checkmark").font(.system(size: size - 0.5, weight: .bold))
-        .foregroundStyle(Theme.green).frame(width: size + 4, height: size + 4)
-    case .failed:
-      Image(systemName: "xmark").font(.system(size: size - 0.5, weight: .bold))
-        .foregroundStyle(Theme.red).frame(width: size + 4, height: size + 4)
-    case .stopped:
-      Image(systemName: "stop.fill").font(.system(size: size - 2.5))
-        .foregroundStyle(Theme.textMuted).frame(width: size + 4, height: size + 4)
+    Group {
+      switch status {
+      case .running:
+        ProgressView().controlSize(.mini).scaleEffect(0.7).tint(Theme.purple)
+      case .done:
+        Image(systemName: "checkmark").font(.system(size: size - 0.5, weight: .bold)).foregroundStyle(Theme.green)
+      case .failed:
+        Image(systemName: "xmark").font(.system(size: size - 0.5, weight: .bold)).foregroundStyle(Theme.red)
+      case .stopped:
+        Image(systemName: "stop.fill").font(.system(size: size - 2.5)).foregroundStyle(Theme.textMuted)
+      }
     }
+    .frame(width: size + 4, height: size + 4)
   }
 }
 
@@ -159,20 +148,19 @@ struct CrossSubagentStatusIcon: View {
   var size: CGFloat = 9
 
   var body: some View {
-    switch status {
-    case .starting, .working:
-      ProgressView().controlSize(.mini).scaleEffect(0.65).tint(Theme.agentColor(agent))
-        .frame(width: size + 4, height: size + 4)
-    case .needsInput:
-      Circle().fill(Theme.amber).frame(width: 6.5, height: 6.5)
-        .frame(width: size + 4, height: size + 4)
-    case .idle:
-      Image(systemName: "checkmark").font(.system(size: size - 0.5, weight: .bold))
-        .foregroundStyle(Theme.green).frame(width: size + 4, height: size + 4)
-    case .error:
-      Image(systemName: "xmark").font(.system(size: size - 0.5, weight: .bold))
-        .foregroundStyle(Theme.red).frame(width: size + 4, height: size + 4)
+    Group {
+      switch status {
+      case .starting, .working:
+        ProgressView().controlSize(.mini).scaleEffect(0.65).tint(Theme.agentColor(agent))
+      case .needsInput:
+        Circle().fill(Theme.amber).frame(width: 6.5, height: 6.5)
+      case .idle:
+        Image(systemName: "checkmark").font(.system(size: size - 0.5, weight: .bold)).foregroundStyle(Theme.green)
+      case .error:
+        Image(systemName: "xmark").font(.system(size: size - 0.5, weight: .bold)).foregroundStyle(Theme.red)
+      }
     }
+    .frame(width: size + 4, height: size + 4)
   }
 }
 
@@ -253,6 +241,73 @@ private func firstLine(_ s: String) -> String {
   return line
 }
 
+private func copySubagentID(_ id: UUID) {
+  NSPasteboard.general.clearContents()
+  NSPasteboard.general.setString(id.uuidString.lowercased(), forType: .string)
+}
+
+/// Small capsule tag (agent name, nested count) on a cross-agent card.
+@MainActor
+private func subagentTag(_ text: String, color: Color) -> some View {
+  Text(text)
+    .font(Theme.mono(9.5, .medium))
+    .foregroundStyle(color)
+    .padding(.horizontal, 5).padding(.vertical, 1)
+    .background(color.opacity(0.14), in: Capsule())
+}
+
+/// "Open ›" / "Inspect ›" at the trailing end of a transcript card.
+@MainActor
+private func cardOpenHint(_ title: String, hover: Bool) -> some View {
+  HStack(spacing: 2) {
+    Text(title).font(Theme.ui(10.5, .medium))
+    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+  }
+  .foregroundStyle(hover ? Theme.text : Theme.textMuted)
+}
+
+/// Trail button back to the previous subagent (⌘[).
+@MainActor
+private func subagentBackButton(_ label: String, action: @escaping () -> Void) -> some View {
+  Button(action: action) {
+    HStack(spacing: 3) {
+      Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
+      Text(label).font(Theme.ui(11.5)).lineLimit(1)
+    }
+    .foregroundStyle(Theme.textDim)
+    .padding(.horizontal, 7).padding(.vertical, 3)
+    .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
+  }
+  .buttonStyle(.plain)
+  .keyboardShortcut("[", modifiers: .command)
+}
+
+@MainActor
+private func subagentCloseButton(action: @escaping () -> Void) -> some View {
+  Button(action: action) {
+    Image(systemName: "xmark")
+      .font(.system(size: 10.5, weight: .semibold))
+      .foregroundStyle(Theme.textMuted)
+      .frame(width: 22, height: 22)
+      .contentShape(Rectangle())
+  }
+  .buttonStyle(.plain)
+  .help("Close (⎋)")
+}
+
+extension View {
+  /// Panel fill, rounded clip and hover border shared by both transcript cards.
+  fileprivate func subagentCardChrome(hover: Bool) -> some View {
+    background(hover ? Theme.raised : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius + 1))
+      .clipShape(RoundedRectangle(cornerRadius: Theme.radius + 1))
+      .overlay(
+        RoundedRectangle(cornerRadius: Theme.radius + 1)
+          .stroke(hover ? Theme.borderStrong : Theme.border, lineWidth: 1)
+      )
+      .contentShape(Rectangle())
+  }
+}
+
 // MARK: - Transcript cards
 
 /// The launching Agent/Task tool call, rendered as a subagent card. Click to open
@@ -265,7 +320,7 @@ struct SubagentCard: View {
     let info = tool.subagent!
     let tint = subagentTint(info.status)
     Button {
-      SubagentNavigator.shared.show(tool.id)
+      SubagentNavigator.shared.show(.native(toolID: tool.id, ownerThreadID: nil))
     } label: {
       HStack(spacing: 0) {
         Rectangle().fill(tint.opacity(info.isRunning ? 0.9 : 0.55)).frame(width: 2.5)
@@ -307,22 +362,12 @@ struct SubagentCard: View {
             Text(n == 1 ? "1 tool" : "\(n) tools")
               .font(Theme.mono(10))
               .foregroundStyle(Theme.textFaint)
-            HStack(spacing: 2) {
-              Text("Open").font(Theme.ui(10.5, .medium))
-              Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
-            }
-            .foregroundStyle(hover ? Theme.text : Theme.textMuted)
+            cardOpenHint("Open", hover: hover)
           }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
       }
-      .background(hover ? Theme.raised : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius + 1))
-      .clipShape(RoundedRectangle(cornerRadius: Theme.radius + 1))
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius + 1)
-          .stroke(hover ? Theme.borderStrong : Theme.border, lineWidth: 1)
-      )
-      .contentShape(Rectangle())
+      .subagentCardChrome(hover: hover)
     }
     .buttonStyle(.plain)
     .onHover { hover = $0 }
@@ -348,11 +393,7 @@ struct CrossSubagentCard: View {
     let nested = model.childThreads(of: thread.id).count + (liveSession?.subagents.count ?? 0)
 
     Button {
-      if let owner = thread.parentThreadID {
-        SubagentNavigator.shared.show(.session(threadID: thread.id), owner: owner)
-      } else {
-        SubagentNavigator.shared.show(.session(threadID: thread.id))
-      }
+      SubagentNavigator.shared.show(.session(threadID: thread.id), owner: thread.parentThreadID)
     } label: {
       HStack(spacing: 0) {
         Rectangle().fill(tint.opacity(running ? 0.95 : 0.55)).frame(width: 2.5)
@@ -363,18 +404,8 @@ struct CrossSubagentCard: View {
               .font(Theme.ui(12.5, .semibold))
               .foregroundStyle(Theme.text)
               .lineLimit(1).truncationMode(.tail)
-            Text(agentName)
-              .font(Theme.mono(9.5, .medium))
-              .foregroundStyle(Theme.agentColor(thread.agent))
-              .padding(.horizontal, 5).padding(.vertical, 1)
-              .background(Theme.agentColor(thread.agent).opacity(0.14), in: Capsule())
-            if nested > 0 {
-              Text("+\(nested)")
-                .font(Theme.mono(9.5, .medium))
-                .foregroundStyle(Theme.purple)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(Theme.purple.opacity(0.14), in: Capsule())
-            }
+            subagentTag(agentName, color: Theme.agentColor(thread.agent))
+            if nested > 0 { subagentTag("+\(nested)", color: Theme.purple) }
             if thread.isWorktree, let b = thread.branch {
               Text(b)
                 .font(Theme.mono(9.5))
@@ -400,22 +431,12 @@ struct CrossSubagentCard: View {
                 .font(Theme.mono(10))
                 .foregroundStyle(Theme.textFaint)
             }
-            HStack(spacing: 2) {
-              Text("Inspect").font(Theme.ui(10.5, .medium))
-              Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
-            }
-            .foregroundStyle(hover ? Theme.text : Theme.textMuted)
+            cardOpenHint("Inspect", hover: hover)
           }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
       }
-      .background(hover ? Theme.raised : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius + 1))
-      .clipShape(RoundedRectangle(cornerRadius: Theme.radius + 1))
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius + 1)
-          .stroke(hover ? Theme.borderStrong : Theme.border, lineWidth: 1)
-      )
-      .contentShape(Rectangle())
+      .subagentCardChrome(hover: hover)
     }
     .buttonStyle(.plain)
     .onHover { hover = $0 }
@@ -577,10 +598,7 @@ struct CrossSubagentChip: View {
         Button("Stop Subagent") { liveSession.cancel() }
       }
       Divider()
-      Button("Copy Subagent ID") {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(thread.id.uuidString.lowercased(), forType: .string)
-      }
+      Button("Copy Subagent ID") { copySubagentID(thread.id) }
       if thread.isWorktree {
         Button("Reveal Worktree in Finder") {
           NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
@@ -618,10 +636,8 @@ struct SubagentChip: View {
       let target = SubagentTarget.native(toolID: entry.id, ownerThreadID: ownerThreadID)
       if inSheet {
         SubagentNavigator.shared.show(target)
-      } else if let ownerThreadID {
-        SubagentNavigator.shared.open(target, owner: ownerThreadID)
       } else {
-        SubagentNavigator.shared.open(entry.id)
+        SubagentNavigator.shared.open(target, owner: ownerThreadID)
       }
     } label: {
       HStack(spacing: 5) {
@@ -730,17 +746,7 @@ struct SubagentDetailView: View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 8) {
         if fixedID == nil && nav.path.count > 1 {
-          Button { nav.back() } label: {
-            HStack(spacing: 3) {
-              Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
-              Text(previousTrailLabel).font(Theme.ui(11.5)).lineLimit(1)
-            }
-            .foregroundStyle(Theme.textDim)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
-          }
-          .buttonStyle(.plain)
-          .keyboardShortcut("[", modifiers: .command)
+          subagentBackButton(previousTrailLabel) { nav.back() }
         }
         Image(systemName: "point.3.connected.trianglepath.dotted")
           .font(.system(size: 13, weight: .medium))
@@ -759,15 +765,7 @@ struct SubagentDetailView: View {
         }
         .padding(.horizontal, 8).padding(.vertical, 3)
         .background(subagentTint(info.status).opacity(0.1), in: Capsule())
-        Button { close() } label: {
-          Image(systemName: "xmark")
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .frame(width: 22, height: 22)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Close (⎋)")
+        subagentCloseButton { close() }
       }
       HStack(spacing: 6) {
         let meta: [String] = [
@@ -867,7 +865,7 @@ struct SubagentDetailView: View {
     let tint = failed ? Theme.red : Theme.green
     return HStack(spacing: 0) {
       Rectangle().fill(tint.opacity(0.6)).frame(width: 2.5)
-      MarkdownView(text: text)
+      MarkdownView(text: text, selectableProse: true)
         .textSelection(.enabled)
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -935,19 +933,7 @@ private struct CrossSubagentDetailView: View {
 
     return VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 8) {
-        if canGoBack {
-          Button(action: onBack) {
-            HStack(spacing: 3) {
-              Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
-              Text(backLabel).font(Theme.ui(11.5)).lineLimit(1)
-            }
-            .foregroundStyle(Theme.textDim)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
-          }
-          .buttonStyle(.plain)
-          .keyboardShortcut("[", modifiers: .command)
-        }
+        if canGoBack { subagentBackButton(backLabel, action: onBack) }
         AgentLogo(agent: childThread.agent, size: 14)
         Text(crossDisplayName(childThread))
           .font(Theme.ui(14, .semibold))
@@ -980,57 +966,27 @@ private struct CrossSubagentDetailView: View {
           .help("Stop this subagent")
         }
 
-        Button {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(childThread.id.uuidString.lowercased(), forType: .string)
+        headerButton(copiedID ? "checkmark" : "doc.on.doc", size: 10, color: copiedID ? Theme.green : Theme.textDim) {
+          copySubagentID(childThread.id)
           copiedID = true
           DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedID = false }
-        } label: {
-          Image(systemName: copiedID ? "checkmark" : "doc.on.doc")
-            .font(.system(size: 10))
-            .foregroundStyle(copiedID ? Theme.green : Theme.textDim)
-            .frame(width: 22, height: 22)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
         }
-        .buttonStyle(.plain)
         .help("Copy subagent ID (\(childThread.id.uuidString.lowercased().prefix(8)))")
 
         if childThread.isWorktree {
-          Button {
+          headerButton("arrow.triangle.branch", size: 10.5) {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: childThread.cwd)
-          } label: {
-            Image(systemName: "arrow.triangle.branch")
-              .font(.system(size: 10.5))
-              .foregroundStyle(Theme.textDim)
-              .frame(width: 22, height: 22)
-              .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
           }
-          .buttonStyle(.plain)
           .help("Reveal worktree in Finder: \(childThread.cwd)")
         }
 
-        Button {
+        headerButton("square.split.2x1", size: 11) {
           model.placeThread(childThread.id, beside: rootSession.thread.id, edge: .trailing)
           onClose()
-        } label: {
-          Image(systemName: "square.split.2x1")
-            .font(.system(size: 11))
-            .foregroundStyle(Theme.textDim)
-            .frame(width: 22, height: 22)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
         }
-        .buttonStyle(.plain)
         .help("Open side-by-side in a split pane")
 
-        Button(action: onClose) {
-          Image(systemName: "xmark")
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .frame(width: 22, height: 22)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Close (⎋)")
+        subagentCloseButton(action: onClose)
       }
 
       HStack(spacing: 6) {
@@ -1051,5 +1007,18 @@ private struct CrossSubagentDetailView: View {
     }
     .padding(.horizontal, 18).padding(.vertical, 12)
     .background(Theme.sidebar)
+  }
+
+  private func headerButton(
+    _ symbol: String, size: CGFloat, color: Color = Theme.textDim, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: size))
+        .foregroundStyle(color)
+        .frame(width: 22, height: 22)
+        .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
+    }
+    .buttonStyle(.plain)
   }
 }

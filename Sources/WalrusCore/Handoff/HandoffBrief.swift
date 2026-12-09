@@ -232,7 +232,7 @@ public enum HandoffBrief {
       pathText = paths.prefix(8).joined(separator: ", ") + " +\(paths.count - 8) more"
     }
     let kind = tool.kind.flatMap { blank($0) ? nil : StatusDigest.clip($0, 40) }
-    let status = StatusDigest.clip(blank(tool.status) ? "pending" : tool.status, 40)
+    let status = StatusDigest.clip(statusLabel(tool.status), 40)
     let label = kind.map { "\($0), \(status)" } ?? status
     // Commands stay multi-line (Codex puts the script in the title). Don't flatten them.
     // A long script keeps its start and its end; a one-line title keeps its start.
@@ -307,7 +307,7 @@ public enum HandoffBrief {
     let mutation = tool.kind == "edit" || tool.kind == "delete" || tool.kind == "move"
     let written = !hasSubstance(diff) && mutation ? inputs.body : nil
     if let written {
-      add(applied ? written : "unconfirmed edit (\(blank(tool.status) ? "pending" : tool.status))\n" + written, keepEnd: applied)
+      add(applied ? written : "unconfirmed edit (\(statusLabel(tool.status)))\n" + written, keepEnd: applied)
     }
     if let output = primaryOutput(tool), written == nil && (!hasSubstance(diff) || tool.kind == "execute" || failed) {
       add(output, keepEnd: tool.kind == "execute" || failed)
@@ -378,8 +378,7 @@ public enum HandoffBrief {
     // +/- lines mean a completed edit. Anything else is labeled with its status and
     // shown without those prefixes.
     if !applied {
-      let state = blank(status) ? "pending" : status
-      let note = "unconfirmed edit (\(state))"
+      let note = "unconfirmed edit (\(statusLabel(status)))"
       guard hasSubstance(new) else { return note }
       let body = fit(new, keepEnd: false, limit: max(0, limit - note.utf8.count - 1))
       return hasSubstance(body) ? note + "\n" + body : note
@@ -415,11 +414,8 @@ public enum HandoffBrief {
       out.append(line)
       return true
     }
-    for line in removed {
-      if !push("- " + String(line)) { return out.isEmpty ? "…" : out + "\n…" }
-    }
-    for line in added {
-      if !push("+ " + String(line)) { return out.isEmpty ? "…" : out + "\n…" }
+    for line in removed.map({ "- " + String($0) }) + added.map({ "+ " + String($0) }) {
+      if !push(line) { return out.isEmpty ? "…" : out + "\n…" }
     }
     return out
   }
@@ -490,19 +486,14 @@ public enum HandoffBrief {
       out.append(line)
     }
     for item in items.reversed() where item.kind != .thought {
-      let kind = item.tool?.kind
-      let status = item.tool?.status ?? ""
-      let limit = remaining >= 4 ? 400 : 40
-      var paths: [String] = []
-      for attachment in item.attachments ?? [] {
-        paths.append(blank(attachment.path) ? attachment.name : attachment.path)
-      }
       if let tool = item.tool {
-        for entry in annotatedPaths(tool, limit: limit) {
+        for entry in annotatedPaths(tool, limit: remaining >= 4 ? 400 : 40) {
           add(entry.path, kind: entry.kind, status: entry.status)
         }
       }
-      for raw in paths { add(raw, kind: kind, status: status) }
+      for attachment in item.attachments ?? [] {
+        add(blank(attachment.path) ? attachment.name : attachment.path, kind: item.tool?.kind, status: item.tool?.status ?? "")
+      }
     }
     return out
   }
@@ -521,7 +512,7 @@ public enum HandoffBrief {
   private static func labeled(_ path: String, _ kind: String?, _ status: String) -> String {
     guard let kind, fileRank(kind, status) > 0, !blank(kind) else { return path }
     if kind == "edit" || kind == "delete" || kind == "move", status != "completed" {
-      return "\(path) (\(kind) \(blank(status) ? "pending" : status))"
+      return "\(path) (\(kind) \(statusLabel(status)))"
     }
     return "\(path) (\(kind))"
   }
@@ -591,6 +582,9 @@ public enum HandoffBrief {
     var seen = Set<String>()
     return paths.filter { !blank($0) && seen.insert($0).inserted }
   }
+
+  /// A tool that hasn't reported a status yet is still pending.
+  private static func statusLabel(_ status: String) -> String { blank(status) ? "pending" : status }
 
   private static func blank(_ s: String) -> Bool {
     s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

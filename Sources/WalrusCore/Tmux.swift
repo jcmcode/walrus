@@ -20,7 +20,7 @@ public enum Tmux {
     set -g remain-on-exit off
     set -g focus-events on
     set -g set-titles on
-    set -g set-titles-string "#{?#{m:*sh,#{pane_current_command}},,#{pane_current_command} · }#{b:pane_current_path}"
+    set -g set-titles-string "\(titleFormat)"
     """
 
   static func ensureConf() {
@@ -39,7 +39,8 @@ public enum Tmux {
   /// session is created detached, given Walrus's options, and only then attached
   /// (commands chained after an attaching `new-session` wait until the client detaches).
   public static func attachCommand(
-    name: String, cwd: String, command: String? = nil, socket: String = Tmux.socket
+    name: String, cwd: String, command: String? = nil, environment: [String: String] = [:],
+    socket: String = Tmux.socket
   ) -> String {
     ensureConf()
     let tmux = "\(Shell.quote(Shell.which("tmux") ?? "tmux")) -L \(socket)"
@@ -48,7 +49,9 @@ public enum Tmux {
     // tmux expands formats in `-c`, so never pass the path there: cd first and let
     // new-session inherit the working directory. The options ride along in the same call,
     // so they're set before a command that exits at once could take the session down.
-    let new = "\(tmux) -f \(Shell.quote(confURL.path)) new-session -d -s \(Shell.quote(name))"
+    // `-e` sets variables on this session only, never the server's global environment.
+    let env = environment.sorted { $0.key < $1.key }.map { " -e " + Shell.quote($0.key + "=" + $0.value) }.joined()
+    let new = "\(tmux) -f \(Shell.quote(confURL.path)) new-session -d -s \(Shell.quote(name))\(env)"
     let run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
     // Start at the terminal's size when it reports one. Ghostty can launch before the pane
     // is laid out (0 columns), which tmux rejects; then use tmux's default size, and the

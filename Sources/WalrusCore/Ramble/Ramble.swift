@@ -33,11 +33,8 @@ public struct Ramble: Codable, Identifiable, Hashable, Sendable {
     self.title = title
     self.created = Date()
     self.updated = Date()
-    self.plannerThreadID = nil
     self.entries = []
-    self.summary = nil
     self.tasks = []
-    self.draft = nil
     self.archived = false
     self.plannerBriefed = false
     self.pendingRevision = false
@@ -157,8 +154,6 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
     self.rationale = rationale
     self.status = status
     self.userEdited = false
-    self.threadID = nil
-    self.launchError = nil
     self.dispatched = false
   }
 
