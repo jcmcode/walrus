@@ -1034,6 +1034,15 @@ struct DiffPresentation: Sendable {
     guard count > 0 else { return 0 }
     return pageWidths[(count - 1) / rowCap]
   }
+
+  /// The hunk whose header is row `index`: its place among the file's hunks, and its lines.
+  /// Worked out on a click, so rows don't each carry a copy of their hunk.
+  func hunk(at index: Int) -> (ordinal: Int, header: String, lines: [DiffLine])? {
+    guard rows.indices.contains(index), rows[index].kind == .hunk else { return nil }
+    let ordinal = rows[..<index].reduce(0) { $0 + ($1.kind == .hunk ? 1 : 0) }
+    let end = rows[(index + 1)...].firstIndex { $0.kind == .hunk } ?? rows.endIndex
+    return (ordinal, rows[index].text, Array(rows[(index + 1)..<end]))
+  }
 }
 
 private struct DiffViewer: View {
@@ -1124,7 +1133,9 @@ private struct DiffViewer: View {
         ScrollView([.horizontal, .vertical]) {
           LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(0..<shown, id: \.self) { i in
-              DiffRowView(row: all[i], minWidth: rowWidth)
+              DiffRowView(
+                row: all[i], minWidth: rowWidth, index: i, path: c.path, threadID: threadID, model: model,
+                appModel: appModel)
             }
             if all.count > limit {
               Button("Show \(min(rowCap, all.count - limit)) more lines (\(all.count - limit) hidden)") {
@@ -1148,8 +1159,82 @@ private struct DiffViewer: View {
 private struct DiffRowView: View {
   let row: DiffLine
   let minWidth: CGFloat
+  let index: Int
+  /// Repo-relative path of the file on show, for `path:line` references.
+  let path: String
+  let threadID: UUID?
+  // References only: `body` reads nothing from them, so a row re-renders for its own hover
+  // and never for the model's polls or another row's hover.
+  let model: DiffModel
+  let appModel: AppModel
+  @State private var hover = false
+  @State private var commenting = false
 
   var body: some View {
+    switch row.kind {
+    case .hunk:
+      line.contextMenu { hunkMenu }
+    case .add, .del, .context:
+      if let threadID {
+        // An overlay and a popover: the row keeps its fixed height in the lazy stack.
+        line
+          .overlay(alignment: .leading) {
+            if hover || commenting { commentButton(threadID) }
+          }
+          .onHover { hover = $0 }
+      } else {
+        line
+      }
+    case .note:
+      line
+    }
+  }
+
+  private func commentButton(_ threadID: UUID) -> some View {
+    Button {
+      commenting = true
+    } label: {
+      Image(systemName: "plus")
+        .font(.system(size: 8.5, weight: .bold))
+        .foregroundStyle(Theme.onAccent)
+        .frame(width: 14, height: 14)
+        .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(.leading, 3)
+    .help("Comment on this line for the agent")
+    .popover(isPresented: $commenting, arrowEdge: .bottom) {
+      DiffCommentPopover(reference: DiffComment.reference(path: path, row: row), quoted: DiffComment.text(row)) {
+        comment in
+        commenting = false
+        let block = DiffComment.line(path: path, row: row, comment: comment)
+        // After the popover lets go of the keyboard, so the composer can take it.
+        DispatchQueue.main.async { insert(block, threadID) }
+      }
+    }
+  }
+
+  /// Puts a block in the thread's composer, on its own line, and focuses it. Never sends.
+  private func insert(_ block: String, _ threadID: UUID) {
+    appModel.insertIntoComposer(
+      DiffComment.insertion(block, afterDraft: appModel.drafts[threadID] ?? ""), thread: threadID)
+  }
+
+  @ViewBuilder private var hunkMenu: some View {
+    if let threadID {
+      Button("Ask Agent About This Hunk") {
+        guard let h = model.diff?.hunk(at: index) else { return }
+        insert(DiffComment.hunk(path: path, header: h.header, lines: h.lines), threadID)
+      }
+    }
+    Button("Copy Hunk") {
+      guard let h = model.diff?.hunk(at: index) else { return }
+      NSPasteboard.copyText(DiffComment.hunkText(header: h.header, lines: h.lines))
+    }
+  }
+
+  private var line: some View {
     HStack(spacing: 0) {
       if row.kind == .hunk || row.kind == .note {
         Text(verbatim: display)
@@ -1205,5 +1290,67 @@ private struct DiffRowView: View {
     case .hunk: Theme.diffHunkBg
     default: .clear
     }
+  }
+}
+
+/// One line of comment for a diff line. Return or the button puts it in the composer.
+private struct DiffCommentPopover: View {
+  let reference: String
+  let quoted: String
+  let submit: (String) -> Void
+  @State private var text = ""
+  @FocusState private var focused: Bool
+
+  private var ready: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 7) {
+      Text(verbatim: reference)
+        .font(Theme.mono(10.5, .medium))
+        .foregroundStyle(Theme.textDim)
+        .lineLimit(1).truncationMode(.head)
+      Text(verbatim: String(quoted.prefix(200)))
+        .font(Theme.mono(10.5))
+        .foregroundStyle(Theme.textMuted)
+        .lineLimit(1).truncationMode(.tail)
+      HStack(spacing: 6) {
+        TextField("Comment for the agent…", text: $text)
+          .textFieldStyle(.plain)
+          .font(Theme.ui(12))
+          .foregroundStyle(Theme.text)
+          .focused($focused)
+          .onSubmit { if ready { submit(text) } }
+          .padding(.horizontal, 7).padding(.vertical, 5)
+          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        Button {
+          submit(text)
+        } label: {
+          Text("Add to Chat")
+            .font(Theme.ui(11, .semibold))
+            .foregroundStyle(ready ? Theme.onAccent : Theme.textMuted)
+            .padding(.horizontal, 8).padding(.vertical, 4.5)
+            .background(ready ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+      }
+      Text("Goes into the message box. Nothing is sent until you send it.")
+        .font(Theme.ui(10))
+        .foregroundStyle(Theme.textFaint)
+    }
+    .padding(10)
+    .frame(width: 360)
+    .background(Theme.panel)
+    .onAppear { focused = true }
+  }
+}
+
+/// Snapshot only: the comment popover's content (a popover itself can't render offscreen).
+struct DiffCommentPreview: View {
+  var body: some View {
+    DiffCommentPopover(
+      reference: "Sources/Walrus/Theme/Theme.swift:35", quoted: "+  @MainActor static var accent: Color {"
+    ) { _ in }
   }
 }

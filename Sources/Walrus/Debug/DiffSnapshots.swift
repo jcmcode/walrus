@@ -83,6 +83,10 @@ enum DiffSnapshots {
       DiffPanel(model: bm)
     }
 
+    r.shot("diff-comment", CGSize(width: 380, height: 110)) {
+      DiffCommentPreview()
+    }
+
     let sampleFiles = [
       "Package.swift",
       "README.md",

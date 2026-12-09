@@ -73,6 +73,7 @@ runSuites([
   ("git-graph.layout", gitGraphLayoutTests),
   ("git-graph.commands", gitGraphCommandTests),
   ("git-graph.repo", gitGraphRepoTests),
+  ("diff-comment", diffCommentTests),
   ("git-branch-changes", gitBranchChangesTests),
   ("acp.json", acpJSONTests),
   ("acp.rpc", acpRPCTests),
