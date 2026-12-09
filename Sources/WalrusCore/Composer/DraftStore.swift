@@ -144,6 +144,9 @@ package final class DraftStore: @unchecked Sendable {
     lock.withLock { loaded().returned.contains(id) }
   }
 
+  /// Every returned-prompt id recorded as taken and not yet confirmed.
+  package var returnReceipts: Set<String> { lock.withLock { Set(loaded().returned) } }
+
   /// Those of `ids` that are on disk with the draft holding them, in full. Only these may
   /// be acknowledged to the session host, which then drops its copy of the text.
   package func savedReturns(among ids: [String]) -> [String] {

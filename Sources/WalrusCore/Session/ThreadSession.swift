@@ -148,8 +148,14 @@ public class ThreadSession {
   @ObservationIgnored package var marksUnsentPrompts = false
   /// The window saved these returned prompts in a draft. A session host keeps a return
   /// until it hears so; `confirmed` runs once it has, and the ids need not be remembered
-  /// any longer. In-process there is nobody to tell.
-  public func returnsSaved(_ ids: [String], confirmed: @escaping @MainActor () -> Void) { confirmed() }
+  /// any longer. In-process there is nobody to tell, but the transcript without their
+  /// bubbles goes to `onItemsChange` first: until that is on disk the ids are what lets a
+  /// relaunch after a crash drop the bubbles the draft already holds (see
+  /// `ReturnedPrompt.withoutReturned`), so the caller confirms only after it is written.
+  public func returnsSaved(_ ids: [String], confirmed: @escaping @MainActor () -> Void) {
+    flushItems()
+    confirmed()
+  }
   /// Permission prompt ids are unique to one prompt (see `PermissionPrompt.id`), so an
   /// answer held outside the session, such as a notification banner's, is safe to deliver
   /// late. False only for a session host from before that.

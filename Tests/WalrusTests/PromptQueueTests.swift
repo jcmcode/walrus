@@ -531,6 +531,43 @@ func promptQueueTests(_ t: T) throws {
       t.eq(memory.latest, [a: "x"])
     }
 
+    // In-process: the draft is written before the transcript that dropped the bubbles. A
+    // crash in between leaves both, and the next load of the cached transcript drops the
+    // bubbles the saved receipts name. The receipts are let go only after that transcript
+    // is handed over.
+    do {
+      let (s, _) = rig.session()
+      let url = rig.dir.appendingPathComponent("crash-drafts.json")
+      let drafts = DraftStore(url: url, delay: 60)
+      var cached: [ChatItem] = []
+      var saves: [[ChatItem]] = []
+      var savedBeforeConfirm: [ChatItem]?
+      s.onItemsChange = { saves.append($0) }
+      s.onPromptsReturned = { info, back in
+        let ids = back.compactMap(\.id)
+        drafts.takeReturns(ids, thread: info.id, into: [info.id: ReturnedPrompt.mergedDraft(nil, returning: back)])
+        cached = saves.last ?? []  // what a crash right now leaves in the transcript cache
+        s.returnsSaved(ids) { savedBeforeConfirm = saves.last }
+      }
+      s.send("sleep")
+      busy(s)
+      s.send("queued one")
+      s.send("queued two")
+      t.expect(rig.wait { saves.last?.contains { $0.text == "queued two" } == true })
+      s.cancel()
+      t.eq(users(s), ["sleep"])
+      t.eq(cached.filter { $0.kind == .user }.map(\.text), ["sleep", "queued one", "queued two"])
+      t.eq(savedBeforeConfirm?.filter { $0.kind == .user }.map(\.text), ["sleep"])
+      let receipts = DraftStore(url: url).returnReceipts
+      t.eq(receipts.count, 2)
+      let reconciled = ReturnedPrompt.withoutReturned(cached, receipts: receipts)
+      t.eq(reconciled?.filter { $0.kind == .user }.map(\.text), ["sleep"])
+      t.eq(reconciled?.count, cached.count - 2)
+      t.expect(ReturnedPrompt.withoutReturned(s.items, receipts: receipts) == nil, "nothing to drop")
+      t.expect(ReturnedPrompt.withoutReturned(cached, receipts: []) == nil)
+      s.terminateNow()
+    }
+
     t.eq(ReturnedPrompt.mergedDraft("typing", returning: [.init(text: "one"), .init(text: ""), .init(text: "two")]),
       "one\n\ntwo\n\ntyping")
     t.eq(ReturnedPrompt.mergedDraft(nil, returning: [.init(text: "one")]), "one")

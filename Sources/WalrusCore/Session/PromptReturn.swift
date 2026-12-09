@@ -25,6 +25,16 @@ public struct ReturnedPrompt: Codable, Equatable, Sendable {
       .joined(separator: "\n\n")
   }
 
+  /// `items` without the bubbles of prompts already returned to a draft (`receipts`, the
+  /// returned-prompt ids `DraftStore` keeps), or nil when there are none. An in-process
+  /// session writes the draft before the transcript that dropped those bubbles, so a crash
+  /// in between leaves the prompt in both; the cached transcript loses it on the next load.
+  public static func withoutReturned(_ items: [ChatItem], receipts: Set<String>) -> [ChatItem]? {
+    guard !receipts.isEmpty else { return nil }
+    let kept = items.filter { !($0.kind == .user && receipts.contains($0.id)) }
+    return kept.count == items.count ? nil : kept
+  }
+
   /// The draft after an edit that turned `old` into `edited`, made while the draft had
   /// already been rewritten to `draft` from outside (prompts returned ahead of it, or text
   /// inserted after it) and the editor still showed `old`. Such a rewrite keeps `old`

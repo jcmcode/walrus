@@ -1625,7 +1625,7 @@ final class AppModel {
     let spec = resolvedSpec(thread.agent, directStatus: isStatus)
     let host = isStatus ? nil : sessionHost
     let s = host?.session(thread, spec: spec, cached: cachedItems)
-      ?? ThreadSession(thread: thread, spec: spec, cachedItems: cachedItems)
+      ?? ThreadSession(thread: thread, spec: spec, cachedItems: reconcileReturned(thread.id, cachedItems))
     s.configurePermissions(config: config, projectPath: project(for: thread)?.path)
     if isStatus {
       s.onNeedsInput = { [weak s] _ in s?.answerPlannerPermission() }

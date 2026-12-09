@@ -18,7 +18,14 @@ extension AppModel {
     defer {
       let saved = draftStore.savedReturns(among: returned.compactMap(\.id))
       if !saved.isEmpty {
-        existingSession(thread)?.returnsSaved(saved) { [draftStore] in draftStore.confirmReturns(saved) }
+        // Forgotten only once the transcript without their bubbles is written (an
+        // in-process session hands it over just before this runs).
+        existingSession(thread)?.returnsSaved(saved) { [store, draftStore] in
+          DispatchQueue.global(qos: .utility).async {
+            store.flush()
+            draftStore.confirmReturns(saved)
+          }
+        }
       }
     }
     guard !prompts.isEmpty else { return }
@@ -33,5 +40,20 @@ extension AppModel {
     drafts = next
     if !files.isEmpty { draftAttachments[thread] = tray }
     draftRestores[thread, default: 0] += 1
+  }
+
+  /// A cached transcript for an in-process session, without bubbles whose prompts a
+  /// draft already holds: a crash after the draft was written but before the transcript
+  /// left both copies. The cleaned transcript is saved, and then the ids are let go.
+  func reconcileReturned(_ thread: UUID, _ items: [ChatItem]) -> [ChatItem] {
+    let receipts = draftStore.returnReceipts
+    guard let kept = ReturnedPrompt.withoutReturned(items, receipts: receipts) else { return items }
+    let found = Set(items.map(\.id)).subtracting(kept.map(\.id)).intersection(receipts)
+    store.saveTranscript(thread, kept)
+    DispatchQueue.global(qos: .utility).async { [store, draftStore] in
+      store.flush()
+      draftStore.confirmReturns(Array(found))
+    }
+    return kept
   }
 }
