@@ -36,7 +36,7 @@ struct DiffPanel: View {
         if model.status.files.isEmpty {
           placeholder("Working tree clean", systemImage: "checkmark.circle", detail: nil)
         } else {
-          CommitBar(model: model)
+          CommitBar(model: model, threadID: threadID, appModel: appModel)
           Hairline()
           FileListView(model: model, threadID: threadID, appModel: appModel)
           Hairline()
@@ -126,6 +126,13 @@ final class DiffModel {
   var commitMessage = ""
   var committing = false
   var commitSuccess: String?
+  /// A generated commit message is on its way (one CLI run of the thread's agent).
+  var generatingMessage = false
+  /// Why the last generation failed, shown under the commit field.
+  var generateError: String?
+  /// A message that arrived after the user had started typing their own. It is offered
+  /// beside the field instead of replacing their text.
+  var generatedMessage: String?
 
   private var token: Token?
   private var root: String?
@@ -327,6 +334,30 @@ final class DiffModel {
     }
   }
 
+  /// Fill the commit field from the staged diff, or from every change when nothing is staged.
+  /// Only ever called from a click: it runs the agent's CLI once and spends tokens.
+  func generateCommitMessage(agent: String) {
+    guard !generatingMessage, !isStaticPreview, !Snapshots.isIsolatedRun else { return }
+    let cwd = cwd
+    let before = commitMessage
+    generatingMessage = true
+    generateError = nil
+    generatedMessage = nil
+    Task {
+      let res = await Task.detached { () -> Result<String, GitError> in
+        CommitMessageAI.generate(agent: agent, cwd: cwd, diff: Git.diffForCommitMessage(cwd))
+      }.value
+      generatingMessage = false
+      switch res {
+      case .success(let message):
+        // The CLI takes seconds. Text typed meanwhile is the user's and stays.
+        if commitMessage == before { commitMessage = message } else { generatedMessage = message }
+      case .failure(let e):
+        generateError = e.message
+      }
+    }
+  }
+
   func fullURL(_ c: GitFileChange) -> URL {
     URL(fileURLWithPath: (root ?? cwd) + "/" + c.path)
   }
@@ -445,6 +476,77 @@ private struct PRBadge: View {
 
 private struct CommitBar: View {
   @Bindable var model: DiffModel
+  let threadID: UUID?
+  let appModel: AppModel
+
+  /// Read on click, not in `body`, so the bar doesn't re-render with the thread index.
+  private var agent: String {
+    threadID.flatMap { appModel.threadInfo(for: $0)?.agent } ?? appModel.config.defaultAgent
+  }
+
+  private var generateButton: some View {
+    Button {
+      model.generateCommitMessage(agent: agent)
+    } label: {
+      ZStack {
+        if model.generatingMessage {
+          ProgressView().controlSize(.mini)
+        } else {
+          Image(systemName: "sparkles")
+            .font(.system(size: 11.5))
+            .foregroundStyle(Theme.accent)
+        }
+      }
+      .frame(width: 16, height: 16)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(model.generatingMessage || model.committing || Snapshots.isIsolatedRun)
+    .help(
+      model.generatingMessage
+        ? "Writing a commit message…"
+        : "Write a commit message from \(model.stagedCount > 0 ? "the staged changes" : "all changes") (runs the agent once)")
+  }
+
+  /// Why generation failed, or a message that arrived after the user started typing.
+  @ViewBuilder private var generateNote: some View {
+    if let error = model.generateError {
+      HStack(alignment: .firstTextBaseline, spacing: 5) {
+        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9.5))
+        Text("Couldn't write a message: \(error)")
+          .font(Theme.ui(10.5))
+          .lineLimit(2)
+          .help(error)
+        Spacer(minLength: 4)
+        Button { model.generateError = nil } label: { Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)) }
+          .buttonStyle(.plain)
+          .help("Dismiss")
+      }
+      .foregroundStyle(Theme.amber)
+    } else if let message = model.generatedMessage {
+      HStack(spacing: 5) {
+        Image(systemName: "sparkles").font(.system(size: 9.5)).foregroundStyle(Theme.accent)
+        Text("A message arrived while you were typing.")
+          .font(Theme.ui(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .lineLimit(1)
+          .help(message)
+        Spacer(minLength: 4)
+        Button("Use It") {
+          model.commitMessage = message
+          model.generatedMessage = nil
+        }
+        .font(Theme.ui(10.5, .medium))
+        .foregroundStyle(Theme.accent)
+        .buttonStyle(.plain)
+        Button { model.generatedMessage = nil } label: {
+          Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help("Dismiss")
+      }
+    }
+  }
 
   private var canCommit: Bool {
     !model.committing && !model.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -471,10 +573,13 @@ private struct CommitBar: View {
             }
             return .ignored
           }
+        generateButton
       }
       .padding(.horizontal, 8).padding(.vertical, 6)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+
+      generateNote
 
       HStack(spacing: 6) {
         if let toast = model.commitSuccess {
