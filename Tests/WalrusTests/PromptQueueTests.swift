@@ -441,6 +441,48 @@ func promptQueueTests(_ t: T) throws {
       t.eq(decoded?.awaitingSend, true)
     }
 
+    // Before a waiting prompt is written it is saved as dispatched, and the write waits for
+    // that save to be on disk; once written, both marks go.
+    do {
+      let (s, _) = rig.session()
+      var saves: [[ChatItem]] = []
+      var waits = 0
+      s.onItemsChange = { saves.append($0) }
+      s.itemsSaved = { waits += 1 }
+      s.send("sleep")
+      t.expect(rig.wait { s.status == .idle && s.items.contains { $0.text == "woke" } })
+      let row = s.items.first { $0.text == "sleep" }
+      t.expect(saves.contains { $0.contains { $0.id == row?.id && $0.dispatched == true && $0.awaitingSend == true } },
+        "saved as dispatched first")
+      t.expect(waits >= 1)
+      t.eq(row?.dispatched, nil)
+      t.eq(saves.last?.first { $0.id == row?.id }?.dispatched, nil)
+      s.terminateNow()
+    }
+
+    // A queued prompt whose file went away while it waited (a volume ejected) is not sent
+    // as a dead link: it comes back with its tray, and the error says why.
+    do {
+      let (s, _) = rig.session()
+      let inbox = watch(s)
+      let gone = rig.dir.appendingPathComponent("ejected.txt")
+      try? Data("x".utf8).write(to: gone)
+      let file = Attachment(kind: .file, path: gone.path)
+      s.send("sleep")
+      busy(s)
+      s.send("with file", attachments: [file])
+      s.send("after it")
+      try? FileManager.default.removeItem(at: gone)
+      t.expect(rig.wait { s.status == .error })
+      t.eq(inbox.texts, ["with file", "after it"])
+      t.eq(inbox.prompts.first?.attachments, [file])
+      t.expect(s.lastError?.contains("can't be found") == true, s.lastError ?? "no error")
+      t.eq(users(s), ["sleep"])
+      s.send("count")
+      t.expect(rig.wait { replies(s).last == "prompts=2" }, "it never reached the agent")
+      s.terminateNow()
+    }
+
     // A session/load replay after a Retry: the agent's history can hold the prompt twice
     // under the one bubble shown here, or only once. Either way no real turn is dropped or
     // shown twice.
@@ -503,6 +545,43 @@ func promptQueueTests(_ t: T) throws {
       var waiting = user("Q")
       waiting.awaitingSend = true
       t.eq(tail([user("A"), said("a"), waiting], [user("A"), said("a")] + b), ["B", "b"])
+
+      // One cached reply is evidence for one attempt only. A retried "continue" the agent
+      // kept once, answered "Checks complete. Done.", then a Terminal UI "continue"
+      // answered "Done.": the second is a real turn, not the retry's copy.
+      let checked = [user("continue", resent: 1), said("Checks complete. Done.")]
+      t.eq(tail(checked, [user("continue"), said("Checks complete. Done."), user("continue"), said("Done.")]),
+        ["continue", "Done."])
+      // Two attempts, each with its own reply in order, are both the retry's.
+      let split = [user("continue", resent: 1), said("Checks"), ChatItem(kind: .error, text: "boom"), said("Done.")]
+      t.eq(tail(split, [user("continue"), said("Checks"), user("continue"), said("Done.")]), [])
+
+      // A row its process was handing to the agent when it died (settled as unsent, but
+      // dispatched) is a turn exactly when the replay has it there: not shown twice.
+      func dispatched(_ text: String) -> ChatItem {
+        var item = user(text, unsent: true)
+        item.dispatched = true
+        return item
+      }
+      let header = ChatItem(kind: .info, text: ThreadSession.notSentHeader)
+      let q = dispatched("Q")
+      let gotIt = ThreadSession.replayAlignment(cache: [user("A"), said("a"), header, q],
+        replay: [user("A"), said("a"), user("Q"), said("q")] + b)
+      t.eq(gotIt.tail.map(\.text), ["q", "B", "b"])  // its reply follows, then the rest
+      t.eq(gotIt.sent.count, 1)
+      t.eq(gotIt.sent, [q.id])
+      let confirmed = ThreadSession.confirmingSent(gotIt.sent, in: [user("A"), said("a"), header, q])
+      t.eq(confirmed.map(\.text), ["A", "a", "Q"])  // the line goes with its only row
+      t.eq(confirmed.last?.unsent, nil)
+      t.eq(confirmed.last?.dispatched, nil)
+      // Never reached the agent: stays unsent, and the replay's turns follow as before.
+      let missed = ThreadSession.replayAlignment(cache: [user("A"), said("a"), header, dispatched("Q")],
+        replay: [user("A"), said("a")] + b)
+      t.eq(missed.tail.map(\.text), ["B", "b"])
+      t.eq(missed.sent, [])
+      // A plain unsent row is never a turn, whatever the replay says.
+      t.eq(ThreadSession.replayAlignment(cache: [user("A"), said("a"), user("Q", unsent: true)],
+        replay: [user("A"), said("a"), user("Q"), said("q")]).sent, [])
       // A prompt put back as unsent was never a turn: it doesn't stand in for B.
       let put = [user("A"), said("a"), ChatItem(kind: .info, text: "Not sent to the agent:"), user("Q", unsent: true)]
       t.eq(tail(put, [user("A"), said("a")] + b), ["B", "b"])
@@ -1003,6 +1082,47 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(rig.wait { m.items.last?.unsent == true }, "the new host settled it")
       t.eq(m.items.suffix(2).map(\.text), [ThreadSession.notSentHeader, "behind"])
       t.eq(m.queued, [])
+    }
+
+    // A host that died between writing a return's journal entry and the transcript that
+    // drops its bubble left both. The next host removes the bubble before anything sees it,
+    // so the prompt goes to the composer only, not also into the transcript as unsent.
+    do {
+      let dir = rig.dir.appendingPathComponent("journal-first")
+      let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
+      var index = AppState()
+      index.projects = [project]
+      index.threads = [thread]
+      store.save(index)
+      var bubble = ChatItem(id: "edited", kind: .user, text: "edit me")
+      bubble.awaitingSend = true
+      store.saveTranscript(thread.id, [ChatItem(kind: .user, text: "first"), ChatItem(kind: .assistant, text: "ok"), bubble])
+      store.flush()
+      let info = String(decoding: try JSONEncoder().encode(thread), as: UTF8.self)
+      try Data(#"[{"thread":\#(info),"prompts":[{"id":"edited","text":"edit me","attachments":[]}]}]"#.utf8)
+        .write(to: dir.appendingPathComponent("session-returns.json"))
+      let client = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
+        bridgePath: "/tmp/walrus-queue-test-\(UUID()).sock")
+      defer { try? client.quit() }
+      var back: [ReturnedPrompt] = []
+      var mirror: ThreadSession?
+      client.sessionForDelivery = { [weak client] info in
+        if let mirror { return mirror }
+        let m = client?.session(info, spec: spec, cached: [])
+        m?.onPromptsReturned = { _, prompts in back += prompts }
+        mirror = m
+        return m
+      }
+      t.eq(store.loadTranscript(thread.id).count, 3)
+      try client.start()
+      try client.configure(config, projects: [project])
+      let m = client.sessionForDelivery!(thread)!
+      m.connect()
+      t.expect(rig.wait { back.map(\.id) == ["edited"] }, "offered to the composer")
+      t.expect(rig.wait { m.items.contains { $0.text == "ok" } })
+      t.expect(!m.items.contains { $0.id == "edited" || $0.text == ThreadSession.notSentHeader }, "and only there")
+      t.expect(!store.loadTranscript(thread.id).contains { $0.id == "edited" })
     }
 
     // A host that can't write its journal keeps returned prompts in the transcript, marked

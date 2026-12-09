@@ -235,6 +235,10 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   /// it as it writes the prompt, so one found in a cached transcript outlived the queue that
   /// held it (a crash): `ThreadSession.settleOrphanedQueue` shows it as never sent.
   public var awaitingSend: Bool?
+  /// On a user message still `awaitingSend` (or settled as `unsent` from it): it was being
+  /// handed to the agent when last saved, so the agent may have it. A `session/load`
+  /// replay decides (`ThreadSession.replayAlignment`). Additive; nil otherwise.
+  public var dispatched: Bool?
 
   public init(
     id: String = UUID().uuidString, kind: Kind, text: String = "", tool: ToolInfo? = nil,

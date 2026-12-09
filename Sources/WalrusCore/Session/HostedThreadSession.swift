@@ -310,8 +310,13 @@ final class HostedThreadSession: ThreadSession {
   /// started meanwhile stays where it is instead of also landing in the composer.
   override func removeQueued(_ id: String, edit: Bool) {
     guard client.supports(.queueEditing) else { return }
-    perform(.unqueue(id, edit))
+    if edit { editsReturning += 1 }
+    // The text arrives with the reply's delivery, applied right after `prepare`.
+    perform(.unqueue(id, edit), prepare: { [weak self] in if edit { self?.editsReturning -= 1 } })
   }
+  /// Edits asked for whose reply hasn't arrived.
+  private var editsReturning = 0
+  override var returningEdit: Bool { editsReturning > 0 }
   override func retry() {
     guard client.supports(.retry), spec.enabled, !thread.isSubagent, let shown = retryItemID else { return }
     retryItemID = nil  // a second click must not resend it twice

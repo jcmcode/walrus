@@ -532,6 +532,8 @@ final class AppModel {
   var draftAttachments: [UUID: [Attachment]] = [:] { didSet { draftStore.saveAttachments(draftAttachments) } }
   /// Bumped when a draft is rewritten from outside its composer (see `restoreDraft`).
   var draftRestores: [UUID: Int] = [:]
+  /// The composers mounted per thread, so one adopts another's edits (not observed).
+  @ObservationIgnored let composerPeers = ComposerPeers()
 
   /// Add attachments to a thread's composer tray (paths already there are skipped).
   func attach(_ new: [Attachment], to thread: UUID) {
@@ -1669,6 +1671,7 @@ final class AppModel {
     }
     s.onPromptsReturned = { [weak self] info, prompts in self?.restoreDraft(info.id, prompts) }
     s.onSubmissionAccepted = { [weak self] _, id in self?.draftStore.confirmSubmissions([id]) }
+    s.itemsSaved = { [store] in await Task.detached(priority: .userInitiated) { store.flush() }.value }
     self[session: thread.id] = s
     activity[thread.id] = (s.status, s.items.count, Date())
     return s

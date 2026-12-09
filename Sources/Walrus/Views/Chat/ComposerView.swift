@@ -24,6 +24,19 @@ struct ComposerView: View {
   @State private var missingFiles = 0
 
   private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+  /// The draft revision this composer should show: rewrites from outside
+  /// (`model.draftRestores`) and edits made in another composer of the same thread
+  /// (`ComposerPeers`), such as a subagent open both in a pane and in its parent's sheet.
+  private var currentRevision: Int {
+    let id = session.thread.id
+    return (model.draftRestores[id] ?? 0) &+ model.composerPeers.revision(id)
+  }
+  /// The draft is changing under this composer: a queued prompt's edit is on its way back,
+  /// or a newer revision hasn't reached the editor. Keys that act on the empty composer
+  /// (answering a permission prompt) wait for it.
+  private var draftInFlight: Bool {
+    session.returningEdit || restoresSeen != currentRevision || editor.installed != currentRevision
+  }
   private var attachments: [Attachment] { model.draftAttachments[session.thread.id] ?? [] }
   /// Something to send: text, attachments, or both.
   private var canSend: Bool { !trimmed.isEmpty || !attachments.isEmpty }
@@ -142,9 +155,16 @@ struct ComposerView: View {
     }
     .onAppear {
       text = model.drafts[session.thread.id] ?? ""
-      restoresSeen = model.draftRestores[session.thread.id] ?? 0
+      restoresSeen = currentRevision
       focused = model.selection == session.thread.id
+      // Another composer of this thread edited the draft: show it. Not this one's own edits.
+      editor.adopt = { [self] in
+        text = model.drafts[session.thread.id] ?? ""
+        restoresSeen = currentRevision
+      }
+      model.composerPeers.join(session.thread.id, editor)
     }
+    .onDisappear { model.composerPeers.leave(session.thread.id, editor) }
     .onChange(of: focused) { _, isFocused in
       if !isFocused { pendingMentionKey = nil }
       if isFocused { model.warmPromptRecall(for: session.thread) }
@@ -164,7 +184,7 @@ struct ComposerView: View {
       // The draft was rewritten from outside: unsent follow-ups came back (Stop, a crash,
       // "edit" on a queued row), or something was inserted (`insertIntoComposer`).
       text = model.drafts[session.thread.id] ?? ""
-      restoresSeen = model.draftRestores[session.thread.id] ?? 0
+      restoresSeen = currentRevision
     }
   }
 
@@ -181,7 +201,7 @@ struct ComposerView: View {
   /// instead, from what the view held just before it.
   private func nativeEdit(_ value: String) {
     let id = session.thread.id
-    let current = model.draftRestores[id] ?? 0
+    let current = currentRevision
     guard editor.installed != current else { return setText(value) }
     let rewritten = model.drafts[id] ?? ""
     let placed = ReturnedPrompt.rebase(edit: value, of: editor.editedFrom, onto: rewritten) ?? rewritten
@@ -200,7 +220,7 @@ struct ComposerView: View {
   private func setText(_ value: String) {
     let id = session.thread.id
     var value = value
-    let restores = model.draftRestores[id] ?? 0
+    let restores = currentRevision
     if restores != restoresSeen {
       restoresSeen = restores
       let rewritten = model.drafts[id] ?? ""
@@ -209,7 +229,13 @@ struct ComposerView: View {
     if text != value { text = value }
     let draft = history.draft(showing: value)
     let saved = draft.isEmpty ? nil : draft
-    if model.drafts[id] != saved { model.drafts[id] = saved }
+    guard model.drafts[id] != saved else { return }
+    model.drafts[id] = saved
+    // Other composers of this thread take the edit; this one already shows it.
+    if model.composerPeers.edited(id, by: editor) {
+      restoresSeen = currentRevision
+      if editor.buffer == text { editor.installed = restoresSeen }
+    }
   }
 
   // MARK: Pieces
@@ -660,6 +686,14 @@ struct ComposerView: View {
     switch key {
     case .enter:
       if completeHighlighted() { return true }
+      if draftInFlight {
+        // Show what is arriving; never answer a prompt (or send) on a draft not yet seen.
+        if restoresSeen != currentRevision {
+          text = model.drafts[session.thread.id] ?? ""
+          restoresSeen = currentRevision
+        }
+        return true
+      }
       if let p = session.permission, !canSend {
         if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) {
           session.respond(promptID: p.id, optionID: o.id)
@@ -682,6 +716,7 @@ struct ComposerView: View {
         setText(rest)
         return true
       }
+      if !canSend, session.permission != nil, draftInFlight { return true }
       if !canSend, let p = session.permission,
         let o = p.options.first(where: { $0.kind.hasPrefix("reject") })
       {
@@ -736,6 +771,7 @@ struct ComposerView: View {
 
   /// Only with an empty box, like ⏎ and ⎋: with something to send the chord is left alone.
   private func allowAlways() -> Bool {
+    if draftInFlight, session.permission != nil { return true }
     guard !canSend, let p = session.permission,
       let o = p.options.first(where: { $0.kind == "allow_always" })
     else { return false }
@@ -760,7 +796,7 @@ struct ComposerView: View {
     // in the tray at once but reach the editor's text only on its next update: show them
     // first, and leave sending to the next press.
     let id = session.thread.id
-    let current = model.draftRestores[id] ?? 0
+    let current = currentRevision
     if restoresSeen != current || editor.installed != current {
       if restoresSeen != current {
         text = model.drafts[id] ?? ""
@@ -838,5 +874,43 @@ struct ContextRing: View {
     if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
     if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
     return "\(n)"
+  }
+}
+
+/// The composers mounted for each thread. A thread can show two at once (a subagent in a
+/// pane and in its parent's detail sheet); an edit in one is adopted by the others, which
+/// would otherwise overwrite it with their next keystroke. Not model state: an edit
+/// invalidates only the other composers of that thread, and only when there are any.
+@MainActor
+final class ComposerPeers {
+  private final class Weak {
+    weak var sync: ComposerEditorSync?
+    init(_ sync: ComposerEditorSync) { self.sync = sync }
+  }
+  private var editors: [UUID: [Weak]] = [:]
+  private var revisions: [UUID: Int] = [:]
+
+  /// Bumped by every edit another composer of the thread must adopt.
+  func revision(_ thread: UUID) -> Int { revisions[thread] ?? 0 }
+
+  func join(_ thread: UUID, _ sync: ComposerEditorSync) {
+    var list = (editors[thread] ?? []).filter { $0.sync != nil && $0.sync !== sync }
+    list.append(Weak(sync))
+    editors[thread] = list
+  }
+
+  func leave(_ thread: UUID, _ sync: ComposerEditorSync) {
+    let list = (editors[thread] ?? []).filter { $0.sync != nil && $0.sync !== sync }
+    editors[thread] = list.isEmpty ? nil : list
+  }
+
+  /// `sync`'s composer changed the draft. True when another composer was told (and the
+  /// revision moved); false, at no cost, when it is the only one.
+  func edited(_ thread: UUID, by sync: ComposerEditorSync) -> Bool {
+    let others = (editors[thread] ?? []).compactMap(\.sync).filter { $0 !== sync }
+    guard !others.isEmpty else { return false }
+    revisions[thread, default: 0] &+= 1
+    for other in others { other.adopt?() }
+    return true
   }
 }
