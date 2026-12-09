@@ -403,6 +403,33 @@ func worktreeSetupFreshTests(_ t: T) throws {
   FreshWorktrees.forget(fifth.path, token: fifth.freshToken)
   t.expect(!FreshWorktrees.claim(fifth.freshToken, at: fifth.path), "forgotten")
 
+  // The claim hands over which folder was claimed, for setup to check every later step against.
+  let sixth = try Git.addWorktreeWithReceipt(repo: repo, branch: "task-six", root: root).get()
+  t.eq(FreshWorktrees.claimedFolder(sixth.freshToken, at: sixth.path), FreshWorktrees.Folder(sixth.path))
+
+  // A Ramble launch killed after `git worktree add` and before its thread claimed the setup:
+  // the relaunch reuses the checkout with no token, and recovers one only for a folder made
+  // after the launch began.
+  let began = Date()
+  let killed = try Git.addOrReuseWorktree(from: repo, newBranch: "task-killed", root: root).get()
+  FreshWorktrees.forget(killed.worktree.path)  // the process that held the note is gone
+  let relaunch = try Git.addOrReuseWorktree(from: repo, newBranch: "task-killed", root: root).get()
+  t.expect(relaunch.reused && relaunch.worktree.freshToken == nil)
+  t.eq(FreshWorktrees.noteRecovered(relaunch.worktree.path, bornAfter: Date().addingTimeInterval(60)), nil)
+  let recovered = FreshWorktrees.noteRecovered(relaunch.worktree.path, bornAfter: began.addingTimeInterval(-1))
+  t.expect(FreshWorktrees.claim(recovered, at: relaunch.worktree.path), "the interrupted launch's checkout is claimed")
+  // A link at the path is not the folder: nothing to recover.
+  let linkPath = root + "/link-to-killed"
+  try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: relaunch.worktree.path)
+  t.eq(FreshWorktrees.noteRecovered(linkPath, bornAfter: began.addingTimeInterval(-1)), nil)
+  // The launch's start is saved with the task; a value another build wrote reads as unset.
+  var task = RambleTask(key: "k", title: "T", prompt: "P", agent: "claude")
+  task.launchStarted = began
+  let decoded = try JSONDecoder().decode(RambleTask.self, from: JSONEncoder().encode(task))
+  t.eq(decoded.launchStarted.map { Int($0.timeIntervalSince1970) }, Int(began.timeIntervalSince1970))
+  let odd = try JSONDecoder().decode(RambleTask.self, from: Data(#"{"key":"k","launchStarted":"soon"}"#.utf8))
+  t.eq(odd.launchStarted, nil)
+
   try subagentWorktreeSetupNoticeTests(t)
 }
 
@@ -424,6 +451,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
     try? FileManager.default.removeItem(atPath: dst)
   }
   write("SECRET=1\n", src + "/.env")
+  guard let dstFolder = FreshWorktrees.Folder(dst) else { return t.fail("the worktree's identity") }
 
   // Whatever the user's shell is, tmux must not hand it the wrapper to parse: fish reads
   // quoting differently. A stand-in shell records how it is started; only the script's own
@@ -547,7 +575,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let lateReports = Reported()
   WorktreeSetupRuns.commandTimeout = 0.5
   WorktreeSetupRuns.start(
-    thread: late, setup: WorktreeSetup(command: "sleep 3"), from: src, to: dst,
+    thread: late, setup: WorktreeSetup(command: "sleep 3"), from: src, to: dst, folder: dstFolder,
     session: Tmux.threadSessionName(late), socket: socket
   ) { lateReports.add($0) }
   let lateEnd = Date().addingTimeInterval(20)
@@ -562,7 +590,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let doomedSession = Tmux.threadSessionName(doomed)
   let reported = Reported()
   WorktreeSetupRuns.start(
-    thread: doomed, setup: WorktreeSetup(command: "sleep 60; exit 4"), from: src, to: dst,
+    thread: doomed, setup: WorktreeSetup(command: "sleep 60; exit 4"), from: src, to: dst, folder: dstFolder,
     session: doomedSession, socket: socket
   ) { reported.add($0) }
   let up = Date().addingTimeInterval(10)
@@ -581,7 +609,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   // A setup that runs to the end reports a failing command once, and leaves nothing tracked.
   let failing = UUID()
   WorktreeSetupRuns.start(
-    thread: failing, setup: WorktreeSetup(copy: ["../nope"], command: "exit 5"), from: src, to: dst,
+    thread: failing, setup: WorktreeSetup(copy: ["../nope"], command: "exit 5"), from: src, to: dst, folder: dstFolder,
     session: Tmux.threadSessionName(failing), socket: socket
   ) { reported.add($0) }
   let ended = Date().addingTimeInterval(20)
@@ -600,12 +628,54 @@ func worktreeSetupCommandTests(_ t: T) throws {
     .trimmingCharacters(in: .whitespacesAndNewlines) != "1", Date() < watching { Thread.sleep(forTimeInterval: 0.1) }
   let notices = Reported()
   WorktreeSetupRuns.start(
-    thread: busy, setup: WorktreeSetup(command: "true"), from: src, to: dst, session: busySession, socket: socket
+    thread: busy, setup: WorktreeSetup(command: "true"), from: src, to: dst, folder: dstFolder, session: busySession, socket: socket
   ) { notices.add($0) }
   let noticed = Date().addingTimeInterval(20)
   while WorktreeSetupRuns.isRunning(busy), Date() < noticed { Thread.sleep(forTimeInterval: 0.1) }
   t.expect(notices.updates.count == 1 && notices.updates.first?.isFailure == false
     && notices.lines.first?.contains("second tmux window") == true, "a notice says where it runs: \(notices.lines)")
+
+  // The worktree was moved after its claim and its old path now leads to another folder:
+  // nothing is copied there, and the command never runs in it.
+  let fm = FileManager.default
+  let other = scratchDir("setup-cmd-other")
+  let claimed = scratchDir("setup-cmd-claimed")
+  defer { for path in [other, claimed, claimed + "-moved"] { try? fm.removeItem(atPath: path) } }
+  guard let claimedFolder = FreshWorktrees.Folder(claimed) else { return t.fail("the claimed folder's identity") }
+  try fm.moveItem(atPath: claimed, toPath: claimed + "-moved")
+  try fm.createSymbolicLink(atPath: claimed, withDestinationPath: other)
+  let swapped = WorktreeSetup(copy: [".env"], command: "touch ran.txt").run(
+    from: src, to: claimed, folder: claimedFolder, session: Tmux.threadSessionName(UUID()), socket: socket)
+  t.expect(swapped.report.folderReplaced && swapped.report.copied.isEmpty, "\(swapped.report)")
+  t.eq(swapped.command, .none)
+  t.expect(!fm.fileExists(atPath: other + "/.env") && !fm.fileExists(atPath: other + "/ran.txt"))
+  let bare = WorktreeSetup(command: "touch ran.txt").run(
+    from: src, to: claimed, folder: claimedFolder, session: Tmux.threadSessionName(UUID()), socket: socket)
+  t.expect(bare.report.folderReplaced && bare.command == .none, "with nothing to copy too: \(bare)")
+  // A link back to the folder that was claimed still leads to the worktree, which is set up.
+  try fm.removeItem(atPath: claimed)
+  try fm.createSymbolicLink(atPath: claimed, withDestinationPath: claimed + "-moved")
+  t.eq(WorktreeSetup(copy: [".env"]).apply(from: src, to: claimed, folder: claimedFolder).copied, [".env"])
+  // The wrapper checks for itself, after tmux has resolved the path again.
+  let wrapped = WorktreeSetup(command: "touch ran.txt").startCommand(
+    session: Tmux.threadSessionName(UUID()), cwd: other, folder: claimedFolder, socket: socket)
+  guard case .started(let wrongRun) = wrapped else { return t.fail("wrapper started: \(wrapped)") }
+  t.eq(WorktreeSetup.waitForExit(wrongRun, timeout: 20, socket: socket), .folderReplaced)
+  t.expect(!fm.fileExists(atPath: other + "/ran.txt"), "the command didn't run in the other folder")
+  let rightStart = WorktreeSetup(command: "touch ran.txt").startCommand(
+    session: Tmux.threadSessionName(UUID()), cwd: claimed, folder: claimedFolder, socket: socket)
+  guard case .started(let rightRun) = rightStart else { return t.fail("wrapper started: \(rightStart)") }
+  t.eq(WorktreeSetup.waitForExit(rightRun, timeout: 20, socket: socket), .exited(0))
+  t.expect(fm.fileExists(atPath: claimed + "-moved/ran.txt"), "and does in the claimed one")
+  let replacedRun = UUID()
+  let replacedReports = Reported()
+  WorktreeSetupRuns.start(
+    thread: replacedRun, setup: WorktreeSetup(command: "true"), from: src, to: other, folder: claimedFolder,
+    session: Tmux.threadSessionName(replacedRun), socket: socket
+  ) { replacedReports.add($0) }
+  let replacedEnd = Date().addingTimeInterval(20)
+  while WorktreeSetupRuns.isRunning(replacedRun), Date() < replacedEnd { Thread.sleep(forTimeInterval: 0.1) }
+  t.expect(replacedReports.lines.first?.contains("moved or replaced") == true, "reported: \(replacedReports.lines)")
 
   let left = (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? []
   for file in [statusFile, secondFile, goneFile, slowRun.statusFile, thirdRun.statusFile] {

@@ -306,13 +306,20 @@ extension AppModel {
       $0.status = .launching
       $0.launchError = nil
       // Saved before git runs, so a quit mid-launch retries the same branch and reuses the
-      // checkout it may already have made.
+      // checkout it may already have made, and can still claim its setup.
       $0.branch = plan.branch
+      if $0.launchStarted == nil { $0.launchStarted = Date() }
     }
+    let launchStarted = self.ramble(id)?.task(key)?.launchStarted
     let root = config.worktreeRoot
     Task {
       let (made, start) = await Task.detached {
-        let made = Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root)
+        var made = Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root)
+        // An interrupted launch's checkout gets the setup that launch never ran.
+        if case .success(var found) = made, found.reused, let launchStarted {
+          found.worktree.freshToken = FreshWorktrees.noteRecovered(found.worktree.path, bornAfter: launchStarted)
+          made = .success(found)
+        }
         // The commit the branch was really created at. Nil for a checkout an interrupted
         // launch left: its branch already existed.
         let start = (try? made.get()).flatMap { $0.reused ? nil : $0.worktree.head }
@@ -354,9 +361,11 @@ extension AppModel {
           $0.status = .started
           $0.threadID = t.id
           $0.branch = wt.branch
+          $0.launchStarted = nil
         }
         persist()
         runWorktreeSetup(for: t, freshWorktree: wt.freshToken)
+        if reused, wt.freshToken == nil { noteWorktreeSetupNotRun(for: t) }
         session(for: t, cachedItems: []).send(plan.prompt)
         reconcileRamble(id)
       case .failure(let e):

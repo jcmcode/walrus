@@ -52,6 +52,11 @@ extension AppModel {
           // A commit landed on the branch or on the base between the re-read and the merge.
           plan = await read()
           continue
+        case .failure(let e) where e.landed:
+          // Merged as confirmed; only bringing the main checkout along went wrong.
+          postNotification(
+            AppNotification(
+              kind: .error, title: thread.title, body: Self.brief(e.message), threadID: thread.id, agent: thread.agent))
         case .failure(let e):
           let state = e.nothingChanged ? ", nothing changed" : ""
           postNotification(
