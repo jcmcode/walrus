@@ -55,10 +55,21 @@ enum ComposerKeyChecks {
       print("composer keys: FAILED: no editor in the composer")
       return
     }
+    /// The characters a real press of each key carries. An event with none matches every menu
+    /// item that has no shortcut: a plain Tab the composer passed on chose "About Walrus" and
+    /// put the About panel in the middle of the user's screen until the run ended.
+    let characters: [UInt16: String] = [
+      36: "\r", 48: "\t",
+      125: String(UnicodeScalar(NSDownArrowFunctionKey)!), 126: String(UnicodeScalar(NSUpArrowFunctionKey)!),
+    ]
     func press(_ keyCode: UInt16, _ flags: NSEvent.ModifierFlags) {
+      guard let chars = characters[keyCode] else {
+        failures.append("no characters known for key \(keyCode)")
+        return
+      }
       guard let e = NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+        windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
         isARepeat: false, keyCode: keyCode)
       else { return }
       tv.keyDown(with: e)
