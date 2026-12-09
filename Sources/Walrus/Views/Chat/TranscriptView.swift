@@ -123,7 +123,8 @@ struct TranscriptView: View {
       // As the composer: not while its agent is switched off or missing.
       model.unavailableAgentMessage(for: session.thread) == nil
     {
-      RetryPromptBar { session.retry() }.padding(.top, 8)
+      // The row this bar was drawn under, not whichever error is current when it is clicked.
+      RetryPromptBar { session.retry(errorID: id) }.padding(.top, 8)
     }
     if let err = session.lastError, session.status == .error,
       !rows.contains(where: { $0.item.kind == .error && $0.item.text == err })

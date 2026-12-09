@@ -123,6 +123,13 @@ public class ThreadSession {
     /// the transcript once, so the window can tell a repeat delivery from a new prompt.
     var returned: ReturnedPrompt { ReturnedPrompt(id: id, text: text, attachments: attachments) }
   }
+  /// Whether a prompt is waiting to go out: a queued follow-up, or a Retry attempt held
+  /// for a reconnect or a mode choice (which `queued` leaves out). A session that has one
+  /// is not idle, whatever its status says.
+  public var hasPendingPrompts: Bool {
+    _ = queueRevision
+    return !queue.isEmpty
+  }
   /// One id per `queued` entry, for removing or editing it. Nil when the queue can only be
   /// shown: a session host from before queue editing, or a subagent, whose parent may be
   /// waiting on the very prompt a removal would take away.
@@ -136,6 +143,20 @@ public class ThreadSession {
   /// Off for a window that can't take prompts back (an older GUI on this host): the queue
   /// is then dropped the way it always was, bubbles kept.
   @ObservationIgnored package var returnsUnsentPrompts = true
+  /// With nothing to take prompts back (the session host stopping with no window): a
+  /// dropped queue stays in the transcript, but marked as never sent (`putBack`).
+  @ObservationIgnored package var marksUnsentPrompts = false
+  /// The window saved these returned prompts in a draft. A session host keeps a return
+  /// until it hears so; `confirmed` runs once it has, and the ids need not be remembered
+  /// any longer. In-process there is nobody to tell.
+  public func returnsSaved(_ ids: [String], confirmed: @escaping @MainActor () -> Void) { confirmed() }
+  /// Permission prompt ids are unique to one prompt (see `PermissionPrompt.id`), so an
+  /// answer held outside the session, such as a notification banner's, is safe to deliver
+  /// late. False only for a session host from before that.
+  public var hasUniquePromptIDs: Bool { true }
+  /// Whether whatever runs this session lists `feature`. An in-process session is this
+  /// build, which has them all.
+  package func hostLists(_ feature: SessionHostFeature) -> Bool { true }
   /// Nobody reads a subagent's or a hidden helper's composer, so theirs are dropped as before.
   private var returnsPrompts: Bool { returnsUnsentPrompts && !thread.isSubagent && !thread.isHidden }
   /// The prompt of the turn in flight (written to the agent or not yet).
@@ -339,7 +360,7 @@ public class ThreadSession {
   /// Mirrors can see turns, queued prompts and running subagents. Only the host can
   /// also check pending ACP requests and the live adapter's ability to load history.
   package var hasWorkForUpdate: Bool {
-    isBusy || !queued.isEmpty || subagents.contains { $0.info.isRunning }
+    isBusy || hasPendingPrompts || subagents.contains { $0.info.isRunning }
   }
 
   var canRestartForUpdate: Bool {
@@ -409,8 +430,10 @@ public class ThreadSession {
     guard !prompts.isEmpty else { return }
     appendItem(ChatItem(kind: .info, text: "Not sent to the agent:"))
     for p in prompts {
-      appendItem(ChatItem(id: p.id ?? UUID().uuidString, kind: .user, text: p.text,
-        attachments: p.attachments.isEmpty ? nil : p.attachments))
+      var row = ChatItem(id: p.id ?? UUID().uuidString, kind: .user, text: p.text,
+        attachments: p.attachments.isEmpty ? nil : p.attachments)
+      row.unsent = true
+      appendItem(row)
     }
     flushItems()
   }
@@ -433,6 +456,13 @@ public class ThreadSession {
   /// Reconnect if needed and send the interrupted prompt again, with its attachments and
   /// without a second bubble. The agent runs it from the start: anything the failed turn
   /// already did may happen twice.
+  /// Retry, for the button under the error row `errorID`: does nothing if that is no
+  /// longer the error Retry answers (another prompt failed between render and click).
+  public func retry(errorID: String) {
+    guard retryItemID == errorID else { return }
+    retry()
+  }
+
   public func retry() {
     // Not with the agent switched off in Settings (the composer is disabled then too), and
     // never in a subagent: its parent owns what it is asked.
@@ -454,9 +484,15 @@ public class ThreadSession {
     // A Retry attempt is only dropped: its bubble stays where the failed attempt left it.
     let unsent = ((first.map { [$0] } ?? []) + queue).filter { !$0.isRetry }
     queue.removeAll()
-    guard returnsPrompts, !unsent.isEmpty else { return }
-    removeBubbles(unsent)
-    onPromptsReturned?(thread, unsent.map(\.returned))
+    guard !unsent.isEmpty, !thread.isSubagent, !thread.isHidden else { return }
+    if returnsUnsentPrompts {
+      removeBubbles(unsent)
+      onPromptsReturned?(thread, unsent.map(\.returned))
+    } else if marksUnsentPrompts {
+      // Still in the transcript, but under a line that says the agent never got them.
+      removeBubbles(unsent)
+      putBack(unsent.map(\.returned))
+    }
   }
 
   /// Removing rows isn't an in-place edit: the `items` setter re-syncs every row and
@@ -1388,14 +1424,38 @@ public class ThreadSession {
     onRowEdits?(IndexSet(integer: i))
   }
 
-  /// What a `session/load` replay adds after the cached transcript. A prompt that Retry sent
-  /// again counts once per attempt, as the agent's history has it.
+  /// What a `session/load` replay adds after the cached transcript: the turns that
+  /// continued elsewhere (the agent's own TUI). The cache is authoritative for what it
+  /// has; turns are lined up by user-message text, as `TranscriptReducer.mergeReplay` does,
+  /// with two differences. A row marked `unsent` was never a turn and is left out. A prompt
+  /// Retry sent again (`resent`) may be in the agent's history once per attempt or only
+  /// once, so it takes as many consecutive copies as the replay really has, up to that
+  /// count, instead of assuming a number.
   package nonisolated static func replayTail(cache: [ChatItem], replay: [ChatItem]) -> [ChatItem] {
-    let counted = cache.flatMap { item -> [ChatItem] in
-      let again = item.kind == .user ? min(max(item.resent ?? 0, 0), 16) : 0
-      return Array(repeating: item, count: 1 + again)
+    if cache.isEmpty { return replay }
+    func norm(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let turns = cache.filter { $0.kind == .user && $0.unsent != true }
+    let at = replay.indices.filter { replay[$0].kind == .user }
+    let said = at.map { norm(replay[$0].text) }
+    guard said.count > turns.count else { return [] }
+    if turns.isEmpty { return replay }  // the cache held only notices
+    func from(_ next: Int) -> [ChatItem] { next < at.count ? Array(replay[at[next]...]) : [] }
+    var next = 0
+    for turn in turns {
+      let text = norm(turn.text)
+      guard next < said.count, said[next] == text else {
+        // Not the same history from the start: continue after the last cached turn, if
+        // the replay has it at all.
+        return said.lastIndex(of: norm(turns[turns.count - 1].text)).map { from($0 + 1) } ?? []
+      }
+      next += 1
+      var again = max(turn.resent ?? 0, 0)
+      while again > 0, next < said.count, said[next] == text {
+        next += 1
+        again -= 1
+      }
     }
-    return Array(TranscriptReducer.mergeReplay(cache: counted, replay: replay).dropFirst(counted.count))
+    return from(next)
   }
 
   // MARK: - Incoming
@@ -1543,10 +1603,10 @@ public class ThreadSession {
       flushItems()
       return
     }
-    // Ids are stringified for the UI; keep them unique even if an agent mixes 1 and "1".
-    var pid = id.description
-    if permissions.contains(where: { $0.prompt.id == pid }) { pid += "#\(UUID().uuidString.prefix(6))" }
-    let prompt = PermissionPrompt(id: pid, tool: tool, options: opts)
+    // Its own id, not the adapter's request id (kept beside it for the reply): that one
+    // starts over after a reconnect, where an answer still held for an old prompt, in a
+    // notification banner say, would match a new one.
+    let prompt = PermissionPrompt(id: UUID().uuidString, tool: tool, options: opts)
     permissions.append((id, prompt))
     flushItems()
     guard permission == nil else { return }  // queued behind the visible prompt

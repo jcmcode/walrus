@@ -57,6 +57,11 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// `host/quit`'s `returns`. Without it from the window the host drops a stopped queue the
   /// old way (bubbles kept) rather than removing text nobody would provably put back.
   case returnReceipts
+  /// Host: every `PermissionPrompt.id` it reports is unique to that one prompt, so an
+  /// answer the window held for a while (a notification banner) can't match a later
+  /// prompt. A host without it uses the adapter's request ids, which recur after a
+  /// reconnect: the window offers no deferred answers there.
+  case uniquePromptIDs
 
   package static let all = allCases.map(\.rawValue)
 }

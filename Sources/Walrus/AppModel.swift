@@ -651,7 +651,7 @@ final class AppModel {
     let visible = Set(workspace.threadIDs)
     for (id, s) in sessions where !visible.contains(id) {
       if let pid = s.thread.parentThreadID, sessions[pid]?.isBusy == true { continue }
-      guard s.isConnected, !s.isBusy, s.permission == nil, s.queued.isEmpty,
+      guard s.isConnected, !s.isBusy, s.permission == nil, !s.hasPendingPrompts,
         let a = activity[id], now.timeIntervalSince(a.at) > Self.idleReapAfter
       else { continue }
       s.shutdown()
@@ -1290,7 +1290,7 @@ final class AppModel {
   var quitBusyCount: Int {
     let shared = StatusHelperCleanup(threads).sharedIDs
     return sessions.values.filter {
-      ($0.isBusy || !$0.queued.isEmpty)
+      ($0.isBusy || $0.hasPendingPrompts)
         && (shared.contains($0.thread.id)
           || !$0.thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[$0.thread.projectID]?.threadID))
     }.count

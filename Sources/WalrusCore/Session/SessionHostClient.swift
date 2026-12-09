@@ -475,18 +475,25 @@ public final class SessionHostClient {
     }
   }
 
-  /// Hand returned prompts to their threads, then tell the host. `onPromptsReturned` has
-  /// each one in a saved draft by the time it returns and skips one it had already saved, so
-  /// the receipt only ever follows the save: a crash before it means the host sends the
-  /// prompt again and it is skipped, never applied twice or dropped.
-  private func takeBack(_ returned: [PromptReturn], receipt: Bool = true) {
-    guard !returned.isEmpty else { return }
+  /// Hand returned prompts to their threads. Nothing is acknowledged here: whatever takes
+  /// them answers through `ThreadSession.returnsSaved` with the ids it has on disk, and
+  /// only those. A thread with nothing to take its prompts, or a save that failed, sends
+  /// no receipt, and the host keeps the text and offers it again.
+  private func takeBack(_ returned: [PromptReturn]) {
     for back in returned {
       sessionForDelivery?(back.thread)?.onPromptsReturned?(back.thread, back.prompts)
     }
-    let ids = returned.flatMap(\.prompts).compactMap(\.id)
-    guard receipt, !ids.isEmpty, supports(.returnReceipts) else { return }
-    send("host/returned") { ["ids": .array(ids.map { .string($0) })] }
+  }
+
+  /// Tell the host these returned prompts are saved in a draft; it then drops its copy.
+  /// `confirmed` runs once the host has answered, never if it didn't (or is gone, as
+  /// after Quit: the next host still has them on file and asks again).
+  func acknowledgeReturns(_ ids: [String], confirmed: @escaping @MainActor () -> Void) {
+    guard !closed, !ids.isEmpty, supports(.returnReceipts) else { return }
+    channel.submit("host/returned", params: ["ids": .array(ids.map { .string($0) })],
+      timeout: Self.controlTimeout, decode: { $0 }) { result in
+      if case .success = result { confirmed() }
+    }
   }
 
   /// A legacy handoff releases ownership even when it refuses to exit. Publish the
@@ -568,12 +575,14 @@ public final class SessionHostClient {
     let returns = supports(.returnReceipts)
     let reply = try channel.call("host/quit", params: returns ? ["returns": true] : [:],
       timeout: Self.shutdownTimeout) {
-      returns ? try $0.unpack(SessionQuitReply.self)
-        : SessionQuitReply(threads: try $0.unpack([ThreadInfo].self), returned: nil)
+      // The bare list is also what a host sends a window it doesn't return prompts to.
+      if returns, let wide = try? $0.unpack(SessionQuitReply.self) { return wide }
+      return SessionQuitReply(threads: try $0.unpack([ThreadInfo].self), returned: nil)
     }
     disconnect()
-    // The queues this stopped go back to their composers; the host is gone, so no receipt.
-    takeBack(reply.returned ?? [], receipt: false)
+    // The queues this stopped go back to their composers. The host is gone and can take
+    // no receipt; it left them on file, and the next host settles that.
+    takeBack(reply.returned ?? [])
     let threads = reply.threads
     for info in threads {
       if let s = sessionForDelivery?(info), s.thread != info {

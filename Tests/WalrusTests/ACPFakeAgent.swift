@@ -341,9 +341,9 @@ func acpRobustnessTests(_ t: T) throws {
         guard let p = s.permission else { return }
         asks.append(p.id)
         DispatchQueue.main.async {
-          if p.id == "a" {
+          if asks.first == p.id {
             s.respond(optionID: "bogus")  // not an option: ignored
-            t.eq(s.permission?.id, "a")
+            t.eq(s.permission?.id, p.id)
             s.respond(optionID: "allow")
           } else {
             s.respond(promptID: p.id, optionID: "deny")
@@ -353,7 +353,8 @@ func acpRobustnessTests(_ t: T) throws {
       }
       s.send("perm2")
       t.expect(rig.wait { ends == 1 }, "perm turn ended")
-      t.eq(asks, ["a", "7"])
+      // The session's own ids, not the adapter's request ids ("a" and 7).
+      t.expect(asks.count == 2 && Set(asks).count == 2 && asks.allSatisfy { UUID(uuidString: $0) != nil })
       t.eq(lastText(s), "a=allow,7=deny")
       t.eq(s.permission, nil)
       s.shutdown()
