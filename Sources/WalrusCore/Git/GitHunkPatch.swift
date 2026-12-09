@@ -184,11 +184,12 @@ extension Git {
   /// Discard is the one that can't be undone, and the agent may be writing the file at the
   /// same time. It changes only the hunk's bytes, in the file itself (`discardInPlace`):
   /// the file is read before and after the diff is read again, and equal bytes prove the
-  /// diff describes them. `beforeWrite` is for the tests: it runs between working out the
+  /// diff describes them. `afterBackup`, also for the tests, runs once the copy of the old
+  /// bytes is saved, before the file is looked at a last time. `beforeWrite` is for the tests: it runs between working out the
   /// result and the last look at the file.
   package static func applyHunk(
     _ cwd: String, path: String, shown: String, hunk index: Int, action: HunkAction,
-    beforeWrite: (() -> Void)? = nil
+    beforeWrite: (() -> Void)? = nil, afterBackup: (() -> Void)? = nil
   ) -> Result<Void, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     guard let exe = Shell.which("git") else { return .failure(GitError("git not found in PATH")) }
@@ -218,7 +219,7 @@ extension Git {
     if let before {
       return discardInPlace(
         exe, root: root, path: path, hunk: current.hunks[matches[0]].map { Array($0) }, before: before,
-        beforeWrite: beforeWrite)
+        beforeWrite: beforeWrite, afterBackup: afterBackup)
     }
     // No `--unidiff-zero` and no `-C<n>`: every context line has to match. `-p1` and the
     // `apply.*` settings are pinned for the same reason the diff's prefixes are.
@@ -441,7 +442,8 @@ extension Git {
   /// that fails the message names the copy. The copy is removed once the file is right. A
   /// file with more than one hard link is refused: rewriting it would change every name.
   private static func discardInPlace(
-    _ exe: String, root: String, path: String, hunk: [[UInt8]], before: WorkingFile, beforeWrite: (() -> Void)?
+    _ exe: String, root: String, path: String, hunk: [[UInt8]], before: WorkingFile, beforeWrite: (() -> Void)?,
+    afterBackup: (() -> Void)?
   ) -> Result<Void, GitError> {
     let file = root + "/" + path
     guard WorkingFile.read(file) == before else { return .failure(GitError(staleHunk)) }
@@ -481,6 +483,14 @@ extension Git {
     switch Self.writeBackup(before.bytes, beside: file) {
     case .failure(let e): return .failure(e)
     case .success(let made): backup = made
+    }
+    // Saving and reading back the copy takes a moment: a program that saved the file in
+    // place meanwhile would be overwritten, and the copy wouldn't hold its bytes. Looked at
+    // again last, through the same descriptor, right before the write.
+    afterBackup?()
+    guard let last = WorkingFile.read(fd: fd), last == before else {
+      unlink(backup)
+      return .failure(GitError(staleHunk))
     }
     let why = { String(cString: strerror(errno)) }
     if let failure = Self.overwrite(fd, with: result) {

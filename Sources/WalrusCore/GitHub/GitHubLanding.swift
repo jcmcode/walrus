@@ -147,6 +147,13 @@ extension GitHub {
     return o?["isInOrganization"] as? Bool
   }
 
+  /// Asks GitHub for the root of a repository's fork network (`source`, or the repository
+  /// itself when it isn't a fork). A pull request can only come from the same network.
+  package static func networkArgs(host: String?, owner: String, name: String) -> [String] {
+    ["gh", "api"] + (host.map { ["--hostname", $0] } ?? [])
+      + ["repos/\(owner)/\(name)", "--jq", ".source.full_name // .full_name"]
+  }
+
   /// Opens a pull request from `head` (`owner:branch`) through the REST API, which accepts
   /// an organization as the owner where `gh pr create --head` doesn't
   /// (https://github.com/cli/cli/issues/10093). `-f` passes every text as a plain string, so
@@ -160,12 +167,10 @@ extension GitHub {
     var args = ["gh", "api", "--method", "POST"] + (repository.host.map { ["--hostname", $0] } ?? [])
     args += ["repos/\(repository.nameWithOwner)/pulls", "-f", "title=\(title)", "-f", "body=\(body)"]
     args += ["-f", "base=\(base)", "-f", "head=\(head)"]
-    let baseOwner = repository.nameWithOwner.split(separator: "/").first.map(String.init)?.lowercased()
+    // Always named, so the owner in `head` can't resolve to another of that owner's
+    // repositories. GitHub takes the name alone; the owner is `head`'s.
     let parts = headRepo?.split(separator: "/").map(String.init) ?? []
-    if parts.count == 2, parts[0].lowercased() == baseOwner {
-      // GitHub wants the repository's own name here, its owner is the base's.
-      args += ["-f", "head_repo=\(parts[1])"]
-    }
+    if parts.count == 2 { args += ["-f", "head_repo=\(parts[1])"] }
     args += ["-F", "draft=\(draft)", "--jq", ".html_url"]
     return args
   }
@@ -313,6 +318,27 @@ extension GitHub {
     // is for the confirmed commit, so the branch there must end up exactly at it. Asked of,
     // and pushed to, the one address that was shown and checked (`pushRefusal` allows one).
     guard let url = now.pushURLs.first else { return .failed(GitHubError("Couldn't read where '\(remote)' pushes to.")) }
+    // A fork must be in the base repository's network, or GitHub opens the pull request from
+    // another repository of the same owner, or refuses after the push.
+    if now.pushesToBaseRepository == false, let pushed = now.pushRepository {
+      func root(_ owner: String, _ name: String) -> Result<String, GitHubError> {
+        let r = tools.run(networkArgs(host: repository.host, owner: owner, name: name), cwd)
+        let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return r.ok && !s.isEmpty ? .success(s.lowercased()) : .failure(GitHubErrors.classify(r))
+      }
+      let parts = repository.nameWithOwner.split(separator: "/").map(String.init)
+      switch (root(pushed.owner, pushed.name), root(parts.first ?? "", parts.last ?? "")) {
+      case (.success(let fork), .success(let base)) where fork == base: break
+      case (.success, .success):
+        return .failed(
+          GitHubError(
+            "\(pushed.owner)/\(pushed.name), where '\(remote)' pushes, isn't a fork of \(repository.nameWithOwner), so a pull request can't come from it. Nothing was pushed. Push the branch to your fork of \(repository.nameWithOwner), then try again."
+          ))
+      case (.failure(let e), _), (_, .failure(let e)):
+        return .failed(
+          GitHubError("Couldn't ask GitHub whether \(pushed.owner)/\(pushed.name) is a fork of \(repository.nameWithOwner), so nothing was pushed. \(e.message)"))
+      }
+    }
     // The check and the push go to `url` and nowhere else.
     let routed = Git.rewrittenURLs(cwd, url)
     if routed.fetch != url || routed.push != url {

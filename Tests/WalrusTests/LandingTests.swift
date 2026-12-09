@@ -537,8 +537,12 @@ func landingMergeSafetyTests(_ t: T) throws {
   try "*.dat filter=walrusfail\n".write(toFile: dir + "/.git/info/attributes", atomically: true, encoding: .utf8)
   sh(dir, ["config", "filter.walrusfail.clean", "cat"])
   sh(dir, ["config", "filter.walrusfail.required", "true"])
+  sh(dir, ["config", "filter.walrusfail.smudge", "cat"])  // fails only once the merge runs
+  commit(dir, "m.dat", "original data")
+  commit(dir, "d.txt", "doomed")
   sh(dir, ["checkout", "-q", "-b", "feat/smudge"])
   try "smudged edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  try "replaced data\n".write(toFile: dir + "/m.dat", atomically: true, encoding: .utf8)
   sh(dir, ["rm", "-q", "b.txt"])
   try "data\n".write(toFile: dir + "/zz.dat", atomically: true, encoding: .utf8)
   sh(dir, ["add", "-A"])
@@ -556,6 +560,40 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.eq(read("a.txt"), "first\n")
   t.eq(read("b.txt"), "main moves on\n")
   t.expect(!fm.fileExists(atPath: dir + "/zz.dat"))
+  // A tracked file whose replacement failed (Git removed it first) is back, not missing.
+  t.eq(read("m.dat"), "original data\n")
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
+  // 7. An editor saved exactly the incoming version into a file the merge changes, so Git
+  // refuses the update without writing anything: that save is the user's, and stays.
+  sh(dir, ["checkout", "-q", "-b", "feat/same"])
+  try "incoming\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  sh(dir, ["commit", "-q", "-am", "incoming a"])
+  sh(dir, ["checkout", "-q", "main"])
+  raced = race("feat/same", at: .updatingCheckout) {
+    try? "incoming\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced { t.expect(!e.landed, e.message) } else { t.fail("merged over a dirty file") }
+  t.eq(read("a.txt"), "incoming\n")
+  t.eq(head(), before)
+  sh(dir, ["checkout", "--", "a.txt"])
+  // 8. A tracked file the merge deletes was turned into a folder of the user's files: the
+  // failed update's undo leaves that folder and what is in it alone.
+  sh(dir, ["checkout", "-q", "-b", "feat/dir"])
+  sh(dir, ["rm", "-q", "d.txt"])
+  try "more data\n".write(toFile: dir + "/zz2.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "-A"])
+  sh(dir, ["commit", "-q", "-m", "drop d, add data"])
+  sh(dir, ["checkout", "-q", "main"])
+  raced = race("feat/dir", at: .updatingCheckout) {
+    try? fm.removeItem(atPath: dir + "/d.txt")
+    try? fm.createDirectory(atPath: dir + "/d.txt", withIntermediateDirectories: true)
+    try? "keep me\n".write(toFile: dir + "/d.txt/keep.txt", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced { t.expect(!e.landed, e.message) } else { t.fail("merged with a folder in the way") }
+  t.eq(read("d.txt/keep.txt"), "keep me\n")
+  t.eq(head(), before)
+  try fm.removeItem(atPath: dir + "/d.txt")
+  sh(dir, ["checkout", "--", "d.txt"])
   t.eq(rev(dir, ["status", "--porcelain"]), "")
   sh(dir, ["config", "--remove-section", "filter.walrusfail"])
   try fm.removeItem(atPath: dir + "/.git/info/attributes")
@@ -817,7 +855,8 @@ func landingPullRequestTests(_ t: T) throws {
       repository: upstream, title: "@T", body: "B", base: "trunk", head: "org:feat", headRepo: "org/widget", draft: true),
     [
       "gh", "api", "--method", "POST", "--hostname", "github.com", "repos/acme/widget/pulls", "-f", "title=@T", "-f",
-      "body=B", "-f", "base=trunk", "-f", "head=org:feat", "-F", "draft=true", "--jq", ".html_url",
+      "body=B", "-f", "base=trunk", "-f", "head=org:feat", "-f", "head_repo=widget", "-F", "draft=true", "--jq",
+      ".html_url",
     ])
   t.eq(
     GitHub.createPRAPIArgs(
@@ -828,10 +867,9 @@ func landingPullRequestTests(_ t: T) throws {
   var orgFork = r
   orgFork.pushURLs = ["git@github.com:org/widget.git"]
   orgFork.pushRepositoryName = "org/widget"
-  t.expect(orgFork.headNeedsAPI, "GitHub didn't say who owns it")
+  // Every fork names its head repository, whoever owns it.
+  t.expect(orgFork.headNeedsAPI)
   orgFork.pushOwnerIsOrganization = false
-  t.expect(!orgFork.headNeedsAPI)
-  orgFork.pushOwnerIsOrganization = true
   t.expect(orgFork.headNeedsAPI)
   orgFork.pushRepositoryName = "acme/widget"  // not a fork after all
   t.expect(!orgFork.headNeedsAPI)
@@ -967,6 +1005,8 @@ func landingPullRequestCreateTests(_ t: T) throws {
     var names = ["github.com/me/r": "me/r", "github.com/org/r": "org/r"]
     /// `isInOrganization` per repository; left out of the answer for the rest.
     var organizations = ["me/r": false, "org/r": true]
+    /// The root of each repository's fork network.
+    var networks = ["o/r": "o/r", "me/r": "o/r", "org/r": "o/r"]
     var branchCheckFails: Shell.Result?
     /// Where the bare repositories standing in for GitHub's are.
     var remotesRoot = ""
@@ -995,6 +1035,15 @@ func landingPullRequestCreateTests(_ t: T) throws {
             let r = Shell.run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"])
             if let headOverride = self.headOverride { return Shell.Result(status: 0, stdout: headOverride + "\n", stderr: "") }
             return r.ok ? r : Shell.Result(status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)")
+          }
+          if args.prefix(2) == ["gh", "api"], args.last == ".source.full_name // .full_name",
+            let path = args.first(where: { $0.hasPrefix("repos/") })
+          {
+            let name = String(path.dropFirst("repos/".count))
+            guard let root = self.networks[name] else {
+              return Shell.Result(status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)")
+            }
+            return Shell.Result(status: 0, stdout: root + "\n", stderr: "")
           }
           if args.prefix(4) == ["gh", "api", "--method", "POST"] {
             return Shell.Result(status: 0, stdout: "https://github.com/o/r/pull/8\n", stderr: "")
@@ -1025,6 +1074,10 @@ func landingPullRequestCreateTests(_ t: T) throws {
   }
   func headCheck(_ branch: String, owner: String = "o") -> [String] {
     GitHub.headCheckArgs(host: "github.com", owner: owner, name: "r", branch: branch)
+  }
+  func apiArgs(base: String, head: String, headRepo: String) -> [String] {
+    GitHub.createPRAPIArgs(
+      repository: repository, title: "T", body: "B", base: base, head: head, headRepo: headRepo, draft: false)
   }
   func prArgs(base: String, head: String) -> [String] {
     GitHub.createPRArgs(title: "T", body: "B", base: base, draft: false, head: head, repo: "github.com/o/r")
@@ -1197,8 +1250,19 @@ func landingPullRequestCreateTests(_ t: T) throws {
   if case .created = create(gh, plan) {} else { t.fail("create fork") }
   t.eq(remoteRef(backup, "feat/fork"), head())
   t.eq(remoteRef(origin, "feat/fork"), nil)
-  t.eq(gh.calls.last, prArgs(base: "main", head: "me:feat/fork"))
+  t.eq(gh.calls.last, apiArgs(base: "main", head: "me:feat/fork", headRepo: "me/r"))
   t.expect(gh.calls.contains(GitHub.pushRepoCheckArgs(owner: "me", name: "r", host: "github.com")))
+  t.expect(gh.calls.contains(GitHub.networkArgs(host: "github.com", owner: "me", name: "r")))
+  // A repository of the same owner that isn't in the base's fork network (a standalone
+  // mirror): refused before the push, instead of GitHub opening the pull request from the
+  // owner's real fork.
+  commit(dir, "four-b.txt", "feat: four b")
+  plan = shown()
+  gh = FakeGH()
+  gh.networks["me/r"] = "me/r"
+  t.expect(message(create(gh, plan)).contains("isn't a fork of o/r"), message(create(gh, plan)))
+  t.expect(remoteRef(backup, "feat/fork") != head(), "nothing was pushed")
+  t.expect(!gh.calls.contains { $0.contains("POST") || $0.prefix(3) == ["gh", "pr", "create"] })
 
   // An organization's fork: found out before the push, and opened through the API, which
   // can name its branch, instead of `gh pr create`, which can't.
@@ -1229,7 +1293,7 @@ func landingPullRequestCreateTests(_ t: T) throws {
   gh.organizations = [:]
   plan = shown(gh)
   t.eq(plan.pushOwnerIsOrganization, nil)
-  if case .created = create(gh, plan) {} else { t.fail("create from a fork of unknown owner") }
+  if case .created = create(gh, plan) {} else { t.fail("create from a fork of unknown owner: \(message(create(gh, plan)))") }
   t.eq(gh.calls.last?.prefix(4), ["gh", "api", "--method", "POST"])
   sh(dir, ["checkout", "-q", "feat/fork"])
 
@@ -1243,7 +1307,7 @@ func landingPullRequestCreateTests(_ t: T) throws {
   if case .created = create(gh, plan, base: "") {} else { t.fail("fork main into upstream main") }
   t.eq(remoteRef(backup, "main"), head())
   t.eq(remoteRef(origin, "main"), published)  // the upstream's main was not pushed to
-  t.eq(gh.calls.last, prArgs(base: "main", head: "me:main"))
+  t.eq(gh.calls.last, apiArgs(base: "main", head: "me:main", headRepo: "me/r"))
   sh(dir, ["config", "branch.main.remote", "origin"])
 
   // Whether to push is the remote's answer at Create time, not the last fetch's.
