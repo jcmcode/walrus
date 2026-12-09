@@ -151,18 +151,33 @@ package enum ExternalEditor {
     "applescript", "osascript", "inetloc", "fileloc", "webloc", "url", "prefpane", "saver", "shortcut",
   ]
 
+  /// Scripts by name: text, whatever this Mac declares their type as.
+  private static let scriptExtensions: Set<String> = ["command", "tool", "applescript", "osascript"]
+
+  /// Decided from the file's name and `stat` alone. Nothing is read: this runs on the main
+  /// thread, and a "script" can be a pipe that never delivers a byte.
+  ///
+  /// `path` is judged as the file it resolves to: a link named `Guide.txt` that points at an
+  /// app is an app. Open `resolved(path)`, the file that was judged, not the link.
   package static func defaultOpen(path: String) -> DefaultOpen {
-    let ext = (path as NSString).pathExtension.lowercased()
+    let real = resolved(path)
+    let ext = (real as NSString).pathExtension.lowercased()
     let type = ext.isEmpty ? nil : UTType(filenameExtension: ext)
     let named = runnableExtensions.contains(ext)
     var st = stat()
     // Gone (or not there yet): nothing to show, and whatever turns up there isn't opened blind.
-    guard stat(path, &st) == 0 else { return named ? .refuse : .defaultApp }
-    if st.st_mode & S_IFMT == S_IFDIR {
+    guard lstat(real, &st) == 0 else { return named ? .refuse : .defaultApp }
+    switch st.st_mode & S_IFMT {
+    case S_IFDIR:
       // A plain folder opens in Finder; a bundle starts.
       let starts = named
         || type.map { $0.conforms(to: .application) || $0.conforms(to: .bundle) || $0.conforms(to: .executable) } == true
       return starts ? .refuse : .defaultApp
+    case S_IFREG:
+      break
+    default:
+      // A pipe, a socket, a device, a link that couldn't be resolved: not a document.
+      return .refuse
     }
     let declared = type.map {
       $0.conforms(to: .executable) || $0.conforms(to: .script) || $0.conforms(to: .application)
@@ -170,14 +185,18 @@ package enum ExternalEditor {
     // With no extension to go by, the system runs an executable file in Terminal.
     let bareExecutable = (ext.isEmpty || type?.isDynamic == true) && st.st_mode & 0o111 != 0
     guard named || declared || bareExecutable else { return .defaultApp }
-    return looksLikeText(path) ? .textEditor : .refuse
+    // Shown as text when it is a script by name or type. A bare executable usually is one
+    // too (`gradlew`, a git hook); a binary only looks like noise in a text editor, which
+    // never runs it. Installers, archives of code and location files are neither.
+    let textual = scriptExtensions.contains(ext)
+      || type.map { $0.conforms(to: .text) || $0.conforms(to: .script) || $0.conforms(to: .sourceCode) } == true
+    return textual || (bareExecutable && !named) ? .textEditor : .refuse
   }
 
-  /// No NUL in the first few kilobytes: a script, not a binary.
-  private static func looksLikeText(_ path: String) -> Bool {
-    guard let handle = FileHandle(forReadingAtPath: path) else { return false }
-    defer { try? handle.close() }
-    let head = (try? handle.read(upToCount: 4096)) ?? Data()
-    return !head.contains(0)
+  /// `path` with every link followed, or as given when it doesn't exist.
+  package static func resolved(_ path: String) -> String {
+    guard let real = realpath(path, nil) else { return path }
+    defer { free(real) }
+    return String(cString: real)
   }
 }

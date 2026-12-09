@@ -49,8 +49,10 @@ public enum ComposerSnippet {
     // Joined size: every line plus the newlines between them.
     var bytes = lines.reduce(0) { $0 + $1.utf8.count } + max(0, lines.count - 1)
     guard bytes > maxBytes else { return lines.joined(separator: "\n") }
-    // The marker line counts toward the cap too.
-    let budget = max(0, maxBytes - trimmedMarker.utf8.count - 1)
+    // The marker line counts toward the cap too. A cap too small to hold it gets no marker:
+    // just as much of the end as fits.
+    let marked = maxBytes > trimmedMarker.utf8.count + 1
+    let budget = marked ? maxBytes - trimmedMarker.utf8.count - 1 : max(0, maxBytes)
     while bytes > budget, lines.count > 1 {
       bytes -= lines.removeFirst().utf8.count + 1
     }
@@ -58,7 +60,7 @@ public enum ComposerSnippet {
     if let only = lines.first, lines.count == 1, only.utf8.count > budget {
       lines = [String(suffix(only, maxBytes: budget))]
     }
-    lines.insert(trimmedMarker, at: 0)
+    if marked { lines.insert(trimmedMarker, at: 0) }
     return lines.joined(separator: "\n")
   }
 

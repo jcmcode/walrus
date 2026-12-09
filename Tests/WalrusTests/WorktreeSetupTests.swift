@@ -184,6 +184,58 @@ func worktreeSetupCopyTests(_ t: T) throws {
   t.eq((try fm.attributesOfItem(atPath: ninth + "/run.sh")[.posixPermissions] as? NSNumber)?.intValue, 0o755)
   t.expect(plainCopy.problems.isEmpty, "\(plainCopy.problems)")
 
+  // A pipe matched by an entry, alone or inside a folder, is never opened: a read would
+  // wait for a writer that never comes, and the setup (and deleting its thread) with it.
+  t.eq(mkfifo(src + "/events.pipe", 0o644), 0)
+  t.eq(mkfifo(src + "/kit/tools/log.pipe", 0o644), 0)
+  let tenth = scratchDir("setup-dst10")
+  defer { try? fm.removeItem(atPath: tenth) }
+  let pipeStart = Date()
+  let piped = WorktreeSetup(copy: ["events.pipe", "*.pipe", "kit"]).apply(from: src, to: tenth)
+  t.expect(Date().timeIntervalSince(pipeStart) < 5, "a pipe doesn't hold the copy")
+  t.expect(!fm.fileExists(atPath: tenth + "/events.pipe") && !fm.fileExists(atPath: tenth + "/kit/tools/log.pipe"), "and isn't copied")
+  t.eq(read(tenth + "/kit/tools/x.txt"), "x\n")
+  t.expect(piped.problems.isEmpty, "\(piped.problems)")
+  try fm.removeItem(atPath: src + "/events.pipe")
+  try fm.removeItem(atPath: src + "/kit/tools/log.pipe")
+  // The plain copy writes under a name of its own first; nothing of that is left behind.
+  let strays = (fm.enumerator(atPath: ninth)?.allObjects as? [String] ?? []).filter { $0.contains(".walrus-setup-") }
+  t.eq(strays, [])
+
+  // Every step is taken from the opened root, one name at a time, links followed by hand:
+  // through a link that stays inside (relative or absolute), never through one that
+  // leaves, and never above the root.
+  let eleventh = scratchDir("setup-dst11")
+  defer { try? fm.removeItem(atPath: eleventh) }
+  write("deep\n", src + "/a/b/c/deep.txt")
+  try fm.createSymbolicLink(atPath: src + "/a/short", withDestinationPath: "b/c")
+  try fm.createSymbolicLink(atPath: src + "/a/absolute", withDestinationPath: src + "/a/b")
+  try fm.createSymbolicLink(atPath: src + "/a/climb", withDestinationPath: "../../" + (outside as NSString).lastPathComponent)
+  try fm.createSymbolicLink(atPath: src + "/a/loop", withDestinationPath: "loop")
+  try fm.createSymbolicLink(atPath: src + "/a/updown", withDestinationPath: "b/../b/c/deep.txt")
+  try fm.createDirectory(atPath: eleventh + "/real", withIntermediateDirectories: true)
+  try fm.createSymbolicLink(atPath: eleventh + "/inside", withDestinationPath: "real")
+  try fm.createSymbolicLink(atPath: eleventh + "/away", withDestinationPath: "../" + (outside as NSString).lastPathComponent)
+  let walked = WorktreeSetup(copy: [
+    "a/short/deep.txt", "a/absolute/c/deep.txt", "a/updown", "a/climb/secret.txt", "a/loop/x", "a/b/../b/c/deep.txt",
+  ]).apply(from: src, to: eleventh)
+  t.eq(read(eleventh + "/a/short/deep.txt"), "deep\n")
+  t.eq(read(eleventh + "/a/absolute/c/deep.txt"), "deep\n")
+  t.eq(read(eleventh + "/a/updown"), "deep\n")
+  // a/climb leaves the project and ".." is refused before the disk is touched. A link to
+  // itself matches nothing, like any name that can't be reached.
+  t.eq(walked.problems.count, 2)
+  t.expect(!fm.fileExists(atPath: eleventh + "/a/climb"), "nothing from outside")
+  // In the worktree: a folder that is a link to another folder inside it is written
+  // through; one that leads out is not, and nothing is created out there.
+  write("in\n", src + "/inside/new/in.txt")
+  write("out\n", src + "/away/new/out.txt")
+  let placed = WorktreeSetup(copy: ["inside", "away"]).apply(from: src, to: eleventh)
+  t.eq(read(eleventh + "/real/new/in.txt"), "in\n")
+  t.eq(placed.copied, ["inside/new/in.txt"])
+  t.expect(!fm.fileExists(atPath: outside + "/new"), "no folder is made outside the worktree")
+  t.eq(placed.problems.count, 1)
+
   // A cancelled setup stops copying.
   let eighth = scratchDir("setup-dst8")
   defer { try? fm.removeItem(atPath: eighth) }
@@ -214,6 +266,55 @@ func worktreeSetupDecodeTests(_ t: T) throws {
   p.worktreeSetup = WorktreeSetup(copy: [".env"], command: "make deps")
   let back = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(p))
   t.eq(back.worktreeSetup, p.worktreeSetup)
+
+  // Threads setup is withheld from: optional, tolerant, and kept when nothing else is set.
+  let fork = UUID()
+  t.eq(try project(#","worktreeSetup":{"copy":[".env"],"withheld":["\#(fork.uuidString)"]}"#).worktreeSetup?.withheld, [fork])
+  t.eq(try project(#","worktreeSetup":{"copy":[".env"],"withheld":"all"}"#).worktreeSetup, WorktreeSetup(copy: [".env"]))
+  var only = WorktreeSetup()
+  only.withhold(fork)
+  only.withhold(fork)
+  t.eq(only.withheld, [fork])
+  t.expect(only.isEmpty && !only.isBlank && WorktreeSetup().isBlank, "nothing to run, but something to remember")
+  t.eq(only.normalized.withheld, [fork])
+  p.worktreeSetup = only
+  t.eq(try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(p)).worktreeSetup, only)
+  // It follows the code: a subagent of the fork's thread, and that subagent's own, however
+  // the chain is reached, and even after the fork's thread itself was deleted.
+  let project = UUID()
+  let forkThread = ThreadInfo(id: fork, projectID: project, agent: "claude", cwd: "/tmp/demo")
+  let child = ThreadInfo(projectID: project, agent: "claude", cwd: "/tmp/demo", parentThreadID: fork)
+  let grandchild = ThreadInfo(projectID: project, agent: "codex", cwd: "/tmp/demo", parentThreadID: child.id)
+  let unrelated = ThreadInfo(projectID: project, agent: "claude", cwd: "/tmp/demo")
+  let orphan = ThreadInfo(projectID: project, agent: "claude", cwd: "/tmp/demo", parentThreadID: UUID())
+  let index = [forkThread, child, grandchild, unrelated, orphan]
+  let all: (UUID) -> ThreadInfo? = { id in index.first { $0.id == id } }
+  let afterDelete: (UUID) -> ThreadInfo? = { id in id == fork ? nil : all(id) }
+  for thread in [forkThread, child, grandchild] {
+    t.expect(only.isWithheld(for: thread, lookup: all), "withheld down the chain")
+  }
+  t.expect(only.isWithheld(for: child, lookup: afterDelete) && only.isWithheld(for: grandchild, lookup: afterDelete), "the parent's id is enough")
+  t.expect(!only.isWithheld(for: unrelated, lookup: all) && !only.isWithheld(for: orphan, lookup: all), "nobody else")
+  t.expect(!WorktreeSetup(copy: [".env"]).isWithheld(for: forkThread, lookup: all), "nothing withheld by default")
+  var looping = child
+  looping.parentThreadID = looping.id
+  t.expect(!WorktreeSetup(withheld: [UUID()]).isWithheld(for: looping, lookup: { _ in looping }), "a looping index ends")
+  var crowded = WorktreeSetup()
+  for _ in 0..<(WorktreeSetup.maxWithheld + 5) { crowded.withhold(UUID()) }
+  crowded.withhold(fork)
+  t.expect(crowded.withheld?.count == WorktreeSetup.maxWithheld && crowded.withheld?.last == fork, "bounded, newest kept")
+
+  // A pull request cached before Walrus recorded where it comes from is not known to be the
+  // repository's own.
+  let cachedPR = #"{"kind":"pullRequest","number":7,"title":"t","createdAt":0}"#
+  let old = try JSONDecoder().decode(GitHubItem.self, from: Data(cachedPR.utf8))
+  t.expect(!old.isCrossRepository && !old.crossRepositoryKnown && old.mayBeFromFork, "unknown origin counts as a fork")
+  let stillOld = try JSONDecoder().decode(GitHubItem.self, from: JSONEncoder().encode(old))
+  t.expect(stillOld.mayBeFromFork, "and saving it again doesn't make it known")
+  let own = try JSONDecoder().decode(GitHubItem.self, from: Data(cachedPR.replacingOccurrences(of: "}", with: #","isCrossRepository":false}"#).utf8))
+  t.expect(own.crossRepositoryKnown && !own.mayBeFromFork, "recorded as the repository's own")
+  t.expect(GitHubItem(kind: .pullRequest, number: 1, title: "t", isCrossRepository: true).mayBeFromFork)
+  t.expect(!GitHubItem(kind: .pullRequest, number: 1, title: "t").mayBeFromFork && !GitHubItem(kind: .issue, number: 1, title: "t", isCrossRepository: true).mayBeFromFork)
 
   let messy = WorktreeSetup(copy: ["  .env ", "", "\t"], command: "  \n")
   t.eq(messy.normalized, WorktreeSetup(copy: [".env"], command: nil))
@@ -296,11 +397,13 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let setup = WorktreeSetup(copy: [".env"], command: #"pwd > where.txt; echo "it's-setup-\output"; printf '%s' 'a\b' > raw.txt; (exit 3);"#)
   let run = setup.run(from: src, to: dst, session: session, socket: socket)
   t.eq(run.report.copied, [".env"])
-  guard case .started(let statusFile, let window) = run.command else {
+  guard case .started(let first) = run.command else {
     t.fail("command started in a new session: \(run.command)")
     return
   }
-  t.eq(WorktreeSetup.waitForExit(statusFile: statusFile, window: window, timeout: 30, socket: socket), 3)
+  let (statusFile, window) = (first.statusFile, first.window)
+  t.expect(!first.inBackground && first.session == session, "a new terminal's first window is in front")
+  t.eq(WorktreeSetup.waitForExit(first, timeout: 30, socket: socket), .exited(3))
   t.expect(!FileManager.default.fileExists(atPath: statusFile), "status file cleaned up")
   // The shell reports the real path (/private/var/… for /var/…).
   t.expect(read(dst + "/where.txt")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(dst) == true, "runs in the worktree")
@@ -324,12 +427,30 @@ func worktreeSetupCommandTests(_ t: T) throws {
   t.eq(userWindow, window)
   // The user's shell has moved to another folder and has half a command on its line.
   Shell.run([tmux, "-L", socket, "send-keys", "-t", "=" + session + ":", "-l", "cd / ; echo half-typed"])
+  // Someone is looking at that terminal (a client is attached, as the app's pane is).
+  let client = attach(tmux: tmux, socket: socket, session: session)
+  defer { client?.terminate() }
+  func attached() -> Bool {
+    Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=" + session + ":", "#{session_attached}"]).stdout
+      .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+  }
+  let attaching = Date().addingTimeInterval(10)
+  while !attached(), Date() < attaching { Thread.sleep(forTimeInterval: 0.1) }
+  t.expect(attached(), "a client attached to the thread's terminal")
+  func activeWindow() -> String {
+    Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=" + session + ":", "#{window_id}"]).stdout
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
   let second = WorktreeSetup(command: "pwd > second.txt; touch second-marker").startCommand(session: session, cwd: dst, socket: socket)
-  guard case .started(let secondFile, let secondWindow) = second else { return t.fail("second window started: \(second)") }
+  guard case .started(let secondRun) = second else { return t.fail("second window started: \(second)") }
+  let (secondFile, secondWindow) = (secondRun.statusFile, secondRun.window)
   t.expect(secondWindow != userWindow && panes().contains(secondWindow), "its own window: \(panes())")
-  t.eq(WorktreeSetup.waitForExit(statusFile: secondFile, window: secondWindow, timeout: 30, socket: socket), 0)
+  // They are not switched away mid-keystroke: the new window stays behind theirs.
+  t.expect(secondRun.inBackground && activeWindow() == userWindow, "created behind the user's window: \(activeWindow())")
+  t.eq(WorktreeSetup.waitForExit(secondRun, timeout: 30, socket: socket), .exited(0))
   t.expect(read(dst + "/second.txt")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(dst) == true,
     "runs in the worktree, not where the user's shell went")
+  t.eq(activeWindow(), userWindow)
   let userPane = Shell.run([tmux, "-L", socket, "capture-pane", "-p", "-J", "-t", userWindow]).stdout
   // (Their prompt may wrap the line.)
   t.expect(userPane.filter { !$0.isNewline }.contains("half-typed") && !userPane.contains("second-marker"), "the user's line is untouched: \(userPane)")
@@ -337,15 +458,60 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let setupPane = Shell.run([tmux, "-L", socket, "capture-pane", "-p", "-J", "-t", secondWindow]).stdout
   t.expect(setupPane.contains("second-marker") && setupPane.contains("exit status 0") && setupPane.contains("Ctrl-D"),
     "the setup window shows the run and how to leave: \(setupPane)")
-  Tmux.killWindow(secondWindow, socket: socket)
-  t.expect(!Tmux.hasWindow(secondWindow, socket: socket) && Tmux.hasWindow(userWindow, socket: socket), "the user's window stays")
+  // A window is only ever touched as one of its own session's: the id alone could be
+  // another thread's window after the tmux server restarted.
+  t.expect(Tmux.hasWindow(secondWindow, in: session, socket: socket) && !Tmux.hasWindow(secondWindow, in: "keepalive", socket: socket), "known by session and id")
+  Tmux.killWindow(secondWindow, in: "keepalive", socket: socket)
+  t.expect(Tmux.hasWindow(secondWindow, in: session, socket: socket), "not killed through another session")
+  var stranger = secondRun
+  stranger.session = "keepalive"
+  stranger.statusFile += ".other"
+  t.eq(WorktreeSetup.waitForExit(stranger, timeout: 10, socket: socket), .windowClosed)
+  Tmux.killWindow(secondWindow, in: session, socket: socket)
+  t.expect(!Tmux.hasWindow(secondWindow, in: session, socket: socket) && Tmux.hasWindow(userWindow, in: session, socket: socket), "the user's window stays")
+
+  // With the terminal open in tmux but nobody attached, there is no one to interrupt: the
+  // setup window comes to the front for whoever opens the terminal next.
+  client?.terminate()
+  let detaching = Date().addingTimeInterval(10)
+  while attached(), Date() < detaching { Thread.sleep(forTimeInterval: 0.1) }
+  let third = WorktreeSetup(command: "true").startCommand(session: session, cwd: dst, socket: socket)
+  guard case .started(let thirdRun) = third else { return t.fail("third window started: \(third)") }
+  t.expect(!thirdRun.inBackground && activeWindow() == thirdRun.window, "in front when unattended: \(activeWindow())")
+  t.eq(WorktreeSetup.waitForExit(thirdRun, timeout: 30, socket: socket), .exited(0))
 
   // A window that goes away ends the wait.
   let gone = WorktreeSetup(command: "sleep 60").startCommand(session: "t-gone", cwd: dst, socket: socket)
-  guard case .started(let goneFile, let goneWindow) = gone else { return t.fail("second session started: \(gone)") }
+  guard case .started(let goneRun) = gone else { return t.fail("second session started: \(gone)") }
+  let goneFile = goneRun.statusFile
   Shell.run([tmux, "-L", socket, "kill-session", "-t", "=t-gone"])
-  t.expect(WorktreeSetup.waitForExit(statusFile: goneFile, window: goneWindow, timeout: 10, socket: socket) == nil, "nil when the terminal closed")
+  t.eq(WorktreeSetup.waitForExit(goneRun, timeout: 10, socket: socket), .windowClosed)
   t.expect(!FileManager.default.fileExists(atPath: goneFile), "and no status file left")
+
+  // A command that outlives its waiter: the wait says so, and when the command does end it
+  // has no status file to leave behind.
+  let slow = WorktreeSetup(command: "sleep 2; touch slow-done").startCommand(session: "t-slow", cwd: dst, socket: socket)
+  guard case .started(let slowRun) = slow else { return t.fail("slow session started: \(slow)") }
+  t.expect(FileManager.default.fileExists(atPath: slowRun.statusFile), "the status file exists from the start")
+  t.eq(WorktreeSetup.waitForExit(slowRun, timeout: 0.5, socket: socket), .timedOut)
+  let slowEnd = Date().addingTimeInterval(20)
+  while !FileManager.default.fileExists(atPath: dst + "/slow-done"), Date() < slowEnd { Thread.sleep(forTimeInterval: 0.1) }
+  Thread.sleep(forTimeInterval: 0.5)
+  t.expect(FileManager.default.fileExists(atPath: dst + "/slow-done") && !FileManager.default.fileExists(atPath: slowRun.statusFile),
+    "a late finish writes no status file")
+  // The tracked run reports it as a failure worth a notice.
+  let late = UUID()
+  let lateReports = Reported()
+  WorktreeSetupRuns.commandTimeout = 0.5
+  WorktreeSetupRuns.start(
+    thread: late, setup: WorktreeSetup(command: "sleep 3"), from: src, to: dst,
+    session: Tmux.threadSessionName(late), socket: socket
+  ) { lateReports.add($0) }
+  let lateEnd = Date().addingTimeInterval(20)
+  while WorktreeSetupRuns.isRunning(late) || lateReports.updates.isEmpty, Date() < lateEnd { Thread.sleep(forTimeInterval: 0.1) }
+  WorktreeSetupRuns.commandTimeout = 3600
+  t.expect(lateReports.updates.count == 1 && lateReports.updates.first?.isFailure == true
+    && lateReports.lines.first?.contains("still running") == true, "a timeout is reported: \(lateReports.lines)")
 
   // Deleting the thread: its setup is cancelled and has ended before the terminal sweep,
   // and takes the window it made with it. Nothing is reported for it.
@@ -380,8 +546,26 @@ func worktreeSetupCommandTests(_ t: T) throws {
   t.expect(!WorktreeSetupRuns.isRunning(failing), "finished")
   t.expect(reported.lines.count == 2 && reported.lines.first?.hasPrefix("../nope:") == true
     && reported.lines.last?.contains("status 5") == true, "copy problems, then the command's: \(reported.lines)")
+  // The terminal was open and attended: the user is told where the command went.
+  let busy = UUID()
+  let busySession = Tmux.threadSessionName(busy)
+  Shell.run([tmux, "-L", socket, "new-session", "-d", "-s", busySession, "sleep", "600"])
+  let watcher = attach(tmux: tmux, socket: socket, session: busySession)
+  defer { watcher?.terminate() }
+  let watching = Date().addingTimeInterval(10)
+  while Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=" + busySession + ":", "#{session_attached}"]).stdout
+    .trimmingCharacters(in: .whitespacesAndNewlines) != "1", Date() < watching { Thread.sleep(forTimeInterval: 0.1) }
+  let notices = Reported()
+  WorktreeSetupRuns.start(
+    thread: busy, setup: WorktreeSetup(command: "true"), from: src, to: dst, session: busySession, socket: socket
+  ) { notices.add($0) }
+  let noticed = Date().addingTimeInterval(20)
+  while WorktreeSetupRuns.isRunning(busy), Date() < noticed { Thread.sleep(forTimeInterval: 0.1) }
+  t.expect(notices.updates.count == 1 && notices.updates.first?.isFailure == false
+    && notices.lines.first?.contains("second tmux window") == true, "a notice says where it runs: \(notices.lines)")
+
   let left = (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? []
-  for file in [statusFile, secondFile, goneFile] {
+  for file in [statusFile, secondFile, goneFile, slowRun.statusFile, thirdRun.statusFile] {
     t.expect(!left.contains((file as NSString).lastPathComponent), "no status file left behind")
   }
 
@@ -390,9 +574,34 @@ func worktreeSetupCommandTests(_ t: T) throws {
 
 private final class Reported: @unchecked Sendable {
   private let lock = NSLock()
-  private var all: [String] = []
-  var lines: [String] { lock.withLock { all } }
-  func add(_ more: [String]) { lock.withLock { all += more } }
+  private var all: [WorktreeSetupRuns.Update] = []
+  var updates: [WorktreeSetupRuns.Update] { lock.withLock { all } }
+  var lines: [String] { updates.flatMap(\.lines) }
+  func add(_ update: WorktreeSetupRuns.Update) { lock.withLock { all.append(update) } }
+}
+
+/// A tmux client attached to `session` on a pseudo-terminal, as the app's terminal pane is.
+private func attach(tmux: String, socket: String, session: String) -> Process? {
+  var primary: Int32 = 0
+  var replica: Int32 = 0
+  var size = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0)
+  guard openpty(&primary, &replica, nil, nil, &size) == 0 else { return nil }
+  let p = Process()
+  p.executableURL = URL(fileURLWithPath: tmux)
+  p.arguments = ["-L", socket, "attach-session", "-t", "=" + session]
+  var env = ProcessInfo.processInfo.environment
+  env["TERM"] = "xterm-256color"
+  env["TMUX"] = nil
+  p.environment = env
+  let tty = FileHandle(fileDescriptor: replica, closeOnDealloc: true)
+  p.standardInput = tty
+  p.standardOutput = tty
+  p.standardError = tty
+  // Kept open for the client's lifetime; its output is never read (a few screens at most).
+  let keep = FileHandle(fileDescriptor: primary, closeOnDealloc: true)
+  p.terminationHandler = { _ in try? keep.close() }
+  do { try p.run() } catch { return nil }
+  return p
 }
 
 /// What the user sends to the composer from a terminal or the browser console.
@@ -420,6 +629,14 @@ func composerSnippetTests(_ t: T) throws {
   t.expect(ComposerSnippet.cleanTerminal(String(repeating: "é", count: 200), maxBytes: 400) == String(repeating: "é", count: 200), "exactly the cap is untouched")
   let mixed = (1...300).map { "ligne \($0) é🦭" }.joined(separator: "\n")
   t.expect(ComposerSnippet.cleanTerminal(mixed, maxLines: 500, maxBytes: 1_000).utf8.count <= 1_000, "many lines within the cap")
+  // However small the cap, marker and all.
+  for cap in [0, 1, 8, 27, 28, 29, 30, 40, 100] {
+    for sample in [many, String(repeating: "x", count: 500), String(repeating: "🦭", count: 200), mixed] {
+      let cut = ComposerSnippet.cleanTerminal(sample, maxLines: 500, maxBytes: cap)
+      t.expect(cut.utf8.count <= cap, "never over \(cap) bytes: \(cut.utf8.count)")
+    }
+  }
+  t.eq(ComposerSnippet.cleanTerminal(String(repeating: "x", count: 500), maxBytes: 8), "xxxxxxxx")
   t.eq(String(ComposerSnippet.prefix("a🦭b", maxBytes: 4)), "a")
   t.eq(String(ComposerSnippet.prefix("a🦭b", maxBytes: 5)), "a🦭")
   t.eq(String(ComposerSnippet.suffix("a🦭b", maxBytes: 4)), "b")

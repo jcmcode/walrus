@@ -403,6 +403,10 @@ final class SessionHost: SubagentHost {
       s?.onError = nil
       s?.onPromptsReturned = nil
       coordinator.noteThreadDeleted(id)
+      // This host's own setup for the thread (a subagent's new worktree) is stopped and has
+      // ended before the reply: the GUI removes the worktree next, and a copy still running
+      // would write into it or bring its terminal back.
+      await WorktreeSetupRuns.cancelAndWait([id])
       threads[id] = nil
       rowEdits[id] = nil
       dirty.remove(id)

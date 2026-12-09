@@ -176,25 +176,28 @@ package enum FileContentSearch {
     return r.results
   }
 
-  /// False only when `cwd` is known not to be in a repository: git itself says so, or there
-  /// is no git and no `.git` in the folder or above it. Any doubt (a repository git refuses
-  /// to open, a broken config, a timeout) counts as a repository.
+  /// False only when `cwd` is known not to be in a repository: no `.git` (folder, file or
+  /// link) in it or above it, and git, if there is one, says the same. A `.git` alone
+  /// settles it: a linked checkout whose metadata is gone makes git say "not a git
+  /// repository" too, and its ignored files must still not be searched. Any other doubt (a
+  /// broken config, a timeout) also counts as a repository.
   package static func isRepository(_ cwd: String) -> Bool {
-    if let git = Shell.which("git") {
-      var env = Shell.environment
-      // The message is matched below, so it must not arrive translated.
-      env["LC_ALL"] = "C"
-      env["GIT_OPTIONAL_LOCKS"] = "0"
-      let r = Shell.capture(git, ["rev-parse", "--git-dir"], env: env, cwd: cwd, timeout: 5)
-      return !(r.status == 128 && r.stderr.contains("not a git repository"))
-    }
     var folder = URL(fileURLWithPath: cwd).standardizedFileURL
     while true {
-      if FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path) { return true }
+      var st = stat()
+      if lstat(folder.appendingPathComponent(".git").path, &st) == 0 { return true }
       let parent = folder.deletingLastPathComponent()
-      if parent.path == folder.path { return false }
+      if parent.path == folder.path { break }
       folder = parent
     }
+    // No marker, but git can be pointed at a repository in other ways (GIT_DIR, a bare one).
+    guard let git = Shell.which("git") else { return false }
+    var env = Shell.environment
+    // The message is matched below, so it must not arrive translated.
+    env["LC_ALL"] = "C"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    let r = Shell.capture(git, ["rev-parse", "--git-dir"], env: env, cwd: cwd, timeout: 5)
+    return !(r.status == 128 && r.stderr.contains("not a git repository"))
   }
 
   /// Lets a cancelled task stop a process that is started later on another thread.

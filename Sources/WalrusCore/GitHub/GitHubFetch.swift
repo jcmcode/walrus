@@ -112,6 +112,7 @@ package enum GitHubFetchImpl {
       }
       it.reviewDecision = nonEmpty(o["reviewDecision"] as? String)
       it.isCrossRepository = o["isCrossRepository"] as? Bool ?? false
+      it.crossRepositoryKnown = o["isCrossRepository"] is Bool
     }
     return it
   }
