@@ -141,12 +141,8 @@ public final class UsageMonitor {
     // Live events don't defer a probe: each carries one window (often without a
     // percentage), so only the probe sees every window the plan has.
     // The cache counts as a probe so relaunching the app doesn't re-probe immediately.
-    if let last = [lastProbe, cachedUpdated].compactMap({ $0 }).max(),
-      now.timeIntervalSince(last) < interval
-    {
-      return false
-    }
-    return true
+    guard let last = [lastProbe, cachedUpdated].compactMap({ $0 }).max() else { return true }
+    return now.timeIntervalSince(last) >= interval
   }
 
   /// Start background `/usage` probes for agents that are due. Never runs two probes
@@ -155,15 +151,12 @@ public final class UsageMonitor {
     guard force || (cacheLoaded && !probesPaused) else { return }
     let now = Date()
     for agent in probeAgents where shownAgents?.contains(agent) ?? true {
-      if force {
-        guard !probing.contains(agent) else { continue }
-      } else {
-        guard
-          Self.probeDue(
-            lastProbe: lastProbe[agent], cachedUpdated: cachedAtLaunch[agent],
-            inFlight: probing.contains(agent), interval: probeInterval, now: now)
-        else { continue }
-      }
+      let due = force
+        ? !probing.contains(agent)
+        : Self.probeDue(
+          lastProbe: lastProbe[agent], cachedUpdated: cachedAtLaunch[agent],
+          inFlight: probing.contains(agent), interval: probeInterval, now: now)
+      guard due else { continue }
       probing.insert(agent)
       lastProbe[agent] = now
       Task { [weak self] in

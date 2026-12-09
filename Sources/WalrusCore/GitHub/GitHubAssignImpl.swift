@@ -235,24 +235,24 @@ package enum GitHubAssignImpl {
     let mains = mainCheckouts(repo, wts)
     guard
       let found = wts.first(where: {
-        $0.branch == branch && !$0.isPrunable && !$0.isBare && !mains.contains(canonical($0.path))
+        $0.branch == branch && !$0.isPrunable && !$0.isBare && !mains.contains(Git.realPath($0.path))
       })?.path
     else { return nil }
-    let conventional = worktreePath(repo: repo, branch: branch, root: root)
-    return canonical(conventional) == canonical(found) ? conventional : found
+    let conventional = Git.worktreePath(repo: repo, branch: branch, root: root)
+    return Git.realPath(conventional) == Git.realPath(found) ? conventional : found
   }
 
   /// Whether `branch` is checked out in the user's own checkout.
   package static func isCheckedOutInMain(_ repo: String, _ branch: String) -> Bool {
     let wts = Git.worktrees(repo)
     let mains = mainCheckouts(repo, wts)
-    return wts.contains { $0.branch == branch && mains.contains(canonical($0.path)) }
+    return wts.contains { $0.branch == branch && mains.contains(Git.realPath($0.path)) }
   }
 
   /// Canonical paths of the user's own checkout: the main worktree (listed first) and `repo`.
   private static func mainCheckouts(_ repo: String, _ wts: [GitWorktree]) -> Set<String> {
-    var s: Set<String> = [canonical(repo)]
-    if let first = wts.first { s.insert(canonical(first.path)) }
+    var s: Set<String> = [Git.realPath(repo)]
+    if let first = wts.first { s.insert(Git.realPath(first.path)) }
     return s
   }
 
@@ -260,22 +260,6 @@ package enum GitHubAssignImpl {
     let r = git(repo, ["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
     let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     return r.ok && !s.isEmpty ? s : nil
-  }
-
-  /// Mirrors `Git.addWorktree`'s path convention.
-  static func worktreePath(repo: String, branch: String, root: String) -> String {
-    let safe = branch.replacingOccurrences(of: "/", with: "__")
-    let base =
-      root == "sibling" || root.isEmpty
-      ? repo + ".worktrees"
-      : Paths.expand(root) + "/" + URL(fileURLWithPath: repo).lastPathComponent
-    return base + "/" + safe
-  }
-
-  private static func canonical(_ path: String) -> String {
-    guard let p = realpath(path, nil) else { return path }
-    defer { free(p) }
-    return String(cString: p)
   }
 
   private static func git(_ repo: String, _ args: [String]) -> Shell.Result {
@@ -286,7 +270,7 @@ package enum GitHubAssignImpl {
     GitHubError(firstLine(r.stderr) ?? "git failed (exit \(r.status))")
   }
 
-  private static func firstLine(_ s: String) -> String? {
+  static func firstLine(_ s: String) -> String? {
     s.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
       .first { !$0.isEmpty }
   }

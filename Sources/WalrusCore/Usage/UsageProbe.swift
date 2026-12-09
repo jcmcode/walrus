@@ -216,11 +216,8 @@ public enum UsageProbe {
     c.hour = hour
     c.minute = minute
     if let mon = m[1] {
-      let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-      guard let i = names.firstIndex(of: String(mon.lowercased().prefix(3))),
-        let day = m[2].flatMap({ Int($0) })
-      else { return nil }
-      c.month = i + 1
+      guard let month = monthNumber(mon), let day = m[2].flatMap({ Int($0) }) else { return nil }
+      c.month = month
       c.day = day
       if let y = m[3].flatMap({ Int($0) }) {
         c.year = y
@@ -352,16 +349,21 @@ public enum UsageProbe {
   }
 
   package static func cursorReset(month: String, day: Int, now: Date) -> Date? {
-    let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-    guard let i = names.firstIndex(of: String(month.lowercased().prefix(3))) else { return nil }
+    guard let monthNumber = monthNumber(month) else { return nil }
     var cal = Calendar(identifier: .gregorian)
     cal.timeZone = TimeZone(identifier: "UTC")!
     var c = cal.dateComponents([.year], from: now)
-    c.month = i + 1
+    c.month = monthNumber
     c.day = day
     guard let d = cal.date(from: c) else { return nil }
     // The cycle ends during that UTC day; only a date over a day gone means next year.
     if d < now.addingTimeInterval(-86400) { c.year = (c.year ?? 0) + 1 }
     return cal.date(from: c)
+  }
+
+  /// "Dec" / "december" → 12, from the English name's first three letters.
+  private static func monthNumber(_ name: String) -> Int? {
+    let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+    return names.firstIndex(of: String(name.lowercased().prefix(3))).map { $0 + 1 }
   }
 }

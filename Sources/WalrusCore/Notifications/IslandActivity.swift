@@ -239,11 +239,7 @@ package struct IslandActivity: Equatable {
 
   /// Concise one-line live context for a permission prompt (reads only the prompt, never `items`).
   package static func permissionSummary(_ permission: PermissionPrompt?) -> String {
-    if let title = permission?.tool?.title {
-      let cleaned = singleLine(title)
-      if !cleaned.isEmpty { return cleaned }
-    }
-    return "Approval required"
+    nonEmptyLine(permission?.tool?.title) ?? "Approval required"
   }
 
   /// Concise one-line live context for a row without scanning full transcripts.
@@ -256,53 +252,32 @@ package struct IslandActivity: Equatable {
     case .working:
       // Bound the backwards scan to the current turn (at most 16 recent items).
       let tail = currentTurnTail(items, limit: 16)
-      if let runningTool = tail.last(where: {
+      let runningTool = tail.last(where: {
         $0.kind == .tool && ($0.tool?.status == "in_progress" || $0.tool?.status == "pending")
-      })?.tool {
-        let cleaned = singleLine(runningTool.title)
-        if !cleaned.isEmpty { return cleaned }
+      })?.tool
+      if let line = nonEmptyLine(runningTool?.title) { return line }
+      guard let last = tail.last else { return nil }
+      switch last.kind {
+      case .tool: return nonEmptyLine(last.tool?.title)
+      case .thought: return "Thinking…"
+      case .assistant: return nonEmptyLine(last.text) ?? "Responding…"
+      case .plan: return nonEmptyLine(last.plan?.first(where: { $0.status == "in_progress" })?.content) ?? "Planning…"
+      default: return nil
       }
-      if let last = tail.last {
-        switch last.kind {
-        case .tool:
-          if let title = last.tool?.title {
-            let cleaned = singleLine(title)
-            if !cleaned.isEmpty { return cleaned }
-          }
-        case .thought:
-          return "Thinking…"
-        case .assistant:
-          let cleaned = singleLine(last.text)
-          if !cleaned.isEmpty { return cleaned }
-          return "Responding…"
-        case .plan:
-          if let active = last.plan?.first(where: { $0.status == "in_progress" }) {
-            let cleaned = singleLine(active.content)
-            if !cleaned.isEmpty { return cleaned }
-          }
-          return "Planning…"
-        default:
-          break
-        }
-      }
-      return nil
     case .finished:
-      let tail = currentTurnTail(items, limit: 16)
-      if let reply = tail.last(where: { $0.kind == .assistant })?.text {
-        let cleaned = singleLine(reply)
-        if !cleaned.isEmpty { return cleaned }
-      }
-      return nil
+      return nonEmptyLine(currentTurnTail(items, limit: 16).last(where: { $0.kind == .assistant })?.text)
     case .failed:
-      let tail = currentTurnTail(items, limit: 8)
-      if let err = tail.last(where: { $0.kind == .error })?.text {
-        let cleaned = singleLine(err)
-        if !cleaned.isEmpty { return cleaned }
-      }
-      return "Session error"
+      return nonEmptyLine(currentTurnTail(items, limit: 8).last(where: { $0.kind == .error })?.text) ?? "Session error"
     case .ready:
       return nil
     }
+  }
+
+  /// `singleLine`, or nil when nothing printable is left.
+  private static func nonEmptyLine(_ text: String?) -> String? {
+    guard let text else { return nil }
+    let line = singleLine(text)
+    return line.isEmpty ? nil : line
   }
 
   private static func currentTurnTail(_ items: [ChatItem], limit: Int) -> ArraySlice<ChatItem> {
