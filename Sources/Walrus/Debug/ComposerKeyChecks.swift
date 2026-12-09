@@ -367,7 +367,7 @@ enum ComposerKeyChecks {
       hosted.probeComposerFiles = model.probeComposerFiles
       let parent = hosted.session(for: thread, cachedItems: [])
       let child = hosted.session(for: childInfo, cachedItems: [])
-      let mirrors = [thread.id: parent, childInfo.id: child]
+      var mirrors = [thread.id: parent, childInfo.id: child]
       client.sessionForDelivery = { mirrors[$0.id] }
       try client.start()
       try client.configure(config, projects: [])
@@ -392,6 +392,43 @@ enum ComposerKeyChecks {
       expect(child.items.filter { $0.kind == .user }.map(\.text) == ["working"], "hosted child sent after Stop")
       expect(hosted.drafts[childInfo.id] == "follow-up" && hosted.draftAttachments[childInfo.id] == [attachment],
         "hosted parent Stop cleared the child's draft or tray")
+
+      // Hold the next Stop's presentation in a second mirror. The host has processed
+      // Stop when that mirror sees it, while the mounted composer can still finish its
+      // file probe and submit with the previous count.
+      let delivered = client.session(childInfo, spec: spec, cached: child.items)
+      mirrors[childInfo.id] = delivered
+      var returned: [ReturnedPrompt] = []
+      let restore = child.onPromptsReturned
+      child.onPromptsReturned = { info, prompts in
+        returned += prompts
+        restore?(info, prompts)
+      }
+      returnNow(view, w)
+      until("late hosted Return did not begin checking the tray") { !probes.isEmpty }
+      let late = child.composerFileCheck
+      parent.cancel()
+      client.settle()
+      client.startDrain()
+      client.settle()
+      guard delivered.stopCount == 2, child.stopCount == 1 else {
+        return expect(false, "expected the host to have stopped the child before its mounted mirror saw Stop")
+      }
+      finish(late)
+      let returnDeadline = Date().addingTimeInterval(5)
+      while returned.isEmpty && Date() < returnDeadline { wait(0.02) }
+      expect(returned.count == 1 && returned.first?.id != nil && child.lastError == nil,
+        "the host did not return the stale composer's submission once")
+      expect(delivered.queued.isEmpty && delivered.items.filter { $0.kind == .user }.map(\.text) == ["working"],
+        "the host queued the follow-up after it processed Stop")
+      expect(hosted.drafts[childInfo.id] == "follow-up" && hosted.draftAttachments[childInfo.id] == [attachment]
+        && !hosted.draftStore.submissions.contains { $0.thread == childInfo.id },
+        "the host's refusal did not restore the draft and tray from the outbox")
+
+      // Now let the mounted mirror catch up. A new Return should use the new count.
+      mirrors[childInfo.id] = child
+      try SessionWire.replay(SessionWire.delivery(delivered, returned: []), to: child)
+      wait()
       returnNow(view, w)
       until("fresh hosted Return did not check the tray") { !probes.isEmpty }
       finish(child.composerFileCheck)
