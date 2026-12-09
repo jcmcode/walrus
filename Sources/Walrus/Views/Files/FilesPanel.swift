@@ -767,13 +767,15 @@ private struct CodePreviewView: View {
             splitCode = code
           }
           guard let jump, jump.id != scrolled, !lines.isEmpty else { return }
-          scrolled = jump.id
           let row = min(jump.line, lines.count) - 1
           // The rows of a just-split file exist only after the next layout pass. The second
           // scroll corrects the first once the lazy stack has measured the rows around the target.
           for delay in [20, 120] {
+            // A reload cancels this task. Until a scroll has happened the jump stays pending,
+            // so the task for the reloaded text makes it instead of dropping it.
             do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
             proxy.scrollTo(row, anchor: UnitPoint(x: 0, y: 0.4))
+            scrolled = jump.id
           }
         }
       }

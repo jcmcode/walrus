@@ -302,6 +302,8 @@ private struct TerminalSettings: View {
 
   @MainActor
   static func openInEditor(_ url: URL) {
+    // An isolated run (snapshots, soaks) opens nothing, not even the fallback editor.
+    guard !Snapshots.isIsolatedRun else { return }
     if AppModel.shared.openInConfiguredEditor(url) { return }
     if let editor = NSWorkspace.shared.urlForApplication(toOpen: .plainText) {
       NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())

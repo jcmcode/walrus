@@ -71,6 +71,13 @@ enum FilesSnapshots {
       }
       .formStyle(.grouped)
     }
+    r.model.config.externalEditor = "zed '{path}:{line}"
+    r.shot("settings-editor-invalid", CGSize(width: 520, height: 300), settle: 0.3) {
+      Form {
+        ExternalEditorSettingsSection()
+      }
+      .formStyle(.grouped)
+    }
     r.model.config.externalEditor = saved
   }
 }
