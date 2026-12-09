@@ -17,6 +17,7 @@ runSuites([
   ("ramble.merge", rambleMergeTests),
   ("ramble.schedule", rambleScheduleTests),
   ("ramble.git", rambleGitTests),
+  ("ramble.setup-recovery", rambleSetupRecoveryTests),
   ("status.digest", statusDigestTests),
   ("status.parse", statusParseTests),
   ("status.schedule", statusScheduleTests),

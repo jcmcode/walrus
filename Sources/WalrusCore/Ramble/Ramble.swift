@@ -135,11 +135,8 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   /// The session took its first prompt (seen working, or a turn ended). Persisted so a
   /// quit before dispatch leaves the card retryable instead of deleting the ramble.
   public var dispatched: Bool
-  /// When this task first began launching, saved before its worktree is made. A relaunch
-  /// that reuses the checkout an interrupted launch left claims its setup only for a folder
-  /// made after this (`FreshWorktrees.noteRecovered`). Cleared by every launch that ends while
-  /// Walrus runs, so it survives only a launch whose process died. Older builds omit it.
-  public var launchStarted: Date?
+  /// Names this launch's private receipt across a restart. The ID alone grants no setup.
+  package var worktreeLaunchID: UUID?
 
   public var id: String { key }
 
@@ -181,7 +178,7 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
     threadID = try c.decodeIfPresent(UUID.self, forKey: .threadID)
     launchError = try c.decodeIfPresent(String.self, forKey: .launchError)
     dispatched = try c.decodeIfPresent(Bool.self, forKey: .dispatched) ?? false
-    launchStarted = (try? c.decodeIfPresent(Date.self, forKey: .launchStarted)) ?? nil
+    worktreeLaunchID = try? c.decode(UUID.self, forKey: .worktreeLaunchID)
     if status == .started && threadID == nil { status = .proposed }
   }
 

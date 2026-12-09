@@ -98,6 +98,7 @@ extension AppModel {
     // Compare before stamping the date: a fresh `updated` always differs, which made every
     // no-op call rewrite `rambles` (re-rendering the board) and persist.
     guard d != rambles[i] else { return }
+    discardRambleReceipts(in: rambles[i], keeping: d)
     d.updated = Date()
     rambles[i] = d
     persist()
@@ -107,6 +108,14 @@ extension AppModel {
     updateRamble(id) { d in
       guard let i = d.tasks.firstIndex(where: { $0.key == key }) else { return }
       change(&d.tasks[i])
+    }
+  }
+
+  /// A card that finishes, fails or disappears releases its claim even if the checkout stays.
+  func discardRambleReceipts(in old: Ramble, keeping new: Ramble? = nil) {
+    for task in old.tasks {
+      guard let id = task.worktreeLaunchID, new?.task(task.key)?.worktreeLaunchID != id else { continue }
+      FreshWorktrees.Recovery(launchID: id, stateURL: store.stateURL).discard()
     }
   }
 
@@ -122,6 +131,7 @@ extension AppModel {
         threads[i].rambleTaskKey = nil
       }
     }
+    discardRambleReceipts(in: d)
     rambles.removeAll { $0.id == id }
     rambleNotices[id] = nil
     if openRambleID == id { openRambleID = nil }
@@ -280,7 +290,11 @@ extension AppModel {
   }
 
   func dismissTask(_ key: String, in id: UUID) {
-    updateTask(key, in: id) { if $0.status == .proposed { $0.status = .dismissed } }
+    updateTask(key, in: id) {
+      guard $0.status == .proposed else { return }
+      $0.status = .dismissed
+      $0.worktreeLaunchID = nil
+    }
     reconcileRamble(id)  // dismissing the last proposal can finish the ramble
   }
 
@@ -293,10 +307,13 @@ extension AppModel {
     guard let d = ramble(id), let task = d.task(key), task.status == .proposed,
       let project = projects.first(where: { $0.id == d.projectID })
     else { return }
+    let launchID = task.worktreeLaunchID ?? UUID()
+    let recovery = FreshWorktrees.Recovery(launchID: launchID, stateURL: store.stateURL)
     // Never swap in another provider: a disabled agent sends the card back for reassignment.
     guard config.agent(task.agent)?.enabled == true else {
       updateTask(key, in: id) {
         $0.status = .proposed
+        $0.worktreeLaunchID = nil
         $0.launchError = "\(agentName(task.agent)) isn't enabled. Pick another agent."
       }
       return
@@ -305,24 +322,17 @@ extension AppModel {
     updateTask(key, in: id) {
       $0.status = .launching
       $0.launchError = nil
-      // Saved before git runs, so a quit mid-launch retries the same branch and reuses the
-      // checkout it may already have made, and can still claim its setup. Every launch that
-      // ends in this process clears it, so one still set here is from a launch whose
-      // process died: only that checkout can be recovered, never one the user made after
-      // an ordinary failure.
+      // A retry needs the branch to find the checkout and the launch ID to find its receipt.
       $0.branch = plan.branch
-      if $0.launchStarted == nil { $0.launchStarted = Date() }
+      $0.worktreeLaunchID = launchID
     }
-    let launchStarted = self.ramble(id)?.task(key)?.launchStarted
     let root = config.worktreeRoot
+    let store = self.store
     Task {
       let (made, start) = await Task.detached {
-        var made = Git.addOrReuseWorktree(from: project.path, newBranch: plan.branch, root: root)
-        // An interrupted launch's checkout gets the setup that launch never ran.
-        if case .success(var found) = made, found.reused, let launchStarted {
-          found.worktree.freshToken = FreshWorktrees.noteRecovered(found.worktree.path, bornAfter: launchStarted)
-          made = .success(found)
-        }
+        store.flush()  // let the queued branch and launch ID write finish before git runs
+        let made = Git.addOrReuseWorktree(
+          from: project.path, newBranch: plan.branch, root: root, recovery: recovery)
         // The commit the branch was really created at. Nil for a checkout an interrupted
         // launch left: its branch already existed.
         let start = (try? made.get()).flatMap { $0.reused ? nil : $0.worktree.head }
@@ -335,9 +345,12 @@ extension AppModel {
         created = .failure(GitError("Branch “\(plan.branch)” is already used by another session. Pick another branch."))
       }
       // The ramble may have been deleted, or the task dismissed, while git ran.
-      guard self.ramble(id)?.task(key)?.status == .launching else {
+      guard let current = self.ramble(id)?.task(key), current.status == .launching,
+        current.worktreeLaunchID == launchID
+      else {
+        // The card could have disappeared before git wrote its receipt.
+        recovery.discard()
         if case .success(let wt) = created, !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
-        updateTask(key, in: id) { $0.launchStarted = nil }
         return
       }
       // Disabled while git ran: don't start it on an inert agent; hand the card back.
@@ -346,7 +359,7 @@ extension AppModel {
         updateTask(key, in: id) {
           $0.status = .proposed
           $0.branch = nil
-          $0.launchStarted = nil
+          $0.worktreeLaunchID = nil
           $0.launchError = "\(agentName(task.agent)) was disabled. Pick another agent."
         }
         return
@@ -361,22 +374,24 @@ extension AppModel {
         t.rambleID = id
         t.rambleTaskKey = key
         t.rambleTitle = self.ramble(id)?.title
+        // Consume the claim before releasing the launch ID. Setup carries this identity
+        // through the copy and command, even if the checkout moves after the claim.
+        let folder = FreshWorktrees.claimedFolder(wt.freshToken, at: wt.path)
         threads.append(t)
         updateTask(key, in: id) {
           $0.status = .started
           $0.threadID = t.id
           $0.branch = wt.branch
-          $0.launchStarted = nil
+          $0.worktreeLaunchID = nil
         }
-        persist()
-        runWorktreeSetup(for: t, freshWorktree: wt.freshToken)
-        if reused, wt.freshToken == nil { noteWorktreeSetupNotRun(for: t) }
+        runWorktreeSetup(for: t, claimedFolder: folder)
+        if folder == nil { noteWorktreeSetupNotRun(for: t) }
         session(for: t, cachedItems: []).send(plan.prompt)
         reconcileRamble(id)
       case .failure(let e):
         updateTask(key, in: id) {
           $0.status = .proposed
-          $0.launchStarted = nil
+          $0.worktreeLaunchID = nil
           $0.launchError = e.message
         }
       }

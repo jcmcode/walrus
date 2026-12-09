@@ -913,11 +913,13 @@ public enum FreshWorktrees {
   public struct Token: Hashable, Sendable {
     fileprivate let id: UUID
     fileprivate let path: String
+    fileprivate let folder: Folder
+    fileprivate var receiptFile: URL? = nil
   }
 
   /// Which folder a note is for: the identity setup carries from the claim to the copy and
   /// the command, so neither acts on whatever the path leads to later.
-  public struct Folder: Equatable, Sendable {
+  public struct Folder: Codable, Hashable, Sendable {
     let device: Int32
     let inode: UInt64
     let born: Int
@@ -948,44 +950,84 @@ public enum FreshWorktrees {
     package var shellIdentity: String { "\(UInt32(bitPattern: device)) \(inode) \(born)" }
   }
 
-  private struct Entry {
-    let id: UUID
-    let folder: Folder
+  /// The task saves its launch ID before git runs. Only a successful creation writes
+  /// a receipt under that ID in Walrus state, outside the checkout.
+  package struct Recovery: Sendable {
+    private let directory: URL
+
+    package init(launchID: UUID, stateURL: URL) {
+      directory = stateURL.deletingLastPathComponent().appendingPathComponent("ramble-worktree-receipts")
+        .appendingPathComponent(launchID.uuidString)
+    }
+
+    private struct Receipt: Codable {
+      let path: String
+      let branch: String
+      let folder: Folder
+    }
+
+    /// Each file belongs to exactly one creation. A retry only reads it, so unlinking it
+    /// at claim time also consumes every copy of the token held by another process.
+    fileprivate func save(_ token: Token, branch: String) -> Token? {
+      let receipt = Receipt(path: token.path, branch: branch, folder: token.folder)
+      let file = directory.appendingPathComponent(token.id.uuidString)
+      do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(receipt).write(to: file, options: .atomic)
+        var saved = token
+        saved.receiptFile = file
+        return saved
+      } catch { return nil }
+    }
+
+    /// A new creation has its own immutable file, even if it replaced a previous checkout
+    /// during the same task's retries. A stale token can only consume its original file.
+    package func recover(at path: String, branch: String) -> Token? {
+      guard let folder = Folder(path),
+        let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+      else { return nil }
+      let key = Git.canonicalPath(path)
+      for file in files {
+        guard let id = UUID(uuidString: file.lastPathComponent), let data = try? Data(contentsOf: file),
+          let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
+          receipt.path == key, receipt.branch == branch, receipt.folder == folder
+        else { continue }
+        return Token(id: id, path: key, folder: receipt.folder, receiptFile: file)
+      }
+      return nil
+    }
+
+    package func discard() { try? FileManager.default.removeItem(at: directory) }
   }
 
   private static let lock = NSLock()
-  nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+  nonisolated(unsafe) private static var entries: [String: UUID] = [:]
 
   @discardableResult
-  package static func note(_ path: String) -> Token? {
+  package static func note(_ path: String, branch: String? = nil, recovery: Recovery? = nil) -> Token? {
     let key = Git.canonicalPath(path)
-    guard let folder = Folder(key) else { return nil }
-    let id = UUID()
+    guard let folder = Folder(path) else { return nil }
+    let token = Token(id: UUID(), path: key, folder: folder)
+    if let recovery, let branch, let saved = recovery.save(token, branch: branch) { return saved }
+    // A failed receipt write still lets this process claim its own creation.
     lock.lock()
-    entries[key] = Entry(id: id, folder: folder)
+    entries[key] = token.id
     lock.unlock()
-    return Token(id: id, path: key)
-  }
-
-  /// A receipt for a checkout an interrupted launch made and never claimed (the app was
-  /// killed in between, so its note died with it): issued only for the folder at `path`
-  /// itself, not a link, made after `bornAfter`, when that launch began. Nil otherwise.
-  package static func noteRecovered(_ path: String, bornAfter: Date) -> Token? {
-    let key = Git.canonicalPath(path)
-    var st = stat()
-    guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, let folder = Folder(key) else { return nil }
-    let born = Double(folder.born) + Double(folder.bornNanos) / 1e9
-    guard born >= bornAfter.timeIntervalSince1970 else { return nil }
-    return note(key)
+    return token
   }
 
   /// The checkout at `path` was rolled back, or is about to be: it is no longer new.
   /// When `token` is given, only that creation's receipt is forgotten.
   package static func forget(_ path: String, token: Token? = nil) {
     let key = Git.canonicalPath(path)
+    if let token, let file = token.receiptFile {
+      if token.path == key { unlink(file.path) }
+      return
+    }
     lock.lock()
     if let token {
-      if entries[key]?.id == token.id { entries[key] = nil }
+      if entries[key] == token.id { entries[key] = nil }
     } else {
       entries[key] = nil
     }
@@ -1003,13 +1045,21 @@ public enum FreshWorktrees {
     guard let token else { return nil }
     let key = Git.canonicalPath(path)
     guard token.path == key else { return nil }
-    lock.lock()
-    guard let entry = entries[key], entry.id == token.id else {
-      lock.unlock()
-      return nil
+    if let file = token.receiptFile {
+      // Serialize consumers on the receipt itself. On macOS simultaneous unlinks can
+      // both report success. A second opener either loses the lock or sees a missing file.
+      let fd = open(file.path, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else { return nil }
+      defer { close(fd) }
+      guard unlink(file.path) == 0 else { return nil }
+    } else {
+      let claimed = lock.withLock {
+        guard entries[key] == token.id else { return false }
+        entries[key] = nil
+        return true
+      }
+      guard claimed else { return nil }
     }
-    entries.removeValue(forKey: key)
-    lock.unlock()
-    return Folder(key) == entry.folder ? entry.folder : nil
+    return Folder(path) == token.folder ? token.folder : nil
   }
 }
