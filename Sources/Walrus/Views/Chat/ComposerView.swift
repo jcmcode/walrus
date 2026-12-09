@@ -13,6 +13,9 @@ struct ComposerView: View {
   @State private var history = PromptHistory()
   @State private var focused = false
   @State private var editorHeight: CGFloat = 18
+  /// `model.draftRestores` for this thread as of the last time `text` was loaded from the
+  /// model. Behind it, the draft was rewritten from outside and the editor hasn't caught up.
+  @State private var restoresSeen = 0
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
   var dropTargeted: Binding<Bool> = .constant(false)
 
@@ -91,7 +94,7 @@ struct ComposerView: View {
             .allowsHitTesting(false)
           }
           ComposerTextView(
-            text: $text, focused: $focused, height: $editorHeight, dropTargeted: dropTargeted,
+            text: editorText, focused: $focused, height: $editorHeight, dropTargeted: dropTargeted,
             onKey: { handleKey($0, $1) },
             onAttach: { model.attach($0, to: session.thread.id) }
           )
@@ -126,6 +129,7 @@ struct ComposerView: View {
     }
     .onAppear {
       text = model.drafts[session.thread.id] ?? ""
+      restoresSeen = model.draftRestores[session.thread.id] ?? 0
       focused = model.selection == session.thread.id
     }
     .onChange(of: focused) { _, isFocused in
@@ -142,16 +146,43 @@ struct ComposerView: View {
     .onChange(of: text) {
       if pendingMentionKey?.text != text { pendingMentionKey = nil }
       popupIndex = 0
-      // A prompt recalled with ⌘↑ is not the draft: what was typed before stays saved,
-      // so leaving the thread or quitting mid-recall can't lose it.
-      let draft = history.draft(showing: text)
-      model.drafts[session.thread.id] = draft.isEmpty ? nil : draft
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
       // The draft was rewritten from outside: unsent follow-ups came back (Stop, a crash,
       // "edit" on a queued row), or something was inserted (`insertIntoComposer`).
       text = model.drafts[session.thread.id] ?? ""
+      restoresSeen = model.draftRestores[session.thread.id] ?? 0
     }
+  }
+
+  /// The editor writes through here, so the model's draft changes in the same step as the
+  /// text. Copied over later (in an `onChange`), a returned prompt merged in between would
+  /// be overwritten by the older keystroke, or the keystroke by the merge.
+  private var editorText: Binding<String> {
+    Binding(get: { text }, set: { setText($0) })
+  }
+
+  /// Every edit made here goes through this; text loaded from the model (`onAppear`, a
+  /// restore) is assigned directly. A prompt recalled with ⌘↑ is not the draft: what was
+  /// typed before stays saved, so leaving the thread or quitting mid-recall can't lose it.
+  ///
+  /// An edit that lands after the draft was rewritten from outside but before the editor
+  /// loaded the result is made to the rewritten draft instead, so neither overwrites the
+  /// other (`ReturnedPrompt.rebase`). If it can't be placed, the rewrite wins: a returned
+  /// prompt may be the only copy of what the user wrote, and a keystroke is easy to redo.
+  private func setText(_ value: String) {
+    let id = session.thread.id
+    var value = value
+    let restores = model.draftRestores[id] ?? 0
+    if restores != restoresSeen {
+      restoresSeen = restores
+      let rewritten = model.drafts[id] ?? ""
+      value = ReturnedPrompt.rebase(edit: value, of: text, onto: rewritten) ?? rewritten
+    }
+    if text != value { text = value }
+    let draft = history.draft(showing: value)
+    let saved = draft.isEmpty ? nil : draft
+    if model.drafts[id] != saved { model.drafts[id] = saved }
   }
 
   // MARK: Pieces
@@ -615,11 +646,13 @@ struct ComposerView: View {
     case .escape:
       pendingMentionKey = nil
       if !slashes.isEmpty {
-        text = ""
+        setText("")
         return true
       }
       if !files.isEmpty || awaitingMention, let mq = mentionQuery {
-        text.removeSubrange(mq.range)
+        var rest = text
+        rest.removeSubrange(mq.range)
+        setText(rest)
         return true
       }
       if !canSend, let p = session.permission,
@@ -664,7 +697,7 @@ struct ComposerView: View {
   /// ⌘↑ / ⌘↓. What was typed is stashed and comes back after the newest prompt.
   private func stepHistory(older: Bool) {
     let next = history.step(older: older, current: text) { model.recallablePrompts(for: session) }
-    if let next { text = next }
+    if let next { setText(next) }
   }
 
   /// False when there is no other mode to step to (the key then moves focus).
@@ -684,21 +717,23 @@ struct ComposerView: View {
   }
 
   private func completeSlash(_ c: SessionChoice) {
-    text = "/" + c.name.trimmingPrefix("/") + " "
+    setText("/" + c.name.trimmingPrefix("/") + " ")
   }
 
   private func completeMention(_ path: String) {
     guard let mq = mentionQuery else { return }
-    text.replaceSubrange(mq.range, with: "@\(path) ")
+    var completed = text
+    completed.replaceSubrange(mq.range, with: "@\(path) ")
+    setText(completed)
   }
 
   private func submit() {
     guard canSend else { return }
     let t = text
     let atts = attachments
-    text = ""
-    model.draftAttachments[session.thread.id] = nil
     history.reset()
+    setText("")
+    model.draftAttachments[session.thread.id] = nil
     session.send(t, attachments: atts)
   }
 }

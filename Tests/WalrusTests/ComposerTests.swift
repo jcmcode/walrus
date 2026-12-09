@@ -151,6 +151,19 @@ private func draftTrayTests(_ t: T, dir: URL) throws {
   let crowded = DraftStore.encode([:], trays: [a: Array(repeating: file, count: DraftStore.maxTrayAttachments + 5)])
   t.eq(DraftStore.decodeTrays(crowded)[a]?.count, DraftStore.maxTrayAttachments)
 
+  // A keystroke that lands after prompts came back, before the editor showed them, is
+  // made to the merged draft rather than replacing it (and the merge keeps the keystroke).
+  let merged = ReturnedPrompt.mergedDraft("abc", returning: [ReturnedPrompt(text: "back")])
+  t.eq(ReturnedPrompt.rebase(edit: "abcd", of: "abc", onto: merged), "back\n\nabcd")
+  t.eq(ReturnedPrompt.rebase(edit: "", of: "abc", onto: merged), "back")  // sent or cleared
+  t.eq(ReturnedPrompt.rebase(edit: "x", of: "", onto: "back"), "back\n\nx")
+  t.eq(ReturnedPrompt.rebase(edit: "", of: "", onto: "back"), "back")
+  t.eq(ReturnedPrompt.rebase(edit: "abX", of: "abc", onto: "abc"), "abX")  // nothing rewritten
+  // An insertion goes after the draft: the edit is made at the start.
+  t.eq(ReturnedPrompt.rebase(edit: "abcd", of: "abc", onto: "abc\n\n```\nlog\n```"), "abcd\n\n```\nlog\n```")
+  // Neither end: not placed, and the caller keeps the rewritten draft.
+  t.eq(ReturnedPrompt.rebase(edit: "abcd", of: "abc", onto: "something else"), nil)
+
   // In memory (isolated runs): nothing is written, and the tray is still remembered.
   let memory = DraftStore(url: nil)
   memory.saveAttachments([a: [image]])
