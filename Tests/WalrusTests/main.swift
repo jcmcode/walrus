@@ -151,6 +151,7 @@ runSuites([
   ("landing.merge-safety", landingMergeSafetyTests),
   ("landing.pull-request", landingPullRequestTests),
   ("landing.pull-request-create", landingPullRequestCreateTests),
+  ("landing.remote-access", landingRemoteAccessTests),
   ("landing.log-fetch", landingLogFetchTests),
   ("landing.checks", landingChecksTests),
 ])

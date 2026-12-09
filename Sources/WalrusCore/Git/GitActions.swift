@@ -9,6 +9,9 @@ public struct MergeFailure: Error, Sendable {
   public var sourceMoved = false
   /// The main checkout is no longer on the base branch at the commit the user confirmed.
   public var baseMoved = false
+  /// The merge commit is on the base branch even so: what failed came after it was
+  /// published (bringing the checkout's files along).
+  public var landed = false
 }
 
 /// Git write actions used by the diff panel: commit, push, merge, worktree cleanup, PRs.
@@ -58,7 +61,8 @@ extension Git {
   public static func pushForPullRequest(_ cwd: String, branch: String, tip: String, remote: String, url: String)
     -> Result<String, GitError>
   {
-    let r = g(
+    // Never prompts (`Git.remote`): nobody is there to answer.
+    let r = Git.remote(
       cwd, ["push", "--no-follow-tags", "--recurse-submodules=no", "--", url, "\(tip):refs/heads/\(branch)"],
       timeout: 120)
     guard r.ok else { return .failure(fail(r)) }
@@ -112,8 +116,22 @@ extension Git {
   /// is what gets merged and `baseTip` is what it is merged onto. A branch or a base that
   /// has moved since is refused (`sourceMoved`, `baseMoved`) so the caller asks again.
   /// Merges into one main checkout run one at a time, across processes.
+  ///
+  /// The merge commit is built outside the checkout and published by moving `base` from
+  /// the confirmed commit only (`git update-ref` with the old value), so a switch or a commit
+  /// that slips in after the last check can't make it land anywhere else. Only then are the
+  /// checkout's index and files brought along, refusing rather than overwriting; if that
+  /// fails, `base` is put back.
   public static func mergeIntoBase(
     mainRepo: String, branch: String, base: String, tip confirmed: String? = nil, baseTip confirmedBase: String? = nil
+  ) -> Result<String, MergeFailure> {
+    mergeIntoBase(mainRepo: mainRepo, branch: branch, base: base, tip: confirmed, baseTip: confirmedBase, stage: { _ in })
+  }
+
+  /// `mergeIntoBase`, calling `stage` at each step after the merge commit exists.
+  package static func mergeIntoBase(
+    mainRepo: String, branch: String, base: String, tip confirmed: String?, baseTip confirmedBase: String?,
+    stage: (MergeStage) -> Void
   ) -> Result<String, MergeFailure> {
     func refuse(_ message: String) -> Result<String, MergeFailure> {
       .failure(MergeFailure(message: message, nothingChanged: true))
@@ -132,11 +150,13 @@ extension Git {
       return refuse("Couldn't lock the main checkout for merging (\(String(cString: strerror(errno)))).")
     }
     return mergeIntoBaseLocked(
-      mainRepo: mainRepo, gitDir: gitDir, branch: branch, base: base, confirmed: confirmed, confirmedBase: confirmedBase)
+      mainRepo: mainRepo, gitDir: gitDir, branch: branch, base: base, confirmed: confirmed, confirmedBase: confirmedBase,
+      stage: stage)
   }
 
   private static func mergeIntoBaseLocked(
-    mainRepo: String, gitDir: String, branch: String, base: String, confirmed: String?, confirmedBase: String?
+    mainRepo: String, gitDir: String, branch: String, base: String, confirmed: String?, confirmedBase: String?,
+    stage: (MergeStage) -> Void
   ) -> Result<String, MergeFailure> {
     func refuse(_ message: String) -> Result<String, MergeFailure> {
       .failure(MergeFailure(message: message, nothingChanged: true))
@@ -168,6 +188,8 @@ extension Git {
     }
     guard let before = commitID(mainRepo, "HEAD") else { return refuse("The main checkout has no commits yet.") }
     if let confirmedBase, confirmedBase != before { return baseMoved() }
+    // Nothing to merge: like `git merge`, say so and change nothing.
+    if g(mainRepo, ["merge-base", "--is-ancestor", tip, before]).ok { return .success("Already up to date.") }
 
     // What the merge would write, worked out without touching the checkout.
     let result: ProspectiveMerge
@@ -194,79 +216,133 @@ extension Git {
     case .success: break
     }
 
-    // The checks above took time. The merge goes onto whatever is checked out when it
-    // runs, so look once more that this is still the confirmed branch at the confirmed commit.
+    // Hooks a merge would run before committing it. Running it can take long and run anything,
+    // so the checks after it are the ones that count.
+    if let refusal = runPreMergeCommitHook(mainRepo, gitDir: gitDir, tree: result.tree) { return refuse(refusal) }
+
+    // The checks above took time. Look once more that this is still the confirmed branch at
+    // the confirmed commit; from here on nothing depends on it staying so, because the
+    // merge is published by moving `base` only if it is still at `before`.
     guard currentBranch(mainRepo) == base, commitID(mainRepo, "HEAD") == before, mergeHead() == nil else {
       return baseMoved()
     }
 
-    // Merging the commit loses the branch name Git would put in the message, so say it.
-    // `branch.<base>.mergeOptions` is emptied for this merge: `git merge-tree` never reads
-    // it, and options such as `-X no-renames` or `-X subtree` would make the merge write a
-    // different result from the one checked above. `--commit` and `--no-squash` stay as a
-    // second guard against a merge left uncommitted. The strategy is the one the prospective
-    // merge used. A branch name with "=" can't be named in `-c`, so its options are refused.
-    let optionsKey = "branch.\(base).mergeOptions"
-    if base.contains("=") || base.contains("\n") {
-      if !g(mainRepo, ["config", "--get-all", optionsKey]).stdout.isEmpty {
-        return refuse("'\(base)' has merge options set (\(optionsKey)), so the merge can't be checked in advance.")
-      }
-    }
-    let neutral = base.contains("=") || base.contains("\n") ? [] : ["-c", "\(optionsKey)="]
+    // The merge commit is built outside the checkout from the tree checked above, with the two
+    // confirmed commits as its parents. Merging the commit loses the branch name Git would put
+    // in the message, so say it. Signed when the user signs commits, as `git merge` would.
     let into = ["main", "master"].contains(base) ? "" : " into \(base)"
-    let r = g(
+    let sign = g(mainRepo, ["config", "--type=bool", "--get", "commit.gpgsign"]).stdout
+      .trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+    let made = g(
       mainRepo,
-      neutral + [
-        "merge", "--strategy=ort", "--no-ff", "--no-squash", "--commit", "--no-edit", "--no-overwrite-ignore", "-m",
-        "Merge branch '\(branch)'\(into)", tip,
-      ], timeout: 120)
-    var pending = mergeHead()
-    let after = commitID(mainRepo, "HEAD")
-    let current = currentBranch(mainRepo)
-    let onBase = current == base
-    if r.ok, pending == nil, onBase, let after {
-      // Nothing to do, or a merge commit of exactly the two confirmed commits on the base.
-      if after == before, g(mainRepo, ["merge-base", "--is-ancestor", tip, after]).ok { return .success(summary(r)) }
-      if commitID(mainRepo, "\(after)^1") == before, commitID(mainRepo, "\(after)^2") == tip {
-        return .success(summary(r))
-      }
+      ["commit-tree", result.tree, "-p", before, "-p", tip, "-m", "Merge branch '\(branch)'\(into)"] + (sign ? ["-S"] : []),
+      timeout: 120)
+    let merge = made.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard made.ok, merge.count >= 40, merge.allSatisfy(\.isHexDigit) else {
+      return refuse("Git couldn't write the merge commit, so nothing was merged. \(fail(made).message)")
     }
-    // The checks just before the merge leave a few milliseconds before Git reads HEAD, and
-    // Git then moves HEAD's branch only if it is still at the commit it read. So a switch
-    // or a commit that slips into that gap gets a merge commit of its own: say exactly
-    // where it went instead of calling the checkout "partly merged".
-    if r.ok, pending == nil, let after, after != before, commitID(mainRepo, "\(after)^2") == tip,
-      let parent = commitID(mainRepo, "\(after)^1"), !hasTrackedChanges(mainRepo)
-    {
-      let place = current.map { "'\($0)'" } ?? "a detached HEAD"
-      let onto = onBase ? "on top of \(parent.prefix(8)), a commit you didn't confirm" : "instead of '\(base)'"
+    stage(.publishing)
+
+    // Published only if `base` still points at the confirmed commit. Otherwise nothing has
+    // been written: the new commit is unreachable and Git drops it in time.
+    let ref = "refs/heads/\(base)"
+    let reason = "merge \(branch): Merge made by the 'ort' strategy."
+    guard g(mainRepo, ["update-ref", "-m", reason, ref, merge, before]).ok else { return baseMoved() }
+    stage(.updatingCheckout)
+
+    // Bring the checkout along, the way `git checkout` moves between two commits: a file in
+    // the way (untracked or ignored, unlike in `git merge`) or a local change the merge
+    // touches makes it refuse instead of overwrite. Only while HEAD is still on `base`: a
+    // checkout switched to another branch meanwhile keeps that branch's files.
+    func headRef() -> String { g(mainRepo, ["symbolic-ref", "-q", "HEAD"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
+    func place(_ head: String) -> String {
+      head.hasPrefix("refs/heads/") ? "'\(head.dropFirst("refs/heads/".count))'" : "a detached HEAD"
+    }
+    let short = merge.prefix(8)
+    guard headRef() == ref else {
       return .failure(
         MergeFailure(
           message:
-            "The main checkout changed as the merge started, so '\(branch)' was merged into \(place) \(onto) (merge commit \(after.prefix(8))). Nothing else was touched. If it doesn't belong there, run `git reset --keep \(parent.prefix(8))` on that branch in \(mainRepo).",
+            "'\(branch)' was merged into '\(base)' (merge commit \(short)), but the main checkout had switched to \(place(headRef())) by then, so its files were left as they are. Switch it to '\(base)' to see the merge.",
+          nothingChanged: false, landed: true))
+    }
+    // `read-tree` refuses to overwrite untracked files but, like `git merge`, replaces
+    // ignored ones (a local `.env`), so they are looked for again first: one may have
+    // appeared since the first scan, during the hook.
+    var why: String?
+    switch untrackedPathsInTheWay(mainRepo, head: before, result: result.tree) {
+    case .failure(let e): why = "Couldn't check for untracked files in the way. \(e.message)"
+    case .success(let blocked) where !blocked.isEmpty:
+      let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
+      why = "It would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first."
+    case .success:
+      _ = g(mainRepo, ["update-index", "-q", "--refresh"])
+      let checkout = g(mainRepo, ["read-tree", "-m", "-u", before, merge], timeout: 120)
+      if !checkout.ok { why = fail(checkout).message }
+    }
+    guard let why else {
+      _ = g(mainRepo, ["update-ref", "ORIG_HEAD", before])
+      if headRef() != ref {
+        return .failure(
+          MergeFailure(
+            message:
+              "'\(branch)' was merged into '\(base)' (merge commit \(short)), but the main checkout switched to \(place(headRef())) while its files were being updated. Run `git status` in \(mainRepo) before you commit there.",
+            nothingChanged: false, landed: true))
+      }
+      runPostMergeHook(mainRepo)
+      return .success("Merge made by the 'ort' strategy.")
+    }
+    // The checkout is still at `before`: put `base` back there too, if nothing else moved it.
+    let undone = g(mainRepo, ["update-ref", "-m", "undo \(reason)", ref, before, merge]).ok
+    if undone {
+      if headRef() == ref, commitID(mainRepo, "HEAD") == before, !hasTrackedChanges(mainRepo) {
+        return .failure(
+          MergeFailure(
+            message:
+              "The main checkout's files couldn't be brought to the merge, so '\(base)' was put back where it was and nothing was merged. \(why)",
+            nothingChanged: true))
+      }
+      return .failure(
+        MergeFailure(
+          message:
+            "The main checkout's files couldn't be brought to the merge, so '\(base)' was put back at \(before.prefix(8)), but the checkout changed meanwhile: run `git status` in \(mainRepo). \(why)",
           nothingChanged: false))
     }
-
-    // Not merged as confirmed. Undo only a merge this call demonstrably started: no merge
-    // was pending when ours began, ours stopped the way a merge that can't finish does
-    // (status 1; a Git that found someone else's merge, or couldn't take the index, dies
-    // with another), and what is pending is our commit.
-    var why = r.ok ? "Git stopped before committing the merge." : fail(r).message
-    if r.ok, pending == nil {
-      why = "The main checkout changed while the merge ran, so the merge may have landed somewhere other than '\(base)'."
-    }
-    if r.status == 1, pending == tip {
-      _ = g(mainRepo, ["merge", "--abort"])
-      pending = mergeHead()
-    }
-    let restored =
-      pending == nil && currentBranch(mainRepo) == base && commitID(mainRepo, "HEAD") == before
-      && !hasTrackedChanges(mainRepo)
-    if restored { return .failure(MergeFailure(message: why, nothingChanged: true)) }
     return .failure(
       MergeFailure(
-        message: "The main checkout was left partly merged and needs your attention: run `git status` in \(mainRepo). \(why)",
-        nothingChanged: false))
+        message:
+          "'\(base)' has the merge commit \(short), but the main checkout's files couldn't be updated to it and still show \(before.prefix(8)). \(why) Run `git status` in \(mainRepo) before you commit there; once the files are out of the way, `git read-tree -m -u \(before.prefix(12)) \(merge.prefix(12))` finishes the update.",
+        nothingChanged: false, landed: true))
+  }
+
+  /// Where `mergeIntoBase` is between building the merge commit and finishing, for tests
+  /// that put another process's change into exactly that gap.
+  package enum MergeStage: Sendable { case publishing, updatingCheckout }
+
+  /// The `pre-merge-commit` hook, run the way `git merge` runs it but with the merge result
+  /// in a temporary index instead of the checkout's: the checkout isn't touched until the
+  /// merge is published. Nil when there is no hook or it agrees; otherwise why the merge
+  /// was refused. `commit-msg` and `prepare-commit-msg` don't run: the message is fixed.
+  private static func runPreMergeCommitHook(_ cwd: String, gitDir: String, tree: String) -> String? {
+    let index = gitDir + "/walrus-merge-index"
+    try? FileManager.default.removeItem(atPath: index)
+    defer { try? FileManager.default.removeItem(atPath: index) }
+    var env = Shell.environment
+    env["GIT_INDEX_FILE"] = index
+    let load = Shell.runBytes(["git", "-C", cwd, "read-tree", tree], env: env).result
+    guard load.ok else { return "Couldn't prepare the merge for the pre-merge-commit hook. \(fail(load).message)" }
+    let r = Shell.runBytes(
+      ["git", "-C", cwd, "hook", "run", "--ignore-missing", "pre-merge-commit"], timeout: 600, env: env
+    ).result
+    if r.ok { return nil }
+    let detail = fail(r).message
+    return "The pre-merge-commit hook refused the merge, so nothing was merged." + (r.status == 124 ? " It timed out." : " \(detail)")
+  }
+
+  /// `post-merge`, as `git merge` runs it after a merge that wasn't squashed. What it says or
+  /// how it exits doesn't change the merge, which has already landed.
+  private static func runPostMergeHook(_ cwd: String) {
+    _ = g(cwd, ["hook", "run", "--ignore-missing", "post-merge", "--", "0"], timeout: 600)
   }
 
   /// The tree a merge of `incoming` onto `onto` would produce, and the paths it can't

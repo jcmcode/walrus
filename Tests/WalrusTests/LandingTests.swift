@@ -371,7 +371,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["checkout", "-q", "main"])
   sh(dir, ["branch", "-q", "-D", "elsewhere"])
 
-  // A merge Git starts and can't finish (a hook says no) is ours to undo, and is undone.
+  // The pre-merge-commit hook still gets its say, and a no leaves everything as it was.
   let hook = dir + "/.git/hooks/pre-merge-commit"
   try fm.createDirectory(atPath: dir + "/.git/hooks", withIntermediateDirectories: true)
   try "#!/bin/sh\nexit 1\n".write(toFile: hook, atomically: true, encoding: .utf8)
@@ -380,7 +380,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   if case .failure(let e) = Git.mergeIntoBase(
     mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase)
   {
-    t.expect(e.nothingChanged, e.message)
+    t.expect(e.nothingChanged && e.message.contains("pre-merge-commit"), e.message)
   } else {
     t.fail("merged past a failing hook")
   }
@@ -442,41 +442,96 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.expect(!merging())
   sh(dir, ["config", "--unset", "branch.main.mergeOptions"])
 
-  // The checkout switches branch after the last check, before Git moves HEAD (a hook stands
-  // in for the other process). The merge commit lands where HEAD then points, and the
-  // report says so instead of "partly merged".
+  // The race the merge is built to lose safely: another process changes the main checkout
+  // after the last check, while the merge commit is being published (`stage` stands in for
+  // it). The merge lands on the confirmed base or nowhere, never on the branch HEAD moved to.
+  func race(_ name: String, at when: Git.MergeStage, _ act: @escaping () -> Void) -> Result<String, MergeFailure> {
+    Git.mergeIntoBase(
+      mainRepo: dir, branch: name, base: "main", tip: rev(dir, ["rev-parse", name]), baseTip: head(),
+      stage: { if $0 == when { act() } })
+  }
   branch("feat/race", adding: "race.txt")
   commit(dir, "f.txt", "main moves a fifth time")
   before = head()
-  sh(dir, ["branch", "-q", "side", before])
-  try fm.createDirectory(atPath: dir + "/.git/hooks", withIntermediateDirectories: true)
-  try "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/side\n".write(toFile: hook, atomically: true, encoding: .utf8)
-  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
   let raceTip = rev(dir, ["rev-parse", "feat/race"])
-  if case .failure(let e) = Git.mergeIntoBase(
-    mainRepo: dir, branch: "feat/race", base: "main", tip: raceTip, baseTip: before)
-  {
-    t.expect(e.message.contains("merged into 'side' instead of 'main'"), e.message)
-    t.expect(!e.nothingChanged && !e.baseMoved && !e.sourceMoved)
+  // 1. The checkout switches to another branch at the same commit: the merge still goes to
+  // 'main', and the checkout, now on 'side', keeps its files.
+  sh(dir, ["branch", "-q", "side", before])
+  var raced = race("feat/race", at: .publishing) { sh(dir, ["symbolic-ref", "HEAD", "refs/heads/side"]) }
+  if case .failure(let e) = raced {
+    t.expect(e.landed && !e.nothingChanged && !e.baseMoved, e.message)
+    t.expect(e.message.contains("switched to 'side'"), e.message)
   } else {
-    t.fail("a merge that landed on another branch was reported as merged")
+    t.fail("a merge whose checkout switched away was reported as a plain success")
   }
-  t.eq(rev(dir, ["rev-parse", "main"]), before)
-  t.eq(rev(dir, ["rev-parse", "side^2"]), raceTip)
+  t.eq(rev(dir, ["rev-parse", "main^1"]), before)
+  t.eq(rev(dir, ["rev-parse", "main^2"]), raceTip)
+  t.eq(rev(dir, ["rev-parse", "side"]), before)
+  t.expect(!fm.fileExists(atPath: dir + "/race.txt"), "the checkout on 'side' wasn't touched")
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
   sh(dir, ["checkout", "-q", "main"])
-  // A commit lands on the base in that gap: Git moves the branch only from the commit it
-  // read, so the merge commit is refused and the base keeps the other commit.
+  t.eq(read("race.txt"), "from feat/race\n")
+  sh(dir, ["branch", "-q", "-D", "side"])
+  // 2. A commit lands on 'main' in that gap: the merge isn't published at all, and that
+  // commit stays where it is.
+  branch("feat/race2", adding: "race2.txt")
+  before = head()
   let foreign = rev(dir, ["commit-tree", "\(before)^{tree}", "-p", before, "-m", "someone else"])
-  try "#!/bin/sh\ngit update-ref refs/heads/main \(foreign)\n".write(toFile: hook, atomically: true, encoding: .utf8)
-  if case .failure(let e) = Git.mergeIntoBase(
-    mainRepo: dir, branch: "feat/race", base: "main", tip: raceTip, baseTip: before)
-  {
-    t.expect(!e.nothingChanged && e.message.contains("needs your attention"), e.message)
+  raced = race("feat/race2", at: .publishing) { sh(dir, ["update-ref", "refs/heads/main", foreign]) }
+  if case .failure(let e) = raced {
+    t.expect(e.baseMoved && e.nothingChanged && !e.landed, e.message)
   } else {
     t.fail("merged onto a commit that arrived during the merge")
   }
   t.eq(rev(dir, ["rev-parse", "main"]), foreign)
-  try fm.removeItem(atPath: hook)
+  t.expect(!fm.fileExists(atPath: dir + "/race2.txt"))
+  t.expect(!merging())
+  // 3. An ignored file appears where the merge puts one, after the scan for them: bringing
+  // the checkout along refuses instead of overwriting it, and 'main' is put back.
+  try "*.local\n".write(toFile: dir + "/.git/info/exclude", atomically: true, encoding: .utf8)
+  branch("feat/race3", adding: "cfg.local", force: true)
+  before = head()
+  raced = race("feat/race3", at: .publishing) {
+    try? "mine\n".write(toFile: dir + "/cfg.local", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced {
+    t.expect(e.nothingChanged && !e.landed && e.message.contains("put back"), e.message)
+  } else {
+    t.fail("merged over an ignored file that appeared after the scan")
+  }
+  t.eq(read("cfg.local"), "mine\n")
+  t.eq(head(), before)
+  t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
+  try fm.removeItem(atPath: dir + "/cfg.local")
+  // 4. An edit to a file the merge changes, made once 'main' has moved: refused, not
+  // overwritten, and 'main' is put back under the user's edit.
+  sh(dir, ["checkout", "-q", "-b", "feat/race4"])
+  try "branch edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  sh(dir, ["commit", "-q", "-am", "edit a"])
+  sh(dir, ["checkout", "-q", "main"])
+  raced = race("feat/race4", at: .updatingCheckout) {
+    try? "my edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced {
+    t.expect(!e.landed && e.message.contains("put back"), e.message)
+  } else {
+    t.fail("merged over an uncommitted edit")
+  }
+  t.eq(read("a.txt"), "my edit\n")
+  t.eq(head(), before)
+  t.eq(rev(dir, ["rev-parse", "main"]), before)
+  sh(dir, ["checkout", "--", "a.txt"])
+  // Out of the way, it lands, and the post-merge hook runs as after `git merge`.
+  try "#!/bin/sh\necho \"$1\" > .git/post-merge-ran\n".write(
+    toFile: dir + "/.git/hooks/post-merge", atomically: true, encoding: .utf8)
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/.git/hooks/post-merge")
+  t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/race3", base: "main", tip: nil, baseTip: before).isOK)
+  t.eq(read("cfg.local"), "from feat/race3\n")
+  t.eq(rev(dir, ["rev-parse", "HEAD^1"]), before)
+  t.eq(rev(dir, ["rev-parse", "ORIG_HEAD"]), before)
+  t.eq(read(".git/post-merge-ran"), "0\n")
+  t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
+  try fm.removeItem(atPath: dir + "/.git/hooks/post-merge")
 }
 
 /// A value shared between test threads.
@@ -711,7 +766,34 @@ func landingPullRequestTests(_ t: T) throws {
   t.eq(GitHub.repoArg(PullRequestRepository(nameWithOwner: "o/r")), "o/r")
   t.eq(
     GitHub.pushRepoCheckArgs(owner: "old", name: "widget", host: "github.com"),
-    ["gh", "repo", "view", "github.com/old/widget", "--json", "nameWithOwner"])
+    ["gh", "repo", "view", "github.com/old/widget", "--json", "nameWithOwner,isInOrganization"])
+  t.eq(GitHub.parseIsInOrganization("{\"nameWithOwner\":\"acme/w\",\"isInOrganization\":true}"), true)
+  t.eq(GitHub.parseIsInOrganization("{\"nameWithOwner\":\"me/w\",\"isInOrganization\":false}"), false)
+  t.eq(GitHub.parseIsInOrganization("{\"nameWithOwner\":\"me/w\"}"), nil)
+  // An organization's fork: `gh pr create --head org:branch` can't take it, the REST API can.
+  t.eq(
+    GitHub.createPRAPIArgs(
+      repository: upstream, title: "@T", body: "B", base: "trunk", head: "org:feat", headRepo: "org/widget", draft: true),
+    [
+      "gh", "api", "--method", "POST", "--hostname", "github.com", "repos/acme/widget/pulls", "-f", "title=@T", "-f",
+      "body=B", "-f", "base=trunk", "-f", "head=org:feat", "-F", "draft=true", "--jq", ".html_url",
+    ])
+  t.eq(
+    GitHub.createPRAPIArgs(
+      repository: upstream, title: "T", body: "", base: "trunk", head: "acme:feat", headRepo: "acme/widget-fork",
+      draft: false
+    ).suffix(6),
+    ["-f", "head_repo=acme/widget-fork", "-F", "draft=false", "--jq", ".html_url"])
+  var orgFork = r
+  orgFork.pushURLs = ["git@github.com:org/widget.git"]
+  orgFork.pushRepositoryName = "org/widget"
+  t.expect(orgFork.headNeedsAPI, "GitHub didn't say who owns it")
+  orgFork.pushOwnerIsOrganization = false
+  t.expect(!orgFork.headNeedsAPI)
+  orgFork.pushOwnerIsOrganization = true
+  t.expect(orgFork.headNeedsAPI)
+  orgFork.pushRepositoryName = "acme/widget"  // not a fork after all
+  t.expect(!orgFork.headNeedsAPI)
   // The body is passed through untouched: nothing is appended.
   t.eq(GitHub.createPRArgs(title: "T", body: "line 1\n\nline 2", base: nil, draft: false)[6], "line 1\n\nline 2")
 
@@ -739,6 +821,69 @@ func landingPullRequestTests(_ t: T) throws {
   t.expect(GitHub.pushErrorForPR("fatal: Authentication failed for 'https://github.com/o/r.git/'").contains("gh auth login"))
   t.expect(GitHub.pushErrorForPR("\n ! [rejected] feat -> feat (fetch first)\nmore").contains("has commits this one doesn't"))
   t.eq(GitHub.pushErrorForPR("\nfatal: unable to connect\nmore"), "Push failed: fatal: unable to connect")
+  // Asked without any way to prompt, "needs credentials" and "unknown host key" say what to do.
+  t.expect(
+    GitHub.pushErrorForPR("fatal: could not read Username for 'https://github.com': terminal prompts disabled")
+      .contains("can't ask you for a password"))
+  t.expect(GitHub.pushErrorForPR("git@github.com: Permission denied (publickey).").contains("ssh-add"))
+  t.expect(GitHub.pushErrorForPR("Host key verification failed.\nfatal: Could not read from remote").contains("host key"))
+  t.expect(GitHub.pushErrorForPR("\nwalrus: timed out after 60 seconds waiting for the remote").contains("didn't answer in time"))
+  t.expect(GitHub.createPRError(Shell.Result(status: 1, stdout: "", stderr: "A pull request already exists for org:feat."))
+    .message.contains("already open"))
+}
+
+/// Create's `ls-remote` and push can't wait on a prompt: they run with every prompt off, with
+/// no terminal, and are ended whole at their deadline. A local `ext::` remote stands in for a
+/// remote that hangs or asks.
+func landingRemoteAccessTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  defer { try? fm.removeItem(atPath: dir) }
+  commit(dir, "a.txt", "first")
+  var env = Git.nonInteractiveEnvironment(dir, base: ["PATH": "/usr/bin:/bin"])
+  t.eq(env["GIT_TERMINAL_PROMPT"], "0")
+  t.eq(env["GIT_ASKPASS"], "/usr/bin/false")
+  t.eq(env["SSH_ASKPASS_REQUIRE"], "never")
+  t.eq(env["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+  env = Git.nonInteractiveEnvironment(dir, base: ["GIT_SSH_COMMAND": "my-ssh -i key"])
+  t.eq(env["GIT_SSH_COMMAND"], "my-ssh -i key")  // the user's own SSH command stays
+  sh(dir, ["config", "core.sshCommand", "ssh -i other"])
+  t.eq(Git.nonInteractiveEnvironment(dir, base: [:])["GIT_SSH_COMMAND"], nil)  // and so does core.sshCommand
+  sh(dir, ["config", "--unset", "core.sshCommand"])
+
+  sh(dir, ["config", "protocol.ext.allow", "always"])
+  let scripts = dir + "-scripts"
+  try fm.createDirectory(atPath: scripts, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(atPath: scripts) }
+  func script(_ name: String, _ body: String) throws -> String {
+    let path = scripts + "/" + name
+    try "#!/bin/sh\n\(body)\n".write(toFile: path, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    return "ext::" + path
+  }
+  // A remote that never answers: the deadline ends git and what it started.
+  let hang = try script("hang.sh", "echo $$ > \(scripts)/pid\necho \"$GIT_TERMINAL_PROMPT\" > \(scripts)/prompt\nexec sleep 30")
+  var started = Date()
+  if case .failure(let e) = Git.remoteBranchTip(dir, url: hang, branch: "main", timeout: 1) {
+    t.expect(GitHub.pushErrorForPR(e.message).contains("didn't answer in time"), e.message)
+  } else {
+    t.fail("a remote that never answered gave an answer")
+  }
+  t.expect(Date().timeIntervalSince(started) < 6, "\(Date().timeIntervalSince(started))")
+  t.eq(try String(contentsOfFile: scripts + "/prompt", encoding: .utf8), "0\n")
+  let helper = Int32((try String(contentsOfFile: scripts + "/pid", encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+  Thread.sleep(forTimeInterval: 0.3)
+  t.expect(helper > 0 && kill(helper, 0) != 0, "the transport git started was ended too")
+  // One that would ask on the terminal finds none and fails at once.
+  let ask = try script("ask.sh", "if ( exec < /dev/tty ) 2>/dev/null; then sleep 30; fi\nexit 1")
+  started = Date()
+  if case .success = Git.remoteBranchTip(dir, url: ask, branch: "main", timeout: 10) { t.fail("no answer is an answer") }
+  t.expect(Date().timeIntervalSince(started) < 5, "it waited on a terminal: \(Date().timeIntervalSince(started))")
+  // And an ordinary command's output and status come back as they were.
+  let r = Git.runInOwnSession(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"], env: [:], timeout: 10)
+  t.eq(r.status, 3)
+  t.eq(r.stdout, "out\n")
+  t.eq(r.stderr, "err\n")
 }
 
 /// The Create button end to end against local bare remotes, with a stand-in for `gh`:
@@ -776,7 +921,9 @@ func landingPullRequestCreateTests(_ t: T) throws {
     var branches: Set<String> = []
     /// What `gh repo view <host/owner/name>` answers: GitHub's current name for a push
     /// address. Missing ones fail like a repository gh can't see.
-    var names = ["github.com/me/r": "me/r"]
+    var names = ["github.com/me/r": "me/r", "github.com/org/r": "org/r"]
+    /// `isInOrganization` per repository; left out of the answer for the rest.
+    var organizations = ["me/r": false, "org/r": true]
     var branchCheckFails: Shell.Result?
     var tools: GitHub.PRTools {
       GitHub.PRTools(
@@ -790,7 +937,11 @@ func landingPullRequestCreateTests(_ t: T) throws {
             guard let name = self.names[args[3]] else {
               return Shell.Result(status: 1, stdout: "", stderr: "GraphQL: Could not resolve to a Repository")
             }
-            return Shell.Result(status: 0, stdout: "{\"nameWithOwner\":\"\(name)\"}", stderr: "")
+            let org = self.organizations[name].map { ",\"isInOrganization\":\($0)" } ?? ""
+            return Shell.Result(status: 0, stdout: "{\"nameWithOwner\":\"\(name)\"\(org)}", stderr: "")
+          }
+          if args.prefix(4) == ["gh", "api", "--method", "POST"] {
+            return Shell.Result(status: 0, stdout: "https://github.com/o/r/pull/8\n", stderr: "")
           }
           if args.prefix(2) == ["gh", "api"] {
             if let failure = self.branchCheckFails { return failure }
@@ -988,6 +1139,39 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(remoteRef(origin, "feat/fork"), nil)
   t.eq(gh.calls.last, prArgs(base: "main", head: "me:feat/fork"))
   t.expect(gh.calls.contains(GitHub.pushRepoCheckArgs(owner: "me", name: "r", host: "github.com")))
+
+  // An organization's fork: found out before the push, and opened through the API, which
+  // can name its branch, instead of `gh pr create`, which can't.
+  let orgFork = remotes + "/org/r.git"
+  try fm.createDirectory(atPath: orgFork, withIntermediateDirectories: true)
+  sh(orgFork, ["init", "-q", "--bare"])
+  sh(dir, ["remote", "add", "orgfork", orgFork])
+  sh(dir, ["checkout", "-q", "-b", "feat/org"])
+  commit(dir, "org.txt", "feat: org")
+  sh(dir, ["config", "branch.feat/org.remote", "orgfork"])
+  gh = FakeGH()
+  plan = shown(gh)
+  t.eq(plan.pushOwnerIsOrganization, true)
+  t.expect(plan.headNeedsAPI)
+  gh = FakeGH()
+  if case .created(let url) = create(gh, plan) { t.eq(url, "https://github.com/o/r/pull/8") } else {
+    t.fail("create from an organization's fork: \(message(create(gh, plan)))")
+  }
+  t.eq(remoteRef(orgFork, "feat/org"), head())
+  t.eq(
+    gh.calls.last,
+    GitHub.createPRAPIArgs(
+      repository: repository, title: "T", body: "B", base: "main", head: "org:feat/org", headRepo: "org/r", draft: false))
+  t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
+  // GitHub didn't say who owns the fork: the API, which takes either, is used too.
+  commit(dir, "org2.txt", "feat: org 2")
+  gh = FakeGH()
+  gh.organizations = [:]
+  plan = shown(gh)
+  t.eq(plan.pushOwnerIsOrganization, nil)
+  if case .created = create(gh, plan) {} else { t.fail("create from a fork of unknown owner") }
+  t.eq(gh.calls.last?.prefix(4), ["gh", "api", "--method", "POST"])
+  sh(dir, ["checkout", "-q", "feat/fork"])
 
   // The fork's own `main` into the upstream's `main` is an ordinary pull request.
   sh(dir, ["checkout", "-q", "main"])

@@ -49,7 +49,9 @@ extension AppModel {
       withholdWorktreeSetup(from: thread, skipped: false, why: .derived)
     }
     // Claimed even when there is nothing to run, so the checkout stops counting as new.
-    guard FreshWorktrees.claim(freshWorktree, at: path), let plan = worktreeSetup(forProject: thread.projectID) else { return }
+    guard let folder = FreshWorktrees.claimedFolder(freshWorktree, at: path),
+      let plan = worktreeSetup(forProject: thread.projectID)
+    else { return }
     guard !isWorktreeSetupWithheld(thread) else {
       postWorktreeSetupSkipped(thread, why: .derived)
       return
@@ -58,10 +60,26 @@ extension AppModel {
     let id = thread.id
     // Tracked per thread: deleting the thread stops it (`deleteThreads`).
     WorktreeSetupRuns.start(
-      thread: id, setup: plan.setup, from: plan.source, to: path, session: terminalSessionName(thread)
+      thread: id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: terminalSessionName(thread)
     ) { [weak self] update in
       await self?.worktreeSetupReported(title, update, thread: id)
     }
+  }
+
+  /// A thread starting in a checkout an earlier launch left (an interrupted Ramble launch)
+  /// whose setup can't be claimed: say so, rather than leave it to look set up.
+  func noteWorktreeSetupNotRun(for thread: ThreadInfo) {
+    guard let plan = worktreeSetup(forProject: thread.projectID), !isWorktreeSetupWithheld(thread) else { return }
+    var steps: [String] = []
+    if !plan.setup.normalized.copy.isEmpty {
+      steps.append("copy \(plan.setup.normalized.copy.joined(separator: ", ")) from the project folder")
+    }
+    if let command = plan.setup.normalized.command { steps.append("run `\(command)` in the thread's terminal (⌘J)") }
+    postNotification(AppNotification(
+      kind: .error, title: worktreeSetupTitle(thread),
+      body: "Not run: this task reuses the worktree an interrupted launch left, and Walrus can't tell it is the "
+        + "one that launch made. To set it up, \(steps.joined(separator: ", then ")).",
+      threadID: thread.id))
   }
 
   /// `SubagentHost` and `SessionHostClient`: surface a subagent's worktree setup failure

@@ -687,7 +687,7 @@ public final class SubagentCoordinator {
       model: model, mode: mode,
       settings: effort.map { ["effort": $0] })
     // Past the last point this spawn can be abandoned, so the checkout may now gain files.
-    if isWorktree, FreshWorktrees.claim(freshWorktree, at: child.effectiveWorktreePath),
+    if isWorktree, let folder = FreshWorktrees.claimedFolder(freshWorktree, at: child.effectiveWorktreePath),
       let plan = host.worktreeSetup(forProject: child.projectID) {
       let (path, name) = (child.effectiveWorktreePath, Tmux.threadSessionName(child.id))
       if plan.setup.isWithheld(for: child, lookup: { host.threadInfo(for: $0) }) {
@@ -696,7 +696,7 @@ public final class SubagentCoordinator {
         host.reportWorktreeSetup(WorktreeSetupNotice(thread: child))
       } else {
         // Tracked, so deleting the child stops it; its result is read, so no status file is left.
-        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, session: name) { [weak self] update in
+        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: name) { [weak self] update in
           NSLog("walrus: worktree setup for subagent %@: %@", name, update.lines.joined(separator: " | "))
           await self?.reportWorktreeSetup(child, update)
         }

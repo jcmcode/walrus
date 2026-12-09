@@ -166,6 +166,11 @@ public struct PullRequestDefaults: Equatable, Sendable {
   public var pushRepositoryName: String?
   /// Why `gh` couldn't name the push address's repository when it had to be asked.
   public var pushRepositoryError: String?
+  /// GitHub's `isInOrganization` for the push address's repository, when it was asked:
+  /// true for a fork an organization owns (or a private fork of an organization's
+  /// repository). `gh pr create --head owner:branch` can't name a branch in such a fork,
+  /// so Create opens that pull request through the REST API (`GitHub.createPRAPIArgs`).
+  public var pushOwnerIsOrganization: Bool?
   /// The host the push address reaches, after an SSH alias is resolved (`ssh -G`), lower
   /// case. Nil for a local path, or an address whose host can't be read.
   public var pushHost: String?
@@ -299,6 +304,10 @@ public struct PullRequestDefaults: Equatable, Sendable {
     guard let branch, let pushed = pushRepository, let same = pushesToBaseRepository else { return nil }
     return same ? branch : "\(pushed.owner):\(branch)"
   }
+
+  /// True when the pull request comes from a fork `gh pr create` can't name the branch of:
+  /// one GitHub says an organization owns, or one it didn't say about.
+  public var headNeedsAPI: Bool { pushesToBaseRepository == false && pushOwnerIsOrganization != false }
 
   /// The base branch Create asks for: what is typed, else the repository's default branch.
   /// Before `gh` has answered, the local guess stands in. Empty when there is none.
@@ -544,10 +553,13 @@ extension Git {
   }
 
   /// The commit `branch` points at on the remote at `url`, asked of the remote now rather
-  /// than read from the last fetch. Nil when the remote has no such branch.
-  package static func remoteBranchTip(_ cwd: String, url: String, branch: String) -> Result<String?, GitError> {
+  /// than read from the last fetch. Nil when the remote has no such branch. Never prompts
+  /// (`Git.remote`): a remote that needs credentials nobody stored fails instead.
+  package static func remoteBranchTip(_ cwd: String, url: String, branch: String, timeout: TimeInterval = 60)
+    -> Result<String?, GitError>
+  {
     let ref = "refs/heads/\(branch)"
-    let r = g(cwd, ["ls-remote", "--refs", "--", url, ref], timeout: 60)
+    let r = remote(cwd, ["ls-remote", "--refs", "--", url, ref], timeout: timeout)
     guard r.ok else { return .failure(fail(r)) }
     // The pattern matches any ref that ends with it, so pick the exact name.
     for line in r.stdout.split(whereSeparator: \.isNewline) {

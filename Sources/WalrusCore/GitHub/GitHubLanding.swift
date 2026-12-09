@@ -35,6 +35,9 @@ extension GitHub {
   /// `GitHubErrors.classify`.
   package static func createPRError(_ r: Shell.Result) -> GitHubError {
     let s = r.stderr.lowercased()
+    if s.contains("a pull request already exists") {
+      return GitHubError("A pull request for this branch is already open. Find it on GitHub.")
+    }
     if s.contains("no commits between") {
       return GitHubError("This branch has no commits that the base branch doesn't already have.")
     }
@@ -68,10 +71,21 @@ extension GitHub {
     {
       return "You can't push to this remote. If the repository isn't yours, fork it (`gh repo fork --remote`), then try again."
     }
-    if s.contains("authentication failed") || s.contains("could not read username")
-      || s.contains("permission denied (publickey)")
+    // Asked without a terminal or askpass (`Git.remote`), so these mean "needs something
+    // only the user can give" rather than "wrong password".
+    if s.contains("host key verification failed") || s.contains("no matching host key")
+      || s.contains("remote host identification has changed")
     {
-      return "Git couldn't sign in to the remote. Run `gh auth login` (or fix your SSH key), then try again."
+      return "SSH doesn't trust the remote's host key yet, and Walrus never accepts one for you, so nothing was pushed. Connect once from a terminal (for example `ssh -T git@github.com`), check the key it shows, then try again."
+    }
+    if s.contains("authentication failed") || s.contains("could not read username")
+      || s.contains("could not read password") || s.contains("terminal prompts disabled")
+      || s.contains("askpass") || s.contains("permission denied (publickey")
+    {
+      return "Git needs to sign in to the remote and Walrus can't ask you for a password or passphrase, so nothing was pushed. Run `gh auth login` and `gh auth setup-git` for HTTPS, or `ssh-add` to load your SSH key, then try again."
+    }
+    if s.contains("walrus: timed out") {
+      return "The remote didn't answer in time, so nothing was pushed. Check your connection, or run `git ls-remote` on the remote in a terminal to see what it is waiting for."
     }
     if s.contains("[rejected]") || s.contains("non-fast-forward") || s.contains("fetch first") {
       return "The remote's copy of the branch has commits this one doesn't, so nothing was pushed. Fetch and look at them, then try again."
@@ -122,8 +136,36 @@ extension GitHub {
 
   /// Asks GitHub what the repository a push address names is called now. It follows a
   /// transfer or a rename, so a stale address isn't taken for a fork.
+  /// Also asks whether an organization owns it (`PullRequestDefaults.pushOwnerIsOrganization`).
   package static func pushRepoCheckArgs(owner: String, name: String, host: String?) -> [String] {
-    ["gh", "repo", "view", (host.map { "\($0)/" } ?? "") + "\(owner)/\(name)", "--json", "nameWithOwner"]
+    ["gh", "repo", "view", (host.map { "\($0)/" } ?? "") + "\(owner)/\(name)", "--json", "nameWithOwner,isInOrganization"]
+  }
+
+  /// `isInOrganization` out of `pushRepoCheckArgs`' answer, nil when it isn't there.
+  package static func parseIsInOrganization(_ json: String) -> Bool? {
+    let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+    return o?["isInOrganization"] as? Bool
+  }
+
+  /// Opens a pull request from `head` (`owner:branch`) through the REST API, which accepts
+  /// an organization as the owner where `gh pr create --head` doesn't
+  /// (https://github.com/cli/cli/issues/10093). `-f` passes every text as a plain string, so
+  /// a title starting with `@` isn't read as a file. `head_repo` is only sent when both
+  /// repositories have the same owner, the one case GitHub needs it for. Prints the new pull
+  /// request's address.
+  package static func createPRAPIArgs(
+    repository: PullRequestRepository, title: String, body: String, base: String, head: String, headRepo: String?,
+    draft: Bool
+  ) -> [String] {
+    var args = ["gh", "api", "--method", "POST"] + (repository.host.map { ["--hostname", $0] } ?? [])
+    args += ["repos/\(repository.nameWithOwner)/pulls", "-f", "title=\(title)", "-f", "body=\(body)"]
+    args += ["-f", "base=\(base)", "-f", "head=\(head)"]
+    let baseOwner = repository.nameWithOwner.split(separator: "/").first.map(String.init)?.lowercased()
+    if let headRepo, headRepo.split(separator: "/").first.map(String.init)?.lowercased() == baseOwner {
+      args += ["-f", "head_repo=\(headRepo)"]
+    }
+    args += ["-F", "draft=\(draft)", "--jq", ".html_url"]
+    return args
   }
 
   /// Asks GitHub for one branch of the base repository. It answers 404 for a branch that
@@ -162,6 +204,7 @@ extension GitHub {
   private static func resolvePushRepository(_ d: inout PullRequestDefaults, cwd: String, tools: PRTools) {
     d.pushRepositoryName = nil
     d.pushRepositoryError = nil
+    d.pushOwnerIsOrganization = nil
     guard d.needsPushRepositoryCheck, !d.pushesToOtherHost, let repository = d.repository, let path = d.pushRepository
     else { return }
     let r = tools.run(pushRepoCheckArgs(owner: path.owner, name: path.name, host: repository.host), cwd)
@@ -170,6 +213,7 @@ extension GitHub {
       return
     }
     d.pushRepositoryName = found.nameWithOwner
+    d.pushOwnerIsOrganization = parseIsInOrganization(r.stdout)
   }
 
   private static func repository(cwd: String, tools: PRTools) -> Result<PullRequestRepository, GitHubError> {
@@ -289,6 +333,16 @@ extension GitHub {
       if case .failure(let e) = Git.pushForPullRequest(cwd, branch: branch, tip: tip, remote: remote, url: url) {
         return .failed(GitHubError(pushErrorForPR(e.message)))
       }
+    }
+    if now.headNeedsAPI {
+      let pushed = now.pushRepository.map { "\($0.owner)/\($0.name)" }
+      let r = tools.run(
+        createPRAPIArgs(
+          repository: repository, title: title, body: body, base: target, head: head, headRepo: pushed, draft: draft),
+        cwd)
+      if r.ok, let url = pullRequestURL(in: r.stdout) { return .created(url) }
+      if r.ok { return .created("") }
+      return .failed(createPRError(Shell.Result(status: r.status, stdout: "", stderr: r.stderr + "\n" + r.stdout)))
     }
     switch createPR(
       repo: cwd, title: title, body: body, base: target, draft: draft, head: head, repository: repoArg(repository),
