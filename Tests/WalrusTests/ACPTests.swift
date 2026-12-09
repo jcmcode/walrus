@@ -171,6 +171,29 @@ func acpConnectionTests(_ t: T) throws {
   let accepted = conn.send(conn.prepare("session/prompt", [:])) { _ in late.signal() }
   t.expect(!accepted, "refused at once")
   t.expect(late.wait(timeout: .now() + 5) == .success, "and reported")
+
+  // Stop with a write actually in progress. The child reads a byte, reports it, then
+  // leaves the pipe full. A prepared follow-up must be refused as soon as Stop returns.
+  let stalls = #"""
+  import sys, time
+  sys.stdin.buffer.read(1)
+  print('{"jsonrpc":"2.0","method":"reading","params":{}}', flush=True)
+  time.sleep(30)
+  """#
+  let stopping = RPCConnection(executable: py, arguments: ["-c", stalls], environment: Shell.environment,
+    cwd: dir.path, deliveryQueue: q)
+  let reading = DispatchSemaphore(value: 0), failed = DispatchSemaphore(value: 0)
+  stopping.onNotification = { _, _ in reading.signal() }
+  try stopping.start()
+  defer { stopping.terminateNow() }
+  let first = stopping.prepare("session/prompt", ["text": .string(String(repeating: "x", count: 1 << 20))])
+  let followup = stopping.prepare("session/prompt", [:])
+  t.expect(stopping.send(first) { if case .failure = $0 { failed.signal() } })
+  t.expect(reading.wait(timeout: .now() + 5) == .success)
+  stopping.terminate()
+  t.expect(!stopping.send(followup) { if case .failure = $0 { failed.signal() } })
+  t.eq(failed.wait(timeout: .now() + 5), .success)
+  t.eq(failed.wait(timeout: .now() + 5), .success)
 }
 
 func acpClientFSTests(_ t: T) throws {

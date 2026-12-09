@@ -448,7 +448,7 @@ func promptQueueTests(_ t: T) throws {
       var saves: [[ChatItem]] = []
       var waits = 0
       s.onItemsChange = { saves.append($0) }
-      s.itemsSaved = { waits += 1 }
+      s.itemsSaved = { waits += 1; return true }
       s.send("sleep")
       t.expect(rig.wait { s.status == .idle && s.items.contains { $0.text == "woke" } })
       let row = s.items.first { $0.text == "sleep" }
@@ -612,7 +612,9 @@ func promptQueueTests(_ t: T) throws {
       var look = ChatItem(kind: .user, text: "look")
       look.attachments = [shot, Attachment(kind: .file, path: "/tmp/notes.txt")]
       t.eq(tail([look, said("ok")], [user("look[image][notes.txt](file:///tmp/notes.txt)"), said("ok")] + b), ["B", "b"])
-      t.eq(tail([look, said("ok")], [user("look[image]\nnotes text"), said("ok")] + b), ["B", "b"])  // embedded
+      // An older cache lacks the embedded text. Keep unfamiliar turns visible.
+      let embedded = [user("look[image]\nnotes text"), said("ok")] + b
+      t.eq(tail([look, said("ok")], embedded), embedded.map(\.text))
       t.eq(tail([look, said("ok")], [user("looked elsewhere"), said("no")] + b).count, 0)  // not the same history
       // A prompt put back as unsent was never a turn: it doesn't stand in for B.
       let put = [user("A"), said("a"), ChatItem(kind: .info, text: "Not sent to the agent:"), user("Q", unsent: true)]

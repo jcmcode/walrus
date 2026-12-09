@@ -220,8 +220,7 @@ final class SessionHost: SubagentHost {
       else { rowEdits[thread.id] = nil }
       dirty.insert(thread.id)
     }
-    s.onItemsChange = { [weak self] items in self?.store.saveTranscript(thread.id, items) }
-    s.itemsSaved = { [store] in await Task.detached(priority: .userInitiated) { store.flush() }.value }
+    s.persistTranscript(in: store)
     s.onNeedsInput = { [weak self, weak s] info in
       if info.isHidden { s?.answerPlannerPermission() }
       else { self?.notices.append(.permission(info)) }

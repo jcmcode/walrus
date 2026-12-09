@@ -1649,10 +1649,7 @@ final class AppModel {
     }
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
-    s.onItemsChange = { [weak self] items in
-      self?.store.saveTranscript(thread.id, items)
-      self?.touch(thread.id)
-    }
+    s.persistTranscript(in: store) { [weak self] in self?.touch(thread.id) }
     s.onNeedsInput = { [weak self] info in
       if info.isHidden, let s = self?.existingSession(info.id) {
         s.answerPlannerPermission()
@@ -1676,7 +1673,6 @@ final class AppModel {
     }
     s.onPromptsReturned = { [weak self] info, prompts in self?.restoreDraft(info.id, prompts) }
     s.onSubmissionAccepted = { [weak self] _, id in self?.draftStore.confirmSubmissions([id]) }
-    s.itemsSaved = { [store] in await Task.detached(priority: .userInitiated) { store.flush() }.value }
     self[session: thread.id] = s
     activity[thread.id] = (s.status, s.items.count, Date())
     return s
