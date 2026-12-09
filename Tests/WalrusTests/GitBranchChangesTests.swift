@@ -63,6 +63,12 @@ func gitBranchChangesTests(_ t: T) throws {
   t.eq(Git.fileDiff(dir, change: changes.files[0], base: "--output=/tmp/x"), "")
   t.eq(Git.branchChanges(cwd: dir, base: "0000000000000000000000000000000000000000"), nil)
 
+  // A branch about to be cut starts at HEAD; one that exists already has no single start.
+  t.eq(Git.newBranchStart(repo: dir, branch: "child"), try sha(dir, "HEAD"))
+  t.eq(Git.newBranchStart(repo: dir, branch: "feat"), nil)
+  t.eq(Git.newBranchStart(repo: dir, branch: "main"), nil)
+  t.eq(Git.newBranchStart(repo: dir + "/definitely-missing", branch: "child"), nil)
+
   // A recorded worktree base wins while it is an ancestor of HEAD.
   t.eq(Git.branchBase(dir, pinned: first), BranchBase(sha: first, label: String(first.prefix(7))))
   t.eq(

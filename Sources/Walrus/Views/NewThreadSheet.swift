@@ -456,21 +456,24 @@ struct NewThreadSheet: View {
     m.preparingThreadWorkspaces += 1
     Task {
       defer { m.preparingThreadWorkspaces -= 1 }
-      let (b, result) = await Task.detached { () -> (String, Result<String, GitError>) in
+      let (b, result, start) = await Task.detached { () -> (String, Result<String, GitError>, String?) in
         // A derived name is settled against the branches that exist now. The sheet's list
         // loads in the background and can be stale or still empty, and `addWorktree` checks
         // out a branch that already has the name, which would be someone else's work.
         let b =
           typed.isEmpty
           ? NewThreadBranch.derived(from: msg, existing: Git.branches(p.path), fallbackID: fallbackID) ?? "" : typed
-        guard !b.isEmpty else { return (b, .failure(GitError("Enter a branch name."))) }
-        return (b, Git.addWorktree(repo: p.path, branch: b, root: root))
+        guard !b.isEmpty else { return (b, .failure(GitError("Enter a branch name.")), nil) }
+        // Read first: once the branch exists it no longer looks new.
+        let start = Git.newBranchStart(repo: p.path, branch: b)
+        return (b, Git.addWorktree(repo: p.path, branch: b, root: root), start)
       }.value
       working = false
       switch result {
       case .success(let path):
         m.startThread(
-          in: p, agent: ag, cwd: path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui, launch: opts)
+          in: p, agent: ag, cwd: path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui, launch: opts,
+          worktreeBaseSHA: start)
         dismiss()
       case .failure(let e):
         error = e.message

@@ -57,11 +57,6 @@ package enum DiffComment {
     return reference(path: path, lines: lines) + "\n" + fenced(quoted)
   }
 
-  /// What to insert so a block starts on its own line after whatever is already in the draft.
-  package static func insertion(_ block: String, afterDraft draft: String) -> String {
-    draft.isEmpty || draft.hasSuffix("\n") ? block : "\n" + block
-  }
-
   private static func clip(_ s: String) -> String {
     s.count > maxLineChars ? String(s.prefix(maxLineChars)) + "…" : s
   }

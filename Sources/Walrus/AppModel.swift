@@ -1327,11 +1327,17 @@ final class AppModel {
   func createThread(
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, worktreePath: String? = nil, title: String? = nil, linkedItem: GitHubRef? = nil,
-    terminalUI: Bool = false, prompt: String = "", launch: ThreadLaunchOptions = .init()
+    terminalUI: Bool = false, prompt: String = "", launch: ThreadLaunchOptions = .init(),
+    worktreeBaseSHA: String? = nil
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: project.id, agent: agent, title: title ?? "New thread",
       cwd: cwd ?? project.path, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath)
+    // Where the branch review starts: given for a worktree cut just now, else whatever a
+    // thread already in this checkout recorded.
+    t.worktreeBaseSHA = worktreeBaseSHA ?? (!isWorktree ? nil : threads.first {
+      $0.isWorktree && $0.effectiveWorktreePath == t.effectiveWorktreePath && $0.worktreeBaseSHA != nil
+    }?.worktreeBaseSHA)
     t.linkedItem = linkedItem
     if !terminalUI { launch.apply(to: &t) }
     if terminalUI, let spec = config.agent(agent) {
@@ -1750,11 +1756,13 @@ final class AppModel {
   func startThread(
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, worktreePath: String? = nil, firstMessage: String = "", title: String? = nil,
-    linkedItem: GitHubRef? = nil, terminalUI: Bool = false, launch: ThreadLaunchOptions = .init()
+    linkedItem: GitHubRef? = nil, terminalUI: Bool = false, launch: ThreadLaunchOptions = .init(),
+    worktreeBaseSHA: String? = nil
   ) -> ThreadInfo {
     let t = createThread(
       in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath, title: title,
-      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch)
+      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch,
+      worktreeBaseSHA: worktreeBaseSHA)
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !terminalUI, !text.isEmpty {
       session(for: t, cachedItems: []).send(text)

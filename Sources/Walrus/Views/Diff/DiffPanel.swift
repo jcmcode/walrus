@@ -152,10 +152,13 @@ final class DiffModel {
   var pr: PullRequest?
   var refreshing = false
   var pendingDiscard: GitFileChange?
-  /// A hunk waiting for the discard confirmation, with the patch built from the diff on show.
+  /// A hunk waiting for the discard confirmation: which hunk of which diff the user saw.
+  /// The diff is read again when they confirm (`Git.applyHunk`).
   struct PendingHunk {
     let reference: String
-    let patch: String
+    let path: String
+    let shown: String
+    let ordinal: Int
   }
   var pendingHunkDiscard: PendingHunk?
   var error: String?
@@ -183,8 +186,9 @@ final class DiffModel {
   var branchLoaded = false
   /// The commit the thread's worktree was created from, when Walrus recorded one.
   @ObservationIgnored var pinnedBase: String?
-  /// HEAD and branch the base was last resolved for. A merge-base only moves when HEAD does.
+  /// HEAD and branch the base was last resolved for, and when (see `branchBaseMaxAge`).
   @ObservationIgnored private var branchBaseKey: String?
+  @ObservationIgnored private var branchBaseResolved = Date.distantPast
   /// What the branch list was last built from; equal means nothing to redo.
   @ObservationIgnored private var branchToken: BranchToken?
   /// The row to return to in the mode that isn't showing.
@@ -223,6 +227,8 @@ final class DiffModel {
   private struct Token: Equatable {
     var raw: String
     var modified: [Date?]
+    /// `headKey(raw)`, worked out with the status read so the main actor never scans `raw`.
+    var head: String
   }
   private struct BranchToken: Equatable {
     var base: String
@@ -246,6 +252,7 @@ final class DiffModel {
     let cwd = cwd
     let last = force ? nil : token
     let previousStatus = status
+    let knownRoot = root
     let shown = diff?.untracked
     if force { refreshing = true }
     defer {
@@ -256,7 +263,9 @@ final class DiffModel {
       let sameStatus = raw == last?.raw
       let st = sameStatus ? previousStatus : Git.parseStatus(raw)
       if sameStatus, st.files.isEmpty { return .unchanged }
-      let root = st.files.isEmpty ? nil : Git.topLevel(cwd)
+      // Kept for a clean tree too: branch review rows are relative to the repository root,
+      // and a thread may run in a subdirectory of it.
+      let root = knownRoot ?? Git.topLevel(cwd)
       // Staged blob IDs are in porcelain. Only unstaged files have worktree
       // changes that can affect numstat while the porcelain output stays equal.
       let modified = st.files.filter { $0.area == .unstaged }
@@ -264,7 +273,8 @@ final class DiffModel {
           let path = (root ?? cwd) + "/" + file.path
           return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
         }
-      let tok = Token(raw: raw, modified: modified)
+      let head = sameStatus ? last?.head : nil
+      let tok = Token(raw: raw, modified: modified, head: head ?? Self.headKey(raw))
       if sameStatus, modified == last?.modified {
         if let shown, DiffPresentation.Stamp(shown.url) != shown { return .untrackedFileChanged }
         return .unchanged
@@ -315,16 +325,28 @@ final class DiffModel {
     await refreshBranch(force: force)
   }
 
-  /// The identity of HEAD inside a porcelain v2 status: its commit and branch name.
+  /// The identity of HEAD inside a porcelain v2 status: its commit and branch name. Only the
+  /// header records at the front are read, not the file list after them.
   private nonisolated static func headKey(_ raw: String) -> String {
-    raw.split(separator: "\0").prefix { $0.hasPrefix("# ") }
-      .filter { $0.hasPrefix("# branch.oid ") || $0.hasPrefix("# branch.head ") }
-      .joined(separator: "\n")
+    var key: [Substring] = []
+    var rest = Substring(raw)
+    while rest.hasPrefix("# "), let end = rest.firstIndex(of: "\0") {
+      let record = rest[..<end]
+      if record.hasPrefix("# branch.oid ") || record.hasPrefix("# branch.head ") { key.append(record) }
+      rest = rest[rest.index(after: end)...]
+    }
+    return key.joined(separator: "\n")
   }
 
+  /// How long a resolved base is trusted while HEAD stays put. The base branch can move on
+  /// its own (another worktree merges this branch into it), and nothing in this checkout's
+  /// status shows that.
+  nonisolated static let branchBaseMaxAge: TimeInterval = 30
+
   /// Runs after every status poll and costs no Git call when nothing moved: the base is
-  /// resolved again only when HEAD changes, and the file list is rebuilt only while Branch
-  /// is showing and the status token (which carries HEAD) or the base changed.
+  /// resolved again when HEAD changes or every `branchBaseMaxAge`, and the file list is
+  /// rebuilt only while Branch is showing and the status token (which carries HEAD) or the
+  /// base changed.
   private func refreshBranch(force: Bool = false) async {
     guard !isStaticPreview else { return }
     guard !notRepo, let token else {
@@ -335,12 +357,13 @@ final class DiffModel {
       return
     }
     let cwd = cwd
-    let key = Self.headKey(token.raw)
-    if force || key != branchBaseKey {
+    let key = token.head
+    if force || key != branchBaseKey || Date().timeIntervalSince(branchBaseResolved) > Self.branchBaseMaxAge {
       let pinned = pinnedBase
       let base = await Task.detached(priority: .utility) { Git.branchBase(cwd, pinned: pinned) }.value
       guard self.token == token, !Task.isCancelled else { return }
       branchBaseKey = key
+      branchBaseResolved = Date()
       if branchBase != base { branchBase = base }
       if base == nil, mode == .branch { setMode(.workingTree) }
     }
@@ -444,7 +467,7 @@ final class DiffModel {
   enum HunkOps { case none, unstaged, staged }
 
   func hunkOps(_ c: GitFileChange, _ d: DiffPresentation) -> HunkOps {
-    guard mode == .workingTree, c.status == "M", !d.isBinary else { return .none }
+    guard mode == .workingTree, c.status == "M", !d.isBinary, d.hunkable else { return .none }
     switch c.area {
     case .unstaged: return .unstaged
     case .staged: return .staged
@@ -453,8 +476,9 @@ final class DiffModel {
   }
 
   /// Stage, unstage or (after confirming) discard the hunk whose header is row `index`.
-  /// The patch comes from the diff the user is looking at, so if the file has moved on Git
-  /// refuses it and nothing changes.
+  /// The diff on show only says which hunk is meant: `Git.applyHunk` reads the file's diff
+  /// again and refuses unless that exact hunk is still in it, and the refresh that follows
+  /// every action then shows what is really there.
   func applyHunk(at index: Int, _ action: HunkAction) {
     guard let c = selected, let d = diff, let h = d.hunk(at: index) else { return }
     let allowed: [HunkAction]
@@ -463,19 +487,21 @@ final class DiffModel {
     case .staged: allowed = [.unstage]
     case .none: allowed = []
     }
-    guard allowed.contains(action), let patch = Git.hunkPatch(d.raw, hunk: h.ordinal) else {
+    guard allowed.contains(action), Git.hunkPatch(d.raw, hunk: h.ordinal) != nil else {
       error = "This hunk can't be changed on its own. Use the file's Stage, Unstage or Discard instead."
       return
     }
+    let (path, shown, ordinal) = (c.path, d.raw, h.ordinal)
     if action == .discard {
-      pendingHunkDiscard = PendingHunk(reference: DiffComment.reference(path: c.path, lines: h.lines), patch: patch)
+      pendingHunkDiscard = PendingHunk(
+        reference: DiffComment.reference(path: path, lines: h.lines), path: path, shown: shown, ordinal: ordinal)
     } else {
-      mutate { Git.applyHunk($0, patch: patch, action: action) }
+      mutate { Git.applyHunk($0, path: path, shown: shown, hunk: ordinal, action: action) }
     }
   }
 
   func discardHunk(_ hunk: PendingHunk) {
-    mutate { Git.applyHunk($0, patch: hunk.patch, action: .discard) }
+    mutate { Git.applyHunk($0, path: hunk.path, shown: hunk.shown, hunk: hunk.ordinal, action: .discard) }
   }
 
   func commit(stageAllIfNone: Bool = false) {
@@ -509,7 +535,9 @@ final class DiffModel {
   /// Fill the commit field from the staged diff, or from every change when nothing is staged.
   /// Only ever called from a click: it runs the agent's CLI once and spends tokens.
   func generateCommitMessage(agent: String) {
-    guard !generatingMessage, !isStaticPreview, !Snapshots.isIsolatedRun else { return }
+    guard !generatingMessage, !isStaticPreview, !Snapshots.isIsolatedRun,
+      CommitMessageAI.supportedAgents.contains(agent)
+    else { return }
     let cwd = cwd
     let before = commitMessage
     generatingMessage = true
@@ -697,14 +725,21 @@ private struct CommitBar: View {
   let threadID: UUID?
   let appModel: AppModel
 
-  /// Read on click, not in `body`, so the bar doesn't re-render with the thread index.
-  private var agent: String {
-    threadID.flatMap { appModel.threadInfo(for: $0)?.agent } ?? appModel.config.defaultAgent
+  /// The agent whose CLI writes the message: the thread's own, and only when the helper has
+  /// a command line for it and it is on and installed. The diff is never handed to another
+  /// provider, so a custom agent gets no button. Resolved when the bar appears and again on
+  /// click, not in `body`, so the bar doesn't re-render with the thread index.
+  @State private var generator: AgentSpec?
+
+  private func resolveGenerator() -> AgentSpec? {
+    let agent = threadID.flatMap { appModel.threadInfo(for: $0)?.agent } ?? appModel.config.defaultAgent
+    return CommitMessageAI.generator(for: agent, available: appModel.availableAgents)
   }
 
-  private var generateButton: some View {
+  private func generateButton(_ generator: AgentSpec) -> some View {
     Button {
-      model.generateCommitMessage(agent: agent)
+      self.generator = resolveGenerator()
+      if let now = self.generator, now.id == generator.id { model.generateCommitMessage(agent: now.id) }
     } label: {
       ZStack {
         if model.generatingMessage {
@@ -723,7 +758,7 @@ private struct CommitBar: View {
     .help(
       model.generatingMessage
         ? "Writing a commit message…"
-        : "Write a commit message from \(model.stagedCount > 0 ? "the staged changes" : "all changes") (runs the agent once)")
+        : "Write message with \(generator.name) from \(model.stagedCount > 0 ? "the staged changes" : "all changes") (runs its CLI once)")
   }
 
   /// Why generation failed, or a message that arrived after the user started typing.
@@ -791,7 +826,7 @@ private struct CommitBar: View {
             }
             return .ignored
           }
-        generateButton
+        if let generator { generateButton(generator) }
       }
       .padding(.horizontal, 8).padding(.vertical, 6)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
@@ -833,6 +868,7 @@ private struct CommitBar: View {
     }
     .padding(.horizontal, 10).padding(.vertical, 8)
     .background(Theme.panel.opacity(0.6))
+    .onAppear { generator = resolveGenerator() }
   }
 }
 
@@ -1060,6 +1096,9 @@ struct DiffPresentation: Sendable {
   private(set) var untracked: Stamp?
   /// The diff as Git printed it. A single-hunk patch needs the file header `rows` leaves out.
   private(set) var raw = ""
+  /// False when no hunk of this diff can be applied on its own, so the hunk buttons stay
+  /// hidden: above all a file that is not UTF-8, whose bytes the diff text no longer holds.
+  private(set) var hunkable = true
 
   /// `base` is the commit a branch review starts from; nil shows the change's own area.
   @concurrent static func load(
@@ -1073,6 +1112,7 @@ struct DiffPresentation: Sendable {
     var result = DiffPresentation(Git.parseDiff(raw))
     result.untracked = before
     result.raw = raw
+    result.hunkable = !result.rows.contains { $0.kind == .hunk } || Git.hunkPatch(raw, hunk: 0) != nil
     return result
   }
 
@@ -1280,10 +1320,10 @@ private struct DiffRowView: View {
     }
   }
 
-  /// Puts a block in the thread's composer, on its own line, and focuses it. Never sends.
+  /// Puts a block in the thread's composer and focuses it. `insertIntoComposer` decides how
+  /// it is set off from the text already there. Never sends.
   private func insert(_ block: String, _ threadID: UUID) {
-    appModel.insertIntoComposer(
-      DiffComment.insertion(block, afterDraft: appModel.drafts[threadID] ?? ""), thread: threadID)
+    appModel.insertIntoComposer(block, thread: threadID)
   }
 
   @ViewBuilder private var hunkButtons: some View {

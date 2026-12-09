@@ -18,6 +18,8 @@ public struct HandoffWorkspace: Sendable {
 
   /// Set only for a worktree this prepare created.
   private var created: Git.NewWorktree?
+  /// The source HEAD a new worktree was cut from, for `ThreadInfo.worktreeBaseSHA`.
+  public var worktreeBaseSHA: String? = nil
 
   public static func prepare(
     source: ThreadInfo, newWorktree: Bool, root: String,
@@ -33,7 +35,7 @@ public struct HandoffWorkspace: Sendable {
     case .success(let made):
       return HandoffWorkspace(
         cwd: made.cwd, branch: made.branch, isWorktree: true,
-        worktreePath: made.worktreePath, created: made.newWorktree)
+        worktreePath: made.worktreePath, created: made.newWorktree, worktreeBaseSHA: made.baseSHA)
     case .failure(let error):
       throw error
     }
