@@ -471,6 +471,42 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   t.eq(bytes("m.txt"), mixed)
   try fm.removeItem(atPath: dir + "/.gitattributes")
 
+  // A write that fails partway (the file-size limit stands in for a full disk) leaves the
+  // file as it was, not half old and half new, and no saved copy behind.
+  let longLines = (1...8).map { "a long line number \($0) of the committed text" }
+  write(dir, "h.txt", longLines.joined(separator: "\n") + "\n")
+  try git(dir, ["add", "h.txt"])
+  try git(dir, ["commit", "-q", "-m", "long"])
+  var shortened = longLines
+  shortened[3] = "short"
+  let shortText = shortened.joined(separator: "\n") + "\n"
+  write(dir, "h.txt", shortText)
+  shown = Git.fileDiff(dir, path: "h.txt", staged: false)
+  var limit = rlimit()
+  getrlimit(RLIMIT_FSIZE, &limit)
+  let saved = limit
+  signal(SIGXFSZ, SIG_IGN)
+  r = Git.applyHunk(dir, path: "h.txt", shown: shown, hunk: 0, action: .discard, beforeWrite: {
+    var small = saved
+    small.rlim_cur = rlim_t(shortText.utf8.count + 4)
+    setrlimit(RLIMIT_FSIZE, &small)
+  })
+  var restored = saved
+  setrlimit(RLIMIT_FSIZE, &restored)
+  signal(SIGXFSZ, SIG_DFL)
+  if case .failure(let e) = r { t.expect(e.message.contains("left as it was"), e.message) } else { t.fail("wrote past the limit") }
+  t.eq(bytes("h.txt"), shortText)
+  t.eq(try fm.contentsOfDirectory(atPath: dir).filter { $0.contains("walrus-discard") }, [])
+  // A file with another hard link: discarding in place would change both names. Refused.
+  try fm.linkItem(atPath: dir + "/h.txt", toPath: dir + "/h-link.txt")
+  r = Git.applyHunk(dir, path: "h.txt", shown: shown, hunk: 0, action: .discard)
+  if case .failure(let e) = r { t.expect(e.message.contains("hard links"), e.message) } else { t.fail("rewrote a hard-linked file") }
+  t.eq(bytes("h-link.txt"), shortText)
+  try fm.removeItem(atPath: dir + "/h-link.txt")
+  r = Git.applyHunk(dir, path: "h.txt", shown: shown, hunk: 0, action: .discard)
+  t.expect(r.ok, "\(r)")
+  t.eq(bytes("h.txt"), longLines.joined(separator: "\n") + "\n")
+
   // The splice on its own: only the hunk's bytes move, at the line the header names.
   let file = Array("a\r\nb\nX\r\nd\n".utf8)
   let hunk = ["@@ -1,4 +1,4 @@", " a", " b", "-c", "+X", " d"].map { Array($0.utf8) }

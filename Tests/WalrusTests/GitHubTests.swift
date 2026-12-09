@@ -596,9 +596,55 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
     t.eq(r.cwd, repo + ".worktrees/feat-8-2")
     t.eq(r.pendingUpdate, c3b)
     t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3)
-    GitHubAssign.fastForward(r.cwd, to: c3b)
+    t.expect((try? GitHubAssign.fastForward(r.cwd, to: c3b).get()) != nil)
     t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3b)
   } else { t.fail("deferred update") }
+  // The fork's next commit tracks a file the worktree has as an ignored local one, and a
+  // hook in a folder the repository points `core.hooksPath` at: the update refuses rather
+  // than overwrite the file, and once it goes through, the fork's hook doesn't run.
+  func publishAdding(_ n: Int, parent: String, _ files: [(path: String, mode: String, text: String)]) -> String {
+    let index = repo + "/.git/walrus-test-index"
+    defer { try? FileManager.default.removeItem(atPath: index) }
+    var env = Shell.environment
+    env["GIT_INDEX_FILE"] = index
+    _ = Shell.runBytes(["git", "-C", repo, "read-tree", parent], env: env)
+    for f in files {
+      let blob = Shell.runWithInput(
+        Shell.which("git")!, ["-C", repo, "hash-object", "-w", "--stdin"], input: f.text, cwd: nil, timeout: 30
+      ).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+      _ = Shell.runBytes(["git", "-C", repo, "update-index", "--add", "--cacheinfo", "\(f.mode),\(blob),\(f.path)"], env: env)
+    }
+    let tree = String(decoding: Shell.runBytes(["git", "-C", repo, "write-tree"], env: env).stdout, as: UTF8.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let c = gh_out(repo, ["commit-tree", tree, "-p", parent, "-m", "fork files"])
+    gh_sh(repo, ["push", "-q", "-f", "origin", "\(c):refs/pull/\(n)/head"])
+    return c
+  }
+  let c3c = publishAdding(8, parent: c3b, [
+    (".env", "100644", "from the fork\n"), (".hooks/post-merge", "100755", "#!/bin/sh\ntouch HOOK_RAN\n"),
+  ])
+  let wt82 = repo + ".worktrees/feat-8-2"
+  try "secret\n".write(toFile: wt82 + "/.env", atomically: true, encoding: .utf8)
+  try ".env\n".write(toFile: repo + "/.git/info/exclude", atomically: true, encoding: .utf8)
+  gh_sh(repo, ["config", "core.hooksPath", ".hooks"])
+  if case .success(let r) = GitHubAssign.prepareWorkspace(
+    repo: repo, item: pr8, branch: "feat-8", worktree: true, root: "sibling", deferUpdate: true)
+  {
+    t.eq(r.pendingUpdate, c3c)
+    if case .failure(let e) = GitHubAssign.fastForward(r.cwd, to: c3c) {
+      t.expect(e.message.contains(".env"), e.message)
+    } else {
+      t.fail("fast-forwarded over an ignored local file")
+    }
+    t.eq(try? String(contentsOfFile: wt82 + "/.env", encoding: .utf8), "secret\n")
+    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3b)
+    try FileManager.default.removeItem(atPath: wt82 + "/.env")
+    t.expect((try? GitHubAssign.fastForward(r.cwd, to: c3c).get()) != nil)
+    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3c)
+    t.expect(!FileManager.default.fileExists(atPath: wt82 + "/HOOK_RAN"), "the fork's hook didn't run")
+  } else { t.fail("deferred update with fork files") }
+  gh_sh(repo, ["config", "--unset", "core.hooksPath"])
+  try? FileManager.default.removeItem(atPath: repo + "/.git/info/exclude")
   if case .success(let r) = GitHubAssign.prepareWorkspace(
     repo: repo, item: pr8, branch: "feat-8", worktree: true, root: "sibling", deferUpdate: true)
   {
@@ -607,7 +653,7 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
 
   // Branch without a worktree, behind the head → fast-forwarded, then checked out.
   _ = Git.removeWorktree(repo: repo, path: repo + ".worktrees/feat-8-2", force: true)
-  let c4 = publish(8, parent: c3b, "v4")
+  let c4 = publish(8, parent: c3c, "v4")
   if case .success(let r) = prepare(pr8, "feat-8-2") {
     t.eq(r.branch, "feat-8-2")
     t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c4)

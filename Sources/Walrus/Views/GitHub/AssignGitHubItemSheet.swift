@@ -116,7 +116,7 @@ struct AssignGitHubItemSheet: View {
     let fork = wt && it.mayBeFromFork
     Task {
       defer { m.preparingThreadWorkspaces -= 1 }
-      let result = await Task.detached {
+      var result = await Task.detached {
         GitHubAssign.prepareWorkspace(repo: p.path, item: it, branch: b, worktree: wt, root: root, deferUpdate: fork)
       }.value
       if case .success(let ws) = result, fork {
@@ -130,8 +130,11 @@ struct AssignGitHubItemSheet: View {
         {
           m.withholdWorktreeSetup(from: owner, skipped: false, why: .derived)
         }
-        if let commit = ws.pendingUpdate {
-          await Task.detached { GitHubAssign.fastForward(ws.cwd, to: commit) }.value
+        if let commit = ws.pendingUpdate,
+          case .failure(let e) = await Task.detached(operation: { GitHubAssign.fastForward(ws.cwd, to: commit) }).value
+        {
+          // No thread on a checkout that isn't at the pull request's head.
+          result = .failure(GitHubError("Couldn't bring the existing worktree up to date: \(e.message)"))
         }
       }
       working = false

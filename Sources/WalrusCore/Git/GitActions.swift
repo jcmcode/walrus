@@ -119,9 +119,9 @@ extension Git {
   ///
   /// The merge commit is built outside the checkout and published by moving `base` from
   /// the confirmed commit only (`git update-ref` with the old value), so a switch or a commit
-  /// that slips in after the last check can't make it land anywhere else. Only then are the
-  /// checkout's index and files brought along, refusing rather than overwriting; if that
-  /// fails, `base` is put back.
+  /// that slips in after the last check can't make it land anywhere else. The checkout's
+  /// index and files are brought along first, refusing rather than overwriting, and undone
+  /// file by file if that fails partway; `base` moves last.
   public static func mergeIntoBase(
     mainRepo: String, branch: String, base: String, tip confirmed: String? = nil, baseTip confirmedBase: String? = nil
   ) -> Result<String, MergeFailure> {
@@ -241,78 +241,197 @@ extension Git {
     guard made.ok, merge.count >= 40, merge.allSatisfy(\.isHexDigit) else {
       return refuse("Git couldn't write the merge commit, so nothing was merged. \(fail(made).message)")
     }
-    stage(.publishing)
-
-    // Published only if `base` still points at the confirmed commit. Otherwise nothing has
-    // been written: the new commit is unreachable and Git drops it in time.
     let ref = "refs/heads/\(base)"
     let reason = "merge \(branch): Merge made by the 'ort' strategy."
-    guard g(mainRepo, ["update-ref", "-m", reason, ref, merge, before]).ok else { return baseMoved() }
-    stage(.updatingCheckout)
-
-    // Bring the checkout along, the way `git checkout` moves between two commits: a file in
-    // the way (untracked or ignored, unlike in `git merge`) or a local change the merge
-    // touches makes it refuse instead of overwrite. Only while HEAD is still on `base`: a
-    // checkout switched to another branch meanwhile keeps that branch's files.
+    let short = merge.prefix(8)
     func headRef() -> String { g(mainRepo, ["symbolic-ref", "-q", "HEAD"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
     func place(_ head: String) -> String {
       head.hasPrefix("refs/heads/") ? "'\(head.dropFirst("refs/heads/".count))'" : "a detached HEAD"
     }
-    let short = merge.prefix(8)
-    guard headRef() == ref else {
-      return .failure(
-        MergeFailure(
-          message:
-            "'\(branch)' was merged into '\(base)' (merge commit \(short)), but the main checkout had switched to \(place(headRef())) by then, so its files were left as they are. Switch it to '\(base)' to see the merge.",
-          nothingChanged: false, landed: true))
-    }
+    stage(.publishing)
+
+    // The order, chosen for the smallest window that can't be undone: the checkout's index and
+    // files are brought to the merge first, while `base` still points at the confirmed
+    // commit, and `base` moves last, only from that commit (`update-ref` with the old value).
+    // A checkout update that fails partway is undone file by file before anything else
+    // happens; a base that moved meanwhile gets the files taken back. If Walrus dies between
+    // the two steps, the checkout holds the merge result as staged changes on top of the
+    // confirmed commit: nothing is lost, and `git read-tree -m -u <merge> <base>` undoes it.
+
     // `read-tree` refuses to overwrite untracked files but, like `git merge`, replaces
-    // ignored ones (a local `.env`), so they are looked for again first: one may have
-    // appeared since the first scan, during the hook.
-    var why: String?
+    // ignored ones (a local `.env`), so they are looked for again: one may have appeared
+    // since the first scan, during the hook.
     switch untrackedPathsInTheWay(mainRepo, head: before, result: result.tree) {
-    case .failure(let e): why = "Couldn't check for untracked files in the way. \(e.message)"
+    case .failure(let e):
+      return refuse("Couldn't check for untracked files in the way, so nothing was merged. \(e.message)")
     case .success(let blocked) where !blocked.isEmpty:
       let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
-      why = "It would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first."
-    case .success:
-      _ = g(mainRepo, ["update-index", "-q", "--refresh"])
-      let checkout = g(mainRepo, ["read-tree", "-m", "-u", before, merge], timeout: 120)
-      if !checkout.ok { why = fail(checkout).message }
+      return refuse(
+        "The merge would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first.")
+    case .success: break
     }
-    guard let why else {
-      _ = g(mainRepo, ["update-ref", "ORIG_HEAD", before])
-      if headRef() != ref {
+    // Bound to the expected HEAD, checked right before the files are touched: a checkout
+    // switched to another branch keeps that branch's files, and the merge still goes to `base`.
+    let headNow = headRef()
+    guard headNow == ref else {
+      guard g(mainRepo, ["update-ref", "-m", reason, ref, merge, before]).ok else { return baseMoved() }
+      return .failure(
+        MergeFailure(
+          message:
+            "'\(branch)' was merged into '\(base)' (merge commit \(short)), but the main checkout had switched to \(place(headNow)) by then, so its files were left as they are. Switch it to '\(base)' to see the merge.",
+          nothingChanged: false, landed: true))
+    }
+    guard commitID(mainRepo, "HEAD") == before, mergeHead() == nil else { return baseMoved() }
+    stage(.updatingCheckout)
+
+    _ = g(mainRepo, ["update-index", "-q", "--refresh"])
+    let checkout = g(mainRepo, ["read-tree", "-m", "-u", before, merge], timeout: 120)
+    guard checkout.ok else {
+      let why = fail(checkout).message
+      switch undoCheckout(mainRepo, from: before, to: merge) {
+      case .success(let leftAsFound):
+        let note = leftAsFound.isEmpty ? "" : " Changes that weren't the merge's were left as found: \(leftAsFound.prefix(3).joined(separator: ", "))."
         return .failure(
           MergeFailure(
             message:
-              "'\(branch)' was merged into '\(base)' (merge commit \(short)), but the main checkout switched to \(place(headRef())) while its files were being updated. Run `git status` in \(mainRepo) before you commit there.",
-            nothingChanged: false, landed: true))
-      }
-      runPostMergeHook(mainRepo)
-      return .success("Merge made by the 'ort' strategy.")
-    }
-    // The checkout is still at `before`: put `base` back there too, if nothing else moved it.
-    let undone = g(mainRepo, ["update-ref", "-m", "undo \(reason)", ref, before, merge]).ok
-    if undone {
-      if headRef() == ref, commitID(mainRepo, "HEAD") == before, !hasTrackedChanges(mainRepo) {
-        return .failure(
-          MergeFailure(
-            message:
-              "The main checkout's files couldn't be brought to the merge, so '\(base)' was put back where it was and nothing was merged. \(why)",
+              "The main checkout's files couldn't be brought to the merge, so nothing was merged, and every file it had already changed was put back. \(why)\(note)",
             nothingChanged: true))
+      case .failure(let e):
+        return .failure(
+          MergeFailure(
+            message:
+              "Nothing was merged ('\(base)' is still at \(before.prefix(8))), but the main checkout's files couldn't be brought to the merge and not all of them could be put back (\(e.message)). \(why) Run `git status` in \(mainRepo).",
+            nothingChanged: false))
+      }
+    }
+    guard g(mainRepo, ["update-ref", "-m", reason, ref, merge, before]).ok else {
+      // Something moved `base` during the update: take the files back to the confirmed commit.
+      let back = g(mainRepo, ["read-tree", "-m", "-u", merge, before], timeout: 120)
+      if back.ok, g(mainRepo, ["write-tree"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        == objectID(mainRepo, "\(before)^{tree}")
+      {
+        return baseMoved()
       }
       return .failure(
         MergeFailure(
           message:
-            "The main checkout's files couldn't be brought to the merge, so '\(base)' was put back at \(before.prefix(8)), but the checkout changed meanwhile: run `git status` in \(mainRepo). \(why)",
+            "'\(base)' moved while the main checkout's files were being brought to the merge, so the merge wasn't published, and the files couldn't all be taken back: they may still show the merge as staged changes. Run `git status` in \(mainRepo). \(fail(back).message)",
           nothingChanged: false))
     }
-    return .failure(
-      MergeFailure(
-        message:
-          "'\(base)' has the merge commit \(short), but the main checkout's files couldn't be updated to it and still show \(before.prefix(8)). \(why) Run `git status` in \(mainRepo) before you commit there; once the files are out of the way, `git read-tree -m -u \(before.prefix(12)) \(merge.prefix(12))` finishes the update.",
-        nothingChanged: false, landed: true))
+    _ = g(mainRepo, ["update-ref", "ORIG_HEAD", before])
+    if headRef() != ref {
+      return .failure(
+        MergeFailure(
+          message:
+            "'\(branch)' was merged into '\(base)' (merge commit \(short)), but the main checkout switched to \(place(headRef())) while its files were being updated. Run `git status` in \(mainRepo) before you commit there.",
+          nothingChanged: false, landed: true))
+    }
+    runPostMergeHook(mainRepo)
+    return .success("Merge made by the 'ort' strategy.")
+  }
+
+  /// Fast-forwards `worktree`'s branch to `commit` (a pull request's head, possibly a fork's)
+  /// without running anything from it or losing a local file: Git replaces ignored files on
+  /// a fast-forward even with `--no-overwrite-ignore` in some cases, so files in the way
+  /// (untracked or ignored) are looked for first and refused; hooks are off
+  /// (`core.hooksPath=/dev/null`), since a tracked hooks folder would be the incoming code's.
+  package static func fastForwardWithoutHooks(_ worktree: String, to commit: String) -> Result<Void, GitError> {
+    guard let head = commitID(worktree, "HEAD"), let target = commitID(worktree, commit) else {
+      return .failure(GitError("Couldn't read the worktree's commit or the one to update it to."))
+    }
+    if head == target { return .success(()) }
+    guard g(worktree, ["merge-base", "--is-ancestor", head, target]).ok else {
+      return .failure(GitError("The worktree's branch has commits the pull request doesn't, so it wasn't updated."))
+    }
+    switch untrackedPathsInTheWay(worktree, head: head, result: target + "^{tree}") {
+    case .failure(let e):
+      return .failure(GitError("Couldn't check the worktree for files in the way, so it wasn't updated. \(e.message)"))
+    case .success(let blocked) where !blocked.isEmpty:
+      let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
+      return .failure(
+        GitError("Updating the worktree would overwrite files Git doesn't track (\(names)). Move them out of the way first."))
+    case .success: break
+    }
+    let r = g(
+      worktree, ["-c", "core.hooksPath=/dev/null", "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", target],
+      timeout: 60)
+    return r.ok ? .success(()) : .failure(fail(r))
+  }
+
+  /// Undoes a `read-tree -m -u <from> <to>` that failed partway: Git checks everything before
+  /// writing, but then deletes and writes files one at a time, and a smudge filter or a full
+  /// disk can stop it in the middle, leaving the index at `from` and some files at `to`.
+  /// Only files that now hold exactly `to`'s version are put back (from the index) or, if
+  /// `from` didn't have them, removed: anything else is someone's own change and is left as
+  /// found, returned by name. Fails when the index isn't `from`'s or a file of ours stays.
+  private static func undoCheckout(_ cwd: String, from: String, to: String) -> Result<[String], GitError> {
+    let fromTree = objectID(cwd, "\(from)^{tree}")
+    guard g(cwd, ["write-tree"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines) == fromTree else {
+      return .failure(GitError("the index no longer matches the confirmed commit"))
+    }
+    guard let top = topLevel(cwd) else { return .failure(GitError("the checkout's top folder is missing")) }
+    let lit = ["--literal-pathspecs"]
+    let listed = g(top, lit + ["diff", "--name-status", "-z", "--no-renames", from, to])
+    guard listed.ok else { return .failure(fail(listed)) }
+    let fields = listed.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
+    var restore: [String] = []
+    var leftAsFound: [String] = []
+    var stuck: [String] = []
+    var i = 0
+    while i + 1 < fields.count {
+      let (status, path) = (fields[i], fields[i + 1])
+      i += 2
+      let full = top + "/" + path
+      var st = stat()
+      let exists = lstat(full, &st) == 0
+      if status == "A" {
+        // Not in the index: ours only if it is exactly what the merge would have written.
+        guard exists else { continue }
+        let blob = objectID(top, "\(to):\(path)")
+        let here: String?
+        if st.st_mode & S_IFMT == S_IFLNK {
+          here = (try? FileManager.default.destinationOfSymbolicLink(atPath: full)).flatMap {
+            Shell.runWithInput(Shell.which("git") ?? "git", ["-C", top, "hash-object", "--stdin"], input: $0, cwd: nil, timeout: 30)
+              .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+          }
+        } else if st.st_mode & S_IFMT == S_IFREG {
+          here = g(top, ["hash-object", "--path=\(path)", "--", path]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+          here = nil
+        }
+        if let blob, here == blob {
+          if unlink(full) == 0 {
+            var dir = (full as NSString).deletingLastPathComponent
+            while dir.count > top.count, rmdir(dir) == 0 { dir = (dir as NSString).deletingLastPathComponent }
+          } else {
+            stuck.append(path)
+          }
+        } else {
+          leftAsFound.append(path)
+        }
+        continue
+      }
+      // In the index: untouched if the file matches it, ours if it matches `to` (gone, for a
+      // file `to` deletes), anyone's otherwise.
+      if g(top, lit + ["diff", "--quiet", "--", path]).ok { continue }
+      if g(top, lit + ["diff", "--quiet", to, "--", path]).ok { restore.append(path) } else { leftAsFound.append(path) }
+    }
+    if !restore.isEmpty {
+      let r = Shell.runWithInput(
+        Shell.which("git") ?? "git", ["-C", top, "checkout-index", "-f", "-u", "-z", "--stdin"],
+        input: restore.joined(separator: "\0") + "\0", cwd: nil, timeout: 120)
+      if !r.ok { return .failure(fail(r)) }
+      for path in restore where !g(top, lit + ["diff", "--quiet", "--", path]).ok { stuck.append(path) }
+    }
+    if !stuck.isEmpty { return .failure(GitError("still changed: \(stuck.prefix(3).joined(separator: ", "))")) }
+    return .success(leftAsFound)
+  }
+
+  /// The object `rev` (`<commit>:<path>`, `<commit>^{tree}`) names, nil when there is none.
+  private static func objectID(_ cwd: String, _ rev: String) -> String? {
+    let r = g(cwd, ["rev-parse", "--verify", "--quiet", rev])
+    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    return r.ok && !s.isEmpty ? s : nil
   }
 
   /// Where `mergeIntoBase` is between building the merge commit and finishing, for tests

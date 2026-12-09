@@ -6,6 +6,30 @@ import Foundation
 /// started from, so each one runs without any way to ask, in a session of its own, and is
 /// ended whole when its time is up.
 extension Git {
+  /// Where Git really sends a fetch and a push for the literal address `url`, after the
+  /// `url.<base>.insteadOf` and `url.<base>.pushInsteadOf` rules: Create passes an address
+  /// it already resolved from the remote, and Git rewrites an address given on the command
+  /// line again, so a broad rule (everything on github.com to a personal mirror) could send
+  /// the push somewhere other than the one shown and probed. Git applies `pushInsteadOf` to
+  /// the address as given, and `insteadOf` when no push rule matched; the longest prefix wins.
+  package static func rewrittenURLs(_ cwd: String, _ url: String) -> (fetch: String, push: String) {
+    let fetched = g(cwd, ["ls-remote", "--get-url", "--", url]).stdout.trimmingCharacters(in: .newlines)
+    let fetch = fetched.isEmpty ? url : fetched
+    let rules = g(cwd, ["config", "-z", "--get-regexp", #"^url\..*\.pushinsteadof$"#]).stdout
+    var best: (base: String, prefix: String)?
+    for entry in rules.split(separator: "\0") {
+      let parts = entry.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+      guard parts.count == 2 else { continue }
+      let key = parts[0]
+      let prefix = String(parts[1])
+      guard key.hasPrefix("url."), key.lowercased().hasSuffix(".pushinsteadof"), url.hasPrefix(prefix) else { continue }
+      let base = String(key.dropFirst("url.".count).dropLast(".pushinsteadof".count))
+      if prefix.count > (best?.prefix.count ?? -1) { best = (base, prefix) }
+    }
+    guard let best else { return (fetch, fetch) }
+    return (fetch, best.base + url.dropFirst(best.prefix.count))
+  }
+
   /// `base` with every way Git and SSH could ask the user turned off: Git's terminal
   /// prompt, `GIT_ASKPASS` / `core.askPass` and `SSH_ASKPASS` (an askpass that fails, so
   /// Git gives up instead of falling back to a terminal), Git Credential Manager's dialogs,
@@ -132,6 +156,10 @@ extension Git {
       let grace = Date().addingTimeInterval(1)
       while !leaderExited(), Date() < grace { usleep(20_000) }
       kill(-pid, SIGKILL)
+    } else {
+      // Done: a helper it left behind (a credential helper, an ssh master) goes with it, while
+      // the unreaped leader still holds the group's id.
+      kill(-pid, SIGTERM)
     }
     // Reaped now, which after SIGKILL takes moments; never left a zombie.
     var status: Int32 = 0
