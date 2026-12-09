@@ -289,6 +289,16 @@ func promptQueueTests(_ t: T) throws {
       t.eq(s.items.last?.attachments?.count, 1)
       t.eq(s.items.suffix(2).map(\.unsent), [true, true])
       t.expect(consistent(s))
+      // Put back by row id at most once: again (a host retrying after a crash), or a prompt
+      // whose original bubble is still in the transcript, adds nothing.
+      let count = s.items.count
+      s.putBack([ReturnedPrompt(id: "r1", text: "lost")])
+      let original = s.items.first { $0.text == "one" }?.id ?? ""
+      s.putBack([ReturnedPrompt(id: original, text: "one")])
+      t.eq(s.items.count, count)
+      s.putBack([ReturnedPrompt(id: "r1", text: "lost"), ReturnedPrompt(id: "r9", text: "new")])
+      t.eq(s.items.suffix(2).map(\.text), ["Not sent to the agent:", "new"])
+      t.eq(s.items.filter { $0.id == "r1" }.count, 1)
     }
 
     // The agent never starts: the first prompt stays as the one to retry, the rest return.
@@ -573,6 +583,52 @@ func promptQueueTests(_ t: T) throws {
       s.terminateNow()
     }
 
+    // In-process, a draft that could not be saved: the prompts go back into the transcript,
+    // marked unsent, so the cleaned transcript is never the only thing on disk.
+    do {
+      let (s, _) = rig.session()
+      let blocked = rig.dir.appendingPathComponent("blocked-drafts")
+      try? Data("x".utf8).write(to: blocked)
+      let drafts = DraftStore(url: blocked.appendingPathComponent("drafts.json"), delay: 60)
+      var saves: [[ChatItem]] = []
+      s.onItemsChange = { saves.append($0) }
+      s.onPromptsReturned = { info, back in
+        let ids = back.compactMap(\.id)
+        drafts.takeReturns(ids, thread: info.id, into: [info.id: ReturnedPrompt.mergedDraft(nil, returning: back)])
+        let saved = drafts.savedReturns(among: ids)
+        t.eq(saved, [])
+        s.returnsNotSaved(back.filter { $0.id.map { !saved.contains($0) } ?? false })
+      }
+      s.send("sleep")
+      busy(s)
+      s.send("not lost")
+      s.cancel()
+      t.eq(users(s), ["sleep", "not lost"])
+      t.eq(s.items.last?.unsent, true)
+      t.expect(saves.last?.contains { $0.text == "not lost" } == true, "the transcript on disk keeps it")
+      // A relaunch that finds the draft saved after all drops the unsent row against its receipt.
+      let ids = Set([s.items.last?.id ?? ""])
+      t.eq(ReturnedPrompt.withoutReturned(s.items, receipts: ids)?.filter { $0.kind == .user }.map(\.text), ["sleep"])
+      s.terminateNow()
+    }
+
+    // Whether a transcript write reached the disk, for whatever waits on it.
+    do {
+      let dir = rig.dir.appendingPathComponent("transcripts")
+      let ok = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      let id = UUID()
+      t.eq(ok.transcriptSaved(id), nil)
+      ok.saveTranscript(id, [ChatItem(kind: .user, text: "x")])
+      ok.flush()
+      t.eq(ok.transcriptSaved(id), true)
+      let wall = rig.dir.appendingPathComponent("wall")
+      try? Data("x".utf8).write(to: wall)
+      let failing = Store(stateURL: wall.appendingPathComponent("state.json"), threadsDir: wall.appendingPathComponent("threads"))
+      failing.saveTranscript(id, [])
+      failing.flush()
+      t.eq(failing.transcriptSaved(id), false)
+    }
+
     t.eq(ReturnedPrompt.mergedDraft("typing", returning: [.init(text: "one"), .init(text: ""), .init(text: "two")]),
       "one\n\ntwo\n\ntyping")
     t.eq(ReturnedPrompt.mergedDraft(nil, returning: [.init(text: "one")]), "one")
@@ -781,6 +837,49 @@ func sessionHostQueueTests(_ t: T) throws {
       // One that may have arrived goes back too, but says so.
       let unsure = HostControlChannel.unsentNotice(SubagentBridgeServer.BridgeError.closed, reached: nil)
       t.expect(unsure.contains("may have received") && unsure.contains("check the transcript"))
+    }
+
+    // A host that can't write its journal keeps returned prompts in the transcript, marked
+    // unsent, instead of in memory only. One that can't remove a journal entry refuses the
+    // receipt, so the window keeps its own and skips the prompt when it is offered again.
+    do {
+      let (client, s, window) = try open()
+      defer { try? client.quit() }
+      let dir = rig.dir.appendingPathComponent("round-\(round)")
+      let journal = dir.appendingPathComponent("session-returns.json")
+      try FileManager.default.createDirectory(at: journal.appendingPathComponent("in the way"), withIntermediateDirectories: true)
+      s.send("sleep")
+      t.expect(rig.wait { s.status == .working })
+      _ = rig.wait(0.3) { false }
+      s.send("kept")
+      t.expect(rig.wait { s.queued == ["kept"] })
+      s.cancel()
+      t.expect(rig.wait { s.items.last?.text == "kept" && s.items.last?.unsent == true }, "put back, marked unsent")
+      t.eq(window.returned, [])
+      try FileManager.default.removeItem(at: journal)
+      t.expect(rig.wait { s.status == .idle })
+
+      var back: [ReturnedPrompt] = []
+      s.onPromptsReturned = { _, prompts in back += prompts }
+      s.send("sleep")
+      t.expect(rig.wait { s.status == .working })
+      _ = rig.wait(0.3) { false }
+      s.send("journaled")
+      t.expect(rig.wait { s.queued == ["journaled"] })
+      s.cancel()
+      t.expect(rig.wait { back.map(\.text) == ["journaled"] })
+      t.expect(FileManager.default.fileExists(atPath: journal.path))
+      chmod(dir.path, 0o555)
+      var confirmed = false
+      s.returnsSaved(back.compactMap(\.id)) { confirmed = true }
+      client.settle()
+      _ = rig.wait(0.3) { false }
+      t.expect(!confirmed, "a receipt the host could not record is refused")
+      t.expect(FileManager.default.fileExists(atPath: journal.path))
+      chmod(dir.path, 0o755)
+      s.returnsSaved(back.compactMap(\.id)) { confirmed = true }
+      t.expect(rig.wait { confirmed })
+      t.expect(!FileManager.default.fileExists(atPath: journal.path))
     }
 
     // A returned prompt stays with the host until the window says it saved it. A window

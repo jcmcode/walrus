@@ -185,6 +185,8 @@ final class HostedThreadSession: ThreadSession {
   override func returnsSaved(_ ids: [String], confirmed: @escaping @MainActor () -> Void) {
     client.acknowledgeReturns(ids, confirmed: confirmed)
   }
+  /// No receipt goes to the host, which keeps them and sends them again on the next attach.
+  override func returnsNotSaved(_ prompts: [ReturnedPrompt]) {}
   override var agentPID: Int32? { remote.pid }
   /// A connect is on its way: views call `connect()` on every appearance.
   private var connecting = false
