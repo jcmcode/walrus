@@ -131,6 +131,13 @@ enum ComposerSnapshots {
     }
     r.model.draftAttachments[s.thread.id] = nil
 
+    let refused = session("claude")
+    r.model.restoreDraft(refused.thread.id, [ReturnedPrompt(text: "Run the tests again.")])
+    refused.submissionNotice = ThreadSession.transcriptSaveRefusal
+    r.shot("composer-transcript-refusal", CGSize(width: 380, height: 170)) {
+      ComposerView(session: refused)
+    }
+
     for agent in ["claude", "codex", "antigravity"] {
       let s = session(agent)
       for w in [800.0, 380.0, 340.0] {

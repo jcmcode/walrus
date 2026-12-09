@@ -61,18 +61,30 @@ package enum SessionWire {
     package var features: [String]?
     package var returned: [[String]]
     package var returnedIDs: [String?] = []
+    package var submissionRefusal: String?
   }
 
-  /// A delivery as this build's host sends it on attach, carrying `session`'s state.
-  @MainActor package static func delivery(_ session: ThreadSession, returned: [ReturnedPrompt]) throws -> Data {
+  /// A sample delivery carrying the optional fields an older window must be able to ignore.
+  @MainActor package static func delivery(_ session: ThreadSession, returned: [ReturnedPrompt],
+    changedRows: IndexSet? = nil, submissionRefusal: String? = nil) throws -> Data {
     let back = returned.isEmpty ? nil : [PromptReturn(thread: session.thread, prompts: returned)]
-    return try JSONEncoder().encode(SessionDelivery(sequence: 1, changes: [SessionChange(session, changedRows: nil)],
-      notices: [], installRequested: nil, hostBuild: "1", features: SessionHostFeature.all, returned: back))
+    return try JSONEncoder().encode(SessionDelivery(sequence: 1, changes: [SessionChange(session, changedRows: changedRows)],
+      notices: [], installRequested: nil, hostBuild: "1", features: SessionHostFeature.all, returned: back,
+      submissionRefusal: submissionRefusal))
   }
 
   /// The same delivery as a host from before the additions would have written it.
   package static func legacyDelivery(_ current: Data) throws -> Data {
     try JSONEncoder().encode(try JSONDecoder().decode(LegacyDelivery.self, from: current))
+  }
+
+  /// Replay a recorded presentation, including one from an older build, against a mirror.
+  @MainActor package static func replay(_ data: Data, to mirror: ThreadSession) throws {
+    let delivery = try JSONDecoder().decode(SessionDelivery.self, from: data)
+    guard let mirror = mirror as? HostedThreadSession,
+      let change = delivery.changes.first(where: { $0.state.thread.id == mirror.thread.id })
+    else { throw RPCError(code: RPCError.invalidParams, message: "Missing mirror or session change") }
+    mirror.apply(change)
   }
 
   /// What this build reads from a delivery.
@@ -83,7 +95,7 @@ package enum SessionWire {
     return Decoded(queued: s.queued, queuedIDs: s.queuedIDs, retryItemID: s.retryItemID,
       turnStarted: s.turnStarted, worked: (0..<change.count).map { change.edits[$0]?.worked },
       features: d.features, returned: (d.returned ?? []).map { $0.prompts.map(\.text) },
-      returnedIDs: (d.returned ?? []).flatMap { $0.prompts.map(\.id) })
+      returnedIDs: (d.returned ?? []).flatMap { $0.prompts.map(\.id) }, submissionRefusal: d.submissionRefusal)
   }
 
   /// Whether a window from before the additions can read `data` (it must: a newer host can

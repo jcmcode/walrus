@@ -448,7 +448,7 @@ func promptQueueTests(_ t: T) throws {
       var saves: [[ChatItem]] = []
       var waits = 0
       s.onItemsChange = { saves.append($0) }
-      s.itemsSaved = { waits += 1 }
+      s.itemsSaved = { waits += 1; return true }
       s.send("sleep")
       t.expect(rig.wait { s.status == .idle && s.items.contains { $0.text == "woke" } })
       let row = s.items.first { $0.text == "sleep" }
@@ -612,7 +612,24 @@ func promptQueueTests(_ t: T) throws {
       var look = ChatItem(kind: .user, text: "look")
       look.attachments = [shot, Attachment(kind: .file, path: "/tmp/notes.txt")]
       t.eq(tail([look, said("ok")], [user("look[image][notes.txt](file:///tmp/notes.txt)"), said("ok")] + b), ["B", "b"])
-      t.eq(tail([look, said("ok")], [user("look[image]\nnotes text"), said("ok")] + b), ["B", "b"])  // embedded
+      // An already delivered legacy turn lacks the embedded bytes. Its cached reply and
+      // the leading image identify the turn in place. Later turns still belong to the TUI.
+      let embedded = [user("look[image]\nnotes text"), said("ok")] + b
+      t.eq(tail([look, said("ok")], embedded), ["B", "b"])
+      var retried = look
+      retried.resent = 1
+      let similar = [user("look[image]\nother notes"), said("ok")]
+      t.eq(tail([retried, said("ok")], Array(embedded.prefix(2)) + similar), similar.map(\.text))
+      t.eq(tail([look, said("ok")], [user("look elsewhere"), said("ok")] + b),
+        ["look elsewhere", "ok", "B", "b"])
+      let notes = Attachment(kind: .file, path: "/tmp/notes.txt")
+      let review = ChatItem(kind: .user, text: "review", attachments: [notes])
+      let terminal = [user("review the tests"), said("ok")]
+      t.eq(tail([review, said("ok")], [user("review\nnotes text"), said("ok")] + terminal),
+        terminal.map(\.text))
+      t.eq(tail([review, said("ok")], terminal + b), (terminal + b).map(\.text))
+      let onlyFile = ChatItem(kind: .user, text: "", attachments: [notes])
+      t.eq(tail([onlyFile, said("ok")], [user("notes text"), said("ok")] + b), ["B", "b"])
       t.eq(tail([look, said("ok")], [user("looked elsewhere"), said("no")] + b).count, 0)  // not the same history
       // A prompt put back as unsent was never a turn: it doesn't stand in for B.
       let put = [user("A"), said("a"), ChatItem(kind: .info, text: "Not sent to the agent:"), user("Q", unsent: true)]
@@ -844,7 +861,8 @@ func sessionWireTests(_ t: T) throws {
     ])
     s.stageForSnapshot(queued: ["next"], failed: ("again", "boom"))
     s.turnStarted = Date(timeIntervalSince1970: 1_700_000_000)
-    let current = try SessionWire.delivery(s, returned: [ReturnedPrompt(id: "r1", text: "back")])
+    let current = try SessionWire.delivery(s, returned: [ReturnedPrompt(id: "r1", text: "back")],
+      submissionRefusal: ThreadSession.transcriptSaveRefusal)
 
     // Newer host, this window.
     let now = try SessionWire.decode(current)
@@ -857,6 +875,7 @@ func sessionWireTests(_ t: T) throws {
     t.eq(now.features.map(Set.init), Set(SessionHostFeature.all))
     t.eq(now.returned, [["back"]])
     t.eq(now.returnedIDs, ["r1"])
+    t.eq(now.submissionRefusal, ThreadSession.transcriptSaveRefusal)
     // A return from a host that predates receipts has no id and still decodes.
     let bare = try SessionWire.decode(try SessionWire.delivery(s, returned: [ReturnedPrompt(text: "back")]))
     t.eq(bare.returned, [["back"]])
@@ -873,6 +892,7 @@ func sessionWireTests(_ t: T) throws {
     t.expect(old.worked.allSatisfy { $0 == nil })
     t.eq(old.features, nil)
     t.eq(old.returned, [])
+    t.eq(old.submissionRefusal, nil)
 
     // Newer host, older window: the extra fields are ignored.
     t.eq(try SessionWire.legacyQueue(current), ["next"])
@@ -952,6 +972,66 @@ func sessionHostQueueTests(_ t: T) throws {
       return (client, client.sessionForDelivery!(thread)!, state)
     }
     @MainActor func users(_ s: ThreadSession) -> [String] { s.items.filter { $0.kind == .user }.map(\.text) }
+
+    // The parent's mirror orders Stop before these sends. The host sees the child's
+    // cancellation before them, while the mirror still holds the earlier presentation.
+    do {
+      let (client, parent, _) = try open()
+      defer { try? client.quit() }
+      let info = ThreadInfo(projectID: project.id, agent: spec.id, cwd: rig.dir.path,
+        parentThreadID: parent.thread.id, subagentDepth: 1)
+      let child = client.sessionForDelivery!(info)!
+      let file = Attachment(kind: .file, path: rig.script.path)
+      var back: [ReturnedPrompt] = [], accepted: [String] = []
+      child.onPromptsReturned = { _, prompts in back += prompts }
+      child.onSubmissionAccepted = { _, id in accepted.append(id) }
+      child.send("sleep", attachments: [file], submission: "running")
+      t.expect(rig.wait { accepted == ["running"] && child.status == .working && child.items.first?.awaitingSend != true })
+      let before = try SessionWire.delivery(child, returned: [], changedRows: [])
+      parent.cancel()
+      t.eq(parent.stopCount, 1)
+      t.eq(child.stopCount, 0)
+      child.send("late", attachments: [file], submission: "late")
+      child.send("also late", attachments: [file])
+      child.send("sleep", attachments: [file], submission: "running")  // repeat of the accepted send
+      client.settle()
+      t.eq(back, [ReturnedPrompt(id: "late", text: "late", attachments: [file]),
+        ReturnedPrompt(text: "also late", attachments: [file])])
+      t.eq(accepted, ["running", "running"])
+      t.expect(rig.wait { child.stopCount == 1 })
+      t.eq(parent.stopCount, 1)  // its own Stop's reply did not count twice
+      t.eq(users(child), ["sleep"])
+      t.expect(rig.wait { child.status == .idle })
+
+      // A repeated, late or pre-counter presentation cannot cancel a fresh file check or
+      // roll back the count it will send to the host. A local Stop also survives all three.
+      let stopped = try SessionWire.delivery(child, returned: [], changedRows: [])
+      child.cancel()
+      client.settle()
+      for snapshot in [stopped, before, try SessionWire.legacyDelivery(before)] {
+        try SessionWire.replay(snapshot, to: child)
+        t.eq(child.stopCount, 2)
+      }
+      child.send("fresh", attachments: [file], submission: "fresh")
+      t.expect(rig.wait { accepted == ["running", "running", "fresh"] && child.status == .idle })
+      child.send("count")
+      t.expect(rig.wait { child.items.contains { $0.text == "prompts=3" } },
+        "the fake agent received sleep, the fresh attachment and count")
+      t.eq(users(child), ["sleep", "fresh", "count"])
+      t.eq(back.count, 2)
+
+      // A retained mirror invalidates checks from the retired host. The replacement
+      // starts its own count at zero and can take a new submission immediately.
+      try client.quit()
+      let (replacement, _, nextWindow) = try open()
+      defer { try? replacement.quit() }
+      nextWindow.mirrors[info.id] = child
+      let prior = child.stopCount
+      replacement.reconnect([child])
+      t.expect(child.stopCount != prior)
+      child.send("new host", attachments: [file], submission: "new-host")
+      t.expect(rig.wait { accepted.last == "new-host" })
+    }
 
     // Current host and window.
     do {
@@ -1058,6 +1138,43 @@ func sessionHostQueueTests(_ t: T) throws {
       t.eq(back.map(\.id), ["sub-3"])
       t.eq(accepted.count, 3)
     }
+
+    // A transcript failure withdraws just the follow-up. Its composer gets the reason,
+    // text and tray while the preceding turn remains available to answer.
+    do {
+      let (client, s, _) = try open()
+      defer { try? client.quit() }
+      let threads = rig.dir.appendingPathComponent("round-\(round)/threads")
+      var accepted: [String] = []
+      var back: [ReturnedPrompt] = []
+      s.onSubmissionAccepted = { _, id in accepted.append(id) }
+      s.onPromptsReturned = { _, prompts in back += prompts }
+      s.send("perm2", attachments: [], submission: "turn")
+      t.expect(rig.wait { s.permission != nil && accepted == ["turn"] })
+      let permission = s.permission?.id
+      let tray = [Attachment(kind: .file, path: rig.script.path)]
+      let prompt = ReturnedPrompt(id: "follow-up", text: "count", attachments: tray)
+      try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: threads.path)
+      defer { chmod(threads.path, 0o755) }
+      s.send(prompt.text, attachments: tray, submission: "follow-up")
+      t.expect(rig.wait { back == [prompt] && s.queued.isEmpty && !s.items.contains { $0.id == "follow-up" } })
+      t.expect(s.submissionNotice?.contains("transcript") == true, "composer explains the refused send")
+      t.eq(s.permission?.id, permission)
+      t.eq(s.status, .needsInput)
+      t.eq(accepted, ["turn"])
+
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: threads.path)
+      s.respond(optionID: "allow")
+      t.expect(rig.wait { s.permission != nil && s.permission?.id != permission })
+      s.respond(optionID: "deny")
+      t.expect(rig.wait { s.status == .idle })
+      t.expect(s.submissionNotice != nil, "later turn updates preserve the explanation")
+      s.send(prompt.text, attachments: tray, submission: "explicit-resend")
+      t.eq(s.submissionNotice, nil)
+      t.expect(rig.wait { s.items.last?.text == "prompts=2" && accepted == ["turn", "explicit-resend"] })
+      t.eq(users(s), ["perm2", "count"])
+      t.eq(back, [prompt])
+    }
     try? FileManager.default.removeItem(atPath: pidfile + ".crashed")
     do {
       let (client, s, _) = try open(host: [])
@@ -1065,7 +1182,11 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(!s.namesSubmissions)
       var accepted: [String] = []
       s.onSubmissionAccepted = { _, id in accepted.append(id) }
-      s.send("count", attachments: [], submission: "sub-old")
+      let legacy = try SessionWire.legacyDelivery(SessionWire.delivery(s, returned: []))
+      s.cancel()
+      try SessionWire.replay(legacy, to: s)
+      t.expect(s.stopCount == 1, "a legacy snapshot preserves a Stop made in this window")
+      s.send("count", attachments: [Attachment(kind: .file, path: rig.script.path)], submission: "sub-old")
       t.expect(rig.wait { s.status == .idle && s.items.contains { $0.kind == .assistant } })
       t.eq(accepted, [])
       t.expect(s.items.first { $0.kind == .user }?.id != "sub-old", "an older host names its own bubbles")
@@ -1155,6 +1276,41 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(rig.wait { m.items.contains { $0.text == "ok" } })
       t.expect(!m.items.contains { $0.id == "edited" || $0.text == ThreadSession.notSentHeader }, "and only there")
       t.expect(!store.loadTranscript(thread.id).contains { $0.id == "edited" })
+    }
+
+    // Without either host file, a named send must come back under its outbox id. The
+    // window can then move the last durable copy, including its tray, into the draft.
+    do {
+      let (client, s, _) = try open()
+      defer { try? client.quit() }
+      let dir = rig.dir.appendingPathComponent("round-\(round)")
+      try Data().write(to: dir.appendingPathComponent("threads"))
+      try FileManager.default.createDirectory(at: dir.appendingPathComponent("session-returns.json/blocked"),
+        withIntermediateDirectories: true)
+      s.connect()
+      t.expect(rig.wait { s.isConnected && s.status == .idle })
+      let url = dir.appendingPathComponent("drafts.json")
+      let drafts = DraftStore(url: url)
+      let thread = s.thread.id
+      let files = [Attachment(kind: .file, path: rig.script.path)]
+      let entry = DraftStore.Submission(id: "outbox-file", thread: thread, text: "", attachments: files)
+      t.expect(drafts.addSubmission(entry, clearing: [:]))
+      var accepted: [String] = [], back: [ReturnedPrompt] = []
+      s.onSubmissionAccepted = { _, id in accepted.append(id); drafts.confirmSubmissions([id]) }
+      s.onPromptsReturned = { _, prompts in
+        back += prompts
+        t.eq(DraftStore(url: url).submissions, [entry])
+        t.expect(drafts.takeReturns(prompts.compactMap(\.id), thread: thread, into: [:], tray: files))
+      }
+      s.send("", attachments: files, submission: entry.id)
+      t.expect(rig.wait { !accepted.isEmpty || !back.isEmpty })
+      client.settle()
+      t.eq(accepted, [])
+      t.eq(back, [ReturnedPrompt(id: entry.id, text: "", attachments: files)])
+      t.expect(!s.items.contains { $0.id == entry.id })
+      let reopened = DraftStore(url: url)
+      t.eq(reopened.submissions, [])
+      t.eq(reopened.loadAttachments(keeping: [thread])[thread], files)
     }
 
     // A host that can't write its journal keeps returned prompts in the transcript, marked

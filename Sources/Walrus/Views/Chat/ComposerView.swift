@@ -20,21 +20,13 @@ struct ComposerView: View {
   @State private var editor = ComposerEditorSync()
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
   var dropTargeted: Binding<Bool> = .constant(false)
-  /// A send was refused because a tray file can't be found: how many, until the tray changes.
-  @State private var missingFiles = 0
-  /// A submit is waiting on its tray files being checked (`submit`).
-  @State private var checkingFiles = false
-  /// That submit, cancelled when the composer goes away, on Stop, and when the session
-  /// stops taking sends.
-  @State private var pendingSubmit: Task<Void, Never>?
 
   private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
   /// The draft revision this composer should show: rewrites from outside
   /// (`model.draftRestores`) and edits made in another composer of the same thread
   /// (`ComposerPeers`), such as a subagent open both in a pane and in its parent's sheet.
   private var currentRevision: Int {
-    let id = session.thread.id
-    return (model.draftRestores[id] ?? 0) &+ model.composerPeers.revision(id)
+    model.composerRevision(session.thread.id)
   }
   /// The draft is changing under this composer: a queued prompt's edit is on its way back,
   /// or a newer revision hasn't reached the editor. Keys that act on the empty composer
@@ -100,8 +92,14 @@ struct ComposerView: View {
 
       VStack(spacing: 10) {
         if Theme.finish == .racing { controlsRow }
+        if let notice = session.submissionNotice {
+          Text(notice)
+            .font(Theme.ui(11)).foregroundStyle(Theme.amber)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
         if !attachments.isEmpty {
           AttachmentTray(attachments: attachments) { model.removeAttachments([$0], from: session.thread.id) }
+          let missingFiles = session.missingComposerFiles
           if missingFiles > 0 {
             Text(missingFiles == 1
               ? "Not sent: an attachment can't be found. Reconnect its volume, or remove it to send without it."
@@ -140,7 +138,6 @@ struct ComposerView: View {
           .overlay(shape.stroke(focused ? Theme.accent : Theme.borderStrong, lineWidth: focused ? 1.5 : 1))
       }
       .animation(.spring(response: 0.28, dampingFraction: 0.85), value: attachments.map(\.id))
-      .onChange(of: attachments.map(\.id)) { missingFiles = 0 }
     }
     .padding(.horizontal, 26).padding(.bottom, 14).padding(.top, 6)
     .frame(maxWidth: 832)
@@ -171,9 +168,7 @@ struct ComposerView: View {
     }
     .onDisappear {
       model.composerPeers.leave(session.thread.id, editor)
-      cancelPendingSubmit()
     }
-    .onChange(of: session.acceptsSends) { _, accepts in if !accepts { cancelPendingSubmit() } }
     .onChange(of: focused) { _, isFocused in
       if !isFocused { pendingMentionKey = nil }
       if isFocused { model.warmPromptRecall(for: session.thread) }
@@ -190,8 +185,8 @@ struct ComposerView: View {
       popupIndex = 0
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
-      // The draft was rewritten from outside: unsent follow-ups came back (Stop, a crash,
-      // "edit" on a queued row), or something was inserted (`insertIntoComposer`).
+      // A send, return or insertion supersedes any recalled prompt this editor was showing.
+      history.reset()
       text = model.drafts[session.thread.id] ?? ""
       restoresSeen = currentRevision
     }
@@ -235,7 +230,10 @@ struct ComposerView: View {
       let rewritten = model.drafts[id] ?? ""
       value = ReturnedPrompt.rebase(edit: value, of: text, onto: rewritten) ?? rewritten
     }
-    if text != value { text = value }
+    if text != value {
+      session.cancelComposerFileCheck()
+      text = value
+    }
     let draft = history.draft(showing: value)
     let saved = draft.isEmpty ? nil : draft
     guard model.drafts[id] != saved else { return }
@@ -303,7 +301,6 @@ struct ComposerView: View {
           .help("Queue follow-up (⏎)")
         }
         Button {
-          cancelPendingSubmit()
           session.cancel()
         } label: {
           Image(systemName: "stop.fill")
@@ -816,57 +813,7 @@ struct ComposerView: View {
       }
       return
     }
-    let t = text
-    let atts = attachments
-    guard !atts.isEmpty else { return send(t, attachments: atts) }
-    // A tray file that can't be found (a volume not mounted) is never sent in silence, as a
-    // link to nothing: the prompt stays put until it is back or removed. Checked off the
-    // main thread, so a stalled mount can't freeze the window; sent only if nothing changed
-    // meanwhile (text, tray, a restore), so text and tray still go as one revision.
-    guard !checkingFiles else { return }
-    checkingFiles = true
-    let draft = model.drafts[id], stops = session.stopCount
-    pendingSubmit = Task { @MainActor in
-      let found = await DraftStore.probeAvailable(atts)
-      guard !Task.isCancelled else { return }
-      checkingFiles = false
-      pendingSubmit = nil
-      // Sent only as the user left it: the same text, tray and draft revision (an edit in
-      // another composer of the thread moves it too), the model's draft untouched (this
-      // composer may be gone, and another typing), no Stop since, and a session still
-      // taking sends. Anything else wins, and nothing is cleared.
-      guard text == t, attachments == atts, session.thread.id == id, currentRevision == current,
-        editor.installed == current, model.drafts[id] == draft, session.stopCount == stops,
-        session.acceptsSends
-      else { return }
-      let missing = found.map { $0.filter { !$0 }.count } ?? atts.count
-      if missing > 0 {
-        missingFiles = missing
-        NSSound.beep()
-        return
-      }
-      send(t, attachments: atts)
-    }
-  }
-
-  private func cancelPendingSubmit() {
-    pendingSubmit?.cancel()
-    pendingSubmit = nil
-    checkingFiles = false
-  }
-
-  private func send(_ t: String, attachments atts: [Attachment]) {
-    history.reset()
-    // With a session host that names submissions, the prompt is in the outbox, written with
-    // the composer already cleared, before the composer lets go of it.
-    let submission = model.recordSubmission(session, text: t, attachments: atts)
-    setText("")
-    model.draftAttachments[session.thread.id] = nil
-    if let submission {
-      session.send(t, attachments: atts, submission: submission)
-    } else {
-      session.send(t, attachments: atts)
-    }
+    model.submitComposerDraft(text, in: session)
   }
 }
 

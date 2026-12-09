@@ -142,7 +142,7 @@ public final class RPCConnection: @unchecked Sendable {
   @discardableResult
   public func send(_ request: PreparedRequest, done: @escaping (Result<JSON, Error>) -> Void) -> Bool {
     let accepted = lock.withLock {
-      if closed || process == nil || request.connection !== self || pending[request.id] != nil { return false }
+      if closed || stdin == nil || request.connection !== self || pending[request.id] != nil { return false }
       pending[request.id] = done
       return true
     }
@@ -175,14 +175,21 @@ public final class RPCConnection: @unchecked Sendable {
 
   /// Stop the process (SIGTERM, then SIGKILL after a grace period).
   public func terminate() {
-    let p: Process? = lock.withLock {
-      let p = process
-      try? stdin?.close()
-      stdin = nil
-      return p
-    }
-    guard let p, p.isRunning else { return }
+    guard let p = stopWriting(), p.isRunning else { return }
     DispatchQueue.global().async { Self.stop(p, grace: 2) }
+  }
+
+  /// Refuse new requests immediately. Close on the writer so a shutdown during a pipe
+  /// write cannot invalidate the FileHandle under Foundation. Stopping the child also
+  /// unblocks a write to a full pipe, without making the session actor wait for it.
+  private func stopWriting() -> Process? {
+    lock.withLock {
+      if let handle = stdin {
+        stdin = nil
+        writeQueue.async { try? handle.close() }
+      }
+      return process
+    }
   }
 
   private func write(_ msg: RPCMessage, done: ((Bool) -> Void)? = nil) {
@@ -286,12 +293,7 @@ public final class RPCConnection: @unchecked Sendable {
   /// Synchronously stop the process: close stdin, SIGTERM, wait up to `grace`
   /// seconds, then SIGKILL. Blocks the caller (meant for app termination).
   public func terminateNow(grace: TimeInterval = 1.5) {
-    let p: Process? = lock.withLock {
-      try? stdin?.close()
-      stdin = nil
-      return process
-    }
-    guard let p else { return }
+    guard let p = stopWriting() else { return }
     Self.stop(p, grace: grace)
   }
 

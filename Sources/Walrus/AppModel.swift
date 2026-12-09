@@ -519,6 +519,7 @@ final class AppModel {
     let draft = drafts[thread] ?? ""
     let merged = ComposerInsertion.merged(draft: draft, inserting: text)
     guard merged != draft else { return }
+    existingSession(thread)?.cancelComposerFileCheck()
     drafts[thread] = merged
     draftRestores[thread, default: 0] += 1
     focusComposer(thread)
@@ -537,12 +538,15 @@ final class AppModel {
   var draftRestores: [UUID: Int] = [:]
   /// The composers mounted per thread, so one adopts another's edits (not observed).
   @ObservationIgnored let composerPeers = ComposerPeers()
+  @ObservationIgnored var probeComposerFiles: @MainActor ([Attachment]) async -> [Bool]? = {
+    await DraftStore.probeAvailable($0)
+  }
 
   /// Add attachments to a thread's composer tray (paths already there are skipped).
   func attach(_ new: [Attachment], to thread: UUID) {
     guard !new.isEmpty else { return }
     let merged = AttachmentStaging.merge(draftAttachments[thread] ?? [], new)
-    draftAttachments[thread] = merged
+    setComposerAttachments(merged, for: thread)
     focusComposer(thread)
   }
 
@@ -552,7 +556,7 @@ final class AppModel {
     guard !removed.isEmpty else { return }
     let ids = Set(removed.map(\.id))
     let rest = (draftAttachments[thread] ?? []).filter { !ids.contains($0.id) }
-    draftAttachments[thread] = rest.isEmpty ? nil : rest
+    setComposerAttachments(rest.isEmpty ? nil : rest, for: thread)
     Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
   }
 
@@ -597,7 +601,8 @@ final class AppModel {
     }
   }
 
-  init(store: Store = Store()) {
+  init(store: Store = Store(), sessionHost host: SessionHostClient? = nil) {
+    self.sessionHost = host
     self.store = store
     let stateDir = store.stateURL.deletingLastPathComponent()
     if Snapshots.isIsolatedRun {
@@ -758,7 +763,7 @@ final class AppModel {
     let visible = Set(workspace.threadIDs)
     for (id, s) in sessions where !visible.contains(id) {
       if let pid = s.thread.parentThreadID, sessions[pid]?.isBusy == true { continue }
-      guard s.isConnected, !s.isBusy, s.permission == nil, !s.hasPendingPrompts,
+      guard s.isConnected, !s.isBusy, s.permission == nil, !s.hasPendingPrompts, s.composerFileCheck == nil,
         let a = activity[id], now.timeIntervalSince(a.at) > Self.idleReapAfter
       else { continue }
       s.shutdown()
@@ -1647,10 +1652,7 @@ final class AppModel {
     }
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
-    s.onItemsChange = { [weak self] items in
-      self?.store.saveTranscript(thread.id, items)
-      self?.touch(thread.id)
-    }
+    s.persistTranscript(in: store) { [weak self] in self?.touch(thread.id) }
     s.onNeedsInput = { [weak self] info in
       if info.isHidden, let s = self?.existingSession(info.id) {
         s.answerPlannerPermission()
@@ -1674,7 +1676,6 @@ final class AppModel {
     }
     s.onPromptsReturned = { [weak self] info, prompts in self?.restoreDraft(info.id, prompts) }
     s.onSubmissionAccepted = { [weak self] _, id in self?.draftStore.confirmSubmissions([id]) }
-    s.itemsSaved = { [store] in await Task.detached(priority: .userInitiated) { store.flush() }.value }
     self[session: thread.id] = s
     activity[thread.id] = (s.status, s.items.count, Date())
     return s
@@ -1718,6 +1719,7 @@ final class AppModel {
   func removeProject(_ project: Project) {
     discardMarkdownDock(for: project.id)
     cancelStatus(project.id)
+    for d in rambles where d.projectID == project.id { discardRambleReceipts(in: d) }
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
@@ -1764,7 +1766,10 @@ final class AppModel {
     closeGitGraph()
     spaces.open(t.id, in: project.id)
     persist()
-    runWorktreeSetup(for: t, freshWorktree: freshWorktree)
+    if t.isWorktree {
+      let folder = FreshWorktrees.claimedFolder(freshWorktree, at: t.effectiveWorktreePath)
+      runWorktreeSetup(for: t, claimedFolder: folder)
+    }
     return t
   }
 
@@ -1924,6 +1929,7 @@ final class AppModel {
   }
 
   private func threadChanged(_ info: ThreadInfo) {
+    if info.archived || info.terminalHandoff == true { sessions[info.id]?.cancelComposerFileCheck() }
     // Skip echoes: a `threads` write re-sorts the sidebar, re-indexes the session host and
     // invalidates every view that reads the list.
     guard let i = threads.firstIndex(where: { $0.id == info.id }), threads[i] != info else { return }
@@ -2068,6 +2074,7 @@ final class AppModel {
     guard !didHandOff else { return }
     if let sessionHost {
       if !sessionHost.closed { try sessionHost.handOff() }
+      for session in sessions.values { session.cancelComposerFileCheck() }
       didHandOff = true
     } else if quitBusyCount > 0 {
       throw NSError(domain: "Walrus", code: 1, userInfo: [
@@ -2102,6 +2109,7 @@ final class AppModel {
   }
 
   func shutdownAll() {
+    for session in sessions.values { session.cancelComposerFileCheck() }
     handoffDraft?.stopSummarizing()
     // Pages are ephemeral: don't save their panes into the layouts.
     browsers.closeAll()

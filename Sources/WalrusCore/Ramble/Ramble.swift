@@ -4,6 +4,9 @@ import Foundation
 /// hidden planner session that organizes them, and the agent tasks it proposed.
 /// Approved tasks become ordinary threads tagged with `ThreadInfo.rambleID`.
 public struct Ramble: Codable, Identifiable, Hashable, Sendable {
+  /// A pre-launch read checks the saved status before restart recovery changes it.
+  static let preserveLaunchStatus = CodingUserInfoKey(rawValue: "walrus.preserveRambleLaunchStatus")!
+
   public var id: UUID
   public var projectID: UUID
   public var title: String
@@ -55,6 +58,7 @@ public struct Ramble: Codable, Identifiable, Hashable, Sendable {
     archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
     plannerBriefed = try c.decodeIfPresent(Bool.self, forKey: .plannerBriefed) ?? (plannerThreadID != nil)
     pendingRevision = try c.decodeIfPresent(Bool.self, forKey: .pendingRevision) ?? false
+    if decoder.userInfo[Self.preserveLaunchStatus] as? Bool == true { return }
     // A launch interrupted by quitting never got its thread: hand the card back. Its saved
     // branch makes the retry reuse any checkout that launch already made.
     for i in tasks.indices where tasks[i].status == .launching {
@@ -135,11 +139,8 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   /// The session took its first prompt (seen working, or a turn ended). Persisted so a
   /// quit before dispatch leaves the card retryable instead of deleting the ramble.
   public var dispatched: Bool
-  /// When this task first began launching, saved before its worktree is made. A relaunch
-  /// that reuses the checkout an interrupted launch left claims its setup only for a folder
-  /// made after this (`FreshWorktrees.noteRecovered`). Cleared by every launch that ends while
-  /// Walrus runs, so it survives only a launch whose process died. Older builds omit it.
-  public var launchStarted: Date?
+  /// Names this launch's private receipt across a restart. The ID alone grants no setup.
+  package var worktreeLaunchID: UUID?
 
   public var id: String { key }
 
@@ -181,12 +182,20 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
     threadID = try c.decodeIfPresent(UUID.self, forKey: .threadID)
     launchError = try c.decodeIfPresent(String.self, forKey: .launchError)
     dispatched = try c.decodeIfPresent(Bool.self, forKey: .dispatched) ?? false
-    launchStarted = (try? c.decodeIfPresent(Date.self, forKey: .launchStarted)) ?? nil
+    worktreeLaunchID = try? c.decode(UUID.self, forKey: .worktreeLaunchID)
     if status == .started && threadID == nil { status = .proposed }
   }
 
   /// Approved or running: the planner may no longer rewrite it.
   public var isLocked: Bool { status == .launching || status == .started }
+
+  /// Git hasn't run. Return this attempt to the board with any earlier creation receipt
+  /// still attached. A late save failure must not change a different attempt.
+  package mutating func retryUnsavedLaunch(_ launchID: UUID, branch: String) {
+    guard status == .launching, worktreeLaunchID == launchID, self.branch == branch else { return }
+    status = .proposed
+    launchError = "Walrus couldn't verify this launch in saved state. Check disk space and permissions, then approve again."
+  }
 }
 
 /// Which agent the planner runs on. Defaults to Claude Sonnet at medium effort.

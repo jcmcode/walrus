@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import WalrusCore
 
 /// User prompts of threads that have no live session, read from their cached
@@ -31,6 +31,63 @@ final class PromptRecall {
 }
 
 extension AppModel {
+  /// Even removing a file and putting it back is a new tray. The previous check and
+  /// any missing-file notice belonged to the one the user submitted.
+  func setComposerAttachments(_ tray: [Attachment]?, for id: UUID) {
+    guard draftAttachments[id] != tray else { return }
+    if let session = existingSession(id) {
+      session.cancelComposerFileCheck()
+      session.missingComposerFiles = 0
+    }
+    draftAttachments[id] = tray
+  }
+
+  func composerRevision(_ thread: UUID) -> Int {
+    (draftRestores[thread] ?? 0) &+ composerPeers.revision(thread)
+  }
+
+  /// Return commits to this session and the draft the editor showed. A file check may
+  /// finish with a different thread on screen, or with no editor mounted at all.
+  func submitComposerDraft(_ text: String, in session: ThreadSession) {
+    let id = session.thread.id
+    guard existingSession(id) === session, session.acceptsSends, !session.returningEdit else { return }
+    let tray = draftAttachments[id] ?? []
+    guard !tray.isEmpty else { return sendComposerDraft(text, attachments: [], in: session) }
+    guard session.composerFileCheck == nil else { return }
+    let revision = composerRevision(id), draft = drafts[id], stops = session.stopCount
+    session.composerFileCheck = Task { @MainActor [weak self, weak session, probeComposerFiles] in
+      let found = await probeComposerFiles(tray)
+      // A retry can already own the session's check when a cancelled probe returns.
+      guard !Task.isCancelled, let self, let session else { return }
+      session.composerFileCheck = nil
+      guard existingSession(id) === session, session.acceptsSends, !session.returningEdit,
+        session.stopCount == stops, composerRevision(id) == revision, drafts[id] == draft,
+        draftAttachments[id] == tray
+      else { return }
+      let missing = found?.filter { !$0 }.count ?? tray.count
+      if missing > 0 {
+        session.missingComposerFiles = missing
+        if !Snapshots.isIsolatedRun { NSSound.beep() }
+        return
+      }
+      sendComposerDraft(text, attachments: tray, in: session)
+    }
+  }
+
+  private func sendComposerDraft(_ text: String, attachments: [Attachment], in session: ThreadSession) {
+    let id = session.thread.id
+    // The host's outbox gets the prompt and the cleared draft in one write.
+    let submission = recordSubmission(session, text: text, attachments: attachments)
+    drafts[id] = nil
+    setComposerAttachments(nil, for: id)
+    draftRestores[id, default: 0] += 1
+    if let submission {
+      session.send(text, attachments: attachments, submission: submission)
+    } else {
+      session.send(text, attachments: attachments)
+    }
+  }
+
   /// Threads whose prompts another thread's composer may recall: the same project's
   /// ordinary threads. Helpers (Ramble planners, Status) and subagents are left out,
   /// because their "user" messages were written by Walrus or by another agent.

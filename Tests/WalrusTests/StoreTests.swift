@@ -32,6 +32,30 @@ func storeTests(_ t: T) throws {
   blocked.saveTranscript(waited, [])
   t.expect(!blocked.waitForTranscript(waited, version: 1), "a write that failed")
 
+  // The writer has entered I/O but hasn't finished. Waiting for its replacement must
+  // time out independently, and the replacement can still succeed after the wait ends.
+  let writing = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+  var firstWrite = true  // accessed only on the store's serial queue
+  let slow = Store(stateURL: store.stateURL, threadsDir: dir.appendingPathComponent("slow")) { data, url in
+    if firstWrite {
+      firstWrite = false
+      writing.signal()
+      _ = resume.wait(timeout: .now() + 3)
+    }
+    try data.write(to: url, options: .atomic)
+  }
+  slow.saveTranscript(waited, [])
+  t.eq(writing.wait(timeout: .now() + 2), .success)
+  slow.saveTranscript(waited, [ChatItem(kind: .user, text: "superseded")])
+  slow.saveTranscript(waited, [ChatItem(kind: .user, text: "latest")])
+  let start = ContinuousClock.now
+  t.expect(!slow.waitForTranscript(waited, version: 2, timeout: 0.05))
+  let elapsed = start.duration(to: .now)
+  t.expect(elapsed >= .milliseconds(40) && elapsed < .seconds(1), "the waiter uses its own deadline")
+  resume.signal()
+  t.expect(slow.waitForTranscript(waited, version: 2))
+  t.eq(slow.loadTranscript(waited).first?.text, "latest")
+
   let id = s.threads[0].id, other = UUID()
   for i in 0..<100 {
     s.lastAgent = "\(i)"
@@ -312,5 +336,10 @@ func shellTests(_ t: T) throws {
   t.expect(closed.ok && closed.stdout == "done\n", "a tool may close its input before consuming a prompt")
   let stalled = Shell.runWithInput("/bin/sleep", ["5"], input: input, cwd: nil, timeout: 0.15)
   t.eq(stalled.status, 124)
+  // A synchronous series of Git commands can run without a turn of the run loop.
+  let before = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
+  for _ in 0..<24 { _ = Shell.run(["/usr/bin/true"]) }
+  let after = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
+  t.expect(after < before + 12, "completed commands kept their pipes open: \(before) to \(after)")
   t.expect(Shell.environment["PATH"]?.contains("/opt/homebrew/bin") == true, "login PATH")
 }

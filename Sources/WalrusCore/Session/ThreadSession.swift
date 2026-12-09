@@ -79,6 +79,11 @@ public class ThreadSession {
   public var status: ThreadStatus = .idle
   public var permission: PermissionPrompt?
   public var lastError: String?
+  /// Shown beside a prompt restored by the host until the next send. A queued follow-up
+  /// can be refused while its preceding turn is still running or waiting for permission.
+  public package(set) var submissionNotice: String?
+  package static let transcriptSaveRefusal =
+    "Message not sent. Walrus couldn’t confirm the transcript was saved. Try sending again."
 
   public var modes: [SessionChoice] = []
   public var currentMode: String?
@@ -416,9 +421,21 @@ public class ThreadSession {
     send(text, attachments: attachments)
   }
 
-  /// Bumped by every Stop (`cancel`), so something waiting to send (a composer checking
-  /// its files) can tell the user stopped meanwhile.
-  @ObservationIgnored public internal(set) var stopCount = 0
+  /// Invalidates a composer's pending file check. A window counts its own Stops at once,
+  /// and a mirror also counts Stops initiated on the host (including by a parent).
+  public internal(set) var stopCount = 0 {
+    didSet { cancelComposerFileCheck() }
+  }
+  /// A GUI submit can outlive the editor that started it. All editors of this session
+  /// share one check, and tearing down the session invalidates its result.
+  @ObservationIgnored package var composerFileCheck: Task<Void, Never>?
+  package func cancelComposerFileCheck() {
+    composerFileCheck?.cancel()
+    composerFileCheck = nil
+  }
+  /// Kept with the tray's session so a failed check is still visible on return.
+  package var missingComposerFiles = 0
+
   /// Whether a send would be taken now: not with the agent switched off, the thread
   /// archived, or the conversation open in the terminal (where `send` only explains).
   public var acceptsSends: Bool { spec.enabled && !thread.archived && !handedOff }
@@ -432,10 +449,10 @@ public class ThreadSession {
 
   /// `send`, with the bubble named `id` when one is given (a window's submission id, so a
   /// later return of the prompt carries it). Returns whether the prompt is queued: false
-  /// for an empty one or a Terminal UI thread. An id already in the transcript is a repeat
-  /// of a prompt queued before, and is not queued twice.
+  /// for an empty one, a Terminal UI thread or an attachment check overtaken by a Stop.
+  /// An id already in the transcript is a repeat of a prompt queued before.
   @discardableResult
-  package func submit(_ text: String, attachments: [Attachment], id: String?) -> Bool {
+  package func submit(_ text: String, attachments: [Attachment], id: String?, ifStopCount expected: Int? = nil) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
     if handedOff {
@@ -448,6 +465,9 @@ public class ThreadSession {
     }
     let id = id.flatMap { $0.isEmpty || $0.utf8.count > 128 ? nil : $0 }
     if let id, items.contains(where: { $0.id == id }) { return true }
+    // A repeat still acknowledges the original submission. Only a new prompt must pass
+    // the window's check before this session connects, creates a bubble or queues it.
+    if let expected, expected != stopCount { return false }
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
     // A new message supersedes the failed one: Retry would run that one after this, out of order.
@@ -471,21 +491,90 @@ public class ThreadSession {
 
   /// Take back the prompt `id` the agent hasn't been sent (it waits in the queue, or its
   /// turn is still preparing it), bubble and all, without handing it to the composer: the
-  /// caller tells the window it wasn't queued. False when the agent may already have it.
+  /// caller tells the window it wasn't queued. A prompt that already left the queue
+  /// may have been written, returned, or removed.
   @discardableResult
   package func withdraw(_ id: String) -> Bool {
-    if let i = queue.firstIndex(where: { $0.id == id && !$0.isRetry }) {
+    // A failed dispatch save may have returned this submission before the host's
+    // acceptance wait failed. If its return journal failed too, putBack left an unsent
+    // row only in memory. Hand ownership back to the window's outbox in that order too.
+    flushStream()
+    if let i = items.firstIndex(where: { $0.id == id && $0.unsent == true && $0.dispatched != true }) {
+      var kept = items
+      kept.remove(at: i)
+      if i > 0, kept[i - 1].kind == .info, kept[i - 1].text == Self.notSentHeader,
+        i == kept.count || kept[i].unsent != true {
+        kept.remove(at: i - 1)
+      }
+      items = kept
+      flushItems()
+      return true
+    }
+    if let i = queue.firstIndex(where: { $0.id == id && !$0.sent }) {
       let msg = queue.remove(at: i)
       removeBubbles([msg])
       flushItems()
       return true
     }
-    guard turnActive, !promptSent, let active = activeMessage, active.id == id, !active.isRetry else { return false }
+    if let failed = failedPrompt, failed.id == id, !failed.sent {
+      failedPrompt = nil
+      retryItemID = nil
+      removeBubbles([failed])
+      flushItems()
+      return true
+    }
+    guard turnActive, !promptSent, let active = activeMessage, active.id == id, !active.sent else { return false }
     turnDropped = true  // its turn ends, unsent, at its next step
     activeMessage = nil
     removeBubbles([active])
     flushItems()
     return true
+  }
+
+  /// Concurrent host actions for one outbox entry share the same delivery evidence.
+  /// The host releases it once it knows whether the window can drop its copy.
+  package final class NamedSubmission {
+    fileprivate let id: String
+    fileprivate var written = false
+    package fileprivate(set) var accepted: Bool?
+
+    fileprivate init(_ id: String, accepted: Bool? = nil) {
+      self.id = id
+      self.accepted = accepted
+    }
+  }
+
+  @ObservationIgnored private var pendingSubmissions: [String: NamedSubmission] = [:]
+
+  package func submitNamed(_ text: String, attachments: [Attachment], id: String,
+    ifStopCount expected: Int? = nil) -> NamedSubmission? {
+    guard !id.isEmpty, id.utf8.count <= 128 else { return nil }
+    if let pending = pendingSubmissions[id] { return pending }
+    // An existing bubble outside an outstanding action belongs to the session already,
+    // including legacy rows loaded from its cache. Never withdraw it for a duplicate.
+    if items.contains(where: { $0.kind == .user && $0.id == id }) { return NamedSubmission(id, accepted: true) }
+    guard submit(text, attachments: attachments, id: id, ifStopCount: expected) else { return nil }
+    let submission = NamedSubmission(id)
+    pendingSubmissions[id] = submission
+    return submission
+  }
+
+  /// A failed or stalled save cannot take back a message the writer already accepted.
+  /// Every waiter for this submission gets the same answer, even after a later retry.
+  package func acceptsSubmission(_ submission: NamedSubmission, transcriptSaved: Bool, returned: Bool = false) -> Bool {
+    if let accepted = submission.accepted { return accepted }
+    let id = submission.id
+    let present = items.contains { $0.kind == .user && $0.id == id }
+    let accepted = submission.written || returned || (transcriptSaved && present)
+    if !accepted, !withdraw(id), present {
+      // A subagent or an older window keeps a dropped prompt's bubble. The outbox
+      // is taking it back and the writer never took it, even if its turn already ended.
+      items = items.filter { !($0.kind == .user && $0.id == id) }
+      flushItems()
+    }
+    submission.accepted = accepted
+    pendingSubmissions.removeValue(forKey: id)
+    return accepted
   }
 
   /// Take one waiting follow-up out of the queue and its bubble out of the transcript.
@@ -564,8 +653,11 @@ public class ThreadSession {
   /// refused before anything was written. False when it isn't waiting (a Retry of a
   /// prompt the agent already had).
   @discardableResult
-  private func markDispatched(_ id: String, _ dispatching: Bool) -> Bool {
-    editWaitingRow(id) { $0.dispatched = dispatching ? true : nil }
+  private func markDispatched(_ id: String, _ dispatching: Bool, digests: [Data]? = nil) -> Bool {
+    editWaitingRow(id) {
+      $0.dispatched = dispatching ? true : nil
+      $0.promptDigests = digests
+    }
   }
 
   /// Edit the bubble of the waiting prompt `id` in place and save the transcript.
@@ -588,7 +680,23 @@ public class ThreadSession {
   /// Returns once what `onItemsChange` was last handed is on disk. Set by whatever saves
   /// transcripts; a prompt is marked `dispatched` and saved through this before it is
   /// written to the agent, so a crash can't leave a delivered prompt looking unsent.
-  @ObservationIgnored package var itemsSaved: (() async -> Void)?
+  @ObservationIgnored package var itemsSaved: (@MainActor () async -> Bool)?
+
+  /// Capture the marked save's version on the session actor. A follow-up may supersede
+  /// that write while we wait, in which case its replacement must reach disk first.
+  package func persistTranscript(in store: Store, didChange: (() -> Void)? = nil) {
+    let id = thread.id
+    onItemsChange = { items in
+      store.saveTranscript(id, items)
+      didChange?()
+    }
+    itemsSaved = {
+      let version = store.transcriptVersion(id)
+      return await Task.detached(priority: .userInitiated) {
+        store.waitForTranscript(id, version: version)
+      }.value
+    }
+  }
 
   /// Queued prompts dropped the old way (bubbles kept, as cancelled) no longer wait.
   private func settleKept(_ ids: [String]) {
@@ -670,6 +778,7 @@ public class ThreadSession {
   /// After a failure: keep the interrupted prompt for `retry()` and give the rest of the
   /// queue back. A connection that failed before any turn interrupts the first one waiting.
   private func holdForRetry(_ active: QueuedMessage?, clearingQueue: Bool) -> QueuedMessage? {
+    if let active, !active.sent { markDispatched(active.id, false) }
     var failed = active
     // An earlier failure's prompt is not what this error interrupted.
     failedPrompt = nil
@@ -685,6 +794,12 @@ public class ThreadSession {
   /// Cancel the running turn (and anything still queued while connecting).
   public func cancel() {
     stopCount += 1
+    cancelTurn()
+  }
+
+  /// The host also calls this for a Stop its window already counted. Any busy children
+  /// stopped by `onCancel` go through their own `cancel()`, so their mirrors hear of it.
+  func cancelTurn() {
     onCancel?()
     declinePermissions()
     if turnActive {
@@ -1083,6 +1198,7 @@ public class ThreadSession {
 
   /// Use a new launch spec from the next connect on (a running agent keeps going).
   public func updateSpec(_ spec: AgentSpec) {
+    if !spec.enabled { cancelComposerFileCheck() }
     self.spec = spec
   }
 
@@ -1111,6 +1227,7 @@ public class ThreadSession {
 
   /// Forget the current agent/session and invalidate in-flight work.
   private func resetConnection() {
+    cancelComposerFileCheck()
     flushStream()
     generation += 1
     connectTask?.cancel()
@@ -1498,14 +1615,18 @@ public class ThreadSession {
         if await self.filesGone(msg, gen, a) { return }
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
         let request: RPCConnection.PreparedRequest
+        let digests: [Data]?
         if msg.attachments.isEmpty {
           request = encoder.encode(sid, blocks: [["type": "text", "text": .string(msg.text)]])
+          digests = nil
         } else {
           // Reading and encoding attachments is slow: off the main thread, and a Stop
           // meanwhile withdraws the prompt before it is written.
           let caps = a.promptCapabilities
-          request = await Task.detached(priority: .userInitiated) {
-            encoder.encode(sid, blocks: PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps))
+          let name = a.agentInfo?["name"]?.string
+          (request, digests) = await Task.detached(priority: .userInitiated) {
+            let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
+            return (encoder.encode(sid, blocks: blocks), PromptReplay.digests(blocks, agentName: name))
           }.value
           guard self.isLive(gen, a) else { return }
           if self.turnDropped {
@@ -1515,11 +1636,15 @@ public class ThreadSession {
         }
         // On disk as being handed over before it is: a crash from here on leaves a row a
         // later replay can confirm, not one that says the agent never got it.
-        if self.markDispatched(msg.id, true), let saved = self.itemsSaved {
-          await saved()
+        if self.markDispatched(msg.id, true, digests: digests), let saved = self.itemsSaved {
+          let written = await saved()
           guard self.isLive(gen, a) else { return }
           if self.turnDropped {
             self.turnEnded("cancelled")
+            return
+          }
+          guard written else {
+            self.refuseBeforeSend(msg, reason: "The transcript couldn't be saved.")
             return
           }
         }
@@ -1532,10 +1657,11 @@ public class ThreadSession {
         // Refused before anything was written (the connection closed meanwhile): the agent
         // never had it, so it is neither sent nor resent. `reply()` fails with the reason.
         if sent.accepted {
+          self.pendingSubmissions[msg.id]?.written = true
           self.promptSent = true
           self.activeMessage?.sent = true
           self.markWritten(msg.id)
-          if msg.isRetry, msg.sent { self.noteResent(msg.id) }
+          if msg.isRetry, msg.sent { self.noteResent(msg.id, digests: digests) }
         } else {
           self.markDispatched(msg.id, false)
         }
@@ -1555,7 +1681,7 @@ public class ThreadSession {
   /// Checks `msg`'s files off the main actor (`DraftStore.probeAvailable`, bounded, so a
   /// stalled mount can't freeze the sessions); a check that doesn't answer counts as
   /// missing. True when the turn stops here: the files are gone (the prompt is refused,
-  /// see `refuseMissing`), it was stopped meanwhile, or the connection was replaced.
+  /// see `refuseBeforeSend`), it was stopped meanwhile, or the connection was replaced.
   private func filesGone(_ msg: QueuedMessage, _ gen: Int, _ a: ACPAgent) async -> Bool {
     guard !msg.attachments.isEmpty else { return false }
     let found = await DraftStore.probeAvailable(msg.attachments)
@@ -1566,23 +1692,20 @@ public class ThreadSession {
     }
     let missing = found.map { zip(msg.attachments, $0).filter { !$0.1 }.map(\.0) } ?? msg.attachments
     guard !missing.isEmpty else { return false }
-    markDispatched(msg.id, false)
-    turnActive = false
-    activeMessage = nil
-    refuseMissing(msg, missing)
+    let names = missing.map(\.name).joined(separator: ", ")
+    refuseBeforeSend(msg, reason: "\(names) can't be found. Reconnect its volume, or remove it to send without it.")
     return true
   }
 
-  /// A prompt whose files can't be found (a volume ejected while it waited) is never sent
-  /// with a link to nothing. It goes back to the composer with its tray, and the rest of
-  /// the queue behind it so their order holds; a Retry stays offered for when the file is
-  /// back. Where nothing takes prompts back, the bubbles stay, under the error.
-  private func refuseMissing(_ msg: QueuedMessage, _ missing: [Attachment]) {
+  /// The prompt failed before the writer took it. Return it with the queue in submission
+  /// order. A Retry keeps its existing bubble and can be tried again after recovery.
+  private func refuseBeforeSend(_ msg: QueuedMessage, reason: String) {
+    markDispatched(msg.id, false)
+    turnActive = false
+    activeMessage = nil
     if turnStarted != nil { turnStarted = nil }
-    let names = missing.map(\.name).joined(separator: ", ")
     let back = returnsPrompts && !msg.isRetry
-    let note = "Not sent: \(names) can't be found. Reconnect its volume, or remove it to send without it."
-      + (back ? " Your message is back in the composer." : "")
+    let note = "Not sent: " + reason + (back ? " Your message is back in the composer." : "")
     if msg.isRetry {
       dropQueue()
       var again = msg
@@ -1647,11 +1770,15 @@ public class ThreadSession {
   /// A Retry of a prompt the agent had already been sent: its history may now hold that turn
   /// twice under the one bubble shown here. The count lets a later `session/load` line the
   /// replay up with the cache instead of appending the second attempt again.
-  private func noteResent(_ id: String) {
+  private func noteResent(_ id: String, digests: [Data]?) {
     flushStream()
     guard let i = reducer.items.lastIndex(where: { $0.kind == .user && $0.id == id }) else { return }
     var item = reducer.items[i]
     item.resent = (item.resent ?? 0) + 1
+    if let digests {
+      let previous = item.promptDigests ?? []
+      item.promptDigests = previous + digests.filter { !previous.contains($0) }
+    }
     withMutation(keyPath: \.items) {
       reducer.replacePresentationItem(item, at: i)
       updateRow(item, at: i)
@@ -1701,10 +1828,21 @@ public class ThreadSession {
     guard said.count > required.count else { return ([], []) }
     if turns.isEmpty { return (replay, []) }  // the cache held only notices
     func from(_ next: Int) -> [ChatItem] { next < at.count ? Array(replay[at[next]...]) : [] }
-    let matchers = turns.map(Self.promptMatcher)
-    let squashedSaid = said.map(Self.squash)
-    /// Whether replay prompt `j` is turn `i`'s prompt, as the agent renders it.
-    func says(_ i: Int, _ j: Int) -> Bool { matchers[i](said[j], squashedSaid[j]) }
+    let digests = turns.map { turn -> Set<Data>? in
+      guard let files = turn.attachments, !files.isEmpty else { return nil }
+      return Set(turn.promptDigests ?? PromptReplay.legacyDigests(turn, attachments: files))
+    }
+    let replayDigests = digests.contains { $0 != nil } ? at.map { PromptReplay.digest(replay[$0].text) } : []
+    let captions = turns.map { norm($0.text) }
+    func says(_ i: Int, _ j: Int) -> Bool {
+      if let forms = digests[i] {
+        if forms.contains(replayDigests[j]) { return true }
+        // Some agents replay only the caption. It can anchor an already delivered turn,
+        // but is no evidence that an interrupted attachment was actually delivered.
+        guard !maybeSent(turns[i]), !captions[i].isEmpty else { return false }
+      }
+      return captions[i] == said[j]
+    }
 
     // What each turn's agent said, whitespace aside: the replies after its prompt, up to
     // the next prompt.
@@ -1740,6 +1878,7 @@ public class ThreadSession {
     // The best way of lining up the first `i` turns so that they end before replay prompt
     // `j`, for every `j` that can be reached (rolled over `i`).
     var reached: [Int: Path] = [0: Path()]
+    var unrecognizedAttachment: Int?
     for (i, turn) in turns.enumerated() {
       var next: [Int: Path] = [:]
       func offer(_ end: Int, _ path: Path) {
@@ -1756,7 +1895,12 @@ public class ThreadSession {
         }
       } else {
         let extra = min(max(turn.resent ?? 0, 0), said.count)
-        for (j, path) in reached where j < said.count && says(i, j) {
+        for (j, path) in reached where j < said.count {
+          // Old caches lack the embedded bytes. For a required turn in its original
+          // position, its recorded reply can corroborate the surviving prompt blocks.
+          // Extra retry copies and interrupted sends still need a prompt match.
+          guard says(i, j) || (!cached[i].isEmpty && cached[i] == replayed[j]
+            && PromptReplay.matchesLegacyEmbedded(turn, text: replay[at[j]].text)) else { continue }
           var cursor = cached[i].startIndex
           var taken = path
           taken.lastDispatched = nil
@@ -1772,6 +1916,12 @@ public class ThreadSession {
           }
         }
       }
+      if next.isEmpty, digests[i] != nil, let j = reached.keys.min(), j < at.count,
+        j > 0 || (!cached[i].isEmpty && cached[i] == replayed[j]) {
+        // The prefix or the reply overlaps, but we can't verify the attachment (e.g.
+        // an old embedded file). Keep that part visible if no later cached turn aligns.
+        unrecognizedAttachment = j
+      }
       reached = next
       if reached.isEmpty { break }
     }
@@ -1781,7 +1931,8 @@ public class ThreadSession {
       // Not the same history from the start: continue after the last cached turn, if
       // the replay has it at all.
       guard let last = turns.lastIndex(where: { !maybeSent($0) }) else { return (replay, []) }
-      return (said.indices.last(where: { says(last, $0) }).map { from($0 + 1) } ?? [], [])
+      if let j = said.indices.last(where: { says(last, $0) }) { return (from(j + 1), []) }
+      return (unrecognizedAttachment.map(from) ?? [], [])
     }
     // A dispatched row the agent got, last and with nothing under it here: its process
     // died before the reply arrived, so the replay's reply follows it.
@@ -1792,52 +1943,30 @@ public class ThreadSession {
     return (from(best.key), Set(best.value.sent))
   }
 
-  private nonisolated static func squash(_ s: String) -> String {
-    String(String.UnicodeScalarView(s.unicodeScalars.filter { !$0.properties.isWhitespace }))
-  }
-
-  /// Whether a replayed prompt (its trimmed text, and with no whitespace at all) is the
-  /// cached `turn`. A replay renders a prompt's attachments the way `TranscriptReducer`
-  /// renders content blocks (`[image]`, a file's link or its text), so a row with
-  /// attachments also matches its prompt as `PromptBuilder` would have sent it: images
-  /// inline or as links (with the note saying so), files as links, or (text unknown here)
-  /// embedded after the row's own text.
-  private nonisolated static func promptMatcher(_ turn: ChatItem) -> (String, String) -> Bool {
-    let text = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let files = turn.attachments ?? []
-    guard !files.isEmpty else { return { said, _ in said == text } }
-    let linkedBlocks = PromptBuilder.blocks(text: text, attachments: files, caps: PromptCapabilities())
-      .map { TranscriptReducer.text(of: $0) }
-    let inlineParts = files.map { a in a.kind == .image ? "[image]" : TranscriptReducer.text(of: PromptBuilder.link(a)) }
-    let forms: Set<String> = [squash(linkedBlocks.joined()), squash(text + inlineParts.joined())]
-    // An embedded file's text can't be known here: everything up to the first file must
-    // match, then anything may follow.
-    let firstFile = files.firstIndex { $0.kind == .file }
-    let lead = linkedBlocks.count - files.count
-    let prefixes: [String] = firstFile.map { f in
-      [squash(text + inlineParts[..<f].joined()), squash((linkedBlocks[..<lead] + linkedBlocks[lead..<(lead + f)]).joined())]
-    } ?? []
-    return { said, squashed in
-      said == text || forms.contains(squashed)
-        || prefixes.contains { !$0.isEmpty && squashed.count > $0.count && squashed.hasPrefix($0) }
-    }
-  }
-
   /// `items` with the rows in `ids` shown as sent after all (a replay has them), and the
   /// "Not sent to the agent:" lines left with nothing under them removed.
   package nonisolated static func confirmingSent(_ ids: Set<String>, in items: [ChatItem]) -> [ChatItem] {
     guard !ids.isEmpty else { return items }
-    var out = items.map { item -> ChatItem in
-      guard ids.contains(item.id) else { return item }
-      var row = item
-      row.unsent = nil
-      row.dispatched = nil
-      return row
+    var out: [ChatItem] = []
+    var header: ChatItem?
+    for var item in items {
+      if item.kind == .info, item.text == notSentHeader {
+        header = item
+        continue
+      }
+      if ids.contains(item.id) {
+        item.unsent = nil
+        item.dispatched = nil
+      } else if item.unsent == true {
+        if out.last?.unsent != true {
+          out.append(header ?? ChatItem(id: "unsent-" + item.id, kind: .info, text: notSentHeader, date: item.date))
+        }
+        header = nil
+      } else {
+        header = nil
+      }
+      out.append(item)
     }
-    out = out.enumerated().filter { i, item in
-      guard item.kind == .info, item.text == notSentHeader else { return true }
-      return i + 1 < out.count && out[i + 1].kind == .user && out[i + 1].unsent == true
-    }.map(\.element)
     return out
   }
 

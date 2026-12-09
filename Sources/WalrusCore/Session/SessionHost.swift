@@ -220,8 +220,7 @@ final class SessionHost: SubagentHost {
       else { rowEdits[thread.id] = nil }
       dirty.insert(thread.id)
     }
-    s.onItemsChange = { [weak self] items in self?.store.saveTranscript(thread.id, items) }
-    s.itemsSaved = { [store] in await Task.detached(priority: .userInitiated) { store.flush() }.value }
+    s.persistTranscript(in: store)
     s.onNeedsInput = { [weak self, weak s] info in
       if info.isHidden { s?.answerPlannerPermission() }
       else { self?.notices.append(.permission(info)) }
@@ -336,18 +335,16 @@ final class SessionHost: SubagentHost {
     return true
   }
 
-  /// `accepted`: the submission ids the action answered here queued. They go in this
-  /// reply only, even when it repeats the previous delivery.
-  private func deliver(after ack: Int, restoring: Bool, accepted: [String]? = nil) throws -> JSON {
+  /// Only replayable changes belong here. A send adds its own result to the reply,
+  /// even when it repeats a delivery the window hasn't acknowledged yet.
+  private func delivery(after ack: Int, restoring: Bool) -> SessionDelivery {
     if let last = pending, ack < last.sequence {
       // Its returned prompts are still in `returned`, waiting for their receipts.
       if restoring {
         notices = last.notices + notices
         if let prev = last.setupNotices { setupNotices = prev + setupNotices }
       } else {
-        var again = last
-        again.accepted = accepted
-        return try .packet(again)
+        return last
       }
     }
     if restoring {
@@ -365,15 +362,14 @@ final class SessionHost: SubagentHost {
     }.sorted { ($0.state.thread.subagentDepth ?? 0) < ($1.state.thread.subagentDepth ?? 0) }
     dirty.removeAll()
     sequence += 1
-    var batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
+    let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
       installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
       features: restoring ? features : nil, returned: back.isEmpty ? nil : back, setupNotices: setup)
     installRequested = false
     pending = batch
-    batch.accepted = accepted
     notices.removeAll()
     setupNotices.removeAll()
-    return try .packet(batch)
+    return batch
   }
 
   private func requestInstall(_ method: String, pid: Int?) throws -> JSON {
@@ -404,7 +400,7 @@ final class SessionHost: SubagentHost {
       if !takesPrompts, !returned.isEmpty { putBackReturns() }
       // A new GUI can fail to decode a newer host. Keep the update handoff live
       // until it has successfully applied the snapshot and claimed ownership.
-      return try deliver(after: ack, restoring: true)
+      return try .packet(delivery(after: ack, restoring: true))
     case "host/claim":
       guard let pid = p["pid"]?.int, pid > 1, pid <= Int(Int32.max),
         handingOff || owner == pid_t(pid) else {
@@ -414,7 +410,7 @@ final class SessionHost: SubagentHost {
       releaseGeneration += 1  // cancels the release timer
       watchOwner(pid_t(pid))
       return .null
-    case "host/drain": return try deliver(after: ack, restoring: false)
+    case "host/drain": return try .packet(delivery(after: ack, restoring: false))
     case "host/returned":
       // The window has these in a saved draft: only now are they no longer the host's to keep.
       let ids = Set(p["ids"]?.array?.compactMap(\.string) ?? [])
@@ -476,6 +472,7 @@ final class SessionHost: SubagentHost {
         rowEdits[info.id] = []
       }
       var accepted: [String]?
+      var submissionRefusal: String?
       switch action {
       case .connect, .send:
         guard s.spec.enabled else {
@@ -484,20 +481,38 @@ final class SessionHost: SubagentHost {
         if case .send(let text, let files) = action {
           // A window that keeps an outbox names the prompt; the reply says it is queued.
           let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
-          if s.submit(text, attachments: files, id: submission), let submission {
-            // Said only once the save holding the bubble, which names the submission, is on
-            // disk: the window then lets go of its own copy. Not on disk, the prompt is taken
-            // back out of the queue before the refusal, so it can't both run here and go
-            // back to the composer; one the agent already has counts as accepted.
-            let version = store.transcriptVersion(info.id)
-            let store = store, thread = info.id
-            let saved = await Task.detached(priority: .userInitiated) {
-              version == 0 || store.waitForTranscript(thread, version: version)
-            }.value
-            if saved || !s.withdraw(submission) { accepted = [submission] }
+          let expected = p["ifHostStopCount"]?.int
+          let thread = info.id
+          if let submission {
+            func journaled() -> Bool {
+              returned.contains { $0.thread.id == thread && $0.prompt.id == submission }
+            }
+            if journaled() {
+              accepted = [submission]
+            } else if let pending = s.submitNamed(text, attachments: files, id: submission, ifStopCount: expected) {
+              // The writer may take the prompt or Stop may return it while the wait
+              // for the transcript is outstanding. Resolve all copies of this action once.
+              let saved: Bool
+              if pending.accepted == nil {
+                let version = store.transcriptVersion(thread), store = store
+                saved = await Task.detached(priority: .userInitiated) {
+                  store.waitForTranscript(thread, version: version)
+                }.value
+              } else { saved = false }
+              if s.acceptsSubmission(pending, transcriptSaved: saved, returned: journaled()) {
+                accepted = [submission]
+              } else {
+                submissionRefusal = ThreadSession.transcriptSaveRefusal
+              }
+            } else if let expected, expected != s.stopCount {
+              submissionRefusal = "Your message wasn’t sent because the thread was stopped."
+            }
+          } else if !s.submit(text, attachments: files, id: nil, ifStopCount: expected),
+            let expected, expected != s.stopCount {
+            submissionRefusal = "Your message wasn’t sent because the thread was stopped."
           }
         } else { s.connect() }
-      case .cancel: s.cancel()
+      case .cancel: s.cancelTurn()  // the requesting mirror already counted this Stop
       case .respond(let id, let choice): s.respond(promptID: id, optionID: choice)
       case .mode(let id): s.setMode(id)
       case .model(let id): s.setModel(id)
@@ -517,7 +532,10 @@ final class SessionHost: SubagentHost {
         s.updateThread { $0 = merged }
       }
       dirty.insert(info.id)
-      return try deliver(after: ack, restoring: false, accepted: accepted)
+      var reply = delivery(after: ack, restoring: false)
+      reply.accepted = accepted
+      reply.submissionRefusal = submissionRefusal
+      return try .packet(reply)
     case "host/cancelSpawns":
       coordinator.noteSessionCancelled(try p["id"].required(UUID.self))
       return .null

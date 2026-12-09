@@ -137,6 +137,17 @@ public enum Shell {
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
     timeout: TimeInterval, input: String? = nil
   ) -> (result: Result, stdout: Data) {
+    // A merge can run many Git commands in a single task. Drain Foundation's pipes
+    // after each capture so later commands can still open their own descriptors.
+    autoreleasepool {
+      captureProcess(exe, args, env: env, cwd: cwd, timeout: timeout, input: input)
+    }
+  }
+
+  private static func captureProcess(
+    _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
+    timeout: TimeInterval, input: String?
+  ) -> (result: Result, stdout: Data) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args

@@ -25,6 +25,8 @@ struct SessionPresentation: Codable, Equatable {
   var turnStarted: Date?
   /// A Retry attempt is waiting to go out. It is not in `queued`.
   var pendingRetry: Bool?
+  /// Stops initiated on this host for this session. A window already counted its own Stop.
+  var hostStopCount: Int?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -49,6 +51,7 @@ struct SessionPresentation: Codable, Equatable {
     retryItemID = s.retryItemID
     turnStarted = s.turnStarted
     pendingRetry = s.hasPendingPrompts && s.queued.isEmpty ? true : nil
+    hostStopCount = s.stopCount
   }
 }
 
@@ -142,6 +145,8 @@ struct SessionDelivery: Codable {
   var setupNotices: [WorktreeSetupNotice]? = nil
   /// The submission ids of sends this reply's action queued (`SessionHostFeature.submissionIDs`).
   var accepted: [String]? = nil
+  /// Why this send was withdrawn. Older hosts can return the prompt without an explanation.
+  var submissionRefusal: String? = nil
 }
 
 /// `host/quit`'s reply to a window that passed `returns`: the final thread index, and the
@@ -202,6 +207,8 @@ final class HostedThreadSession: ThreadSession {
   /// A failed edit goes back to this, not to whatever was on screen when it was made: with
   /// A→B→C where both fail, B is a value the host never accepted.
   private var confirmedThread: ThreadInfo
+  /// Per host. The composer's stopCount also includes local Stops and survives host swaps.
+  private var hostStopCount = 0
 
   init(thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem], client: SessionHostClient) {
     self.client = client
@@ -213,6 +220,10 @@ final class HostedThreadSession: ThreadSession {
   /// Views retain this mirror across a host swap. Restore previously live adapters and
   /// leave preloaded transcripts and terminal handoffs dormant until opened again.
   func reconnect(to host: SessionHostClient) {
+    if client !== host {
+      hostStopCount = 0
+      stopCount += 1  // a check begun against the retired host cannot send to its replacement
+    }
     client = host
     // The failed prompt Retry would resend was the retired host's; the new one has none.
     if retryItemID != nil { retryItemID = nil }
@@ -262,7 +273,13 @@ final class HostedThreadSession: ThreadSession {
   /// whether to send it again is the user's call. Nothing here resends it.
   override func send(_ text: String, attachments: [Attachment]) {
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
-    perform(.send(text, attachments), failed: { [weak self] error in
+    submissionNotice = nil
+    perform(.send(text, attachments), params: attachmentCheck(attachments), applied: { [weak self] batch in
+      if let reason = batch.submissionRefusal, let self {
+        submissionNotice = reason
+        onPromptsReturned?(thread, [ReturnedPrompt(text: text, attachments: attachments)])
+      }
+    }, failed: { [weak self] error in
       guard let self else { return nil }
       let reached = HostControlChannel.reachedHost(error)
       if reached == true { return nil }
@@ -272,6 +289,12 @@ final class HostedThreadSession: ThreadSession {
   }
 
   override var namesSubmissions: Bool { client.supports(.submissionIDs) }
+
+  /// The composer checks stopCount immediately before sending. The host may already have
+  /// stopped this session while its delivery is still in flight. Older hosts ignore this.
+  private func attachmentCheck(_ attachments: [Attachment]) -> [String: JSON] {
+    attachments.isEmpty ? [:] : ["ifHostStopCount": .int(hostStopCount)]
+  }
 
   /// As `send`, with the window's outbox in on it. The host names the bubble `submission`,
   /// so the prompt goes back to the composer under that id whatever happens: here when the
@@ -285,13 +308,17 @@ final class HostedThreadSession: ThreadSession {
       return
     }
     let back = [ReturnedPrompt(id: submission, text: text, attachments: attachments)]
-    perform(.send(text, attachments), params: ["submission": .string(submission)], applied: { [weak self] batch in
+    submissionNotice = nil
+    var params = attachmentCheck(attachments)
+    params["submission"] = .string(submission)
+    perform(.send(text, attachments), params: params, applied: { [weak self] batch in
       guard let self else { return }
       if batch.accepted?.contains(submission) == true {
         onSubmissionAccepted?(thread, submission)
       } else {
         // Answered without queueing it (a Terminal UI thread says so in its transcript).
         onPromptsReturned?(thread, back)
+        if let reason = batch.submissionRefusal { submissionNotice = reason }
       }
     }, failed: { [weak self] error in
       guard let self else { return nil }
@@ -340,7 +367,10 @@ final class HostedThreadSession: ThreadSession {
   override func setMode(_ id: String) { perform(.mode(id)) }
   override func setModel(_ id: String) { perform(.model(id)) }
   override func setSetting(_ id: String, value: String) { perform(.setting(id, value)) }
-  override func shutdown() { perform(.shutdown) }
+  override func shutdown() {
+    cancelComposerFileCheck()
+    perform(.shutdown)
+  }
   /// Shown at once, as an in-process session does; the host merges it with changes the agent
   /// made meanwhile and the reply brings back the result.
   override func updateThread(_ change: (inout ThreadInfo) -> Void) {
@@ -364,6 +394,10 @@ final class HostedThreadSession: ThreadSession {
 
   func apply(_ change: SessionChange) {
     let s = change.state
+    if let count = s.hostStopCount, count > hostStopCount {
+      stopCount += count - hostStopCount
+      hostStopCount = count
+    }
     applyHostedRows(change)
     confirmedThread = s.thread
     if pendingEdits == 0, thread != s.thread { thread = s.thread; onThreadChange?(thread) }

@@ -239,6 +239,9 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   /// handed to the agent when last saved, so the agent may have it. A `session/load`
   /// replay decides (`ThreadSession.replayAlignment`). Additive; nil otherwise.
   public var dispatched: Bool?
+  /// Exact rendered forms of an outgoing attachment prompt. Keeping their hashes lets a
+  /// replay identify the turn even after an embedded file changes or its volume goes away.
+  package var promptDigests: [Data]?
 
   public init(
     id: String = UUID().uuidString, kind: Kind, text: String = "", tool: ToolInfo? = nil,

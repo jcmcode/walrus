@@ -513,7 +513,7 @@ func landingMergeSafetyTests(_ t: T) throws {
     try? "my edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
   }
   if case .failure(let e) = raced {
-    t.expect(!e.landed && e.nothingChanged && e.message.contains("put back"), e.message)
+    t.expect(!e.landed && e.nothingChanged && e.message.contains("left as found"), e.message)
   } else {
     t.fail("merged over an uncommitted edit")
   }
@@ -682,6 +682,353 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.eq(read(".git/post-merge-ran"), "0\n")
   t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
   try fm.removeItem(atPath: dir + "/.git/hooks/post-merge")
+}
+
+/// Each interleaving is synchronous. A separate gitdir plus a refused hard link exercises
+/// the cross-volume path on machines with only one writable volume.
+func landingMergeCheckoutTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  let gitDir = dir + "-metadata"
+  defer {
+    try? fm.removeItem(atPath: dir)
+    try? fm.removeItem(atPath: gitDir)
+  }
+  try git(dir, ["init", "-q", "--separate-git-dir", gitDir])
+  func write(_ path: String, _ text: String) throws {
+    try text.write(toFile: dir + "/" + path, atomically: true, encoding: .utf8)
+  }
+  func metadata(_ name: String) throws -> stat {
+    var st = stat()
+    guard lstat(dir + "/" + name, &st) == 0 else { throw GitError("Missing " + name) }
+    return st
+  }
+  try write(".gitattributes", "m.dat text eol=crlf filter=sample\n")
+  try git(dir, ["config", "filter.sample.required", "true"])
+  try git(dir, ["config", "filter.sample.clean", "cat"])
+  try git(dir, ["config", "filter.sample.smudge", "cat"])
+  try write("a.txt", "original\n")
+  try write("exec.txt", "same bytes\n")
+  try write("m.dat", "working bytes\r\n")
+  try write("side.txt", "base side\n")
+  try fm.createSymbolicLink(atPath: dir + "/link", withDestinationPath: "absent")
+  try git(dir, ["add", "."])
+  try git(dir, ["commit", "-qm", "originals"])
+  let before = rev(dir, ["rev-parse", "HEAD"])
+  let index = rev(dir, ["write-tree"])
+  try git(dir, ["branch", "sibling"])
+  try git(dir, ["switch", "-qc", "other-tree"])
+  try write("side.txt", "other side\n")
+  try git(dir, ["commit", "-qam", "disjoint sibling change"])
+  try git(dir, ["switch", "-q", "main"])
+  try git(dir, ["switch", "-qc", "incoming"])
+  try git(dir, ["rm", "-q", "link"])
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/exec.txt")
+  try write("a.txt", "incoming\n")
+  try write("m.dat", "different bytes\r\n")
+  try git(dir, ["commit", "-qam", "replace the files"])
+  let tip = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-q", "main"])
+  let execMode = try metadata("exec.txt").st_mode
+  try fm.setAttributes([.posixPermissions: 0o640], ofItemAtPath: dir + "/m.dat")
+  // The filter records that Git already replaced one path and removed the link before
+  // failing. checkout-index would run the same filter again.
+  try git(dir, ["config", "filter.sample.smudge",
+    "test ! -L link && test \"$(cat a.txt)\" = incoming && echo partial >> \"$(git rev-parse --git-dir)/filter-runs\"; exit 1"])
+  var unlinked: [String] = []
+  var switchDuringUndo: Shell.Result?
+  let failed = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before,
+    linkFile: { source, _ in unlinked.append((source as NSString).lastPathComponent); return false }, stage: { stage in
+      guard stage == .recoveringCheckout else { return }
+      switchDuringUndo = Shell.run(["git", "-C", dir, "switch", "-q", "other-tree"])
+    })
+  if case .failure(let e) = failed { t.expect(e.nothingChanged && !e.landed, e.message) } else { t.fail("merged past the filter") }
+  t.eq(switchDuringUndo?.status, 128)
+  t.expect(switchDuringUndo?.stderr.contains("index.lock") == true)
+  t.eq(rev(dir, ["show", ":side.txt"]), "base side")
+  t.eq(try String(contentsOfFile: dir + "/side.txt", encoding: .utf8), "base side\n")
+  t.eq(Set(unlinked), Set(["a.txt", "exec.txt", "link", "m.dat"]))
+  t.eq(try String(contentsOfFile: gitDir + "/filter-runs", encoding: .utf8), "partial\n")
+  t.eq(try fm.destinationOfSymbolicLink(atPath: dir + "/link"), "absent")
+  t.eq(try Data(contentsOf: URL(fileURLWithPath: dir + "/m.dat")), Data("working bytes\r\n".utf8))
+  t.eq(try metadata("m.dat").st_mode & 0o7777, 0o640)
+  t.eq(try metadata("exec.txt").st_mode, execMode)
+  t.eq(try git(dir, ["status", "--porcelain"]), "")
+  t.eq(rev(dir, ["write-tree"]), index)
+  t.eq(rev(dir, ["rev-parse", "HEAD"]), before)
+  t.eq(try fm.contentsOfDirectory(atPath: gitDir + "/walrus-merge-undo"), [])
+
+  func merge(_ stage: (Git.MergeStage) -> Void) -> Result<String, MergeFailure> {
+    Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before, stage: stage)
+  }
+  // The second save is born after the timestamp undo uses. Git's real preflight
+  // refuses it without writing anything, even though the replacement looks incoming.
+  for when in [Git.MergeStage.recordedPath("a.txt"), .startingCheckout] {
+    var saved: ino_t?
+    let edited = merge { stage in
+      guard stage == when else { return }
+      do {
+        let original = try metadata("a.txt").st_ino
+        let replacement = "editor-save"
+        try Data("incoming\n".utf8).write(to: URL(fileURLWithPath: dir + "/" + replacement), options: .withoutOverwriting)
+        saved = try metadata(replacement).st_ino
+        t.eq(rename(dir + "/" + replacement, dir + "/a.txt"), 0)
+        t.expect(saved != original)
+      } catch { t.fail("atomic save: \(error)") }
+    }
+    if case .failure(let e) = edited {
+      t.expect(!e.landed && e.message.contains("a.txt"), e.message)
+      t.eq(e.nothingChanged, when == .recordedPath("a.txt"))
+    } else { t.fail("merged over a save") }
+    t.expect(saved != nil)
+    t.eq(try metadata("a.txt").st_ino, saved)
+    t.eq(try String(contentsOfFile: dir + "/a.txt", encoding: .utf8), "incoming\n")
+    t.eq(try fm.destinationOfSymbolicLink(atPath: dir + "/link"), "absent")
+    t.eq(rev(dir, ["write-tree"]), index)
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    try git(dir, ["restore", "--", "a.txt"])
+  }
+  let recovery = gitDir + "/walrus-merge-undo"
+  let attempts = try fm.contentsOfDirectory(atPath: recovery)
+  t.eq(attempts.count, 1)
+  if let attempt = attempts.first {
+    let folder = recovery + "/" + attempt
+    let backups = try fm.contentsOfDirectory(atPath: folder)
+    t.expect(backups.contains { (try? String(contentsOfFile: folder + "/" + $0, encoding: .utf8)) == "original\n" })
+    t.expect(!backups.contains("checkout-trace"))
+  }
+
+  let switched = merge { stage in
+    if stage == .observedHead {
+      t.expect(Shell.run(["git", "-C", dir, "switch", "-q", "sibling"]).ok)
+    }
+  }
+  if case .failure(let e) = switched { t.expect(e.baseMoved && !e.landed && e.nothingChanged, e.message) }
+  else { t.fail("accepted a sibling at the confirmed commit") }
+  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/sibling")
+  t.eq(rev(dir, ["rev-parse", "sibling"]), before)
+  t.eq(rev(dir, ["rev-parse", "main"]), before)
+  t.eq(rev(dir, ["write-tree"]), index)
+  t.eq(try git(dir, ["status", "--porcelain"]), "")
+  try git(dir, ["switch", "-q", "main"])
+  try git(dir, ["config", "filter.sample.smudge", "cat"])
+
+  var locked: [Git.MergeStage] = []
+  let landed = merge { stage in
+    if stage == .checkoutLocked || stage == .checkoutUpdated {
+      locked.append(stage)
+      t.expect(!Shell.run(["git", "-C", dir, "symbolic-ref", "HEAD", "refs/heads/sibling"]).ok)
+      t.expect(!Shell.run(["git", "-C", dir, "update-ref", "refs/heads/main", tip, before]).ok)
+    }
+  }
+  t.expect(landed.isOK, "\(landed)")
+  t.eq(locked, [.checkoutLocked, .checkoutUpdated])
+  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+  t.eq(rev(dir, ["rev-parse", "sibling"]), before)
+  t.eq(rev(dir, ["rev-parse", "main^1"]), before)
+  t.eq(rev(dir, ["rev-parse", "main^2"]), tip)
+  t.eq(try git(dir, ["status", "--porcelain"]), "")
+}
+
+/// A failed git switch can still change the index and working files. The refs alone
+/// cannot tell us whether the checkout matches the tree Walrus intended to publish.
+func landingMergeSwitchTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  defer { try? fm.removeItem(atPath: dir) }
+  func write(_ path: String, _ text: String) throws {
+    try text.write(toFile: dir + "/" + path, atomically: true, encoding: .utf8)
+  }
+  func hook(_ name: String, _ script: String) throws {
+    let path = ".git/hooks/" + name
+    try write(path, "#!/bin/sh\n" + script + "\n")
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/" + path)
+  }
+  try write("feature", "base\n")
+  try write("side", "base\n")
+  try write("notes", "base\n")
+  try write("empty", "")
+  try git(dir, ["add", "."])
+  try git(dir, ["commit", "-qm", "base"])
+  let before = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "sibling"])
+  commit(dir, "side", "from sibling")
+  let sibling = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "incoming", "main"])
+  commit(dir, "feature", "from feature")
+  let tip = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-q", "main"])
+  try git(dir, ["config", "core.hooksPath", ".git/hooks"])
+  try hook("post-merge", "echo ran > .git/post-merge-ran")
+
+  for when in [Git.MergeStage.checkoutLocked, .checkoutUpdated] {
+    var switchIndex: String?
+    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+      guard stage == when else { return }
+      do { try write("notes", "editor's unstaged text\n") } catch { t.fail("editor save: \(error)") }
+      let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
+      t.eq(switched.status, 128)
+      t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+      t.eq(rev(dir, ["show", ":side"]), "from sibling")
+      switchIndex = rev(dir, ["write-tree"])
+    }
+    if case .failure(let e) = result {
+      t.expect(!e.landed && !e.nothingChanged && !e.baseMoved && e.message.contains("staged"), e.message)
+      if when == .checkoutUpdated, let switchIndex {
+        t.expect(e.message.contains(String(switchIndex.prefix(12))), e.message)
+      }
+    } else { t.fail("reported a clean merge after the failed switch at \(when)") }
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
+    t.eq(rev(dir, ["write-tree"]), switchIndex)
+    t.eq(rev(dir, ["show", ":feature"]), when == .checkoutUpdated ? "from feature" : "base")
+    t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "from sibling\n")
+    t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "editor's unstaged text\n")
+    t.expect(!fm.fileExists(atPath: dir + "/.git/post-merge-ran"))
+    try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+  }
+
+  // An intent-to-add entry for a tracked empty file can look identical in a diff.
+  // Git would commit a different tree, so the locked comparison must refuse it.
+  var intentTree: String?
+  let intent = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+    guard stage == .checkoutUpdated else { return }
+    do {
+      try git(dir, ["rm", "-q", "--cached", "--", "empty"])
+      try git(dir, ["add", "-N", "--", "empty"])
+      intentTree = try git(dir, ["write-tree"])
+    } catch { t.fail("stage intent to add: \(error)") }
+  }
+  if case .failure(let e) = intent {
+    t.expect(!e.landed && !e.nothingChanged && e.message.contains("staged tree"), e.message)
+  } else { t.fail("published despite a different staged tree") }
+  t.eq(rev(dir, ["rev-parse", "main"]), before)
+  t.eq(try git(dir, ["write-tree"]), intentTree)
+  t.expect(fm.fileExists(atPath: dir + "/empty"))
+  try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+
+  // While another writer still holds index.lock, neither undo nor publication may
+  // touch its working file or remove its lock. The old index may still be readable.
+  for when in [Git.MergeStage.startingCheckout, .checkoutUpdated] {
+    let busy = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+      guard stage == when else { return }
+      do {
+        try Data("writer".utf8).write(to: URL(fileURLWithPath: dir + "/.git/index.lock"), options: .withoutOverwriting)
+        try fm.removeItem(atPath: dir + "/feature")
+      } catch { t.fail("stage concurrent checkout: \(error)") }
+    }
+    if case .failure(let e) = busy {
+      t.expect(!e.landed && !e.nothingChanged, e.message)
+    } else { t.fail("merged over a busy index") }
+    t.expect(!fm.fileExists(atPath: dir + "/feature"))
+    t.eq(try String(contentsOfFile: dir + "/.git/index.lock", encoding: .utf8), "writer")
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    try fm.removeItem(atPath: dir + "/.git/index.lock")
+    try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+  }
+
+  // The committed reference hook runs before update-ref acknowledges publication. A
+  // real switch in that interval must fail on the index lock, before installing even
+  // the disjoint sibling file. An independent working-file edit must still survive.
+  try hook("reference-transaction", """
+    if test "$1" = committed && grep -q ' refs/heads/main$'; then
+      git switch -q sibling 2>.git/switch-error
+      echo "$?" > .git/switch-status
+      echo concurrent > notes
+    fi
+    """)
+  let published = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before)
+  if case .failure(let e) = published {
+    t.expect(e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
+  } else { t.fail("reported clean after the hook edited a tracked file during publication") }
+  t.eq(try String(contentsOfFile: dir + "/.git/switch-status", encoding: .utf8), "128\n")
+  t.expect(try String(contentsOfFile: dir + "/.git/switch-error", encoding: .utf8).contains("index.lock"))
+  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+  t.eq(rev(dir, ["rev-parse", "main^1"]), before)
+  t.eq(rev(dir, ["rev-parse", "main^2"]), tip)
+  t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
+  t.eq(rev(dir, ["write-tree"]), rev(dir, ["rev-parse", "main^{tree}"]))
+  t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "base\n")
+  t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "concurrent\n")
+  t.expect(!fm.fileExists(atPath: dir + "/.git/post-merge-ran"))
+
+  // Normal post-merge hooks can stage changes once the publication lock is released.
+  try fm.removeItem(atPath: dir + "/.git/hooks/reference-transaction")
+  try git(dir, ["restore", "--", "notes"])
+  let landed = rev(dir, ["rev-parse", "main"])
+  try git(dir, ["switch", "-qc", "followup"])
+  commit(dir, "feature", "followup")
+  let followup = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-q", "main"])
+  try hook("post-merge", "echo concurrent > notes && git add -- notes && echo base > notes")
+  let afterHook = Git.mergeIntoBase(mainRepo: dir, branch: "followup", base: "main", tip: followup, baseTip: landed)
+  if case .failure(let e) = afterHook {
+    t.expect(e.landed && !e.nothingChanged && e.message.contains("staged tree"), e.message)
+  } else { t.fail("reported clean after the hook staged a different tree") }
+  t.eq(rev(dir, ["rev-parse", "main^2"]), followup)
+  t.eq(rev(dir, ["show", ":notes"]), "concurrent")
+  t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "base\n")
+}
+
+/// A switch can replace a disjoint file and fail a later smudge before writing any
+/// index. The exact staged tree then still matches the merge about to be published.
+func landingMergeSwitchSmudgeTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  defer { try? fm.removeItem(atPath: dir) }
+  commit(dir, "side", "original")
+  commit(dir, "omitted", "sparse file")
+  let before = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "sibling"])
+  commit(dir, "side", "sibling change")
+  commit(dir, "zz-filtered", "fails after side")
+  let sibling = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "incoming", "main"])
+  commit(dir, "feature", "incoming change")
+  let tip = rev(dir, ["rev-parse", "HEAD"])
+  let tree = rev(dir, ["rev-parse", "HEAD^{tree}"])
+  try git(dir, ["switch", "-q", "main"])
+  try "zz-filtered filter=fail-switch\n".write(toFile: dir + "/.git/info/attributes", atomically: true, encoding: .utf8)
+  try git(dir, ["config", "filter.fail-switch.smudge", "false"])
+  try git(dir, ["config", "filter.fail-switch.required", "true"])
+
+  try git(dir, ["config", "sparse.expectFilesOutsideOfPatterns", "true"])
+  for (flag, tag) in [("", "H"), ("--assume-unchanged", "h"), ("--skip-worktree", "S")] {
+    if !flag.isEmpty { try git(dir, ["update-index", flag, "--", "side"]) }
+    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+      guard stage == .checkoutUpdated else { return }
+      let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
+      t.eq(switched.status, 128)
+      t.expect(switched.stderr.contains("zz-filtered"), switched.stderr)
+      t.eq(rev(dir, ["write-tree"]), tree)
+    }
+    if case .failure(let e) = result {
+      t.expect(!e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
+    } else { t.fail("published with a partial sibling checkout") }
+    t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
+    t.eq(rev(dir, ["write-tree"]), tree)
+    t.eq(rev(dir, ["show", ":side"]), "original")
+    t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "sibling change\n")
+    t.eq(try String(contentsOfFile: dir + "/feature", encoding: .utf8), "incoming change\n")
+    t.eq(rev(dir, ["ls-files", "-v", "--", "side"]), tag + " side")
+    try git(dir, ["update-index", "--no-assume-unchanged", "--", "side"])
+    try git(dir, ["update-index", "--no-skip-worktree", "--", "side"])
+    try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+  }
+
+  // A clean flagged file still allows publication. Its flags survive verification.
+  try git(dir, ["update-index", "--assume-unchanged", "--", "side"])
+  try git(dir, ["update-index", "--skip-worktree", "--", "side"])
+  try git(dir, ["update-index", "--skip-worktree", "--", "omitted"])
+  try fm.removeItem(atPath: dir + "/omitted")
+  let clean = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before)
+  if case .failure(let e) = clean { t.fail(e.message) }
+  t.eq(rev(dir, ["rev-parse", "main^2"]), tip)
+  t.eq(rev(dir, ["ls-files", "-v", "--", "side"]), "s side")
+  t.eq(rev(dir, ["ls-files", "-v", "--", "omitted"]), "S omitted")
+  t.expect(!fm.fileExists(atPath: dir + "/omitted"))
 }
 
 /// A value shared between test threads.

@@ -45,9 +45,11 @@
 !/Tests/Fixtures/acp/claude/g_subagents.jsonl
 !/Tests/Fixtures/acp/claude/h_subagent_sync.jsonl
 !/Tests/Fixtures/acp/claude/i_subagent_async.jsonl
+!/Tests/Fixtures/acp/claude/j_embedded_load.jsonl
 !/Tests/Fixtures/acp/codex/a_basic.jsonl
 !/Tests/Fixtures/acp/codex/b_tools.jsonl
 !/Tests/Fixtures/acp/codex/c_cancel.jsonl
+!/Tests/Fixtures/acp/codex/j_embedded_load.jsonl
 !/Tests/Fixtures/acp/codex/d_load.jsonl
 !/Tests/Fixtures/acp/codex/e_setters.jsonl
 !/Tests/Fixtures/acp/codex/f_perm.jsonl
