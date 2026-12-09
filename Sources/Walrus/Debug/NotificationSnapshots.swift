@@ -7,10 +7,7 @@ enum NotificationSnapshots {
   static func render(_ r: Snapshots.Renderer) {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-nsnap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = AppModel(
-      store: Store(
-        stateURL: tmp.appendingPathComponent("state.json"),
-        threadsDir: tmp.appendingPathComponent("threads")))
+    let m = Snapshots.scratchModel(in: tmp)
     let p = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let t1 = ThreadInfo(projectID: p.id, agent: "claude", title: "Redesign sidebar & Files panel", cwd: p.path)
     let t2 = ThreadInfo(projectID: p.id, agent: "codex", title: "Fix ACP reconnect race on wake", cwd: p.path)

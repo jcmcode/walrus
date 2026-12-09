@@ -114,17 +114,6 @@ extension View {
   func surfaceGlass<S: Shape>(_ role: SurfaceRole, in shape: S, interactive: Bool = false) -> some View {
     background { GlassLayer(role: role, shape: shape, interactive: interactive) }
   }
-
-  /// Group adjacent glass shapes so they blend and morph together (macOS 26); a plain
-  /// passthrough elsewhere.
-  @ViewBuilder
-  func glassGroup(spacing: CGFloat? = nil) -> some View {
-    if #available(macOS 26, *) {
-      GlassEffectContainer(spacing: spacing) { self }
-    } else {
-      self
-    }
-  }
 }
 
 /// The glass half of `themedSurface`: draws nothing unless a glass theme is active and the

@@ -17,8 +17,7 @@ enum BrowserSnapshots {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-snap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
 
-    let m = AppModel(store: Store(
-      stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    let m = Snapshots.scratchModel(in: tmp)
     m.config.browserAutoOpen = true
     m.config.browserEnabled = true
     m.config.browserAllowExternal = false
