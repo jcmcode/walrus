@@ -453,10 +453,8 @@ private struct ScratchBar<Status: View, Controls: View>: View {
   @ViewBuilder var controls: Controls
   @State private var hovered = false
 
-  private var active: Bool {
-    if case .pane(let a, _, _) = context { return a }
-    return true
-  }
+  /// The active pane, or a window (always active).
+  private var active: Bool { context.takesShortcuts }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -536,13 +534,7 @@ struct PaneDragAndZoom: ViewModifier {
     if case .pane(_, let multiple, let zoomed) = context {
       content
         .onTapGesture(count: 2) { if multiple || zoomed { model.toggleZoom(id) } }
-        .draggable({
-          SessionDrag.source = id
-          return SessionDrag(id: id)
-        }()) {
-          Text(title).font(Theme.ui(12)).padding(8)
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
-        }
+        .sessionDraggable(id: id, title: title)
     } else {
       content
     }
@@ -878,13 +870,20 @@ private struct RowDrag: ViewModifier {
     if entry.windowed {
       content
     } else {
-      content.draggable({
-        SessionDrag.source = entry.id
-        return SessionDrag(id: entry.id)
-      }()) {
-        Text(title).font(Theme.ui(12)).padding(8)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
-      }
+      content.sessionDraggable(id: entry.id, title: title)
+    }
+  }
+}
+
+extension View {
+  /// Drags a pane or row into the workspace to split, previewed as its title.
+  fileprivate func sessionDraggable(id: UUID, title: String) -> some View {
+    draggable({
+      SessionDrag.source = id
+      return SessionDrag(id: id)
+    }()) {
+      Text(title).font(Theme.ui(12)).padding(8)
+        .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
     }
   }
 }
@@ -1361,7 +1360,6 @@ private struct PlainTextEditor: NSViewRepresentable {
     let scroll = NSScrollView()
     scroll.hasVerticalScroller = true
     scroll.drawsBackground = true
-    scroll.backgroundColor = NSColor(Theme.bg)
     scroll.scrollerStyle = .overlay
     scroll.autohidesScrollers = true
     let tv = ScratchTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))

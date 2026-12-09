@@ -182,12 +182,8 @@ struct SubagentsSettings: View {
   }
 
   private func refreshDiagnostics() async {
-    let agents = model.config.agents
-    let probed = await Task.detached(priority: .utility) {
-      SubagentCoordinator.probeReadiness(for: agents)
-    }.value
-    guard !Task.isCancelled else { return }
-    readiness = Dictionary(probed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    guard let probed = await probeReadiness(model.config.agents) else { return }
+    readiness = probed
   }
 
   private func applyNow() {
@@ -301,8 +297,7 @@ struct SubagentSetupSheet: View {
               .toggleStyle(.switch)
           }
           .padding(12)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+          .setupCard()
 
           // Agents matrix
           VStack(alignment: .leading, spacing: 8) {
@@ -359,8 +354,7 @@ struct SubagentSetupSheet: View {
                 .padding(.horizontal, 12).padding(.vertical, 9)
               }
             }
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+            .setupCard()
           }
           .opacity(enabled ? 1 : 0.5)
 
@@ -372,35 +366,14 @@ struct SubagentSetupSheet: View {
               .padding(.horizontal, 4)
 
             VStack(spacing: 0) {
-              HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                  Text("Auto-approve subagent permissions")
-                    .font(Theme.ui(12, .medium))
-                    .foregroundStyle(Theme.text)
-                  Text("Automatically approve permission requests from subagents running in permissive modes.")
-                    .font(Theme.ui(11))
-                    .foregroundStyle(Theme.textMuted)
-                }
-                Spacer()
-                Toggle("", isOn: $autoApprove)
-                  .labelsHidden()
-                  .toggleStyle(.switch)
-                  .controlSize(.small)
+              defaultRow(
+                "Auto-approve subagent permissions",
+                "Automatically approve permission requests from subagents running in permissive modes."
+              ) {
+                smallSwitch($autoApprove)
               }
-              .padding(.horizontal, 12).padding(.vertical, 9)
-
               Hairline()
-
-              HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                  Text("Max nesting depth")
-                    .font(Theme.ui(12, .medium))
-                    .foregroundStyle(Theme.text)
-                  Text("Allow subagents to spawn their own subagents up to this depth.")
-                    .font(Theme.ui(11))
-                    .foregroundStyle(Theme.textMuted)
-                }
-                Spacer()
+              defaultRow("Max nesting depth", "Allow subagents to spawn their own subagents up to this depth.") {
                 Picker("", selection: $maxDepth) {
                   Text("1 level").tag(1)
                   Text("2 levels").tag(2)
@@ -410,29 +383,15 @@ struct SubagentSetupSheet: View {
                 .labelsHidden()
                 .frame(width: 110)
               }
-              .padding(.horizontal, 12).padding(.vertical, 9)
-
               Hairline()
-
-              HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                  Text("Install walrus-subagents skill globally")
-                    .font(Theme.ui(12, .medium))
-                    .foregroundStyle(Theme.text)
-                  Text("App updates keep the skill in ~/.agents/skills/walrus-subagents current.")
-                    .font(Theme.ui(11))
-                    .foregroundStyle(Theme.textMuted)
-                }
-                Spacer()
-                Toggle("", isOn: $installGlobalSkill)
-                  .labelsHidden()
-                  .toggleStyle(.switch)
-                  .controlSize(.small)
+              defaultRow(
+                "Install walrus-subagents skill globally",
+                "App updates keep the skill in ~/.agents/skills/walrus-subagents current."
+              ) {
+                smallSwitch($installGlobalSkill)
               }
-              .padding(.horizontal, 12).padding(.vertical, 9)
             }
-            .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+            .setupCard()
           }
           .opacity(enabled ? 1 : 0.5)
 
@@ -492,6 +451,31 @@ struct SubagentSetupSheet: View {
     .task { await probeAgents() }
   }
 
+  private func defaultRow<Control: View>(
+    _ title: String, _ detail: String, @ViewBuilder control: () -> Control
+  ) -> some View {
+    HStack {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+          .font(Theme.ui(12, .medium))
+          .foregroundStyle(Theme.text)
+        Text(detail)
+          .font(Theme.ui(11))
+          .foregroundStyle(Theme.textMuted)
+      }
+      Spacer()
+      control()
+    }
+    .padding(.horizontal, 12).padding(.vertical, 9)
+  }
+
+  private func smallSwitch(_ isOn: Binding<Bool>) -> some View {
+    Toggle("", isOn: isOn)
+      .labelsHidden()
+      .toggleStyle(.switch)
+      .controlSize(.small)
+  }
+
   @ViewBuilder
   private func statusBadge(spec: AgentSpec, info: SubagentCoordinator.AgentReadiness?) -> some View {
     if !spec.enabled {
@@ -520,12 +504,8 @@ struct SubagentSetupSheet: View {
   }
 
   private func probeAgents() async {
-    let agents = model.config.agents
-    let probed = await Task.detached(priority: .utility) {
-      SubagentCoordinator.probeReadiness(for: agents)
-    }.value
-    guard !Task.isCancelled else { return }
-    readiness = Dictionary(probed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    guard let probed = await probeReadiness(model.config.agents) else { return }
+    readiness = probed
   }
 
   private func applyAndClose() {
@@ -543,6 +523,24 @@ struct SubagentSetupSheet: View {
     model.config.subagentsSetupComplete = true
     model.applySubagentConfigToSessions()
     dismiss()
+  }
+}
+
+/// Probes every agent off the main thread; nil when the calling task was cancelled meanwhile.
+@MainActor
+private func probeReadiness(_ agents: [AgentSpec]) async -> [String: SubagentCoordinator.AgentReadiness]? {
+  let probed = await Task.detached(priority: .utility) {
+    SubagentCoordinator.probeReadiness(for: agents)
+  }.value
+  guard !Task.isCancelled else { return nil }
+  return Dictionary(probed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+}
+
+extension View {
+  /// Panel fill and hairline border of the setup sheet's cards.
+  fileprivate func setupCard() -> some View {
+    background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+      .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
   }
 }
 
