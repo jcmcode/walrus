@@ -103,8 +103,22 @@ enum Snapshots {
     return URL(fileURLWithPath: s)
   }
 
+  /// How long a snapshot or soak run may take before the watchdog ends it. A full run takes
+  /// a few minutes; `WALRUS_SNAPSHOT_TIMEOUT` (seconds) overrides it.
+  static let timeout: TimeInterval =
+    ProcessInfo.processInfo.environment["WALRUS_SNAPSHOT_TIMEOUT"].flatMap(Double.init) ?? 900
+
   static func run(model: AppModel) {
     guard let dir = requested else { return }
+    // A run hung in layout (the very loop the soaks look for) would otherwise sit there for
+    // good, burning CPU in the background after the agent that started it has given up. The
+    // timer is on a background queue because a stuck main thread can't fire one, and `_exit`
+    // skips cleanup that might itself be what stalled.
+    let limit = timeout
+    DispatchQueue.global().asyncAfter(deadline: .now() + limit) {
+      FileHandle.standardError.write(Data("walrus: snapshot run passed \(Int(limit)) s, exiting\n".utf8))
+      _exit(EXIT_FAILURE)
+    }
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     // WALRUS_SNAPSHOT_THEME=<theme id> renders in that theme;
     // WALRUS_SNAPSHOT_ONLY=Shell,Chrome limits which areas render (prefix match on the enum name).
