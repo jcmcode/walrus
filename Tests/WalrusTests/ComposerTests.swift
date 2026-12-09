@@ -93,6 +93,68 @@ func draftStoreTests(_ t: T) throws {
   // A missing drafts file has nothing to copy.
   try FileManager.default.removeItem(at: url)
   t.eq(reopened.keepBadCopy(stamp: 43), nil)
+
+  try draftTrayTests(t, dir: dir)
+}
+
+/// A composer tray is saved with the drafts: returned prompts' files and anything else
+/// waiting in it come back after a relaunch, as long as their files are still there.
+private func draftTrayTests(_ t: T, dir: URL) throws {
+  let url = dir.appendingPathComponent("trays.json")
+  let a = UUID(), b = UUID(), gone = UUID()
+  let shot = dir.appendingPathComponent("shot.png"), notes = dir.appendingPathComponent("notes.txt")
+  try Data("png".utf8).write(to: shot)
+  try Data("notes".utf8).write(to: notes)
+  let image = Attachment(kind: .image, path: shot.path, name: "Shot.png", mimeType: "image/png")
+  let file = Attachment(kind: .file, path: notes.path)
+
+  // Saved on their own, beside the drafts already on file, and read back in order.
+  let store = DraftStore(url: url, delay: 0.01)
+  store.save([a: "text"])
+  store.flush()
+  let launched = DraftStore(url: url, delay: 0.01)
+  t.eq(launched.loadAttachments(keeping: [a, b]), [:])
+  launched.saveAttachments([a: [image, file], b: [file], gone: [file]])
+  launched.flush()
+  t.eq(DraftStore(url: url).load(keeping: nil), [a: "text"])  // a tray change keeps the drafts
+  t.eq(DraftStore(url: url).loadAttachments(keeping: [a, b, gone]), [a: [image, file], b: [file], gone: [file]])
+  // Pruned with the drafts, and a file that is gone (or is now a folder) is dropped.
+  try FileManager.default.removeItem(at: notes)
+  try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+  let reopened = DraftStore(url: url, delay: 0.01)
+  t.eq(reopened.loadAttachments(keeping: [a, b]), [a: [image]])
+  // The next write keeps what was loaded, not the stale entries.
+  reopened.save([a: "text", b: "more"])
+  reopened.flush()
+  t.eq(DraftStore.decodeTrays(try Data(contentsOf: url)), [a: [image]])
+  // A text save never drops a tray it was not told about.
+  let typing = DraftStore(url: url, delay: 0.01)
+  typing.save([a: "typed"])
+  typing.flush()
+  t.eq(DraftStore(url: url).loadAttachments(keeping: nil), [a: [image]])
+
+  // A returned prompt's files go into the same synchronous write as its text and receipt.
+  let slow = DraftStore(url: url, delay: 60)  // only a synchronous write can land
+  _ = slow.loadAttachments(keeping: nil)
+  t.expect(slow.takeReturns(["r1"], thread: b, into: [a: "text", b: "back"], tray: [image]))
+  t.eq(DraftStore(url: url).loadAttachments(keeping: nil), [a: [image], b: [image]])
+  t.eq(slow.savedReturns(among: ["r1"]), ["r1"])
+
+  // Tolerant decoding: entries of the wrong shape are skipped one by one; a relative path
+  // is not a staged file. Old files (no key) have no trays.
+  let entry = #"{"id":"x","kind":"image","path":"\#(shot.path)","name":"Shot.png","mimeType":"image/png"}"#
+  let mixed = #"{"drafts":{},"attachments":{"\#(a.uuidString)":[\#(entry),{"kind":"video","path":"/x"},{"kind":"file","path":"rel/x"},7],"nope":[\#(entry)],"\#(b.uuidString)":"x"}}"#
+  t.eq(DraftStore.decodeTrays(Data(mixed.utf8)), [a: [Attachment(id: "x", kind: .image, path: shot.path, name: "Shot.png", mimeType: "image/png")]])
+  t.eq(DraftStore.decodeTrays(Data(#"{"drafts":{}}"#.utf8)), [:])
+  t.eq(DraftStore.decodeTrays(Data("junk".utf8)), [:])
+  t.eq(DraftStore.decode(DraftStore.encode([:], trays: [a: [image]])), [:])
+  let crowded = DraftStore.encode([:], trays: [a: Array(repeating: file, count: DraftStore.maxTrayAttachments + 5)])
+  t.eq(DraftStore.decodeTrays(crowded)[a]?.count, DraftStore.maxTrayAttachments)
+
+  // In memory (isolated runs): nothing is written, and the tray is still remembered.
+  let memory = DraftStore(url: nil)
+  memory.saveAttachments([a: [image]])
+  t.eq(memory.loadAttachments(keeping: nil), [a: [image]])
 }
 
 func promptHistoryTests(_ t: T) throws {

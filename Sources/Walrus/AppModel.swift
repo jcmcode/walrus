@@ -528,7 +528,8 @@ final class AppModel {
   /// Prompts from threads without a live session, for the composer's history.
   @ObservationIgnored let promptRecall = PromptRecall()
   /// Files and images waiting in a thread's composer tray, sent with the next message.
-  var draftAttachments: [UUID: [Attachment]] = [:]
+  /// Saved with the drafts, so a tray (returned prompts' files included) survives a relaunch.
+  var draftAttachments: [UUID: [Attachment]] = [:] { didSet { draftStore.saveAttachments(draftAttachments) } }
   /// Bumped when a draft is rewritten from outside its composer (see `restoreDraft`).
   var draftRestores: [UUID: Int] = [:]
 
@@ -617,6 +618,7 @@ final class AppModel {
     // Prune only against an index that was read: an unreadable one lists no threads, and
     // pruning against it would have the next keystroke save an empty drafts file.
     drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
+    draftAttachments = draftStore.loadAttachments(keeping: readable.map { Set($0.threads.map(\.id)) })
     if readable == nil, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
     spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
