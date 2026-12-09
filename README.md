@@ -6,7 +6,7 @@ A lightweight native macOS app for working with all your coding agents in one pl
   [Agent Client Protocol](https://agentclientprotocol.com), so they share the same clean chat:
   streaming markdown, thinking, tool calls, inline diffs, plans and permission prompts, with
   model / mode / effort pickers for whatever each agent offers. Add any other ACP agent in Settings.
-- **A composer that keeps your words.** Drafts survive a quit or an update, ⌘↑ / ⌘↓ recall earlier
+- **A composer that keeps your words.** Drafts and their attachments survive a quit or an update, ⌘↑ / ⌘↓ recall earlier
   prompts (from the project's other threads too), and queued follow-ups can be edited or removed.
   A prompt the agent never received (Stop, a crash) comes back to the composer, and a failed turn
   offers **Retry last message**.
@@ -21,7 +21,7 @@ A lightweight native macOS app for working with all your coding agents in one pl
   in Settings › Terminal) and backed by tmux on a private `walrus` socket, so they survive restarts.
   Each chat pane has a "Chat | Terminal UI" switch (⇧⌘T) that swaps the chat for the agent's own TUI,
   in the same pane, on the same conversation (`claude --resume`, `codex resume`, `agy --conversation`).
-- **Markdown panel.** Clicking a `.md` path in chat opens it in a slide-over panel (⇧⌘M) that covers
+- **Markdown panel.** Clicking a `.md` path in chat opens it (a `notes.md:120` link at that line) in a slide-over panel (⇧⌘M) that covers
   the right column of a split, or sits beside a single session, without touching the layout: tabs,
   Preview / Split / Code views and explicit Save.
 - **Diff panel.** Changed files, unified diffs, stage / unstage / discard by file or by hunk, a
@@ -32,14 +32,14 @@ A lightweight native macOS app for working with all your coding agents in one pl
   the thread's context menu. Every step shows what it will do first. A merge never pushes, and a
   conflict is refused before your main checkout is touched (needs Git 2.38+).
 - **Files panel.** ⇧⌘E browses the checkout and searches file names or contents. File links in chat
-  open at the line they name (markdown files open in the markdown panel instead), ⌘-click opens a
+  open at the line they name (markdown files in the markdown panel), ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
   session logs).
 - Notifications that say what happened, with **Allow Once** / **Deny** on the banner when it shows
-  the whole shell command on one line, plus a dock badge, unread dots in the sidebar, a menu bar extra and the ⌘K
+  the whole shell command on one line (with its folder when that isn't the thread's checkout), plus a dock badge, unread dots in the sidebar, a menu bar extra and the ⌘K
   command palette. Choose which events notify in Settings › General, or mute a single thread.
 
 ## Install
