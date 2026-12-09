@@ -37,12 +37,14 @@ final class TranscriptCommands {
   /// The transcript the keyboard is in. Nil unless it is in the key window, so a command
   /// never acts on a transcript behind a sheet or in a window the user has left: in the
   /// main window that is the selected thread's pane, in a sheet (the subagent viewer) the
-  /// one transcript it shows.
-  func active(_ model: AppModel) -> TranscriptController? {
+  /// one transcript it shows. Nor while the command palette covers the main window: the
+  /// keyboard is in the palette then. `underPalette` is for the palette's own entries,
+  /// which act on the transcript beneath it once it has closed.
+  func active(_ model: AppModel, underPalette: Bool = false) -> TranscriptController? {
     guard let key = NSApp.keyWindow, key.attachedSheet == nil else { return nil }
     let mounted = controllers.values.joined().compactMap(\.controller).filter { $0.window === key }
     if key.sheetParent != nil { return mounted.count == 1 ? mounted[0] : nil }
-    guard let id = activeThread(model) else { return nil }
+    guard underPalette || !model.showPalette, let id = activeThread(model) else { return nil }
     return mounted.first { $0.thread == id }
   }
 
@@ -76,14 +78,20 @@ final class TranscriptCommands {
 
   /// ⇧⌘G belongs to GitHub Issues & PRs and is Find Previous while a find bar is open.
   /// The menu item keeps the key and asks here when it is pressed; re-keying two menu
-  /// items as bars open and close would depend on the menu being rebuilt in time. A
-  /// click on the menu item is never a find step.
+  /// items as bars open and close would depend on the menu being rebuilt in time. Only
+  /// the ⇧⌘G key press itself is a find step: choosing the menu item with the mouse, or
+  /// with Return while it is highlighted, always means GitHub.
   func stepBackIfFinding(_ model: AppModel) -> Bool {
-    guard NSApp.currentEvent?.type == .keyDown else { return false }
+    guard let event = NSApp.currentEvent, Self.isFindPreviousKey(event) else { return false }
     if Self.noteEditor(findBarOnly: true) != nil { return Self.noteFinder(.previousMatch) }
     guard let controller = active(model), controller.find.open else { return false }
     controller.step(-1)
     return true
+  }
+
+  static func isFindPreviousKey(_ event: NSEvent) -> Bool {
+    event.type == .keyDown && event.charactersIgnoringModifiers?.lowercased() == "g"
+      && event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift]
   }
 
   /// ⎋ in a zoomed pane closes its find bar before the pane unzooms.
@@ -233,6 +241,9 @@ final class TranscriptController {
       // Read after the wait, so everything that arrived during it is searched.
       self.waiting = false
       let items = self.rows.map(\.item)
+      // Watched from the moment the copy is taken: text streamed into the last row while
+      // the match runs starts another search instead of being missed.
+      self.watchLastRow()
       let found = await Self.matches(items: items, query: query)
       guard !Task.isCancelled, self.find.open, self.find.query == query else { return }
       self.find.searching = false
@@ -244,7 +255,6 @@ final class TranscriptController {
         let kept = self.find.currentMatch.flatMap { current in found.firstIndex { $0.id == current.id } }
         self.find.show(found, current: kept)
       }
-      self.watchLastRow()
     }
   }
 
@@ -258,7 +268,7 @@ final class TranscriptController {
 
   /// Text streams into the last row without the row count changing. Observation reports
   /// the first change only, so a reply costs one callback per search, not one per token;
-  /// the watch is set again when that search has run.
+  /// the watch is set again when the next search copies the rows.
   private func watchLastRow() {
     watch += 1
     guard find.open, let last = rows.last else { return }
@@ -596,7 +606,7 @@ extension AppModel {
   func transcriptPaletteItems() -> [PaletteItem] {
     guard let thread = selectedThread else { return [] }
     var out: [PaletteItem] = []
-    if TranscriptCommands.shared.active(self) != nil {
+    if TranscriptCommands.shared.active(self, underPalette: true) != nil {
       out.append(
         PaletteItem(
           id: "transcript-find", category: "Actions", title: "Find in Transcript",

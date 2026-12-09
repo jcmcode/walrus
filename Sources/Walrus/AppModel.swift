@@ -615,6 +615,7 @@ final class AppModel {
     }
     trackActivity()
     checkUsageNotifications()
+    pruneBannerTickets()
     island?.tick()
   }
 

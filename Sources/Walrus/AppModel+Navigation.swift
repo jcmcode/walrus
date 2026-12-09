@@ -56,16 +56,25 @@ extension AppModel {
     }
   }
 
-  private func nextAttention(in candidates: [ThreadNavigation.Candidate]) -> UUID? {
+  private func nextAttention(in candidates: [ThreadNavigation.Candidate], waiting: [UUID: UUID]) -> UUID? {
     let arrived = attentionJump.flatMap { $0.thread == selection ? $0.reason : nil }
-    return ThreadNavigation.nextAttention(from: selection, in: candidates, arrivedAs: arrived)
+    // The selected thread's own subagent may be what is waiting, with the thread itself
+    // already in front: then the jump is to that subagent, not to "nowhere".
+    let childToOpen = selection.flatMap { waiting[$0] }.map {
+      !SubagentNavigator.shared.path.contains(.session(threadID: $0))
+    }
+    return ThreadNavigation.nextAttention(
+      from: selection, in: candidates, arrivedAs: arrived, currentHasMore: childToOpen == true)
   }
 
   /// The thread ⇧⌘J would open, or nil when nothing else is waiting. Opening an unread
   /// thread marks it read, so the reason for the last jump is remembered while that thread
   /// stays in front (`threadBecameVisible` forgets it once another thread is): the next
   /// press continues past it rather than starting over.
-  var nextAttentionThread: UUID? { nextAttention(in: attentionCandidates(waiting: waitingSubagents)) }
+  var nextAttentionThread: UUID? {
+    let waiting = waitingSubagents
+    return nextAttention(in: attentionCandidates(waiting: waiting), waiting: waiting)
+  }
 
   /// ⇧⌘J: the next thread waiting on a permission (its own or a subagent's), then errored
   /// ones, then unread ones, in any project. Always looks across projects: what needs you
@@ -73,17 +82,19 @@ extension AppModel {
   func jumpToNextAttention() {
     let waiting = waitingSubagents
     let candidates = attentionCandidates(waiting: waiting)
-    guard let next = nextAttention(in: candidates) else {
+    guard let next = nextAttention(in: candidates, waiting: waiting) else {
       NSSound.beep()
       return
     }
     let reason = candidates.first { $0.id == next }?.attention
+    let alreadyInFront = selection == next
     SubagentNavigator.shared.close()
     selection = next
     attentionJump = reason.map { (next, $0) }
-    // The thread's own prompt comes first; otherwise go straight to the subagent that is
-    // asking, as the island does, rather than leave the user to find it.
-    if let child = waiting[next], existingSession(next)?.permission == nil {
+    // Go straight to the subagent that is asking, as the island does, rather than leave
+    // the user to find it. The thread's own prompt comes first, unless the thread was
+    // already in front (then its prompt is on screen and the subagent is what is left).
+    if let child = waiting[next], alreadyInFront || existingSession(next)?.permission == nil {
       SubagentNavigator.shared.open(.session(threadID: child), owner: next)
     }
   }
@@ -159,30 +170,45 @@ extension AppModel {
   /// the menu items and the palette entries (`NavigationGate`). From a shortcut that means
   /// the main window has the keyboard with no sheet or palette over it; from anywhere it
   /// means the action would do something, and for pane actions that the panes are showing.
-  func canNavigate(_ action: NavigationKeys.Action, from source: NavigationGate.Source = .shortcut) -> Bool {
+  ///
+  /// `focus` is what has the keyboard, read live when nil. The menu items pass `.other`:
+  /// they can't observe the first responder (so would go stale), and they never receive
+  /// ⌃Tab from a text field anyway, because the key monitor hands that to the field first.
+  func canNavigate(
+    _ action: NavigationKeys.Action, from source: NavigationGate.Source = .shortcut,
+    focus: NavigationGate.Focus? = nil
+  ) -> Bool {
     // The window state is read first, and through `MainWindowFocus`, so a menu item that
     // asks is re-evaluated when the keyboard moves to another window.
     let state = NavigationGate.State(
       mainWindowKey: MainWindowFocus.shared.isKey && mainWindowHasKeyboard,
       sheetAttached: mainWindow?.attachedSheet != nil, paletteOpen: showPalette,
-      workspaceShowing: showingWorkspace)
+      workspaceShowing: showingWorkspace, focus: focus ?? keyboardFocus)
     let possible: Bool
-    let paneAction: Bool
+    let kind: NavigationGate.Action
     switch action {
     case .cycle(let offset):
-      paneAction = false
+      kind = .cycleThreads
       possible = ThreadNavigation.step(from: selection, in: navigationThreads.map(\.id), by: offset) != nil
     case .attention:
-      paneAction = false
+      kind = .attention
       possible = nextAttentionThread != nil
     case .focus(let edge):
-      paneAction = true
+      kind = .pane
       possible = canFocusPane(toward: edge)
     case .closePane:
-      paneAction = true
+      kind = .pane
       possible = canCloseActivePane
     }
-    return NavigationGate.allows(paneAction: paneAction, possible: possible, from: source, state: state)
+    return NavigationGate.allows(kind, possible: possible, from: source, state: state)
+  }
+
+  /// What is being typed into in the main window. ⌃Tab switches threads from a composer
+  /// (the main use of the key) but belongs to any other editable text: an inline rename
+  /// field, a find field, the sidebar filter, a note.
+  var keyboardFocus: NavigationGate.Focus {
+    guard let text = mainWindow?.firstResponder as? NSTextView, text.isEditable else { return .other }
+    return text is ComposerNSTextView ? .composer : .otherText
   }
 }
 
@@ -238,16 +264,28 @@ enum NavigationKeys {
       let action = action(
         keyCode: event.keyCode, characters: event.charactersIgnoringModifiers,
         modifiers: event.modifierFlags),
-      let window = event.window, window === model.mainWindow, model.canNavigate(action)
+      let window = event.window, window === model.mainWindow
     else { return false }
-    perform(action, model: model)
-    return true
+    if model.canNavigate(action) {
+      perform(action, model: model)
+      return true
+    }
+    if case .cycle = action, model.keyboardFocus == .otherText, model.canNavigate(action, focus: .other),
+      let field = window.firstResponder
+    {
+      // ⌃Tab in a text field (not the composer) is the field's, and only the field's being
+      // there stops it. Handed over directly: left to travel on, the enabled Next Thread
+      // menu item would claim the key equivalent before the field saw the key.
+      field.keyDown(with: event)
+      return true
+    }
+    return false
   }
 
   /// A menu item's action. Checked again here: the item's disabled state follows the
   /// model, but AppKit may still deliver its key equivalent before the menu has caught up.
   static func run(_ action: Action, model: AppModel) {
-    guard model.canNavigate(action) else { return }
+    guard model.canNavigate(action, focus: .other) else { return }
     perform(action, model: model)
   }
 
@@ -264,17 +302,21 @@ enum NavigationKeys {
 /// Thread menu: Session Board and the thread-stepping commands.
 struct ThreadNavigationCommands: View {
   let model: AppModel
+  /// Which threads there are to step through depends on the sidebar's scope, which only
+  /// lives in defaults: read here so the items below are enabled again when it changes.
+  @AppStorage("sidebarAllProjects") private var allProjects = false
 
   var body: some View {
+    let _ = allProjects
     Button("Session Board") { model.toggleSessionBoard() }
       .disabled(model.projects.isEmpty)
     Divider()
     Button("Next Thread") { NavigationKeys.run(.cycle(1), model: model) }
       .keyboardShortcut(.tab, modifiers: .control)
-      .disabled(!model.canNavigate(.cycle(1)))
+      .disabled(!model.canNavigate(.cycle(1), focus: .other))
     Button("Previous Thread") { NavigationKeys.run(.cycle(-1), model: model) }
       .keyboardShortcut(.tab, modifiers: [.control, .shift])
-      .disabled(!model.canNavigate(.cycle(-1)))
+      .disabled(!model.canNavigate(.cycle(-1), focus: .other))
     Button("Next Thread Needing Attention") { NavigationKeys.run(.attention, model: model) }
       .keyboardShortcut("j", modifiers: [.command, .shift])
       .disabled(!model.canNavigate(.attention))

@@ -97,18 +97,41 @@ package struct BannerTickets {
 
   package init() {}
 
-  /// A new ticket for `prompt`, replacing the session's earlier one.
+  /// The ticket for a banner about `prompt`: the session's live one when it is already for
+  /// this very prompt (the same notice replayed, a banner posted again), so the banner on
+  /// screen keeps working; otherwise a new one, replacing whatever was live.
   package mutating func issue(session: UUID, prompt: PermissionPrompt) -> String {
+    if let entry = live[session], entry.prompt == prompt { return entry.ticket }
     let ticket = UUID().uuidString
     live[session] = (ticket, prompt)
     return ticket
   }
 
-  /// The session is asking something new (or its banner is gone): the old ticket is dead.
+  /// Whether a banner that can answer `prompt` is out for the session.
+  package func isLive(session: UUID, prompt: PermissionPrompt) -> Bool { live[session]?.prompt == prompt }
+
+  /// The session's banner is gone or no longer wanted: its ticket is dead.
   package mutating func revoke(session: UUID) { live[session] = nil }
 
+  /// The session now asks `current` (nil: nothing). A ticket for any other prompt is dead;
+  /// one for this prompt stays.
+  package mutating func sync(session: UUID, current: PermissionPrompt?) {
+    if let entry = live[session], entry.prompt != current { live[session] = nil }
+  }
+
+  /// Drop every ticket whose prompt is no longer the one its session asks: answered some
+  /// other way, cancelled, or the session is gone. A ticket holds the whole prompt (tool
+  /// input included), so it must not outlive it.
+  package mutating func prune(current: (UUID) -> PermissionPrompt?) {
+    guard !live.isEmpty else { return }
+    live = live.filter { session, entry in current(session) == entry.prompt }
+  }
+
+  package var isEmpty: Bool { live.isEmpty }
+
   /// The option to answer `current` with, if `ticket` is the live one for exactly that
-  /// prompt. A matching ticket is used up either way; a stale one leaves the live one alone.
+  /// prompt. A matching ticket is used up either way; a stale one leaves the live one
+  /// alone, so the banner for the prompt pending now still answers it.
   package mutating func redeem(
     session: UUID, ticket: String, optionID: String, current: PermissionPrompt?
   ) -> PermissionOption? {

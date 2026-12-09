@@ -273,12 +273,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     for (key, value) in response.notification.request.content.userInfo {
       if let key = key as? String, let value = value as? String { info[key] = value }
     }
-    // The system may suspend the app once this is called, so only after the click is handled.
+    // The system may suspend the app once this is called, so only when the click has been
+    // dealt with: for Allow Once / Deny, when the session has taken the answer.
     nonisolated(unsafe) let done = completionHandler
     Task { @MainActor in
       AppModel.shared.handleBanner(
-        action: action == UNNotificationDefaultActionIdentifier ? nil : action, userInfo: info)
-      done()
+        action: action == UNNotificationDefaultActionIdentifier ? nil : action, userInfo: info
+      ) { done() }
     }
   }
 }
