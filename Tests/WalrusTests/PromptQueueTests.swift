@@ -956,6 +956,66 @@ func sessionHostQueueTests(_ t: T) throws {
     }
     @MainActor func users(_ s: ThreadSession) -> [String] { s.items.filter { $0.kind == .user }.map(\.text) }
 
+    // The parent's mirror orders Stop before these sends. The host sees the child's
+    // cancellation before them, while the mirror still holds the earlier presentation.
+    do {
+      let (client, parent, _) = try open()
+      defer { try? client.quit() }
+      let info = ThreadInfo(projectID: project.id, agent: spec.id, cwd: rig.dir.path,
+        parentThreadID: parent.thread.id, subagentDepth: 1)
+      let child = client.sessionForDelivery!(info)!
+      let file = Attachment(kind: .file, path: rig.script.path)
+      var back: [ReturnedPrompt] = [], accepted: [String] = []
+      child.onPromptsReturned = { _, prompts in back += prompts }
+      child.onSubmissionAccepted = { _, id in accepted.append(id) }
+      child.send("sleep", attachments: [file], submission: "running")
+      t.expect(rig.wait { accepted == ["running"] && child.status == .working && child.items.first?.awaitingSend != true })
+      let before = try SessionWire.delivery(child, returned: [], changedRows: [])
+      parent.cancel()
+      t.eq(parent.stopCount, 1)
+      t.eq(child.stopCount, 0)
+      child.send("late", attachments: [file], submission: "late")
+      child.send("also late", attachments: [file])
+      child.send("sleep", attachments: [file], submission: "running")  // repeat of the accepted send
+      client.settle()
+      t.eq(back, [ReturnedPrompt(id: "late", text: "late", attachments: [file]),
+        ReturnedPrompt(text: "also late", attachments: [file])])
+      t.eq(accepted, ["running", "running"])
+      t.expect(rig.wait { child.stopCount == 1 })
+      t.eq(parent.stopCount, 1)  // its own Stop's reply did not count twice
+      t.eq(users(child), ["sleep"])
+      t.expect(rig.wait { child.status == .idle })
+
+      // A repeated, late or pre-counter presentation cannot cancel a fresh file check or
+      // roll back the count it will send to the host. A local Stop also survives all three.
+      let stopped = try SessionWire.delivery(child, returned: [], changedRows: [])
+      child.cancel()
+      client.settle()
+      for snapshot in [stopped, before, try SessionWire.legacyDelivery(before)] {
+        try SessionWire.replay(snapshot, to: child)
+        t.eq(child.stopCount, 2)
+      }
+      child.send("fresh", attachments: [file], submission: "fresh")
+      t.expect(rig.wait { accepted == ["running", "running", "fresh"] && child.status == .idle })
+      child.send("count")
+      t.expect(rig.wait { child.items.contains { $0.text == "prompts=3" } },
+        "the fake agent received sleep, the fresh attachment and count")
+      t.eq(users(child), ["sleep", "fresh", "count"])
+      t.eq(back.count, 2)
+
+      // A retained mirror invalidates checks from the retired host. The replacement
+      // starts its own count at zero and can take a new submission immediately.
+      try client.quit()
+      let (replacement, _, nextWindow) = try open()
+      defer { try? replacement.quit() }
+      nextWindow.mirrors[info.id] = child
+      let prior = child.stopCount
+      replacement.reconnect([child])
+      t.expect(child.stopCount != prior)
+      child.send("new host", attachments: [file], submission: "new-host")
+      t.expect(rig.wait { accepted.last == "new-host" })
+    }
+
     // Current host and window.
     do {
       let (client, s, window) = try open()
@@ -1105,7 +1165,11 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(!s.namesSubmissions)
       var accepted: [String] = []
       s.onSubmissionAccepted = { _, id in accepted.append(id) }
-      s.send("count", attachments: [], submission: "sub-old")
+      let legacy = try SessionWire.legacyDelivery(SessionWire.delivery(s, returned: []))
+      s.cancel()
+      try SessionWire.replay(legacy, to: s)
+      t.expect(s.stopCount == 1, "a legacy snapshot preserves a Stop made in this window")
+      s.send("count", attachments: [Attachment(kind: .file, path: rig.script.path)], submission: "sub-old")
       t.expect(rig.wait { s.status == .idle && s.items.contains { $0.kind == .assistant } })
       t.eq(accepted, [])
       t.expect(s.items.first { $0.kind == .user }?.id != "sub-old", "an older host names its own bubbles")

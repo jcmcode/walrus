@@ -482,7 +482,12 @@ final class SessionHost: SubagentHost {
         if case .send(let text, let files) = action {
           // A window that keeps an outbox names the prompt; the reply says it is queued.
           let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
-          if s.submit(text, attachments: files, id: submission), let submission {
+          let expected = p["ifHostStopCount"]?.int
+          let queued = s.submit(text, attachments: files, id: submission, ifStopCount: expected)
+          if !queued, let expected, expected != s.stopCount {
+            submissionRefusal = "Your message wasn’t sent because the thread was stopped."
+          }
+          if queued, let submission {
             // Said only once the save holding the bubble, which names the submission, is on
             // disk: the window then lets go of its own copy. Not on disk, the prompt is taken
             // back out of the queue before the refusal, so it can't both run here and go
@@ -499,7 +504,7 @@ final class SessionHost: SubagentHost {
             }
           }
         } else { s.connect() }
-      case .cancel: s.cancel()
+      case .cancel: s.cancelTurn()  // the requesting mirror already counted this Stop
       case .respond(let id, let choice): s.respond(promptID: id, optionID: choice)
       case .mode(let id): s.setMode(id)
       case .model(let id): s.setModel(id)

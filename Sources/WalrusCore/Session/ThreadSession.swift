@@ -421,9 +421,9 @@ public class ThreadSession {
     send(text, attachments: attachments)
   }
 
-  /// Bumped by every Stop (`cancel`), so something waiting to send (a composer checking
-  /// its files) can tell the user stopped meanwhile.
-  @ObservationIgnored public internal(set) var stopCount = 0 {
+  /// Invalidates a composer's pending file check. A window counts its own Stops at once,
+  /// and a mirror also counts Stops initiated on the host (including by a parent).
+  public internal(set) var stopCount = 0 {
     didSet { cancelComposerFileCheck() }
   }
   /// A GUI submit can outlive the editor that started it. All editors of this session
@@ -449,10 +449,10 @@ public class ThreadSession {
 
   /// `send`, with the bubble named `id` when one is given (a window's submission id, so a
   /// later return of the prompt carries it). Returns whether the prompt is queued: false
-  /// for an empty one or a Terminal UI thread. An id already in the transcript is a repeat
-  /// of a prompt queued before, and is not queued twice.
+  /// for an empty one, a Terminal UI thread or an attachment check overtaken by a Stop.
+  /// An id already in the transcript is a repeat of a prompt queued before.
   @discardableResult
-  package func submit(_ text: String, attachments: [Attachment], id: String?) -> Bool {
+  package func submit(_ text: String, attachments: [Attachment], id: String?, ifStopCount expected: Int? = nil) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
     if handedOff {
@@ -465,6 +465,9 @@ public class ThreadSession {
     }
     let id = id.flatMap { $0.isEmpty || $0.utf8.count > 128 ? nil : $0 }
     if let id, items.contains(where: { $0.id == id }) { return true }
+    // A repeat still acknowledges the original submission. Only a new prompt must pass
+    // the window's check before this session connects, creates a bubble or queues it.
+    if let expected, expected != stopCount { return false }
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
     // A new message supersedes the failed one: Retry would run that one after this, out of order.
@@ -702,6 +705,12 @@ public class ThreadSession {
   /// Cancel the running turn (and anything still queued while connecting).
   public func cancel() {
     stopCount += 1
+    cancelTurn()
+  }
+
+  /// The host also calls this for a Stop its window already counted. Any busy children
+  /// stopped by `onCancel` go through their own `cancel()`, so their mirrors hear of it.
+  func cancelTurn() {
     onCancel?()
     declinePermissions()
     if turnActive {

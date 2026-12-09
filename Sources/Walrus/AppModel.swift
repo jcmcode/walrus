@@ -598,7 +598,8 @@ final class AppModel {
     }
   }
 
-  init(store: Store = Store()) {
+  init(store: Store = Store(), sessionHost host: SessionHostClient? = nil) {
+    self.sessionHost = host
     self.store = store
     let stateDir = store.stateURL.deletingLastPathComponent()
     if Snapshots.isIsolatedRun {

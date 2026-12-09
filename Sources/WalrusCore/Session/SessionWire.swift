@@ -66,9 +66,9 @@ package enum SessionWire {
 
   /// A sample delivery carrying the optional fields an older window must be able to ignore.
   @MainActor package static func delivery(_ session: ThreadSession, returned: [ReturnedPrompt],
-    submissionRefusal: String? = nil) throws -> Data {
+    changedRows: IndexSet? = nil, submissionRefusal: String? = nil) throws -> Data {
     let back = returned.isEmpty ? nil : [PromptReturn(thread: session.thread, prompts: returned)]
-    return try JSONEncoder().encode(SessionDelivery(sequence: 1, changes: [SessionChange(session, changedRows: nil)],
+    return try JSONEncoder().encode(SessionDelivery(sequence: 1, changes: [SessionChange(session, changedRows: changedRows)],
       notices: [], installRequested: nil, hostBuild: "1", features: SessionHostFeature.all, returned: back,
       submissionRefusal: submissionRefusal))
   }
@@ -76,6 +76,15 @@ package enum SessionWire {
   /// The same delivery as a host from before the additions would have written it.
   package static func legacyDelivery(_ current: Data) throws -> Data {
     try JSONEncoder().encode(try JSONDecoder().decode(LegacyDelivery.self, from: current))
+  }
+
+  /// Replay a recorded presentation, including one from an older build, against a mirror.
+  @MainActor package static func replay(_ data: Data, to mirror: ThreadSession) throws {
+    let delivery = try JSONDecoder().decode(SessionDelivery.self, from: data)
+    guard let mirror = mirror as? HostedThreadSession,
+      let change = delivery.changes.first(where: { $0.state.thread.id == mirror.thread.id })
+    else { throw RPCError(code: RPCError.invalidParams, message: "Missing mirror or session change") }
+    mirror.apply(change)
   }
 
   /// What this build reads from a delivery.
