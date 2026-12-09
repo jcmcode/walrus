@@ -144,12 +144,7 @@ public enum Shell {
         lock.unlock()
       }
     }
-    let writer: DispatchSourceWrite?
-    if let input, let stdin {
-      writer = write(input, to: stdin.fileHandleForWriting)
-    } else {
-      writer = nil
-    }
+    let writer = input.flatMap { text in stdin.map { write(text, to: $0.fileHandleForWriting) } }
     defer { writer?.cancel() }
     var timedOut = false
     if exited.wait(timeout: deadline) == .timedOut {

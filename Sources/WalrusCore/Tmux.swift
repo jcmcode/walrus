@@ -20,7 +20,7 @@ public enum Tmux {
     set -g remain-on-exit off
     set -g focus-events on
     set -g set-titles on
-    set -g set-titles-string "#{?#{m:*sh,#{pane_current_command}},,#{pane_current_command} · }#{b:pane_current_path}"
+    set -g set-titles-string "\(titleFormat)"
     """
 
   static func ensureConf() {
