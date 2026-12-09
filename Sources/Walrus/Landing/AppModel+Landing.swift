@@ -17,42 +17,60 @@ extension AppModel {
 
   /// Sidebar › "Merge Branch into Base…". Reads the repository off the main thread, asks,
   /// then merges in the main checkout. `Git.mergeIntoBase` keeps its refusals: the main
-  /// checkout must already be on the base and clean, a conflict is aborted, and no branch
-  /// is ever switched. The outcome goes to the notification feed.
+  /// checkout must already be on the base, clean and not mid-operation, a conflict is
+  /// aborted, and no branch is ever switched. What is merged is the commit the alert
+  /// described: if the branch (or anything else the alert said) changed while it was open,
+  /// the alert comes back with the new facts instead. The outcome goes to the notification feed.
   func mergeThreadBranch(_ thread: ThreadInfo) {
     guard canMergeBranch(thread), !Snapshots.isIsolatedRun else { return }
     mergesInFlight.insert(thread.id)
     let cwd = thread.worktreePath ?? thread.cwd
     Task {
       defer { mergesInFlight.remove(thread.id) }
-      let plan = await Task.detached(priority: .userInitiated) { Git.mergePlan(worktree: cwd) }.value
-      guard await confirmMerge(plan) else { return }
-      let result = await Task.detached(priority: .userInitiated) {
-        Git.mergeIntoBase(mainRepo: plan.mainRepo, branch: plan.branch, base: plan.base)
-      }.value
-      switch result {
-      case .success:
-        postNotification(
-          AppNotification(
-            kind: .finished, title: thread.title, body: plan.successSummary, threadID: thread.id,
-            agent: thread.agent))
-      case .failure(let e):
-        postNotification(
-          AppNotification(
-            kind: .error, title: thread.title,
-            body: "Not merged into '\(plan.base)', nothing changed: \(Self.brief(e.message))",
-            threadID: thread.id, agent: thread.agent))
+      let read = { await Task.detached(priority: .userInitiated) { Git.mergePlan(worktree: cwd) }.value }
+      var plan = await read()
+      var changed = false
+      while true {
+        guard await confirmMerge(plan, changed: changed) else { return }
+        let confirmed = plan
+        plan = await read()
+        changed = true
+        guard plan.sameConfirmation(as: confirmed) else { continue }
+        let result = await Task.detached(priority: .userInitiated) {
+          Git.mergeIntoBase(mainRepo: confirmed.mainRepo, branch: confirmed.branch, base: confirmed.base, tip: confirmed.tip)
+        }.value
+        switch result {
+        case .success:
+          postNotification(
+            AppNotification(
+              kind: .finished, title: thread.title, body: confirmed.successSummary, threadID: thread.id,
+              agent: thread.agent))
+        case .failure(let e) where e.sourceMoved:
+          // A commit landed between the re-read and the merge.
+          plan = await read()
+          continue
+        case .failure(let e):
+          let state = e.nothingChanged ? ", nothing changed" : ""
+          postNotification(
+            AppNotification(
+              kind: .error, title: thread.title,
+              body: "Not merged into '\(confirmed.base)'\(state): \(Self.brief(e.message))",
+              threadID: thread.id, agent: thread.agent))
+        }
+        return
       }
     }
   }
 
   /// The plan as a sheet on the main window. A plan that can't run only has OK, so the
-  /// reason is read before anything is tried.
-  private func confirmMerge(_ plan: MergePlan) async -> Bool {
+  /// reason is read before anything is tried. `changed` marks a second asking.
+  private func confirmMerge(_ plan: MergePlan, changed: Bool) async -> Bool {
     let alert = NSAlert()
     alert.messageText = plan.title
-    alert.informativeText = plan.message
-    alert.alertStyle = plan.canMerge && !plan.worktreeDirty ? .informational : .warning
+    alert.informativeText =
+      (changed ? "The branch or the main checkout changed while this was open. Nothing was merged.\n\n" : "")
+      + plan.message
+    alert.alertStyle = plan.canMerge && !plan.worktreeDirty && !changed ? .informational : .warning
     if plan.canMerge {
       alert.addButton(withTitle: "Merge")
       alert.addButton(withTitle: "Cancel")

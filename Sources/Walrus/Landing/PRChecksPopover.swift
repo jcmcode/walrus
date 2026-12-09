@@ -23,6 +23,8 @@ struct PRChecksPopover: View {
   @State private var sending = false
   /// Cancelled when the popover closes, so a dismissed request can't switch threads later.
   @State private var sendTask: Task<Void, Never>?
+  /// Stops the `gh` log download itself when the popover closes.
+  @State private var fetch: CILogFetch?
 
   private var failed: [PRCheck] { CIFailures.failed(checks ?? []) }
 
@@ -44,7 +46,10 @@ struct PRChecksPopover: View {
     }
     .frame(width: 360)
     .task { await load() }
-    .onDisappear { sendTask?.cancel() }
+    .onDisappear {
+      sendTask?.cancel()
+      fetch?.cancel()
+    }
   }
 
   @ViewBuilder
@@ -147,26 +152,23 @@ struct PRChecksPopover: View {
     }
   }
 
-  /// One `gh run view --log-failed` per failed run, capped by `CIFailures.maxRuns`; the
-  /// prompt keeps the tail of each within a byte budget.
+  /// One `gh run view --log-failed` per failed run, capped by `CIFailures.maxRuns`. Only
+  /// the end of each log is ever held, and the prompt keeps a byte budget of that.
   private func send() {
     guard let thread, let checks, !failed.isEmpty, !sending, preview == nil else { return }
     let repo = repo
     let number = number
     let title = title
+    let fetch = CILogFetch()
+    self.fetch = fetch
     sending = true
     sendTask = Task {
-      let prompt = await Task.detached(priority: .userInitiated) { () -> String in
-        let logs = CIFailures.runIDs(checks).map { id -> CIFailures.RunLog in
-          switch GitHub.failedLog(repo: repo, runID: id) {
-          case .success(let log): CIFailures.RunLog(runID: id, log: log)
-          case .failure(let e): CIFailures.RunLog(runID: id, error: e.message)
-          }
-        }
+      let prompt = await Task.detached(priority: .userInitiated) { () -> String? in
+        guard let logs = GitHub.failedLogs(repo: repo, checks: checks, fetch: fetch) else { return nil }
         return CIFailures.prompt(number: number, title: title, checks: checks, logs: logs)
       }.value
       sending = false
-      guard !Task.isCancelled else { return }
+      guard let prompt, !Task.isCancelled else { return }
       model.stageInComposer(prompt, thread: thread)
       dismiss()
     }

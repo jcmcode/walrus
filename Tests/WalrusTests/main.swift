@@ -143,6 +143,9 @@ runSuites([
   ("chrome.git-sync", chromeGitSyncTests),
   ("landing.merge-plan", landingMergePlanTests),
   ("landing.merge-repo", landingMergeRepoTests),
+  ("landing.merge-safety", landingMergeSafetyTests),
   ("landing.pull-request", landingPullRequestTests),
+  ("landing.pull-request-create", landingPullRequestCreateTests),
+  ("landing.log-fetch", landingLogFetchTests),
   ("landing.checks", landingChecksTests),
 ])

@@ -73,18 +73,94 @@ extension GitHub {
     return "Push failed: \(first ?? "unknown error")"
   }
 
+  /// The `gh` calls behind Create Pull Request, replaceable so the tests never run `gh`.
+  package struct PRTools: Sendable {
+    package var installed: @Sendable () -> Bool
+    package var run: @Sendable (_ args: [String], _ cwd: String) -> Shell.Result
+
+    package init(
+      installed: @escaping @Sendable () -> Bool,
+      run: @escaping @Sendable (_ args: [String], _ cwd: String) -> Shell.Result
+    ) {
+      self.installed = installed
+      self.run = run
+    }
+
+    package static let live = PRTools(
+      installed: { Shell.which("gh") != nil }, run: { Shell.run($0, cwd: $1, timeout: 60) })
+  }
+
+  /// Asked before anything is pushed: it only succeeds when `gh` is signed in and can find
+  /// this checkout's repository on GitHub, which is what `gh pr create` needs afterwards.
+  package static let repoCheckArgs = ["gh", "repo", "view", "--json", "nameWithOwner"]
+
   /// Opens a PR for the current branch of `repo` (already pushed) and returns its URL.
-  /// Synchronous: call off the main thread.
-  public static func createPR(repo: String, title: String, body: String, base: String?, draft: Bool)
-    -> Result<String, GitHubError>
-  {
-    guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
-    let r = Shell.run(
-      createPRArgs(title: title, body: body, base: base, draft: draft), cwd: repo, timeout: 60)
+  package static func createPR(
+    repo: String, title: String, body: String, base: String?, draft: Bool, tools: PRTools = .live
+  ) -> Result<String, GitHubError> {
+    guard tools.installed() else { return .failure(GitHubErrors.ghMissing) }
+    let r = tools.run(createPRArgs(title: title, body: body, base: base, draft: draft), repo)
     if let url = pullRequestURL(in: r.stdout + "\n" + r.stderr) { return .success(url) }
     if r.ok { return .success("") }
     return .failure(createPRError(r))
   }
+
+  /// The sheet's Create button. `confirmed` is what the sheet showed. Order matters:
+  /// 1. Read the checkout again. A different branch, commit or destination goes back as
+  ///    `.changed` for the user to look at, and nothing runs.
+  /// 2. Check everything that can make the pull request fail without writing: the branch
+  ///    isn't the base, there is a remote to push to, `gh` is installed, signed in and
+  ///    knows the repository.
+  /// 3. Only then push that one commit to that one branch, and open the pull request.
+  /// Synchronous: call off the main thread.
+  public static func createPullRequest(
+    cwd: String, confirmed: PullRequestDefaults, title: String, body: String, base: String, draft: Bool
+  ) -> PullRequestOutcome {
+    createPullRequest(
+      cwd: cwd, confirmed: confirmed, title: title, body: body, base: base, draft: draft, tools: .live)
+  }
+
+  package static func createPullRequest(
+    cwd: String, confirmed: PullRequestDefaults, title: String, body: String, base: String, draft: Bool,
+    tools: PRTools
+  ) -> PullRequestOutcome {
+    var now = Git.pullRequestDefaults(cwd, threadTitle: "")
+    now.title = confirmed.title
+    guard now.sameConfirmation(as: confirmed) else { return .changed(now) }
+    if let refusal = now.refusal(base: base) { return .failed(GitHubError(refusal)) }
+    guard let branch = now.branch, let remote = now.remote, let tip = now.tip else {
+      return .failed(GitHubError("Couldn't read this checkout's branch."))
+    }
+    guard tools.installed() else { return .failed(GitHubErrors.ghMissing) }
+    let check = tools.run(repoCheckArgs, cwd)
+    guard check.ok else { return .failed(GitHubErrors.classify(check)) }
+
+    if now.needsPush {
+      if case .failure(let e) = Git.pushForPullRequest(cwd, branch: branch, tip: tip, remote: remote) {
+        return .failed(GitHubError(pushErrorForPR(e.message)))
+      }
+    }
+    // `gh` opens the pull request for whatever is checked out when it runs.
+    guard Git.currentBranch(cwd) == branch else {
+      return .failed(
+        GitHubError(
+          "This checkout switched away from '\(branch)' during the push, so no pull request was opened. '\(branch)' is on \(remote); switch back and try again."))
+    }
+    switch createPR(repo: cwd, title: title, body: body, base: base, draft: draft, tools: tools) {
+    case .success(let url): return .created(url)
+    case .failure(let e): return .failed(e)
+    }
+  }
+}
+
+/// How the sheet's Create button ended.
+public enum PullRequestOutcome: Sendable {
+  /// The pull request's URL, empty when `gh` didn't print one.
+  case created(String)
+  /// The checkout no longer matches what the sheet showed. Nothing was pushed or created;
+  /// this is what it looks like now.
+  case changed(PullRequestDefaults)
+  case failed(GitHubError)
 }
 
 // MARK: - CI checks
@@ -171,13 +247,175 @@ extension GitHub {
     return checksResult(Shell.run(checksArgs(number: number), cwd: repo, timeout: 30))
   }
 
-  /// Log of the failed steps of one Actions run. Synchronous and can be large; the caller
-  /// keeps only its tail.
-  public static func failedLog(repo: String, runID: String) -> Result<String, GitHubError> {
+  /// End of the log of the failed steps of one Actions run. A failed run can print hundreds
+  /// of megabytes, so only the last `CIFailures.rawLogCap` bytes are ever held, and `fetch`
+  /// can stop the download. Synchronous: call off the main thread.
+  public static func failedLog(repo: String, runID: String, fetch: CILogFetch = CILogFetch())
+    -> Result<String, GitHubError>
+  {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
-    let r = Shell.run(failedLogArgs(runID: runID), cwd: repo, timeout: 90)
+    let r = CIFailures.runKeepingTail(
+      failedLogArgs(runID: runID), cwd: repo, timeout: 90, keep: CIFailures.rawLogCap, fetch: fetch)
     if r.ok { return .success(r.stdout) }
     return .failure(GitHubErrors.classify(r))
+  }
+
+  /// The failed runs' logs, one `gh run view --log-failed` at a time. Nil when `fetch` was
+  /// cancelled: the run being read is terminated and the rest are never started.
+  public static func failedLogs(repo: String, checks: [PRCheck], fetch: CILogFetch) -> [CIFailures.RunLog]? {
+    failedLogs(runIDs: CIFailures.runIDs(checks), fetch: fetch) {
+      failedLog(repo: repo, runID: $0, fetch: fetch)
+    }
+  }
+
+  package static func failedLogs(
+    runIDs: [String], fetch: CILogFetch, read: (String) -> Result<String, GitHubError>
+  ) -> [CIFailures.RunLog]? {
+    var logs: [CIFailures.RunLog] = []
+    for id in runIDs {
+      if fetch.isCancelled { return nil }
+      switch read(id) {
+      case .success(let log): logs.append(CIFailures.RunLog(runID: id, log: log))
+      case .failure(let e): logs.append(CIFailures.RunLog(runID: id, error: e.message))
+      }
+    }
+    return fetch.isCancelled ? nil : logs
+  }
+}
+
+/// Lets the checks popover stop a log download it no longer wants: `cancel()` terminates
+/// the `gh` process being read and keeps the remaining runs from starting.
+public final class CILogFetch: @unchecked Sendable {
+  private let lock = NSLock()
+  private var cancelled = false
+  private var process: Process?
+
+  public init() {}
+
+  public var isCancelled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cancelled
+  }
+
+  public func cancel() {
+    lock.lock()
+    cancelled = true
+    let p = process
+    lock.unlock()
+    if let p, p.isRunning { p.terminate() }
+  }
+
+  /// Registers the running process, or forgets it with nil. False when already cancelled.
+  func adopt(_ p: Process?) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    process = p
+    return !cancelled
+  }
+}
+
+extension CIFailures {
+  /// Bytes of one run's raw log kept while it downloads. Raw lines repeat the job, step
+  /// and a timestamp, so this is several times what `logBudget` can use after compacting.
+  public static let rawLogCap = 256_000
+  /// Bytes of `gh`'s error output kept. Its messages are a line or two.
+  static let diagnosticsCap = 8_000
+
+  /// The last `limit` bytes of a stream, never holding more than about twice that.
+  private final class TailBuffer {
+    private var data = Data()
+    private let limit: Int
+    private(set) var dropped = false
+    init(limit: Int) { self.limit = max(0, limit) }
+
+    func append(_ chunk: Data) {
+      data.append(chunk)
+      if data.count > limit * 2 { trim() }
+    }
+
+    private func trim() {
+      guard data.count > limit else { return }
+      data = Data(data.suffix(limit))
+      dropped = true
+    }
+
+    /// What was kept. After a cut it starts on a whole line, never inside a character.
+    func text() -> String {
+      trim()
+      guard dropped else { return String(decoding: data, as: UTF8.self) }
+      // One enormous line: its end is still better than nothing.
+      guard let nl = data.firstIndex(of: 10) else { return String(decoding: data, as: UTF8.self) }
+      return String(decoding: data[data.index(after: nl)...], as: UTF8.self)
+    }
+  }
+
+  /// `Shell.run` for output too large to hold: keeps the last `keep` bytes of stdout (and a
+  /// short tail of stderr) as they stream, and stops when `fetch` is cancelled. Status 124
+  /// is a timeout, 130 a cancellation.
+  package static func runKeepingTail(
+    _ args: [String], cwd: String?, timeout: TimeInterval, keep: Int, fetch: CILogFetch?
+  ) -> Shell.Result {
+    guard let first = args.first, let exe = Shell.which(Paths.expand(first)) else {
+      return Shell.Result(status: 127, stdout: "", stderr: "not found: \(args.first ?? "")")
+    }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: exe)
+    p.arguments = Array(args.dropFirst())
+    p.environment = Shell.environment
+    if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
+    let out = Pipe()
+    let err = Pipe()
+    p.standardOutput = out
+    p.standardError = err
+    p.standardInput = FileHandle.nullDevice
+    let exited = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in exited.signal() }
+    do { try p.run() } catch {
+      p.terminationHandler = nil
+      return Shell.Result(status: 126, stdout: "", stderr: error.localizedDescription)
+    }
+    let lock = NSLock()
+    let outTail = TailBuffer(limit: keep)
+    let errTail = TailBuffer(limit: diagnosticsCap)
+    let drained = DispatchSemaphore(value: 0)
+    for (pipe, tail) in [(out, outTail), (err, errTail)] {
+      pipe.fileHandleForReading.readabilityHandler = { h in
+        let chunk = h.availableData
+        if chunk.isEmpty {
+          h.readabilityHandler = nil
+          drained.signal()
+          return
+        }
+        lock.lock()
+        tail.append(chunk)
+        lock.unlock()
+      }
+    }
+    var stopped: Int32?
+    if fetch?.adopt(p) == false { stopped = 130 }
+    let deadline = Date().addingTimeInterval(timeout)
+    while stopped == nil, exited.wait(timeout: .now() + 0.1) == .timedOut {
+      if fetch?.isCancelled == true { stopped = 130 } else if Date() >= deadline { stopped = 124 }
+    }
+    if stopped == nil, fetch?.isCancelled == true { stopped = 130 }
+    if stopped != nil, p.isRunning {
+      p.terminate()
+      if exited.wait(timeout: .now() + 1) == .timedOut {
+        kill(p.processIdentifier, SIGKILL)
+        _ = exited.wait(timeout: .now() + 1)
+      }
+    }
+    _ = fetch?.adopt(nil)
+    // A descendant may hold the pipes open; don't wait on it forever.
+    let drainDeadline = DispatchTime.now() + (stopped == nil ? 2 : 0.2)
+    for _ in 0..<2 { _ = drained.wait(timeout: drainDeadline) }
+    out.fileHandleForReading.readabilityHandler = nil
+    err.fileHandleForReading.readabilityHandler = nil
+    lock.lock()
+    defer { lock.unlock() }
+    return Shell.Result(
+      status: stopped ?? p.terminationStatus, stdout: outTail.text(), stderr: errTail.text())
   }
 }
 
