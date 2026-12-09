@@ -421,9 +421,14 @@ final class SessionHost: SubagentHost {
       // Only once the transcripts without their bubbles are on disk: the journal entry is
       // what removes a bubble a crash left behind (see `init`).
       let owners = Set(returned.filter { $0.prompt.id.map(ids.contains) ?? false }.map(\.thread.id))
+      // The newest save of each asked for now postdates the bubbles' removal; wait for that
+      // one, not just for whatever was queued (a replacement save can sit behind a flush).
       let store = store
-      await Task.detached(priority: .utility) { store.flush() }.value
-      guard owners.allSatisfy({ store.transcriptSaved($0) != false }) else {
+      let versions = owners.map { ($0, store.transcriptVersion($0)) }
+      let landed = await Task.detached(priority: .utility) {
+        versions.allSatisfy { $0.1 == 0 || store.waitForTranscript($0.0, version: $0.1) }
+      }.value
+      guard landed else {
         throw RPCError(code: RPCError.internalError, message: "Could not save the transcript")
       }
       let before = returned
@@ -480,11 +485,16 @@ final class SessionHost: SubagentHost {
           // A window that keeps an outbox names the prompt; the reply says it is queued.
           let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
           if s.submit(text, attachments: files, id: submission), let submission {
-            // Said only once the bubble, which names the submission, is on disk: the window
-            // then lets go of its own copy.
-            let store = store
-            await Task.detached(priority: .userInitiated) { store.flush() }.value
-            if store.transcriptSaved(info.id) != false { accepted = [submission] }
+            // Said only once the save holding the bubble, which names the submission, is on
+            // disk: the window then lets go of its own copy. Not on disk, the prompt is taken
+            // back out of the queue before the refusal, so it can't both run here and go
+            // back to the composer; one the agent already has counts as accepted.
+            let version = store.transcriptVersion(info.id)
+            let store = store, thread = info.id
+            let saved = await Task.detached(priority: .userInitiated) {
+              version == 0 || store.waitForTranscript(thread, version: version)
+            }.value
+            if saved || !s.withdraw(submission) { accepted = [submission] }
           }
         } else { s.connect() }
       case .cancel: s.cancel()

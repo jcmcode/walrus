@@ -16,6 +16,22 @@ func storeTests(_ t: T) throws {
   t.eq(loaded.threads.first?.agent, "claude")
   t.eq(store.loadTranscript(s.threads[0].id).first?.text, "hi")
 
+  // Waiting for one save: a newer save that replaced it stands for it, and a version never
+  // asked for (or a failed write) is not taken as landed.
+  let waited = UUID()
+  t.eq(store.transcriptVersion(waited), 0)
+  t.expect(!store.waitForTranscript(waited, version: 1))
+  for i in 0..<20 { store.saveTranscript(waited, [ChatItem(kind: .user, text: "v\(i)")]) }
+  let version = store.transcriptVersion(waited)
+  t.eq(version, 20)
+  t.expect(store.waitForTranscript(waited, version: 3))
+  t.expect(store.waitForTranscript(waited, version: version))
+  t.eq(store.loadTranscript(waited).first?.text, "v19")
+  t.expect(!store.waitForTranscript(waited, version: version + 1))
+  let blocked = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("state.json"))
+  blocked.saveTranscript(waited, [])
+  t.expect(!blocked.waitForTranscript(waited, version: 1), "a write that failed")
+
   let id = s.threads[0].id, other = UUID()
   for i in 0..<100 {
     s.lastAgent = "\(i)"

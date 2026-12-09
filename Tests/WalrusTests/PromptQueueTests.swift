@@ -460,6 +460,21 @@ func promptQueueTests(_ t: T) throws {
       s.terminateNow()
     }
 
+    // A prompt the agent hasn't been sent can be taken back (the host does when it couldn't
+    // save the bubble); one already written can't.
+    do {
+      let (s, _) = rig.session()
+      s.send("sleep")
+      busy(s)
+      s.send("taken back")
+      let id = s.items.last?.id ?? ""
+      t.expect(s.withdraw(id))
+      t.eq(s.queued, [])
+      t.eq(users(s), ["sleep"])
+      t.expect(!s.withdraw(s.items.first { $0.text == "sleep" }?.id ?? ""), "already written")
+      s.terminateNow()
+    }
+
     // A queued prompt whose file went away while it waited (a volume ejected) is not sent
     // as a dead link: it comes back with its tray, and the error says why.
     do {
@@ -582,6 +597,23 @@ func promptQueueTests(_ t: T) throws {
       // A plain unsent row is never a turn, whatever the replay says.
       t.eq(ThreadSession.replayAlignment(cache: [user("A"), said("a"), user("Q", unsent: true)],
         replay: [user("A"), said("a"), user("Q"), said("q")]).sent, [])
+      // A prompt with attachments is replayed the way the reducer renders its blocks: an
+      // image as `[image]`, a file as its link. Matched so, an attachment-only dispatched
+      // row is confirmed, and a turn with an image lines up like any other.
+      let shot = Attachment(kind: .image, path: "/tmp/shot.png", mimeType: "image/png")
+      var pic = ChatItem(kind: .user, text: "")
+      pic.attachments = [shot]
+      pic.unsent = true
+      pic.dispatched = true
+      let picked = ThreadSession.replayAlignment(cache: [user("A"), said("a"), header, pic],
+        replay: [user("A"), said("a"), user("[image]"), said("seen")])
+      t.eq(picked.sent, [pic.id])
+      t.eq(picked.tail.map(\.text), ["seen"])
+      var look = ChatItem(kind: .user, text: "look")
+      look.attachments = [shot, Attachment(kind: .file, path: "/tmp/notes.txt")]
+      t.eq(tail([look, said("ok")], [user("look[image][notes.txt](file:///tmp/notes.txt)"), said("ok")] + b), ["B", "b"])
+      t.eq(tail([look, said("ok")], [user("look[image]\nnotes text"), said("ok")] + b), ["B", "b"])  // embedded
+      t.eq(tail([look, said("ok")], [user("looked elsewhere"), said("no")] + b).count, 0)  // not the same history
       // A prompt put back as unsent was never a turn: it doesn't stand in for B.
       let put = [user("A"), said("a"), ChatItem(kind: .info, text: "Not sent to the agent:"), user("Q", unsent: true)]
       t.eq(tail(put, [user("A"), said("a")] + b), ["B", "b"])
