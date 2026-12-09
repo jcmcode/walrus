@@ -157,6 +157,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
   }
 
   public mutating func resize(_ id: UUID, fraction: Double) {
+    guard fraction.isFinite else { return }
     root = root?.resizing(id, fraction: fraction)
   }
 
