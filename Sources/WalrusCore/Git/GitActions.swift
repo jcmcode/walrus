@@ -451,7 +451,7 @@ extension Git {
   /// local work, so only discard a pristine checkout and compare-and-delete its original ref.
   package static func discardUnusedWorktree(_ wt: NewWorktree) -> Result<Void, GitError> {
     // Whatever happens next, no thread will start in this checkout as a new one.
-    FreshWorktrees.forget(wt.path)
+    FreshWorktrees.forget(wt.path, token: wt.freshToken)
     let target = realPath(wt.path)
     let trees = worktrees(wt.repo)
     let kept = GitError("Couldn't verify that the new checkout and branch are safe to discard.")

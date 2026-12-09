@@ -521,6 +521,7 @@ private func githubWorkspaceTests(_ t: T) throws {
 private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   func prepare(_ item: GitHubItem, _ branch: String) -> Result<(cwd: String, branch: String?), GitHubError> {
     GitHubAssign.prepareWorkspace(repo: repo, item: item, branch: branch, worktree: true, root: "sibling")
+      .map { ($0.cwd, $0.branch) }
   }
   func rev(_ ref: String) -> String { gh_out(repo, ["rev-parse", ref]) }
   /// New commit on `parent` (same tree), published as refs/pull/<n>/head (forced).

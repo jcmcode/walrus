@@ -19,10 +19,13 @@ public protocol SubagentHost: AnyObject {
   func existingSession(_ id: UUID) -> ThreadSession?
   /// The project's new-worktree setup and the checkout it copies from, when it has one.
   func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)?
+  /// Surface a subagent's worktree setup failure or fork-PR skip to the user.
+  func reportWorktreeSetup(_ notice: WorktreeSetupNotice)
 }
 
 extension SubagentHost {
   public func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { nil }
+  public func reportWorktreeSetup(_ notice: WorktreeSetupNotice) {}
 }
 
 /// Orchestrates cross-agent subagent sessions inside Walrus.
@@ -635,6 +638,7 @@ public final class SubagentCoordinator {
     var worktreePath: String? = nil
     var worktreeBaseSHA: String? = nil
     var worktreeBaselineSHA: String? = nil
+    var freshWorktree: FreshWorktrees.Token? = nil
 
     if workspace == "worktree" {
       let worktreeRoot = host.config.worktreeRoot
@@ -669,6 +673,7 @@ public final class SubagentCoordinator {
         worktreePath = wt.worktreePath
         worktreeBaseSHA = wt.baseSHA
         worktreeBaselineSHA = wt.baselineSHA
+        freshWorktree = wt.freshToken
       case .failure(let err):
         throw CoordinatorError("Failed to create git worktree: \(err.message)")
       }
@@ -682,16 +687,18 @@ public final class SubagentCoordinator {
       model: model, mode: mode,
       settings: effort.map { ["effort": $0] })
     // Past the last point this spawn can be abandoned, so the checkout may now gain files.
-    if isWorktree, FreshWorktrees.claim(child.effectiveWorktreePath),
+    if isWorktree, FreshWorktrees.claim(freshWorktree, at: child.effectiveWorktreePath),
       let plan = host.worktreeSetup(forProject: child.projectID) {
       let (path, name) = (child.effectiveWorktreePath, Tmux.threadSessionName(child.id))
       if plan.setup.isWithheld(for: child, lookup: { host.threadInfo(for: $0) }) {
         // Cut from a fork pull request's thread, however many spawns ago: still the fork's code.
         NSLog("walrus: worktree setup skipped for subagent %@: it descends from a fork pull request's thread", name)
+        host.reportWorktreeSetup(WorktreeSetupNotice(thread: child))
       } else {
         // Tracked, so deleting the child stops it; its result is read, so no status file is left.
-        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, session: name) { update in
+        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, session: name) { [weak self] update in
           NSLog("walrus: worktree setup for subagent %@: %@", name, update.lines.joined(separator: " | "))
+          await self?.reportWorktreeSetup(child, update)
         }
       }
     }
@@ -702,6 +709,10 @@ public final class SubagentCoordinator {
       return summarizeChild(child, host: host, includeOutput: false)
     }
     return await waitAndSummarize(child, host: host, timeout: timeout)
+  }
+
+  private func reportWorktreeSetup(_ child: ThreadInfo, _ update: WorktreeSetupRuns.Update) {
+    host?.reportWorktreeSetup(WorktreeSetupNotice(thread: child, lines: update.lines, isFailure: update.isFailure))
   }
 
   private func handleSendToAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {

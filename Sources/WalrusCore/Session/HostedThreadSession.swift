@@ -137,6 +137,9 @@ struct SessionDelivery: Codable {
   /// Prompts going back to composers. Only sent to a window that listed `returnReceipts`,
   /// and sent again on its next attach until it answers `host/returned`.
   var returned: [PromptReturn]?
+  /// Subagent worktree setup failures and fork-PR skips. Only sent to a window that listed
+  /// `worktreeSetupNotices`.
+  var setupNotices: [WorktreeSetupNotice]? = nil
 }
 
 /// `host/quit`'s reply to a window that passed `returns`: the final thread index, and the

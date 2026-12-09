@@ -51,6 +51,7 @@ public final class SessionHostClient {
   }
   public var sessionForDelivery: ((ThreadInfo) -> ThreadSession?)?
   public var onTurnEnd: ((ThreadInfo, String?, String?) -> Void)?
+  public var onWorktreeSetupNotice: ((WorktreeSetupNotice) -> Void)?
   public var onInstallRequested: (() -> Void)?
   public var onFailure: ((String) -> Void)?
   /// Hosts the browser pages. The host forwards each `browser_*` call it has authenticated.
@@ -458,7 +459,9 @@ public final class SessionHostClient {
     // After a crash the next launch reattaches with the recorded sequence, and the host
     // repeats the last batch's notices if that is behind. Keep it current when there are
     // notices to repeat (rare: turn ends, permissions, errors) rather than on every token.
-    if !batch.notices.isEmpty, !closed, FileManager.default.fileExists(atPath: manifest.path) {
+    if (!batch.notices.isEmpty || !(batch.setupNotices ?? []).isEmpty), !closed,
+      FileManager.default.fileExists(atPath: manifest.path)
+    {
       try? writeHandoff()
     }
     for change in batch.changes {
@@ -473,6 +476,7 @@ public final class SessionHostClient {
       case .ended(let info, let reason, let reply): onTurnEnd?(info, reason, reply)
       }
     }
+    for notice in batch.setupNotices ?? [] { onWorktreeSetupNotice?(notice) }
   }
 
   /// Hand returned prompts to their threads. Nothing is acknowledged here: whatever takes

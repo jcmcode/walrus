@@ -814,22 +814,48 @@ public enum WorktreeSetupRuns {
   }
 }
 
+/// A subagent worktree setup notice to surface in the user's in-app notification feed
+/// under the subagent's owning thread.
+public struct WorktreeSetupNotice: Codable, Equatable, Sendable {
+  public var thread: ThreadInfo
+  /// Nil when setup was skipped because the worktree derives from a fork pull request;
+  /// otherwise the lines reported by `WorktreeSetupRuns`.
+  public var lines: [String]?
+  public var isFailure: Bool
+
+  public init(thread: ThreadInfo, lines: [String]? = nil, isFailure: Bool = false) {
+    self.thread = thread
+    self.lines = lines
+    self.isFailure = isFailure
+  }
+
+  /// True when setup was withheld because the subagent descends from a fork pull request.
+  public var isForkSkip: Bool { lines == nil }
+}
+
 /// Worktrees this process created that no thread has claimed yet.
 ///
 /// Setup must run once per worktree Walrus makes, and never for a checkout it merely reuses
 /// (a Ramble relaunch, a GitHub item whose branch already has a worktree, a handoff that
 /// shares a folder). Those decisions are made deep inside each creation path, so `Git` notes
-/// every worktree it adds and the one place a thread is created claims it. Setup also has to
-/// wait for that claim: an abandoned launch discards its checkout only while it is pristine,
-/// and copied files would make it look used.
+/// every worktree it adds and hands a single-use `Token` back to the launch that created it;
+/// claiming requires that token. Setup also has to wait for that claim: an abandoned launch
+/// discards its checkout only while it is pristine, and copied files would make it look used.
 ///
-/// A note is a receipt for the checkout that was made, not for its path: it records which
-/// folder that was (device, inode, creation time), and a claim only succeeds while the same
-/// folder is still there. A launch that was rolled back forgets its note, and even a note
-/// that was left behind can't be claimed by a checkout someone later makes at the same path.
+/// A note is a receipt for both the launch that created the checkout and the folder that was
+/// made (device, inode, creation time): a concurrent launch that reuses the same checkout
+/// without creating it has no token and can never steal the claim, a launch that was rolled
+/// back forgets its note, and a checkout someone later makes at the same path can't inherit it.
 public enum FreshWorktrees {
+  /// A single-use receipt handed back from worktree creation to the launch that created
+  /// the checkout. Claiming requires this exact token.
+  public struct Token: Hashable, Sendable {
+    fileprivate let id: UUID
+    fileprivate let path: String
+  }
+
   /// Which folder a note is for.
-  private struct Receipt: Equatable {
+  private struct Folder: Equatable {
     let device: Int32
     let inode: UInt64
     let born: Int
@@ -845,32 +871,51 @@ public enum FreshWorktrees {
     }
   }
 
-  private static let lock = NSLock()
-  nonisolated(unsafe) private static var receipts: [String: Receipt] = [:]
+  private struct Entry {
+    let id: UUID
+    let folder: Folder
+  }
 
-  package static func note(_ path: String) {
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+
+  @discardableResult
+  package static func note(_ path: String) -> Token? {
     let key = Git.canonicalPath(path)
-    let receipt = Receipt(key)
+    guard let folder = Folder(key) else { return nil }
+    let id = UUID()
     lock.lock()
-    receipts[key] = receipt
+    entries[key] = Entry(id: id, folder: folder)
     lock.unlock()
+    return Token(id: id, path: key)
   }
 
   /// The checkout at `path` was rolled back, or is about to be: it is no longer new.
-  package static func forget(_ path: String) {
+  /// When `token` is given, only that creation's receipt is forgotten.
+  package static func forget(_ path: String, token: Token? = nil) {
     let key = Git.canonicalPath(path)
     lock.lock()
-    receipts[key] = nil
+    if let token {
+      if entries[key]?.id == token.id { entries[key] = nil }
+    } else {
+      entries[key] = nil
+    }
     lock.unlock()
   }
 
-  /// True once for a worktree made by this process, while it is still the folder that was made.
-  public static func claim(_ path: String) -> Bool {
+  /// True once for the worktree creation that produced `token`, while it is still at `path`
+  /// and is still the folder that was made.
+  public static func claim(_ token: Token?, at path: String) -> Bool {
+    guard let token else { return false }
     let key = Git.canonicalPath(path)
+    guard token.path == key else { return false }
     lock.lock()
-    let receipt = receipts.removeValue(forKey: key)
+    guard let entry = entries[key], entry.id == token.id else {
+      lock.unlock()
+      return false
+    }
+    entries.removeValue(forKey: key)
     lock.unlock()
-    guard let receipt else { return false }
-    return Receipt(key) == receipt
+    return Folder(key) == entry.folder
   }
 }

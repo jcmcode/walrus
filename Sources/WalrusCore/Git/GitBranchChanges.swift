@@ -50,16 +50,15 @@ extension Git {
   /// existed and was checked out as it is. A name taken in the meantime fails (`-b`)
   /// instead of checking out someone else's branch.
   package static func addWorktreeRecordingStart(repo: String, branch: String, root: String)
-    -> Result<(path: String, start: String?), GitError>
+    -> Result<(path: String, start: String?, freshToken: FreshWorktrees.Token?), GitError>
   {
     guard let start = newBranchStart(repo: repo, branch: branch) else {
-      return addWorktree(repo: repo, branch: branch, root: root).map { ($0, nil) }
+      return addWorktreeWithReceipt(repo: repo, branch: branch, root: root).map { ($0.path, nil, $0.freshToken) }
     }
     let path = worktreePath(repo: repo, branch: branch, root: root)
     let r = g(repo, ["worktree", "add", "-b", branch, "--", path, start])
     guard r.ok else { return .failure(fail(r)) }
-    FreshWorktrees.note(path)
-    return .success((path, start))
+    return .success((path, start, FreshWorktrees.note(path)))
   }
 
   /// The commit a branch review starts from, or nil when there is nothing to review: no base

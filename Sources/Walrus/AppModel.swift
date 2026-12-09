@@ -1732,7 +1732,7 @@ final class AppModel {
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, worktreePath: String? = nil, title: String? = nil, linkedItem: GitHubRef? = nil,
     terminalUI: Bool = false, prompt: String = "", launch: ThreadLaunchOptions = .init(),
-    worktreeBaseSHA: String? = nil
+    worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: project.id, agent: agent, title: title ?? "New thread",
@@ -1754,7 +1754,7 @@ final class AppModel {
     closeGitGraph()
     spaces.open(t.id, in: project.id)
     persist()
-    runWorktreeSetup(for: t)
+    runWorktreeSetup(for: t, freshWorktree: freshWorktree)
     return t
   }
 
@@ -2016,6 +2016,7 @@ final class AppModel {
         DispatchQueue.main.async { AppUpdater.shared.installFromCommandLine() }
       }
       host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
+      host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
       host.onFailure = { [weak self] message in
         guard let self else { return }
         sessionHostError = message
@@ -2172,12 +2173,12 @@ final class AppModel {
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, worktreePath: String? = nil, firstMessage: String = "", title: String? = nil,
     linkedItem: GitHubRef? = nil, terminalUI: Bool = false, launch: ThreadLaunchOptions = .init(),
-    worktreeBaseSHA: String? = nil
+    worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil
   ) -> ThreadInfo {
     let t = createThread(
       in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath, title: title,
       linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch,
-      worktreeBaseSHA: worktreeBaseSHA)
+      worktreeBaseSHA: worktreeBaseSHA, freshWorktree: freshWorktree)
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !terminalUI, !text.isEmpty {
       session(for: t, cachedItems: []).send(text)

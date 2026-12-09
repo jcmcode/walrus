@@ -321,8 +321,8 @@ func worktreeSetupDecodeTests(_ t: T) throws {
   t.expect(WorktreeSetup(copy: [" "], command: " ").isEmpty && !messy.isEmpty, "blank entries don't count")
 }
 
-/// Git notes each worktree it creates, and a thread claims it exactly once: that is how
-/// setup runs for new checkouts and never for reused ones.
+/// Git notes each worktree it creates and hands a single-use token back to the creator:
+/// setup runs once for the launch that made the checkout and never for one that reuses it.
 func worktreeSetupFreshTests(_ t: T) throws {
   let repo = makeRepo()
   let root = scratchDir("setup-root")
@@ -334,15 +334,43 @@ func worktreeSetupFreshTests(_ t: T) throws {
   try git(repo, ["add", "-A"])
   try git(repo, ["commit", "-q", "-m", "init"])
 
-  let made = try Git.addWorktree(repo: repo, branch: "feature/one", root: root).get()
-  t.expect(FreshWorktrees.claim(made), "a worktree Walrus just made is fresh")
-  t.expect(!FreshWorktrees.claim(made), "only once")
-  t.expect(!FreshWorktrees.claim(repo), "the main checkout never is")
+  let made = try Git.addWorktreeWithReceipt(repo: repo, branch: "feature/one", root: root).get()
+  t.expect(made.freshToken != nil, "creation hands back a receipt token")
+  t.expect(!FreshWorktrees.claim(nil, at: made.path), "claiming without a token fails and does not steal the claim")
+  t.expect(!FreshWorktrees.claim(made.freshToken, at: repo), "a token only matches the checkout it was issued for")
+  t.expect(FreshWorktrees.claim(made.freshToken, at: made.path), "a worktree Walrus just made is fresh for its creator")
+  t.expect(!FreshWorktrees.claim(made.freshToken, at: made.path), "only once")
+  t.expect(!FreshWorktrees.claim(nil, at: repo), "the main checkout never is")
 
   let first = try Git.addOrReuseWorktree(from: repo, newBranch: "task-two", root: root).get()
-  t.expect(!first.reused && FreshWorktrees.claim(first.worktree.path), "a Ramble checkout is fresh when created")
+  // A second launch reuses the checkout BEFORE the creator claims it: it gets no token
+  // and cannot steal the creator's claim.
   let second = try Git.addOrReuseWorktree(from: repo, newBranch: "task-two", root: root).get()
-  t.expect(second.reused && !FreshWorktrees.claim(second.worktree.path), "and not when reused")
+  t.expect(second.reused && second.worktree.freshToken == nil, "reuse gets no token")
+  t.expect(!FreshWorktrees.claim(second.worktree.freshToken, at: second.worktree.path), "reuse can't steal an unclaimed checkout")
+  t.expect(!first.reused && FreshWorktrees.claim(first.worktree.freshToken, at: first.worktree.path), "creator still holds its claim")
+
+  // A wrong token (from another checkout) can't consume someone else's receipt either.
+  let recA = try Git.addWorktreeRecordingStart(repo: repo, branch: "rec-a", root: root).get()
+  let recB = try Git.addWorktreeRecordingStart(repo: repo, branch: "rec-b", root: root).get()
+  t.expect(!FreshWorktrees.claim(recB.freshToken, at: recA.path), "foreign token refused")
+  t.expect(FreshWorktrees.claim(recA.freshToken, at: recA.path), "recA's claim still intact")
+  t.expect(FreshWorktrees.claim(recB.freshToken, at: recB.path), "recB's claim still intact")
+
+  // HandoffWorkspace: new worktree gets a token; sharing an existing checkout gets none.
+  let sourceThread = ThreadInfo(projectID: UUID(), agent: "claude", cwd: recA.path, branch: "rec-a", isWorktree: true)
+  let sharedHandoff = try HandoffWorkspace.prepare(source: sourceThread, newWorktree: false, root: root)
+  t.expect(sharedHandoff.freshWorktree == nil, "shared handoff gets no token")
+  let freshHandoff = try HandoffWorkspace.prepare(source: sourceThread, newWorktree: true, root: root)
+  t.expect(freshHandoff.freshWorktree != nil, "new handoff worktree gets a token")
+  t.expect(FreshWorktrees.claim(freshHandoff.freshWorktree, at: freshHandoff.worktreePath ?? freshHandoff.cwd))
+
+  // GitHubAssign: creation gets a token; reuse gets nil and cannot steal an unclaimed creation.
+  let ghIssue = GitHubItem(kind: .issue, number: 77, title: "Token check")
+  let ghFirst = try GitHubAssign.prepareWorkspace(repo: repo, item: ghIssue, branch: "issue-77", worktree: true, root: root).get()
+  let ghReuse = try GitHubAssign.prepareWorkspace(repo: repo, item: ghIssue, branch: "issue-77", worktree: true, root: root).get()
+  t.expect(ghReuse.freshWorktree == nil && !FreshWorktrees.claim(ghReuse.freshWorktree, at: ghReuse.cwd))
+  t.expect(FreshWorktrees.claim(ghFirst.freshWorktree, at: ghFirst.cwd), "GitHub creator keeps its claim")
 
   // An abandoned launch must still be able to discard its checkout: nothing is copied
   // before a thread claims it.
@@ -351,16 +379,18 @@ func worktreeSetupFreshTests(_ t: T) throws {
   // …and its note goes with it: a checkout made later at the same path, outside Walrus, is
   // not new to Walrus and must not get the setup the abandoned launch never ran.
   try git(repo, ["worktree", "add", "-q", "-b", "task-three", third.worktree.path])
-  t.expect(!FreshWorktrees.claim(third.worktree.path), "a rolled-back launch leaves no claim behind")
+  t.expect(!FreshWorktrees.claim(third.worktree.freshToken, at: third.worktree.path), "a rolled-back launch leaves no claim behind")
 
   // Even a note nobody removed is for the folder that was made, not for whatever is at its path.
-  let fourth = try Git.addWorktree(repo: repo, branch: "task-four", root: root).get()
-  try git(repo, ["worktree", "remove", "--force", fourth])
-  try git(repo, ["worktree", "add", "-q", fourth, "task-four"])
-  t.expect(!FreshWorktrees.claim(fourth), "a different checkout at the same path can't inherit the claim")
-  let fifth = try Git.addWorktree(repo: repo, branch: "task-five", root: root).get()
-  FreshWorktrees.forget(fifth)
-  t.expect(!FreshWorktrees.claim(fifth), "forgotten")
+  let fourth = try Git.addWorktreeWithReceipt(repo: repo, branch: "task-four", root: root).get()
+  try git(repo, ["worktree", "remove", "--force", fourth.path])
+  try git(repo, ["worktree", "add", "-q", fourth.path, "task-four"])
+  t.expect(!FreshWorktrees.claim(fourth.freshToken, at: fourth.path), "a different checkout at the same path can't inherit the claim")
+  let fifth = try Git.addWorktreeWithReceipt(repo: repo, branch: "task-five", root: root).get()
+  FreshWorktrees.forget(fifth.path, token: fifth.freshToken)
+  t.expect(!FreshWorktrees.claim(fifth.freshToken, at: fifth.path), "forgotten")
+
+  try subagentWorktreeSetupNoticeTests(t)
 }
 
 /// The command runs in the thread's tmux session where the user can watch it, and leaves a
@@ -661,4 +691,186 @@ func composerSnippetTests(_ t: T) throws {
   t.expect(rows.count == 5 && rows[2].utf8.count <= ComposerSnippet.consoleErrorBytes && rows[2].hasSuffix("🦭 … (cut)"),
     "500 emoji are 2,000 bytes and are cut to the cap: \(rows.count > 2 ? rows[2].utf8.count : -1)")
   t.eq(String(rows[3]), String(repeating: "é", count: 500))
+}
+
+@MainActor
+private final class SetupNoticeHost: SubagentHost {
+  var config: WalrusConfig
+  var threads: [UUID: ThreadInfo] = [:]
+  var sessions: [UUID: ThreadSession] = [:]
+  var projectPath: String
+  var setup: WorktreeSetup
+  var notices: [WorktreeSetupNotice] = []
+
+  init(config: WalrusConfig, projectPath: String, setup: WorktreeSetup) {
+    self.config = config
+    self.projectPath = projectPath
+    self.setup = setup
+  }
+
+  func threadInfo(for id: UUID) -> ThreadInfo? { threads[id] }
+  func childThreads(of parentID: UUID) -> [ThreadInfo] { threads.values.filter { $0.parentThreadID == parentID } }
+  func allThreads() -> [ThreadInfo] { Array(threads.values) }
+  func projectPaths() -> [String] { [projectPath] }
+  func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { (setup, projectPath) }
+  func reportWorktreeSetup(_ notice: WorktreeSetupNotice) { notices.append(notice) }
+
+  func createSubagentThread(
+    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
+    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
+    worktreeBaselineSHA: String?, model: String?, mode: String?, settings: [String: String]?
+  ) -> ThreadInfo {
+    let child = ThreadInfo(
+      projectID: parent.projectID, agent: agent, title: title, cwd: cwd, branch: branch,
+      isWorktree: isWorktree, worktreePath: worktreePath, worktreeBaseSHA: worktreeBaseSHA,
+      worktreeBaselineSHA: worktreeBaselineSHA, parentThreadID: parent.id,
+      subagentDepth: (parent.subagentDepth ?? 0) + 1, subagentRole: role)
+    threads[child.id] = child
+    return child
+  }
+
+  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
+    if let s = sessions[thread.id] { return s }
+    let s = ThreadSession(thread: thread, spec: config.agent(thread.agent)!)
+    sessions[thread.id] = s
+    return s
+  }
+
+  func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
+}
+
+/// Subagent worktree setup failures and fork-PR skips surface through `SubagentHost`
+/// directly and across the session-host socket (gated on `worktreeSetupNotices`).
+private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
+    defer { rig.cleanup() }
+    let repo = makeRepo()
+    let wtRoot = scratchDir("subagent-setup-wt")
+    defer {
+      try? FileManager.default.removeItem(atPath: repo)
+      try? FileManager.default.removeItem(atPath: wtRoot)
+    }
+    try "x\n".write(toFile: repo + "/a.txt", atomically: true, encoding: .utf8)
+    try git(repo, ["add", "-A"])
+    try git(repo, ["commit", "-q", "-m", "init"])
+
+    let childPID = rig.dir.appendingPathComponent("child.pid").path
+    let childSpec = AgentSpec(id: "child", name: "Child", command: [rig.python, rig.script.path, childPID])
+    var config = WalrusConfig()
+    config.agents = [childSpec]
+    config.subagentsEnabled = true
+    config.worktreeRoot = wtRoot
+
+    // 1. Direct SubagentCoordinator path (in-process GUI).
+    let projectID = UUID()
+    let parent = ThreadInfo(projectID: projectID, agent: "child", title: "Owner", cwd: repo)
+    let forkParent = ThreadInfo(projectID: projectID, agent: "child", title: "Fork PR", cwd: repo)
+    var setup = WorktreeSetup(copy: ["../nope"])
+    setup.withhold(forkParent.id)
+
+    let host = SetupNoticeHost(config: config, projectPath: repo, setup: setup)
+    host.threads[parent.id] = parent
+    host.threads[forkParent.id] = forkParent
+    let directSock = "/tmp/walrus-setup-direct-\(UUID()).sock"
+    let directBridge = SubagentBridgeServer(
+      socketPath: directSock, keyFileURL: rig.dir.appendingPathComponent("direct.key"))
+    let coord = SubagentCoordinator(bridge: directBridge, catalogURL: nil)
+    coord.installedCheck = { _ in true }
+    coord.host = host
+    try directBridge.start()
+    defer {
+      for s in host.sessions.values { s.shutdown() }
+      directBridge.stop()
+    }
+    directBridge.register(threadID: parent.id, depth: 0)
+    directBridge.register(threadID: forkParent.id, depth: 0)
+
+    @MainActor func spawnVia(_ bridge: SubagentBridgeServer, from caller: UUID, title: String) -> Bool {
+      let client = SubagentBridgeClient(socketPath: bridge.socketPath, token: bridge.token(for: caller))
+      defer { client.close() }
+      var done = false
+      var ok = false
+      Task {
+        let reply = try? await client.request("bridge/call", params: [
+          "tool": "spawn_agent",
+          "arguments": [
+            "agent": "child", "title": .string(title), "prompt": "hi", "workspace": "worktree", "wait": false,
+          ],
+        ])
+        ok = reply != nil
+        done = true
+      }
+      return rig.wait(10) { done } && ok
+    }
+
+    t.expect(spawnVia(directBridge, from: parent.id, title: "FailChild"), "direct spawn with bad copy")
+    t.expect(rig.wait(10) { host.notices.contains { $0.isFailure && $0.thread.parentThreadID == parent.id } },
+      "direct subagent copy failure reported: \(host.notices)")
+    let directFailure = host.notices.first { $0.isFailure && $0.thread.parentThreadID == parent.id }
+    t.expect(directFailure?.lines?.first?.contains("../nope") == true)
+
+    t.expect(spawnVia(directBridge, from: forkParent.id, title: "ForkChild"), "direct spawn from fork PR")
+    t.expect(rig.wait(10) { host.notices.contains { $0.isForkSkip && $0.thread.parentThreadID == forkParent.id } },
+      "direct subagent fork skip reported: \(host.notices)")
+
+    // 2. Hosted SessionHost + SessionHostClient path, with new and legacy window features.
+    let helper = Bundle.main.executableURL!
+    let store = Store(
+      stateURL: rig.dir.appendingPathComponent("state.json"),
+      threadsDir: rig.dir.appendingPathComponent("threads"))
+    let handoffs = rig.dir.appendingPathComponent("handoffs")
+    let hostBridge = "/tmp/walrus-setup-host-\(UUID()).sock"
+    var project = Project(id: projectID, name: "SetupRepo", path: repo)
+    project.worktreeSetup = setup
+    var index = AppState()
+    index.projects = [project]
+    index.threads = [parent, forkParent]
+    store.save(index)
+    store.flush()
+
+    var mirrors: [UUID: ThreadSession] = [:]
+    var hostedNotices: [WorktreeSetupNotice] = []
+    @MainActor func connectHost(windowFeatures: [String]? = nil) throws -> SessionHostClient {
+      let c = try SessionHostClient(
+        helper: helper, store: store, handoffs: handoffs, bridgePath: hostBridge,
+        guiBuild: "1", windowFeatures: windowFeatures)
+      c.sessionForDelivery = { [weak c] info in
+        if let s = mirrors[info.id] { return s }
+        guard let c, let spec = config.agent(info.agent) else { return nil }
+        let s = c.session(info, spec: spec, cached: [])
+        mirrors[info.id] = s
+        return s
+      }
+      c.onWorktreeSetupNotice = { hostedNotices.append($0) }
+      try c.start()
+      try c.configure(config, projects: [project])
+      c.startDrain()
+      return c
+    }
+
+    let keys = SubagentBridgeServer(
+      socketPath: hostBridge, keyFileURL: rig.dir.appendingPathComponent("bridge.key"))
+    let hosted = try connectHost()
+    defer { try? hosted.quit() }
+    t.expect(spawnVia(keys, from: parent.id, title: "HostedFail"), "hosted spawn with bad copy")
+    t.expect(rig.wait(10) { hostedNotices.contains { $0.isFailure && $0.thread.parentThreadID == parent.id } },
+      "hosted subagent setup failure delivered: \(hostedNotices)")
+    t.expect(spawnVia(keys, from: forkParent.id, title: "HostedFork"), "hosted spawn from fork PR")
+    t.expect(rig.wait(10) { hostedNotices.contains { $0.isForkSkip && $0.thread.parentThreadID == forkParent.id } },
+      "hosted subagent fork skip delivered: \(hostedNotices)")
+    try hosted.quit()
+
+    // Older window without `worktreeSetupNotices` receives no setupNotices and keeps decoding.
+    mirrors.removeAll()
+    hostedNotices.removeAll()
+    let legacy = try connectHost(windowFeatures: [])
+    defer { try? legacy.quit() }
+    let beforeMirrors = mirrors.count
+    t.expect(spawnVia(keys, from: forkParent.id, title: "LegacyFork"), "hosted spawn for legacy window")
+    t.expect(rig.wait(10) { mirrors.count > beforeMirrors }, "legacy window still receives the subagent delivery")
+    legacy.settle()
+    t.expect(hostedNotices.isEmpty, "older window without feature receives no setupNotices")
+    try legacy.quit()
+  }
 }

@@ -62,6 +62,9 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// prompt. A host without it uses the adapter's request ids, which recur after a
   /// reconnect: the window offers no deferred answers there.
   case uniquePromptIDs
+  /// Window: reads `SessionDelivery.setupNotices` (subagent worktree setup failures and
+  /// fork-PR skips).
+  case worktreeSetupNotices
 
   package static let all = allCases.map(\.rawValue)
 }
