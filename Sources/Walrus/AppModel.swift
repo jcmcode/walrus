@@ -430,13 +430,15 @@ final class AppModel {
     }
   }
 
-  func openFile(_ relativePath: String, in cwd: String, line: Int? = nil) {
-    openFileRequest = FileOpenRequest(cwd: cwd, path: relativePath, line: line)
+  func openFile(_ path: String, in cwd: String, line: Int? = nil) {
+    if PromptBuilder.isImage(path: path), !SubagentNavigator.shared.path.isEmpty {
+      SubagentNavigator.shared.close()
+    }
+    openFileRequest = FileOpenRequest(cwd: cwd, path: path, line: line)
     openInspector(.files)
   }
 
-  /// Open a thread's document beside its chat. Other files use the inspector inside
-  /// the checkout and the configured external editor outside it.
+  /// Documents and image previews open beside the chat, including artifacts outside the checkout.
   func openFile(_ path: String, in threadID: UUID) {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
@@ -449,12 +451,12 @@ final class AppModel {
       openPanelDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
       return
     }
-    guard let rel = target.relativePath else {
+    if target.relativePath == nil, !PromptBuilder.isImage(path: target.absolutePath) {
       openInExternalEditor(URL(fileURLWithPath: target.absolutePath), line: target.line)
       return
     }
     if selection != threadID { select(threadID) }
-    openFile(rel, in: thread.cwd, line: target.line)
+    openFile(target.relativePath ?? target.absolutePath, in: thread.cwd, line: target.line)
   }
 
   func refreshFileIndex(for cwd: String) {

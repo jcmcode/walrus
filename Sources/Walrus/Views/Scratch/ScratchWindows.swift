@@ -1213,7 +1213,7 @@ final class ScratchDocument {
   /// so a synchronous save at quit or close lands after any autosave still queued.
   private static let writes = DispatchQueue(label: "walrus.scratch-writes", qos: .userInitiated)
   /// Larger files aren't opened in the editor (like the Files panel's inline preview cap).
-  nonisolated static let maxBytes = 4_000_000
+  nonisolated static let maxBytes = ScratchFile.maxDocumentBytes
   @ObservationIgnored private var saveTask: Task<Void, Never>?
   @ObservationIgnored private var watcher: FileWatcher?
   @ObservationIgnored private var quitToken: NSObjectProtocol?

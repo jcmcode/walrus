@@ -98,7 +98,9 @@ struct ComposerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         if !attachments.isEmpty {
-          AttachmentTray(attachments: attachments) { model.removeAttachments([$0], from: session.thread.id) }
+          AttachmentTray(attachments: attachments, onOpenImage: { model.openFile($0, in: session.thread.id) }) {
+            model.removeAttachments([$0], from: session.thread.id)
+          }
           let missingFiles = session.missingComposerFiles
           if missingFiles > 0 {
             Text(missingFiles == 1

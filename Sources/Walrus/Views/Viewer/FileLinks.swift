@@ -81,19 +81,40 @@ enum FileLinkRewriter {
     return items.first { $0.name == "path" }?.value
   }
 
-  /// Turn inline-code spans and markdown links that resolve to real files into clickable links.
+  /// Link verified paths while preserving any explicit markdown link around an image name.
   static func apply(_ a: AttributedString, map: [String: String]) -> AttributedString {
     guard !map.isEmpty else { return a }
     var out = a
-    for run in a.runs {
-      if let link = run.link {
-        let raw = link.relativeString
-        let decoded = raw.removingPercentEncoding ?? raw
-        // `notes.md:120` parses with the scheme `notes.md`; the map verified it as a file.
-        let local = link.scheme == nil || link.scheme == "file"
-          || MarkdownLinkDestination.isLocalLineReference(decoded)
-        if local, let abs = map[raw] ?? map[decoded], let u = url(forAbsolute: abs, line: FileReference.line(of: decoded)) {
+    if map.values.contains(where: { PromptBuilder.isImage(path: $0) }) {
+      let text = String(a.characters)
+      for match in FileReference.imageReferences(in: text) {
+        guard let abs = map[String(text[match])], let url = url(forAbsolute: abs),
+          let range = Range<AttributedString.Index>(match, in: a),
+          a[range].runs.allSatisfy({ run in
+            run.link == nil && run.imageURL == nil && run.inlinePresentationIntent?.contains(.code) != true
+          })
+        else { continue }
+        out[range].link = url
+        out[range].foregroundColor = Theme.blue
+        out[range].underlineStyle = .single
+      }
+    }
+    // A markdown image with no alt text gets its filename in place of Foundation's
+    // object-replacement character. Work backwards so earlier run ranges stay valid.
+    for run in a.runs.reversed() {
+      if let link = run.link ?? run.imageURL {
+        if let path = FileReference.localMarkdownPath(link), let abs = map[path],
+          let u = url(forAbsolute: abs, line: FileReference.line(of: path))
+        {
           out[run.range].link = u
+          if run.link == nil, run.imageURL != nil {
+            out[run.range].imageURL = nil
+            out[run.range].foregroundColor = Theme.blue
+            if a[run.range].characters.elementsEqual("\u{fffc}"), let attributes = out[run.range].runs.first?.attributes {
+              let label = AttributedString((abs as NSString).lastPathComponent, attributes: attributes)
+              out.replaceSubrange(run.range, with: label)
+            }
+          }
         }
       } else if run.inlinePresentationIntent?.contains(.code) == true {
         let raw = String(a[run.range].characters)
@@ -201,6 +222,11 @@ private struct FileLinkResolverModifier: ViewModifier {
               abs, line: FileLinkRewriter.line(from: url), acceptsLine: ctx.acceptsLine, viewer: ctx.open)
             return .handled
           }
+          // A file:// link is clickable even before the background existence check finishes.
+          if url.isFileURL, let ctx, PromptBuilder.isImage(path: url.path) {
+            FileActions.open(url.path, viewer: ctx.open)
+            return .handled
+          }
           // Unresolved relative links would otherwise be handed to the system.
           return url.scheme == nil ? .discarded : .systemAction
         }
@@ -283,7 +309,7 @@ enum FileLinkCache {
   }
 
   @concurrent private static func scan(_ text: String, base: String) async -> [String: String] {
-    guard !Task.isCancelled, text.contains("`") || text.contains("](") else { return [:] }
+    guard !Task.isCancelled, text.contains("`") || text.contains("](") || text.contains(".") else { return [:] }
     var out: [String: String] = [:]
     for raw in FileReference.candidates(inMarkdown: text) {
       guard !Task.isCancelled else { break }
@@ -292,7 +318,7 @@ enum FileLinkCache {
         if let abs = e.abs { out[raw] = abs }
         continue
       }
-      let abs = FileReference.existing(raw, cwd: base)?.absolutePath
+      let abs = FileReference.existingPath(raw, cwd: base)?.absolutePath
       cache.setObject(Entry(abs), forKey: key)
       if let abs { out[raw] = abs }
     }

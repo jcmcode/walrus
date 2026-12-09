@@ -68,13 +68,14 @@ struct AttachmentThumbnail: View {
 /// The composer's attachment tray: image thumbnails and file chips, each removable.
 struct AttachmentTray: View {
   let attachments: [Attachment]
+  let onOpenImage: (String) -> Void
   let onRemove: (Attachment) -> Void
 
   var body: some View {
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 8) {
         ForEach(attachments) { a in
-          TrayItem(attachment: a) { onRemove(a) }
+          TrayItem(attachment: a, onOpenImage: onOpenImage) { onRemove(a) }
             .transition(.scale(scale: 0.85).combined(with: .opacity))
         }
       }
@@ -86,6 +87,7 @@ struct AttachmentTray: View {
 
 private struct TrayItem: View {
   let attachment: Attachment
+  let onOpenImage: (String) -> Void
   let onRemove: () -> Void
   @State private var hover = false
   /// Its file is there. One that isn't (a volume not mounted yet) stays in the tray, dimmed
@@ -147,7 +149,10 @@ private struct TrayItem: View {
       }
   }
 
-  private func open() { NSWorkspace.shared.open(URL(fileURLWithPath: attachment.path)) }
+  private func open() {
+    if attachment.kind == .image { onOpenImage(attachment.path) }
+    else { NSWorkspace.shared.open(URL(fileURLWithPath: attachment.path)) }
+  }
 
   @ViewBuilder
   private var content: some View {
@@ -182,6 +187,7 @@ private struct TrayItem: View {
 /// Attachments shown above a sent message in the transcript.
 struct MessageAttachments: View {
   let attachments: [Attachment]
+  var onOpenImage: ((String) -> Void)?
 
   var body: some View {
     let images = attachments.filter { $0.kind == .image }
@@ -196,7 +202,7 @@ struct MessageAttachments: View {
               .clipShape(RoundedRectangle(cornerRadius: Theme.corner(10)))
               .overlay(RoundedRectangle(cornerRadius: Theme.corner(10)).stroke(Theme.borderStrong, lineWidth: 1))
               .contentShape(Rectangle())
-              .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: a.path)) }
+              .onTapGesture { onOpenImage?(a.path) }
               .help(a.name + "\nClick to open")
           }
         }

@@ -473,6 +473,7 @@ struct SubagentStrip: View {
         onOpenFile: { path, thread in
           if let target = FileReference.resolve(path, cwd: thread.cwd),
             FileReference.isMarkdown(target.absolutePath) || CSVTable.isCSV(target.absolutePath)
+              || PromptBuilder.isImage(path: target.absolutePath)
           {
             model.openFile(path, in: thread.id)
           } else {
@@ -795,6 +796,10 @@ struct SubagentDetailView: View {
 
   private func content(_ info: SubagentInfo, ownerSession: ThreadSession) -> some View {
     let kids = info.visibleChildren
+    let thread = ownerSession.thread
+    let links = FileLinkContext(baseDir: thread.cwd, owner: "subagent-\(thread.id)", acceptsLine: true) { path in
+      onOpenFile?(path, thread)
+    }
     return ScrollViewReader { proxy in
       ScrollView {
         // Eager on purpose, like the sidebar (603b094). A live sample of a hung 0.1.77 showed
@@ -819,8 +824,7 @@ struct SubagentDetailView: View {
           ForEach(Array(kids.enumerated()), id: \.element.id) { i, item in
             ChatItemView(
               item: item, agentID: ownerSession.spec.id, cwd: ownerSession.thread.cwd,
-              live: info.isRunning && i == kids.count - 1,
-              onOpenFile: onOpenFile.map { open in { open($0, ownerSession.thread) } }
+              live: info.isRunning && i == kids.count - 1, onOpenFile: links.open
             )
             .padding(.top, i == 0 ? 0 : (item.kind == .tool && kids[i - 1].kind == .tool ? 3 : 12))
           }
@@ -838,6 +842,7 @@ struct SubagentDetailView: View {
         .frame(maxWidth: .infinity)
       }
       .onChange(of: kids.count) { proxy.scrollTo("bottom", anchor: .bottom) }
+      .environment(\.fileLinks, links)
     }
   }
 

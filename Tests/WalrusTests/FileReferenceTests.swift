@@ -46,6 +46,34 @@ func fileReferenceTests(_ t: T) throws {
     """
   t.eq(FileReference.candidates(inMarkdown: md), ["beach.html", "docs/plan.md", "Sources/App"])
 
+  let images = "📷 See docs/after.PNG, (before.jpeg) or ~/shots/test.webp. Leave https://host/a.png and b.png.json alone."
+  t.eq(FileReference.imageReferences(in: images).map { String(images[$0]) },
+       ["docs/after.PNG", "before.jpeg", "~/shots/test.webp"])
+  t.expect(FileReference.candidates(inMarkdown: "![preview](<My screen.png>)").contains("My screen.png"))
+  let numbered = "Screenshot #12 (1).png"
+  t.expect(FileReference.candidates(inMarkdown: "`\(numbered)`").contains(numbered))
+  t.eq(FileReference.resolve(numbered, cwd: dir.path)?.relativePath, numbered)
+  let plain = "See assets/icon@2x.png."
+  t.eq(FileReference.imageReferences(in: plain).map { String(plain[$0]) }, ["assets/icon@2x.png"])
+  for markup in ["[Open](<Screenshot (1).png>)", "[Open](Screenshot%20(1).png)"] {
+    t.expect(FileReference.candidates(inMarkdown: markup).contains("Screenshot (1).png"))
+  }
+  for (link, name) in [("[report](<Report (1).csv>)", "Report (1).csv"),
+                       ("[report](Monthly%20Sales.csv)", "Monthly Sales.csv"),
+                       ("[notes](My%20Notes.md)", "My Notes.md")] {
+    try Data().write(to: dir.appendingPathComponent(name))
+    let existing = FileReference.candidates(inMarkdown: link).compactMap {
+      FileReference.existingPath($0, cwd: dir.path)?.relativePath
+    }
+    t.eq(existing, [name])
+  }
+  for name in ["screen%20v2.png", "screen v2.png"] {
+    try Data().write(to: dir.appendingPathComponent(name))
+    t.eq(FileReference.existing(name, cwd: dir.path)?.relativePath, name)
+    t.eq(FileReference.resolve(dir.appendingPathComponent(name).absoluteString, cwd: dir.path)?.relativePath, name)
+  }
+  t.eq(FileReference.candidates(inMarkdown: "```\nignore.png\n```\nimage.heic"), ["image.heic"])
+
   t.expect(FileReference.isMarkdown("a/B.MD"))
   t.expect(!FileReference.isMarkdown("a.mdx.txt"))
 

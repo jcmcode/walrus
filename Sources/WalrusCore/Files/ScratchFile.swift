@@ -2,6 +2,9 @@ import Darwin
 import Foundation
 
 public enum ScratchFile {
+  /// Keep the CSV inspector and its document editor on the same source-size limit.
+  package static let maxDocumentBytes = 4_000_000
+
   /// Atomic replacement must happen at the target of a file link. Compare the target
   /// with the one the editor read so a retargeted link cannot redirect an in-place save.
   @discardableResult

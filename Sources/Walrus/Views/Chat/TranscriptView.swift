@@ -574,7 +574,8 @@ struct ChatItemView: View {
   var body: some View {
     switch item.kind {
     case .user:
-      UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [], onReuse: onReuse)
+      UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [],
+                 onOpenImage: onOpenFile, onReuse: onReuse)
     case .assistant:
       AssistantMessage(id: item.id, text: item.text, date: item.date, worked: item.worked)
     case .thought:
@@ -612,6 +613,7 @@ private struct UserBubble: View {
   let text: String
   let date: Date
   var attachments: [Attachment] = []
+  var onOpenImage: ((String) -> Void)? = nil
   var onReuse: ((String) -> Void)? = nil
   @State private var hover = false
   @State private var copied = false
@@ -620,7 +622,7 @@ private struct UserBubble: View {
     HStack(spacing: 0) {
       Spacer(minLength: 72)
       VStack(alignment: .trailing, spacing: 4) {
-        if !attachments.isEmpty { MessageAttachments(attachments: attachments) }
+        if !attachments.isEmpty { MessageAttachments(attachments: attachments, onOpenImage: onOpenImage) }
         if !text.isEmpty {
           Text(text)
             .foregroundStyle(Theme.text)

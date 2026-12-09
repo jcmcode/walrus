@@ -22,6 +22,7 @@ struct FilesPanel: View {
   @State private var expandedDirs: Set<String>
   @State private var selectedPath: String?
   @State private var buffer: FileTextBuffer
+  @State private var image: CGImage?
   @State private var isEditing = false
   @State private var loadError: String?
   @State private var saveError: String?
@@ -112,7 +113,7 @@ struct FilesPanel: View {
     .contentSearch(contentSearch, results: $contentResults, live: !isStaticPreview)
     .task(id: cwd) {
       guard !isStaticPreview else { return }
-      if watcher == nil, let path = selectedPath, let full = safeFileURL(path) {
+      if watcher == nil, let path = selectedPath, let full = previewURL(path) {
         startWatching(path, full)
         reloadFromDisk(path, full)
       }
@@ -364,7 +365,7 @@ struct FilesPanel: View {
           .buttonStyle(.plain)
           .help("Insert @\(path) into message composer")
         }
-        if loadError == nil, !openingFile {
+        if loadError == nil, !openingFile, !PromptBuilder.isImage(path: path) {
           if isEditing {
             Button("Save") { _ = saveFile(path) }
               .font(Theme.ui(11, .medium))
@@ -454,7 +455,7 @@ struct FilesPanel: View {
             Text(ByteCountFormatter.string(fromByteCount: Int64(fileBytes), countStyle: .file))
               .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
           }
-          if safeFileURL(path) != nil {
+          if previewURL(path) != nil {
             Button("Open Externally") { openExternal(path) }
               .font(Theme.ui(11.5))
               .padding(.horizontal, 10).padding(.vertical, 4)
@@ -465,6 +466,9 @@ struct FilesPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg)
+      } else if let image {
+        FileImageView(image: image, name: (path as NSString).lastPathComponent)
+          .id(path)
       } else if isEditing {
         TextEditor(text: contentBinding)
           .font(Theme.mono(11.5))
@@ -530,6 +534,18 @@ struct FilesPanel: View {
 
   private func safeFileURL(_ rawPath: String) -> URL? { resolvedFile(rawPath)?.url }
 
+  /// Tree selections stay inside the checkout. Only a reference to an absolute image
+  /// outside it can take the read-only preview path. Saving always uses `safeFileURL`.
+  private func referencedImageURL(_ path: String) -> URL? {
+    guard path.hasPrefix("/"), PromptBuilder.isImage(path: path) else { return nil }
+    let url = URL(fileURLWithPath: path).standardizedFileURL
+    let base = URL(fileURLWithPath: cwd).standardizedFileURL
+    guard FileReference.relativePath(of: url, inside: base) == nil else { return nil }
+    return url
+  }
+
+  private func previewURL(_ path: String) -> URL? { safeFileURL(path) ?? referencedImageURL(path) }
+
   // MARK: - Actions
 
   private func reloadFiles() async {
@@ -552,11 +568,9 @@ struct FilesPanel: View {
     guard let req = model.openFileRequest, req.cwd == cwd else { return }
     model.openFileRequest = nil
     guard let rel = resolvedFile(req.path)?.relativePath else {
-      readTask?.cancel()
-      watcher?.cancel()
-      openingFile = false
-      selectedPath = req.path
-      showLoadError("File is outside the working directory")
+      // An outside image (or a refused path) obeys the same unsaved-edit prompt as a tree click.
+      jump = nil
+      requestSelectFile(req.path, force: true)
       return
     }
     show(rel, line: req.line)
@@ -620,11 +634,12 @@ struct FilesPanel: View {
     watcher?.cancel()
     openingFile = false
     selectedPath = relPath
+    image = nil
     isEditing = false
     loadError = nil
     saveError = nil
     fileBytes = 0
-    guard let full = safeFileURL(relPath) else {
+    guard let full = previewURL(relPath) else {
       showLoadError("Path escapes working directory")
       return
     }
@@ -638,30 +653,8 @@ struct FilesPanel: View {
 
   private func showLoadError(_ message: String) {
     loadError = message
+    image = nil
     buffer.load("", csv: false)
-  }
-
-  nonisolated private static func readTextFile(_ full: URL, asCSV: Bool) -> (String?, String?, Int) {
-    // A FIFO in the tree must not tie up a worker. Check the opened descriptor,
-    // and bound the read even if another process is still appending to the file.
-    let fd = open(full.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-    guard fd >= 0 else { return (nil, "Could not read file", 0) }
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    defer { try? handle.close() }
-    var info = stat()
-    guard fstat(fd, &info) == 0 else { return (nil, "Could not read file", 0) }
-    let size = Int(info.st_size)
-    guard info.st_mode & S_IFMT == S_IFREG else { return (nil, "Not a regular file", size) }
-    let limit = asCSV ? ScratchDocument.maxBytes : 512_000
-    if size > limit { return (nil, "File is too large to preview inline", size) }
-    let data: Data
-    do { data = try handle.read(upToCount: limit + 1) ?? Data() }
-    catch { return (nil, "Unable to read file contents", size) }
-    if data.count > limit { return (nil, "File is too large to preview inline", data.count) }
-    if data.prefix(4096).contains(0) { return (nil, "Binary file", size) }
-    let source = asCSV ? CSVTable.source(from: data) : String(data: data, encoding: .utf8)
-    guard let text = source else { return (nil, "Non-UTF-8 text file", size) }
-    return (text, nil, size)
   }
 
   // MARK: - Live reload
@@ -676,19 +669,26 @@ struct FilesPanel: View {
     guard selectedPath == relPath, !isDirty else { return }
     readTask?.cancel()
     readTask = Task {
-      let r = await Task.detached(priority: .userInitiated) {
-        Self.readTextFile(full, asCSV: CSVTable.isCSV(relPath))
-      }.value
+      let result = await Self.readPreview(full, displayPath: relPath)
       guard !Task.isCancelled, selectedPath == relPath, !isDirty else { return }
       openingFile = false
-      fileBytes = r.2
-      if let err = r.1 {
-        showLoadError(err)
-      } else {
-        loadError = nil
-        buffer.load(r.0 ?? "", csv: CSVTable.isCSV(relPath))
+      fileBytes = result.bytes
+      loadError = nil
+      switch result.content {
+      case .unavailable(let error):
+        showLoadError(error)
+      case .image(let decoded):
+        image = decoded
+        buffer.load("", csv: false)
+      case .text(let text):
+        image = nil
+        buffer.load(text, csv: CSVTable.isCSV(relPath))
       }
     }
+  }
+
+  @concurrent private static func readPreview(_ url: URL, displayPath: String) async -> (content: FilePreview, bytes: Int) {
+    FilePreview.read(url, displayPath: displayPath)
   }
 
   @discardableResult
@@ -717,12 +717,12 @@ struct FilesPanel: View {
   }
 
   private func openExternal(_ relPath: String, line: Int? = nil) {
-    guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
+    guard let u = previewURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
     model.openInExternalEditor(u, line: line)
   }
 
   private func reveal(_ relPath: String) {
-    guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
+    guard let u = previewURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
     NSWorkspace.shared.activateFileViewerSelecting([u])
   }
 }
@@ -935,8 +935,8 @@ enum FileIcon {
     case "csv": return "tablecells"
     case "json", "yaml", "yml", "toml": return "curlybraces"
     case "sh", "bash", "zsh": return "terminal"
-    case "png", "jpg", "jpeg", "svg", "icns", "gif", "webp": return "photo"
-    default: return "doc.text"
+    case "svg", "icns": return "photo"
+    default: return PromptBuilder.imageExtensions.contains(ext) ? "photo" : "doc.text"
     }
   }
 

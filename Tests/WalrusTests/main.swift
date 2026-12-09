@@ -124,6 +124,7 @@ runSuites([
   ("git-untracked-discard", gitUntrackedDiscardTests),
   ("syntax", syntaxTests),
   ("file-ref", fileReferenceTests),
+  ("file-preview", filePreviewTests),
   ("markdown.dock", markdownDockTests),
   ("markdown.links", markdownLinkTests),
   ("acp.subagents", subagentTests),

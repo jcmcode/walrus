@@ -65,7 +65,7 @@ private struct DocumentImage: View {
     .frame(maxWidth: image?.size.width ?? .infinity, alignment: .leading)
     .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
     .task(id: src) {
-      guard let path = FileReference.resolve(src, cwd: directory)?.absolutePath,
+      guard let path = FileReference.resolve(FileReference.markdownPath(src), cwd: directory)?.absolutePath,
         !src.contains("://")
       else { return }
       image = await Task.detached(priority: .utility) { NSImage(contentsOfFile: path) }.value
