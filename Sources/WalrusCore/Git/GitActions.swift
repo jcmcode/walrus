@@ -279,6 +279,15 @@ extension Git {
       return refuse("Couldn't record the main checkout's files before updating them, so nothing was merged. \(e.message)")
     case .success(let taken): snapshot = taken
     }
+    // Something appeared where the merge adds a file since the scan (a build wrote an ignored
+    // `.env`): `read-tree` would replace it, so nothing is written.
+    if !snapshot.inTheWay.isEmpty {
+      snapshot.discard()
+      let blocked = snapshot.inTheWay
+      let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
+      return refuse(
+        "The merge would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first.")
+    }
     // Keeping a file changes its ctime, which the index records: refreshed after, and before
     // the HEAD check, so nothing runs between that check and `read-tree`.
     _ = g(mainRepo, ["update-index", "-q", "--refresh"])
@@ -395,22 +404,35 @@ extension Git {
       var device: dev_t = 0
       var inode: ino_t = 0
       var existed = false
+      /// Its permission bits, which a merge that only flips the executable bit changes in
+      /// place, on the same inode.
+      var mode: mode_t = 0
       /// The hard link that keeps it, when it existed and was `from`'s.
       var kept: String?
     }
     let top: String
     let from: String
     let to: String
+    /// This attempt's own folder under `walrus-merge-undo`: another attempt's, kept after a
+    /// failed undo or a crash, is never touched.
     let keep: String
     var entries: [Entry]
+    /// Something is at a path the merge adds (appeared since the obstacle scan): the update
+    /// must not run, or `read-tree` would replace it.
+    var inTheWay: [String] = []
 
     static func take(_ cwd: String, gitDir: String, from: String, to: String) -> Result<CheckoutSnapshot, GitError> {
       guard let top = topLevel(cwd) else { return .failure(GitError("the checkout's top folder is missing")) }
-      let keep = gitDir + "/walrus-merge-undo"
-      try? FileManager.default.removeItem(atPath: keep)
+      let parent = gitDir + "/walrus-merge-undo"
+      if mkdir(parent, 0o700) != 0, errno != EEXIST { return .failure(GitError("can't make \(parent)")) }
+      let keep = parent + "/" + UUID().uuidString.lowercased()
       guard mkdir(keep, 0o700) == 0 else { return .failure(GitError("can't make \(keep)")) }
+      func failed(_ e: GitError) -> Result<CheckoutSnapshot, GitError> {
+        try? FileManager.default.removeItem(atPath: keep)
+        return .failure(e)
+      }
       let listed = g(top, ["--literal-pathspecs", "diff", "--name-status", "-z", "--no-renames", from, to])
-      guard listed.ok else { return .failure(fail(listed)) }
+      guard listed.ok else { return failed(fail(listed)) }
       let fields = listed.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
       var entries: [Entry] = []
       var i = 0
@@ -425,9 +447,10 @@ extension Git {
         let chunk = Array(rest.prefix(200))
         rest = rest.dropFirst(200)
         let d = g(top, ["--literal-pathspecs", "diff", "--name-only", "-z", "--"] + chunk)
-        guard d.ok else { return .failure(fail(d)) }
+        guard d.ok else { return failed(fail(d)) }
         dirty.formUnion(d.stdout.split(separator: "\0").map(String.init))
       }
+      var inTheWay: [String] = []
       for k in entries.indices {
         let full = top + "/" + entries[k].path
         var st = stat()
@@ -437,9 +460,17 @@ extension Git {
         if exists {
           entries[k].device = st.st_dev
           entries[k].inode = st.st_ino
+          entries[k].mode = st.st_mode & 0o7777
         }
         if entries[k].added {
           entries[k].old = !exists
+          // A folder of tracked files the merge removes (a folder becoming a file) is Git's to
+          // replace; anything else there is someone's.
+          if exists {
+            let others = kind == S_IFDIR
+              ? g(top, ["--literal-pathspecs", "ls-files", "--others", "-z", "--", entries[k].path]) : nil
+            if others.map({ !$0.ok || !$0.stdout.isEmpty }) ?? true { inTheWay.append(entries[k].path) }
+          }
         } else {
           entries[k].old = exists && (kind == S_IFREG || kind == S_IFLNK) && !dirty.contains(entries[k].path)
           if entries[k].old {
@@ -448,10 +479,23 @@ extension Git {
           }
         }
       }
-      return .success(CheckoutSnapshot(top: top, from: from, to: to, keep: keep, entries: entries))
+      return .success(CheckoutSnapshot(top: top, from: from, to: to, keep: keep, entries: entries, inTheWay: inTheWay))
     }
 
+    /// Removes this attempt's folder only.
     func discard() { try? FileManager.default.removeItem(atPath: keep) }
+
+    /// True when a folder on the way to `path` (below the checkout's top) is now a link: a
+    /// file put back through it could land outside the checkout.
+    private func passesThroughLink(_ path: String) -> Bool {
+      var prefix = top
+      for part in path.split(separator: "/").dropLast() {
+        prefix += "/" + part
+        var st = stat()
+        if lstat(prefix, &st) == 0, st.st_mode & S_IFMT == S_IFLNK { return true }
+      }
+      return false
+    }
 
     /// Git's id for what is at `full` now (a file through the path's filters, or a link's
     /// target), nil for anything else.
@@ -491,19 +535,36 @@ extension Git {
           continue
         }
         let full = top + "/" + e.path
+        // Nothing is restored, removed or re-moded through a folder that became a link.
+        if passesThroughLink(e.path) {
+          stuck.append(e.path)
+          continue
+        }
         var st = stat()
         let exists = lstat(full, &st) == 0
         let kind = exists ? st.st_mode & S_IFMT : 0
-        // As it was: the same file, or still nothing.
-        if e.existed ? (exists && st.st_dev == e.device && st.st_ino == e.inode) : !exists { continue }
+        // As it was: the same file (its mode put back if only that changed), or still nothing.
+        if e.existed, exists, st.st_dev == e.device, st.st_ino == e.inode {
+          if kind == S_IFREG, st.st_mode & 0o7777 != e.mode, chmod(full, e.mode) != 0 { stuck.append(e.path) }
+          continue
+        }
+        if !e.existed, !exists { continue }
         // A folder is never anything this attempt wrote at a file's path, nor anything it removes.
         if kind == S_IFDIR {
           stuck.append(e.path)
           continue
         }
         let here = exists ? objectHere(e.path) : nil
-        // Rewritten with the same contents: nothing to put back.
-        if !e.added, exists, here != nil, here == objectID(top, "\(from):\(e.path)") { continue }
+        // Rewritten with the same contents (a mode-only change): the original goes back, or
+        // at least its mode.
+        if !e.added, exists, here != nil, here == objectID(top, "\(from):\(e.path)") {
+          if let kept = e.kept {
+            if rename(kept, full) != 0 { stuck.append(e.path) }
+          } else if kind == S_IFREG, st.st_mode & 0o7777 != e.mode, chmod(full, e.mode) != 0 {
+            stuck.append(e.path)
+          }
+          continue
+        }
         let theirs = exists && here != objectID(top, "\(to):\(e.path)")
         if theirs {
           stuck.append(e.path)
@@ -530,13 +591,22 @@ extension Git {
         let r = Shell.runWithInput(
           Shell.which("git") ?? "git", ["-C", top, "checkout-index", "-f", "-u", "-z", "--stdin"],
           input: fromIndex.joined(separator: "\0") + "\0", cwd: nil, timeout: 120)
-        if !r.ok { stuck += fromIndex }
+        if !r.ok {
+          stuck += fromIndex
+        } else {
+          for e in entries where fromIndex.contains(e.path) && e.existed {
+            var st = stat()
+            if lstat(top + "/" + e.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG { _ = chmod(top + "/" + e.path, e.mode) }
+          }
+        }
       }
       // Verified, not assumed: each of ours is `from`'s version again.
       for e in entries where e.old && !stuck.contains(e.path) {
         var st = stat()
         let exists = lstat(top + "/" + e.path, &st) == 0
-        let back = e.added ? !exists : (exists && objectHere(e.path) == objectID(top, "\(from):\(e.path)"))
+        let sameMode = st.st_mode & S_IFMT != S_IFREG || st.st_mode & 0o7777 == e.mode
+        let back =
+          e.added ? !exists : (exists && sameMode && objectHere(e.path) == objectID(top, "\(from):\(e.path)"))
         if !back { stuck.append(e.path) }
       }
       if !stuck.isEmpty {
