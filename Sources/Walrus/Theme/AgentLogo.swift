@@ -29,18 +29,17 @@ struct AgentLogo: View {
       let s = min(sz.width, sz.height)
       let t = CGAffineTransform(translationX: (sz.width - s) / 2, y: (sz.height - s) / 2)
         .scaledBy(x: s / 24, y: s / 24)
+      /// The monochrome marks: white on dark themes, the theme's ink on light ones.
+      func mono() -> GraphicsContext.Shading { .color(color ?? (Theme.isLight ? Theme.text : .white)) }
       switch agent {
       case "claude":
         ctx.fill(Self.claudePath.applying(t), with: .color(color ?? Color(hex: 0xD97757)))
       case "codex":
-        let c = color ?? (Theme.isLight ? Theme.text : .white)
-        ctx.fill(Self.codexPath.applying(t), with: .color(c), style: FillStyle(eoFill: true))
+        ctx.fill(Self.codexPath.applying(t), with: mono(), style: FillStyle(eoFill: true))
       case "cursor":
-        let c = color ?? (Theme.isLight ? Theme.text : .white)
-        ctx.fill(Self.cursorPath.applying(t), with: .color(c))
+        ctx.fill(Self.cursorPath.applying(t), with: mono())
       case "grok":
-        let c = color ?? (Theme.isLight ? Theme.text : .white)
-        ctx.fill(Self.grokPath.applying(t), with: .color(c), style: FillStyle(eoFill: true))
+        ctx.fill(Self.grokPath.applying(t), with: mono(), style: FillStyle(eoFill: true))
       case "agy":
         let path = Self.agyPath.applying(t)
         if let color {

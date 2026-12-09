@@ -52,35 +52,36 @@ import WalrusCore
         item(.needsWork, nil, "Review release notes before tagging the next build"),
       ], threadCount: 40, eligibleCount: 63, source: "Claude · sonnet")
     project.status = ProjectStatus(report: report, lastRun: report.generated, coveredActivity: now)
-    seed(projects: [project])
-    r.shot("status-report", CGSize(width: 500, height: 580)) {
-      StatusView(project: project, runningOverride: false)
+    let popoverSize = CGSize(width: 500, height: 580)
+    /// Shows `base` carrying `status`, alone in the project list, in the popover; returns that project.
+    @discardableResult
+    func popover(_ name: String, _ base: Project, _ status: ProjectStatus?, showSettings: Bool = false) -> Project {
+      var shown = base
+      shown.status = status
+      seed(projects: [shown])
+      r.shot(name, popoverSize) {
+        StatusView(project: shown, runningOverride: false, showSettingsInitially: showSettings)
+      }
+      return shown
     }
+    popover("status-report", project, project.status)
 
-    var fallback = project
-    fallback.status = ProjectStatus(
-      report: StatusReport(
-        generated: now.addingTimeInterval(-60),
-        fallbackText:
-          "Fix login is waiting on you about the session store. CI work has two failing tests. Everything else looks finished.",
-        threadCount: 4, source: "Claude · sonnet"),
-      lastRun: now)
-    seed(projects: [fallback])
-    r.shot("status-fallback", CGSize(width: 500, height: 580)) {
-      StatusView(project: fallback, runningOverride: false)
-    }
+    let fallback = popover(
+      "status-fallback", project,
+      ProjectStatus(
+        report: StatusReport(
+          generated: now.addingTimeInterval(-60),
+          fallbackText:
+            "Fix login is waiting on you about the session store. CI work has two failing tests. Everything else looks finished.",
+          threadCount: 4, source: "Claude · sonnet"),
+        lastRun: now))
 
-    var unreadable = other
-    unreadable.status = ProjectStatus(
-      report: StatusReport(generated: now, fallbackText: StatusReport.unreadableNote), lastRun: now)
-    seed(projects: [unreadable])
-    r.shot("status-unreadable", CGSize(width: 500, height: 580)) {
-      StatusView(project: unreadable, runningOverride: false)
-    }
+    let unreadable = popover(
+      "status-unreadable", other,
+      ProjectStatus(report: StatusReport(generated: now, fallbackText: StatusReport.unreadableNote), lastRun: now))
 
     // A list cut at the entry limit: its rows, a "Partial list" note and the skipped count
     // together (seeded directly, so the shot doesn't depend on the parser's caps).
-    var partial = project
     let partialReport = StatusReport(
       generated: now.addingTimeInterval(-120), summary: "Two threads need you; the list was cut short.",
       items: [
@@ -88,95 +89,59 @@ import WalrusCore
         item(.needsWork, ci, "Fix 2 failing ProjectSpacesTests after the cache change"),
       ],
       fallbackText: StatusReport.partialNote, threadCount: 5, skippedItems: 3, source: "Claude · sonnet")
-    partial.status = ProjectStatus(report: partialReport, lastRun: partialReport.generated)
-    seed(projects: [partial])
-    r.shot("status-partial", CGSize(width: 500, height: 580)) {
-      StatusView(project: partial, runningOverride: false)
-    }
+    let partial = popover("status-partial", project, ProjectStatus(report: partialReport, lastRun: partialReport.generated))
 
     // Every scanned entry was done but the scan stopped: never "Nothing outstanding".
-    var partialDone = project
-    partialDone.status = ProjectStatus(
-      report: StatusReport(
-        generated: now.addingTimeInterval(-120), summary: "Everything scanned is finished.",
-        fallbackText: StatusReport.partialNote, threadCount: 5, source: "Claude · sonnet"),
-      lastRun: now)
-    seed(projects: [partialDone])
-    r.shot("status-partial-done", CGSize(width: 500, height: 580)) {
-      StatusView(project: partialDone, runningOverride: false)
-    }
+    let partialDone = popover(
+      "status-partial-done", project,
+      ProjectStatus(
+        report: StatusReport(
+          generated: now.addingTimeInterval(-120), summary: "Everything scanned is finished.",
+          fallbackText: StatusReport.partialNote, threadCount: 5, source: "Claude · sonnet"),
+        lastRun: now))
 
     // No open threads had activity: the run's summary, not a misleading all-clear.
-    var nothingToReview = project
-    nothingToReview.status = ProjectStatus(
-      report: StatusReport(generated: now, summary: "No open threads with activity yet."), lastRun: now)
-    seed(projects: [nothingToReview])
-    r.shot("status-nothing-reviewed", CGSize(width: 500, height: 580)) {
-      StatusView(project: nothingToReview, runningOverride: false)
-    }
+    let nothingToReview = popover(
+      "status-nothing-reviewed", project,
+      ProjectStatus(report: StatusReport(generated: now, summary: "No open threads with activity yet."), lastRun: now))
 
     // The agent's all-clear keeps its sentence under the check.
-    var allClear = project
-    allClear.status = ProjectStatus(
-      report: StatusReport(
-        generated: now, summary: "All four threads look finished.", threadCount: 4, source: "Claude · sonnet"),
-      lastRun: now)
-    seed(projects: [allClear])
-    r.shot("status-all-clear", CGSize(width: 500, height: 580)) {
-      StatusView(project: allClear, runningOverride: false)
-    }
+    popover(
+      "status-all-clear", project,
+      ProjectStatus(
+        report: StatusReport(
+          generated: now, summary: "All four threads look finished.", threadCount: 4, source: "Claude · sonnet"),
+        lastRun: now))
 
-    var failed = project
-    failed.status = ProjectStatus(
-      lastRun: now, lastError: "Antigravity doesn't offer a plan or read-only mode, so it can't run Status.")
-    seed(projects: [failed])
-    r.shot("status-error", CGSize(width: 500, height: 580)) {
-      StatusView(project: failed, runningOverride: false)
-    }
+    popover(
+      "status-error", project,
+      ProjectStatus(lastRun: now, lastError: "Antigravity doesn't offer a plan or read-only mode, so it can't run Status."))
 
     // A failed refresh over an older report: the banner on top, the old rows still readable.
-    var failedOverReport = project
-    failedOverReport.status = ProjectStatus(
-      report: report, lastRun: now, lastError: "Timed out after 8 minutes.")
-    seed(projects: [failedOverReport])
-    r.shot("status-error-with-report", CGSize(width: 500, height: 580)) {
-      StatusView(project: failedOverReport, runningOverride: false)
-    }
+    popover("status-error-with-report", project, ProjectStatus(report: report, lastRun: now, lastError: "Timed out after 8 minutes."))
 
     // Never run: the first-run setup (schedule + Run) instead of an automatic run.
-    var fresh = project
-    fresh.status = nil
-    seed(projects: [fresh])
-    r.shot("status-empty", CGSize(width: 500, height: 580)) {
-      StatusView(project: fresh, runningOverride: false)
-    }
+    let fresh = popover("status-empty", project, nil)
     // A run past its digest: the header says who is reviewing how many threads, and for how long.
     var run = StatusRun(agentName: "Claude", requestedModel: "sonnet", timeout: 480, started: now.addingTimeInterval(-12))
     run.threadID = UUID()
     run.threadCount = 7
     r.model.statusRuns[fresh.id] = run
-    r.shot("status-running", CGSize(width: 500, height: 580)) {
+    r.shot("status-running", popoverSize) {
       StatusView(project: fresh, runningOverride: true)
     }
     r.model.statusRuns[fresh.id] = nil
 
     // Off for this project: the popover says so and turns it back on.
-    var off = project
-    off.status = ProjectStatus(enabled: false, report: report, lastRun: report.generated)
-    seed(projects: [off])
-    r.shot("status-off", CGSize(width: 500, height: 580)) {
-      StatusView(project: off, runningOverride: false)
-    }
+    popover("status-off", project, ProjectStatus(enabled: false, report: report, lastRun: report.generated))
 
     // The popover's gear: this project's own settings.
-    var overridden = project
-    overridden.status = ProjectStatus(
-      settings: StatusSettings(intervalMinutes: 60, agent: "claude", model: "sonnet", effort: "medium", maxThreads: 20),
-      report: report, lastRun: now.addingTimeInterval(-65 * 60), coveredActivity: now.addingTimeInterval(-3600))
-    seed(projects: [overridden])
-    r.shot("status-project-settings", CGSize(width: 500, height: 580)) {
-      StatusView(project: overridden, runningOverride: false, showSettingsInitially: true)
-    }
+    popover(
+      "status-project-settings", project,
+      ProjectStatus(
+        settings: StatusSettings(intervalMinutes: 60, agent: "claude", model: "sonnet", effort: "medium", maxThreads: 20),
+        report: report, lastRun: now.addingTimeInterval(-65 * 60), coveredActivity: now.addingTimeInterval(-3600)),
+      showSettings: true)
 
     // Settings › Status, scheduled, with a project list (one row opened on its own settings).
     var scheduled = project
@@ -218,7 +183,7 @@ import WalrusCore
     var noThreads = other
     noThreads.status = ProjectStatus()
     seed(StatusConfig(defaults: StatusSettings(intervalMinutes: 30, onlyWhenActive: false)), projects: [noThreads])
-    r.shot("status-no-open-threads", CGSize(width: 500, height: 580)) {
+    r.shot("status-no-open-threads", popoverSize) {
       StatusView(project: noThreads, runningOverride: false, showSettingsInitially: true)
     }
 

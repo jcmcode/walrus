@@ -89,6 +89,13 @@ enum Snapshots {
     }
   }
 
+  /// A model on a throwaway store in `dir`, for areas that stage their own projects and threads.
+  /// `prefix` keeps several stores apart in one folder.
+  static func scratchModel(in dir: URL, prefix: String = "") -> AppModel {
+    AppModel(store: Store(
+      stateURL: dir.appendingPathComponent(prefix + "state.json"), threadsDir: dir.appendingPathComponent(prefix + "threads")))
+  }
+
   static var requested: URL? {
     guard let s = ProcessInfo.processInfo.environment["WALRUS_SNAPSHOT"], !s.isEmpty else {
       return nil
@@ -157,7 +164,6 @@ enum Snapshots {
     if only?.contains("ThemeContrast") == true { ThemeSnapshots.checkContrast() }
     exit(0)
   }
-
 }
 
 // Area snapshots for sidebar, full shell, command palette, and new-thread sheet.
@@ -184,9 +190,7 @@ enum ShellSnapshots {
 
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-snap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
-    let previewModel = AppModel(
-      store: Store(stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads"))
-    )
+    let previewModel = Snapshots.scratchModel(in: tmp)
     previewModel.projects = [p1, p2]
     previewModel.threads = [t1, t2, t3, t4]
     previewModel.selection = t1.id

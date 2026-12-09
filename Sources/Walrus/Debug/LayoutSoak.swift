@@ -293,8 +293,7 @@ enum LayoutSoakSnapshots {
   static func checkThemeSwitching() {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-theme-soak-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
-    let model = AppModel(store: Store(stateURL: root.appendingPathComponent("state.json"),
-                                      threadsDir: root.appendingPathComponent("threads")))
+    let model = Snapshots.scratchModel(in: root)
     let project = Project(name: "Preview", path: root.path)
     model.projects = [project]
     model.threads = (0..<12).map { i in

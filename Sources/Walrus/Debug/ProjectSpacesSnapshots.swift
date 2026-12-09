@@ -31,9 +31,7 @@ enum ProjectSpacesSnapshots {
 
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-spaces-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = AppModel(
-      store: Store(
-        stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    let m = Snapshots.scratchModel(in: tmp)
     walrus.saveThreadGroup(id: nil, name: "Project spaces", selected: [w1.id, w2.id], threads: [w1, w2, w3])
     m.projects = [walrus, sdk, docs]
     m.threads = [w1, w2, w3, s1, s2]
