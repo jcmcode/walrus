@@ -44,6 +44,12 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
 
   public var unread: Int { items.reduce(0) { $0 + ($1.read ? 0 : 1) } }
 
+  /// Threads with at least one unread entry: what the sidebar marks and what "next thread
+  /// needing attention" visits after permissions and errors.
+  public var unreadThreadIDs: Set<UUID> {
+    Set(items.lazy.filter { !$0.read }.compactMap(\.threadID))
+  }
+
   /// Add a notification. A repeat of the same unread event refreshes the existing entry
   /// instead of stacking. Thread events carry what happened in their body ("wants to run
   /// `swift test`", the end of a reply), so every one differs: a thread keeps one unread

@@ -34,6 +34,7 @@ runSuites([
   ("ramble.retarget", rambleRetargetTests),
   ("scratch.save-as", scratchSaveAsTests),
   ("workspace", workspaceTests),
+  ("thread-navigation", threadNavigationTests),
   ("project-spaces", projectSpacesTests),
   ("thread-lifecycle", threadLifecycleTests),
   ("handoff.summarizer", handoffSummarizerTests),

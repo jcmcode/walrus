@@ -174,6 +174,7 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
+      if let newValue { markThreadRead(newValue) }
       if newValue != nil {  // Picking a session returns to the workspace.
         githubProject = nil
         closeGitGraph()
@@ -307,6 +308,12 @@ final class AppModel {
   var projectPrompts = ProjectPrompts()
   var threadGroupEditor: ThreadGroupEditRequest?
   var sidebarFilterRequested = false
+  /// A thread the sidebar should start renaming, or confirm deleting: asked from the command
+  /// palette, answered by the sidebar's own editor and confirmation dialog.
+  var threadRenameRequest: UUID?
+  var threadDeleteRequest: UUID?
+  /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
+  @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
@@ -368,7 +375,34 @@ final class AppModel {
   // timer refreshes these; views and the dock badge read them).
   var attention = 0
   /// In-app notification feed behind the bell.
-  var notifications = NotificationFeed()
+  var notifications = NotificationFeed() {
+    didSet { syncUnreadThreads() }
+  }
+  @ObservationIgnored private var unreadThreads: Set<UUID> = []
+
+  /// Whether `id` has an unread notification. A sidebar row observes only its own marker,
+  /// so one notification doesn't re-render every row.
+  subscript(unread id: UUID) -> Bool {
+    access(keyPath: \Self.[unread: id])
+    return unreadThreads.contains(id)
+  }
+
+  private func syncUnreadThreads() {
+    let next = notifications.unreadThreadIDs
+    for id in next.symmetricDifference(unreadThreads) {
+      withMutation(keyPath: \Self.[unread: id]) {
+        if next.contains(id) { unreadThreads.insert(id) } else { unreadThreads.remove(id) }
+      }
+    }
+  }
+
+  /// The thread is on screen: clear its unread notifications. Every way of selecting a
+  /// thread ends in the `selection` setter, which calls this.
+  func markThreadRead(_ id: UUID) {
+    guard unreadThreads.contains(id) else { return }
+    notifications.markRead(thread: id)
+    persistNotifications()
+  }
   /// Muted threads and usage alerts already raised (see `AppModel+Notifications.swift`).
   @ObservationIgnored private(set) lazy var notificationPrefs = NotificationPrefs(url: Self.notificationStateURL(store))
   var running = 0
