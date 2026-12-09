@@ -23,12 +23,22 @@ package final class DraftStore: @unchecked Sendable {
   private var pending: [UUID: String]?
   private var scheduled = false
   private var submitted: [UUID: String]?
-  /// Ids of returned prompts already merged into a draft (see `takeReturns`), oldest
-  /// first. Nil until first needed, then read from the file once.
-  private var applied: [String]?
-  /// Receipts older than this many are forgotten: the session host stops resending a
-  /// return as soon as it hears of the save, long before so many newer ones exist.
-  package static let maxReturnReceipts = 256
+  /// What the file holds beside the drafts. Nil until first needed, then read once.
+  private var extras: Extras?
+  private struct Extras {
+    /// Ids of returned prompts already merged into a draft (see `takeReturns`), oldest
+    /// first. One stays until the session host confirms it heard of the save
+    /// (`confirmReturns`): until then the host may send that prompt again.
+    var returned: [String] = []
+    /// Threads whose draft took returned prompts. Their text is the only copy of prompts
+    /// the user wrote, so it is saved whole, past `maxDraftBytes`.
+    var uncapped: Set<UUID> = []
+  }
+  /// Ids in `extras.returned` that no write has put on disk yet (the write failed).
+  private var unsaved: Set<String> = []
+  /// More receipts than this in a file can only be damage. Nothing this store writes is
+  /// cut to it: a receipt is dropped only once the host confirms it.
+  package static let maxReturnReceipts = 4096
 
   /// A nil `url` keeps everything in memory (isolated runs must not touch the disk).
   package init(url: URL?, delay: TimeInterval = 0.5) {
@@ -85,30 +95,69 @@ package final class DraftStore: @unchecked Sendable {
 
   // MARK: Returned prompts
 
-  /// Whether the returned prompt `id` is already in a saved draft.
+  /// Whether the returned prompt `id` is already in a draft (saved, or about to be).
   package func hasTakenReturn(_ id: String) -> Bool {
-    lock.withLock { receipts().contains(id) }
+    lock.withLock { loaded().returned.contains(id) }
   }
 
-  /// Record that `drafts` now holds the returned prompts `ids`, and return only once both
-  /// are on disk, in the one file: the session host is told a return was saved right after
-  /// this, and stops keeping it. Written together, a crash leaves either neither (the host
-  /// sends the prompt again) or both (the repeat is skipped), never a second copy or none.
-  package func takeReturns(_ ids: [String], into drafts: [UUID: String]) {
+  /// Those of `ids` that are on disk with the draft holding them, in full. Only these may
+  /// be acknowledged to the session host, which then drops its copy of the text.
+  package func savedReturns(among ids: [String]) -> [String] {
     lock.withLock {
-      submitted = drafts
-      applied = Array((receipts().filter { !ids.contains($0) } + ids).suffix(Self.maxReturnReceipts))
-      if url != nil { pending = drafts }
+      let taken = Set(loaded().returned)
+      return ids.filter { taken.contains($0) && !unsaved.contains($0) }
     }
-    flush()
+  }
+
+  /// Record that `thread`'s draft in `drafts` now holds the returned prompts `ids`, and
+  /// write both to the one file before returning. Call it before the new draft is shown
+  /// or handed to `save`, so no write can carry the text without the ids.
+  ///
+  /// True when the file now holds that draft whole, with every id: a crash then finds
+  /// both (a repeat from the host is skipped). False when the write failed or would not
+  /// keep the whole text. The ids are still remembered for this run and go out with the
+  /// next write that succeeds, but they must not be acknowledged yet.
+  @discardableResult
+  package func takeReturns(_ ids: [String], thread: UUID, into drafts: [UUID: String]) -> Bool {
+    let extras = lock.withLock { () -> Extras in
+      submitted = drafts
+      var next = loaded()
+      next.returned = next.returned.filter { !ids.contains($0) } + ids
+      next.uncapped.insert(thread)
+      self.extras = next
+      unsaved.formUnion(ids)
+      // This write replaces whatever was waiting; a timer already set finds nothing to do.
+      pending = nil
+      return next
+    }
+    guard url != nil else {
+      lock.withLock { unsaved.subtract(ids) }
+      return true
+    }
+    // Behind any write already running, so an older one can't land after this.
+    return queue.sync { write(drafts, extras, checking: thread) }
+  }
+
+  /// The session host has heard that `ids` were saved and will not send them again, so
+  /// they need not be kept. The file loses them with its next write.
+  package func confirmReturns(_ ids: [String]) {
+    lock.withLock {
+      var next = loaded()
+      next.returned.removeAll { ids.contains($0) }
+      extras = next
+      unsaved.subtract(ids)
+    }
   }
 
   /// Call with `lock` held.
-  private func receipts() -> [String] {
-    if let applied { return applied }
-    var read: [String] = []
-    if let url, let data = Self.readable(url) { read = Self.decodeReturns(data) }
-    applied = read
+  private func loaded() -> Extras {
+    if let extras { return extras }
+    var read = Extras()
+    if let url, let data = Self.readable(url) {
+      read.returned = Self.decodeReturns(data)
+      read.uncapped = Self.decodeUncapped(data)
+    }
+    extras = read
     return read
   }
 
@@ -119,28 +168,66 @@ package final class DraftStore: @unchecked Sendable {
   }
 
   private func writePending() {
-    let (drafts, taken) = lock.withLock { () -> ([UUID: String]?, [String]) in
+    let (drafts, extras) = lock.withLock { () -> ([UUID: String]?, Extras) in
       scheduled = false
       defer { pending = nil }
+      guard let pending else { return (nil, Extras()) }
       // Every write carries the receipts, or a later keystroke's save would drop them.
-      return (pending, pending == nil ? [] : receipts())
+      // A draft that is back under the limit no longer needs its exemption.
+      var next = loaded()
+      next.uncapped = next.uncapped.filter { (pending[$0]?.utf8.count ?? 0) > Self.maxDraftBytes }
+      self.extras = next
+      return (pending, next)
     }
-    guard let drafts, let url else { return }
-    try? FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? Self.encode(drafts, returned: taken).write(to: url, options: .atomic)
+    guard let drafts else { return }
+    write(drafts, extras, checking: nil)
+  }
+
+  /// On `queue`. Whether the file was written, and (for `thread`) holds its draft whole.
+  @discardableResult
+  private func write(_ drafts: [UUID: String], _ extras: Extras, checking thread: UUID?) -> Bool {
+    guard let url else { return true }
+    let data = Self.encode(drafts, returned: extras.returned, uncapped: extras.uncapped)
+    if let thread {
+      // Read back what a relaunch would: the count limit or an encoding failure must not
+      // pass for a save.
+      guard Self.decode(data)[thread] == drafts[thread].flatMap({ $0.isEmpty ? nil : $0 }),
+        Set(Self.decodeReturns(data)).isSuperset(of: extras.returned)
+      else { return false }
+    }
+    do {
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try data.write(to: url, options: .atomic)
+    } catch {
+      NSLog("walrus: could not save drafts: %@", error.localizedDescription)
+      return false
+    }
+    lock.withLock { unsaved.subtract(extras.returned) }
+    return true
   }
 
   // MARK: Format
 
-  /// `{"version": 1, "drafts": {"<thread uuid>": "text"}, "returned": ["<prompt id>"]}`.
-  /// `returned` is left out when empty; builds from before it ignore the key.
-  package static func encode(_ drafts: [UUID: String], returned: [String] = []) -> Data {
+  /// `{"version": 1, "drafts": {"<thread uuid>": "text"}, "returned": ["<prompt id>"],
+  /// "uncapped": ["<thread uuid>"]}`. `returned` and `uncapped` are left out when empty;
+  /// builds from before them ignore the keys.
+  package static func encode(_ drafts: [UUID: String], returned: [String] = [], uncapped: Set<UUID> = []) -> Data {
     var out: [String: String] = [:]
-    for (id, text) in bounded(drafts) { out[id.uuidString] = text }
+    for (id, text) in bounded(drafts, uncapped: uncapped) { out[id.uuidString] = text }
     var object: [String: Any] = ["version": 1, "drafts": out]
-    if !returned.isEmpty { object["returned"] = Array(returned.suffix(maxReturnReceipts)) }
+    if !returned.isEmpty { object["returned"] = returned }
+    let whole = uncapped.filter { out[$0.uuidString] != nil }.map(\.uuidString).sorted()
+    if !whole.isEmpty { object["uncapped"] = whole }
     return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+  }
+
+  /// The threads whose draft a saved file keeps whole. Never fails, like `decode`.
+  package static func decodeUncapped(_ data: Data) -> Set<UUID> {
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let saved = object["uncapped"] as? [Any]
+    else { return [] }
+    return Set(saved.prefix(maxDrafts).compactMap { ($0 as? String).flatMap(UUID.init(uuidString:)) })
   }
 
   /// The returned-prompt receipts in a saved file. Never fails, like `decode`.
@@ -161,18 +248,22 @@ package final class DraftStore: @unchecked Sendable {
       guard let id = UUID(uuidString: key), let text = value as? String else { continue }
       drafts[id] = text
     }
-    return bounded(drafts)
+    // The file's size limit still bounds a draft it says to keep whole.
+    return bounded(drafts, uncapped: decodeUncapped(data))
   }
 
-  /// Drops empty drafts, truncates oversized ones and limits how many there are.
-  package static func bounded(_ drafts: [UUID: String]) -> [UUID: String] {
+  /// Drops empty drafts, truncates oversized ones and limits how many there are. A draft
+  /// in `uncapped` holds returned prompts: it is kept first and never cut.
+  package static func bounded(_ drafts: [UUID: String], uncapped: Set<UUID> = []) -> [UUID: String] {
     var out: [UUID: String] = [:]
     // Sorted so the limit keeps the same drafts on every save.
-    let ids = drafts.count > maxDrafts ? drafts.keys.sorted { $0.uuidString < $1.uuidString } : Array(drafts.keys)
+    let ids = drafts.count > maxDrafts
+      ? drafts.keys.sorted { (uncapped.contains($0) ? 0 : 1, $0.uuidString) < (uncapped.contains($1) ? 0 : 1, $1.uuidString) }
+      : Array(drafts.keys)
     for id in ids {
       guard out.count < maxDrafts else { break }
       guard let text = drafts[id], !text.isEmpty else { continue }
-      out[id] = truncated(text)
+      out[id] = uncapped.contains(id) ? text : truncated(text)
     }
     return out
   }

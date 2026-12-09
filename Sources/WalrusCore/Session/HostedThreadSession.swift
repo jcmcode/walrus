@@ -23,6 +23,8 @@ struct SessionPresentation: Codable, Equatable {
   var queuedIDs: [String]?
   var retryItemID: String?
   var turnStarted: Date?
+  /// A Retry attempt is waiting to go out. It is not in `queued`.
+  var pendingRetry: Bool?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -46,6 +48,7 @@ struct SessionPresentation: Codable, Equatable {
     queuedIDs = s.queuedIDs
     retryItemID = s.retryItemID
     turnStarted = s.turnStarted
+    pendingRetry = s.hasPendingPrompts && s.queued.isEmpty ? true : nil
   }
 }
 
@@ -164,13 +167,20 @@ final class HostedThreadSession: ThreadSession {
   @Observable final class RemoteState {
     var queued: [String] = []
     var queuedIDs: [String]?
+    var pendingRetry = false
     var pid: Int32?
   }
   private let remote = RemoteState()
   override var queued: [String] { remote.queued }
   /// Nil (rows shown without controls) unless the host can take `unqueue`.
   override var queuedIDs: [String]? {
-    client.supports(.queueEditing) ? remote.queuedIDs : nil
+    client.supports(.queueEditing) && !thread.isSubagent ? remote.queuedIDs : nil
+  }
+  override var hasPendingPrompts: Bool { !remote.queued.isEmpty || remote.pendingRetry }
+  override var hasUniquePromptIDs: Bool { client.supports(.uniquePromptIDs) }
+  override func hostLists(_ feature: SessionHostFeature) -> Bool { client.supports(feature) }
+  override func returnsSaved(_ ids: [String], confirmed: @escaping @MainActor () -> Void) {
+    client.acknowledgeReturns(ids, confirmed: confirmed)
   }
   override var agentPID: Int32? { remote.pid }
   /// A connect is on its way: views call `connect()` on every appearance.
@@ -205,6 +215,7 @@ final class HostedThreadSession: ThreadSession {
     remote.pid = nil
     remote.queued = []
     remote.queuedIDs = nil
+    remote.pendingRetry = false
     turnStarted = nil
     permission = nil
     perform(spec.enabled && !handedOff && !thread.archived ? .connect : .shutdown)
@@ -242,7 +253,7 @@ final class HostedThreadSession: ThreadSession {
     perform(.unqueue(id, edit))
   }
   override func retry() {
-    guard client.supports(.retry), spec.enabled, let shown = retryItemID else { return }
+    guard client.supports(.retry), spec.enabled, !thread.isSubagent, let shown = retryItemID else { return }
     retryItemID = nil  // a second click must not resend it twice
     perform(.retry(shown))
   }
@@ -305,6 +316,7 @@ final class HostedThreadSession: ThreadSession {
     if agentVersion != s.version { agentVersion = s.version }
     if remote.queued != s.queued { remote.queued = s.queued }
     if remote.queuedIDs != s.queuedIDs { remote.queuedIDs = s.queuedIDs }
+    if remote.pendingRetry != (s.pendingRetry == true) { remote.pendingRetry = s.pendingRetry == true }
     if remote.pid != s.pid { remote.pid = s.pid }
     let retryID = client.supports(.retry) ? s.retryItemID : nil
     if retryItemID != retryID { retryItemID = retryID }

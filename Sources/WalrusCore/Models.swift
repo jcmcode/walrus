@@ -226,6 +226,10 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   /// On a user message: how many more times Retry sent it to an agent that already had it
   /// (additive; nil for nearly every row). See `ThreadSession.replayTail`.
   public var resent: Int?
+  /// On a user message: the agent never received it. It was put back in the transcript
+  /// because nothing could take it back to a composer (additive; nil otherwise). Such a row
+  /// is not a turn, so a `session/load` replay is not lined up against it.
+  public var unsent: Bool?
 
   public init(
     id: String = UUID().uuidString, kind: Kind, text: String = "", tool: ToolInfo? = nil,
@@ -327,7 +331,10 @@ public struct PermissionOption: Codable, Hashable, Sendable, Identifiable {
 }
 
 public struct PermissionPrompt: Codable, Hashable, Sendable, Identifiable {
-  public var id: String  // JSON-RPC request id, stringified
+  /// Unique to this one prompt, minted by the session that owns it. Not the adapter's
+  /// JSON-RPC request id, which recurs after a reconnect: an answer kept from an earlier
+  /// prompt (a notification banner) must never match a later one.
+  public var id: String
   public var tool: ToolInfo?
   public var options: [PermissionOption]
 

@@ -233,12 +233,28 @@ func promptQueueTests(_ t: T) throws {
       s.returnsUnsentPrompts = false
       s.terminateNow()
       t.eq(users(s), ["hello", "one", "two"])
+      // The host stopping with no window: the queue and a prompt never written stay, but
+      // under a line saying so, and marked so a replay is not lined up against them.
+      let (m, _) = rig.session()
+      m.send("hello")
+      t.expect(rig.wait { m.status == .idle && replies(m).count == 1 })
+      m.send("preparing", attachments: [Attachment(kind: .file, path: rig.script.path)])
+      m.send("waiting")
+      m.returnsUnsentPrompts = false
+      m.marksUnsentPrompts = true
+      m.terminateNow()
+      t.eq(m.items.suffix(3).map(\.text), ["Not sent to the agent:", "preparing", "waiting"])
+      t.eq(m.items.suffix(2).map(\.unsent), [true, true])
+      t.eq(m.items.first { $0.text == "hello" }?.unsent, nil)
+      t.eq(m.items.last { $0.text == "preparing" }?.attachments?.count, 1)
+      t.expect(consistent(m))
       // Prompts a window never came back for return to the transcript, marked unsent.
       s.putBack([ReturnedPrompt(id: "r1", text: "lost"), ReturnedPrompt(text: "", attachments: [
         Attachment(kind: .file, path: rig.script.path)])])
       t.eq(users(s), ["hello", "one", "two", "lost", ""])
       t.eq(s.items.first { $0.kind == .info }?.text, "Not sent to the agent:")
       t.eq(s.items.last?.attachments?.count, 1)
+      t.eq(s.items.suffix(2).map(\.unsent), [true, true])
       t.expect(consistent(s))
     }
 
@@ -258,9 +274,16 @@ func promptQueueTests(_ t: T) throws {
       t.eq(users(s), ["first"])
       t.eq(s.retryItemID, s.items.last?.id)
       t.eq(s.items.first?.resent, nil)  // it never reached an agent
+      // The button under an error that is no longer the current one does nothing.
+      s.retry(errorID: "an earlier error")
+      t.eq(s.retryItemID, s.items.last?.id)
+      t.expect(!s.hasPendingPrompts)
       // Stop while the attempt waits to connect drops the attempt, never its bubble.
-      s.retry()
+      s.retry(errorID: s.retryItemID ?? "")
+      // Not listed as a follow-up, but it is work the session still owes.
+      t.expect(s.queued.isEmpty && s.hasPendingPrompts && s.hasWorkForUpdate)
       s.cancel()
+      t.expect(!s.hasPendingPrompts)
       t.eq(inbox.texts, ["second"])
       t.eq(users(s), ["first"])
       t.eq(s.queued, [])
@@ -327,38 +350,94 @@ func promptQueueTests(_ t: T) throws {
     }
 
     // A session/load replay after a Retry: the agent's history can hold the prompt twice
-    // under the one bubble shown here, and must not be appended as a new turn.
+    // under the one bubble shown here, or only once. Either way no real turn is dropped or
+    // shown twice.
     do {
-      var again = ChatItem(id: "u", kind: .user, text: "A")
-      let cache = [again, ChatItem(kind: .assistant, text: "half"), ChatItem(kind: .error, text: "boom"),
-        ChatItem(kind: .assistant, text: "done")]
-      let replay = [ChatItem(kind: .user, text: "A"), ChatItem(kind: .assistant, text: "half"),
-        ChatItem(kind: .user, text: "A"), ChatItem(kind: .assistant, text: "done")]
-      t.eq(ThreadSession.replayTail(cache: cache, replay: replay).map(\.text), ["A", "done"])  // uncounted
-      again.resent = 1
-      let counted = [again] + cache.dropFirst()
-      t.eq(ThreadSession.replayTail(cache: counted, replay: replay), [])
-      // The agent only kept one of them: still nothing to add.
-      t.eq(ThreadSession.replayTail(cache: counted, replay: Array(replay.suffix(2))), [])
-      // Turns continued elsewhere are still appended after it.
-      let more = replay + [ChatItem(kind: .user, text: "B"), ChatItem(kind: .assistant, text: "b")]
-      t.eq(ThreadSession.replayTail(cache: counted, replay: more).map(\.text), ["B", "b"])
-      t.eq(ThreadSession.replayTail(cache: [], replay: replay).count, 4)
-      again.resent = .max  // a damaged count is bounded
-      t.eq(ThreadSession.replayTail(cache: [again], replay: replay), [])
+      func user(_ text: String, resent: Int? = nil, unsent: Bool? = nil) -> ChatItem {
+        var item = ChatItem(kind: .user, text: text)
+        item.resent = resent
+        item.unsent = unsent
+        return item
+      }
+      func said(_ text: String) -> ChatItem { ChatItem(kind: .assistant, text: text) }
+      func tail(_ cache: [ChatItem], _ replay: [ChatItem]) -> [String] {
+        ThreadSession.replayTail(cache: cache, replay: replay).map(\.text)
+      }
+      let cache = [user("A", resent: 1), said("half"), ChatItem(kind: .error, text: "boom"), said("done")]
+      let twice = [user("A"), said("half"), user("A"), said("done")]
+      t.eq(tail([user("A"), said("half")], twice), ["A", "done"])  // uncounted, it reads as a new turn
+      t.eq(tail(cache, twice), [])
+      t.eq(tail(cache, [user("A"), said("done")]), [])  // the agent kept one of them
+      // Turns continued in the agent's own TUI follow, whichever the agent kept.
+      let b = [user("B"), said("b")]
+      t.eq(tail(cache, twice + b), ["B", "b"])
+      t.eq(tail(cache, [user("A"), said("done")] + b), ["B", "b"])
+      // Many retries, all recorded: none comes back as a turn.
+      let often = [user("A", resent: 17), said("done")]
+      let all = (0..<18).flatMap { _ in [user("A"), said("x")] }
+      t.eq(tail(often, all), [])
+      t.eq(tail(often, all + b), ["B", "b"])
+      t.eq(tail([user("A", resent: .max)], twice), [])  // a damaged count can't trap
+      // A retried turn in the middle, and the same text sent on purpose after it.
+      t.eq(tail([user("A", resent: 1), user("C")], [user("A"), user("A"), user("C")] + b), ["B", "b"])
+      t.eq(tail([user("A", resent: 1), user("C")], [user("A"), user("C")] + b), ["B", "b"])
+      t.eq(tail([user("A", resent: 1), user("A")], [user("A"), user("A"), user("A")] + b), ["B", "b"])
+      // A prompt put back as unsent was never a turn: it doesn't stand in for B.
+      let put = [user("A"), said("a"), ChatItem(kind: .info, text: "Not sent to the agent:"), user("Q", unsent: true)]
+      t.eq(tail(put, [user("A"), said("a")] + b), ["B", "b"])
+      t.eq(tail(put, [user("A"), said("a")]), [])
+      t.eq(tail([user("Q", unsent: true)], b), ["B", "b"])
+      // Unchanged otherwise: nothing new, a different history, an empty cache.
+      t.eq(tail([user("A"), user("B")], [user("A"), user("B")]), [])
+      t.eq(tail([user("A"), user("B")], [user("X"), user("B"), user("C")]), ["C"])
+      t.eq(tail([user("A"), user("B")], [user("X"), user("Y"), user("Z")]), [])
+      t.eq(tail([], twice).count, 4)
+      // The disposition survives the transcript cache, and old rows have none.
+      let saved = try? JSONDecoder().decode(ChatItem.self, from: JSONEncoder().encode(user("Q", unsent: true)))
+      t.eq(saved?.unsent, true)
+      t.eq((try? JSONDecoder().decode(ChatItem.self, from: Data(#"{"id":"u","kind":"user","text":"x","date":0}"#.utf8)))?.unsent, nil)
+    }
+
+    // Permission prompts get their own ids, not the adapter's request ids: those start
+    // over after a reconnect, where an answer held for an old prompt would match a new one.
+    do {
+      let (s, _) = rig.session()
+      t.expect(s.hasUniquePromptIDs)
+      s.send("perm2")
+      t.expect(rig.wait { s.permission != nil })
+      let first = s.permission?.id ?? ""
+      t.expect(UUID(uuidString: first) != nil, "not the adapter's id: \(first)")
+      s.respond(promptID: "a", optionID: "allow")  // the adapter's id answers nothing
+      t.eq(s.permission?.id, first)
+      s.respond(promptID: first, optionID: "allow")
+      t.expect(rig.wait { s.permission != nil && s.permission?.id != first })
+      let second = s.permission?.id ?? ""
+      s.respond(promptID: first, optionID: "allow")  // a stale answer
+      t.eq(s.permission?.id, second)
+      s.respond(promptID: second, optionID: "deny")
+      t.expect(rig.wait { s.status == .idle })
+      // The same requests again after a reconnect: new ids, and the old ones match nothing.
+      s.shutdown()
+      s.send("perm2")
+      t.expect(rig.wait { s.permission != nil })
+      t.expect(s.permission?.id != first && s.permission?.id != second)
+      s.respond(promptID: first, optionID: "allow")
+      t.expect(s.permission != nil && s.status == .needsInput)
+      s.terminateNow()
     }
 
     // Returned prompts are saved with their ids in one write, and taken at most once.
     do {
       let url = rig.dir.appendingPathComponent("drafts.json")
-      let a = UUID()
+      let a = UUID(), b = UUID()
       let store = DraftStore(url: url, delay: 60)  // only a synchronous write can land
       t.expect(!store.hasTakenReturn("r1"))
-      store.takeReturns(["r1", "r2"], into: [a: "back\n\ntyping"])
+      t.expect(store.takeReturns(["r1", "r2"], thread: a, into: [a: "back\n\ntyping"]))
       let onDisk = try? Data(contentsOf: url)
-      t.eq(onDisk.map(DraftStore.decode), [a: "back\n\ntyping"])
+      t.eq(onDisk.map { DraftStore.decode($0) }, [a: "back\n\ntyping"])
       t.eq(onDisk.map(DraftStore.decodeReturns), ["r1", "r2"])
       t.expect(store.hasTakenReturn("r1") && !store.hasTakenReturn("r3"))
+      t.eq(store.savedReturns(among: ["r2", "r3", "r1"]), ["r2", "r1"])
       // A relaunch still knows them, and a later ordinary save keeps them.
       let reopened = DraftStore(url: url, delay: 0)
       t.expect(reopened.hasTakenReturn("r2"))
@@ -366,13 +445,56 @@ func promptQueueTests(_ t: T) throws {
       reopened.flush()
       t.eq((try? Data(contentsOf: url)).map(DraftStore.decodeReturns), ["r1", "r2"])
       t.eq(DraftStore(url: url).load(keeping: [a]), [a: "typing on"])
-      reopened.takeReturns((0..<DraftStore.maxReturnReceipts).map { "n\($0)" }, into: [:])
-      t.expect(!reopened.hasTakenReturn("r1") && reopened.hasTakenReturn("n0"))
+      // Receipts are kept until the host confirms them, however many: a batch larger than
+      // any cap must still be skipped when it is sent again.
+      let many = (0..<600).map { "n\($0)" }
+      t.expect(reopened.takeReturns(many, thread: a, into: [a: "typing on"]))
+      let again = DraftStore(url: url)
+      t.expect(again.hasTakenReturn("r1") && again.hasTakenReturn("n0") && again.hasTakenReturn("n599"))
+      again.confirmReturns(many + ["r1"])
+      t.expect(!again.hasTakenReturn("n0") && !again.hasTakenReturn("r1") && again.hasTakenReturn("r2"))
+      again.save([a: "typing on"])
+      again.flush()
+      t.eq((try? Data(contentsOf: url)).map(DraftStore.decodeReturns), ["r2"])
+
+      // Two long prompts come back into one draft: together they pass the per-draft cap,
+      // and none of their text may be cut. It stays whole through later saves and a reload.
+      let long = String(repeating: "x", count: 200 * 1024)
+      let both = long + "\n\n" + long
+      let pasted = String(repeating: "p", count: DraftStore.maxDraftBytes + 10)
+      t.expect(again.takeReturns(["big1", "big2"], thread: a, into: [a: both, b: pasted]))
+      t.eq(again.savedReturns(among: ["big1", "big2"]), ["big1", "big2"])
+      t.eq(DraftStore(url: url).load(keeping: nil)[a]?.utf8.count, both.utf8.count)
+      t.eq(DraftStore(url: url).load(keeping: nil)[b]?.utf8.count, DraftStore.maxDraftBytes)  // an ordinary paste is still cut
+      again.save([a: both + " more", b: pasted])
+      again.flush()
+      t.eq(DraftStore(url: url).load(keeping: nil)[a], both + " more")
+      again.save([a: "short"])
+      again.flush()
+      t.eq(DraftStore.decodeUncapped((try? Data(contentsOf: url)) ?? Data()), [])
+
+      // A write that fails is reported: the ids are remembered for this run (a repeat is
+      // still skipped) but are not saved, so they are not acknowledged.
+      let blocked = rig.dir.appendingPathComponent("not-a-folder")
+      try? Data("x".utf8).write(to: blocked)
+      let failing = DraftStore(url: blocked.appendingPathComponent("drafts.json"), delay: 60)
+      t.expect(!failing.takeReturns(["f1"], thread: a, into: [a: "text"]))
+      t.expect(failing.hasTakenReturn("f1"))
+      t.eq(failing.savedReturns(among: ["f1"]), [])
+      // More drafts than the file keeps: the one holding returned text is never the one dropped.
+      var crowd: [UUID: String] = [:]
+      for _ in 0..<(DraftStore.maxDrafts + 50) { crowd[UUID()] = "x" }
+      let z = UUID(uuidString: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")!
+      crowd[z] = "returned"
+      t.expect(again.takeReturns(["crowd"], thread: z, into: crowd))
+      t.eq(DraftStore(url: url).load(keeping: nil)[z], "returned")
+
       t.eq(DraftStore.decodeReturns(Data(#"{"returned":[1,"x",null]}"#.utf8)), ["x"])
       t.eq(DraftStore.decodeReturns(Data("garbage".utf8)), [])
       let memory = DraftStore(url: nil)
-      memory.takeReturns(["m"], into: [a: "x"])
+      t.expect(memory.takeReturns(["m"], thread: a, into: [a: "x"]))
       t.expect(memory.hasTakenReturn("m"))
+      t.eq(memory.savedReturns(among: ["m"]), ["m"])
       t.eq(memory.latest, [a: "x"])
     }
 
@@ -498,7 +620,10 @@ func sessionHostQueueTests(_ t: T) throws {
         if let s = state.mirrors[info.id] { return s }
         guard let client else { return nil }
         let s = client.session(info, spec: spec, cached: [])
-        s.onPromptsReturned = { _, back in state.returned += back.map(\.text) }
+        s.onPromptsReturned = { [weak s] _, back in
+          state.returned += back.map(\.text)
+          s?.returnsSaved(back.compactMap(\.id)) {}  // as a window that saved them
+        }
         state.mirrors[info.id] = s
         return s
       }
@@ -513,6 +638,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let (client, s, window) = try open()
       defer { try? client.quit() }
       t.eq(client.hostFeatures, Set(SessionHostFeature.all))
+      t.expect(s.hasUniquePromptIDs && s.hostLists(.uniquePromptIDs))
       s.send("sleep")
       t.expect(rig.wait { s.status == .working && s.turnStarted != nil }, "the mirror sees the turn's start")
       _ = rig.wait(0.3) { false }
@@ -584,25 +710,28 @@ func sessionHostQueueTests(_ t: T) throws {
       @MainActor final class Seen {
         var mirror: ThreadSession?
         var returned: [ReturnedPrompt] = []
+        var confirmed: [String] = []
       }
-      /// A window whose process is `owner`, so killing that plays a crash. The first one
-      /// starts the host; without `receipts` that host doesn't list them, so no window
-      /// ever acknowledges a return, as if each died just before it could.
-      @MainActor func attach(window: [String]? = nil) throws -> (SessionHostClient, Seen, Process) {
+      /// A window whose process is `owner`, so killing that plays a crash. Without
+      /// `receipts` it takes prompts back but never says it saved them, as a window does
+      /// whose draft write failed, or that died just before it could.
+      @MainActor func attach(window: [String]? = nil, grace: TimeInterval = 60) throws -> (SessionHostClient, Seen, Process) {
         let owner = Process()
         owner.executableURL = URL(fileURLWithPath: "/bin/sleep")
         owner.arguments = ["120"]
         try owner.run()
         let client = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
-          bridgePath: bridge, grace: 60, owner: owner.processIdentifier,
-          hostFeatures: receipts ? nil : SessionHostFeature.all.filter { $0 != SessionHostFeature.returnReceipts.rawValue },
-          windowFeatures: window)
+          bridgePath: bridge, grace: grace, owner: owner.processIdentifier, windowFeatures: window)
         let seen = Seen()
         client.sessionForDelivery = { [weak client] info in
           if let s = seen.mirror { return s }
           guard let client else { return nil }
           let s = client.session(info, spec: spec, cached: [])
-          s.onPromptsReturned = { _, back in seen.returned += back }
+          s.onPromptsReturned = { [weak s] _, back in
+            seen.returned += back
+            let ids = back.compactMap(\.id)
+            if receipts { s?.returnsSaved(ids) { seen.confirmed += ids } }
+          }
           seen.mirror = s
           return s
         }
@@ -628,7 +757,10 @@ func sessionHostQueueTests(_ t: T) throws {
       s.removeQueued(s.queuedIDs![0], edit: true)
       t.expect(rig.wait { one.returned.map(\.text) == ["a"] })
       t.expect(one.returned.first?.id != nil, "a return crosses the socket with its id")
-      first.settle()  // a receipt, when this host takes them, has arrived
+      first.settle()  // a receipt, when one was sent, has arrived
+      t.eq(one.confirmed, receipts ? one.returned.compactMap(\.id) : [])
+      let onFile = dir.appendingPathComponent("session-returns.json")
+      t.expect(FileManager.default.fileExists(atPath: onFile.path) == !receipts, "kept on disk until a receipt")
       crash(first, firstOwner)  // the turn is still running, so the host waits for a window
 
       let (second, two, secondOwner) = try attach()
@@ -654,11 +786,54 @@ func sessionHostQueueTests(_ t: T) throws {
         t.eq(rows.filter { $0.kind == .user }.map(\.text), ["sleep", "a", "b"])
         t.expect(rows.contains { $0.kind == .info && $0.text == "Not sent to the agent:" })
         t.eq(Set(rows.filter { $0.kind == .user }.map(\.id)).isSuperset(of: Set(held.compactMap(\.id))), true)
+        t.expect(rows.filter { $0.kind == .user && $0.text != "sleep" }.allSatisfy { $0.unsent == true })
+        t.expect(!FileManager.default.fileExists(atPath: onFile.path), "the transcript is their copy now")
         try third.quit()
         thirdOwner.terminate()
       } else {
+        // Stop Agents and Quit with a queue, and the reply is all the window gets: the
+        // host leaves the prompts on file. The next host offers them again under the same
+        // ids (a window that saved them skips those) and forgets them on its receipt.
+        t.expect(rig.wait { two.mirror?.status == .idle })
+        let s2 = two.mirror!
+        s2.send("sleep")
+        t.expect(rig.wait { s2.status == .working })
+        _ = rig.wait(0.3) { false }
+        s2.send("at quit")
+        t.expect(rig.wait { s2.queued == ["at quit"] })
+        two.returned = []
         try second.quit()
         secondOwner.terminate()
+        t.eq(two.returned.map(\.text), ["at quit"])
+        t.expect(two.confirmed.count == 1, "nobody is left to confirm the returns of the quit")
+        t.expect(FileManager.default.fileExists(atPath: onFile.path))
+        let (next, four, nextOwner) = try attach(grace: 1)
+        next.settle()
+        t.expect(four.returned == two.returned, "offered again by the next host, same id")
+        t.expect(rig.wait { next.settle(); return four.confirmed == two.returned.compactMap(\.id) })
+        t.expect(!FileManager.default.fileExists(atPath: onFile.path))
+
+        // The window dies and nobody comes back in time: the host stops its agents. The
+        // follow-up that was waiting is not left as a bubble that looks sent; it is on
+        // file for the next window's composer.
+        let s3 = next.sessionForDelivery!(thread)!
+        s3.send("sleep")
+        t.expect(rig.wait { s3.status == .working && s3.agentPID != nil })
+        _ = rig.wait(0.3) { false }
+        s3.send("late")
+        t.expect(rig.wait { s3.queued == ["late"] })
+        let pid = s3.agentPID
+        crash(next, nextOwner)
+        t.expect(rig.wait { !FakeAgentRig.alive(pid) }, "stopped when the grace period ends")
+        t.expect(rig.wait { FileManager.default.fileExists(atPath: onFile.path) })
+        _ = rig.wait(0.5) { false }
+        store.flush()
+        t.expect(!store.loadTranscript(thread.id).contains { $0.text == "late" })
+        let (last, five, lastOwner) = try attach()
+        last.settle()
+        t.eq(five.returned.map(\.text), ["late"])
+        try last.quit()
+        lastOwner.terminate()
       }
     }
 
@@ -669,6 +844,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let (client, s, _) = try open(host: [])
       defer { try? client.quit() }
       t.eq(client.hostFeatures, [])
+      t.expect(!s.hasUniquePromptIDs && !s.hostLists(.uniquePromptIDs), "no deferred answers on an older host")
       s.send("sleep")
       t.expect(rig.wait { s.status == .working })
       _ = rig.wait(0.3) { false }

@@ -7,15 +7,26 @@ extension AppModel {
   /// attachments back in the tray. The draft lives here, so this works for a thread that
   /// isn't on screen; a mounted composer reloads its text when `draftRestores` moves.
   ///
-  /// The session host sends a return again until it hears it was saved, and it is told so
-  /// as soon as this returns. So a prompt whose id was already taken is skipped, and the
-  /// merged draft is on disk with those ids before this returns (`DraftStore.takeReturns`).
+  /// The session host keeps a return, and sends it again to the next window, until it is
+  /// told the text was saved. So a prompt whose id was already taken is skipped, and only
+  /// ids that are on disk with their draft in full are acknowledged
+  /// (`DraftStore.savedReturns`). The merged draft and the ids are written together before
+  /// the draft is published here: its own debounced save can then never carry the text
+  /// without the ids, which a crash would turn into a second copy.
   func restoreDraft(_ thread: UUID, _ returned: [ReturnedPrompt]) {
     let prompts = returned.filter { p in p.id.map { !draftStore.hasTakenReturn($0) } ?? true }
+    defer {
+      let saved = draftStore.savedReturns(among: returned.compactMap(\.id))
+      if !saved.isEmpty {
+        existingSession(thread)?.returnsSaved(saved) { [draftStore] in draftStore.confirmReturns(saved) }
+      }
+    }
     guard !prompts.isEmpty else { return }
-    defer { draftStore.takeReturns(prompts.compactMap(\.id), into: drafts) }
     let merged = ReturnedPrompt.mergedDraft(drafts[thread], returning: prompts)
-    drafts[thread] = merged.isEmpty ? nil : merged
+    var next = drafts
+    next[thread] = merged.isEmpty ? nil : merged
+    draftStore.takeReturns(prompts.compactMap(\.id), thread: thread, into: next)
+    drafts = next
     let files = prompts.flatMap(\.attachments)
     if !files.isEmpty {
       draftAttachments[thread] = AttachmentStaging.merge(files, draftAttachments[thread] ?? [])
