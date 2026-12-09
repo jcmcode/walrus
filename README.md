@@ -23,15 +23,16 @@ A lightweight native macOS app for working with all your coding agents in one pl
   **Ask Agent About This Hunk** that land in the composer. The thread's agent can draft the commit message.
 - **Landing the work.** Create a pull request from the branch button, see its checks and send the
   failing logs to the agent (PR + CI badge via `gh`), or merge a worktree branch into its base from
-  the thread's context menu. Every step shows what it will do first, and a merge never pushes.
+  the thread's context menu. Every step shows what it will do first. A merge never pushes, and a
+  conflict is refused before your main checkout is touched (needs Git 2.38+).
 - **Files panel.** ⇧⌘E browses the checkout and searches file names or contents. File links in chat
   open at the line they name, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
   session logs).
-- Notifications that say what happened, with **Allow Once** / **Deny** on the banner when the whole
-  command fits on it, plus a dock badge, unread dots in the sidebar, a menu bar extra and the ⌘K
+- Notifications that say what happened, with **Allow Once** / **Deny** on the banner when it shows
+  the whole shell command on one line, plus a dock badge, unread dots in the sidebar, a menu bar extra and the ⌘K
   command palette. Choose which events notify in Settings › General, or mute a single thread.
 
 ## Install
@@ -77,7 +78,9 @@ Settings › General › Updates to change this).
 
 Closing the window leaves agents running. During an update, a background helper keeps Chat
 turns, queued prompts, permission requests, and subagents alive. The new window reconnects
-to them automatically. Choosing **Quit Walrus** stops Chat agents after the usual confirmation.
+to them automatically. **Quit Walrus** asks first when agents are still working: **Quit** keeps
+them running for 10 minutes so you can reopen Walrus and pick up where they are, and
+**Stop Agents and Quit** stops them at once. If Walrus isn't reopened in time, they stop.
 Terminal UI sessions keep running in tmux.
 
 **Releasing is automatic.** Every push to `main` runs `.github/workflows/release.yml`, which tests,
@@ -165,8 +168,8 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌘. | Stop |
 | ⇧⌘E | Toggle files |
 | ⌘1–9 | Jump to thread, in sidebar order |
-| ⌃Tab / ⌃⇧Tab | Next / previous thread |
-| ⇧⌘J | Next thread needing attention (permission prompts, then errors, then unread) |
+| ⌃Tab / ⌃⇧Tab | Next / previous thread (a text field other than the composer keeps the key) |
+| ⇧⌘J | Next thread needing attention (permission prompts, then errors, then unread), opening a waiting subagent |
 | ⌃1–9 | Switch to project N |
 | ⇧⌘] / ⇧⌘[ | Next / previous project |
 | ⌥⌘←→↑↓ | Focus the pane in that direction |
