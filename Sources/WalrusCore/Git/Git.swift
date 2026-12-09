@@ -16,8 +16,15 @@ public enum Git {
     let exists = g(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).ok
     let args = exists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path]
     let r = g(repo, args)
-    if r.ok { FreshWorktrees.note(path) }
     return r.ok ? .success(path) : .failure(fail(r))
+  }
+
+  /// `addWorktree(repo:branch:root:)` returning the `FreshWorktrees.Token` for the checkout
+  /// it created, so only this launch can claim worktree setup for it.
+  package static func addWorktreeWithReceipt(repo: String, branch: String, root: String)
+    -> Result<(path: String, freshToken: FreshWorktrees.Token?), GitError>
+  {
+    addWorktree(repo: repo, branch: branch, root: root).map { ($0, FreshWorktrees.note($0)) }
   }
 
   static func worktreePath(repo: String, branch: String, root: String) -> String {
@@ -51,7 +58,7 @@ public enum Git {
     // and even a failed checkout hook can leave a registered worktree behind.
     let create = g(repo, ["branch", "--no-track", "--", branch, head])
     guard create.ok else { return .failure(fail(create)) }
-    let created = NewWorktree(repo: repo, path: path, branch: branch, head: head)
+    var created = NewWorktree(repo: repo, path: path, branch: branch, head: head)
     let checkout = g(repo, ["worktree", "add", "--", path, branch])
     guard checkout.ok else {
       if checkout.status == 124 {
@@ -64,7 +71,7 @@ public enum Git {
       }
       return .failure(error)
     }
-    FreshWorktrees.note(path)
+    created.freshToken = FreshWorktrees.note(path)
     return .success(created)
   }
 
@@ -90,5 +97,6 @@ public enum Git {
     package let path: String
     package let branch: String
     package let head: String
+    package var freshToken: FreshWorktrees.Token? = nil
   }
 }

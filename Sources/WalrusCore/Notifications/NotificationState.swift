@@ -115,3 +115,80 @@ package struct NotificationState: Codable, Equatable, Sendable {
     try? data.write(to: url, options: .atomic)
   }
 }
+
+/// Cross-process store for `notification-state.json`: each change runs a locked
+/// read-modify-write against the latest file on disk (sibling `.lock` file via `flock`)
+/// off the main thread and replaces the file atomically, so two Walrus processes sharing
+/// one store don't overwrite each other's mutes or usage alerts.
+package final class NotificationStateStore: @unchecked Sendable {
+  package let url: URL
+  package let lockURL: URL
+  private let queue: DispatchQueue
+
+  package init(url: URL) {
+    self.url = url
+    self.lockURL = url.appendingPathExtension("lock")
+    self.queue = DispatchQueue(label: "walrus.notification-state")
+  }
+
+  /// Read the current file. Safe without the lock because writes replace the file atomically.
+  package func load() -> NotificationState {
+    NotificationState.load(from: url)
+  }
+
+  /// Read the latest file off the caller's thread.
+  package func loadAsync(_ completion: @escaping @Sendable (NotificationState) -> Void) {
+    queue.async { [self] in
+      completion(load())
+    }
+  }
+
+  /// Synchronous locked read-modify-write. Call off the main thread.
+  /// `change` returns `(changed, value)`: the file is rewritten atomically only when
+  /// `changed` is true, and the latest state (including other processes' changes) is returned.
+  @discardableResult
+  package func modify<T>(
+    _ change: (inout NotificationState) -> (changed: Bool, value: T)
+  ) -> (state: NotificationState, value: T)? {
+    withFileLock {
+      var latest = NotificationState.load(from: url)
+      let result = change(&latest)
+      if result.changed { latest.save(to: url) }
+      return (latest, result.value)
+    }
+  }
+
+  @discardableResult
+  package func modify(_ change: (inout NotificationState) -> Bool) -> NotificationState? {
+    modify { state in (change(&state), ()) }?.state
+  }
+
+  /// Run `change` as a locked read-modify-write on this store's background queue, then call
+  /// `completion` with the resulting state and return value.
+  package func modifyAsync<T: Sendable>(
+    _ change: @escaping @Sendable (inout NotificationState) -> (changed: Bool, value: T),
+    completion: (@Sendable (NotificationState, T) -> Void)? = nil
+  ) {
+    queue.async { [self] in
+      guard let result = modify(change) else { return }
+      completion?(result.state, result.value)
+    }
+  }
+
+  /// Wait for queued async operations on this store to finish.
+  package func flush() {
+    queue.sync {}
+  }
+
+  private func withFileLock<T>(_ body: () -> T) -> T? {
+    try? FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var locked = flock(fd, LOCK_EX)
+    while locked != 0, errno == EINTR { locked = flock(fd, LOCK_EX) }
+    guard locked == 0 else { return nil }
+    return body()
+  }
+}

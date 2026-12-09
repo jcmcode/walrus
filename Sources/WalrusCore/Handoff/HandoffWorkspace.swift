@@ -18,6 +18,8 @@ public struct HandoffWorkspace: Sendable {
 
   /// Set only for a worktree this prepare created.
   private var created: Git.NewWorktree?
+  /// Receipt for claiming worktree setup; nil when sharing an existing checkout.
+  package var freshWorktree: FreshWorktrees.Token? { created?.freshToken }
   /// The source HEAD a new worktree was cut from, for `ThreadInfo.worktreeBaseSHA`.
   public var worktreeBaseSHA: String? = nil
 

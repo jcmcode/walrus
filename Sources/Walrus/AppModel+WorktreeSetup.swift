@@ -37,7 +37,7 @@ extension AppModel {
   /// not merely reused one), copy the project's files into it and start its setup command in
   /// the thread's terminal drawer (⌘J). Nothing waits for it: the agent connects and takes its
   /// first prompt meanwhile, and the user can watch the command by opening the drawer.
-  func runWorktreeSetup(for thread: ThreadInfo) {
+  func runWorktreeSetup(for thread: ThreadInfo, freshWorktree: FreshWorktrees.Token? = nil) {
     guard thread.isWorktree else { return }
     let path = thread.effectiveWorktreePath
     // A thread that joins a checkout setup was withheld from works on the same code, and
@@ -49,7 +49,7 @@ extension AppModel {
       withholdWorktreeSetup(from: thread, skipped: false, why: .derived)
     }
     // Claimed even when there is nothing to run, so the checkout stops counting as new.
-    guard FreshWorktrees.claim(path), let plan = worktreeSetup(forProject: thread.projectID) else { return }
+    guard FreshWorktrees.claim(freshWorktree, at: path), let plan = worktreeSetup(forProject: thread.projectID) else { return }
     guard !isWorktreeSetupWithheld(thread) else {
       postWorktreeSetupSkipped(thread, why: .derived)
       return
@@ -61,6 +61,32 @@ extension AppModel {
       thread: id, setup: plan.setup, from: plan.source, to: path, session: terminalSessionName(thread)
     ) { [weak self] update in
       await self?.worktreeSetupReported(title, update, thread: id)
+    }
+  }
+
+  /// `SubagentHost` and `SessionHostClient`: surface a subagent's worktree setup failure
+  /// (or fork-PR skip) in the in-app notification feed under its owning thread.
+  func reportWorktreeSetup(_ notice: WorktreeSetupNotice) {
+    let child = notice.thread
+    guard threadInfo(for: child.id) != nil,
+      let ownerID = IslandActivity.owner(of: child, in: threads),
+      let owner = threadInfo(for: ownerID)
+    else { return }
+    let label = child.title.isEmpty ? agentName(child.agent) : child.title
+    let title = "\(worktreeSetupTitle(owner)) · \(label)"
+    let source = child.id == ownerID ? nil : child.id
+    if notice.isForkSkip {
+      postNotification(AppNotification(
+        kind: .github, title: title,
+        body: "Skipped for subagent “\(label)”: this thread continues work on a pull request from a fork. "
+          + "The setup would copy your local files next to the contributor's code and run it. "
+          + "If you trust the changes, copy the files and run the command yourself.",
+        threadID: ownerID, agent: child.agent, sessionID: source))
+    } else if let lines = notice.lines, !lines.isEmpty {
+      let body = lines.prefix(4).joined(separator: "\n") + (lines.count > 4 ? "\n… and \(lines.count - 4) more" : "")
+      postNotification(AppNotification(
+        kind: notice.isFailure ? .error : .finished, title: title, body: body,
+        threadID: ownerID, agent: child.agent, sessionID: source))
     }
   }
 
@@ -93,8 +119,8 @@ extension AppModel {
   /// runs the fork's Makefile) in the user's shell, outside any agent's permission prompts.
   /// Call this before the thread is created: it takes the checkout's claim so nothing runs,
   /// and is true when a setup was actually held back. Then pass that to `withholdWorktreeSetup(from:)`.
-  func claimWithheldWorktree(at path: String, in project: Project) -> Bool {
-    FreshWorktrees.claim(path) && worktreeSetup(forProject: project.id) != nil
+  func claimWithheldWorktree(_ token: FreshWorktrees.Token?, at path: String, in project: Project) -> Bool {
+    FreshWorktrees.claim(token, at: path) && worktreeSetup(forProject: project.id) != nil
   }
 
   /// True when `thread`, or a thread it descends from, had setup withheld.

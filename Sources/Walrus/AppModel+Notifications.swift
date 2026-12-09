@@ -13,7 +13,10 @@ final class NotificationPrefs {
   /// Not observed as a whole: a view asks about one thread (`[muted:]`), so muting a thread
   /// or saving a usage alert doesn't invalidate every sidebar row's glyph.
   @ObservationIgnored private(set) var state: NotificationState
-  @ObservationIgnored private let url: URL
+  @ObservationIgnored private let store: NotificationStateStore
+  /// Bumped on every local write so an earlier write's or reload's reply never overwrites a
+  /// newer optimistic state.
+  @ObservationIgnored private var generation = 0
   /// Set once the launch hooks (categories, the visible-thread watcher) are installed.
   @ObservationIgnored fileprivate var hooksStarted = false
   /// The sessions last handled as visible, so layout changes that leave the same thread in
@@ -28,8 +31,8 @@ final class NotificationPrefs {
   @ObservationIgnored var assumesViewerSheet = false
 
   init(url: URL) {
-    self.url = url
-    state = NotificationState.load(from: url)
+    store = NotificationStateStore(url: url)
+    state = Snapshots.isIsolatedRun ? NotificationState() : store.load()
   }
 
   /// Whether `id` is muted. Each reader observes only its own thread, like the unread dot.
@@ -40,18 +43,56 @@ final class NotificationPrefs {
 
   func isMuted(_ thread: UUID) -> Bool { self[muted: thread] }
 
-  /// `change` returns whether it changed anything; only then is the file rewritten.
-  func update(_ change: (inout NotificationState) -> Bool) {
-    var next = state
-    guard change(&next) else { return }
-    // Publish only the threads whose mute actually flipped.
+  /// Publish `next`, invalidating only the threads whose mute actually flipped.
+  private func publish(_ next: NotificationState) {
     var flipped = Array(next.muted.symmetricDifference(state.muted))
     func apply() {
       guard let id = flipped.popLast() else { return state = next }
       withMutation(keyPath: \Self.[muted: id]) { apply() }
     }
     apply()
-    next.save(to: url)
+  }
+
+  /// Apply `change` optimistically in memory, then run it as a locked read-modify-write
+  /// against the latest file off the main thread so two Walrus processes don't overwrite
+  /// each other. `completion` receives the value computed against the on-disk state.
+  func update<T: Sendable>(
+    _ change: @escaping @Sendable (inout NotificationState) -> (changed: Bool, value: T),
+    completion: (@MainActor (T) -> Void)? = nil
+  ) {
+    var optimistic = state
+    let local = change(&optimistic)
+    if local.changed { publish(optimistic) }
+    guard !Snapshots.isIsolatedRun else {
+      completion?(local.value)
+      return
+    }
+    generation += 1
+    let gen = generation
+    store.modifyAsync(change) { [weak self] latest, value in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        if self.generation == gen { self.publish(latest) }
+        completion?(value)
+      }
+    }
+  }
+
+  /// `change` returns whether it changed anything; only then is the file rewritten.
+  func update(_ change: @escaping @Sendable (inout NotificationState) -> Bool) {
+    update { state in (change(&state), ()) }
+  }
+
+  /// Re-read the file off the main thread to pick up changes another Walrus process saved.
+  func reload() {
+    guard !Snapshots.isIsolatedRun else { return }
+    let gen = generation
+    store.loadAsync { [weak self] latest in
+      Task { @MainActor [weak self] in
+        guard let self, self.generation == gen else { return }
+        self.publish(latest)
+      }
+    }
   }
 }
 
@@ -301,6 +342,13 @@ extension AppModel {
         MainActor.assumeIsolated { self?.mainWindowKeyChanged() }
       }
     }
+    // Another Walrus process sharing this store (e.g. installed + dev build) may have
+    // updated mutes or usage alerts while this window was in the background.
+    NotificationCenter.default.addObserver(
+      forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.notificationPrefs.reload() }
+    }
     mainWindowKeyChanged()
     watchVisibleThread()
     // UNUserNotificationCenter only works inside a .app bundle (not `swift run`).
@@ -312,7 +360,8 @@ extension AppModel {
       UNNotificationCategory(
         identifier: BannerPayload.permissionCategory, actions: [allow, deny], intentIdentifiers: [])
     ])
-    notificationPrefs.update { $0.prune(keeping: Set(threads.map(\.id))) }
+    let keep = Set(threads.map(\.id))
+    notificationPrefs.update { $0.prune(keeping: keep) }
   }
 
   /// Some window took or lost the keyboard. The main window taking it is the user looking
@@ -445,22 +494,29 @@ extension AppModel {
   func checkUsageNotifications() {
     guard config.notifyUsage else { return }
     let snapshots = usageMonitor.snapshots
-    var alerts: [UsageAlerts.Alert] = []
+    guard !snapshots.isEmpty else { return }
+    let now = Date()
+    // Runs on every activity tick: skip disk I/O unless this sample changes our usage state.
+    var probe = notificationPrefs.state.usage
+    _ = probe.check(snapshots, now: now)
+    guard probe != notificationPrefs.state.usage else { return }
     notificationPrefs.update { state in
       let before = state.usage
-      alerts = state.usage.check(snapshots)
-      return state.usage != before
-    }
-    for alert in alerts {
-      let name = agentName(alert.agent)
-      let n = AppNotification(
-        kind: .usage, title: "\(name) usage at \(Int(alert.percent.rounded()))%",
-        body: NotificationText.usage(label: alert.label, resetsAt: alert.resetsAt), agent: alert.agent)
-      postNotification(n)
-      guard bannersEnabled(for: .usage) else { continue }
-      deliverBanner(
-        Banner(
-          identifier: "usage.\(alert.agent).\(alert.label)", title: n.title, body: n.body, group: "usage"))
+      let alerts = state.usage.check(snapshots, now: now)
+      return (state.usage != before, alerts)
+    } completion: { [weak self] alerts in
+      guard let self else { return }
+      for alert in alerts {
+        let name = agentName(alert.agent)
+        let n = AppNotification(
+          kind: .usage, title: "\(name) usage at \(Int(alert.percent.rounded()))%",
+          body: NotificationText.usage(label: alert.label, resetsAt: alert.resetsAt), agent: alert.agent)
+        postNotification(n)
+        guard bannersEnabled(for: .usage) else { continue }
+        deliverBanner(
+          Banner(
+            identifier: "usage.\(alert.agent).\(alert.label)", title: n.title, body: n.body, group: "usage"))
+      }
     }
   }
 

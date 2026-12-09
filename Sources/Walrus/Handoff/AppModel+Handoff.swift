@@ -159,11 +159,11 @@ extension AppModel {
         let title = source.title.hasPrefix("Handoff · ") ? source.title : "Handoff · \(source.title)"
         // A handoff from a fork pull request's thread is still the fork's code: no setup.
         let withheld = isWorktreeSetupWithheld(source)
-        let skipped = withheld && space.isWorktree && claimWithheldWorktree(at: space.worktreePath ?? space.cwd, in: project)
+        let skipped = withheld && space.isWorktree && claimWithheldWorktree(space.freshWorktree, at: space.worktreePath ?? space.cwd, in: project)
         let thread = startThread(in: project, agent: recipient, cwd: space.cwd, branch: space.branch,
           isWorktree: space.isWorktree, worktreePath: space.worktreePath,
           firstMessage: brief, title: title, linkedItem: source.linkedItem,
-          worktreeBaseSHA: space.worktreeBaseSHA)
+          worktreeBaseSHA: space.worktreeBaseSHA, freshWorktree: space.freshWorktree)
         if withheld { withholdWorktreeSetup(from: thread, skipped: skipped, why: .derived) }
         finishHandoff(to: thread, brief: brief)
       } catch {

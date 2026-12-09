@@ -26,11 +26,13 @@ public struct SubagentWorktreeResult: Equatable, Sendable {
   public var changesCarried: Bool
   /// Primary checkout the worktree is registered with.
   package var repo = ""
+  /// Receipt for claiming worktree setup; nil unless this result created the checkout.
+  package var freshToken: FreshWorktrees.Token? = nil
 
   /// Handle for `Git.discardUnusedWorktree` if the spawn is abandoned: the checkout
   /// is pristine at the baseline, which is where its branch now points.
   package var newWorktree: Git.NewWorktree {
-    Git.NewWorktree(repo: repo, path: worktreePath, branch: branch, head: baselineSHA)
+    Git.NewWorktree(repo: repo, path: worktreePath, branch: branch, head: baselineSHA, freshToken: freshToken)
   }
 
   public init(
@@ -153,6 +155,7 @@ extension Git {
       worktreePath: wtPath, cwd: childCWD, branch: branch,
       baseSHA: baseSHA, baselineSHA: baselineSHA, changesCarried: baselineSHA != baseSHA)
     result.repo = created.repo
+    result.freshToken = created.freshToken
     return .success(result)
   }
 

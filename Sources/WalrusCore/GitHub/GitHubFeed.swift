@@ -279,7 +279,7 @@ public enum GitHubAssign {
   /// Returns the cwd and the branch name in use. Blocking; call off the main thread.
   public static func prepareWorkspace(
     repo: String, item: GitHubItem, branch: String, worktree: Bool, root: String
-  ) -> Result<(cwd: String, branch: String?), GitHubError> {
+  ) -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?), GitHubError> {
     GitHubAssignImpl.prepareWorkspace(
       repo: repo, item: item, branch: branch, worktree: worktree, root: root)
   }

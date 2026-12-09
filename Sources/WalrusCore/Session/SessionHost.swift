@@ -57,6 +57,9 @@ final class SessionHost: SubagentHost {
   private var notices: [SessionNotice] = [] {
     didSet { if !notices.isEmpty { wakeClient() } }
   }
+  private var setupNotices: [WorktreeSetupNotice] = [] {
+    didSet { if !setupNotices.isEmpty { wakeClient() } }
+  }
   /// Prompts on their way back to composers. Their bubbles have left the transcript, so one
   /// stays here until a window answers that it saved it (`host/returned`): delivering it is
   /// not enough, the window can die between reading a delivery and writing the draft.
@@ -74,6 +77,8 @@ final class SessionHost: SubagentHost {
   private var windowFeatures: Set<String> = []
   /// Whether the attached window takes prompts back, with a receipt for each.
   private var takesPrompts: Bool { windowFeatures.contains(SessionHostFeature.returnReceipts.rawValue) }
+  /// Whether the attached window reads `SessionDelivery.setupNotices`.
+  private var takesSetupNotices: Bool { windowFeatures.contains(SessionHostFeature.worktreeSetupNotices.rawValue) }
   private var pending: SessionDelivery?
   private var sequence = 0
   private var ownerWatch: DispatchSourceProcess?
@@ -134,6 +139,11 @@ final class SessionHost: SubagentHost {
   func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? {
     guard let project = projects[id], let setup = project.worktreeSetup, !setup.isEmpty else { return nil }
     return (setup, project.path)
+  }
+
+  func reportWorktreeSetup(_ notice: WorktreeSetupNotice) {
+    guard threads[notice.thread.id] != nil else { return }
+    setupNotices.append(notice)
   }
   func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
   func childThreads(of parentID: UUID) -> [ThreadInfo] {
@@ -297,13 +307,17 @@ final class SessionHost: SubagentHost {
   private func deliver(after ack: Int, restoring: Bool) throws -> JSON {
     if let last = pending, ack < last.sequence {
       // Its returned prompts are still in `returned`, waiting for their receipts.
-      if restoring { notices = last.notices + notices } else { return try .packet(last) }
+      if restoring {
+        notices = last.notices + notices
+        if let prev = last.setupNotices { setupNotices = prev + setupNotices }
+      } else { return try .packet(last) }
     }
     if restoring {
       rowEdits.removeAll()
       dirty.formUnion(sessions.keys)
     }
     let back = takesPrompts ? returnsToSend(all: restoring) : []
+    let setup = takesSetupNotices && !setupNotices.isEmpty ? setupNotices : nil
     let changes = dirty.compactMap { id -> SessionChange? in
       guard let s = sessions[id] else { return nil }
       let change = SessionChange(s, changedRows: rowEdits[id])
@@ -315,10 +329,11 @@ final class SessionHost: SubagentHost {
     sequence += 1
     let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
       installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
-      features: restoring ? features : nil, returned: back.isEmpty ? nil : back)
+      features: restoring ? features : nil, returned: back.isEmpty ? nil : back, setupNotices: setup)
     installRequested = false
     pending = batch
     notices.removeAll()
+    setupNotices.removeAll()
     return try .packet(batch)
   }
 
@@ -372,8 +387,8 @@ final class SessionHost: SubagentHost {
       saveReturns()
       return .null
     case "host/wake":
-      if !dirty.isEmpty || !notices.isEmpty || (takesPrompts && returned.contains { !$0.sent })
-        || installRequested || finished { return true }
+      if !dirty.isEmpty || !notices.isEmpty || (takesSetupNotices && !setupNotices.isEmpty)
+        || (takesPrompts && returned.contains { !$0.sent }) || installRequested || finished { return true }
       // A reattached GUI supersedes an outstanding wait from the previous connection.
       return await withCheckedContinuation { next in
         waiting?.resume(returning: false)
@@ -456,6 +471,7 @@ final class SessionHost: SubagentHost {
       rowEdits[id] = nil
       dirty.remove(id)
       notices.removeAll { $0.threadID == id }
+      setupNotices.removeAll { $0.thread.id == id }
       returned.removeAll { $0.thread.id == id }
       saveReturns()
       store.deleteTranscript(id)
@@ -518,7 +534,7 @@ final class SessionHost: SubagentHost {
   /// Only the host can tell whether an adapter can reload or a bridge caller is still waiting.
   /// Check and shut down in one main-actor turn so no new work can start between them.
   private func canRetire(after ack: Int) -> Bool {
-    dirty.isEmpty && notices.isEmpty && !installRequested
+    dirty.isEmpty && notices.isEmpty && (!takesSetupNotices || setupNotices.isEmpty) && !installRequested
       && (pending == nil || pending?.sequence == ack) && idleEnoughToStop
   }
 

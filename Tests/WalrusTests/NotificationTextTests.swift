@@ -435,4 +435,67 @@ func notificationStateTests(_ t: T) throws {
   t.expect(set.notifyNeedsInput && !set.notifyFinished && set.notifyErrors)
   let round = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(set))
   t.expect(!round.notifyFinished)
+
+  // Two store instances sharing one file (two GUI processes): a usage update in one must
+  // not overwrite a mute saved by the other, and each picks up the other's writes.
+  let sharedDir = FileManager.default.temporaryDirectory.appendingPathComponent("ns-shared-\(UUID())")
+  defer { try? FileManager.default.removeItem(at: sharedDir) }
+  let sharedURL = sharedDir.appendingPathComponent("notification-state.json")
+  let storeA = NotificationStateStore(url: sharedURL)
+  let storeB = NotificationStateStore(url: sharedURL)
+
+  let m1 = UUID(), m2 = UUID()
+  let afterA = storeA.modify { $0.setMuted(true, thread: m1) }
+  t.expect(afterA?.isMuted(m1) == true)
+  // Store B updates usage alerts without ever having loaded m1: must preserve m1 and return it.
+  let usageReset = now.addingTimeInterval(3600)
+  let afterB = storeB.modify { state -> (changed: Bool, value: [UsageAlerts.Alert]) in
+    let before = state.usage
+    let alerts = state.usage.check(snap(93, reset: usageReset), now: now)
+    return (state.usage != before, alerts)
+  }
+  t.eq(afterB?.value.count, 1)
+  t.expect(afterB?.state.isMuted(m1) == true, "usage update in B keeps A's mute")
+  // Store A checks the same usage window: sees B's recorded alert on disk, so no duplicate alert.
+  let dupCheck = storeA.modify { state -> (changed: Bool, value: [UsageAlerts.Alert]) in
+    let before = state.usage
+    let alerts = state.usage.check(snap(94, reset: usageReset), now: now.addingTimeInterval(30))
+    return (state.usage != before, alerts)
+  }
+  t.eq(dupCheck?.value.count, 0)
+  // Store A adds another mute while Store B reloads asynchronously off the main thread.
+  _ = storeA.modify { $0.setMuted(true, thread: m2) }
+  final class LoadBox: @unchecked Sendable {
+    var state: NotificationState?
+    var offMain = false
+  }
+  let loadedSem = DispatchSemaphore(value: 0)
+  let box = LoadBox()
+  storeB.loadAsync { latest in
+    box.offMain = !Thread.isMainThread
+    box.state = latest
+    loadedSem.signal()
+  }
+  t.expect(loadedSem.wait(timeout: .now() + 5) == .success)
+  t.expect(box.offMain, "loadAsync runs off the main thread")
+  t.expect(box.state?.isMuted(m1) == true && box.state?.isMuted(m2) == true)
+
+  // Concurrent writes from two store instances on one file lose no updates.
+  let idsA = (0..<20).map { _ in UUID() }
+  let idsB = (0..<20).map { _ in UUID() }
+  let group = DispatchGroup()
+  for id in idsA {
+    group.enter()
+    storeA.modifyAsync({ state in (state.setMuted(true, thread: id), ()) }) { _, _ in group.leave() }
+  }
+  for id in idsB {
+    group.enter()
+    storeB.modifyAsync({ state in (state.setMuted(true, thread: id), ()) }) { _, _ in group.leave() }
+  }
+  t.expect(group.wait(timeout: .now() + 10) == .success)
+  storeA.flush()
+  storeB.flush()
+  let merged = storeA.load()
+  for id in idsA + idsB { t.expect(merged.isMuted(id), "concurrent mute survived") }
+  t.expect(FileManager.default.fileExists(atPath: storeA.lockURL.path), "sibling lock file used")
 }

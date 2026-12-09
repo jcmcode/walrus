@@ -356,7 +356,7 @@ extension AppModel {
           $0.branch = wt.branch
         }
         persist()
-        runWorktreeSetup(for: t)
+        runWorktreeSetup(for: t, freshWorktree: wt.freshToken)
         session(for: t, cachedItems: []).send(plan.prompt)
         reconcileRamble(id)
       case .failure(let e):

@@ -116,9 +116,9 @@ package enum GitHubAssignImpl {
 
   static func prepareWorkspace(
     repo: String, item: GitHubItem, branch: String, worktree: Bool, root: String
-  ) -> Result<(cwd: String, branch: String?), GitHubError> {
+  ) -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?), GitHubError> {
     // Without a worktree we never touch the user's checkout (no branch switch, no fetch).
-    guard worktree else { return .success((repo, nil)) }
+    guard worktree else { return .success((repo, nil, nil)) }
     guard Git.isRepo(repo) else { return .failure(GitHubError("\(repo) isn't a git repository.")) }
     var branch = branch.trimmingCharacters(in: .whitespaces)
     if branch.isEmpty { branch = branchName(for: item) }
@@ -128,7 +128,7 @@ package enum GitHubAssignImpl {
 
     switch item.kind {
     case .issue:
-      if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch)) }
+      if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch, nil)) }
       if isCheckedOutInMain(repo, branch) { return .failure(checkedOutInMainError(branch)) }
       if !branchExists(repo, branch), let start = defaultStartPoint(repo) {
         let r = git(repo, ["branch", "--no-track", branch, start])
@@ -160,7 +160,7 @@ package enum GitHubAssignImpl {
   ///   checkout → left alone; the next free "<branch>-<k>" is used instead.
   /// Branches are never force-moved.
   private static func preparePR(repo: String, item: GitHubItem, branch: String, root: String)
-    -> Result<(cwd: String, branch: String?), GitHubError>
+    -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?), GitHubError>
   {
     let n = item.number
     let remote = remoteFor(repo, url: item.url)
@@ -170,7 +170,7 @@ package enum GitHubAssignImpl {
        "+refs/pull/\(n)/head:\(scratch)"], timeout: 120)
     guard f.ok else {
       // An existing worktree for this PR is the agent's own workspace; still usable offline.
-      if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch)) }
+      if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch, nil)) }
       if f.status == 124 { return .failure(GitHubErrors.timedOut) }
       if f.stderr.lowercased().contains("couldn't find remote ref") {
         return .failure(GitHubError("PR #\(n) wasn't found on remote \"\(remote)\"."))
@@ -193,7 +193,7 @@ package enum GitHubAssignImpl {
       if let wt = existingWorktree(repo, cand, root: root) {
         // Bring a stale worktree up to date only when that can't lose anything.
         if ffable && tip != head { _ = git(wt, ["merge", "--ff-only", "--quiet", head]) }
-        return .success((wt, cand))
+        return .success((wt, cand, nil))
       }
       guard ffable else { continue }
       if tip != head {
@@ -212,15 +212,15 @@ package enum GitHubAssignImpl {
         + "name, or switch that checkout to another branch.")
   }
 
-  /// `Git.addWorktree` mapped to GitHubError; on failure, if the target directory is already a
-  /// worktree on `branch`, reuse it.
+  /// `Git.addWorktreeWithReceipt` mapped to GitHubError; on failure, if the target directory
+  /// is already a worktree on `branch`, reuse it without a fresh-worktree token.
   private static func addWorktree(repo: String, branch: String, root: String)
-    -> Result<(cwd: String, branch: String?), GitHubError>
+    -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?), GitHubError>
   {
-    switch Git.addWorktree(repo: repo, branch: branch, root: root) {
-    case .success(let p): return .success((p, branch))
+    switch Git.addWorktreeWithReceipt(repo: repo, branch: branch, root: root) {
+    case .success(let made): return .success((made.path, branch, made.freshToken))
     case .failure(let e):
-      if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch)) }
+      if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch, nil)) }
       return .failure(GitHubError(firstLine(e.message) ?? "Couldn't create a worktree."))
     }
   }
