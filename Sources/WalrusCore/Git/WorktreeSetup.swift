@@ -53,14 +53,22 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
 
   // MARK: Withholding
 
-  /// Enough for years of fork reviews; the oldest go first.
+  /// Enough for years of fork reviews. Past it, the oldest marks of threads that no longer
+  /// exist go first; a thread that still exists keeps its mark however long the list gets.
   package static let maxWithheld = 2_000
 
-  public mutating func withhold(_ thread: UUID) {
+  public mutating func withhold(_ thread: UUID, isLive: (UUID) -> Bool = { _ in false }) {
     var list = withheld ?? []
     guard !list.contains(thread) else { return }
     list.append(thread)
-    if list.count > Self.maxWithheld { list.removeFirst(list.count - Self.maxWithheld) }
+    var excess = list.count - Self.maxWithheld
+    if excess > 0 {
+      list.removeAll { id in
+        guard excess > 0, id != thread, !isLive(id) else { return false }
+        excess -= 1
+        return true
+      }
+    }
     withheld = list
   }
 

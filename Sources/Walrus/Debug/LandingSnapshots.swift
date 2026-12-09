@@ -13,11 +13,12 @@ import WalrusCore
         request: CreatePullRequestRequest(cwd: cwd, threadTitle: "Fix ACP reconnect race on wake", preview: d))
     }
     r.shot("landing-pr-sheet", CGSize(width: 520, height: 470), settle: 0.4) {
-      sheet(
-        PullRequestDefaults(
-          branch: "fix/acp-wake", base: "main", title: "Fix ACP reconnect race on wake", needsPush: true,
-          hasRemote: true, remote: "origin", tip: "0", pushURLs: ["git@github.com:dev/walrus.git"],
-          repository: PullRequestRepository(nameWithOwner: "example/walrus", defaultBranch: "main", host: "github.com")))
+      var fork = PullRequestDefaults(
+        branch: "fix/acp-wake", base: "main", title: "Fix ACP reconnect race on wake", needsPush: true,
+        hasRemote: true, remote: "origin", tip: "0", pushURLs: ["git@github.com:dev/walrus.git"],
+        repository: PullRequestRepository(nameWithOwner: "example/walrus", defaultBranch: "main", host: "github.com"))
+      fork.pushRepositoryName = "dev/walrus"  // gh's answer for the push address: a fork
+      return sheet(fork)
     }
     r.shot("landing-pr-sheet-no-remote", CGSize(width: 520, height: 470), settle: 0.4) {
       sheet(

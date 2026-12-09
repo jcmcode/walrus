@@ -587,10 +587,27 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
     t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3)
   } else { t.fail("ff in worktree") }
   t.eq(rev("feat-8"), c1)
+  // Asked to wait (a fork's pull request): the existing worktree is handed back as it is,
+  // with the commit to move it to, and moves only when the caller says so.
+  let c3b = publish(8, parent: c3, "v3b")
+  if case .success(let r) = GitHubAssign.prepareWorkspace(
+    repo: repo, item: pr8, branch: "feat-8", worktree: true, root: "sibling", deferUpdate: true)
+  {
+    t.eq(r.cwd, repo + ".worktrees/feat-8-2")
+    t.eq(r.pendingUpdate, c3b)
+    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3)
+    GitHubAssign.fastForward(r.cwd, to: c3b)
+    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3b)
+  } else { t.fail("deferred update") }
+  if case .success(let r) = GitHubAssign.prepareWorkspace(
+    repo: repo, item: pr8, branch: "feat-8", worktree: true, root: "sibling", deferUpdate: true)
+  {
+    t.eq(r.pendingUpdate, nil)  // already there
+  } else { t.fail("deferred update, up to date") }
 
   // Branch without a worktree, behind the head → fast-forwarded, then checked out.
   _ = Git.removeWorktree(repo: repo, path: repo + ".worktrees/feat-8-2", force: true)
-  let c4 = publish(8, parent: c3, "v4")
+  let c4 = publish(8, parent: c3b, "v4")
   if case .success(let r) = prepare(pr8, "feat-8-2") {
     t.eq(r.branch, "feat-8-2")
     t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c4)

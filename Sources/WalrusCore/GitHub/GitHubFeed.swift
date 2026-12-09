@@ -277,10 +277,20 @@ public enum GitHubAssign {
   /// force-pushed) a suffixed branch ("<branch>-2") is created instead.
   /// Never returns the main checkout when `worktree` is true.
   /// Returns the cwd and the branch name in use. Blocking; call off the main thread.
+  /// With `deferUpdate`, an existing worktree that is behind the PR is returned as it is,
+  /// with the commit to fast-forward it to in `pendingUpdate`: the caller marks the threads
+  /// that already work there first (a fork's code is about to arrive), then calls
+  /// `fastForward`.
   public static func prepareWorkspace(
-    repo: String, item: GitHubItem, branch: String, worktree: Bool, root: String
-  ) -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?), GitHubError> {
+    repo: String, item: GitHubItem, branch: String, worktree: Bool, root: String, deferUpdate: Bool = false
+  ) -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?, pendingUpdate: String?), GitHubError> {
     GitHubAssignImpl.prepareWorkspace(
-      repo: repo, item: item, branch: branch, worktree: worktree, root: root)
+      repo: repo, item: item, branch: branch, worktree: worktree, root: root, deferUpdate: deferUpdate)
+  }
+
+  /// The update `prepareWorkspace(deferUpdate: true)` left for the caller: a fast-forward
+  /// only, so nothing in the worktree can be lost. Blocking; call off the main thread.
+  public static func fastForward(_ worktree: String, to commit: String) {
+    _ = Shell.run(["git", "-C", worktree, "merge", "--ff-only", "--quiet", commit], timeout: 60)
   }
 }

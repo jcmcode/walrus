@@ -257,6 +257,33 @@ func fileContentSearchTests(_ t: T) throws {
       t.expect(false, "stubborn wrapper never wrote grandchild pid")
     }
 
+    // The leader exits at once and leaves a SIGTERM-ignoring grandchild holding the output
+    // open. The leader stays unreaped (keeping the group id ours) while the group is told to
+    // stop, the grandchild is killed, and the leader is then reaped, not left a zombie.
+    let orphanPIDFile = dir.appendingPathComponent("orphan-child.pid")
+    let leaderPIDFile = dir.appendingPathComponent("leader.pid")
+    let leaving = dir.appendingPathComponent("wrap-leaving.sh")
+    try """
+      #!/bin/sh
+      echo $$ > '\(leaderPIDFile.path)'
+      /bin/sh -c 'trap "" TERM; while :; do /bin/sleep 1; done' &
+      echo $! > '\(orphanPIDFile.path)'
+      exit 0
+      """.write(to: leaving, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leaving.path)
+    began = Date()
+    let left = FileContentSearch.run([leaving.path], cwd: dir.path, limit: 10, timeout: 1)
+    t.expect(left.results.timedOut, "the grandchild kept the output open until the deadline")
+    t.expect(Date().timeIntervalSince(began) < 6, "a leaderless group is stopped promptly")
+    if let orphan = waitForPID(orphanPIDFile), let leader = waitForPID(leaderPIDFile) {
+      defer { if !isGone(orphan) { kill(orphan, SIGKILL) } }
+      t.expect(isGone(orphan), "the grandchild \(orphan) was killed after its leader exited")
+      var status: Int32 = 0
+      t.expect(waitpid(leader, &status, WNOHANG) == -1 && errno == ECHILD, "the leader \(leader) was reaped")
+    } else {
+      t.expect(false, "the leaving wrapper never wrote its pids")
+    }
+
     // The `isRepository` probe shares the search's cancellation, deadline and process group.
     try withDirectory { nonRepo in
       let binDir = nonRepo.appendingPathComponent("bin")

@@ -303,6 +303,19 @@ func worktreeSetupDecodeTests(_ t: T) throws {
   for _ in 0..<(WorktreeSetup.maxWithheld + 5) { crowded.withhold(UUID()) }
   crowded.withhold(fork)
   t.expect(crowded.withheld?.count == WorktreeSetup.maxWithheld && crowded.withheld?.last == fork, "bounded, newest kept")
+  // Past the cap only marks of threads that are gone are dropped: a live thread's mark stays.
+  var live = WorktreeSetup()
+  let alive = (0..<WorktreeSetup.maxWithheld).map { _ in UUID() }
+  for id in alive { live.withhold(id) }
+  let gone = UUID()
+  let living = Set(alive)
+  live.withhold(gone) { living.contains($0) || $0 == gone }  // over the cap, nobody gone yet: it grows
+  t.eq(live.withheld?.count, WorktreeSetup.maxWithheld + 1)
+  let newest = UUID()
+  live.withhold(newest) { living.contains($0) }
+  t.eq(live.withheld?.count, WorktreeSetup.maxWithheld + 1)
+  t.expect(live.withheld?.contains(gone) == false && live.withheld?.contains(newest) == true, "the dead mark went")
+  t.expect(alive.allSatisfy { live.withheld?.contains($0) == true }, "every live mark kept")
 
   // A pull request cached before Walrus recorded where it comes from is not known to be the
   // repository's own.

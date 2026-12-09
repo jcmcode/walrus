@@ -164,6 +164,11 @@ public struct PullRequestDefaults: Equatable, Sendable {
   /// Nil when `gh` wasn't asked, which is only when the address already names the
   /// repository the pull request goes to, or couldn't say.
   public var pushRepositoryName: String?
+  /// Why `gh` couldn't name the push address's repository when it had to be asked.
+  public var pushRepositoryError: String?
+  /// The host the push address reaches, after an SSH alias is resolved (`ssh -G`), lower
+  /// case. Nil for a local path, or an address whose host can't be read.
+  public var pushHost: String?
 
   public init(
     branch: String?, base: String, title: String, needsPush: Bool, hasRemote: Bool, remote: String? = nil,
@@ -215,6 +220,51 @@ public struct PullRequestDefaults: Equatable, Sendable {
     return (owner, name)
   }
 
+  /// The host in a remote address, nil for a local path: `https://user@Host:443/o/r`,
+  /// `ssh://git@host:22/o/r` and `git@host:o/r` all give "host". `ssh` tells whether
+  /// it is reached over SSH, where the host may be an alias in `~/.ssh/config`.
+  public static func remoteHost(_ remoteURL: String) -> (host: String, ssh: Bool)? {
+    let s = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    var rest: Substring
+    var ssh: Bool
+    if let scheme = s.range(of: "://") {
+      let name = s[..<scheme.lowerBound].lowercased()
+      if name == "file" { return nil }
+      ssh = name.contains("ssh")
+      rest = s[scheme.upperBound...]
+      rest = rest.prefix { $0 != "/" }
+    } else if s.hasPrefix("["), let close = s.range(of: "]:") {
+      ssh = true  // scp-like with a bracketed host: "[::1]:o/r"
+      rest = s[...close.lowerBound]
+    } else if let colon = s.firstIndex(of: ":"), !s[..<colon].contains("/") {
+      ssh = true
+      rest = s[..<colon]
+    } else {
+      return nil
+    }
+    if let at = rest.lastIndex(of: "@") { rest = rest[rest.index(after: at)...] }
+    if rest.hasPrefix("["), let close = rest.firstIndex(of: "]") {
+      rest = rest[rest.index(after: rest.startIndex)..<close]
+    } else if let colon = rest.firstIndex(of: ":") {
+      rest = rest[..<colon]
+    }
+    let host = rest.lowercased()
+    return host.isEmpty ? nil : (host, ssh)
+  }
+
+  /// `host` as the one GitHub serves it under: GitHub's SSH-over-HTTPS name is github.com.
+  public static func canonicalHost(_ host: String) -> String {
+    let h = host.lowercased()
+    return h == "ssh.github.com" ? "github.com" : h
+  }
+
+  /// True when the push address is on another host than the repository the pull request
+  /// goes to: the same owner and name there are a different repository.
+  public var pushesToOtherHost: Bool {
+    guard let pushHost, let base = repository?.host else { return false }
+    return Self.canonicalHost(pushHost) != Self.canonicalHost(base)
+  }
+
   /// Owner and name of the repository the branch is pushed to. Nil unless the remote has
   /// exactly one push address and it names a repository.
   public var pushRepository: (owner: String, name: String)? {
@@ -238,6 +288,7 @@ public struct PullRequestDefaults: Equatable, Sendable {
   /// when it is pushed to another one (a fork). Nil while either is unknown.
   public var pushesToBaseRepository: Bool? {
     guard let repository, let pushed = pushRepository else { return nil }
+    if pushesToOtherHost { return false }
     return "\(pushed.owner)/\(pushed.name)".lowercased() == repository.nameWithOwner.lowercased()
   }
 
@@ -288,6 +339,14 @@ public struct PullRequestDefaults: Equatable, Sendable {
       }
       if pushRepository == nil {
         return "Couldn't tell which GitHub repository the remote '\(remote)' pushes to (\(pushURLs.first ?? "no push URL")), so the pull request's branch can't be named."
+      }
+      if pushesToOtherHost, let pushHost, let host = repository?.host {
+        return "The remote '\(remote)' pushes to \(pushHost), but the pull request would be opened on \(host). A repository on another host is a different repository, so nothing was pushed."
+      }
+      // A fork, or the same repository under an old name: only GitHub can say which.
+      if needsPushRepositoryCheck, pushRepositoryName == nil {
+        let why = pushRepositoryError.map { ": \($0)" } ?? "."
+        return "Couldn't ask GitHub which repository the remote '\(remote)' pushes to (\(pushURLs.first ?? "")), so it can't be told apart from a fork\(why)"
       }
     }
     // Unknown counts as the same repository: nothing may be pushed on a guess.
@@ -453,11 +512,25 @@ extension Git {
       pushURLs = g(cwd, ["remote", "get-url", "--push", "--all", remote]).stdout
         .split(whereSeparator: \.isNewline).map(String.init)
     }
-    return PullRequestDefaults(
+    var d = PullRequestDefaults(
       branch: branch, base: base,
       title: PullRequestDefaults.title(
         lastSubject: lastCommitSubject(cwd), ahead: ahead, threadTitle: threadTitle, branch: branch),
       needsPush: needsPush, hasRemote: !remotes.isEmpty, remote: remote, tip: tip, pushURLs: pushURLs)
+    if pushURLs.count == 1, let found = PullRequestDefaults.remoteHost(pushURLs[0]) {
+      d.pushHost = found.ssh ? sshHostName(found.host) : found.host
+    }
+    return d
+  }
+
+  /// The host an SSH alias stands for, from `ssh -G`, which reads the configuration and
+  /// connects to nothing. `host` itself when ssh can't say.
+  static func sshHostName(_ host: String) -> String {
+    guard !host.hasPrefix("-") else { return host }
+    let r = Shell.run(["ssh", "-G", "--", host], timeout: 5)
+    let line = r.stdout.split(whereSeparator: \.isNewline).first { $0.hasPrefix("hostname ") }
+    let name = line.map { $0.dropFirst("hostname ".count).trimmingCharacters(in: .whitespaces).lowercased() }
+    return r.ok && name?.isEmpty == false ? name! : host
   }
 
   /// False only when `remote`'s copy of `branch`, as last seen by this repository, is

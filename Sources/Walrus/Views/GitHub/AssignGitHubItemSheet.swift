@@ -111,18 +111,33 @@ struct AssignGitHubItemSheet: View {
     error = nil
     let m = model
     m.preparingThreadWorkspaces += 1
+    // A fork's code must not be set up (local files copied in, a command run) unasked.
+    // One whose origin isn't known (an old cached item) is treated the same.
+    let fork = wt && it.mayBeFromFork
     Task {
       defer { m.preparingThreadWorkspaces -= 1 }
       let result = await Task.detached {
-        GitHubAssign.prepareWorkspace(repo: p.path, item: it, branch: b, worktree: wt, root: root)
+        GitHubAssign.prepareWorkspace(repo: p.path, item: it, branch: b, worktree: wt, root: root, deferUpdate: fork)
       }.value
+      if case .success(let ws) = result, fork {
+        // An existing checkout of this pull request may already be another thread's. Every
+        // thread working there gets the fork mark before the fork's commits arrive, so none
+        // of them can cut a subagent worktree that is then set up on that code.
+        let here = URL(fileURLWithPath: ws.cwd).resolvingSymlinksInPath().path
+        for owner in m.threads
+        where owner.isWorktree
+          && URL(fileURLWithPath: owner.effectiveWorktreePath).resolvingSymlinksInPath().path == here
+        {
+          m.withholdWorktreeSetup(from: owner, skipped: false, why: .derived)
+        }
+        if let commit = ws.pendingUpdate {
+          await Task.detached { GitHubAssign.fastForward(ws.cwd, to: commit) }.value
+        }
+      }
       working = false
       switch result {
       case .success(let ws):
         // Use the branch prepareWorkspace actually chose (e.g. `pr-<n>`); nil without a worktree.
-        // A fork's code must not be set up (local files copied in, a command run) unasked.
-        // One whose origin isn't known (an old cached item) is treated the same.
-        let fork = wt && it.mayBeFromFork
         let skipped = fork && m.claimWithheldWorktree(ws.freshWorktree, at: ws.cwd, in: p)
         let thread = m.startThread(
           in: p, agent: ag, cwd: ws.cwd, branch: wt ? ws.branch : nil, isWorktree: wt,

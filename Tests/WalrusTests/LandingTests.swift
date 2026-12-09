@@ -599,7 +599,12 @@ func landingPullRequestTests(_ t: T) throws {
   t.expect(r.refusal(base: "")?.contains("base branch itself") == true, "an empty Base is the default branch, not nothing")
   t.expect(r.refusal(base: "trunk")?.contains("base branch itself") == true)
   t.eq(r.refusal(base: "release"), nil)
-  r.pushURLs = ["git@github.com:me/widget.git"]  // a fork
+  r.pushURLs = ["git@github.com:me/widget.git"]  // a fork, once GitHub has said so
+  t.expect(r.refusal(base: "")?.contains("can't be told apart from a fork") == true, "not before GitHub says")
+  r.pushRepositoryError = "HTTP 502"
+  t.expect(r.refusal(base: "release")?.hasSuffix("fork: HTTP 502") == true)
+  r.pushRepositoryError = nil
+  r.pushRepositoryName = "me/widget"
   t.eq(r.pushesToBaseRepository, false)
   t.eq(r.head, "me:trunk")
   t.eq(r.refusal(base: ""), nil)  // fork:trunk into upstream:trunk is an ordinary pull request
@@ -623,6 +628,7 @@ func landingPullRequestTests(_ t: T) throws {
   r.pushURLs = ["git@github.com:Acme/widget.git"]
   t.expect(!r.needsPushRepositoryCheck, "the address already names the base repository")
   r.pushURLs = ["git@github.com:me/widget.git"]
+  r.pushRepositoryName = "me/widget"
   r.repository?.defaultBranch = nil
   t.expect(r.refusal(base: "")?.contains("Type the base branch") == true)
   t.eq(r.refusal(base: "release"), nil)
@@ -630,6 +636,25 @@ func landingPullRequestTests(_ t: T) throws {
   t.expect(r.refusal(base: "release")?.contains("Couldn't tell which GitHub repository") == true)
   r.pushURLs = ["a:o/r", "b:o/r"]
   t.expect(r.refusal(base: "release")?.contains("pushes to 2 addresses") == true)
+  // The host is part of a repository's identity: acme/widget on an internal server is not
+  // the public acme/widget.
+  r.pushURLs = ["git@ghe.internal:acme/widget.git"]
+  r.pushRepositoryName = nil
+  r.pushHost = "ghe.internal"
+  t.eq(r.pushesToBaseRepository, false)
+  t.expect(r.refusal(base: "release")?.contains("pushes to ghe.internal, but the pull request would be opened on github.com") == true)
+  r.pushHost = "ssh.github.com"  // GitHub's SSH over port 443
+  t.eq(r.pushesToBaseRepository, true)
+  r.pushHost = nil  // a local path: no host to compare
+  t.eq(r.pushesToBaseRepository, true)
+  func host(_ url: String) -> String? { PullRequestDefaults.remoteHost(url).map { "\($0.host) \($0.ssh)" } }
+  t.eq(host("https://user:tok@GitHub.com:443/o/r.git"), "github.com false")
+  t.eq(host("ssh://git@ghe.example.com:2222/o/r.git"), "ghe.example.com true")
+  t.eq(host("git@work:o/r.git"), "work true")
+  t.eq(host("[::1]:o/r"), "::1 true")
+  t.eq(host("ssh://git@[fe80::1]:22/o/r"), "fe80::1 true")
+  t.eq(host("/srv/git/o/r.git"), nil)
+  t.eq(host("file:///srv/git/o/r.git"), nil)
 
   t.eq(
     GitHub.parseRepository(
@@ -1000,16 +1025,44 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.expect(message(create(gh, plan)).contains("has commits that"))
   t.eq(remoteRef(origin, "feat/remote"), r2)
   t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
-  // A stale cache that says the branch is there, while the remote is behind: pushed first.
+  // A stale cache that says the branch is there, while the remote is behind: the sheet said
+  // nothing would be pushed, so Create shows the push it now needs instead of making it.
   sh(dir, ["push", "-q", "--force", "origin", "\(r1):refs/heads/feat/remote"])
   sh(dir, ["reset", "-q", "--hard", r2])
   sh(dir, ["update-ref", "refs/remotes/origin/feat/remote", r2])
   plan = shown()
   t.expect(!plan.needsPush)
   gh = FakeGH()
-  if case .created = create(gh, plan) {} else { t.fail("create after a stale cache") }
+  if case .changed(let now) = create(gh, plan) {
+    t.expect(now.needsPush)
+    t.expect(now.note(base: "main").hasPrefix("Create pushes"), now.note(base: "main"))
+    plan = now
+  } else {
+    t.fail("pushed after the sheet said nothing would be")
+  }
+  t.eq(remoteRef(origin, "feat/remote"), r1)
+  t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
+  // Pressed again with the push on show: it is made.
+  gh = FakeGH()
+  if case .created = create(gh, plan) {} else { t.fail("create after a stale cache: \(message(create(gh, plan)))") }
   t.eq(remoteRef(origin, "feat/remote"), r2)
   t.eq(gh.calls.last, prArgs(base: "main", head: "feat/remote"))
+  // The other way: the sheet said it would push, and the branch is already there.
+  sh(dir, ["update-ref", "-d", "refs/remotes/origin/feat/remote"])
+  plan = shown()
+  t.expect(plan.needsPush)
+  gh = FakeGH()
+  if case .changed(let now) = create(gh, plan) { t.expect(!now.needsPush) } else { t.fail("the plan didn't change") }
+
+  // The push goes to the address that was checked, not to the remote's name.
+  let elsewhere = remotes + "/elsewhere.git"
+  try fm.createDirectory(atPath: elsewhere, withIntermediateDirectories: true)
+  sh(elsewhere, ["init", "-q", "--bare"])
+  sh(dir, ["config", "remote.origin.pushurl", elsewhere])
+  t.expect(Git.pushForPullRequest(dir, branch: "feat/remote", tip: r2, remote: "origin", url: origin).isOK)
+  t.eq(remoteRef(elsewhere, "feat/remote"), nil)
+  t.eq(rev(dir, ["rev-parse", "refs/remotes/origin/feat/remote"]), r2)
+  sh(dir, ["config", "--unset", "remote.origin.pushurl"])
 
   // A repository transferred since the remote was added: the old address is not a fork.
   // `old/r.git` is a link to the same bare repository, like GitHub's redirect.
@@ -1026,11 +1079,14 @@ func landingPullRequestCreateTests(_ t: T) throws {
   if case .created = create(gh, plan) {} else { t.fail("create in a transferred repository") }
   t.eq(gh.calls.last, prArgs(base: "main", head: "feat/moved-repo"))
   t.eq(remoteRef(origin, "feat/moved-repo"), head())
-  // gh can't say: the address's own name stands, as before.
+  // gh can't say: it isn't guessed from the address, and nothing is pushed.
+  commit(dir, "t2.txt", "feat: t2")
   gh = FakeGH()
   plan = shown(gh)
   t.eq(plan.pushRepositoryName, nil)
-  t.eq(plan.head, "old:feat/moved-repo")
+  t.expect(plan.refusal(base: "main")?.contains("can't be told apart from a fork") == true)
+  t.expect(message(create(gh, plan)).contains("can't be told apart from a fork"))
+  t.expect(remoteRef(origin, "feat/moved-repo") != head())
   sh(dir, ["remote", "set-url", "origin", origin])
 
   // `push.recurseSubmodules=on-demand` doesn't make the push publish a submodule's commits.

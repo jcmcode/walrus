@@ -131,6 +131,7 @@ func gitHunkPatchTests(_ t: T) throws {
   try gitHunkPathTests(t)
   try gitHunkContextTests(t)
   try gitHunkDiscardRaceTests(t)
+  try gitHunkDiscardInPlaceTests(t)
 }
 
 /// Discard is applied to the exact content its diff was read from and written only if the
@@ -383,4 +384,117 @@ private func gitHunkPathTests(_ t: T) throws {
   try git(dir, ["reset", "-q", "--", "latin.txt"])
   t.expect(Git.applyHunk(dir, path: "latin.txt", shown: raw, hunk: 0, action: .stage).ok)
   t.eq(try git(dir, ["show", ":latin.txt"]), fixture)
+}
+
+/// Discard changes only the hunk's bytes, in the file itself: other lines keep their
+/// endings, the file keeps its mode and inode, no smudge filter runs, and nothing is added
+/// to the object database. A filter that changes more than line endings is refused.
+private func gitHunkDiscardInPlaceTests(_ t: T) throws {
+  let dir = makeRepo()
+  defer { try? FileManager.default.removeItem(atPath: dir) }
+  let fm = FileManager.default
+  func bytes(_ name: String) -> String {
+    String(decoding: (try? Data(contentsOf: URL(fileURLWithPath: dir + "/" + name))) ?? Data(), as: UTF8.self)
+  }
+  func objects() -> String {
+    // Loose and packed counts; a discard writes neither.
+    (try? git(dir, ["count-objects", "-v"]))?.split(separator: "\n")
+      .filter { $0.hasPrefix("count:") || $0.hasPrefix("in-pack:") }.joined(separator: " ") ?? ""
+  }
+  func inode(_ name: String) -> Int? {
+    (try? fm.attributesOfItem(atPath: dir + "/" + name)[.systemFileNumber] as? NSNumber)?.intValue
+  }
+  let lines = (1...14).map { "line \($0)" }
+  func ending(_ ls: [String]) -> String { ls.enumerated().map { i, l in i % 3 == 0 ? l + "\r\n" : l + "\n" }.joined() }
+  let base = ending(lines)
+  write(dir, "m.txt", base)
+  try git(dir, ["add", "."])
+  try git(dir, ["commit", "-q", "-m", "init"])
+
+  // Mixed endings committed as they are (no conversion): the CR LF lines outside the hunk
+  // stay CR LF, a 0600 file stays 0600 and the same inode, and the object database doesn't grow.
+  var edited = lines
+  edited[1] = "line two"
+  edited[11] = "line twelve"
+  let mixed = ending(edited)
+  write(dir, "m.txt", mixed)
+  try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dir + "/m.txt")
+  let ino = inode("m.txt")
+  var shown = Git.fileDiff(dir, path: "m.txt", staged: false)
+  t.eq(Git.parseDiff(shown).hunks.count, 2)
+  var count = objects()
+  var r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 1, action: .discard)
+  t.expect(r.ok, "\(r)")
+  t.eq(bytes("m.txt"), mixed.replacingOccurrences(of: "line twelve\n", with: "line 12\n"))
+  let mode = (try fm.attributesOfItem(atPath: dir + "/m.txt")[.posixPermissions] as? NSNumber)?.intValue
+  t.eq(mode, 0o600)
+  t.eq(inode("m.txt"), ino)
+  t.eq(objects(), count)
+  // A refused discard (the hunk is gone) writes nothing either.
+  r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 1, action: .discard)
+  t.expect(!r.ok)
+  t.eq(objects(), count)
+
+  // `text eol=lf` over an LF blob: Git cleans every CR LF, and the hunk is still found and
+  // reversed with the other lines' endings left as they were.
+  write(dir, "m.txt", lines.joined(separator: "\n") + "\n")
+  try git(dir, ["commit", "-q", "-am", "lf"])
+  try "m.txt text eol=lf\n".write(toFile: dir + "/.gitattributes", atomically: true, encoding: .utf8)
+  write(dir, "m.txt", mixed)
+  shown = Git.fileDiff(dir, path: "m.txt", staged: false)
+  t.eq(Git.parseDiff(shown).hunks.count, 2)
+  count = objects()
+  r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 0, action: .discard)
+  t.expect(r.ok, "\(r)")
+  t.eq(bytes("m.txt"), mixed.replacingOccurrences(of: "line two\n", with: "line 2\n"))
+  t.eq(objects(), count)
+
+  // A required smudge filter that fails: nothing goes through it, so the file is not lost.
+  try "m.txt filter=broken\n".write(toFile: dir + "/.gitattributes", atomically: true, encoding: .utf8)
+  try git(dir, ["config", "filter.broken.clean", "cat"])
+  try git(dir, ["config", "filter.broken.smudge", "false"])
+  try git(dir, ["config", "filter.broken.required", "true"])
+  let lfEdited = edited.joined(separator: "\n") + "\n"
+  write(dir, "m.txt", lfEdited)
+  shown = Git.fileDiff(dir, path: "m.txt", staged: false)
+  t.eq(Git.parseDiff(shown).hunks.count, 2)
+  r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 0, action: .discard)
+  t.expect(r.ok, "\(r)")
+  t.eq(bytes("m.txt"), lfEdited.replacingOccurrences(of: "line two\n", with: "line 2\n"))
+
+  // A clean filter that rewrites content can't be mapped line for line: refused, untouched.
+  try git(dir, ["config", "filter.broken.clean", "sed s/line/LINE/"])
+  write(dir, "m.txt", mixed)
+  shown = Git.fileDiff(dir, path: "m.txt", staged: false)
+  r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 0, action: .discard)
+  if case .failure(let e) = r { t.expect(e.message.contains("filter"), e.message) } else { t.fail("discarded through a lossy filter") }
+  t.eq(bytes("m.txt"), mixed)
+  try fm.removeItem(atPath: dir + "/.gitattributes")
+
+  // The splice on its own: only the hunk's bytes move, at the line the header names.
+  let file = Array("a\r\nb\nX\r\nd\n".utf8)
+  let hunk = ["@@ -1,4 +1,4 @@", " a", " b", "-c", "+X", " d"].map { Array($0.utf8) }
+  t.eq(Git.reversedHunk(file, hunk: hunk, mapping: .exact), nil)  // " a" is "a\r" on disk
+  t.eq(Git.reversedHunk(file, hunk: hunk, mapping: .crlf).map { String(decoding: $0, as: UTF8.self) }, "a\r\nb\nc\r\nd\n")
+  let moved = ["@@ -2,3 +2,3 @@", " b", "-c", "+X", " d"].map { Array($0.utf8) }
+  t.eq(Git.reversedHunk(file, hunk: moved, mapping: .crlf).map { String(decoding: $0, as: UTF8.self) }, "a\r\nb\nc\r\nd\n")
+  let wrongLine = ["@@ -1,3 +1,3 @@", " b", "-c", "+X", " d"].map { Array($0.utf8) }
+  t.eq(Git.reversedHunk(file, hunk: wrongLine, mapping: .crlf), nil)
+  let noEOL = ["@@ -1,2 +1,2 @@", " a", "-b", "\\ No newline at end of file", "+b"].map { Array($0.utf8) }
+  t.eq(Git.reversedHunk(Array("a\nb\n".utf8), hunk: noEOL, mapping: .exact).map { String(decoding: $0, as: UTF8.self) }, "a\nb")
+
+  // `GIT_DIFF_OPTS=--unified=0` in Walrus's environment doesn't reach the hunk diffs.
+  write(dir, "m.txt", edited.joined(separator: "\n") + "\n")
+  let env = Shell.gitEnvironment(Shell.environment.merging(["GIT_DIFF_OPTS": "--unified=0", "GIT_EXTERNAL_DIFF": "false"]) { $1 })
+  t.eq(env["GIT_DIFF_OPTS"], nil)
+  t.eq(env["GIT_EXTERNAL_DIFF"], nil)
+  t.eq(Shell.gitEnvironment(["GIT_CONFIG_KEY_0": "diff.context", "GIT_CONFIG_COUNT": "1", "HOME": "/h"]), ["HOME": "/h"])
+  let zero = Shell.runBytes(
+    ["git", "-C", dir, "diff"] + Git.patchShapeFlags + ["--", "m.txt"],
+    env: Shell.environment.merging(["GIT_DIFF_OPTS": "--unified=0"]) { $1 })
+  let pinned = Shell.runBytes(
+    ["git", "-C", dir, "diff"] + Git.patchShapeFlags + ["--", "m.txt"],
+    env: Shell.gitEnvironment(Shell.environment.merging(["GIT_DIFF_OPTS": "--unified=0"]) { $1 }))
+  t.expect(zero.result.stdout.contains("@@ -2 +2 @@"), "the variable does override --unified=3: \(zero.result.stdout)")
+  t.expect(pinned.result.stdout.contains("@@ -1,5 +1,5 @@"), pinned.result.stdout)
 }
