@@ -15,10 +15,11 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
 
   /// "agent/label" → when that window resets (0 when unknown), as seconds since 1970.
   private var alerted: [String: Double] = [:]
-  /// "agent/label" → when the sample that last changed that window's state was taken
-  /// (`UsageSnapshot.updated`), as seconds since 1970. Two Walrus processes share this
-  /// state and each checks its own copy of the samples, so one may still hold an older
-  /// sample than the one that set (or cleared) the latch; an older sample is ignored.
+  /// "agent/label" → when the newest sample processed for that window was taken
+  /// (`UsageSnapshot.updated`), as seconds since 1970, whether or not it changed anything:
+  /// a high reading that keeps the alert raised is news too. Two Walrus processes share
+  /// this state and each checks its own copy of the samples, so one may still hold an
+  /// older sample than the newest processed; an older sample is ignored.
   /// Missing in files from older builds, which then order nothing.
   private var observed: [String: Double] = [:]
 
@@ -50,9 +51,9 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
   /// against the last probe's result, and probes pause in the background, so such a sample
   /// can stay around for hours.
   ///
-  /// A sample taken before the one that last changed a window's state (`observed`) is
+  /// A sample taken before the newest one already processed for a window (`observed`) is
   /// skipped too: it can neither re-arm a newer alert nor raise one again. A sample with no
-  /// time can't be ordered, so it only counts for a window no dated sample has changed yet.
+  /// time can't be ordered, so it only counts for a window no dated sample has reached yet.
   package mutating func check(_ snapshots: [UsageSnapshot], now: Date = Date()) -> [Alert] {
     let now = now.timeIntervalSince1970
     var out: [Alert] = []
@@ -65,10 +66,7 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
         if let seen = observed[key] {
           guard let taken, taken >= seen else { continue }
         }
-        let before = alerted[key]
-        defer {
-          if let taken, alerted[key] != before { observed[key] = taken }
-        }
+        if let taken { observed[key] = taken }
         if let alertedFor = alerted[key], alertedFor > 0, alertedFor <= now { alerted[key] = nil }
         // Alerted before the reset time was known: note it as soon as any sample of this
         // window carries it (not only one still above the threshold), or the window's end

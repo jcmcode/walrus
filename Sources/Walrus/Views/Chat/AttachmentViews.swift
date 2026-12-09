@@ -89,7 +89,7 @@ private struct TrayItem: View {
   let onRemove: () -> Void
   @State private var hover = false
   /// Its file is there. One that isn't (a volume not mounted yet) stays in the tray, dimmed
-  /// and marked, and the composer won't send while it is (`DraftStore.isAvailable`).
+  /// and marked, and the composer won't send while it is (`DraftStore.probeAvailable`).
   @State private var available = true
 
   static let side: CGFloat = 52
@@ -107,12 +107,15 @@ private struct TrayItem: View {
         }
       }
       .task(id: attachment.path) {
-        // Checked again every few seconds only while missing, so it comes back on its own
-        // when the volume does.
-        available = DraftStore.isAvailable(attachment)
-        while !available, !Task.isCancelled {
+        // Checked off the main thread (a file on a stalled network mount would otherwise
+        // freeze input and drawing), and again every few seconds only while missing, so it
+        // comes back on its own when the volume does. No answer in time reads as missing.
+        while !Task.isCancelled {
+          let found = await DraftStore.probeAvailable([attachment])
+          guard !Task.isCancelled else { return }
+          available = found?.first ?? false
+          if available { return }
           try? await Task.sleep(for: .seconds(2))
-          available = DraftStore.isAvailable(attachment)
         }
       }
       .overlay(alignment: .topTrailing) {

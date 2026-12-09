@@ -60,11 +60,29 @@ final class MarkdownDocument: Identifiable {
   func jumpTo(line: Int) {
     if mode == .preview { mode = .edit }
     lineJump = MarkdownLineJump(line: max(1, line))
-    jumpAwaitsLoad = !loaded || loadError != nil
+    // A read already on its way (the watcher saw the file change just before the click)
+    // brings the text the link was made for, so it doesn't count as a later change.
+    jumpAwaitsLoad = !loaded || loadError != nil || reading == readGeneration
   }
 
   @ObservationIgnored private var watcher: FileWatcher?
   @ObservationIgnored private var readGeneration = 0
+  /// The generation of the read still on its way, if any.
+  @ObservationIgnored private var reading: Int?
+
+  /// Start an asynchronous read; the returned generation identifies it.
+  private func beginRead() -> Int {
+    readGeneration += 1
+    reading = readGeneration
+    return readGeneration
+  }
+
+  /// The current read came back (whatever it found). Once a file's text is in, a jump made
+  /// while waiting for it is settled, even when the text didn't change.
+  private func endRead(_ result: ScratchDocument.DiskRead) {
+    reading = nil
+    if case .text = result { jumpAwaitsLoad = false }
+  }
 
   init(url: URL, mode: EditorMode = .preview) {
     self.url = url.standardizedFileURL
@@ -98,12 +116,12 @@ final class MarkdownDocument: Identifiable {
     if Snapshots.requested != nil {
       accept(ScratchDocument.read(url))
     } else {
-      readGeneration += 1
-      let generation = readGeneration
+      let generation = beginRead()
       Task { [weak self] in
         let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
         guard let self, self.readGeneration == generation else { return }
         self.accept(result)
+        self.endRead(result)
       }
     }
     watch()
@@ -124,11 +142,11 @@ final class MarkdownDocument: Identifiable {
 
   private func diskChanged() {
     guard let url, loaded else { return }
-    readGeneration += 1
-    let generation = readGeneration
+    let generation = beginRead()
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) { ScratchDocument.read(url) }.value
       guard let self, self.readGeneration == generation, self.url == url else { return }
+      defer { self.endRead(result) }
       guard case .text(let disk) = result else {
         // Deleted or replaced by something unreadable: keep what's on screen, say so.
         if case .missing = result {
@@ -177,12 +195,12 @@ final class MarkdownDocument: Identifiable {
   /// Take the file's current contents, dropping unsaved edits.
   func reloadFromDisk() {
     guard let url else { return }
-    readGeneration += 1
-    let generation = readGeneration
+    let generation = beginRead()
     Task { [weak self] in
       let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
       guard let self, self.readGeneration == generation, self.url == url else { return }
       self.accept(result)
+      self.endRead(result)
       // The watcher may have given up while the file was missing or being replaced.
       if case .text = result { self.watch() }
     }

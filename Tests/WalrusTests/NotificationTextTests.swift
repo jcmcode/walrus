@@ -64,7 +64,23 @@ func notificationTextTests(_ t: T) throws {
   let review = " Open the thread to review it."
   t.eq(summary(run("swift test")), .init(body: "Codex wants to run: swift test", complete: true))
   t.eq(summary(run("swift test", cwd: "/tmp/repo/")), .init(body: "Codex wants to run: swift test", complete: true))
-  t.eq(summary(run("swift test", cwd: NSNull())), .init(body: "Codex wants to run: swift test", complete: true))
+  // No stated directory, no buttons: the agent's shell may have `cd`'d since the thread
+  // started (Claude's Bash keeps it), so the command could run anywhere.
+  t.eq(summary(run("swift test", cwd: NSNull())), .init(body: "Codex wants to run: swift test", complete: false))
+  t.eq(summary(run("swift test", cwd: nil)), .init(body: "Codex wants to run: swift test", complete: false))
+  // Besides the command and its directory, only a description and a timeout may ride along.
+  t.expect(summary(run("swift test", extra: ["description": "Run the tests", "timeout": 120000])).complete)
+  for (key, value) in [
+    ("dangerouslyDisableSandbox", true as Any), ("run_in_background", true), ("env", ["A": "1"]),
+    ("WaitMsBeforeAsync", 5000), ("shell", "zsh"),
+  ] {
+    let s = summary(run("swift test", extra: [key: value]))
+    t.expect(!s.complete && s.body == "Codex wants to run: swift test", "\(key): \(s)")
+  }
+  // Claude's Bash request shape: a description, no directory. Opens the thread.
+  t.expect(!summary(titled("swift test", kind: "execute", rawInput: input([
+    "command": "touch NOTES.md", "description": "Create notes",
+  ]))).complete)
   // The title is display only: a placeholder, a shortened or a different one changes nothing.
   t.eq(summary(run("rm -rf build", title: "swift test")).body, "Codex wants to run: rm -rf build")
   t.eq(summary(run("ls", title: "ls", key: "CommandLine")), .init(body: "Codex wants to run: ls", complete: true))
@@ -93,9 +109,9 @@ func notificationTextTests(_ t: T) throws {
   // Subagent banners are filed under their owner: keep the subagent label, and surface a
   // subagent worktree when it differs from the owner's checkout.
   t.eq(summary(run("swift test", cwd: nil), subagent: true, threadCWD: "/tmp/repo", sessionCWD: "/tmp/repo"),
-    .init(body: "Codex subagent wants to run: swift test", complete: true))
+    .init(body: "Codex subagent wants to run: swift test", complete: false))
   t.eq(summary(run("swift test", cwd: nil), subagent: true, threadCWD: "/tmp/repo", sessionCWD: "/tmp/wt-sub"),
-    .init(body: "Codex subagent wants to run in /tmp/wt-sub: swift test", complete: true))
+    .init(body: "Codex subagent wants to run in /tmp/wt-sub: swift test", complete: false))
   t.eq(summary(run("swift test", cwd: "/tmp/other"), subagent: true, threadCWD: "/tmp/repo", sessionCWD: "/tmp/repo"),
     .init(body: "Codex subagent wants to run in /tmp/other: swift test", complete: true))
   t.eq(summary(run("swift test", cwd: "subdir"), subagent: true, threadCWD: "/tmp/repo", sessionCWD: "/tmp/wt-sub"),
@@ -169,8 +185,9 @@ func notificationTextTests(_ t: T) throws {
   t.eq(summary(titled("  ", kind: "execute")), .init(body: "Codex needs your input", complete: false))
   t.eq(summary(PermissionPrompt(id: "1", tool: nil, options: [])).complete, false)
 
-  // The real captures: Codex's two-line command and agy's file write get no buttons;
-  // agy's `ls` does, and shows the command from its input.
+  // The real captures: Codex's two-line command and agy's file write get no buttons, nor
+  // does agy's `ls`: it states no directory and carries `WaitMsBeforeAsync`. It still shows
+  // the command from its input.
   func captured(_ agent: String, _ scenario: String) throws -> [ToolInfo] {
     let url = fixturesDir.appendingPathComponent("acp/\(agent)/\(scenario).jsonl")
     return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").compactMap { line in
@@ -184,9 +201,21 @@ func notificationTextTests(_ t: T) throws {
   t.expect(!codex.isEmpty && codex.allSatisfy { !summary(PermissionPrompt(id: "0", tool: $0, options: [])).complete })
   let agy = try captured("agy", "b_tools")
   let agyBodies = agy.map { summary(PermissionPrompt(id: "0", tool: $0, options: [])) }
-  t.expect(agyBodies.contains(.init(body: "Codex wants to run: ls", complete: true)), "\(agyBodies)")
+  t.expect(agyBodies.contains(.init(body: "Codex wants to run: ls", complete: false)), "\(agyBodies)")
   t.expect(agyBodies.contains(.init(body: "Codex needs approval: File NOTES.md", complete: false)), "\(agyBodies)")
-  t.eq(agyBodies.filter(\.complete).count, agy.filter { $0.kind == "execute" }.count)
+  t.eq(agyBodies.filter(\.complete).count, 0)
+  // Codex's capture is the shape that qualifies (`command` + `cwd`), once on one line.
+  if let first = codex.first, let raw = first.rawInput, let data = raw.data(using: .utf8),
+    var fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+  {
+    fields["command"] = "swift test"
+    var oneLine = first
+    oneLine.rawInput = input(fields)
+    t.eq(summary(PermissionPrompt(id: "0", tool: oneLine, options: []), threadCWD: "/tmp/acp-repo"),
+      .init(body: "Codex wants to run: swift test", complete: true))
+  } else {
+    t.expect(false, "codex capture has an object input")
+  }
   t.eq(NotificationText.error(agent: "Grok", message: ""), "Grok hit an error")
   t.eq(NotificationText.error(agent: "Grok", message: "connection\nclosed"), "Grok error: connection closed")
 
@@ -629,6 +658,11 @@ func notificationStateTests(_ t: T) throws {
   t.eq(process(procB, sample(60, at: 50), tick: 51), 0)
   t.eq(process(procA, sample(95, at: 45), tick: 52), 0)  // stale high sample raises nothing
   t.eq(process(procA, sample(95, at: 60), tick: 61), 1)
+  // A high reading that leaves the alert raised still moves the window's time on, so a
+  // low sample taken before it (but after the alert) can't re-arm it.
+  t.eq(process(procA, sample(97, at: 80), tick: 81), 0)
+  t.eq(process(procB, sample(50, at: 70), tick: 82), 0)
+  t.eq(process(procA, sample(98, at: 90), tick: 91), 0)  // still latched: no repeat
   // An undated sample can't be ordered against a dated one, so it changes nothing.
   let dated = procA.load()
   t.eq(process(procB, sample(10, at: nil), tick: 62), 0)

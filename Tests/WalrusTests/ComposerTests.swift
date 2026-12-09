@@ -222,6 +222,21 @@ private func draftTrayTests(_ t: T, dir: URL) throws {
   try FileManager.default.removeItem(at: notes)
   try Data("notes".utf8).write(to: notes)
   t.expect(DraftStore.isAvailable(file), "back with its volume")
+  // The app asks off the main thread, and shares one check per path.
+  final class ProbeBox: @unchecked Sendable { var found: [Bool]?? = .none; var cancelled: [Bool]?? = .none }
+  let box = ProbeBox()
+  let probed = DispatchSemaphore(value: 0)
+  Task.detached {
+    box.found = .some(await DraftStore.probeAvailable([image, file, file, image]))
+    let gone = Task { await DraftStore.probeAvailable([file], timeout: .seconds(30)) }
+    gone.cancel()
+    box.cancelled = .some(await gone.value)
+    probed.signal()
+  }
+  t.expect(probed.wait(timeout: .now() + 10) == .success)
+  t.eq(box.found, .some([true, true, true, true]))
+  // A cancelled check answers at once (nil, or the answer if it was already in).
+  t.expect(box.cancelled != nil)
   try FileManager.default.removeItem(at: notes)
   // The next write keeps what was loaded, the unavailable entries too, but not the
   // pruned thread's.
