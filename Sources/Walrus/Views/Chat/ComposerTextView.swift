@@ -372,7 +372,6 @@ final class ComposerNSTextView: NSTextView {
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
     interceptingDrag = isEditable && AttachmentPayload.canAttach(from: sender.draggingPasteboard)
     guard interceptingDrag else { return isEditable ? super.draggingEntered(sender) : [] }
-    guard isEditable else { return [] }
     coordinator?.setDropTargeted(true)
     return .copy
   }

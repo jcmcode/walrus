@@ -22,8 +22,8 @@ struct TranscriptView: View {
     if let overridePermission { return overridePermission }
     return DemoData.isEnabled ? demoPermission : session.permission
   }
-  private var busy: Bool { DemoData.isEnabled ? true : session.isBusy }
-  private var working: Bool { DemoData.isEnabled ? false : session.status == .working }
+  private var busy: Bool { DemoData.isEnabled || session.isBusy }
+  private var working: Bool { !DemoData.isEnabled && session.status == .working }
 
   var body: some View {
     let rows = rows
