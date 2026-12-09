@@ -24,6 +24,23 @@ public enum Shell {
     return env
   }()
 
+  /// `environment` for the Git calls whose output or effect has to have a known shape (the
+  /// diffs hunk buttons cut patches from, and `git apply`). Variables Git reads after its
+  /// command line would otherwise reshape them: `GIT_DIFF_OPTS=--unified=0` overrides
+  /// `--unified=3`, `GIT_EXTERNAL_DIFF` replaces the diff, `GIT_CONFIG_*` adds settings,
+  /// and an inherited `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` points Git at another
+  /// repository or index than the `-C` folder's.
+  package static func gitEnvironment(_ base: [String: String] = environment) -> [String: String] {
+    let names: Set<String> = [
+      "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL",
+      "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+      "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    ]
+    return base.filter { key, _ in
+      !names.contains(key) && !key.hasPrefix("GIT_CONFIG_KEY_") && !key.hasPrefix("GIT_CONFIG_VALUE_")
+    }
+  }
+
   private static func loginPath() -> String {
     let fallback = [
       "\(Paths.home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
@@ -89,16 +106,23 @@ public enum Shell {
     capture(exe, args, env: environment, cwd: cwd, timeout: timeout, input: input)
   }
 
+  /// `runWithInput` with an environment of the caller's choosing (`gitEnvironment`).
+  package static func runWithInput(
+    _ exe: String, _ args: [String], input: String, cwd: String?, timeout: TimeInterval, env: [String: String]
+  ) -> Result {
+    capture(exe, args, env: env, cwd: cwd, timeout: timeout, input: input)
+  }
+
   /// `run`, with stdout as the bytes the program wrote. `Result.stdout` is decoded with
   /// replacement characters, so it can't tell a file that isn't UTF-8 from one that really
   /// contains U+FFFD.
-  package static func runBytes(_ args: [String], cwd: String? = nil, timeout: TimeInterval = 30)
-    -> (result: Result, stdout: Data)
-  {
+  package static func runBytes(
+    _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, env: [String: String]? = nil
+  ) -> (result: Result, stdout: Data) {
     guard let first = args.first, let exe = which(Paths.expand(first)) else {
       return (Result(status: 127, stdout: "", stderr: "not found: \(args.first ?? "")"), Data())
     }
-    return captureBytes(exe, Array(args.dropFirst()), env: environment, cwd: cwd, timeout: timeout)
+    return captureBytes(exe, Array(args.dropFirst()), env: env ?? environment, cwd: cwd, timeout: timeout)
   }
 
   /// On timeout the child is terminated (then killed) and whatever output arrived is returned.

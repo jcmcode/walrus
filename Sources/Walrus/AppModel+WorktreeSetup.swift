@@ -135,7 +135,7 @@ extension AppModel {
   func withholdWorktreeSetup(from thread: ThreadInfo, skipped: Bool, why: WorktreeSetupWithheld) {
     if let i = projects.firstIndex(where: { $0.id == thread.projectID }) {
       var setup = projects[i].worktreeSetup ?? WorktreeSetup()
-      setup.withhold(thread.id)
+      setup.withhold(thread.id) { id in self.threads.contains { $0.id == id } }
       storeWorktreeSetup(setup, at: i)
     }
     if skipped { postWorktreeSetupSkipped(thread, why: why) }

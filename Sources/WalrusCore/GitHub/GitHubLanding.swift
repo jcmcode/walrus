@@ -157,12 +157,18 @@ extension GitHub {
   }
 
   /// Fills `pushRepositoryName` when the push address and the base repository have different
-  /// names. A failed answer leaves it nil, and the address's own owner and name stand.
+  /// names. A failed answer leaves it nil with `pushRepositoryError` set, and Create refuses
+  /// (`PullRequestDefaults.refusal`): telling a fork from a moved repository is GitHub's call.
   private static func resolvePushRepository(_ d: inout PullRequestDefaults, cwd: String, tools: PRTools) {
     d.pushRepositoryName = nil
-    guard d.needsPushRepositoryCheck, let repository = d.repository, let path = d.pushRepository else { return }
+    d.pushRepositoryError = nil
+    guard d.needsPushRepositoryCheck, !d.pushesToOtherHost, let repository = d.repository, let path = d.pushRepository
+    else { return }
     let r = tools.run(pushRepoCheckArgs(owner: path.owner, name: path.name, host: repository.host), cwd)
-    guard r.ok, let found = parseRepository(r.stdout) else { return }
+    guard r.ok, let found = parseRepository(r.stdout) else {
+      d.pushRepositoryError = r.ok ? "GitHub didn't name it." : GitHubErrors.classify(r).message
+      return
+    }
     d.pushRepositoryName = found.nameWithOwner
   }
 
@@ -212,9 +218,16 @@ extension GitHub {
   ) -> PullRequestOutcome {
     var now = Git.pullRequestDefaults(cwd, threadTitle: "")
     now.title = confirmed.title
+    // Whether a push is needed is compared last, with the remote's live answer: the
+    // checkout's guess comes from the last fetch.
+    func same(_ compare: (PullRequestDefaults) -> Bool) -> Bool {
+      var probe = now
+      probe.needsPush = confirmed.needsPush
+      return compare(probe)
+    }
     // The local half first: it costs no network, and `gh` isn't asked about a checkout
     // that has to be looked at again anyway.
-    guard now.samePush(as: confirmed) else {
+    guard same({ $0.samePush(as: confirmed) }) else {
       // Same remote, same repository: the sheet keeps showing where the pull request goes.
       if now.remote == confirmed.remote, now.pushURLs == confirmed.pushURLs {
         now.repository = confirmed.repository
@@ -232,7 +245,7 @@ extension GitHub {
     }
     resolvePushRepository(&now, cwd: cwd, tools: tools)
     // The destination the sheet showed, or it is shown now and Create is pressed again.
-    guard now.sameConfirmation(as: confirmed) else { return .changed(now) }
+    guard same({ $0.sameConfirmation(as: confirmed) }) else { return .changed(now) }
     if let refusal = now.refusal(base: base) { return .failed(GitHubError(refusal)) }
     guard let branch = now.branch, let remote = now.remote, let tip = now.tip, let repository = now.repository,
       let head = now.head
@@ -251,12 +264,14 @@ extension GitHub {
     }
 
     // Whether to push is the remote's answer now, not the last fetch's: the pull request
-    // is for the confirmed commit, so the branch there must end up exactly at it.
-    switch Git.remoteBranchTip(cwd, url: now.pushURLs.first ?? remote, branch: branch) {
+    // is for the confirmed commit, so the branch there must end up exactly at it. Asked of,
+    // and pushed to, the one address that was shown and checked (`pushRefusal` allows one).
+    guard let url = now.pushURLs.first else { return .failed(GitHubError("Couldn't read where '\(remote)' pushes to.")) }
+    switch Git.remoteBranchTip(cwd, url: url, branch: branch) {
     case .failure(let e):
       return .failed(GitHubError(pushErrorForPR(e.message)))
     case .success(let there) where there == tip:
-      break
+      now.needsPush = false
     case .success(let there):
       if let there, !Git.contains(cwd, tip, ancestor: there) {
         return .failed(
@@ -264,8 +279,14 @@ extension GitHub {
             "\(remote)/\(branch) has commits that '\(branch)' doesn't (it is at \(there.prefix(8))), so a pull request from it would include work you haven't seen here. Nothing was pushed. Fetch and look at them, then try again."
           ))
       }
+      now.needsPush = true
+    }
+    // The sheet said it would push, or that nothing would be pushed. If the remote says
+    // otherwise, it is shown again before anything is written.
+    guard now.needsPush == confirmed.needsPush else { return .changed(now) }
+    if now.needsPush {
       // Not forced: if the branch moves on the remote before this lands, the push is refused.
-      if case .failure(let e) = Git.pushForPullRequest(cwd, branch: branch, tip: tip, remote: remote) {
+      if case .failure(let e) = Git.pushForPullRequest(cwd, branch: branch, tip: tip, remote: remote, url: url) {
         return .failed(GitHubError(pushErrorForPR(e.message)))
       }
     }

@@ -165,7 +165,8 @@ extension Git {
   static func hunkSourceDiff(atRoot root: String, path: String, staged: Bool) -> (result: Shell.Result, text: String?) {
     let r = Shell.runBytes(
       ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-c", "diff.suppressBlankEmpty=false", "-C", root, "diff"]
-        + patchShapeFlags + ["--no-textconv", "--no-renames"] + (staged ? ["--cached"] : []) + ["--", path])
+        + patchShapeFlags + ["--no-textconv", "--no-renames"] + (staged ? ["--cached"] : []) + ["--", path],
+      env: Shell.gitEnvironment())
     return (r.result, exactText(r.stdout))
   }
 
@@ -181,11 +182,10 @@ extension Git {
   /// happens to look the same. Git then checks the whole patch before changing anything.
   ///
   /// Discard is the one that can't be undone, and the agent may be writing the file at the
-  /// same time. `git apply` on the file would look for the hunk again in whatever the file
-  /// holds by then and could undo an identical block elsewhere, so the patch is applied to a
-  /// copy of the exact bytes the diff was read from (`discardHunk`), and the result is written
-  /// only if the file still hashes the same. `beforeWrite` is for the tests: it runs between
-  /// working out the result and that last check.
+  /// same time. It changes only the hunk's bytes, in the file itself (`discardInPlace`):
+  /// the file is read before and after the diff is read again, and equal bytes prove the
+  /// diff describes them. `beforeWrite` is for the tests: it runs between working out the
+  /// result and the last look at the file.
   package static func applyHunk(
     _ cwd: String, path: String, shown: String, hunk index: Int, action: HunkAction,
     beforeWrite: (() -> Void)? = nil
@@ -194,14 +194,11 @@ extension Git {
     guard let exe = Shell.which("git") else { return .failure(GitError("git not found in PATH")) }
     let alone = GitError("This hunk can't be changed on its own. Use the file's Stage, Unstage or Discard instead.")
     guard let wanted = filePatch(shown), wanted.hunks.indices.contains(index) else { return .failure(alone) }
-    // For a discard, the file's content (as Git stores it) before and after the diff is read:
-    // equal means the diff describes exactly that content. `-w` keeps it for the copy.
-    var preimage: (blob: String, mode: String)?
+    let file = root + "/" + path
+    var before: WorkingFile?
     if action == .discard {
-      switch workingBlob(exe, root: root, path: path, write: true) {
-      case .failure(let e): return .failure(e)
-      case .success(let b): preimage = b
-      }
+      guard let f = WorkingFile.read(file) else { return .failure(GitError(staleHunk)) }
+      before = f
     }
     let source = hunkSourceDiff(atRoot: root, path: path, staged: action == .unstage)
     guard source.result.ok else { return .failure(fail(source.result)) }
@@ -218,10 +215,10 @@ extension Git {
     guard matches.count == 1, let patch = hunkPatch(now, hunk: matches[0], for: action) else {
       return .failure(GitError(staleHunk))
     }
-    if let preimage {
-      guard case .success(let again) = workingBlob(exe, root: root, path: path, write: false), again == preimage
-      else { return .failure(GitError(staleHunk)) }
-      return discardHunk(exe, root: root, path: path, patch: patch, preimage: preimage, beforeWrite: beforeWrite)
+    if let before {
+      return discardInPlace(
+        exe, root: root, path: path, hunk: current.hunks[matches[0]].map { Array($0) }, before: before,
+        beforeWrite: beforeWrite)
     }
     // No `--unidiff-zero` and no `-C<n>`: every context line has to match. `-p1` and the
     // `apply.*` settings are pinned for the same reason the diff's prefixes are.
@@ -234,7 +231,7 @@ extension Git {
     case .unstage: args += ["--cached", "-R"]
     case .discard: args += ["-R"]
     }
-    let r = Shell.runWithInput(exe, args + ["-"], input: patch, cwd: root, timeout: 30)
+    let r = Shell.runWithInput(exe, args + ["-"], input: patch, cwd: root, timeout: 30, env: Shell.gitEnvironment())
     if r.ok { return .success(()) }
     let e = fail(r)
     if e.message.contains("patch does not apply") || e.message.contains("patch failed") {
@@ -243,53 +240,212 @@ extension Git {
     return .failure(e)
   }
 
-  /// The blob id of `path`'s working copy after Git's clean filters, and the mode a checkout
-  /// of it should have. Only a regular file: anything else isn't a hunk Discard can write.
-  private static func workingBlob(_ exe: String, root: String, path: String, write: Bool)
-    -> Result<(blob: String, mode: String), GitError>
-  {
-    var st = stat()
-    guard lstat(root + "/" + path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
-      return .failure(GitError(staleHunk))
+  /// A regular file's bytes and identity, read through one descriptor that doesn't follow a
+  /// link and doesn't wait on a FIFO.
+  struct WorkingFile: Equatable {
+    var bytes: [UInt8]
+    var device: dev_t
+    var inode: ino_t
+
+    static func read(_ path: String) -> WorkingFile? {
+      let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+      guard fd >= 0 else { return nil }
+      defer { close(fd) }
+      return read(fd: fd)
     }
-    let r = Shell.run([exe, "-C", root, "hash-object"] + (write ? ["-w"] : []) + ["--", path])
-    let blob = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard r.ok, blob.count >= 40, blob.allSatisfy(\.isHexDigit) else { return .failure(fail(r)) }
-    return .success((blob, st.st_mode & S_IXUSR != 0 ? "100755" : "100644"))
+
+    static func read(fd: Int32) -> WorkingFile? {
+      var st = stat()
+      guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return nil }
+      var bytes: [UInt8] = []
+      var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+      var offset: off_t = 0
+      while true {
+        let n = chunk.withUnsafeMutableBytes { pread(fd, $0.baseAddress, $0.count, offset) }
+        if n < 0, errno == EINTR { continue }
+        guard n >= 0 else { return nil }
+        if n == 0 { break }
+        bytes += chunk[0..<n]
+        offset += off_t(n)
+      }
+      return WorkingFile(bytes: bytes, device: st.st_dev, inode: st.st_ino)
+    }
   }
 
-  /// Discard on a copy: a scratch index holds `path` at the verified preimage blob, the
-  /// reversed hunk is applied there (to exactly the content it was cut from, so at the line
-  /// it names), and the result is checked out over the file only if the file still hashes
-  /// to the preimage. What remains is the moment between that hash and the write, against
-  /// a writer that changes the file in between; no file system offers a compare-and-swap.
-  private static func discardHunk(
-    _ exe: String, root: String, path: String, patch: String, preimage: (blob: String, mode: String),
-    beforeWrite: (() -> Void)?
-  ) -> Result<Void, GitError> {
-    let index = FileManager.default.temporaryDirectory
-      .appendingPathComponent("walrus-hunk-index-\(UUID().uuidString)").path
-    defer { try? FileManager.default.removeItem(atPath: index) }
-    let scratch = ["GIT_INDEX_FILE=\(index)", exe, "-c", "core.hooksPath=/dev/null", "-C", root]
-    func run(_ args: [String]) -> Shell.Result { Shell.run(["/usr/bin/env"] + scratch + args, timeout: 30) }
-    let add = run(["update-index", "--add", "--cacheinfo", "\(preimage.mode),\(preimage.blob),\(path)"])
-    guard add.ok else { return .failure(fail(add)) }
-    let apply = Shell.runWithInput(
-      "/usr/bin/env",
-      scratch + [
-        "-c", "apply.ignoreWhitespace=no", "-c", "apply.whitespace=nowarn", "apply", "--cached", "-R",
-        "--whitespace=nowarn", "-p1", "-",
-      ], input: patch, cwd: root, timeout: 30)
-    guard apply.ok else {
-      let e = fail(apply)
-      return .failure(GitError("\(staleHunk)\n\n\(e.message)"))
+  /// How the bytes on disk relate to the text Git diffs: the same bytes, or the same with
+  /// CRLF turned into LF (`core.autocrlf`, `text`/`eol` attributes). Any other filter is a
+  /// change Discard can't map line for line.
+  package enum LineMapping { case exact, crlf }
+
+  /// `bytes` with every CR LF made LF, as Git's end-of-line conversion cleans a file.
+  static func crlfToLF(_ bytes: [UInt8]) -> [UInt8] {
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count)
+    var i = 0
+    while i < bytes.count {
+      if bytes[i] == 13, i + 1 < bytes.count, bytes[i + 1] == 10 {
+        out.append(10)
+        i += 2
+      } else {
+        out.append(bytes[i])
+        i += 1
+      }
     }
-    beforeWrite?()
-    guard case .success(let now) = workingBlob(exe, root: root, path: path, write: false), now == preimage else {
+    return out
+  }
+
+  /// The file's bytes with hunk `hunk` (header and body lines of a working-tree diff, as
+  /// Git printed them) reversed, and nothing else changed: lines outside it, their endings,
+  /// and the context lines inside it are copied as they are. The hunk's `+` side must be at
+  /// the line its header names, line for line, or the answer is nil. Under `.crlf` a line put
+  /// back takes the ending (CR LF or LF) of the line that replaced it, the k-th `-` of a run
+  /// the k-th `+` after it, else of the line before it.
+  package static func reversedHunk(_ bytes: [UInt8], hunk: [[UInt8]], mapping: LineMapping) -> [UInt8]? {
+    guard let header = hunk.first, let text = String(bytes: header, encoding: .utf8) else { return nil }
+    let parts = text.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: false)
+    guard parts.count >= 3, parts[2].hasPrefix("+") else { return nil }
+    let n = parts[2].dropFirst().split(separator: ",", omittingEmptySubsequences: false)
+    guard n.count == 1 || n.count == 2, let start = Int(n[0]), start >= 0 else { return nil }
+    let count = n.count == 2 ? Int(n[1]) : 1
+    guard let count, count >= 0 else { return nil }
+    // The file's lines, each with its LF when it has one.
+    var lines: [ArraySlice<UInt8>] = []
+    var from = 0
+    for (i, b) in bytes.enumerated() where b == 10 {
+      lines.append(bytes[from...i])
+      from = i + 1
+    }
+    if from < bytes.count { lines.append(bytes[from...]) }
+    let first = count == 0 ? start : start - 1
+    guard first >= 0, first + count <= lines.count else { return nil }
+    func usesCR(_ line: ArraySlice<UInt8>) -> Bool { line.count >= 2 && line.suffix(2).elementsEqual([13, 10]) }
+    var cr = mapping == .crlf && (first > 0 ? usesCR(lines[first - 1]) : lines.indices.contains(first) && usesCR(lines[first]))
+    var out: [UInt8] = []
+    var cursor = first
+    let body = Array(hunk.dropFirst())
+    for (i, line) in body.enumerated() {
+      guard let tag = line.first else { return nil }
+      if tag == 92 { continue }  // "\ No newline at end of file", read with the line before it
+      let content = Array(line.dropFirst())
+      let noNewline = i + 1 < body.count && body[i + 1].first == 92
+      switch tag {
+      case 32, 43:  // context, or a line the working tree added
+        guard cursor < lines.count else { return nil }
+        let raw = lines[cursor]
+        let hasLF = raw.last == 10
+        guard hasLF != noNewline else { return nil }
+        var visible = Array(hasLF ? raw.dropLast() : raw)
+        let lineCR = mapping == .crlf && hasLF && visible.last == 13 && content.last != 13
+        if lineCR { visible.removeLast() }
+        guard visible == content else { return nil }
+        cr = mapping == .crlf && lineCR
+        if tag == 32 { out += raw }
+        cursor += 1
+      case 45:  // a line the working tree removed: put it back
+        var k = 0
+        var j = i - 1
+        while j >= 0, body[j].first == 45 || body[j].first == 92 {
+          if body[j].first == 45 { k += 1 }
+          j -= 1
+        }
+        var plus = 0
+        j = i + 1
+        while j < body.count, body[j].first == 45 || body[j].first == 92 { j += 1 }
+        while j < body.count, body[j].first == 43 || body[j].first == 92 {
+          if body[j].first == 43 { plus += 1 }
+          j += 1
+        }
+        var lineCR = cr
+        if mapping == .crlf, k < plus, cursor + k < lines.count { lineCR = usesCR(lines[cursor + k]) }
+        out += content
+        if !noNewline { out += lineCR ? [13, 10] : [10] }
+      default:
+        return nil
+      }
+    }
+    guard cursor == first + count else { return nil }
+    return Array(lines[..<first].joined()) + out + Array(lines[cursor...].joined())
+  }
+
+  /// Git's blob id for `bytes` as if they were `path`'s working copy: with `filters`, after
+  /// its clean filters and line-ending rules; without, as they are. Nothing is written to
+  /// the object database.
+  private static func blobID(_ exe: String, root: String, path: String, bytes: [UInt8], filters: Bool) -> String? {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-hunk-\(UUID().uuidString)").path
+    guard FileManager.default.createFile(atPath: tmp, contents: Data(bytes), attributes: [.posixPermissions: 0o600])
+    else { return nil }
+    defer { try? FileManager.default.removeItem(atPath: tmp) }
+    let how = filters ? ["--path=\(path)"] : ["--no-filters"]
+    let r = Shell.run(["/usr/bin/env"] + envUnset + [exe, "-C", root, "hash-object"] + how + ["--", tmp])
+    let id = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    return r.ok && id.count >= 40 && id.allSatisfy(\.isHexDigit) ? id : nil
+  }
+
+  /// `env -u` for every variable `Shell.gitEnvironment` drops, for calls made through `Shell.run`.
+  private static var envUnset: [String] {
+    Shell.environment.keys.filter { Shell.gitEnvironment([$0: ""]).isEmpty }.sorted().flatMap { ["-u", $0] }
+  }
+
+  /// Discard by rewriting the file through one descriptor, changing only the hunk's bytes.
+  ///
+  /// Proofs, in order: the file read before the diff and again now are the same bytes, so
+  /// the diff describes them; the hunk's working-tree side is at the line it names
+  /// (`reversedHunk`); Git's clean of the file is the bytes themselves or their CR LF made LF,
+  /// and the same holds for the result, so Git will see exactly the diff minus this hunk.
+  /// Then the file is opened for writing, read once more through that descriptor, and
+  /// written only if it is still those bytes in that file. Mode, owner, links and the other
+  /// lines are untouched, no smudge filter runs, and nothing enters the object database.
+  ///
+  /// What remains: a writer that changes the same file between that last read and the
+  /// write (microseconds) is overwritten. A writer that replaces the file (most editors'
+  /// save) in that moment keeps its version, and this reports that nothing was discarded.
+  private static func discardInPlace(
+    _ exe: String, root: String, path: String, hunk: [[UInt8]], before: WorkingFile, beforeWrite: (() -> Void)?
+  ) -> Result<Void, GitError> {
+    let file = root + "/" + path
+    guard WorkingFile.read(file) == before else { return .failure(GitError(staleHunk)) }
+    let filtered = GitError(
+      "This file goes through a Git filter that changes more than line endings, so one hunk can't be discarded on its own. Use the file's Discard instead.")
+    guard let clean = blobID(exe, root: root, path: path, bytes: before.bytes, filters: true) else {
+      return .failure(filtered)
+    }
+    let mapping: LineMapping
+    if blobID(exe, root: root, path: path, bytes: before.bytes, filters: false) == clean {
+      mapping = .exact
+    } else if blobID(exe, root: root, path: path, bytes: crlfToLF(before.bytes), filters: false) == clean {
+      mapping = .crlf
+    } else {
+      return .failure(filtered)
+    }
+    guard let result = reversedHunk(before.bytes, hunk: hunk, mapping: mapping) else {
       return .failure(GitError(staleHunk))
     }
-    // Writes the result through Git's smudge filters and line-ending rules, like a checkout.
-    let out = run(["checkout-index", "-f", "--", path])
-    return out.ok ? .success(()) : .failure(fail(out))
+    let expected = mapping == .exact ? result : crlfToLF(result)
+    guard let seen = blobID(exe, root: root, path: path, bytes: result, filters: true),
+      seen == blobID(exe, root: root, path: path, bytes: expected, filters: false)
+    else { return .failure(filtered) }
+
+    beforeWrite?()
+    let fd = open(file, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return .failure(GitError(staleHunk)) }
+    defer { close(fd) }
+    guard let now = WorkingFile.read(fd: fd), now == before else { return .failure(GitError(staleHunk)) }
+    var written = 0
+    while written < result.count {
+      let n = result.withUnsafeBytes { pwrite(fd, $0.baseAddress! + written, $0.count - written, off_t(written)) }
+      if n < 0, errno == EINTR { continue }
+      guard n > 0 else {
+        return .failure(GitError("Couldn't write \(path) (\(String(cString: strerror(errno)))). Check the file."))
+      }
+      written += n
+    }
+    guard ftruncate(fd, off_t(result.count)) == 0 else {
+      return .failure(GitError("Couldn't write \(path) (\(String(cString: strerror(errno)))). Check the file."))
+    }
+    var st = stat()
+    guard lstat(file, &st) == 0, st.st_dev == before.device, st.st_ino == before.inode else {
+      return .failure(GitError("\(path) was replaced while the hunk was being discarded, so the new file was left as it is."))
+    }
+    return .success(())
   }
 }

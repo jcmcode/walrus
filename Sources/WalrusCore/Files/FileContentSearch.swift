@@ -468,33 +468,28 @@ package enum FileContentSearch {
   }
 
   /// End the process group `pid` and reap its leader within bounds: a group that finished on
-  /// its own gets a moment to drain, anything else SIGTERM, then SIGKILL. Checks both the
-  /// direct child (`waitpid`) and any remaining descendants (`kill(-pid, 0)`) so a wrapper
-  /// exiting early cannot leave a grandchild alive.
+  /// its own gets a moment to drain, anything else SIGTERM, then SIGKILL. The leader is only
+  /// looked at (`waitid` with `WNOWAIT`), never reaped, until the last signal to the group
+  /// has been sent: an unreaped leader keeps its pid, and so the group id, from being handed
+  /// to another process, so `kill(-pid, …)` can only reach this search. Once the leader has
+  /// exited, a group answers ESRCH, or EPERM when only that zombie is left in it.
+  /// A leader still not gone after the SIGKILL wait is reaped in the background, never left
+  /// a zombie.
   private static func stop(_ pid: pid_t, wasAsked: Bool, termElapsed: Bool) -> Int32? {
-    var reaped = false
-    var haveStatus = false
-    var rawStatus: Int32 = 0
+    func leaderExited() -> Bool {
+      while true {
+        var info = siginfo_t()
+        let r = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+        if r == 0 { return info.si_pid == pid }
+        if errno == EINTR { continue }
+        return errno == ECHILD  // nothing left to wait for
+      }
+    }
 
     func groupGone() -> Bool {
-      if !reaped {
-        while true {
-          let r = waitpid(pid, &rawStatus, WNOHANG)
-          if r == pid {
-            reaped = true
-            haveStatus = true
-            break
-          }
-          if r < 0 && errno == EINTR { continue }
-          if r < 0 && errno == ECHILD {
-            reaped = true
-            break
-          }
-          return false
-        }
-      }
-      // Leader is reaped; the group is gone only once no descendant remains in it.
-      return kill(-pid, 0) == -1 && errno == ESRCH
+      guard leaderExited() else { return false }
+      if kill(-pid, 0) == 0 { return false }
+      return errno == ESRCH || errno == EPERM
     }
 
     func waitUntilGone(_ seconds: TimeInterval) -> Bool {
@@ -507,23 +502,42 @@ package enum FileContentSearch {
       return groupGone()
     }
 
-    func decodedStatus() -> Int32? {
-      guard haveStatus else { return nil }
-      let sig = rawStatus & 0x7F
-      return sig == 0 ? (rawStatus >> 8) & 0xFF : 128 + sig
+    /// Every signal has been sent: now the leader may be reaped. Descendants that died with
+    /// it may still be zombies waiting for launchd; give that a moment, with signal 0 only,
+    /// which can't disturb whoever might get the group id next.
+    func reap() -> Int32? {
+      var rawStatus: Int32 = 0
+      while true {
+        let r = waitpid(pid, &rawStatus, WNOHANG)
+        if r == pid {
+          let until = Date().addingTimeInterval(terminationGrace)
+          while Date() < until, !(kill(-pid, 0) == -1 && errno == ESRCH) { usleep(5_000) }
+          let sig = rawStatus & 0x7F
+          return sig == 0 ? (rawStatus >> 8) & 0xFF : 128 + sig
+        }
+        if r < 0 && errno == EINTR { continue }
+        if r == 0 {
+          // Still exiting after SIGKILL (a process stuck in the kernel): reap it when it ends.
+          DispatchQueue.global(qos: .utility).async {
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+          }
+        }
+        return nil
+      }
     }
 
     // Its output ended, so it is exiting; only told to stop if it (or a grandchild) isn't.
-    if !wasAsked, waitUntilGone(terminationGrace) { return decodedStatus() }
+    if !wasAsked, waitUntilGone(terminationGrace) { return reap() }
     if !termElapsed {
-      if groupGone() { return decodedStatus() }
+      if groupGone() { return reap() }
       kill(-pid, SIGTERM)
-      if waitUntilGone(terminationGrace) { return decodedStatus() }
+      if waitUntilGone(terminationGrace) { return reap() }
     }
     if !groupGone() {
       kill(-pid, SIGKILL)
       _ = waitUntilGone(2)
     }
-    return decodedStatus()
+    return reap()
   }
 }

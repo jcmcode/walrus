@@ -290,7 +290,7 @@ extension Git {
   /// an insertion in the middle would be staged at the end, and a discard could remove the
   /// last matching line instead of the one on show. `diff.interHunkContext` merges hunks
   /// the user sees as one.
-  static let patchShapeFlags = [
+  package static let patchShapeFlags = [
     "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", "--inter-hunk-context=0",
   ]
 
@@ -317,7 +317,8 @@ extension Git {
     } else {
       paths = ["-M", "--"] + changePaths(change.path, renamedFrom: change.renamedFrom)
     }
-    let r = Shell.runBytes(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", root] + flags + paths)
+    let r = Shell.runBytes(
+      ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", root] + flags + paths, env: Shell.gitEnvironment())
     return (r.result.stdout, Git.exactText(r.stdout) != nil)
   }
 

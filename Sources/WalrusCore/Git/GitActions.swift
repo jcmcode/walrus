@@ -50,15 +50,25 @@ extension Git {
   /// whatever `push.default`, `remote.pushDefault` or `push.followTags` say. A bare
   /// `git push` can publish other branches (`push.default=matching`) or go somewhere the
   /// user wasn't shown, and `push.recurseSubmodules` (or `submodule.recurse`) would push
-  /// every submodule's commits to their own remotes as well. Sets the upstream only when the
-  /// branch has none.
-  public static func pushForPullRequest(_ cwd: String, branch: String, tip: String, remote: String)
+  /// every submodule's commits to their own remotes as well. It goes to `url`, the push
+  /// address that was shown and checked, not to `remote` by name, whose `pushurl` could
+  /// have been changed since. `remote` only names the remote-tracking ref and the upstream,
+  /// which are set the way a push by name would set them (the upstream only when the branch
+  /// has none).
+  public static func pushForPullRequest(_ cwd: String, branch: String, tip: String, remote: String, url: String)
     -> Result<String, GitError>
   {
     let r = g(
-      cwd, ["push", "--no-follow-tags", "--recurse-submodules=no", remote, "\(tip):refs/heads/\(branch)"],
+      cwd, ["push", "--no-follow-tags", "--recurse-submodules=no", "--", url, "\(tip):refs/heads/\(branch)"],
       timeout: 120)
     guard r.ok else { return .failure(fail(r)) }
+    // A push by address updates no remote-tracking ref. Record the one the push made, as
+    // a push by name would have, when the remote fetches branches to the usual place.
+    let tracking = "refs/remotes/\(remote)/\(branch)"
+    let fetch = g(cwd, ["config", "--get-all", "remote.\(remote).fetch"]).stdout
+    if fetch.split(whereSeparator: \.isNewline).contains(where: { $0.trimmingCharacters(in: .whitespaces) == "+refs/heads/*:refs/remotes/\(remote)/*" }) {
+      _ = g(cwd, ["update-ref", "-m", "push for a pull request", tracking, tip])
+    }
     let upstream = g(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "\(branch)@{upstream}"])
     if !upstream.ok {
       // Best effort: the push already made the remote-tracking ref `gh` looks for.
