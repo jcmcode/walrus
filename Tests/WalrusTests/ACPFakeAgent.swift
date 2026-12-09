@@ -46,11 +46,21 @@ while True:
         with open(pidfile + ".log", "a") as f: f.write("%s\n" % meth)
     if meth == "initialize":
         caps = {"loadSession": True}
-        if "--image" in sys.argv: caps["promptCapabilities"] = {"image": True}
-        reply(m["id"], {"protocolVersion": 1, "agentCapabilities": caps})
+        caps["promptCapabilities"] = {"image": "--image" in sys.argv, "embeddedContext": "--embedded" in sys.argv}
+        res = {"protocolVersion": 1, "agentCapabilities": caps}
+        if "--claude" in sys.argv: res["agentInfo"] = {"name": "@agentclientprotocol/claude-agent-acp", "version": "0.113.0"}
+        reply(m["id"], res)
     elif meth in ("session/new", "session/load"):
         if "--gate-session" in sys.argv:
             while not os.path.exists(pidfile + ".ready"): time.sleep(0.01)
+        if meth == "session/load" and "--replay" in sys.argv and os.path.exists(pidfile + ".history"):
+            with open(pidfile + ".history") as f:
+                for n, line in enumerate(f):
+                    prompt = json.loads(line)
+                    for block in prompt:
+                        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p["sessionId"],
+                            "update": {"sessionUpdate": "user_message_chunk", "messageId": str(n), "content": block}}})
+                    chunk(p["sessionId"], "pong mode=auto")
         res = {"sessionId": p.get("sessionId", "s1"), "configOptions": config()}
         if "--no-modes" not in sys.argv: res["modes"] = dict(MODES, currentModeId=mode)
         reply(m["id"], res)
@@ -69,7 +79,9 @@ while True:
             mode = p["modeId"]; reply(m["id"], {})
     elif meth == "session/prompt":
         prompts += 1
-        text = p["prompt"][0]["text"]; sid = p["sessionId"]
+        if "--replay" in sys.argv:
+            with open(pidfile + ".history", "a") as f: f.write(json.dumps(p["prompt"]) + "\n")
+        text = p["prompt"][0].get("text", ""); sid = p["sessionId"]
         if text == "crash":
             sys.stderr.write("boom crash\n"); sys.stderr.flush(); os._exit(9)
         elif text == "crashonce" and not os.path.exists(pidfile + ".crashed"):
