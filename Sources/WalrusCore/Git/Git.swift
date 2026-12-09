@@ -19,7 +19,7 @@ public enum Git {
     return r.ok ? .success(path) : .failure(fail(r))
   }
 
-  private static func worktreePath(repo: String, branch: String, root: String) -> String {
+  static func worktreePath(repo: String, branch: String, root: String) -> String {
     // "/" → "__" keeps feature/api and feature-api distinct.
     let safe = branch.replacingOccurrences(of: "/", with: "__")
     let base: String

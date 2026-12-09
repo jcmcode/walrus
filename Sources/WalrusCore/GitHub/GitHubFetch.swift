@@ -185,9 +185,6 @@ package enum GitHubErrors {
     {
       return offline
     }
-    let first = stderr.split(whereSeparator: \.isNewline)
-      .map { $0.trimmingCharacters(in: .whitespaces) }
-      .first { !$0.isEmpty }
-    return GitHubError(first ?? "GitHub request failed.")
+    return GitHubError(GitHubAssignImpl.firstLine(stderr) ?? "GitHub request failed.")
   }
 }

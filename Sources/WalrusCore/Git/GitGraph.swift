@@ -318,17 +318,10 @@ public enum GitGraph {
 
       let parsedDec = parseDecorations(decRaw, currentBranch: currentBranch)
       let isHead = (headHash != nil && hash == headHash) || parsedDec.isHead
-      var refs: [GitRef]
-      if let authoritative = refsByHash {
-        refs = authoritative[hash] ?? []
-        if isHead && currentBranch == nil {
-          refs.insert(GitRef(kind: .head, name: "HEAD", isCurrent: true), at: 0)
-        }
-      } else {
-        refs = parsedDec.refs
-        if isHead && currentBranch == nil && !refs.contains(where: { $0.kind == .head }) {
-          refs.insert(GitRef(kind: .head, name: "HEAD", isCurrent: true), at: 0)
-        }
+      // `for-each-ref` never lists HEAD itself, so only decorations can already carry it.
+      var refs = refsByHash.map { $0[hash] ?? [] } ?? parsedDec.refs
+      if isHead && currentBranch == nil && !refs.contains(where: { $0.kind == .head }) {
+        refs.insert(GitRef(kind: .head, name: "HEAD", isCurrent: true), at: 0)
       }
 
       out.append(GitGraphCommit(
@@ -583,20 +576,17 @@ public enum GitGraph {
     var nextColorIndex = 1
 
     func allocateOffshootLane(expecting hash: String?) -> (lane: Int, color: Int) {
+      let color = nextColorIndex
+      nextColorIndex += 1
       let start = reserveLaneZero ? 1 : 0
-      for idx in start..<activeLanes.count where activeLanes[idx] == nil {
-        let color = nextColorIndex
-        nextColorIndex += 1
+      if let idx = (start..<activeLanes.count).first(where: { activeLanes[$0] == nil }) {
         activeLanes[idx] = hash
         laneColors[idx] = color
         return (idx, color)
       }
-      let idx = activeLanes.count
-      let color = nextColorIndex
-      nextColorIndex += 1
       activeLanes.append(hash)
       laneColors.append(color)
-      return (idx, color)
+      return (activeLanes.count - 1, color)
     }
 
     var nodes: [GitGraphNode] = []
@@ -686,38 +676,20 @@ public enum GitGraph {
     for node in nodes {
       for (pIdx, parentHash) in node.commit.parents.enumerated() {
         let isMerge = pIdx > 0
-        if let parentRow = nodeIndexByHash[parentHash] {
-          let parentNode = nodes[parentRow]
-          let edgeColor: Int
-          if node.lane == parentNode.lane {
-            edgeColor = node.colorIndex
-          } else if isMerge {
-            edgeColor = parentNode.colorIndex
-          } else if node.lane != 0 {
-            edgeColor = node.colorIndex
-          } else {
-            edgeColor = parentNode.colorIndex
-          }
-          edges.append(GitGraphEdge(
-            fromRow: node.row,
-            fromLane: node.lane,
-            toRow: parentNode.row,
-            toLane: parentNode.lane,
-            colorIndex: edgeColor,
-            isMerge: isMerge,
-            isTruncated: false
-          ))
-        } else {
-          edges.append(GitGraphEdge(
-            fromRow: node.row,
-            fromLane: node.lane,
-            toRow: node.row + 1,
-            toLane: node.lane,
-            colorIndex: node.colorIndex,
-            isMerge: isMerge,
-            isTruncated: true
-          ))
-        }
+        // A parent beyond the commit cap gets a stub one row down in the child's lane.
+        let parent = nodeIndexByHash[parentHash].map { nodes[$0] }
+        // A lane change takes the parent's color for merges and for offshoots leaving `main`.
+        var color = node.colorIndex
+        if let parent, parent.lane != node.lane, isMerge || node.lane == 0 { color = parent.colorIndex }
+        edges.append(GitGraphEdge(
+          fromRow: node.row,
+          fromLane: node.lane,
+          toRow: parent?.row ?? node.row + 1,
+          toLane: parent?.lane ?? node.lane,
+          colorIndex: color,
+          isMerge: isMerge,
+          isTruncated: parent == nil
+        ))
       }
     }
     edges.sort { a, b in
@@ -906,25 +878,8 @@ public enum GitGraph {
     logArgs += ["--topo-order", "-n", "\(cap + 1)", "-z", "--format=\(logFormat)"]
 
     let logRes = roGit(cwd, logArgs)
-    if !logRes.ok {
-      // Unborn repo with zero commits exits non-zero from `git log`.
-      if headHash == nil {
-        let staged = status?.files.filter { $0.area == .staged }.count ?? 0
-        let unstaged = status?.files.filter { $0.area == .unstaged }.count ?? 0
-        let untracked = status?.files.filter { $0.area == .untracked }.count ?? 0
-        return GitGraphData(
-          state: .emptyRepo,
-          repoRoot: root,
-          mainBranch: currentBranch ?? "main",
-          currentBranch: currentBranch,
-          headHash: nil,
-          isDetachedHead: false,
-          stagedCount: staged,
-          unstagedCount: unstaged,
-          untrackedCount: untracked,
-          commitCap: cap
-        )
-      }
+    // Unborn repo with zero commits exits non-zero from `git log`.
+    if !logRes.ok && headHash != nil {
       return GitGraphData(
         state: .error(Git.fail(logRes).message),
         repoRoot: root,
@@ -935,28 +890,14 @@ public enum GitGraph {
       )
     }
 
-    var commits = parseLog(
-      logRes.stdout,
-      headHash: headHash,
-      currentBranch: currentBranch,
-      refsByHash: refsByHash
-    )
+    var commits = logRes.ok
+      ? parseLog(logRes.stdout, headHash: headHash, currentBranch: currentBranch, refsByHash: refsByHash)
+      : []
     if commits.isEmpty {
-      let staged = status?.files.filter { $0.area == .staged }.count ?? 0
-      let unstaged = status?.files.filter { $0.area == .unstaged }.count ?? 0
-      let untracked = status?.files.filter { $0.area == .untracked }.count ?? 0
-      return GitGraphData(
-        state: .emptyRepo,
-        repoRoot: root,
-        mainBranch: currentBranch ?? "main",
-        currentBranch: currentBranch,
-        headHash: nil,
-        isDetachedHead: false,
-        stagedCount: staged,
-        unstagedCount: unstaged,
-        untrackedCount: untracked,
-        commitCap: cap
-      )
+      // `build` reports an empty commit list as `.emptyRepo` with the working-tree counts.
+      return build(
+        commits: [], mainBranch: currentBranch ?? "main", currentBranch: currentBranch,
+        repoRoot: root, status: status, commitCap: cap)
     }
 
     let truncated = commits.count > cap

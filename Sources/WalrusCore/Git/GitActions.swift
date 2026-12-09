@@ -145,6 +145,11 @@ extension Git {
 
   static let deleteBranchPrefix = "walrus-wt-delete-"
 
+  /// Git-dir markers of an unfinished merge, rebase, cherry-pick, revert or bisect.
+  static let inProgressOperations = [
+    "MERGE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
+  ]
+
   private static func checked(_ r: Shell.Result) throws(GitError) -> String {
     guard r.ok else { throw fail(r) }
     // Paths may end in CR or LF. Drop only Git's terminating LF, even after a CR.
@@ -160,8 +165,7 @@ extension Git {
       throw GitError("Save your work and disable sparse checkout before retrying removal.")
     }
     let gitDir = try checked(g(path, ["rev-parse", "--absolute-git-dir"]))
-    let operations = ["MERGE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START"]
-    guard !operations.contains(where: { FileManager.default.fileExists(atPath: gitDir + "/" + $0) }) else {
+    guard !inProgressOperations.contains(where: { FileManager.default.fileExists(atPath: gitDir + "/" + $0) }) else {
       throw GitError("Finish or abort the Git operation in this worktree before retrying removal.")
     }
     // Deinitialized submodules can still have local-only commits in this worktree's git dir.
@@ -273,8 +277,11 @@ extension Git {
   }
 
   /// Symlink-free path: git reports realpaths (/private/var/... for /var/...).
-  private static func realPath(_ path: String) -> String {
-    guard let p = realpath(path, nil) else { return path }
+  static func realPath(_ path: String) -> String { existingRealPath(path) ?? path }
+
+  /// realpath(3), nil when `path` doesn't exist.
+  static func existingRealPath(_ path: String) -> String? {
+    guard let p = realpath(path, nil) else { return nil }
     defer { free(p) }
     return String(cString: p)
   }
@@ -425,24 +432,5 @@ public enum CommitMessageAI {
       if lastErr.isEmpty { lastErr = "no output (exit \(r.status))" }
     }
     return .failure(GitError(lastErr))
-  }
-}
-
-// MARK: - Pull requests
-
-extension GitHub {
-  /// `gh pr create --fill --head <branch>`; returns the PR URL. Fails soft with a message.
-  public static func createPR(repo: String, branch: String, base: String?) -> Result<String, GitError> {
-    guard Shell.which("gh") != nil else {
-      return .failure(GitError("GitHub CLI (gh) not found. Install it with `brew install gh`."))
-    }
-    var args = ["gh", "pr", "create", "--fill", "--head", branch]
-    if let base { args += ["--base", base] }
-    let r = Shell.run(args, cwd: repo, timeout: 60)
-    let out = (r.stdout + "\n" + r.stderr)
-    let url = out.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-      .last { $0.hasPrefix("https://") && $0.contains("/pull/") }
-    if let url { return .success(url) }  // also covers "already exists" messages
-    return .failure(GitError(r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
   }
 }

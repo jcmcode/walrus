@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 /// How much of the parent checkout's uncommitted work to carry into a new subagent worktree.
@@ -48,40 +47,24 @@ public struct SubagentWorktreeResult: Equatable, Sendable {
 }
 
 extension Git {
-  private static func sg(_ cwd: String, _ args: [String], timeout: TimeInterval = 30) -> Shell.Result {
-    Shell.run(["git", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: timeout)
-  }
-
-  private static func sgFail(_ r: Shell.Result) -> GitError {
-    let e = r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-    let o = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return GitError(e.isEmpty ? (o.isEmpty ? "git failed (exit \(r.status))" : o) : e)
-  }
-
   /// Symlink-free canonical path, resolving the longest existing ancestor so even removed
   /// directories under `/var` or `/tmp` compare consistently with git's `/private/...` paths.
   public static func canonicalPath(_ path: String) -> String {
     let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-    if let resolved = resolveExistingRealPath(standardized) { return resolved }
+    if let resolved = existingRealPath(standardized) { return resolved }
     var url = URL(fileURLWithPath: standardized)
     var tail: [String] = []
     while url.path != "/" {
       let parent = url.deletingLastPathComponent()
       tail.append(url.lastPathComponent)
       url = parent
-      if let resolved = resolveExistingRealPath(url.path) {
+      if let resolved = existingRealPath(url.path) {
         var out = URL(fileURLWithPath: resolved)
         for comp in tail.reversed() { out.appendPathComponent(comp) }
         return out.standardizedFileURL.path
       }
     }
     return standardized
-  }
-
-  private static func resolveExistingRealPath(_ path: String) -> String? {
-    guard let p = realpath(path, nil) else { return nil }
-    defer { free(p) }
-    return String(cString: p)
   }
 
   /// True when `path` equals `directory` or is nested inside it (symlink-safe).
@@ -95,7 +78,7 @@ extension Git {
   public static func resolveCommit(_ cwd: String, ref: String = "HEAD") -> String? {
     let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return nil }
-    let r = sg(cwd, ["rev-parse", "--verify", "--quiet", "\(trimmed)^{commit}"])
+    let r = g(cwd, ["rev-parse", "--verify", "--quiet", "\(trimmed)^{commit}"])
     let sha = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     return r.ok && !sha.isEmpty ? sha : nil
   }
@@ -194,7 +177,7 @@ extension Git {
 
     // Seed the throwaway index from the parent's real index when present so already-staged
     // new files are preserved under `tracked`; fall back to HEAD's tree otherwise.
-    let indexPathR = sg(parentTopLevel, ["rev-parse", "--git-path", "index"])
+    let indexPathR = g(parentTopLevel, ["rev-parse", "--git-path", "index"])
     let rawIndex = indexPathR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     let realIndexPath: String? = {
       guard indexPathR.ok, !rawIndex.isEmpty else { return nil }
@@ -210,17 +193,17 @@ extension Git {
       // core.ignoreStat=false applies to new entries. The copied index can still
       // have old assume-unchanged flags that hide real edits from git add.
       let flagged = gi(["ls-files", "-v"])
-      guard flagged.ok else { return .failure(sgFail(flagged)) }
+      guard flagged.ok else { return .failure(fail(flagged)) }
       let assumed = flagged.stdout.split(separator: "\n").filter { $0.first?.isLowercase == true }
         .map { $0.dropFirst(2) }
       if !assumed.isEmpty {
         let clear = Shell.runWithInput("/usr/bin/env", indexGit + ["update-index", "--no-assume-unchanged", "--stdin"],
           input: assumed.joined(separator: "\n") + "\n", cwd: parentTopLevel, timeout: 60)
-        guard clear.ok else { return .failure(sgFail(clear)) }
+        guard clear.ok else { return .failure(fail(clear)) }
       }
     } else {
       let rt = gi(["read-tree", parentHeadSHA])
-      guard rt.ok else { return .failure(sgFail(rt)) }
+      guard rt.ok else { return .failure(fail(rt)) }
     }
 
     let addFlag = (mode == .all) ? "-A" : "-u"
@@ -238,13 +221,13 @@ extension Git {
       }
     }
     let addR = gi(addArgs)
-    guard addR.ok else { return .failure(sgFail(addR)) }
+    guard addR.ok else { return .failure(fail(addR)) }
 
     let treeR = gi(["write-tree"])
     let snapshotTree = treeR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard treeR.ok, !snapshotTree.isEmpty else { return .failure(sgFail(treeR)) }
+    guard treeR.ok, !snapshotTree.isEmpty else { return .failure(fail(treeR)) }
 
-    let headTreeR = sg(parentTopLevel, ["rev-parse", "--verify", "--quiet", "\(parentHeadSHA)^{tree}"])
+    let headTreeR = g(parentTopLevel, ["rev-parse", "--verify", "--quiet", "\(parentHeadSHA)^{tree}"])
     let parentHeadTree = headTreeR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     if headTreeR.ok && snapshotTree == parentHeadTree {
       return .success(nil)
@@ -266,13 +249,13 @@ extension Git {
     case .failure(let e): return .failure(e)
     case .success(let c): snapshotCommit = c
     }
-    let mergeR = sg(
+    let mergeR = g(
       parentTopLevel,
       ["merge-tree", "--write-tree", "--no-messages", "--merge-base=\(parentHeadSHA)", baseSHA, snapshotCommit],
       timeout: 60)
     let mergedTree = mergeR.stdout.split(separator: "\n").first.map(String.init) ?? ""
     guard mergeR.ok, !mergedTree.isEmpty else {
-      let why = mergeR.status == 1 ? "they conflict with that commit" : sgFail(mergeR).message
+      let why = mergeR.status == 1 ? "they conflict with that commit" : fail(mergeR).message
       return .failure(
         GitError("Failed to carry parent's \(mode.rawValue) changes onto base '\(baseSHA.prefix(8))': \(why)"))
     }
@@ -286,16 +269,16 @@ extension Git {
     repo: String, tree: String, parent: String, message: String
   ) -> Result<String, GitError> {
     var args: [String] = ["-c", "commit.gpgsign=false"]
-    if !sg(repo, ["config", "user.name"]).ok {
+    if !g(repo, ["config", "user.name"]).ok {
       args += ["-c", "user.name=Walrus"]
     }
-    if !sg(repo, ["config", "user.email"]).ok {
+    if !g(repo, ["config", "user.email"]).ok {
       args += ["-c", "user.email=walrus@local"]
     }
     args += ["commit-tree", tree, "-p", parent, "-m", message]
-    let r = sg(repo, args)
+    let r = g(repo, args)
     let sha = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard r.ok, !sha.isEmpty else { return .failure(sgFail(r)) }
+    guard r.ok, !sha.isEmpty else { return .failure(fail(r)) }
     return .success(sha)
   }
 }
@@ -384,7 +367,7 @@ extension Git {
     } else if let headSHA, let parentTop = topLevel(parentCWD),
       let parentHead = resolveCommit(parentTop, ref: "HEAD")
     {
-      let mb = sg(repo, ["merge-base", parentHead, headSHA])
+      let mb = g(repo, ["merge-base", parentHead, headSHA])
       let mbSHA = mb.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
       if mb.ok && !mbSHA.isEmpty { effectiveBaseline = mbSHA }
     }
@@ -394,7 +377,7 @@ extension Git {
     var diffStat = ""
     if let effectiveBaseline, let headSHA {
       let range = "\(effectiveBaseline)..\(headSHA)"
-      let logR = sg(repo, ["log", "--format=%h%x1f%H%x1f%s", range])
+      let logR = g(repo, ["log", "--format=%h%x1f%H%x1f%s", range])
       if logR.ok {
         for line in logR.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
           let parts = line.split(separator: "\u{1F}", maxSplits: 2, omittingEmptySubsequences: false)
@@ -406,11 +389,11 @@ extension Git {
         }
       }
       if !commits.isEmpty {
-        let diffR = sg(repo, ["diff", "--name-status", "-z", "-M", range])
+        let diffR = g(repo, ["diff", "--name-status", "-z", "-M", range])
         if diffR.ok {
           committedFiles = parseNameStatusZ(diffR.stdout)
         }
-        let statR = sg(repo, ["diff", "--stat", range])
+        let statR = g(repo, ["diff", "--stat", range])
         if statR.ok {
           diffStat = statR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -476,14 +459,10 @@ extension Git {
       {
         return .failure(GitError("Subagent worktree belongs to a different git repository than the parent."))
       }
-      let childDirty = changedFiles(childWorktreePath)
-      if !childDirty.isEmpty {
-        let uniquePaths = Array(Set(childDirty.map(\.path))).sorted()
-        let sample = uniquePaths.prefix(5).joined(separator: ", ")
-        let more = uniquePaths.count > 5 ? " (+\(uniquePaths.count - 5) more)" : ""
+      if let dirty = uncommittedSummary(childWorktreePath) {
         return .failure(
           GitError(
-            "Subagent worktree has \(uniquePaths.count) uncommitted change(s): \(sample)\(more). "
+            "Subagent worktree has \(dirty). "
               + "Ask the subagent to commit its changes via send_to_agent(subagent_id: \"\(subagentID)\", ...) before merging."
           ))
       }
@@ -494,26 +473,17 @@ extension Git {
     }
     // Same list `workingTreeForRemoval` refuses on: a clean tree mid cherry-pick, revert
     // or rebase would otherwise get a merge commit in the middle of that operation.
-    let operations = [
-      "MERGE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
-    ]
-    for op in operations {
-      let pathR = sg(parentRoot, ["rev-parse", "--path-format=absolute", "--git-path", op])
+    for op in inProgressOperations {
+      let pathR = g(parentRoot, ["rev-parse", "--path-format=absolute", "--git-path", op])
       let path = pathR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
       if pathR.ok, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
         return .failure(
           GitError("Parent checkout has an unfinished git operation (\(op)); finish or abort it first."))
       }
     }
-    let parentDirty = changedFiles(parentRoot)
-    if !parentDirty.isEmpty {
-      let uniquePaths = Array(Set(parentDirty.map(\.path))).sorted()
-      let sample = uniquePaths.prefix(5).joined(separator: ", ")
-      let more = uniquePaths.count > 5 ? " (+\(uniquePaths.count - 5) more)" : ""
+    if let dirty = uncommittedSummary(parentRoot) {
       return .failure(
-        GitError(
-          "Parent checkout ('\(parentBranch)') has \(uniquePaths.count) uncommitted change(s): \(sample)\(more). "
-            + "Commit or stash them before merging."))
+        GitError("Parent checkout ('\(parentBranch)') has \(dirty). Commit or stash them before merging."))
     }
 
     let ahead = commitsAhead(parentRoot, base: "HEAD", branch: "refs/heads/\(branch)")
@@ -525,7 +495,7 @@ extension Git {
     // Dry run in the object database first: a conflicting merge is refused without the
     // parent checkout ever holding conflict markers that other agents working there
     // could see, or that `merge --abort` would reset over their concurrent edits.
-    let dryRun = sg(
+    let dryRun = g(
       parentRoot, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", "refs/heads/\(branch)"],
       timeout: 120)
     if dryRun.status == 1 {
@@ -538,7 +508,7 @@ extension Git {
           aborted: true))
     }
     // `refs/heads/` so a same-named tag can't be merged instead.
-    let r = sg(parentRoot, ["merge", "--no-ff", "--no-edit", "refs/heads/\(branch)"], timeout: 120)
+    let r = g(parentRoot, ["merge", "--no-ff", "--no-edit", "refs/heads/\(branch)"], timeout: 120)
     let outSummary = (r.stderr + r.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
     if r.ok {
       let mergeSHA = resolveCommit(parentRoot, ref: "HEAD") ?? ""
@@ -548,18 +518,26 @@ extension Git {
           mergeSHA: mergeSHA, commitsMerged: ahead, summary: outSummary))
     }
 
-    let unmergedR = sg(parentRoot, ["diff", "--name-only", "--diff-filter=U"])
+    let unmergedR = g(parentRoot, ["diff", "--name-only", "--diff-filter=U"])
     let conflicted = unmergedR.stdout
       .split(separator: "\n", omittingEmptySubsequences: true)
       .map(String.init)
-    let hasMergeHead = sg(parentRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok
+    let hasMergeHead = g(parentRoot, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok
     if !conflicted.isEmpty || hasMergeHead {
-      let abortR = sg(parentRoot, ["merge", "--abort"])
+      let abortR = g(parentRoot, ["merge", "--abort"])
       return .success(
         .conflict(
           parentPath: parentRoot, parentBranch: parentBranch, childBranch: branch,
           conflictedFiles: conflicted, summary: outSummary, aborted: abortR.ok))
     }
-    return .failure(sgFail(r))
+    return .failure(fail(r))
+  }
+
+  /// "N uncommitted change(s): a, b, c (+k more)", or nil when the checkout is clean.
+  private static func uncommittedSummary(_ cwd: String) -> String? {
+    let paths = Set(changedFiles(cwd).map(\.path)).sorted()
+    guard !paths.isEmpty else { return nil }
+    let more = paths.count > 5 ? " (+\(paths.count - 5) more)" : ""
+    return "\(paths.count) uncommitted change(s): \(paths.prefix(5).joined(separator: ", "))\(more)"
   }
 }
