@@ -165,6 +165,12 @@ func acpConnectionTests(_ t: T) throws {
   t.eq(lock.withLock { exitStatus }, 3)
   // Requests after exit fail fast.
   if case .success = await_({ try await conn.request("initialize", [:]) }) { t.fail("should fail") }
+  // A prepared request sent after the close is refused there and then, so a caller doesn't
+  // count it as sent while its failure is on its way; the failure still reaches `done`.
+  let late = DispatchSemaphore(value: 0)
+  let accepted = conn.send(conn.prepare("session/prompt", [:])) { _ in late.signal() }
+  t.expect(!accepted, "refused at once")
+  t.expect(late.wait(timeout: .now() + 5) == .success, "and reported")
 }
 
 func acpClientFSTests(_ t: T) throws {

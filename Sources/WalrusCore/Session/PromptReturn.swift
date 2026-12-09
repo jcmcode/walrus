@@ -96,6 +96,11 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// Window: reads `SessionDelivery.setupNotices` (subagent worktree setup failures and
   /// fork-PR skips).
   case worktreeSetupNotices
+  /// Host: names a sent prompt's bubble after `host/action`'s `submission` id (so any
+  /// later return of it carries that id), queues an id it already has only once, and
+  /// lists the id in the reply's `SessionDelivery.accepted` once queued. The window then
+  /// keeps the prompt in its outbox until it sees that (`DraftStore.addSubmission`).
+  case submissionIDs
 
   package static let all = allCases.map(\.rawValue)
 }

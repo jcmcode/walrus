@@ -422,15 +422,20 @@ public final class SessionHostClient {
   /// its optimistic state first. `shown` is the transcript the mirror already shows: its
   /// fingerprint, computed on the control queue, lets the host skip resending identical rows.
   /// Hosts that predate it ignore the field and send every row.
+  /// `params` go beside the action (a host that predates one ignores it); `applied` runs
+  /// after a successful reply's delivery is applied.
   func perform(_ action: SessionAction, thread: ThreadInfo, shown: [ChatItem]? = nil,
-    prepare: @escaping @MainActor () -> Void = {}, failed: @escaping @MainActor (Error) -> Void) {
+    params extra: [String: JSON] = [:], prepare: @escaping @MainActor () -> Void = {},
+    applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
+    failed: @escaping @MainActor (Error) -> Void) {
     guard !closed else {
       prepare()
       return failed(HostControlChannel.NotSent(SubagentBridgeServer.BridgeError.closed))
     }
-    let params: [String: JSON]
+    var params: [String: JSON]
     do {
       params = ["thread": try .packet(thread), "action": try .packet(action)]
+      params.merge(extra) { current, _ in current }
     } catch {
       prepare()
       return failed(HostControlChannel.NotSent(error))
@@ -442,7 +447,9 @@ public final class SessionHostClient {
     channel.submitDelivery("host/action", params: params, timeout: Self.controlTimeout, extra: extra) { [weak self] result in
       prepare()
       switch result {
-      case .success(let batch): self?.apply(batch)
+      case .success(let batch):
+        self?.apply(batch)
+        applied(batch)
       case .failure(let error): failed(error)
       }
     }

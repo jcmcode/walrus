@@ -61,4 +61,43 @@ extension AppModel {
     }
     return kept
   }
+
+  /// The composer is about to send `text` and clear itself. A session whose host names
+  /// submissions gets the prompt in the outbox first, written together with the composer
+  /// already cleared, and the id to send it under. Nil: send it as before (an in-process
+  /// session, an older host, or a write that failed).
+  func recordSubmission(_ session: ThreadSession, text: String, attachments: [Attachment]) -> String? {
+    guard session.namesSubmissions else { return nil }
+    let thread = session.thread.id
+    var cleared = drafts
+    cleared[thread] = nil
+    let id = UUID().uuidString
+    let entry = DraftStore.Submission(id: id, thread: thread, text: text, attachments: attachments)
+    return draftStore.addSubmission(entry, clearing: cleared) ? id : nil
+  }
+
+  /// At launch: prompts the last window sent to its session host without seeing them
+  /// queued (it died with the send in flight). One whose bubble is in the thread's
+  /// transcript reached the host and needs nothing more. Any other goes back to the
+  /// composer under its id, so if the host did queue it and hands it back later, that
+  /// copy is skipped (`DraftStore.hasTakenReturn`). A thread missing from the index keeps
+  /// its entry: the index may just be unreadable (`loadAttachments` prunes deleted ones).
+  func resolveSubmissions() {
+    let pending = draftStore.submissions
+    guard !pending.isEmpty else { return }
+    var arrived: [String] = []
+    var back: [(thread: UUID, prompts: [ReturnedPrompt])] = []
+    for s in pending where threadInfo(for: s.thread) != nil {
+      let rows = existingSession(s.thread)?.items ?? store.loadTranscript(s.thread)
+      if rows.contains(where: { $0.id == s.id }) {
+        arrived.append(s.id)
+        continue
+      }
+      let prompt = ReturnedPrompt(id: s.id, text: s.text, attachments: s.attachments)
+      if let i = back.firstIndex(where: { $0.thread == s.thread }) { back[i].prompts.append(prompt) }
+      else { back.append((s.thread, [prompt])) }
+    }
+    draftStore.confirmSubmissions(arrived)
+    for (thread, prompts) in back { restoreDraft(thread, prompts) }
+  }
 }

@@ -7,7 +7,11 @@ import Foundation
 /// keystroke, and rewriting the whole thread index that often would be wasteful. Writes
 /// are debounced and happen off the caller's thread. A thread's attachment tray is kept
 /// beside its text, as descriptors of files that live elsewhere (the user's own files, or
-/// copies staged under `Paths.attachmentsDir`); one whose file is gone is dropped on load.
+/// copies staged under `Paths.attachmentsDir`). One whose file can't be found is kept (its
+/// volume may come back) and shown as unavailable until the user removes it.
+///
+/// It also holds the outbox: prompts the composer handed to a session host that has not yet
+/// said it queued them (see `addSubmission`).
 package final class DraftStore: @unchecked Sendable {
   /// A draft longer than this is saved truncated: a pasted log should not make every
   /// later keystroke rewrite megabytes.
@@ -43,6 +47,12 @@ package final class DraftStore: @unchecked Sendable {
     /// The thread whose draft took each id in `returned`. While one is outstanding, that
     /// draft and tray are kept whole and never evicted. Absent for ids from older files.
     var returnedThreads: [String: UUID] = [:]
+    /// Submissions sent to a session host whose acceptance hasn't been seen, oldest first.
+    /// Each is the only copy of its prompt: the composer was cleared when it was sent.
+    var outbox: [Submission] = []
+    /// Submissions this window put back in a draft itself (the host never confirmed them),
+    /// newest last. The host may still return one later, under the same id: it is skipped.
+    var restored: [String] = []
 
     /// Threads holding returned prompts whose receipts are outstanding, or kept whole.
     var protected: Set<UUID> {
@@ -56,6 +66,26 @@ package final class DraftStore: @unchecked Sendable {
   /// More receipts than this in a file can only be damage. Nothing this store writes is
   /// cut to it: a receipt is dropped only once the host confirms it.
   package static let maxReturnReceipts = 4096
+  /// How many put-back submission ids are remembered. A host returns a prompt within the
+  /// life of its queue, long before this many more sends fail.
+  package static let maxRestored = 1024
+  /// More outbox entries than this can only be damage: each is one send in flight.
+  package static let maxOutbox = 256
+
+  /// A prompt the composer sent to a session host, kept until the host says it queued it.
+  /// `id` names its bubble there, and any return of it.
+  package struct Submission: Equatable, Sendable {
+    package var id: String
+    package var thread: UUID
+    package var text: String
+    package var attachments: [Attachment]
+    package init(id: String, thread: UUID, text: String, attachments: [Attachment]) {
+      self.id = id
+      self.thread = thread
+      self.text = text
+      self.attachments = attachments
+    }
+  }
 
   /// A nil `url` keeps everything in memory (isolated runs must not touch the disk).
   package init(url: URL?, delay: TimeInterval = 0.5, maxFileBytes: Int = DraftStore.maxFileBytes) {
@@ -81,21 +111,22 @@ package final class DraftStore: @unchecked Sendable {
   }
 
   /// The saved attachment trays of threads that still exist (all of them for a nil
-  /// `threads`, as for `load`), without any whose file is no longer a regular file on disk.
-  /// What this returns is what the next write keeps.
+  /// `threads`, as for `load`). An attachment whose file is missing is kept: it may be on a
+  /// volume that isn't mounted yet. The composer shows it as unavailable (`isAvailable`)
+  /// and won't send it. Outbox entries of deleted threads go too. What this returns is what
+  /// the next write keeps.
   package func loadAttachments(keeping threads: Set<UUID>?) -> [UUID: [Attachment]] {
     lock.withLock {
       var next = loaded()
-      var trays: [UUID: [Attachment]] = [:]
-      for (thread, tray) in next.trays where threads?.contains(thread) ?? true {
-        let present = tray.filter { Self.isRegularFile($0.path) }
-        if !present.isEmpty { trays[thread] = present }
-      }
-      next.trays = trays
+      next.trays = next.trays.filter { threads?.contains($0.key) ?? true }
+      if let threads { next.outbox.removeAll { !threads.contains($0.thread) } }
       extras = next
-      return trays
+      return next.trays
     }
   }
+
+  /// Whether an attachment's file is there to send: a regular file at its path.
+  package static func isAvailable(_ attachment: Attachment) -> Bool { isRegularFile(attachment.path) }
 
   private static func isRegularFile(_ path: String) -> Bool {
     var isDir: ObjCBool = false
@@ -151,9 +182,13 @@ package final class DraftStore: @unchecked Sendable {
 
   // MARK: Returned prompts
 
-  /// Whether the returned prompt `id` is already in a draft (saved, or about to be).
+  /// Whether the returned prompt `id` is already in a draft (saved, or about to be), or is
+  /// a submission this window already put back itself.
   package func hasTakenReturn(_ id: String) -> Bool {
-    lock.withLock { loaded().returned.contains(id) }
+    lock.withLock {
+      let e = loaded()
+      return e.returned.contains(id) || e.restored.contains(id)
+    }
   }
 
   /// Every returned-prompt id recorded as taken and not yet confirmed.
@@ -164,7 +199,8 @@ package final class DraftStore: @unchecked Sendable {
   /// session host, which then drops its copy of the text.
   package func savedReturns(among ids: [String]) -> [String] {
     lock.withLock {
-      let taken = Set(loaded().returned)
+      let e = loaded()
+      let taken = Set(e.returned).union(e.restored)
       return ids.filter { taken.contains($0) && !unsaved.contains($0) }
     }
   }
@@ -177,6 +213,10 @@ package final class DraftStore: @unchecked Sendable {
   /// both (a repeat from the host is skipped). False when the write failed or would not
   /// keep the whole text. The ids are still remembered for this run and go out with the
   /// next write that succeeds, but they must not be acknowledged yet.
+  ///
+  /// An id still in the outbox is a submission this window puts back itself (the host never
+  /// said it queued it): it leaves the outbox and is remembered as `restored` instead of as
+  /// a receipt, since no host will confirm it but one may still return it.
   @discardableResult
   package func takeReturns(_ ids: [String], thread: UUID, into drafts: [UUID: String],
     tray: [Attachment]? = nil) -> Bool {
@@ -184,11 +224,16 @@ package final class DraftStore: @unchecked Sendable {
       submitted = drafts
       var next = loaded()
       next.trays[thread] = tray.flatMap { $0.isEmpty ? nil : $0 }
+      let own = ids.filter { id in next.outbox.contains { $0.id == id } }
+      let ids = ids.filter { !own.contains($0) }
+      next.outbox.removeAll { own.contains($0.id) }
+      next.restored = Array((next.restored.filter { !own.contains($0) } + own).suffix(Self.maxRestored))
       next.returned = next.returned.filter { !ids.contains($0) } + ids
       for id in ids { next.returnedThreads[id] = thread }
       next.uncapped.insert(thread)
       self.extras = next
       unsaved.formUnion(ids)
+      unsaved.formUnion(own)
       // This write replaces whatever was waiting; a timer already set finds nothing to do.
       pending = nil
       return next
@@ -199,6 +244,66 @@ package final class DraftStore: @unchecked Sendable {
     }
     // Behind any write already running, so an older one can't land after this.
     return queue.sync { write(drafts, extras, checking: (thread, ids)) }
+  }
+
+  // MARK: Outbox
+
+  /// Record `submission` before the composer lets go of it, together with `drafts` (the
+  /// drafts with that thread's composer already cleared) and its thread's tray emptied,
+  /// and write all of it before returning. A crash from here on finds the prompt in the
+  /// outbox, and never in both the outbox and the draft. False, with nothing recorded,
+  /// when the write failed or would not fit: the caller then sends without an outbox.
+  package func addSubmission(_ submission: Submission, clearing drafts: [UUID: String]) -> Bool {
+    let (before, extras) = lock.withLock { () -> (Extras, Extras) in
+      let before = loaded()
+      var next = before
+      next.outbox.removeAll { $0.id == submission.id }
+      next.outbox.append(submission)
+      next.trays[submission.thread] = nil
+      self.extras = next
+      return (before, next)
+    }
+    guard url != nil else {
+      lock.withLock { submitted = drafts }
+      return true
+    }
+    let ok = queue.sync { () -> Bool in
+      guard Self.fileContents(drafts, extras, limit: fileLimit).data.count <= fileLimit else { return false }
+      return write(drafts, extras, checking: nil)
+    }
+    lock.withLock {
+      if ok {
+        submitted = drafts
+        // A save still waiting would carry the composer's text back over this write.
+        if pending != nil { pending = drafts }
+      } else {
+        var next = loaded()
+        next.outbox.removeAll { $0.id == submission.id }
+        next.trays[submission.thread] = before.trays[submission.thread]
+        self.extras = next
+      }
+    }
+    return ok
+  }
+
+  /// Submissions sent to a session host and not yet confirmed, oldest first.
+  package var submissions: [Submission] { lock.withLock { loaded().outbox } }
+
+  /// The host queued these (or their thread is gone): they no longer need keeping. The
+  /// file loses them with the next write, which this schedules.
+  package func confirmSubmissions(_ ids: [String]) {
+    lock.withLock {
+      var next = loaded()
+      let before = next.outbox.count
+      next.outbox.removeAll { ids.contains($0.id) }
+      guard next.outbox.count != before else { return }
+      extras = next
+      guard let url else { return }
+      pending = pending ?? submitted ?? Self.readable(url, limit: fileLimit).map(Self.decode) ?? [:]
+      guard !scheduled else { return }
+      scheduled = true
+      queue.asyncAfter(deadline: .now() + delay) { [self] in writePending() }
+    }
   }
 
   /// The session host has heard that `ids` were saved and will not send them again, so
@@ -222,6 +327,8 @@ package final class DraftStore: @unchecked Sendable {
       read.uncapped = Self.decodeUncapped(data)
       read.trays = Self.decodeTrays(data)
       read.returnedThreads = Self.decodeReturnedThreads(data).filter { read.returned.contains($0.key) }
+      read.outbox = Self.decodeOutbox(data)
+      read.restored = Self.decodeRestored(data)
     }
     extras = read
     return read
@@ -259,11 +366,11 @@ package final class DraftStore: @unchecked Sendable {
     let (data, receipts) = Self.fileContents(drafts, extras, limit: fileLimit)
     var whole = true
     if let (thread, ids) = checking {
-      let onDisk = Set(Self.decodeReturns(data))
+      let onDisk = Set(Self.decodeReturns(data)), restored = Set(Self.decodeRestored(data))
       whole = data.count <= fileLimit
         && Self.decode(data)[thread] == drafts[thread].flatMap({ $0.isEmpty ? nil : $0 })
         && Self.decodeTrays(data)[thread] == extras.trays[thread].flatMap({ $0.isEmpty ? nil : $0 })
-        && ids.allSatisfy { receipts.contains($0) && onDisk.contains($0) }
+        && ids.allSatisfy { (receipts.contains($0) && onDisk.contains($0)) || restored.contains($0) }
     }
     do {
       try FileManager.default.createDirectory(
@@ -275,7 +382,10 @@ package final class DraftStore: @unchecked Sendable {
     }
     // A receipt is on disk only beside its whole draft; one left out (its draft no longer
     // fits) is not saved, whatever an earlier write held.
-    lock.withLock { unsaved = unsaved.subtracting(receipts).union(Set(extras.returned).subtracting(receipts)) }
+    lock.withLock {
+      unsaved = unsaved.subtracting(receipts).union(Set(extras.returned).subtracting(receipts))
+        .subtracting(extras.restored)
+    }
     return whole
   }
 
@@ -310,13 +420,13 @@ package final class DraftStore: @unchecked Sendable {
     }
     while true {
       let data = encode(drafts, returned: receipts, uncapped: protected, trays: trays,
-        returnedThreads: extras.returnedThreads)
+        returnedThreads: extras.returnedThreads, outbox: extras.outbox, restored: extras.restored)
       guard data.count > limit else { return (data, Set(receipts)) }
       // Returned prompts alone too large: no other draft is shed for nothing.
       let ownDrafts = drafts.filter { protected.contains($0.key) }, ownTrays = trays.filter { protected.contains($0.key) }
       if !protected.isEmpty, ownDrafts.count < drafts.count || ownTrays.count < trays.count,
         encode(ownDrafts, returned: receipts, uncapped: protected, trays: ownTrays,
-          returnedThreads: extras.returnedThreads).count > limit {
+          returnedThreads: extras.returnedThreads, outbox: extras.outbox, restored: extras.restored).count > limit {
         demoteLargest()
         continue
       }
@@ -347,10 +457,12 @@ package final class DraftStore: @unchecked Sendable {
 
   /// `{"version": 1, "drafts": {"<thread uuid>": "text"}, "returned": ["<prompt id>"],
   /// "uncapped": ["<thread uuid>"], "attachments": {"<thread uuid>": [{"id", "kind",
-  /// "path", "name", "mimeType"}]}}`. The last three are left out when empty; builds from
-  /// before them ignore the keys.
+  /// "path", "name", "mimeType"}]}, "outbox": [{"id", "thread", "text", "attachments"}],
+  /// "restoredSubmissions": ["<submission id>"]}`. All but the drafts are left out when
+  /// empty; builds from before them ignore the keys.
   package static func encode(_ drafts: [UUID: String], returned: [String] = [], uncapped: Set<UUID> = [],
-    trays: [UUID: [Attachment]] = [:], returnedThreads: [String: UUID] = [:]) -> Data {
+    trays: [UUID: [Attachment]] = [:], returnedThreads: [String: UUID] = [:],
+    outbox: [Submission] = [], restored: [String] = []) -> Data {
     var out: [String: String] = [:]
     for (id, text) in bounded(drafts, uncapped: uncapped) { out[id.uuidString] = text }
     var object: [String: Any] = ["version": 1, "drafts": out]
@@ -359,17 +471,59 @@ package final class DraftStore: @unchecked Sendable {
     if !whole.isEmpty { object["uncapped"] = whole }
     var files: [String: Any] = [:]
     for (id, tray) in boundedTrays(trays, whole: uncapped) {
-      files[id.uuidString] = tray.map { a -> [String: Any] in
-        var entry: [String: Any] = ["id": a.id, "kind": a.kind.rawValue, "path": a.path, "name": a.name]
-        if let mime = a.mimeType { entry["mimeType"] = mime }
-        return entry
-      }
+      files[id.uuidString] = tray.map(attachmentEntry)
     }
     if !files.isEmpty { object["attachments"] = files }
+    if !outbox.isEmpty {
+      object["outbox"] = outbox.map { s -> [String: Any] in
+        ["id": s.id, "thread": s.thread.uuidString, "text": s.text, "attachments": s.attachments.map(attachmentEntry)]
+      }
+    }
+    if !restored.isEmpty { object["restoredSubmissions"] = restored }
     var owners: [String: String] = [:]
     for id in returned { if let thread = returnedThreads[id] { owners[id] = thread.uuidString } }
     if !owners.isEmpty { object["returnedThreads"] = owners }
     return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+  }
+
+  private static func attachmentEntry(_ a: Attachment) -> [String: Any] {
+    var entry: [String: Any] = ["id": a.id, "kind": a.kind.rawValue, "path": a.path, "name": a.name]
+    if let mime = a.mimeType { entry["mimeType"] = mime }
+    return entry
+  }
+
+  /// One saved attachment, or nil for an entry of the wrong shape (a relative path is not
+  /// a staged file).
+  private static func attachment(_ entry: Any) -> Attachment? {
+    guard let e = entry as? [String: Any], let kind = (e["kind"] as? String).flatMap(Attachment.Kind.init),
+      let path = e["path"] as? String, path.hasPrefix("/")
+    else { return nil }
+    return Attachment(id: e["id"] as? String ?? UUID().uuidString, kind: kind, path: path,
+      name: e["name"] as? String, mimeType: e["mimeType"] as? String)
+  }
+
+  /// The outbox in a saved file. Never fails, like `decode`: an entry of the wrong shape
+  /// is skipped on its own.
+  package static func decodeOutbox(_ data: Data) -> [Submission] {
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let saved = object["outbox"] as? [Any]
+    else { return [] }
+    let entries = saved.compactMap { value -> Submission? in
+      guard let e = value as? [String: Any], let id = e["id"] as? String, !id.isEmpty,
+        let thread = (e["thread"] as? String).flatMap(UUID.init(uuidString:)), let text = e["text"] as? String
+      else { return nil }
+      let files = (e["attachments"] as? [Any] ?? []).prefix(maxTrayAttachments).compactMap(attachment)
+      return Submission(id: id, thread: thread, text: text, attachments: files)
+    }
+    return Array(entries.suffix(maxOutbox))
+  }
+
+  /// The put-back submission ids in a saved file. Never fails, like `decode`.
+  package static func decodeRestored(_ data: Data) -> [String] {
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let saved = object["restoredSubmissions"] as? [Any]
+    else { return [] }
+    return Array(saved.compactMap { $0 as? String }.suffix(maxRestored))
   }
 
   /// The attachment trays in a saved file, whether or not their files still exist. Never
@@ -381,13 +535,7 @@ package final class DraftStore: @unchecked Sendable {
     var trays: [UUID: [Attachment]] = [:]
     for (key, value) in saved {
       guard let id = UUID(uuidString: key), let entries = value as? [Any] else { continue }
-      let tray = entries.compactMap { entry -> Attachment? in
-        guard let e = entry as? [String: Any], let kind = (e["kind"] as? String).flatMap(Attachment.Kind.init),
-          let path = e["path"] as? String, path.hasPrefix("/")
-        else { return nil }
-        return Attachment(id: e["id"] as? String ?? UUID().uuidString, kind: kind, path: path,
-          name: e["name"] as? String, mimeType: e["mimeType"] as? String)
-      }
+      let tray = entries.compactMap(attachment)
       if !tray.isEmpty { trays[id] = tray }
     }
     return boundedTrays(trays, whole: decodeUncapped(data))

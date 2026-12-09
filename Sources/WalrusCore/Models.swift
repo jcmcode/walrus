@@ -230,6 +230,11 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   /// because nothing could take it back to a composer (additive; nil otherwise). Such a row
   /// is not a turn, so a `session/load` replay is not lined up against it.
   public var unsent: Bool?
+  /// On a user message: waiting in the queue of the process that runs the agent, not yet
+  /// written to it (additive; nil otherwise, and from builds before it). That process clears
+  /// it as it writes the prompt, so one found in a cached transcript outlived the queue that
+  /// held it (a crash): `ThreadSession.settleOrphanedQueue` shows it as never sent.
+  public var awaitingSend: Bool?
 
   public init(
     id: String = UUID().uuidString, kind: Kind, text: String = "", tool: ToolInfo? = nil,

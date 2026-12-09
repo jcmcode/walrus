@@ -88,11 +88,33 @@ private struct TrayItem: View {
   let attachment: Attachment
   let onRemove: () -> Void
   @State private var hover = false
+  /// Its file is there. One that isn't (a volume not mounted yet) stays in the tray, dimmed
+  /// and marked, and the composer won't send while it is (`DraftStore.isAvailable`).
+  @State private var available = true
 
   static let side: CGFloat = 52
 
   var body: some View {
     content
+      .opacity(available ? 1 : 0.45)
+      .overlay(alignment: .bottomLeading) {
+        if !available {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Theme.amber)
+            .padding(4)
+            .accessibilityLabel("Unavailable")
+        }
+      }
+      .task(id: attachment.path) {
+        // Checked again every few seconds only while missing, so it comes back on its own
+        // when the volume does.
+        available = DraftStore.isAvailable(attachment)
+        while !available, !Task.isCancelled {
+          try? await Task.sleep(for: .seconds(2))
+          available = DraftStore.isAvailable(attachment)
+        }
+      }
       .overlay(alignment: .topTrailing) {
         Button(action: onRemove) {
           Image(systemName: "xmark")
@@ -109,7 +131,9 @@ private struct TrayItem: View {
       }
       .onHover { hover = $0 }
       .onTapGesture(count: 2, perform: open)
-      .help(attachment.name + "\nDouble-click to open")
+      .help(available
+        ? attachment.name + "\nDouble-click to open"
+        : attachment.name + "\nUnavailable: nothing at \(attachment.path). It is not sent while it is missing; remove it to send without it.")
       .contextMenu {
         Button("Open", action: open)
         Button("Show in Finder") {
