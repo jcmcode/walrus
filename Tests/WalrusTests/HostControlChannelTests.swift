@@ -144,12 +144,19 @@ private func hostControlFailureTests(_ t: T) {
       if method == "refused" { throw RPCError(code: RPCError.invalidParams, message: "no") }
       if method == "dropped" { throw SubagentBridgeServer.BridgeError.closed }
       if method == "slow" { usleep(400_000) }
+      if method == "garbled" { return .string("not a packet") }
       return .string(method)
     }
     channel.onConnectionLost = { _ in wire.lock.withLock { wire.lost += 1 } }
     var results: [String: Bool] = [:]
+    /// For each failure, whether it reached the host (nil: can't tell).
+    var reached: [String: Bool?] = [:]
     func submit(_ method: String) {
-      channel.submit(method, timeout: 5, decode: { $0 }) { result in
+      channel.submit(method, timeout: 5, decode: { json -> JSON in
+        if json.string == "not a packet" { throw RPCError(code: RPCError.invalidParams, message: "Invalid session host packet") }
+        return json
+      }) { result in
+        if case .failure(let error) = result { reached[method] = HostControlChannel.reachedHost(error) }
         if case .success = result { results[method] = true } else { results[method] = false }
       }
     }
@@ -161,6 +168,12 @@ private func hostControlFailureTests(_ t: T) {
     t.eq(results["refused"], false)
     t.eq(results["after refusal"], true)
     t.eq(wire.lock.withLock { wire.lost }, 0)
+    t.eq(reached["refused"], .some(false))  // the host did not take it
+    // A reply that can't be read still came from a host that acted on the control, even
+    // when the decode failure looks like a refusal.
+    submit("garbled")
+    channel.settle(timeout: 5)
+    t.eq(reached["garbled"], .some(true))
 
     // Queued controls behind the drop (a send after a mode switch) fail without going out.
     submit("dropped")
@@ -173,6 +186,13 @@ private func hostControlFailureTests(_ t: T) {
     submit("later")
     channel.settle(timeout: 5)
     t.eq(results["later"], false)
+    // The drop happened after "dropped" was written: the host may have it. The rest were
+    // never written at all.
+    t.eq(reached["dropped"], .some(nil))
+    t.eq(reached["mode"], .some(false))
+    t.eq(reached["later"], .some(false))
+    t.eq(HostControlChannel.reachedHost(SubagentBridgeServer.BridgeError.timedOut("x")), nil)
+    t.eq(HostControlChannel.reachedHost(SubagentBridgeServer.BridgeError.connectFailed("x")), false)
     t.eq(wire.lock.withLock { wire.sent.suffix(1) }, ["dropped"])
     t.eq(wire.lock.withLock { wire.lost }, 1)  // reported once
     // Quit and handoff still go out: they are how the window lets go of its agents.

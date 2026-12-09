@@ -425,14 +425,14 @@ public final class SessionHostClient {
     prepare: @escaping @MainActor () -> Void = {}, failed: @escaping @MainActor (Error) -> Void) {
     guard !closed else {
       prepare()
-      return failed(SubagentBridgeServer.BridgeError.closed)
+      return failed(HostControlChannel.NotSent(SubagentBridgeServer.BridgeError.closed))
     }
     let params: [String: JSON]
     do {
       params = ["thread": try .packet(thread), "action": try .packet(action)]
     } catch {
       prepare()
-      return failed(error)
+      return failed(HostControlChannel.NotSent(error))
     }
     var extra: (@Sendable () -> [String: JSON])?
     if let items = shown {

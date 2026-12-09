@@ -724,6 +724,21 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(rig.wait { s.queued == ["at quit"] })
       try client.quit()
       t.eq(window.returned, ["a", "b", "tail", "at quit"])
+
+      // A send the host never gets goes back to the composer, attachments and all,
+      // rather than vanishing with the cleared composer.
+      var back: [ReturnedPrompt] = []
+      s.onPromptsReturned = { _, prompts in back += prompts }
+      let file = Attachment(kind: .file, path: rig.script.path)
+      s.send("after quit", attachments: [file])
+      t.eq(back, [ReturnedPrompt(text: "after quit", attachments: [file])])
+      t.eq(s.status, .error)
+      t.expect(s.lastError?.hasPrefix("Not sent: ") == true, s.lastError ?? "no error")
+      s.send("  ", attachments: [])
+      t.eq(back.count, 1)
+      // One that may have arrived goes back too, but says so.
+      let unsure = HostControlChannel.unsentNotice(SubagentBridgeServer.BridgeError.closed, reached: nil)
+      t.expect(unsure.contains("may have received") && unsure.contains("check the transcript"))
     }
 
     // A returned prompt stays with the host until the window says it saved it. A window

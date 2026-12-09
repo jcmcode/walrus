@@ -128,9 +128,47 @@ package final class HostControlChannel: @unchecked Sendable {
     }
   }
 
+  /// Whether a control that failed reached the host. False: it was never written (the link
+  /// was already lost, or could not be dialled) or the host refused it. True: the host
+  /// answered, but the reply could not be read. Nil: written, then the link dropped or the
+  /// reply was late, so the host may or may not have acted on it.
+  package static func reachedHost(_ error: Error) -> Bool? {
+    switch error {
+    case is NotSent, is RPCError: return false
+    case is UnreadableReply: return true
+    case SubagentBridgeServer.BridgeError.connectFailed, SubagentBridgeServer.BridgeError.socketFailed,
+      SubagentBridgeServer.BridgeError.pathTooLong:
+      return false  // dialling failed: nothing was written
+    default: return nil
+    }
+  }
+
+  /// What a send that failed with `error` tells the user once its prompt is back in the
+  /// composer (`reached` from `reachedHost`).
+  package static func unsentNotice(_ error: Error, reached: Bool?) -> String {
+    let reason = error.localizedDescription
+    return reached == false
+      ? "Not sent: \(reason). Your message is back in the composer."
+      : "\(reason). The session host may have received your message before the connection "
+        + "dropped. It is back in the composer: check the transcript before sending it again."
+  }
+
+  /// A control failed without being written, for the reason `underlying`.
+  package struct NotSent: LocalizedError {
+    package let underlying: Error
+    package init(_ underlying: Error) { self.underlying = underlying }
+    package var errorDescription: String? { underlying.localizedDescription }
+  }
+
+  /// The host answered, but not in a form this window reads.
+  struct UnreadableReply: LocalizedError {
+    let underlying: Error
+    var errorDescription: String? { underlying.localizedDescription }
+  }
+
   private func run<T>(_ method: String, _ params: [String: JSON], _ acknowledge: Bool,
     _ timeout: TimeInterval?, _ decode: (JSON) throws -> T, lifecycle: Bool = false) -> Result<T, Error> {
-    if let lostConnection, !lifecycle { return .failure(lostConnection) }
+    if let lostConnection, !lifecycle { return .failure(NotSent(lostConnection)) }
     var params = params
     if acknowledge { params["after"] = .int(received) }
     let reply: JSON
@@ -150,7 +188,7 @@ package final class HostControlChannel: @unchecked Sendable {
       if let delivery = value as? HostDeliveryReply { received = max(received, delivery.deliverySequence) }
       return .success(value)
     } catch {
-      return .failure(error)
+      return .failure(UnreadableReply(underlying: error))
     }
   }
 
