@@ -40,7 +40,8 @@ public final class RPCConnection: @unchecked Sendable {
   private var process: Process?
   private var stdin: FileHandle?
   private var nextID = 0
-  private var pending: [Int: CheckedContinuation<JSON, Error>] = [:]
+  /// Our requests awaiting a response, resolved on `deliveryQueue`.
+  private var pending: [Int: (Result<JSON, Error>) -> Void] = [:]
   private var stderrRing = RingBuffer<String>(capacity: 200)
   private var closed = false
   private let writeQueue = DispatchQueue(label: "walrus.rpc.write")
@@ -109,22 +110,49 @@ public final class RPCConnection: @unchecked Sendable {
 
   public func request(_ method: String, _ params: JSON) async throws -> JSON {
     try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSON, Error>) in
-      let id: Int? = lock.withLock {
-        if closed || process == nil { return nil }
-        let id = nextID
-        nextID += 1
-        pending[id] = cont
-        return id
-      }
-      guard let id else {
-        cont.resume(throwing: closedError())
-        return
-      }
-      write(.request(id: .int(id), method: method, params: params)) { [weak self] ok in
-        guard !ok, let self else { return }
-        if let c = self.lock.withLock({ self.pending.removeValue(forKey: id) }) {
-          self.deliveryQueue.async { c.resume(throwing: self.closedError()) }
-        }
+      send(prepare(method, params)) { cont.resume(with: $0) }
+    }
+  }
+
+  /// A request already encoded, waiting to be written. Encoding a large prompt (an image
+  /// as base64) takes long enough that it has to happen off the main thread, but the write
+  /// must be queued in the same step the caller notes the request as sent: anything
+  /// written after that (a `session/cancel`) then follows it on the wire.
+  public struct PreparedRequest: @unchecked Sendable {
+    fileprivate let id: Int
+    fileprivate let line: Data
+    fileprivate weak var connection: RPCConnection?
+  }
+
+  /// Encode a request without writing it. Safe from any thread; only the id is reserved.
+  public func prepare(_ method: String, _ params: JSON) -> PreparedRequest {
+    let id = lock.withLock {
+      defer { nextID += 1 }
+      return nextID
+    }
+    return PreparedRequest(id: id, line: RPCMessage.request(id: .int(id), method: method, params: params).line,
+      connection: self)
+  }
+
+  /// Queue a prepared request on the writer before returning; `done` gets its response on
+  /// `deliveryQueue`. A request prepared by another connection, or one sent to a closed
+  /// one, fails without being written.
+  public func send(_ request: PreparedRequest, done: @escaping (Result<JSON, Error>) -> Void) {
+    let accepted = lock.withLock {
+      if closed || process == nil || request.connection !== self || pending[request.id] != nil { return false }
+      pending[request.id] = done
+      return true
+    }
+    guard accepted else {
+      let error = closedError()
+      deliveryQueue.async { done(.failure(error)) }
+      return
+    }
+    let id = request.id
+    write(line: request.line) { [weak self] ok in
+      guard !ok, let self else { return }
+      if let c = self.lock.withLock({ self.pending.removeValue(forKey: id) }) {
+        self.deliveryQueue.async { c(.failure(self.closedError())) }
       }
     }
   }
@@ -154,7 +182,11 @@ public final class RPCConnection: @unchecked Sendable {
   }
 
   private func write(_ msg: RPCMessage, done: ((Bool) -> Void)? = nil) {
-    let line = msg.line
+    write(line: msg.line, done: done)
+  }
+
+  /// Queued in call order: the serial writer is what orders messages on the wire.
+  private func write(line: Data, done: ((Bool) -> Void)? = nil) {
     onTrace?(false, String(decoding: line.dropLast(), as: UTF8.self))
     writeQueue.async { [weak self] in
       guard let self, let h = self.lock.withLock({ self.stdin }) else {
@@ -187,9 +219,9 @@ public final class RPCConnection: @unchecked Sendable {
     }
     switch msg {
     case .response(let id, let result, let error):
-      guard let key = Self.pendingKey(id), let cont = lock.withLock({ pending.removeValue(forKey: key) }) else { return }
+      guard let key = Self.pendingKey(id), let done = lock.withLock({ pending.removeValue(forKey: key) }) else { return }
       deliveryQueue.async {
-        if let error { cont.resume(throwing: error) } else { cont.resume(returning: result ?? .null) }
+        if let error { done(.failure(error)) } else { done(.success(result ?? .null)) }
       }
     case .request(let id, let method, let params):
       deliveryQueue.async { [weak self] in
@@ -266,7 +298,7 @@ public final class RPCConnection: @unchecked Sendable {
   }
 
   private func finish() {
-    let (conts, p, tail): ([CheckedContinuation<JSON, Error>], Process?, [String]) = lock.withLock {
+    let (conts, p, tail): ([(Result<JSON, Error>) -> Void], Process?, [String]) = lock.withLock {
       if closed { return ([], nil, []) }
       closed = true
       let c = Array(pending.values)
@@ -277,7 +309,7 @@ public final class RPCConnection: @unchecked Sendable {
     let status = p.isRunning ? -1 : p.terminationStatus
     let err = Failure.exited(status: status, stderr: tail)
     deliveryQueue.async { [weak self] in
-      for c in conts { c.resume(throwing: err) }
+      for c in conts { c(.failure(err)) }
       self?.onExit?(status, tail)
     }
   }

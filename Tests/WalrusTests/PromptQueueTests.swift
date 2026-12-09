@@ -95,6 +95,39 @@ func promptQueueTests(_ t: T) throws {
       s.terminateNow()
     }
 
+    // A large image takes a while to encode. Stop meanwhile either withdraws the prompt or is
+    // written after it: never a cancel the idle agent ignores, followed by the prompt.
+    do {
+      let (s, pidfile) = rig.session(flags: ["--image", "--log"])
+      let inbox = watch(s)
+      s.send("hello")
+      t.expect(rig.wait { s.status == .idle && replies(s).count == 1 })
+      let big = rig.dir.appendingPathComponent("big.png")
+      var bytes = Data(count: 24 << 20)
+      bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
+      try? bytes.write(to: big)
+      let image = Attachment(kind: .image, path: big.path, mimeType: "image/png")
+      @MainActor func methods() -> [String] {
+        ((try? String(contentsOfFile: pidfile + ".log", encoding: .utf8)) ?? "")
+          .split(separator: "\n").map(String.init).filter { $0.hasPrefix("session/prompt") || $0 == "session/cancel" }
+      }
+      // Stopped while it is still being prepared: withdrawn and returned, never written.
+      s.send("withdrawn", attachments: [image])
+      s.cancel()
+      t.eq(inbox.texts, ["withdrawn"])
+      t.eq(inbox.prompts.first?.attachments, [image])
+      t.expect(rig.wait { s.status == .idle })
+      // Stopped the moment it counts as sent: the cancel follows it on the wire.
+      s.send("count", attachments: [image])
+      t.expect(rig.wait(20) { s.promptWritten })
+      s.cancel()
+      t.expect(rig.wait(20) { s.status == .idle })
+      t.expect(rig.wait(5) { methods().count == 3 })
+      t.eq(methods(), ["session/prompt", "session/prompt", "session/cancel"])
+      t.eq(inbox.texts, ["withdrawn"])
+      s.terminateNow()
+    }
+
     // A crash with a queue: the interrupted prompt keeps its bubble and can be retried,
     // the ones behind it go back to the composer.
     do {

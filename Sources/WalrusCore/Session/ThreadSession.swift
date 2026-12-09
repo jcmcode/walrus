@@ -243,6 +243,8 @@ public class ThreadSession {
   @ObservationIgnored private var turnActive = false
   /// Whether the active turn's session/prompt has actually been written.
   @ObservationIgnored private var promptSent = false
+  /// Tests: the turn in flight has its prompt on the writer.
+  package var promptWritten: Bool { turnActive && promptSent }
   /// cancel() arrived before the prompt went out: drop it instead.
   @ObservationIgnored private var turnDropped = false
   /// session/set_mode requests in flight; prompts wait for them.
@@ -1332,13 +1334,16 @@ public class ThreadSession {
         return
       }
       do {
-        let blocks: [JSON]
+        guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
+        let request: RPCConnection.PreparedRequest
         if msg.attachments.isEmpty {
-          blocks = [["type": "text", "text": .string(msg.text)]]
+          request = encoder.encode(sid, blocks: [["type": "text", "text": .string(msg.text)]])
         } else {
+          // Reading and encoding attachments is slow: off the main thread, and a Stop
+          // meanwhile withdraws the prompt before it is written.
           let caps = a.promptCapabilities
-          blocks = await Task.detached(priority: .userInitiated) {
-            PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
+          request = await Task.detached(priority: .userInitiated) {
+            encoder.encode(sid, blocks: PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps))
           }.value
           guard self.isLive(gen, a) else { return }
           if self.turnDropped {
@@ -1346,10 +1351,13 @@ public class ThreadSession {
             return
           }
         }
+        // Queued on the writer in the same main-actor step that marks it sent: a cancel
+        // after this is written after the prompt, never ahead of it.
+        let sent = a.send(request)
         self.promptSent = true
         self.activeMessage?.sent = true
         if msg.isRetry, msg.sent { self.noteResent(msg.id) }
-        let r = try await a.prompt(sid, blocks: blocks)
+        let r = try await sent.reply()
         guard self.isLive(gen, a) else { return }
         self.turnEnded(r.stopReason)
       } catch {
