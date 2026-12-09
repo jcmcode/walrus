@@ -14,10 +14,16 @@ A lightweight native macOS app for working with all your coding agents in one pl
   transcript can be copied or exported as Markdown.
 - **Projects → threads.** Add repos, start threads per agent, optionally in a fresh git worktree
   that a per-project setup prepares (files to copy, a command to run).
-- **Real terminals underneath.** ⌘J opens an embedded terminal (libghostty, themed to match Walrus; no Ghostty install needed, or opt into your own Ghostty config in Settings › Terminal) backed by
-  tmux on a private `walrus` socket, so terminals survive restarts. Each thread has a "Chat | Terminal UI"
-  switch (⇧⌘T) that swaps the chat for the agent's own TUI, in the same pane, on the
-  same conversation (`claude --resume`, `codex resume`, `agy --conversation`).
+- **Real terminals underneath.** ⌘T (or the top bar's terminal button) opens a terminal beside the
+  current chat, in its directory; it belongs to that chat, leaving the screen with it and coming back
+  in the same arrangement. ⌘J toggles a terminal drawer under the chat. Terminals are embedded
+  (libghostty, themed to match Walrus; no Ghostty install needed, or opt into your own Ghostty config
+  in Settings › Terminal) and backed by tmux on a private `walrus` socket, so they survive restarts.
+  Each chat pane has a "Chat | Terminal UI" switch (⇧⌘T) that swaps the chat for the agent's own TUI,
+  in the same pane, on the same conversation (`claude --resume`, `codex resume`, `agy --conversation`).
+- **Markdown panel.** Clicking a `.md` path in chat opens it in a slide-over panel (⇧⌘M) that covers
+  the right column of a split, or sits beside a single session, without touching the layout: tabs,
+  Preview / Split / Code views and explicit Save.
 - **Diff panel.** Changed files, unified diffs, stage / unstage / discard by file or by hunk, a
   Working Tree / Branch switch to review everything a worktree branch changed, and line comments or
   **Ask Agent About This Hunk** that land in the composer. The thread's agent can draft the commit message.
@@ -26,7 +32,8 @@ A lightweight native macOS app for working with all your coding agents in one pl
   the thread's context menu. Every step shows what it will do first. A merge never pushes, and a
   conflict is refused before your main checkout is touched (needs Git 2.38+).
 - **Files panel.** ⇧⌘E browses the checkout and searches file names or contents. File links in chat
-  open at the line they name, and **Open in Editor** uses the editor set in Settings › General.
+  open at the line they name (markdown files open in the markdown panel instead), ⌘-click opens a
+  link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
@@ -162,19 +169,21 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌘N | New thread |
 | ⌘O | Add project |
 | ⌘K | Command palette |
-| ⌘J | Toggle terminal |
+| ⌘T | New terminal beside the current chat (a project terminal without one) |
+| ⌘J | Toggle terminal drawer |
 | ⇧⌘T | Switch thread between Chat and the agent's Terminal UI |
 | ⇧⌘D | Toggle diff |
 | ⌘. | Stop |
 | ⇧⌘E | Toggle files |
+| ⇧⌘M | Toggle markdown panel |
 | ⌘1–9 | Jump to thread, in sidebar order |
 | ⌃Tab / ⌃⇧Tab | Next / previous thread (a text field other than the composer keeps the key) |
 | ⇧⌘J | Next thread needing attention (permission prompts, then errors, then unread), opening a waiting subagent |
 | ⌃1–9 | Switch to project N |
 | ⇧⌘] / ⇧⌘[ | Next / previous project |
-| ⌥⌘←→↑↓ | Focus the pane in that direction |
+| ⌥⌘→ / ⌥⌘← | Focus next / previous pane |
 | ⇧⌘⏎ | Zoom the active pane |
-| ⇧⌘W | Close the active pane (the thread keeps running) |
+| ⌘W | Close the active pane of a split (asks before ending a running process; a chat keeps running), else the window |
 | ⌘F | Find in the transcript (⌘G next, ⇧⌘G previous while the find bar is open) |
 | ⇧⌘F | Filter threads |
 | ⌃⌘↑ / ⌃⌘↓ | Previous / next prompt in the transcript |
