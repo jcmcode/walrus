@@ -395,10 +395,10 @@ func acpReducerTests(_ t: T) throws {
   t.eq(r.apply(u(#"{"sessionUpdate":"something_new"}"#)), [])
 
   let gauges = TranscriptReducer.rateLimitGauges(
-    u(#"{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":100},"seven_day":{"utilization":0.26,"resetsAt":1796490000}}}"#))
+    u(#"{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":100},"seven_day":{"utilization":0.25,"resetsAt":1767873600}}}"#))
   t.eq(gauges.map(\.label), ["5h", "7d"])
-  t.eq(gauges.map { Int($0.percent.rounded()) }, [50, 26])
-  t.eq(gauges.last?.resetsAt, Date(timeIntervalSince1970: 1796490000))
+  t.eq(gauges.map { Int($0.percent.rounded()) }, [50, 25])
+  t.eq(gauges.last?.resetsAt, Date(timeIntervalSince1970: 1767873600))
 }
 
 // MARK: - Fixture replay
@@ -554,8 +554,8 @@ func acpFixtureTests(_ t: T) throws {
   }.flatMap { $0 }
   t.expect(!gauges.isEmpty, "claude rate limit")
   t.eq(gauges.first?.label, "7d")
-  t.eq(gauges.first.map { Int($0.percent.rounded()) }, 26)
-  t.eq(gauges.first?.resetsAt, Date(timeIntervalSince1970: 1796490000))
+  t.eq(gauges.first.map { Int($0.percent.rounded()) }, 25)
+  t.eq(gauges.first?.resetsAt, Date(timeIntervalSince1970: 1767873600))
   t.expect(perm.effects.contains(.title("Hello.py and NOTES.md setup")))
   t.expect(perm.effects.contains { if case .usage(let u, let s) = $0 { u != nil && s == 1_000_000 } else { false } })
   t.expect(perm.effects.contains { if case .commands(let c) = $0 { !c.isEmpty } else { false } })
@@ -721,7 +721,7 @@ func acpSessionTests(_ t: T) throws {
   do {
     let cache = [ChatItem(kind: .user, text: "cached"), ChatItem(kind: .assistant, text: "kept")]
     let (s, _, _) = run(
-      "claude", "d_load", prompt: nil, sessionID: "e65d77cf-cd72-4817-bbca-646e7f260714",
+      "claude", "d_load", prompt: nil, sessionID: "00000000-0000-4000-8000-000000000005",
       cached: cache)
     MainActor.assumeIsolated {
       t.eq(s.items.map(\.text), ["cached", "kept"])
@@ -730,11 +730,11 @@ func acpSessionTests(_ t: T) throws {
   // ...and uses the agent's replay when there is no cache.
   do {
     let (s, _, _) = run(
-      "claude", "d_load", prompt: nil, sessionID: "e65d77cf-cd72-4817-bbca-646e7f260714",
+      "claude", "d_load", prompt: nil, sessionID: "00000000-0000-4000-8000-000000000005",
       cached: [])
     MainActor.assumeIsolated {
       t.eq(s.items.map(\.text), ["Reply with just OK", "OK"])
-      t.eq(s.thread.acpSessionID, "e65d77cf-cd72-4817-bbca-646e7f260714")
+      t.eq(s.thread.acpSessionID, "00000000-0000-4000-8000-000000000005")
     }
   }
 

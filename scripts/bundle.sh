@@ -10,14 +10,27 @@ for a in "$@"; do
     --debug) CONFIG=debug ;;
   esac
 done
-swift build -c "$CONFIG" --product Walrus
-swift build -c "$CONFIG" --product walrus-mcp
-BIN="$(swift build -c "$CONFIG" --show-bin-path)"
+# SwiftPM embeds its build directory in resource lookup. Swift also embeds source
+# paths in runtime diagnostics, even after stripping debug symbols.
+SCRATCH="$(mktemp -d /tmp/walrus-bundle.XXXXXXXX)"
+trap 'rm -rf "$SCRATCH"' EXIT
+mkdir -p "$SCRATCH/source/Tests"
+cp -R Package.swift Package.resolved Sources "$SCRATCH/source/"
+cp -R Tests/WalrusTests "$SCRATCH/source/Tests/"
+BUILD_FLAGS=(--package-path "$SCRATCH/source" --scratch-path "$SCRATCH/build" -c "$CONFIG")
+swift build "${BUILD_FLAGS[@]}" --product Walrus
+swift build "${BUILD_FLAGS[@]}" --product walrus-mcp
+BIN="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 APP="build/Walrus.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/walrus-subagents"
 cp "$BIN/Walrus" "$APP/Contents/MacOS/Walrus"
 cp "$BIN/walrus-mcp" "$APP/Contents/MacOS/walrus-mcp"
+xcrun strip -S "$APP/Contents/MacOS/Walrus" "$APP/Contents/MacOS/walrus-mcp"
+if LC_ALL=C grep -aFq -e "$HOME/" -e "$(pwd -P)/" "$APP/Contents/MacOS/"*; then
+  echo "The bundled executables contain a builder home or checkout path." >&2
+  exit 1
+fi
 "$BIN/walrus-mcp" --print-global-skill > "$APP/Contents/Resources/walrus-subagents/SKILL.md"
 # SwiftPM resource bundles (libghostty resources etc.)
 for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$APP/Contents/Resources/"; done
@@ -25,6 +38,10 @@ for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$APP/Contents/Resources/
 # Sparkle (auto-updates). The executable's rpath includes @executable_path/../Frameworks.
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+if [ -n "${WALRUS_SIGN_TOOL_OUTPUT:-}" ]; then
+  sign_tool="$(find "$SCRATCH/build/artifacts" -path '*/Sparkle/bin/sign_update' -type f -print -quit)"
+  cp "$sign_tool" "$WALRUS_SIGN_TOOL_OUTPUT"
+fi
 # Marketing version: WALRUS_VERSION (set by scripts/release.sh), else the latest vX.Y.Z tag.
 # Build number: UTC timestamp of the build. Sparkle orders releases by it, so it must only ever
 # grow; a timestamp keeps doing that even if git history is rewritten.

@@ -10,10 +10,9 @@ import WalrusCore
     guard Snapshots.isIsolatedRun, let python = Shell.which("python3") else {
       throw HandoffSummary.Failure("HandoffFlow needs an isolated store and python3.")
     }
-    let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-      .appendingPathComponent("../../../Tests/Fixtures/handoff/agent.py").standardizedFileURL.path
-    let receiver = AgentSpec(id: "fixture-destination", name: "Receiver", command: [python, script])
-    let writer = AgentSpec(id: "fixture-summary", name: "Writer", command: [python, script])
+    let command = [python, "-I", "-c", Self.fixtureAgent]
+    let receiver = AgentSpec(id: "fixture-destination", name: "Receiver", command: command)
+    let writer = AgentSpec(id: "fixture-summary", name: "Writer", command: command)
     model.config.agents += [receiver, writer]
     model.config.browserEnabled = false
     model.config.subagentsEnabled = false
@@ -165,4 +164,42 @@ import WalrusCore
     }
     print("PASS uncertain delivery retains the edited brief for manual retry")
   }
+
+  /// Keep the synthetic peer with the isolated harness so the app never embeds a builder's checkout path.
+  private static let fixtureAgent = #"""
+  import json
+  import os
+  import sys
+
+  mode = "auto"
+  for line in sys.stdin:
+      packet = json.loads(line)
+      if "id" not in packet:
+          continue
+      method, params = packet["method"], packet.get("params", {})
+      result = {}
+      if method == "initialize":
+          result = {"protocolVersion": 1, "agentCapabilities": {}}
+      elif method == "session/new":
+          assert not params.get("mcpServers")
+          result = {"sessionId": "fixture", "modes": {"currentModeId": mode, "availableModes": [
+              {"id": name, "name": name} for name in ("auto", "plan")]}}
+      elif method == "session/set_mode":
+          mode = params["modeId"]
+      elif method == "session/prompt":
+          text = params["prompt"][0]["text"]
+          if mode == "plan":
+              assert "Ledger.swift" in text and "Verify the rounding fix" in text
+              assert "current-branch" in text and "obsolete-branch" not in text
+              reply = "Verify the rounding fix in Ledger.swift."
+              if "DecimalTests.swift" in text:
+                  reply += " Also check DecimalTests.swift."
+          else:
+              reply = os.getcwd() + "\n" + text
+          print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+              "sessionId": "fixture", "update": {"sessionUpdate": "agent_message_chunk",
+                                                 "content": {"type": "text", "text": reply}}}}))
+          result = {"stopReason": "end_turn"}
+      print(json.dumps({"jsonrpc": "2.0", "id": packet["id"], "result": result}), flush=True)
+  """#
 }

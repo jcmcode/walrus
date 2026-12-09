@@ -7,7 +7,7 @@ import WalrusCore
 func bankedResetTests(_ t: T) throws {
   let data = try Data(contentsOf: fixturesDir.appendingPathComponent("usage/codex-rate-limits-read.json"))
   let fixture = try JSONSerialization.jsonObject(with: data)
-  let now = Date(timeIntervalSince1970: 1_796_681_000)  // 2026-12-01, before every expiry
+  let now = Date(timeIntervalSince1970: 1_796_083_200)  // 2026-12-01, before every expiry
   let day: TimeInterval = 86400
 
   // MARK: parsing (scrubbed capture of `account/rateLimits/read`)
@@ -16,8 +16,8 @@ func bankedResetTests(_ t: T) throws {
   t.eq(r.available, 2)
   t.eq(r.credits.map(\.id), ["credit-example-sooner", "credit-example-later"])
   t.eq(r.next?.title, "Full reset")
-  t.eq(r.next?.expiresAt, Date(timeIntervalSince1970: 1_797_114_910))
-  t.eq(r.usage?.gauges, [UsageGauge(label: "7d", percent: 57, resetsAt: Date(timeIntervalSince1970: 1_796_621_360))])
+  t.eq(r.next?.expiresAt, Date(timeIntervalSince1970: 1_796_515_200))
+  t.eq(r.usage?.gauges, [UsageGauge(label: "7d", percent: 60, resetsAt: Date(timeIntervalSince1970: 1_796_169_600))])
   t.eq(r.summary(now: now), "2 resets · 1 expires in 5d")
 
   // Count only (background reads skip details), missing summary, expired and spent credits.
@@ -66,11 +66,11 @@ func bankedResetTests(_ t: T) throws {
   t.eq(BankedResets(agent: "codex", available: 1, credits: [BankedReset(id: "a"), BankedReset(id: "b")], updated: now).available, 2)
 
   // MARK: confirmation wording: says what is spent, what is left, and that it's final
-  let c = try require(t, r.confirmation(agentName: "Codex", now: Date(timeIntervalSince1970: 1_796_600_000)))  // inside the weekly window
+  let c = try require(t, r.confirmation(agentName: "Codex", now: now))
   t.eq(c.title, "Use 1 of 2 Codex resets?")
   t.eq(c.creditID, "credit-example-sooner")
   t.expect(c.message.contains("“Full reset”"), c.message)
-  t.expect(c.message.contains("Current weekly usage: 57%"), c.message)
+  t.expect(c.message.contains("Current weekly usage: 60%"), c.message)
   t.expect(c.message.contains("1 will be left. This can't be undone."), c.message)
   let only = try require(t, resets([nil]).confirmation(agentName: "Codex", now: now))
   t.eq(only.title, "Use your only Codex reset?")
@@ -96,9 +96,9 @@ func bankedResetTests(_ t: T) throws {
 
   // Millisecond timestamps are scaled before the range check.
   let ms = try CodexResets.parseRead(
-    ["rateLimitResetCredits": ["availableCount": 1, "credits": [["id": "m", "expiresAt": 1_797_114_910_000.0]]]],
+    ["rateLimitResetCredits": ["availableCount": 1, "credits": [["id": "m", "expiresAt": 1_796_515_200_000.0]]]],
     now: now)
-  t.eq(ms.next?.expiresAt, Date(timeIntervalSince1970: 1_797_114_910))
+  t.eq(ms.next?.expiresAt, Date(timeIntervalSince1970: 1_796_515_200))
 
   // The confirmation quotes the newer gauges, rolled past their reset time.
   let stale = UsageSnapshot(
@@ -399,7 +399,7 @@ private final class FakeResetProvider: BankedResetProvider, @unchecked Sendable 
 /// Stand-in `codex app-server`: argv <read-reply.json> <consume-log> <mode>.
 /// Modes: ok, error (rpc error on read), exit (dies after initialize), hang (never replies).
 private let fakeCodexAppServer = #"""
-import sys, json
+import sys, json, time
 reply_file, log_file, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 initialized = False
 def send(o):
@@ -418,7 +418,14 @@ for line in sys.stdin:
         if mode == "error":
             send({"id": i, "error": {"code": -32000, "message": "not signed in"}})
         else:
-            send({"id": i, "result": json.load(open(reply_file))})
+            reply = json.load(open(reply_file))
+            # The transport reads against today's clock. Keep the fixture's expiry order.
+            credits = reply["rateLimitResetCredits"]["credits"]
+            shift = int(time.time()) + 86400 - min(c["expiresAt"] for c in credits)
+            for credit in credits:
+                credit["expiresAt"] += shift
+                credit["grantedAt"] += shift
+            send({"id": i, "result": reply})
     elif method == "account/rateLimitResetCredit/consume":
         p = dict(msg.get("params") or {}); p["initialized"] = initialized
         open(log_file, "a").write(json.dumps(p) + "\n")
