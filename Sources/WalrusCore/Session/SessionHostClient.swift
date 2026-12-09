@@ -35,6 +35,8 @@ public final class SessionHostClient {
   private var reportedFailure = false
   private var lastConfig: WalrusConfig?
   private var projectPaths: [UUID: String] = [:]
+  /// Sent with the paths: the host runs a project's worktree setup for subagent worktrees.
+  private var projectSetups: [UUID: WorktreeSetup] = [:]
   public private(set) var bridgePath = ""
   package private(set) var hostBuild: String?
   public var isStale: Bool {
@@ -282,11 +284,17 @@ public final class SessionHostClient {
   /// Launch needs the bridge path before it continues, so this one waits (bounded).
   public func configure(_ config: WalrusConfig, projects: [Project]) throws {
     let paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
-    guard lastConfig != config || projectPaths != paths else { return }
+    let setups = Self.setups(projects)
+    guard lastConfig != config || projectPaths != paths || projectSetups != setups else { return }
     bridgePath = try channel.call("host/config", params: ["config": try .packet(config),
       "projects": try .packet(projects)], timeout: Self.launchTimeout).string ?? ""
     lastConfig = config
     projectPaths = paths
+    projectSetups = setups
+  }
+
+  private static func setups(_ projects: [Project]) -> [UUID: WorktreeSetup] {
+    Dictionary(projects.compactMap { p in p.worktreeSetup.map { (p.id, $0) } }, uniquingKeysWith: { first, _ in first })
   }
 
   /// Settings changes don't wait for the host. `completion` runs on the main actor once the
@@ -294,13 +302,15 @@ public final class SessionHostClient {
   public func configureAsync(_ config: WalrusConfig, projects: [Project],
     completion: @escaping @MainActor (Error?) -> Void) {
     let paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
-    guard lastConfig != config || projectPaths != paths else { return completion(nil) }
+    let setups = Self.setups(projects)
+    guard lastConfig != config || projectPaths != paths || projectSetups != setups else { return completion(nil) }
     let params: [String: JSON]
     do { params = ["config": try .packet(config), "projects": try .packet(projects)] }
     catch { return completion(error) }
     // Assume it lands so an identical change isn't queued twice; a failure sends it again next time.
     lastConfig = config
     projectPaths = paths
+    projectSetups = setups
     channel.submit("host/config", params: params, timeout: Self.controlTimeout, decode: { $0 }) { [weak self] result in
       switch result {
       case .success(let path):

@@ -253,6 +253,7 @@ struct ProjectContextMenu: View {
         }
       }
     }
+    Button("New Worktree Setup…") { model.worktreeSetupEditor = current }
     Divider()
     Button("Rename…") { model.beginProjectRename(current) }
     Button("Move Up") { withAnimation(Theme.snappy) { model.moveProject(current, by: -1) } }

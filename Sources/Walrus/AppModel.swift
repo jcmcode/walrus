@@ -307,6 +307,8 @@ final class AppModel {
   /// Remove / rename prompts raised from the shared project context menu (`AppModel+Projects`).
   var projectPrompts = ProjectPrompts()
   var threadGroupEditor: ThreadGroupEditRequest?
+  /// Project whose new-worktree setup sheet is open.
+  var worktreeSetupEditor: Project?
   var sidebarFilterRequested = false
   /// A thread the sidebar should start renaming, or confirm deleting: asked from the command
   /// palette, answered by the sidebar's own editor and confirmation dialog.
@@ -1338,6 +1340,7 @@ final class AppModel {
     closeGitGraph()
     spaces.open(t.id, in: project.id)
     persist()
+    runWorktreeSetup(for: t)
     return t
   }
 
@@ -1690,7 +1693,7 @@ final class AppModel {
   // MARK: - Terminals
 
   func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int = 0) -> String {
-    let base = Tmux.sessionName("t-" + thread.id.uuidString.lowercased())
+    let base = Tmux.threadSessionName(thread.id)
     return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
   }
 

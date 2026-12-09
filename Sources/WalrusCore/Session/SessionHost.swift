@@ -101,6 +101,11 @@ final class SessionHost: SubagentHost {
   /// as `finish_agent_worktree remove` see threads that have no live session here.
   func allThreads() -> [ThreadInfo] { Array(threads.values) }
   func projectPaths() -> [String] { projects.values.map(\.path) }
+
+  func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? {
+    guard let project = projects[id], let setup = project.worktreeSetup, !setup.isEmpty else { return nil }
+    return (setup, project.path)
+  }
   func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
   func childThreads(of parentID: UUID) -> [ThreadInfo] {
     threads.values.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }

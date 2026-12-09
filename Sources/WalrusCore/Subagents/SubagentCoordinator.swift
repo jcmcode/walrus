@@ -17,6 +17,12 @@ public protocol SubagentHost: AnyObject {
   ) -> ThreadInfo
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession
   func existingSession(_ id: UUID) -> ThreadSession?
+  /// The project's new-worktree setup and the checkout it copies from, when it has one.
+  func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)?
+}
+
+extension SubagentHost {
+  public func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { nil }
 }
 
 /// Orchestrates cross-agent subagent sessions inside Walrus.
@@ -674,6 +680,12 @@ public final class SubagentCoordinator {
       worktreeBaselineSHA: worktreeBaselineSHA,
       model: model, mode: mode,
       settings: effort.map { ["effort": $0] })
+    // Past the last point this spawn can be abandoned, so the checkout may now gain files.
+    if isWorktree, FreshWorktrees.claim(child.effectiveWorktreePath),
+      let plan = host.worktreeSetup(forProject: child.projectID) {
+      let (path, name) = (child.effectiveWorktreePath, Tmux.threadSessionName(child.id))
+      Task.detached(priority: .userInitiated) { _ = plan.setup.run(from: plan.source, to: path, session: name) }
+    }
     let session = host.sessionForSubagent(child)
     session.send(prompt)
 

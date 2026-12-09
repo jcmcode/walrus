@@ -206,6 +206,9 @@ private struct BrowserToolbar: View {
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing ? Theme.accent.opacity(0.7) : Theme.border))
 
+      navButton("camera", help: "Attach a screenshot of this page to the thread's message", enabled: page.url != nil) {
+        model.attachScreenshot(of: page)
+      }
       TakeOverButton(page: page)
     }
     .padding(.horizontal, 6)
@@ -299,12 +302,20 @@ private struct BrowserStatusLine: View {
       }
       Spacer(minLength: 6)
       if errors > 0 {
-        HStack(spacing: 3) {
-          Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
-          Text("\(errors) console error\(errors == 1 ? "" : "s")").font(Theme.ui(10.5))
+        Button {
+          model.sendConsoleErrors(of: page)
+        } label: {
+          HStack(spacing: 3) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
+            Text("\(errors) console error\(errors == 1 ? "" : "s")").font(Theme.ui(10.5))
+          }
+          .foregroundStyle(Theme.amber)
+          .contentShape(Rectangle())
         }
-        .foregroundStyle(Theme.amber)
-        .help(page.console.filter { $0.level == "error" }.suffix(5).map(\.text).joined(separator: "\n"))
+        .buttonStyle(.plain)
+        .help("Insert into the thread's message:\n"
+          + page.console.filter { $0.level == "error" }.suffix(5).map(\.text).joined(separator: "\n"))
+        .accessibilityLabel("Insert \(errors) console error\(errors == 1 ? "" : "s") into the thread's message")
       }
     }
     .padding(.horizontal, 10)

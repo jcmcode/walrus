@@ -750,6 +750,13 @@ public final class BrowserPage {
     return png
   }
 
+  /// The user's own picture of the viewport, for their composer. The agent's screenshot call
+  /// can't serve: it runs under the agent's deadline, is refused or queued by take-over, and
+  /// answers with a tool reply. This only reads the page, so it works whoever is driving.
+  public func userScreenshot() async throws -> URL {
+    try saveScreenshot(try await capture(nil))
+  }
+
   /// Past this many CSS pixels on a side, an element screenshot is cut (and the reply says so):
   /// a whole long page as one image costs the agent a lot of tokens and still gets downscaled.
   static let maxElementSide: CGFloat = 4_000

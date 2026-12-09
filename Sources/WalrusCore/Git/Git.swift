@@ -16,6 +16,7 @@ public enum Git {
     let exists = g(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).ok
     let args = exists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path]
     let r = g(repo, args)
+    if r.ok { FreshWorktrees.note(path) }
     return r.ok ? .success(path) : .failure(fail(r))
   }
 
@@ -63,6 +64,7 @@ public enum Git {
       }
       return .failure(error)
     }
+    FreshWorktrees.note(path)
     return .success(created)
   }
 
