@@ -3,10 +3,15 @@ import Foundation
 /// A prompt handed back to the composer because the agent never received it: the turn was
 /// stopped or the agent died while it waited in the queue, or the user chose to edit it.
 public struct ReturnedPrompt: Codable, Equatable, Sendable {
+  /// Names this return (the id of the bubble that left the transcript). The session host
+  /// sends a return again until the window says it saved it, so whatever takes one applies
+  /// each id at most once. Nil only from a host that predates receipts.
+  public var id: String?
   public var text: String
   public var attachments: [Attachment]
 
-  public init(text: String, attachments: [Attachment] = []) {
+  public init(id: String? = nil, text: String, attachments: [Attachment] = []) {
+    self.id = id
     self.text = text
     self.attachments = attachments
   }
@@ -44,17 +49,30 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case queueEditing
   /// Host: understands `SessionAction.retry` and reports `SessionPresentation.retryItemID`.
   case retry
-  /// Window: reads `SessionDelivery.returned`. Without it the host drops a stopped queue
-  /// the old way (bubbles kept) rather than removing text nobody would put back.
+  /// Window: reads `SessionDelivery.returned`.
   case promptReturn
+  /// Window: saves each returned prompt before answering with `host/returned`, and skips
+  /// one it already saved. Host: keeps a return, and sends it again to the next window,
+  /// until that receipt arrives; understands `SessionAction.retry`'s error id and
+  /// `host/quit`'s `returns`. Without it from the window the host drops a stopped queue the
+  /// old way (bubbles kept) rather than removing text nobody would provably put back.
+  case returnReceipts
 
   package static let all = allCases.map(\.rawValue)
 }
 
 /// "Worked 3m 12s" and the ticking label beside "Working…".
 public enum TurnDuration {
-  public static func label(_ seconds: TimeInterval) -> String {
-    let total = max(0, Int(seconds.rounded(.down)))
+  /// Longer than this is not a turn but a damaged saved value.
+  public static let longest: TimeInterval = 366 * 24 * 3600
+
+  /// Nil for a value that can't be a duration (negative, not finite, absurdly long): the
+  /// caller shows nothing. A saved `worked` is read from disk, so it is not trusted to
+  /// fit an `Int`.
+  public static func label(_ seconds: TimeInterval) -> String? {
+    guard seconds.isFinite, seconds >= 0, seconds <= longest,
+      let total = Int(exactly: seconds.rounded(.down))
+    else { return nil }
     let (h, m, s) = (total / 3600, total / 60 % 60, total % 60)
     if h > 0 { return "\(h)h \(String(format: "%02d", m))m" }
     if m > 0 { return "\(m)m \(String(format: "%02d", s))s" }

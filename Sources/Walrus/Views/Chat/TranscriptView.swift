@@ -119,7 +119,9 @@ struct TranscriptView: View {
     if working { TranscriptActivity(last: rows.last, agentID: session.spec.id, started: session.turnStarted) }
     // Only under the error that is still the last row, never on one further up the history.
     if !DemoData.isEnabled, let id = session.retryItemID, rows.last?.id == id,
-      !session.modeRestoreFailed, !session.handedOff
+      !session.modeRestoreFailed, !session.handedOff, !session.thread.archived,
+      // As the composer: not while its agent is switched off or missing.
+      model.unavailableAgentMessage(for: session.thread) == nil
     {
       RetryPromptBar { session.retry() }.padding(.top, 8)
     }
@@ -627,8 +629,8 @@ private struct AssistantMessage: View {
         Text(date, format: .dateTime.hour().minute())
           .font(Theme.mono(9.5))
           .foregroundStyle(Theme.textFaint)
-        if let worked {
-          Text("Worked \(TurnDuration.label(worked))")
+        if let worked, let label = TurnDuration.label(worked) {
+          Text("Worked \(label)")
             .font(Theme.mono(9.5))
             .foregroundStyle(Theme.textFaint)
         }

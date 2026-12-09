@@ -57,13 +57,16 @@ final class SessionHost: SubagentHost {
   private var notices: [SessionNotice] = [] {
     didSet { if !notices.isEmpty { wakeClient() } }
   }
-  /// Prompts on their way back to composers. Events like `notices`, and delivered the same way.
-  private var returned: [PromptReturn] = [] {
-    didSet { if !returned.isEmpty { wakeClient() } }
-  }
+  /// Prompts on their way back to composers. Their bubbles have left the transcript, so one
+  /// stays here until a window answers that it saved it (`host/returned`): delivering it is
+  /// not enough, the window can die between reading a delivery and writing the draft.
+  /// `sent` only says the attached window has been sent it once.
+  private var returned: [(thread: ThreadInfo, prompt: ReturnedPrompt, sent: Bool)] = []
   private let features: [String]
   /// What the attached window listed. Empty for a window from before the list.
   private var windowFeatures: Set<String> = []
+  /// Whether the attached window takes prompts back, with a receipt for each.
+  private var takesPrompts: Bool { windowFeatures.contains(SessionHostFeature.returnReceipts.rawValue) }
   private var pending: SessionDelivery?
   private var sequence = 0
   private var ownerWatch: DispatchSourceProcess?
@@ -195,9 +198,11 @@ final class SessionHost: SubagentHost {
       self?.notices.append(.error(info, error))
     }
     s.onCancel = { [weak self] in self?.coordinator.noteSessionCancelled(thread.id) }
-    s.returnsUnsentPrompts = windowFeatures.contains(SessionHostFeature.promptReturn.rawValue)
+    s.returnsUnsentPrompts = takesPrompts
     s.onPromptsReturned = { [weak self] info, prompts in
-      self?.returned.append(PromptReturn(thread: info, prompts: prompts))
+      guard let self else { return }
+      returned += prompts.map { (info, $0, false) }
+      wakeClient()
     }
     dirty.insert(thread.id)
     return s
@@ -227,17 +232,38 @@ final class SessionHost: SubagentHost {
     }
   }
 
+  /// The returns to put in a delivery, grouped by thread in the order they were made: the
+  /// new ones, or on attach (`all`) every one still without a receipt. The window skips
+  /// those it had already saved.
+  private func returnsToSend(all: Bool) -> [PromptReturn] {
+    var out: [PromptReturn] = []
+    for i in returned.indices where all || !returned[i].sent {
+      returned[i].sent = true
+      if let last = out.indices.last, out[last].thread.id == returned[i].thread.id {
+        out[last].prompts.append(returned[i].prompt)
+      } else {
+        out.append(PromptReturn(thread: returned[i].thread, prompts: [returned[i].prompt]))
+      }
+    }
+    return out
+  }
+
+  /// Nobody will take these back: their bubbles return to the transcripts, marked unsent.
+  private func putBackReturns() {
+    for back in returnsToSend(all: true) { sessions[back.thread.id]?.putBack(back.prompts) }
+    returned.removeAll()
+  }
+
   private func deliver(after ack: Int, restoring: Bool) throws -> JSON {
     if let last = pending, ack < last.sequence {
-      if restoring {
-        notices = last.notices + notices
-        returned = (last.returned ?? []) + returned
-      } else { return try .packet(last) }
+      // Its returned prompts are still in `returned`, waiting for their receipts.
+      if restoring { notices = last.notices + notices } else { return try .packet(last) }
     }
     if restoring {
       rowEdits.removeAll()
       dirty.formUnion(sessions.keys)
     }
+    let back = takesPrompts ? returnsToSend(all: restoring) : []
     let changes = dirty.compactMap { id -> SessionChange? in
       guard let s = sessions[id] else { return nil }
       let change = SessionChange(s, changedRows: rowEdits[id])
@@ -249,11 +275,10 @@ final class SessionHost: SubagentHost {
     sequence += 1
     let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
       installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
-      features: restoring ? features : nil, returned: returned.isEmpty ? nil : returned)
+      features: restoring ? features : nil, returned: back.isEmpty ? nil : back)
     installRequested = false
     pending = batch
     notices.removeAll()
-    returned.removeAll()
     return try .packet(batch)
   }
 
@@ -279,9 +304,10 @@ final class SessionHost: SubagentHost {
       }
       // Each window says what it reads. One from before the list gets the old behaviour.
       windowFeatures = Set(p["features"]?.array?.compactMap(\.string) ?? [])
-      let takesPrompts = windowFeatures.contains(SessionHostFeature.promptReturn.rawValue)
       for s in sessions.values { s.returnsUnsentPrompts = takesPrompts }
-      if !takesPrompts { returned.removeAll() }
+      // Prompts handed back while no window was attached, or to one that died before it
+      // saved them, wait for this one. A window that can't take them gets the bubbles back.
+      if !takesPrompts { putBackReturns() }
       // A new GUI can fail to decode a newer host. Keep the update handoff live
       // until it has successfully applied the snapshot and claimed ownership.
       return try deliver(after: ack, restoring: true)
@@ -295,8 +321,14 @@ final class SessionHost: SubagentHost {
       watchOwner(pid_t(pid))
       return .null
     case "host/drain": return try deliver(after: ack, restoring: false)
+    case "host/returned":
+      // The window has these in a saved draft: only now are they no longer the host's to keep.
+      let ids = Set(p["ids"]?.array?.compactMap(\.string) ?? [])
+      returned.removeAll { $0.prompt.id.map(ids.contains) ?? false }
+      return .null
     case "host/wake":
-      if !dirty.isEmpty || !notices.isEmpty || !returned.isEmpty || installRequested || finished { return true }
+      if !dirty.isEmpty || !notices.isEmpty || (takesPrompts && returned.contains { !$0.sent })
+        || installRequested || finished { return true }
       // A reattached GUI supersedes an outstanding wait from the previous connection.
       return await withCheckedContinuation { next in
         waiting?.resume(returning: false)
@@ -342,11 +374,13 @@ final class SessionHost: SubagentHost {
       case .model(let id): s.setModel(id)
       case .setting(let id, let value): s.setSetting(id, value: value)
       case .shutdown: s.shutdown()
-      case .retry:
+      case .retry(let errorID):
         guard s.spec.enabled else {
           throw RPCError(code: RPCError.invalidParams, message: "Enable this agent in Settings before starting a turn.")
         }
-        s.retry()
+        // Only the error the window showed the button under: if that turn was superseded
+        // while the click travelled, a different prompt has failed since and is not resent.
+        if let errorID, errorID == s.retryItemID { s.retry() }
       case .unqueue(let id, let edit): s.removeQueued(id, edit: edit)
       case .editThread(let original, let edit):
         // A GUI edit must preserve agent-assigned IDs and preferences changed since delivery.
@@ -416,8 +450,16 @@ final class SessionHost: SubagentHost {
       release("Walrus is restarting or quitting. Try again in a moment.")
       return true
     case "host/quit":
-      shutdown()
-      return try .packet(sessions.values.map(\.thread))
+      // A window that asks for them gets the queues it is stopping back in the reply, with
+      // anything still waiting for a receipt (it skips what it had saved).
+      guard p["returns"]?.bool == true, takesPrompts else {
+        shutdown()
+        return try .packet(sessions.values.map(\.thread))
+      }
+      shutdown(handingBack: true)
+      let back = returnsToSend(all: true)
+      returned.removeAll()
+      return try .packet(SessionQuitReply(threads: sessions.values.map(\.thread), returned: back))
     default: throw RPCError(code: RPCError.methodNotFound, message: "Unknown session host method")
     }
   }
@@ -496,15 +538,24 @@ final class SessionHost: SubagentHost {
   /// The window died without a handoff: a crash, a force quit, or a hang the user killed.
   /// Its agents keep working for `grace` so relaunching (or updating) picks them back up.
   private func ownerExited() {
-    if idleEnoughToStop { shutdown() } else { release("The Walrus window closed. Try again once it is reopened.") }
+    // A returned prompt the dead window may or may not have saved also waits for the next one.
+    if idleEnoughToStop, returned.isEmpty { shutdown() }
+    else { release("The Walrus window closed. Try again once it is reopened.") }
   }
 
-  private func shutdown() {
+  /// `handingBack`: the caller sends what is in `returned` afterwards to the window.
+  private func shutdown(handingBack: Bool = false) {
     guard !finished else { return }
     ownerWatch?.cancel()
     wakeClient()
     browser.detach()
     coordinator.bridge.stop()
+    if !handingBack {
+      // No window will take prompts back from here on: stopped queues keep their bubbles,
+      // and returns still without a receipt go back into their transcripts.
+      for s in sessions.values { s.returnsUnsentPrompts = false }
+      putBackReturns()
+    }
     for s in sessions.values { s.terminateNow() }
     store.flush()
     coordinator.flushCatalog()

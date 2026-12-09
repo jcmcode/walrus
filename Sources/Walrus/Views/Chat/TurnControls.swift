@@ -63,7 +63,8 @@ struct TurnElapsedLabel: NSViewRepresentable {
     }
 
     private func tick() {
-      let label = TurnDuration.label(Date().timeIntervalSince(started))
+      // A clock set back mid-turn gives a negative time: show zero rather than nothing.
+      let label = TurnDuration.label(max(0, Date().timeIntervalSince(started))) ?? ""
       guard label != shown else { return }
       shown = label
       text.foregroundColor = color.cgColor
