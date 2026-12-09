@@ -68,6 +68,29 @@ func gitBranchChangesTests(_ t: T) throws {
   t.eq(Git.newBranchStart(repo: dir, branch: "feat"), nil)
   t.eq(Git.newBranchStart(repo: dir, branch: "main"), nil)
   t.eq(Git.newBranchStart(repo: dir + "/definitely-missing", branch: "child"), nil)
+  // The worktree for a new thread is cut AT the commit that is recorded, so the two can't
+  // differ; an existing branch is checked out as it is and has no recorded start.
+  let wtRoot = dir + "-wts"
+  defer { try? FileManager.default.removeItem(atPath: wtRoot) }
+  let here = try sha(dir, "HEAD")
+  if case .success(let made) = Git.addWorktreeRecordingStart(repo: dir, branch: "child", root: wtRoot) {
+    t.eq(made.start, here)
+    t.eq(try sha(made.path, "HEAD"), here)
+    t.eq(Git.currentBranch(made.path), "child")
+    t.eq(Git.branchBase(made.path, pinned: made.start), nil)  // nothing of its own yet
+  } else {
+    t.fail("addWorktreeRecordingStart: new branch")
+  }
+  try git(dir, ["branch", "-q", "older", first])
+  if case .success(let made) = Git.addWorktreeRecordingStart(repo: dir, branch: "older", root: wtRoot) {
+    t.eq(made.start, nil)
+    t.eq(try sha(made.path, "HEAD"), first)
+  } else {
+    t.fail("addWorktreeRecordingStart: existing branch")
+  }
+  if case .success = Git.addWorktreeRecordingStart(repo: dir, branch: "child", root: wtRoot) {
+    t.fail("a branch checked out elsewhere was handed out again")
+  }
 
   // A recorded worktree base wins while it is an ancestor of HEAD.
   t.eq(Git.branchBase(dir, pinned: first), BranchBase(sha: first, label: String(first.prefix(7))))
