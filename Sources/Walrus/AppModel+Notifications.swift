@@ -22,6 +22,9 @@ final class NotificationPrefs {
   /// The sessions last handled as visible, so layout changes that leave the same thread in
   /// front (a split being resized) don't mark it read or ask Notification Center again.
   @ObservationIgnored fileprivate var visible: Set<UUID> = []
+  /// A forced settle asked for while the markdown panel's coverage was pending, for when
+  /// it reports (`threadBecameVisible`).
+  @ObservationIgnored fileprivate var forceWhenCovered = false
   /// Which permission banner may still answer, per session. In memory only: banners from
   /// an earlier run can open their thread but never answer.
   @ObservationIgnored fileprivate var tickets = BannerTickets()
@@ -32,6 +35,9 @@ final class NotificationPrefs {
   /// The usage samples last checked against the file (`checkUsageNotifications`), so each
   /// new sample is checked once against what is on disk, not only against this process's copy.
   @ObservationIgnored fileprivate var usageSamplesChecked: [UsageSnapshot] = []
+  /// After a usage write failed (the lock or the file), when to try again: the check runs
+  /// every second and would otherwise retry the failing write each time.
+  @ObservationIgnored fileprivate var usageRetryAfter: Date?
 
   init(url: URL) {
     store = NotificationStateStore(url: url)
@@ -61,7 +67,7 @@ final class NotificationPrefs {
   /// each other. `completion` receives the value computed against the on-disk state.
   func update<T: Sendable>(
     _ change: @escaping @Sendable (inout NotificationState) -> (changed: Bool, value: T),
-    completion: (@MainActor (T) -> Void)? = nil
+    completion: (@MainActor (T) -> Void)? = nil, failed: (@MainActor () -> Void)? = nil
   ) {
     var optimistic = state
     let local = change(&optimistic)
@@ -81,6 +87,7 @@ final class NotificationPrefs {
           completion?(value)
         case .failed(let onDisk):
           if self.generation == gen { self.publish(onDisk) }
+          failed?()
         }
       }
     }
@@ -254,12 +261,18 @@ extension AppModel {
       let active = workspace.active
       if jump.thread != active, jump.thread != active.flatMap({ workspace.owner(of: $0) }) { attentionJump = nil }
     }
-    // The markdown panel hasn't reported what it covers in this layout yet (a project
-    // switch, say): settle nothing until it has. Its report runs this again.
-    if mainWindowHasKeyboard, markdownCoveragePending { return }
     let prefs = notificationPrefs
+    // The markdown panel hasn't reported what it covers in this layout yet (a project
+    // switch, say): settle nothing until it has. Its report runs this again, once, and
+    // then with the force a call made meanwhile asked for (`select` of the thread in front).
+    if mainWindowHasKeyboard, markdownCoveragePending {
+      prefs.forceWhenCovered = prefs.forceWhenCovered || force
+      return
+    }
+    let forced = force || prefs.forceWhenCovered
+    prefs.forceWhenCovered = false
     let watched = watchedSessions
-    let seen = force ? watched : watched.subtracting(prefs.visible)
+    let seen = forced ? watched : watched.subtracting(prefs.visible)
     prefs.visible = watched
     for id in seen { sessionSeen(id) }
   }
@@ -520,6 +533,7 @@ extension AppModel {
     let snapshots = usageMonitor.snapshots
     guard !snapshots.isEmpty else { return }
     let now = Date()
+    if let retry = notificationPrefs.usageRetryAfter, now < retry { return }
     // Runs on every activity tick: skip disk I/O unless the samples are new or would change
     // our usage state. A new sample goes to the file even when this process's copy says
     // nothing changes: another Walrus process may have latched the window since, and the
@@ -535,6 +549,7 @@ extension AppModel {
       return (state.usage != before, alerts)
     } completion: { [weak self] alerts in
       guard let self else { return }
+      notificationPrefs.usageRetryAfter = nil
       for alert in alerts {
         let name = agentName(alert.agent)
         let n = AppNotification(
@@ -546,6 +561,11 @@ extension AppModel {
           Banner(
             identifier: "usage.\(alert.agent).\(alert.label)", title: n.title, body: n.body, group: "usage"))
       }
+    } failed: { [weak self] in
+      // Try this sample again, but not before a minute is up.
+      guard let prefs = self?.notificationPrefs else { return }
+      prefs.usageSamplesChecked = []
+      prefs.usageRetryAfter = Date().addingTimeInterval(60)
     }
   }
 

@@ -62,8 +62,12 @@ extension AppModel {
   /// focusing the chat's terminal after a jump doesn't restart the walk.
   private var attentionCursor: UUID? {
     guard let active = selection else { return nil }
-    let ids = workspace.threadIDs
-    return workspace.owner(of: active).flatMap { ids.contains($0) ? $0 : nil } ?? active
+    // Only an owner actually in view: behind its zoomed terminal (or under the markdown
+    // panel) the chat isn't in front, so jumping to it is not "already there".
+    guard let owner = workspace.owner(of: active), owner != active,
+      workspace.watchedPane(covered: markdownCoveredPanes) == owner
+    else { return active }
+    return owner
   }
 
   private func nextAttention(in candidates: [ThreadNavigation.Candidate], waiting: [UUID: UUID]) -> UUID? {

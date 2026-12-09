@@ -125,8 +125,117 @@ package final class DraftStore: @unchecked Sendable {
     }
   }
 
-  /// Whether an attachment's file is there to send: a regular file at its path.
+  /// Whether an attachment's file is there to send: a regular file at its path. Blocks on
+  /// the file system (a stalled network mount for its whole timeout): never call it on the
+  /// main thread; the app asks `probeAvailable`.
   package static func isAvailable(_ attachment: Attachment) -> Bool { isRegularFile(attachment.path) }
+
+  /// Whether each attachment's file is there, checked off the caller's thread. Nil when the
+  /// answer didn't come within `timeout` or the calling task was cancelled: it returns
+  /// then at once and the check is left to finish on its own. A path already being checked
+  /// isn't checked twice; the caller shares that check's answer, so a stalled mount ties up
+  /// one thread per path, not one per redraw or retry.
+  package static func probeAvailable(
+    _ attachments: [Attachment], timeout: Duration = .seconds(3)
+  ) async -> [Bool]? {
+    let paths = attachments.map(\.path)
+    guard !paths.isEmpty else { return [] }
+    let once = ProbeAnswer()
+    let results = ProbeResults(count: paths.count)
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { (done: CheckedContinuation<[Bool]?, Never>) in
+        once.install(done)
+        for (i, path) in paths.enumerated() {
+          probes.check(path) { found in
+            if let all = results.set(i, found) { once.resume(all) }
+          }
+        }
+        let c = timeout.components
+        let nanos = c.seconds * 1_000_000_000 + c.attoseconds / 1_000_000_000
+        DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(nanos))) { once.resume(nil) }
+      }
+    } onCancel: {
+      once.resume(nil)
+    }
+  }
+
+  private static let probes = PathProbes()
+
+  /// One running check per path, with everyone waiting on it.
+  private final class PathProbes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [String: [@Sendable (Bool) -> Void]] = [:]
+
+    func check(_ path: String, _ done: @escaping @Sendable (Bool) -> Void) {
+      let start: Bool = lock.withLock {
+        if waiting[path] != nil {
+          waiting[path]?.append(done)
+          return false
+        }
+        waiting[path] = [done]
+        return true
+      }
+      guard start else { return }
+      DispatchQueue.global(qos: .userInitiated).async { [self] in
+        let found = DraftStore.isRegularFile(path)
+        let waiters = lock.withLock { waiting.removeValue(forKey: path) ?? [] }
+        for waiter in waiters { waiter(found) }
+      }
+    }
+  }
+
+  /// Collects one answer per path; hands back the whole list once the last one is in.
+  private final class ProbeResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Bool?]
+    private var left: Int
+
+    init(count: Int) {
+      values = Array(repeating: nil, count: count)
+      left = count
+    }
+
+    func set(_ i: Int, _ found: Bool) -> [Bool]? {
+      lock.withLock {
+        guard values[i] == nil else { return nil }
+        values[i] = found
+        left -= 1
+        return left == 0 ? values.map { $0 ?? false } : nil
+      }
+    }
+  }
+
+  /// Resumes its continuation exactly once, whichever answer comes first; one that comes
+  /// before the continuation is installed (a cancelled task) is kept for it.
+  private final class ProbeAnswer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<[Bool]?, Never>?
+    private var answer: [Bool]??
+    private var finished = false
+
+    func install(_ c: CheckedContinuation<[Bool]?, Never>) {
+      let early: [Bool]?? = lock.withLock {
+        if let answer { finished = true; return answer }
+        continuation = c
+        return nil
+      }
+      if let early { c.resume(returning: early) }
+    }
+
+    func resume(_ value: [Bool]?) {
+      let c: CheckedContinuation<[Bool]?, Never>? = lock.withLock {
+        guard !finished, answer == nil else { return nil }
+        guard let continuation else {
+          answer = .some(value)
+          return nil
+        }
+        finished = true
+        self.continuation = nil
+        return continuation
+      }
+      c?.resume(returning: value)
+    }
+  }
 
   private static func isRegularFile(_ path: String) -> Bool {
     var isDir: ObjCBool = false

@@ -199,15 +199,17 @@ extension AppModel {
       let title = ScratchStore.shared.title(id)
       return (ScratchWindows.sessionName(id), title.isEmpty ? "Terminal" : title)
     }
-    let own = visibleTerminals(of: thread)
-    if spaces.active == thread.projectID, let active = workspace.active, own.contains(active) {
-      return companion(active)
-    }
-    // "On screen" by the rules of `WorkspaceLayout.watchedPane`: not behind another zoomed
-    // pane, nor under the markdown panel.
+    // Only terminals on screen, by the rules of `WorkspaceLayout.watchedPane`: not behind
+    // another zoomed pane, nor under the markdown panel. That holds for the one in focus
+    // too: the keyboard can stay on a pane the user can no longer see.
     let layout = spaces.layout(for: thread.projectID)
     let covered = spaces.active == thread.projectID ? markdownCoveredPanes : []
-    let shown = own.filter { pane in (layout.zoomed.map { $0 == pane } ?? true) && !covered.contains(pane) }
+    let shown = visibleTerminals(of: thread).filter { pane in
+      (layout.zoomed.map { $0 == pane } ?? true) && !covered.contains(pane)
+    }
+    if spaces.active == thread.projectID, let active = workspace.active, shown.contains(active) {
+      return companion(active)
+    }
     if !terminalThreads.contains(thread.id), let beside = shown.last { return companion(beside) }
     let store = TerminalTabStore.shared
     let tabs = store.tabs(for: thread, model: self)

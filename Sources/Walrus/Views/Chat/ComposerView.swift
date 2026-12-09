@@ -22,6 +22,8 @@ struct ComposerView: View {
   var dropTargeted: Binding<Bool> = .constant(false)
   /// A send was refused because a tray file can't be found: how many, until the tray changes.
   @State private var missingFiles = 0
+  /// A submit is waiting on its tray files being checked (`submit`).
+  @State private var checkingFiles = false
 
   private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
   private var attachments: [Attachment] { model.draftAttachments[session.thread.id] ?? [] }
@@ -770,14 +772,30 @@ struct ComposerView: View {
     }
     let t = text
     let atts = attachments
+    guard !atts.isEmpty else { return send(t, attachments: atts) }
     // A tray file that can't be found (a volume not mounted) is never sent in silence, as a
-    // link to nothing: the prompt stays put until it is back or removed.
-    let missing = atts.filter { !DraftStore.isAvailable($0) }.count
-    if missing > 0 {
-      missingFiles = missing
-      NSSound.beep()
-      return
+    // link to nothing: the prompt stays put until it is back or removed. Checked off the
+    // main thread, so a stalled mount can't freeze the window; sent only if nothing changed
+    // meanwhile (text, tray, a restore), so text and tray still go as one revision.
+    guard !checkingFiles else { return }
+    checkingFiles = true
+    Task { @MainActor in
+      let found = await DraftStore.probeAvailable(atts)
+      checkingFiles = false
+      guard text == t, attachments == atts, session.thread.id == id, model.draftRestores[id] ?? 0 == current,
+        editor.installed == current
+      else { return }
+      let missing = found.map { $0.filter { !$0 }.count } ?? atts.count
+      if missing > 0 {
+        missingFiles = missing
+        NSSound.beep()
+        return
+      }
+      send(t, attachments: atts)
     }
+  }
+
+  private func send(_ t: String, attachments atts: [Attachment]) {
     history.reset()
     // With a session host that names submissions, the prompt is in the outbox, written with
     // the composer already cleared, before the composer lets go of it.

@@ -38,6 +38,20 @@ package enum NotificationText {
     "cwd", "workdir", "working_dir", "workingdir", "working_directory", "workingdirectory", "dir", "directory",
   ]
 
+  /// The only keys besides the command and its directory that an execute request may carry
+  /// and still get Allow Once / Deny: they don't change what runs. Anything else (Claude's
+  /// `dangerouslyDisableSandbox` or `run_in_background`, an environment, an unknown key)
+  /// may, and a banner can't show it, so the banner only opens the thread.
+  private static let benignKeys: Set<String> = ["description", "timeout"]
+  private static let commandKeys = ["command", "CommandLine", "cmd"]
+
+  /// Every key of `input` is the command, a directory or one of `benignKeys`.
+  private static func onlyKnownKeys(_ input: [String: Any]) -> Bool {
+    input.keys.allSatisfy { key in
+      commandKeys.contains(key) || directoryKeys.contains(key.lowercased()) || benignKeys.contains(key.lowercased())
+    }
+  }
+
   private enum InputDirectory {
     case none
     case named(String)
@@ -91,7 +105,7 @@ package enum NotificationText {
   /// `CommandLine`); an argument list or an unknown shape is not guessed at.
   package static func command(of tool: ToolInfo) -> String? {
     guard let input = executeInput(of: tool) else { return nil }
-    let found = ["command", "CommandLine", "cmd"].compactMap { input[$0] }
+    let found = commandKeys.compactMap { input[$0] }
     return found.count == 1 ? found[0] as? String : nil
   }
 
@@ -106,6 +120,12 @@ package enum NotificationText {
   /// under, via a directory field in the input or a subagent's own `sessionCWD`), that
   /// directory is shown in the banner and checked with the same completeness and length
   /// rules across the whole displayed text.
+  ///
+  /// Only `complete` when the input states its working directory itself: an agent's shell
+  /// may have changed directory since the thread started (Claude's Bash keeps a `cd`), so
+  /// a request without one could run anywhere. And only when the input carries nothing but
+  /// the command, its directory and `benignKeys`. Otherwise the banner still shows what it
+  /// can but opens the thread instead of answering.
   package static func permission(
     agent: String, permission: PermissionPrompt?, subagent: Bool = false,
     threadCWD: String? = nil, sessionCWD: String? = nil
@@ -119,7 +139,7 @@ package enum NotificationText {
     }
     if let input = executeInput(of: tool),
       let found = { () -> String? in
-        let values = ["command", "CommandLine", "cmd"].compactMap { input[$0] }
+        let values = commandKeys.compactMap { input[$0] }
         return values.count == 1 ? values[0] as? String : nil
       }()
     {
@@ -151,6 +171,9 @@ package enum NotificationText {
           extraDir = nil
         }
       }
+      var statesDirectory = false
+      if case .named = directory(in: input) { statesDirectory = true }
+      let answerable = statesDirectory && onlyKnownKeys(input)
       let lead: String
       if let dir = extraDir {
         guard !dir.isEmpty,
@@ -168,7 +191,7 @@ package enum NotificationText {
       guard full.count <= bodyLimit else {
         return PermissionSummary(body: String(full.prefix(bodyLimit - 1)) + "…", complete: false)
       }
-      return PermissionSummary(body: full, complete: true)
+      return PermissionSummary(body: full, complete: answerable)
     }
     // Anything else is named by its title and answered in the thread: a title says which
     // file or page, not what will be written to it or sent.

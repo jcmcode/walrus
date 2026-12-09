@@ -313,6 +313,16 @@ enum ThreadNavSnapshots {
       model.threadBecameVisible()
       check("not watched behind its zoomed terminal",
         model.watchedSessions.isEmpty && TranscriptCommands.shared.activeThread(model) == nil)
+      // Behind its zoomed terminal the chat isn't in front: when it is the only thing
+      // waiting, ⇧⌘J still goes to it.
+      let chatSession = model.session(for: chat, cachedItems: [])
+      let statuses = (waitingSession.status, erroredSession.status, chatSession.status)
+      waitingSession.status = .idle
+      erroredSession.status = .idle
+      chatSession.status = .error
+      check("attention reaches a chat behind its zoomed terminal",
+        model.nextAttentionThread == chat.id && model.canNavigate(.attention, from: .palette))
+      (waitingSession.status, erroredSession.status, chatSession.status) = statuses
       if let terminal { model.toggleZoom(terminal) }
       model.markdownCoveredPanes = [chat.id]
       model.threadBecameVisible()
