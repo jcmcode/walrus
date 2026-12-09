@@ -21,8 +21,7 @@ struct FilesPanel: View {
   @State private var jump: LineJump?
   @State private var expandedDirs: Set<String>
   @State private var selectedPath: String?
-  @State private var content: String
-  @State private var originalContent: String
+  @State private var buffer: FileTextBuffer
   @State private var isEditing = false
   @State private var loadError: String?
   @State private var saveError: String?
@@ -46,7 +45,11 @@ struct FilesPanel: View {
     case switchFile(String)
   }
 
-  private var isDirty: Bool { content != originalContent }
+  private var isDirty: Bool { buffer.isDirty }
+  private var content: String { buffer.text }
+  private var contentBinding: Binding<String> {
+    Binding(get: { buffer.text }, set: { buffer.edit($0, csv: selectedPath.map(CSVTable.isCSV) == true) })
+  }
 
   init(
     cwd: String, threadID: UUID? = nil,
@@ -64,8 +67,7 @@ struct FilesPanel: View {
     _loading = State(initialValue: previewFiles == nil)
     _selectedPath = State(initialValue: previewSelected)
     _viewMode = State(initialValue: previewSource ? .source : .preview)
-    _content = State(initialValue: previewContent ?? "")
-    _originalContent = State(initialValue: previewContent ?? "")
+    _buffer = State(initialValue: FileTextBuffer(previewContent ?? ""))
     _expandedDirs = State(initialValue: Set(previewSelected.map(FileTree.ancestors) ?? []))
     _jump = State(initialValue: previewLine.flatMap { line in previewSelected.map { LineJump(path: $0, line: line) } })
     _query = State(initialValue: previewQuery ?? "")
@@ -141,7 +143,7 @@ struct FilesPanel: View {
         }
       }
       Button("Discard Changes", role: .destructive) {
-        content = originalContent
+        buffer.load(buffer.savedText, csv: selectedPath.map(CSVTable.isCSV) == true)
         performPendingUnsavedAction()
       }
       Button("Cancel", role: .cancel) { pendingUnsavedAction = nil }
@@ -320,6 +322,7 @@ struct FilesPanel: View {
 
   private func fileViewer(path: String) -> some View {
     let lang = SyntaxHighlight.language(forPath: path)
+    let csv = CSVTable.isCSV(path)
     return VStack(spacing: 0) {
       HStack(spacing: 6) {
         Image(systemName: FileIcon.symbol(for: path))
@@ -334,7 +337,7 @@ struct FilesPanel: View {
             .help("Unsaved changes")
         }
         Spacer(minLength: 4)
-        if FileReference.isMarkdown(path), loadError == nil, !isEditing {
+        if csv || FileReference.isMarkdown(path), loadError == nil, !isEditing {
           Picker("", selection: $viewMode) {
             ForEach(ViewerMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
           }
@@ -383,10 +386,19 @@ struct FilesPanel: View {
             .foregroundStyle(Theme.textDim)
             .buttonStyle(.plain)
           } else {
-            iconButton("pencil", tint: Theme.textDim, help: "Edit file") {
-              saveError = nil
-              viewMode = .source
-              isEditing = true
+            iconButton("pencil", tint: Theme.textDim, help: csv ? "Edit CSV in document panel" : "Edit file") {
+              if csv {
+                guard safeFileURL(path) != nil else { return showLoadError("Path escapes working directory") }
+                // An agent may be rewriting this CSV. The document editor checks disk conflicts on Save.
+                let url = URL(fileURLWithPath: cwd).appendingPathComponent(path)
+                model.openPanelDocument(url.path, line: jump?.path == path ? jump?.line : nil, from: threadID)
+                model.markdownDock?.selected?.mode = .edit
+                model.showDiff = false
+              } else {
+                saveError = nil
+                viewMode = .source
+                isEditing = true
+              }
             }
           }
         }
@@ -454,12 +466,16 @@ struct FilesPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg)
       } else if isEditing {
-        TextEditor(text: $content)
+        TextEditor(text: contentBinding)
           .font(Theme.mono(11.5))
           .scrollContentBackground(.hidden)
           .foregroundStyle(Theme.text)
           .padding(8)
           .background(Theme.bg)
+      } else if csv, viewMode == .preview {
+        CSVDocumentPreview(
+          text: content, revision: buffer.revision, path: URL(fileURLWithPath: cwd).appendingPathComponent(path).path,
+          project: threadID.flatMap(model.threadInfo(for:)).flatMap(model.project(for:)), threadID: threadID)
       } else if FileReference.isMarkdown(path), viewMode == .preview {
         MarkdownDocumentView(
           text: content,
@@ -471,7 +487,7 @@ struct FilesPanel: View {
           }
         )
       } else {
-        CodePreviewView(code: content, language: lang, jump: jump?.path == path ? jump : nil)
+        CodePreviewView(code: content, revision: buffer.revision, language: lang, jump: jump?.path == path ? jump : nil)
       }
     }
   }
@@ -613,7 +629,8 @@ struct FilesPanel: View {
       return
     }
     // A requested line only exists in the source.
-    viewMode = FileReference.isMarkdown(relPath) && jump?.path != relPath ? .preview : .source
+    let hasPreview = FileReference.isMarkdown(relPath) || CSVTable.isCSV(relPath)
+    viewMode = hasPreview && jump?.path != relPath ? .preview : .source
     openingFile = true
     startWatching(relPath, full)
     reloadFromDisk(relPath, full)
@@ -621,11 +638,10 @@ struct FilesPanel: View {
 
   private func showLoadError(_ message: String) {
     loadError = message
-    content = ""
-    originalContent = ""
+    buffer.load("", csv: false)
   }
 
-  nonisolated private static func readTextFile(_ full: URL) -> (String?, String?, Int) {
+  nonisolated private static func readTextFile(_ full: URL, asCSV: Bool) -> (String?, String?, Int) {
     // A FIFO in the tree must not tie up a worker. Check the opened descriptor,
     // and bound the read even if another process is still appending to the file.
     let fd = open(full.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
@@ -636,13 +652,15 @@ struct FilesPanel: View {
     guard fstat(fd, &info) == 0 else { return (nil, "Could not read file", 0) }
     let size = Int(info.st_size)
     guard info.st_mode & S_IFMT == S_IFREG else { return (nil, "Not a regular file", size) }
-    if size > 512_000 { return (nil, "File is too large to preview inline", size) }
+    let limit = asCSV ? ScratchDocument.maxBytes : 512_000
+    if size > limit { return (nil, "File is too large to preview inline", size) }
     let data: Data
-    do { data = try handle.read(upToCount: 512_001) ?? Data() }
+    do { data = try handle.read(upToCount: limit + 1) ?? Data() }
     catch { return (nil, "Unable to read file contents", size) }
-    if data.count > 512_000 { return (nil, "File is too large to preview inline", data.count) }
+    if data.count > limit { return (nil, "File is too large to preview inline", data.count) }
     if data.prefix(4096).contains(0) { return (nil, "Binary file", size) }
-    guard let text = String(data: data, encoding: .utf8) else { return (nil, "Non-UTF-8 file", size) }
+    let source = asCSV ? CSVTable.source(from: data) : String(data: data, encoding: .utf8)
+    guard let text = source else { return (nil, "Non-UTF-8 text file", size) }
     return (text, nil, size)
   }
 
@@ -658,7 +676,9 @@ struct FilesPanel: View {
     guard selectedPath == relPath, !isDirty else { return }
     readTask?.cancel()
     readTask = Task {
-      let r = await Task.detached(priority: .userInitiated) { Self.readTextFile(full) }.value
+      let r = await Task.detached(priority: .userInitiated) {
+        Self.readTextFile(full, asCSV: CSVTable.isCSV(relPath))
+      }.value
       guard !Task.isCancelled, selectedPath == relPath, !isDirty else { return }
       openingFile = false
       fileBytes = r.2
@@ -666,10 +686,7 @@ struct FilesPanel: View {
         showLoadError(err)
       } else {
         loadError = nil
-        if r.0 != content {
-          content = r.0 ?? ""
-          originalContent = content
-        }
+        buffer.load(r.0 ?? "", csv: CSVTable.isCSV(relPath))
       }
     }
   }
@@ -682,7 +699,7 @@ struct FilesPanel: View {
     }
     do {
       try content.write(to: full, atomically: true, encoding: .utf8)
-      originalContent = content
+      buffer.saved(content, csv: CSVTable.isCSV(relPath))
       saveError = nil
       saveToast = true
       DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { saveToast = false }
@@ -714,22 +731,22 @@ struct FilesPanel: View {
 
 private struct CodePreviewView: View {
   let code: String
+  let revision: Int
   let language: String
   /// Line to scroll to and mark. Nil shows the file from the top, unmarked.
   var jump: LineJump? = nil
-  @State private var lines: [Substring] = []
-  /// The text `lines` was split from, so a jump waits for the split of the file it is for.
-  @State private var splitCode: String?
+  /// A jump waits for the lines of the revision it is for.
+  @State private var split: (revision: Int, lines: [Substring])?
   /// The last jump scrolled to. A reload of the file (an agent edit) must not scroll again.
   @State private var scrolled: UUID?
 
   private struct Key: Equatable {
-    let code: String
+    let revision: Int
     let jump: UUID?
   }
 
   var body: some View {
-    let rawLines = lines
+    let rawLines = split?.lines ?? []
     let gutterW = max(32, CGFloat(String(max(rawLines.count, 1)).count) * 8 + 14)
     let marked = jump.map { min($0.line, rawLines.count) - 1 }
     GeometryReader { geo in
@@ -748,7 +765,8 @@ private struct CodePreviewView: View {
 
                 Hairline(vertical: true)
 
-                Text(line.isEmpty ? AttributedString(" ") : SyntaxHighlight.highlight(String(line), language: language))
+                Text(sourceLine(line))
+                  .id(language == "csv" ? split?.revision : nil)
                   .font(Theme.mono(11.5))
                   .padding(.horizontal, 12)
                   .fixedSize(horizontal: true, vertical: false)
@@ -762,14 +780,13 @@ private struct CodePreviewView: View {
           .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
           .textSelection(.enabled)
         }
-        .task(id: Key(code: code, jump: jump?.id)) {
-          if splitCode != code {
-            let split = await Self.splitLines(code)
+        .task(id: Key(revision: revision, jump: jump?.id)) {
+          if split?.revision != revision {
+            let lines = await Self.splitLines(code)
             if Task.isCancelled { return }
-            lines = split
-            splitCode = code
+            split = (revision, lines)
           }
-          guard let jump, jump.id != scrolled, !lines.isEmpty else { return }
+          guard let jump, jump.id != scrolled, let lines = split?.lines, !lines.isEmpty else { return }
           let row = min(jump.line, lines.count) - 1
           // The rows of a just-split file exist only after the next layout pass. The second
           // scroll corrects the first once the lazy stack has measured the rows around the target.
@@ -787,7 +804,14 @@ private struct CodePreviewView: View {
   }
 
   @concurrent private static func splitLines(_ code: String) async -> [Substring] {
-    code.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
+    code.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }
+  }
+
+  private func sourceLine(_ line: Substring) -> AttributedString {
+    if line.isEmpty { return AttributedString(" ") }
+    // CSV source selection must preserve spelling even when two lines have the same String hash.
+    if language == "csv" { return AttributedString(String(line)) }
+    return SyntaxHighlight.highlight(String(line), language: language)
   }
 }
 
@@ -908,6 +932,7 @@ enum FileIcon {
     switch ext {
     case "swift": return "swift"
     case "md", "markdown", "txt": return "doc.plaintext"
+    case "csv": return "tablecells"
     case "json", "yaml", "yml", "toml": return "curlybraces"
     case "sh", "bash", "zsh": return "terminal"
     case "png", "jpg", "jpeg", "svg", "icns", "gif", "webp": return "photo"
@@ -926,6 +951,7 @@ enum FileIcon {
     case "go": return Theme.cyan
     case "json", "yaml", "yml": return Theme.purple
     case "md", "markdown": return Theme.textDim
+    case "csv": return Theme.green
     case "sh", "bash", "zsh": return Theme.green
     default: return Theme.textMuted
     }

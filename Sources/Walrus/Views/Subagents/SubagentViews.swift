@@ -470,11 +470,11 @@ struct SubagentStrip: View {
     .sheet(isPresented: presented) {
       SubagentDetailView(
         session: session,
-        onOpenFile: { path in
-          let thread = session.thread
-          if let target = FileReference.resolve(path, cwd: thread.cwd), FileReference.isMarkdown(target.absolutePath) {
-            presented.wrappedValue = false
-            model.openMarkdown(target.absolutePath, project: thread.projectID)
+        onOpenFile: { path, thread in
+          if let target = FileReference.resolve(path, cwd: thread.cwd),
+            FileReference.isMarkdown(target.absolutePath) || CSVTable.isCSV(target.absolutePath)
+          {
+            model.openFile(path, in: thread.id)
           } else {
             model.openFile(path, in: thread.cwd)
           }
@@ -680,7 +680,7 @@ struct SubagentChip: View {
 /// Walrus cross-agent subagent session (with its own composer and nested subagents).
 struct SubagentDetailView: View {
   let session: ThreadSession
-  var onOpenFile: ((String) -> Void)? = nil
+  var onOpenFile: ((String, ThreadInfo) -> Void)? = nil
   /// Snapshot/testing: show this native tool id instead of the navigator's.
   var fixedID: String? = nil
   @Environment(AppModel.self) private var model
@@ -819,7 +819,8 @@ struct SubagentDetailView: View {
           ForEach(Array(kids.enumerated()), id: \.element.id) { i, item in
             ChatItemView(
               item: item, agentID: ownerSession.spec.id, cwd: ownerSession.thread.cwd,
-              live: info.isRunning && i == kids.count - 1, onOpenFile: onOpenFile
+              live: info.isRunning && i == kids.count - 1,
+              onOpenFile: onOpenFile.map { open in { open($0, ownerSession.thread) } }
             )
             .padding(.top, i == 0 ? 0 : (item.kind == .tool && kids[i - 1].kind == .tool ? 3 : 12))
           }

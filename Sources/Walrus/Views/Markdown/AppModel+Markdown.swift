@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import WalrusCore
 
 /// A project's markdown panel: its open documents (tabs) and how it is shown. Not
@@ -99,12 +100,13 @@ extension AppModel {
 
   static let markdownAnimation = Animation.spring(response: 0.3, dampingFraction: 0.92)
 
-  /// Open a markdown file in the panel of `project` (default: the active one), or show the
+  /// Open a document beside the project's chats, or show the
   /// tab already open on it. When `line` is given, scroll to and mark that 1-based line
   /// (switching out of Preview to Code view when needed; re-clicking scrolls again).
-  func openMarkdown(_ path: String, project: UUID? = nil, line: Int? = nil) {
+  func openPanelDocument(_ path: String, project: UUID? = nil, line: Int? = nil, from thread: UUID? = nil) {
     guard let pid = project ?? markdownProjectID else {
-      NSWorkspace.shared.open(URL(fileURLWithPath: path))
+      let url = URL(fileURLWithPath: path)
+      if CSVTable.isCSV(path) { openInEditor(url) } else { NSWorkspace.shared.open(url) }
       return
     }
     if pid != activeProjectID, projects.contains(where: { $0.id == pid }) { switchProject(pid) }
@@ -122,6 +124,7 @@ extension AppModel {
       dock.selectedID = created.id
       doc = created
     }
+    doc.discussionThread = thread
     if let line {
       doc.jumpTo(line: line)
     } else {
@@ -142,17 +145,17 @@ extension AppModel {
     present(dock)
   }
 
-  /// Pick markdown files to open in the panel, starting in the project folder.
-  func openMarkdownWithPanel() {
+  /// A user-picked document may live outside the checkout.
+  func choosePanelDocuments(contentTypes: [UTType] = MarkdownPanelActions.contentTypes) {
     let panel = NSOpenPanel()
     panel.directoryURL = (activeProject ?? newThreadTarget).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = true
-    panel.allowedContentTypes = MarkdownPanelActions.contentTypes
+    panel.allowedContentTypes = contentTypes
     panel.prompt = "Open"
     guard panel.runModal() == .OK else { return }
-    for url in panel.urls { openMarkdown(url.path) }
+    for url in panel.urls { openPanelDocument(url.path) }
   }
 
   /// The top bar's button and ⇧⌘M: hide the panel, show it again, or start a document
@@ -269,7 +272,7 @@ extension AppModel {
     let alert = NSAlert()
     alert.messageText = dirty.count == 1
       ? "Save changes to \(dirty[0].title) before quitting?"
-      : "\(dirty.count) markdown documents have unsaved changes"
+      : "\(dirty.count) documents have unsaved changes"
     alert.informativeText = "Your changes will be lost if you don't save them."
     alert.addButton(withTitle: "Save")
     alert.addButton(withTitle: "Cancel")
@@ -313,8 +316,8 @@ extension AppModel {
       let alert = NSAlert()
       alert.messageText = dirty.count == 1
         ? "Save changes to \(dirty[0].title)?"
-        : "Save changes to \(dirty.count) markdown documents?"
-      alert.informativeText = "They were open in the markdown panel of the project you're removing."
+        : "Save changes to \(dirty.count) documents?"
+      alert.informativeText = "They were open in the document panel of the project you're removing."
       alert.addButton(withTitle: "Save")
       let discard = alert.addButton(withTitle: "Don't Save")
       discard.hasDestructiveAction = true

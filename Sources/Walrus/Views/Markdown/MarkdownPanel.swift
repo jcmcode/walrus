@@ -153,7 +153,7 @@ private struct MarkdownPanelEdge: View {
           .onTapGesture(count: 2) { reset() }
       }
       .help("Drag to resize. Double-click to line up with the sessions again.")
-      .accessibilityLabel("Resize markdown panel")
+      .accessibilityLabel("Resize document panel")
       .zIndex(1)
   }
 }
@@ -222,9 +222,14 @@ private struct MarkdownTab: View {
 
   var body: some View {
     HStack(spacing: 5) {
-      MarkdownGlyph()
-        .frame(width: 13, height: 8)
-        .foregroundStyle(selected ? Theme.accent : Theme.textMuted)
+      Group {
+        if doc.isCSV {
+          Image(systemName: "tablecells").font(.system(size: 11))
+        } else {
+          MarkdownGlyph().frame(width: 13, height: 8)
+        }
+      }
+      .foregroundStyle(selected ? Theme.accent : Theme.textMuted)
       Text(doc.title)
         .font(Theme.ui(11.5, selected ? .semibold : .medium))
         .foregroundStyle(selected ? Theme.text : Theme.textDim)
@@ -311,8 +316,8 @@ private struct MarkdownDocumentPane: View {
         doc.recheckMissing()
       }
     }
-    .task(id: doc.text) {
-      guard previewText != doc.text else { return }
+    .task(id: doc.isCSV ? nil : doc.text) {
+      guard !doc.isCSV, previewText != doc.text else { return }
       if doc.mode == .split { try? await Task.sleep(for: .milliseconds(150)) }
       if !Task.isCancelled { previewText = doc.text }
     }
@@ -356,7 +361,9 @@ private struct MarkdownDocumentPane: View {
         if doc.mode != .preview {
           PlainTextEditor(
             text: $doc.text, reloads: doc.reloads, focus: dock.focused,
-            markdownStyling: true, lineJump: doc.lineJump)
+            csvRevision: doc.isCSV ? doc.textRevision : nil,
+            markdownStyling: !doc.isCSV, lineJump: doc.lineJump)
+            .id(doc.isCSV)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if doc.mode != .edit {
@@ -368,7 +375,12 @@ private struct MarkdownDocumentPane: View {
   }
 
   @ViewBuilder private var preview: some View {
-    if previewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if doc.isCSV, let url = doc.url {
+      CSVDocumentPreview(text: doc.text, revision: doc.textRevision, path: url.path, project: model.newThreadTarget,
+                         threadID: doc.discussionThread ?? model.selectedThread?.id ?? model.companionOwner?.id,
+                         hasUnsavedEdits: doc.isDirty,
+                         onDiscuss: { doc.discussionThread = $0 })
+    } else if previewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       VStack(spacing: 10) {
         MarkdownGlyph().frame(width: 34, height: 21).foregroundStyle(Theme.textFaint)
         Text(doc.isUntitled ? "A blank page" : "This file is empty")
@@ -384,8 +396,8 @@ private struct MarkdownDocumentPane: View {
       MarkdownDocumentView(text: previewText, directory: doc.baseDirectory, acceptsLine: true) { path in
         let target = FileReference.resolve(path, cwd: doc.baseDirectory)
         let abs = target?.absolutePath ?? path
-        if FileReference.isMarkdown(abs) {
-          model.openMarkdown(abs, line: target?.line)
+        if FileReference.isMarkdown(abs) || CSVTable.isCSV(abs) {
+          model.openPanelDocument(abs, line: target?.line, from: doc.discussionThread)
         } else {
           // Like a ⌘-clicked file link in chat: the configured editor, else the default app,
           // and never something that would run (`ExternalEditor.defaultOpen`).
@@ -660,7 +672,9 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
           // A click on the tab bar, toolbar or preview doesn't move the keyboard; don't
           // leave it in a composer the panel covers. (After the click, which may have
           // focused the editor itself.)
-          DispatchQueue.main.async { [weak self] in self?.claimFocus() }
+          DispatchQueue.main.async { [weak self] in
+            if self?.dock?.focused == true { self?.claimFocus() }
+          }
         }
         return event
       }
@@ -744,7 +758,8 @@ struct MarkdownChromeButton: View {
     .disabled(model.projects.isEmpty)
     .contextMenu {
       Button("New Markdown File") { model.newMarkdown() }
-      Button("Open Markdown File…") { model.openMarkdownWithPanel() }
+      Button("Open Markdown File…") { model.choosePanelDocuments() }
+      Button("Open CSV File…") { model.choosePanelDocuments(contentTypes: [.commaSeparatedText]) }
       if shown {
         Divider()
         Button("Hide Panel") { model.hideMarkdownPanel() }

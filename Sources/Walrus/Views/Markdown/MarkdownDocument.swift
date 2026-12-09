@@ -28,10 +28,15 @@ final class MarkdownDocument: Identifiable {
   /// Any change to the text once it is on screen (an edit, a replacement from disk) moves
   /// lines, so a line jump made before it would mark, and scroll to, the wrong line when
   /// the editor is next made (switching tabs back): it is dropped.
-  var text = "" {
-    didSet { if lineJump != nil, !jumpAwaitsLoad { lineJump = nil } }
+  var text: String {
+    get { buffer.text }
+    set {
+      if buffer.edit(newValue, csv: isCSV), !jumpAwaitsLoad { lineJump = nil }
+    }
   }
-  private(set) var savedText = ""
+  private var buffer = FileTextBuffer()
+  var textRevision: Int { buffer.revision }
+  @ObservationIgnored private var savedTarget: URL?
   private(set) var loaded = false
   /// The file couldn't be read (gone, too big, not text); the editor isn't shown.
   private(set) var loadError: String?
@@ -48,6 +53,8 @@ final class MarkdownDocument: Identifiable {
   /// that version doesn't ask again.
   @ObservationIgnored private var overriddenDisk: String?
   var mode: EditorMode
+  /// A file link belongs to the chat that opened it, even if another split pane has focus.
+  var discussionThread: UUID?
   /// Target line from a `file.md:line` link, shown in Code and Split views.
   var lineJump: MarkdownLineJump? {
     didSet { if lineJump == nil { jumpAwaitsLoad = false } }
@@ -100,11 +107,12 @@ final class MarkdownDocument: Identifiable {
   }
 
   var isUntitled: Bool { url == nil }
+  var isCSV: Bool { url.map { CSVTable.isCSV($0.path) } ?? false }
   /// The text on screen is the document's real content, so writing it can't blank a file
   /// that failed to load or hasn't loaded yet.
   var canSave: Bool { isUntitled || (loaded && loadError == nil) }
   /// Unsaved edits. A new document counts once it has any text.
-  var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && text != savedText) }
+  var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && buffer.isDirty) }
   var title: String { url?.lastPathComponent ?? untitledTitle }
   var directory: URL? { url?.deletingLastPathComponent() ?? defaultDirectory }
   /// Relative links in the preview resolve from here.
@@ -141,27 +149,31 @@ final class MarkdownDocument: Identifiable {
   }
 
   private func diskChanged() {
-    guard let url, loaded else { return }
+    guard let url else { return }
     let generation = beginRead()
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) { ScratchDocument.read(url) }.value
       guard let self, self.readGeneration == generation, self.url == url else { return }
       defer { self.endRead(result) }
-      guard case .text(let disk) = result else {
-        // Deleted or replaced by something unreadable: keep what's on screen, say so.
-        if case .missing = result {
-          self.missing = true
+      guard self.loaded else { return self.accept(result) }
+      guard case .text(let disk, let target) = result else {
+        // Keep unsaved work recoverable. A clean CSV grid must stop offering its old cells.
+        if self.isDirty || (result == .missing && !self.isCSV) {
+          self.missing = result == .missing
           self.changedOnDisk = true
+        } else {
+          self.accept(result)
         }
         return
       }
       self.missing = false
       // Our own saves fire the watcher too; they match what was saved.
-      guard disk != self.savedText else { return }
+      guard self.savedTarget != target || self.loadError != nil
+        || !FileTextBuffer.matches(disk, self.buffer.savedText, csv: self.isCSV) else { return }
       if self.isDirty {
         self.changedOnDisk = true
       } else {
-        self.replace(with: disk)
+        self.replace(with: disk, target: target)
       }
     }
   }
@@ -171,21 +183,21 @@ final class MarkdownDocument: Identifiable {
     let name = title
     missing = result == .missing
     switch result {
-    case .text(let disk):
-      replace(with: disk)
+    case .text(let disk, let target):
+      replace(with: disk, target: target)
     case .missing: loadError = "\(name) doesn't exist yet, or was deleted"
     case .tooLarge: loadError = "\(name) is too large to open here (over \(ScratchDocument.maxBytes / 1_000_000) MB)"
     case .unreadable: loadError = "\(name) isn't a UTF-8 text file"
     }
   }
 
-  private func replace(with disk: String) {
-    savedText = disk
+  private func replace(with disk: String, target: URL) {
+    savedTarget = target
     loadError = nil
     changedOnDisk = false
     overriddenDisk = nil
-    if text != disk {
-      text = disk
+    if buffer.load(disk, csv: isCSV) {
+      if !jumpAwaitsLoad { lineJump = nil }
       reloads += 1
     }
     // The text a waiting jump was for is here now; a later change drops it.
@@ -222,7 +234,10 @@ final class MarkdownDocument: Identifiable {
   /// Keep the edits on screen and stop offering the disk version (the next save replaces it).
   func keepMine() {
     changedOnDisk = false
-    if let url, case .text(let disk) = ScratchDocument.read(url) { overriddenDisk = disk }
+    if let url, case .text(let disk, let target) = ScratchDocument.read(url) {
+      savedTarget = target
+      overriddenDisk = disk
+    }
   }
 
   /// The file holds something other than what this document last loaded or saved (an agent
@@ -230,7 +245,9 @@ final class MarkdownDocument: Identifiable {
   func diskConflict() -> Bool {
     guard let url else { return false }
     switch ScratchDocument.read(url) {
-    case .text(let disk): return disk != savedText && disk != overriddenDisk
+    case .text(let disk, _):
+      return !FileTextBuffer.matches(disk, buffer.savedText, csv: isCSV)
+        && overriddenDisk.map { FileTextBuffer.matches(disk, $0, csv: isCSV) } != true
     case .missing: return false  // saving recreates it
     case .tooLarge, .unreadable: return true
     }
@@ -253,7 +270,8 @@ final class MarkdownDocument: Identifiable {
     readGeneration += 1
     do {
       try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try snapshot.write(to: dest, atomically: true, encoding: .utf8)
+      let expected = url == dest.standardizedFileURL ? savedTarget : nil
+      savedTarget = try ScratchFile.write(snapshot, to: dest, expectedTarget: expected)
     } catch {
       saveError = "Couldn't save: \(error.localizedDescription)"
       return false
@@ -262,7 +280,7 @@ final class MarkdownDocument: Identifiable {
     changedOnDisk = false
     missing = false
     overriddenDisk = nil
-    savedText = snapshot
+    buffer.saved(snapshot, csv: isCSV)
     let moved = url != dest.standardizedFileURL
     url = dest.standardizedFileURL
     loadError = nil
@@ -281,7 +299,7 @@ final class MarkdownDocument: Identifiable {
 /// Saving, with the save panel when a document has no file yet.
 @MainActor
 enum MarkdownPanelActions {
-  static var contentTypes: [UTType] {
+  nonisolated static var contentTypes: [UTType] {
     [UTType(filenameExtension: "md", conformingTo: .plainText) ?? .plainText, .plainText]
   }
 
@@ -318,7 +336,7 @@ enum MarkdownPanelActions {
     panel.nameFieldStringValue = doc.suggestedFileName
     panel.directoryURL = doc.directory
     panel.canCreateDirectories = true
-    panel.allowedContentTypes = contentTypes
+    panel.allowedContentTypes = doc.isCSV ? [.commaSeparatedText] : contentTypes
     panel.allowsOtherFileTypes = true
     panel.isExtensionHidden = false
     let finish: (NSApplication.ModalResponse) -> Void = { response in

@@ -237,7 +237,7 @@ enum MarkdownSnapshots {
 
     // A link clicked before the agent wrote the file: it shows up once written.
     let later = projectDir.appendingPathComponent("docs/later.md")
-    m.openMarkdown(later.path, line: 2)
+    m.openPanelDocument(later.path, line: 2)
     guard let pending = dock.selected, pending.url == later.standardizedFileURL else { throw Failure(description: "missing file tab") }
     try expect(pending.missing && pending.loadError != nil && !pending.canSave, "missing file can't be saved over")
     try expect(!pending.write(), "write refused before load")
@@ -256,7 +256,7 @@ enum MarkdownSnapshots {
     let link = projectDir.appendingPathComponent("plan-link.md")
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: plan)
     let tabs = dock.docs.count
-    m.openMarkdown(link.path)
+    m.openPanelDocument(link.path)
     try expect(dock.docs.count == tabs && dock.selected === doc, "symlink reuses the tab")
     m.closeMarkdown(pending, in: dock)
 

@@ -355,9 +355,13 @@ struct WalrusCommands: Commands {
       .disabled(model.projects.isEmpty)
       Button("Open Markdown File…") {
         model.showMainWindow()
-        model.openMarkdownWithPanel()
+        model.choosePanelDocuments()
       }
       .disabled(model.projects.isEmpty)
+      Button("Open CSV File…") {
+        model.showMainWindow()
+        model.choosePanelDocuments(contentTypes: [.commaSeparatedText])
+      }
     }
     // ⌘W closes the active pane of a split workspace (or hides a focused ⌘J drawer), else the
     // key window as usual (a single pane, Settings, a popped-out terminal window or tab).

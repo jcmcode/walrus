@@ -141,22 +141,22 @@ public enum MarkdownLineLocation {
     var start = units.startIndex
     var index = units.startIndex
     while index < units.endIndex {
-      if units[index] == 0x0A {
+      let unit = units[index]
+      if unit == 0x0D || unit == 0x0A {
         if current == target {
-          var end = index
-          if end > start, units[units.index(before: end)] == 0x0D { end = units.index(before: end) }
-          return (units.distance(from: units.startIndex, to: start), units.distance(from: start, to: end))
+          return (units.distance(from: units.startIndex, to: start), units.distance(from: start, to: index))
         }
         current += 1
         index = units.index(after: index)
+        if unit == 0x0D, index < units.endIndex, units[index] == 0x0A {
+          index = units.index(after: index)
+        }
         start = index
       } else {
         index = units.index(after: index)
       }
     }
-    var end = units.endIndex
-    if end > start, units[units.index(before: end)] == 0x0D { end = units.index(before: end) }
-    return (units.distance(from: units.startIndex, to: start), units.distance(from: start, to: end))
+    return (units.distance(from: units.startIndex, to: start), units.distance(from: start, to: units.endIndex))
   }
 }
 

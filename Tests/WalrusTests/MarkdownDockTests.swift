@@ -137,6 +137,15 @@ private func lineLocationTests(_ t: T) {
   t.eq(range(2, in: "ab\r\ncd\r\n"), [4, 2])
   t.eq(range(3, in: "ab\r\ncd\r\n"), [8, 0])
 
+  // Source links from the CSV grid count CR, LF and CRLF as one physical break each.
+  let mixed = "ab\r😀\r\n\rxy\n"
+  t.eq(range(1, in: mixed), [0, 2])
+  t.eq(range(2, in: mixed), [3, 2])
+  t.eq(range(3, in: mixed), [7, 0])
+  t.eq(range(4, in: mixed), [8, 2])
+  t.eq(range(5, in: mixed), [11, 0])
+  t.eq(range(9, in: "\r"), [1, 0])
+
   // UTF-16 code units: emoji counts as 2 units, matching NSString / NSTextView.
   t.eq(range(1, in: "😀\nok"), [0, 2])
   t.eq(range(2, in: "😀\nok"), [3, 2])

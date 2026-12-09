@@ -149,6 +149,7 @@ enum Snapshots {
       (NotificationSnapshots.self, NotificationSnapshots.render),
       (IslandSnapshots.self, IslandSnapshots.render),
       (ViewerSnapshots.self, ViewerSnapshots.render),
+      (CSVSnapshots.self, CSVSnapshots.render),
       (TerminalModeSnapshots.self, TerminalModeSnapshots.render),
       (WorkspaceSnapshots.self, WorkspaceSnapshots.render),
       (ProjectSpacesSnapshots.self, ProjectSpacesSnapshots.render),

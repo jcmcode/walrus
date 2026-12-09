@@ -578,6 +578,11 @@ private extension CommandPalette {
         action: { [model] in model.openInEditor() }))
     out.append(
       PaletteItem(
+        id: "csv-open", category: "Actions", title: "Open CSV File…",
+        symbol: "tablecells", searchText: "spreadsheet table",
+        action: { [model] in model.choosePanelDocuments(contentTypes: [.commaSeparatedText]) }))
+    out.append(
+      PaletteItem(
         id: "add", category: "Actions",
         title: "Add Project…",
         symbol: "folder.badge.plus", shortcut: "⌘O",

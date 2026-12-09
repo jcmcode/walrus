@@ -24,6 +24,11 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Markdown panel.** Clicking a `.md` path in chat opens it (a `notes.md:120` link at that line) in a slide-over panel (⇧⌘M) that covers
   the right column of a split, or sits beside a single session, without touching the layout: tabs,
   Preview / Split / Code views and explicit Save.
+- **CSV viewer.** Choose **File → Open CSV File…**, click a CSV link in chat, or select a CSV in the Files
+  panel. Drag across cells and right-click for **Explain Selection** or **Check Selection for Issues**.
+  Walrus adds the range, source lines and an excerpt to an editable chat draft. **Row 1 labels** includes
+  column names in the grid and the question. Click the issue count to jump to uneven rows or malformed quotes.
+  The grid accepts comma-delimited UTF-8 files up to 4 MB and previews the first 5,000 rows and 64 columns.
 - **Diff panel.** Changed files, unified diffs, stage / unstage / discard by file or by hunk, a
   Working Tree / Branch switch to review everything a worktree branch changed, and line comments or
   **Ask Agent About This Hunk** that land in the composer. The thread's agent can draft the commit message.

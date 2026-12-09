@@ -34,7 +34,7 @@ final class AppModel {
   }()
 
   @ObservationIgnored private(set) var sessionHost: SessionHostClient?
-  private var sessionHostError: String?
+  private(set) var sessionHostError: String?
   var sessionHostUpdatePending = false
   @ObservationIgnored private var nextHostUpdateCheck = Date.distantPast
   @ObservationIgnored private var didHandOff = false
@@ -435,15 +435,18 @@ final class AppModel {
     openInspector(.files)
   }
 
-  /// Open `path` (relative to the thread's cwd, or absolute) in the inspector's Files tab.
-  /// Files outside the thread's working directory open in the default app instead.
+  /// Open a thread's document beside its chat. Other files use the inspector inside
+  /// the checkout and the configured external editor outside it.
   func openFile(_ path: String, in threadID: UUID) {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
-    // Markdown an agent wrote (a plan, a report) opens in the markdown panel, wherever it is.
-    if FileReference.isMarkdown(target.absolutePath) {
-      openMarkdown(target.absolutePath, project: thread.projectID, line: target.line)
+    // Keep documents beside the chat that opened them, including artifacts outside the checkout.
+    if FileReference.isMarkdown(target.absolutePath) || CSVTable.isCSV(target.absolutePath) {
+      // A cross-agent detail sheet uses the regular transcript. Its link has to reveal
+      // the document panel in the workspace underneath, just like a native subagent link.
+      if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
+      openPanelDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
       return
     }
     guard let rel = target.relativePath else {

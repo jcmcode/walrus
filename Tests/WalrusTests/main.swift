@@ -114,6 +114,8 @@ runSuites([
   ("file-tree", fileTreeTests),
   ("file-index", fileIndexTests),
   ("file-content-search", fileContentSearchTests),
+  ("files.csv", csvTableTests),
+  ("files.csv.selection", csvSelectionTests),
   ("external-editor", externalEditorTests),
   ("git-literal-paths", gitLiteralPathsTests),
   ("git-untracked-discard", gitUntrackedDiscardTests),
