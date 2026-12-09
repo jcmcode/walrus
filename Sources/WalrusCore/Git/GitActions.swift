@@ -335,7 +335,7 @@ extension Git {
     stage(.checkoutLocked)
     // A real switch can install its checkout before it discovers our HEAD lock. Its
     // staged files can be outside every path in the snapshot.
-    guard indexMatches(mainRepo, snapshot.baseTree) else {
+    guard stagedTree(mainRepo) == snapshot.baseTree else {
       return .failure(MergeFailure(
         message: "Couldn't verify the staged tree against the confirmed base. The merge stopped before updating the checkout. Inspect the staged changes with `git status`.",
         nothingChanged: false))
@@ -385,9 +385,19 @@ extension Git {
     }
     stage(.checkoutUpdated)
     do {
-      if let failure = try withVerifiedIndex(mainRepo, tree: result.tree, scratch: snapshot.keep, perform: publish) {
-        return .failure(failure)
+      let failure = try withVerifiedIndex(mainRepo, tree: result.tree, scratch: snapshot.keep) {
+        // A sibling switch can fail a smudge after writing files, before writing its
+        // index. Check for these unstaged changes while competing switches are excluded.
+        let files = g(snapshot.top, [
+          "--no-optional-locks", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=untracked", "--",
+        ])
+        guard files.ok else {
+          if files.status == 1 { throw GitError("The tracked files differ from the staged merge.") }
+          throw GitError("Couldn't verify the tracked files. \(fail(files).message)")
+        }
+        return publish()
       }
+      if let failure { return .failure(failure) }
     } catch {
       retainOriginals = true
       return .failure(MergeFailure(
@@ -398,7 +408,7 @@ extension Git {
       let reason: String
       if headRef() != ref || commitID(mainRepo, "HEAD") != merge {
         reason = "The main checkout changed again."
-      } else if !indexMatches(mainRepo, result.tree) {
+      } else if stagedTree(mainRepo) != result.tree {
         reason = "Couldn't verify the staged tree against that merge."
       } else if hasTrackedChanges(mainRepo) {
         reason = "Couldn't verify that the tracked files are clean."
@@ -416,11 +426,11 @@ extension Git {
 
   /// write-tree takes Git's index lock. A switch still writing its checkout may have the
   /// old tree on disk, so an unlocked comparison can miss a competing checkout.
-  private static func indexMatches(_ repo: String, _ tree: String, indexFile: String? = nil) -> Bool {
+  private static func stagedTree(_ repo: String, indexFile: String? = nil) -> String? {
     var environment = Shell.environment
     if let indexFile { environment["GIT_INDEX_FILE"] = indexFile }
     let index = Shell.runBytes(["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "write-tree"], env: environment).result
-    return index.ok && index.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == tree
+    return index.ok ? index.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
   }
 
   /// read-tree has released the index by now. Take Git's lock before reading it again
@@ -450,8 +460,11 @@ extension Git {
     let copy = scratch + "/verified-index"
     defer { unlink(copy) }
     guard copyfile(index, copy, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_CLONE | COPYFILE_EXCL)) == 0,
-      indexMatches(repo, tree, indexFile: copy) else {
-      throw GitError("Couldn't verify the staged tree against the expected tree.")
+      let actual = stagedTree(repo, indexFile: copy) else {
+      throw GitError("Couldn't read the staged tree while holding the index lock.")
+    }
+    guard actual == tree else {
+      throw GitError("The staged tree (\(actual.prefix(12))) differs from the expected tree (\(tree.prefix(12))).")
     }
     return try perform()
   }

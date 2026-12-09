@@ -874,6 +874,9 @@ func landingMergeSwitchTests(_ t: T) throws {
     }
     if case .failure(let e) = result {
       t.expect(!e.landed && !e.nothingChanged && !e.baseMoved && e.message.contains("staged"), e.message)
+      if when == .checkoutUpdated, let switchIndex {
+        t.expect(e.message.contains(String(switchIndex.prefix(12))), e.message)
+      }
     } else { t.fail("reported a clean merge after the failed switch at \(when)") }
     t.eq(rev(dir, ["rev-parse", "main"]), before)
     t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
@@ -965,6 +968,46 @@ func landingMergeSwitchTests(_ t: T) throws {
   t.eq(rev(dir, ["rev-parse", "main^2"]), followup)
   t.eq(rev(dir, ["show", ":notes"]), "concurrent")
   t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "base\n")
+}
+
+/// A switch can replace a disjoint file and fail a later smudge before writing any
+/// index. The exact staged tree then still matches the merge about to be published.
+func landingMergeSwitchSmudgeTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  defer { try? fm.removeItem(atPath: dir) }
+  commit(dir, "side", "original")
+  let before = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "sibling"])
+  commit(dir, "side", "sibling change")
+  commit(dir, "zz-filtered", "fails after side")
+  let sibling = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "incoming", "main"])
+  commit(dir, "feature", "incoming change")
+  let tip = rev(dir, ["rev-parse", "HEAD"])
+  let tree = rev(dir, ["rev-parse", "HEAD^{tree}"])
+  try git(dir, ["switch", "-q", "main"])
+  try "zz-filtered filter=fail-switch\n".write(toFile: dir + "/.git/info/attributes", atomically: true, encoding: .utf8)
+  try git(dir, ["config", "filter.fail-switch.smudge", "false"])
+  try git(dir, ["config", "filter.fail-switch.required", "true"])
+
+  let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+    guard stage == .checkoutUpdated else { return }
+    let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
+    t.eq(switched.status, 128)
+    t.expect(switched.stderr.contains("zz-filtered"), switched.stderr)
+    t.eq(rev(dir, ["write-tree"]), tree)
+  }
+  if case .failure(let e) = result {
+    t.expect(!e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
+  } else { t.fail("published with a partial sibling checkout") }
+  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+  t.eq(rev(dir, ["rev-parse", "main"]), before)
+  t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
+  t.eq(rev(dir, ["write-tree"]), tree)
+  t.eq(rev(dir, ["show", ":side"]), "original")
+  t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "sibling change\n")
+  t.eq(try String(contentsOfFile: dir + "/feature", encoding: .utf8), "incoming change\n")
 }
 
 /// A value shared between test threads.
