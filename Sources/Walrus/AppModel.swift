@@ -754,7 +754,7 @@ final class AppModel {
     if workspace.root == nil, let project = activeProject {
       spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
     }
-    if wasActive, let next = workspace.active { focusComposer(next) }
+    if wasActive, let next = workspace.active { focusPaneContent(next) }  // any pane kind
     persist()
   }
 
@@ -843,6 +843,7 @@ final class AppModel {
   /// Show `pane` (a terminal just made for `owner`) beside that chat as its companion and give
   /// it focus. A chat that is off screen is opened first so the two appear together.
   func attachCompanion(_ pane: UUID, to owner: ThreadInfo) {
+    releaseMarkdownFocus()  // the new pane takes the keys, so the panel's shortcuts let go
     leaveBoards()
     showMainWindow()
     if spaces.active != owner.projectID || !workspace.threadIDs.contains(owner.id) {
@@ -881,6 +882,7 @@ final class AppModel {
   /// A removed project gets no layout (it would never be shown or cleaned up).
   func dockBesideActive(_ pane: UUID, in project: UUID) {
     guard projects.contains(where: { $0.id == project }) else { return }
+    releaseMarkdownFocus()
     leaveBoards()
     showMainWindow()
     if spaces.active != project { switchProject(project) }
@@ -1119,7 +1121,7 @@ final class AppModel {
     if workspace.root == nil, let project = activeProject {
       spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
     }
-    if wasActive, let next = workspace.active { focusComposer(next) }
+    if wasActive, let next = workspace.active { focusPaneContent(next) }  // any pane kind
     persist()
   }
 
