@@ -290,6 +290,10 @@ enum ThreadNavSnapshots {
         terminal != chat.id && terminal.flatMap { model.workspace.owner(of: $0) } == chat.id
           && model.watchedSessions == [chat.id] && model.watchedThread == chat.id
           && TranscriptCommands.shared.activeThread(model) == chat.id)
+      // The window's chrome stays the chat's too: otherwise its inspector and activity rail
+      // leave on every click into the terminal and the shell reflows to a new width.
+      check("chrome stays on the chat from its own terminal",
+        model.selectedThread == nil && model.chromeThread?.id == chat.id)
       check("insert output reads the focused chat terminal",
         terminal.map { model.terminalOutputSource(for: chat).session == ScratchWindows.sessionName($0) } == true
           && model.terminalOutputTarget?.id == chat.id)

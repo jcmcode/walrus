@@ -152,7 +152,7 @@ private struct WorkspaceDetail: View {
     if let root = model.workspace.root {
       HSplitView {
         MarkdownDockHost(root: root) { WorkspaceView(root: root) }
-        if model.showDiff, let thread = model.selectedThread {
+        if model.showDiff, let thread = model.chromeThread {
           InspectorPanel(cwd: thread.cwd, threadID: thread.id)
             .id(thread.cwd)
             .frame(minWidth: model.inspectorWide ? 680 : 340, idealWidth: model.inspectorWide ? 760 : 470)
@@ -164,14 +164,14 @@ private struct WorkspaceDetail: View {
   }
 }
 
-/// The selected thread's activity rail, with its divider.
+/// The activity rail of the thread the chrome is about (`chromeThread`), with its divider.
 private struct SelectedActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
   let glass: Bool
 
   var body: some View {
-    if let thread = model.selectedThread {
+    if let thread = model.chromeThread {
       if !glass { Hairline(vertical: true) }
       ActivityRail(git: git, thread: thread)
     }
@@ -184,7 +184,7 @@ private struct ChromeGitWatch: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    let cwd = model.selectedThread?.cwd
+    let cwd = model.chromeThread?.cwd
     Color.clear
       .frame(width: 0, height: 0)
       .accessibilityHidden(true)

@@ -29,7 +29,7 @@ struct TopBar: View {
     GeometryReader { geo in
       let contentStart = segmentWidth + 1 + 12  // + divider + leading padding
       // A thread title needs room; plain crumbs ("walrus", GitHub, Git Graph) need much less.
-      let showsThread = model.selectedThread != nil && model.githubProject == nil
+      let showsThread = model.chromeThread != nil && model.githubProject == nil
         && model.kanbanProject == nil && model.gitGraphProject == nil
       let minLeading: CGFloat = showsThread ? 300 : 170
       let collapsedSearch = Self.layout(
@@ -117,7 +117,7 @@ struct TopBar: View {
       crumb(p.name, detail: "GitHub issues & pull requests", symbol: "smallcircle.filled.circle")
     } else if let pid = model.gitGraphProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "Git branch graph", symbol: "arrow.triangle.merge")
-    } else if let t = model.selectedThread {
+    } else if let t = model.chromeThread {
       HStack(spacing: 8) {
         if let p = model.activeProject, room >= 420 {
           ProjectCrumb(project: p)
@@ -181,7 +181,7 @@ struct TopBar: View {
   }
 
   private func trailing(searchCollapsed: Bool) -> some View {
-    let thread = model.selectedThread
+    let thread = model.chromeThread
     let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
       && model.gitGraphProject == nil
     return HStack(spacing: Self.spacing) {

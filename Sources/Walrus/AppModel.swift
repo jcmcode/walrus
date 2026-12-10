@@ -1395,6 +1395,17 @@ final class AppModel {
 
   var selectedThread: ThreadInfo? { selection.flatMap(threadInfo(for:)) }
 
+  /// The thread the window's chrome is about (title, status bar, activity rail, Changes / Files
+  /// inspector): the selected thread, or the chat the selected terminal or browser belongs to.
+  /// A chat's own terminal (⌘T) is part of that chat, so moving the keyboard into it must not
+  /// take the chat's panels away: with only `selectedThread` the inspector and rail vanished on
+  /// every click into the terminal and came back on every click out, and each time the split
+  /// was laid out again and the shell reflowed to a new width (with the inspector open, the
+  /// terminal was squeezed to its minimum and could end up scrolled out of view).
+  var chromeThread: ThreadInfo? {
+    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
+  }
+
   func threads(in project: Project) -> [ThreadInfo] {
     let members = self[project: project.id]
     if let cached = sidebarOrderCache[project.id], cached.order == project.threadOrder,

@@ -181,9 +181,7 @@ extension AppModel {
 
   /// The chat "Insert Terminal Output" writes to from the palette: the selected thread, or the
   /// chat the selected terminal belongs to (a terminal opened beside it with ⌘T).
-  var terminalOutputTarget: ThreadInfo? {
-    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
-  }
+  var terminalOutputTarget: ThreadInfo? { chromeThread }
 
   /// Which of `thread`'s terminals "Insert Terminal Output" reads. A chat has two kinds: the
   /// terminals opened beside it (⌘T, companion panes) and the tabs of its drawer (⌘J). The

@@ -13,7 +13,7 @@ struct StatusBar: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    let thread = model.selectedThread
+    let thread = model.chromeThread
     HStack(spacing: 0) {
       HStack(spacing: 10) {
         if let msg = git.message {
