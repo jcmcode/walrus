@@ -1,16 +1,8 @@
 import Foundation
 import WalrusCore
 
-private func write(_ dir: String, _ name: String, _ text: String) {
-  try? text.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
-}
-
 private func read(_ dir: String, _ name: String) -> String {
   (try? String(contentsOfFile: dir + "/" + name, encoding: .utf8)) ?? ""
-}
-
-extension Result {
-  fileprivate var ok: Bool { if case .success = self { return true } else { return false } }
 }
 
 func gitHunkPatchTests(_ t: T) throws {
@@ -40,19 +32,19 @@ func gitHunkPatchTests(_ t: T) throws {
   t.eq(Git.hunkPatch("", hunk: 0), nil)
 
   // Stage the second hunk only.
-  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .stage).ok)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .stage).isOK)
   var staged = Git.fileDiff(dir, path: "f.txt", staged: true)
   var unstaged = Git.fileDiff(dir, path: "f.txt", staged: false)
   t.expect(staged.contains("+line twenty-eight") && !staged.contains("line two"))
   t.expect(unstaged.contains("+line two") && !unstaged.contains("twenty-eight"))
   t.eq(read(dir, "f.txt"), edited)  // staging leaves the file alone
-  t.expect(!Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .stage).ok, "already staged")
+  t.expect(!Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .stage).isOK, "already staged")
   // The diff on show only picks the hunk: a hunk of some other file's diff is not applied here.
-  t.expect(!Git.applyHunk(dir, path: "other.txt", shown: raw, hunk: 0, action: .stage).ok, "wrong file")
-  t.expect(!Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 5, action: .stage).ok, "no such hunk")
+  t.expect(!Git.applyHunk(dir, path: "other.txt", shown: raw, hunk: 0, action: .stage).isOK, "wrong file")
+  t.expect(!Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 5, action: .stage).isOK, "no such hunk")
 
   // Unstage it again from the staged diff.
-  t.expect(Git.applyHunk(dir, path: "f.txt", shown: staged, hunk: 0, action: .unstage).ok)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: staged, hunk: 0, action: .unstage).isOK)
   staged = Git.fileDiff(dir, path: "f.txt", staged: true)
   t.eq(staged, "")
   t.eq(read(dir, "f.txt"), edited)
@@ -79,12 +71,12 @@ func gitHunkPatchTests(_ t: T) throws {
   write(dir, "f.txt", edited)
 
   // Discard the first hunk; the second stays in the working tree.
-  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .discard).ok)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .discard).isOK)
   t.eq(read(dir, "f.txt"), edited.replacingOccurrences(of: "line two\n", with: "line 2\n"))
   unstaged = Git.fileDiff(dir, path: "f.txt", staged: false)
   t.eq(Git.parseDiff(unstaged).hunks.count, 1)
   // The first hunk swapped one line for one, so the second is still where the old diff says.
-  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .discard).ok)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .discard).isOK)
   t.eq(read(dir, "f.txt"), original)
 
   // CRLF line endings and a missing final newline survive the round trip.
@@ -96,7 +88,7 @@ func gitHunkPatchTests(_ t: T) throws {
   let crlf = Git.fileDiff(dir, path: "crlf.txt", staged: false)
   guard let crlfPatch = Git.hunkPatch(crlf, hunk: 0) else { t.fail("crlf patch"); return }
   t.eq(crlfPatch, crlf.components(separatedBy: "\n").filter { !$0.hasPrefix("index ") }.joined(separator: "\n"))
-  t.expect(Git.applyHunk(dir, path: "crlf.txt", shown: crlf, hunk: 0, action: .stage).ok)
+  t.expect(Git.applyHunk(dir, path: "crlf.txt", shown: crlf, hunk: 0, action: .stage).isOK)
   t.eq(Git.fileDiff(dir, path: "crlf.txt", staged: false), "")
   try git(dir, ["commit", "-q", "-m", "crlf edit"])
 
@@ -126,7 +118,7 @@ func gitHunkPatchTests(_ t: T) throws {
   let tricky = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n ctx\n@@ -9 +9 @@\n-a\n+b\n"
   t.eq(Git.hunkPatch(tricky, hunk: 0), "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n ctx\n")
   t.eq(Git.hunkPatch(tricky, hunk: 1), "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -9 +9 @@\n-a\n+b\n")
-  t.expect(!Git.applyHunk(dir + "/definitely-missing", path: "f.txt", shown: raw, hunk: 0, action: .stage).ok)
+  t.expect(!Git.applyHunk(dir + "/definitely-missing", path: "f.txt", shown: raw, hunk: 0, action: .stage).isOK)
   try gitHunkPlacementTests(t)
   try gitHunkPathTests(t)
   try gitHunkContextTests(t)
@@ -172,7 +164,7 @@ private func gitHunkDiscardRaceTests(_ t: T) throws {
   write(dir, "r.txt", edited)
   try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/r.txt")
   let undisturbed = Git.applyHunk(dir, path: "r.txt", shown: raw, hunk: 0, action: .discard, beforeWrite: {})
-  t.expect(undisturbed.ok, "\(undisturbed)")
+  t.expect(undisturbed.isOK, "\(undisturbed)")
   t.eq(read(dir, "r.txt"), block("one", "old") + String(edited.dropFirst(block("one", "new").count)))
   let mode = (try FileManager.default.attributesOfItem(atPath: dir + "/r.txt")[.posixPermissions] as? NSNumber)?.intValue
   t.eq(mode.map { $0 & 0o100 }, 0o100)
@@ -185,7 +177,7 @@ private func gitHunkDiscardRaceTests(_ t: T) throws {
   write(dir, "w.txt", "a\r\nB\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nK\r\nl\r\n")
   let crlf = Git.fileDiff(dir, path: "w.txt", staged: false)
   t.eq(Git.parseDiff(crlf).hunks.count, 2)
-  t.expect(Git.applyHunk(dir, path: "w.txt", shown: crlf, hunk: 1, action: .discard).ok)
+  t.expect(Git.applyHunk(dir, path: "w.txt", shown: crlf, hunk: 1, action: .discard).isOK)
   t.eq(read(dir, "w.txt"), "a\r\nB\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk\r\nl\r\n")
 }
 
@@ -207,12 +199,12 @@ private func gitHunkContextTests(_ t: T) throws {
   write(dir, "f.txt", inserted)
   var raw = Git.fileDiff(dir, path: "f.txt", staged: false)
   t.expect(raw.contains("\n a\n b\n+NEW\n c\n d\n e\n"), "three lines of context whatever the config: \(raw)")
-  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .stage).ok)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .stage).isOK)
   t.eq(try git(dir, ["show", ":f.txt"]), inserted)
   // The staged side is read with the same shape, and unstaging puts the index back.
   raw = Git.fileDiff(dir, path: "f.txt", staged: true)
   t.expect(raw.contains("\n b\n+NEW\n c\n"))
-  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .unstage).ok)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .unstage).isOK)
   t.eq(try git(dir, ["show", ":f.txt"]), original)
 
   // An edit in the middle whose new text is also the file's last line: Discard undoes the
@@ -220,7 +212,7 @@ private func gitHunkContextTests(_ t: T) throws {
   let edited = original.replacingOccurrences(of: "\ne\n", with: "\nsame\n")
   write(dir, "f.txt", edited)
   raw = Git.fileDiff(dir, path: "f.txt", staged: false)
-  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .discard).ok)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 0, action: .discard).isOK)
   t.eq(read(dir, "f.txt"), original)
 
   // Two edits six lines apart stay two hunks (`diff.interHunkContext` would join them),
@@ -229,7 +221,7 @@ private func gitHunkContextTests(_ t: T) throws {
   write(dir, "f.txt", twice)
   raw = Git.fileDiff(dir, path: "f.txt", staged: false)
   t.eq(Git.parseDiff(raw).hunks.count, 2)
-  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .discard).ok)
+  t.expect(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .discard).isOK)
   t.eq(read(dir, "f.txt"), original.replacingOccurrences(of: "a\n", with: "A\n"))
 
   // A zero-context diff from anywhere else is not what is applied: the hunk is looked up
@@ -237,7 +229,7 @@ private func gitHunkContextTests(_ t: T) throws {
   write(dir, "f.txt", edited)
   let zero = try git(dir, ["diff", "--no-ext-diff", "-U0", "--", "f.txt"])
   t.expect(zero.contains("@@ -5 +5 @@"), zero)
-  t.expect(!Git.applyHunk(dir, path: "f.txt", shown: zero, hunk: 0, action: .discard).ok)
+  t.expect(!Git.applyHunk(dir, path: "f.txt", shown: zero, hunk: 0, action: .discard).isOK)
   t.eq(read(dir, "f.txt"), edited)
 }
 
@@ -279,7 +271,7 @@ private func gitHunkPlacementTests(_ t: T) throws {
   t.expect(Git.hunkPatch(raw, hunk: 2, for: .discard)?.contains("\n@@ -33,7 +33,7 @@") == true)
 
   // Stage the last hunk alone: block 4 changes in the index, not block 5 one shift further down.
-  t.expect(Git.applyHunk(dir, path: "p.txt", shown: raw, hunk: 2, action: .stage).ok)
+  t.expect(Git.applyHunk(dir, path: "p.txt", shown: raw, hunk: 2, action: .stage).isOK)
   t.eq(try git(dir, ["show", ":p.txt"]), file(top: false, changed: [4]))
   t.eq(read(dir, "p.txt"), edited)
   try git(dir, ["reset", "-q"])
@@ -287,7 +279,7 @@ private func gitHunkPlacementTests(_ t: T) throws {
   // Unstage it alone from a fully staged file: block 3 keeps its change.
   try git(dir, ["add", "p.txt"])
   let staged = Git.fileDiff(dir, path: "p.txt", staged: true)
-  t.expect(Git.applyHunk(dir, path: "p.txt", shown: staged, hunk: 2, action: .unstage).ok)
+  t.expect(Git.applyHunk(dir, path: "p.txt", shown: staged, hunk: 2, action: .unstage).isOK)
   t.eq(try git(dir, ["show", ":p.txt"]), file(top: true, changed: [3]))
   t.eq(read(dir, "p.txt"), edited)
   try git(dir, ["reset", "-q"])
@@ -305,7 +297,7 @@ private func gitHunkPlacementTests(_ t: T) throws {
 
   // Discard the last hunk alone: block 4 goes back, block 3 and the new lines stay.
   write(dir, "p.txt", edited)
-  t.expect(Git.applyHunk(dir, path: "p.txt", shown: raw, hunk: 2, action: .discard).ok)
+  t.expect(Git.applyHunk(dir, path: "p.txt", shown: raw, hunk: 2, action: .discard).isOK)
   t.eq(read(dir, "p.txt"), file(top: true, changed: [3]))
   t.eq(try git(dir, ["show", ":p.txt"]), original)
 }
@@ -329,7 +321,7 @@ private func gitHunkPathTests(_ t: T) throws {
     write(dir, "Sources/config", edit)
     let raw = Git.fileDiff(dir, path: "Sources/config", staged: false)
     t.expect(raw.hasPrefix("diff --git a/Sources/config b/Sources/config\n"), "\(key): \(raw.prefix(60))")
-    t.expect(Git.applyHunk(dir, path: "Sources/config", shown: raw, hunk: 0, action: action).ok, key)
+    t.expect(Git.applyHunk(dir, path: "Sources/config", shown: raw, hunk: 0, action: action).isOK, key)
     if action == .stage {
       t.eq(try git(dir, ["diff", "--cached", "--name-only"]), "Sources/config\n")
       try git(dir, ["commit", "-q", "-m", "two"])
@@ -346,7 +338,7 @@ private func gitHunkPathTests(_ t: T) throws {
     write(dir, name, "one\nTWO\nthree\n")
     let raw = Git.fileDiff(dir, path: name, staged: false)
     t.expect(Git.patchPaths(raw).map { $0.new == Array("b/\(name)".utf8) } == true, "decoded \(name)")
-    t.expect(Git.applyHunk(dir, path: name, shown: raw, hunk: 0, action: .stage).ok, name)
+    t.expect(Git.applyHunk(dir, path: name, shown: raw, hunk: 0, action: .stage).isOK, name)
   }
   t.eq(try git(dir, ["diff", "--name-only"]), "")
   let quoted = "diff --git \"a/q\\303\\251\" \"b/x\\\\y\"\n--- \"a/q\\303\\251\"\n+++ \"b/x\\\\y\"\n@@ -1 +1 @@\n-a\n+b\n"
@@ -363,11 +355,11 @@ private func gitHunkPathTests(_ t: T) throws {
   let raw = Git.fileDiff(dir, path: "latin.txt", staged: false)
   t.expect(raw.contains("+caf"), "shown as text")
   t.expect(!Git.fileDiffChecked(dir, change: latinChange).exact, "the text is not the file's bytes")
-  t.expect(!Git.applyHunk(dir, path: "latin.txt", shown: raw, hunk: 0, action: .stage).ok)
+  t.expect(!Git.applyHunk(dir, path: "latin.txt", shown: raw, hunk: 0, action: .stage).isOK)
   // Even when the diff on show is clean text, the one read at apply time is checked too.
   let clean = raw.replacingOccurrences(of: "\u{FFFD}", with: "e")
   t.expect(Git.hunkPatch(clean, hunk: 0) != nil)
-  t.expect(!Git.applyHunk(dir, path: "latin.txt", shown: clean, hunk: 0, action: .stage).ok)
+  t.expect(!Git.applyHunk(dir, path: "latin.txt", shown: clean, hunk: 0, action: .stage).isOK)
   t.eq(try git(dir, ["diff", "--cached", "--name-only"]), "")
   t.eq(try Data(contentsOf: URL(fileURLWithPath: dir + "/latin.txt")), latin)
 
@@ -377,12 +369,12 @@ private func gitHunkPathTests(_ t: T) throws {
   write(dir, "latin.txt", fixture)
   let valid = Git.fileDiffChecked(dir, change: latinChange)
   t.expect(valid.exact && valid.text.contains("+caf\u{FFFD}"))
-  t.expect(Git.applyHunk(dir, path: "latin.txt", shown: valid.text, hunk: 0, action: .stage).ok)
+  t.expect(Git.applyHunk(dir, path: "latin.txt", shown: valid.text, hunk: 0, action: .stage).isOK)
   t.eq(try git(dir, ["show", ":latin.txt"]), fixture)
   // The earlier, inexact text names a hunk that looks the same. It is applied from the
   // bytes read now, which are valid, so nothing can be corrupted by it.
   try git(dir, ["reset", "-q", "--", "latin.txt"])
-  t.expect(Git.applyHunk(dir, path: "latin.txt", shown: raw, hunk: 0, action: .stage).ok)
+  t.expect(Git.applyHunk(dir, path: "latin.txt", shown: raw, hunk: 0, action: .stage).isOK)
   t.eq(try git(dir, ["show", ":latin.txt"]), fixture)
 }
 
@@ -424,7 +416,7 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   t.eq(Git.parseDiff(shown).hunks.count, 2)
   var count = objects()
   var r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 1, action: .discard)
-  t.expect(r.ok, "\(r)")
+  t.expect(r.isOK, "\(r)")
   t.eq(bytes("m.txt"), mixed.replacingOccurrences(of: "line twelve\n", with: "line 12\n"))
   let mode = (try fm.attributesOfItem(atPath: dir + "/m.txt")[.posixPermissions] as? NSNumber)?.intValue
   t.eq(mode, 0o600)
@@ -432,7 +424,7 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   t.eq(objects(), count)
   // A refused discard (the hunk is gone) writes nothing either.
   r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 1, action: .discard)
-  t.expect(!r.ok)
+  t.expect(!r.isOK)
   t.eq(objects(), count)
 
   // `text eol=lf` over an LF blob: Git cleans every CR LF, and the hunk is still found and
@@ -445,7 +437,7 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   t.eq(Git.parseDiff(shown).hunks.count, 2)
   count = objects()
   r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 0, action: .discard)
-  t.expect(r.ok, "\(r)")
+  t.expect(r.isOK, "\(r)")
   t.eq(bytes("m.txt"), mixed.replacingOccurrences(of: "line two\n", with: "line 2\n"))
   t.eq(objects(), count)
 
@@ -459,7 +451,7 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   shown = Git.fileDiff(dir, path: "m.txt", staged: false)
   t.eq(Git.parseDiff(shown).hunks.count, 2)
   r = Git.applyHunk(dir, path: "m.txt", shown: shown, hunk: 0, action: .discard)
-  t.expect(r.ok, "\(r)")
+  t.expect(r.isOK, "\(r)")
   t.eq(bytes("m.txt"), lfEdited.replacingOccurrences(of: "line two\n", with: "line 2\n"))
 
   // A clean filter that rewrites content can't be mapped line for line: refused, untouched.
@@ -518,7 +510,7 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   t.eq(bytes("h-link.txt"), shortText)
   try fm.removeItem(atPath: dir + "/h-link.txt")
   r = Git.applyHunk(dir, path: "h.txt", shown: shown, hunk: 0, action: .discard)
-  t.expect(r.ok, "\(r)")
+  t.expect(r.isOK, "\(r)")
   t.eq(bytes("h.txt"), longLines.joined(separator: "\n") + "\n")
 
   // The splice on its own: only the hunk's bytes move, at the line the header names.

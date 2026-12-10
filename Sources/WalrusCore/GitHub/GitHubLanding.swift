@@ -90,9 +90,7 @@ extension GitHub {
     if s.contains("[rejected]") || s.contains("non-fast-forward") || s.contains("fetch first") {
       return "The remote's copy of the branch has commits this one doesn't, so nothing was pushed. Fetch and look at them, then try again."
     }
-    let first = message.split(whereSeparator: \.isNewline)
-      .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
-    return "Push failed: \(first ?? "unknown error")"
+    return "Push failed: \(GitHubAssignImpl.firstLine(message) ?? "unknown error")"
   }
 
   /// The `gh` calls behind Create Pull Request, replaceable so the tests never run `gh`.
@@ -373,10 +371,12 @@ extension GitHub {
     }
     // The pull request is opened from GitHub's copy of the branch: it must be the confirmed
     // commit, whatever the push address was.
-    if let pushed = now.pushRepository {
-      if let refusal = verifyHead(repository: repository, owner: pushed.owner, name: pushed.name, branch: branch, tip: tip, cwd: cwd, tools: tools, pushed: now.needsPush) {
-        return .failed(refusal)
-      }
+    if let pushed = now.pushRepository,
+      let refusal = verifyHead(
+        repository: repository, owner: pushed.owner, name: pushed.name, branch: branch, tip: tip, cwd: cwd,
+        tools: tools, pushed: now.needsPush)
+    {
+      return .failed(refusal)
     }
     if now.headNeedsAPI {
       let pushed = now.pushRepository.map { "\($0.owner)/\($0.name)" }
@@ -537,8 +537,7 @@ extension GitHub {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
     let r = CIFailures.runKeepingTail(
       failedLogArgs(runID: runID), cwd: repo, timeout: 90, keep: CIFailures.rawLogCap, fetch: fetch)
-    if r.ok { return .success(r.stdout) }
-    return .failure(GitHubErrors.classify(r))
+    return r.ok ? .success(r.stdout) : .failure(GitHubErrors.classify(r))
   }
 
   /// The failed runs' logs, one `gh run view --log-failed` at a time. Nil when `fetch` was
@@ -573,26 +572,22 @@ public final class CILogFetch: @unchecked Sendable {
 
   public init() {}
 
-  public var isCancelled: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return cancelled
-  }
+  public var isCancelled: Bool { lock.withLock { cancelled } }
 
   public func cancel() {
-    lock.lock()
-    cancelled = true
-    let p = process
-    lock.unlock()
+    let p = lock.withLock {
+      cancelled = true
+      return process
+    }
     if let p, p.isRunning { p.terminate() }
   }
 
   /// Registers the running process, or forgets it with nil. False when already cancelled.
   func adopt(_ p: Process?) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    process = p
-    return !cancelled
+    lock.withLock {
+      process = p
+      return !cancelled
+    }
   }
 }
 
@@ -674,9 +669,7 @@ extension CIFailures {
           drained.signal()
           return
         }
-        lock.lock()
-        tail.append(chunk)
-        lock.unlock()
+        lock.withLock { tail.append(chunk) }
       }
     }
     var stopped: Int32?
@@ -699,10 +692,9 @@ extension CIFailures {
     for _ in 0..<2 { _ = drained.wait(timeout: drainDeadline) }
     out.fileHandleForReading.readabilityHandler = nil
     err.fileHandleForReading.readabilityHandler = nil
-    lock.lock()
-    defer { lock.unlock() }
-    return Shell.Result(
-      status: stopped ?? p.terminationStatus, stdout: outTail.text(), stderr: errTail.text())
+    return lock.withLock {
+      Shell.Result(status: stopped ?? p.terminationStatus, stdout: outTail.text(), stderr: errTail.text())
+    }
   }
 }
 

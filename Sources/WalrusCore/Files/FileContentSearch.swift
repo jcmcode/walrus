@@ -289,13 +289,47 @@ package enum FileContentSearch {
     var results = Results()
     var buffer: [UInt8] = []
     var total = 0
-    let deadline = Date().addingTimeInterval(timeout)
+    let output = readOutput(
+      of: pid, from: fd, chunkSize: 64 * 1024, deadline: Date().addingTimeInterval(timeout), cancel: cancel
+    ) { chunk in
+      total += chunk.count
+      buffer.append(contentsOf: chunk)
+      // One past the cap tells "exactly the cap" from "more exist".
+      let parsed = parse(buffer, complete: false, limit: limit + 1 - results.hits.count)
+      results.hits.append(contentsOf: parsed.hits)
+      buffer.removeFirst(parsed.consumed)
+      return results.hits.count <= limit && total <= maxOutputBytes
+    }
+    if output.stoppedEarly {
+      results.truncated = true
+      kill(-pid, SIGTERM)
+    } else if !buffer.isEmpty, !output.toldToStop {
+      results.hits.append(contentsOf: parse(buffer, complete: true, limit: limit + 1 - results.hits.count).hits)
+    }
+    close(fd)
+    // Detach from `cancel` before reaping `pid` so a late cancel can never signal a reused pid.
+    _ = cancel.adopt(nil)
+    let status = stop(pid, wasAsked: output.toldToStop || output.stoppedEarly, termElapsed: output.graceElapsed)
+    if results.hits.count > limit {
+      results.hits.removeLast(results.hits.count - limit)
+      results.truncated = true
+    }
+    results.timedOut = output.timedOut && !output.stoppedEarly
+    // A process that wouldn't even die to SIGKILL in time has no status to read.
+    return (results, output.stoppedEarly ? 0 : status ?? 143)
+  }
+
+  /// Read the output of process group `pid` from `fd` as it arrives, handing each chunk to
+  /// `take` until the stream ends or `take` returns false (`stoppedEarly`). A cancel or the
+  /// deadline sends the group SIGTERM (`toldToStop`), after which reading goes on for at
+  /// most `terminationGrace` (`graceElapsed`) even if the pipe stays open.
+  private static func readOutput(
+    of pid: pid_t, from fd: Int32, chunkSize: Int, deadline: Date, cancel: Cancellation,
+    take: (ArraySlice<UInt8>) -> Bool
+  ) -> (timedOut: Bool, toldToStop: Bool, graceElapsed: Bool, stoppedEarly: Bool) {
     var timedOut = false
-    var stoppedEarly = false
-    /// Set once the group was told to stop: reading ends here even if the pipe stays open.
     var drainUntil: Date?
-    var drainExpired = false
-    var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+    var chunk = [UInt8](repeating: 0, count: chunkSize)
     while true {
       if drainUntil == nil {
         if cancel.isCancelled {
@@ -306,10 +340,7 @@ package enum FileContentSearch {
         }
         if drainUntil != nil { kill(-pid, SIGTERM) }
       }
-      if let drainUntil, Date() >= drainUntil {
-        drainExpired = true
-        break
-      }
+      if let drainUntil, Date() >= drainUntil { return (timedOut, true, true, false) }
       var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
       let ready = poll(&poller, 1, 50)
       if ready == 0 || (ready < 0 && errno == EINTR) { continue }
@@ -317,34 +348,9 @@ package enum FileContentSearch {
       let n = read(fd, &chunk, chunk.count)
       if n < 0, errno == EINTR || errno == EAGAIN { continue }
       if n <= 0 { break }
-      total += n
-      buffer.append(contentsOf: chunk[0..<n])
-      // One past the cap tells "exactly the cap" from "more exist".
-      let parsed = parse(buffer, complete: false, limit: limit + 1 - results.hits.count)
-      results.hits.append(contentsOf: parsed.hits)
-      buffer.removeFirst(parsed.consumed)
-      if results.hits.count > limit || total > maxOutputBytes {
-        stoppedEarly = true
-        break
-      }
+      if !take(chunk[0..<n]) { return (timedOut, drainUntil != nil, false, true) }
     }
-    if stoppedEarly {
-      results.truncated = true
-      kill(-pid, SIGTERM)
-    } else if !buffer.isEmpty, drainUntil == nil {
-      results.hits.append(contentsOf: parse(buffer, complete: true, limit: limit + 1 - results.hits.count).hits)
-    }
-    close(fd)
-    // Detach from `cancel` before reaping `pid` so a late cancel can never signal a reused pid.
-    _ = cancel.adopt(nil)
-    let status = stop(pid, wasAsked: drainUntil != nil || stoppedEarly, termElapsed: drainExpired)
-    if results.hits.count > limit {
-      results.hits.removeLast(results.hits.count - limit)
-      results.truncated = true
-    }
-    results.timedOut = timedOut && !stoppedEarly
-    // A process that wouldn't even die to SIGKILL in time has no status to read.
-    return (results, stoppedEarly ? 0 : status ?? 143)
+    return (timedOut, drainUntil != nil, false, false)
   }
 
   /// Run a short probe command in its own process group, capturing up to `maxBytes` of its
@@ -362,44 +368,15 @@ package enum FileContentSearch {
     if !cancel.adopt(pid) { kill(-pid, SIGTERM) }
 
     var bytes: [UInt8] = []
-    var timedOut = false
-    var capped = false
-    var drainUntil: Date?
-    var drainExpired = false
-    var chunk = [UInt8](repeating: 0, count: 8 * 1024)
-    while true {
-      if drainUntil == nil {
-        if cancel.isCancelled {
-          drainUntil = Date().addingTimeInterval(terminationGrace)
-        } else if Date() >= deadline {
-          timedOut = true
-          drainUntil = Date().addingTimeInterval(terminationGrace)
-        }
-        if drainUntil != nil { kill(-pid, SIGTERM) }
-      }
-      if let drainUntil, Date() >= drainUntil {
-        drainExpired = true
-        break
-      }
-      var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-      let ready = poll(&poller, 1, 50)
-      if ready == 0 || (ready < 0 && errno == EINTR) { continue }
-      if ready < 0 { break }
-      let n = read(fd, &chunk, chunk.count)
-      if n < 0, errno == EINTR || errno == EAGAIN { continue }
-      if n <= 0 { break }
-      let room = maxBytes - bytes.count
-      if room > 0 { bytes.append(contentsOf: chunk[0..<min(n, room)]) }
-      if bytes.count >= maxBytes {
-        capped = true
-        break
-      }
+    let output = readOutput(of: pid, from: fd, chunkSize: 8 * 1024, deadline: deadline, cancel: cancel) { chunk in
+      bytes.append(contentsOf: chunk.prefix(max(0, maxBytes - bytes.count)))
+      return bytes.count < maxBytes
     }
-    if capped { kill(-pid, SIGTERM) }
+    if output.stoppedEarly { kill(-pid, SIGTERM) }
     close(fd)
     _ = cancel.adopt(nil)
-    let status = stop(pid, wasAsked: drainUntil != nil || capped, termElapsed: drainExpired)
-    return (bytes, status ?? 143, timedOut)
+    let status = stop(pid, wasAsked: output.toldToStop || output.stoppedEarly, termElapsed: output.graceElapsed)
+    return (bytes, status ?? 143, output.timedOut)
   }
 
   /// Spawn `executable` as the leader of a new process group (`pgid == pid`).
@@ -411,28 +388,20 @@ package enum FileContentSearch {
     guard pipe(&fds) == 0 else { return nil }
     let readFD = fds[0]
     let writeFD = fds[1]
-    guard fcntl(readFD, F_SETFD, FD_CLOEXEC) != -1,
-      fcntl(writeFD, F_SETFD, FD_CLOEXEC) != -1
-    else {
-      close(readFD)
+    var pid: pid_t = 0
+    // The child has its own copy of the write end; the read end is the caller's once it runs.
+    defer {
       close(writeFD)
-      return nil
+      if pid <= 0 { close(readFD) }
     }
+    guard fcntl(readFD, F_SETFD, FD_CLOEXEC) != -1, fcntl(writeFD, F_SETFD, FD_CLOEXEC) != -1 else { return nil }
 
     var actions: posix_spawn_file_actions_t?
-    guard posix_spawn_file_actions_init(&actions) == 0 else {
-      close(readFD)
-      close(writeFD)
-      return nil
-    }
+    guard posix_spawn_file_actions_init(&actions) == 0 else { return nil }
     defer { posix_spawn_file_actions_destroy(&actions) }
 
     var attr: posix_spawnattr_t?
-    guard posix_spawnattr_init(&attr) == 0 else {
-      close(readFD)
-      close(writeFD)
-      return nil
-    }
+    guard posix_spawnattr_init(&attr) == 0 else { return nil }
     defer { posix_spawnattr_destroy(&attr) }
 
     let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
@@ -443,11 +412,7 @@ package enum FileContentSearch {
       posix_spawn_file_actions_adddup2(&actions, writeFD, captureStderr ? STDERR_FILENO : STDOUT_FILENO) == 0,
       posix_spawn_file_actions_addopen(
         &actions, captureStderr ? STDOUT_FILENO : STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
-    else {
-      close(readFD)
-      close(writeFD)
-      return nil
-    }
+    else { return nil }
 
     var cArgs: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) }
     cArgs.append(nil)
@@ -457,11 +422,8 @@ package enum FileContentSearch {
     cEnv.append(nil)
     defer { for p in cEnv { free(p) } }
 
-    var pid: pid_t = 0
-    let rc = posix_spawn(&pid, executable, &actions, &attr, &cArgs, &cEnv)
-    close(writeFD)
-    guard rc == 0, pid > 0 else {
-      close(readFD)
+    guard posix_spawn(&pid, executable, &actions, &attr, &cArgs, &cEnv) == 0, pid > 0 else {
+      pid = 0
       return nil
     }
     return (pid, readFD)

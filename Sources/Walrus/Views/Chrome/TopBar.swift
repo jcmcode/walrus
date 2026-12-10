@@ -327,14 +327,12 @@ struct ThreadTitleCluster: View {
       }
     }
     .padding(.horizontal, 6).frame(height: 20)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.raised)
   }
 }
 
 /// Active project name with its accent dot (top bar breadcrumb).
 struct ProjectCrumb: View {
-  @Environment(AppModel.self) private var model
   let project: Project
 
   var body: some View {

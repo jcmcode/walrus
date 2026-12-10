@@ -3,7 +3,8 @@ import WalrusCore
 
 func storeTests(_ t: T) throws {
   let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let store = makeStore(in: dir)
   var s = AppState()
   let p = Project(name: "api", path: "/tmp/api")
   s.projects = [p]

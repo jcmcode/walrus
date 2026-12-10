@@ -4,7 +4,7 @@ import WalrusCore
 /// Terminal/note tabs: the editor in each view mode and the sidebar section (terminal
 /// panes aren't rendered: that would start a real shell). Uses fake entries (the store doesn't save during snapshots).
 @MainActor
-enum ScratchSnapshots {
+enum ScratchSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let file = r.dir.appendingPathComponent("scratch-sample.md")
     try? ViewerSnapshots.markdown.write(to: file, atomically: true, encoding: .utf8)

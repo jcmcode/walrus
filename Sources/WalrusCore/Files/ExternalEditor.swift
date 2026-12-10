@@ -56,11 +56,10 @@ package enum ExternalEditor {
     -> [String]?
   {
     guard let words = split(template), !words.isEmpty else { return nil }
-    let argv = words.enumerated().map { i, word in
+    return words.enumerated().map { i, word in
       // The program itself is never built from the file's path.
       i == 0 ? word : expand(word, path: path, line: line, column: column)
     }
-    return argv
   }
 
   /// One pass over the argument, so a path that itself contains `{line}` is left as it is.

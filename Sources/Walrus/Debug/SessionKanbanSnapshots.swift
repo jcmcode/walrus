@@ -2,13 +2,11 @@ import SwiftUI
 import WalrusCore
 
 @MainActor
-enum SessionKanbanSnapshots {
+enum SessionKanbanSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-kanban-\(UUID())")
     defer { try? FileManager.default.removeItem(at: temporary) }
-    let store = Store(
-      stateURL: temporary.appendingPathComponent("state.json"), threadsDir: temporary.appendingPathComponent("threads"))
-    let model = AppModel(store: store)
+    let model = Snapshots.scratchModel(in: temporary)
     var project = Project(name: "agent-sdk", path: "/tmp/agent-sdk")
     project.color = "blue"
     var long = Project(
@@ -59,6 +57,6 @@ enum SessionKanbanSnapshots {
     renderer.shot("session-kanban-sidebar-long", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 300)) {
       SidebarView(allProjectsOverride: true)
     }
-    store.flush()
+    model.store.flush()
   }
 }

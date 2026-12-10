@@ -15,14 +15,9 @@ struct BrowserPaneView: View {
   /// Images for panes the snapshot workspace builds itself, by page id.
   static var snapshotPreviews: [UUID: NSImage] = [:]
 
-  private var active: Bool {
-    if case .pane(let a, _, _) = context { return a }
-    return true
-  }
-
   var body: some View {
     VStack(spacing: 0) {
-      BrowserBar(page: page, context: context, active: active)
+      BrowserBar(page: page, context: context)
       BrowserToolbar(page: page)
         .onChange(of: page.takeOverPending) { _, pending in
           // Keys must not reach the page while the agent's last action finishes.
@@ -101,83 +96,33 @@ private struct BrowserActionOverlay: View {
   }
 }
 
-/// Title bar, like a scratch pane's: drag handle for splitting, zoom and close.
+/// Title bar: a scratch pane's, naming the page's thread and hiding the pane instead of popping it out.
 private struct BrowserBar: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
   let context: ScratchContext
-  let active: Bool
-  @State private var hovered = false
-
-  private var title: String {
-    if !page.title.isEmpty { return page.title }
-    return page.url?.host ?? "Browser"
-  }
 
   var body: some View {
-    VStack(spacing: 0) {
-      HStack(spacing: 6) {
-        HStack(spacing: 7) {
-          Image(systemName: "globe")
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(active ? Theme.accent : Theme.textMuted)
-            .frame(width: 14)
-          Text(title)
-            .font(Theme.ui(12, active ? .semibold : .medium))
-            .foregroundStyle(active ? Theme.text : Theme.textDim)
-            .lineLimit(1).truncationMode(.tail)
-            .layoutPriority(1)
-          HStack(spacing: 4) {
-            AgentLogo(agent: page.thread.agent, size: 10).frame(width: 12, height: 12).opacity(0.85)
-            Text(page.thread.title)
-              .font(Theme.ui(10.5))
-              .foregroundStyle(Theme.textMuted)
-              .lineLimit(1).truncationMode(.tail)
-          }
-          .help("The browser of “\(page.thread.title)”")
-        }
-        .frame(maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .modifier(PaneDragAndZoom(id: page.id, title: title, context: context))
-        .layoutPriority(1)
-        PaneBarDragFill(id: page.id, title: title, context: context)
-
-        if case .pane(_, let multiple, let zoomed) = context, multiple || zoomed {
-          barButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                    help: zoomed ? "Restore split (⇧⌘↩)" : "Zoom pane (⇧⌘↩)") { model.toggleZoom(page.id) }
-        }
-        barButton("eye.slash", help: "Hide the pane and keep the browser open") { model.removeFromWorkspace(page.id) }
-        barButton("xmark", help: "Close the browser") { model.closeBrowser(page) }
+    ScratchBar(
+      id: page.id, symbol: "globe", title: page.title.isEmpty ? page.url?.host ?? "Browser" : page.title,
+      context: context,
+      actions: [
+        PaneBarAction(symbol: "eye.slash", help: "Hide the pane and keep the browser open") {
+          model.removeFromWorkspace(page.id)
+        },
+        PaneBarAction(symbol: "xmark", help: "Close the browser") { model.closeBrowser(page) },
+      ]
+    ) {
+      HStack(spacing: 4) {
+        AgentLogo(agent: page.thread.agent, size: 10).frame(width: 12, height: 12).opacity(0.85)
+        Text(page.thread.title)
+          .font(Theme.ui(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .lineLimit(1).truncationMode(.tail)
       }
-      .padding(.leading, 10).padding(.trailing, 5)
-      .frame(height: 29)
-      .background(active ? Theme.panel : Theme.sidebar)
-      .background(PaneBarMarker())
-      .overlay(alignment: .top) {
-        if active { Rectangle().fill(Theme.accent).frame(height: 2) }
-      }
-      Hairline()
+      .help("The browser of “\(page.thread.title)”")
+    } controls: {
     }
-    .onHover { hovered = $0 }
-    .contextMenu {
-      if case .pane(_, let multiple, let zoomed) = context {
-        PaneBarMenu(id: page.id, multiple: multiple, zoomed: zoomed)
-      }
-    }
-  }
-
-  private func barButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .opacity(hovered || active ? 1 : 0.45)
-    .help(help)
-    .accessibilityLabel(help)
   }
 }
 

@@ -104,6 +104,9 @@ runSuites([
   ("acp.fixtures", acpFixtureTests),
   ("chat.attachments", chatAttachmentTests),
   ("chat.staging", attachmentStagingTests),
+  ("chat.mentions", chatMentionTests),
+  ("chat.markdown", chatMarkdownTests),
+  ("chat.highlight", chatHighlightTests),
   ("composer.drafts", draftStoreTests),
   ("composer.history", promptHistoryTests),
   ("composer.insertion", composerInsertionTests),
@@ -164,4 +167,5 @@ runSuites([
   ("landing.remote-access", landingRemoteAccessTests),
   ("landing.log-fetch", landingLogFetchTests),
   ("landing.checks", landingChecksTests),
+  ("cleanup.gitcore", cleanupGitCoreTests),
 ])

@@ -651,8 +651,7 @@ private struct DiffModeBar: View {
           "Branch", .branch,
           help: "Everything changed since this branch left \(base.label), uncommitted work included. Read-only.")
       }
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised, radius: Theme.radius)
       if model.mode == .branch {
         Text("since \(base.label)")
           .font(Theme.mono(10.5))
@@ -831,8 +830,7 @@ private struct CommitBar: View {
         if let generator { generateButton(generator) }
       }
       .padding(.horizontal, 8).padding(.vertical, 6)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised, radius: Theme.radius)
 
       generateNote
 
@@ -901,17 +899,7 @@ private struct FileListView: View {
   /// One flat, read-only list: a branch review has no staging areas.
   @ViewBuilder
   private var branchSection: some View {
-    HStack(spacing: 6) {
-      Text("CHANGED ON BRANCH")
-        .font(Theme.mono(10, .semibold))
-        .foregroundStyle(Theme.textMuted)
-      Text("\(model.branchFiles.count)")
-        .font(Theme.mono(10))
-        .foregroundStyle(Theme.textFaint)
-      Spacer()
-    }
-    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
-
+    header("CHANGED ON BRANCH", count: model.branchFiles.count) {}
     ForEach(model.branchFiles) { c in
       FileRow(model: model, change: c, threadID: threadID, appModel: appModel, readOnly: true)
     }
@@ -923,25 +911,30 @@ private struct FileListView: View {
   ) -> some View {
     let items = model.sections[area] ?? []
     if !items.isEmpty {
-      HStack(spacing: 6) {
-        Text(title.uppercased())
-          .font(Theme.mono(10, .semibold))
-          .foregroundStyle(Theme.textMuted)
-        Text("\(items.count)")
-          .font(Theme.mono(10))
-          .foregroundStyle(Theme.textFaint)
-        Spacer()
+      header(title.uppercased(), count: items.count) {
         Button(bulkTitle, action: bulkAction)
           .font(Theme.ui(10.5))
           .foregroundStyle(Theme.textMuted)
           .buttonStyle(.plain)
       }
-      .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
-
       ForEach(items) { c in
         FileRow(model: model, change: c, threadID: threadID, appModel: appModel)
       }
     }
+  }
+
+  private func header(_ title: String, count: Int, @ViewBuilder trailing: () -> some View) -> some View {
+    HStack(spacing: 6) {
+      Text(title)
+        .font(Theme.mono(10, .semibold))
+        .foregroundStyle(Theme.textMuted)
+      Text("\(count)")
+        .font(Theme.mono(10))
+        .foregroundStyle(Theme.textFaint)
+      Spacer()
+      trailing()
+    }
+    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
   }
 }
 
@@ -1203,8 +1196,7 @@ private struct DiffViewer: View {
             .font(Theme.ui(10.5, .medium))
             .foregroundStyle(c.area == .staged ? Theme.textDim : Theme.green)
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+            .outlined(Theme.raised)
         }
         .buttonStyle(.plain)
       }
@@ -1320,16 +1312,11 @@ private struct DiffRowView: View {
         comment in
         commenting = false
         let block = DiffComment.line(path: path, row: row, comment: comment)
-        // After the popover lets go of the keyboard, so the composer can take it.
-        DispatchQueue.main.async { insert(block, threadID) }
+        // After the popover lets go of the keyboard, so the composer can take it. The insert
+        // decides how the block is set off from the text already there, and never sends.
+        DispatchQueue.main.async { appModel.insertIntoComposer(block, thread: threadID) }
       }
     }
-  }
-
-  /// Puts a block in the thread's composer and focuses it. `insertIntoComposer` decides how
-  /// it is set off from the text already there. Never sends.
-  private func insert(_ block: String, _ threadID: UUID) {
-    appModel.insertIntoComposer(block, thread: threadID)
   }
 
   @ViewBuilder private var hunkButtons: some View {
@@ -1356,8 +1343,7 @@ private struct DiffRowView: View {
         .foregroundStyle(color)
         .padding(.horizontal, 5)
         .frame(height: 14)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-        .overlay(RoundedRectangle(cornerRadius: Theme.corner(3)).stroke(Theme.border, lineWidth: 1))
+        .outlined(Theme.raised, radius: Theme.corner(3))
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -1380,7 +1366,7 @@ private struct DiffRowView: View {
     if let threadID {
       Button("Ask Agent About This Hunk") {
         guard let h = model.diff?.hunk(at: index) else { return }
-        insert(DiffComment.hunk(path: path, header: h.header, lines: h.lines), threadID)
+        appModel.insertIntoComposer(DiffComment.hunk(path: path, header: h.header, lines: h.lines), thread: threadID)
       }
     }
     Button("Copy Hunk") {
@@ -1477,8 +1463,7 @@ private struct DiffCommentPopover: View {
           .focused($focused)
           .onSubmit { if ready { submit(text) } }
           .padding(.horizontal, 7).padding(.vertical, 5)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.raised, radius: Theme.radius)
         Button {
           submit(text)
         } label: {

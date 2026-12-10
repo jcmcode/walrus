@@ -80,9 +80,7 @@ extension Git {
   public static func resolveCommit(_ cwd: String, ref: String = "HEAD") -> String? {
     let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return nil }
-    let r = g(cwd, ["rev-parse", "--verify", "--quiet", "\(trimmed)^{commit}"])
-    let sha = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !sha.isEmpty ? sha : nil
+    return output(g(cwd, ["rev-parse", "--verify", "--quiet", "\(trimmed)^{commit}"]))
   }
 
   /// Create a linked git worktree for a subagent starting from `base` (default: parent's HEAD),
@@ -108,12 +106,8 @@ extension Git {
     // 2. Compute parent's subdirectory relative to its worktree root.
     let realParentCWD = canonicalPath(parentCWD)
     let realParentTop = canonicalPath(parentTopLevel)
-    let relSubdir: String?
-    if realParentCWD.hasPrefix(realParentTop + "/") {
-      relSubdir = String(realParentCWD.dropFirst(realParentTop.count + 1))
-    } else {
-      relSubdir = nil
-    }
+    let relSubdir = realParentCWD.hasPrefix(realParentTop + "/")
+      ? String(realParentCWD.dropFirst(realParentTop.count + 1)) : nil
 
     // Resolve the starting tree before creating the checkout. A custom worktree root
     // may be inside the source tree. Post-checkout hooks must see the final files once.
@@ -227,12 +221,9 @@ extension Git {
     guard addR.ok else { return .failure(fail(addR)) }
 
     let treeR = gi(["write-tree"])
-    let snapshotTree = treeR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard treeR.ok, !snapshotTree.isEmpty else { return .failure(fail(treeR)) }
+    guard let snapshotTree = output(treeR) else { return .failure(fail(treeR)) }
 
-    let headTreeR = g(parentTopLevel, ["rev-parse", "--verify", "--quiet", "\(parentHeadSHA)^{tree}"])
-    let parentHeadTree = headTreeR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    if headTreeR.ok && snapshotTree == parentHeadTree {
+    if output(g(parentTopLevel, ["rev-parse", "--verify", "--quiet", "\(parentHeadSHA)^{tree}"])) == snapshotTree {
       return .success(nil)
     }
 
@@ -272,16 +263,10 @@ extension Git {
     repo: String, tree: String, parent: String, message: String
   ) -> Result<String, GitError> {
     var args: [String] = ["-c", "commit.gpgsign=false"]
-    if !g(repo, ["config", "user.name"]).ok {
-      args += ["-c", "user.name=Walrus"]
-    }
-    if !g(repo, ["config", "user.email"]).ok {
-      args += ["-c", "user.email=walrus@local"]
-    }
-    args += ["commit-tree", tree, "-p", parent, "-m", message]
-    let r = g(repo, args)
-    let sha = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard r.ok, !sha.isEmpty else { return .failure(fail(r)) }
+    if !g(repo, ["config", "user.name"]).ok { args += ["-c", "user.name=Walrus"] }
+    if !g(repo, ["config", "user.email"]).ok { args += ["-c", "user.email=walrus@local"] }
+    let r = g(repo, args + ["commit-tree", tree, "-p", parent, "-m", message])
+    guard let sha = output(r) else { return .failure(fail(r)) }
     return .success(sha)
   }
 }
@@ -348,12 +333,7 @@ extension Git {
   ) -> Result<WorktreeInspection, GitError> {
     let wtExists =
       FileManager.default.fileExists(atPath: worktreePath) && topLevel(worktreePath) != nil
-    let repo: String
-    if wtExists {
-      repo = worktreePath
-    } else if let parentTop = topLevel(parentCWD) {
-      repo = parentTop
-    } else {
+    guard let repo = wtExists ? worktreePath : topLevel(parentCWD) else {
       return .failure(GitError("Cannot locate git repository to inspect worktree '\(worktreePath)'."))
     }
 
@@ -362,17 +342,12 @@ extension Git {
     let headSHA = headRef.flatMap { resolveCommit(repo, ref: $0) }
 
     // Resolve baseline: stored baseline → stored base → merge-base with parent HEAD (legacy).
-    var effectiveBaseline: String? = nil
-    if let b = baselineSHA, let resolved = resolveCommit(repo, ref: b) {
-      effectiveBaseline = resolved
-    } else if let b = baseSHA, let resolved = resolveCommit(repo, ref: b) {
-      effectiveBaseline = resolved
-    } else if let headSHA, let parentTop = topLevel(parentCWD),
+    var effectiveBaseline = baselineSHA.flatMap { resolveCommit(repo, ref: $0) }
+      ?? baseSHA.flatMap { resolveCommit(repo, ref: $0) }
+    if effectiveBaseline == nil, let headSHA, let parentTop = topLevel(parentCWD),
       let parentHead = resolveCommit(parentTop, ref: "HEAD")
     {
-      let mb = g(repo, ["merge-base", parentHead, headSHA])
-      let mbSHA = mb.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-      if mb.ok && !mbSHA.isEmpty { effectiveBaseline = mbSHA }
+      effectiveBaseline = output(g(repo, ["merge-base", parentHead, headSHA]))
     }
 
     var commits: [WorktreeCommit] = []

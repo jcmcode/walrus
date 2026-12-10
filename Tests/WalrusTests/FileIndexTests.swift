@@ -1,22 +1,8 @@
 import Foundation
 import WalrusCore
 
-private func withDirectory(_ body: (URL) throws -> Void) throws {
-  let dir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-    .appendingPathComponent("walrus-paths-\(UUID())")
-  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-  defer { try? FileManager.default.removeItem(at: dir) }
-  try body(dir)
-}
-
-private func git(_ dir: URL, _ args: String...) throws {
-  let r = Shell.run(["git", "--literal-pathspecs", "-C", dir.path,
-    "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"] + args)
-  guard r.ok else { throw GitError(r.stderr) }
-}
-
 func fileIndexTests(_ t: T) throws {
-  try withDirectory { dir in
+  try withDirectory("paths") { dir in
     let tracked = "雪\t\"quoted\"\\name\nend.txt"
     let untracked = "sub/\u{301}new\r\nfile.txt"
     try FileManager.default.createDirectory(at: dir.appendingPathComponent("sub"), withIntermediateDirectories: true)
@@ -60,7 +46,7 @@ func fileIndexTests(_ t: T) throws {
 }
 
 func gitLiteralPathsTests(_ t: T) throws {
-  try withDirectory { parent in
+  try withDirectory("paths") { parent in
     let dir = parent.appendingPathComponent("repo\nend \r")
     let sub = dir.appendingPathComponent("sub")
     try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
@@ -129,7 +115,7 @@ func gitLiteralPathsTests(_ t: T) throws {
 }
 
 func gitUntrackedDiscardTests(_ t: T) throws {
-  try withDirectory { parent in
+  try withDirectory("paths") { parent in
     let fm = FileManager.default
     let repo = parent.appendingPathComponent("repo")
     let selected = "group[1]"

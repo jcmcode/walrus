@@ -159,8 +159,7 @@ struct OutputText: View {
       .frame(height: estimatedHeight)
 
       Button {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        NSPasteboard.copyText(text)
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
       } label: {
@@ -168,15 +167,13 @@ struct OutputText: View {
           .font(.system(size: 10))
           .foregroundStyle(copied ? Theme.green : Theme.textMuted)
           .padding(5)
-          .background(Theme.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.panel.opacity(0.9))
       }
       .buttonStyle(.plain)
       .padding(6)
       .help("Copy output")
     }
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.sidebar, radius: Theme.radius)
   }
 }
 
@@ -351,15 +348,11 @@ struct PlanCard: View {
     }
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, radius: Theme.radiusLarge)
     // A menu rather than `.textSelection` on every entry: many small selectable Texts are
     // the costliest thing to mount in a transcript (see DiffView.block).
     .contextMenu {
-      Button("Copy Plan") {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(planText, forType: .string)
-      }
+      Button("Copy Plan") { NSPasteboard.copyText(planText) }
     }
   }
 
@@ -442,8 +435,7 @@ struct PermissionCard: View {
       }
       .padding(12)
     }
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.amber.opacity(0.38), lineWidth: 1))
+    .outlined(Theme.panel, stroke: Theme.amber.opacity(0.38), radius: Theme.radiusLarge)
     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
   }
 

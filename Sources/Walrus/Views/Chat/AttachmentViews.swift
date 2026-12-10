@@ -214,8 +214,7 @@ struct MessageAttachments: View {
           Text(a.name).font(Theme.ui(11.5)).foregroundStyle(Theme.textDim).lineLimit(1)
         }
         .padding(.horizontal, 9).padding(.vertical, 5)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        .outlined(Theme.raised, radius: Theme.radius)
         .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: a.path)) }
         .help(a.path)
       }

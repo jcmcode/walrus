@@ -155,15 +155,6 @@ enum ScratchWindows {
     }
   }
 
-  /// ⌘F in a scratch editor: the app-wide "Find Thread" shortcut would otherwise swallow it.
-  static func findInKeyWindow() -> Bool {
-    guard let tv = NSApp.keyWindow?.firstResponder as? ScratchTextView else { return false }
-    let item = NSMenuItem()
-    item.tag = NSTextFinder.Action.showFindInterface.rawValue
-    tv.performTextFinderAction(item)
-    return true
-  }
-
   fileprivate static func attach(_ window: NSWindow, id: UUID, terminal: Bool) {
     window.titlebarAppearsTransparent = true
     window.backgroundColor = windowBackground(terminal: terminal)
@@ -564,15 +555,24 @@ private struct ScratchContent: View {
 
 // MARK: - Chrome
 
-/// The bar on top of a scratch pane (or editor window): icon, title, status, actions.
+/// One of a pane bar's own trailing buttons.
+struct PaneBarAction {
+  let symbol: String
+  let help: String
+  let run: () -> Void
+}
+
+/// The bar on top of a scratch or browser pane (or editor window): icon, title, status, actions.
 /// In a pane it doubles as the drag handle for splitting, like a thread's pane header.
-private struct ScratchBar<Status: View, Controls: View>: View {
+struct ScratchBar<Status: View, Controls: View>: View {
   @Environment(AppModel.self) private var model
   let id: UUID
   let symbol: String
   let title: String
   var detail: String? = nil
   let context: ScratchContext
+  /// The buttons after zoom. Nil means a scratch pane's own: pop out and close, or dock back.
+  var actions: [PaneBarAction]? = nil
   @ViewBuilder var status: Status
   @ViewBuilder var controls: Controls
   @State private var hovered = false
@@ -609,17 +609,11 @@ private struct ScratchBar<Status: View, Controls: View>: View {
         PaneBarDragFill(id: id, title: title, context: context)
 
         controls
-        switch context {
-        case .pane(_, let multiple, let zoomed):
-          if multiple || zoomed {
-            barButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                      help: zoomed ? "Restore split (⇧⌘↩)" : "Zoom pane (⇧⌘↩)") { model.toggleZoom(id) }
-          }
-          barButton("macwindow.badge.plus", help: "Open in a separate window") { model.popOutScratch(id) }
-          barButton("xmark", help: "Close") { model.requestCloseScratch(id) }
-        case .window:
-          barButton("dock.arrow.down.rectangle", help: "Move back into the main window") { model.dockScratch(id) }
+        if case .pane(_, let multiple, let zoomed) = context, multiple || zoomed {
+          barButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    help: zoomed ? "Restore split (⇧⌘↩)" : "Zoom pane (⇧⌘↩)") { model.toggleZoom(id) }
         }
+        ForEach(actions ?? scratchActions, id: \.symbol) { barButton($0.symbol, help: $0.help, action: $0.run) }
       }
       .padding(.leading, 10).padding(.trailing, 5)
       .frame(height: 29)
@@ -636,6 +630,20 @@ private struct ScratchBar<Status: View, Controls: View>: View {
         PaneBarMenu(id: id, multiple: multiple, zoomed: zoomed)
       }
     }
+  }
+
+  private var scratchActions: [PaneBarAction] {
+    if context.isWindow {
+      return [
+        PaneBarAction(symbol: "dock.arrow.down.rectangle", help: "Move back into the main window") {
+          model.dockScratch(id)
+        }
+      ]
+    }
+    return [
+      PaneBarAction(symbol: "macwindow.badge.plus", help: "Open in a separate window") { model.popOutScratch(id) },
+      PaneBarAction(symbol: "xmark", help: "Close") { model.requestCloseScratch(id) },
+    ]
   }
 
   private func barButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
@@ -1568,8 +1576,7 @@ struct ScratchEditorView: View {
         }
       }
       .padding(2)
-      .background(Theme.bg, in: RoundedRectangle(cornerRadius: Theme.corner(5)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(5)).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.bg, radius: Theme.corner(5))
     }
     Menu {
       Button("Save As…") { saveAs() }

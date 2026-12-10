@@ -6,8 +6,7 @@ func sessionHostTests(_ t: T) throws {
     guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
     defer { rig.cleanup() }
     let helper = Bundle.main.executableURL!
-    let store = Store(stateURL: rig.dir.appendingPathComponent("state.json"),
-      threadsDir: rig.dir.appendingPathComponent("threads"))
+    let store = makeStore(in: rig.dir)
     let handoffs = rig.dir.appendingPathComponent("handoffs")
     let bridge = "/tmp/walrus-host-test-\(UUID()).sock"
     let pidfile = rig.dir.appendingPathComponent("parent.pid").path

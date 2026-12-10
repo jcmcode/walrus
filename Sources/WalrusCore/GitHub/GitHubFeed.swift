@@ -100,9 +100,9 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
     baseBranch = try c.decodeIfPresent(String.self, forKey: .baseBranch)
     ci = try? c.decodeIfPresent(PullRequest.CI.self, forKey: .ci)
     reviewDecision = try c.decodeIfPresent(String.self, forKey: .reviewDecision)
-    isCrossRepository = (try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? false
-    let recorded = ((try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? nil) != nil
-    crossRepositoryKnown = ((try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? nil) ?? recorded
+    let cross = (try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? nil
+    isCrossRepository = cross ?? false
+    crossRepositoryKnown = ((try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? nil) ?? (cross != nil)
   }
 }
 

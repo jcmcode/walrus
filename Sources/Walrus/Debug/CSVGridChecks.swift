@@ -28,35 +28,19 @@ enum CSVGridChecks {
         .frame(width: size.width, height: size.height)
     }
     let host = NSHostingView(rootView: preview("item,qty,group\npear,2,fruit\nbean,3,veg"))
-    let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: size),
-                          styleMask: .borderless, backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    window.alphaValue = 0
-    window.ignoresMouseEvents = true
-    window.contentView = host
-    window.orderBack(nil)
+    let window = Snapshots.hiddenWindow(host, size: size)
     defer { window.contentView = nil; window.close() }
 
-    func findGrid(_ view: NSView) -> CSVGridView? {
-      if let grid = view as? CSVGridView { return grid }
-      for child in view.subviews {
-        if let found = findGrid(child) { return found }
-      }
-      return nil
-    }
     func mountedGrid(where ready: (CSVGridView) -> Bool) -> CSVGridView? {
       let end = Date().addingTimeInterval(3)
       repeat {
         host.layoutSubtreeIfNeeded()
-        if let grid = findGrid(host), ready(grid) { return grid }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        if let grid = host.firstDescendant(of: CSVGridView.self), ready(grid) { return grid }
+        Snapshots.spin(0.03)
       } while Date() < end
       return nil
     }
-    func fail(_ label: String) -> Never {
-      print("FAIL CSV grid \(label)")
-      exit(EXIT_FAILURE)
-    }
+    func fail(_ label: String) -> Never { Snapshots.fail("CSV grid \(label)") }
     guard let grid = mountedGrid(where: { $0.numberOfRows == 3 && $0.headerView?.window === window }) else {
       fail("did not mount table and column headers")
     }
@@ -91,9 +75,7 @@ enum CSVGridChecks {
     }
     func arrow(code: UInt16, character: Int, shift: Bool = false) {
       let characters = String(UnicodeScalar(character)!)
-      guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: shift ? .shift : [],
-        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-        characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
+      guard let event = Snapshots.keyDown(characters, code: code, shift ? .shift : [], in: window)
       else { fail("could not create key event") }
       grid.keyDown(with: event)
     }

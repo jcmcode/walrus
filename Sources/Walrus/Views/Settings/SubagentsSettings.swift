@@ -277,8 +277,7 @@ struct SubagentSetupSheet: View {
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.amber.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.amber.opacity(0.35), lineWidth: 1))
+            .outlined(Theme.amber.opacity(0.1), stroke: Theme.amber.opacity(0.35), radius: Theme.radiusLarge)
           }
 
           // Master toggle card
@@ -423,8 +422,7 @@ struct SubagentSetupSheet: View {
         .font(Theme.ui(12, .medium))
         .foregroundStyle(Theme.textDim)
         .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        .outlined(Theme.raised, radius: Theme.radius)
 
         Button {
           applyAndClose()
@@ -479,20 +477,12 @@ struct SubagentSetupSheet: View {
   @ViewBuilder
   private func statusBadge(spec: AgentSpec, info: SubagentCoordinator.AgentReadiness?) -> some View {
     if !spec.enabled {
-      badge("Disabled", color: Theme.textMuted)
+      subagentTag("Disabled", color: Theme.textMuted)
     } else if let info {
-      badge(info.chatStatus, color: info.acpReady ? Theme.green : Theme.amber)
+      subagentTag(info.chatStatus, color: info.acpReady ? Theme.green : Theme.amber)
     } else {
-      badge("Checking…", color: Theme.textFaint)
+      subagentTag("Checking…", color: Theme.textFaint)
     }
-  }
-
-  private func badge(_ text: String, color: Color) -> some View {
-    Text(text)
-      .font(Theme.mono(9.5, .medium))
-      .foregroundStyle(color)
-      .padding(.horizontal, 5).padding(.vertical, 1)
-      .background(color.opacity(0.14), in: Capsule())
   }
 
   private func loadDraft() {

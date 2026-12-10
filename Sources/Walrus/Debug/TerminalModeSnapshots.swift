@@ -4,7 +4,7 @@ import WalrusCore
 /// Chat | Terminal UI switch: the chat pane with the switch, and the Terminal UI chrome (the
 /// Ghostty surface itself doesn't render offscreen, so it's previewed as an empty terminal).
 @MainActor
-enum TerminalModeSnapshots {
+enum TerminalModeSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     var thread = ThreadInfo(
       projectID: UUID(), agent: "claude", title: "Add --verbose flag and strict parsing",

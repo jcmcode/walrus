@@ -249,7 +249,7 @@ extension AppModel {
     let discard = alert.addButton(withTitle: "Don't Save")
     discard.hasDestructiveAction = true
     let window = mainWindow
-    let handle: (NSApplication.ModalResponse) -> Void = { response in
+    alert.run(on: window) { response in
       switch response {
       case .alertFirstButtonReturn:
         // Let the alert sheet finish closing before a save panel takes its place.
@@ -257,11 +257,6 @@ extension AppModel {
       case .alertThirdButtonReturn: done(true)
       default: done(false)
       }
-    }
-    if let window, window.attachedSheet == nil {
-      alert.beginSheetModal(for: window, completionHandler: handle)
-    } else {
-      handle(alert.runModal())
     }
   }
 

@@ -462,9 +462,7 @@ extension Git {
 
   /// Full commit id of `rev`, nil when it doesn't name a commit.
   static func commitID(_ cwd: String, _ rev: String) -> String? {
-    let r = g(cwd, ["rev-parse", "--verify", "--quiet", rev + "^{commit}"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
+    output(g(cwd, ["rev-parse", "--verify", "--quiet", rev + "^{commit}"]))
   }
 
   /// Reads everything `MergePlan` needs. Changes nothing. Synchronous: call off the main thread.
@@ -491,9 +489,7 @@ extension Git {
 
   /// Subject line of HEAD's commit, nil in an empty repository.
   public static func lastCommitSubject(_ cwd: String) -> String? {
-    let r = g(cwd, ["log", "-1", "--format=%s"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
+    output(g(cwd, ["log", "-1", "--format=%s"]))
   }
 
   /// True when a pull request for the current branch needs a push first: nothing published

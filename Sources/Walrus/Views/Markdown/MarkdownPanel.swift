@@ -18,16 +18,15 @@ struct MarkdownDockHost<Content: View>: View {
       let dock = model.markdownDock
       let shown = dock?.isShown == true
       let zoomed = model.workspace.zoomed.map { root?.threadIDs.contains($0) == true } ?? false
+      let minimum = { (id: UUID) in
+        model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
+      }
       let placement = MarkdownDockGeometry.placement(
         root: root, viewport: proxy.size, zoomed: zoomed, expanded: dock?.expanded ?? false,
-        widthFraction: liveFraction ?? dock?.widthFraction,
-        minimum: { id in
-          model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-        })
+        widthFraction: liveFraction ?? dock?.widthFraction, minimum: minimum)
       let covered = shown
-        ? MarkdownDockGeometry.coveredPanes(root: root, viewport: proxy.size, placement: placement) { id in
-          model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-        } : []
+        ? MarkdownDockGeometry.coveredPanes(root: root, viewport: proxy.size, placement: placement, minimum: minimum)
+        : []
       ZStack(alignment: .topLeading) {
         content
           .frame(width: shown ? placement.workspaceWidth(in: proxy.size.width) : proxy.size.width,
@@ -60,9 +59,7 @@ struct MarkdownDockHost<Content: View>: View {
         guard let id, let old, model.paneProject(old) == model.paneProject(id),
           let dock, dock.isShown, placement.mode == .cover, let root, model.workspace.zoomed == nil
         else { return }
-        let geometry = WorkspaceGeometry(root: root, viewport: proxy.size) { id in
-          model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-        }
+        let geometry = WorkspaceGeometry(root: root, viewport: proxy.size, minimum: minimum)
         let edge = proxy.size.width - placement.width
         if let pane = geometry.panes.first(where: { $0.id == id }), pane.frame.minX >= edge - 1 {
           model.hideMarkdownPanel()
@@ -276,10 +273,7 @@ private struct MarkdownTab: View {
       if let url = doc.url {
         Divider()
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        Button("Copy Path") {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(url.path, forType: .string)
-        }
+        Button("Copy Path") { NSPasteboard.copyText(url.path) }
       }
     }
   }
@@ -426,12 +420,7 @@ private struct MarkdownDocumentPane: View {
     let reload = alert.addButton(withTitle: "Reload")
     reload.hasDestructiveAction = true
     let doc = doc
-    let handle: (NSApplication.ModalResponse) -> Void = { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
-    if let window = model.mainWindow, window.attachedSheet == nil {
-      alert.beginSheetModal(for: window, completionHandler: handle)
-    } else {
-      handle(alert.runModal())
-    }
+    alert.run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
   }
 
   private func errorBanner(_ error: String) -> some View {
@@ -466,20 +455,16 @@ private struct MarkdownToolbar: View {
   var body: some View {
     VStack(spacing: 0) {
       // The path truncates; the view switch drops its labels when the panel is narrow.
-      row(labels: width >= 600, location: true)
+      HStack(spacing: 8) {
+        location
+        modePicker(labels: width >= 600)
+        saveButton
+        moreMenu
+      }
       .padding(.horizontal, 10)
       .frame(height: 34)
       .background(Theme.panel)
       Hairline()
-    }
-  }
-
-  private func row(labels: Bool, location: Bool) -> some View {
-    HStack(spacing: 8) {
-      if location { self.location } else { Spacer(minLength: 0) }
-      modePicker(labels: labels)
-      saveButton
-      moreMenu
     }
   }
 
@@ -530,8 +515,7 @@ private struct MarkdownToolbar: View {
       }
     }
     .padding(2)
-    .background(Theme.bg, in: RoundedRectangle(cornerRadius: Theme.corner(5)))
-    .overlay(RoundedRectangle(cornerRadius: Theme.corner(5)).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.bg, radius: Theme.corner(5))
     .fixedSize()
   }
 
@@ -562,10 +546,7 @@ private struct MarkdownToolbar: View {
         Divider()
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         Button("Open in Default App") { NSWorkspace.shared.open(url) }
-        Button("Copy Path") {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(url.path, forType: .string)
-        }
+        Button("Copy Path") { NSPasteboard.copyText(url.path) }
         Divider()
         Button("Reload from Disk", action: reload)
       }

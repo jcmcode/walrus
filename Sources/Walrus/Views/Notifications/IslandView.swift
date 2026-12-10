@@ -503,18 +503,7 @@ struct IslandView: View {
           .frame(width: 24, height: 24)
           .background(IslandPalette.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
         VStack(alignment: .leading, spacing: 1) {
-          HStack(spacing: 5) {
-            Text(row.thread.title)
-              .font(Theme.ui(12, .semibold))
-              .foregroundStyle(IslandPalette.ink)
-              .lineLimit(1)
-            if let project = island.model.project(for: row.thread) {
-              Text("· \(project.name)")
-                .font(Theme.ui(10.5))
-                .foregroundStyle(IslandPalette.inkMuted)
-                .lineLimit(1)
-            }
-          }
+          islandRowTitle(row.thread, project: island.model.project(for: row.thread), size: 12)
           HStack(spacing: 5) {
             Circle().fill(IslandPalette.amber).frame(width: 5, height: 5)
             Text(summary)
@@ -735,18 +724,7 @@ private struct IslandStandardRowView: View {
               .offset(x: 1, y: 1)
           }
           VStack(alignment: .leading, spacing: 2.5) {
-            HStack(spacing: 5) {
-              Text(row.thread.title)
-                .font(Theme.ui(12.5, .semibold))
-                .foregroundStyle(IslandPalette.ink)
-                .lineLimit(1)
-              if let project = island.model.project(for: row.thread) {
-                Text("· \(project.name)")
-                  .font(Theme.ui(10.5))
-                  .foregroundStyle(IslandPalette.inkMuted)
-                  .lineLimit(1)
-              }
-            }
+            islandRowTitle(row.thread, project: island.model.project(for: row.thread), size: 12.5)
             HStack(spacing: 5) {
               Text(detail ?? row.phase.label)
                 .lineLimit(1)
@@ -807,6 +785,23 @@ private struct IslandStandardRowView: View {
 }
 
 // MARK: - Supporting Views & Shapes
+
+/// A session row's title with its project after it.
+@MainActor
+private func islandRowTitle(_ thread: ThreadInfo, project: Project?, size: CGFloat) -> some View {
+  HStack(spacing: 5) {
+    Text(thread.title)
+      .font(Theme.ui(size, .semibold))
+      .foregroundStyle(IslandPalette.ink)
+      .lineLimit(1)
+    if let project {
+      Text("· \(project.name)")
+        .font(Theme.ui(10.5))
+        .foregroundStyle(IslandPalette.inkMuted)
+        .lineLimit(1)
+    }
+  }
+}
 
 private struct IslandAgentLogo: View {
   let agent: String
@@ -881,6 +876,28 @@ private func islandNotchCorners(_ rect: CGRect, headerHeight: CGFloat) -> (shoul
   return (s, r)
 }
 
+extension Path {
+  /// The notched outline from under its right shoulder, down round both bottom corners and up
+  /// to under the left shoulder. The fill and its rim trace the same sides.
+  fileprivate mutating func addNotchSides(
+    x0: CGFloat, x1: CGFloat, y0: CGFloat, y1: CGFloat, shoulder s: CGFloat, radius r: CGFloat
+  ) {
+    addLine(to: CGPoint(x: x1 - s, y: y1 - r))
+    addCurve(
+      to: CGPoint(x: x1 - s - r, y: y1),
+      control1: CGPoint(x: x1 - s, y: y1 - r * 0.45),
+      control2: CGPoint(x: x1 - s - r * 0.45, y: y1)
+    )
+    addLine(to: CGPoint(x: x0 + s + r, y: y1))
+    addCurve(
+      to: CGPoint(x: x0 + s, y: y1 - r),
+      control1: CGPoint(x: x0 + s + r * 0.45, y: y1),
+      control2: CGPoint(x: x0 + s, y: y1 - r * 0.45)
+    )
+    addLine(to: CGPoint(x: x0 + s, y: y0 + s))
+  }
+}
+
 /// Smoothly glides wing content between centered (compact) and edge-aligned (expanded)
 /// without an abrupt alignment snap mid-transition.
 private struct IslandWingLayout: Layout {
@@ -946,19 +963,7 @@ private struct IslandOutline: Shape {
       control1: CGPoint(x: x1 - s * 0.55, y: y0),
       control2: CGPoint(x: x1 - s, y: y0 + s * 0.45)
     )
-    path.addLine(to: CGPoint(x: x1 - s, y: y1 - r))
-    path.addCurve(
-      to: CGPoint(x: x1 - s - r, y: y1),
-      control1: CGPoint(x: x1 - s, y: y1 - r * 0.45),
-      control2: CGPoint(x: x1 - s - r * 0.45, y: y1)
-    )
-    path.addLine(to: CGPoint(x: x0 + s + r, y: y1))
-    path.addCurve(
-      to: CGPoint(x: x0 + s, y: y1 - r),
-      control1: CGPoint(x: x0 + s + r * 0.45, y: y1),
-      control2: CGPoint(x: x0 + s, y: y1 - r * 0.45)
-    )
-    path.addLine(to: CGPoint(x: x0 + s, y: y0 + s))
+    path.addNotchSides(x0: x0, x1: x1, y0: y0, y1: y1, shoulder: s, radius: r)
     path.addCurve(
       to: CGPoint(x: x0, y: y0),
       control1: CGPoint(x: x0 + s, y: y0 + s * 0.45),
@@ -981,19 +986,7 @@ private struct IslandNotchRim: Shape {
 
     var path = Path()
     path.move(to: CGPoint(x: x1 - s, y: y0 + s))
-    path.addLine(to: CGPoint(x: x1 - s, y: y1 - r))
-    path.addCurve(
-      to: CGPoint(x: x1 - s - r, y: y1),
-      control1: CGPoint(x: x1 - s, y: y1 - r * 0.45),
-      control2: CGPoint(x: x1 - s - r * 0.45, y: y1)
-    )
-    path.addLine(to: CGPoint(x: x0 + s + r, y: y1))
-    path.addCurve(
-      to: CGPoint(x: x0 + s, y: y1 - r),
-      control1: CGPoint(x: x0 + s + r * 0.45, y: y1),
-      control2: CGPoint(x: x0 + s, y: y1 - r * 0.45)
-    )
-    path.addLine(to: CGPoint(x: x0 + s, y: y0 + s))
+    path.addNotchSides(x0: x0, x1: x1, y0: y0, y1: y1, shoulder: s, radius: r)
     return path
   }
 }

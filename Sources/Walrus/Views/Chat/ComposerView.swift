@@ -158,14 +158,10 @@ struct ComposerView: View {
       }
     }
     .onAppear {
-      text = model.drafts[session.thread.id] ?? ""
-      restoresSeen = currentRevision
+      reloadDraft()
       focused = model.selection == session.thread.id
       // Another composer of this thread edited the draft: show it. Not this one's own edits.
-      editor.adopt = { [self] in
-        text = model.drafts[session.thread.id] ?? ""
-        restoresSeen = currentRevision
-      }
+      editor.adopt = { [self] in reloadDraft() }
       model.composerPeers.join(session.thread.id, editor)
     }
     .onDisappear {
@@ -189,9 +185,14 @@ struct ComposerView: View {
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
       // A send, return or insertion supersedes any recalled prompt this editor was showing.
       history.reset()
-      text = model.drafts[session.thread.id] ?? ""
-      restoresSeen = currentRevision
+      reloadDraft()
     }
+  }
+
+  /// Show the model's draft as it is now, and count its revision as seen.
+  private func reloadDraft() {
+    text = model.drafts[session.thread.id] ?? ""
+    restoresSeen = currentRevision
   }
 
   /// The editor writes through here, so the model's draft changes in the same step as the
@@ -281,8 +282,7 @@ struct ComposerView: View {
       }
     }
     .padding(.horizontal, 12).padding(.vertical, 7)
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radius + 2))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius + 2).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.sidebar, radius: Theme.radius + 2)
     .padding(.bottom, 6)
   }
 
@@ -553,8 +553,7 @@ struct ComposerView: View {
     .menuIndicator(.hidden)
     .fixedSize()
     .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.raised, radius: Theme.radius)
     .help("More settings")
   }
 
@@ -619,8 +618,7 @@ struct ComposerView: View {
     .menuIndicator(.visible)
     .fixedSize()
     .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.raised, radius: Theme.radius)
     .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
   }
 
@@ -699,10 +697,7 @@ struct ComposerView: View {
       if completeHighlighted() { return true }
       if draftInFlight {
         // Show what is arriving; never answer a prompt (or send) on a draft not yet seen.
-        if restoresSeen != currentRevision {
-          text = model.drafts[session.thread.id] ?? ""
-          restoresSeen = currentRevision
-        }
+        if restoresSeen != currentRevision { reloadDraft() }
         return true
       }
       if let p = session.permission, !canSend {
@@ -806,13 +801,9 @@ struct ComposerView: View {
     // Text and tray are sent as one revision. Prompts that just came back put their files
     // in the tray at once but reach the editor's text only on its next update: show them
     // first, and leave sending to the next press.
-    let id = session.thread.id
     let current = currentRevision
     if restoresSeen != current || editor.installed != current {
-      if restoresSeen != current {
-        text = model.drafts[id] ?? ""
-        restoresSeen = current
-      }
+      if restoresSeen != current { reloadDraft() }
       return
     }
     model.submitComposerDraft(text, in: session)

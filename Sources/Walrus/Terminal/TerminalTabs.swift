@@ -143,31 +143,13 @@ struct TerminalTabs: View {
           .padding(.horizontal, 6)
         }
 
-        Button {
-          store.addTab(for: thread, model: model)
-        } label: {
-          Image(systemName: "plus")
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("New terminal tab")
+        barButton("plus", help: "New terminal tab") { store.addTab(for: thread, model: model) }
 
         Spacer(minLength: 4)
 
-        Button {
+        barButton("text.insert", help: "Insert this terminal's recent output into the thread's message") {
           model.sendTerminalOutput(of: thread)
-        } label: {
-          Image(systemName: "text.insert")
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help("Insert this terminal's recent output into the thread's message")
         .accessibilityLabel("Insert terminal output into the thread's message")
 
         Text((thread.cwd as NSString).abbreviatingWithTildeInPath)
@@ -176,18 +158,8 @@ struct TerminalTabs: View {
           .lineLimit(1).truncationMode(.head)
           .padding(.trailing, 8)
 
-        Button {
-          model.showTerminal = false
-        } label: {
-          Image(systemName: "chevron.down")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Hide terminal (⌘J)")
-        .padding(.trailing, 4)
+        barButton("chevron.down", size: 10, help: "Hide terminal (⌘J)") { model.showTerminal = false }
+          .padding(.trailing, 4)
       }
       .frame(height: 28)
       .background(Theme.sidebar)
@@ -212,6 +184,21 @@ struct TerminalTabs: View {
     .task(id: thread.id) {
       store.ensureInitialized(for: thread, model: model)
     }
+  }
+
+  /// One of the tab bar's icon buttons.
+  private func barButton(
+    _ symbol: String, size: CGFloat = 10.5, help: String, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: size, weight: .semibold))
+        .foregroundStyle(Theme.textMuted)
+        .frame(width: 24, height: 24)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help(help)
   }
 }
 

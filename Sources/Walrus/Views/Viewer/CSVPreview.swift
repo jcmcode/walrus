@@ -40,7 +40,7 @@ struct CSVPreview: View {
           .accessibilityAddTraits(labelsFromFirstRow ? .isSelected : [])
           .help("Use row 1 as column labels and include those names in questions to the agent.")
           Button {
-            if let selection { Self.copy(table.copyText(for: selection)) }
+            if let selection { NSPasteboard.copyText(table.copyText(for: selection)) }
           } label: {
             Image(systemName: "doc.on.doc")
           }
@@ -125,11 +125,6 @@ struct CSVPreview: View {
   private func insert(_ selection: CSVSelection?, _ intent: CSVSelectionIntent) {
     guard let selection, let ask else { return }
     ask(table.prompt(for: selection, path: path, intent: intent, usingFirstRowAsLabels: labelsFromFirstRow))
-  }
-
-  fileprivate static func copy(_ text: String) {
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(text, forType: .string)
   }
 }
 
@@ -399,7 +394,7 @@ final class CSVGridView: NSTableView, NSTableViewDelegate, NSTableViewDataSource
   }
 
   @objc func copy(_ sender: Any?) {
-    if let selection { CSVPreview.copy(csv.copyText(for: selection)) }
+    if let selection { NSPasteboard.copyText(csv.copyText(for: selection)) }
   }
 
   override func selectAll(_ sender: Any?) {

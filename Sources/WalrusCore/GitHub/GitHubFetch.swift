@@ -27,9 +27,7 @@ package enum GitHubFetchImpl {
       group.enter()
       DispatchQueue.global(qos: .utility).async {
         let r = Shell.run(args, cwd: repo, timeout: 30)
-        lock.lock()
-        results[i] = r
-        lock.unlock()
+        lock.withLock { results[i] = r }
         group.leave()
       }
     }
@@ -89,12 +87,7 @@ package enum GitHubFetchImpl {
       let hex = color.hasPrefix("#") ? String(color.dropFirst()) : color
       if GitHubLabelColor.parse(hex) != nil { labelColors[name] = hex.lowercased() }
     }
-    let commentCount: Int
-    if let a = o["comments"] as? [Any] {
-      commentCount = a.count
-    } else {
-      commentCount = int(o["comments"]) ?? 0
-    }
+    let commentCount = (o["comments"] as? [Any])?.count ?? int(o["comments"]) ?? 0
     let created = date(o["createdAt"]) ?? Date(timeIntervalSince1970: 0)
     let updated = date(o["updatedAt"]) ?? created
     let state = str("state").isEmpty ? "OPEN" : str("state")
@@ -107,9 +100,7 @@ package enum GitHubFetchImpl {
       it.isDraft = o["isDraft"] as? Bool ?? false
       it.headBranch = nonEmpty(o["headRefName"] as? String)
       it.baseBranch = nonEmpty(o["baseRefName"] as? String)
-      if let checks = o["statusCheckRollup"] as? [[String: Any]] {
-        it.ci = GitHub.summarize(checks)
-      }
+      it.ci = (o["statusCheckRollup"] as? [[String: Any]]).map(GitHub.summarize)
       it.reviewDecision = nonEmpty(o["reviewDecision"] as? String)
       it.isCrossRepository = o["isCrossRepository"] as? Bool ?? false
       it.crossRepositoryKnown = o["isCrossRepository"] is Bool
@@ -117,10 +108,7 @@ package enum GitHubFetchImpl {
     return it
   }
 
-  private static func nonEmpty(_ s: String?) -> String? {
-    guard let s, !s.isEmpty else { return nil }
-    return s
-  }
+  private static func nonEmpty(_ s: String?) -> String? { s?.isEmpty == false ? s : nil }
 
   private static func int(_ v: Any?) -> Int? {
     if let i = v as? Int { return i }
@@ -141,7 +129,7 @@ package enum GitHubFetchImpl {
     f.formatOptions = [.withInternetDateTime]
     return f
   }()
-  private static let fractionalDate: ISO8601DateFormatter = {
+  static let fractionalDate: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return f

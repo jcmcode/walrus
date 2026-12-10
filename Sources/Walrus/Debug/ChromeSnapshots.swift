@@ -5,7 +5,7 @@ import WalrusCore
 /// Window chrome snapshots: the full window (top bar, sidebar, workspace, inspector,
 /// activity rail, status bar) at a few widths, plus the bars on their own.
 @MainActor
-enum ChromeSnapshots {
+enum ChromeSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     FullScreenExitChecks.run()
     let p1 = Project(name: "walrus", path: "/Users/dev/Projects/walrus")

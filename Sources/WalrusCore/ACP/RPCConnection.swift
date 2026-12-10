@@ -162,15 +162,15 @@ public final class RPCConnection: @unchecked Sendable {
   }
 
   public func notify(_ method: String, _ params: JSON) {
-    write(.notification(method: method, params: params))
+    write(line: RPCMessage.notification(method: method, params: params).line)
   }
 
   public func respond(_ id: RPCID, result: JSON) {
-    write(.response(id: id, result: result, error: nil))
+    write(line: RPCMessage.response(id: id, result: result, error: nil).line)
   }
 
   public func respond(_ id: RPCID, error: RPCError) {
-    write(.response(id: id, result: nil, error: error))
+    write(line: RPCMessage.response(id: id, result: nil, error: error).line)
   }
 
   /// Stop the process (SIGTERM, then SIGKILL after a grace period).
@@ -190,10 +190,6 @@ public final class RPCConnection: @unchecked Sendable {
       }
       return process
     }
-  }
-
-  private func write(_ msg: RPCMessage, done: ((Bool) -> Void)? = nil) {
-    write(line: msg.line, done: done)
   }
 
   /// Queued in call order: the serial writer is what orders messages on the wire.
@@ -267,9 +263,7 @@ public final class RPCConnection: @unchecked Sendable {
     // anyway: stop it, and report only once it has actually exited.
     DispatchQueue.global().async { [weak self] in
       guard let self, let p = self.lock.withLock({ self.process }) else { return }
-      if !Self.waitForExit(p, timeout: 1) {
-        Self.stop(p, grace: 1.5)
-      }
+      if !Self.waitForExit(p, timeout: 1) { Self.stop(p, grace: 1.5) }
       self.finish()
     }
   }

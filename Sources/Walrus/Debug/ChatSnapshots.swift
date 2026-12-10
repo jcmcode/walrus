@@ -3,7 +3,7 @@ import SwiftUI
 import WalrusCore
 
 @MainActor
-enum ChatSnapshots {
+enum ChatSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let thread = ThreadInfo(
       projectID: UUID(), agent: "claude", title: "Add --verbose flag and strict parsing",
@@ -37,28 +37,19 @@ enum ChatSnapshots {
       at: 5
     )
 
-    r.shot("chat", CGSize(width: 860, height: 920)) {
+    /// A chat pane: the transcript over its composer.
+    func chat(_ s: ThreadSession, items: [ChatItem]? = nil, permission: PermissionPrompt? = nil) -> some View {
       VStack(spacing: 0) {
-        TranscriptView(
-          session: session,
-          overrideItems: Array(items.prefix(8)),
-          overridePermission: DemoData.permission
-        )
-        ComposerView(session: session)
+        TranscriptView(session: s, overrideItems: items, overridePermission: permission)
+        ComposerView(session: s)
       }
       .background(Theme.bg)
     }
-
+    r.shot("chat", CGSize(width: 860, height: 920)) {
+      chat(session, items: Array(items.prefix(8)), permission: DemoData.permission)
+    }
     r.shot("chat-permission", CGSize(width: 820, height: 600)) {
-      VStack(spacing: 0) {
-        TranscriptView(
-          session: session,
-          overrideItems: [DemoData.items[0], DemoData.items[1], DemoData.items[2], DemoData.items[3]],
-          overridePermission: DemoData.permission
-        )
-        ComposerView(session: session)
-      }
-      .background(Theme.bg)
+      chat(session, items: Array(DemoData.items.prefix(4)), permission: DemoData.permission)
     }
 
     r.shot("chat-prose", CGSize(width: 760, height: 900)) {
@@ -82,11 +73,7 @@ enum ChatSnapshots {
     // and the other matching rows.
     TranscriptController.previewQuery = "force"
     r.shot("chat-find", CGSize(width: 860, height: 920), settle: 0.8) {
-      VStack(spacing: 0) {
-        TranscriptView(session: session, overrideItems: Array(items.prefix(8)))
-        ComposerView(session: session)
-      }
-      .background(Theme.bg)
+      chat(session, items: Array(items.prefix(8)))
     }
     TranscriptController.previewQuery = nil
 
@@ -103,13 +90,7 @@ enum ChatSnapshots {
     running.status = .working
     running.turnStarted = Date().addingTimeInterval(-83)
     for (name, s) in [("chat-retry", failed), ("chat-working-queue", running)] {
-      r.shot(name, CGSize(width: 820, height: 520), settle: 0.4) {
-        VStack(spacing: 0) {
-          TranscriptView(session: s)
-          ComposerView(session: s)
-        }
-        .background(Theme.bg)
-      }
+      r.shot(name, CGSize(width: 820, height: 520), settle: 0.4) { chat(s) }
     }
 
     r.shot("chat-empty", CGSize(width: 820, height: 560)) {
@@ -159,18 +140,10 @@ enum ChatSnapshots {
     host.frame = NSRect(x: 0, y: 0, width: 600, height: 1200)
     for _ in 0..<5 {
       host.layoutSubtreeIfNeeded()
-      RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+      Snapshots.spin(0.05)
     }
-    var views: [ProseTextView] = []
-    func collect(_ v: NSView) {
-      if let p = v as? ProseTextView { views.append(p) }
-      v.subviews.forEach(collect)
-    }
-    collect(host)
-    func fail(_ msg: String) -> Never {
-      print("FAIL chat prose copy: \(msg)")
-      exit(EXIT_FAILURE)
-    }
+    let views = host.descendants(of: ProseTextView.self)
+    func fail(_ msg: String) -> Never { Snapshots.fail("chat prose copy: \(msg)") }
     guard views.count == 2 else { fail("expected 2 prose views around the code block, found \(views.count)") }
     let first = views.sorted { $0.convert($0.bounds, to: host).minY > $1.convert($1.bounds, to: host).minY }
     for view in first {
@@ -198,7 +171,7 @@ enum ChatSnapshots {
       host.needsLayout = true
       host.layoutSubtreeIfNeeded()
       host.display()
-      RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+      Snapshots.spin(0.02)
     }
     if ProseStats.builds != builds || ProseStats.measures != measures {
       fail("idle passes rebuilt \(ProseStats.builds - builds) and measured \(ProseStats.measures - measures) times")
@@ -214,10 +187,7 @@ enum ChatSnapshots {
   /// A plain click in a message hands focus straight back to the composer; a selection
   /// keeps it until a printable key, which goes on to the composer.
   static func checkProseFocus(_ r: Snapshots.Renderer) {
-    func fail(_ msg: String) -> Never {
-      print("FAIL chat prose focus: \(msg)")
-      exit(EXIT_FAILURE)
-    }
+    func fail(_ msg: String) -> Never { Snapshots.fail("chat prose focus: \(msg)") }
     let composer = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 40))
     let host = NSHostingView(rootView:
       MarkdownView(text: "Click this paragraph to test focus.", messageID: "prose-focus", selectableProse: true)
@@ -238,15 +208,9 @@ enum ChatSnapshots {
     defer { window.close() }
     for _ in 0..<5 {
       host.layoutSubtreeIfNeeded()
-      RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+      Snapshots.spin(0.03)
     }
-    var found: ProseTextView?
-    func collect(_ v: NSView) {
-      if let p = v as? ProseTextView { found = p }
-      v.subviews.forEach(collect)
-    }
-    collect(host)
-    guard let prose = found else { fail("no prose view") }
+    guard let prose = host.descendants(of: ProseTextView.self).last else { fail("no prose view") }
     window.makeFirstResponder(composer)
     let point = prose.convert(NSPoint(x: 20, y: 6), to: nil)
     func mouse(_ type: NSEvent.EventType) -> NSEvent {
@@ -268,11 +232,7 @@ enum ChatSnapshots {
     // Select, then type: the key lands in the composer.
     window.makeFirstResponder(prose)
     prose.setSelectedRange(NSRange(location: 0, length: 5))
-    let key = NSEvent.keyEvent(
-      with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-      windowNumber: window.windowNumber, context: nil, characters: "x", charactersIgnoringModifiers: "x",
-      isARepeat: false, keyCode: 7)!
-    prose.keyDown(with: key)
+    prose.keyDown(with: Snapshots.keyDown("x", code: 7, in: window)!)
     guard window.firstResponder === composer, composer.string == "x" else {
       fail("typing after a selection didn't reach the composer (\(composer.string.debugDescription), responder \(String(describing: window.firstResponder)))")
     }
@@ -294,26 +254,18 @@ enum ChatSnapshots {
   /// Streaming appends to the last paragraph: only that text view rebuilds, the reader's
   /// selection in it survives, and the earlier prose run isn't touched.
   static func checkProseStreaming(_ r: Snapshots.Renderer) {
-    func fail(_ msg: String) -> Never {
-      print("FAIL chat prose streaming: \(msg)")
-      exit(EXIT_FAILURE)
-    }
+    func fail(_ msg: String) -> Never { Snapshots.fail("chat prose streaming: \(msg)") }
     let box = StreamBox("First paragraph to select from.\n\n```\ncode\n```\n\nStreaming tail")
     let host = NSHostingView(rootView: StreamHost(box: box).environment(r.model))
     host.frame = NSRect(x: 0, y: 0, width: 500, height: 600)
     func settle() {
       for _ in 0..<8 {
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        Snapshots.spin(0.03)
       }
     }
     settle()
-    var views: [ProseTextView] = []
-    func collect(_ v: NSView) {
-      if let p = v as? ProseTextView { views.append(p) }
-      v.subviews.forEach(collect)
-    }
-    collect(host)
+    let views = host.descendants(of: ProseTextView.self)
     guard views.count == 2, let tail = views.first(where: { $0.string.hasPrefix("Streaming") }),
       let head = views.first(where: { $0.string.hasPrefix("First") })
     else { fail("expected head and tail prose views, got \(views.map(\.string))") }

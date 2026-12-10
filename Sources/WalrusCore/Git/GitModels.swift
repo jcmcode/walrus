@@ -257,9 +257,7 @@ extension Git {
 
   /// Short branch name, or nil when detached / not a repo.
   public static func currentBranch(_ cwd: String) -> String? {
-    let r = git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
+    output(git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]))
   }
 
   /// Summary polling can use Git's directory rollups. Per-file actions need individual paths.
@@ -371,10 +369,7 @@ extension Git {
   public static func unstageAll(_ cwd: String) -> Result<Void, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     let hasHead = git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).ok
-    if hasHead {
-      return result(git(root, ["restore", "--staged", "--", "."]))
-    }
-    return result(git(root, ["rm", "--cached", "-r", "-q", "."]))
+    return result(git(root, hasHead ? ["restore", "--staged", "--", "."] : ["rm", "--cached", "-r", "-q", "."]))
   }
 
   public static func commit(_ cwd: String, message: String) -> Result<String, GitError> {
@@ -382,10 +377,7 @@ extension Git {
     guard !trimmed.isEmpty else { return .failure(GitError("commit message is empty")) }
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     let r = git(root, ["commit", "-m", trimmed])
-    if r.ok {
-      let out = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-      return .success(out)
-    }
+    if r.ok { return .success(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) }
     let msg = [r.stderr, r.stdout]
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .first { !$0.isEmpty } ?? "commit failed"

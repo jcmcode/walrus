@@ -6,7 +6,7 @@ import WalrusCore
 /// with its list open), the grouped "all projects" sidebar, the status bar accent and an
 /// empty project.
 @MainActor
-enum ProjectSpacesSnapshots {
+enum ProjectSpacesSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     var walrus = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     walrus.color = "blue"

@@ -317,13 +317,8 @@ enum MarkdownPanelActions {
     alert.addButton(withTitle: "Cancel")
     let overwrite = alert.addButton(withTitle: "Overwrite")
     overwrite.hasDestructiveAction = true
-    let handle: (NSApplication.ModalResponse) -> Void = { response in
+    alert.run(on: window) { response in
       if response == .alertSecondButtonReturn { done(doc.write()) } else { done(false) }
-    }
-    if let window, window.attachedSheet == nil {
-      alert.beginSheetModal(for: window, completionHandler: handle)
-    } else {
-      handle(alert.runModal())
     }
   }
 
@@ -347,6 +342,17 @@ enum MarkdownPanelActions {
       panel.beginSheetModal(for: window, completionHandler: finish)
     } else {
       finish(panel.runModal())
+    }
+  }
+}
+
+extension NSAlert {
+  /// A sheet on `window` when it can take one, else modal. `handle` gets the answer either way.
+  @MainActor func run(on window: NSWindow?, _ handle: @escaping (NSApplication.ModalResponse) -> Void) {
+    if let window, window.attachedSheet == nil {
+      beginSheetModal(for: window, completionHandler: handle)
+    } else {
+      handle(runModal())
     }
   }
 }

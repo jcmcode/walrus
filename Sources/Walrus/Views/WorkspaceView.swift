@@ -513,13 +513,11 @@ private struct WorkspaceDivider: View {
   var body: some View {
     let horizontal = divider.axis == .horizontal
     let lit = hovered || start != nil
-    ZStack {
-      Rectangle()
-        .fill(lit ? Theme.accent.opacity(0.85) : Theme.border)
-        .frame(width: horizontal ? (lit ? 2 : divider.frame.width) : nil,
-               height: horizontal ? nil : (lit ? 2 : divider.frame.height))
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    Rectangle()
+      .fill(lit ? Theme.accent.opacity(0.85) : Theme.border)
+      .frame(width: horizontal ? (lit ? 2 : divider.frame.width) : nil,
+             height: horizontal ? nil : (lit ? 2 : divider.frame.height))
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
     .contentShape(Rectangle())
     // `set()` instead of push/pop: hover callbacks can be skipped (view moved,
     // drag ended outside) and an unbalanced stack leaves the wrong cursor behind.

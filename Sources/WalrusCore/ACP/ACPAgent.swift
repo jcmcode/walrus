@@ -245,15 +245,12 @@ public final class ACPAgent {
 
   @discardableResult
   public func setModel(_ sessionID: String, _ modelID: String) async throws -> JSON {
-    try await call(
-      "session/set_model", ["sessionId": .string(sessionID), "modelId": .string(modelID)])
+    try await call("session/set_model", ["sessionId": .string(sessionID), "modelId": .string(modelID)])
   }
 
   /// Returns the result, which carries the full `configOptions` list.
   @discardableResult
-  public func setConfigOption(_ sessionID: String, _ configID: String, _ value: String)
-    async throws -> JSON
-  {
+  public func setConfigOption(_ sessionID: String, _ configID: String, _ value: String) async throws -> JSON {
     try await call(
       "session/set_config_option",
       ["sessionId": .string(sessionID), "configId": .string(configID), "value": .string(value)])
@@ -274,24 +271,16 @@ public final class ACPAgent {
   // MARK: Incoming
 
   private func handleNotification(_ method: String, _ params: JSON) {
-    switch method {
-    case "session/update":
-      guard let update = params["update"] else { return }
-      onUpdate?(params["sessionId"]?.string ?? "", update)
-    default:
-      break  // auth/status_update and other extensions: ignore
-    }
+    // auth/status_update and other extensions: ignore
+    guard method == "session/update", let update = params["update"] else { return }
+    onUpdate?(params["sessionId"]?.string ?? "", update)
   }
 
   private func handleRequest(_ id: RPCID, _ method: String, _ params: JSON) {
     guard let c = connection else { return }
     switch method {
     case "session/request_permission":
-      if let onPermission {
-        onPermission(id, params)
-      } else {
-        respondPermission(id, optionID: nil)
-      }
+      if let onPermission { onPermission(id, params) } else { respondPermission(id, optionID: nil) }
     case "fs/read_text_file":
       let roots = [cwd] + extraReadRoots
       DispatchQueue.global().async {
@@ -404,9 +393,7 @@ public enum ClientFS {
     let (dir, name) = try resolveParent(path, root: root)
     let full = (dir as NSString).appendingPathComponent(name)
     let fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-    guard fd >= 0 else {
-      throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))")
-    }
+    guard fd >= 0 else { throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))") }
     let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     let data: Data
     do { data = try h.readToEnd() ?? Data() } catch {
@@ -442,9 +429,7 @@ public enum ClientFS {
     var st = stat()
     if lstat(target, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG { mode = st.st_mode & 0o7777 }
     let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
-    guard fd >= 0 else {
-      throw FSError.io("cannot write \(path): \(String(cString: strerror(errno)))")
-    }
+    guard fd >= 0 else { throw FSError.io("cannot write \(path): \(String(cString: strerror(errno)))") }
     let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     do {
       try h.write(contentsOf: Data(content.utf8))

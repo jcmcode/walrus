@@ -274,8 +274,7 @@ struct KeyHint: View {
       .font(Theme.mono(10))
       .foregroundStyle(Theme.textMuted)
       .padding(.horizontal, 4).padding(.vertical, 1)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(3)).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised, radius: Theme.corner(3))
   }
 }
 

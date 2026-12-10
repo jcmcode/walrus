@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Snapshots for the notification bell, its popover, and the menu bar panel.
 @MainActor
-enum NotificationSnapshots {
+enum NotificationSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-nsnap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
@@ -64,25 +64,21 @@ enum NotificationSnapshots {
       MenuBarPanelView(onJump: { _ in }, onNewThread: {}, onOpen: {}, onQuit: {})
     }
     let idleModel = AppModel(store: m.store)
+    /// The idle and the busy label beside another app's icon, on a dark or a light menu bar.
+    func menuBar(ink: Color, bar: Color) -> some View {
+      HStack(spacing: 16) {
+        MenuBarLabel().environment(idleModel)
+        MenuBarLabel().environment(m)
+        Image(systemName: "terminal")
+      }
+      .foregroundStyle(ink)
+      .padding(.horizontal, 14).frame(height: 28)
+      .background(bar, in: RoundedRectangle(cornerRadius: 6))
+    }
     s.shot("menubar-label", CGSize(width: 240, height: 110)) {
       VStack(spacing: 10) {
-        HStack(spacing: 16) {
-          MenuBarLabel().environment(idleModel)
-          MenuBarLabel().environment(m)
-          Image(systemName: "terminal")
-        }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 14).frame(height: 28)
-        .background(Color(hex: 0x1E1F24), in: RoundedRectangle(cornerRadius: 6))
-
-        HStack(spacing: 16) {
-          MenuBarLabel().environment(idleModel)
-          MenuBarLabel().environment(m)
-          Image(systemName: "terminal")
-        }
-        .foregroundStyle(.black)
-        .padding(.horizontal, 14).frame(height: 28)
-        .background(Color(hex: 0xEAECEF), in: RoundedRectangle(cornerRadius: 6))
+        menuBar(ink: .white, bar: Color(hex: 0x1E1F24))
+        menuBar(ink: .black, bar: Color(hex: 0xEAECEF))
       }
       .padding(12)
     }

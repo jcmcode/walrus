@@ -1,19 +1,6 @@
 import Foundation
 import WalrusCore
 
-private func sh(_ cwd: String, _ args: [String]) {
-  Shell.run(["git", "-C", cwd] + args)
-}
-
-extension Result {
-  fileprivate var isOK: Bool { if case .success = self { return true } else { return false } }
-}
-
-/// Git's output without the trailing newline.
-private func rev(_ cwd: String, _ args: [String]) -> String {
-  Shell.run(["git", "-C", cwd] + args).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-}
-
 private func commit(_ dir: String, _ name: String, _ message: String) {
   try? "\(message)\n".write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
   sh(dir, ["add", "-A"])

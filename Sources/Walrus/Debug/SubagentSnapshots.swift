@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Subagent strip, cards and drill-down with demo data.
 @MainActor
-enum SubagentSnapshots {
+enum SubagentSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let thread = ThreadInfo(
       projectID: UUID(), agent: "claude", title: "Audit the parser",
@@ -21,11 +21,10 @@ enum SubagentSnapshots {
       .background(Theme.bg)
     }
 
-    r.shot("subagents-detail-running", CGSize(width: 760, height: 640)) {
-      SubagentDetailView(session: session, fixedID: "sa-1")
-    }
-    r.shot("subagents-detail-done", CGSize(width: 760, height: 640)) {
-      SubagentDetailView(session: session, fixedID: "sa-2")
+    for (name, id) in [("running", "sa-1"), ("done", "sa-2")] {
+      r.shot("subagents-detail-\(name)", CGSize(width: 760, height: 640)) {
+        SubagentDetailView(session: session, fixedID: id)
+      }
     }
   }
 

@@ -108,16 +108,11 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     /// A few lines for the terminal or a notification.
     public func summary(limit: Int = 8) -> String {
       var lines: [String] = []
-      if !copied.isEmpty {
-        let shown = copied.prefix(limit).joined(separator: ", ")
-        let more = copied.count > limit ? " and \(copied.count - limit) more" : ""
-        lines.append("Copied \(shown)\(more).")
+      func list(_ paths: [String]) -> String {
+        paths.prefix(limit).joined(separator: ", ") + (paths.count > limit ? " and \(paths.count - limit) more" : "")
       }
-      if !kept.isEmpty {
-        let shown = kept.prefix(limit).joined(separator: ", ")
-        let more = kept.count > limit ? " and \(kept.count - limit) more" : ""
-        lines.append("Already there, left alone: \(shown)\(more).")
-      }
+      if !copied.isEmpty { lines.append("Copied \(list(copied)).") }
+      if !kept.isEmpty { lines.append("Already there, left alone: \(list(kept)).") }
       lines += problems.prefix(limit)
       if problems.count > limit { lines.append("… and \(problems.count - limit) more problems.") }
       return lines.joined(separator: "\n")
@@ -143,7 +138,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     var report = Report()
     let entries = normalized.copy
     guard !entries.isEmpty else { return report }
-    guard let src = Self.realPath(source), let dst = Self.realPath(destination) else {
+    guard let src = Git.existingRealPath(source), let dst = Git.existingRealPath(destination) else {
       report.problems.append("The project folder or the new worktree is missing; nothing was copied.")
       return report
     }
@@ -267,6 +262,15 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
 
   private static func lastError() -> String { String(cString: strerror(errno)) }
 
+  /// Where the link `name` in the open folder `folder` points, as written. Nil when it can't be read.
+  private static func linkTarget(in folder: Int32, _ name: String) -> String? {
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
+    let n = readlinkat(folder, name, &buffer, Int(MAXPATHLEN))
+    guard n > 0 else { return nil }
+    buffer[n] = 0
+    return String(cString: buffer)
+  }
+
   /// Follow `path` down from `root` without ever leaving it. Links are followed by hand: a
   /// relative one continues from where it is, an absolute one only if it points back into
   /// the tree, and `..` never climbs above `root`. `.git` is refused wherever it turns up,
@@ -288,16 +292,12 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     func follow(_ name: String) -> WalkError? {
       hops += 1
       guard hops <= 40 else { return .failed("too many links") }
-      var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
-      let n = readlinkat(stack[stack.count - 1], name, &buffer, Int(MAXPATHLEN))
-      guard n > 0 else { return .missing }
-      buffer[n] = 0
-      var target = String(cString: buffer)
+      guard var target = linkTarget(in: stack[stack.count - 1], name) else { return .missing }
       if target.hasPrefix("/") {
         // Only where it leads matters (`/var/…` and `/private/var/…` are one place). The
         // walk then starts over from the root with what is left, so it is still taken
         // name by name.
-        guard let real = realPath(target) else { return .missing }
+        guard let real = Git.existingRealPath(target) else { return .missing }
         guard real == rootPath || real.hasPrefix(rootPath + "/") else { return .outside }
         target = String(real.dropFirst(rootPath.count))
         while stack.count > 1 { close(stack.removeLast()) }
@@ -521,13 +521,9 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// from where it will live: the same `../x` can stay inside the project and still leave the
   /// worktree when a folder on the way is a link in one checkout and not in the other.
   private static func copyLink(in folder: Int32, _ name: String, to rel: String, trees: Trees, into report: inout Report) {
-    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) + 1)
-    let n = readlinkat(folder, name, &buffer, Int(MAXPATHLEN))
-    guard n > 0 else { return }
-    buffer[n] = 0
-    let link = String(cString: buffer)
+    guard let link = linkTarget(in: folder, name) else { return }
     // Dangling links are dropped quietly, like any missing file.
-    guard let here = path(of: folder), let real = realPath(here + "/" + name) else { return }
+    guard let here = path(of: folder), let real = Git.existingRealPath(here + "/" + name) else { return }
     guard !link.hasPrefix("/"), isInside(real, trees.srcPath), !entersGit(real, under: trees.srcPath) else {
       report.problems.append("\(rel): it links outside the project, so it wasn't copied")
       return
@@ -560,13 +556,6 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     return path.dropFirst(root.count).split(separator: "/").contains { $0.lowercased() == ".git" }
   }
 
-  /// `realpath(3)`: every symlink resolved, nil when the path doesn't exist.
-  private static func realPath(_ path: String) -> String? {
-    guard let p = realpath(path, nil) else { return nil }
-    defer { free(p) }
-    return String(cString: p)
-  }
-
   /// The resolved path of an open folder. (Not for files: one with several hard links can
   /// report any of its names.)
   private static func path(of fd: Int32) -> String? {
@@ -589,7 +578,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
       let next = current == "/" ? "/" + part : current + "/" + part
       var st = stat()
       if lstat(next, &st) == 0, st.st_mode & S_IFMT == S_IFLNK {
-        guard let real = realPath(next) else { return nil }
+        guard let real = Git.existingRealPath(next) else { return nil }
         current = real
       } else {
         current = next
@@ -1011,9 +1000,7 @@ public enum FreshWorktrees {
     let token = Token(id: UUID(), path: key, folder: folder)
     if let recovery, let branch, let saved = recovery.save(token, branch: branch) { return saved }
     // A failed receipt write still lets this process claim its own creation.
-    lock.lock()
-    entries[key] = token.id
-    lock.unlock()
+    lock.withLock { entries[key] = token.id }
     return token
   }
 
@@ -1025,13 +1012,9 @@ public enum FreshWorktrees {
       if token.path == key { unlink(file.path) }
       return
     }
-    lock.lock()
-    if let token {
-      if entries[key] == token.id { entries[key] = nil }
-    } else {
-      entries[key] = nil
+    lock.withLock {
+      if token == nil || entries[key] == token?.id { entries[key] = nil }
     }
-    lock.unlock()
   }
 
   /// True once for the worktree creation that produced `token`, while it is still at `path`

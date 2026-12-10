@@ -108,6 +108,14 @@ extension View {
       .background { GlassLayer(role: role, shape: shape, interactive: interactive) }
   }
 
+  /// A rounded fill with a 1pt outline of the same radius: the chip, card and field look.
+  @MainActor func outlined(
+    _ fill: Color, stroke: Color = Theme.border, radius: CGFloat = Theme.radiusSmall
+  ) -> some View {
+    background(fill, in: RoundedRectangle(cornerRadius: radius))
+      .overlay(RoundedRectangle(cornerRadius: radius).stroke(stroke, lineWidth: 1))
+  }
+
   /// Just the glass half of `themedSurface` (draws nothing for flat themes or non-glass
   /// roles). Use with `.background(role.fill, in: shape)` when the glass must sit outside a
   /// clip or overlay.

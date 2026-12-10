@@ -1,10 +1,6 @@
 import Foundation
 import WalrusCore
 
-private func write(_ dir: String, _ name: String, _ text: String) {
-  try? text.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
-}
-
 private func sha(_ dir: String, _ rev: String) throws -> String {
   try git(dir, ["rev-parse", rev]).trimmingCharacters(in: .whitespacesAndNewlines)
 }

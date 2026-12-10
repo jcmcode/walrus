@@ -161,17 +161,9 @@ package final class BannerGenerations: @unchecked Sendable {
 
   package init() {}
 
-  package func current(_ group: String) -> Int {
-    lock.lock()
-    defer { lock.unlock() }
-    return generations[group] ?? 0
-  }
+  package func current(_ group: String) -> Int { lock.withLock { generations[group] ?? 0 } }
 
-  package func invalidate(_ group: String) {
-    lock.lock()
-    defer { lock.unlock() }
-    generations[group, default: 0] += 1
-  }
+  package func invalidate(_ group: String) { lock.withLock { generations[group, default: 0] += 1 } }
 
   package func isCurrent(_ generation: Int, for group: String) -> Bool { current(group) == generation }
 }

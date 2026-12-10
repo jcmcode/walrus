@@ -29,13 +29,10 @@ func fail(_ message: String) -> Never {
 }
 
 func usage() -> Never {
-  FileHandle.standardError.write(
-    Data(
-      """
-      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble] [--status] [--effort level] [--subagents] [--browser [--browser-external]]
-
-      """.utf8))
-  exit(2)
+  fail(
+    """
+    usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble] [--status] [--effort level] [--subagents] [--browser [--browser-external]]
+    """)
 }
 
 var positional: [String] = []

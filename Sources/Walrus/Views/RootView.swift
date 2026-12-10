@@ -210,6 +210,8 @@ private struct SidebarResizer: View {
             hover = inside
             if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
           }
+          // Hiding the sidebar under the pointer sends no hover exit: pop what was pushed.
+          .onDisappear { if hover { NSCursor.pop() } }
           .gesture(
             DragGesture(minimumDistance: 1, coordinateSpace: .global)
               .onChanged { v in
@@ -326,8 +328,7 @@ struct EmptyStateView: View {
       }
       .foregroundStyle(Theme.textDim)
       .padding(.horizontal, 11).padding(.vertical, 5)
-      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.panel, radius: Theme.radius)
     }
     .buttonStyle(.plain)
   }

@@ -80,9 +80,7 @@ extension Git {
     guard let name = baseBranch(cwd), currentBranch(cwd) != name else { return nil }
     var best: String?
     for ref in ["refs/heads/\(name)", "refs/remotes/origin/\(name)"] {
-      let r = lg(cwd, ["merge-base", ref, head])
-      let mb = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard r.ok, !mb.isEmpty else { continue }
+      guard let mb = output(lg(cwd, ["merge-base", ref, head])) else { continue }
       if let b = best {
         if isAncestor(cwd, b, of: mb) { best = mb }
       } else {

@@ -80,7 +80,7 @@ func draftStoreTests(_ t: T) throws {
   t.eq(copy.flatMap { try? Data(contentsOf: $0) }.map(DraftStore.decode), [a: "kept", gone: "also kept"])
   // The launch sequence with a garbled index: `Store.load()` hands back no threads.
   let dir = url.deletingLastPathComponent()
-  let index = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  let index = makeStore(in: dir)
   try Data("{ not an index".utf8).write(to: index.stateURL)
   let readable = index.loadIfReadable()
   t.expect(readable == nil)

@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Handoff sheet: the setup step (path, agents, fresh worktree) and the review step
 /// (editable brief, Start). No agent runs; the draft is filled in directly.
-@MainActor enum HandoffSnapshots {
+@MainActor enum HandoffSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "walrus", path: "/tmp/walrus")
     r.model.config.agents = AgentSpec.defaults

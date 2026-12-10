@@ -35,6 +35,11 @@ final class SubagentNavigator {
     path = [target]
   }
 
+  /// A strip chip: inside the sheet it pushes onto the stack, otherwise it opens the sheet.
+  func select(_ target: SubagentTarget, inSheet: Bool, owner: UUID?) {
+    if inSheet { show(target) } else { open(target, owner: owner) }
+  }
+
   func back() {
     if !path.isEmpty { path.removeLast() }
     if path.isEmpty { ownerThreadID = nil }
@@ -57,16 +62,9 @@ enum WalrusSubagentLink {
 
   static func extractThreadID(from tool: ToolInfo) -> UUID? {
     guard isWalrusSubagentTool(tool) else { return nil }
-    var candidates: [String] = []
-    for c in tool.content {
-      if case .text(let s) = c { candidates.append(s) }
-    }
-    if let out = tool.rawOutput { candidates.append(out) }
-    if let inp = tool.rawInput { candidates.append(inp) }
-    for text in candidates {
-      if let id = extractUUID(named: "subagent_id", in: text) { return id }
-    }
-    return nil
+    let texts = tool.content.compactMap { if case .text(let s) = $0 { s } else { nil } }
+    return (texts + [tool.rawOutput, tool.rawInput].compactMap { $0 }).lazy
+      .compactMap { extractUUID(named: "subagent_id", in: $0) }.first
   }
 
   private static func extractUUID(named key: String, in text: String) -> UUID? {
@@ -216,7 +214,7 @@ private func activityLine(_ info: SubagentInfo) -> String? {
 }
 
 @MainActor
-private func crossActivityLine(thread: ThreadInfo, session: ThreadSession?) -> String? {
+private func crossActivityLine(_ session: ThreadSession?) -> String? {
   guard let session else { return nil }
   // `summary`, not `items`: a streaming child would otherwise re-render this card in its
   // parent's transcript on every flush and rescan the child's whole transcript each time.
@@ -241,14 +239,21 @@ private func firstLine(_ s: String) -> String {
   return line
 }
 
-private func copySubagentID(_ id: UUID) {
-  NSPasteboard.general.clearContents()
-  NSPasteboard.general.setString(id.uuidString.lowercased(), forType: .string)
+@MainActor
+private func copySubagentID(_ id: UUID) { NSPasteboard.copyText(id.uuidString.lowercased()) }
+
+/// The one-line summary under a detail header: whatever is known, in order.
+@MainActor
+private func subagentMetaLine(_ parts: [String?]) -> some View {
+  Text(parts.compactMap { $0 }.joined(separator: "  ·  "))
+    .font(Theme.mono(10.5))
+    .foregroundStyle(Theme.textMuted)
+    .lineLimit(1)
 }
 
-/// Small capsule tag (agent name, nested count) on a cross-agent card.
+/// Small capsule tag: agent name and nested count on a cross-agent card, readiness in setup.
 @MainActor
-private func subagentTag(_ text: String, color: Color) -> some View {
+func subagentTag(_ text: String, color: Color) -> some View {
   Text(text)
     .font(Theme.mono(9.5, .medium))
     .foregroundStyle(color)
@@ -419,7 +424,7 @@ struct CrossSubagentCard: View {
               .foregroundStyle(running ? tint : Theme.textMuted)
           }
           HStack(spacing: 6) {
-            if let line = crossActivityLine(thread: thread, session: liveSession) {
+            if let line = crossActivityLine(liveSession) {
               Text(line)
                 .font(Theme.ui(11.5))
                 .foregroundStyle(running ? Theme.textDim : Theme.textMuted)
@@ -624,12 +629,7 @@ struct CrossSubagentChip: View {
   }
 
   private func openThread() {
-    let target = SubagentTarget.session(threadID: thread.id)
-    if inSheet {
-      SubagentNavigator.shared.show(target)
-    } else {
-      SubagentNavigator.shared.open(target, owner: ownerThreadID)
-    }
+    SubagentNavigator.shared.select(.session(threadID: thread.id), inSheet: inSheet, owner: ownerThreadID)
   }
 }
 
@@ -642,12 +642,8 @@ struct SubagentChip: View {
   var body: some View {
     let info = entry.info
     Button {
-      let target = SubagentTarget.native(toolID: entry.id, ownerThreadID: ownerThreadID)
-      if inSheet {
-        SubagentNavigator.shared.show(target)
-      } else {
-        SubagentNavigator.shared.open(target, owner: ownerThreadID)
-      }
+      SubagentNavigator.shared.select(
+        .native(toolID: entry.id, ownerThreadID: ownerThreadID), inSheet: inSheet, owner: ownerThreadID)
     } label: {
       HStack(spacing: 5) {
         SubagentStatusIcon(status: info.status, size: 9)
@@ -713,8 +709,8 @@ struct SubagentDetailView: View {
         }
       case .native(let toolID, let ownerID):
         let ownerSession = ownerID.flatMap { model.existingSession($0) } ?? session
-        if let tool = ownerSession.subagentTool(toolID), let info = tool.subagent {
-          header(tool, info)
+        if let info = ownerSession.subagentTool(toolID)?.subagent {
+          header(info)
           Hairline()
           content(info, ownerSession: ownerSession)
         } else {
@@ -751,7 +747,7 @@ struct SubagentDetailView: View {
     dismiss()
   }
 
-  private func header(_ tool: ToolInfo, _ info: SubagentInfo) -> some View {
+  private func header(_ info: SubagentInfo) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 8) {
         if fixedID == nil && nav.path.count > 1 {
@@ -776,19 +772,13 @@ struct SubagentDetailView: View {
         .background(subagentTint(info.status).opacity(0.1), in: Capsule())
         subagentCloseButton { close() }
       }
-      HStack(spacing: 6) {
-        let meta: [String] = [
-          info.agentType,
-          info.model,
-          info.toolCount == 1 ? "1 tool call" : "\(info.toolCount) tool calls",
-          info.isAsync ? "background" : nil,
-          info.startedAt.formatted(date: .omitted, time: .shortened),
-        ].compactMap { $0 }
-        Text(meta.joined(separator: "  ·  "))
-          .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textMuted)
-          .lineLimit(1)
-      }
+      subagentMetaLine([
+        info.agentType,
+        info.model,
+        info.toolCount == 1 ? "1 tool call" : "\(info.toolCount) tool calls",
+        info.isAsync ? "background" : nil,
+        info.startedAt.formatted(date: .omitted, time: .shortened),
+      ])
     }
     .padding(.horizontal, 18).padding(.vertical, 12)
     .background(Theme.sidebar)
@@ -871,8 +861,7 @@ struct SubagentDetailView: View {
       }
     }
     .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, radius: Theme.radiusLarge)
   }
 
   private func resultBox(_ text: String, failed: Bool) -> some View {
@@ -1003,21 +992,15 @@ private struct CrossSubagentDetailView: View {
         subagentCloseButton(action: onClose)
       }
 
-      HStack(spacing: 6) {
-        let meta: [String] = [
-          session?.currentModel ?? childThread.model,
-          session?.currentMode ?? childThread.mode,
-          childThread.branch.map { childThread.isWorktree ? "worktree: \($0)" : $0 },
-          turns > 0 ? (turns == 1 ? "1 turn" : "\(turns) turns") : nil,
-          toolCount > 0 ? (toolCount == 1 ? "1 tool call" : "\(toolCount) tool calls") : nil,
-          nested > 0 ? "\(nested) nested" : nil,
-          childThread.created.formatted(date: .omitted, time: .shortened),
-        ].compactMap { $0 }
-        Text(meta.joined(separator: "  ·  "))
-          .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textMuted)
-          .lineLimit(1)
-      }
+      subagentMetaLine([
+        session?.currentModel ?? childThread.model,
+        session?.currentMode ?? childThread.mode,
+        childThread.branch.map { childThread.isWorktree ? "worktree: \($0)" : $0 },
+        turns > 0 ? (turns == 1 ? "1 turn" : "\(turns) turns") : nil,
+        toolCount > 0 ? (toolCount == 1 ? "1 tool call" : "\(toolCount) tool calls") : nil,
+        nested > 0 ? "\(nested) nested" : nil,
+        childThread.created.formatted(date: .omitted, time: .shortened),
+      ])
     }
     .padding(.horizontal, 18).padding(.vertical, 12)
     .background(Theme.sidebar)

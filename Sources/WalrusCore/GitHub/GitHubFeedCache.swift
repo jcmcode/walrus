@@ -59,7 +59,7 @@ public final class GitHubFeedCache: @unchecked Sendable {
     let e = JSONEncoder()
     e.dateEncodingStrategy = .custom { date, enc in
       var c = enc.singleValueContainer()
-      try c.encode(fractionalDate.string(from: date))
+      try c.encode(GitHubFetchImpl.fractionalDate.string(from: date))
     }
     return e
   }()
@@ -72,11 +72,5 @@ public final class GitHubFeedCache: @unchecked Sendable {
       throw DecodingError.dataCorruptedError(in: c, debugDescription: "bad date \(s)")
     }
     return d
-  }()
-
-  private static let fractionalDate: ISO8601DateFormatter = {
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return f
   }()
 }

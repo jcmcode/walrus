@@ -603,13 +603,10 @@ final class SessionHost: SubagentHost {
       release("Walrus is restarting or quitting. Try again in a moment.")
       return true
     case "host/quit":
+      shutdown()
       // A window that asks for them gets the queues it is stopping back in the reply, with
       // anything still waiting for a receipt (it skips what it had saved).
-      guard p["returns"]?.bool == true, takesPrompts else {
-        shutdown()
-        return try .packet(sessions.values.map(\.thread))
-      }
-      shutdown()
+      guard p["returns"]?.bool == true, takesPrompts else { return try .packet(sessions.values.map(\.thread)) }
       // The file keeps them: this reply may never be read. The next host offers them
       // again and that window's receipt, or its skipping them, settles it.
       let back = returnsToSend(all: true)

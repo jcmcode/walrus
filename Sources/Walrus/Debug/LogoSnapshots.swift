@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Logo sheet: every agent mark at 9–64pt, brand, tinted, and on a raised chip, in the active theme.
 @MainActor
-enum LogoSnapshots {
+enum LogoSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     r.shot("logos", CGSize(width: 560, height: 520)) {
       VStack(alignment: .leading, spacing: 14) {

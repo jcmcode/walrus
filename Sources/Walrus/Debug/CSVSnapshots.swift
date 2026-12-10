@@ -4,7 +4,7 @@ import WalrusCore
 /// A CSV opened by one chat may come from outside its checkout. Exercise that route, the
 /// inspector, and the draft that survives an agent's subsequent rewrite of the source.
 @MainActor
-enum CSVSnapshots {
+enum CSVSnapshots: SnapshotArea {
   static func render(_ renderer: Snapshots.Renderer) {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-csv-\(UUID())")
     let checkout = dir.appendingPathComponent("project")
@@ -97,29 +97,23 @@ enum CSVSnapshots {
     window.contentView = NSStackView(views: [host, inspector])
     window.orderBack(nil)
     defer { window.contentView = nil; window.close() }
-    func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
-      if let found = view as? T { return found }
-      for child in view.subviews {
-        if let found = find(type, in: child) { return found }
-      }
-      return nil
-    }
     func shows(_ spelling: String) -> Bool {
       host.layoutSubtreeIfNeeded()
-      guard let editor = find(ScratchTextView.self, in: host),
-        let grid = find(CSVGridView.self, in: host), let value = grid.csv.rows.last?.cells.first
+      guard let editor = host.firstDescendant(of: ScratchTextView.self),
+        let grid = host.firstDescendant(of: CSVGridView.self), let value = grid.csv.rows.last?.cells.first
       else { return false }
       return editor.string.utf8.elementsEqual(spelling.utf8) && ("item\n" + value).utf8.elementsEqual(spelling.utf8)
     }
     for spelling in [composed, decomposed] {
       try Data(spelling.utf8).write(to: file, options: .atomic)
       wait("reloading the exact CSV spelling in Source, Preview, Files and standalone") {
-        guard let value = find(CSVGridView.self, in: inspector)?.csv.rows.last?.cells.first else { return false }
+        guard let value = inspector.firstDescendant(of: CSVGridView.self)?.csv.rows.last?.cells.first
+        else { return false }
         return shows(spelling) && standalone.text.utf8.elementsEqual(spelling.utf8)
           && ("item\n" + value).utf8.elementsEqual(spelling.utf8)
       }
     }
-    guard let editor = find(ScratchTextView.self, in: host) else { fail("source editor disappeared") }
+    guard let editor = host.firstDescendant(of: ScratchTextView.self) else { fail("source editor disappeared") }
     editor.insertText(composed, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
     wait("normalization-only source edit to reach the grid") { doc.isDirty && shows(composed) }
     guard doc.write(), try Data(contentsOf: file) == Data(composed.utf8) else { fail("saving exact editor bytes") }
@@ -172,13 +166,8 @@ enum CSVSnapshots {
   }
 
   private static func wait(_ label: String, until ready: () -> Bool) {
-    let end = Date().addingTimeInterval(3)
-    while !ready(), Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
-    if !ready() { fail(label) }
+    if !Snapshots.wait(upTo: 3, step: 0.03, until: ready) { fail(label) }
   }
 
-  private static func fail(_ label: String) -> Never {
-    print("FAIL CSV \(label)")
-    exit(EXIT_FAILURE)
-  }
+  private static func fail(_ label: String) -> Never { Snapshots.fail("CSV \(label)") }
 }

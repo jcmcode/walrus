@@ -38,7 +38,10 @@ struct TranscriptView: View {
           TranscriptPage(rowCount: page.count, isLast: isLastPage) { disclosures in
             VStack(alignment: .leading, spacing: 0) {
               ForEach(rows[page]) { row in
-                messageRow(row, lastID: lastID, cwd: cwd, disclosures: disclosures)
+                TranscriptMessageRow(
+                  row: row, agentID: session.spec.id, cwd: cwd,
+                  live: busy && row.id == lastID, threadID: threadID, disclosures: disclosures)
+                  .equatable()
                   .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptSpace.page(page.lowerBound))) } action: { frame in
                     scrolling.updateRow(row.id, in: page.lowerBound, frame: frame)
                   }
@@ -132,14 +135,6 @@ struct TranscriptView: View {
       ErrorItemCard(text: err).padding(.top, 14)
     }
     Color.clear.frame(height: 72)
-  }
-
-  private func messageRow(_ row: TranscriptRow, lastID: String?, cwd: String, disclosures: TranscriptDisclosures) -> some View {
-    TranscriptMessageRow(
-      row: row, agentID: session.spec.id, cwd: cwd,
-      live: busy && row.id == lastID, threadID: session.thread.id, disclosures: disclosures
-    )
-    .equatable()
   }
 
   private static func showsError(_ session: ThreadSession) -> Bool {
@@ -406,15 +401,13 @@ struct EmptyTranscript: View {
             Text(s.label).font(Theme.ui(11.5, .medium)).foregroundStyle(Theme.textDim)
           }
           .padding(.horizontal, 10).padding(.vertical, 6)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.panel, radius: Theme.radius)
           .fixedSize()
         }
         .buttonStyle(.plain)
       }
     }
   }
-
 }
 
 /// Goes under the composer while a thread is empty. It takes as much height as the
@@ -641,8 +634,7 @@ private struct UserBubble: View {
             .foregroundStyle(Theme.textFaint)
           if !text.isEmpty {
             Button {
-              NSPasteboard.general.clearContents()
-              NSPasteboard.general.setString(text, forType: .string)
+              NSPasteboard.copyText(text)
               copied = true
               DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
             } label: {
@@ -688,8 +680,7 @@ private struct AssistantMessage: View {
       MarkdownView(text: text, messageID: id, selectableProse: true).equatable().textSelection(.enabled)
       HStack(spacing: 8) {
         Button {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(text, forType: .string)
+          NSPasteboard.copyText(text)
           copied = true
           DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
         } label: {
@@ -732,8 +723,7 @@ private struct ErrorItemCard: View {
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Theme.red.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-    .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.red.opacity(0.28), lineWidth: 1))
+    .outlined(Theme.red.opacity(0.08), stroke: Theme.red.opacity(0.28), radius: Theme.corner(7))
   }
 }
 

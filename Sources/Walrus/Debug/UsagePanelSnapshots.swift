@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Compact and expanded usage panel, including stale and empty states.
 @MainActor
-enum UsagePanelSnapshots {
+enum UsagePanelSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let now = Date()
     let snaps = [

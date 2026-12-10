@@ -4,7 +4,7 @@ import WalrusCore
 
 /// Offscreen design snapshots: `WALRUS_SNAPSHOT=/some/dir Walrus` renders key views to PNGs
 /// with ImageRenderer and exits. Lets us review the UI without screen-recording permission.
-/// Each area adds its own `static func render(_ r: Snapshots.Renderer)` and is listed below.
+/// Each area conforms to `SnapshotArea` and is listed in `run`.
 @MainActor
 enum Snapshots {
   /// AppKit consults the current pointer position as well as the event when tracking hover.
@@ -54,7 +54,7 @@ enum Snapshots {
       window.orderBack(nil)
       host.layoutSubtreeIfNeeded()
       // Let SwiftUI flush layout & onAppear/task passes briefly.
-      RunLoop.main.run(until: Date().addingTimeInterval(settle))
+      Snapshots.spin(settle)
       host.layoutSubtreeIfNeeded()
 
       if let hoverAt, let move = NSEvent.mouseEvent(with: .mouseMoved, location: host.convert(hoverAt, to: nil),
@@ -62,7 +62,7 @@ enum Snapshots {
         context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
         window.simulatedPointer = move.locationInWindow
         window.sendEvent(move)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        Snapshots.spin(0.1)
         host.layoutSubtreeIfNeeded()
       }
 
@@ -84,8 +84,12 @@ enum Snapshots {
         return
       }
       let url = dir.appendingPathComponent("\(name).png")
-      try? png.write(to: url)
-      print("snapshot \(url.path)")
+      do {
+        try png.write(to: url)
+        print("snapshot \(url.path)")
+      } catch {
+        print("snapshot \(name): write failed: \(error.localizedDescription)")
+      }
     }
   }
 
@@ -94,6 +98,52 @@ enum Snapshots {
   static func scratchModel(in dir: URL, prefix: String = "") -> AppModel {
     AppModel(store: Store(
       stateURL: dir.appendingPathComponent(prefix + "state.json"), threadsDir: dir.appendingPathComponent(prefix + "threads")))
+  }
+
+  /// Lets the main run loop turn for `seconds`, so SwiftUI, timers and file watchers catch up.
+  static func spin(_ seconds: TimeInterval) {
+    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+  }
+
+  /// Spins in `step`s until `done` holds or `timeout` has passed, and returns whether it holds.
+  @discardableResult
+  static func wait(upTo timeout: TimeInterval, step: TimeInterval, until done: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !done(), Date() < deadline { spin(step) }
+    return done()
+  }
+
+  /// Ends the run with a `FAIL` line: a broken check must not leave a passing exit status.
+  static func fail(_ message: String) -> Never {
+    print("FAIL \(message)")
+    exit(EXIT_FAILURE)
+  }
+
+  /// A window for a check that drives `content` with events: far off screen, invisible and
+  /// click-through, because these runs go on while the user works in other apps.
+  static func hiddenWindow(_ content: NSView, size: CGSize) -> NSWindow {
+    content.frame = NSRect(origin: .zero, size: size)
+    let window = NSWindow(
+      contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
+      styleMask: [.borderless], backing: .buffered, defer: false)
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    window.isReleasedWhenClosed = false
+    window.contentView = content
+    window.orderBack(nil)
+    content.layoutSubtreeIfNeeded()
+    return window
+  }
+
+  /// A key press as AppKit would deliver it to `window`. It carries its characters: an event
+  /// with none matches every menu item that has no shortcut.
+  static func keyDown(
+    _ characters: String, code: UInt16, _ flags: NSEvent.ModifierFlags = [], in window: NSWindow
+  ) -> NSEvent? {
+    NSEvent.keyEvent(
+      with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+      windowNumber: window.windowNumber, context: nil, characters: characters,
+      charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
   }
 
   static var requested: URL? {
@@ -134,50 +184,28 @@ enum Snapshots {
     }
     NSApp.appearance = NSAppearance(named: Theme.isLight ? .aqua : .darkAqua)
     let only = env["WALRUS_SNAPSHOT_ONLY"].map { $0.split(separator: ",").map(String.init) }
-    func want(_ area: Any.Type) -> Bool {
+    func want(_ area: any SnapshotArea.Type) -> Bool {
       guard let only else { return true }
       let name = String(describing: area)
       return only.contains { name.hasPrefix($0) }
     }
     let r = Renderer(dir: dir, model: model)
-    let areas: [(Any.Type, (Renderer) -> Void)] = [
-      (ShellSnapshots.self, ShellSnapshots.render), (ChromeSnapshots.self, ChromeSnapshots.render),
-      (ChatSnapshots.self, ChatSnapshots.render), (DiffSnapshots.self, DiffSnapshots.render),
-      (GitGraphSnapshots.self, GitGraphSnapshots.render),
-      (GitHubSnapshots.self, GitHubSnapshots.render), (LogoSnapshots.self, LogoSnapshots.render),
-      (ComposerSnapshots.self, ComposerSnapshots.render),
-      (NotificationSnapshots.self, NotificationSnapshots.render),
-      (IslandSnapshots.self, IslandSnapshots.render),
-      (ViewerSnapshots.self, ViewerSnapshots.render),
-      (CSVSnapshots.self, CSVSnapshots.render),
-      (TerminalModeSnapshots.self, TerminalModeSnapshots.render),
-      (WorkspaceSnapshots.self, WorkspaceSnapshots.render),
-      (ProjectSpacesSnapshots.self, ProjectSpacesSnapshots.render),
-      (SessionKanbanSnapshots.self, SessionKanbanSnapshots.render),
-      (SubagentSnapshots.self, SubagentSnapshots.render),
-      (ScratchSnapshots.self, ScratchSnapshots.render),
-      (ThemeSnapshots.self, ThemeSnapshots.render),
-      (RambleSnapshots.self, RambleSnapshots.render),
-      (StatusSnapshots.self, StatusSnapshots.render),
-      (HandoffSnapshots.self, HandoffSnapshots.render),
-      (UsageSnapshots.self, UsageSnapshots.render),
-      (UsagePanelSnapshots.self, UsagePanelSnapshots.render),
-      (BrowserSnapshots.self, BrowserSnapshots.render),
-      (ThreadNavSnapshots.self, ThreadNavSnapshots.render),
-      (LandingSnapshots.self, LandingSnapshots.render),
-      (MarkdownSnapshots.self, MarkdownSnapshots.render),
+    let areas: [any SnapshotArea.Type] = [
+      ShellSnapshots.self, ChromeSnapshots.self, ChatSnapshots.self, DiffSnapshots.self, GitGraphSnapshots.self,
+      GitHubSnapshots.self, LogoSnapshots.self, ComposerSnapshots.self, NotificationSnapshots.self,
+      IslandSnapshots.self, ViewerSnapshots.self, CSVSnapshots.self, TerminalModeSnapshots.self,
+      WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, SessionKanbanSnapshots.self, SubagentSnapshots.self,
+      ScratchSnapshots.self, ThemeSnapshots.self, RambleSnapshots.self, StatusSnapshots.self, HandoffSnapshots.self,
+      UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self,
+      LandingSnapshots.self, MarkdownSnapshots.self,
     ]
     var strays: [String] = []
-    for (area, render) in areas where want(area) {
-      autoreleasepool { render(r) }
+    for area in areas where want(area) {
+      autoreleasepool { area.render(r) }
       strays += closeStrayWindows(after: "\(area)")
     }
     if only == ["HandoffFlow"] {
-      do { try HandoffFlow.run(model) }
-      catch {
-        print("FAIL handoff flow: \(error.localizedDescription)")
-        exit(EXIT_FAILURE)
-      }
+      do { try HandoffFlow.run(model) } catch { fail("handoff flow: \(error.localizedDescription)") }
     }
     // Opt-in only: it idles for several seconds to measure CPU (see LayoutSoak.swift).
     if only?.contains(where: { "LayoutSoakSnapshots".hasPrefix($0) }) == true { LayoutSoakSnapshots.render(r) }
@@ -206,9 +234,30 @@ enum Snapshots {
   }
 }
 
+/// One area of the UI. `WALRUS_SNAPSHOT_ONLY` matches a prefix of the conforming type's name.
+@MainActor
+protocol SnapshotArea {
+  static func render(_ r: Snapshots.Renderer)
+}
+
+extension NSView {
+  /// Every view of `type` below this one, depth first.
+  func descendants<T: NSView>(of type: T.Type) -> [T] {
+    subviews.flatMap { [$0 as? T].compactMap { $0 } + $0.descendants(of: type) }
+  }
+
+  func firstDescendant<T: NSView>(of type: T.Type) -> T? {
+    for sub in subviews {
+      if let hit = sub as? T { return hit }
+      if let hit = sub.firstDescendant(of: type) { return hit }
+    }
+    return nil
+  }
+}
+
 // Area snapshots for sidebar, full shell, command palette, and new-thread sheet.
 @MainActor
-enum ShellSnapshots {
+enum ShellSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let p1 = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let p2 = Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk")

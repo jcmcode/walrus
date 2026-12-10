@@ -87,8 +87,7 @@ struct RetryPromptBar: View {
         }
         .foregroundStyle(Theme.text)
         .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(6)))
-        .overlay(RoundedRectangle(cornerRadius: Theme.corner(6)).stroke(Theme.borderStrong, lineWidth: 1))
+        .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.corner(6))
       }
       .buttonStyle(.plain)
       .help("Reconnect to the agent and send your last message again, with its attachments")

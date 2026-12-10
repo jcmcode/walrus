@@ -175,8 +175,7 @@ struct FilesPanel: View {
         }
       }
       .padding(.horizontal, 7).padding(.vertical, 4)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised, radius: Theme.radius)
 
       Picker("Search", selection: $searchMode) {
         ForEach(FileSearchMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -350,10 +349,8 @@ struct FilesPanel: View {
         if saveToast {
           Text("Saved").font(Theme.mono(10.5)).foregroundStyle(Theme.green)
         }
-        if let tid = threadID {
-          Button {
-            model.insertIntoComposer("@\(path) ", thread: tid)
-          } label: {
+        if threadID != nil {
+          Button { mention(path) } label: {
             HStack(spacing: 3) {
               Text("@").font(Theme.mono(11, .bold))
               Text("Mention").font(Theme.ui(11, .medium))
@@ -522,12 +519,8 @@ struct FilesPanel: View {
   /// it stays strictly inside `cwd` after normalizing `..` and symlinks.
   private func resolvedFile(_ rawPath: String) -> (url: URL, relativePath: String)? {
     let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
-    let candidate: URL
-    if rawPath.hasPrefix("/") {
-      candidate = URL(fileURLWithPath: rawPath).standardizedFileURL.resolvingSymlinksInPath()
-    } else {
-      candidate = base.appendingPathComponent(rawPath).standardizedFileURL.resolvingSymlinksInPath()
-    }
+    let candidate = (rawPath.hasPrefix("/") ? URL(fileURLWithPath: rawPath) : base.appendingPathComponent(rawPath))
+      .standardizedFileURL.resolvingSymlinksInPath()
     guard let path = FileReference.relativePath(of: candidate, inside: base) else { return nil }
     return (candidate, path)
   }
@@ -593,15 +586,11 @@ struct FilesPanel: View {
       line = n
     }
     jump = line.map { LineJump(path: rel, line: max(1, $0)) }
-    expandAncestors(of: rel)
+    expandedDirs.formUnion(FileTree.ancestors(rel))
     requestSelectFile(rel, force: true)
     // Already open with unsaved edits: nothing reloads, but a markdown preview still has
     // to give way to the source the line is in.
     if jump != nil, selectedPath == rel, !isEditing { viewMode = .source }
-  }
-
-  private func expandAncestors(of path: String) {
-    expandedDirs.formUnion(FileTree.ancestors(path))
   }
 
   private func requestSelectFile(_ relPath: String, force: Bool = false) {
@@ -946,13 +935,11 @@ enum FileIcon {
     case "swift": return Color(hex: 0xF0714F)
     case "ts", "tsx": return Theme.blue
     case "js", "jsx": return Theme.amber
-    case "py": return Theme.cyan
+    case "py", "go": return Theme.cyan
     case "rs": return Color(hex: 0xE58A5C)
-    case "go": return Theme.cyan
     case "json", "yaml", "yml": return Theme.purple
     case "md", "markdown": return Theme.textDim
-    case "csv": return Theme.green
-    case "sh", "bash", "zsh": return Theme.green
+    case "csv", "sh", "bash", "zsh": return Theme.green
     default: return Theme.textMuted
     }
   }

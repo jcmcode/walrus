@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Snapshots of the file viewer (rendered + source) and of a transcript with clickable file paths.
 @MainActor
-enum ViewerSnapshots {
+enum ViewerSnapshots: SnapshotArea {
   static let markdown = """
     # Beach Landing Page
 

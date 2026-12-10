@@ -98,8 +98,7 @@ struct ChromeChip: View {
         .lineLimit(1).truncationMode(.middle)
     }
     .padding(.horizontal, 6).frame(height: 20)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.raised)
   }
 }
 

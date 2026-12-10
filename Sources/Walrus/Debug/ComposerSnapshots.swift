@@ -3,7 +3,7 @@ import SwiftUI
 import WalrusCore
 
 @MainActor
-enum ComposerSnapshots {
+enum ComposerSnapshots: SnapshotArea {
   private static func ch(_ id: String, _ name: String, _ d: String? = nil) -> SessionChoice {
     SessionChoice(id: id, name: name, detail: d)
   }
@@ -102,13 +102,15 @@ enum ComposerSnapshots {
     ]
     r.model.draftAttachments[s.thread.id] = atts
     r.model.drafts[s.thread.id] = "The sidebar overlaps the header at narrow widths.\nScreenshots attached."
-    r.shot("composer-attachments", CGSize(width: 800, height: 200), settle: 0.6) {
+    /// The composer at the foot of its pane.
+    func composer(_ s: ThreadSession) -> some View {
       VStack {
         Spacer(minLength: 0)
         ComposerView(session: s)
       }
       .background(Theme.bg)
     }
+    r.shot("composer-attachments", CGSize(width: 800, height: 200), settle: 0.6) { composer(s) }
     r.model.drafts[s.thread.id] = nil
     r.shot("composer-drop-overlay", CGSize(width: 800, height: 320), settle: 0.3) {
       VStack {
@@ -141,13 +143,7 @@ enum ComposerSnapshots {
     for agent in ["claude", "codex", "antigravity"] {
       let s = session(agent)
       for w in [800.0, 380.0, 340.0] {
-        r.shot("composer-\(agent)-\(Int(w))", CGSize(width: w, height: 110)) {
-          VStack {
-            Spacer(minLength: 0)
-            ComposerView(session: s)
-          }
-          .background(Theme.bg)
-        }
+        r.shot("composer-\(agent)-\(Int(w))", CGSize(width: w, height: 110)) { composer(s) }
       }
     }
     ComposerKeyChecks.run(r, session: session("claude"))

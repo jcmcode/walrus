@@ -821,7 +821,7 @@ func promptQueueTests(_ t: T) throws {
     // Whether a transcript write reached the disk, for whatever waits on it.
     do {
       let dir = rig.dir.appendingPathComponent("transcripts")
-      let ok = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      let ok = makeStore(in: dir)
       let id = UUID()
       t.eq(ok.transcriptSaved(id), nil)
       ok.saveTranscript(id, [ChatItem(kind: .user, text: "x")])
@@ -829,7 +829,7 @@ func promptQueueTests(_ t: T) throws {
       t.eq(ok.transcriptSaved(id), true)
       let wall = rig.dir.appendingPathComponent("wall")
       try? Data("x".utf8).write(to: wall)
-      let failing = Store(stateURL: wall.appendingPathComponent("state.json"), threadsDir: wall.appendingPathComponent("threads"))
+      let failing = makeStore(in: wall)
       failing.saveTranscript(id, [])
       failing.flush()
       t.eq(failing.transcriptSaved(id), false)
@@ -942,19 +942,21 @@ func sessionHostQueueTests(_ t: T) throws {
       var returned: [String] = []
     }
     var round = 0
+    // A host killed to play a crash can't remove its bridge socket from /tmp.
+    var bridges: [String] = []
+    defer { for path in bridges { try? FileManager.default.removeItem(atPath: path) } }
     /// A host with its own store, and a window attached to it.
     @MainActor func open(host: [String]? = nil, window: [String]? = nil) throws -> (SessionHostClient, ThreadSession, Window) {
       round += 1
       let dir = rig.dir.appendingPathComponent("round-\(round)")
-      let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      let store = makeStore(in: dir)
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
-      var index = AppState()
-      index.projects = [project]
-      index.threads = [thread]
-      store.save(index)
+      store.seed(project, [thread])
       store.flush()
+      let bridge = "/tmp/walrus-queue-test-\(UUID()).sock"
+      bridges.append(bridge)
       let client = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
-        bridgePath: "/tmp/walrus-queue-test-\(UUID()).sock", hostFeatures: host, windowFeatures: window)
+        bridgePath: bridge, hostFeatures: host, windowFeatures: window)
       let state = Window()
       client.sessionForDelivery = { [weak client] info in
         if let s = state.mirrors[info.id] { return s }
@@ -1198,7 +1200,7 @@ func sessionHostQueueTests(_ t: T) throws {
     do {
       let (client, s, _) = try open()
       let dir = rig.dir.appendingPathComponent("round-\(round)")
-      let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      let store = makeStore(in: dir)
       s.send("perm2")
       t.expect(rig.wait { s.permission != nil && s.agentPID != nil })
       s.send("behind")
@@ -1242,12 +1244,9 @@ func sessionHostQueueTests(_ t: T) throws {
     // so the prompt goes to the composer only, not also into the transcript as unsent.
     do {
       let dir = rig.dir.appendingPathComponent("journal-first")
-      let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      let store = makeStore(in: dir)
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
-      var index = AppState()
-      index.projects = [project]
-      index.threads = [thread]
-      store.save(index)
+      store.seed(project, [thread])
       var bubble = ChatItem(id: "edited", kind: .user, text: "edit me")
       bubble.awaitingSend = true
       store.saveTranscript(thread.id, [ChatItem(kind: .user, text: "first"), ChatItem(kind: .assistant, text: "ok"), bubble])
@@ -1362,12 +1361,9 @@ func sessionHostQueueTests(_ t: T) throws {
     for receipts in [false, true] {
       try? FileManager.default.removeItem(atPath: pidfile + ".crashed")
       let dir = rig.dir.appendingPathComponent("receipts-\(receipts)")
-      let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+      let store = makeStore(in: dir)
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
-      var index = AppState()
-      index.projects = [project]
-      index.threads = [thread]
-      store.save(index)
+      store.seed(project, [thread])
       store.flush()
       let bridge = "/tmp/walrus-queue-test-\(UUID()).sock"
       @MainActor final class Seen {

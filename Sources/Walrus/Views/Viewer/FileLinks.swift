@@ -154,10 +154,7 @@ extension View {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: absolutePath())])
       }
       Divider()
-      Button("Copy Path") {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(absolutePath(), forType: .string)
-      }
+      Button("Copy Path") { NSPasteboard.copyText(absolutePath()) }
     }
   }
 

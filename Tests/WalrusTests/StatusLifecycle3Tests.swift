@@ -3,7 +3,7 @@ import WalrusCore
 
 func statusLifecycle3Tests(_ t: T) throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-status-\(UUID())")
-  let store = Store(stateURL: root.appendingPathComponent("state.json"), threadsDir: root.appendingPathComponent("threads"))
+  let store = makeStore(in: root)
   defer { try? FileManager.default.removeItem(at: root) }
   let directory = root.appendingPathComponent("status")
   var project = Project(name: "Example", path: root.appendingPathComponent("project").path)

@@ -61,7 +61,8 @@ private func fontSizeRow(_ title: String, value: Binding<Double>, in range: Clos
 private struct GeneralSettings: View {
   @Environment(AppModel.self) private var model
 
-  private var customRoot: Bool { model.config.worktreeRoot != "sibling" }
+  /// An empty root means "sibling" everywhere worktrees are made (`Git.worktreePath`).
+  private var customRoot: Bool { model.config.worktreeRoot != "sibling" && !model.config.worktreeRoot.isEmpty }
 
   var body: some View {
     @Bindable var model = model

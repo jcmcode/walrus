@@ -193,9 +193,7 @@ public enum Shell {
           drained.signal()
           return
         }
-        lock.lock()
-        if isOut { outData.append(chunk) } else { errData.append(chunk) }
-        lock.unlock()
+        lock.withLock { if isOut { outData.append(chunk) } else { errData.append(chunk) } }
       }
     }
     let writer = input.flatMap { text in stdin.map { write(text, to: $0.fileHandleForWriting) } }

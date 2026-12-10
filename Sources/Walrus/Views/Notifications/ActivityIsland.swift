@@ -59,30 +59,18 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   /// Session observation drives content changes. The clock expires announcements, tracks
   /// pointer display changes in active-display mode, and guards against frame drift.
   func tick(now: Date = Date()) {
-    let shouldExpire: Bool
-    if hovered && !expanded && hoveredPeek != nil {
-      // Never retract a peek banner while the pointer is hovering over it.
-      shouldExpire = false
-    } else {
-      let peekExpired: Bool
-      switch activity.activePeek {
-      case .permission(let row):
-        peekExpired = permissionArrivals[row.id].map {
-          now.timeIntervalSince($0) >= IslandActivity.permissionPeekDuration
-        } ?? true
-      case .completion(let row):
-        peekExpired = completions[row.id].map {
-          now.timeIntervalSince($0) >= IslandActivity.peekDuration
-        } ?? true
-      case nil:
-        peekExpired = false
-      }
-      let recentExpired = completions.values.contains {
-        now.timeIntervalSince($0) >= IslandActivity.recentDuration
-      }
-      shouldExpire = peekExpired || recentExpired
+    // Never retract a peek banner while the pointer is hovering over it.
+    guard !(hovered && !expanded && hoveredPeek != nil) else { return updatePanel() }
+    /// A peek whose arrival is no longer on record has expired too.
+    func expired(_ since: Date?, after limit: TimeInterval) -> Bool {
+      since.map { now.timeIntervalSince($0) >= limit } ?? true
     }
-    if shouldExpire {
+    let peekExpired = switch activity.activePeek {
+    case .permission(let row): expired(permissionArrivals[row.id], after: IslandActivity.permissionPeekDuration)
+    case .completion(let row): expired(completions[row.id], after: IslandActivity.peekDuration)
+    case nil: false
+    }
+    if peekExpired || completions.values.contains(where: { expired($0, after: IslandActivity.recentDuration) }) {
       refresh(now: now)
     } else {
       updatePanel()
@@ -186,11 +174,8 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     if hovered && !expanded && hoveredPeek == nil && !suppressPeekUntilHoverExit,
       let appeared = next.activePeek
     {
-      let promptID: String?
-      switch appeared {
-      case .permission(let row): promptID = livePromptIDs[row.id] ?? seenPermissions[row.id]
-      case .completion: promptID = nil
-      }
+      let promptID: String? =
+        if case .permission(let row) = appeared { livePromptIDs[row.id] ?? seenPermissions[row.id] } else { nil }
       hoveredPeek = (threadID: appeared.id, promptID: promptID)
     }
     if next != activity { activity = next }
@@ -281,17 +266,15 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   }
 
   func compose(_ id: UUID) {
-    if !expanded {
+    let opening = !expanded
+    if opening {
       hoveredPeek = nil
       suppressPeekUntilHoverExit = false
       expanded = true
-      replyTo = id
-      refresh()
-      panel?.makeKey()
-      return
     }
     replyTo = id
     refresh()
+    if opening { panel?.makeKey() }
   }
 
   /// AppKit keeps the field editor's original caret color while it owns the selection.
@@ -345,11 +328,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     hovered = inside
     if inside {
       if !expanded, let peek = activity.activePeek {
-        let promptID: String?
-        switch peek {
-        case .permission(let row): promptID = seenPermissions[row.id]
-        case .completion: promptID = nil
-        }
+        let promptID: String? = if case .permission(let row) = peek { seenPermissions[row.id] } else { nil }
         hoveredPeek = (threadID: peek.id, promptID: promptID)
       }
       if !expanded { updatePanel() }

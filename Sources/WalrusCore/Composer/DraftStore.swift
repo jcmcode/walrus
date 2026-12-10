@@ -250,12 +250,7 @@ package final class DraftStore: @unchecked Sendable {
       guard next.trays != trays else { return }
       next.trays = trays
       extras = next
-      guard let url else { return }
-      // No draft handed over yet this run: the file's own drafts go out unchanged.
-      pending = pending ?? submitted ?? Self.readable(url, limit: fileLimit).map(Self.decode) ?? [:]
-      guard !scheduled else { return }
-      scheduled = true
-      queue.asyncAfter(deadline: .now() + delay) { [self] in writePending() }
+      scheduleWrite(nil)
     }
   }
 
@@ -278,12 +273,18 @@ package final class DraftStore: @unchecked Sendable {
   package func save(_ drafts: [UUID: String]) {
     lock.withLock {
       submitted = drafts
-      guard url != nil else { return }
-      pending = drafts
-      guard !scheduled else { return }
-      scheduled = true
-      queue.asyncAfter(deadline: .now() + delay) { [self] in writePending() }
+      scheduleWrite(drafts)
     }
+  }
+
+  /// Call with `lock` held. Schedules a debounced write of `drafts`; nil carries the drafts
+  /// already waiting or, with no draft handed over yet this run, the file's own unchanged.
+  private func scheduleWrite(_ drafts: [UUID: String]?) {
+    guard let url else { return }
+    pending = drafts ?? pending ?? submitted ?? Self.readable(url, limit: fileLimit).map(Self.decode) ?? [:]
+    guard !scheduled else { return }
+    scheduled = true
+    queue.asyncAfter(deadline: .now() + delay) { [self] in writePending() }
   }
 
   /// Write anything still waiting, and return once it is on disk (call on quit).
@@ -407,11 +408,7 @@ package final class DraftStore: @unchecked Sendable {
       next.outbox.removeAll { ids.contains($0.id) }
       guard next.outbox.count != before else { return }
       extras = next
-      guard let url else { return }
-      pending = pending ?? submitted ?? Self.readable(url, limit: fileLimit).map(Self.decode) ?? [:]
-      guard !scheduled else { return }
-      scheduled = true
-      queue.asyncAfter(deadline: .now() + delay) { [self] in writePending() }
+      scheduleWrite(nil)
     }
   }
 
@@ -616,12 +613,15 @@ package final class DraftStore: @unchecked Sendable {
       name: e["name"] as? String, mimeType: e["mimeType"] as? String)
   }
 
+  /// One top-level value of a saved file, or nil when the file or the value is the wrong shape.
+  private static func field<Value>(_ key: String, of data: Data) -> Value? {
+    (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?[key] as? Value
+  }
+
   /// The outbox in a saved file. Never fails, like `decode`: an entry of the wrong shape
   /// is skipped on its own.
   package static func decodeOutbox(_ data: Data) -> [Submission] {
-    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let saved = object["outbox"] as? [Any]
-    else { return [] }
+    guard let saved: [Any] = field("outbox", of: data) else { return [] }
     let entries = saved.compactMap { value -> Submission? in
       guard let e = value as? [String: Any], let id = e["id"] as? String, !id.isEmpty,
         let thread = (e["thread"] as? String).flatMap(UUID.init(uuidString:)), let text = e["text"] as? String
@@ -635,18 +635,14 @@ package final class DraftStore: @unchecked Sendable {
 
   /// The put-back submission ids in a saved file. Never fails, like `decode`.
   package static func decodeRestored(_ data: Data) -> [String] {
-    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let saved = object["restoredSubmissions"] as? [Any]
-    else { return [] }
+    guard let saved: [Any] = field("restoredSubmissions", of: data) else { return [] }
     return Array(saved.compactMap { $0 as? String }.suffix(maxRestored))
   }
 
   /// The attachment trays in a saved file, whether or not their files still exist. Never
   /// fails, like `decode`: an entry of the wrong shape is skipped on its own.
   package static func decodeTrays(_ data: Data) -> [UUID: [Attachment]] {
-    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let saved = object["attachments"] as? [String: Any]
-    else { return [:] }
+    guard let saved: [String: Any] = field("attachments", of: data) else { return [:] }
     var trays: [UUID: [Attachment]] = [:]
     for (key, value) in saved {
       guard let id = UUID(uuidString: key), let entries = value as? [Any] else { continue }
@@ -671,9 +667,7 @@ package final class DraftStore: @unchecked Sendable {
 
   /// Which thread took each returned prompt, as saved. Never fails, like `decode`.
   package static func decodeReturnedThreads(_ data: Data) -> [String: UUID] {
-    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let saved = object["returnedThreads"] as? [String: Any]
-    else { return [:] }
+    guard let saved: [String: Any] = field("returnedThreads", of: data) else { return [:] }
     var out: [String: UUID] = [:]
     for (id, value) in saved.prefix(maxReturnReceipts) {
       if let thread = (value as? String).flatMap(UUID.init(uuidString:)) { out[id] = thread }
@@ -683,25 +677,19 @@ package final class DraftStore: @unchecked Sendable {
 
   /// The threads whose draft a saved file keeps whole. Never fails, like `decode`.
   package static func decodeUncapped(_ data: Data) -> Set<UUID> {
-    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let saved = object["uncapped"] as? [Any]
-    else { return [] }
+    guard let saved: [Any] = field("uncapped", of: data) else { return [] }
     return Set(saved.prefix(maxDrafts).compactMap { ($0 as? String).flatMap(UUID.init(uuidString:)) })
   }
 
   /// The returned-prompt receipts in a saved file. Never fails, like `decode`.
   package static func decodeReturns(_ data: Data) -> [String] {
-    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let saved = object["returned"] as? [Any]
-    else { return [] }
+    guard let saved: [Any] = field("returned", of: data) else { return [] }
     return Array(saved.compactMap { $0 as? String }.suffix(maxReturnReceipts))
   }
 
   /// Never fails: a garbled file, or entries of the wrong shape, are skipped.
   package static func decode(_ data: Data) -> [UUID: String] {
-    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let saved = object["drafts"] as? [String: Any]
-    else { return [:] }
+    guard let saved: [String: Any] = field("drafts", of: data) else { return [:] }
     var drafts: [UUID: String] = [:]
     for (key, value) in saved {
       guard let id = UUID(uuidString: key), let text = value as? String else { continue }

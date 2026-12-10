@@ -13,7 +13,9 @@ enum GitStatusShare {
   /// Directory -> the summary of a panel's last changed status, so a chrome that starts
   /// watching a covered checkout (or reset its own on a selection change) has one to show.
   private static var latest: [String: GitSyncSummary] = [:]
-  private static var listeners: [ObjectIdentifier: (String, GitSyncSummary) -> Void] = [:]
+  /// Kept with their owner held weakly, so a monitor that is gone (SwiftUI builds and drops
+  /// one on every `RootView.init`) is forgotten at the next registration.
+  private static var listeners: [(owner: () -> AnyObject?, body: (String, GitSyncSummary) -> Void)] = []
 
   static func panelAppeared(_ cwd: String) { panels[cwd, default: 0] += 1 }
   static func panelDisappeared(_ cwd: String) {
@@ -31,7 +33,7 @@ enum GitStatusShare {
     polled[cwd] = Date()
     if let summary {
       latest[cwd] = summary
-      for listener in listeners.values { listener(cwd, summary) }
+      for listener in listeners { listener.body(cwd, summary) }
     }
   }
 
@@ -47,7 +49,8 @@ enum GitStatusShare {
   }
 
   static func listen(_ owner: AnyObject, _ body: @escaping (String, GitSyncSummary) -> Void) {
-    listeners[ObjectIdentifier(owner)] = body
+    listeners.removeAll { $0.owner() == nil }
+    listeners.append(({ [weak owner] in owner }, body))
   }
 }
 

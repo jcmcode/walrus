@@ -1,12 +1,6 @@
 import Foundation
 import WalrusCore
 
-private func scratchDir(_ label: String) -> String {
-  let url = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-\(label)-\(UUID().uuidString)")
-  try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-  return url.resolvingSymlinksInPath().path
-}
-
 private func write(_ text: String, _ path: String) {
   let dir = (path as NSString).deletingLastPathComponent
   try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -547,7 +541,7 @@ func rambleSavedLaunchTests(_ t: T) throws {
   }
   try git(repo, ["commit", "--allow-empty", "-m", "initial"])
   let dir = URL(fileURLWithPath: root)
-  let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  let store = makeStore(in: dir)
   let project = Project(name: "Fixture", path: repo)
   var board = Ramble(projectID: project.id)
   let branch = "ramble/saved"
@@ -1078,10 +1072,7 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
     let hostBridge = "/tmp/walrus-setup-host-\(UUID()).sock"
     var project = Project(id: projectID, name: "SetupRepo", path: repo)
     project.worktreeSetup = setup
-    var index = AppState()
-    index.projects = [project]
-    index.threads = [parent, forkParent]
-    store.save(index)
+    store.seed(project, [parent, forkParent])
     store.flush()
 
     var mirrors: [UUID: ThreadSession] = [:]

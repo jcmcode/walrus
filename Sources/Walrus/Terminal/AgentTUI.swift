@@ -256,8 +256,7 @@ struct ThreadModeSwitch: View {
       }
     }
     .padding(2)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: 7))
-    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, radius: 7)
     .disabled(!enabled)
     .opacity(enabled ? 1 : 0.55)
     .help(

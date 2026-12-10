@@ -89,15 +89,8 @@ enum LayoutSoakSnapshots {
     MarkdownParser.purgeCache()
     spin(1.0)
 
-    if !window.occlusionState.contains(.visible) {
-      // Something passed over it (a Space switch, a full-screen app): bring it back first.
-      window.orderFrontRegardless()
-      spin(0.6)
-    }
-    if !window.occlusionState.contains(.visible) {
-      print("layout-soak: window is occluded, so SwiftUI skips the passes that loop; result is meaningless")
-      exit(1)
-    }
+    requireVisible(
+      window, else: "layout-soak: window is occluded, so SwiftUI skips the passes that loop; result is meaningless")
     requireDisplayFrames(host)
     let cpu = mainThreadCPU(during: 3.0)
     let verdict = cpu <= idleBudget ? "settled" : "SPINNING"
@@ -125,6 +118,16 @@ enum LayoutSoakSnapshots {
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     window.level = .floating
     return window
+  }
+
+  /// Something may have passed over the window (a Space switch, a full-screen app): bring it
+  /// back, and end the run with `message` if it stays occluded.
+  private static func requireVisible(_ window: NSWindow, else message: String) {
+    if !window.occlusionState.contains(.visible) {
+      window.orderFrontRegardless()
+      spin(0.6)
+    }
+    guard window.occlusionState.contains(.visible) else { print(message); exit(1) }
   }
 
   /// The soak window is at alpha 0 on the bet that macOS still drives its display cycle.
@@ -367,11 +370,7 @@ enum LayoutSoakSnapshots {
     }
     func checkIdle(_ label: String) {
       spin(0.8)
-      if !window.occlusionState.contains(.visible) {
-        window.orderFrontRegardless()
-        spin(0.6)
-      }
-      guard window.occlusionState.contains(.visible) else { print("theme-soak: window occluded"); exit(1) }
+      requireVisible(window, else: "theme-soak: window occluded")
       let cpu = mainThreadCPU(during: 1.5)
       print(String(format: "theme-soak %@ idle %.1f%%", label, cpu * 100))
       if cpu > idleBudget { exit(1) }
@@ -538,16 +537,6 @@ enum LayoutSoakSnapshots {
     let start = threadCPUTime()
     spin(seconds)
     return (threadCPUTime() - start) / seconds
-  }
-}
-
-private extension NSView {
-  func firstDescendant<T: NSView>(of type: T.Type) -> T? {
-    for sub in subviews {
-      if let hit = sub as? T { return hit }
-      if let hit = sub.firstDescendant(of: type) { return hit }
-    }
-    return nil
   }
 }
 

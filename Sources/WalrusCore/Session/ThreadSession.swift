@@ -456,10 +456,8 @@ public class ThreadSession {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
     if handedOff {
-      appendItem(
-        ChatItem(
-          kind: .info,
-          text: "This conversation is open in the terminal — close it there first or click Continue here."))
+      appendItem(ChatItem(kind: .info,
+        text: "This conversation is open in the terminal — close it there first or click Continue here."))
       flushItems()
       return false
     }
@@ -668,13 +666,18 @@ public class ThreadSession {
     var item = reducer.items[i]
     change(&item)
     guard item != reducer.items[i] else { return true }
+    replaceRow(item, at: i)
+    flushItems()
+    return true
+  }
+
+  /// One row edited in place: a mirror gets that row, not a snapshot.
+  private func replaceRow(_ item: ChatItem, at i: Int) {
     withMutation(keyPath: \.items) {
       reducer.replacePresentationItem(item, at: i)
       updateRow(item, at: i)
     }
     onRowEdits?(IndexSet(integer: i))
-    flushItems()
-    return true
   }
 
   /// Returns once what `onItemsChange` was last handed is on disk. Set by whatever saves
@@ -935,9 +938,7 @@ public class ThreadSession {
     do {
       let r = try await a.setConfigOption(sid, id, value)
       guard isLive(gen, a) else { return false }
-      if let i = options.settings.firstIndex(where: { $0.id == id }) {
-        options.settings[i].current = value
-      }
+      if let i = options.settings.firstIndex(where: { $0.id == id }) { options.settings[i].current = value }
       applyConfigOptions(r["configOptions"])
       publishOptions()
       rememberSetting(id, value)
@@ -998,26 +999,12 @@ public class ThreadSession {
     }
 
     var problems: [String] = []
-    var modelID: String?
-    if let model {
-      if let hit = Self.matchChoice(model, in: models) {
-        modelID = hit
-      } else {
-        problems.append(Self.unavailable("model", model, offered: models))
-      }
-    }
-    var modeID: String?
+    let modelID = model.flatMap { Self.matchChoice($0, in: models) }
+    if let model, modelID == nil { problems.append(Self.unavailable("model", model, offered: models)) }
     // Applied after validation, so a refused request elsewhere changes nothing.
-    var defaultAuto = false
-    if let mode, Self.isDefaultAutoRequest(mode, modes: options.modes) {
-      defaultAuto = true
-    } else if let mode {
-      if let hit = Self.matchMode(mode, in: modes) {
-        modeID = hit
-      } else {
-        problems.append(Self.unavailable("mode", mode, offered: modes))
-      }
-    }
+    let defaultAuto = mode.map { Self.isDefaultAutoRequest($0, modes: options.modes) } ?? false
+    let modeID = defaultAuto ? nil : mode.flatMap { Self.matchMode($0, in: modes) }
+    if let mode, !defaultAuto, modeID == nil { problems.append(Self.unavailable("mode", mode, offered: modes)) }
     // A model change can change the levels on offer (effort differs per model),
     // so values are then checked again once the new model's options are in.
     let modelChanging = modelID != nil && modelID != options.currentModel
@@ -1321,11 +1308,8 @@ public class ThreadSession {
           guard !stale(), agent === a, a.isRunning else { throw error }
           replay = nil
           sessionID = nil
-          appendItem(
-            ChatItem(
-              kind: .info,
-              text: "Couldn't restore the previous \(spec.name) session (\(Self.describe(error))). Started a new one."
-            ))
+          appendItem(ChatItem(kind: .info,
+            text: "Couldn't restore the previous \(spec.name) session (\(Self.describe(error))). Started a new one."))
           setup = try await a.newSession()
         }
       } else {
@@ -1336,8 +1320,7 @@ public class ThreadSession {
       if thread.acpSessionID != setup.sessionID {
         updateThread { $0.acpSessionID = setup.sessionID }
       }
-      options = SessionOptions(
-        modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
+      options = SessionOptions(modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
       publishOptions(onConnect: true)
       isConnected = true
       let statusRequest = thread.isStatusAgent == true ? thread : nil
@@ -1456,14 +1439,12 @@ public class ThreadSession {
     if preferReadOnlyMode {
       guard let ro = Self.preferredReadOnlyModeID(in: modes) else {
         if isHandoffSummarizer {
-          failReadOnly("\(spec.name) has no read-only mode. Choose another summarizer.")
-          return
+          return failReadOnly("\(spec.name) has no read-only mode. Choose another summarizer.")
         }
-        failReadOnly(
+        return failReadOnly(
           thread.isStatusAgent == true
             ? "\(spec.name) doesn't offer a plan or read-only mode, so it can't run \(StatusFeature.name). Pick another agent in Settings › \(StatusFeature.name)."
             : "\(spec.name) doesn't offer a plan or read-only mode, so it can't plan rambles. Pick another planner agent in Settings › Ramble.")
-        return
       }
       if ro != options.currentMode {
         do {
@@ -1472,8 +1453,7 @@ public class ThreadSession {
           options.currentMode = ro
         } catch {
           guard isLive(gen, a) else { return }
-          failReadOnly("Couldn't switch \(spec.name) to its read-only mode: \(Self.describe(error))")
-          return
+          return failReadOnly("Couldn't switch \(spec.name) to its read-only mode: \(Self.describe(error))")
         }
       }
       currentMode = ro
@@ -1606,11 +1586,7 @@ public class ThreadSession {
     setStatus(.working)
     let gen = generation
     Task {
-      guard self.isLive(gen, a) else { return }
-      if self.turnDropped {
-        self.turnEnded("cancelled")
-        return
-      }
+      if self.turnStopped(gen, a) { return }
       do {
         if await self.filesGone(msg, gen, a) { return }
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
@@ -1628,21 +1604,13 @@ public class ThreadSession {
             let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
             return (encoder.encode(sid, blocks: blocks), PromptReplay.digests(blocks, agentName: name))
           }.value
-          guard self.isLive(gen, a) else { return }
-          if self.turnDropped {
-            self.turnEnded("cancelled")
-            return
-          }
+          if self.turnStopped(gen, a) { return }
         }
         // On disk as being handed over before it is: a crash from here on leaves a row a
         // later replay can confirm, not one that says the agent never got it.
         if self.markDispatched(msg.id, true, digests: digests), let saved = self.itemsSaved {
           let written = await saved()
-          guard self.isLive(gen, a) else { return }
-          if self.turnDropped {
-            self.turnEnded("cancelled")
-            return
-          }
+          if self.turnStopped(gen, a) { return }
           guard written else {
             self.refuseBeforeSend(msg, reason: "The transcript couldn't be saved.")
             return
@@ -1678,6 +1646,15 @@ public class ThreadSession {
     }
   }
 
+  /// After a suspension in a turn that hasn't written its prompt: true when the turn can't
+  /// go on, because the connection was replaced or a Stop dropped it (which ends it here).
+  private func turnStopped(_ gen: Int, _ a: ACPAgent) -> Bool {
+    guard isLive(gen, a) else { return true }
+    guard turnDropped else { return false }
+    turnEnded("cancelled")
+    return true
+  }
+
   /// Checks `msg`'s files off the main actor (`DraftStore.probeAvailable`, bounded, so a
   /// stalled mount can't freeze the sessions); a check that doesn't answer counts as
   /// missing. True when the turn stops here: the files are gone (the prompt is refused,
@@ -1685,11 +1662,7 @@ public class ThreadSession {
   private func filesGone(_ msg: QueuedMessage, _ gen: Int, _ a: ACPAgent) async -> Bool {
     guard !msg.attachments.isEmpty else { return false }
     let found = await DraftStore.probeAvailable(msg.attachments)
-    guard isLive(gen, a) else { return true }
-    if turnDropped {
-      turnEnded("cancelled")
-      return true
-    }
+    if turnStopped(gen, a) { return true }
     let missing = found.map { zip(msg.attachments, $0).filter { !$0.1 }.map(\.0) } ?? msg.attachments
     guard !missing.isEmpty else { return false }
     let names = missing.map(\.name).joined(separator: ", ")
@@ -1760,11 +1733,7 @@ public class ThreadSession {
     else { return }
     var item = reducer.items[i]
     item.worked = seconds
-    withMutation(keyPath: \.items) {
-      reducer.replacePresentationItem(item, at: i)
-      updateRow(item, at: i)
-    }
-    onRowEdits?(IndexSet(integer: i))
+    replaceRow(item, at: i)
   }
 
   /// A Retry of a prompt the agent had already been sent: its history may now hold that turn
@@ -1779,11 +1748,7 @@ public class ThreadSession {
       let previous = item.promptDigests ?? []
       item.promptDigests = previous + digests.filter { !previous.contains($0) }
     }
-    withMutation(keyPath: \.items) {
-      reducer.replacePresentationItem(item, at: i)
-      updateRow(item, at: i)
-    }
-    onRowEdits?(IndexSet(integer: i))
+    replaceRow(item, at: i)
   }
 
   /// What a `session/load` replay adds after the cached transcript: the turns that
@@ -2182,11 +2147,7 @@ public class ThreadSession {
     if fatal {
       let a = agent
       resetConnection()
-      if isHandoffSummarizer {
-        a?.terminateNow(grace: 0.1)
-      } else {
-        a?.stop()
-      }
+      if isHandoffSummarizer { a?.terminateNow(grace: 0.1) } else { a?.stop() }
     }
     let failed = holdForRetry(active, clearingQueue: fatal)
     showError(msg, retrying: failed)
@@ -2362,14 +2323,9 @@ public class ThreadSession {
   public nonisolated static func matchSetting(_ key: String, in settings: [SessionSetting]) -> SessionSetting? {
     let want = norm(key)
     guard !want.isEmpty else { return nil }
-    if let hit = settings.first(where: { norm($0.id) == want || norm($0.name) == want }) {
-      return hit
-    }
-    if let hit = settings.first(where: { $0.category.map(norm) == want }) { return hit }
-    if isEffortKey(key) {
-      return settings.first { $0.category == "thought_level" }
-    }
-    return nil
+    return settings.first { norm($0.id) == want || norm($0.name) == want }
+      ?? settings.first { $0.category.map(norm) == want }
+      ?? (isEffortKey(key) ? settings.first { $0.category == "thought_level" } : nil)
   }
 
   /// Names callers use for the reasoning-effort option across agents.

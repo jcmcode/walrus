@@ -44,9 +44,7 @@ extension AppModel {
   @discardableResult
   func newRamble(in project: Project) -> Ramble {
     if project.id != spaces.active { switchProject(project.id) }
-    kanbanProject = nil
-    githubProject = nil
-    closeGitGraph()
+    leaveBoards()
     // Reuse an untouched ramble instead of piling up empty ones.
     if let empty = rambles(in: project.id).first(where: { $0.entries.isEmpty && $0.tasks.isEmpty }) {
       openRambleID = empty.id
@@ -75,9 +73,7 @@ extension AppModel {
   func openRamble(_ id: UUID) {
     guard let d = ramble(id) else { return }
     if d.projectID != spaces.active { switchProject(d.projectID) }
-    kanbanProject = nil
-    githubProject = nil
-    closeGitGraph()
+    leaveBoards()
     openRambleID = id
     showMainWindow()
   }

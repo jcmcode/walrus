@@ -5,7 +5,7 @@ import WalrusCore
 /// Theme selection: the Settings → Appearance pane (theme picker, accent, density) and the
 /// picker grid on its own, rendered in whichever theme `WALRUS_SNAPSHOT_THEME` selects.
 @MainActor
-enum ThemeSnapshots {
+enum ThemeSnapshots: SnapshotArea {
   /// Check both ends of the tint and desktop ranges. With bounded sRGB mixing, any
   /// other tint or wallpaper lies between these luminance extremes.
   static func checkContrast() {

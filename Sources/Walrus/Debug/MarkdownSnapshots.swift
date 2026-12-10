@@ -7,7 +7,7 @@ import WalrusCore
 /// and the top bar button. Also checks the open → live reload → edit → save path and
 /// exits non-zero if it breaks.
 @MainActor
-enum MarkdownSnapshots {
+enum MarkdownSnapshots: SnapshotArea {
   static let plan = """
     # Plan: tidy the split layout
 
@@ -144,8 +144,7 @@ enum MarkdownSnapshots {
     }
 
     do { try checkFlow(model(7) { _ in }, plan: planURL, threadID: a, projectDir: projectDir) } catch {
-      print("FAIL markdown flow: \(error)")
-      exit(EXIT_FAILURE)
+      Snapshots.fail("markdown flow: \(error)")
     }
     print("markdown flow ok")
   }
@@ -159,8 +158,7 @@ enum MarkdownSnapshots {
   private static func checkFlow(_ m: AppModel, plan: URL, threadID: UUID, projectDir: URL) throws {
     func expect(_ ok: Bool, _ what: String) throws { if !ok { throw Failure(description: what) } }
     func spin(_ seconds: TimeInterval = 0.6, until done: () -> Bool = { false }) {
-      let end = Date().addingTimeInterval(seconds)
-      while Date() < end, !done() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+      Snapshots.wait(upTo: seconds, step: 0.03, until: done)
     }
 
     m.openFile("docs/plan.md", in: threadID)

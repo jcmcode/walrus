@@ -122,9 +122,7 @@ public struct TranscriptReducer: Sendable {
       if !gauges.isEmpty { fx.append(.rateLimits(gauges)) }
       return fx
     case "session_info_update":
-      if let t = update["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !t.isEmpty
-      {
+      if let t = update["title"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
         return [.title(t)]
       }
     default: break
@@ -365,9 +363,7 @@ public struct SessionOptions: Hashable, Sendable {
       currentMode = m["currentModeId"]?.string
     }
     if let m = models {
-      self.models = (m["availableModels"]?.array ?? []).compactMap {
-        Self.choice($0, idKey: "modelId")
-      }
+      self.models = (m["availableModels"]?.array ?? []).compactMap { Self.choice($0, idKey: "modelId") }
       currentModel = m["currentModelId"]?.string
     }
     apply(configOptions: configOptions)

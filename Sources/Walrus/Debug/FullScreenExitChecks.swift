@@ -13,9 +13,10 @@ enum FullScreenExitChecks {
       return
     }
     var failures: [String] = []
-    func window(_ style: NSWindow.StyleMask, size: CGSize, id: String? = nil) -> NSWindow {
+    /// Borderless like every debug window: AppKit moves a titled one onto a screen.
+    func window(size: CGSize, id: String? = nil) -> NSWindow {
       let w = NSWindow(
-        contentRect: NSRect(origin: CGPoint(x: -30_000, y: -30_000), size: size), styleMask: style,
+        contentRect: NSRect(origin: CGPoint(x: -30_000, y: -30_000), size: size), styleMask: [.borderless],
         backing: .buffered, defer: false)
       w.isReleasedWhenClosed = false
       w.alphaValue = 0
@@ -23,31 +24,30 @@ enum FullScreenExitChecks {
       w.orderBack(nil)
       return w
     }
-    func wait(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    func wait(_ seconds: TimeInterval) { Snapshots.spin(seconds) }
     func post(_ name: Notification.Name, _ w: NSWindow) { NotificationCenter.default.post(name: name, object: w) }
 
     /// One exit. `stuck` stages what a failed exit leaves: the window ordered out and a
     /// screen-sized picture of it on screen. Returns the windows to inspect.
     func exit(stuck: Bool, announceEnd: Bool) -> (main: NSWindow, picture: NSWindow?, others: [NSWindow]) {
-      // Borderless like every debug window: AppKit moves a titled one onto a screen.
-      let main = window([.borderless], size: CGSize(width: 900, height: 600), id: "main")
+      let main = window(size: CGSize(width: 900, height: 600), id: "main")
       // There before full screen, so never the exit's own: same shape as the picture.
-      let old = window([.borderless], size: screen)
+      let old = window(size: screen)
       let guardian = FullScreenExitGuard(window: main, stallDeadline: 0.3, stallConfirmation: 0.1, settleDelay: 0.15)
       post(NSWindow.willEnterFullScreenNotification, main)
       post(NSWindow.didEnterFullScreenNotification, main)
       // Made while in full screen but not the picture: a small panel, one of our own windows
       // and a floating one.
-      let small = window([.borderless], size: CGSize(width: 269, height: 32))
-      let ours = window([.borderless], size: screen, id: "scratch")
-      let floating = window([.borderless], size: screen)
+      let small = window(size: CGSize(width: 269, height: 32))
+      let ours = window(size: screen, id: "scratch")
+      let floating = window(size: screen)
       floating.level = .floating
       // AppKit may make the picture on either side of announcing the exit.
       var picture: NSWindow?
-      if stuck, !announceEnd { picture = window([.borderless], size: screen) }
+      if stuck, !announceEnd { picture = window(size: screen) }
       post(NSWindow.willExitFullScreenNotification, main)
       if stuck {
-        if picture == nil { picture = window([.borderless], size: screen) }
+        if picture == nil { picture = window(size: screen) }
         main.orderOut(nil)
       }
       if announceEnd { post(NSWindow.didExitFullScreenNotification, main) }
@@ -78,7 +78,7 @@ enum FullScreenExitChecks {
     // AppKit announces first, and whether or not the exit's end is announced.
     for closeFirst in [true, false] {
       for announceEnd in [true, false] {
-        let main = window([.borderless], size: CGSize(width: 900, height: 600), id: "main")
+        let main = window(size: CGSize(width: 900, height: 600), id: "main")
         let guardian = FullScreenExitGuard(window: main, stallDeadline: 0.3, stallConfirmation: 0.1, settleDelay: 0.15)
         post(NSWindow.willEnterFullScreenNotification, main)
         post(NSWindow.didEnterFullScreenNotification, main)
@@ -95,12 +95,12 @@ enum FullScreenExitChecks {
     }
 
     // A slow exit whose end arrives inside the confirmation gap is healthy: nothing is touched.
-    let slow = window([.borderless], size: CGSize(width: 900, height: 600), id: "main")
+    let slow = window(size: CGSize(width: 900, height: 600), id: "main")
     let slowGuard = FullScreenExitGuard(window: slow, stallDeadline: 0.2, stallConfirmation: 0.4, settleDelay: 0.6)
     post(NSWindow.willEnterFullScreenNotification, slow)
     post(NSWindow.didEnterFullScreenNotification, slow)
     post(NSWindow.willExitFullScreenNotification, slow)
-    let live = window([.borderless], size: screen)
+    let live = window(size: screen)
     wait(0.35)
     post(NSWindow.didExitFullScreenNotification, slow)
     wait(0.3)

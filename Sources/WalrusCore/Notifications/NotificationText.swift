@@ -103,8 +103,9 @@ package enum NotificationText {
   /// gets the placeholder "Tool call". Nil unless the input is an object carrying exactly
   /// one of the known command fields as a string (Claude and Codex `command`, agy
   /// `CommandLine`); an argument list or an unknown shape is not guessed at.
-  package static func command(of tool: ToolInfo) -> String? {
-    guard let input = executeInput(of: tool) else { return nil }
+  package static func command(of tool: ToolInfo) -> String? { executeInput(of: tool).flatMap(commandLine) }
+
+  private static func commandLine(in input: [String: Any]) -> String? {
     let found = commandKeys.compactMap { input[$0] }
     return found.count == 1 ? found[0] as? String : nil
   }
@@ -137,13 +138,7 @@ package enum NotificationText {
     guard let tool = permission?.tool else {
       return PermissionSummary(body: "\(who) needs your input", complete: false)
     }
-    if let input = executeInput(of: tool),
-      let found = { () -> String? in
-        let values = commandKeys.compactMap { input[$0] }
-        return values.count == 1 ? values[0] as? String : nil
-      }()
-    {
-      let command = found
+    if let input = executeInput(of: tool), let command = commandLine(in: input) {
       let lines = command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
       if lines > 1 { return described("wants to run a \(lines)-line command") }
       if command.unicodeScalars.contains(where: isUndisplayed) {

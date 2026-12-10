@@ -15,7 +15,7 @@ enum ComposerKeyChecks {
     s.currentMode = sample.currentMode
     var failures: [String] = []
     func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
-    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.15)) }
+    func settle() { Snapshots.spin(0.15) }
 
     // A second thread of the same project, loaded, whose prompt the first can recall.
     let other = ThreadInfo(
@@ -33,31 +33,12 @@ enum ComposerKeyChecks {
       r.model.drafts[s.thread.id] = nil
     }
 
-    let size = CGSize(width: 700, height: 160)
-    let host = NSHostingView(
-      rootView: ComposerView(session: s).environment(r.model).frame(width: size.width, height: size.height))
-    host.frame = NSRect(origin: .zero, size: size)
-    let window = NSWindow(
-      contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
-      styleMask: [.borderless], backing: .buffered, defer: false)
-    window.alphaValue = 0
-    window.ignoresMouseEvents = true
-    window.isReleasedWhenClosed = false
+    let (window, editor) = mount(s, in: r.model, size: CGSize(width: 700, height: 160))
     defer {
       window.contentView = nil
       window.close()
     }
-    window.contentView = host
-    window.orderBack(nil)
-    host.layoutSubtreeIfNeeded()
-    settle()
-
-    func find(_ view: NSView) -> ComposerNSTextView? {
-      if let tv = view as? ComposerNSTextView { return tv }
-      for sub in view.subviews { if let tv = find(sub) { return tv } }
-      return nil
-    }
-    guard let tv = find(host) else {
+    guard let tv = editor else {
       print("composer keys: FAILED: no editor in the composer")
       return
     }
@@ -73,11 +54,7 @@ enum ComposerKeyChecks {
         failures.append("no characters known for key \(keyCode)")
         return
       }
-      guard let e = NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
-        isARepeat: false, keyCode: keyCode)
-      else { return }
+      guard let e = Snapshots.keyDown(chars, code: keyCode, flags, in: window) else { return }
       tv.keyDown(with: e)
       settle()
     }
@@ -170,6 +147,17 @@ enum ComposerKeyChecks {
     print(failures.isEmpty ? "composer keys: ok" : failures.map { "composer keys: FAILED: \($0)" }.joined(separator: "\n"))
   }
 
+  /// A composer for `session` in a hidden window, and its editor once SwiftUI has mounted it.
+  private static func mount(
+    _ session: ThreadSession, in model: AppModel, size: CGSize
+  ) -> (NSWindow, ComposerNSTextView?) {
+    let composer = ComposerView(session: session).environment(model).frame(width: size.width, height: size.height)
+    let host = NSHostingView(rootView: composer)
+    let window = Snapshots.hiddenWindow(host, size: size)
+    Snapshots.spin(0.15)
+    return (window, host.firstDescendant(of: ComposerNSTextView.self))
+  }
+
   /// Hold the availability answer until the edit, Stop or navigation has happened.
   /// A late successful answer exercises the send even when the probe ignored cancellation.
   private static func peerChecks(_ r: Snapshots.Renderer, expect: (Bool, String) -> Void) {
@@ -194,34 +182,14 @@ enum ComposerKeyChecks {
       c.terminateNow()
       try? FileManager.default.removeItem(at: file)
     }
-    func wait(_ seconds: TimeInterval = 0.15) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    func wait(_ seconds: TimeInterval = 0.15) { Snapshots.spin(seconds) }
     func until(_ message: String, _ ready: () -> Bool) {
-      let deadline = Date().addingTimeInterval(3)
-      while !ready(), Date() < deadline { wait(0.01) }
-      expect(ready(), message)
+      expect(Snapshots.wait(upTo: 3, step: 0.01, until: ready), message)
     }
     var probes: [CheckedContinuation<[Bool]?, Never>] = []
     model.probeComposerFiles = { _ in await withCheckedContinuation { probes.append($0) } }
     func mount(_ session: ThreadSession, in owner: AppModel? = nil) -> (NSWindow, ComposerNSTextView?) {
-      let size = CGSize(width: 600, height: 120)
-      let composer = ComposerView(session: session)
-      let host = NSHostingView(rootView: composer.environment(owner ?? model).frame(width: size.width, height: size.height))
-      host.frame = NSRect(origin: .zero, size: size)
-      let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
-        styleMask: [.borderless], backing: .buffered, defer: false)
-      window.alphaValue = 0
-      window.ignoresMouseEvents = true
-      window.isReleasedWhenClosed = false
-      window.contentView = host
-      window.orderBack(nil)
-      host.layoutSubtreeIfNeeded()
-      wait()
-      func find(_ view: NSView) -> ComposerNSTextView? {
-        if let tv = view as? ComposerNSTextView { return tv }
-        for sub in view.subviews { if let tv = find(sub) { return tv } }
-        return nil
-      }
-      return (window, find(host))
+      Self.mount(session, in: owner ?? model, size: CGSize(width: 600, height: 120))
     }
     func unmount(_ w: NSWindow) {
       w.contentView = nil
@@ -229,12 +197,7 @@ enum ComposerKeyChecks {
       wait()
     }
     func returnNow(_ tv: ComposerNSTextView, _ w: NSWindow) {
-      guard let e = NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: w.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
-        isARepeat: false, keyCode: 36)
-      else { return }
-      tv.keyDown(with: e)
+      if let e = Snapshots.keyDown("\r", code: 36, in: w) { tv.keyDown(with: e) }
     }
     func start(_ tv: ComposerNSTextView, _ w: NSWindow) -> Task<Void, Never>? {
       let before = probes.count
@@ -415,8 +378,7 @@ enum ComposerKeyChecks {
         return expect(false, "expected the host to have stopped the child before its mounted mirror saw Stop")
       }
       finish(late)
-      let returnDeadline = Date().addingTimeInterval(5)
-      while returned.isEmpty && Date() < returnDeadline { wait(0.02) }
+      Snapshots.wait(upTo: 5, step: 0.02) { !returned.isEmpty }
       expect(returned.count == 1 && returned.first?.id != nil && child.lastError == nil,
         "the host did not return the stale composer's submission once")
       expect(delivered.queued.isEmpty && delivered.items.filter { $0.kind == .user }.map(\.text) == ["working"],
@@ -432,8 +394,7 @@ enum ComposerKeyChecks {
       returnNow(view, w)
       until("fresh hosted Return did not check the tray") { !probes.isEmpty }
       finish(child.composerFileCheck)
-      let deadline = Date().addingTimeInterval(5)
-      while child.queued.isEmpty && Date() < deadline { wait(0.02) }
+      Snapshots.wait(upTo: 5, step: 0.02) { !child.queued.isEmpty }
       expect(child.queued == ["follow-up"], "fresh Return after hosted Stop did not queue the follow-up")
     } catch {
       expect(false, "hosted composer check: \(error)")

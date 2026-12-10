@@ -163,13 +163,11 @@ private struct PalettePanel: View {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
               if items.isEmpty {
-                VStack(spacing: 6) {
-                  Text("No matches for “\(query)”")
-                    .font(Theme.ui(12.5))
-                    .foregroundStyle(Theme.textMuted)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
+                Text("No matches for “\(query)”")
+                  .font(Theme.ui(12.5))
+                  .foregroundStyle(Theme.textMuted)
+                  .frame(maxWidth: .infinity)
+                  .padding(.vertical, 28)
               } else {
                 ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
                   if query.isEmpty && (i == 0 || items[i - 1].category != item.category) {
@@ -221,8 +219,7 @@ private struct PalettePanel: View {
         .background(Theme.sidebar)
       }
       .frame(width: 580)
-      .background(SurfaceRole.popover.fill, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(12)).stroke(Theme.borderStrong, lineWidth: 1))
+      .outlined(SurfaceRole.popover.fill, stroke: Theme.borderStrong, radius: Theme.corner(12))
       .clipShape(RoundedRectangle(cornerRadius: Theme.corner(12)))
       .surfaceGlass(.popover, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
       .shadow(color: Theme.floatShadow(0.5), radius: 28, y: 12)

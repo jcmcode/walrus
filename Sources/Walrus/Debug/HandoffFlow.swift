@@ -59,9 +59,9 @@ import WalrusCore
 
     let savedItems = model.store.loadTranscript(source.id)
     func wait(_ description: String, until condition: () -> Bool) throws {
-      let deadline = Date().addingTimeInterval(195)
-      while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-      guard condition() else { throw HandoffSummary.Failure("Timed out waiting for \(description).") }
+      guard Snapshots.wait(upTo: 195, step: 0.05, until: condition) else {
+        throw HandoffSummary.Failure("Timed out waiting for \(description).")
+      }
     }
     let liveSummarizer = ProcessInfo.processInfo.environment["WALRUS_HANDOFF_SUMMARIZER"]
     let liveRecipient = ProcessInfo.processInfo.environment["WALRUS_HANDOFF_RECIPIENT"]

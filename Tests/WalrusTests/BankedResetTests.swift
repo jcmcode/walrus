@@ -238,8 +238,7 @@ func bankedResetStoreTests(_ t: T) throws {
     fake.readGate = gate
     let before = fake.reads
     Task { @MainActor in await store.refresh("codex", force: true) }  // blocks in read()
-    let until = Date().addingTimeInterval(3)
-    while fake.reads == before, Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    spin(3) { fake.reads != before }
     t.expect(store.isReading("codex"))
     run { await store.refresh("codex", force: true) }  // ignored: one read at a time
     t.eq(fake.reads, before + 1)
@@ -249,8 +248,7 @@ func bankedResetStoreTests(_ t: T) throws {
     let applied = run { await store.apply(c6) }
     t.eq(applied?.message, "Reset applied · 1 reset left")
     gate.signal()  // the stale read finishes now and must be dropped
-    let settle = Date().addingTimeInterval(0.3)
-    while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    spin(0.3) { false }
     if case .loaded(let r) = store.state(for: "codex") { t.eq(r.available, 1) } else { t.fail("not loaded") }
     t.eq(store.isReading("codex"), false)
 
@@ -346,8 +344,7 @@ private func require<V>(_ t: T, _ v: V?, file: StaticString = #filePath, line: U
 @MainActor private func run<R>(_ body: @escaping @MainActor () async -> R) -> R {
   var out: R?
   Task { @MainActor in out = await body() }
-  let until = Date().addingTimeInterval(10)
-  while out == nil, Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+  spin(10) { out != nil }
   return out!
 }
 

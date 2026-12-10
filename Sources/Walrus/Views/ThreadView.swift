@@ -164,6 +164,7 @@ private struct TerminalDrawer: View {
   @Binding var height: Double
   let maximumHeight: CGFloat
   @State private var dragStart: Double?
+  @State private var hover = false
 
   var body: some View {
     VStack(spacing: 0) {
@@ -177,8 +178,11 @@ private struct TerminalDrawer: View {
       .frame(height: 7)
       .contentShape(Rectangle())
       .onHover { inside in
+        hover = inside
         if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
       }
+      // Closing the drawer under the pointer sends no hover exit: pop what was pushed.
+      .onDisappear { if hover { NSCursor.pop() } }
       .gesture(
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
           .onChanged { v in
@@ -241,8 +245,7 @@ private struct AgentUnavailableBanner: View {
 extension View {
   fileprivate func slimBanner(border: Color = Theme.border) -> some View {
     padding(.horizontal, 12).padding(.vertical, 8)
-      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(border, lineWidth: 1))
+      .outlined(Theme.panel, stroke: border, radius: Theme.radiusLarge)
       .padding(.horizontal, 26).padding(.top, 4)
       .frame(maxWidth: 832)
       .frame(maxWidth: .infinity)

@@ -30,12 +30,8 @@ public enum Git {
   static func worktreePath(repo: String, branch: String, root: String) -> String {
     // "/" → "__" keeps feature/api and feature-api distinct.
     let safe = branch.replacingOccurrences(of: "/", with: "__")
-    let base: String
-    if root == "sibling" || root.isEmpty {
-      base = repo + ".worktrees"
-    } else {
-      base = Paths.expand(root) + "/" + URL(fileURLWithPath: repo).lastPathComponent
-    }
+    let base = root == "sibling" || root.isEmpty
+      ? repo + ".worktrees" : Paths.expand(root) + "/" + URL(fileURLWithPath: repo).lastPathComponent
     return base + "/" + safe
   }
 

@@ -58,27 +58,20 @@ enum FilesSnapshots {
     r.model.openFileRequest = nil
     imagePreviews(in: dir, renderer: r)
 
-    r.shot("settings-editor", CGSize(width: 520, height: 300), settle: 0.3) {
-      Form {
-        ExternalEditorSettingsSection()
+    func editorSettings(_ name: String) {
+      r.shot(name, CGSize(width: 520, height: 300), settle: 0.3) {
+        Form {
+          ExternalEditorSettingsSection()
+        }
+        .formStyle(.grouped)
       }
-      .formStyle(.grouped)
     }
+    editorSettings("settings-editor")
     let saved = r.model.config.externalEditor
     r.model.config.externalEditor = "/usr/bin/true --goto {path}:{line}"
-    r.shot("settings-editor-command", CGSize(width: 520, height: 300), settle: 0.3) {
-      Form {
-        ExternalEditorSettingsSection()
-      }
-      .formStyle(.grouped)
-    }
+    editorSettings("settings-editor-command")
     r.model.config.externalEditor = "zed '{path}:{line}"
-    r.shot("settings-editor-invalid", CGSize(width: 520, height: 300), settle: 0.3) {
-      Form {
-        ExternalEditorSettingsSection()
-      }
-      .formStyle(.grouped)
-    }
+    editorSettings("settings-editor-invalid")
     r.model.config.externalEditor = saved
   }
 

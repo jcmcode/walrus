@@ -135,50 +135,38 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   private var tokensBySecret: [String: SubagentCaller] = [:]
   private var secretByThread: [UUID: String] = [:]
 
-  public init(
-    socketPath: String? = nil,
-    secretKey: Data? = nil,
-    keyFileURL: URL? = nil
-  ) {
+  public init(socketPath: String? = nil, secretKey: Data? = nil, keyFileURL: URL? = nil) {
     preferredSocketPath = socketPath ?? Paths.defaultBridgeSocketPath
     boundPath = preferredSocketPath
     allowPIDFallback = socketPath == nil
     self.secretKey = secretKey ?? Self.loadOrCreateKey(at: keyFileURL ?? Paths.bridgeKeyFile)
   }
 
-  deinit {
-    stop()
-  }
+  deinit { stop() }
 
-  public var isRunning: Bool {
-    lock.withLock { listener != nil }
-  }
+  public var isRunning: Bool { lock.withLock { listener != nil } }
 
   /// Deterministic per-thread token derived from `secretKey`. Survives app restarts.
   public func token(for threadID: UUID) -> String {
-    let key = SymmetricKey(data: secretKey)
     let mac = HMAC<SHA256>.authenticationCode(
-      for: Data(threadID.uuidString.lowercased().utf8), using: key)
+      for: Data(threadID.uuidString.lowercased().utf8), using: SymmetricKey(data: secretKey))
     return mac.map { String(format: "%02x", $0) }.joined()
   }
 
   /// Register (or update) a thread's session token for MCP bridge auth.
   @discardableResult
   public func register(threadID: UUID, depth: Int) -> String {
-    lock.lock()
-    defer { lock.unlock() }
-    let caller = SubagentCaller(threadID: threadID, depth: depth)
-    let secret = secretByThread[threadID] ?? token(for: threadID)
-    secretByThread[threadID] = secret
-    tokensBySecret[secret] = caller
-    return secret
+    lock.withLock {
+      let secret = secretByThread[threadID] ?? token(for: threadID)
+      secretByThread[threadID] = secret
+      tokensBySecret[secret] = SubagentCaller(threadID: threadID, depth: depth)
+      return secret
+    }
   }
 
   public func unregister(threadID: UUID) {
-    lock.lock()
-    defer { lock.unlock() }
-    if let secret = secretByThread.removeValue(forKey: threadID) {
-      tokensBySecret.removeValue(forKey: secret)
+    lock.withLock {
+      if let secret = secretByThread.removeValue(forKey: threadID) { tokensBySecret.removeValue(forKey: secret) }
     }
   }
 
@@ -285,11 +273,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       _ = client?.write(message.line)
     }
     guard let msg = RPCMessage.parse(data) else {
-      send(
-        .response(
-          id: .int(0), result: nil,
-          error: RPCError(code: -32700, message: "Invalid JSON-RPC")))
-      return
+      return send(.response(id: .int(0), result: nil, error: RPCError(code: -32700, message: "Invalid JSON-RPC")))
     }
     let id: RPCID?
     let method: String
@@ -308,9 +292,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
        params["token"]?.string.flatMap { tokensBySecret[$0] }, requestHandler)
     }
     guard active else { return }
-    guard let caller else {
-      return fail(RPCError(code: -32001, message: "Unauthorized bridge token"))
-    }
+    guard let caller else { return fail(RPCError(code: -32001, message: "Unauthorized bridge token")) }
     guard let handler else {
       return fail(RPCError(code: RPCError.internalError, message: "Bridge handler not ready"))
     }
@@ -335,21 +317,16 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   }
 
   private static func loadOrCreateKey(at url: URL) -> Data {
-    if let existing = try? Data(contentsOf: url), existing.count >= 32 {
-      return Data(existing.prefix(32))
-    }
+    if let existing = try? Data(contentsOf: url), existing.count >= 32 { return Data(existing.prefix(32)) }
     var rng = SystemRandomNumberGenerator()
     let bytes = Data((0..<32).map { _ in UInt8.random(in: 0...255, using: &rng) })
-    try? FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try? bytes.write(to: url, options: .atomic)
     chmod(url.path, 0o600)
     return bytes
   }
 
-  fileprivate static func errnoString() -> String {
-    String(cString: strerror(errno))
-  }
+  fileprivate static func errnoString() -> String { String(cString: strerror(errno)) }
 }
 
 /// Thread-safe Unix-domain JSON-RPC client used by `walrus-mcp` (and tests) to talk
@@ -371,13 +348,9 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     self.token = token
   }
 
-  deinit {
-    close()
-  }
+  deinit { close() }
 
-  public func connect() throws {
-    _ = try connectOnce()
-  }
+  public func connect() throws { _ = try connectOnce() }
 
   private func connectOnce() throws -> BridgeConnection {
     connectLock.lock()
@@ -388,9 +361,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     }
     if let current { return current }
 
-    guard let addr = unixAddress(socketPath) else {
-      throw SubagentBridgeServer.BridgeError.pathTooLong(socketPath)
-    }
+    guard let addr = unixAddress(socketPath) else { throw SubagentBridgeServer.BridgeError.pathTooLong(socketPath) }
 
     let sock = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard sock >= 0 else {
@@ -501,12 +472,9 @@ public final class SubagentBridgeClient: @unchecked Sendable {
         sem.wait()
       }
       switch outcome {
-      case .success(let val):
-        return val
-      case .failure(SubagentBridgeServer.BridgeError.closed) where retryOnDrop && attempt == 0:
-        continue
-      case .failure(let err):
-        throw err
+      case .success(let val): return val
+      case .failure(SubagentBridgeServer.BridgeError.closed) where retryOnDrop && attempt == 0: continue
+      case .failure(let err): throw err
       }
     }
     throw SubagentBridgeServer.BridgeError.closed
@@ -515,11 +483,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
   public func request(_ method: String, params: [String: JSON] = [:]) async throws -> JSON {
     try await withCheckedThrowingContinuation { cont in
       DispatchQueue.global(qos: .userInitiated).async { [self] in
-        do {
-          cont.resume(returning: try self.requestSync(method, params: params))
-        } catch {
-          cont.resume(throwing: error)
-        }
+        cont.resume(with: Result { try self.requestSync(method, params: params) })
       }
     }
   }
@@ -527,10 +491,6 @@ public final class SubagentBridgeClient: @unchecked Sendable {
   private func receive(_ line: Data, from client: BridgeConnection) {
     guard case .response(let id, let result, let error) = RPCMessage.parse(line) else { return }
     let cb = lock.withLock { connection === client ? pending.removeValue(forKey: id) : nil }
-    if let error {
-      cb?(.failure(error))
-    } else {
-      cb?(.success(result ?? .null))
-    }
+    cb?(error.map { .failure($0) } ?? .success(result ?? .null))
   }
 }

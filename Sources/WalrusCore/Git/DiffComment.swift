@@ -63,12 +63,8 @@ package enum DiffComment {
 
   /// The fence outgrows any backtick run in the quoted code, so the code can't close it early.
   private static func fenced(_ lines: [String]) -> String {
-    var longest = 0, run = 0
-    for ch in lines.joined(separator: "\n") {
-      run = ch == "`" ? run + 1 : 0
-      longest = max(longest, run)
-    }
-    let fence = String(repeating: "`", count: max(3, longest + 1))
-    return fence + "diff\n" + lines.joined(separator: "\n") + "\n" + fence + "\n"
+    let body = lines.joined(separator: "\n")
+    let fence = CIFailures.fence(for: body)
+    return fence + "diff\n" + body + "\n" + fence + "\n"
   }
 }

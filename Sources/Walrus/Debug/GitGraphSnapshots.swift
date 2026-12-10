@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Offscreen design snapshots for the educational Git Branch Graph screen and rail entry.
 @MainActor
-enum GitGraphSnapshots {
+enum GitGraphSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let (graph, details) = fixtureGraph()
@@ -56,7 +56,6 @@ enum GitGraphSnapshots {
     st.branch = "feat/oauth-pkce"
     st.upstream = "origin/feat/oauth-pkce"
     st.ahead = 2
-    st.behind = 0
     st.files = [
       GitFileChange(path: "Sources/Auth/PKCE.swift", area: .staged, status: "M"),
       GitFileChange(path: "Sources/Auth/TokenStore.swift", area: .unstaged, status: "M"),
@@ -105,8 +104,7 @@ enum GitGraphSnapshots {
       GitGraphCommit(
         hash: hAuth1, shortHash: "b7c3e10", parents: [hMainMerge],
         subject: "Scaffold OAuth session store and keychain wrapper",
-        author: "Maya Lin", date: ago(3.5),
-        refs: []
+        author: "Maya Lin", date: ago(3.5)
       ),
       GitGraphCommit(
         hash: hMainMerge, shortHash: "8e7d6c5", parents: [hMain3, hUi2],
@@ -128,8 +126,7 @@ enum GitGraphSnapshots {
       GitGraphCommit(
         hash: hUi1, shortHash: "9a1b3c5", parents: [hMain2],
         subject: "Unify header pill spacing across panels",
-        author: "Sam Patel", date: ago(14.0),
-        refs: []
+        author: "Sam Patel", date: ago(14.0)
       ),
       GitGraphCommit(
         hash: hFix1, shortHash: "5f4e3d2", parents: [hMain2],
@@ -143,8 +140,7 @@ enum GitGraphSnapshots {
       GitGraphCommit(
         hash: hMain3, shortHash: "4c3b2a1", parents: [hMain2],
         subject: "Cache file index scans per working directory",
-        author: "Alex Rivera", date: ago(26.0),
-        refs: []
+        author: "Alex Rivera", date: ago(26.0)
       ),
       GitGraphCommit(
         hash: hMain2, shortHash: "2b1a9f8", parents: [hMain1],
@@ -155,8 +151,7 @@ enum GitGraphSnapshots {
       GitGraphCommit(
         hash: hMain1, shortHash: "1a0f8e7", parents: [],
         subject: "Initial Walrus workspace & ACP client architecture",
-        author: "Alex Rivera", date: ago(120.0),
-        refs: []
+        author: "Alex Rivera", date: ago(120.0)
       ),
     ]
 
@@ -171,11 +166,8 @@ enum GitGraphSnapshots {
       mainBranch: "main",
       currentBranch: "feat/oauth-pkce",
       headHash: hAuth2,
-      isDetachedHead: false,
       repoRoot: "/Users/dev/Projects/walrus",
-      status: dirty,
-      commitCap: GitGraph.defaultCommitCap,
-      wasTruncated: false
+      status: dirty
     )
 
     let details: [String: GitCommitDetail] = [
@@ -225,15 +217,13 @@ enum GitGraphSnapshots {
       GitGraphCommit(
         hash: h1, shortHash: "3c2b1a0", parents: [],
         subject: "Initial commit",
-        author: "Alex Rivera", date: now.addingTimeInterval(-86400),
-        refs: []
+        author: "Alex Rivera", date: now.addingTimeInterval(-86400)
       ),
     ]
 
     let graph = GitGraph.build(
       commits: commits,
       mainBranch: "main",
-      currentBranch: nil,
       headHash: h2,
       isDetachedHead: true,
       repoRoot: "/Users/dev/Projects/walrus"

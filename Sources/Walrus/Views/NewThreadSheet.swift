@@ -105,14 +105,7 @@ struct NewThreadSheet: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 9)
-                .background(
-                  active ? tint.opacity(0.14) : Theme.panel,
-                  in: RoundedRectangle(cornerRadius: Theme.corner(7))
-                )
-                .overlay(
-                  RoundedRectangle(cornerRadius: Theme.corner(7))
-                    .stroke(active ? tint.opacity(0.65) : Theme.border, lineWidth: 1)
-                )
+                .sheetCard(active ? tint.opacity(0.14) : Theme.panel, border: active ? tint.opacity(0.65) : Theme.border)
               }
               .buttonStyle(.plain)
             }
@@ -140,8 +133,7 @@ struct NewThreadSheet: View {
               .lineLimit(1).truncationMode(.head)
           }
           .padding(.horizontal, 10).padding(.vertical, 6)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-          .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
+          .sheetCard()
         }
 
         // Worktree toggle + branch
@@ -166,8 +158,7 @@ struct NewThreadSheet: View {
                 .font(Theme.mono(12))
                 .foregroundStyle(Theme.text)
                 .padding(.horizontal, 10).padding(.vertical, 7)
-                .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-                .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.borderStrong, lineWidth: 1))
+                .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
 
               if let derivedBranch {
                 Text("New branch “\(derivedBranch)”, named from the first message")
@@ -247,8 +238,7 @@ struct NewThreadSheet: View {
                 return .ignored
               }
           }
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-          .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.borderStrong, lineWidth: 1))
+          .sheetCard(border: Theme.borderStrong)
         }
 
         if let error {
@@ -268,8 +258,7 @@ struct NewThreadSheet: View {
           .font(Theme.ui(12))
           .foregroundStyle(Theme.textDim)
           .padding(.horizontal, 12).padding(.vertical, 6)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.raised, radius: Theme.radius)
           .buttonStyle(.plain)
           .keyboardShortcut(.cancelAction)
           .disabled(working)
@@ -372,8 +361,7 @@ struct NewThreadSheet: View {
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.horizontal, 10).padding(.vertical, 6)
-      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
+      .sheetCard()
     }
     .menuStyle(.button)
     .buttonStyle(.plain)
@@ -414,10 +402,7 @@ struct NewThreadSheet: View {
       }
       .padding(.horizontal, 10).padding(.vertical, 7)
       .frame(maxWidth: .infinity)
-      .background(selected ? Theme.selected : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.corner(7))
-          .stroke(selected ? Theme.accent.opacity(0.6) : Theme.border, lineWidth: 1))
+      .sheetCard(selected ? Theme.selected : Theme.panel, border: selected ? Theme.accent.opacity(0.6) : Theme.border)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -478,5 +463,13 @@ struct NewThreadSheet: View {
         error = e.message
       }
     }
+  }
+}
+
+extension View {
+  /// Rounded fill with a hairline border: the sheet's pickers, fields and option cards.
+  fileprivate func sheetCard(_ fill: Color = Theme.panel, border: Color = Theme.border) -> some View {
+    background(fill, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
+      .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(border, lineWidth: 1))
   }
 }

@@ -8,8 +8,7 @@ func dispatchReplayTests(_ t: T) throws {
     let file = rig.dir.appendingPathComponent("sample notes.txt")
     let attachment = Attachment(kind: .file, path: file.path)
     let original = "first line\n  second line\n"
-    let store = Store(stateURL: rig.dir.appendingPathComponent("state.json"),
-      threadsDir: rig.dir.appendingPathComponent("threads"))
+    let store = makeStore(in: rig.dir)
 
     // Take the crash snapshot at the actual wire boundary. The fake records the blocks
     // it receives and replays them on session/load, after the attachment is gone.

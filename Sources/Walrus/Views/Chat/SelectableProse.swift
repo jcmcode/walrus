@@ -142,7 +142,7 @@ private struct ProseBuilder {
       case .heading(let level, let a):
         let style = paragraphStyle(indent: indent, lineSpacing: 0)
         style.paragraphSpacingBefore = level <= 2 ? 8 : 3
-        let font = NSFont.systemFont(ofSize: headingSize(level), weight: .semibold)
+        let font = NSFont.systemFont(ofSize: MDBlock.headingSize(level, base: base), weight: .semibold)
         out.append(Paragraph(text: inline(a, font: font, color: color), style: style, spacingAfter: Self.blockGap))
       case .list(let items):
         for (i, item) in items.enumerated() {
@@ -201,15 +201,6 @@ private struct ProseBuilder {
     style.headIndent = indent
     style.lineBreakMode = .byWordWrapping
     return style
-  }
-
-  private func headingSize(_ level: Int) -> CGFloat {
-    switch level {
-    case 1: (base * 1.38).rounded()
-    case 2: (base * 1.18).rounded()
-    case 3: base * 1.06
-    default: base
-    }
   }
 
   /// Inline markdown (bold, italic, code, links, strikethrough) as AppKit attributes.
@@ -576,11 +567,7 @@ final class ProseTextView: NSTextView {
     let ns = storage.string as NSString
     var out = ""
     storage.enumerateAttribute(.walrusCopy, in: range) { value, r, _ in
-      if let marker = value as? String {
-        out += marker
-      } else {
-        out += ns.substring(with: r)
-      }
+      out += (value as? String) ?? ns.substring(with: r)
     }
     return out.replacingOccurrences(of: ProseBuilder.lineBreak, with: "\n")
   }
@@ -598,9 +585,7 @@ final class ProseTextView: NSTextView {
   }
 
   @objc private func copyMessage(_ sender: Any?) {
-    guard let messageText else { return }
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(messageText, forType: .string)
+    if let messageText { NSPasteboard.copyText(messageText) }
   }
 
   override func validateMenuItem(_ item: NSMenuItem) -> Bool {

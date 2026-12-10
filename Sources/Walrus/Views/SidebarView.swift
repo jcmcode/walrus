@@ -583,10 +583,7 @@ struct SidebarView: View {
       model.selection = thread.id
       model.showTerminal = true
     }
-    Button("Copy Directory Path") {
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(thread.cwd, forType: .string)
-    }
+    Button("Copy Directory Path") { NSPasteboard.copyText(thread.cwd) }
     Button("Reveal in Finder") {
       NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
     }
@@ -1059,8 +1056,7 @@ private struct ThreadTitleEditor: View {
       .font(Theme.ui(12))
       .foregroundStyle(Theme.text)
       .padding(.horizontal, 5).padding(.vertical, 2)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(4)).stroke(Theme.accent, lineWidth: 1))
+      .outlined(Theme.raised, stroke: Theme.accent, radius: Theme.corner(4))
       .focused($fieldFocused)
       .onSubmit(commit)
       .onChange(of: fieldFocused) { wasFocused, nowFocused in

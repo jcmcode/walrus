@@ -4,7 +4,7 @@ import WalrusCore
 /// Split-pane layouts in a 1590x890 window: sidebar beside the workspace, with
 /// empty threads, a long transcript, a terminal-sized pane and a zoomed pane.
 @MainActor
-enum WorkspaceSnapshots {
+enum WorkspaceSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let specs: [(String, String)] = [

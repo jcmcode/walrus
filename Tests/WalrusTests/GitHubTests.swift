@@ -1,37 +1,12 @@
 import Foundation
 import WalrusCore
 
-private func gh_sh(_ cwd: String, _ args: [String]) {
-  Shell.run(["git", "-C", cwd] + args)
-}
-
-private func gh_out(_ cwd: String, _ args: [String]) -> String {
-  Shell.run(["git", "-C", cwd] + args).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-}
-
-private func gh_tempDir(_ tag: String) -> String {
-  let base = FileManager.default.temporaryDirectory
-    .appendingPathComponent("walrus-gh-\(tag)-\(UUID().uuidString)")
-  try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-  return base.resolvingSymlinksInPath().path
-}
-
 private func gh_makeRepo() -> String {
-  let dir = gh_tempDir("repo")
-  gh_sh(dir, ["init", "-q", "-b", "main"])
-  gh_sh(dir, ["config", "user.email", "t@example.com"])
-  gh_sh(dir, ["config", "user.name", "T"])
-  gh_sh(dir, ["config", "commit.gpgsign", "false"])
-  try? "hello\n".write(toFile: dir + "/README.md", atomically: true, encoding: .utf8)
-  gh_sh(dir, ["add", "."])
-  gh_sh(dir, ["commit", "-q", "-m", "init"])
+  let dir = makeRepo()
+  write(dir, "README.md", "hello\n")
+  sh(dir, ["add", "."])
+  sh(dir, ["commit", "-q", "-m", "init"])
   return dir
-}
-
-private func gh_cleanup(_ repo: String) {
-  let fm = FileManager.default
-  try? fm.removeItem(atPath: repo + ".worktrees")
-  try? fm.removeItem(atPath: repo)
 }
 
 private let issuesJSON = """
@@ -350,7 +325,7 @@ private func githubLabelColorTests(_ t: T, issue i: GitHubItem, pr p: GitHubItem
 
 private func githubFeedCacheTests(_ t: T, items: [GitHubItem]) {
   // MARK: feed cache
-  let dir = URL(fileURLWithPath: gh_tempDir("cache")).appendingPathComponent("github")
+  let dir = URL(fileURLWithPath: scratchDir("gh-cache")).appendingPathComponent("github")
   defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
   let cache = GitHubFeedCache(dir: dir)
   let a = UUID()
@@ -388,7 +363,7 @@ private func githubFeedCacheTests(_ t: T, items: [GitHubItem]) {
 private func githubWorkspaceTests(_ t: T) throws {
   // worktree: false → repo untouched.
   let repo = gh_makeRepo()
-  defer { gh_cleanup(repo) }
+  defer { removeCheckout(repo) }
   let iss = GitHubItem(kind: .issue, number: 42, title: "Fix the thing")
   if case .success(let r) = GitHubAssign.prepareWorkspace(
     repo: repo, item: iss, branch: "issue-42-fix-the-thing", worktree: false, root: "sibling")
@@ -398,21 +373,21 @@ private func githubWorkspaceTests(_ t: T) throws {
   } else { t.fail("worktree:false failed") }
 
   // Issue → new worktree on a new branch from the default branch (even when HEAD is elsewhere).
-  gh_sh(repo, ["checkout", "-q", "-b", "other"])
+  sh(repo, ["checkout", "-q", "-b", "other"])
   try? "other\n".write(toFile: repo + "/other.txt", atomically: true, encoding: .utf8)
-  gh_sh(repo, ["add", "."])
-  gh_sh(repo, ["commit", "-q", "-m", "other"])
-  let mainSHA = gh_out(repo, ["rev-parse", "main"])
+  sh(repo, ["add", "."])
+  sh(repo, ["commit", "-q", "-m", "other"])
+  let mainSHA = rev(repo, ["rev-parse", "main"])
   switch GitHubAssign.prepareWorkspace(
     repo: repo, item: iss, branch: "issue-42-fix-the-thing", worktree: true, root: "sibling")
   {
   case .success(let r):
     t.eq(r.cwd, repo + ".worktrees/issue-42-fix-the-thing")
     t.eq(r.branch, "issue-42-fix-the-thing")
-    t.eq(gh_out(r.cwd, ["rev-parse", "--abbrev-ref", "HEAD"]), "issue-42-fix-the-thing")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), mainSHA)
+    t.eq(rev(r.cwd, ["rev-parse", "--abbrev-ref", "HEAD"]), "issue-42-fix-the-thing")
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), mainSHA)
     t.expect(!FileManager.default.fileExists(atPath: r.cwd + "/other.txt"))
-    t.eq(gh_out(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "other")  // user's checkout untouched
+    t.eq(rev(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "other")  // user's checkout untouched
   case .failure(let e): t.fail("issue worktree: \(e.message)")
   }
   // Again → reuses the existing worktree.
@@ -434,7 +409,7 @@ private func githubWorkspaceTests(_ t: T) throws {
     t.expect(e.message.contains("valid branch"), e.message)
   } else { t.fail("invalid branch accepted") }
   // Custom root: <root>/<repo name>/<branch>.
-  let root = gh_tempDir("root")
+  let root = scratchDir("gh-root")
   defer { try? FileManager.default.removeItem(atPath: root) }
   if case .success(let r) = GitHubAssign.prepareWorkspace(
     repo: repo, item: GitHubItem(kind: .issue, number: 44, title: "x"), branch: "feat/x",
@@ -444,21 +419,21 @@ private func githubWorkspaceTests(_ t: T) throws {
   } else { t.fail("custom root failed") }
 
   // PR → fetch refs/pull/N/head from a bare "origin" into a local branch + worktree.
-  let origin = gh_tempDir("origin")
+  let origin = scratchDir("gh-origin")
   defer { try? FileManager.default.removeItem(atPath: origin) }
-  gh_sh(origin, ["init", "-q", "--bare", "-b", "main"])
-  gh_sh(repo, ["remote", "add", "origin", origin])
-  gh_sh(repo, ["push", "-q", "origin", "main"])
-  gh_sh(repo, ["checkout", "-q", "-b", "pr-src", "main"])
+  sh(origin, ["init", "-q", "--bare", "-b", "main"])
+  sh(repo, ["remote", "add", "origin", origin])
+  sh(repo, ["push", "-q", "origin", "main"])
+  sh(repo, ["checkout", "-q", "-b", "pr-src", "main"])
   try? "pr\n".write(toFile: repo + "/pr.txt", atomically: true, encoding: .utf8)
-  gh_sh(repo, ["add", "."])
-  gh_sh(repo, ["commit", "-q", "-m", "pr work"])
-  let prSHA = gh_out(repo, ["rev-parse", "HEAD"])
-  gh_sh(repo, ["push", "-q", "origin", "HEAD:refs/pull/7/head"])
-  gh_sh(repo, ["checkout", "-q", "other"])
-  gh_sh(repo, ["branch", "-q", "-D", "pr-src"])
-  gh_sh(repo, ["fetch", "-q", "origin"])
-  gh_sh(repo, ["remote", "set-head", "origin", "main"])
+  sh(repo, ["add", "."])
+  sh(repo, ["commit", "-q", "-m", "pr work"])
+  let prSHA = rev(repo, ["rev-parse", "HEAD"])
+  sh(repo, ["push", "-q", "origin", "HEAD:refs/pull/7/head"])
+  sh(repo, ["checkout", "-q", "other"])
+  sh(repo, ["branch", "-q", "-D", "pr-src"])
+  sh(repo, ["fetch", "-q", "origin"])
+  sh(repo, ["remote", "set-head", "origin", "main"])
 
   let pr = GitHubItem(
     kind: .pullRequest, number: 7, title: "PR", url: "https://github.com/acme/app/pull/7",
@@ -476,7 +451,7 @@ private func githubWorkspaceTests(_ t: T) throws {
   case .success(let r):
     t.eq(r.cwd, repo + ".worktrees/feature-x")
     t.eq(r.branch, "feature-x")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), prSHA)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), prSHA)
     t.expect(FileManager.default.fileExists(atPath: r.cwd + "/pr.txt"))
   case .failure(let e): t.fail("pr worktree: \(e.message)")
   }
@@ -493,15 +468,15 @@ private func githubWorkspaceTests(_ t: T) throws {
     repo: repo, item: pr, branch: "feature-x", worktree: true, root: "sibling")
   {
     t.eq(r.cwd, repo + ".worktrees/feature-x")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), prSHA)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), prSHA)
   } else { t.fail("pr existing branch failed") }
   // Fork PR whose head is "main" → uses pr-<n> instead of clobbering main.
   if case .success(let r) = GitHubAssign.prepareWorkspace(
     repo: repo, item: pr, branch: "main", worktree: true, root: "sibling")
   {
     t.eq(r.branch, "pr-7")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), prSHA)
-    t.eq(gh_out(repo, ["rev-parse", "main"]), gh_out(repo, ["rev-parse", "origin/main"]))
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), prSHA)
+    t.eq(rev(repo, ["rev-parse", "main"]), rev(repo, ["rev-parse", "origin/main"]))
   } else { t.fail("pr main-head failed") }
   // Missing PR → friendly error.
   var missing = pr
@@ -523,19 +498,19 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
     GitHubAssign.prepareWorkspace(repo: repo, item: item, branch: branch, worktree: true, root: "sibling")
       .map { ($0.cwd, $0.branch) }
   }
-  func rev(_ ref: String) -> String { gh_out(repo, ["rev-parse", ref]) }
+  func tip(_ ref: String) -> String { rev(repo, ["rev-parse", ref]) }
   /// New commit on `parent` (same tree), published as refs/pull/<n>/head (forced).
   func publish(_ n: Int, parent: String, _ msg: String) -> String {
-    let c = gh_out(repo, ["commit-tree", "\(parent)^{tree}", "-p", parent, "-m", msg])
-    gh_sh(repo, ["push", "-q", "-f", "origin", "\(c):refs/pull/\(n)/head"])
+    let c = rev(repo, ["commit-tree", "\(parent)^{tree}", "-p", parent, "-m", msg])
+    sh(repo, ["push", "-q", "-f", "origin", "\(c):refs/pull/\(n)/head"])
     return c
   }
-  let mainSHA = rev("main")
-  let otherSHA = rev("other")
+  let mainSHA = tip("main")
+  let otherSHA = tip("other")
 
   // Fork PR whose head name equals local branches ("develop" unchecked-out, "other" checked
   // out in the main checkout) → pr-<n>; neither local branch moves.
-  gh_sh(repo, ["branch", "-q", "develop", "main"])
+  sh(repo, ["branch", "-q", "develop", "main"])
   var fork = GitHubItem(
     kind: .pullRequest, number: 7, title: "Fork", url: "https://github.com/acme/app/pull/7",
     headBranch: "develop", baseBranch: "main", isCrossRepository: true)
@@ -546,13 +521,13 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
     case .success(let r):
       t.eq(r.branch, "pr-7")
       t.expect(r.cwd != repo, "fork PR must not use the main checkout")
-      t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), prSHA)
+      t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), prSHA)
     case .failure(let e): t.fail("fork PR (\(head)): \(e.message)")
     }
   }
-  t.eq(rev("develop"), mainSHA)
-  t.eq(rev("other"), otherSHA)
-  t.eq(gh_out(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "other")
+  t.eq(tip("develop"), mainSHA)
+  t.eq(tip("other"), otherSHA)
+  t.eq(rev(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "other")
 
   // PR 8: first assignment creates feat-8 at the head.
   let pr8 = GitHubItem(
@@ -563,7 +538,7 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   if case .success(let r) = prepare(pr8, "feat-8") {
     t.eq(r.cwd, wt8)
     t.eq(r.branch, "feat-8")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c1)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c1)
   } else { t.fail("pr 8 first") }
   _ = Git.removeWorktree(repo: repo, path: wt8, force: true)
 
@@ -574,19 +549,19 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   case .success(let r):
     t.eq(r.branch, "feat-8-2")
     t.eq(r.cwd, repo + ".worktrees/feat-8-2")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c2)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c2)
   case .failure(let e): t.fail("force-pushed PR: \(e.message)")
   }
-  t.eq(rev("feat-8"), c1)
+  t.eq(tip("feat-8"), c1)
 
   // New commit on top → the existing feat-8-2 worktree is fast-forwarded and reused.
   let c3 = publish(8, parent: c2, "v3")
   if case .success(let r) = prepare(pr8, "feat-8") {
     t.eq(r.branch, "feat-8-2")
     t.eq(r.cwd, repo + ".worktrees/feat-8-2")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c3)
   } else { t.fail("ff in worktree") }
-  t.eq(rev("feat-8"), c1)
+  t.eq(tip("feat-8"), c1)
   // Asked to wait (a fork's pull request): the existing worktree is handed back as it is,
   // with the commit to move it to, and moves only when the caller says so.
   let c3b = publish(8, parent: c3, "v3b")
@@ -595,9 +570,9 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   {
     t.eq(r.cwd, repo + ".worktrees/feat-8-2")
     t.eq(r.pendingUpdate, c3b)
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c3)
     t.expect((try? GitHubAssign.fastForward(r.cwd, to: c3b).get()) != nil)
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3b)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c3b)
   } else { t.fail("deferred update") }
   // The fork's next commit tracks a file the worktree has as an ignored local one, and a
   // hook in a folder the repository points `core.hooksPath` at: the update refuses rather
@@ -616,8 +591,8 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
     }
     let tree = String(decoding: Shell.runBytes(["git", "-C", repo, "write-tree"], env: env).stdout, as: UTF8.self)
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    let c = gh_out(repo, ["commit-tree", tree, "-p", parent, "-m", "fork files"])
-    gh_sh(repo, ["push", "-q", "-f", "origin", "\(c):refs/pull/\(n)/head"])
+    let c = rev(repo, ["commit-tree", tree, "-p", parent, "-m", "fork files"])
+    sh(repo, ["push", "-q", "-f", "origin", "\(c):refs/pull/\(n)/head"])
     return c
   }
   let c3c = publishAdding(8, parent: c3b, [
@@ -626,7 +601,7 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   let wt82 = repo + ".worktrees/feat-8-2"
   try "secret\n".write(toFile: wt82 + "/.env", atomically: true, encoding: .utf8)
   try ".env\n".write(toFile: repo + "/.git/info/exclude", atomically: true, encoding: .utf8)
-  gh_sh(repo, ["config", "core.hooksPath", ".hooks"])
+  sh(repo, ["config", "core.hooksPath", ".hooks"])
   if case .success(let r) = GitHubAssign.prepareWorkspace(
     repo: repo, item: pr8, branch: "feat-8", worktree: true, root: "sibling", deferUpdate: true)
   {
@@ -637,13 +612,13 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
       t.fail("fast-forwarded over an ignored local file")
     }
     t.eq(try? String(contentsOfFile: wt82 + "/.env", encoding: .utf8), "secret\n")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3b)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c3b)
     try FileManager.default.removeItem(atPath: wt82 + "/.env")
     t.expect((try? GitHubAssign.fastForward(r.cwd, to: c3c).get()) != nil)
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c3c)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c3c)
     t.expect(!FileManager.default.fileExists(atPath: wt82 + "/HOOK_RAN"), "the fork's hook didn't run")
   } else { t.fail("deferred update with fork files") }
-  gh_sh(repo, ["config", "--unset", "core.hooksPath"])
+  sh(repo, ["config", "--unset", "core.hooksPath"])
   try? FileManager.default.removeItem(atPath: repo + "/.git/info/exclude")
   if case .success(let r) = GitHubAssign.prepareWorkspace(
     repo: repo, item: pr8, branch: "feat-8", worktree: true, root: "sibling", deferUpdate: true)
@@ -656,14 +631,14 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   let c4 = publish(8, parent: c3c, "v4")
   if case .success(let r) = prepare(pr8, "feat-8-2") {
     t.eq(r.branch, "feat-8-2")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c4)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c4)
   } else { t.fail("ff branch") }
-  t.eq(rev("feat-8-2"), c4)
+  t.eq(tip("feat-8-2"), c4)
   _ = Git.removeWorktree(repo: repo, path: repo + ".worktrees/feat-8-2", force: true)
 
   // Fetch failure with an existing branch → error, not the stale branch.
-  let originURL = gh_out(repo, ["remote", "get-url", "origin"])
-  gh_sh(repo, ["remote", "set-url", "origin", originURL + "-missing"])
+  let originURL = rev(repo, ["remote", "get-url", "origin"])
+  sh(repo, ["remote", "set-url", "origin", originURL + "-missing"])
   if case .failure(let e) = prepare(pr8, "feat-8-2") {
     t.expect(e.message.contains("#8"), e.message)
   } else { t.fail("fetch failure with existing branch succeeded") }
@@ -676,7 +651,7 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   if case .success(let r) = prepare(pr8, "feat-8-2") {
     t.eq(r.cwd, repo + ".worktrees/feat-8-2")
   } else { t.fail("offline reuse of existing worktree") }
-  gh_sh(repo, ["remote", "set-url", "origin", originURL])
+  sh(repo, ["remote", "set-url", "origin", originURL])
 
   // Branch checked out in the main checkout → never returned; PR gets a suffixed branch,
   // an issue gets a clear error.
@@ -688,16 +663,16 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   case .success(let r):
     t.expect(r.cwd != repo, "PR must not use the main checkout")
     t.eq(r.branch, "other-2")
-    t.eq(gh_out(r.cwd, ["rev-parse", "HEAD"]), c4)
+    t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c4)
   case .failure(let e): t.fail("PR on main-checkout branch: \(e.message)")
   }
-  t.eq(rev("other"), otherSHA)
+  t.eq(tip("other"), otherSHA)
   if case .failure(let e) = prepare(GitHubItem(kind: .issue, number: 50, title: "x"), "other") {
     t.expect(e.message.contains("main checkout"), e.message)
   } else { t.fail("issue on main-checkout branch succeeded") }
-  t.eq(gh_out(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "other")
+  t.eq(rev(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "other")
   // Scratch ref holds the PR head; no PR head ever lands in refs/heads by force.
-  t.eq(rev(GitHubAssignImpl.scratchRef(8)), c4)
+  t.eq(tip(GitHubAssignImpl.scratchRef(8)), c4)
 }
 
 /// Read-only live fetch against this checkout's GitHub remote. Set WALRUS_LIVE=1.
@@ -726,7 +701,7 @@ func githubLiveTests(_ t: T) throws {
     t.fail("fetch failed: \(e.message)")
   }
   // A non-GitHub directory gives a friendly error.
-  let tmp = gh_tempDir("live")
+  let tmp = scratchDir("gh-live")
   defer { try? FileManager.default.removeItem(atPath: tmp) }
   if case .failure(let e) = GitHubFeedFetcher.fetch(repo: tmp) {
     print("  non-repo error: \(e.message)")

@@ -67,7 +67,11 @@ private struct DocumentImage: View {
     .task(id: src) {
       guard let path = FileReference.resolve(FileReference.markdownPath(src), cwd: directory)?.absolutePath,
         !src.contains("://")
-      else { return }
+      else {
+        // Not a local file any more (the source was edited): don't keep the last one's picture.
+        if image != nil { image = nil }
+        return
+      }
       image = await Task.detached(priority: .utility) { NSImage(contentsOfFile: path) }.value
     }
   }

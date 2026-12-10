@@ -137,7 +137,7 @@ private func projectSpacesIsolationTests(_ t: T) {
 private func projectSpacesPersistenceTests(_ t: T) {
   let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-spaces-\(UUID().uuidString)")
   defer { try? FileManager.default.removeItem(at: dir) }
-  let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  let store = makeStore(in: dir)
   var p = Project(name: "api", path: "/tmp/api")
   p.color = "teal"
   p.defaultAgent = "codex"

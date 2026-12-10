@@ -363,14 +363,9 @@ struct GitGraphView: View {
           }
           .foregroundStyle(model.showRemotes ? Theme.accent : Theme.textMuted)
           .padding(.horizontal, 8).frame(height: 24)
-          .background(
+          .outlined(
             model.showRemotes ? Theme.selected : Theme.raised,
-            in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusSmall)
-              .stroke(model.showRemotes ? Theme.accent.opacity(0.4) : Theme.border, lineWidth: 1)
-          )
+            stroke: model.showRemotes ? Theme.accent.opacity(0.4) : Theme.border)
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -562,14 +557,9 @@ struct GitGraphView: View {
                 }
               }
               .padding(.horizontal, 8).padding(.vertical, 3.5)
-              .background(
+              .outlined(
                 isTipSelected ? color.opacity(0.16) : Theme.raised,
-                in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
-              )
-              .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusSmall)
-                  .stroke(isTipSelected ? color.opacity(0.65) : Theme.border, lineWidth: 1)
-              )
+                stroke: isTipSelected ? color.opacity(0.65) : Theme.border)
             }
             .buttonStyle(.plain)
             .help(branchTooltip(b, main: graph.mainBranch))
@@ -802,8 +792,7 @@ struct GitGraphView: View {
           }
           .foregroundStyle(Theme.text)
           .padding(.horizontal, 12).padding(.vertical, 5)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.panel, radius: Theme.radius)
         }
         .buttonStyle(.plain)
       }
@@ -854,7 +843,7 @@ private struct GitGraphRow: View {
       VStack(alignment: .leading, spacing: 2.5) {
         HStack(spacing: 5) {
           ForEach(visibleRefs.prefix(4)) { ref in
-            GitRefPill(ref: ref, laneColor: laneColor, isHeadCommit: c.isHead)
+            GitRefPill(ref: ref, laneColor: laneColor)
           }
           if visibleRefs.count > 4 {
             Text("+\(visibleRefs.count - 4)")
@@ -934,7 +923,6 @@ private struct GitGraphRow: View {
 private struct GitRefPill: View {
   let ref: GitRef
   let laneColor: Color
-  let isHeadCommit: Bool
 
   var body: some View {
     let tint = ref.kind == .local ? laneColor : ref.kind == .remote ? Theme.textDim : Theme.amber
@@ -1019,8 +1007,7 @@ private struct GitGraphInspectorContent: View {
                 .foregroundStyle(copiedHash ? Theme.green : Theme.textMuted)
             }
             .padding(.horizontal, 7).padding(.vertical, 2.5)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+            .outlined(Theme.raised)
           }
           .buttonStyle(.plain)
           .help("Copy commit hash \(c.hash)")
@@ -1080,8 +1067,7 @@ private struct GitGraphInspectorContent: View {
                   .font(Theme.mono(10.5, .medium))
                   .foregroundStyle(exists ? Theme.accent : Theme.textMuted)
                   .padding(.horizontal, 5).padding(.vertical, 1.5)
-                  .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-                  .overlay(RoundedRectangle(cornerRadius: Theme.corner(3)).stroke(Theme.border, lineWidth: 1))
+                  .outlined(Theme.raised, radius: Theme.corner(3))
               }
               .buttonStyle(.plain)
               .disabled(!exists)
@@ -1092,8 +1078,7 @@ private struct GitGraphInspectorContent: View {
       }
       .padding(11)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.panel, radius: Theme.radiusLarge)
 
       // 2. Plain-English educational callout ("Where this commit sits")
       HStack(alignment: .top, spacing: 8) {
@@ -1132,8 +1117,7 @@ private struct GitGraphInspectorContent: View {
                   .foregroundStyle(Theme.text)
               }
               .padding(.horizontal, 7).padding(.vertical, 2.5)
-              .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-              .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+              .outlined(Theme.panel)
             }
           }
         }
@@ -1211,14 +1195,7 @@ private struct GitGraphInspectorContent: View {
         .font(Theme.ui(10.5, active ? .semibold : .medium))
         .foregroundStyle(active ? Theme.accent : Theme.textMuted)
         .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(
-          active ? Theme.selected : Theme.panel,
-          in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: Theme.radiusSmall)
-            .stroke(active ? Theme.accent.opacity(0.45) : Theme.border, lineWidth: 1)
-        )
+        .outlined(active ? Theme.selected : Theme.panel, stroke: active ? Theme.accent.opacity(0.45) : Theme.border)
     }
     .buttonStyle(.plain)
   }
@@ -1279,8 +1256,7 @@ private struct GitGraphInspectorContent: View {
               .background(Theme.raised.opacity(0.4))
             }
           }
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.panel, radius: Theme.radius)
           .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
         }
       }
@@ -1413,21 +1389,15 @@ private struct GitCommandCard: View {
           }
           .foregroundStyle(copied ? Theme.green : (hover ? Theme.text : Theme.textDim))
           .padding(.horizontal, 7).padding(.vertical, 2.5)
-          .background(
+          .outlined(
             copied ? Theme.green.opacity(0.14) : Theme.panel,
-            in: RoundedRectangle(cornerRadius: Theme.radiusSmall)
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: Theme.radiusSmall)
-              .stroke(copied ? Theme.green.opacity(0.35) : Theme.border, lineWidth: 1)
-          )
+            stroke: copied ? Theme.green.opacity(0.35) : Theme.border)
         }
         .buttonStyle(.plain)
         .help("Copy command to clipboard")
       }
       .padding(.horizontal, 8).padding(.vertical, 5)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised)
 
       InlineCodeText(
         suggestion.explanation,
@@ -1439,8 +1409,7 @@ private struct GitCommandCard: View {
       .fixedSize(horizontal: false, vertical: true)
     }
     .padding(8)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(hover ? Theme.borderStrong : Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, stroke: hover ? Theme.borderStrong : Theme.border, radius: Theme.radius)
     .onHover { hover = $0 }
   }
 }

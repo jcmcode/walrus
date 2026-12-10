@@ -5,7 +5,7 @@ import WalrusCore
 /// Unread markers in the sidebar and the rail, plus a headless check of keyboard navigation
 /// against a real `AppModel` (`WALRUS_SNAPSHOT_ONLY=ThreadNav`). Prints `PASS`/`FAIL` lines.
 @MainActor
-enum ThreadNavSnapshots {
+enum ThreadNavSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let p1 = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let p2 = Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk")
@@ -23,8 +23,7 @@ enum ThreadNavSnapshots {
 
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-nav-snap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
-    let model = AppModel(
-      store: Store(stateURL: tmp.appendingPathComponent("state.json"), threadsDir: tmp.appendingPathComponent("threads")))
+    let model = Snapshots.scratchModel(in: tmp)
     model.projects = [p1, p2]
     model.threads = [quiet, unread, waiting, errored, unread2]
     // No window here: stand in for "the main window has the keyboard", and run the hook the
@@ -34,10 +33,12 @@ enum ThreadNavSnapshots {
     model.threadBecameVisible()
     model.session(for: waiting, cachedItems: []).status = .needsInput
     model.session(for: errored, cachedItems: []).status = .error
-    for t in [unread, unread2] {
+    /// The feed entry `t`'s agent leaves when its turn ends.
+    func postFinished(_ t: ThreadInfo) {
       model.postNotification(
         AppNotification(kind: .finished, title: t.title, body: "finished", threadID: t.id, agent: t.agent))
     }
+    [unread, unread2].forEach(postFinished)
 
     let shots = Snapshots.Renderer(dir: r.dir, model: model)
     // "All projects" mode, in a throwaway suite so the user's defaults are never written.
@@ -83,8 +84,7 @@ enum ThreadNavSnapshots {
     model.activatePane(unread.id)
     model.threadBecameVisible()
     check("pane click marks read", !model[unread: unread.id])
-    model.postNotification(
-      AppNotification(kind: .finished, title: unread.title, body: "finished", threadID: unread.id, agent: unread.agent))
+    postFinished(unread)
     // Behind the Session Board the thread is not on screen.
     let paneTitles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
     check("palette offers pane commands over the workspace",
@@ -104,8 +104,7 @@ enum ThreadNavSnapshots {
     model.toggleSessionBoard()
     model.threadBecameVisible()
     check("read once the board closes", !model[unread: unread.id])
-    model.postNotification(
-      AppNotification(kind: .finished, title: unread.title, body: "finished", threadID: unread.id, agent: unread.agent))
+    postFinished(unread)
     model.closePane(unread.id)
     model.selection = quiet.id
     model.threadBecameVisible()
@@ -378,8 +377,7 @@ enum ThreadNavSnapshots {
     model.selection = quiet.id
     model.markdownCoveredPanes = []
     model.threadBecameVisible()
-    model.postNotification(
-      AppNotification(kind: .finished, title: errored.title, body: "finished", threadID: errored.id, agent: errored.agent))
+    postFinished(errored)
     model.select(errored.id)
     check("project switch waits for its panel's coverage",
       model.activeProjectID == p2.id && model.markdownCoveragePending && model[unread: errored.id]

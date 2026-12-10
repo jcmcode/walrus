@@ -188,8 +188,7 @@ struct StatusView: View {
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Theme.red.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.red.opacity(0.3), lineWidth: 1))
+    .outlined(Theme.red.opacity(0.08), stroke: Theme.red.opacity(0.3), radius: Theme.radiusLarge)
   }
 
   @ViewBuilder private var emptyState: some View {

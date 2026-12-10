@@ -249,12 +249,7 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
-      if newValue != nil {  // Picking a session returns to the workspace.
-        githubProject = nil
-        closeGitGraph()
-        openRambleID = nil
-        kanbanProject = nil
-      }
+      if newValue != nil { leaveBoards() }  // Picking a session returns to the workspace.
       guard let id = newValue, let projectID = paneProject(id),
         projects.contains(where: { $0.id == projectID }),
         id != workspace.active || projectID != spaces.active
@@ -915,7 +910,7 @@ final class AppModel {
   }
 
   /// The boards that temporarily replace the workspace give way to it.
-  private func leaveBoards() {
+  func leaveBoards() {
     githubProject = nil
     kanbanProject = nil
     openRambleID = nil
@@ -1284,8 +1279,7 @@ final class AppModel {
       terminalThreads.remove(thread)
       return
     }
-    let onBoard = githubProject != nil || kanbanProject != nil || gitGraphProject != nil || openRambleID != nil
-    guard !onBoard, workspace.threadIDs.count > 1 else {
+    guard showingWorkspace, workspace.threadIDs.count > 1 else {
       main.performClose(nil)
       return
     }
@@ -1422,9 +1416,7 @@ final class AppModel {
 
   func openKanban(_ project: Project) {
     if project.id != activeProjectID { switchProject(project.id) }
-    githubProject = nil
-    closeGitGraph()
-    openRambleID = nil
+    leaveBoards()
     kanbanProject = project.id
   }
 
@@ -2294,9 +2286,7 @@ final class AppModel {
 
   /// Show a project's issues & PRs in the detail area, optionally focusing `item`.
   func openGitHub(_ project: Project, item: GitHubItem? = nil) {
-    openRambleID = nil
-    kanbanProject = nil
-    closeGitGraph()
+    leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
     githubFocusItem = item?.id
     githubProject = project.id
@@ -2310,9 +2300,7 @@ final class AppModel {
 
   /// Show a project's educational Git Branch Graph in the detail area.
   func openGitGraph(_ project: Project, cwd: String? = nil) {
-    openRambleID = nil
-    kanbanProject = nil
-    githubProject = nil
+    leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
     gitGraphCWD = cwd ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil) ?? project.path
     gitGraphProject = project.id

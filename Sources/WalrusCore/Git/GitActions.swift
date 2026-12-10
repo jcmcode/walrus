@@ -27,11 +27,21 @@ extension Git {
     return GitError(e.isEmpty ? (o.isEmpty ? "git failed (exit \(r.status))" : o) : e)
   }
 
-  /// `origin/feat` style upstream of the current branch, nil when none.
-  public static func currentUpstream(_ cwd: String) -> String? {
-    let r = g(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+  /// What a successful command printed, without the whitespace around it. Nil when it
+  /// failed or printed nothing.
+  static func output(_ r: Shell.Result) -> String? {
     let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     return r.ok && !s.isEmpty ? s : nil
+  }
+
+  /// "a, b, c and 2 more": the first three of `paths`, for a message.
+  private static func firstFew(_ paths: [String]) -> String {
+    paths.prefix(3).joined(separator: ", ") + (paths.count > 3 ? " and \(paths.count - 3) more" : "")
+  }
+
+  /// `origin/feat` style upstream of the current branch, nil when none.
+  public static func currentUpstream(_ cwd: String) -> String? {
+    output(g(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]))
   }
 
   /// Push the current branch; sets upstream on `origin` (or the only remote) when none exists.
@@ -87,11 +97,10 @@ extension Git {
 
   /// Base branch for merges/PRs: origin/HEAD target, else main, else master (local).
   public static func baseBranch(_ cwd: String) -> String? {
-    let r = g(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-    var s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    if r.ok, s.hasPrefix("origin/") {
-      s = String(s.dropFirst(7))
-      if !s.isEmpty { return s }
+    if let s = output(g(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])),
+      s.hasPrefix("origin/"), s.count > 7
+    {
+      return String(s.dropFirst(7))
     }
     for b in ["main", "master"] where g(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/\(b)"]).ok {
       return b
@@ -134,9 +143,6 @@ extension Git {
     linkFile: (String, String) -> Bool = { linkat(AT_FDCWD, $0, AT_FDCWD, $1, 0) == 0 },
     stage: (MergeStage) -> Void
   ) -> Result<String, MergeFailure> {
-    func refuse(_ message: String) -> Result<String, MergeFailure> {
-      .failure(MergeFailure(message: message, nothingChanged: true))
-    }
     guard let gitDir = absoluteGitDir(mainRepo) else { return refuse("The main checkout isn't a Git repository.") }
     // Without the lock two merges could interleave their checks and their cleanup, so a
     // lock that can't be taken refuses the merge.
@@ -155,14 +161,21 @@ extension Git {
       linkFile: linkFile, stage: stage)
   }
 
+  private static func refuse(_ message: String) -> Result<String, MergeFailure> {
+    .failure(MergeFailure(message: message, nothingChanged: true))
+  }
+
+  /// The refusal for files Git doesn't track sitting where the merge would write.
+  private static func refuseToOverwrite(_ blocked: [String]) -> Result<String, MergeFailure> {
+    refuse(
+      "The merge would overwrite files in the main checkout that Git doesn't track (\(firstFew(blocked))). Move them out of the way first.")
+  }
+
   private static func mergeIntoBaseLocked(
     mainRepo: String, gitDir: String, branch: String, base: String, confirmed: String?, confirmedBase: String?,
     linkFile: (String, String) -> Bool,
     stage: (MergeStage) -> Void
   ) -> Result<String, MergeFailure> {
-    func refuse(_ message: String) -> Result<String, MergeFailure> {
-      .failure(MergeFailure(message: message, nothingChanged: true))
-    }
     func mergeHead() -> String? {
       (try? String(contentsOfFile: gitDir + "/MERGE_HEAD", encoding: .utf8))?
         .split(whereSeparator: \.isNewline).first.map(String.init)
@@ -200,10 +213,8 @@ extension Git {
     case .success(let r): result = r
     }
     if !result.conflicts.isEmpty {
-      let files = result.conflicts
-      let names = files.prefix(3).joined(separator: ", ") + (files.count > 3 ? " and \(files.count - 3) more" : "")
       return refuse(
-        "'\(branch)' conflicts with '\(base)' in \(names). Merge '\(base)' into '\(branch)' in the worktree and resolve it there, then try again."
+        "'\(branch)' conflicts with '\(base)' in \(firstFew(result.conflicts)). Merge '\(base)' into '\(branch)' in the worktree and resolve it there, then try again."
       )
     }
     switch untrackedPathsInTheWay(mainRepo, head: before, result: result.tree) {
@@ -211,10 +222,7 @@ extension Git {
       return refuse(
         "Couldn't check whether the merge would overwrite untracked files in the main checkout, so it wasn't started. \(e.message)"
       )
-    case .success(let blocked) where !blocked.isEmpty:
-      let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
-      return refuse(
-        "The merge would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first.")
+    case .success(let blocked) where !blocked.isEmpty: return refuseToOverwrite(blocked)
     case .success: break
     }
 
@@ -258,10 +266,7 @@ extension Git {
     switch untrackedPathsInTheWay(mainRepo, head: before, result: result.tree) {
     case .failure(let e):
       return refuse("Couldn't check for untracked files in the way, so nothing was merged. \(e.message)")
-    case .success(let blocked) where !blocked.isEmpty:
-      let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
-      return refuse(
-        "The merge would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first.")
+    case .success(let blocked) where !blocked.isEmpty: return refuseToOverwrite(blocked)
     case .success: break
     }
     stage(.updatingCheckout)
@@ -277,12 +282,7 @@ extension Git {
     defer { if !retainOriginals { snapshot.discard() } }
     // Something appeared where the merge adds a file since the scan (a build wrote an ignored
     // `.env`): `read-tree` would replace it, so nothing is written.
-    if !snapshot.inTheWay.isEmpty {
-      let blocked = snapshot.inTheWay
-      let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
-      return refuse(
-        "The merge would overwrite files in the main checkout that Git doesn't track (\(names)). Move them out of the way first.")
-    }
+    if !snapshot.inTheWay.isEmpty { return refuseToOverwrite(snapshot.inTheWay) }
     // Git locks HEAD and its resolved branch when preparing an update through HEAD.
     // If we observed another checkout, lock HEAD for verification as well as the named
     // base. A switch between the observation and prepare is checked under those locks.
@@ -497,9 +497,8 @@ extension Git {
     case .failure(let e):
       return .failure(GitError("Couldn't check the worktree for files in the way, so it wasn't updated. \(e.message)"))
     case .success(let blocked) where !blocked.isEmpty:
-      let names = blocked.prefix(3).joined(separator: ", ") + (blocked.count > 3 ? " and \(blocked.count - 3) more" : "")
-      return .failure(
-        GitError("Updating the worktree would overwrite files Git doesn't track (\(names)). Move them out of the way first."))
+      return .failure(GitError(
+        "Updating the worktree would overwrite files Git doesn't track (\(firstFew(blocked))). Move them out of the way first."))
     case .success: break
     }
     let r = g(
@@ -1197,7 +1196,7 @@ extension Git {
       }
     }
     if text.utf8.count > maxBytes {
-      text = String(decoding: Array(text.utf8.prefix(maxBytes)), as: UTF8.self) + "\n[diff truncated]\n"
+      text = CommitMessageAI.utf8Prefix(text, bytes: maxBytes) + "\n[diff truncated]\n"
     }
     return text
   }

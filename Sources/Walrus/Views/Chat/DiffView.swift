@@ -225,8 +225,7 @@ struct DiffView: View {
       .overlay { if diff == nil { ProgressView().controlSize(.small) } }
       .background(Theme.bg)
     }
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-    .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.sidebar, radius: Theme.corner(7))
     .clipShape(RoundedRectangle(cornerRadius: Theme.corner(7)))
     .task(id: diff == nil ? source : nil) {
       guard diff == nil else { return }
@@ -254,11 +253,10 @@ struct DiffView: View {
     var code = AttributedString()
     for (i, l) in lines.enumerated() {
       let end = i == lines.count - 1 ? "" : "\n"
-      func number(_ n: Int?) -> String {
-        let s = n.map(String.init) ?? ""
-        return String(repeating: " ", count: max(0, digits - s.count)) + s + " "
-      }
-      var numbers = AttributedString(l.kind == .gap ? String(repeating: " ", count: 2 * (digits + 1)) : number(l.oldNo) + number(l.newNo))
+      var numbers = AttributedString(
+        l.kind == .gap
+          ? String(repeating: " ", count: 2 * (digits + 1))
+          : Self.number(l.oldNo, digits: digits) + Self.number(l.newNo, digits: digits))
       numbers.foregroundColor = Theme.textFaint
       var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
       sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
@@ -349,15 +347,17 @@ struct DiffView: View {
   /// costliest rows to mount when switching threads, and three separately framed
   /// columns per line tripled the views each card built.
   private func gutter(_ l: EditDiffLine) -> Text {
-    func number(_ n: Int?) -> String {
-      let s = n.map(String.init) ?? ""
-      return String(repeating: " ", count: max(0, 5 - s.count)) + s + " "
-    }
-    var numbers = AttributedString(number(l.oldNo) + number(l.newNo))
+    var numbers = AttributedString(Self.number(l.oldNo, digits: 5) + Self.number(l.newNo, digits: 5))
     numbers.foregroundColor = Theme.textFaint
     var sign = AttributedString(l.kind == .add ? " + " : l.kind == .del ? " − " : "   ")
     sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
     return Text(numbers + sign)
+  }
+
+  /// A line number right-aligned in `digits` columns (blank for none), with a trailing space.
+  private static func number(_ n: Int?, digits: Int) -> String {
+    let s = n.map(String.init) ?? ""
+    return String(repeating: " ", count: max(0, digits - s.count)) + s + " "
   }
 
   private func bg(_ k: EditDiffLine.Kind) -> Color {

@@ -791,10 +791,7 @@ func acpSessionTests(_ t: T) throws {
 /// update edits a row other than the last one or folds into an existing card.
 func acpStreamingSubagentTests(_ t: T) {
   MainActor.assumeIsolated {
-    @MainActor func drain(_ s: ThreadSession, until done: () -> Bool) {
-      let deadline = Date().addingTimeInterval(2)
-      while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-    }
+    @MainActor func drain(_ s: ThreadSession, until done: () -> Bool) { spin(2, until: done) }
     @MainActor func session(_ cached: [ChatItem] = []) -> ThreadSession {
       ThreadSession(
         thread: ThreadInfo(projectID: UUID(), agent: "fake", cwd: "/tmp"), spec: AgentSpec.defaults[0],

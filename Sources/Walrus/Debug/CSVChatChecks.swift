@@ -57,8 +57,7 @@ enum CSVChatChecks {
             in: project, agent: "codex", from: source.id)) }
           catch { result = .failure(error) }
         }
-        let deadline = Date().addingTimeInterval(10)
-        while result == nil, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        Snapshots.wait(upTo: 10, step: 0.02) { result != nil }
         guard let result else { throw GitError("The CSV chat did not start.") }
         return try result.get()
       }
@@ -84,8 +83,7 @@ enum CSVChatChecks {
       else { throw GitError("A new chat took ownership of an external checkout.") }
       print("PASS CSV subagent sheet, originating draft, shared and external checkout routing")
     } catch {
-      print("FAIL CSV chat \((error as? GitError)?.message ?? error.localizedDescription)")
-      exit(EXIT_FAILURE)
+      Snapshots.fail("CSV chat \((error as? GitError)?.message ?? error.localizedDescription)")
     }
   }
 }

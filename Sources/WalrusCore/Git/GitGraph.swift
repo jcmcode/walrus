@@ -512,20 +512,20 @@ public enum GitGraph {
     var seenHashes = Set<String>()
     let commits = rawCommits.filter { seenHashes.insert($0.hash).inserted }
 
-    guard !commits.isEmpty else {
-      return GitGraphData(
-        state: .emptyRepo,
-        repoRoot: repoRoot,
-        mainBranch: preferredMain,
-        currentBranch: currentBranch,
-        headHash: headHash,
-        isDetachedHead: isDetachedHead,
-        stagedCount: staged,
-        unstagedCount: unstaged,
-        untrackedCount: untracked,
-        commitCap: commitCap
-      )
-    }
+    // What an empty repository reports; a loaded one fills in the rest below.
+    var data = GitGraphData(
+      state: .emptyRepo,
+      repoRoot: repoRoot,
+      mainBranch: preferredMain,
+      currentBranch: currentBranch,
+      headHash: headHash,
+      isDetachedHead: isDetachedHead,
+      stagedCount: staged,
+      unstagedCount: unstaged,
+      untrackedCount: untracked,
+      commitCap: commitCap
+    )
+    guard !commits.isEmpty else { return data }
 
     let commitByHash = Dictionary(uniqueKeysWithValues: commits.map { ($0.hash, $0) })
 
@@ -551,11 +551,8 @@ public enum GitGraph {
     }()
 
     let mainTipHash: String? = {
-      if let m = resolvedMain {
-        if let tip = localTipByName[m] ?? remoteTipByName[m] { return tip }
-        // Explicit main branch exists in the repo, but its tip fell outside the commit cap.
-        return nil
-      }
+      // Nil when the main branch exists in the repo, but its tip fell outside the commit cap.
+      if let m = resolvedMain { return localTipByName[m] ?? remoteTipByName[m] }
       return headHash ?? commits.first?.hash
     }()
 
@@ -631,11 +628,7 @@ public enum GitGraph {
         // Keep this offshoot lane reserved until its first parent is reached (even when
         // the parent is on `main` or shared with another branch), so no intermediate node
         // is placed on top of the vertical segment dropping down to that parent.
-        if let p0 = commit.parents.first, commitByHash[p0] != nil {
-          activeLanes[lane] = p0
-        } else {
-          activeLanes[lane] = nil
-        }
+        activeLanes[lane] = commit.parents.first.flatMap { commitByHash[$0] != nil ? $0 : nil }
 
         // Secondary parents inside an offshoot branch also reserve lanes if unclaimed and loaded.
         for mergeParent in commit.parents.dropFirst()
@@ -704,8 +697,6 @@ public enum GitGraph {
     // so we never display an undercounted number as exact.
     let mainAncestors: Set<String> = (!wasTruncated ? mainTipHash : nil)
       .map { ancestors(of: $0, in: commitByHash) } ?? []
-    var branchSummaries: [GitBranchSummary] = []
-
     func makeSummary(name: String, tip: String, isRemote: Bool) -> GitBranchSummary {
       let tipNode = nodeIndexByHash[tip].map { nodes[$0] }
       let isMain = name == resolvedMain
@@ -729,14 +720,9 @@ public enum GitGraph {
       )
     }
 
-    for (name, tip) in localTipByName {
-      branchSummaries.append(makeSummary(name: name, tip: tip, isRemote: false))
-    }
-    for (name, tip) in remoteTipByName {
-      let shortLocal = stripRemotePrefix(name)
-      if let localTip = localTipByName[shortLocal], localTip == tip {
-        continue
-      }
+    var branchSummaries = localTipByName.map { makeSummary(name: $0.key, tip: $0.value, isRemote: false) }
+    // A remote branch at the same commit as its local counterpart adds nothing.
+    for (name, tip) in remoteTipByName where localTipByName[stripRemotePrefix(name)] != tip {
       branchSummaries.append(makeSummary(name: name, tip: tip, isRemote: true))
     }
 
@@ -750,25 +736,15 @@ public enum GitGraph {
       return a.name < b.name
     }
 
-    let resolvedHead = headHash ?? commits.first(where: \.isHead)?.hash
-
-    return GitGraphData(
-      state: .loaded,
-      repoRoot: repoRoot,
-      mainBranch: resolvedMain,
-      currentBranch: currentBranch,
-      headHash: resolvedHead,
-      isDetachedHead: isDetachedHead,
-      stagedCount: staged,
-      unstagedCount: unstaged,
-      untrackedCount: untracked,
-      nodes: nodes,
-      edges: edges,
-      branches: branchSummaries,
-      laneCount: max(1, maxLane + 1),
-      commitCap: commitCap,
-      wasTruncated: wasTruncated
-    )
+    data.state = .loaded
+    data.mainBranch = resolvedMain
+    data.headHash = headHash ?? commits.first(where: \.isHead)?.hash
+    data.nodes = nodes
+    data.edges = edges
+    data.branches = branchSummaries
+    data.laneCount = max(1, maxLane + 1)
+    data.wasTruncated = wasTruncated
+    return data
   }
 
   private static func collectBranchTips(commits: [GitGraphCommit], kind: GitRef.Kind) -> [String: String] {
@@ -803,10 +779,8 @@ public enum GitGraph {
   ) -> [String: [String]] {
     var orderedNames: [(name: String, tip: String)] = localTips.map { ($0.key, $0.value) }
     // Include remote branches that either have no local counterpart or point to a different tip.
-    for (rName, tip) in remoteTips {
-      let shortLocal = stripRemotePrefix(rName)
-      if localTips[shortLocal] == tip { continue }
-      orderedNames.append((rName, tip))
+    for (name, tip) in remoteTips where localTips[stripRemotePrefix(name)] != tip {
+      orderedNames.append((name, tip))
     }
     orderedNames.sort { a, b in
       let aMain = a.name == mainBranch
@@ -820,10 +794,7 @@ public enum GitGraph {
 
     var result: [String: [String]] = [:]
     for (name, tip) in orderedNames {
-      let anc = ancestors(of: tip, in: commitByHash)
-      for hash in anc {
-        result[hash, default: []].append(name)
-      }
+      for hash in ancestors(of: tip, in: commitByHash) { result[hash, default: []].append(name) }
     }
     return result
   }
@@ -856,11 +827,8 @@ public enum GitGraph {
     let statusRes = roGit(cwd, ["status", "--porcelain=v2", "--branch", "-z"])
     let status = statusRes.ok ? Git.parseStatus(statusRes.stdout) : nil
 
-    let headResult = roGit(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"])
-    let rawHead = headResult.ok
-      ? headResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-      : nil
-    let headHash = rawHead.flatMap { isValidHash($0) ? $0 : nil }
+    let headHash = Git.output(roGit(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]))
+      .flatMap { isValidHash($0) ? $0 : nil }
     let isDetached = headHash != nil && currentBranch == nil
 
     let refsRes = roGit(cwd, [

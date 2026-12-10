@@ -49,9 +49,7 @@ public final class SubagentCoordinator {
   private var installedCache: [AgentSpec: (ok: Bool, at: Date)] = [:]
 
   private struct Waiter {
-    let id = UUID()
     let threadIDs: Set<UUID>
-    let mode: WaitMode
     let onReady: () -> Void
   }
 
@@ -109,9 +107,7 @@ public final class SubagentCoordinator {
     }
   }
 
-  public var resolvedHelperPath: String? {
-    helperPath ?? Self.resolveHelperExecutable()
-  }
+  public var resolvedHelperPath: String? { helperPath ?? Self.resolveHelperExecutable() }
 
   /// Snapshot of how ready each configured agent is for Chat (ACP) and Terminal UI.
   public struct AgentReadiness: Identifiable, Hashable, Sendable {
@@ -183,16 +179,14 @@ public final class SubagentCoordinator {
       let url = URL(fileURLWithPath: arg0).standardizedFileURL
       candidates.append(url.deletingLastPathComponent().appendingPathComponent("walrus-mcp").path)
     }
-    for p in candidates where FileManager.default.isExecutableFile(atPath: p) {
-      return p
-    }
-    return Shell.which("walrus-mcp")
+    return candidates.first(where: FileManager.default.isExecutableFile(atPath:)) ?? Shell.which("walrus-mcp")
   }
 
   /// Build ACP `mcpServers` entries for `thread`, or `[]` when it gets no walrus tools or the bridge is stopped.
   public func mcpServers(for thread: ThreadInfo) -> [JSON] {
-    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config) else { return [] }
-    guard let helper = resolvedHelperPath else { return [] }
+    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config),
+      let helper = resolvedHelperPath
+    else { return [] }
     return [bridge.mcpServerConfig(for: thread.id, depth: thread.subagentDepth ?? 0, helperExecutable: helper)]
   }
 
@@ -225,9 +219,8 @@ public final class SubagentCoordinator {
   /// Augment a Terminal UI launch command (`claude`, `codex`, `agy`) with per-session
   /// Walrus MCP + `walrus-subagents` skill injection without touching global agent configs.
   public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo) -> String {
-    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config) else { return baseCommand }
-    guard let helper = resolvedHelperPath,
-      let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec)
+    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config),
+      let helper = resolvedHelperPath, let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec)
     else { return baseCommand }
 
     let token = bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0)
@@ -269,12 +262,8 @@ public final class SubagentCoordinator {
   private static func insertAfterFirstToken(_ insertion: String, in command: String) -> String {
     let trimmed = command.trimmingCharacters(in: .whitespaces)
     guard !trimmed.isEmpty else { return command }
-    if let space = trimmed.firstIndex(where: \.isWhitespace) {
-      let head = trimmed[..<space]
-      let tail = trimmed[space...]
-      return "\(head) \(insertion)\(tail)"
-    }
-    return "\(trimmed) \(insertion)"
+    guard let space = trimmed.firstIndex(where: \.isWhitespace) else { return "\(trimmed) \(insertion)" }
+    return "\(trimmed[..<space]) \(insertion)\(trimmed[space...])"
   }
 
   // MARK: - Session lifecycle notifications (forwarded from AppModel / host)
@@ -370,9 +359,7 @@ public final class SubagentCoordinator {
     pendingSpawns.removeValue(forKey: threadID)
     guard let host else { return }
     for child in host.childThreads(of: threadID) {
-      if let s = host.existingSession(child.id), s.isBusy {
-        s.cancel()
-      }
+      if let s = host.existingSession(child.id), s.isBusy { s.cancel() }
     }
     checkWaiters(changedThread: threadID)
   }
@@ -397,8 +384,7 @@ public final class SubagentCoordinator {
       guard let tool = params["tool"]?.string else {
         throw RPCError(code: RPCError.invalidParams, message: "Missing tool name")
       }
-      let args = params["arguments"] ?? .object([:])
-      return await dispatchTool(caller: caller, tool: tool, args: args)
+      return await dispatchTool(caller: caller, tool: tool, args: params["arguments"] ?? .object([:]))
     default:
       throw RPCError(code: RPCError.methodNotFound, message: "Unknown bridge method: \(method)")
     }
@@ -407,18 +393,16 @@ public final class SubagentCoordinator {
   private func bridgeMeta(for caller: SubagentCaller) -> JSON {
     guard let host else { return ["enabledAgents": [], "canSpawn": false] }
     let thread = host.threadInfo(for: caller.threadID)
-    let parentAgent = thread?.agent
-    let agents: [JSON] = subagentChoices(host.config)
-      .map { spec in
-        let modes = spawnModes(for: spec.id)
-        return [
-          "id": .string(spec.id),
-          "name": .string(spec.name),
-          "isSelf": .bool(spec.id == parentAgent),
-          "modes": modes.ids,
-          "defaultMode": modes.defaultMode,
-        ]
-      }
+    let agents: [JSON] = subagentChoices(host.config).map { spec in
+      let modes = spawnModes(for: spec.id)
+      return [
+        "id": .string(spec.id),
+        "name": .string(spec.name),
+        "isSelf": .bool(spec.id == thread?.agent),
+        "modes": modes.ids,
+        "defaultMode": modes.defaultMode,
+      ]
+    }
     let subagentTools = thread.map { offersSubagentTools(to: $0, config: host.config) } ?? false
     return [
       "enabledAgents": .array(agents),
@@ -443,24 +427,15 @@ public final class SubagentCoordinator {
       try requireSubagentTools(caller)
       let payload: JSON
       switch tool {
-      case "list_agents":
-        payload = try handleListAgents(caller: caller)
-      case "spawn_agent":
-        payload = try await handleSpawnAgent(caller: caller, args: args)
-      case "send_to_agent":
-        payload = try await handleSendToAgent(caller: caller, args: args)
-      case "wait_agents":
-        payload = try await handleWaitAgents(caller: caller, args: args)
-      case "agent_status":
-        payload = try handleAgentStatus(caller: caller, args: args)
-      case "cancel_agent":
-        payload = try handleCancelAgent(caller: caller, args: args)
-      case "set_agent_options":
-        payload = try await handleSetAgentOptions(caller: caller, args: args)
-      case "finish_agent_worktree":
-        payload = try await handleFinishAgentWorktree(caller: caller, args: args)
-      default:
-        return toolError("Unknown Walrus subagent tool: \(tool)")
+      case "list_agents": payload = try handleListAgents(caller: caller)
+      case "spawn_agent": payload = try await handleSpawnAgent(caller: caller, args: args)
+      case "send_to_agent": payload = try await handleSendToAgent(caller: caller, args: args)
+      case "wait_agents": payload = try await handleWaitAgents(caller: caller, args: args)
+      case "agent_status": payload = try handleAgentStatus(caller: caller, args: args)
+      case "cancel_agent": payload = try handleCancelAgent(caller: caller, args: args)
+      case "set_agent_options": payload = try await handleSetAgentOptions(caller: caller, args: args)
+      case "finish_agent_worktree": payload = try await handleFinishAgentWorktree(caller: caller, args: args)
+      default: return toolError("Unknown Walrus subagent tool: \(tool)")
       }
       return ["text": .string(payload.pretty), "isError": false]
     } catch {
@@ -532,16 +507,8 @@ public final class SubagentCoordinator {
   }
 
   private func handleSpawnAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
-    guard let rawAgent = args["agent"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-      !rawAgent.isEmpty
-    else {
-      throw CoordinatorError("Missing required parameter 'agent'.")
-    }
-    guard let prompt = args["prompt"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-      !prompt.isEmpty
-    else {
-      throw CoordinatorError("Missing required parameter 'prompt'.")
-    }
+    let rawAgent = try Self.requiredString(args, "agent")
+    let prompt = try Self.requiredString(args, "prompt")
 
     var (host, parent, spec) = try spawnContext(caller, agent: rawAgent)
 
@@ -551,39 +518,22 @@ public final class SubagentCoordinator {
     let mode = try resolveCatalogMode(Self.optionalString(args["mode"]), agent: spec.id)
     let effort = Self.optionalString(args["effort"])
     let policy = host.config.subagentWorktreePolicy
-    let requestedWorkspace: String?
-    if let rawWS = args["workspace"], rawWS != .null {
-      guard let wsStr = rawWS.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-        wsStr == "inherit" || wsStr == "worktree"
-      else {
-        let shown = rawWS.string ?? rawWS.pretty
-        throw CoordinatorError(
-          "Invalid workspace '\(shown)'. Expected 'inherit' or 'worktree'.")
-      }
-      requestedWorkspace = wsStr
-    } else {
-      requestedWorkspace = nil
-    }
+    let requestedWorkspace = try Self.optionalArgument(
+      args["workspace"], { name in ["inherit", "worktree"].first { $0 == name.lowercased() } },
+      invalid: { "Invalid workspace '\($0)'. Expected 'inherit' or 'worktree'." })
 
     let workspace: String
     if let explicit = requestedWorkspace {
-      if explicit == "inherit" && policy == .require {
+      if (explicit == "inherit" && policy == .require) || (explicit == "worktree" && policy == .forbid) {
         throw CoordinatorError(
-          "Subagent worktree policy is set to 'require' in Walrus Settings; workspace 'inherit' is not allowed."
-        )
-      }
-      if explicit == "worktree" && policy == .forbid {
-        throw CoordinatorError(
-          "Subagent worktree policy is set to 'forbid' in Walrus Settings; workspace 'worktree' is not allowed."
+          "Subagent worktree policy is set to '\(policy.rawValue)' in Walrus Settings; workspace '\(explicit)' is not allowed."
         )
       }
       workspace = explicit
     } else {
       switch policy {
-      case .preferInherit, .forbid:
-        workspace = "inherit"
-      case .require:
-        workspace = "worktree"
+      case .preferInherit, .forbid: workspace = "inherit"
+      case .require: workspace = "worktree"
       case .preferWorktree:
         let parentCWD = parent.cwd
         let inRepo = await Task.detached { Git.isRepo(parentCWD) }.value
@@ -594,30 +544,12 @@ public final class SubagentCoordinator {
       }
     }
 
-    let requestedBase: String?
-    if let rawBase = args["base"], rawBase != .null {
-      guard let s = rawBase.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
-        throw CoordinatorError("Invalid 'base' parameter: expected a non-empty git ref, branch, or SHA.")
-      }
-      requestedBase = s
-    } else {
-      requestedBase = nil
-    }
-
-    let requestedChanges: WorktreeChangesMode?
-    if let rawChanges = args["changes"], rawChanges != .null {
-      guard
-        let s = rawChanges.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-        let parsed = WorktreeChangesMode(rawValue: s)
-      else {
-        let shown = rawChanges.string ?? rawChanges.pretty
-        throw CoordinatorError(
-          "Invalid changes value '\(shown)'. Expected 'none', 'tracked', or 'all'.")
-      }
-      requestedChanges = parsed
-    } else {
-      requestedChanges = nil
-    }
+    let requestedBase = try Self.optionalArgument(
+      args["base"], { $0.isEmpty ? nil : $0 },
+      invalid: { _ in "Invalid 'base' parameter: expected a non-empty git ref, branch, or SHA." })
+    let requestedChanges = try Self.optionalArgument(
+      args["changes"], { WorktreeChangesMode(rawValue: $0.lowercased()) },
+      invalid: { "Invalid changes value '\($0)'. Expected 'none', 'tracked', or 'all'." })
 
     if workspace != "worktree" {
       if requestedBase != nil {
@@ -632,14 +564,7 @@ public final class SubagentCoordinator {
     let wait = args["wait"]?.bool ?? true
     let timeout = clampedTimeout(args["timeout_seconds"])
 
-    var cwd = parent.cwd
-    var branch = parent.branch
-    var isWorktree = false
-    var worktreePath: String? = nil
-    var worktreeBaseSHA: String? = nil
-    var worktreeBaselineSHA: String? = nil
-    var freshWorktree: FreshWorktrees.Token? = nil
-
+    var worktree: SubagentWorktreeResult?
     if workspace == "worktree" {
       let worktreeRoot = host.config.worktreeRoot
       let slug = Self.branchSlug(agent: spec.id, role: cleanRole ?? title)
@@ -667,13 +592,7 @@ public final class SubagentCoordinator {
           }
           throw error
         }
-        cwd = wt.cwd
-        branch = wt.branch
-        isWorktree = true
-        worktreePath = wt.worktreePath
-        worktreeBaseSHA = wt.baseSHA
-        worktreeBaselineSHA = wt.baselineSHA
-        freshWorktree = wt.freshToken
+        worktree = wt
       case .failure(let err):
         throw CoordinatorError("Failed to create git worktree: \(err.message)")
       }
@@ -681,13 +600,12 @@ public final class SubagentCoordinator {
 
     let child = host.createSubagentThread(
       parent: parent, agent: spec.id, title: title, role: cleanRole,
-      cwd: cwd, branch: branch, isWorktree: isWorktree,
-      worktreePath: worktreePath, worktreeBaseSHA: worktreeBaseSHA,
-      worktreeBaselineSHA: worktreeBaselineSHA,
-      model: model, mode: mode,
+      cwd: worktree?.cwd ?? parent.cwd, branch: worktree?.branch ?? parent.branch, isWorktree: worktree != nil,
+      worktreePath: worktree?.worktreePath, worktreeBaseSHA: worktree?.baseSHA,
+      worktreeBaselineSHA: worktree?.baselineSHA, model: model, mode: mode,
       settings: effort.map { ["effort": $0] })
     // Past the last point this spawn can be abandoned, so the checkout may now gain files.
-    if isWorktree, let folder = FreshWorktrees.claimedFolder(freshWorktree, at: child.effectiveWorktreePath),
+    if let worktree, let folder = FreshWorktrees.claimedFolder(worktree.freshToken, at: child.effectiveWorktreePath),
       let plan = host.worktreeSetup(forProject: child.projectID) {
       let (path, name) = (child.effectiveWorktreePath, Tmux.threadSessionName(child.id))
       if plan.setup.isWithheld(for: child, lookup: { host.threadInfo(for: $0) }) {
@@ -705,9 +623,7 @@ public final class SubagentCoordinator {
     let session = host.sessionForSubagent(child)
     session.send(prompt)
 
-    if !wait {
-      return summarizeChild(child, host: host, includeOutput: false)
-    }
+    guard wait else { return summarizeChild(child, host: host, includeOutput: false) }
     return await waitAndSummarize(child, host: host, timeout: timeout)
   }
 
@@ -718,11 +634,7 @@ public final class SubagentCoordinator {
   private func handleSendToAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
     let idRaw = try requireChildID(args)
-    guard let message = args["message"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-      !message.isEmpty
-    else {
-      throw CoordinatorError("Missing required parameter 'message'.")
-    }
+    let message = try Self.requiredString(args, "message")
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
     let wait = args["wait"]?.bool ?? true
     let timeout = clampedTimeout(args["timeout_seconds"])
@@ -743,7 +655,7 @@ public final class SubagentCoordinator {
     }
     session.send(message)
 
-    if !wait {
+    guard wait else {
       return summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
     }
     return await waitAndSummarize(child, host: host, timeout: timeout)
@@ -773,20 +685,14 @@ public final class SubagentCoordinator {
     } else {
       targets = try rawIDs.map { try resolveOwnedChild($0, parentID: parent.id, host: host) }
     }
-    guard !targets.isEmpty else {
-      return ["subagents": [], "timed_out": false]
-    }
+    guard !targets.isEmpty else { return ["subagents": [], "timed_out": false] }
     let mode: WaitMode = (args["mode"]?.string?.lowercased() == "any") ? .any : .all
-    let timeout = clampedTimeout(args["timeout_seconds"])
     let timedOut = await waitUntilDone(
-      threadIDs: Set(targets.map(\.id)), mode: mode, timeout: timeout)
+      threadIDs: Set(targets.map(\.id)), mode: mode, timeout: clampedTimeout(args["timeout_seconds"]))
     let results = targets.map { t in
       summarizeChild(host.threadInfo(for: t.id) ?? t, host: host, includeOutput: true)
     }
-    return [
-      "subagents": .array(results),
-      "timed_out": .bool(timedOut),
-    ]
+    return ["subagents": .array(results), "timed_out": .bool(timedOut)]
   }
 
   private func handleAgentStatus(caller: SubagentCaller, args: JSON) throws -> JSON {
@@ -796,8 +702,7 @@ public final class SubagentCoordinator {
       var out = summarizeChild(child, host: host, includeOutput: true)
       if let s = host.existingSession(child.id), s.isConnected, case .object(var o) = out {
         var avail: [String: JSON] = [:]
-        Self.describeOptions(
-          into: &avail, models: s.models, modes: s.modes, effort: s.effortSetting)
+        Self.describeOptions(into: &avail, models: s.models, modes: s.modes, effort: s.effortSetting)
         if !avail.isEmpty { o["available"] = .object(avail) }
         out = .object(o)
       }
@@ -811,13 +716,8 @@ public final class SubagentCoordinator {
     let (host, parent) = try requireParent(caller)
     let idRaw = try requireChildID(args)
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
-    let shutdown = args["shutdown"]?.bool ?? false
     if let session = host.existingSession(child.id) {
-      if shutdown {
-        session.shutdown()
-      } else {
-        session.cancel()
-      }
+      if args["shutdown"]?.bool == true { session.shutdown() } else { session.cancel() }
     }
     checkWaiters(changedThread: child.id)
     return summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
@@ -840,9 +740,7 @@ public final class SubagentCoordinator {
     if let mode {
       // A turn running in a restrictive mode would get its remaining permission
       // prompts auto-approved the moment the mode turns permissive.
-      if session.isBusy, session.hasRestrictiveMode,
-        !ThreadSession.isRestrictiveMode(mode)
-      {
+      if session.isBusy, session.hasRestrictiveMode, !ThreadSession.isRestrictiveMode(mode) {
         throw CoordinatorError(
           "The subagent is mid-turn in a restrictive mode. Wait for it (wait_agents) or cancel it before switching to a less restrictive mode.")
       }
@@ -860,11 +758,10 @@ public final class SubagentCoordinator {
     try await session.applyRequestedOptions(
       model: model, mode: mode, settings: effort.map { ["effort": $0] } ?? [:])
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
-    if session.isBusy, case .object(var o) = out {
-      o["note"] = "Applied; the turn already running may keep its previous settings."
-      out = .object(o)
-    } else if !session.isConnected, case .object(var o) = out {
-      o["note"] = "Saved; applied and validated when the subagent next runs."
+    let note = session.isBusy ? "Applied; the turn already running may keep its previous settings."
+      : session.isConnected ? nil : "Saved; applied and validated when the subagent next runs."
+    if let note, case .object(var o) = out {
+      o["note"] = .string(note)
       out = .object(o)
     }
     return out
@@ -878,9 +775,8 @@ public final class SubagentCoordinator {
     else {
       throw CoordinatorError("Missing required parameter 'action'. Expected 'inspect', 'merge', or 'remove'.")
     }
-    guard rawAction == "inspect" || rawAction == "merge" || rawAction == "remove" else {
-      throw CoordinatorError(
-        "Invalid action '\(rawAction)'. Expected 'inspect', 'merge', or 'remove'.")
+    guard let action = WorktreeAction(rawValue: rawAction) else {
+      throw CoordinatorError("Invalid action '\(rawAction)'. Expected 'inspect', 'merge', or 'remove'.")
     }
 
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
@@ -893,52 +789,38 @@ public final class SubagentCoordinator {
     let wtRoot = child.effectiveWorktreePath
     let parentCWD = parent.cwd
 
-    switch rawAction {
-    case "inspect":
-      let branch = child.branch
-      let baseSHA = child.worktreeBaseSHA
-      let baselineSHA = child.worktreeBaselineSHA
+    switch action {
+    case .inspect:
       let result = await Task.detached {
         Git.inspectWorktree(
-          worktreePath: wtRoot, branch: branch, baseSHA: baseSHA,
-          baselineSHA: baselineSHA, parentCWD: parentCWD)
+          worktreePath: wtRoot, branch: child.branch, baseSHA: child.worktreeBaseSHA,
+          baselineSHA: child.worktreeBaselineSHA, parentCWD: parentCWD)
       }.value
       switch result {
       case .failure(let err):
         throw CoordinatorError("Failed to inspect subagent worktree: \(err.message)")
       case .success(let info):
-        let session = host.existingSession(child.id)
-        let state = Self.stateName(session)
         var out: [String: JSON] = [
           "subagent_id": .string(childIDStr),
           "action": "inspect",
-          "status": .string(state),
+          "status": .string(Self.stateName(host.existingSession(child.id))),
           "worktree_path": .string(info.worktreePath),
           "worktree_exists": .bool(info.worktreeExists),
           "commit_count": .int(info.commits.count),
           "commits": .array(
             info.commits.map { c in
-              [
-                "sha": .string(c.sha),
-                "full_sha": .string(c.fullSHA),
-                "subject": .string(c.subject),
-              ]
+              ["sha": .string(c.sha), "full_sha": .string(c.fullSHA), "subject": .string(c.subject)]
             }),
           "changed_files": .array(
             info.changedFiles.map { f in
-              var o: [String: JSON] = [
-                "status": .string(f.status),
-                "path": .string(f.path),
-              ]
+              var o: [String: JSON] = ["status": .string(f.status), "path": .string(f.path)]
               if let orig = f.origPath { o["orig_path"] = .string(orig) }
               return .object(o)
             }),
           "uncommitted": .array(
             info.uncommitted.map { u in
               var o: [String: JSON] = [
-                "path": .string(u.path),
-                "area": .string(u.area.rawValue),
-                "status": .string(String(u.status)),
+                "path": .string(u.path), "area": .string(u.area.rawValue), "status": .string(String(u.status)),
               ]
               if let orig = u.origPath { o["orig_path"] = .string(orig) }
               return .object(o)
@@ -954,7 +836,7 @@ public final class SubagentCoordinator {
         return .object(out)
       }
 
-    case "merge":
+    case .merge:
       guard isSettled(child.id) else {
         throw CoordinatorError(
           "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before merging."
@@ -985,9 +867,7 @@ public final class SubagentCoordinator {
           "commits_merged": 0,
         ]
       case .success(
-        .merged(
-          let parentPath, let parentBranch, let childBranch,
-          let mergeSHA, let commitsMerged, let summary)):
+        .merged(let parentPath, let parentBranch, let childBranch, let mergeSHA, let commitsMerged, let summary)):
         var out: [String: JSON] = [
           "subagent_id": .string(childIDStr),
           "action": "merge",
@@ -1000,10 +880,7 @@ public final class SubagentCoordinator {
         ]
         if !summary.isEmpty { out["summary"] = .string(summary) }
         return .object(out)
-      case .success(
-        .conflict(
-          _, let parentBranch, let childBranch,
-          let conflictedFiles, _, let aborted)):
+      case .success(.conflict(_, let parentBranch, let childBranch, let conflictedFiles, _, let aborted)):
         let fileList =
           conflictedFiles.isEmpty ? "(see git merge output)" : conflictedFiles.joined(separator: ", ")
         let stateNote =
@@ -1017,7 +894,7 @@ public final class SubagentCoordinator {
             + "or run 'git merge \(childBranch)' manually to resolve conflicts.")
       }
 
-    case "remove":
+    case .remove:
       guard isSettled(child.id) else {
         throw CoordinatorError(
           "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before removing its worktree."
@@ -1054,10 +931,7 @@ public final class SubagentCoordinator {
         out["already_removed"] = true
         return .object(out)
       }
-      let removed = await Task.detached {
-        Git.removeWorktreeKeepingBranch(path: wtRoot)
-      }.value
-      switch removed {
+      switch await Task.detached(operation: { Git.removeWorktreeKeepingBranch(path: wtRoot) }).value {
       case .failure(let err):
         throw CoordinatorError("Failed to remove worktree '\(wtRoot)': \(err.message)")
       case .success(let savedBranch):
@@ -1070,12 +944,10 @@ public final class SubagentCoordinator {
         }
         return .object(out)
       }
-
-    default:
-      throw CoordinatorError(
-        "Invalid action '\(rawAction)'. Expected 'inspect', 'merge', or 'remove'.")
     }
   }
+
+  private enum WorktreeAction: String { case inspect, merge, remove }
 
   // MARK: - Waiting
 
@@ -1113,15 +985,13 @@ public final class SubagentCoordinator {
         cont.resume(returning: timedOut)
       }
 
-      waiters[waiterID] = Waiter(threadIDs: threadIDs, mode: mode) {
+      waiters[waiterID] = Waiter(threadIDs: threadIDs) {
         if satisfied() { finish(timedOut: false) }
       }
 
-      timeoutTask = Task { @MainActor [weak self] in
-        let ns = UInt64(max(0.1, timeout) * 1_000_000_000)
-        try? await Task.sleep(nanoseconds: ns)
+      timeoutTask = Task { @MainActor in
+        try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeout) * 1_000_000_000))
         guard !Task.isCancelled else { return }
-        self?.waiters.removeValue(forKey: waiterID)
         finish(timedOut: true)
       }
 
@@ -1131,8 +1001,7 @@ public final class SubagentCoordinator {
   }
 
   private func checkWaiters(changedThread id: UUID) {
-    let matching = waiters.values.filter { $0.threadIDs.contains(id) }
-    for w in matching { w.onReady() }
+    for w in waiters.values.filter({ $0.threadIDs.contains(id) }) { w.onReady() }
   }
 
   // MARK: - Helpers
@@ -1161,9 +1030,7 @@ public final class SubagentCoordinator {
       throw CoordinatorError("\(spec.name) isn't allowed to launch subagents (Walrus Settings → Subagents).")
     }
     guard let spec = resolveAgentSpec(rawAgent, in: host.config) else {
-      let known = subagentChoices(host.config)
-        .map(\.id)
-        .joined(separator: ", ")
+      let known = subagentChoices(host.config).map(\.id).joined(separator: ", ")
       throw CoordinatorError(
         known.isEmpty
           ? "No agents are currently allowed as subagents in Walrus Settings."
@@ -1236,18 +1103,13 @@ public final class SubagentCoordinator {
     let q = raw.lowercased()
     if let exact = allowed.first(where: { $0.id.lowercased() == q }) { return exact }
     if let byName = allowed.first(where: { $0.name.lowercased() == q }) { return byName }
-    if q == "antigravity" || q == "gemini" {
-      return allowed.first(where: { $0.id.lowercased() == "agy" })
-    }
-    return nil
+    return q == "antigravity" || q == "gemini" ? allowed.first { $0.id.lowercased() == "agy" } : nil
   }
 
   private func resolveOwnedChild(_ idRaw: String, parentID: UUID, host: any SubagentHost) throws -> ThreadInfo {
     let children = host.childThreads(of: parentID)
     let needle = idRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if let uuid = UUID(uuidString: needle), let hit = children.first(where: { $0.id == uuid }) {
-      return hit
-    }
+    if let uuid = UUID(uuidString: needle), let hit = children.first(where: { $0.id == uuid }) { return hit }
     let prefixHits = children.filter { $0.id.uuidString.lowercased().hasPrefix(needle) }
     if prefixHits.count == 1 { return prefixHits[0] }
     throw CoordinatorError("No subagent found matching '\(idRaw)' for this thread.")
@@ -1263,6 +1125,25 @@ public final class SubagentCoordinator {
   private static func optionalString(_ j: JSON?) -> String? {
     let v = j?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     return (v?.isEmpty == false) ? v : nil
+  }
+
+  private static func requiredString(_ args: JSON, _ key: String) throws -> String {
+    guard let value = optionalString(args[key]) else {
+      throw CoordinatorError("Missing required parameter '\(key)'.")
+    }
+    return value
+  }
+
+  /// An argument that may be left out: nil when absent or null, else its trimmed string as
+  /// `parse` reads it. `invalid` words the error, given the value as the caller wrote it.
+  private static func optionalArgument<T>(
+    _ raw: JSON?, _ parse: (String) -> T?, invalid: (String) -> String
+  ) throws -> T? {
+    guard let raw, raw != .null else { return nil }
+    guard let value = raw.string.flatMap({ parse($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else {
+      throw CoordinatorError(invalid(raw.string ?? raw.pretty))
+    }
+    return value
   }
 
   /// A null default lets callers distinguish an agent-selected default from an offered mode ID.
@@ -1294,9 +1175,7 @@ public final class SubagentCoordinator {
   ) {
     if !models.isEmpty { o["models"] = .array(models.map { .string($0.id) }) }
     if !modes.isEmpty { o["modes"] = .array(modes.map { .string($0.id) }) }
-    if let effort, !effort.choices.isEmpty {
-      o["efforts"] = .array(effort.choices.map { .string($0.id) })
-    }
+    if let effort, !effort.choices.isEmpty { o["efforts"] = .array(effort.choices.map { .string($0.id) }) }
   }
 
   private func clampedTimeout(_ j: JSON?) -> Double {
@@ -1316,14 +1195,11 @@ public final class SubagentCoordinator {
     }
   }
 
-  private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true)
-    -> JSON
-  {
+  private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> JSON {
     let session = host.existingSession(thread.id)
     let state = Self.stateName(session)
 
     let items = session?.items ?? []
-    let turnCount = items.filter { $0.kind == .user }.count
     let lastTurnItems = Self.itemsSinceLastUser(items)
     let recentTools = lastTurnItems.compactMap { $0.kind == .tool ? $0.tool?.title : nil }.suffix(8)
     let nestedCount = host.childThreads(of: thread.id).count
@@ -1334,7 +1210,7 @@ public final class SubagentCoordinator {
       "title": .string(thread.title),
       "status": .string(state),
       "cwd": .string(thread.cwd),
-      "turns": .int(turnCount),
+      "turns": .int(items.filter { $0.kind == .user }.count),
       "tool_calls": .int(lastTurnItems.filter { $0.kind == .tool }.count),
       "recent_tools": .array(recentTools.map { .string($0) }),
     ]
@@ -1345,14 +1221,10 @@ public final class SubagentCoordinator {
       obj["worktree_path"] = .string(thread.effectiveWorktreePath)
       if let baseSHA = thread.worktreeBaseSHA { obj["base_sha"] = .string(baseSHA) }
       if let baselineSHA = thread.worktreeBaselineSHA { obj["baseline_sha"] = .string(baselineSHA) }
-      if let baseSHA = thread.worktreeBaseSHA, let baselineSHA = thread.worktreeBaselineSHA,
-        baseSHA != baselineSHA
-      {
+      if let baseSHA = thread.worktreeBaseSHA, let baselineSHA = thread.worktreeBaselineSHA, baseSHA != baselineSHA {
         obj["changes_carried"] = true
       }
-      if !FileManager.default.fileExists(atPath: thread.effectiveWorktreePath) {
-        obj["worktree_removed"] = true
-      }
+      if !FileManager.default.fileExists(atPath: thread.effectiveWorktreePath) { obj["worktree_removed"] = true }
     }
     if state == "needs_input" {
       let what = session?.permission?.tool.map { "“\($0.title)”" } ?? "a permission prompt"
@@ -1366,9 +1238,7 @@ public final class SubagentCoordinator {
     // "effort" until the agent's own option id is known.
     let live = session?.isConnected == true ? session?.effortSetting : nil
     let effortID = session?.effortSetting?.id ?? catalog[thread.agent]?.effortID
-    if let effort = live?.current ?? thread.settings?["effort"]
-      ?? effortID.flatMap({ thread.settings?[$0] })
-    {
+    if let effort = live?.current ?? thread.settings?["effort"] ?? effortID.flatMap({ thread.settings?[$0] }) {
       obj["effort"] = .string(effort)
     }
     if nestedCount > 0 { obj["nested_subagents"] = .int(nestedCount) }
@@ -1396,12 +1266,8 @@ public final class SubagentCoordinator {
 
   /// Concatenated assistant reply text from the latest turn, capped to protect parent context.
   public static func latestAssistantOutput(in items: [ChatItem], maxChars: Int = 32_000) -> String {
-    let slice = itemsSinceLastUser(items)
-    let text = slice
-      .filter { $0.kind == .assistant }
-      .map(\.text)
-      .joined(separator: "\n\n")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let text = itemsSinceLastUser(items).filter { $0.kind == .assistant }.map(\.text)
+      .joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
     if text.count <= maxChars { return text }
     return String(text.prefix(maxChars)) + "\n\n[output truncated; full transcript available in Walrus]"
   }
@@ -1410,10 +1276,7 @@ public final class SubagentCoordinator {
     let cleaned = role.lowercased().map { ch -> Character in
       (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "-"
     }
-    let collapsed = String(cleaned)
-      .split(separator: "-")
-      .prefix(4)
-      .joined(separator: "-")
+    let collapsed = String(cleaned).split(separator: "-").prefix(4).joined(separator: "-")
     let suffix = String(UUID().uuidString.prefix(6)).lowercased()
     let base = collapsed.isEmpty ? "task" : collapsed
     return "subagent/\(agent)-\(base)-\(suffix)"

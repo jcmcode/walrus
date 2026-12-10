@@ -261,10 +261,7 @@ struct ProjectContextMenu: View {
     Button("Move Down") { withAnimation(Theme.snappy) { model.moveProject(current, by: 1) } }
       .disabled(model.projects.last?.id == current.id)
     Divider()
-    Button("Copy Path") {
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(current.path, forType: .string)
-    }
+    Button("Copy Path") { NSPasteboard.copyText(current.path) }
     Button("Reveal in Finder") {
       NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: current.path)
     }
