@@ -23,13 +23,15 @@ offered_modes = ["manual", "safe"] if mode == "manual" else ["auto", "safe", "ba
 if "--refuse-auto" in sys.argv: offered_modes.append("auto")
 if "--plan" in sys.argv: offered_modes.append("plan")
 prompts = 0; model = "small"; effort = "low"
+legacy_models = "--legacy-models" in sys.argv
 def config():
     levels = ["low", "high"] + (["max"] if model == "big" else [])
-    return [
+    options = [
         {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
          "options": [{"value": "small", "name": "Small Model"}, {"value": "big", "name": "Big Model"}]},
         {"id": "reasoning_effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select",
          "currentValue": effort, "options": [{"value": v, "name": v.title()} for v in levels]}]
+    return options[1:] if legacy_models else options
 MODES = {"availableModes": [{"id": m, "name": m.title()} for m in offered_modes]}
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -64,10 +66,13 @@ while True:
                     chunk(p["sessionId"], "pong mode=auto")
         res = {"sessionId": p.get("sessionId", "s1"), "configOptions": config()}
         if "--no-modes" not in sys.argv: res["modes"] = dict(MODES, currentModeId=mode)
+        if legacy_models:
+            res["models"] = {"currentModelId": model, "availableModels": [
+                {"modelId": value, "name": value.title()} for value in ("small", "big")]}
         reply(m["id"], res)
-    elif meth == "session/set_config_option":
-        if p["configId"] == "model":
-            model = p["value"]
+    elif meth in ("session/set_config_option", "session/set_model"):
+        if meth == "session/set_model" or p["configId"] == "model":
+            model = p.get("modelId", p.get("value"))
             if model != "big" and effort == "max": effort = "high"
         else: effort = p["value"]
         reply(m["id"], {"configOptions": config()})

@@ -1,3 +1,5 @@
+import AppKit
+import GhosttyTerminal
 import SwiftUI
 import WalrusCore
 
@@ -24,5 +26,51 @@ enum TerminalModeSnapshots: SnapshotArea {
     r.shot("terminal-mode-tui", CGSize(width: 760, height: 360)) {
       AgentTUIView(session: tui, preview: true)
     }
+
+    if ProcessInfo.processInfo.environment["WALRUS_TERMINAL_INPUT_CHECK"] == "1" {
+      checkInput(model: r.model)
+    }
+  }
+
+  /// Drive an embedded terminal through AppKit and check what arrives at its tmux pane.
+  private static func checkInput(model: AppModel) {
+    let project = Project(name: "Terminal input check", path: "/tmp")
+    let chat = ThreadInfo(projectID: project.id, agent: "codex", cwd: "/tmp")
+    model.projects.append(project)
+    model.threads.append(chat)
+    let terminal = UUID()
+    ScratchStore.shared.add(ScratchEntry(
+      item: .terminal(id: terminal, cwd: "/tmp"), projectID: project.id, title: "Input check", windowed: false))
+    model.dockBesideActive(terminal, in: project.id)
+    model.selection = chat.id
+
+    let name = ScratchWindows.sessionName(terminal)
+    let window = LayoutSoakSnapshots.soakWindow(size: NSSize(width: 640, height: 360), styleMask: [.borderless])
+    window.contentView = NSHostingView(rootView: TerminalPane(
+      sessionName: name, cwd: "/tmp", makeCommand: { TerminalLaunch(label: "Input check", command: "/bin/cat") }))
+    window.orderFrontRegardless()
+    let cache = TerminalCache.shared
+    let ready = Snapshots.wait(upTo: 5, step: 0.05) {
+      cache.states[name]?.attachedPlatformView != nil && Tmux.hasSession(name)
+    }
+    let view = cache.states[name]?.attachedPlatformView
+    model.showPane(terminal)
+    let focused = ready && Snapshots.wait(upTo: 1, step: 0.05) {
+      model.selection == terminal && window.firstResponder === view
+    }
+    if focused {
+      if let letter = Snapshots.keyDown("a", code: 0, in: window) { window.sendEvent(letter) }
+      if let enter = Snapshots.keyDown("\r", code: 36, in: window) { window.sendEvent(enter) }
+    }
+    let received = ready && focused && Snapshots.wait(upTo: 2, step: 0.05) {
+      Shell.run(["tmux", "-L", Tmux.socket, "capture-pane", "-p", "-t", "=\(name):"]).stdout
+        .split(separator: "\n").filter { $0 == "a" }.count >= 2
+    }
+    window.close()
+    cache.remove(name)
+    Tmux.kill(name)
+    ScratchStore.shared.remove(terminal)
+    guard received else { Snapshots.fail("terminal input (ready: \(ready), focused: \(focused))") }
+    print("terminal input: ok")
   }
 }

@@ -1321,7 +1321,7 @@ public class ThreadSession {
         updateThread { $0.acpSessionID = setup.sessionID }
       }
       options = SessionOptions(modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
-      publishOptions(onConnect: true)
+      publishOptions(refreshCatalog: true)
       isConnected = true
       let statusRequest = thread.isStatusAgent == true ? thread : nil
       await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
@@ -1533,20 +1533,19 @@ public class ThreadSession {
   @discardableResult
   private func applyModel(_ id: String, agent a: ACPAgent, session sid: String, gen: Int) async -> Bool {
     do {
-      if let cid = options.modelConfigID {
-        let r = try await a.setConfigOption(sid, cid, id)
-        guard isLive(gen, a) else { return false }
-        applyConfigOptions(r["configOptions"])
-        // Preserve the provider's actual selection for the Status cost check.
-        if thread.isStatusAgent == true, r["configOptions"]?.array != nil, options.currentModel != id {
-          return false
-        }
+      let result: JSON
+      if let configID = options.modelConfigID {
+        result = try await a.setConfigOption(sid, configID, id)
       } else {
-        try await a.setModel(sid, id)
-        guard isLive(gen, a) else { return false }
+        result = try await a.setModel(sid, id)
       }
-      options.currentModel = id
-      currentModel = id
+      guard isLive(gen, a) else { return false }
+      applyConfigOptions(result["configOptions"], fallbackModel: id)
+      guard options.currentModel == id else {
+        reportSetterError("model", OptionsError(
+          "\(spec.name) reported “\(options.currentModel ?? "unknown")” after selecting “\(id)”."))
+        return false
+      }
       if thread.model != id { updateThread { $0.model = id } }
       reconcileSavedSettings()
       return true
@@ -2108,28 +2107,30 @@ public class ThreadSession {
 
   // MARK: - Helpers
 
-  private func applyConfigOptions(_ o: JSON?) {
-    guard o?.array != nil else { return }
+  private func applyConfigOptions(_ o: JSON?, fallbackModel: String? = nil) {
+    guard o?.array != nil || fallbackModel != nil else { return }
     let previousModes = options.modes
+    let previousModel = options.currentModel
+    if let fallbackModel { options.currentModel = fallbackModel }
     options.apply(configOptions: o)
-    publishOptions(onConnect: options.modes != previousModes)
+    publishOptions(refreshCatalog: options.modes != previousModes || options.currentModel != previousModel)
   }
 
   /// Every mode the agent advertises, before any subagent narrowing.
   public var advertisedModes: [SessionChoice] { Self.presentedModes(options.modes) }
 
-  private func publishOptions(onConnect: Bool = false) {
+  private func publishOptions(refreshCatalog: Bool = false) {
     var changed = false
     let all = Self.presentedModes(options.modes)
     let offered = preferReadOnlyMode ? all : Self.offeredModes(all, subagent: thread.isSubagent)
     if modes != offered { modes = offered; changed = true }
     if let m = options.currentMode, currentMode != m { currentMode = m }
     if models != options.models { models = options.models; changed = true }
-    if let m = options.currentModel, currentModel != m { currentModel = m }
+    if currentModel != options.currentModel { currentModel = options.currentModel }
     if settings != options.settings { settings = options.settings; changed = true }
-    // A fresh connection, or a mode hidden from this picker, can supersede the catalog even if this
-    // session's own choices stayed the same (including an agent that now offers no choices).
-    if changed || onConnect { onOptionsChange?(self) }
+    // A new connection, a hidden mode, or the same effort list on a different model can
+    // supersede the catalog even if the choices displayed by the composer are unchanged.
+    if changed || refreshCatalog { onOptionsChange?(self) }
   }
 
   private func fail(_ error: Error, fatal: Bool) {

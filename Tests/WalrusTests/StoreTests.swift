@@ -233,6 +233,21 @@ func adapterRuntimeTests(_ t: T) throws {
     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
   }
 
+  guard var codexSpec = AgentSpec.defaults.first(where: { $0.id == "codex" }),
+    let adapterCommand = codexSpec.command.first
+  else { return t.expect(false, "managed Codex adapter") }
+  let adapter = Paths.expand(adapterCommand)
+  let codex = dir.appendingPathComponent("codex")
+  codexSpec.env["PATH"] = dir.path
+  func codexPath(_ executable: String, base: [String: String] = [:]) -> String? {
+    ACPAgent.launchEnvironment(for: codexSpec, executable: executable, base: base)["CODEX_PATH"]
+  }
+  t.eq(codexPath(adapter), nil)
+  try writeExecutable(codex, "exit 0")
+  t.eq(codexPath(adapter), codex.path)
+  t.eq(codexPath(adapter, base: ["CODEX_PATH": "/custom/codex"]), "/custom/codex")
+  t.eq(codexPath("/custom/agent"), nil)
+
   try writeExecutable(node, "echo v20.0.0")
   try writeExecutable(npm, "echo ran > npm-ran")
   do {

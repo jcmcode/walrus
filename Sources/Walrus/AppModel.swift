@@ -255,7 +255,7 @@ final class AppModel {
         id != workspace.active || projectID != spaces.active
       else { return }
       spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
-      focusComposer(id)
+      focusPaneContent(id)
       persist()
     }
   }
@@ -966,6 +966,7 @@ final class AppModel {
     spaces.dock(pane, in: project, beside: workspace.active, edge: .trailing)
     workspace.open(pane)  // focus it; a zoomed pane gives way
     releaseStrandedCompanion(pane)
+    focusPaneContent(pane)
     persist()
   }
 
@@ -985,9 +986,13 @@ final class AppModel {
   /// than replacing the chat there.
   func showPane(_ id: UUID) {
     let onScreen = spaces.active == paneProject(id) && workspace.threadIDs.contains(id)
-    if !onScreen, let owner = spaces.owner(of: id).flatMap({ threadInfo(for: $0) }), !owner.archived {
+    if onScreen {
+      focusPane(id)
+      return
+    }
+    if let owner = spaces.owner(of: id).flatMap({ threadInfo(for: $0) }), !owner.archived {
       selection = owner.id
-    } else if !onScreen, threadInfo(for: id) == nil, spaces.owner(of: id) == nil,
+    } else if threadInfo(for: id) == nil, spaces.owner(of: id) == nil,
       let project = ScratchStore.shared.dockedProject(id)
     {
       dockBesideActive(id, in: project)

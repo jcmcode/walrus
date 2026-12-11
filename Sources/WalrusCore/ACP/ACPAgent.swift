@@ -88,6 +88,21 @@ public final class ACPAgent {
     return (exe, spec.command.dropFirst().map { Paths.expand($0) })
   }
 
+  /// The managed Codex adapter otherwise uses its npm-bundled CLI, whose catalog can lag
+  /// behind the installed CLI and omit models or their supported reasoning efforts.
+  nonisolated package static func launchEnvironment(
+    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment
+  ) -> [String: String] {
+    var env = base
+    for (key, value) in spec.env { env[key] = Paths.expand(value) }
+    if executable == Paths.expand(AgentSpec.defaults.first { $0.id == "codex" }?.command.first ?? ""),
+      env["CODEX_PATH"] == nil
+    {
+      env["CODEX_PATH"] = Shell.which("codex", path: env["PATH"] ?? "")
+    }
+    return env
+  }
+
   /// Spawn the process and run `initialize`.
   public func start() async throws {
     stopped = false
@@ -95,8 +110,7 @@ public final class ACPAgent {
       try AdapterInstaller.validateNodeRuntime(for: spec)
       guard let first = spec.command.first else { throw LaunchError.noCommand }
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
-      var env = Shell.environment
-      for (k, v) in spec.env { env[k] = Paths.expand(v) }
+      var env = Self.launchEnvironment(for: spec, executable: exe)
       // Whatever the agent `open`s from its commands stays in the background.
       AgentShims.apply(to: &env)
       return RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd)
