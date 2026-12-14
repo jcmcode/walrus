@@ -29,6 +29,19 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
     }
   }
 
+  /// Whether pane `id` runs the whole length of the tree's `edge` side (a full-height column at
+  /// the leading or trailing side, a full-width row at the top or bottom): every split above it
+  /// divides along `edge`'s axis with it on `edge`'s side. Such a pane is the only one on that
+  /// side, so docking it there (`WorkspaceLayout.placeAtEdge`) would only resize it.
+  public func spans(_ id: UUID, along edge: PaneEdge) -> Bool {
+    switch self {
+    case .pane(let pane): return pane == id
+    case .split(_, let axis, _, let first, let second):
+      guard axis == edge.axis else { return false }
+      return (edge.insertsFirst ? first : second).spans(id, along: edge)
+    }
+  }
+
   /// The tree with `anchor`'s leaf split in half to show `node` at `edge` of it.
   fileprivate func splitting(_ anchor: UUID, with node: WorkspaceNode, at edge: PaneEdge) -> WorkspaceNode {
     mapPanes { existing in
@@ -437,6 +450,16 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     active = id
     zoomed = nil
     return true
+  }
+
+  /// Whether `placeAtEdge(id, edge:)` would rearrange the workspace rather than just resize a
+  /// pane already there: false when `id` already runs the whole length of that side (the lone
+  /// pane included), so a drag of a pane onto its own outer strip is offered only when the drop
+  /// moves it. A pane that touches the side without spanning it shares the side with another
+  /// pane, whose strip gives the same result; its own strip is where the pointer is, though.
+  public func edgeDockMoves(_ id: UUID, edge: PaneEdge) -> Bool {
+    guard let root else { return false }
+    return !root.spans(id, along: edge)
   }
 
   /// The share of the workspace a pane docked along `edge` takes: one more segment along that

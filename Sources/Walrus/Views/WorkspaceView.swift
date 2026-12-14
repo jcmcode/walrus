@@ -189,6 +189,8 @@ private struct SessionPane: View {
     dropTarget.zone = {
       PaneDropZone.zone(at: $0, in: size, header: header, frame: frame, workspace: workspace, panes: panes)
     }
+    // Read when a drag asks, not in `body`, so the pane doesn't observe the whole layout.
+    dropTarget.docksSelf = { model.workspace.edgeDockMoves(id, edge: $0) }
     dropTarget.place = { source, zone in
       switch zone {
       case .center: return model.placeThread(source, beside: id, edge: nil)
@@ -513,13 +515,22 @@ enum FocusedRect {
   /// The zone under a point in the pane (see `PaneDropZone`); nil only for a pane with no area.
   var zone: (CGPoint) -> PaneDropZone? = { _ in nil }
   var place: (UUID, PaneDropZone) -> Bool = { _, _ in false }
+  /// Whether this pane, dragged to its own outer strip on `edge`, would move
+  /// (`WorkspaceLayout.edgeDockMoves`).
+  var docksSelf: (PaneEdge) -> Bool = { _ in false }
 
-  /// The zone a drop at `point` would take. Dropping a pane onto itself does nothing and
-  /// threads from another project are refused, so neither is advertised (no highlight,
-  /// not-allowed cursor).
+  /// The zone a drop at `point` would take. Threads from another project are refused, and so is
+  /// a pane dropped onto itself (no highlight, not-allowed cursor): opening or splitting a pane
+  /// beside itself does nothing. The one exception is its own outer strip when that docks it
+  /// along a side it shares with other panes, like pushing a window to the screen's edge; a pane
+  /// that already runs the length of that side stays refused, so the preview never promises a
+  /// change the drop won't make.
   func target(at point: CGPoint) -> PaneDropZone? {
-    if let dragging = SessionDrag.source, dragging == pane || !accepts(dragging) { return nil }
-    return zone(point)
+    guard let dragging = SessionDrag.source else { return zone(point) }
+    guard accepts(dragging) else { return nil }
+    guard dragging == pane else { return zone(point) }
+    guard let zone = zone(point), case .outer(let edge) = zone, docksSelf(edge) else { return nil }
+    return zone
   }
 
   /// Shows the preview for a drag at `point` and returns the operation to advertise.

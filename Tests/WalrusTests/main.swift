@@ -159,6 +159,7 @@ runSuites([
   ("git.environment", gitEnvironmentTests),
   ("workspace.drop-outer", paneDropOuterTests),
   ("workspace.drop-outer-share", paneDropOuterShareTests),
+  ("workspace.drop-outer-self", paneDropOuterSelfTests),
   ("github", githubTests),
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),

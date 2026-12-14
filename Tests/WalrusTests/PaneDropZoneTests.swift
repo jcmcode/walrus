@@ -159,3 +159,40 @@ func paneDropOuterShareTests(_ t: T) throws {
     t.expect(false, "expected b|a")
   }
 }
+
+func paneDropOuterSelfTests(_ t: T) throws {
+  let a = UUID(), b = UUID(), c = UUID(), hidden = UUID()
+  /// A layout built the way drops build it, `steps` placing each pane beside one already shown.
+  func layout(_ first: UUID, _ steps: [(UUID, UUID, PaneEdge)] = []) -> WorkspaceLayout {
+    var layout = WorkspaceLayout()
+    layout.open(first)
+    for (id, target, edge) in steps { layout.place(id, beside: target, edge: edge) }
+    return layout
+  }
+  // (a over b) | c: a shares the leading side with b, so its own strip docks it full height.
+  let stacked = layout(a, [(c, a, .trailing), (b, a, .bottom)])
+  t.expect(stacked.edgeDockMoves(a, edge: .leading), "a beside b on the left moves to a full column")
+  t.expect(stacked.edgeDockMoves(a, edge: .top), "a shares the top with c")
+  t.expect(!stacked.edgeDockMoves(c, edge: .trailing), "c already runs the right side")
+  t.expect(stacked.edgeDockMoves(hidden, edge: .trailing), "a thread not on screen always lands")
+  var moved = stacked
+  moved.placeAtEdge(a, edge: .leading)
+  if case .split(_, .horizontal, _, .pane(a), let rest) = moved.root {
+    t.eq(rest.threadIDs, [b, c])
+  } else {
+    t.expect(false, "expected a full-height column at the left")
+  }
+  // a over (b | c): a spans the top, but b shares the left side.
+  let row = layout(a, [(b, a, .bottom), (c, b, .trailing)])
+  t.expect(!row.edgeDockMoves(a, edge: .top), "a full-width row on top is already there")
+  t.expect(row.edgeDockMoves(a, edge: .leading), "a can become a left column beside b and c")
+  t.expect(row.edgeDockMoves(c, edge: .bottom), "c shares the bottom with b")
+  // A column nested in columns still runs the whole side: docking it would only resize it.
+  let columns = layout(b, [(c, b, .trailing), (a, b, .leading)])
+  t.expect(!columns.edgeDockMoves(a, edge: .leading), "a is already the left column")
+  t.expect(columns.edgeDockMoves(a, edge: .bottom), "a can become a bottom row")
+  t.expect(!columns.edgeDockMoves(c, edge: .trailing), "c is already the right column")
+  // A lone pane has nothing to dock beside; an empty layout docks nothing.
+  t.expect(!layout(a).edgeDockMoves(a, edge: .leading), "a lone pane stays")
+  t.expect(!WorkspaceLayout().edgeDockMoves(a, edge: .leading), "nothing to dock in")
+}

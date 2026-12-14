@@ -199,6 +199,20 @@ enum PaneDragChecks {
       failures.append("dropping on the right strip gave \(describe(m.workspace.root)), not a full-height column")
     }
 
+    // 4b. A pane's own outer strip: refused where it already runs that whole side (the drop
+    //     would only resize it), taken where it shares the side and the drop moves it.
+    let before = m.workspace.root
+    let column = frame(of: a)
+    drop(a, over: a, at: CGPoint(x: column.width - 4, y: 200), "a full-height column onto its own right strip", refused: true)
+    expect(m.workspace.root == before, "a column dropped on its own right strip changed the layout")
+    let corner = frame(of: d)
+    drop(d, over: d, at: CGPoint(x: corner.width / 2, y: corner.height - 6), "a pane onto its own bottom strip")
+    if case .split(_, .vertical, _, let rest, .pane(d)) = m.workspace.root {
+      expect(Set(rest.threadIDs) == [a, b, c], "the row below left \(rest.threadIDs.map(name)) above it")
+    } else {
+      failures.append("a pane dropped on its own bottom strip gave \(describe(m.workspace.root)), not a full-width row")
+    }
+
     // 5. Over a terminal beside a chat a session splits the terminal's pane. Snapshot runs
     //    draw a placeholder instead of the Ghostty view, which registers only file, URL,
     //    string and image types (none of which a session drag carries, checked above).
