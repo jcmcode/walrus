@@ -178,7 +178,9 @@ package enum GitHubAssignImpl {
       if f.stderr.lowercased().contains("couldn't find remote ref") {
         return .failure(GitHubError("PR #\(n) wasn't found on remote \"\(remote)\"."))
       }
-      let why = firstLine(f.stderr) ?? "git fetch failed (exit \(f.status))"
+      var why = firstLine(f.stderr) ?? "git fetch failed (exit \(f.status))"
+      // `firstLine` would cut the sign-in advice `Git.remote` adds on its own line.
+      if GitRemoteFailure.refusedPrompt(f.stderr) { why += " " + GitRemoteFailure.hint }
       return .failure(GitHubError("Couldn't fetch PR #\(n) from \"\(remote)\": \(why)"))
     }
     guard let head = sha(repo, scratch) else {

@@ -63,7 +63,12 @@ extension Git {
     guard let git = Shell.which("git") else { return Shell.Result(status: 127, stdout: "", stderr: "not found: git") }
     let r = runInOwnSession(
       [git, "-c", "core.quotepath=off", "-C", cwd] + args, env: nonInteractiveEnvironment(cwd), timeout: timeout)
-    guard r.status == 124 else { return r }
+    guard r.status == 124 else {
+      guard !r.ok, GitRemoteFailure.refusedPrompt(r.stderr) else { return r }
+      var refused = r
+      refused.stderr = GitRemoteFailure.annotated(r.stderr)
+      return refused
+    }
     var timedOut = r
     timedOut.stderr += (r.stderr.isEmpty ? "" : "\n") + "walrus: timed out after \(Int(timeout)) seconds waiting for the remote"
     return timedOut
