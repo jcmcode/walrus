@@ -47,6 +47,9 @@ public final class RPCConnection: @unchecked Sendable {
   private let writeQueue = DispatchQueue(label: "walrus.rpc.write")
   private var stdoutBuffer = LineBuffer()
   private var stderrBuffer = LineBuffer()
+  /// Our read ends, kept so `finish()` can drop their handlers: a grandchild that inherited
+  /// the pipe would otherwise keep them installed (and the descriptors open) until it exits.
+  private var readHandles: [FileHandle] = []
 
   public init(
     executable: String, arguments: [String], environment: [String: String], cwd: String?,
@@ -61,6 +64,9 @@ public final class RPCConnection: @unchecked Sendable {
 
   public var stderrTail: [String] { lock.withLock { stderrRing.elements } }
   public var isRunning: Bool { lock.withLock { process?.isRunning == true && !closed } }
+  /// True while a stdout/stderr handler is still installed on our read ends (kept after
+  /// `finish()` so a test can see the handlers really were cleared).
+  package var hasReadHandlers: Bool { lock.withLock { readHandles.contains { $0.readabilityHandler != nil } } }
   public var pid: Int32? { lock.withLock { process?.processIdentifier } }
 
   public func start() throws {
@@ -110,6 +116,7 @@ public final class RPCConnection: @unchecked Sendable {
     lock.withLock {
       process = p
       stdin = inPipe.fileHandleForWriting
+      readHandles = [outPipe.fileHandleForReading, errPipe.fileHandleForReading]
     }
   }
 
@@ -325,6 +332,10 @@ public final class RPCConnection: @unchecked Sendable {
       return (c, process, stderrRing.elements)
     }
     guard let p else { return }
+    // `closed` makes this run once, so the handles are released exactly once. Clearing a
+    // handler cancels its read source, which closes the descriptor when the Pipe goes.
+    let handles = lock.withLock { readHandles }
+    for h in handles { h.readabilityHandler = nil }
     // The process is gone: release its stdin now rather than whenever this connection is.
     _ = stopWriting()
     let status = p.isRunning ? -1 : p.terminationStatus

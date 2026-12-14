@@ -85,3 +85,25 @@ func tmuxTests(_ t: T) throws {
   let global = Shell.run([tmux, "-L", socket, "show-environment", "-g"]).stdout
   t.expect(!global.contains("WALRUS_AGENT") && !global.contains("WALRUS_T="), "session-scoped only")
 }
+
+/// `Tmux.isDead` parsing: empty output (no panes reported) is unknown, never dead.
+func tmuxDeadParsingTests(_ t: T) throws {
+  t.expect(!Tmux.allPanesDead(""), "empty output is not dead")
+  t.expect(!Tmux.allPanesDead("\n"), "blank output is not dead")
+  t.expect(Tmux.allPanesDead("1\n"), "one dead pane")
+  t.expect(Tmux.allPanesDead("1\n1\n"), "all dead")
+  t.expect(!Tmux.allPanesDead("1\n0\n"), "a live pane keeps the session alive")
+  t.expect(!Tmux.allPanesDead("0\n"), "live")
+}
+
+/// A grandchild holding stdout open must not keep the read handlers installed after exit.
+func rpcLingeringStdoutTests(_ t: T) throws {
+  let c = RPCConnection(
+    executable: "/bin/sh", arguments: ["-c", "sleep 8 & exit 0"], environment: ProcessInfo.processInfo.environment,
+    cwd: nil, deliveryQueue: DispatchQueue(label: "rpc.lingering"))
+  let sem = DispatchSemaphore(value: 0)
+  c.onExit = { _, _ in sem.signal() }
+  try c.start()
+  t.expect(sem.wait(timeout: .now() + 6) == .success, "exit reported despite the grandchild")
+  t.expect(!c.hasReadHandlers, "read handlers cleared on finish")
+}

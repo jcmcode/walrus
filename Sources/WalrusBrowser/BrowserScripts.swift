@@ -613,13 +613,20 @@ enum BrowserScripts {
       if (isField) {
         if (el.readOnly) throw new Error(W.describe(el) + ' is read-only.');
         focusOrThrow();
-        const expected = (clear ? '' : el.value) + text;
+        // A field with maxlength clips what a user types, so the fallback below must write only
+        // what fits after the kept text (the whole value when clearing, as the selection is replaced).
+        const kept = clear ? '' : el.value;
+        // Number, date and time inputs ignore maxlength in browsers, so only clip types that honour it.
+        const honoursMax = el.tagName === 'TEXTAREA' || ['text', 'search', 'url', 'tel', 'email', 'password'].includes((el.type || '').toLowerCase());
+        const limit = honoursMax && el.maxLength >= 0 ? Math.max(0, el.maxLength - kept.length) : Infinity;
+        const fits = text.slice(0, limit);
+        const expected = kept + fits;
         if (clear) el.select(); else { try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) {} }
         // execCommand goes through the editing pipeline (beforeinput/input), which frameworks expect.
         let ok = text === '' ? (el.value === '' || document.execCommand('delete')) : document.execCommand('insertText', false, text);
         if (!ok || el.value !== expected) {
           setNative(el, expected);
-          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: fits }));
         }
         el.dispatchEvent(new Event('change', { bubbles: true }));
         W.typed = el;
