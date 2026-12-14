@@ -138,6 +138,7 @@ runSuites([
   ("subagents.modes", subagentModeTests),
   ("subagents.catalog-writes", subagentCatalogWriteTests),
   ("subagents.bridge.transport", subagentBridgeTransportTests),
+  ("subagents.bridge.connections", subagentBridgeManyConnectionsTests),
   ("subagents.worktree", subagentWorktreeBridgeTests),
   ("subagents.features", bridgeFeatureTests),
   ("browser.protocol", browserProtocolTests),

@@ -1599,4 +1599,21 @@ func bridgeFeatureTests(_ t: T) throws {
   t.eq(BridgeFeatures.unsupported(tool: "spawn_agent", arguments: ["changes": .null], supported: old), nil)
   t.eq(BridgeFeatures.unsupported(tool: "spawn_agent", arguments: ["agent": "agy"], supported: old), nil)
   t.eq(BridgeFeatures.unsupported(tool: "finish_agent_worktree", arguments: [:], supported: current), nil)
+
+  // No meta (timeout or dropped bridge) takes the most restrictive listing, never the subagent one.
+  let unknown = BridgeFeatures.grants(nil)
+  t.expect(!unknown.subagents && !unknown.browser)
+  t.eq(BridgeFeatures.tools(subagent: tools, browser: [["name": "browser_click"]], meta: nil), [])
+  let older = BridgeFeatures.grants(["enabledAgents": []])
+  t.expect(older.subagents && !older.browser)
+  let browserOnly = BridgeFeatures.grants(["subagentTools": false, "browser": true])
+  t.expect(!browserOnly.subagents && browserOnly.browser)
+  t.expect(BridgeFeatures.metaTimeout > 0 && BridgeFeatures.metaTimeout <= 10)
+
+  // A recovered meta notifies only when the client was served the no-meta listing.
+  t.expect(BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: true, recovered: tools))
+  t.expect(!BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: false, recovered: tools))
+  t.expect(!BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: true, recovered: []))
+  t.expect(!BridgeFeatures.metaRetryDelays.isEmpty && BridgeFeatures.metaRetryDelays.reduce(0, +) < 600)
+  t.expect(BridgeFeatures.metaTimeout + BridgeFeatures.listMetaTimeout < 10)
 }
