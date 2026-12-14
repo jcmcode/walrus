@@ -142,10 +142,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     let request = updater.takeRelaunchRequest()
     // A plain Quit is already waiting on its handoff. A relaunch arriving now must not be lost
     // with the request just taken, so replace that wait with one that ends as a relaunch. AppKit
-    // still holds the one outstanding `.terminateLater`, which the new wait answers.
+    // still holds the one outstanding `.terminateLater`, which the new wait answers. A wait that
+    // is already a relaunch (`statusUpdatePending`) is kept: the second request is redundant.
     var upgradingWait = false
     if let wait = terminationWait {
-      guard request != nil else { return .terminateLater }
+      guard request != nil, !model.statusUpdatePending else { return .terminateLater }
       wait.cancel()
       terminationWait = nil
       upgradingWait = true
