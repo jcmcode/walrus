@@ -38,10 +38,10 @@ extension Git {
   /// helper (the macOS keychain, `gh auth git-credential`) and a loaded ssh-agent key still
   /// work: they answer without asking. An SSH command the user chose (`GIT_SSH_COMMAND`,
   /// `GIT_SSH`, `core.sshCommand`) is left alone.
-  package static func nonInteractiveEnvironment(_ cwd: String, base: [String: String] = Shell.environment)
+  package static func nonInteractiveEnvironment(_ cwd: String, base: [String: String] = Shell.repositoryNeutral())
     -> [String: String]
   {
-    var env = base
+    var env = Shell.repositoryNeutral(base)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_ASKPASS"] = "/usr/bin/false"
     env["SSH_ASKPASS"] = "/usr/bin/false"

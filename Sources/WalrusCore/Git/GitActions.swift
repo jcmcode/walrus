@@ -421,7 +421,7 @@ extension Git {
   /// write-tree takes Git's index lock. A switch still writing its checkout may have the
   /// old tree on disk, so an unlocked comparison can miss a competing checkout.
   private static func stagedTree(_ repo: String, indexFile: String? = nil) -> String? {
-    var environment = Shell.environment
+    var environment = Shell.repositoryNeutral()
     if let indexFile { environment["GIT_INDEX_FILE"] = indexFile }
     let index = Shell.runBytes(["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "write-tree"], env: environment).result
     return index.ok ? index.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
@@ -465,7 +465,7 @@ extension Git {
       // even assume-unchanged entries. Git's sparse mode checks a skip-worktree
       // entry when it is present and lets a genuinely absent sparse file stay out.
       // Work only on the copy so the user's flags and filesystem-monitor state survive.
-      var environment = Shell.environment
+      var environment = Shell.repositoryNeutral()
       environment["GIT_INDEX_FILE"] = copy
       let git = ["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
         "-c", "core.sparseCheckout=true", "-c", "sparse.expectFilesOutsideOfPatterns=false"]
@@ -668,7 +668,7 @@ extension Git {
     func update(from: String, to: String) -> (Shell.Result, enteredFileUpdates: Bool) {
       let trace = keep + "/checkout-trace"
       defer { unlink(trace) }
-      var env = Shell.environment
+      var env = Shell.repositoryNeutral()
       env["GIT_TRACE2_EVENT"] = trace
       env["GIT_TRACE2_EVENT_NESTING"] = "5"
       env["GIT_TEXTDOMAINDIR"] = "/dev/null"  // Keep Git's label stable without changing a filter's locale.
@@ -851,7 +851,7 @@ extension Git {
     let index = gitDir + "/walrus-merge-index"
     try? FileManager.default.removeItem(atPath: index)
     defer { try? FileManager.default.removeItem(atPath: index) }
-    var env = Shell.environment
+    var env = Shell.repositoryNeutral()
     env["GIT_INDEX_FILE"] = index
     let load = Shell.runBytes(["git", "-C", cwd, "read-tree", tree], env: env).result
     guard load.ok else { return "Couldn't prepare the merge for the pre-merge-commit hook. \(fail(load).message)" }

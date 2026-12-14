@@ -644,7 +644,7 @@ extension CIFailures {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = Array(args.dropFirst())
-    p.environment = Shell.environment
+    p.environment = Shell.repositoryNeutral()
     if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
     let out = Pipe()
     let err = Pipe()

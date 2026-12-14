@@ -23,7 +23,7 @@ final class MergeRefTransaction {
     else { throw GitError("Couldn't open the Git ref transaction.") }
     process.executableURL = URL(fileURLWithPath: git)
     process.arguments = ["-C", repo, "update-ref", "-m", reason, "--stdin", "-z"]
-    process.environment = Shell.environment
+    process.environment = Shell.repositoryNeutral()
     process.standardInput = input
     process.standardOutput = output
     process.standardError = errors
