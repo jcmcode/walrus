@@ -216,7 +216,11 @@ private func projectSpacesHelperTests(_ t: T) {
 
   // Colors: stable derived key, least-used for new projects, unknown keys ignored.
   var x = Project(name: "x", path: "/x")
-  t.eq(ProjectColors.key(for: x), ProjectColors.key(for: x))
+  // A fixed id gives a fixed key (byte sum of the id), so it can't change between launches.
+  x.id = UUID(uuidString: "00000000-0000-0000-0000-000000000005")!
+  t.eq(ProjectColors.key(for: x), "teal")
+  x.id = UUID(uuidString: "00000000-0000-0000-0000-000000000009")!
+  t.eq(ProjectColors.key(for: x), "green")
   t.expect(ProjectColors.keys.contains(ProjectColors.key(for: x)))
   x.color = "nope"
   t.expect(ProjectColors.keys.contains(ProjectColors.key(for: x)))

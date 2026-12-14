@@ -58,7 +58,16 @@ func draftStoreTests(_ t: T) throws {
   var many: [UUID: String] = [:]
   for _ in 0..<(DraftStore.maxDrafts + 20) { many[UUID()] = "x" }
   t.eq(DraftStore.bounded(many).count, DraftStore.maxDrafts)
-  t.eq(DraftStore.bounded(many), DraftStore.bounded(many))
+  // Over the limit it keeps a returned-prompt draft first, then the lowest ids, so every save
+  // keeps the same drafts.
+  let returned = UUID(uuidString: "FFFFFFFF-0000-0000-0000-000000000000")!
+  many[returned] = "returned"
+  let kept = DraftStore.bounded(many, uncapped: [returned])
+  t.eq(kept.count, DraftStore.maxDrafts)
+  t.eq(kept[returned], "returned")
+  let expectedIDs = Set(many.keys.filter { $0 != returned }.sorted { $0.uuidString < $1.uuidString }
+    .prefix(DraftStore.maxDrafts - 1)).union([returned])
+  t.eq(Set(kept.keys), expectedIDs)
   try Data(count: DraftStore.maxFileBytes + 1).write(to: url)
   t.eq(reopened.load(keeping: [a]), [:])
 
