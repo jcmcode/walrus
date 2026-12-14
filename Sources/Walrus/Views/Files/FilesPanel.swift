@@ -199,7 +199,7 @@ struct FilesPanel: View {
         }
       }
 
-      iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles() } }
+      iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles(force: true) } }
         .disabled(loading)
     }
     .padding(.horizontal, 10).padding(.vertical, 7)
@@ -548,10 +548,10 @@ struct FilesPanel: View {
 
   // MARK: - Actions
 
-  private func reloadFiles() async {
+  private func reloadFiles(force: Bool = false) async {
     loading = true
     let dir = cwd
-    let list = await model.loadFileIndex(for: dir)
+    let list = await model.loadFileIndex(for: dir, force: force)
     guard !Task.isCancelled else { return }
     let builtTree = await Task.detached(priority: .userInitiated) { FileTreeNode.build(from: list) }.value
     guard !Task.isCancelled else { return }
