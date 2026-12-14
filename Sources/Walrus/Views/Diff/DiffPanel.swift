@@ -2,6 +2,12 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
+/// What a panel's poll loop belongs to: the base it pins is the thread's, not the worktree's.
+private struct PanelKey: Equatable {
+  let cwd: String
+  let threadID: UUID?
+}
+
 /// Git status, staging, inline commit box, and unified diff viewer for a thread's working tree.
 struct DiffPanel: View {
   let cwd: String
@@ -62,7 +68,8 @@ struct DiffPanel: View {
       }
     }
     .background(Theme.sidebar)
-    .task(id: cwd) {
+    // Keyed by thread as well: two threads can share one worktree but not a branch base.
+    .task(id: PanelKey(cwd: cwd, threadID: threadID)) {
       guard !model.isStaticPreview else { return }
       // Poll while visible; the task is cancelled when the view goes away. Polling
       // pauses while Walrus is in the background (refreshing on return) and eases off
@@ -1279,6 +1286,10 @@ private struct DiffRowView: View {
   let appModel: AppModel
   @State private var hover = false
   @State private var commenting = false
+  /// The line the popover was opened on. Rows are matched by index, so a poll that changes
+  /// the file can put another line here while the popover is open; the comment still goes
+  /// to the line the user chose, and the popover quotes it.
+  @State private var commentTarget: DiffLine?
 
   var body: some View {
     switch row.kind {
@@ -1302,6 +1313,7 @@ private struct DiffRowView: View {
 
   private func commentButton(_ threadID: UUID) -> some View {
     Button {
+      commentTarget = row
       commenting = true
     } label: {
       Image(systemName: "plus")
@@ -1315,10 +1327,11 @@ private struct DiffRowView: View {
     .padding(.leading, 3)
     .help("Comment on this line for the agent")
     .popover(isPresented: $commenting, arrowEdge: .bottom) {
-      DiffCommentPopover(reference: DiffComment.reference(path: path, row: row), quoted: DiffComment.text(row)) {
+      let target = commentTarget ?? row
+      DiffCommentPopover(reference: DiffComment.reference(path: path, row: target), quoted: DiffComment.text(target)) {
         comment in
         commenting = false
-        let block = DiffComment.line(path: path, row: row, comment: comment)
+        let block = DiffComment.line(path: path, row: target, comment: comment)
         // After the popover lets go of the keyboard, so the composer can take it. The insert
         // decides how the block is set off from the text already there, and never sends.
         DispatchQueue.main.async { appModel.insertIntoComposer(block, thread: threadID) }
