@@ -81,7 +81,7 @@ enum PaneDragChecks {
            "a session drag carries a type the composer or a terminal takes")
 
     let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
-    let threads = ["Left chat", "Right chat", "Third chat", "Fourth chat", "Fifth chat"].enumerated().map { i, title in
+    let threads = ["Left chat", "Right chat", "Third chat", "Fourth chat", "Fifth chat", "Sixth chat"].enumerated().map { i, title in
       var t = ThreadInfo(projectID: project.id, agent: "claude", title: title, cwd: project.path, branch: "main")
       t.updated = Date().addingTimeInterval(TimeInterval(-60 * i))
       return t
@@ -94,6 +94,7 @@ enum PaneDragChecks {
     m.selection = threads[0].id
     for t in threads { _ = m.session(for: t) }
     let a = threads[0].id, b = threads[1].id, c = threads[2].id, d = threads[3].id, e = threads[4].id
+    let f = threads[5].id
     m.placeThread(b, beside: a, edge: .trailing)
 
     let sidebarWidth: CGFloat = 260
@@ -272,6 +273,46 @@ enum PaneDragChecks {
       expect(panes().contains(e), "a drop on a terminal's lower half didn't split it")
     } else {
       failures.append("no terminal pane opened beside the chat")
+    }
+
+    // 6. Over a browser page a session splits the browser's pane, both inside the page and on
+    //    the workspace's edge strip. The live WKWebView is mounted here (no preview image): it
+    //    registers its own pasteboard types for files, links, text and images, none of which a
+    //    session's type conforms to, so the drag must fall through it to the workspace's target.
+    m.config.browserEnabled = true
+    m.config.browserAutoOpen = true
+    m.selection = d
+    m.toggleBrowser()
+    defer { m.browsers.closeAll() }
+    Snapshots.spin(0.4)
+    host.layoutSubtreeIfNeeded()
+    if let page = m.browsers.page(thread: d), panes().contains(page.id) {
+      let registered = page.webView.registeredDraggedTypes.compactMap { UTType($0.rawValue) }
+      expect(!registered.isEmpty, "the browser's web view registers no drag types (was it mounted?)")
+      expect(!registered.contains { UTType.walrusSession.conforms(to: $0) },
+             "the browser's web view registers \(registered.filter { UTType.walrusSession.conforms(to: $0) }), which a session drag conforms to")
+      let p = frame(of: page.id)
+      drop(f, over: page.id, at: CGPoint(x: p.width * 0.15, y: p.height * 0.6), "sidebar thread onto a browser page's left side")
+      let order = panes()
+      if let i = order.firstIndex(of: page.id), i > 0 {
+        expect(order[i - 1] == f, "a split left of the browser gave \(order.map(name))")
+      } else {
+        failures.append("a drop on a browser page's left side gave \(order.map(name))")
+      }
+      // The browser docks in the bottom row (beside the fourth chat), so its bottom side is the workspace's.
+      let q = frame(of: page.id)
+      if q.maxY >= workspace.height - 1 {
+        drop(a, over: page.id, at: CGPoint(x: q.width / 2, y: q.height - 6), "a pane onto a browser's bottom strip")
+        if case .split(_, .vertical, _, let top, .pane(a)) = m.workspace.root {
+          expect(top.threadIDs.contains(page.id), "the row below left the browser out of the workspace")
+        } else {
+          failures.append("dropping on a browser's bottom strip gave \(describe(m.workspace.root)), not a full-width row")
+        }
+      } else {
+        failures.append("the browser pane isn't on the workspace's bottom side (\(q))")
+      }
+    } else {
+      failures.append("no browser pane docked beside the fourth chat")
     }
 
     func name(_ id: UUID) -> String { threads.first { $0.id == id }?.title ?? "pane" }
