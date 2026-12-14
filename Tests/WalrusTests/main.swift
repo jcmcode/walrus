@@ -13,6 +13,7 @@ runSuites([
   ("launch.activation", launchActivationTests),
   ("store", storeTests),
   ("state.tolerant-decode", stateTolerantDecodeTests),
+  ("state.lossy-entry", stateLossyEntryPointTests),
   ("session.launchOptions", threadLaunchOptionsTests),
   ("ramble.parse", rambleParseTests),
   ("ramble.merge", rambleMergeTests),

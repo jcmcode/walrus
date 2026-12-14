@@ -652,9 +652,11 @@ final class SessionHost: SubagentHost {
   /// No window came back, so nobody will receive the threads' final state the way Quit
   /// delivers it. Merge it into the saved index for the next launch: the session IDs that let
   /// a thread resume, and subagent threads spawned since the window left (with any worktree).
-  /// Only into an index that was read successfully, never over an unreadable or missing one.
+  /// Only into an index that decoded, never over an unreadable or missing one. A partly readable
+  /// one is merged too, because the sessions' state matters more, but only after `loadMergeable`
+  /// keeps a copy of the file, since saving rewrites it without what couldn't be read.
   private func saveIndexForNextLaunch() {
-    guard var index = store.loadIfReadable() else { return }
+    guard var index = store.loadMergeable() else { return }
     let projectIDs = Set(index.projects.map(\.id))
     var changed = false
     for thread in sessions.values.map(\.thread) {

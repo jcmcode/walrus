@@ -111,23 +111,61 @@ public final class Store: @unchecked Sendable {
     self.writeTranscript = writeTranscript
   }
 
-  public func load() -> AppState {
-    guard let data = try? Data(contentsOf: stateURL) else { return AppState() }
-    let losses = DecodeLosses.Collector()
+  /// What reading the index found. `readable` is false for a missing or undecodable file (then
+  /// `state` is empty); `lossy` is true when the file decoded but something unreadable was
+  /// dropped, so anything derived from `state` (a prune, a save) must treat it as incomplete.
+  package struct Loaded {
+    package var state: AppState
+    package var readable: Bool
+    package var lossy: Bool
+    /// Safe to prune other files against, or to merge into and save back.
+    package var isComplete: Bool { readable && !lossy }
+  }
+
+  public func load() -> AppState { loadReportingLoss().state }
+
+  /// The one launch entry point. Keeps a `.bad-<stamp>` copy of the file once whenever it
+  /// couldn't be read in full, before anything can save over it.
+  package func loadReportingLoss() -> Loaded {
+    guard FileManager.default.fileExists(atPath: stateURL.path) else {
+      return Loaded(state: AppState(), readable: false, lossy: false)
+    }
+    guard let (state, losses) = decodeState() else {
+      // Never silently lose the index: keep the unreadable file aside.
+      keepAside(reason: "unreadable")
+      return Loaded(state: AppState(), readable: false, lossy: false)
+    }
+    // The next save rewrites the file without what was dropped, so keep the original.
+    if losses > 0 { keepAside(reason: "dropped \(losses) unreadable value(s)") }
+    return Loaded(state: state, readable: true, lossy: losses > 0)
+  }
+
+  private func decodeState() -> (AppState, losses: Int)? {
+    guard let data = try? Data(contentsOf: stateURL) else { return nil }
+    let collector = DecodeLosses.Collector()
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = Self.decoder.dateDecodingStrategy
-    decoder.userInfo[DecodeLosses.collectorKey] = losses
-    do {
-      let state = try decoder.decode(AppState.self, from: data)
-      // Something unreadable was dropped (and logged). The next save rewrites the file
-      // without it, so keep the original where it can be recovered by hand.
-      if losses.count > 0 { keepAside(reason: "dropped \(losses.count) unreadable value(s)") }
-      return state
-    } catch {
-      // Never silently lose the index: keep the unreadable file aside.
-      keepAside(reason: "unreadable: \(error.localizedDescription)")
-      return AppState()
+    decoder.userInfo[DecodeLosses.collectorKey] = collector
+    do { return (try decoder.decode(AppState.self, from: data), collector.count) } catch {
+      NSLog("walrus: state.json unreadable: %@", error.localizedDescription)
+      return nil
     }
+  }
+
+  /// The index only if it exists and decodes in full. `load()` falls back to an empty state, and
+  /// a lossy read lacks what was dropped; a caller merging into the file must never save either
+  /// back over it. (Use `loadReportingLoss` at launch, which also keeps the backup.)
+  package func loadIfReadable() -> AppState? {
+    guard let (state, losses) = decodeState(), losses == 0 else { return nil }
+    return state
+  }
+
+  /// Like `loadIfReadable`, but a lossy read is returned too, after keeping a backup of the
+  /// file, for a merge that must still go ahead.
+  package func loadMergeable() -> AppState? {
+    guard let (state, losses) = decodeState() else { return nil }
+    if losses > 0 { keepAside(reason: "dropped \(losses) unreadable value(s) before a merge") }
+    return state
   }
 
   private func keepAside(reason: String) {
@@ -135,12 +173,6 @@ public final class Store: @unchecked Sendable {
     let backup = stateURL.appendingPathExtension("bad-\(stamp)")
     try? FileManager.default.copyItem(at: stateURL, to: backup)
     NSLog("walrus: state.json %@; original kept as %@", reason, backup.lastPathComponent)
-  }
-
-  /// The index only if it exists and decodes. `load()` falls back to an empty state, which a
-  /// caller merging into the file must never save back over it.
-  package func loadIfReadable() -> AppState? {
-    readState(using: Self.decoder)
   }
 
   private func readState(using decoder: JSONDecoder) -> AppState? {
