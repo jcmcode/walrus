@@ -23,11 +23,26 @@ public enum BridgeFeatures {
     Set(meta?["features"]?.array?.compactMap(\.string) ?? [])
   }
 
+  /// How long `walrus-mcp` waits for `bridge/meta` before it carries on without it. A host whose
+  /// main actor is stuck never answers, and `initialize` / `tools/list` block the agent's whole
+  /// MCP stdin loop meanwhile; a few seconds covers a busy host without freezing the agent.
+  public static let metaTimeout: TimeInterval = 4
+
+  /// The families `bridge/meta` grants a caller. No meta (timeout, dropped bridge) grants nothing:
+  /// the caller may be a browser-only token, and offering it the subagent tools would be wrong,
+  /// so the unknown case takes the most restrictive listing. A later `tools/list` that gets meta
+  /// shows the real set. Hosts from before the browser send neither flag and always offered
+  /// the subagent tools.
+  public static func grants(_ meta: JSON?) -> (subagents: Bool, browser: Bool) {
+    guard let meta else { return (false, false) }
+    return (meta["subagentTools"]?.bool != false, meta["browser"]?.bool == true)
+  }
+
   /// The `tools/list` result for a caller: the families `bridge/meta` grants it, minus what
-  /// the host can't honour. No meta means the bridge is unreachable, not that the host is old,
-  /// so nothing is hidden and calls report the real error.
+  /// the host can't honour. Without meta nothing is listed (see `grants`); calls still reach the
+  /// coordinator, which checks the token at dispatch.
   public static func tools(subagent: [JSON], browser browserTools: [JSON], meta: JSON?) -> [JSON] {
-    guard let meta else { return subagent + browserTools }
+    guard let meta else { return [] }
     // Hosts from before the browser don't send these flags and always offered the subagent tools.
     var listed = meta["subagentTools"]?.bool == false ? [] : subagent
     if meta["browser"]?.bool == true { listed += browserTools }

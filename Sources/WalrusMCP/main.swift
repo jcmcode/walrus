@@ -220,8 +220,15 @@ try? client.connect()
 let inFlight = DispatchGroup()
 let workQueue = DispatchQueue(label: "walrus.mcp.work", attributes: .concurrent)
 
+/// Bounded so a stuck host can't block the MCP stdin loop; nil falls back to the most restrictive
+/// listing (`BridgeFeatures.grants`), and the next `tools/list` asks again.
 func fetchMeta() -> JSON? {
-  try? client.requestSync("bridge/meta", retryOnDrop: true)
+  do {
+    return try client.requestSync("bridge/meta", retryOnDrop: true, timeout: BridgeFeatures.metaTimeout)
+  } catch {
+    writeLog("bridge/meta unavailable (\(errorText(error))); listing no tools until the host answers")
+    return nil
+  }
 }
 
 func handleRequest(id: RPCID, method: String, params: JSON) {
@@ -236,11 +243,9 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
   case "initialize":
     let proto = params["protocolVersion"]?.string ?? "2025-11-25"
     let meta = fetchMeta()
-    // Hosts from before the browser send neither flag and always offered the subagent tools.
+    let grants = BridgeFeatures.grants(meta)
     let instructions = SubagentSkill.instructions(
-      enabledAgentsSummary: formatAgentSummary(meta),
-      subagents: meta?["subagentTools"]?.bool != false,
-      browser: meta?["browser"]?.bool == true)
+      enabledAgentsSummary: formatAgentSummary(meta), subagents: grants.subagents, browser: grants.browser)
     reply([
       "protocolVersion": .string(proto),
       "capabilities": ["tools": [:], "prompts": [:]],
