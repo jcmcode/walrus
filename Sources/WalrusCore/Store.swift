@@ -16,6 +16,46 @@ public struct AppState: Codable, Sendable {
   public var rambles: [Ramble]?
 
   public init() {}
+
+  private enum CodingKeys: String, CodingKey {
+    case projects, threads, lastAgent, workspace, workspaces, activeProject, rambles
+  }
+
+  /// One unreadable project, thread, ramble or layout is dropped (and logged) rather than
+  /// failing the file, which `Store.load()` would answer by starting empty. A project or
+  /// thread missing its identity fields is the only thing that can't be repaired. A layout
+  /// that can't be read comes back as a fresh empty one, since `ProjectSpaces` rebuilds it.
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    projects = c.lossyArray(Project.self, forKey: .projects, in: "state", decoder: decoder) ?? []
+    threads = c.lossyArray(ThreadInfo.self, forKey: .threads, in: "state", decoder: decoder) ?? []
+    lastAgent = c.lenient(String.self, forKey: .lastAgent, in: "state", decoder: decoder)
+    // Dropped (not reset) when unreadable: nil is what makes the migration from `workspaces` work.
+    workspace = c.lenient(WorkspaceLayout.self, forKey: .workspace, in: "state", decoder: decoder)
+    activeProject = c.lenient(UUID.self, forKey: .activeProject, in: "state", decoder: decoder)
+    rambles = c.lossyArray(Ramble.self, forKey: .rambles, in: "state", decoder: decoder)
+    if let saved = c.lenient([String: LenientLayout].self, forKey: .workspaces, in: "state", decoder: decoder) {
+      workspaces = saved.mapValues { $0.layout ?? WorkspaceLayout() }
+      for (key, layout) in saved where layout.layout == nil {
+        DecodeLosses.note("state.workspaces[\(key)]", layout.error, in: decoder)
+      }
+    }
+  }
+
+  /// A layout whose failure is kept for the caller to log, instead of failing its dictionary.
+  private struct LenientLayout: Decodable {
+    let layout: WorkspaceLayout?
+    let error: Error?
+    init(from decoder: Decoder) throws {
+      do {
+        layout = try WorkspaceLayout(from: decoder)
+        error = nil
+      } catch {
+        layout = nil
+        self.error = error
+      }
+    }
+  }
 }
 
 extension ThreadInfo {
@@ -71,23 +111,68 @@ public final class Store: @unchecked Sendable {
     self.writeTranscript = writeTranscript
   }
 
-  public func load() -> AppState {
-    guard let data = try? Data(contentsOf: stateURL) else { return AppState() }
-    do {
-      return try Self.decoder.decode(AppState.self, from: data)
-    } catch {
+  /// What reading the index found. `readable` is false for a missing or undecodable file (then
+  /// `state` is empty); `lossy` is true when the file decoded but something unreadable was
+  /// dropped, so anything derived from `state` (a prune, a save) must treat it as incomplete.
+  package struct Loaded {
+    package var state: AppState
+    package var readable: Bool
+    package var lossy: Bool
+    /// Safe to prune other files against, or to merge into and save back.
+    package var isComplete: Bool { readable && !lossy }
+  }
+
+  public func load() -> AppState { loadReportingLoss().state }
+
+  /// The one launch entry point. Keeps a `.bad-<stamp>` copy of the file once whenever it
+  /// couldn't be read in full, before anything can save over it.
+  package func loadReportingLoss() -> Loaded {
+    guard FileManager.default.fileExists(atPath: stateURL.path) else {
+      return Loaded(state: AppState(), readable: false, lossy: false)
+    }
+    guard let (state, losses) = decodeState() else {
       // Never silently lose the index: keep the unreadable file aside.
-      let stamp = Int(Date().timeIntervalSince1970)
-      let backup = stateURL.appendingPathExtension("bad-\(stamp)")
-      try? FileManager.default.copyItem(at: stateURL, to: backup)
-      return AppState()
+      keepAside(reason: "unreadable")
+      return Loaded(state: AppState(), readable: false, lossy: false)
+    }
+    // The next save rewrites the file without what was dropped, so keep the original.
+    if losses > 0 { keepAside(reason: "dropped \(losses) unreadable value(s)") }
+    return Loaded(state: state, readable: true, lossy: losses > 0)
+  }
+
+  private func decodeState() -> (AppState, losses: Int)? {
+    guard let data = try? Data(contentsOf: stateURL) else { return nil }
+    let collector = DecodeLosses.Collector()
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = Self.decoder.dateDecodingStrategy
+    decoder.userInfo[DecodeLosses.collectorKey] = collector
+    do { return (try decoder.decode(AppState.self, from: data), collector.count) } catch {
+      NSLog("walrus: state.json unreadable: %@", error.localizedDescription)
+      return nil
     }
   }
 
-  /// The index only if it exists and decodes. `load()` falls back to an empty state, which a
-  /// caller merging into the file must never save back over it.
+  /// The index only if it exists and decodes in full. `load()` falls back to an empty state, and
+  /// a lossy read lacks what was dropped; a caller merging into the file must never save either
+  /// back over it. (Use `loadReportingLoss` at launch, which also keeps the backup.)
   package func loadIfReadable() -> AppState? {
-    readState(using: Self.decoder)
+    guard let (state, losses) = decodeState(), losses == 0 else { return nil }
+    return state
+  }
+
+  /// Like `loadIfReadable`, but a lossy read is returned too, after keeping a backup of the
+  /// file, for a merge that must still go ahead.
+  package func loadMergeable() -> AppState? {
+    guard let (state, losses) = decodeState() else { return nil }
+    if losses > 0 { keepAside(reason: "dropped \(losses) unreadable value(s) before a merge") }
+    return state
+  }
+
+  private func keepAside(reason: String) {
+    let stamp = Int(Date().timeIntervalSince1970)
+    let backup = stateURL.appendingPathExtension("bad-\(stamp)")
+    try? FileManager.default.copyItem(at: stateURL, to: backup)
+    NSLog("walrus: state.json %@; original kept as %@", reason, backup.lastPathComponent)
   }
 
   private func readState(using decoder: JSONDecoder) -> AppState? {

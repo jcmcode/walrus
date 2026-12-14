@@ -41,16 +41,21 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     id = try c.decode(UUID.self, forKey: .id)
     name = try c.decode(String.self, forKey: .name)
     path = try c.decode(String.self, forKey: .path)
-    threadOrder = try c.decodeIfPresent([UUID].self, forKey: .threadOrder)
-    threadGroups = try c.decodeIfPresent([ThreadGroup].self, forKey: .threadGroups)
-    color = try c.decodeIfPresent(String.self, forKey: .color)
-    defaultAgent = try c.decodeIfPresent(String.self, forKey: .defaultAgent)
-    lastAgent = try c.decodeIfPresent(String.self, forKey: .lastAgent)
-    status = try? c.decodeIfPresent(ProjectStatus.self, forKey: .status)
-    kanban = try? c.decodeIfPresent(SessionKanban.self, forKey: .kanban)
-    pinnedThreads = try? c.decodeIfPresent([UUID].self, forKey: .pinnedThreads)
-    lastLaunch = try? c.decodeIfPresent([String: ThreadLaunchOptions].self, forKey: .lastLaunch)
-    worktreeSetup = try? c.decodeIfPresent(WorktreeSetup.self, forKey: .worktreeSetup)
+    // Only the identity above is essential. Everything else is a preference or cache, so a
+    // wrongly typed value loses that field (logged) and never the project, let alone the file.
+    func field<V: Decodable>(_ key: CodingKeys, _ type: V.Type) -> V? {
+      c.lenient(type, forKey: key, in: "project", decoder: decoder)
+    }
+    threadOrder = field(.threadOrder, [UUID].self)
+    threadGroups = field(.threadGroups, [ThreadGroup].self)
+    color = field(.color, String.self)
+    defaultAgent = field(.defaultAgent, String.self)
+    lastAgent = field(.lastAgent, String.self)
+    status = field(.status, ProjectStatus.self)
+    kanban = field(.kanban, SessionKanban.self)
+    pinnedThreads = field(.pinnedThreads, [UUID].self)
+    lastLaunch = field(.lastLaunch, [String: ThreadLaunchOptions].self)
+    worktreeSetup = field(.worktreeSetup, WorktreeSetup.self)
   }
 }
 

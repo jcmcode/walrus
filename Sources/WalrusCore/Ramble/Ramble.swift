@@ -47,17 +47,22 @@ public struct Ramble: Codable, Identifiable, Hashable, Sendable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decode(UUID.self, forKey: .id)
     projectID = try c.decode(UUID.self, forKey: .projectID)
-    title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Ramble"
-    created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
-    updated = try c.decodeIfPresent(Date.self, forKey: .updated) ?? created
-    plannerThreadID = try c.decodeIfPresent(UUID.self, forKey: .plannerThreadID)
-    entries = try c.decodeIfPresent([RambleEntry].self, forKey: .entries) ?? []
-    summary = try c.decodeIfPresent(String.self, forKey: .summary)
-    tasks = try c.decodeIfPresent([RambleTask].self, forKey: .tasks) ?? []
-    draft = try c.decodeIfPresent(String.self, forKey: .draft)
-    archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
-    plannerBriefed = try c.decodeIfPresent(Bool.self, forKey: .plannerBriefed) ?? (plannerThreadID != nil)
-    pendingRevision = try c.decodeIfPresent(Bool.self, forKey: .pendingRevision) ?? false
+    // Only the ids are essential. A wrongly typed field takes its default and a bad task or
+    // entry is dropped on its own, so one bad value never costs the whole saved state.
+    func field<V: Decodable>(_ key: CodingKeys, _ type: V.Type) -> V? {
+      c.lenient(type, forKey: key, in: "ramble", decoder: decoder)
+    }
+    title = field(.title, String.self) ?? "Ramble"
+    created = field(.created, Date.self) ?? Date()
+    updated = field(.updated, Date.self) ?? created
+    plannerThreadID = field(.plannerThreadID, UUID.self)
+    entries = c.lossyArray(RambleEntry.self, forKey: .entries, in: "ramble", decoder: decoder) ?? []
+    summary = field(.summary, String.self)
+    tasks = c.lossyArray(RambleTask.self, forKey: .tasks, in: "ramble", decoder: decoder) ?? []
+    draft = field(.draft, String.self)
+    archived = field(.archived, Bool.self) ?? false
+    plannerBriefed = field(.plannerBriefed, Bool.self) ?? (plannerThreadID != nil)
+    pendingRevision = field(.pendingRevision, Bool.self) ?? false
     if decoder.userInfo[Self.preserveLaunchStatus] as? Bool == true { return }
     // A launch interrupted by quitting never got its thread: hand the card back. Its saved
     // branch makes the retry reuse any checkout that launch already made.
@@ -166,23 +171,25 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     key = try c.decode(String.self, forKey: .key)
-    title = try c.decodeIfPresent(String.self, forKey: .title) ?? key
-    prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
-    agent = try c.decodeIfPresent(String.self, forKey: .agent) ?? "claude"
-    model = try c.decodeIfPresent(String.self, forKey: .model)
-    effort = try c.decodeIfPresent(String.self, forKey: .effort)
-    branch = try c.decodeIfPresent(String.self, forKey: .branch)
-    phase = try c.decodeIfPresent(String.self, forKey: .phase)
-    rationale = try c.decodeIfPresent(String.self, forKey: .rationale)
+    func field<V: Decodable>(_ key: CodingKeys, _ type: V.Type) -> V? {
+      c.lenient(type, forKey: key, in: "ramble task", decoder: decoder)
+    }
+    title = field(.title, String.self) ?? key
+    prompt = field(.prompt, String.self) ?? ""
+    agent = field(.agent, String.self) ?? "claude"
+    model = field(.model, String.self)
+    effort = field(.effort, String.self)
+    branch = field(.branch, String.self)
+    phase = field(.phase, String.self)
+    rationale = field(.rationale, String.self)
     // Unknown statuses (from other builds) fall back to proposed rather than failing the
     // whole state file.
-    let raw = try c.decodeIfPresent(String.self, forKey: .status)
-    status = raw.flatMap(Status.init(rawValue:)) ?? .proposed
-    userEdited = try c.decodeIfPresent(Bool.self, forKey: .userEdited) ?? false
-    threadID = try c.decodeIfPresent(UUID.self, forKey: .threadID)
-    launchError = try c.decodeIfPresent(String.self, forKey: .launchError)
-    dispatched = try c.decodeIfPresent(Bool.self, forKey: .dispatched) ?? false
-    worktreeLaunchID = try? c.decode(UUID.self, forKey: .worktreeLaunchID)
+    status = field(.status, String.self).flatMap(Status.init(rawValue:)) ?? .proposed
+    userEdited = field(.userEdited, Bool.self) ?? false
+    threadID = field(.threadID, UUID.self)
+    launchError = field(.launchError, String.self)
+    dispatched = field(.dispatched, Bool.self) ?? false
+    worktreeLaunchID = field(.worktreeLaunchID, UUID.self)
     if status == .started && threadID == nil { status = .proposed }
   }
 

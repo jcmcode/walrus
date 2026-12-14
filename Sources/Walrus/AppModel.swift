@@ -618,20 +618,23 @@ final class AppModel {
     draftStore = DraftStore(
       url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent(Paths.draftsFile.lastPathComponent))
     let config = WalrusConfig.load()
-    // `load()` answers an unreadable index with an empty one (and keeps the file aside).
-    let readable = store.loadIfReadable()
-    let state = readable ?? store.load()
+    // An unreadable index loads empty and one with unreadable parts loads without them. Either
+    // way the file is kept aside before anything saves over it.
+    let loaded = store.loadReportingLoss()
+    let state = loaded.state
+    let readable = loaded.isComplete ? state : nil
     self.config = config
     agentNames = Self.agentNames(config)
     self.lastAgent = state.lastAgent
     projects = state.projects
     threads = state.threads
     rambles = state.rambles ?? []
-    // Prune only against an index that was read: an unreadable one lists no threads, and
-    // pruning against it would have the next keystroke save an empty drafts file.
+    // Prune only against an index that was read in full: an unreadable one lists no threads and
+    // a lossy one lacks the dropped ones, and pruning against either would have the next
+    // keystroke save a drafts file without drafts (maybe returned prompts) that belong to them.
     drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
     draftAttachments = draftStore.loadAttachments(keeping: readable.map { Set($0.threads.map(\.id)) })
-    if readable == nil, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
+    if !loaded.readable, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
     spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
