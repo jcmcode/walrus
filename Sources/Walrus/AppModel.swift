@@ -876,15 +876,33 @@ final class AppModel {
         threadInfo(for: target).flatMap(companionOwner(for:))?.id == owner
       })
     else { return false }
-    // Moved beside another chat: it's a project terminal now (listed in the sidebar again), or
-    // a browser that stays standalone.
+    didPlace(id, previousOwner: owner)
+    return true
+  }
+
+  /// Dock a thread (or terminal, note, browser) along a whole side of the active project's
+  /// workspace: a full-height column or full-width row. Threads of another project are refused.
+  @discardableResult
+  func placeThread(_ id: UUID, atWorkspaceEdge edge: PaneEdge) -> Bool {
+    let owner = spaces.owner(of: id)
+    guard canPlace(id), let projectID = paneProject(id),
+      spaces.placeAtEdge(id, of: projectID, edge: edge, ownerRelated: { pane, owner in
+        threadInfo(for: pane).flatMap(companionOwner(for:))?.id == owner
+      })
+    else { return false }
+    didPlace(id, previousOwner: owner)
+    return true
+  }
+
+  /// After a drop moved `id` into the workspace: moved away from its chat it's a project
+  /// terminal now (listed in the sidebar again), or a browser that stays standalone.
+  private func didPlace(_ id: UUID, previousOwner owner: UUID?) {
     if owner != nil, spaces.owner(of: id) == nil { markDetached(id) }
     releaseStrandedCompanion(id)
     githubProject = nil
     closeGitGraph()
     focusComposer(id)
     persist()
-    return true
   }
 
   /// A thread can be dropped into the visible workspace: it exists, isn't archived and

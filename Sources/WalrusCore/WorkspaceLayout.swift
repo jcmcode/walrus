@@ -409,6 +409,52 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return true
   }
 
+  /// Put `id` along a whole side of the workspace: a full-height column at the leading or
+  /// trailing side, a full-width row above or below, as wide or tall as one of the segments
+  /// already along that axis (`outerShare`). A pane already shown moves there; a hidden thread
+  /// brings its stashed companions, like a drop beside a pane. A companion stays its owner's
+  /// only when everything left on screen is its own group.
+  @discardableResult
+  /// `ownerRelated` is `place`'s: a pane the app knows belongs to the owner's lineage (a subagent
+  /// beside its chat's browser) counts as the owner's own.
+  public mutating func placeAtEdge(
+    _ id: UUID, edge: PaneEdge, ownerRelated: (_ pane: UUID, _ owner: UUID) -> Bool = { _, _ in false }
+  ) -> Bool {
+    let ids = threadIDs
+    guard let root, let remainder = root.mapPanes({ $0 == id ? nil : .pane($0) }) else { return false }
+    if let owner = owners[id] {
+      let group = groupMembers(of: id).members
+      let ownersOnly = remainder.threadIDs.allSatisfy { group.contains($0) || ownerRelated($0, owner) }
+      if !ownersOnly || !remainder.threadIDs.contains(where: { $0 == owner || ownerRelated($0, owner) }) {
+        owners[id] = nil
+      }
+    }
+    let incoming = ids.contains(id) ? .pane(id) : takeIncoming(id, visible: Set(ids))
+    let share = Self.outerShare(edge, beside: remainder)
+    self.root = .split(
+      id: UUID(), axis: edge.axis, fraction: edge.insertsFirst ? share : 1 - share,
+      first: edge.insertsFirst ? incoming : remainder, second: edge.insertsFirst ? remainder : incoming)
+    active = id
+    zoomed = nil
+    return true
+  }
+
+  /// The share of the workspace a pane docked along `edge` takes: one more segment along that
+  /// axis (a third beside two columns), never less than a quarter, so it doesn't arrive as a
+  /// sliver; half beside a single pane or a split the other way.
+  /// `moving` is a pane of `tree` being dragged there, which leaves its place first (so the
+  /// preview shows the size the drop gives).
+  public static func outerShare(_ edge: PaneEdge, beside tree: WorkspaceNode, moving: UUID? = nil) -> Double {
+    if let moving, let rest = tree.mapPanes({ $0 == moving ? nil : .pane($0) }), rest != tree {
+      return outerShare(edge, beside: rest)
+    }
+    func segments(_ node: WorkspaceNode) -> Int {
+      guard case .split(_, let axis, _, let first, let second) = node, axis == edge.axis else { return 1 }
+      return segments(first) + segments(second)
+    }
+    return max(0.25, 1 / Double(segments(tree) + 1))
+  }
+
   /// Split `target` (else the active pane) to show `id` beside it, without moving focus: a
   /// pane the app opens on its own, like an agent's browser, mustn't take the keyboard from
   /// whatever the user is typing in. An empty layout just shows it. No-op if already shown.

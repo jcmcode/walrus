@@ -62,6 +62,18 @@ public struct ProjectSpaces: Equatable, Sendable {
     return true
   }
 
+  /// Dock `thread` along a whole side of the active project's workspace (see
+  /// `WorkspaceLayout.placeAtEdge`). Threads of another project are refused.
+  public mutating func placeAtEdge(
+    _ thread: UUID, of project: UUID, edge: PaneEdge,
+    ownerRelated: (_ pane: UUID, _ owner: UUID) -> Bool = { _, _ in false }
+  ) -> Bool {
+    guard let active, project == active, var layout = layouts[active] else { return false }
+    guard layout.placeAtEdge(thread, edge: edge, ownerRelated: ownerRelated) else { return false }
+    layouts[active] = layout
+    return true
+  }
+
   /// Show a pane the app opened by itself (an agent's browser) in `project`'s own layout,
   /// beside `target` when that pane is there. Neither the active project nor its focus moves.
   /// With an `owner`, the pane becomes that thread's companion (stashed with it while hidden).

@@ -6,6 +6,7 @@ import WalrusCore
 @MainActor
 enum WorkspaceSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
+    PaneDragChecks.run(r)
     let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let specs: [(String, String)] = [
       ("claude", "Refactor the split layout engine"), ("codex", "Fix ACP reconnect race on wake"),
@@ -122,9 +123,10 @@ enum WorkspaceSnapshots: SnapshotArea {
       (.edge(.trailing), false, nil), (.edge(.leading), false, nil), (.center, false, nil),
       (.edge(.bottom), true, nil), (.center, true, nil),
       (.center, false, PaneDropZone.replaceTitle(chat: "Refactor the split layout engine", terminals: 1)),
+      (.outer(.trailing), false, nil), (.outer(.bottom), false, nil), (.outer(.leading), true, nil),
     ]
     let box = CGSize(width: 420, height: 260)
-    Snapshots.Renderer(dir: r.dir, model: model(8) { _ in }).shot("workspace-drop-previews", CGSize(width: 1320, height: 560)) {
+    Snapshots.Renderer(dir: r.dir, model: model(8) { _ in }).shot("workspace-drop-previews", CGSize(width: 1320, height: 836)) {
       LazyVGrid(columns: Array(repeating: GridItem(.fixed(box.width), spacing: 16), count: 3), spacing: 16) {
         ForEach(previews.indices, id: \.self) { i in
           ZStack {
