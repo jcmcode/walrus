@@ -19,6 +19,7 @@ public enum Shell {
   /// Environment for child processes: the app's env with the login shell's PATH.
   public static let environment: [String: String] = {
     var env = ProcessInfo.processInfo.environment
+    for name in repositoryVariables { env.removeValue(forKey: name) }
     env["PATH"] = loginPath()
     env.removeValue(forKey: "CLAUDECODE")  // don't make agents think they're nested
     return env
@@ -34,10 +35,19 @@ public enum Shell {
     "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
   ]
 
-  /// `environment` for every program Walrus runs for itself (Git, `gh`, which runs Git, and
-  /// the helpers around them), without `repositoryVariables`. This is the default of `run`,
-  /// `runBytes` and `runWithInput`; the environment of an agent or terminal the user runs
-  /// stays `environment`, untouched. A caller that wants one of them (a throwaway
+  /// Removes `repositoryVariables` from this process. A Walrus started from a Git hook, or by
+  /// an agent inside one, inherits them, and no GUI app or session host has a use for them:
+  /// they would only point every Git command its agents run at the hook's repository. Call it
+  /// first thing at launch, before anything spawns a process.
+  public static func dropInheritedRepositoryVariables() {
+    for name in repositoryVariables { unsetenv(name) }
+  }
+
+  /// `base` without `repositoryVariables`: the default environment of `run`, `runBytes` and
+  /// `runWithInput` (Git, `gh`, which runs Git, and the helpers around them). It is defence in
+  /// depth: the app and the session host also remove the variables from their own process
+  /// at launch (`dropInheritedRepositoryVariables`), and `environment`, which agents and
+  /// terminals start from, leaves them out too. A caller that wants one of them (a throwaway
   /// `GIT_INDEX_FILE`) sets it on top of this.
   package static func repositoryNeutral(_ base: [String: String] = environment) -> [String: String] {
     base.filter { !repositoryVariables.contains($0.key) }
@@ -109,11 +119,15 @@ public enum Shell {
     run(args, cwd: cwd, timeout: timeout, path: nil)
   }
 
-  static func run(_ args: [String], cwd: String? = nil, timeout: TimeInterval, path: String?) -> Result {
+  /// `base` is the environment before `repositoryNeutral`; tests pass one that carries `GIT_DIR`.
+  package static func run(
+    _ args: [String], cwd: String? = nil, timeout: TimeInterval, path: String?,
+    base: [String: String] = environment
+  ) -> Result {
     guard let first = args.first, let exe = which(Paths.expand(first), path: path) else {
       return Result(status: 127, stdout: "", stderr: "not found: \(args.first ?? "")")
     }
-    var env = repositoryNeutral()
+    var env = repositoryNeutral(base)
     if let path { env["PATH"] = path }
     return capture(exe, Array(args.dropFirst()), env: env, cwd: cwd, timeout: timeout)
   }

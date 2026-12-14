@@ -6,7 +6,14 @@ import WalrusCore
 @main
 struct WalrusApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-  @State private var model = AppModel.shared
+  @State private var model = WalrusApp.bootModel()
+
+  /// Runs before `AppModel.shared` and everything else that could spawn a process, so the
+  /// agents and terminals Walrus starts never inherit a hook's `GIT_DIR`.
+  private static func bootModel() -> AppModel {
+    Shell.dropInheritedRepositoryVariables()
+    return AppModel.shared
+  }
 
   init() {
     // Isolated runs (snapshots, Status E2E) must not reopen the windows a previous session
