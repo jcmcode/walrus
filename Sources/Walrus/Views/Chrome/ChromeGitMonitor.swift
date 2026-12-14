@@ -65,6 +65,8 @@ final class ChromeGitMonitor {
   struct Message: Equatable {
     var text: String
     var isError: Bool
+    /// The whole message when `text` is a shortened form, for the status bar's tooltip.
+    var detail: String?
     var at = Date()
   }
 
@@ -188,11 +190,17 @@ final class ChromeGitMonitor {
       guard self.cwd == cwd else { return }
       switch r {
       case .success(let text): message = Message(text: text, isError: false)
-      case .failure(let e): message = Message(text: e.message, isError: true)
+      case .failure(let e):
+        // The bar is one truncated line: a refused sign-in gets a short sentence that fits,
+        // and the full text goes in the tooltip.
+        message = GitRemoteFailure.refusedPrompt(e.message)
+          ? Message(text: "Sign-in needed: run git fetch in a terminal", isError: true, detail: e.message)
+          : Message(text: e.message, isError: true)
       }
       await refresh(cwd, force: true)
       let shown = message
-      try? await Task.sleep(for: .seconds(6))
+      // An error is something to act on, so it stays longer than a confirmation.
+      try? await Task.sleep(for: .seconds(shown?.isError == true ? 15 : 6))
       if message == shown { message = nil }
     }
   }

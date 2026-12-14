@@ -154,6 +154,7 @@ runSuites([
   ("browser.admission", browserAdmissionTests),
   ("workspace.dock", workspaceDockTests),
   ("workspace.drop-zone", paneDropZoneTests),
+  ("git.environment", gitEnvironmentTests),
   ("github", githubTests),
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),

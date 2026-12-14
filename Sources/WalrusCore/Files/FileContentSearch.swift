@@ -212,7 +212,7 @@ package enum FileContentSearch {
     guard let git = Shell.which("git", path: path) else { return (false, false) }
     if cancel.isCancelled { return (true, false) }
     if Date() >= deadline { return (true, true) }
-    var env = Shell.environment
+    var env = Shell.repositoryNeutral()
     if let path { env["PATH"] = path }
     // The message is matched below, so it must not arrive translated.
     env["LC_ALL"] = "C"
@@ -273,7 +273,7 @@ package enum FileContentSearch {
     if cancel.isCancelled { return (Results(), 143) }
     if timeout <= 0 { return (Results(timedOut: true), 143) }
     guard let first = argv.first, let exe = Shell.which(first, path: path) else { return (Results(), 127) }
-    var env = Shell.environment
+    var env = Shell.repositoryNeutral()
     if let path { env["PATH"] = path }
     // A read-only search must never take a lock an agent's commit is waiting for.
     env["GIT_OPTIONAL_LOCKS"] = "0"

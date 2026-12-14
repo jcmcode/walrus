@@ -185,6 +185,7 @@ do {
   }
   switch args {
   case ["--session-host"]:
+    Shell.dropInheritedRepositoryVariables()
     try MainActor.assumeIsolated { try SessionHostClient.runHelper() }
     exit(0)
   case ["--print-global-skill"]:

@@ -19,7 +19,9 @@ struct StatusBar: View {
         if let msg = git.message {
           item(
             msg.text, symbol: msg.isError ? "exclamationmark.triangle.fill" : "checkmark",
-            color: msg.isError ? Theme.red : Theme.green)
+            color: msg.isError ? Theme.red : Theme.green
+          )
+          .help(msg.detail ?? msg.text)
         } else if let t = thread {
           location(t)
         } else if let p = model.activeProject {
