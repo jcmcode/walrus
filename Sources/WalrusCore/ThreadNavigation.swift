@@ -145,7 +145,21 @@ package enum NavigationGate {
   /// palette, not another window. And ⌃Tab is left to an editable text field that has the
   /// keyboard, except the composer.
   package static func allows(_ action: Action, possible: Bool, from source: Source, state: State) -> Bool {
-    guard possible else { return false }
+    allows(action, from: source, state: state) { possible }
+  }
+
+  /// The same rule with `possible` worked out only when the window state would allow the
+  /// action at all. Working it out walks every thread, and a menu item asks on each
+  /// validation pass, usually while another window has the keyboard and the answer is no.
+  package static func allows(
+    _ action: Action, from source: Source, state: State, possible: () -> Bool
+  ) -> Bool {
+    guard windowAllows(action, from: source, state: state) else { return false }
+    return possible()
+  }
+
+  /// The window half of the rule: who has the keyboard and what is over it.
+  package static func windowAllows(_ action: Action, from source: Source, state: State) -> Bool {
     switch source {
     case .palette: return true
     case .shortcut:

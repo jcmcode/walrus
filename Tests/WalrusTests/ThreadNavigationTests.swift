@@ -112,6 +112,18 @@ func threadNavigationTests(_ t: T) throws {
   t.expect(Gate.allows(.cycleThreads, possible: true, from: .palette, state: renaming))
   t.expect(!Gate.allows(.cycleThreads, possible: false, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: .composer)))
 
+  // `possible` is worked out only when the window state would allow the action.
+  var asked = 0
+  let probe: () -> Bool = { asked += 1; return true }
+  t.expect(!Gate.allows(.attention, from: .shortcut, state: Gate.State(mainWindowKey: false), possible: probe))
+  t.expect(!Gate.allows(.attention, from: .shortcut, state: Gate.State(mainWindowKey: true, sheetAttached: true), possible: probe))
+  t.expect(!Gate.allows(.cycleThreads, from: .shortcut, state: renaming, possible: probe))
+  t.eq(asked, 0)
+  t.expect(Gate.allows(.attention, from: .shortcut, state: front, possible: probe))
+  t.expect(Gate.allows(.cycleThreads, from: .palette, state: renaming, possible: probe))
+  t.eq(asked, 2)
+  t.expect(!Gate.allows(.attention, from: .shortcut, state: front, possible: { false }))
+
   // The only thing waiting is a subagent of the thread already in front: it is its own
   // destination while that subagent is still to be opened, and nowhere once it is.
   let alone = [

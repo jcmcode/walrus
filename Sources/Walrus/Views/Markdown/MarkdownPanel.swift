@@ -387,7 +387,12 @@ private struct MarkdownDocumentPane: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(Theme.bg)
     } else {
-      MarkdownDocumentView(text: previewText, directory: doc.baseDirectory, acceptsLine: true) { path in
+      // `open` reads only this document (a class, so its thread is read at call time) and the
+      // model, so one owner per document keeps the link context equal across passes.
+      MarkdownDocumentView(
+        text: previewText, directory: doc.baseDirectory, acceptsLine: true,
+        linkOwner: "markdown-panel-\(ObjectIdentifier(doc).hashValue)"
+      ) { path in
         let target = FileReference.resolve(path, cwd: doc.baseDirectory)
         let abs = target?.absolutePath ?? path
         if FileReference.isMarkdown(abs) || CSVTable.isCSV(abs) {

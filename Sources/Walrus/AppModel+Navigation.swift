@@ -141,17 +141,21 @@ extension AppModel {
     let state = NavigationGate.State(
       mainWindowKey: MainWindowFocus.shared.isKey && mainWindowHasKeyboard,
       sheetAttached: mainWindow?.attachedSheet != nil, paletteOpen: showPalette, focus: focus ?? keyboardFocus)
-    let possible: Bool
     let kind: NavigationGate.Action
     switch action {
-    case .cycle(let offset):
-      kind = .cycleThreads
-      possible = ThreadNavigation.step(from: selection, in: navigationThreads.map(\.id), by: offset) != nil
-    case .attention:
-      kind = .attention
-      possible = nextAttentionThread != nil
+    case .cycle: kind = .cycleThreads
+    case .attention: kind = .attention
     }
-    return NavigationGate.allows(kind, possible: possible, from: source, state: state)
+    // `possible` walks every thread (twice for attention), so it runs only once the window
+    // state alone would allow the action.
+    return NavigationGate.allows(kind, from: source, state: state) {
+      switch action {
+      case .cycle(let offset):
+        return ThreadNavigation.step(from: selection, in: navigationThreads.map(\.id), by: offset) != nil
+      case .attention:
+        return nextAttentionThread != nil
+      }
+    }
   }
 
   /// What is being typed into in the main window. ⌃Tab switches threads from a composer
