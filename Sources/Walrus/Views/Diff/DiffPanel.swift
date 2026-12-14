@@ -1068,8 +1068,15 @@ private let charWidth: CGFloat = {
   return ("M" as NSString).size(withAttributes: [.font: f]).width
 }()
 private let gutterWidth: CGFloat = 38
+/// Space after each line-number gutter.
+private let gutterGap: CGFloat = 4
+private let signWidth: CGFloat = 16
+/// Space after the text, inside the row.
+private let textTrailing: CGFloat = 12
+/// Everything in a code row that isn't text. `DiffRowView.line` lays out from these same
+/// constants, so the width reserved for the longest line can't drift from the drawn row.
+private let rowFixedWidth = (gutterWidth + gutterGap) * 2 + signWidth + textTrailing
 private let rowCap = 5000
-private let maxLineChars = 1500
 
 /// The SwiftUI body reads this immutable layout as selection, hover, and poll state
 /// change. Splitting and measuring a large patch belongs on the diff-loading task.
@@ -1122,8 +1129,8 @@ struct DiffPresentation: Sendable {
     removed = diff.removed
     var width = 0
     for (index, row) in rows.enumerated() {
-      if width < maxLineChars {
-        width = max(width, row.text.prefix(maxLineChars).count)
+      if width < DiffDisplay.maxLineChars + 1 {
+        width = max(width, DiffDisplay.columns(row.text))
       }
       if (index + 1).isMultiple(of: rowCap) || index + 1 == rows.count {
         pageWidths.append(width)
@@ -1228,7 +1235,7 @@ private struct DiffViewer: View {
       let all = d.rows
       let ops = model.hunkOps(c, d)
       let shown = min(limit, all.count)
-      let width = gutterWidth * 2 + 22 + charWidth * CGFloat(d.columns(showing: shown))
+      let width = rowFixedWidth + charWidth * CGFloat(d.columns(showing: shown))
       GeometryReader { geo in
         let rowWidth = max(width, geo.size.width)
         ScrollView([.horizontal, .vertical]) {
@@ -1386,12 +1393,12 @@ private struct DiffRowView: View {
         gutter(row.oldNo)
         gutter(row.newNo)
         Text(verbatim: sign)
-          .frame(width: 16)
+          .frame(width: signWidth)
           .foregroundStyle(signColor)
         Text(verbatim: display)
           .foregroundStyle(row.kind == .del ? Theme.textDim : Theme.text)
           .fixedSize()
-          .padding(.trailing, 12)
+          .padding(.trailing, textTrailing)
       }
       Spacer(minLength: 0)
     }
@@ -1405,15 +1412,11 @@ private struct DiffRowView: View {
   private func gutter(_ line: Int?) -> some View {
     Text(verbatim: line.map(String.init) ?? "")
       .frame(width: gutterWidth, alignment: .trailing)
-      .padding(.trailing, 4)
+      .padding(.trailing, gutterGap)
       .foregroundStyle(Theme.textFaint)
   }
 
-  private var display: String {
-    var t = row.text.prefix(maxLineChars + 1).replacingOccurrences(of: "\t", with: "    ")
-    if t.count > maxLineChars { t = String(t.prefix(maxLineChars)) + "…" }
-    return t
-  }
+  private var display: String { DiffDisplay.text(row.text) }
 
   private var sign: String {
     switch row.kind {
