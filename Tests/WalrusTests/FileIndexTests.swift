@@ -32,6 +32,24 @@ func fileIndexTests(_ t: T) throws {
     t.eq(FileReference.relativePath(of: dir.appendingPathComponent(untracked), inside: sub),
       "\u{301}new\r\nfile.txt")
   }
+  // git failing inside a repository surfaces a reason and never falls back to a walk.
+  try withDirectory("broken-git") { dir in
+    try "SECRET=1".write(to: dir.appendingPathComponent(".env"), atomically: false, encoding: .utf8)
+    try "not a gitfile".write(to: dir.appendingPathComponent(".git"), atomically: false, encoding: .utf8)
+    let broken = FileIndex.listing(cwd: dir.path)
+    t.eq(broken.files, [])
+    t.expect(broken.error?.hasPrefix("Couldn't list files: ") == true, "error surfaced: \(broken.error ?? "nil")")
+    t.eq(FileIndex.list(cwd: dir.path), [])
+  }
+  try withDirectory("plain-listing") { dir in
+    try "x".write(to: dir.appendingPathComponent("a.txt"), atomically: false, encoding: .utf8)
+    t.eq(FileIndex.listing(cwd: dir.path), FileIndex.Listing(files: ["a.txt"], error: nil))
+  }
+  t.eq(FileIndex.failureMessage(Shell.Result(status: 124, stdout: "", stderr: "")), "Listing files timed out")
+  t.eq(FileIndex.failureMessage(Shell.Result(status: 128, stdout: "", stderr: "\nfatal: bad index\nmore\n")),
+    "Couldn't list files: fatal: bad index")
+  t.eq(FileIndex.failureMessage(Shell.Result(status: 1, stdout: "", stderr: "")),
+    "Couldn't list files: git exited with status 1")
   t.eq(FileIndex.score("Éb", "dir/e\u{301}B"), 9)
   t.eq(FileIndex.score("ab", "Ab/file"), 5)
   t.eq(FileIndex.score("z", "abcdefghijklmnopqrst/z"), 2)

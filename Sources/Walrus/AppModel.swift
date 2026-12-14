@@ -412,6 +412,8 @@ final class AppModel {
   var markdownCoverage = MarkdownCoverage()
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
+  /// Why a checkout's file list is empty when `git ls-files` failed (nil entry: no failure).
+  private(set) var fileIndexErrors: [String: String] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   func openInspector(_ tab: InspectorTab) {
@@ -467,8 +469,10 @@ final class AppModel {
   func loadFileIndex(for cwd: String) async -> [String] {
     if let pending = indexingDirectories[cwd] { return await pending.value }
     let pending = Task {
-      let files = await Task.detached(priority: .utility) { FileIndex.list(cwd: cwd).sorted() }.value
+      let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
+      let files = listing.files.sorted()
       if fileIndex[cwd] != files { fileIndex[cwd] = files }
+      if fileIndexErrors[cwd] != listing.error { fileIndexErrors[cwd] = listing.error }
       indexingDirectories[cwd] = nil
       return files
     }
