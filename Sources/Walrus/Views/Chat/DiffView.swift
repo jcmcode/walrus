@@ -145,7 +145,10 @@ struct DiffView: View {
     return cache
   }()
 
-  static func purgeCache() { cache.removeAllObjects() }
+  static func purgeCache() {
+    cache.removeAllObjects()
+    blockTextCache.removeAllObjects()
+  }
   static func isCached(_ key: String) -> Bool { cache.object(forKey: key as NSString) != nil }
 
   private func store(_ diff: LineDiff.Result) {

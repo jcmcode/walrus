@@ -136,40 +136,40 @@ struct GitGraphPainter {
   /// One commit node. A selected node is drawn again over the static layer: its opaque
   /// background disc covers the unselected dot underneath.
   func drawNode(_ node: GitGraphNode, selected isSelected: Bool, _ ctx: GraphicsContext) {
-      let center = CGPoint(x: x(node.lane), y: y(node.row))
-      let color = colorFor(node.colorIndex)
-      let isHead = node.commit.isHead
-      let isMerge = node.commit.isMerge
-      let rowBg = isSelected ? selectedBgColor : bgColor
+    let center = CGPoint(x: x(node.lane), y: y(node.row))
+    let color = colorFor(node.colorIndex)
+    let isHead = node.commit.isHead
+    let isMerge = node.commit.isMerge
+    let rowBg = isSelected ? selectedBgColor : bgColor
 
-      // Subtle selection halo
-      if isSelected {
-        let haloR: CGFloat = isHead ? 10.5 : 9.0
-        let halo = circle(center, haloR)
-        ctx.fill(halo, with: .color(selectedRingColor.opacity(0.16)))
-        ctx.stroke(halo, with: .color(selectedRingColor.opacity(0.75)), lineWidth: 1.25)
-      }
+    // Subtle selection halo
+    if isSelected {
+      let haloR: CGFloat = isHead ? 10.5 : 9.0
+      let halo = circle(center, haloR)
+      ctx.fill(halo, with: .color(selectedRingColor.opacity(0.16)))
+      ctx.stroke(halo, with: .color(selectedRingColor.opacity(0.75)), lineWidth: 1.25)
+    }
 
-      // HEAD double-ring indicator in the branch's own lane color (amber when detached)
-      let activeHeadColor = graph.isDetachedHead ? headRingColor : color
-      if isHead {
-        let outer = circle(center, 8)
-        ctx.fill(outer, with: .color(rowBg))
-        ctx.stroke(outer, with: .color(activeHeadColor), lineWidth: 2.0)
-      }
+    // HEAD double-ring indicator in the branch's own lane color (amber when detached)
+    let activeHeadColor = graph.isDetachedHead ? headRingColor : color
+    if isHead {
+      let outer = circle(center, 8)
+      ctx.fill(outer, with: .color(rowBg))
+      ctx.stroke(outer, with: .color(activeHeadColor), lineWidth: 2.0)
+    }
 
-      let baseR: CGFloat = node.isOnMainSpine ? 5.2 : 4.5
-      if !isHead { ctx.fill(circle(center, baseR + 1.6), with: .color(rowBg)) }
-      let dot = circle(center, baseR)
+    let baseR: CGFloat = node.isOnMainSpine ? 5.2 : 4.5
+    if !isHead { ctx.fill(circle(center, baseR + 1.6), with: .color(rowBg)) }
+    let dot = circle(center, baseR)
 
-      if isMerge {
-        // Hollow ring with a small center pip visually signals a merge commit.
-        ctx.fill(dot, with: .color(rowBg))
-        ctx.stroke(dot, with: .color(color), lineWidth: 2.2)
-        ctx.fill(circle(center, 1.8), with: .color(color))
-      } else {
-        ctx.fill(dot, with: .color(isHead ? activeHeadColor : color))
-      }
+    if isMerge {
+      // Hollow ring with a small center pip visually signals a merge commit.
+      ctx.fill(dot, with: .color(rowBg))
+      ctx.stroke(dot, with: .color(color), lineWidth: 2.2)
+      ctx.fill(circle(center, 1.8), with: .color(color))
+    } else {
+      ctx.fill(dot, with: .color(isHead ? activeHeadColor : color))
+    }
   }
 }
 

@@ -169,12 +169,19 @@ struct CrossSubagentStatusIcon: View {
 /// tick for as long as the subagent runs.
 struct ElapsedText: View {
   let info: SubagentInfo
+  /// Bumped when the label gets wider, so SwiftUI asks for its size again (see `LiveElapsedLabel`).
+  @State private var widthRevision = 0
   var size: CGFloat = 10.5
   var color: Color = Theme.textMuted
 
   var body: some View {
     if info.isRunning {
-      LiveElapsedLabel(startedAt: info.startedAt, size: size, color: color)
+      LiveElapsedLabel(
+        startedAt: info.startedAt, size: size, color: color,
+        fontName: ThemeState.shared.resolvedMonoFontName, revision: widthRevision,
+        onResize: { widthRevision &+= 1 }
+      )
+      .accessibilityLabel(Self.format(info.elapsed()))
     } else {
       Text(Self.format(info.reportedDurationMs.map { Double($0) / 1000 } ?? info.elapsed()))
         .font(Theme.mono(size)).foregroundStyle(color).monospacedDigit()
@@ -1028,11 +1035,19 @@ struct LiveElapsedLabel: NSViewRepresentable {
   let startedAt: Date
   let size: CGFloat
   let color: Color
+  /// The configured mono font, passed in so a Settings change reaches `updateNSView`.
+  let fontName: String?
+  /// Changes when the label widens; it makes SwiftUI call `updateNSView` and `sizeThatFits`
+  /// again, which `invalidateIntrinsicContentSize` alone doesn't promise once `sizeThatFits`
+  /// is implemented.
+  let revision: Int
+  let onResize: () -> Void
 
   func makeNSView(context: Context) -> LiveView { LiveView(startedAt: startedAt, size: size) }
 
   func updateNSView(_ view: LiveView, context: Context) {
-    view.configure(startedAt: startedAt, size: size, color: NSColor(color))
+    view.onResize = onResize
+    view.configure(startedAt: startedAt, size: size, color: NSColor(color), fontName: fontName)
   }
 
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: LiveView, context: Context) -> CGSize? {
@@ -1045,6 +1060,8 @@ struct LiveElapsedLabel: NSViewRepresentable {
     private var color = NSColor.secondaryLabelColor
     private var timer: Timer?
     private var shown = ""
+    var onResize: (() -> Void)?
+    private var fontName: String?
     private var textSize = CGSize(width: 1, height: 12)
     private let text = CATextLayer()
 
@@ -1065,8 +1082,9 @@ struct LiveElapsedLabel: NSViewRepresentable {
 
     override var intrinsicContentSize: NSSize { textSize }
 
-    func configure(startedAt: Date, size: CGFloat, color: NSColor) {
+    func configure(startedAt: Date, size: CGFloat, color: NSColor, fontName: String?) {
       var dirty = false
+      if self.fontName != fontName { self.fontName = fontName; applyFont(); dirty = true }
       if self.startedAt != startedAt { self.startedAt = startedAt; dirty = true }
       if self.size != size { self.size = size; applyFont(); dirty = true }
       if self.color != color { self.color = color; dirty = true }
@@ -1075,7 +1093,7 @@ struct LiveElapsedLabel: NSViewRepresentable {
 
     /// The `NSFont` twin of `Theme.mono`.
     private func monoFont(_ size: CGFloat) -> NSFont {
-      if let name = ThemeState.shared.resolvedMonoFontName, let font = NSFont(name: name, size: size) { return font }
+      if let name = fontName, let font = NSFont(name: name, size: size) { return font }
       return .monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
@@ -1102,6 +1120,11 @@ struct LiveElapsedLabel: NSViewRepresentable {
       timer = next
     }
 
+    override func viewDidChangeBackingProperties() {
+      super.viewDidChangeBackingProperties()
+      if let window { text.contentsScale = window.backingScaleFactor }
+    }
+
     private func tick() {
       let label = ElapsedText.format(max(0, Date().timeIntervalSince(startedAt)))
       guard label != shown else { return }
@@ -1113,8 +1136,11 @@ struct LiveElapsedLabel: NSViewRepresentable {
       text.string = label
       text.frame = CGRect(origin: .zero, size: fit)
       if fit != textSize {
+        let grew = fit.width > textSize.width
         textSize = fit
         invalidateIntrinsicContentSize()
+        // A wider label must be laid out again. State is changed outside the view update.
+        if grew { DispatchQueue.main.async { [weak self] in self?.onResize?() } }
       }
     }
   }
