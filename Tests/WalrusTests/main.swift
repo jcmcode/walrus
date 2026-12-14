@@ -148,6 +148,8 @@ runSuites([
   ("browser.admission", browserAdmissionTests),
   ("workspace.dock", workspaceDockTests),
   ("workspace.drop-zone", paneDropZoneTests),
+  ("workspace.drop-outer", paneDropOuterTests),
+  ("workspace.drop-outer-share", paneDropOuterShareTests),
   ("github", githubTests),
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),

@@ -55,7 +55,8 @@ struct WorkspaceView: View {
               SessionPane(
                 id: pane.id, size: frame.size, multiple: multiple, zoomed: zoomed == pane.id,
                 anyZoomed: zoomed != nil, paneIDs: paneIDs,
-                group: current.group(containing: pane.id), closeHelp: Self.closeHelp(pane.id, in: current), drop: drop
+                group: current.group(containing: pane.id), closeHelp: Self.closeHelp(pane.id, in: current), drop: drop,
+                frame: pane.frame, workspace: layout.size, panes: zoomed == nil ? layout.panes.count : 1
               )
               .frame(width: frame.width, height: frame.height)
               .offset(x: frame.minX, y: frame.minY)
@@ -82,6 +83,11 @@ struct WorkspaceView: View {
                   .zIndex(2)
               }
             }
+          }
+          .overlay(alignment: .topLeading) {
+            OuterDropPreview(drop: drop, size: layout.size, share: { edge in
+              WorkspaceLayout.outerShare(edge, beside: shown, moving: SessionDrag.source)
+            })
           }
           .frame(width: content.width, height: content.height, alignment: .topLeading)
           .scrollIndicators(.automatic)  // don't leak the outer setting into transcripts
@@ -162,8 +168,36 @@ private struct SessionPane: View {
   /// The header ✕'s tooltip; nil hides it (see `WorkspaceView.closeHelp`).
   let closeHelp: String?
   let drop: DragPreview<PaneDropZone>
+  /// Where the pane sits in the workspace, the workspace's size and how many panes it shows,
+  /// for drops along a whole side of the workspace (`PaneDropZone.outer`).
+  let frame: CGRect
+  let workspace: CGSize
+  let panes: Int
+  /// Kept for the pane's life so the environment value handed to drop targets inside it (the
+  /// chat's attachment zone) stays the same object and invalidates nothing.
+  @State private var dropTarget = PaneDropTarget()
 
   private var showsHeader: Bool { multiple || zoomed }
+
+  /// `dropTarget` with this render's size, header and model hooks.
+  private var configuredDropTarget: PaneDropTarget {
+    let model = model, id = id, size = size, header = headerHeight
+    let frame = frame, workspace = workspace, panes = panes
+    dropTarget.pane = id
+    dropTarget.preview = drop
+    dropTarget.accepts = { model.canPlace($0) }
+    dropTarget.zone = {
+      PaneDropZone.zone(at: $0, in: size, header: header, frame: frame, workspace: workspace, panes: panes)
+    }
+    dropTarget.place = { source, zone in
+      switch zone {
+      case .center: return model.placeThread(source, beside: id, edge: nil)
+      case .edge(let edge): return model.placeThread(source, beside: id, edge: edge)
+      case .outer(let edge): return model.placeThread(source, atWorkspaceEdge: edge)
+      }
+    }
+    return dropTarget
+  }
 
   /// Height of the title strip a drop treats as "open here" rather than "split above":
   /// thread panes show one only in a split, terminal/note/browser bars always do.
@@ -218,7 +252,7 @@ private struct SessionPane: View {
       }
     }
     .overlay {
-      if let target = drop.target {
+      if let target = drop.target, !target.zone.isOuter {
         let moving = SessionDrag.source.map(paneIDs.contains) ?? false
         // A sidebar thread dropped in the middle replaces the target's whole group.
         let replacesGroup = target.zone == .center && !moving && group.members.contains(target.id)
@@ -232,19 +266,35 @@ private struct SessionPane: View {
       }
     }
     .animation(.easeOut(duration: 0.08), value: drop.target)
-    .onDrop(
-      of: [.walrusSession],
-      delegate: PaneDrop(
-        pane: id, preview: drop, accepts: { model.canPlace($0) },
-        zone: { [size, headerHeight] in PaneDropZone.zone(at: $0, in: size, header: headerHeight) }
-      ) { source, edge in
-        model.placeThread(source, beside: id, edge: edge)
-      })
+    .coordinateSpace(name: PaneDropTarget.space)
+    .environment(\.paneDropTarget, configuredDropTarget)
+    .onDrop(of: [.walrusSession], delegate: PaneDrop(target: configuredDropTarget))
     .task(id: id) {
       if let thread = model.threadInfo(for: id) {
         _ = await model.loadSession(for: thread)
       }
     }
+  }
+}
+
+/// The preview of a drop along a whole side of the workspace (`PaneDropZone.outer`), drawn over
+/// every pane. Its own view so only it re-renders as the drag moves.
+private struct OuterDropPreview: View {
+  let drop: DragPreview<PaneDropZone>
+  let size: CGSize
+  let share: (PaneEdge) -> Double
+
+  var body: some View {
+    ZStack(alignment: .topLeading) {
+      if let target = drop.target, case .outer(let edge) = target.zone {
+        // An outer drop's label reads the same whether the thread is already shown or not.
+        PaneDropPreview(zone: target.zone, moving: false, size: size, share: CGFloat(share(edge)))
+          .transition(.opacity)
+      }
+    }
+    .frame(width: size.width, height: size.height, alignment: .topLeading)
+    .animation(.easeOut(duration: 0.08), value: drop.target)
+    .allowsHitTesting(false)
   }
 }
 
@@ -445,55 +495,82 @@ enum FocusedRect {
   }
 }
 
-private struct PaneDrop: DropDelegate {
-  let pane: UUID
-  let preview: DragPreview<PaneDropZone>
+/// Where a session dragged over a pane lands, and the placing once it's dropped. Shared by the
+/// pane's own drop destination and by destinations inside the pane (the chat's attachment
+/// zone, `AttachmentDropZone`): AppKit hands a drag only to the frontmost destination under
+/// the pointer, and SwiftUI doesn't pass one it refuses on to the pane's behind it, so a
+/// destination inside a pane forwards session drags here (in pane coordinates, the
+/// `space` coordinate space). Without that a pane could only be split from its title bar.
+@MainActor final class PaneDropTarget {
+  /// Names the pane's coordinate space, so an inner destination can turn its drop location
+  /// into the pane's.
+  static let space = "walrus.pane-drop"
+
+  var pane = UUID()
+  var preview: DragPreview<PaneDropZone>?
   /// Threads of another project (or archived ones) can't join this project's workspace.
-  let accepts: @MainActor (UUID) -> Bool
+  var accepts: (UUID) -> Bool = { _ in false }
   /// The zone under a point in the pane (see `PaneDropZone`); nil only for a pane with no area.
-  let zone: @MainActor (CGPoint) -> PaneDropZone?
-  let place: @MainActor (UUID, PaneEdge?) -> Bool
+  var zone: (CGPoint) -> PaneDropZone? = { _ in nil }
+  var place: (UUID, PaneDropZone) -> Bool = { _, _ in false }
 
-  /// Dropping a pane onto itself does nothing, and threads from another project are
-  /// refused, so neither is advertised (no highlight, not-allowed cursor).
-  private var isSelf: Bool {
-    guard let dragging = SessionDrag.source else { return false }
-    return dragging == pane || !MainActor.assumeIsolated { accepts(dragging) }
+  /// The zone a drop at `point` would take. Dropping a pane onto itself does nothing and
+  /// threads from another project are refused, so neither is advertised (no highlight,
+  /// not-allowed cursor).
+  func target(at point: CGPoint) -> PaneDropZone? {
+    if let dragging = SessionDrag.source, dragging == pane || !accepts(dragging) { return nil }
+    return zone(point)
   }
 
-  private func target(_ info: DropInfo) -> PaneDropZone? {
-    isSelf ? nil : MainActor.assumeIsolated { zone(info.location) }
+  /// Shows the preview for a drag at `point` and returns the operation to advertise.
+  func update(at point: CGPoint) -> DropOperation {
+    let zone = target(at: point)
+    if let zone { preview?.show(zone, on: pane) } else { preview?.exit(pane) }
+    return zone == nil ? .forbidden : .move
   }
 
-  func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.walrusSession]) }
+  func exit() { preview?.exit(pane) }
 
-  func dropEntered(info: DropInfo) { update(info) }
-
-  func dropUpdated(info: DropInfo) -> DropProposal? {
-    DropProposal(operation: update(info) == nil ? .forbidden : .move)
-  }
-
-  func dropExited(info: DropInfo) { preview.exit(pane) }
-
-  func performDrop(info: DropInfo) -> Bool {
-    // The zone is taken from where the button was released, the same rule as the preview.
-    let zone = target(info)
-    preview.clear()
-    guard let zone, let provider = info.itemProviders(for: [.walrusSession]).first else { return false }
+  /// Places the dragged thread where `point` is, the same rule as the preview.
+  func perform(at point: CGPoint, providers: [NSItemProvider]) -> Bool {
+    let zone = target(at: point)
+    preview?.clear()
+    guard let zone, let provider = providers.first else { return false }
+    let place = place
     _ = provider.loadTransferable(type: SessionDrag.self) { result in
       guard case .success(let drag) = result else { return }
-      Task { @MainActor in
-        if case .edge(let edge) = zone { _ = place(drag.id, edge) } else { _ = place(drag.id, nil) }
-      }
+      Task { @MainActor in _ = place(drag.id, zone) }
     }
     return true
   }
+}
 
-  @discardableResult
-  private func update(_ info: DropInfo) -> PaneDropZone? {
-    let zone = target(info)
-    if let zone { preview.show(zone, on: pane) } else { preview.exit(pane) }
-    return zone
+private struct PaneDropTargetKey: EnvironmentKey {
+  static let defaultValue: PaneDropTarget? = nil
+}
+
+extension EnvironmentValues {
+  /// The enclosing workspace pane's drop target; nil outside the workspace. A sheet over a pane
+  /// (the subagent drawer) inherits it but not the pane's coordinate space, so a drag source
+  /// added inside such a sheet would need its own conversion.
+  var paneDropTarget: PaneDropTarget? {
+    get { self[PaneDropTargetKey.self] }
+    set { self[PaneDropTargetKey.self] = newValue }
+  }
+}
+
+private struct PaneDrop: DropDelegate {
+  let target: PaneDropTarget
+
+  func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.walrusSession]) }
+  func dropEntered(info: DropInfo) { _ = dropUpdated(info: info) }
+  func dropUpdated(info: DropInfo) -> DropProposal? {
+    DropProposal(operation: MainActor.assumeIsolated { target.update(at: info.location) })
+  }
+  func dropExited(info: DropInfo) { MainActor.assumeIsolated { target.exit() } }
+  func performDrop(info: DropInfo) -> Bool {
+    let providers = info.itemProviders(for: [.walrusSession])
+    return MainActor.assumeIsolated { target.perform(at: info.location, providers: providers) }
   }
 }
 

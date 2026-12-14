@@ -300,18 +300,27 @@ extension View {
 
 private struct AttachmentDropZone: ViewModifier {
   @Environment(AppModel.self) private var model
+  /// The workspace pane this chat is in. AppKit gives a drag only to the frontmost drop target
+  /// under the pointer, which over a chat is this one, so a session dragged here to split the
+  /// pane is passed on to the pane (see `PaneDropTarget`).
+  @Environment(\.paneDropTarget) private var pane
   let thread: UUID
   let enabled: Bool
   let composerTargeted: Bool
   @State private var targeted = false
+  /// This zone's origin in the pane, to turn a drop location into the pane's.
+  @State private var origin: CGPoint = .zero
 
   private var showing: Bool { enabled && (targeted || composerTargeted) }
 
   func body(content: Content) -> some View {
     content
+      .onGeometryChange(for: CGPoint.self) { $0.frame(in: .named(PaneDropTarget.space)).origin } action: {
+        if origin != $0 { origin = $0 }
+      }
       .onDrop(
-        of: AttachmentDrop.types,
-        delegate: Delegate(enabled: enabled, targeted: $targeted) { providers in
+        of: AttachmentDrop.types + (pane == nil ? [] : [.walrusSession]),
+        delegate: Delegate(enabled: enabled, targeted: $targeted, pane: pane, origin: origin) { providers in
           Task { @MainActor in
             let attachments = await AttachmentDrop.load(providers)
             model.attach(attachments, to: thread)
@@ -331,16 +340,48 @@ private struct AttachmentDropZone: ViewModifier {
 
   /// A delegate rather than the closure form so a disabled (archived, handed-off)
   /// thread refuses the drag up front instead of showing a copy cursor and then failing.
+  /// A session drag goes to the pane whatever the thread's state, so a split still works
+  /// beside an archived chat.
   struct Delegate: DropDelegate {
     let enabled: Bool
     @Binding var targeted: Bool
+    let pane: PaneDropTarget?
+    let origin: CGPoint
     let perform: ([NSItemProvider]) -> Void
 
-    func validateDrop(info: DropInfo) -> Bool { enabled && info.hasItemsConforming(to: AttachmentDrop.types) }
-    func dropEntered(info: DropInfo) { targeted = true }
-    func dropExited(info: DropInfo) { targeted = false }
-    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
+    /// The pane, when the drag is a session rather than files or images.
+    private func session(_ info: DropInfo) -> PaneDropTarget? {
+      info.hasItemsConforming(to: [.walrusSession]) ? pane : nil
+    }
+
+    private func inPane(_ info: DropInfo) -> CGPoint {
+      CGPoint(x: info.location.x + origin.x, y: info.location.y + origin.y)
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+      session(info) != nil || (enabled && info.hasItemsConforming(to: AttachmentDrop.types))
+    }
+    func dropEntered(info: DropInfo) {
+      if let pane = session(info) {
+        _ = MainActor.assumeIsolated { pane.update(at: inPane(info)) }
+      } else {
+        targeted = true
+      }
+    }
+    func dropExited(info: DropInfo) {
+      if let pane = session(info) { MainActor.assumeIsolated { pane.exit() } } else { targeted = false }
+    }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+      if let pane = session(info) {
+        return DropProposal(operation: MainActor.assumeIsolated { pane.update(at: inPane(info)) })
+      }
+      return DropProposal(operation: .copy)
+    }
     func performDrop(info: DropInfo) -> Bool {
+      if let pane = session(info) {
+        let providers = info.itemProviders(for: [.walrusSession])
+        return MainActor.assumeIsolated { pane.perform(at: inPane(info), providers: providers) }
+      }
       targeted = false
       perform(info.itemProviders(for: AttachmentDrop.types))
       return true

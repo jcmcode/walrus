@@ -16,6 +16,9 @@ public enum PaneDropZone: Equatable, Sendable {
   case center
   /// Split this pane and put the dragged thread on `edge`.
   case edge(PaneEdge)
+  /// Put the dragged thread along a whole side of the workspace (a full-height column, a
+  /// full-width row), for a drop in the outermost strip of a pane on that side.
+  case outer(PaneEdge)
 
   /// Share of a pane's width or height, from each side, that splits toward that side.
   public static let edgeFraction: CGFloat = 0.3
@@ -48,11 +51,53 @@ public enum PaneDropZone: Equatable, Sendable {
     }
   }
 
+  /// A drop along a whole side of the workspace rather than into one pane.
+  public var isOuter: Bool {
+    if case .outer = self { return true }
+    return false
+  }
+
+  /// How close to the workspace's own side a drop docks along that whole side: the outer part
+  /// of a pane's side band, deep enough to hit on purpose, thin enough to leave the pane split.
+  public static let outerBand: CGFloat = 28
+
+  /// The zone under `point` in a pane at `frame` of a workspace of `workspace` size holding
+  /// `panes` panes. Like `zone(at:in:header:)`, except that the outermost `outerBand` of a side
+  /// that lies on the workspace's own side docks along all of it (`outer`). With one pane the
+  /// two would be the same split, so there's no outer zone. The header strip still opens here.
+  public static func zone(
+    at point: CGPoint, in size: CGSize, header: CGFloat = 0, frame: CGRect, workspace: CGSize, panes: Int
+  ) -> PaneDropZone? {
+    guard let inner = zone(at: point, in: size, header: header) else { return nil }
+    guard panes > 1, case .edge = inner else { return inner }
+    let slack: CGFloat = 1
+    // Distance to each of the pane's sides that is also the workspace's (the top one measured
+    // from below the header, which opens here).
+    var sides: [(PaneEdge, CGFloat)] = []
+    if frame.minX <= slack { sides.append((.leading, point.x)) }
+    if frame.maxX >= workspace.width - slack { sides.append((.trailing, size.width - point.x)) }
+    if frame.minY <= slack { sides.append((.top, point.y - max(0, header))) }
+    if frame.maxY >= workspace.height - slack { sides.append((.bottom, size.height - point.y)) }
+    // In a small pane the band is at most half its side band, so the pane can still be split.
+    let band = { (edge: PaneEdge) in
+      min(outerBand, (edge.axis == .horizontal ? size.width : size.height) * edgeFraction / 2)
+    }
+    // A point a little outside the pane (a drag reported on its border) counts as on the side.
+    guard let nearest = sides.map({ ($0.0, max(0, $0.1)) }).filter({ $0.1 < band($0.0) }).min(by: { $0.1 < $1.1 })
+    else { return inner }
+    return .outer(nearest.0)
+  }
+
   /// The part of the pane the drop would occupy: all of it, or the half it splits off.
-  public func highlight(in size: CGSize) -> CGRect {
+  /// For `outer`, `size` is the workspace's and `share` the part the docked pane takes.
+  public func highlight(in size: CGSize, share: CGFloat = 0.5) -> CGRect {
     let rect = CGRect(origin: .zero, size: size)
     switch self {
     case .center: return rect
+    case .outer(.leading): return rect.divided(atDistance: size.width * share, from: .minXEdge).slice
+    case .outer(.trailing): return rect.divided(atDistance: size.width * share, from: .maxXEdge).slice
+    case .outer(.top): return rect.divided(atDistance: size.height * share, from: .minYEdge).slice
+    case .outer(.bottom): return rect.divided(atDistance: size.height * share, from: .maxYEdge).slice
     case .edge(.leading): return rect.divided(atDistance: size.width / 2, from: .minXEdge).slice
     case .edge(.trailing): return rect.divided(atDistance: size.width / 2, from: .maxXEdge).slice
     case .edge(.top): return rect.divided(atDistance: size.height / 2, from: .minYEdge).slice
@@ -74,6 +119,10 @@ public enum PaneDropZone: Equatable, Sendable {
       case .bottom: side = "Below"
       }
       return (moving ? "Move " : "Split ") + side
+    case .outer(.leading): return "Full Height, Left"
+    case .outer(.trailing): return "Full Height, Right"
+    case .outer(.top): return "Full Width, Top"
+    case .outer(.bottom): return "Full Width, Bottom"
     }
   }
 
@@ -95,6 +144,10 @@ public enum PaneDropZone: Equatable, Sendable {
   public func symbol(moving: Bool) -> String {
     switch self {
     case .center: return moving ? "arrow.left.arrow.right" : "rectangle.inset.filled"
+    case .outer(.leading): return "rectangle.leadingthird.inset.filled"
+    case .outer(.trailing): return "rectangle.trailingthird.inset.filled"
+    case .outer(.top): return "rectangle.topthird.inset.filled"
+    case .outer(.bottom): return "rectangle.bottomthird.inset.filled"
     case .edge(.leading): return "rectangle.lefthalf.inset.filled"
     case .edge(.trailing): return "rectangle.righthalf.inset.filled"
     case .edge(.top): return "rectangle.tophalf.inset.filled"
