@@ -94,7 +94,11 @@ struct FilesPanel: View {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if files.isEmpty && selectedPath == nil {
-        emptyPlaceholder("No files found", symbol: "folder")
+        if let failure = model.fileIndexErrors[cwd] {
+          emptyPlaceholder(failure, symbol: "exclamationmark.triangle")
+        } else {
+          emptyPlaceholder("No files found", symbol: "folder")
+        }
       } else {
         if showTree && !files.isEmpty {
           treeSection
@@ -195,7 +199,7 @@ struct FilesPanel: View {
         }
       }
 
-      iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles() } }
+      iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles(force: true) } }
         .disabled(loading)
     }
     .padding(.horizontal, 10).padding(.vertical, 7)
@@ -510,6 +514,7 @@ struct FilesPanel: View {
     VStack(spacing: 8) {
       Image(systemName: symbol).font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
       Text(text).font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+        .multilineTextAlignment(.center).padding(.horizontal, 16)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Theme.bg)
@@ -543,10 +548,10 @@ struct FilesPanel: View {
 
   // MARK: - Actions
 
-  private func reloadFiles() async {
+  private func reloadFiles(force: Bool = false) async {
     loading = true
     let dir = cwd
-    let list = await model.loadFileIndex(for: dir)
+    let list = await model.loadFileIndex(for: dir, force: force)
     guard !Task.isCancelled else { return }
     let builtTree = await Task.detached(priority: .userInitiated) { FileTreeNode.build(from: list) }.value
     guard !Task.isCancelled else { return }

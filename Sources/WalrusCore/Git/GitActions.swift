@@ -1189,12 +1189,21 @@ extension Git {
     let files = changedFiles(root)
     let hasStaged = files.contains { $0.area == .staged }
     var text: String
+    var cut = false
+    /// Only the first `maxBytes` of a tracked diff are ever used, so git is stopped there
+    /// instead of holding a monorepo-sized diff in memory first.
+    func bounded(_ args: [String]) -> String {
+      let r = Shell.runBounded(
+        ["git", "-c", "core.quotepath=off", "-C", root] + args, timeout: 30, maxStdoutBytes: maxBytes)
+      cut = r.truncated
+      return r.stdout
+    }
     // `--no-ext-diff`: a `diff.external` tool would print its own format (or open a window).
     if hasStaged {
-      text = g(root, ["diff", "--cached", "--no-color", "--no-ext-diff", "-M"]).stdout
+      text = bounded(["diff", "--cached", "--no-color", "--no-ext-diff", "-M"])
     } else {
       let hasHead = g(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).ok
-      text = hasHead ? g(root, ["diff", "HEAD", "--no-color", "--no-ext-diff", "-M"]).stdout : ""
+      text = hasHead ? bounded(["diff", "HEAD", "--no-color", "--no-ext-diff", "-M"]) : ""
       for f in files where f.area == .untracked && text.utf8.count < maxBytes {
         // Only the first `maxBytes` are kept, so a large new file (a log, a build output)
         // isn't read whole into memory just to be cut.
@@ -1202,7 +1211,7 @@ extension Git {
         text += size > maxBytes ? "New file \(f.path) (\(size) bytes, not shown)\n" : untrackedDiff(root, path: f.path)
       }
     }
-    if text.utf8.count > maxBytes {
+    if cut || text.utf8.count > maxBytes {
       text = CommitMessageAI.utf8Prefix(text, bytes: maxBytes) + "\n[diff truncated]\n"
     }
     return text

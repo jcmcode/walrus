@@ -12,12 +12,23 @@ package enum GitHubFetchImpl {
       "isCrossRepository",
     ]
 
+  /// `gh issue list` / `gh pr list` have no comment-count field, only `comments` (every body).
+  /// This filter cuts the bodies in gh's embedded jq, so Walrus holds and parses a count; it
+  /// does NOT shrink the request: gh still asks GitHub for the comment nodes. Avoiding that
+  /// needs `gh api graphql` with `comments { totalCount }`, which would make the repo targeting
+  /// (`gh repo set-default`, forks, hosts) and the issue/PR field shapes (notably
+  /// `statusCheckRollup`, which `GitHub.summarize` reads in gh's flattened form) ours to
+  /// reimplement, so it is left out. `parse` already accepts an integer `comments`.
+  package static let commentCountFilter = "map(.comments |= length)"
+
   static func fetch(repo: String, limit: Int) -> Result<[GitHubItem], GitHubError> {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
     let n = String(max(1, limit))
     let calls: [[String]] = [
-      ["gh", "issue", "list", "--state", "open", "--limit", n, "--json", issueFields.joined(separator: ",")],
-      ["gh", "pr", "list", "--state", "open", "--limit", n, "--json", prFields.joined(separator: ",")],
+      ["gh", "issue", "list", "--state", "open", "--limit", n, "--json", issueFields.joined(separator: ","),
+       "--jq", commentCountFilter],
+      ["gh", "pr", "list", "--state", "open", "--limit", n, "--json", prFields.joined(separator: ","),
+       "--jq", commentCountFilter],
     ]
     // Run both concurrently; each writes its own slot.
     let lock = NSLock()

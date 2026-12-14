@@ -90,7 +90,15 @@ struct ComposerView: View {
 
   private var awaitingMention: Bool {
     guard mentionQuery != nil else { return false }
+    // A failed listing leaves the index nil for good; waiting on it would swallow Enter and Tab.
+    if mentionError != nil { return false }
     return model.fileIndex[session.thread.cwd] == nil || fileSearch != searchResults.request
+  }
+
+  /// Why `@` has nothing to offer: `git ls-files` failed, so the list is missing, not empty.
+  private var mentionError: String? {
+    guard mentionQuery != nil, model.fileIndex[session.thread.cwd] == nil else { return nil }
+    return model.fileIndexErrors[session.thread.cwd]
   }
   private var popupCount: Int { !slashMatches.isEmpty ? min(slashMatches.count, 8) : fileMatches.count }
 
@@ -101,6 +109,13 @@ struct ComposerView: View {
         slashPopup
       } else if !fileMatches.isEmpty {
         mentionPopup
+      } else if let failure = mentionError {
+        popup("FILES") {
+          Text(failure)
+            .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
 
       VStack(spacing: 10) {

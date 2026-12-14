@@ -117,3 +117,37 @@ func gitBranchChangesTests(_ t: T) throws {
   t.eq(Git.branchBase(dir), nil)
   t.eq(Git.branchBase(dir + "/definitely-missing"), nil)
 }
+
+/// `git diff --raw --numstat -z -M` is one pass for what `--name-status` and `--numstat` gave.
+func gitRawNumstatTests(_ t: T) throws {
+  let raw =
+    ":100644 000000 d68dd40 0000000 D\0a.txt\0"
+    + ":100644 100644 45b983b 65ef226 M\0m.txt\0"
+    + ":100644 100644 a470291 ea8bf77 R080\0old.txt\0new name.txt\0"
+    + ":100644 100644 a470291 ea8bf77 C075\0src.txt\0copy.txt\0"
+    + ":000000 100644 0000000 ea8bf77 A\0:colon.txt\0"
+    + "0\t4\ta.txt\0" + "1\t0\tm.txt\0" + "1\t0\t\0old.txt\0new name.txt\0"
+    + "-\t-\t:colon.txt\0"
+  let p = Git.parseRawNumstatZ(raw)
+  t.eq(p.files, [
+    WorktreeChangedFile(status: "D", path: "a.txt"),
+    WorktreeChangedFile(status: "M", path: "m.txt"),
+    WorktreeChangedFile(status: "R", path: "new name.txt", origPath: "old.txt"),
+    WorktreeChangedFile(status: "C", path: "copy.txt", origPath: "src.txt"),
+    WorktreeChangedFile(status: "A", path: ":colon.txt"),
+  ])
+  t.eq(p.stats["a.txt"] ?? [], [0, 4])
+  t.eq(p.stats["m.txt"] ?? [], [1, 0])
+  t.eq(p.stats["new name.txt"] ?? [], [1, 0])
+  t.eq(p.stats[":colon.txt"] ?? [], [0, 0])
+  t.eq(p.stats["old.txt"], nil)
+  t.eq(Git.parseRawNumstatZ("").files, [])
+  t.eq(Git.parseRawNumstatZ(":100644 100644 a b R100\0only-one").files, [])
+  // Bounded capture stops the program instead of buffering all of its output.
+  let big = Shell.runBounded(["/usr/bin/yes"], timeout: 10, maxStdoutBytes: 1000)
+  t.expect(big.truncated, "yes was cut")
+  t.eq(big.stdout.utf8.count, 1000)
+  let small = Shell.runBounded(["/bin/echo", "hi"], timeout: 10, maxStdoutBytes: 1000)
+  t.expect(!small.truncated && small.ok, "small output kept whole")
+  t.eq(small.stdout, "hi\n")
+}

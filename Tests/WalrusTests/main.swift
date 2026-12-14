@@ -99,6 +99,7 @@ runSuites([
   ("git-hunk-patch", gitHunkPatchTests),
   ("diff-comment", diffCommentTests),
   ("git-branch-changes", gitBranchChangesTests),
+  ("git-raw-numstat", gitRawNumstatTests),
   ("acp.json", acpJSONTests),
   ("acp.rpc", acpRPCTests),
   ("acp.connection", acpConnectionTests),

@@ -116,6 +116,14 @@ private struct PaletteSearch: View {
         ))
       }
     }
+    // An empty file list because git failed is not "no match": say so, last.
+    if scored.isEmpty, let cwd = model.selectedThread?.cwd, let failure = model.fileIndexErrors[cwd] {
+      scored.append((
+        PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
+          action: {}),
+        Int.min / 2
+      ))
+    }
     // Stable: equal scores keep their listed order.
     return scored.enumerated()
       .sorted { $0.element.1 != $1.element.1 ? $0.element.1 > $1.element.1 : $0.offset < $1.offset }

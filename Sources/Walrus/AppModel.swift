@@ -412,6 +412,11 @@ final class AppModel {
   var markdownCoverage = MarkdownCoverage()
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
+  /// Why a checkout's file list is empty when `git ls-files` failed (nil entry: no failure).
+  private(set) var fileIndexErrors: [String: String] = [:]
+  /// When each checkout's listing last failed, so the palette and composer (which retry
+  /// whenever the list is missing) don't re-run a slow failing `git ls-files` on every open.
+  @ObservationIgnored private var fileIndexFailedAt: [String: Date] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   func openInspector(_ tab: InspectorTab) {
@@ -464,11 +469,24 @@ final class AppModel {
   }
 
   /// A palette, file picker and inspector in the same checkout share the disk scan.
-  func loadFileIndex(for cwd: String) async -> [String] {
+  /// A failed listing leaves `fileIndex[cwd]` nil (so the next open retries) and records
+  /// `fileIndexErrors[cwd]`; retries are spaced 10 s apart unless `force` (the Refresh button).
+  func loadFileIndex(for cwd: String, force: Bool = false) async -> [String] {
+    if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
+      return fileIndex[cwd] ?? []
+    }
     if let pending = indexingDirectories[cwd] { return await pending.value }
     let pending = Task {
-      let files = await Task.detached(priority: .utility) { FileIndex.list(cwd: cwd).sorted() }.value
-      if fileIndex[cwd] != files { fileIndex[cwd] = files }
+      let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
+      let files = listing.files.sorted()
+      if listing.error != nil {
+        fileIndexFailedAt[cwd] = Date()
+        if fileIndex[cwd] != nil { fileIndex[cwd] = nil }
+      } else {
+        fileIndexFailedAt[cwd] = nil
+        if fileIndex[cwd] != files { fileIndex[cwd] = files }
+      }
+      if fileIndexErrors[cwd] != listing.error { fileIndexErrors[cwd] = listing.error }
       indexingDirectories[cwd] = nil
       return files
     }
