@@ -310,6 +310,10 @@ final class ComposerNSTextView: NSTextView {
     [.fileURL] + AttachmentPayload.imageTypes + [.string]
   }
 
+  /// A click that brings the window forward also puts the caret here, like a click on a
+  /// terminal (`WalrusTerminalView`): otherwise the keyboard stayed wherever it was before.
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isEditable }
+
   override func becomeFirstResponder() -> Bool {
     let ok = super.becomeFirstResponder()
     if ok { coordinator?.syncFocus(self) }

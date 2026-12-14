@@ -712,7 +712,7 @@ struct SidebarPointerObserver: NSViewRepresentable {
         switch event.type {
         case .leftMouseDown:
           guard event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
-            self.visibleRect.contains(self.convert(event.locationInWindow, from: nil))
+            self.visibleBounds.contains(self.convert(event.locationInWindow, from: nil))
           else { return event }
           self.downPoint = event.locationInWindow
           self.onPressStart?()

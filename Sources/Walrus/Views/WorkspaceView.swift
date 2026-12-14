@@ -469,10 +469,10 @@ struct PaneBarMarker: NSViewRepresentable {
   @MainActor static func contains(_ event: NSEvent, within pane: NSView) -> Bool {
     guard let window = pane.window, event.window === window else { return false }
     let point = event.locationInWindow
-    guard pane.convert(pane.visibleRect, to: nil).contains(point) else { return false }
+    guard pane.convert(pane.visibleBounds, to: nil).contains(point) else { return false }
     return markers.allObjects.contains { marker in
       marker.window === window && !marker.isHiddenOrHasHiddenAncestor
-        && marker.convert(marker.visibleRect, to: nil).contains(point)
+        && marker.convert(marker.visibleBounds, to: nil).contains(point)
     }
   }
 }
@@ -487,7 +487,7 @@ enum FocusedRect {
     if let editor = responder as? NSTextView, editor.isFieldEditor, let field = editor.delegate as? NSView {
       responder = field
     }
-    let focused = responder.convert(responder.visibleRect, to: nil)
+    let focused = responder.convert(responder.visibleBounds, to: nil)
     return focused.isEmpty ? nil : focused
   }
 
@@ -698,7 +698,7 @@ private struct PaneMouseFocus: NSViewRepresentable {
       guard window != nil else { return }
       monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
         guard let self, event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
-          self.visibleRect.contains(self.convert(event.locationInWindow, from: nil)),
+          self.visibleBounds.contains(self.convert(event.locationInWindow, from: nil)),
           !MarkdownPanelHitArea.contains(event)  // the markdown panel lies over this pane
         else { return event }
         self.action?()

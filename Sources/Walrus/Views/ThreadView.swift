@@ -86,8 +86,24 @@ struct ThreadView: View {
       if Snapshots.requested == nil && available && !thread.archived && !session.handedOff { session.connect() }  // agent enabled in Settings
     }
     .onChange(of: terminalOpen) { _, open in
-      // Hiding the drawer drops its terminal's focus (TerminalPane `visible`).
-      if open { terminalMounted = true }
+      if open {
+        terminalMounted = true
+        return
+      }
+      // Hiding the drawer drops its terminal's focus (TerminalPane `visible`), which leaves the
+      // window with no first responder: hand the keyboard back to this chat (its composer, or
+      // its agent's TUI) so typing goes on where the user is, instead of beeping. Only fills
+      // that gap, after the terminal has let go; a keyboard already elsewhere stays there.
+      let id = thread.id
+      // The window the drawer is in (it stays mounted, collapsed), not `mainWindow`.
+      let window = TerminalTabStore.shared.tabs(for: thread, model: model).lazy
+        .compactMap { TerminalCache.shared.states[$0.sessionName]?.attachedPlatformView?.window }.first
+      DispatchQueue.main.async { [weak window] in
+        guard let window, window.firstResponder == nil || window.firstResponder === window,
+          model.workspace.active == id
+        else { return }
+        model.focusPaneContent(id)
+      }
     }
   }
 }

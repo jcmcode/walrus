@@ -30,6 +30,11 @@ enum TerminalModeSnapshots: SnapshotArea {
     if ProcessInfo.processInfo.environment["WALRUS_TERMINAL_INPUT_CHECK"] == "1" {
       checkInput(model: r.model)
     }
+    if ProcessInfo.processInfo.environment["WALRUS_TERMINAL_FOCUS_CHECK"] == "1" {
+      liveTerminals = true
+      TerminalFocusChecks.run()
+      liveTerminals = false
+    }
   }
 
   /// Drive an embedded terminal through AppKit and check what arrives at its tmux pane.
@@ -73,4 +78,9 @@ enum TerminalModeSnapshots: SnapshotArea {
     guard received else { Snapshots.fail("terminal input (ready: \(ready), focused: \(focused))") }
     print("terminal input: ok")
   }
+
+  /// Pane terminals start real shells (snapshots otherwise draw them blank), only while
+  /// `TerminalFocusChecks` runs: other areas' workspaces would mount live copies of their
+  /// terminals too and take the keyboard from the ones they check.
+  static var liveTerminals = false
 }

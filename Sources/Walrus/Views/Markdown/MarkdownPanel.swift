@@ -639,7 +639,7 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
       guard let view = responder as? NSView, view.window === window else { return false }
       if view === self { return true }
       let mine = convert(bounds, to: nil)
-      let theirs = view.convert(view.visibleRect, to: nil)
+      let theirs = view.convert(view.visibleBounds, to: nil)
       return !theirs.isEmpty && mine.contains(CGPoint(x: theirs.midX, y: theirs.midY))
     }
 
@@ -670,7 +670,7 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
       // Sliding out, the panel is still in the window for a moment but no longer there.
       guard window != nil, event.window === window, !isHiddenOrHasHiddenAncestor, dock?.isShown == true
       else { return false }
-      return visibleRect.contains(convert(event.locationInWindow, from: nil))
+      return visibleBounds.contains(convert(event.locationInWindow, from: nil))
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

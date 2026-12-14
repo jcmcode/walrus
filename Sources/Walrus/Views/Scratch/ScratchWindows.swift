@@ -784,7 +784,7 @@ private struct ScratchTerminalView: View {
           }
         }
       }
-      if Snapshots.requested != nil {
+      if Snapshots.requested != nil && !TerminalModeSnapshots.liveTerminals {
         Theme.bg  // a snapshot must not start a real shell
       } else {
         TerminalPane(sessionName: name, cwd: cwd, visible: true, focusOnShow: context.takesShortcuts)
