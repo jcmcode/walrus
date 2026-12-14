@@ -573,6 +573,10 @@ public final class SessionHostClient {
     rpc.close()
   }
 
+  /// The host's control socket. A host killed outright never unlinks it, so a test that does
+  /// that removes this exact path itself; a sweep by name would hit a running Walrus's host.
+  package var hostSocketPath: String { endpoint.socket }
+
   /// Drop the connection without telling the host, as a crash does. Tests only.
   package func abandon() { disconnect() }
 

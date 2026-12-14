@@ -163,7 +163,9 @@ enum ComposerKeyChecks {
   /// Hold the availability answer until the edit, Stop or navigation has happened.
   /// A late successful answer exercises the send even when the probe ignored cancellation.
   private static func peerChecks(_ r: Snapshots.Renderer, expect: (Bool, String) -> Void) {
-    let model = Snapshots.scratchModel(in: r.dir, prefix: "composer-check-")
+    // Outside the snapshot folder, which holds only PNGs, and removed when the check ends.
+    let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-composer-check-\(UUID().uuidString)")
+    let model = Snapshots.scratchModel(in: scratch)
     let project = Project(name: "Composer checks", path: r.dir.path)
     let thread = ThreadInfo(projectID: project.id, agent: "check", title: "peers", cwd: project.path)
     let other = ThreadInfo(projectID: project.id, agent: "check", title: "other", cwd: project.path)
@@ -181,7 +183,14 @@ enum ComposerKeyChecks {
     let attachment = Attachment(kind: .file, path: file.path)
     model.setComposerAttachments([attachment], for: other.id)
     defer {
+      // In order: stop the sessions (which may queue saves), let those settle, drain the
+      // store's writer, and only then delete its folder. Removing it earlier lets a late
+      // `saveTranscript` recreate `threads/` behind the check.
       c.terminateNow()
+      otherSession.terminateNow()
+      Snapshots.spin(0.2)
+      model.store.flush()
+      try? FileManager.default.removeItem(at: scratch)
       try? FileManager.default.removeItem(at: file)
     }
     func wait(_ seconds: TimeInterval = 0.15) { Snapshots.spin(seconds) }

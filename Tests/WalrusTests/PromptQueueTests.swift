@@ -1218,6 +1218,8 @@ func sessionHostQueueTests(_ t: T) throws {
       if host > 1 && host != getpid() { kill(host, SIGKILL) }
       if let agent = s.agentPID { kill(agent, SIGKILL) }
       client.abandon()
+      // A killed host can't unlink its control socket.
+      unlink(client.hostSocketPath)
       t.expect(rig.wait { store.loadTranscript(s.thread.id).contains { $0.text == "behind" && $0.awaitingSend == true } })
       // A fresh host, as the window starts when the recorded one can't be reached.
       let next = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
