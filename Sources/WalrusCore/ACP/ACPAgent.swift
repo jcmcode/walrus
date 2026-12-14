@@ -420,12 +420,7 @@ public enum ClientFS {
     guard let path = params["path"]?.string else { throw FSError.badParams }
     let (dir, name) = try resolveParent(path, root: root)
     let full = (dir as NSString).appendingPathComponent(name)
-    let h: FileHandle
-    do { h = try openRegularFile(full, followLinks: false) } catch let e as FSError {
-      throw e
-    } catch {
-      throw FSError.io("cannot read \(path): \(error.localizedDescription)")
-    }
+    let h = try openRegularFile(full, followLinks: false)
     let data: Data
     do { data = try h.readToEnd() ?? Data() } catch {
       throw FSError.io("cannot read \(path): \(error.localizedDescription)")

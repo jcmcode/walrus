@@ -29,7 +29,12 @@ public enum PromptBuilder {
       let url = URL(fileURLWithPath: a.path)
       switch a.kind {
       case .image:
-        if caps.image, let data = try? Data(contentsOf: url) {
+        // Regular files only, like `readText`: an `@foo.png` naming a FIFO must not block.
+        if caps.image,
+          let h = try? ClientFS.openRegularFile(a.path, followLinks: true),
+          let data = try? h.readToEnd()
+        {
+          try? h.close()
           out.append(
             ["type": "image", "mimeType": .string(a.mimeType ?? mime(for: a.path)),
               "data": .string(data.base64EncodedString())])
