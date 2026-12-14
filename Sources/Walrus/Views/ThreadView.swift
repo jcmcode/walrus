@@ -185,10 +185,11 @@ private struct TerminalDrawer: View {
       .contentShape(Rectangle())
       .onHover { inside in
         hover = inside
-        if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+        // `set()` rather than push/pop: a repeated or skipped hover callback can't unbalance a stack.
+        if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
       }
-      // Closing the drawer under the pointer sends no hover exit: pop what was pushed.
-      .onDisappear { if hover { NSCursor.pop() } }
+      // Closing the drawer under the pointer sends no hover exit: restore the arrow.
+      .onDisappear { if hover { NSCursor.arrow.set() } }
       .gesture(
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
           .updating($dragHeight) { v, state, _ in state = draggedHeight(v.translation.height) }

@@ -232,6 +232,9 @@ func acpClientFSTests(_ t: T) throws {
       t.fail("read \(special)")
     } catch { t.expect("\(error)".contains("not a regular file"), "\(error)") }
   }
+  // An attached FIFO must not hang prompt building either.
+  t.expect(PromptBuilder.readText(URL(fileURLWithPath: root.path + "/pipe")) == nil)
+  t.eq(PromptBuilder.readText(URL(fileURLWithPath: root.path + "/sub/a.txt")), "l1\nl2\nl3\n")
   for bad in ["/etc/hosts", root.path + "/../escape.txt", root.path + "x/a.txt"] {
     do {
       _ = try ClientFS.confine(bad, root: root.path)

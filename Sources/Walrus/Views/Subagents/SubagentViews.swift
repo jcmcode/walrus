@@ -675,6 +675,12 @@ struct SubagentChip: View {
 
 /// Detailed view for either a harness-native subagent transcript OR a full interactive
 /// Walrus cross-agent subagent session (with its own composer and nested subagents).
+/// Where the end-of-transcript marker sits in the detail scroll view's space.
+private struct DetailBottomKey: PreferenceKey {
+  static let defaultValue: CGFloat = 0
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct SubagentDetailView: View {
   let session: ThreadSession
   var onOpenFile: ((String, ThreadInfo) -> Void)? = nil
@@ -683,6 +689,8 @@ struct SubagentDetailView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var promptExpanded = false
+  @State private var pinnedToBottom = true
+  @State private var viewportHeight: CGFloat = 0
   private var nav: SubagentNavigator { SubagentNavigator.shared }
 
   private var currentTarget: SubagentTarget? {
@@ -826,12 +834,27 @@ struct SubagentDetailView: View {
             resultBox(result, failed: info.status == .failed)
           }
           Color.clear.frame(height: 24).id("bottom")
+            .background(GeometryReader { g in
+              Color.clear.preference(
+                key: DetailBottomKey.self, value: g.frame(in: .named("detailScroll")).minY)
+            })
         }
         .padding(.horizontal, 22).padding(.top, 16)
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
       }
-      .onChange(of: kids.count) { proxy.scrollTo("bottom", anchor: .bottom) }
+      .coordinateSpace(name: "detailScroll")
+      .background(GeometryReader { g in
+        Color.clear.onChange(of: g.size.height, initial: true) { _, h in viewportHeight = h }
+      })
+      .onPreferenceChange(DetailBottomKey.self) { minY in
+        // Within a screenful of the end counts as pinned: a new row grows the content
+        // before this runs, and must not read as the user having scrolled away.
+        let near = minY <= viewportHeight + 240
+        if near != pinnedToBottom { pinnedToBottom = near }
+      }
+      // Follow new activity only while the user is at the bottom; scrolling up to read stays put.
+      .onChange(of: kids.count) { if pinnedToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
       .environment(\.fileLinks, links)
     }
   }
@@ -869,7 +892,6 @@ struct SubagentDetailView: View {
     return HStack(spacing: 0) {
       Rectangle().fill(tint.opacity(0.6)).frame(width: 2.5)
       MarkdownView(text: text, selectableProse: true)
-        .textSelection(.enabled)
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
     }

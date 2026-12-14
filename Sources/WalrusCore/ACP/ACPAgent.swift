@@ -402,18 +402,29 @@ public enum ClientFS {
     return suffix.reduce(base) { ($0 as NSString).appendingPathComponent($1) }
   }
 
+  /// Opens `path` for reading and returns it only if it is a regular file. O_NONBLOCK so a
+  /// FIFO can't park the thread in open(2) until a writer shows up; the check on the opened
+  /// descriptor then refuses a FIFO or device before anything reads it.
+  package static func openRegularFile(_ path: String, followLinks: Bool) throws -> FileHandle {
+    let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (followLinks ? 0 : O_NOFOLLOW))
+    guard fd >= 0 else { throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))") }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+      close(fd)
+      throw FSError.io("cannot read \(path): not a regular file")
+    }
+    return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+  }
+
   public static func read(_ params: JSON, root: String) throws -> String {
     guard let path = params["path"]?.string else { throw FSError.badParams }
     let (dir, name) = try resolveParent(path, root: root)
     let full = (dir as NSString).appendingPathComponent(name)
-    // O_NONBLOCK so a FIFO can't park this thread in open(2) until a writer shows up; only
-    // regular files are served, so a FIFO or device is refused before anything reads it.
-    let fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-    guard fd >= 0 else { throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))") }
-    let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    var st = stat()
-    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-      throw FSError.io("cannot read \(path): not a regular file")
+    let h: FileHandle
+    do { h = try openRegularFile(full, followLinks: false) } catch let e as FSError {
+      throw e
+    } catch {
+      throw FSError.io("cannot read \(path): \(error.localizedDescription)")
     }
     let data: Data
     do { data = try h.readToEnd() ?? Data() } catch {

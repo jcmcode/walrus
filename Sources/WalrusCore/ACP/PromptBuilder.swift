@@ -66,8 +66,9 @@ public enum PromptBuilder {
   }
 
   /// UTF-8 text of a file, truncated to `maxEmbeddedBytes`. nil for binary/unreadable files.
-  static func readText(_ url: URL) -> String? {
-    guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+  package static func readText(_ url: URL) -> String? {
+    // Regular files only: a FIFO attached as a file would block in open(2) forever.
+    guard let h = try? ClientFS.openRegularFile(url.path, followLinks: true) else { return nil }
     defer { try? h.close() }
     guard let data = try? h.read(upToCount: maxEmbeddedBytes + 1) else { return nil }
     let truncated = data.count > maxEmbeddedBytes

@@ -506,7 +506,13 @@ struct SubagentSetupSheet: View {
       errorMessage = "Could not update global skill: \(error.localizedDescription)"
       return
     }
-    model.config.agents = draftAgents
+    // Only the two flags this sheet edits, onto the agents as they are now: a settings edit
+    // made while the sheet was open (a toggle, a command) must not be rolled back.
+    for draft in draftAgents {
+      guard let i = model.config.agents.firstIndex(where: { $0.id == draft.id }) else { continue }
+      model.config.agents[i].canInvokeSubagents = draft.canInvokeSubagents
+      model.config.agents[i].allowAsSubagent = draft.allowAsSubagent
+    }
     model.config.subagentsEnabled = enabled
     model.config.subagentAutoApprove = autoApprove
     model.config.subagentMaxDepth = maxDepth
