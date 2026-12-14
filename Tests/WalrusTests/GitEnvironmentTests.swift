@@ -33,6 +33,29 @@ func gitEnvironmentTests(_ t: T) throws {
   t.eq(Shell.repositoryNeutral(["PATH": "/x", "GIT_DIR": "/y"]), ["PATH": "/x"])
   for key in Shell.repositoryVariables { t.expect(Shell.repositoryNeutral()[key] == nil, key) }
   t.eq(Git.currentBranch(a), "in-a")
+  // The default path itself: `Shell.run` given an inherited base that selects repo B.
+  let viaRun = Shell.run(["git", "-C", a, "symbolic-ref", "--short", "HEAD"], timeout: 30, path: nil, base: inherited)
+  t.eq(viaRun.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "in-a")
+  // The process-level scrub: with the variables set in this process, a plain child sees
+  // repo B until `dropInheritedRepositoryVariables` runs.
+  setenv("GIT_DIR", b + "/.git", 1)
+  setenv("GIT_WORK_TREE", b, 1)
+  func plainChild() -> String {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: Shell.which("git") ?? "/usr/bin/git")
+    p.arguments = ["-C", a, "symbolic-ref", "--short", "HEAD"]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  t.eq(plainChild(), "in-b")
+  Shell.dropInheritedRepositoryVariables()
+  t.expect(getenv("GIT_DIR") == nil && getenv("GIT_WORK_TREE") == nil)
+  t.eq(plainChild(), "in-a")
 
   // Refused prompts get the sign-in hint; other failures and successes are untouched.
   for msg in [
@@ -49,9 +72,21 @@ func gitEnvironmentTests(_ t: T) throws {
     t.expect(!GitRemoteFailure.refusedPrompt(msg), msg)
     t.eq(GitRemoteFailure.annotated(msg), msg)
   }
-  // End to end: a remote that wants credentials fails with the hint, never hanging.
-  sh(a, ["remote", "add", "origin", "https://127.0.0.1:9/none.git"])
-  let r = Git.remote(a, ["ls-remote", "origin"], timeout: 20)
-  t.expect(!r.ok)
-  t.expect(r.stderr.contains("Could not") || r.stderr.contains("fatal"), r.stderr)
+  // End to end through Git.remote: ssh is a script that refuses like a locked-down key.
+  let scripts = scratchDir("ssh")
+  defer { try? FileManager.default.removeItem(atPath: scripts) }
+  func fakeSSH(_ name: String, _ message: String) -> String {
+    let path = scripts + "/" + name
+    try? "#!/bin/sh\necho '\(message)' >&2\nexit 255\n".write(toFile: path, atomically: true, encoding: .utf8)
+    chmod(path, 0o755)
+    return path
+  }
+  sh(a, ["config", "core.sshCommand", fakeSSH("deny", "Permission denied (publickey).")])
+  let denied = Git.remote(a, ["ls-remote", "ssh://x/y"], timeout: 30)
+  t.expect(!denied.ok)
+  t.expect(denied.stderr.hasSuffix(GitRemoteFailure.hint), denied.stderr)
+  sh(a, ["config", "core.sshCommand", fakeSSH("down", "ssh: connect to host x port 22: Network is unreachable")])
+  let down = Git.remote(a, ["ls-remote", "ssh://x/y"], timeout: 30)
+  t.expect(!down.ok)
+  t.expect(!down.stderr.contains(GitRemoteFailure.hint), down.stderr)
 }

@@ -78,10 +78,7 @@ extension GitHub {
     {
       return "SSH doesn't trust the remote's host key yet, and Walrus never accepts one for you, so nothing was pushed. Connect once from a terminal (for example `ssh -T git@github.com`), check the key it shows, then try again."
     }
-    if s.contains("authentication failed") || s.contains("could not read username")
-      || s.contains("could not read password") || s.contains("terminal prompts disabled")
-      || s.contains("askpass") || s.contains("permission denied (publickey")
-    {
+    if GitRemoteFailure.refusedPrompt(s) {
       return "Git needs to sign in to the remote and Walrus can't ask you for a password or passphrase, so nothing was pushed. Run `gh auth login` and `gh auth setup-git` for HTTPS, or `ssh-add` to load your SSH key, then try again."
     }
     if s.contains("walrus: timed out") {
