@@ -74,6 +74,7 @@ enum Snapshots {
         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
       else {
         print("snapshot \(name): bitmap init failed")
+        Snapshots.record("snapshot \(name): bitmap init failed")
         return
       }
       rep.size = size
@@ -81,6 +82,7 @@ enum Snapshots {
 
       guard let png = rep.representation(using: .png, properties: [:]) else {
         print("snapshot \(name): png encode failed")
+        Snapshots.record("snapshot \(name): png encode failed")
         return
       }
       let url = dir.appendingPathComponent("\(name).png")
@@ -89,6 +91,7 @@ enum Snapshots {
         print("snapshot \(url.path)")
       } catch {
         print("snapshot \(name): write failed: \(error.localizedDescription)")
+        Snapshots.record("snapshot \(name): write failed")
       }
     }
   }
@@ -111,6 +114,15 @@ enum Snapshots {
     let deadline = Date().addingTimeInterval(timeout)
     while !done(), Date() < deadline { spin(step) }
     return done()
+  }
+
+  /// Failures from checks that report by printing and let later areas still render. The run
+  /// ends non-zero if any were recorded: a printed line alone leaves a passing exit status.
+  static var recordedFailures: [String] = []
+
+  /// Notes a failure without stopping the run; `run` exits non-zero at the end.
+  static func record(_ message: String) {
+    recordedFailures.append(message)
   }
 
   /// Ends the run with a `FAIL` line: a broken check must not leave a passing exit status.
@@ -213,7 +225,7 @@ enum Snapshots {
     if only == ["NavigationSoak"] { LayoutSoakSnapshots.checkNavigation(r) }
     if only?.contains("ThemeContrast") == true { ThemeSnapshots.checkContrast() }
     strays += closeStrayWindows(after: "the run")
-    exit(strays.isEmpty ? 0 : EXIT_FAILURE)
+    exit(strays.isEmpty && recordedFailures.isEmpty ? 0 : EXIT_FAILURE)
   }
 
   /// A snapshot run draws only into windows that are far off screen or at alpha 0, because it

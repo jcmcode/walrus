@@ -109,7 +109,10 @@ enum FullScreenExitChecks {
     slow.close()
     live.close()
 
-    failures.forEach { print("FAIL full-screen exit: \($0)") }
+    failures.forEach {
+      print("FAIL full-screen exit: \($0)")
+      Snapshots.record("full-screen exit: \($0)")
+    }
     if failures.isEmpty { print("ok full-screen exit") }
   }
 }

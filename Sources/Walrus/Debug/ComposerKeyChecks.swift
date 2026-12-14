@@ -40,6 +40,7 @@ enum ComposerKeyChecks {
     }
     guard let tv = editor else {
       print("composer keys: FAILED: no editor in the composer")
+      Snapshots.record("composer keys: no editor in the composer")
       return
     }
     /// The characters a real press of each key carries. An event with none matches every menu
@@ -145,6 +146,7 @@ enum ComposerKeyChecks {
     peerChecks(r, expect: expect)
 
     print(failures.isEmpty ? "composer keys: ok" : failures.map { "composer keys: FAILED: \($0)" }.joined(separator: "\n"))
+    failures.forEach { Snapshots.record("composer keys: \($0)") }
   }
 
   /// A composer for `session` in a hidden window, and its editor once SwiftUI has mounted it.
