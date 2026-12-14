@@ -47,6 +47,17 @@ func tmuxTests(_ t: T) throws {
   let other = Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=other:", "#{status} #{remain-on-exit}"])
   t.eq(other.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "on on")
 
+  // Copy mode (a scroll up or a drag) must not swallow typing: every key leaves it and
+  // reaches the program, and only the mouse keeps tmux's scroll and selection bindings.
+  for table in ["copy-mode", "copy-mode-vi"] {
+    let keys = Shell.run([tmux, "-L", socket, "list-keys", "-T", table]).stdout
+      .split(separator: "\n").map { $0.split(separator: " ", omittingEmptySubsequences: true) }
+      .filter { $0.count > 3 }.map { String($0[3]) }
+    t.expect(keys.contains("Any") && keys.contains("WheelUpPane") && keys.contains("MouseDragEnd1Pane"),
+      "\(table): pass-through and mouse bindings: \(keys)")
+    t.expect(!keys.contains("q") && !keys.contains("g") && !keys.contains("Enter"), "\(table): no keyboard commands")
+  }
+
   // The foreground command of a live session; nil for one that doesn't exist.
   Shell.run([tmux, "-L", socket, "new-session", "-d", "-s", "busy", "sleep 30"])
   var busy: String?
