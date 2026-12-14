@@ -46,18 +46,22 @@ struct StatusView: View {
     .background(Theme.panel)
     .onAppear { showSettings = showSettingsInitially }
     .task(id: changeKey) {
-      guard let report else { return changedTranscripts = [] }
-      let ids = report.threads.compactMap(\.threadID)
-      changedTranscripts = await model.statusTranscriptsChanged(ids, since: report)
+      // A plain reply only rewrites the transcript cache, which nothing observes, so the
+      // files are stat-ed again every 30 s while the popover is up.
+      while !Task.isCancelled {
+        guard let report else { return changedTranscripts = [] }
+        let ids = report.threads.compactMap(\.threadID)
+        let changed = await model.statusTranscriptsChanged(ids, since: report)
+        guard !Task.isCancelled else { return }
+        changedTranscripts = changed
+        try? await Task.sleep(for: .seconds(30))
+      }
     }
   }
 
-  /// Re-stat the transcripts when the report is replaced or a thread was written to.
-  private var changeKey: [Double] {
-    guard let report else { return [] }
-    let ids = Set(report.threads.compactMap(\.threadID))
-    let latest = model.threads.filter { ids.contains($0.id) }.map(\.updated.timeIntervalSince1970).max() ?? 0
-    return [(report.readAt ?? report.generated).timeIntervalSince1970, latest]
+  /// Restart the polling when the report is replaced.
+  private var changeKey: Double {
+    report.map { ($0.readAt ?? $0.generated).timeIntervalSince1970 } ?? 0
   }
 
   // MARK: Header
@@ -488,20 +492,30 @@ struct StatusProjectControls: View {
   private var isOn: Bool { status?.isOn != false }
   /// Filled in by `.task` (the transcripts are stat-ed off the main thread); the schedule
   /// reads as "not waiting" until it lands.
-  @State private var waitingForActivity = false
+  @State private var waitingForActivity: Bool?
 
   var body: some View {
     content
-      .task(id: activityKey) { waitingForActivity = await model.statusWaitingForActivity(for: project) }
+      .task(id: activityKey) {
+        // Also re-checked every 30 s: a reply rewrites a transcript cache without any
+        // observable change.
+        while !Task.isCancelled {
+          let live = model.projects.first { $0.id == project.id } ?? project
+          let waiting = await model.statusWaitingForActivity(for: live)
+          guard !Task.isCancelled else { return }
+          waitingForActivity = waiting
+          try? await Task.sleep(for: .seconds(30))
+        }
+      }
   }
 
+  /// What restarts the check; the check itself reads the rest (open threads, ignored caches).
   private var activityKey: [Double] {
-    let open = StatusDigest.openThreads(model.threads, in: project.id)
+    let settings = model.statusSettings(for: project)
     return [
-      Double(open.count), open.map(\.updated.timeIntervalSince1970).max() ?? 0,
+      Double(StatusDigest.openThreads(model.threads, in: project.id).count),
       status?.activityWatermark?.timeIntervalSince1970 ?? 0, status?.lastRun?.timeIntervalSince1970 ?? 0,
-      Double(model.statusSettings(for: project).intervalMinutes ?? 0),
-      model.statusSettings(for: project).onlyWhenActive ? 1 : 0,
+      Double(settings.intervalMinutes ?? 0), settings.onlyWhenActive ? 1 : 0,
     ]
   }
 
@@ -551,6 +565,7 @@ struct StatusProjectControls: View {
     guard settings.intervalMinutes != nil else { return StatusSchedule.summary(settings) }
     let hasOpenThreads = !StatusDigest.openThreads(model.threads, in: project.id).isEmpty
     if hasOpenThreads, settings.onlyWhenActive, project.status?.coveredActivity != nil {
+      guard let waitingForActivity else { return StatusSchedule.summary(settings) }
       return StatusSchedule.summary(settings, lastRun: project.status?.lastRun, waitingForActivity: waitingForActivity, now: Date())
     }
     return StatusSchedule.summary(

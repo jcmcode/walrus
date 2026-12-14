@@ -606,7 +606,6 @@ final class AppModel {
   init(store: Store = Store(), sessionHost host: SessionHostClient? = nil) {
     self.sessionHost = host
     self.store = store
-    if !Snapshots.isIsolatedRun { Shell.warmEnvironment() }
     let stateDir = store.stateURL.deletingLastPathComponent()
     if Snapshots.isIsolatedRun {
       usageMonitor = UsageMonitor(cacheDir: stateDir.appendingPathComponent("usage"), isolated: true)

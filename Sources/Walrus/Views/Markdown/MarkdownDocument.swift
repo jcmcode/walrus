@@ -55,6 +55,8 @@ final class MarkdownDocument: Identifiable {
   /// Bumped by every write, so a Keep Mine read that was started before it is dropped.
   @ObservationIgnored private var saveEpoch = 0
   @ObservationIgnored private var keepMineTask: Task<Void, Never>?
+  /// Keep Mine reads still in flight; `diskConflict` (blocking) must not judge before they land.
+  @ObservationIgnored private var keepMineRunning = 0
   /// Callers of a save whose disk check (and any overwrite prompt) is still pending. A
   /// second ⌘S joins it, so one document never has two saves or two alerts at once.
   @ObservationIgnored var saveWaiters: [(Bool) -> Void]?
@@ -245,7 +247,9 @@ final class MarkdownDocument: Identifiable {
     guard let url else { return }
     let epoch = saveEpoch
     let previous = keepMineTask
+    keepMineRunning += 1
     keepMineTask = Task { [weak self] in
+      defer { self?.keepMineRunning -= 1 }
       await previous?.value
       let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
       // A save in between made its own text the saved one; this read is older than that.
@@ -262,7 +266,13 @@ final class MarkdownDocument: Identifiable {
   /// on a modal; ⌘S uses `diskConflictAsync`.
   func diskConflict() -> Bool {
     guard let url else { return false }
-    return conflict(for: ScratchDocument.read(url))
+    let result = ScratchDocument.read(url)
+    // Keep Mine was just chosen and its own read hasn't landed: this read stands in for it.
+    if keepMineRunning > 0, case .text(let disk, let target) = result {
+      savedTarget = target
+      overriddenDisk = disk
+    }
+    return conflict(for: result)
   }
 
   /// `diskConflict` with the read off the main thread. It judges the file against the
@@ -348,7 +358,11 @@ enum MarkdownPanelActions {
     guard doc.canSave else { return done(false) }
     if doc.isUntitled { return saveAs(doc, in: window, done: done) }
     guard doc.isDirty else { return done(true) }
-    if doc.saveWaiters != nil { return doc.saveWaiters?.append(done) ?? () }
+    if doc.saveWaiters != nil {
+      // A blocking caller (quit) can't wait for the pending save; it reveals the document.
+      if blocking { return done(false) }
+      return doc.saveWaiters?.append(done) ?? ()
+    }
     doc.saveWaiters = [done]
     func finish(_ saved: Bool) {
       let waiters = doc.saveWaiters ?? []

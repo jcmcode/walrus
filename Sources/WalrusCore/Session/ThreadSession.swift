@@ -1302,10 +1302,16 @@ public class ThreadSession {
           // Nothing below depends on it until it is back, and the cache is read again
           // afterwards: a prompt queued or edited meanwhile changes rows, and the result
           // is only used if the cached rows are still the ones it was computed from.
+          // Updates that arrive meanwhile take the live path: a chunk must not merge into
+          // the last cached row.
+          reducer.breakMerge()
           var aligned = await Task.detached(priority: .userInitiated) {
             Self.replayAlignment(cache: sampled, replay: replayed)
           }.value
           guard !stale() else { return a.stop() }
+          // Chunks queued while waiting aren't in `items` yet, and the `items =` below would
+          // drop them.
+          flushStream()
           let cache = items.filter { preConnectIDs.contains($0.id) }
           if cache != sampled { aligned = Self.replayAlignment(cache: cache, replay: replayed) }
           let tail = items.filter { !preConnectIDs.contains($0.id) }
