@@ -184,6 +184,9 @@ package enum GitHubAssignImpl {
     guard let head = sha(repo, scratch) else {
       return .failure(GitHubError("Couldn't read the fetched head of PR #\(n)."))
     }
+    // Nothing in the loop changes the worktree list before it returns, so list once rather
+    // than twice per candidate (up to 50).
+    let wts = Git.worktrees(repo)
     for k in 1...50 {
       let cand = k == 1 ? branch : "\(branch)-\(k)"
       guard let tip = sha(repo, "refs/heads/\(cand)") else {
@@ -191,9 +194,9 @@ package enum GitHubAssignImpl {
         if !r.ok { return .failure(gitError(r)) }
         return addWorktree(repo: repo, branch: cand, root: root)
       }
-      if isCheckedOutInMain(repo, cand) { continue }
+      if isCheckedOutInMain(repo, cand, in: wts) { continue }
       let ffable = tip == head || git(repo, ["merge-base", "--is-ancestor", tip, head]).ok
-      if let wt = existingWorktree(repo, cand, root: root) {
+      if let wt = existingWorktree(repo, cand, root: root, in: wts) {
         // Bring a stale worktree up to date only when that can't lose anything, and when
         // the caller asked, only once it has marked who works there.
         if ffable && tip != head {
@@ -238,7 +241,13 @@ package enum GitHubAssignImpl {
   package static func existingWorktree(_ repo: String, _ branch: String, root: String = "sibling")
     -> String?
   {
-    let wts = Git.worktrees(repo)
+    existingWorktree(repo, branch, root: root, in: Git.worktrees(repo))
+  }
+
+  /// `existingWorktree` against a worktree list the caller already has.
+  package static func existingWorktree(_ repo: String, _ branch: String, root: String, in wts: [GitWorktree])
+    -> String?
+  {
     let mains = mainCheckouts(repo, wts)
     guard
       let found = wts.first(where: {
@@ -251,7 +260,11 @@ package enum GitHubAssignImpl {
 
   /// Whether `branch` is checked out in the user's own checkout.
   package static func isCheckedOutInMain(_ repo: String, _ branch: String) -> Bool {
-    let wts = Git.worktrees(repo)
+    isCheckedOutInMain(repo, branch, in: Git.worktrees(repo))
+  }
+
+  /// `isCheckedOutInMain` against a worktree list the caller already has.
+  package static func isCheckedOutInMain(_ repo: String, _ branch: String, in wts: [GitWorktree]) -> Bool {
     let mains = mainCheckouts(repo, wts)
     return wts.contains { $0.branch == branch && mains.contains(Git.realPath($0.path)) }
   }

@@ -101,6 +101,9 @@ func githubTests(_ t: T) throws {
   t.eq(i.labels, ["bug", "p1"])
   t.eq(i.assignees, ["bob"])
   t.eq(i.commentCount, 3)
+  // The fetch cuts comment bodies down to a count in gh's jq (`commentCountFilter`).
+  t.eq(GitHubFeedFetcher.parseIssues(#"[{"number": 5, "title": "t", "comments": 7}]"#).first?.commentCount, 7)
+  t.eq(GitHubFetchImpl.commentCountFilter, "map(.comments |= length)")
   t.eq(i.createdAt, Date(timeIntervalSince1970: 1_795_187_045))  // 2026-11-20T15:04:05Z
   t.eq(i.updatedAt.timeIntervalSince(i.createdAt), 17 * 3600 + 55 * 60 + 55)
   t.eq(i.isDraft, false)

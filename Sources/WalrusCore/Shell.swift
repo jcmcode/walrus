@@ -8,6 +8,9 @@ public enum Shell {
     public var stdout: String
     public var stderr: String
     public var ok: Bool { status == 0 }
+    /// Set by `runBounded` when the program was stopped for printing more than the cap; the
+    /// status is then the signal's, not the program's own.
+    public var truncated = false
 
     package init(status: Int32, stdout: String, stderr: String) {
       self.status = status
@@ -125,6 +128,22 @@ public enum Shell {
     return captureBytes(exe, Array(args.dropFirst()), env: env ?? environment, cwd: cwd, timeout: timeout)
   }
 
+  /// `run` that keeps at most `maxStdoutBytes` of stdout: past that the program is terminated,
+  /// so a huge output (a monorepo's whole `git diff`) is never held in memory just to be cut.
+  /// `Result.truncated` says it happened.
+  package static func runBounded(
+    _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, maxStdoutBytes: Int
+  ) -> Result {
+    guard let first = args.first, let exe = which(Paths.expand(first)) else {
+      return Result(status: 127, stdout: "", stderr: "not found: \(args.first ?? "")")
+    }
+    return autoreleasepool {
+      captureProcess(
+        exe, Array(args.dropFirst()), env: environment, cwd: cwd, timeout: timeout, input: nil,
+        maxStdout: max(0, maxStdoutBytes)).result
+    }
+  }
+
   /// On timeout the child is terminated (then killed) and whatever output arrived is returned.
   static func capture(
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
@@ -146,7 +165,7 @@ public enum Shell {
 
   private static func captureProcess(
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
-    timeout: TimeInterval, input: String?
+    timeout: TimeInterval, input: String?, maxStdout: Int? = nil
   ) -> (result: Result, stdout: Data) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
@@ -182,6 +201,7 @@ public enum Shell {
     let lock = NSLock()
     var outData = Data()
     var errData = Data()
+    var truncated = false
     // EOF may never come when a grandchild inherits a writer. A semaphore can time out
     // without leaving a group permanently entered by a cancelled readability handler.
     let drained = DispatchSemaphore(value: 0)
@@ -193,7 +213,19 @@ public enum Shell {
           drained.signal()
           return
         }
-        lock.withLock { if isOut { outData.append(chunk) } else { errData.append(chunk) } }
+        let overflow = lock.withLock { () -> Bool in
+          guard isOut else { errData.append(chunk); return false }
+          outData.append(chunk)
+          guard let maxStdout, outData.count > maxStdout else { return false }
+          outData.removeSubrange(maxStdout...)
+          truncated = true
+          return true
+        }
+        if overflow {
+          h.readabilityHandler = nil
+          drained.signal()
+          if p.isRunning { p.terminate() }
+        }
       }
     }
     let writer = input.flatMap { text in stdin.map { write(text, to: $0.fileHandleForWriting) } }
@@ -214,10 +246,11 @@ public enum Shell {
     err.fileHandleForReading.readabilityHandler = nil
     lock.lock()
     defer { lock.unlock() }
-    let result = Result(
+    var result = Result(
       status: timedOut ? 124 : p.terminationStatus,
       stdout: String(decoding: outData, as: UTF8.self),
       stderr: String(decoding: errData, as: UTF8.self))
+    result.truncated = truncated
     return (result, outData)
   }
 
