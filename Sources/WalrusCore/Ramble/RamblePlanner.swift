@@ -266,6 +266,9 @@ public enum RamblePlanner {
 
   // MARK: - Parsing
 
+  /// Most tasks read from one reply; a plan this long is already past what a person can review.
+  package static let maxTasks = 100
+
   /// The proposal in the last complete `walrus-plan` block (falling back to a ```json block
   /// with a `tasks` array). Nil while the block is still streaming or unparseable.
   public static func parse(_ reply: String) -> RambleProposal? {
@@ -276,7 +279,8 @@ public enum RamblePlanner {
     else { return nil }
     var used = Set<String>()
     var tasks: [RambleTask] = []
-    for (i, t) in raw.enumerated() {
+    // A runaway reply must not become hundreds of cards (and, once approved, sessions).
+    for (i, t) in raw.prefix(maxTasks).enumerated() {
       let prompt = string(t, "prompt") ?? ""
       let title = string(t, "title") ?? String((prompt.split(separator: "\n").first ?? "").prefix(60))
       guard !prompt.isEmpty || !title.isEmpty else { continue }

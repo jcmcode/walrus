@@ -10,6 +10,10 @@ public enum FileIndex {
       return r.stdout.utf8.split(separator: 0, maxSplits: limit).prefix(limit)
         .map { String(decoding: $0, as: UTF8.self) }
     }
+    /// git failing inside a repository (a timeout on a huge tree, a broken index) must not fall
+    /// back to a walk: it knows no `.gitignore` and would list ignored files such as `.env`.
+    /// Same rule as `FileContentSearch`.
+    if FileContentSearch.isRepository(cwd) { return [] }
     // Outside a repository, skip hidden and expensive directories.
     var out: [String] = []
     let skip = skippedDirectories

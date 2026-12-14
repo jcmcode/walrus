@@ -21,7 +21,12 @@ struct ComposerView: View {
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
   var dropTargeted: Binding<Bool> = .constant(false)
 
-  private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+  /// Anything but whitespace. Asked by every option-bar density in each pass (several
+  /// times per keystroke), so it stops at the first such character instead of trimming
+  /// a copy of the whole draft.
+  private var hasText: Bool {
+    !text.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
+  }
   /// The draft revision this composer should show: rewrites from outside
   /// (`model.draftRestores`) and edits made in another composer of the same thread
   /// (`ComposerPeers`), such as a subagent open both in a pane and in its parent's sheet.
@@ -36,7 +41,7 @@ struct ComposerView: View {
   }
   private var attachments: [Attachment] { model.draftAttachments[session.thread.id] ?? [] }
   /// Something to send: text, attachments, or both.
-  private var canSend: Bool { !trimmed.isEmpty || !attachments.isEmpty }
+  private var canSend: Bool { hasText || !attachments.isEmpty }
   /// A turn is in progress (stop button visible). Messages can still be queued!
   private var turnRunning: Bool { session.status == .working || session.status == .needsInput }
 
@@ -50,16 +55,24 @@ struct ComposerView: View {
   }
 
   /// Active `@query` token at the end of `text` (preceded by start or whitespace).
+  ///
+  /// Read several times in every pass, so it walks back only over the last word: the
+  /// token can't hold whitespace, and a search for the last "@" scanned the whole draft.
   private var mentionQuery: (range: Range<String.Index>, query: String)? {
-    guard slashMatches.isEmpty, let atIdx = text.lastIndex(of: "@") else { return nil }
+    var atIdx = text.endIndex
+    while true {
+      guard atIdx > text.startIndex else { return nil }
+      atIdx = text.index(before: atIdx)
+      let c = text[atIdx]
+      if c == "@" { break }
+      if c.isWhitespace { return nil }
+    }
     if atIdx > text.startIndex {
       let prev = text[text.index(before: atIdx)]
       guard prev.isWhitespace else { return nil }
     }
-    let after = text.index(after: atIdx)
-    let tail = String(text[after...])
-    guard !tail.contains(where: { $0.isWhitespace }) else { return nil }
-    return (atIdx..<text.endIndex, tail)
+    guard slashMatches.isEmpty else { return nil }
+    return (atIdx..<text.endIndex, String(text[text.index(after: atIdx)...]))
   }
 
   private var fileSearch: FileSearch? {
@@ -180,7 +193,7 @@ struct ComposerView: View {
     }
     .onChange(of: text) {
       if pendingMentionKey?.text != text { pendingMentionKey = nil }
-      popupIndex = 0
+      if popupIndex != 0 { popupIndex = 0 }
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
       // A send, return or insertion supersedes any recalled prompt this editor was showing.

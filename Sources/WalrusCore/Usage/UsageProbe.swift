@@ -165,10 +165,22 @@ public enum UsageProbe {
     }
   }
 
+  /// Patterns are few and fixed, but the screen parsers ask for them per line on every poll of a
+  /// probe (every 0.4s), so each is compiled once.
+  private static let regexCache = NSCache<NSString, NSRegularExpression>()
+
+  private static func regex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+    let key = "\(options.rawValue):\(pattern)" as NSString
+    if let hit = regexCache.object(forKey: key) { return hit }
+    guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+    regexCache.setObject(re, forKey: key)
+    return re
+  }
+
   static func firstMatch(_ pattern: String, in s: String, options: NSRegularExpression.Options = [])
     -> [String?]?
   {
-    guard let re = try? NSRegularExpression(pattern: pattern, options: options),
+    guard let re = regex(pattern, options: options),
       let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
     else { return nil }
     return (0..<m.numberOfRanges).map { i in
@@ -178,7 +190,7 @@ public enum UsageProbe {
 
   /// "3d 5h 46m", "4h 18m", "12m", "30s" → seconds.
   public static func duration(_ s: String) -> TimeInterval? {
-    guard let re = try? NSRegularExpression(pattern: #"(\d+)\s*(d|h|m|s)\b"#) else { return nil }
+    guard let re = regex(#"(\d+)\s*(d|h|m|s)\b"#) else { return nil }
     var total = 0.0
     var any = false
     for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {

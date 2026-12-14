@@ -90,8 +90,9 @@ if rambleMode && (mode != nil || enableSubagents || enableBrowser) {
 if statusMode && resume != nil {
   fail("--status can't resume a conversation (--session): the Status prompt would be sent into it.")
 }
-if statusMode && (rambleMode || mode != nil || enableSubagents) {
-  fail("--status runs read-only and without Walrus tools; drop --ramble / --mode / --subagents.")
+// --browser too: it would attach the walrus MCP, which the app never gives a Status agent.
+if statusMode && (rambleMode || mode != nil || enableSubagents || enableBrowser) {
+  fail("--status runs read-only and without Walrus tools; drop --ramble / --mode / --subagents / --browser.")
 }
 var config = WalrusConfig.load()
 if enableBrowser {

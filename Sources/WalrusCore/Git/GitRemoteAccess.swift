@@ -1,7 +1,8 @@
 import Foundation
 
 /// Git calls that reach a remote on the user's behalf from a click (Create Pull Request's
-/// `ls-remote` and push), where nobody can answer a prompt. A credential or SSH host-key
+/// `ls-remote` and push, the rail's push, pull and fetch, fetching a pull request's head),
+/// where nobody can answer a prompt. A credential or SSH host-key
 /// prompt would otherwise sit there until the timeout, or open on a terminal Walrus was
 /// started from, so each one runs without any way to ask, in a session of its own, and is
 /// ended whole when its time is up.

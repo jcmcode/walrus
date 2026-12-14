@@ -64,6 +64,21 @@ public struct RPCError: Error, Hashable, Sendable, CustomStringConvertible {
   public static let internalError = -32603
 }
 
+/// The text an agent (or the user) should read for `error`. For a Swift error that isn't a
+/// `LocalizedError`, `localizedDescription` is only "The operation couldn't be completed.
+/// (… error 1.)", which hides an `RPCError`'s message or why the bridge failed.
+package func errorText(_ error: Error) -> String {
+  if let e = error as? LocalizedError, let text = e.errorDescription { return text }
+  switch error {
+  case let e as RPCError: return e.description
+  case let e as SubagentBridgeServer.BridgeError: return e.description
+  case let e as RPCConnection.Failure: return e.description
+  case let e as ACPAgent.LaunchError: return e.description
+  case let e as AdapterInstaller.InstallError: return e.description
+  default: return error.localizedDescription
+  }
+}
+
 /// One decoded JSON-RPC 2.0 message.
 public enum RPCMessage: Hashable, Sendable {
   case request(id: RPCID, method: String, params: JSON)
@@ -139,6 +154,9 @@ public struct LineBuffer: Sendable {
     if start < data.endIndex { buf.append(data[start...]) }
     return lines
   }
+
+  /// Bytes held for a line that hasn't ended yet.
+  public var pendingCount: Int { buf.count }
 
   /// Whatever is left after EOF (an unterminated final line).
   public mutating func flush() -> Data? {

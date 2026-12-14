@@ -122,6 +122,6 @@ extension Git {
     guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return "" }
     if change.area == .untracked { return untrackedDiff(root, path: change.path) }
     let paths = (change.renamedFrom.map { [$0] } ?? []) + [change.path]
-    return lg(root, ["diff", "--no-color", "-M", base, "--"] + paths).stdout
+    return lg(root, ["diff", "--no-color", "--no-ext-diff", "-M", base, "--"] + paths).stdout
   }
 }

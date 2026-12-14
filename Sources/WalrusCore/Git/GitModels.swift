@@ -331,8 +331,9 @@ extension Git {
   }
 
   /// In a no-index diff a lone "-" means stdin, even after the option terminator.
+  /// `--no-ext-diff`: a `diff.external` tool (some open a window) would print its own format.
   static func untrackedDiff(_ root: String, path: String) -> String {
-    git(root, ["diff", "--no-index", "--no-color", "--", "/dev/null", path == "-" ? "./-" : path]).stdout
+    git(root, ["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", path == "-" ? "./-" : path]).stdout
   }
 
   public static func fileDiff(_ cwd: String, path: String, staged: Bool) -> String {
@@ -376,8 +377,12 @@ extension Git {
     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return .failure(GitError("commit message is empty")) }
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
-    let r = git(root, ["commit", "-m", trimmed])
+    // Commit hooks (linters, tests) often take longer than `Shell.run`'s 30 seconds; the
+    // default would end the commit midway with only "exit 124" to show for it.
+    let r = Shell.run(
+      ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", root, "commit", "-m", trimmed], timeout: 600)
     if r.ok { return .success(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    if r.status == 124 { return .failure(GitError("git commit timed out (a commit hook may still be running)")) }
     let msg = [r.stderr, r.stdout]
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .first { !$0.isEmpty } ?? "commit failed"

@@ -483,6 +483,8 @@ struct FilesPanel: View {
           directory: safeFileURL(path)?.deletingLastPathComponent().path ?? cwd,
           // `openFile` takes `path:line`, so a `notes.md:120` link keeps its line.
           acceptsLine: true,
+          // `open` depends only on the thread, so the link context stays equal across passes.
+          linkOwner: threadID.map { "files-panel-\($0.uuidString)" },
           open: { abs in
             if let tid = threadID { model.openFile(abs, in: tid) }
           }

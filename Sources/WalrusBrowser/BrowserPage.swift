@@ -720,18 +720,22 @@ public final class BrowserPage {
     let id = UUID()
     return try await withCheckedThrowingContinuation { continuation in
       var pending: CheckedContinuation<Value, Error>? = continuation
+      var timer: Task<Void, Never>?
       let finish: (Result<Value, Error>) -> Void = { [weak self] result in
         MainActor.assumeIsolated {
           guard let c = pending else { return }
           pending = nil
+          timer?.cancel()  // don't leave a sleeping task per call for the rest of its timeout
           self?.pendingCalls[id] = nil
           c.resume(with: result)
         }
       }
       pendingCalls[id] = { finish(.failure($0)) }
       start(finish)
-      Task { @MainActor in
-        try? await Task.sleep(for: .seconds(timeout))
+      // WebKit may have answered synchronously (a torn-down view): no timeout left to arm.
+      guard pending != nil else { return }
+      timer = Task { @MainActor in
+        guard (try? await Task.sleep(for: .seconds(timeout))) != nil else { return }
         finish(.failure(BrowserArgumentError(timeoutMessage)))
       }
     }

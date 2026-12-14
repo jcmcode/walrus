@@ -163,7 +163,13 @@ private struct TerminalDrawer: View {
   let open: Bool
   @Binding var height: Double
   let maximumHeight: CGFloat
-  @State private var dragStart: Double?
+  /// The height while the handle is dragged. It stays local until the drag ends: `height` is
+  /// app storage shared by every thread's drawer, so writing it on each frame re-rendered
+  /// every open pane's ThreadView and wrote the defaults (like `WorkspaceView.LiveResize`).
+  /// Gesture state, so a drag cancelled without `onEnded` (the drawer unmounted mid-drag)
+  /// can't leave this drawer pinned to a stale height. `height` itself is unchanged until the
+  /// end, so every frame measures from the same start.
+  @GestureState private var dragHeight: Double?
   @State private var hover = false
 
   var body: some View {
@@ -185,15 +191,11 @@ private struct TerminalDrawer: View {
       .onDisappear { if hover { NSCursor.pop() } }
       .gesture(
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
-          .onChanged { v in
-            let start = dragStart ?? min(height, maximumHeight)
-            dragStart = start
-            height = min(max(start - v.translation.height, 120), maximumHeight)
-          }
-          .onEnded { _ in dragStart = nil }
+          .updating($dragHeight) { v, state, _ in state = draggedHeight(v.translation.height) }
+          .onEnded { v in height = draggedHeight(v.translation.height) }
       )
       TerminalTabs(thread: thread, visible: open)
-        .frame(height: min(height, maximumHeight))
+        .frame(height: min(dragHeight ?? height, maximumHeight))
         .background(DrawerFocusMarker(thread: thread.id, open: open))
     }
     .frame(height: open ? nil : 0, alignment: .top)
@@ -201,6 +203,10 @@ private struct TerminalDrawer: View {
     .clipped()
     .allowsHitTesting(open)
     .accessibilityHidden(!open)
+  }
+
+  private func draggedHeight(_ dy: CGFloat) -> Double {
+    min(max(min(height, maximumHeight) - dy, 120), maximumHeight)
   }
 }
 

@@ -601,7 +601,9 @@ public final class SessionHostClient {
         s.onThreadChange?(info)
       }
     }
-    if FileManager.default.fileExists(atPath: manifest.path) { try FileManager.default.removeItem(at: manifest) }
+    // The host has stopped: failing here would report a quit that happened as failed. A
+    // record left behind is dropped by the next launch, whose probe finds no host.
+    try? FileManager.default.removeItem(at: manifest)
   }
 
   /// Entry point of the bundled helper. Its standard input is used only at bootstrap,

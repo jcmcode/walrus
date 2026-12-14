@@ -670,9 +670,13 @@ final class AppModel {
         if self.sessionHostUpdatePending && Date() >= self.nextHostUpdateCheck { self.finishHostUpdate() }
       }
     }
+    // Both run for the app's whole life, idle or not: a little slack lets macOS coalesce
+    // their wakeups with others.
+    activityTimer?.tolerance = 0.1
     reapTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.reapIdleSessions() }
     }
+    reapTimer?.tolerance = 5
     if !Snapshots.isIsolatedRun {
       let watchdog = MainThreadWatchdog { [weak self] in self?.layoutRecoveries += 1 }
       watchdog.start()
@@ -1846,15 +1850,24 @@ final class AppModel {
     let exclusive = ordinary.filter { !cleanup.sharedIDs.contains($0.id) }
     // The host replies to each delete once its agent has exited; Git waits for those replies.
     var agentsStopped: [Task<Void, Never>] = []
+    // One locked read-modify-write of notification-state.json for the whole batch, not one
+    // per thread (Delete All Archived can remove hundreds).
+    let unmuted = Set(exclusive.map(\.id))
+    if !unmuted.isEmpty {
+      notificationPrefs.update { state in
+        unmuted.reduce(false) { changed, id in state.setMuted(false, thread: id) || changed }
+      }
+    }
     for thread in exclusive.reversed() {
       loadingSessions.removeValue(forKey: thread.id)?.cancel()
       deletedThreadIDs.insert(thread.id)
-      notificationPrefs.update { $0.setMuted(false, thread: thread.id) }
       if let sessionHost { agentsStopped.append(sessionHost.forget(thread.id)) }
       else { sessions[thread.id]?.shutdown() }
       self[session: thread.id] = nil
       activity[thread.id] = nil
-      drafts[thread.id] = nil
+      // Every write to `drafts` invalidates each composer and queues a save, even a no-op
+      // removal of a thread that had no draft.
+      if drafts[thread.id] != nil { drafts[thread.id] = nil }
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }

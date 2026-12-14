@@ -26,10 +26,20 @@ extension AppModel {
   }
 
   /// Agents that can run tasks, with whatever models/efforts their sessions advertised.
+  /// Asks the session host synchronously (up to a second): never read it from a view's
+  /// `body`, which re-runs on every redraw. Views read `cachedAgentOffers`.
   var rambleAgentOffers: [AgentOffer] {
     if let host = sessionHost, let offers = try? host.offers() { return offers }
-    return availableAgents.map { subagentCoordinator.offer(for: $0) }
+    return localAgentOffers
   }
+
+  private var localAgentOffers: [AgentOffer] {
+    availableAgents.map { subagentCoordinator.offer(for: $0) }
+  }
+
+  /// For pickers: the host's offers fetched in the background (`refreshStatusOffers`, which
+  /// the view calls on appear), else the local catalog. Never blocks on the session host.
+  var cachedAgentOffers: [AgentOffer] { statusOffers ?? localAgentOffers }
 
   /// The planner agent: the configured one when enabled, else the default agent, else
   /// any installed one.
@@ -181,12 +191,15 @@ extension AppModel {
       updateRamble(id) { $0 = d }
       // Everything rambled so far, so a restarted planner starts with the full picture.
       let all = d.entries.map(\.text).joined(separator: "\n\n")
-      let agents = rambleAgentOffers
+      let host = sessionHost
+      let localAgents = localAgentOffers
       let defaultAgent = preferredAgent(for: project)
       let (name, path) = (project.name, project.path)
       let plannerID = t.id
       ramblePreparing.insert(id)
       Task {
+        // Asked in the background (as `rambleAgentOffers` would, without blocking the submit).
+        let agents = (try? await host?.fetchOffers()) ?? localAgents
         let brief = await Task.detached(priority: .userInitiated) {
           let files = FileIndex.list(cwd: path, limit: 20000)
           let instructions = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"].filter {

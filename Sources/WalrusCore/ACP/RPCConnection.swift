@@ -99,7 +99,14 @@ public final class RPCConnection: @unchecked Sendable {
       // If something else still holds stdout open, don't wait forever for EOF.
       DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { self?.finish() }
     }
-    try p.run()
+    do {
+      try p.run()
+    } catch {
+      // An installed handler keeps its pipe's descriptors alive; nothing will ever hit EOF.
+      outPipe.fileHandleForReading.readabilityHandler = nil
+      errPipe.fileHandleForReading.readabilityHandler = nil
+      throw error
+    }
     lock.withLock {
       process = p
       stdin = inPipe.fileHandleForWriting
@@ -220,7 +227,7 @@ public final class RPCConnection: @unchecked Sendable {
     onTrace?(true, String(decoding: line, as: UTF8.self))
     guard let msg = RPCMessage.parse(line) else {
       // Not JSON-RPC (stray log output on stdout): keep it with stderr for diagnostics.
-      let s = String(decoding: line, as: UTF8.self)
+      let s = Self.diagnosticLine(line)
       lock.withLock { stderrRing.append(s) }
       return
     }
@@ -251,9 +258,21 @@ public final class RPCConnection: @unchecked Sendable {
     return nil
   }
 
+  /// Longest diagnostic line kept. The start of a line is enough to diagnose with, and a
+  /// progress bar redrawn with `\r` never ends its line: unbounded, it would grow forever.
+  package static let maxDiagnosticLine = 4096
+
+  package static func diagnosticLine(_ line: Data) -> String {
+    let s = String(decoding: line.prefix(maxDiagnosticLine), as: UTF8.self)
+    return line.count > maxDiagnosticLine ? s + " …" : s
+  }
+
   private func receiveStderr(_ data: Data) {
     lock.withLock {
-      for l in stderrBuffer.feed(data) { stderrRing.append(String(decoding: l, as: UTF8.self)) }
+      for l in stderrBuffer.feed(data) { stderrRing.append(Self.diagnosticLine(l)) }
+      if stderrBuffer.pendingCount > Self.maxDiagnosticLine * 4, let partial = stderrBuffer.flush() {
+        stderrRing.append(Self.diagnosticLine(partial))
+      }
     }
   }
 
@@ -306,6 +325,8 @@ public final class RPCConnection: @unchecked Sendable {
       return (c, process, stderrRing.elements)
     }
     guard let p else { return }
+    // The process is gone: release its stdin now rather than whenever this connection is.
+    _ = stopWriting()
     let status = p.isRunning ? -1 : p.terminationStatus
     let err = Failure.exited(status: status, stderr: tail)
     deliveryQueue.async { [weak self] in

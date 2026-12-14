@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WalrusCore
 
@@ -818,48 +819,94 @@ private struct IslandAgentLogo: View {
 }
 
 /// Compact 3-bar equalizer indicating live background agent work without distracting motion.
-private struct IslandEqualizer: View {
+///
+/// The bars are Core Animation layers, so the render server runs them and the main thread
+/// does nothing between frames. A `TimelineView` redrew and re-laid out the island 24 times a
+/// second, and the SwiftUI `repeatForever` that replaced it still re-evaluated the island's
+/// hosting view on every display frame (see `Shimmer`), for as long as one session was
+/// running, with Walrus in the background too, since the island stays on screen.
+private struct IslandEqualizer: NSViewRepresentable {
   let tint: Color
   let animate: Bool
-  @State private var raised = false
 
-  /// Each bar is a fixed-size capsule scaled by a `repeatForever` animation, so a long
-  /// turn costs no body or layout passes. A `TimelineView` redrew and re-laid out the
-  /// island 24 times a second for as long as one session was running.
-  var body: some View {
-    let rest: [CGFloat] = [0.45, 0.92, 0.62]
-    HStack(spacing: 2) {
-      ForEach(0..<3, id: \.self) { i in
-        // Scoped to the scale (like `StatusDot`): a plain `.animation(_:value:)` also takes
-        // any geometry change in the same transaction, so a bar mounted during the island's
-        // collapse could keep animating its position forever.
-        Capsule()
-          .fill(tint)
-          .frame(width: 2.2, height: 12)
-          .animation(
-            animate
-              ? .easeInOut(duration: [0.62, 0.5, 0.71][i]).repeatForever(autoreverses: true)
-                .delay(Double(i) * 0.17)
-              : nil
-          ) {
-            $0.scaleEffect(y: Self.scale(animate ? (raised ? 1 : 0) : rest[i]))
-          }
-      }
-    }
-    .frame(width: 14, height: 14)
-    .accessibilityHidden(true)
-    .onAppear { if animate { raised = true } }
-    .onChange(of: animate) { _, on in
-      // A running repeat only stops when the value changes without animation.
-      var reset = Transaction()
-      reset.disablesAnimations = true
-      withTransaction(reset) { raised = false }
-      if on { DispatchQueue.main.async { raised = true } }
-    }
+  func makeNSView(context: Context) -> BarsView { BarsView() }
+
+  func updateNSView(_ view: BarsView, context: Context) {
+    view.show(color: NSColor(tint), animate: animate)
   }
 
-  /// Bar height as a share of the 12pt capsule, matching the old 4.5–12pt range.
-  private static func scale(_ wave: CGFloat) -> CGFloat { (4.5 + wave * 7.5) / 12 }
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: BarsView, context: Context) -> CGSize? {
+    BarsView.size
+  }
+
+  final class BarsView: NSView {
+    static let size = CGSize(width: 14, height: 14)
+    private static let barWidth: CGFloat = 2.2
+    private static let barHeight: CGFloat = 12
+    private static let spacing: CGFloat = 2
+    /// Still heights, and each bar's swing duration and start delay while animating.
+    private static let rest: [CGFloat] = [0.45, 0.92, 0.62]
+    private static let durations: [Double] = [0.62, 0.5, 0.71]
+    private static let delays: [Double] = [0, 0.17, 0.34]
+
+    private let bars = (0..<3).map { _ in CALayer() }
+    private var animating: Bool?
+
+    init() {
+      super.init(frame: NSRect(origin: .zero, size: Self.size))
+      wantsLayer = true
+      layerContentsRedrawPolicy = .never
+      let total = 3 * Self.barWidth + 2 * Self.spacing
+      for (i, bar) in bars.enumerated() {
+        bar.actions = ["bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull(), "transform": NSNull()]
+        bar.bounds = CGRect(x: 0, y: 0, width: Self.barWidth, height: Self.barHeight)
+        bar.cornerRadius = Self.barWidth / 2
+        bar.position = CGPoint(
+          x: (Self.size.width - total) / 2 + CGFloat(i) * (Self.barWidth + Self.spacing) + Self.barWidth / 2,
+          y: Self.size.height / 2)
+        layer?.addSublayer(bar)
+      }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { Self.size }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func show(color: NSColor, animate: Bool) {
+      for bar in bars { bar.backgroundColor = color.cgColor }
+      guard animating != animate else { return }
+      animating = animate
+      restart()
+    }
+
+    /// A layer drops its animations when it leaves the window, so each arrival starts them.
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      restart()
+    }
+
+    private func restart() {
+      for (i, bar) in bars.enumerated() {
+        bar.removeAnimation(forKey: "bounce")
+        bar.transform = CATransform3DMakeScale(1, Self.scale(Self.rest[i]), 1)
+        guard window != nil, animating == true else { continue }
+        let bounce = CABasicAnimation(keyPath: "transform.scale.y")
+        bounce.fromValue = Self.scale(0)
+        bounce.toValue = Self.scale(1)
+        bounce.duration = Self.durations[i]
+        bounce.autoreverses = true
+        bounce.repeatCount = .infinity
+        bounce.beginTime = bar.convertTime(CACurrentMediaTime(), from: nil) + Self.delays[i]
+        bounce.fillMode = .backwards
+        bounce.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        bar.add(bounce, forKey: "bounce")
+      }
+    }
+
+    /// Bar height as a share of the 12pt capsule, matching the old 4.5–12pt range.
+    private static func scale(_ wave: CGFloat) -> CGFloat { (4.5 + wave * 7.5) / 12 }
+  }
 }
 
 private func islandSmoothstep(_ t: CGFloat) -> CGFloat {

@@ -216,7 +216,8 @@ enum BrowserScripts {
 
     const hrefOf = (el) => {
       const raw = el.getAttribute('href');
-      if (!raw || raw.startsWith('javascript:')) return null;
+      // Browsers accept the scheme in any case and after leading spaces (`JavaScript:void 0`).
+      if (!raw || /^\s*javascript:/i.test(raw)) return null;
       try {
         const u = new URL(raw, location.href);
         return u.origin === location.origin ? u.pathname + u.search + u.hash : u.href;
@@ -725,16 +726,22 @@ enum BrowserScripts {
       };
       const proceed = el.dispatchEvent(make('keydown'));
       const plain = !init.ctrlKey && !init.metaKey && !init.altKey;
-      const editable = el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && el.type !== 'checkbox' && el.type !== 'radio');
+      const inputType = el.tagName === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
+      // A button-like input takes no text: Space and Enter press it, as they do a <button>,
+      // and Enter on a submit button submits with it as the submitter.
+      const pressable = ['button', 'submit', 'reset', 'image'].includes(inputType);
+      const editable = el.isContentEditable || el.tagName === 'TEXTAREA'
+        || (el.tagName === 'INPUT' && !pressable && inputType !== 'checkbox' && inputType !== 'radio');
       if (proceed && plain) {
         if (key.length === 1) {
           el.dispatchEvent(make('keypress'));
           if (editable) document.execCommand('insertText', false, key);
-          else if (key === ' ' && (el.tagName === 'BUTTON' || el.type === 'checkbox' || el.type === 'radio' || el.getAttribute('role') === 'button')) el.click();
+          else if (key === ' ' && (el.tagName === 'BUTTON' || pressable || inputType === 'checkbox' || inputType === 'radio' || el.getAttribute('role') === 'button')) el.click();
           else if (key === ' ') scrollBy(0, innerHeight * 0.8);
         } else if (key === 'Enter') {
           el.dispatchEvent(make('keypress'));
           if (el.tagName === 'TEXTAREA' || el.isContentEditable) document.execCommand('insertParagraph');
+          else if (pressable) el.click();
           else if (el.tagName === 'INPUT' && el.form) el.form.requestSubmit();
           else if (el.matches && el.matches('a[href], button, summary, [role="button"], [role="link"]')) el.click();
         } else if (key === 'Tab') {

@@ -81,17 +81,20 @@ package enum TranscriptSearch {
 
   private static func occurrences(of query: String, in text: String) -> (count: Int, fraction: Double) {
     guard !text.isEmpty else { return (0, 0) }
+    // Searching the Swift String re-bridges it to NSString on every call, which makes a
+    // large tool output with many hits quadratic. Bridge once and walk UTF-16 offsets.
+    let ns = text as NSString
     var count = 0
     var fraction = 0.0
-    var from = text.startIndex
-    while from < text.endIndex,
-      let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], range: from..<text.endIndex)
-    {
-      if count == 0 {
-        fraction = Double(text.utf8.distance(from: text.startIndex, to: range.lowerBound)) / Double(max(1, text.utf8.count))
-      }
+    var from = 0
+    while from < ns.length {
+      let range = ns.range(
+        of: query, options: [.caseInsensitive, .diacriticInsensitive],
+        range: NSRange(location: from, length: ns.length - from))
+      guard range.location != NSNotFound else { break }
+      if count == 0 { fraction = Double(range.location) / Double(max(1, ns.length)) }
       count += 1
-      from = range.isEmpty ? text.index(after: range.lowerBound) : range.upperBound
+      from = range.length == 0 ? range.location + 1 : range.location + range.length
     }
     return (count, fraction)
   }

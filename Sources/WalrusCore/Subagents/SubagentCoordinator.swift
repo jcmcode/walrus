@@ -439,7 +439,7 @@ public final class SubagentCoordinator {
       }
       return ["text": .string(payload.pretty), "isError": false]
     } catch {
-      return toolError(error.localizedDescription)
+      return toolError(errorText(error))
     }
   }
 
@@ -464,7 +464,7 @@ public final class SubagentCoordinator {
         dialog: try BrowserDialogPolicy.parse(tool: tool, arguments: args))
       return await browser.perform(request).bridgeResult
     } catch {
-      return toolError(error.localizedDescription)
+      return toolError(errorText(error))
     }
   }
 
@@ -588,7 +588,7 @@ public final class SubagentCoordinator {
         } catch {
           let handle = wt.newWorktree
           if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(handle) }).value {
-            throw CoordinatorError("\(error.localizedDescription) \(cleanup.message)")
+            throw CoordinatorError("\(errorText(error)) \(cleanup.message)")
           }
           throw error
         }

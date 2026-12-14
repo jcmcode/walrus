@@ -1252,10 +1252,16 @@ final class ScratchDocument {
   var title: String { isNote ? Self.noteTitle(text) : url.lastPathComponent }
 
   /// A note's first non-empty line, without heading marks.
+  /// Walks line by line and stops at the title: the editor's bar, window title and store all
+  /// read it on every keystroke, and `split` would copy out every line of the note each time.
   nonisolated static func noteTitle(_ text: String) -> String {
-    for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-      let t = line.trimmingCharacters(in: CharacterSet(charactersIn: "#>-*").union(.whitespaces))
+    let marks = CharacterSet(charactersIn: "#>-*").union(.whitespaces)
+    var rest = Substring(text)
+    while !rest.isEmpty {
+      let end = rest.firstIndex(of: "\n") ?? rest.endIndex
+      let t = rest[..<end].trimmingCharacters(in: marks)
       if !t.isEmpty { return String(t.prefix(60)) }
+      rest = end == rest.endIndex ? "" : rest[rest.index(after: end)...]
     }
     return "Untitled Note"
   }

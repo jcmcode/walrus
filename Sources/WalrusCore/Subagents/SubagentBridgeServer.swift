@@ -303,7 +303,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       } catch let err as RPCError {
         fail(err)
       } catch {
-        fail(RPCError(code: RPCError.internalError, message: error.localizedDescription))
+        fail(RPCError(code: RPCError.internalError, message: errorText(error)))
       }
     }
   }

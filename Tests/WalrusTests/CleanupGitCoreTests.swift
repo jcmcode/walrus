@@ -23,4 +23,21 @@ func cleanupGitCoreTests(_ t: T) throws {
     t.expect(whole.hasPrefix(String(cut.dropLast(marker.count))), "cut at \(cap) is a prefix of the diff")
     t.expect(cut.utf8.count - marker.utf8.count <= cap, "cut at \(cap) fits the cap")
   }
+
+  // A `diff.external` tool never replaces the diff, and a large new file is named rather
+  // than read whole.
+  let tool = dir + "/.git/fake-ext-diff"
+  try "#!/bin/sh\necho EXTERNAL-DIFF-RAN\n".write(toFile: tool, atomically: true, encoding: .utf8)
+  chmod(tool, 0o755)
+  sh(dir, ["config", "diff.external", tool])
+  try "small new file\n".write(toFile: dir + "/new.txt", atomically: true, encoding: .utf8)
+  try String(repeating: "x", count: 5_000).write(toFile: dir + "/big.log", atomically: true, encoding: .utf8)
+  let ext = Git.diffForCommitMessage(dir, maxBytes: 4_000)
+  t.expect(!ext.contains("EXTERNAL-DIFF-RAN"), "no external diff in the commit message diff")
+  t.expect(ext.contains("+small new file"), "small untracked file diffed")
+  t.expect(ext.contains("New file big.log (5000 bytes, not shown)") && !ext.contains("xxxxxxxx"), "large untracked file named only")
+  _ = Git.stageAll(dir)
+  t.expect(!Git.diffForCommitMessage(dir).contains("EXTERNAL-DIFF-RAN"), "no external diff for staged changes")
+  t.expect(!Git.fileDiff(dir, change: GitFileChange(path: "new.txt", area: .untracked, status: "?")).contains("EXTERNAL"),
+    "no external diff for an untracked file")
 }

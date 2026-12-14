@@ -201,7 +201,7 @@ do {
     break
   }
 } catch {
-  writeLog(error.localizedDescription)
+  writeLog(errorText(error))
   exit(1)
 }
 
@@ -290,7 +290,7 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
         // Screenshots come back as an extra image block.
         reply(["content": .array(BrowserReply.mcpContent(from: res)), "isError": .bool(res["isError"]?.bool ?? false)])
       } catch {
-        toolError("Bridge error: \(error.localizedDescription)")
+        toolError("Bridge error: \(errorText(error))")
       }
     }
 

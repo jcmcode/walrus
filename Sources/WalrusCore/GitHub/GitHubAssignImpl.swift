@@ -169,9 +169,8 @@ package enum GitHubAssignImpl {
     let n = item.number
     let remote = remoteFor(repo, url: item.url)
     let scratch = scratchRef(n)
-    let f = Shell.run(
-      ["git", "-C", repo, "fetch", "--quiet", "--no-tags", remote,
-       "+refs/pull/\(n)/head:\(scratch)"], timeout: 120)
+    // Never prompts (`Git.remote`): the sheet that asked can't answer a credential prompt.
+    let f = Git.remote(repo, ["fetch", "--quiet", "--no-tags", remote, "+refs/pull/\(n)/head:\(scratch)"], timeout: 120)
     guard f.ok else {
       // An existing worktree for this PR is the agent's own workspace; still usable offline.
       if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch, nil, nil)) }

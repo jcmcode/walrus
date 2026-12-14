@@ -963,7 +963,7 @@ struct ThreadRow: View {
         AgentLogo(agent: thread.agent, size: compact ? 12 : 15)
           .frame(width: compact ? 23 : 29, height: compact ? 23 : 29)
           .background(Theme.raised, in: RoundedRectangle(cornerRadius: 7))
-          .overlay(alignment: .bottomTrailing) { StatusDot(status: status).scaleEffect(0.65).offset(x: 4, y: 4) }
+          .overlay(alignment: .bottomTrailing) { StatusDot(status: status, scale: 0.65).offset(x: 1.9, y: 1.9) }
       } else {
         StatusDot(status: status)
       }
@@ -1072,60 +1072,29 @@ private struct ThreadTitleEditor: View {
 
 struct StatusDot: View {
   let status: ThreadStatus
-  @State private var pulse = false
+  /// Shrinks the whole dot (an agent tile's corner badge). Applied to the sizes rather than
+  /// with `scaleEffect`, so the AppKit halo below is sized by layout like everything else.
+  var scale: CGFloat = 1
 
   private var isAnimated: Bool { status == .working || status == .needsInput }
-  private var foreground: Bool { AppActivity.shared.isForeground }
 
-  /// Every pulse frame re-renders the sidebar, and a row can wait on the user for hours.
-  /// Needs-input dots pulse a few times and then hold the halo; working dots pulse until
-  /// the turn ends. In the background (and in snapshots) the halo holds still.
-  private var pulseAnimation: Animation? {
-    guard foreground else { return nil }
-    let base = Animation.easeInOut(duration: 1.1)
-    // Odd, so the last swing ends on the held state (`pulse == true`).
-    return status == .needsInput ? base.repeatCount(7, autoreverses: true) : base.repeatForever(autoreverses: true)
-  }
-
-  private struct PulseKey: Equatable {
-    var status: ThreadStatus
-    var foreground: Bool
-  }
-
+  /// The halo pulses in a Core Animation layer (`StatusHalo`), so the render server runs it
+  /// and the main thread does nothing between frames. It used to be a SwiftUI `repeatForever`
+  /// animation, which re-evaluated the hosting view on every display frame for as long as a
+  /// thread worked: the sidebar row, the top bar and every split's pane header (see `Shimmer`).
   var body: some View {
     ZStack {
       if isAnimated {
-        // Scale rather than resize: a changing frame re-lays out the row and sidebar every
-        // animation frame. Scope the repeating animation to opacity and scale (like `Shimmer`):
-        // a plain `.animation(_:value:)` also animates any geometry change in the same
-        // transaction, so a dot that appeared mid-layout kept animating its position forever
-        // and re-laid out the sidebar every frame.
-        Circle()
-          .fill(Self.color(for: status))
-          .frame(width: 14, height: 14)
-          .animation(pulseAnimation) {
-            $0.opacity(pulse ? 0.08 / 0.35 : 1).scaleEffect(pulse ? 1 : 9.0 / 14.0)
-          }
-          .opacity(0.35)
+        StatusHalo(color: Self.color(for: status), repeats: status == .working, foreground: AppActivity.shared.isForeground)
+          .frame(width: 14 * scale, height: 14 * scale)
+          .allowsHitTesting(false)
       }
       Circle()
         .fill(Self.color(for: status))
-        .frame(width: 7, height: 7)
+        .frame(width: 7 * scale, height: 7 * scale)
         .opacity(status == .idle ? 0.35 : 1)
     }
-    .frame(width: 12, height: 12)
-    .onAppear {
-      if isAnimated { pulse = true }
-    }
-    .onChange(of: PulseKey(status: status, foreground: foreground)) { _, key in
-      // A running repeat only stops when the value changes without animation.
-      var reset = Transaction()
-      reset.disablesAnimations = true
-      withTransaction(reset) { pulse = false }
-      if key.status == .working || key.status == .needsInput {
-        DispatchQueue.main.async { pulse = true }
-      }
-    }
+    .frame(width: 12 * scale, height: 12 * scale)
     .help(status.rawValue)
   }
 
@@ -1136,6 +1105,90 @@ struct StatusDot: View {
     case .working: Theme.blue
     case .needsInput: Theme.amber
     case .error: Theme.red
+    }
+  }
+}
+
+/// `StatusDot`'s halo: a circle layer that swings between a small, stronger ring (9pt at 35%)
+/// and a wide, faint one (14pt at 8%). Working dots pulse until the turn ends; needs-input
+/// dots pulse a few times and then hold the wide halo, since a row can wait on the user for
+/// hours. In the background (and in snapshots) the halo holds still.
+private struct StatusHalo: NSViewRepresentable {
+  /// Passed in rather than read in `updateNSView`, so a theme switch changes this value and
+  /// SwiftUI updates the view, without relying on Observation tracking the update.
+  let color: Color
+  let repeats: Bool
+  let foreground: Bool
+
+  func makeNSView(context: Context) -> HaloView { HaloView() }
+
+  func updateNSView(_ view: HaloView, context: Context) {
+    view.show(color: NSColor(color), repeats: repeats, animate: foreground)
+  }
+
+  final class HaloView: NSView {
+    private let halo = CALayer()
+    /// What the running animation was started for; only a change to it restarts the pulse.
+    private var motion: (repeats: Bool, animate: Bool)?
+
+    init() {
+      super.init(frame: .zero)
+      wantsLayer = true
+      layerContentsRedrawPolicy = .never
+      halo.actions = [
+        "bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull(), "cornerRadius": NSNull(),
+        "opacity": NSNull(), "transform": NSNull(),
+      ]
+      // The held state: wide and faint.
+      halo.opacity = 0.08
+      layer?.addSublayer(halo)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+      super.layout()
+      halo.bounds = bounds
+      halo.position = CGPoint(x: bounds.midX, y: bounds.midY)
+      halo.cornerRadius = min(bounds.width, bounds.height) / 2
+    }
+
+    func show(color: NSColor, repeats: Bool, animate: Bool) {
+      halo.backgroundColor = color.cgColor
+      if let motion, motion.repeats == repeats, motion.animate == animate { return }
+      motion = (repeats, animate)
+      restart()
+    }
+
+    /// A layer drops its animations when it leaves the window, so each arrival starts one
+    /// (as the SwiftUI version restarted on appear).
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      restart()
+    }
+
+    private func restart() {
+      halo.removeAnimation(forKey: "pulse")
+      guard window != nil, let motion, motion.animate else { return }
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = 0.35
+      fade.toValue = 0.08
+      let grow = CABasicAnimation(keyPath: "transform.scale")
+      grow.fromValue = 9.0 / 14.0
+      grow.toValue = 1.0
+      for swing in [fade, grow] {
+        swing.duration = 1.1
+        swing.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+      }
+      let pulse = CAAnimationGroup()
+      pulse.animations = [fade, grow]
+      pulse.duration = 1.1
+      pulse.autoreverses = true
+      // Seven half-swings end on the held state, which is also the layer's own value.
+      pulse.repeatCount = motion.repeats ? .infinity : 3.5
+      halo.add(pulse, forKey: "pulse")
     }
   }
 }

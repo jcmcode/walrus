@@ -406,9 +406,15 @@ public enum ClientFS {
     guard let path = params["path"]?.string else { throw FSError.badParams }
     let (dir, name) = try resolveParent(path, root: root)
     let full = (dir as NSString).appendingPathComponent(name)
-    let fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    // O_NONBLOCK so a FIFO can't park this thread in open(2) until a writer shows up; only
+    // regular files are served, so a FIFO or device is refused before anything reads it.
+    let fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))") }
     let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+      throw FSError.io("cannot read \(path): not a regular file")
+    }
     let data: Data
     do { data = try h.readToEnd() ?? Data() } catch {
       throw FSError.io("cannot read \(path): \(error.localizedDescription)")

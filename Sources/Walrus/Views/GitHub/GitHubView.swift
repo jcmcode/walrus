@@ -179,7 +179,9 @@ struct GitHubView: View {
     let sel = selectedItem?.id
     return ScrollViewReader { proxy in
       ScrollView {
-        LazyVStack(spacing: 0) {
+        // Eager: rows vary in height (one- or two-line titles, labels), the shape that keeps a
+        // lazy stack re-laying out at the viewport edge, and a feed holds at most 100 per kind.
+        VStack(spacing: 0) {
           ForEach(items) { item in
             GitHubItemRow(
               project: project, item: item, selected: item.id == sel,

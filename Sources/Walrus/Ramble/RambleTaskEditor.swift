@@ -16,7 +16,7 @@ struct RambleTaskEditor: View {
     _draft = State(initialValue: task)
   }
 
-  private var offer: AgentOffer? { model.rambleAgentOffers.first { $0.id == draft.agent } }
+  private var offer: AgentOffer? { model.cachedAgentOffers.first { $0.id == draft.agent } }
   private var canSave: Bool {
     !draft.title.trimmingCharacters(in: .whitespaces).isEmpty
       && !draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -100,6 +100,7 @@ struct RambleTaskEditor: View {
       .padding(16)
     }
     .frame(width: 820, height: 600)
+    .onAppear { model.refreshStatusOffers() }
   }
 
   private var modelChoices: [String] { Self.modelChoices(offer, current: draft.model) }
@@ -124,7 +125,8 @@ struct RambleTaskEditor: View {
     var t = draft
     t.title = t.title.trimmingCharacters(in: .whitespaces)
     t.userEdited = true
-    if let p = model.ramble(ramble.id).flatMap(model.plannerSession(for:)), p.isBusy {
+    // Only a live planner can be revising: don't load (and keep) a session just to ask.
+    if let p = model.ramble(ramble.id)?.plannerThreadID.flatMap(model.existingSession), p.isBusy {
       model.rambleNotices[ramble.id] = "The planner is revising; edit again once it's done so your change isn't overwritten."
       dismiss()
       return

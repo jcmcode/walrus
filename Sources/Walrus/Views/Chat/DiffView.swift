@@ -129,7 +129,6 @@ struct DiffView: View {
   var cwd: String? = nil
   var maxHeight: CGFloat = 320
   var onOpenFile: ((String) -> Void)? = nil
-  @State private var pathHover = false
   @State private var result: LineDiff.Result?
 
   private final class Cached {
@@ -169,34 +168,7 @@ struct DiffView: View {
     let diff = availableDiff(source, compactHistory: compactHistory)
     let lines = diff?.lines ?? []
     VStack(alignment: .leading, spacing: 0) {
-      HStack(spacing: 7) {
-        Image(systemName: FileIcon.symbol(for: path))
-          .font(.system(size: 10.5))
-          .foregroundStyle(FileIcon.color(for: path))
-        if let onOpenFile {
-          Button {
-            FileActions.open(FileReference.resolve(path, cwd: cwd ?? "/")?.absolutePath ?? path, viewer: { _ in onOpenFile(path) })
-          } label: {
-            Text(path).lineLimit(1).truncationMode(.head)
-              .foregroundStyle(Theme.text)
-              .fileHoverStyle($pathHover)
-          }
-          .buttonStyle(.plain)
-          .fileContextMenu(path: path, cwd: cwd)
-          .help("Open \(path) in the viewer (⌘-click: default app)")
-        } else {
-          Text(path).lineLimit(1).truncationMode(.head)
-            .foregroundStyle(Theme.text)
-        }
-        Spacer()
-        HStack(spacing: 5) {
-          if let diff, diff.adds > 0 { Text("+\(diff.adds)").foregroundStyle(Theme.green) }
-          if let diff, diff.dels > 0 { Text("−\(diff.dels)").foregroundStyle(Theme.red) }
-        }
-      }
-      .font(Theme.mono(11))
-      .padding(.horizontal, 10).padding(.vertical, 6)
-      .background(Theme.panel)
+      DiffHeader(path: path, cwd: cwd, adds: diff?.adds ?? 0, dels: diff?.dels ?? 0, onOpenFile: onOpenFile)
 
       Hairline()
 
@@ -232,6 +204,48 @@ struct DiffView: View {
       guard let computed = try? await LineDiff.compute(source), !Task.isCancelled else { return }
       store(computed)
       result = computed
+    }
+  }
+
+  /// The file name and counts. Its own view so hovering the name redraws only this bar,
+  /// not the diff below, whose text `block` builds afresh on every pass.
+  private struct DiffHeader: View {
+    let path: String
+    let cwd: String?
+    let adds: Int
+    let dels: Int
+    let onOpenFile: ((String) -> Void)?
+    @State private var pathHover = false
+
+    var body: some View {
+      HStack(spacing: 7) {
+        Image(systemName: FileIcon.symbol(for: path))
+          .font(.system(size: 10.5))
+          .foregroundStyle(FileIcon.color(for: path))
+        if let onOpenFile {
+          Button {
+            FileActions.open(FileReference.resolve(path, cwd: cwd ?? "/")?.absolutePath ?? path, viewer: { _ in onOpenFile(path) })
+          } label: {
+            Text(path).lineLimit(1).truncationMode(.head)
+              .foregroundStyle(Theme.text)
+              .fileHoverStyle($pathHover)
+          }
+          .buttonStyle(.plain)
+          .fileContextMenu(path: path, cwd: cwd)
+          .help("Open \(path) in the viewer (⌘-click: default app)")
+        } else {
+          Text(path).lineLimit(1).truncationMode(.head)
+            .foregroundStyle(Theme.text)
+        }
+        Spacer()
+        HStack(spacing: 5) {
+          if adds > 0 { Text("+\(adds)").foregroundStyle(Theme.green) }
+          if dels > 0 { Text("−\(dels)").foregroundStyle(Theme.red) }
+        }
+      }
+      .font(Theme.mono(11))
+      .padding(.horizontal, 10).padding(.vertical, 6)
+      .background(Theme.panel)
     }
   }
 

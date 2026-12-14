@@ -10,6 +10,9 @@ struct MarkdownDocumentView: View {
   let directory: String
   /// Whether `open` accepts a `path:line` suffix (see `FileLinkContext.acceptsLine`).
   var acceptsLine: Bool = false
+  /// What `open` does, when the caller can name it (see `FileLinkContext.owner`). Without one
+  /// the link context differs on every pass, so each body re-renders every markdown block.
+  var linkOwner: String? = nil
   /// Called with an absolute path when a link to a local file is clicked.
   var open: (String) -> Void
 
@@ -28,13 +31,18 @@ struct MarkdownDocumentView: View {
       }
       .font(.system(size: 14))
       .environment(\.chatFontSize, 14)
-      .environment(\.fileLinks, FileLinkContext(baseDir: directory, acceptsLine: acceptsLine, open: open))
+      .environment(\.fileLinks, linkContext)
       .textSelection(.enabled)
       .padding(.horizontal, 22).padding(.vertical, 18)
       .frame(maxWidth: 860, alignment: .leading)
       .frame(maxWidth: .infinity, alignment: .center)
     }
     .background(Theme.bg)
+  }
+
+  private var linkContext: FileLinkContext {
+    guard let linkOwner else { return FileLinkContext(baseDir: directory, acceptsLine: acceptsLine, open: open) }
+    return FileLinkContext(baseDir: directory, owner: linkOwner, acceptsLine: acceptsLine, open: open)
   }
 }
 

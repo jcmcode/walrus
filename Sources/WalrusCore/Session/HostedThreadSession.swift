@@ -209,6 +209,11 @@ final class HostedThreadSession: ThreadSession {
   private var confirmedThread: ThreadInfo
   /// Per host. The composer's stopCount also includes local Stops and survives host swaps.
   private var hostStopCount = 0
+  /// Whether this mirror has had a delivery from the current host, which then has its
+  /// session. Until then any action may be the one that builds the session there from the
+  /// cached file, so each carries the rows shown for a fingerprint; after it, none does,
+  /// sparing a whole-transcript encode on every reconnect of a thread the host already runs.
+  private var hostHasSession = false
 
   init(thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem], client: SessionHostClient) {
     self.client = client
@@ -222,6 +227,7 @@ final class HostedThreadSession: ThreadSession {
   func reconnect(to host: SessionHostClient) {
     if client !== host {
       hostStopCount = 0
+      hostHasSession = false
       stopCount += 1  // a check begun against the retired host cannot send to its replacement
     }
     client = host
@@ -237,21 +243,27 @@ final class HostedThreadSession: ThreadSession {
     remote.pendingRetry = false
     turnStarted = nil
     permission = nil
-    perform(spec.enabled && !handedOff && !thread.archived ? .connect : .shutdown)
+    if spec.enabled && !handedOff && !thread.archived {
+      // As `connect()` does, so a view appearing meanwhile doesn't send a second one.
+      connecting = true
+      perform(.connect, prepare: { [weak self] in self?.connecting = false })
+    } else {
+      perform(.shutdown)
+    }
   }
 
   /// Controls go out in order behind the client's queue; the host's reply updates this
   /// mirror when it arrives instead of holding the main actor until it does.
-  /// Only a connect can be the one that creates the host's session, so only it carries the
-  /// rows for a fingerprint. The array is copy-on-write: capturing it here costs nothing, and
-  /// the digest is computed on the control queue.
+  /// Until the host has delivered this session (`hostHasSession`), any action can be the one
+  /// that creates it there, so each carries the rows for a fingerprint. The array is
+  /// copy-on-write: capturing it here costs nothing, and the digest is computed on the
+  /// control queue.
   /// `failed` may say what the failure means for the control (the error shown otherwise).
   private func perform(_ action: SessionAction, params: [String: JSON] = [:],
     prepare: @escaping @MainActor () -> Void = {},
     applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
     failed: @escaping @MainActor (Error) -> String? = { _ in nil }) {
-    var shown: [ChatItem]?
-    if case .connect = action { shown = items }
+    let shown = hostHasSession ? nil : items
     client.perform(action, thread: thread, shown: shown, params: params, prepare: prepare, applied: applied) { [weak self] error in
       let message = failed(error) ?? error.localizedDescription
       guard let self else { return }
@@ -394,6 +406,7 @@ final class HostedThreadSession: ThreadSession {
 
   func apply(_ change: SessionChange) {
     let s = change.state
+    hostHasSession = true
     if let count = s.hostStopCount, count > hostStopCount {
       stopCount += count - hostStopCount
       hostStopCount = count

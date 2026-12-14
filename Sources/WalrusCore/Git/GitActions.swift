@@ -47,15 +47,16 @@ extension Git {
   /// Push the current branch; sets upstream on `origin` (or the only remote) when none exists.
   public static func push(_ cwd: String) -> Result<String, GitError> {
     guard let branch = currentBranch(cwd) else { return .failure(GitError("detached HEAD: nothing to push")) }
+    // Never prompts, like the rail's pull and fetch (`GitSync.swift`).
     if currentUpstream(cwd) != nil {
-      let r = g(cwd, ["push"], timeout: 120)
+      let r = Git.remote(cwd, ["push"], timeout: 120)
       return r.ok ? .success(summary(r)) : .failure(fail(r))
     }
     let remotes = g(cwd, ["remote"]).stdout.split(separator: "\n").map(String.init)
     guard let remote = remotes.contains("origin") ? "origin" : remotes.first else {
       return .failure(GitError("no git remote configured"))
     }
-    let r = g(cwd, ["push", "--set-upstream", remote, branch], timeout: 120)
+    let r = Git.remote(cwd, ["push", "--set-upstream", remote, branch], timeout: 120)
     return r.ok ? .success(summary(r)) : .failure(fail(r))
   }
 
@@ -114,8 +115,10 @@ extension Git {
   }
 
   /// True when the work tree has uncommitted changes to tracked files or untracked files.
+  /// `--no-optional-locks`: an agent may be running Git in this worktree, and a status
+  /// that writes its stat refresh back takes `index.lock`, failing the agent's command.
   public static func isDirty(_ cwd: String) -> Bool {
-    let r = g(cwd, ["status", "--porcelain"])
+    let r = g(cwd, ["--no-optional-locks", "status", "--porcelain"])
     return !r.ok || !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
@@ -1186,13 +1189,17 @@ extension Git {
     let files = changedFiles(root)
     let hasStaged = files.contains { $0.area == .staged }
     var text: String
+    // `--no-ext-diff`: a `diff.external` tool would print its own format (or open a window).
     if hasStaged {
-      text = g(root, ["diff", "--cached", "--no-color", "-M"]).stdout
+      text = g(root, ["diff", "--cached", "--no-color", "--no-ext-diff", "-M"]).stdout
     } else {
       let hasHead = g(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).ok
-      text = hasHead ? g(root, ["diff", "HEAD", "--no-color", "-M"]).stdout : ""
+      text = hasHead ? g(root, ["diff", "HEAD", "--no-color", "--no-ext-diff", "-M"]).stdout : ""
       for f in files where f.area == .untracked && text.utf8.count < maxBytes {
-        text += untrackedDiff(root, path: f.path)
+        // Only the first `maxBytes` are kept, so a large new file (a log, a build output)
+        // isn't read whole into memory just to be cut.
+        let size = (try? FileManager.default.attributesOfItem(atPath: root + "/" + f.path))?[.size] as? Int ?? 0
+        text += size > maxBytes ? "New file \(f.path) (\(size) bytes, not shown)\n" : untrackedDiff(root, path: f.path)
       }
     }
     if text.utf8.count > maxBytes {

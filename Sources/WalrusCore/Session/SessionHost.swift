@@ -556,6 +556,7 @@ final class SessionHost: SubagentHost {
       await WorktreeSetupRuns.cancelAndWait([id])
       threads[id] = nil
       rowEdits[id] = nil
+      observed.remove(id)
       dirty.remove(id)
       notices.removeAll { $0.threadID == id }
       setupNotices.removeAll { $0.thread.id == id }

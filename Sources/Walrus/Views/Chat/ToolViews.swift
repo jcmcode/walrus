@@ -183,8 +183,6 @@ struct ToolRow: View {
   var cwd: String? = nil
   var onOpenFile: ((String) -> Void)? = nil
   @State var disclosure = RowDisclosure()
-  @State private var hover = false
-  @State private var chipHover = false
 
   private var hasDetail: Bool {
     !tool.content.isEmpty || !(tool.rawInput ?? "").isEmpty
@@ -211,74 +209,9 @@ struct ToolRow: View {
 
   private var row: some View {
     VStack(alignment: .leading, spacing: 6) {
-      HStack(spacing: 6) {
-        Button {
-          if hasDetail { toggleExpanded() }
-        } label: {
-          HStack(spacing: 8) {
-            Image(systemName: toolIcon(tool.kind))
-              .font(.system(size: 10.5))
-              .foregroundStyle(tool.status == "failed" ? Theme.red : toolTint(tool.kind))
-              .frame(width: 15)
-            Text(tool.title)
-              .font(Theme.ui(12, .medium))
-              .lineLimit(1).truncationMode(.middle)
-              .foregroundStyle(tool.status == "failed" ? Theme.red : Theme.textDim)
-            Spacer(minLength: 4)
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-
-        if let loc = tool.locations.first, onOpenFile != nil || !tool.title.contains(lastComponent(loc)) {
-          if let onOpenFile {
-            Button {
-              FileActions.open(FileReference.resolve(loc, cwd: cwd ?? "/")?.absolutePath ?? loc) { _ in
-                onOpenFile(normalizePath(loc, cwd: cwd))
-              }
-            } label: {
-              Text(lastComponent(loc))
-                .font(Theme.mono(11))
-                .foregroundStyle(chipHover ? Theme.text : Theme.textMuted)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-                .fileHoverStyle($chipHover)
-            }
-            .buttonStyle(.plain)
-            .fileContextMenu(path: loc, cwd: cwd)
-            .help("Open \(loc) in the viewer (⌘-click: default app)")
-          } else {
-            Text(lastComponent(loc))
-              .font(Theme.mono(11))
-              .foregroundStyle(Theme.textMuted)
-              .lineLimit(1)
-          }
-        }
-
-        ToolStatusIcon(status: tool.status)
-
-        if hasDetail {
-          Button(action: toggleExpanded) {
-            Image(systemName: "chevron.right")
-              .font(.system(size: 8.5, weight: .semibold))
-              .foregroundStyle(Theme.textFaint)
-              .rotationEffect(.degrees(expanded ? 90 : 0))
-              .frame(width: 14, height: 14)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.horizontal, 9).padding(.vertical, 5)
-      .background(
-        expanded ? Theme.panel : (hover ? Theme.raised.opacity(0.65) : Theme.sidebar.opacity(0.45)),
-        in: RoundedRectangle(cornerRadius: Theme.radius)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius)
-          .stroke(expanded ? Theme.border : (hover ? Theme.border.opacity(0.6) : .clear), lineWidth: 1)
-      )
-      .onHover { hover = $0 }
+      ToolRowHeader(
+        tool: tool, cwd: cwd, onOpenFile: onOpenFile, expanded: expanded, hasDetail: hasDetail,
+        toggle: toggleExpanded)
 
       if expanded && hasDetail {
         ToolBody(tool: tool, cwd: cwd, onOpenFile: onOpenFile, disclosure: disclosure)
@@ -292,6 +225,91 @@ struct ToolRow: View {
     .onChange(of: tool.status) { _, newStatus in
       if newStatus == "failed" { disclosure.expanded = true }
     }
+  }
+}
+
+/// A tool row's title bar. Its own view so the pointer passing over it re-renders only
+/// the bar: with the hover state on `ToolRow`, every enter and exit also rebuilt an
+/// expanded row's output (`OutputPreview` scans all of it) and its diff's text.
+private struct ToolRowHeader: View {
+  let tool: ToolInfo
+  let cwd: String?
+  let onOpenFile: ((String) -> Void)?
+  let expanded: Bool
+  let hasDetail: Bool
+  let toggle: () -> Void
+  @State private var hover = false
+  @State private var chipHover = false
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Button {
+        if hasDetail { toggle() }
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: toolIcon(tool.kind))
+            .font(.system(size: 10.5))
+            .foregroundStyle(tool.status == "failed" ? Theme.red : toolTint(tool.kind))
+            .frame(width: 15)
+          Text(tool.title)
+            .font(Theme.ui(12, .medium))
+            .lineLimit(1).truncationMode(.middle)
+            .foregroundStyle(tool.status == "failed" ? Theme.red : Theme.textDim)
+          Spacer(minLength: 4)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if let loc = tool.locations.first, onOpenFile != nil || !tool.title.contains(lastComponent(loc)) {
+        if let onOpenFile {
+          Button {
+            FileActions.open(FileReference.resolve(loc, cwd: cwd ?? "/")?.absolutePath ?? loc) { _ in
+              onOpenFile(normalizePath(loc, cwd: cwd))
+            }
+          } label: {
+            Text(lastComponent(loc))
+              .font(Theme.mono(11))
+              .foregroundStyle(chipHover ? Theme.text : Theme.textMuted)
+              .padding(.horizontal, 5).padding(.vertical, 1)
+              .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+              .fileHoverStyle($chipHover)
+          }
+          .buttonStyle(.plain)
+          .fileContextMenu(path: loc, cwd: cwd)
+          .help("Open \(loc) in the viewer (⌘-click: default app)")
+        } else {
+          Text(lastComponent(loc))
+            .font(Theme.mono(11))
+            .foregroundStyle(Theme.textMuted)
+            .lineLimit(1)
+        }
+      }
+
+      ToolStatusIcon(status: tool.status)
+
+      if hasDetail {
+        Button(action: toggle) {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(Theme.textFaint)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+            .frame(width: 14, height: 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+    }
+    .padding(.horizontal, 9).padding(.vertical, 5)
+    .background(
+      expanded ? Theme.panel : (hover ? Theme.raised.opacity(0.65) : Theme.sidebar.opacity(0.45)),
+      in: RoundedRectangle(cornerRadius: Theme.radius)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: Theme.radius)
+        .stroke(expanded ? Theme.border : (hover ? Theme.border.opacity(0.6) : .clear), lineWidth: 1)
+    )
+    .onHover { hover = $0 }
   }
 
   private func lastComponent(_ p: String) -> String {

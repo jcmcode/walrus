@@ -77,6 +77,20 @@ func acpRPCTests(_ t: T) throws {
   var empty = RingBuffer<Int>(capacity: 0)
   empty.append(1)
   t.expect(empty.elements.isEmpty)
+
+  // Diagnostic lines are bounded; the buffer reports what an unended line holds.
+  _ = lb.feed(Data("partial".utf8))
+  t.eq(lb.pendingCount, 7)
+  _ = lb.flush()
+  let long = Data(repeating: 0x61, count: RPCConnection.maxDiagnosticLine + 10)
+  t.eq(RPCConnection.diagnosticLine(long), String(repeating: "a", count: RPCConnection.maxDiagnosticLine) + " …")
+  t.eq(RPCConnection.diagnosticLine(Data("short".utf8)), "short")
+
+  // Agents read these messages: never "The operation couldn't be completed. (… error 1.)".
+  t.eq(errorText(RPCError(code: -32001, message: "Unauthorized bridge token")), "Unauthorized bridge token")
+  t.eq(errorText(SubagentBridgeServer.BridgeError.timedOut("bridge/meta")), "No reply to bridge/meta in time")
+  t.eq(errorText(RPCConnection.Failure.notRunning), "agent process is not running")
+  t.eq(errorText(CocoaError(.fileNoSuchFile)), CocoaError(.fileNoSuchFile).localizedDescription)
 }
 
 /// Real process round trip against a tiny Python stand-in agent.
@@ -210,6 +224,14 @@ func acpClientFSTests(_ t: T) throws {
   t.eq(try ClientFS.read(["path": .string(root.path + "/sub/a.txt")], root: root.path), "l1\nl2\nl3\n")
   t.eq(try ClientFS.read(["path": .string(root.path + "/sub/a.txt"), "line": 2, "limit": 1], root: root.path), "l2")
   t.eq(try ClientFS.read(["path": "sub/a.txt", "line": 3], root: root.path), "l3\n")
+  // A FIFO with no writer would block open(2) forever; it and folders are refused at once.
+  t.eq(mkfifo(root.path + "/pipe", 0o600), 0)
+  for special in ["pipe", "sub"] {
+    do {
+      _ = try ClientFS.read(["path": .string(special)], root: root.path)
+      t.fail("read \(special)")
+    } catch { t.expect("\(error)".contains("not a regular file"), "\(error)") }
+  }
   for bad in ["/etc/hosts", root.path + "/../escape.txt", root.path + "x/a.txt"] {
     do {
       _ = try ClientFS.confine(bad, root: root.path)

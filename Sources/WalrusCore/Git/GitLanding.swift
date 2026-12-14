@@ -441,9 +441,10 @@ extension Git {
     return nil
   }
 
-  /// Uncommitted changes to tracked files. Untracked files don't block a merge.
+  /// Uncommitted changes to tracked files. Untracked files don't block a merge. Reads
+  /// without taking `index.lock` (`isDirty`); the answer is the same.
   static func hasTrackedChanges(_ cwd: String) -> Bool {
-    let r = g(cwd, ["status", "--porcelain", "--untracked-files=no"])
+    let r = g(cwd, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"])
     return !r.ok || !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
@@ -487,9 +488,10 @@ extension Git {
     return MergePlan(f)
   }
 
-  /// Subject line of HEAD's commit, nil in an empty repository.
+  /// Subject line of HEAD's commit, nil in an empty repository. `log.showSignature` would
+  /// put GPG's verification lines into the output, and so into the pull request's title.
   public static func lastCommitSubject(_ cwd: String) -> String? {
-    output(g(cwd, ["log", "-1", "--format=%s"]))
+    output(g(cwd, ["log", "-1", "--no-show-signature", "--format=%s"]))
   }
 
   /// True when a pull request for the current branch needs a push first: nothing published
