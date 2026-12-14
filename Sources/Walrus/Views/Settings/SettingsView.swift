@@ -220,6 +220,8 @@ struct AppearanceSettings: View {
 
       Section("Theme") { ThemePicker() }
 
+      AppIconSettingsSections()
+
       Section("Typography") {
         fontSizeRow("Chat font size", value: $model.config.chatFontSize, in: 10...20)
 

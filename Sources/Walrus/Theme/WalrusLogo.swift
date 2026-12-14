@@ -23,14 +23,21 @@ enum WalrusLogo {
     "M 512 456 C 444 456, 404 492, 404 540 C 404 582, 440 598, 476 584 C 492 578, 503 566, 512 558 C 521 566, 532 578, 548 584 C 584 598, 620 582, 620 540 C 620 492, 580 456, 512 456 Z"
   ).cgPath
 
-  /// Cached 16×18pt template icon for `MenuBarExtra` so AppKit renders it crisply at any display
-  /// scale and adapts automatically to light and dark menu bars.
-  static let menuBarIcon: NSImage = templateImage(size: NSSize(width: 16, height: 18))
+  /// How the glyph is drawn: the app icon's line art, or a filled silhouette with the eyes and
+  /// muzzle cut out.
+  enum GlyphStyle: Sendable { case outline, solid }
 
-  /// Render the Walrus glyph as a crisp vector-backed template `NSImage`. Uses a transparency
-  /// layer with `.clear` fills for overlapping layers (head over ears, tusks over neck, muzzle
-  /// over tusks) so the interior stays transparent instead of turning solid in template mode.
-  static func templateImage(size: NSSize) -> NSImage {
+  /// Cached 16×18pt template icons for `MenuBarExtra` so AppKit renders them crisply at any
+  /// display scale and adapts automatically to light and dark menu bars.
+  private static let outlineMenuBarIcon = templateImage(size: NSSize(width: 16, height: 18), style: .outline)
+  private static let solidMenuBarIcon = templateImage(size: NSSize(width: 16, height: 18), style: .solid)
+
+  static func menuBarIcon(_ style: GlyphStyle) -> NSImage {
+    style == .solid ? solidMenuBarIcon : outlineMenuBarIcon
+  }
+
+  /// Render the Walrus glyph as a crisp vector-backed template `NSImage`.
+  static func templateImage(size: NSSize, style: GlyphStyle = .outline) -> NSImage {
     let image = NSImage(size: size, flipped: true) { rect in
       guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
 
@@ -38,7 +45,8 @@ enum WalrusLogo {
       // at 18pt. Boost slightly at menu bar sizes so the silhouette matches macOS status icons.
       let smallFactor = min(1, max(0, (32 - rect.height) / 14))
       let strokeWidth: CGFloat = 24 + 13 * smallFactor
-      let eyeRadius: CGFloat = 17 + 5 * smallFactor
+      // The solid glyph's eyes are holes, which read smaller than dots of the same size.
+      let eyeRadius: CGFloat = 17 + (style == .solid ? 10 : 5) * smallFactor
 
       // Glyph bounds in SVG space: x ∈ [330, 694] (center 512), y ∈ [232, 838] (center 535).
       let glyphWidth: CGFloat = 364 + strokeWidth
@@ -51,56 +59,81 @@ enum WalrusLogo {
       )
 
       ctx.saveGState()
-      ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-
       ctx.translateBy(x: rect.midX, y: rect.midY)
       ctx.scaleBy(x: scale, y: scale)
       ctx.translateBy(x: -512, y: -535)
-
-      let ink = CGColor(gray: 0, alpha: 1)
-      ctx.setStrokeColor(ink)
-      ctx.setFillColor(ink)
-      ctx.setLineWidth(strokeWidth)
-      ctx.setLineCap(.round)
-      ctx.setLineJoin(.round)
-
-      func stroke(_ path: CGPath) {
-        ctx.setBlendMode(.normal)
-        ctx.addPath(path)
-        ctx.strokePath()
-      }
-
-      func occludeAndStroke(_ path: CGPath) {
-        ctx.setBlendMode(.clear)
-        ctx.addPath(path)
-        ctx.fillPath()
-        stroke(path)
-      }
-
-      // Ears behind head.
-      stroke(leftEar)
-      stroke(rightEar)
-
-      // Head & neck silhouette occluding ear roots.
-      occludeAndStroke(head)
-
-      // Eyes.
-      ctx.setBlendMode(.normal)
-      ctx.fillEllipse(in: CGRect(x: 444 - eyeRadius, y: 382 - eyeRadius, width: eyeRadius * 2, height: eyeRadius * 2))
-      ctx.fillEllipse(in: CGRect(x: 580 - eyeRadius, y: 382 - eyeRadius, width: eyeRadius * 2, height: eyeRadius * 2))
-
-      // Tusks occluding the lower neck contour.
-      occludeAndStroke(leftTusk)
-      occludeAndStroke(rightTusk)
-
-      // Muzzle occluding the top of the tusks.
-      occludeAndStroke(muzzle)
-
-      ctx.endTransparencyLayer()
+      drawGlyph(
+        in: ctx, style: style, ink: CGColor(gray: 0, alpha: 1), strokeWidth: strokeWidth,
+        eyeRadius: eyeRadius)
       ctx.restoreGState()
       return true
     }
     image.isTemplate = true
     return image
+  }
+
+  /// Draw the glyph in `Resources/walrus.svg`'s 1024-unit space (the caller sets the transform)
+  /// inside its own transparency layer. Overlapping parts are separated with `.clear` fills
+  /// (head over ears, tusks over neck, muzzle over tusks), so whatever is behind the layer, a
+  /// menu bar or an icon's background, shows through the glyph's interior and cut-outs.
+  static func drawGlyph(
+    in ctx: CGContext, style: GlyphStyle, ink: CGColor, strokeWidth: CGFloat = 24,
+    eyeRadius: CGFloat = 17
+  ) {
+    ctx.saveGState()
+    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+    ctx.setStrokeColor(ink)
+    ctx.setFillColor(ink)
+    ctx.setLineWidth(strokeWidth)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+
+    func stroke(_ path: CGPath) {
+      ctx.setBlendMode(.normal)
+      ctx.addPath(path)
+      ctx.strokePath()
+    }
+    func occludeAndStroke(_ path: CGPath) {
+      ctx.setBlendMode(.clear)
+      ctx.addPath(path)
+      ctx.fillPath()
+      stroke(path)
+    }
+    func fillAndStroke(_ path: CGPath) {
+      ctx.setBlendMode(.normal)
+      ctx.addPath(path)
+      ctx.fillPath()
+      stroke(path)
+    }
+    func eyes(_ mode: CGBlendMode) {
+      ctx.setBlendMode(mode)
+      for x: CGFloat in [444, 580] {
+        ctx.fillEllipse(in: CGRect(x: x - eyeRadius, y: 382 - eyeRadius, width: eyeRadius * 2, height: eyeRadius * 2))
+      }
+    }
+
+    // Ears behind the head.
+    stroke(leftEar)
+    stroke(rightEar)
+    switch style {
+    case .outline:
+      occludeAndStroke(head)
+      eyes(.normal)
+      occludeAndStroke(leftTusk)
+      occludeAndStroke(rightTusk)
+      occludeAndStroke(muzzle)
+    case .solid:
+      fillAndStroke(head)
+      fillAndStroke(leftTusk)
+      fillAndStroke(rightTusk)
+      // The muzzle is a line cut through the silhouette; the eyes are holes.
+      ctx.setBlendMode(.clear)
+      ctx.addPath(muzzle)
+      ctx.strokePath()
+      eyes(.clear)
+    }
+
+    ctx.endTransparencyLayer()
+    ctx.restoreGState()
   }
 }

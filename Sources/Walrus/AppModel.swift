@@ -97,6 +97,11 @@ final class AppModel {
       {
         startGitHubPolling()
       }
+      if oldValue.appIcon != config.appIcon
+        || (config.appIcon.palette == AppIconSettings.accentPalette && oldValue.accentHex != config.accentHex)
+      {
+        AppIconApplier.apply(config.appIcon, accentHex: config.accentHex)
+      }
       if oldValue.currentSurface != config.currentSurface || oldValue.componentFinish != config.componentFinish
         || oldValue.accentHex != config.accentHex || oldValue.appearance != config.appearance
         || oldValue.monoFont != config.monoFont || oldValue.compact != config.compact

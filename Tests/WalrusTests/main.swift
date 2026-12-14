@@ -68,6 +68,7 @@ runSuites([
   ("sidebar-groups", threadGroupTests),
   ("sidebar-group-drag", sidebarGroupDragTests),
   ("config", configTests),
+  ("app-icon.mascots", mascotGlyphTests),
   ("island.config", islandConfigTests),
   ("island.activity", islandActivityTests),
   ("island.layout", islandLayoutTests),

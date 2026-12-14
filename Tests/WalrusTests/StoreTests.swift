@@ -108,6 +108,25 @@ func configTests(_ t: T) throws {
   t.eq(cfg.configuredDefaultAgent, "codex")
   t.eq(cfg.rememberLastAgent, true)
   t.eq(cfg.componentFinish, "automatic")
+  // App icon: older configs get the classic icon, a garbled value doesn't fail the config,
+  // and a choice round-trips.
+  t.eq(cfg.appIcon, AppIconSettings())
+  t.expect(cfg.appIcon.isDefault)
+  let badIcon = try JSONDecoder().decode(
+    WalrusConfig.self, from: Data(#"{"appIcon": 3, "compact": true}"#.utf8))
+  t.eq(badIcon.appIcon, AppIconSettings())
+  t.expect(badIcon.compact, "a bad icon value doesn't reset the rest")
+  let partIcon = try JSONDecoder().decode(
+    WalrusConfig.self, from: Data(#"{"appIcon": {"glyph": "swimmer", "ink": 7, "glow": 4}}"#.utf8))
+  t.eq(partIcon.appIcon.glyph, "swimmer")
+  t.expect(partIcon.appIcon.ink == "#FFFFFF", "a bad field falls back alone")
+  t.expect(partIcon.appIcon.glow == 1, "glow is clamped")
+  var iconed = cfg
+  iconed.appIcon.glyph = "tiny-crown"
+  iconed.appIcon.palette = AppIconSettings.customPalette
+  iconed.appIcon.backgroundEnd = "#123456"
+  t.expect(!iconed.appIcon.isDefault)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(iconed)).appIcon, iconed.appIcon)
   var finished = cfg
   finished.componentFinish = "matte"
   t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(finished)).componentFinish, "matte")

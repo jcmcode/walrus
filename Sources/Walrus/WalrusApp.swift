@@ -97,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     guard !Snapshots.isIsolatedRun else { return }
     MainActor.assumeIsolated {
       let model = AppModel.shared
+      AppIconApplier.apply(model.config.appIcon, accentHex: model.config.accentHex)
       model.syncUsageAgents()  // before the first probe, so switched-off agents never run
       // Scheduled usage probes and GitHub polls wait while Walrus is in the background.
       let activity = AppActivity.shared

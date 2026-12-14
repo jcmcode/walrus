@@ -185,6 +185,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     set { themeSurfaces[appearance] = newValue == ThemeSurfaceOptions() ? nil : newValue }
   }
   public var appearance: String
+  /// The Walrus icon the Dock, Finder and menu bar show. Unknown glyph or palette ids fall back
+  /// to the classic ones.
+  public var appIcon = AppIconSettings()
   public var monoFont: String
   public var compact: Bool
   /// Embedded terminals: false → colors and font follow the Walrus theme (no Ghostty
@@ -308,6 +311,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     componentFinish = (try? c.decode(String.self, forKey: .componentFinish)) ?? "automatic"
     themeSurfaces = (try? c.decode([String: ThemeSurfaceOptions].self, forKey: .themeSurfaces)) ?? [:]
     appearance = try value(.appearance, d.appearance)
+    // Tolerant: a non-string here must not fail the whole config.
+    appIcon = (try? c.decodeIfPresent(AppIconSettings.self, forKey: .appIcon)) ?? d.appIcon
     monoFont = try value(.monoFont, d.monoFont)
     compact = try value(.compact, d.compact)
     terminalUsesGhosttyConfig = try value(.terminalUsesGhosttyConfig, d.terminalUsesGhosttyConfig)

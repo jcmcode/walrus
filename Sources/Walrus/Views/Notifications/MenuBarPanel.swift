@@ -8,7 +8,7 @@ struct MenuBarLabel: View {
 
   var body: some View {
     HStack(spacing: 3) {
-      Image(nsImage: WalrusLogo.menuBarIcon)
+      Image(nsImage: AppIconGlyph.resolve(model.config.appIcon.glyph).menuBarIcon)
         .renderingMode(.template)
         .accessibilityLabel("Walrus")
       if model.attention > 0 {
