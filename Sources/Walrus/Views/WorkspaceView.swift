@@ -519,6 +519,20 @@ enum FocusedRect {
   /// (`WorkspaceLayout.edgeDockMoves`).
   var docksSelf: (PaneEdge) -> Bool = { _ in false }
 
+  /// The two drop destinations that drive one pane's preview. They are separate AppKit
+  /// destinations, so moving between them (the chat body up onto the header) is an exit from
+  /// one and an entry into the other; each exits only what it showed, so the preview survives
+  /// whichever of the two calls comes first.
+  enum Destination: Hashable {
+    /// The pane's own `.onDrop` (its header, and anywhere no inner destination covers).
+    case pane
+    /// A destination inside the pane that forwards session drags (`AttachmentDropZone`).
+    case content
+  }
+
+  /// The target a drag last went through, so `PaneDragChecks` can read the preview it drives.
+  static weak var lastUsed: PaneDropTarget?
+
   /// The zone a drop at `point` would take. Threads from another project are refused, and so is
   /// a pane dropped onto itself (no highlight, not-allowed cursor): opening or splitting a pane
   /// beside itself does nothing. The one exception is its own outer strip when that docks it
@@ -534,13 +548,17 @@ enum FocusedRect {
   }
 
   /// Shows the preview for a drag at `point` and returns the operation to advertise.
-  func update(at point: CGPoint) -> DropOperation {
+  func update(at point: CGPoint, from source: Destination) -> DropOperation {
+    Self.lastUsed = self
     let zone = target(at: point)
-    if let zone { preview?.show(zone, on: pane) } else { preview?.exit(pane) }
+    if let zone { preview?.show(zone, on: pane, by: source) } else { preview?.exit(pane, by: source) }
     return zone == nil ? .forbidden : .move
   }
 
-  func exit() { preview?.exit(pane) }
+  func exit(from source: Destination) {
+    Self.lastUsed = self
+    preview?.exit(pane, by: source)
+  }
 
   /// Places the dragged thread where `point` is, the same rule as the preview.
   func perform(at point: CGPoint, providers: [NSItemProvider]) -> Bool {
@@ -576,9 +594,9 @@ private struct PaneDrop: DropDelegate {
   func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.walrusSession]) }
   func dropEntered(info: DropInfo) { _ = dropUpdated(info: info) }
   func dropUpdated(info: DropInfo) -> DropProposal? {
-    DropProposal(operation: MainActor.assumeIsolated { target.update(at: info.location) })
+    DropProposal(operation: MainActor.assumeIsolated { target.update(at: info.location, from: .pane) })
   }
-  func dropExited(info: DropInfo) { MainActor.assumeIsolated { target.exit() } }
+  func dropExited(info: DropInfo) { MainActor.assumeIsolated { target.exit(from: .pane) } }
   func performDrop(info: DropInfo) -> Bool {
     let providers = info.itemProviders(for: [.walrusSession])
     return MainActor.assumeIsolated { target.perform(at: info.location, providers: providers) }

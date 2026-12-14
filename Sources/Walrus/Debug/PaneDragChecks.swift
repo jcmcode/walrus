@@ -171,6 +171,52 @@ enum PaneDragChecks {
     }
     func panes() -> [UUID] { m.workspace.threadIDs }
 
+    // 0. Moving from the chat body up onto the pane's header goes from the chat's attachment
+    //    zone to the pane's own destination, two AppKit destinations sharing one preview. AppKit
+    //    exits the old one before entering the new, but the preview must survive either order
+    //    (a late exit used to wipe what the header had just shown). The calls are synchronous,
+    //    so nothing spins: the preview's watchdog would clear it with no mouse button held.
+    do {
+      let pane = frame(of: a)
+      func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+        NSPoint(x: sidebarWidth + pane.minX + x, y: size.height - (pane.minY + y))
+      }
+      let body = point(pane.width * 0.15, 300), header = point(pane.width / 2, 12)  // inside the 29 pt header
+      pasteboard.clearContents()
+      pasteboard.declareTypes(types, owner: nil)
+      pasteboard.setData(try! JSONEncoder().encode(SessionDrag(id: c)), forType: types[0])
+      SessionDrag.source = c
+      if let inner = destination(at: body, in: window, types: types),
+         let outer = destination(at: header, in: window, types: types), inner !== outer {
+        let inBody = FakeDrag(window: window, location: body, pasteboard: pasteboard, source: host)
+        let onHeader = FakeDrag(window: window, location: header, pasteboard: pasteboard, source: host)
+        func shown() -> DragPreview<PaneDropZone>.Target? { PaneDropTarget.lastUsed?.preview?.target }
+        _ = inner.draggingEntered(inBody)
+        _ = inner.draggingUpdated(inBody)
+        expect(shown()?.zone == .edge(.leading), "the chat body's left side previews \(String(describing: shown()))")
+        // AppKit's order: the body exits, then the header enters.
+        inner.draggingExited(inBody)
+        _ = outer.draggingEntered(onHeader)
+        _ = outer.draggingUpdated(onHeader)
+        expect(shown() == .init(id: a, zone: .center), "body exit then header entry left \(String(describing: shown()))")
+        // The other order: back to the body, then the header enters before the body exits.
+        outer.draggingExited(onHeader)
+        _ = inner.draggingEntered(inBody)
+        _ = inner.draggingUpdated(inBody)
+        _ = outer.draggingEntered(onHeader)
+        _ = outer.draggingUpdated(onHeader)
+        inner.draggingExited(inBody)
+        expect(shown() == .init(id: a, zone: .center), "a late body exit wiped the header's preview (\(String(describing: shown())))")
+        // The destination that showed the preview still clears it when the drag leaves.
+        outer.draggingExited(onHeader)
+        expect(shown() == nil, "leaving the header kept \(String(describing: shown()))")
+      } else {
+        failures.append("the chat body and the pane header aren't separate drop destinations")
+      }
+      PaneDropTarget.lastUsed?.preview?.clear()
+      SessionDrag.source = nil
+    }
+
     // 1. A sidebar thread dropped on the transcript near the left pane's right side splits it
     //    there (the chat's attachment drop zone sits over the transcript and must pass it on).
     let left = frame(of: a)

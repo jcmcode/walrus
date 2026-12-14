@@ -13,13 +13,18 @@ final class DragPreview<Zone: Equatable> {
   }
 
   private(set) var target: Target?
+  /// Which destination showed `target`, when several share it (a pane and the chat inside it,
+  /// see `PaneDropTarget`). Only that one's exit clears it, so a late exit from the destination
+  /// the pointer just left can't wipe what the new one showed.
+  @ObservationIgnored private var shownBy: AnyHashable?
   /// True from drag start until the drag ends, so views can do drag-only work (like measuring rows) only then.
   private(set) var active = false
   @ObservationIgnored private var watchdog: Timer?
 
-  func show(_ zone: Zone?, on id: UUID) {
+  func show(_ zone: Zone?, on id: UUID, by source: AnyHashable? = nil) {
     let next = zone.map { Target(id: id, zone: $0) }
     if target != next { target = next }
+    shownBy = source
     trackDrag()
   }
 
@@ -35,12 +40,15 @@ final class DragPreview<Zone: Equatable> {
     watchdog = timer
   }
 
-  func exit(_ id: UUID) {
-    if target?.id == id { target = nil }
+  /// Clears the preview if it is on `id` and was shown by `source` (the same one that passed to
+  /// `show`). A cancelled drag whose exit never comes is still cleared by the watchdog.
+  func exit(_ id: UUID, by source: AnyHashable? = nil) {
+    if target?.id == id, shownBy == source { target = nil }
   }
 
   func clear() {
     if target != nil { target = nil }
+    shownBy = nil
     if active { active = false }
     watchdog?.invalidate()
     watchdog = nil

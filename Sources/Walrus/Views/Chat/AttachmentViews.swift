@@ -363,17 +363,17 @@ private struct AttachmentDropZone: ViewModifier {
     }
     func dropEntered(info: DropInfo) {
       if let pane = session(info) {
-        _ = MainActor.assumeIsolated { pane.update(at: inPane(info)) }
+        _ = MainActor.assumeIsolated { pane.update(at: inPane(info), from: .content) }
       } else {
         targeted = true
       }
     }
     func dropExited(info: DropInfo) {
-      if let pane = session(info) { MainActor.assumeIsolated { pane.exit() } } else { targeted = false }
+      if let pane = session(info) { MainActor.assumeIsolated { pane.exit(from: .content) } } else { targeted = false }
     }
     func dropUpdated(info: DropInfo) -> DropProposal? {
       if let pane = session(info) {
-        return DropProposal(operation: MainActor.assumeIsolated { pane.update(at: inPane(info)) })
+        return DropProposal(operation: MainActor.assumeIsolated { pane.update(at: inPane(info), from: .content) })
       }
       return DropProposal(operation: .copy)
     }
