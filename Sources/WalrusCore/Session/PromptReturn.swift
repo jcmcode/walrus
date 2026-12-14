@@ -101,6 +101,8 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// lists the id in the reply's `SessionDelivery.accepted` once queued. The window then
   /// keeps the prompt in its outbox until it sees that (`DraftStore.addSubmission`).
   case submissionIDs
+  /// Host: understands `SessionAction.steer` and reports `SessionPresentation.steerableIDs`.
+  case steering
 
   package static let all = allCases.map(\.rawValue)
 }

@@ -23,10 +23,13 @@ struct SessionPresentation: Codable, Equatable {
   var queuedIDs: [String]?
   var retryItemID: String?
   var turnStarted: Date?
-  /// A Retry attempt is waiting to go out. It is not in `queued`.
+  /// A prompt outside `queued` is still on its way: a Retry attempt, or a follow-up being
+  /// steered into the running turn.
   var pendingRetry: Bool?
   /// Stops initiated on this host for this session. A window already counted its own Stop.
   var hostStopCount: Int?
+  /// The queued ids "Send now" can steer into the running turn.
+  var steerableIDs: [String]?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -52,6 +55,7 @@ struct SessionPresentation: Codable, Equatable {
     turnStarted = s.turnStarted
     pendingRetry = s.hasPendingPrompts && s.queued.isEmpty ? true : nil
     hostStopCount = s.stopCount
+    steerableIDs = s.steerableIDs.isEmpty ? nil : s.steerableIDs
   }
 }
 
@@ -116,6 +120,8 @@ enum SessionAction: Codable {
   case retry(String?)
   /// Queued prompt id, and whether its text goes back to the composer.
   case unqueue(String, Bool)
+  /// Queued prompt id to send into the running turn now (`SessionHostFeature.steering`).
+  case steer(String)
 }
 
 enum SessionNotice: Codable {
@@ -177,6 +183,7 @@ final class HostedThreadSession: ThreadSession {
   @Observable final class RemoteState {
     var queued: [String] = []
     var queuedIDs: [String]?
+    var steerableIDs: [String] = []
     var pendingRetry = false
     var pid: Int32?
   }
@@ -185,6 +192,16 @@ final class HostedThreadSession: ThreadSession {
   /// Nil (rows shown without controls) unless the host can take `unqueue`.
   override var queuedIDs: [String]? {
     client.supports(.queueEditing) && !thread.isSubagent ? remote.queuedIDs : nil
+  }
+  /// Empty unless the host can take `steer`.
+  override var steerableIDs: [String] {
+    client.supports(.steering) && !thread.isSubagent ? remote.steerableIDs : []
+  }
+  override func steerQueued(_ id: String) {
+    guard steerableIDs.contains(id) else { return }
+    // Once per click: the host's next presentation lists what is still steerable.
+    remote.steerableIDs = []
+    perform(.steer(id))
   }
   override var hasPendingPrompts: Bool { !remote.queued.isEmpty || remote.pendingRetry }
   override var hasUniquePromptIDs: Bool { client.supports(.uniquePromptIDs) }
@@ -240,6 +257,7 @@ final class HostedThreadSession: ThreadSession {
     remote.pid = nil
     remote.queued = []
     remote.queuedIDs = nil
+    remote.steerableIDs = []
     remote.pendingRetry = false
     turnStarted = nil
     permission = nil
@@ -432,6 +450,7 @@ final class HostedThreadSession: ThreadSession {
     if agentVersion != s.version { agentVersion = s.version }
     if remote.queued != s.queued { remote.queued = s.queued }
     if remote.queuedIDs != s.queuedIDs { remote.queuedIDs = s.queuedIDs }
+    if remote.steerableIDs != (s.steerableIDs ?? []) { remote.steerableIDs = s.steerableIDs ?? [] }
     if remote.pendingRetry != (s.pendingRetry == true) { remote.pendingRetry = s.pendingRetry == true }
     if remote.pid != s.pid { remote.pid = s.pid }
     let retryID = client.supports(.retry) ? s.retryItemID : nil

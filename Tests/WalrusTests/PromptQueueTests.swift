@@ -902,7 +902,7 @@ func sessionWireTests(_ t: T) throws {
     t.eq(legacy.count, 9)
     t.expect(legacy.allSatisfy(SessionWire.decodes))
     // This window, older host: the new actions don't decode there, so they are gated.
-    for action in [try SessionWire.retryAction(), try SessionWire.unqueueAction()] {
+    for action in [try SessionWire.retryAction(), try SessionWire.unqueueAction(), try SessionWire.steerAction()] {
       t.expect(SessionWire.decodes(action))
       t.expect(!SessionWire.legacyDecodes(action))
     }
@@ -1497,6 +1497,56 @@ func sessionHostQueueTests(_ t: T) throws {
         lastOwner.terminate()
       }
     }
+
+    // Send now through the host: the mirror offers it only mid-turn, and only on a host
+    // that lists `steering`.
+    FileManager.default.createFile(atPath: pidfile + ".steer", contents: nil)
+    do {
+      let (client, s, _) = try open()
+      defer { try? client.quit() }
+      s.send("hold")
+      t.expect(rig.wait { s.status == .working && s.turnStarted != nil })
+      s.send("go left")
+      s.send("later")
+      t.expect(rig.wait { s.queued == ["go left", "later"] && s.steerableIDs.count == 2 })
+      s.steerQueued(s.steerableIDs[0])
+      t.eq(s.steerableIDs, [])  // hidden at once, so a second click can't send it twice
+      t.expect(rig.wait {
+        s.status == .idle && s.items.filter { $0.kind == .assistant }.map(\.text) == ["steered=go left", "pong mode=auto"]
+      })
+      t.eq(users(s), ["hold", "go left", "later"])
+    }
+    // Stop from the window while a steer waits for its answer: the host applies it with
+    // `cancelTurn`, and the steer the agent hands back goes to the composer, not into a turn.
+    do {
+      let (client, s, window) = try open()
+      defer { try? client.quit() }
+      s.send("sleep")
+      t.expect(rig.wait { s.status == .working && s.turnStarted != nil })
+      s.send("steered")
+      t.expect(rig.wait { s.steerableIDs.count == 1 })
+      s.steerQueued(s.steerableIDs[0])
+      t.expect(rig.wait { s.items.contains { $0.text == "steered" && $0.dispatched == true } })
+      s.cancel()
+      t.expect(rig.wait(15) { window.returned == ["steered"] && s.status == .idle && !s.hasPendingPrompts })
+      t.eq(users(s), ["sleep"])
+    }
+    do {
+      let (client, s, _) = try open(host: SessionHostFeature.all.filter { $0 != SessionHostFeature.steering.rawValue })
+      defer { try? client.quit() }
+      s.send("hold")
+      t.expect(rig.wait { s.status == .working })
+      s.send("x")
+      t.expect(rig.wait { s.queued == ["x"] && s.queuedIDs?.count == 1 })
+      t.eq(s.steerableIDs, [])
+      s.steerQueued(s.queuedIDs![0])
+      client.settle()
+      t.eq(s.queued, ["x"])
+      t.expect(s.status != .error, "no steer went to a host that can't decode it")
+      s.cancel()
+      t.expect(rig.wait { s.status == .idle })
+    }
+    try? FileManager.default.removeItem(atPath: pidfile + ".steer")
 
     // A host from before the feature list: the controls are hidden and the new actions
     // are never sent, so nothing can fail to decode there.

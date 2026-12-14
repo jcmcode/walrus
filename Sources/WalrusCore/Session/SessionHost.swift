@@ -526,6 +526,7 @@ final class SessionHost: SubagentHost {
         // while the click travelled, a different prompt has failed since and is not resent.
         if let errorID, errorID == s.retryItemID { s.retry() }
       case .unqueue(let id, let edit): s.removeQueued(id, edit: edit)
+      case .steer(let id): s.steerQueued(id)
       case .editThread(let original, let edit):
         // A GUI edit must preserve agent-assigned IDs and preferences changed since delivery.
         let merged = try ThreadInfo.mergingChanges(from: original, to: edit, into: s.thread)

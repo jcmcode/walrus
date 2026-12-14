@@ -14,9 +14,14 @@ struct TranscriptView: View {
   @State private var demoPermission: PermissionPrompt? =
     DemoData.isEnabled ? DemoData.permission : nil
 
+  /// The rows on screen. Follow-ups waiting behind the running turn are left out (they show
+  /// in the composer's queued bar until sent), so paging, the live row, the activity
+  /// indicator, find and prompt jumps all see only what is drawn.
   private var rows: [TranscriptRow] {
     if let overrideItems { return TranscriptRow.rows(for: overrideItems) }
-    return DemoData.isEnabled ? demoRows : session.rows
+    if DemoData.isEnabled { return demoRows }
+    let hidden = session.hiddenQueuedIDs
+    return hidden.isEmpty ? session.rows : session.rows.filter { !hidden.contains($0.id) }
   }
   private var permission: PermissionPrompt? {
     if let overridePermission { return overridePermission }

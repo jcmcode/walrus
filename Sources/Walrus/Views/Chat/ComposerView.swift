@@ -300,6 +300,7 @@ struct ComposerView: View {
           // No ids from a session host that predates queue editing: the rows are display-only.
           if let ids = session.queuedIDs, ids.indices.contains(idx) {
             QueuedRowControls(
+              steer: session.steerableIDs.contains(ids[idx]) ? { session.steerQueued(ids[idx]) } : nil,
               edit: {
                 session.removeQueued(ids[idx], edit: true)
                 focused = true

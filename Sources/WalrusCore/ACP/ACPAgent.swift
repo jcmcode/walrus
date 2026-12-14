@@ -16,6 +16,25 @@ public struct ACPSessionSetup: Sendable {
   }
 }
 
+/// The reply to `_session/steering`.
+public enum SteerOutcome: Sendable, Equatable {
+  /// It joined the running turn, whose `session/prompt` reply now also covers it.
+  case injected
+  /// No turn was running: the prompt is still the client's to send as a `session/prompt`.
+  case promptRequired
+  /// Anything else (`failed`, or an agent that started a detached turn): not known to be
+  /// in the running turn.
+  case other(String)
+
+  init(_ result: JSON) {
+    switch result["outcome"]?.string {
+    case "injected": self = .injected
+    case "promptRequired": self = .promptRequired
+    case let o: self = .other(o ?? "")
+    }
+  }
+}
+
 public struct ACPPromptResult: Sendable {
   public var stopReason: String
   public var usage: JSON?
@@ -34,6 +53,10 @@ public final class ACPAgent {
   public let cwd: String
   public private(set) var agentInfo: JSON?
   public private(set) var capabilities: JSON?
+  /// The agent takes `_session/steering`: a follow-up injected into the running turn
+  /// instead of waiting for it to end. Claude's and Codex's ACP adapters advertise it in
+  /// `initialize`'s top-level `_meta.steering.supported`.
+  public private(set) var supportsSteering = false
 
   /// `session/update` notifications: (sessionId, update).
   public var onUpdate: ((String, JSON) -> Void)?
@@ -143,6 +166,7 @@ public final class ACPAgent {
       ])
     agentInfo = result["agentInfo"]
     capabilities = result["agentCapabilities"]
+    supportsSteering = result["_meta"]?["steering"]?["supported"]?.bool == true
   }
 
   /// Stop the process without blocking (SIGTERM, SIGKILL after a grace period).
@@ -198,6 +222,18 @@ public final class ACPAgent {
     public func encode(_ sessionID: String, blocks: [JSON]) -> RPCConnection.PreparedRequest {
       connection.prepare("session/prompt", ["sessionId": .string(sessionID), "prompt": .array(blocks)])
     }
+
+    /// `_session/steering` for the turn in flight. `promptRequired` makes an agent with no
+    /// running turn hand the prompt back (`SteerOutcome.promptRequired`) instead of
+    /// starting a turn of its own that no `session/prompt` reply would ever end.
+    public func encodeSteer(_ sessionID: String, blocks: [JSON]) -> RPCConnection.PreparedRequest {
+      connection.prepare(
+        "_session/steering",
+        [
+          "sessionId": .string(sessionID), "prompt": .array(blocks),
+          "_meta": ["steering": ["idleBehavior": "promptRequired"]],
+        ])
+    }
   }
 
   /// Write a prompt encoded by `promptEncoder`. Its place on the wire is taken before this
@@ -232,8 +268,13 @@ public final class ACPAgent {
       w?.resume(with: r)
     }
 
-    public func reply() async throws -> ACPPromptResult {
-      let r = try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSON, Error>) in
+    public func reply() async throws -> ACPPromptResult { ACPPromptResult(try await result()) }
+
+    /// What a steer's reply says happened to it.
+    public func steerOutcome() async throws -> SteerOutcome { SteerOutcome(try await result()) }
+
+    private func result() async throws -> JSON {
+      try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSON, Error>) in
         let ready: Result<JSON, Error>? = lock.withLock {
           if let result { return result }
           waiter = c
@@ -241,7 +282,6 @@ public final class ACPAgent {
         }
         if let ready { c.resume(with: ready) }
       }
-      return ACPPromptResult(r)
     }
   }
 

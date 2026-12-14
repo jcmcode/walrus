@@ -32,6 +32,11 @@ public struct TranscriptReducer: Sendable {
   private var mergeBroken = false
   /// Tool calls absorbed into another card (codex "Complete subagent").
   private var foldedToolIDs: Set<String> = []
+  /// Ids of user rows still waiting in their session's queue (`ThreadSession`). A follow-up
+  /// queued mid-turn is appended at once but hidden until it is sent, so streamed output
+  /// merges past such rows at the end instead of splitting the reply around them, and they
+  /// don't end the current plan.
+  package var waitingIDs: Set<String> = []
 
   public init(items: [ChatItem] = []) {
     storage = items
@@ -47,7 +52,7 @@ public struct TranscriptReducer: Sendable {
   private mutating func index(_ item: ChatItem, at i: Int) {
     switch item.kind {
     case .tool: if let id = item.tool?.id { toolIndices[id] = i }
-    case .user: planIndex = nil
+    case .user: if !waitingIDs.contains(item.id) { planIndex = nil }
     case .plan: planIndex = i
     default: break
     }
@@ -55,6 +60,16 @@ public struct TranscriptReducer: Sendable {
 
   /// Force the next chunk to start a new item (e.g. after a turn ends).
   public mutating func breakMerge() { mergeBroken = true }
+
+  /// A prompt reached the agent: a plan it sends from now on is a new card.
+  package mutating func endPlan() { planIndex = nil }
+
+  /// The row streamed text merges into: the last one, past any queued follow-ups after it.
+  private var mergeTarget: Int? {
+    var i = storage.count - 1
+    while i >= 0, storage[i].kind == .user, waitingIDs.contains(storage[i].id) { i -= 1 }
+    return i >= 0 ? i : nil
+  }
 
   /// A streamed mirror edit retains the row's identity, kind and tool index.
   mutating func replacePresentationItem(_ item: ChatItem, at index: Int) {
@@ -64,7 +79,7 @@ public struct TranscriptReducer: Sendable {
   public mutating func append(_ item: ChatItem) {
     index(item, at: storage.count)
     storage.append(item)
-    lastMessageID = nil
+    if !(item.kind == .user && waitingIDs.contains(item.id)) { lastMessageID = nil }
   }
 
   package enum ContentUpdate: String {
@@ -139,7 +154,7 @@ public struct TranscriptReducer: Sendable {
       lastMessageID = mid
       mergeBroken = false
     }
-    if !mergeBroken, let last = storage.indices.last, storage[last].kind == kind,
+    if !mergeBroken, let last = mergeTarget, storage[last].kind == kind,
       mid == nil || lastMessageID == nil || mid == lastMessageID
     {
       guard !text.isEmpty else { return nil }

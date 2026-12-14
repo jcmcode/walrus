@@ -105,13 +105,18 @@ struct RetryPromptBar: View {
   }
 }
 
-/// Edit and remove for one waiting follow-up in the composer's queued bar.
+/// Send now, edit and remove for one waiting follow-up in the composer's queued bar.
 struct QueuedRowControls: View {
+  /// Nil when the agent can't take a follow-up mid-turn (or one is already on its way).
+  let steer: (() -> Void)?
   let edit: () -> Void
   let remove: () -> Void
 
   var body: some View {
     HStack(spacing: 2) {
+      if let steer {
+        button("arrow.up.forward", help: "Send now: the agent reads it at its next step instead of after this turn", action: steer)
+      }
       button("pencil", help: "Edit: move this message back into the composer", action: edit)
       button("xmark", help: "Remove this message from the queue", action: remove)
     }

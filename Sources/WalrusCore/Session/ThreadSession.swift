@@ -109,7 +109,10 @@ public class ThreadSession {
     return queue.filter { !$0.isRetry }.map(\.text)
   }
   @ObservationIgnored private var queue: [QueuedMessage] = [] {
-    didSet { queueRevision += 1 }
+    didSet {
+      queueRevision += 1
+      reducer.waitingIDs = Set(queue.lazy.filter { !$0.isRetry }.map(\.id))
+    }
   }
   /// Bumps with `queue` so observers of `queued` update.
   private var queueRevision = 0
@@ -133,7 +136,7 @@ public class ThreadSession {
   /// is not idle, whatever its status says.
   public var hasPendingPrompts: Bool {
     _ = queueRevision
-    return !queue.isEmpty
+    return !queue.isEmpty || steering != nil
   }
   /// One id per `queued` entry, for removing or editing it. Nil when the queue can only be
   /// shown: a session host from before queue editing, or a subagent, whose parent may be
@@ -142,6 +145,37 @@ public class ThreadSession {
     _ = queueRevision
     return thread.isSubagent ? nil : queue.filter { !$0.isRetry }.map(\.id)
   }
+  /// The `queuedIDs` that "Send now" can steer into the running turn (`steerQueued`): all
+  /// of them once the turn's own prompt is written to an agent that takes
+  /// `_session/steering`; none otherwise, or while one steer is still on its way.
+  public var steerableIDs: [String] {
+    _ = queueRevision
+    guard steeringSupported, steering == nil, turnActive, promptSent, !thread.isSubagent, !thread.isHidden
+    else { return [] }
+    return queue.filter { !$0.isRetry }.map(\.id)
+  }
+  /// Rows the transcript leaves out: follow-ups waiting behind the running turn, shown in
+  /// the composer's queued bar instead. Each moves to where the agent reads it when it is
+  /// handed over (`moveToEnd`), and any still waiting when the turn ends move below its
+  /// reply (`turnEnded`). Only while a turn runs, so a prompt sent while connecting shows
+  /// at once; never a Retry or a prompt held after a failure, which aren't in the queue.
+  public var hiddenQueuedIDs: Set<String> {
+    guard turnStarted != nil, let ids = queuedIDs, !ids.isEmpty else { return [] }
+    return Set(ids)
+  }
+  /// The connected agent takes `_session/steering` (`ACPAgent.supportsSteering`).
+  public private(set) var steeringSupported = false
+  /// The follow-up being steered into the running turn. Out of the queue but not yet known
+  /// to be the agent's: a Stop or a lost connection before it is written puts it back
+  /// with the queue (`dropQueue`, `resetConnection`).
+  private var steering: QueuedMessage?
+  /// `steering` is on the writer, so the agent may have it whatever happens next.
+  @ObservationIgnored private var steerWritten = false
+  /// Bumped by every Stop this process applies (`cancelTurn`), including one the session
+  /// host applies for its window, which doesn't touch `stopCount` here. A steer handed back
+  /// after one is returned rather than run.
+  @ObservationIgnored private var cancels = 0
+
   /// Prompts the agent never received (Stop, a crash, "edit" on a queued row) come back
   /// through here for the composer, after their bubbles have left the transcript.
   @ObservationIgnored public var onPromptsReturned: ((ThreadInfo, [ReturnedPrompt]) -> Void)?
@@ -257,9 +291,11 @@ public class ThreadSession {
   /// Bumped whenever the connection is torn down or replaced; async work
   /// started under an older generation is ignored when it completes.
   @ObservationIgnored private var generation = 0
-  @ObservationIgnored private var turnActive = false
-  /// Whether the active turn's session/prompt has actually been written.
-  @ObservationIgnored private var promptSent = false
+  /// Observed: `steerableIDs` reads it.
+  private var turnActive = false
+  /// Whether the active turn's session/prompt has actually been written. Observed:
+  /// `steerableIDs` reads it.
+  private var promptSent = false
   /// Tests: the turn in flight has its prompt on the writer.
   package var promptWritten: Bool { turnActive && promptSent }
   /// cancel() arrived before the prompt went out: drop it instead.
@@ -474,6 +510,9 @@ public class ThreadSession {
     var bubble = ChatItem(id: id ?? UUID().uuidString, kind: .user, text: trimmed,
       attachments: attachments.isEmpty ? nil : attachments)
     bubble.awaitingSend = true
+    // Queued before its bubble is appended, so the reducer knows the row waits (and a reply
+    // still streaming merges past it rather than splitting around it).
+    queue.append(QueuedMessage(id: bubble.id, text: trimmed, attachments: attachments))
     appendItem(bubble)
     updateThread {
       if $0.title == "New thread" {
@@ -482,7 +521,6 @@ public class ThreadSession {
       }
     }
     flushItems()
-    queue.append(QueuedMessage(id: bubble.id, text: trimmed, attachments: attachments))
     if !needsConnect { pump() }
     return true
   }
@@ -512,6 +550,14 @@ public class ThreadSession {
       let msg = queue.remove(at: i)
       removeBubbles([msg])
       flushItems()
+      return true
+    }
+    // Being steered but not yet written: its task finds `steering` gone and stops.
+    if let s = steering, s.id == id, !steerWritten {
+      steering = nil
+      removeBubbles([s])
+      flushItems()
+      pump()
       return true
     }
     if let failed = failedPrompt, failed.id == id, !failed.sent {
@@ -584,6 +630,162 @@ public class ThreadSession {
     removeBubbles([msg])
     if edit { onPromptsReturned?(thread, [msg.returned]) }
     flushItems()
+  }
+
+  /// "Send now" on a waiting follow-up: steer it into the running turn
+  /// (`_session/steering`) instead of waiting for the turn to end. The agent takes it in at
+  /// its next step (Claude interrupts the reply it is writing, or slots it in between tool
+  /// calls; Codex adds it to the turn), and the turn's own `session/prompt` reply covers
+  /// it. Its bubble moves to the end of the transcript, where the agent reads it.
+  ///
+  /// The agent has it only once it answers `injected`. A turn that ended meanwhile hands it
+  /// back (`promptRequired`) and it goes first in the queue as an ordinary turn; a refusal
+  /// leaves it there with a note; a Stop before the answer returns it to the composer.
+  /// Does nothing unless `steerableIDs` lists it.
+  public func steerQueued(_ id: String) {
+    guard steerableIDs.contains(id), let a = agent, let sid = sessionID,
+      let i = queue.firstIndex(where: { $0.id == id && !$0.isRetry })
+    else { return }
+    let msg = queue.remove(at: i)
+    steering = msg
+    steerWritten = false
+    // Out of the queue, so no longer hidden: placed where the agent will read it in the same
+    // step, never shown back where it was queued.
+    moveToEnd(msg.id)
+    let gen = generation
+    let stops = cancels
+    Task {
+      /// Still this steer's to settle: no Stop, withdrawal, reconnect or crash took it over.
+      @MainActor func current() -> Bool { self.isLive(gen, a) && self.steering?.id == msg.id }
+      guard let encoder = a.promptEncoder else { return self.unsteer(msg, stops) }
+      // As for a turn: a file that is gone (or a mount that doesn't answer) is never sent
+      // as a dead link. Checked again just before the write.
+      if await self.steerFilesGone(msg) {
+        guard current() else { return }
+        return self.unsteer(msg, stops, note: "an attachment can't be found")
+      }
+      guard current() else { return }
+      let request: RPCConnection.PreparedRequest
+      let digests: [Data]?
+      if msg.attachments.isEmpty {
+        request = encoder.encodeSteer(sid, blocks: [["type": "text", "text": .string(msg.text)]])
+        digests = nil
+      } else {
+        let caps = a.promptCapabilities
+        let name = a.agentInfo?["name"]?.string
+        (request, digests) = await Task.detached(priority: .userInitiated) {
+          let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
+          return (encoder.encodeSteer(sid, blocks: blocks), PromptReplay.digests(blocks, agentName: name))
+        }.value
+        guard current() else { return }
+      }
+      // Below anything streamed while its files were read, then on disk as being handed
+      // over before it is, as a turn's prompt is.
+      self.moveToEnd(msg.id)
+      if self.markDispatched(msg.id, true, digests: digests), let saved = self.itemsSaved {
+        let written = await saved()
+        guard current() else { return }
+        guard written else { return self.unsteer(msg, stops, note: "the transcript couldn't be saved") }
+      }
+      if await self.steerFilesGone(msg) {
+        guard current() else { return }
+        return self.unsteer(msg, stops, note: "an attachment can't be found")
+      }
+      guard current() else { return }
+      let sent = a.send(request)
+      guard sent.accepted else { return self.unsteer(msg, stops) }
+      self.steerWritten = true
+      self.pendingSubmissions[msg.id]?.written = true
+      do {
+        let outcome = try await sent.steerOutcome()
+        guard current() else { return }
+        switch outcome {
+        case .injected:
+          self.steering = nil
+          self.steerWritten = false
+          self.markWritten(msg.id)
+          self.reducer.breakMerge()
+          self.pump()
+        case .promptRequired:
+          self.unsteer(msg, stops)
+        case .other(let o):
+          // `failed`, or an adapter that ignored `promptRequired` and ran it as a turn of its
+          // own: not known to be in this turn, so it goes again as an ordinary one.
+          self.unsteer(msg, stops, note: o == "failed" || o.isEmpty ? "the agent couldn't take it" : "the agent answered “\(o)”")
+        }
+      } catch let error as RPCError {
+        guard current() else { return }
+        self.unsteer(msg, stops, note: error.message)
+      } catch {
+        // The connection failed after the write: shown as sent, as a turn's prompt is.
+        guard current() else { return }
+        self.steering = nil
+        self.steerWritten = false
+        self.markWritten(msg.id)
+      }
+    }
+  }
+
+  /// Whether `msg` names a file that can't be read now (`DraftStore.probeAvailable`, which
+  /// is bounded, so a stalled mount counts as missing).
+  private func steerFilesGone(_ msg: QueuedMessage) async -> Bool {
+    guard !msg.attachments.isEmpty else { return false }
+    guard let found = await DraftStore.probeAvailable(msg.attachments) else { return true }
+    return found.contains(false)
+  }
+
+  /// A steer the agent didn't take. After a Stop (`stops` is out of date) it goes back to
+  /// the composer on its own: anything queued now was sent after that Stop and stays. Else
+  /// it is first in the queue again, sent when the turn ends (at once if it already has),
+  /// with an info row saying why when there is a reason worth showing.
+  private func unsteer(_ msg: QueuedMessage, _ stops: Int, note: String? = nil) {
+    guard steering?.id == msg.id else { return }
+    steering = nil
+    steerWritten = false
+    markDispatched(msg.id, false)
+    if stops != cancels {
+      let after = queue
+      queue = []
+      dropQueue(first: msg)
+      queue = after
+      flushItems()
+      pump()
+      return
+    }
+    queue.insert(msg, at: 0)
+    if let note {
+      let when = turnActive ? "it will be sent when this turn ends" : "it will be sent next"
+      appendItem(ChatItem(kind: .info,
+        text: "Couldn't send “\(Self.title(from: msg.text))” into the running turn (\(note)), so \(when)."))
+      flushItems()
+    }
+    pump()
+  }
+
+  /// Puts the waiting bubble `id` where the agent is about to read it: after everything
+  /// but the follow-ups still queued behind it. A follow-up's bubble is added when it is
+  /// queued, so the reply it waited behind has streamed in under it since (hidden
+  /// meanwhile, see `hiddenQueuedIDs`).
+  private func moveToEnd(_ id: String) {
+    moveToTail([id])
+    reducer.breakMerge()
+    reducer.endPlan()
+  }
+
+  /// Moves the bubbles `ids` (in that order) below every row that isn't a queued bubble,
+  /// in one transcript replacement. No-op when they are already there.
+  private func moveToTail(_ ids: [String]) {
+    flushStream()
+    let moving = Set(ids)
+    let waiting = reducer.waitingIDs.union(moving)
+    let all = reducer.items
+    // Rows that aren't queued keep their order; the moved ones follow, then the rest of the queue.
+    let kept = all.filter { !($0.kind == .user && moving.contains($0.id)) }
+    let byID = Dictionary(all.filter { $0.kind == .user && moving.contains($0.id) }.map { ($0.id, $0) },
+      uniquingKeysWith: { a, _ in a })
+    let split = (kept.lastIndex { !($0.kind == .user && waiting.contains($0.id)) } ?? -1) + 1
+    let reordered = Array(kept[..<split]) + ids.compactMap { byID[$0] } + kept[split...]
+    if reordered.map(\.id) != all.map(\.id) { items = reordered }
   }
 
   /// Prompts that were on their way back to a composer when the window that was to take
@@ -749,8 +951,15 @@ public class ThreadSession {
   /// their bubbles leave the transcript, so it never shows a message the agent didn't get.
   /// `first` is the prompt of a turn in flight that was never written to the agent.
   private func dropQueue(first: QueuedMessage? = nil) {
+    // A steer not yet written goes back too, ahead of the follow-ups queued after it.
+    var steered: [QueuedMessage] = []
+    if let s = steering, !steerWritten {
+      steering = nil
+      markDispatched(s.id, false)
+      steered = [s]
+    }
     // A Retry attempt is only dropped: its bubble stays where the failed attempt left it.
-    let unsent = ((first.map { [$0] } ?? []) + queue).filter { !$0.isRetry }
+    let unsent = ((first.map { [$0] } ?? []) + steered + queue).filter { !$0.isRetry }
     queue.removeAll()
     guard !unsent.isEmpty else { return }
     guard !thread.isSubagent, !thread.isHidden else { return settleKept(unsent.map(\.id)) }
@@ -803,6 +1012,7 @@ public class ThreadSession {
   /// The host also calls this for a Stop its window already counted. Any busy children
   /// stopped by `onCancel` go through their own `cancel()`, so their mirrors hear of it.
   func cancelTurn() {
+    cancels += 1
     onCancel?()
     declinePermissions()
     if turnActive {
@@ -821,7 +1031,7 @@ public class ThreadSession {
       // returned bubbles now, or a crash meanwhile brings them back beside the draft.
       flushItems()
       setStatus(.working)
-    } else if !queue.isEmpty {
+    } else if !queue.isEmpty || (steering != nil && !steerWritten) {
       // A dropped Retry attempt leaves its bubble, so it is said to be cancelled.
       let returned = returnsPrompts && !queue.contains { $0.isRetry }
       dropQueue()
@@ -1222,6 +1432,19 @@ public class ThreadSession {
     agent = nil
     sessionID = nil
     isConnected = false
+    steeringSupported = false
+    if let s = steering {
+      steering = nil
+      defer { steerWritten = false }
+      if steerWritten {
+        // The agent may have taken it before the connection went: shown as sent, like a
+        // turn's prompt.
+        markWritten(s.id)
+      } else {
+        markDispatched(s.id, false)
+        queue.insert(s, at: 0)
+      }
+    }
     installingAdapter = false
     replay = nil
     turnActive = false
@@ -1285,6 +1508,7 @@ public class ThreadSession {
       started = a
       try await a.start()
       guard !stale() else { return a.stop() }
+      steeringSupported = a.supportsSteering
       agentVersion = [a.agentInfo?["name"]?.string, a.agentInfo?["version"]?.string]
         .compactMap { $0 }.joined(separator: " ")
 
@@ -1582,12 +1806,14 @@ public class ThreadSession {
 
   private func pump() {
     guard !turnActive, connectTask == nil, let a = agent, let sid = sessionID, isConnected,
-      !modeRestoreFailed, modeChanges == 0, !queue.isEmpty
+      !modeRestoreFailed, modeChanges == 0, !queue.isEmpty, steering == nil
     else { return }
     // A read-only session only ever prompts while the agent reports a read-only mode, so a
     // failed switch (or the agent changing mode) holds prompts instead of running them.
     if preferReadOnlyMode && !inReadOnlyMode { return }
     let msg = queue.removeFirst()
+    // A Retry's bubble already has the failed attempt's output under it.
+    if !msg.isRetry { moveToEnd(msg.id) }
     turnActive = true
     promptSent = false
     turnDropped = false
@@ -1730,6 +1956,9 @@ public class ThreadSession {
     case "refusal": appendItem(ChatItem(kind: .info, text: "The agent refused to continue."))
     default: appendItem(ChatItem(kind: .info, text: "Stopped: \(stopReason)."))
     }
+    // Follow-ups still waiting were hidden while it ran: below its reply now, in queue order.
+    let waiting = queue.filter { !$0.isRetry }.map(\.id)
+    if !waiting.isEmpty { moveToTail(waiting) }
     reducer.breakMerge()
     flushItems()
     // Record activity at turn boundaries so session lists can read the index without watching streaming rows.
@@ -2001,7 +2230,8 @@ public class ThreadSession {
         for i in edited { updateRow(items[i], at: i) }
         if oldCount < items.count {
           rows.append(contentsOf: (oldCount..<items.count).map { i in
-            let row = TranscriptRow(items[i], previousKind: i > 0 ? items[i - 1].kind : nil)
+            // Spaced after the last row on screen, not a hidden queued follow-up.
+            let row = TranscriptRow(items[i], previousKind: items[..<i].last { !isWaiting($0) }?.kind)
             indexSubagentRow(row, at: i)
             return row
           })
@@ -2223,7 +2453,8 @@ public class ThreadSession {
     flushStream()
     withMutation(keyPath: \.items) {
       appendRow(item)
-      reducer.breakMerge()
+      // A queued follow-up isn't where the turn's output ends (see `waitingIDs`).
+      if !isWaiting(item) { reducer.breakMerge() }
       publishSummary()
     }
     onRowEdits?(IndexSet(integer: rows.count - 1))
@@ -2251,9 +2482,12 @@ public class ThreadSession {
     }
   }
 
+  private func isWaiting(_ item: ChatItem) -> Bool { item.kind == .user && reducer.waitingIDs.contains(item.id) }
+
   /// Callers wrap this in `withMutation(keyPath: \.items)`.
   private func appendRow(_ item: ChatItem) {
-    let row = TranscriptRow(item, previousKind: reducer.items.last?.kind)
+    // Spaced after the last row on screen, not a hidden queued follow-up.
+    let row = TranscriptRow(item, previousKind: reducer.items.last { !isWaiting($0) }?.kind)
     indexSubagentRow(row, at: rows.count)
     rows.append(row)
     reducer.append(item)
