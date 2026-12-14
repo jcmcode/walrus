@@ -150,3 +150,31 @@ func subagentBridgeTransportTests(_ t: T) throws {
   try server.start()
   t.eq(try retry.get(), "new run")
 }
+
+/// Every live connection used to park a global-queue worker for its whole life, so ~90 of them
+/// starved the pool. They now read on their own threads.
+func subagentBridgeManyConnectionsTests(_ t: T) throws {
+  var limit = rlimit()
+  getrlimit(RLIMIT_NOFILE, &limit)
+  limit.rlim_cur = min(limit.rlim_max, 4096)
+  setrlimit(RLIMIT_NOFILE, &limit)
+
+  let path = "/tmp/walrus-many-\(UUID().uuidString).sock"
+  let server = SubagentBridgeServer(socketPath: path, secretKey: Data(repeating: 9, count: 32))
+  let token = server.register(threadID: UUID(), depth: 0)
+  server.handler = { _, _, params in params["value"] ?? .null }
+  try server.start()
+  let clients = (0..<130).map { _ in SubagentBridgeClient(socketPath: path, token: token) }
+  defer { clients.forEach { $0.close() }; server.stop() }
+  for client in clients { try client.connect() }
+
+  // Unrelated global-queue work still runs, and a late client is still accepted and answered.
+  let ran = DispatchSemaphore(value: 0)
+  DispatchQueue.global().async { ran.signal() }
+  t.expect(ran.wait(timeout: .now() + 3) == .success)
+  let late = SubagentBridgeClient(socketPath: path, token: token)
+  defer { late.close() }
+  let reply = try late.requestSync("echo", params: ["value": 7], timeout: 5)
+  t.eq(reply, 7)
+  t.eq(try clients[5].requestSync("echo", params: ["value": "x"], timeout: 5), "x")
+}

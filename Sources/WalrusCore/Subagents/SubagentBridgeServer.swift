@@ -65,6 +65,16 @@ private final class BridgeConnection: @unchecked Sendable {
   }
 }
 
+/// Run a blocking loop on its own thread. A connection's `read()` parks for the connection's whole
+/// life; on the shared global pool, ~90 of them starve it (no new bridge clients, other global
+/// work stalls). A thread per connection is bounded by the connection count and leaves the pool free.
+private func runBlocking(_ name: String, _ body: @escaping @Sendable () -> Void) {
+  let thread = Thread(block: body)
+  thread.name = name
+  thread.qualityOfService = .userInitiated
+  thread.start()
+}
+
 /// `sockaddr_un` for `path`, or nil when it doesn't fit (`sun_path` must keep its NUL).
 private func unixAddress(_ path: String) -> sockaddr_un? {
   var addr = sockaddr_un()
@@ -256,7 +266,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       }
       guard registered else { return }
 
-      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      runBlocking("walrus.bridge.server-conn") { [weak self] in
         client.readLines { line in self?.handleLine(line, from: client) }
         client.shutdown()
         self?.removeClient(client)
@@ -376,7 +386,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
       guard !permanentlyClosed else { throw SubagentBridgeServer.BridgeError.closed }
       connection = client
     }
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+    runBlocking("walrus.bridge.client-conn") { [weak self] in
       client.readLines { line in self?.receive(line, from: client) }
       self?.dropConnection(client)
     }
@@ -482,7 +492,8 @@ public final class SubagentBridgeClient: @unchecked Sendable {
 
   public func request(_ method: String, params: [String: JSON] = [:]) async throws -> JSON {
     try await withCheckedThrowingContinuation { cont in
-      DispatchQueue.global(qos: .userInitiated).async { [self] in
+      // requestSync parks until the reply (a long poll can take 25 s), so it gets its own thread.
+      runBlocking("walrus.bridge.request") { [self] in
         cont.resume(with: Result { try self.requestSync(method, params: params) })
       }
     }
