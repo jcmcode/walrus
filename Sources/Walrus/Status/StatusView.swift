@@ -13,6 +13,8 @@ struct StatusView: View {
   var onOpenThread: () -> Void = {}
 
   @State private var showSettings = false
+  /// Threads whose transcript cache is newer than the report, stat-ed off the main thread.
+  @State private var changedTranscripts: Set<UUID> = []
 
   /// The live project (its status changes as runs finish); the snapshot's copy as a fallback.
   private var current: Project { model.projects.first { $0.id == project.id } ?? project }
@@ -43,6 +45,19 @@ struct StatusView: View {
     .frame(width: 500, height: 580)
     .background(Theme.panel)
     .onAppear { showSettings = showSettingsInitially }
+    .task(id: changeKey) {
+      guard let report else { return changedTranscripts = [] }
+      let ids = report.threads.compactMap(\.threadID)
+      changedTranscripts = await model.statusTranscriptsChanged(ids, since: report)
+    }
+  }
+
+  /// Re-stat the transcripts when the report is replaced or a thread was written to.
+  private var changeKey: [Double] {
+    guard let report else { return [] }
+    let ids = Set(report.threads.compactMap(\.threadID))
+    let latest = model.threads.filter { ids.contains($0.id) }.map(\.updated.timeIntervalSince1970).max() ?? 0
+    return [(report.readAt ?? report.generated).timeIntervalSince1970, latest]
   }
 
   // MARK: Header
@@ -297,7 +312,7 @@ struct StatusView: View {
       ? nil
       : entry.threadID == nil ? "Unlinked" : (info?.archived == true ? "Archived" : "Deleted")
     // Activity after the report means the item may already be dealt with (or have changed).
-    let changedSince = target.flatMap { t in report.map { model.statusThreadChanged(t, since: $0) } } ?? false
+    let changedSince = target.flatMap { t in report.map { model.statusThreadChanged(t, since: $0, changedTranscripts: changedTranscripts) } } ?? false
     let unavailableHelp: String =
       entry.threadID == nil
       ? "Couldn't match this item to one thread"
@@ -471,8 +486,26 @@ struct StatusProjectControls: View {
 
   private var status: ProjectStatus? { model.statusReport(for: project.id) }
   private var isOn: Bool { status?.isOn != false }
+  /// Filled in by `.task` (the transcripts are stat-ed off the main thread); the schedule
+  /// reads as "not waiting" until it lands.
+  @State private var waitingForActivity = false
 
   var body: some View {
+    content
+      .task(id: activityKey) { waitingForActivity = await model.statusWaitingForActivity(for: project) }
+  }
+
+  private var activityKey: [Double] {
+    let open = StatusDigest.openThreads(model.threads, in: project.id)
+    return [
+      Double(open.count), open.map(\.updated.timeIntervalSince1970).max() ?? 0,
+      status?.activityWatermark?.timeIntervalSince1970 ?? 0, status?.lastRun?.timeIntervalSince1970 ?? 0,
+      Double(model.statusSettings(for: project).intervalMinutes ?? 0),
+      model.statusSettings(for: project).onlyWhenActive ? 1 : 0,
+    ]
+  }
+
+  @ViewBuilder private var content: some View {
     if showSwitch {
       Toggle(
         "\(StatusFeature.name) for this project",
@@ -518,7 +551,7 @@ struct StatusProjectControls: View {
     guard settings.intervalMinutes != nil else { return StatusSchedule.summary(settings) }
     let hasOpenThreads = !StatusDigest.openThreads(model.threads, in: project.id).isEmpty
     if hasOpenThreads, settings.onlyWhenActive, project.status?.coveredActivity != nil {
-      return model.statusScheduleSummary(for: project)
+      return StatusSchedule.summary(settings, lastRun: project.status?.lastRun, waitingForActivity: waitingForActivity, now: Date())
     }
     return StatusSchedule.summary(
       settings, lastRun: project.status?.lastRun, waitingForActivity: false, hasOpenThreads: hasOpenThreads, now: Date())

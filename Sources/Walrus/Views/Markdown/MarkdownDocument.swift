@@ -52,6 +52,12 @@ final class MarkdownDocument: Identifiable {
   /// The disk text the user chose to keep their edits over ("Keep Mine"), so saving over
   /// that version doesn't ask again.
   @ObservationIgnored private var overriddenDisk: String?
+  /// Bumped by every write, so a Keep Mine read that was started before it is dropped.
+  @ObservationIgnored private var saveEpoch = 0
+  @ObservationIgnored private var keepMineTask: Task<Void, Never>?
+  /// Callers of a save whose disk check (and any overwrite prompt) is still pending. A
+  /// second ⌘S joins it, so one document never has two saves or two alerts at once.
+  @ObservationIgnored var saveWaiters: [(Bool) -> Void]?
   var mode: EditorMode
   /// A file link belongs to the chat that opened it, even if another split pane has focus.
   var discussionThread: UUID?
@@ -232,19 +238,44 @@ final class MarkdownDocument: Identifiable {
   }
 
   /// Keep the edits on screen and stop offering the disk version (the next save replaces it).
+  /// The banner goes at once; the file is read off the main thread, and a save that starts
+  /// meanwhile waits for it (`diskConflictAsync`) so it can't ask about a version just kept.
   func keepMine() {
     changedOnDisk = false
-    if let url, case .text(let disk, let target) = ScratchDocument.read(url) {
-      savedTarget = target
-      overriddenDisk = disk
+    guard let url else { return }
+    let epoch = saveEpoch
+    let previous = keepMineTask
+    keepMineTask = Task { [weak self] in
+      await previous?.value
+      let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
+      // A save in between made its own text the saved one; this read is older than that.
+      guard let self, self.saveEpoch == epoch, self.url == url,
+        case .text(let disk, let target) = result else { return }
+      self.savedTarget = target
+      self.overriddenDisk = disk
     }
   }
 
   /// The file holds something other than what this document last loaded or saved (an agent
   /// wrote it since), and the user hasn't chosen to keep their edits over that version.
+  /// Reads the file on the calling thread: only for quit, where the user is already waiting
+  /// on a modal; ⌘S uses `diskConflictAsync`.
   func diskConflict() -> Bool {
     guard let url else { return false }
-    switch ScratchDocument.read(url) {
+    return conflict(for: ScratchDocument.read(url))
+  }
+
+  /// `diskConflict` with the read off the main thread. It judges the file against the
+  /// document's state when the read lands, so typing during the read isn't lost track of.
+  func diskConflictAsync() async -> Bool {
+    await keepMineTask?.value
+    guard let url else { return false }
+    let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
+    return conflict(for: result)
+  }
+
+  private func conflict(for result: ScratchDocument.DiskRead) -> Bool {
+    switch result {
     case .text(let disk, _):
       return !FileTextBuffer.matches(disk, buffer.savedText, csv: isCSV)
         && overriddenDisk.map { FileTextBuffer.matches(disk, $0, csv: isCSV) } != true
@@ -268,6 +299,7 @@ final class MarkdownDocument: Identifiable {
     let snapshot = text
     // A read already in flight is older than this save; don't let it land afterwards.
     readGeneration += 1
+    saveEpoch += 1
     do {
       try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
       let expected = url == dest.standardizedFileURL ? savedTarget : nil
@@ -306,20 +338,40 @@ enum MarkdownPanelActions {
   /// Save in place, or ask where for a new document. `done` gets whether it was saved.
   /// Nothing is written for a document without edits (so ⌘S can't revert an agent's newer
   /// version), and overwriting a version the user hasn't seen asks first.
-  static func save(_ doc: MarkdownDocument, in window: NSWindow?, done: @escaping (Bool) -> Void = { _ in }) {
+  ///
+  /// The disk check runs off the main thread, so `done` can come later. `blocking` keeps the
+  /// synchronous check for quit and project removal, which need the answer before they return.
+  static func save(
+    _ doc: MarkdownDocument, in window: NSWindow?, blocking: Bool = false,
+    done: @escaping (Bool) -> Void = { _ in }
+  ) {
     guard doc.canSave else { return done(false) }
     if doc.isUntitled { return saveAs(doc, in: window, done: done) }
     guard doc.isDirty else { return done(true) }
-    guard doc.diskConflict() else { return done(doc.write()) }
-    let alert = NSAlert()
-    alert.messageText = "\(doc.title) changed on disk"
-    alert.informativeText = "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours."
-    alert.addButton(withTitle: "Cancel")
-    let overwrite = alert.addButton(withTitle: "Overwrite")
-    overwrite.hasDestructiveAction = true
-    alert.run(on: window) { response in
-      if response == .alertSecondButtonReturn { done(doc.write()) } else { done(false) }
+    if doc.saveWaiters != nil { return doc.saveWaiters?.append(done) ?? () }
+    doc.saveWaiters = [done]
+    func finish(_ saved: Bool) {
+      let waiters = doc.saveWaiters ?? []
+      doc.saveWaiters = nil
+      for waiter in waiters { waiter(saved) }
     }
+    func proceed(_ conflict: Bool) {
+      // Saved, reloaded or closed while the file was being read.
+      guard doc.canSave else { return finish(false) }
+      guard doc.isDirty else { return finish(true) }
+      guard conflict else { return finish(doc.write()) }
+      let alert = NSAlert()
+      alert.messageText = "\(doc.title) changed on disk"
+      alert.informativeText = "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours."
+      alert.addButton(withTitle: "Cancel")
+      let overwrite = alert.addButton(withTitle: "Overwrite")
+      overwrite.hasDestructiveAction = true
+      alert.run(on: window) { response in
+        finish(response == .alertSecondButtonReturn ? doc.write() : false)
+      }
+    }
+    if blocking { return proceed(doc.diskConflict()) }
+    Task { @MainActor in proceed(await doc.diskConflictAsync()) }
   }
 
   /// Ask for a location (defaulting to the project folder) and save there. The panel is a

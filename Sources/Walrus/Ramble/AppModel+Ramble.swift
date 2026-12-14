@@ -20,6 +20,20 @@ extension AppModel {
 
   var openRamble: Ramble? { ramble(openRambleID) }
 
+  /// The planner's session if it is already live. Cheap and safe for a view's `body`, unlike
+  /// `plannerSession(for:)`, which reads the planner's transcript from disk on first use.
+  func livePlannerSession(for ramble: Ramble) -> ThreadSession? {
+    ramble.plannerThreadID.flatMap { existingSession($0) }
+  }
+
+  /// Bring the planner's session up with its transcript read off the main thread
+  /// (`loadSession`); a view calls it from `.task` and then sees `livePlannerSession`.
+  func loadPlannerSession(for ramble: Ramble) async {
+    guard let id = ramble.plannerThreadID, existingSession(id) == nil,
+      let thread = threadInfo(for: id) else { return }
+    _ = await loadSession(for: thread)
+  }
+
   func plannerSession(for ramble: Ramble) -> ThreadSession? {
     guard let id = ramble.plannerThreadID, let t = threadInfo(for: id) else { return nil }
     return existingSession(id) ?? session(for: t)

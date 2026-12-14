@@ -20,7 +20,7 @@ struct RambleView: View {
     _selectedPane = State(initialValue: ramble.tasks.isEmpty || hasDraft ? .conversation : .sessions)
   }
 
-  private var planner: ThreadSession? { itemsOverride == nil ? model.plannerSession(for: ramble) : nil }
+  private var planner: ThreadSession? { itemsOverride == nil ? model.livePlannerSession(for: ramble) : nil }
   private var busy: Bool {
     busyOverride ?? (model.ramblePreparing.contains(ramble.id) || planner?.isBusy == true || planner?.queued.isEmpty == false)
   }
@@ -68,6 +68,11 @@ struct RambleView: View {
       }
     }
     .themedSurface(.content)
+    // The planner's transcript is read from disk off the main thread; `planner` fills in
+    // when its session is published.
+    .task(id: ramble.plannerThreadID) {
+      if itemsOverride == nil { await model.loadPlannerSession(for: ramble) }
+    }
     .onKeyPress(.escape) {
       model.closeRamble()
       return .handled

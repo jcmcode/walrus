@@ -278,7 +278,7 @@ extension AppModel {
       for doc in dirty {
         var saved = false
         // No window: the panel runs modally, so `done` is called before this returns.
-        MarkdownPanelActions.save(doc, in: nil) { saved = $0 }
+        MarkdownPanelActions.save(doc, in: nil, blocking: true) { saved = $0 }
         if !saved {
           reveal(doc)
           return false
@@ -317,7 +317,7 @@ extension AppModel {
       let discard = alert.addButton(withTitle: "Don't Save")
       discard.hasDestructiveAction = true
       if alert.runModal() == .alertFirstButtonReturn {
-        for doc in dirty { MarkdownPanelActions.save(doc, in: nil) }
+        for doc in dirty { MarkdownPanelActions.save(doc, in: nil, blocking: true) }
       }
     }
     for doc in dock.docs { doc.close() }

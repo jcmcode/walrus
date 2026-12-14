@@ -348,6 +348,16 @@ func agentReadinessTests(_ t: T) throws {
 }
 
 func shellTests(_ t: T) throws {
+  // A warm-up racing concurrent first reads yields one environment for everyone.
+  Shell.warmEnvironment()
+  nonisolated(unsafe) var paths: [String] = []
+  let lock = NSLock()
+  DispatchQueue.concurrentPerform(iterations: 8) { _ in
+    let path = Shell.environment["PATH"] ?? ""
+    lock.lock(); paths.append(path); lock.unlock()
+  }
+  t.eq(Set(paths).count, 1)
+  t.expect(paths.first?.contains("/usr/bin") == true, "PATH has the fallback entries")
   t.eq(Shell.quote("abc"), "abc")
   t.eq(Shell.quote("a b"), "'a b'")
   t.eq(Shell.quote("it's"), "'it'\\''s'")

@@ -230,7 +230,11 @@ enum MarkdownSnapshots: SnapshotArea {
     try "# Agent v5\n".write(to: plan, atomically: true, encoding: .utf8)
     try expect(doc.diskConflict(), "newer disk version is a conflict")
     doc.keepMine()
-    try expect(!doc.diskConflict(), "kept edits save without asking")
+    var asyncConflict: Bool?
+    Task { @MainActor in asyncConflict = await doc.diskConflictAsync() }
+    spin(3) { asyncConflict != nil }
+    try expect(asyncConflict == false, "kept edits save without asking")
+    try expect(!doc.diskConflict(), "kept edits save without asking (blocking check)")
     try expect(doc.write(), "save after keeping mine")
 
     // A link clicked before the agent wrote the file: it shows up once written.
