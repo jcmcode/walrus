@@ -39,10 +39,11 @@ final class FileWatcher: @unchecked Sendable {
     guard !cancelled else { return }
     let fd = open(path, O_EVTONLY)
     guard fd >= 0 else {
-      // File may be mid-replace (atomic write); try again shortly.
-      if retries > 0 {
-        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.attach(retries: retries - 1) }
-      }
+      // File may be mid-replace (atomic write); try again shortly, then slowly so a file that
+      // reappears much later is still picked up. The retry stops with `cancel()`.
+      if retries == 0 { NSLog("walrus: file watcher can't open %@; retrying every 2s", path) }
+      let delay = retries > 0 ? 0.15 : 2.0
+      queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.attach(retries: max(retries - 1, -1)) }
       return
     }
     let src = DispatchSource.makeFileSystemObjectSource(

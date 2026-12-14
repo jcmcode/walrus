@@ -296,6 +296,9 @@ struct NewThreadSheet: View {
     }
     .onChange(of: project.id) {
       selectedAgent = nil
+      // Picks made for the old project would otherwise override the new project's remembered
+      // launch (`launch` prefers `launches`), so start each agent from the new defaults.
+      launches = [:]
       loadBranches()
     }
     .task(id: terminalUI) { await loadOffers() }

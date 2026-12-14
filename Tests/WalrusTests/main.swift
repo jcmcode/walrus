@@ -50,6 +50,8 @@ runSuites([
   ("sessions.host-channel", hostControlChannelTests),
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
+  ("tmux.dead", tmuxDeadParsingTests),
+  ("acp.rpc-lingering", rpcLingeringStdoutTests),
   ("worktree-setup.copy", worktreeSetupCopyTests),
   ("worktree-setup.decode", worktreeSetupDecodeTests),
   ("worktree-setup.fresh", worktreeSetupFreshTests),

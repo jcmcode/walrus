@@ -124,7 +124,15 @@ public enum Tmux {
   /// True when session `name` exists but its process has exited (a pane kept by remain-on-exit).
   public static func isDead(_ name: String) -> Bool {
     let r = Shell.run(["tmux", "-L", socket, "list-panes", "-t", "=\(name)", "-F", "#{pane_dead}"])
-    return r.ok && r.stdout.split(separator: "\n").allSatisfy { $0 == "1" }
+    return r.ok && allPanesDead(r.stdout)
+  }
+
+  /// Parses `list-panes -F #{pane_dead}` output. Empty output says nothing about the panes
+  /// (`allSatisfy` on no lines would be vacuously true and have callers kill a live
+  /// session), so only at least one pane with every pane reporting `1` counts as dead.
+  package static func allPanesDead(_ output: String) -> Bool {
+    let flags = output.split(separator: "\n")
+    return !flags.isEmpty && flags.allSatisfy { $0 == "1" }
   }
 
   public static func kill(_ name: String) {
