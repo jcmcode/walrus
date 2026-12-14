@@ -1609,4 +1609,11 @@ func bridgeFeatureTests(_ t: T) throws {
   let browserOnly = BridgeFeatures.grants(["subagentTools": false, "browser": true])
   t.expect(!browserOnly.subagents && browserOnly.browser)
   t.expect(BridgeFeatures.metaTimeout > 0 && BridgeFeatures.metaTimeout <= 10)
+
+  // A recovered meta notifies only when the client was served the no-meta listing.
+  t.expect(BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: true, recovered: tools))
+  t.expect(!BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: false, recovered: tools))
+  t.expect(!BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: true, recovered: []))
+  t.expect(!BridgeFeatures.metaRetryDelays.isEmpty && BridgeFeatures.metaRetryDelays.reduce(0, +) < 600)
+  t.expect(BridgeFeatures.metaTimeout + BridgeFeatures.listMetaTimeout < 10)
 }
