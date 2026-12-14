@@ -80,7 +80,9 @@ public enum PaneDropZone: Equatable, Sendable {
     if frame.maxY >= workspace.height - slack { sides.append((.bottom, size.height - point.y)) }
     // In a small pane the band is at most half its side band, so the pane can still be split.
     let band = { (edge: PaneEdge) in
-      min(outerBand, (edge.axis == .horizontal ? size.width : size.height) * edgeFraction / 2)
+      // The top side band starts below the header, like `zone(at:in:header:)`'s.
+      let side = edge.axis == .horizontal ? size.width : size.height - (edge == .top ? max(0, header) : 0)
+      return min(outerBand, side * edgeFraction / 2)
     }
     // A point a little outside the pane (a drag reported on its border) counts as on the side.
     guard let nearest = sides.map({ ($0.0, max(0, $0.1)) }).filter({ $0.1 < band($0.0) }).min(by: { $0.1 < $1.1 })

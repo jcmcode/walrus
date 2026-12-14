@@ -414,9 +414,9 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
   /// already along that axis (`outerShare`). A pane already shown moves there; a hidden thread
   /// brings its stashed companions, like a drop beside a pane. A companion stays its owner's
   /// only when everything left on screen is its own group.
-  @discardableResult
   /// `ownerRelated` is `place`'s: a pane the app knows belongs to the owner's lineage (a subagent
   /// beside its chat's browser) counts as the owner's own.
+  @discardableResult
   public mutating func placeAtEdge(
     _ id: UUID, edge: PaneEdge, ownerRelated: (_ pane: UUID, _ owner: UUID) -> Bool = { _, _ in false }
   ) -> Bool {

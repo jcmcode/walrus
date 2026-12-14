@@ -5,7 +5,8 @@ import WalrusCore
 
 /// Drives session drops through a mounted sidebar and workspace (part of
 /// `WALRUS_SNAPSHOT_ONLY=Workspace`): the drag goes to whichever view AppKit would pick under
-/// the pointer, exactly as a real drag would, and the layout must change the way the preview said.
+/// the pointer, exactly as a real drag would, and each drop must leave the layout it aims for
+/// (the zones themselves are checked in `workspace.drop-zone` and `workspace.drop-outer`).
 /// Prints `pane drag: ok` or one `FAIL` line per problem. Runs in a hidden window; the user's
 /// pointer and focus are never touched.
 @MainActor
