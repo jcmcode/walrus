@@ -12,6 +12,7 @@ runSuites([
   ("handoff.workspace", handoffWorkspaceTests),
   ("launch.activation", launchActivationTests),
   ("store", storeTests),
+  ("state.tolerant-decode", stateTolerantDecodeTests),
   ("session.launchOptions", threadLaunchOptionsTests),
   ("ramble.parse", rambleParseTests),
   ("ramble.merge", rambleMergeTests),

@@ -16,6 +16,46 @@ public struct AppState: Codable, Sendable {
   public var rambles: [Ramble]?
 
   public init() {}
+
+  private enum CodingKeys: String, CodingKey {
+    case projects, threads, lastAgent, workspace, workspaces, activeProject, rambles
+  }
+
+  /// One unreadable project, thread, ramble or layout is dropped (and logged) rather than
+  /// failing the file, which `Store.load()` would answer by starting empty. A project or
+  /// thread missing its identity fields is the only thing that can't be repaired. A layout
+  /// that can't be read comes back as a fresh empty one, since `ProjectSpaces` rebuilds it.
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    projects = c.lossyArray(Project.self, forKey: .projects, in: "state", decoder: decoder) ?? []
+    threads = c.lossyArray(ThreadInfo.self, forKey: .threads, in: "state", decoder: decoder) ?? []
+    lastAgent = c.lenient(String.self, forKey: .lastAgent, in: "state", decoder: decoder)
+    // Dropped (not reset) when unreadable: nil is what makes the migration from `workspaces` work.
+    workspace = c.lenient(WorkspaceLayout.self, forKey: .workspace, in: "state", decoder: decoder)
+    activeProject = c.lenient(UUID.self, forKey: .activeProject, in: "state", decoder: decoder)
+    rambles = c.lossyArray(Ramble.self, forKey: .rambles, in: "state", decoder: decoder)
+    if let saved = c.lenient([String: LenientLayout].self, forKey: .workspaces, in: "state", decoder: decoder) {
+      workspaces = saved.mapValues { $0.layout ?? WorkspaceLayout() }
+      for (key, layout) in saved where layout.layout == nil {
+        DecodeLosses.note("state.workspaces[\(key)]", layout.error, in: decoder)
+      }
+    }
+  }
+
+  /// A layout whose failure is kept for the caller to log, instead of failing its dictionary.
+  private struct LenientLayout: Decodable {
+    let layout: WorkspaceLayout?
+    let error: Error?
+    init(from decoder: Decoder) throws {
+      do {
+        layout = try WorkspaceLayout(from: decoder)
+        error = nil
+      } catch {
+        layout = nil
+        self.error = error
+      }
+    }
+  }
 }
 
 extension ThreadInfo {
@@ -73,15 +113,28 @@ public final class Store: @unchecked Sendable {
 
   public func load() -> AppState {
     guard let data = try? Data(contentsOf: stateURL) else { return AppState() }
+    let losses = DecodeLosses.Collector()
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = Self.decoder.dateDecodingStrategy
+    decoder.userInfo[DecodeLosses.collectorKey] = losses
     do {
-      return try Self.decoder.decode(AppState.self, from: data)
+      let state = try decoder.decode(AppState.self, from: data)
+      // Something unreadable was dropped (and logged). The next save rewrites the file
+      // without it, so keep the original where it can be recovered by hand.
+      if losses.count > 0 { keepAside(reason: "dropped \(losses.count) unreadable value(s)") }
+      return state
     } catch {
       // Never silently lose the index: keep the unreadable file aside.
-      let stamp = Int(Date().timeIntervalSince1970)
-      let backup = stateURL.appendingPathExtension("bad-\(stamp)")
-      try? FileManager.default.copyItem(at: stateURL, to: backup)
+      keepAside(reason: "unreadable: \(error.localizedDescription)")
       return AppState()
     }
+  }
+
+  private func keepAside(reason: String) {
+    let stamp = Int(Date().timeIntervalSince1970)
+    let backup = stateURL.appendingPathExtension("bad-\(stamp)")
+    try? FileManager.default.copyItem(at: stateURL, to: backup)
+    NSLog("walrus: state.json %@; original kept as %@", reason, backup.lastPathComponent)
   }
 
   /// The index only if it exists and decodes. `load()` falls back to an empty state, which a
