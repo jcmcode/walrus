@@ -1136,7 +1136,7 @@ struct LiveElapsedLabel: NSViewRepresentable {
       text.string = label
       text.frame = CGRect(origin: .zero, size: fit)
       if fit != textSize {
-        let grew = fit.width > textSize.width
+        let grew = fit.width != textSize.width
         textSize = fit
         invalidateIntrinsicContentSize()
         // A wider label must be laid out again. State is changed outside the view update.
