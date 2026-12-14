@@ -1632,7 +1632,11 @@ struct ScratchEditorView: View {
                                  hasUnsavedEdits: doc.isDirty,
                                  onDiscuss: { _ in if context.isWindow { model.showMainWindow() } })
             } else {
-              MarkdownDocumentView(text: previewText, directory: doc.url.deletingLastPathComponent().path) { path in
+              // `open` depends only on the pane `id` and whether this is a window, so that is the owner.
+              MarkdownDocumentView(
+                text: previewText, directory: doc.url.deletingLastPathComponent().path,
+                linkOwner: "scratch-\(id)-\(context.isWindow)"
+              ) { path in
                 openFromPreview(path)
               }
             }

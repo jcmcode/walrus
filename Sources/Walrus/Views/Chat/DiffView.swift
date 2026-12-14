@@ -145,7 +145,10 @@ struct DiffView: View {
     return cache
   }()
 
-  static func purgeCache() { cache.removeAllObjects() }
+  static func purgeCache() {
+    cache.removeAllObjects()
+    blockTextCache.removeAllObjects()
+  }
   static func isCached(_ key: String) -> Bool { cache.object(forKey: key as NSString) != nil }
 
   private func store(_ diff: LineDiff.Result) {
@@ -180,7 +183,7 @@ struct DiffView: View {
       GeometryReader { geo in
         ScrollView([.horizontal, .vertical]) {
           if rowCount <= Self.blockLimit {
-            block(lines, minWidth: geo.size.width)
+            block(diff, lines, minWidth: geo.size.width)
               .frame(minWidth: geo.size.width, minHeight: contentHeight, alignment: .topLeading)
           } else {
             LazyVStack(alignment: .leading, spacing: 0) {
@@ -261,24 +264,10 @@ struct DiffView: View {
   /// one selectable `Text` per line, a 20-line edit built about 200 views and ~20
   /// separate text selections. The code is now one selection, so several lines can be
   /// copied at once, and still without the line numbers.
-  private func block(_ lines: [EditDiffLine], minWidth: CGFloat) -> some View {
-    let digits = max(3, String(lines.compactMap { max($0.oldNo ?? 0, $0.newNo ?? 0) }.max() ?? 0).count)
-    var gutter = AttributedString()
-    var code = AttributedString()
-    for (i, l) in lines.enumerated() {
-      let end = i == lines.count - 1 ? "" : "\n"
-      var numbers = AttributedString(
-        l.kind == .gap
-          ? String(repeating: " ", count: 2 * (digits + 1))
-          : Self.number(l.oldNo, digits: digits) + Self.number(l.newNo, digits: digits))
-      numbers.foregroundColor = Theme.textFaint
-      var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
-      sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
-      gutter += numbers + sign
-      var text = AttributedString((l.kind == .gap ? "⋯" : Self.singleLine(l.text)) + end)
-      text.foregroundColor = l.kind == .gap ? Theme.textFaint : l.kind == .del ? Theme.textDim : Theme.text
-      code += text
-    }
+  private func block(_ diff: LineDiff.Result?, _ lines: [EditDiffLine], minWidth: CGFloat) -> some View {
+    let text = blockText(diff, lines)
+    let gutter = text.gutter
+    let code = text.code
     let kinds = lines.map(\.kind)
     return HStack(alignment: .top, spacing: 0) {
       Text(gutter)
@@ -308,6 +297,60 @@ struct DiffView: View {
         }
       }
     }
+  }
+
+  /// The two attributed strings of `block`. Building them walks every line, so they are kept
+  /// beside the diff result and rebuilt only for another source or another theme (their
+  /// colors are resolved when built).
+  private final class BlockText {
+    let source: LineDiff.Source?
+    let themeKey: Int
+    let gutter: AttributedString
+    let code: AttributedString
+    init(source: LineDiff.Source?, themeKey: Int, gutter: AttributedString, code: AttributedString) {
+      self.source = source
+      self.themeKey = themeKey
+      self.gutter = gutter
+      self.code = code
+    }
+  }
+
+  private static let blockTextCache: NSCache<NSString, BlockText> = {
+    let cache = NSCache<NSString, BlockText>()
+    cache.countLimit = 120
+    return cache
+  }()
+
+  private func blockText(_ diff: LineDiff.Result?, _ lines: [EditDiffLine]) -> BlockText {
+    var hasher = Hasher()
+    hasher.combine(Theme.palette.colorCacheKey)
+    let themeKey = hasher.finalize()
+    if let source = diff?.source,
+      let hit = Self.blockTextCache.object(forKey: cacheKey as NSString),
+      hit.source == source, hit.themeKey == themeKey
+    {
+      return hit
+    }
+    let digits = max(3, String(lines.compactMap { max($0.oldNo ?? 0, $0.newNo ?? 0) }.max() ?? 0).count)
+    var gutter = AttributedString()
+    var code = AttributedString()
+    for (i, l) in lines.enumerated() {
+      let end = i == lines.count - 1 ? "" : "\n"
+      var numbers = AttributedString(
+        l.kind == .gap
+          ? String(repeating: " ", count: 2 * (digits + 1))
+          : Self.number(l.oldNo, digits: digits) + Self.number(l.newNo, digits: digits))
+      numbers.foregroundColor = Theme.textFaint
+      var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
+      sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
+      gutter += numbers + sign
+      var text = AttributedString((l.kind == .gap ? "⋯" : Self.singleLine(l.text)) + end)
+      text.foregroundColor = l.kind == .gap ? Theme.textFaint : l.kind == .del ? Theme.textDim : Theme.text
+      code += text
+    }
+    let built = BlockText(source: diff?.source, themeKey: themeKey, gutter: gutter, code: code)
+    if diff != nil { Self.blockTextCache.setObject(built, forKey: cacheKey as NSString) }
+    return built
   }
 
   /// Characters text layout treats as line breaks even inside one diff line.

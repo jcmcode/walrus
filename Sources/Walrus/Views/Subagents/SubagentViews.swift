@@ -163,23 +163,29 @@ struct CrossSubagentStatusIcon: View {
 }
 
 /// "12s", "3m 04s"; ticks every second while running.
+///
+/// A running subagent's time is an AppKit text layer set on a timer (`LiveElapsedLabel`), not
+/// a `TimelineView`: that re-lays out the enclosing transcript card, strip or header every
+/// tick for as long as the subagent runs.
 struct ElapsedText: View {
   let info: SubagentInfo
-  var font: Font = Theme.mono(10.5)
+  /// Bumped when the label gets wider, so SwiftUI asks for its size again (see `LiveElapsedLabel`).
+  @State private var widthRevision = 0
+  var size: CGFloat = 10.5
   var color: Color = Theme.textMuted
 
   var body: some View {
     if info.isRunning {
-      TimelineView(.periodic(from: .now, by: 1)) { ctx in
-        label(info.elapsed(at: ctx.date))
-      }
+      LiveElapsedLabel(
+        startedAt: info.startedAt, size: size, color: color,
+        fontName: ThemeState.shared.resolvedMonoFontName, revision: widthRevision,
+        onResize: { widthRevision &+= 1 }
+      )
+      .accessibilityLabel(Self.format(info.elapsed()))
     } else {
-      label(info.reportedDurationMs.map { Double($0) / 1000 } ?? info.elapsed())
+      Text(Self.format(info.reportedDurationMs.map { Double($0) / 1000 } ?? info.elapsed()))
+        .font(Theme.mono(size)).foregroundStyle(color).monospacedDigit()
     }
-  }
-
-  private func label(_ t: TimeInterval) -> some View {
-    Text(Self.format(t)).font(font).foregroundStyle(color).monospacedDigit()
   }
 
   static func format(_ t: TimeInterval) -> String {
@@ -653,7 +659,7 @@ struct SubagentChip: View {
           .lineLimit(1).truncationMode(.tail)
           .frame(maxWidth: 180, alignment: .leading)
           .fixedSize(horizontal: true, vertical: false)
-        ElapsedText(info: info, font: Theme.mono(10), color: Theme.textFaint)
+        ElapsedText(info: info, size: 10, color: Theme.textFaint)
       }
       .padding(.leading, 6).padding(.trailing, 8).padding(.vertical, 3.5)
       .background(hover ? Theme.raised : Theme.panel, in: Capsule())
@@ -766,7 +772,7 @@ struct SubagentDetailView: View {
           Text(subagentStatusLabel(info.status))
             .font(Theme.ui(11.5, .medium))
             .foregroundStyle(subagentTint(info.status))
-          ElapsedText(info: info, font: Theme.mono(11))
+          ElapsedText(info: info, size: 11)
         }
         .padding(.horizontal, 8).padding(.vertical, 3)
         .background(subagentTint(info.status).opacity(0.1), in: Capsule())
@@ -1017,5 +1023,125 @@ private struct CrossSubagentDetailView: View {
         .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
     }
     .buttonStyle(.plain)
+  }
+}
+
+/// A running subagent's elapsed time. Like `TurnElapsedLabel`, the string lives in a text layer
+/// that a timer sets once a second, so a tick costs no SwiftUI body pass and no layout. Unlike
+/// it, the label hugs its text (it sits in chips and headers of different fonts); its width
+/// changes only when the text gets longer ("9s" to "10s", "59s" to "1m 00s"), which is
+/// rare, and only then is the intrinsic size invalidated.
+struct LiveElapsedLabel: NSViewRepresentable {
+  let startedAt: Date
+  let size: CGFloat
+  let color: Color
+  /// The configured mono font, passed in so a Settings change reaches `updateNSView`.
+  let fontName: String?
+  /// Changes when the label widens; it makes SwiftUI call `updateNSView` and `sizeThatFits`
+  /// again, which `invalidateIntrinsicContentSize` alone doesn't promise once `sizeThatFits`
+  /// is implemented.
+  let revision: Int
+  let onResize: () -> Void
+
+  func makeNSView(context: Context) -> LiveView { LiveView(startedAt: startedAt, size: size) }
+
+  func updateNSView(_ view: LiveView, context: Context) {
+    view.onResize = onResize
+    view.configure(startedAt: startedAt, size: size, color: NSColor(color), fontName: fontName)
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: LiveView, context: Context) -> CGSize? {
+    nsView.intrinsicContentSize
+  }
+
+  final class LiveView: NSView {
+    private var startedAt: Date
+    private var size: CGFloat
+    private var color = NSColor.secondaryLabelColor
+    private var timer: Timer?
+    private var shown = ""
+    var onResize: (() -> Void)?
+    private var fontName: String?
+    private var textSize = CGSize(width: 1, height: 12)
+    private let text = CATextLayer()
+
+    init(startedAt: Date, size: CGFloat) {
+      self.startedAt = startedAt
+      self.size = size
+      super.init(frame: .zero)
+      wantsLayer = true
+      layerContentsRedrawPolicy = .never
+      text.alignmentMode = .left
+      text.actions = ["contents": NSNull(), "string": NSNull(), "foregroundColor": NSNull(), "bounds": NSNull(), "position": NSNull()]
+      layer?.addSublayer(text)
+      applyFont()
+      tick()
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { textSize }
+
+    func configure(startedAt: Date, size: CGFloat, color: NSColor, fontName: String?) {
+      var dirty = false
+      if self.fontName != fontName { self.fontName = fontName; applyFont(); dirty = true }
+      if self.startedAt != startedAt { self.startedAt = startedAt; dirty = true }
+      if self.size != size { self.size = size; applyFont(); dirty = true }
+      if self.color != color { self.color = color; dirty = true }
+      if dirty { shown = ""; tick() }
+    }
+
+    /// The `NSFont` twin of `Theme.mono`.
+    private func monoFont(_ size: CGFloat) -> NSFont {
+      if let name = fontName, let font = NSFont(name: name, size: size) { return font }
+      return .monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    private func applyFont() {
+      let font = monoFont(size)
+      text.font = font
+      text.fontSize = size
+      shown = ""
+    }
+
+    /// Only a view in a window ticks: a closed transcript stops its timer.
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      timer?.invalidate()
+      timer = nil
+      guard let window else { return }
+      text.contentsScale = window.backingScaleFactor
+      tick()
+      let next = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.tick() }
+      }
+      next.tolerance = 0.2
+      RunLoop.main.add(next, forMode: .common)
+      timer = next
+    }
+
+    override func viewDidChangeBackingProperties() {
+      super.viewDidChangeBackingProperties()
+      if let window { text.contentsScale = window.backingScaleFactor }
+    }
+
+    private func tick() {
+      let label = ElapsedText.format(max(0, Date().timeIntervalSince(startedAt)))
+      guard label != shown else { return }
+      shown = label
+      let font = monoFont(size)
+      let measured = (label as NSString).size(withAttributes: [.font: font])
+      let fit = CGSize(width: ceil(measured.width), height: ceil(measured.height))
+      text.foregroundColor = color.cgColor
+      text.string = label
+      text.frame = CGRect(origin: .zero, size: fit)
+      if fit != textSize {
+        let grew = fit.width != textSize.width
+        textSize = fit
+        invalidateIntrinsicContentSize()
+        // A wider label must be laid out again. State is changed outside the view update.
+        if grew { DispatchQueue.main.async { [weak self] in self?.onResize?() } }
+      }
+    }
   }
 }
