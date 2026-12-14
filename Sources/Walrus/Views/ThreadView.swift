@@ -120,8 +120,7 @@ struct InspectorPanel: View {
 
       switch model.inspectorTab {
       case .diff:
-        // Identity includes the thread so a shared worktree re-reads each thread's own base.
-        DiffPanel(cwd: cwd, threadID: threadID).id(threadID)
+        DiffPanel(cwd: cwd, threadID: threadID)
       case .files:
         FilesPanel(cwd: cwd, threadID: threadID)
       }
