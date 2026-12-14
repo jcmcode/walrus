@@ -95,6 +95,9 @@ func chatMarkdownTests(_ t: T) throws {
   t.eq(r?.table.aligns, [.left, .right, .center])
   t.eq(r?.table.rows[0], ["a", "1", "`x|y`"])
   t.eq(r?.table.rows[1], ["b", "2", ""])
+  // Only `\|` is unescaped at the cell stage; other escapes stay for the inline parser.
+  t.eq(MarkdownTable.cells("| \\*x\\* | a\\|b | c\\\\ |"), ["\\*x\\*", "a|b", "c\\\\"])
+  t.eq(MarkdownTable.cells("| a \\_b\\_ | `x|y` |"), ["a \\_b\\_", "`x|y`"])
   t.expect(MarkdownTable.parse(["a | b", "not a delimiter"], start: 0) == nil)
   t.expect(MarkdownTable.parse(["just text", "|---|"], start: 0) == nil)
   // delimiter column count must match

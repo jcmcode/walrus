@@ -208,10 +208,11 @@ private struct SidebarResizer: View {
           .contentShape(Rectangle())
           .onHover { inside in
             hover = inside
-            if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+            // `set()` rather than push/pop: a repeated or skipped hover callback can't unbalance a stack.
+            if inside { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
           }
-          // Hiding the sidebar under the pointer sends no hover exit: pop what was pushed.
-          .onDisappear { if hover { NSCursor.pop() } }
+          // Hiding the sidebar under the pointer sends no hover exit: restore the arrow.
+          .onDisappear { if hover { NSCursor.arrow.set() } }
           .gesture(
             DragGesture(minimumDistance: 1, coordinateSpace: .global)
               .onChanged { v in

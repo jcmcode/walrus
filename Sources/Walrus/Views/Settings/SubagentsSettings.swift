@@ -224,6 +224,9 @@ struct SubagentSetupSheet: View {
   var isFirstRun: Bool = true
 
   @State private var draftAgents: [AgentSpec] = []
+  /// What the sheet opened with: only a field changed from this is written back, so a toggle
+  /// flipped in the Settings window meanwhile isn't rolled back by an untouched control.
+  @State private var loaded = SubagentSheetSnapshot()
   @State private var enabled = true
   @State private var autoApprove = true
   @State private var maxDepth = 3
@@ -491,6 +494,8 @@ struct SubagentSetupSheet: View {
     autoApprove = model.config.subagentAutoApprove
     maxDepth = model.config.subagentMaxDepth
     installGlobalSkill = model.globalSubagentSkillEnabled
+    loaded = SubagentSheetSnapshot(
+      agents: draftAgents, enabled: enabled, autoApprove: autoApprove, maxDepth: maxDepth)
   }
 
   private func probeAgents() async {
@@ -506,14 +511,33 @@ struct SubagentSetupSheet: View {
       errorMessage = "Could not update global skill: \(error.localizedDescription)"
       return
     }
-    model.config.agents = draftAgents
-    model.config.subagentsEnabled = enabled
-    model.config.subagentAutoApprove = autoApprove
-    model.config.subagentMaxDepth = maxDepth
+    // Only fields the user changed here, onto the config as it is now.
+    for draft in draftAgents {
+      guard let i = model.config.agents.firstIndex(where: { $0.id == draft.id }),
+        let before = loaded.agents.first(where: { $0.id == draft.id })
+      else { continue }
+      if draft.canInvokeSubagents != before.canInvokeSubagents {
+        model.config.agents[i].canInvokeSubagents = draft.canInvokeSubagents
+      }
+      if draft.allowAsSubagent != before.allowAsSubagent {
+        model.config.agents[i].allowAsSubagent = draft.allowAsSubagent
+      }
+    }
+    if enabled != loaded.enabled { model.config.subagentsEnabled = enabled }
+    if autoApprove != loaded.autoApprove { model.config.subagentAutoApprove = autoApprove }
+    if maxDepth != loaded.maxDepth { model.config.subagentMaxDepth = maxDepth }
     model.config.subagentsSetupComplete = true
     model.applySubagentConfigToSessions()
     dismiss()
   }
+}
+
+/// The values the setup sheet loaded, to tell what the user changed.
+private struct SubagentSheetSnapshot {
+  var agents: [AgentSpec] = []
+  var enabled = true
+  var autoApprove = true
+  var maxDepth = 3
 }
 
 /// Probes every agent off the main thread; nil when the calling task was cancelled meanwhile.

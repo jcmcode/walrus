@@ -679,6 +679,25 @@ struct SubagentChip: View {
 
 // MARK: - Detail ("jump into" a subagent)
 
+/// Where the top and bottom of the transcript sit in the detail scroll view's space. The top
+/// moves only when the user scrolls; the bottom also moves when content grows.
+private struct DetailMarkers: Equatable {
+  var top: CGFloat?
+  var bottom: CGFloat?
+}
+
+private struct DetailMarkersKey: PreferenceKey {
+  static let defaultValue = DetailMarkers()
+  static func reduce(value: inout DetailMarkers, nextValue: () -> DetailMarkers) {
+    let n = nextValue()
+    if let t = n.top { value.top = t }
+    if let b = n.bottom { value.bottom = b }
+  }
+}
+
+/// Last seen content top. A reference type so updating it on every scroll frame redraws nothing.
+private final class ScrollMemory { var top: CGFloat? }
+
 /// Detailed view for either a harness-native subagent transcript OR a full interactive
 /// Walrus cross-agent subagent session (with its own composer and nested subagents).
 struct SubagentDetailView: View {
@@ -689,6 +708,10 @@ struct SubagentDetailView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var promptExpanded = false
+  @State private var pinnedToBottom = true
+  @State private var viewportHeight: CGFloat = 0
+  /// Plain storage, not state: only read in the preference callback, never drawn.
+  @State private var memory = ScrollMemory()
   private var nav: SubagentNavigator { SubagentNavigator.shared }
 
   private var currentTarget: SubagentTarget? {
@@ -832,12 +855,38 @@ struct SubagentDetailView: View {
             resultBox(result, failed: info.status == .failed)
           }
           Color.clear.frame(height: 24).id("bottom")
+            .background(GeometryReader { g in
+              Color.clear.preference(
+                key: DetailMarkersKey.self,
+                value: DetailMarkers(bottom: g.frame(in: .named("detailScroll")).minY))
+            })
         }
+        .background(GeometryReader { g in
+          Color.clear.preference(
+            key: DetailMarkersKey.self,
+            value: DetailMarkers(top: g.frame(in: .named("detailScroll")).minY))
+        })
         .padding(.horizontal, 22).padding(.top, 16)
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
       }
-      .onChange(of: kids.count) { proxy.scrollTo("bottom", anchor: .bottom) }
+      .coordinateSpace(name: "detailScroll")
+      .background(GeometryReader { g in
+        Color.clear.onChange(of: g.size.height, initial: true) { _, h in viewportHeight = h }
+      })
+      .onPreferenceChange(DetailMarkersKey.self) { m in
+        // Unpin only when the content top rises (the user scrolled up): growth at the end
+        // moves the bottom marker but never the top. Re-pin once the end is back in view.
+        if let top = m.top {
+          if let last = memory.top, top > last + 1, pinnedToBottom { pinnedToBottom = false }
+          memory.top = top
+        }
+        if let bottom = m.bottom, bottom <= viewportHeight + 24, !pinnedToBottom {
+          pinnedToBottom = true
+        }
+      }
+      // Follow new activity only while the user is at the bottom; scrolling up to read stays put.
+      .onChange(of: kids.count) { if pinnedToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
       .environment(\.fileLinks, links)
     }
   }
@@ -875,7 +924,6 @@ struct SubagentDetailView: View {
     return HStack(spacing: 0) {
       Rectangle().fill(tint.opacity(0.6)).frame(width: 2.5)
       MarkdownView(text: text, selectableProse: true)
-        .textSelection(.enabled)
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
     }

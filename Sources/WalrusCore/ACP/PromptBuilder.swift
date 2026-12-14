@@ -29,7 +29,12 @@ public enum PromptBuilder {
       let url = URL(fileURLWithPath: a.path)
       switch a.kind {
       case .image:
-        if caps.image, let data = try? Data(contentsOf: url) {
+        // Regular files only, like `readText`: an `@foo.png` naming a FIFO must not block.
+        if caps.image,
+          let h = try? ClientFS.openRegularFile(a.path, followLinks: true),
+          let data = try? h.readToEnd()
+        {
+          try? h.close()
           out.append(
             ["type": "image", "mimeType": .string(a.mimeType ?? mime(for: a.path)),
               "data": .string(data.base64EncodedString())])
@@ -66,8 +71,9 @@ public enum PromptBuilder {
   }
 
   /// UTF-8 text of a file, truncated to `maxEmbeddedBytes`. nil for binary/unreadable files.
-  static func readText(_ url: URL) -> String? {
-    guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+  package static func readText(_ url: URL) -> String? {
+    // Regular files only: a FIFO attached as a file would block in open(2) forever.
+    guard let h = try? ClientFS.openRegularFile(url.path, followLinks: true) else { return nil }
     defer { try? h.close() }
     guard let data = try? h.read(upToCount: maxEmbeddedBytes + 1) else { return nil }
     let truncated = data.count > maxEmbeddedBytes
