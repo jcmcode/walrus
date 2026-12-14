@@ -24,6 +24,14 @@ public enum Shell {
     return env
   }()
 
+  /// Compute `environment` on a background thread, so the first main-actor read (a login
+  /// shell can take up to 3 s to print its PATH) finds it ready. A static `let` initializes
+  /// once under a lock: a read that races the warm-up waits for that one computation
+  /// instead of starting a second login shell.
+  public static func warmEnvironment() {
+    DispatchQueue.global(qos: .utility).async { _ = environment }
+  }
+
   /// `environment` for the Git calls whose output or effect has to have a known shape (the
   /// diffs hunk buttons cut patches from, and `git apply`). Variables Git reads after its
   /// command line would otherwise reshape them: `GIT_DIFF_OPTS=--unified=0` overrides

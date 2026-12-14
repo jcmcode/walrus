@@ -91,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       AppModel.shared.startNotificationHooks()  // no-op in isolated runs
     }
     // Resolve the login-shell environment (spawns a shell) before anything needs it.
-    Task.detached(priority: .utility) { _ = Shell.environment }
+    Shell.warmEnvironment()
     // Isolated runs (snapshots, Status E2E) skip all maintenance: it would act on the user's real
     // usage, GitHub, updater and scratch state against a synthetic project list.
     guard !Snapshots.isIsolatedRun else { return }

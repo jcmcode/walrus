@@ -20,9 +20,11 @@ struct RambleView: View {
     _selectedPane = State(initialValue: ramble.tasks.isEmpty || hasDraft ? .conversation : .sessions)
   }
 
-  private var planner: ThreadSession? { itemsOverride == nil ? model.plannerSession(for: ramble) : nil }
+  private var planner: ThreadSession? { itemsOverride == nil ? model.livePlannerSession(for: ramble) : nil }
+  /// The planner has a saved transcript still being read off the main thread.
+  private var loadingPlanner: Bool { itemsOverride == nil && ramble.plannerThreadID != nil && planner == nil }
   private var busy: Bool {
-    busyOverride ?? (model.ramblePreparing.contains(ramble.id) || planner?.isBusy == true || planner?.queued.isEmpty == false)
+    busyOverride ?? (loadingPlanner || model.ramblePreparing.contains(ramble.id) || planner?.isBusy == true || planner?.queued.isEmpty == false)
   }
 
   var body: some View {
@@ -48,7 +50,7 @@ struct RambleView: View {
             Hairline()
           }
           panes {
-            RambleColumn(ramble: ramble, itemsOverride: itemsOverride, busy: busy, planner: planner) {
+            RambleColumn(ramble: ramble, itemsOverride: itemsOverride, busy: busy, loading: loadingPlanner, planner: planner) {
               selectedPane = .conversation
             }
             .frame(width: compact ? nil : min(460, max(260, proxy.size.width * 0.35)))
@@ -68,6 +70,11 @@ struct RambleView: View {
       }
     }
     .themedSurface(.content)
+    // The planner's transcript is read from disk off the main thread; `planner` fills in
+    // when its session is published.
+    .task(id: ramble.plannerThreadID) {
+      if itemsOverride == nil { await model.loadPlannerSession(for: ramble) }
+    }
     .onKeyPress(.escape) {
       model.closeRamble()
       return .handled
@@ -200,6 +207,8 @@ private struct RambleColumn: View {
   let ramble: Ramble
   let itemsOverride: [ChatItem]?
   let busy: Bool
+  /// The planner's transcript is still loading: show neither the intro nor a partial timeline.
+  var loading = false
   let planner: ThreadSession?
   let onComposerFocus: () -> Void
   @State private var text = ""
@@ -215,7 +224,9 @@ private struct RambleColumn: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      if rows.isEmpty && ramble.entries.isEmpty {
+      if loading {
+        ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if rows.isEmpty && ramble.entries.isEmpty {
         intro
       } else {
         timeline

@@ -83,11 +83,20 @@ extension AppModel {
   }
 
   /// The thread changed after the report read it: same activity signal as the scheduler (index
-  /// entry or transcript cache, whichever is newer), so a plain reply counts too.
-  func statusThreadChanged(_ info: ThreadInfo, since report: StatusReport) -> Bool {
+  /// entry or transcript cache, whichever is newer), so a plain reply counts too. The cache
+  /// times come from `statusTranscriptsChanged`, which stats off the main thread; a view's
+  /// `body` must not stat files.
+  func statusThreadChanged(_ info: ThreadInfo, since report: StatusReport, changedTranscripts: Set<UUID>) -> Bool {
+    info.updated > (report.readAt ?? report.generated) || changedTranscripts.contains(info.id)
+  }
+
+  /// The threads whose transcript cache was written after `report` read them.
+  func statusTranscriptsChanged(_ ids: [UUID], since report: StatusReport) async -> Set<UUID> {
     let read = report.readAt ?? report.generated
-    if info.updated > read { return true }
-    return ((try? store.transcriptModified(info.id)) ?? nil).map { $0 > read } ?? false
+    let store = self.store
+    return await Task.detached(priority: .utility) {
+      Set(ids.filter { id in ((try? store.transcriptModified(id)) ?? nil).map { $0 > read } ?? false })
+    }.value
   }
 
   /// The top-bar badge: threads in the last report that still have something open. A thread
@@ -120,19 +129,22 @@ extension AppModel {
     return subagentCoordinator.knownModes(agent: id)
   }
 
-  /// "Runs every 30 minutes while threads are changing; next run about 14:05."
-  func statusScheduleSummary(for project: Project, now: Date = Date()) -> String {
+  /// Whether an "only when active" schedule is idle: nothing changed since the last run it
+  /// covered. The transcripts are stat-ed off the main thread, so the settings view fills this
+  /// in from `.task` and shows the schedule without it until then.
+  func statusWaitingForActivity(for project: Project) async -> Bool {
     let settings = statusSettings(for: project)
-    var waiting = false
-    if settings.onlyWhenActive, settings.intervalMinutes != nil {
-      do {
-        let latest = try statusLatestActivity(in: project.id, onlyWhenActive: true)
-        waiting = latest.map { $0 <= (project.status?.activityWatermark ?? .distantPast) } ?? true
-      } catch {
-        // An unknown mtime requires another scan when the interval elapses.
-      }
-    }
-    return StatusSchedule.summary(settings, lastRun: project.status?.lastRun, waitingForActivity: waiting, now: now)
+    guard settings.onlyWhenActive, settings.intervalMinutes != nil else { return false }
+    let open = StatusDigest.openThreads(threads, in: project.id)
+    let ignored = statusIgnoredCaches(project.id, onlyWhenActive: true)
+    let store = self.store
+    let watermark = project.status?.activityWatermark ?? .distantPast
+    let latest = await Task.detached(priority: .utility) { () -> Date?? in
+      do { return .some(try Self.latestActivity(open, ignoring: ignored, store: store)) } catch { return nil }
+    }.value
+    // An unknown mtime requires another scan when the interval elapses.
+    guard let latest else { return false }
+    return latest.map { $0 <= watermark } ?? true
   }
 
   // MARK: - Settings
