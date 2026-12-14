@@ -616,7 +616,9 @@ enum BrowserScripts {
         // A field with maxlength clips what a user types, so the fallback below must write only
         // what fits after the kept text (the whole value when clearing, as the selection is replaced).
         const kept = clear ? '' : el.value;
-        const limit = el.maxLength >= 0 ? Math.max(0, el.maxLength - kept.length) : Infinity;
+        // Number, date and time inputs ignore maxlength in browsers, so only clip types that honour it.
+        const honoursMax = el.tagName === 'TEXTAREA' || ['text', 'search', 'url', 'tel', 'email', 'password'].includes((el.type || '').toLowerCase());
+        const limit = honoursMax && el.maxLength >= 0 ? Math.max(0, el.maxLength - kept.length) : Infinity;
         const fits = text.slice(0, limit);
         const expected = kept + fits;
         if (clear) el.select(); else { try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) {} }

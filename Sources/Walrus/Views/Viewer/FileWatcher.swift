@@ -1,7 +1,8 @@
 import Foundation
 
 /// Watches one file for changes (writes, atomic replaces, deletes+recreates) and calls
-/// `onChange` on the main queue, debounced. Lightweight DispatchSource, no polling.
+/// `onChange` on the main queue, debounced. Lightweight DispatchSource; it only polls (every 0.15s,
+/// then every 2s) while the file can't be opened, to catch it coming back.
 final class FileWatcher: @unchecked Sendable {
   private let path: String
   @MainActor private var onChange: (@MainActor @Sendable () -> Void)?
@@ -9,6 +10,8 @@ final class FileWatcher: @unchecked Sendable {
   private var source: DispatchSourceFileSystemObject?
   private var pending: DispatchWorkItem?
   private var cancelled = false
+  /// Set when an open failed, so the next successful attach tells the viewer to reload.
+  private var failedOpen = false
 
   @MainActor init(path: String, onChange: @escaping @MainActor @Sendable () -> Void) {
     self.path = path
@@ -39,6 +42,7 @@ final class FileWatcher: @unchecked Sendable {
     guard !cancelled else { return }
     let fd = open(path, O_EVTONLY)
     guard fd >= 0 else {
+      failedOpen = true
       // File may be mid-replace (atomic write); try again shortly, then slowly so a file that
       // reappears much later is still picked up. The retry stops with `cancel()`.
       if retries == 0 { NSLog("walrus: file watcher can't open %@; retrying every 2s", path) }
@@ -62,6 +66,8 @@ final class FileWatcher: @unchecked Sendable {
     src.setCancelHandler { close(fd) }
     source = src
     src.resume()
+    // The file came back after we missed it: viewers still show the missing/stale state.
+    if failedOpen { failedOpen = false; fire() }
   }
 
   private func fire() {

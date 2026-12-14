@@ -64,7 +64,8 @@ public final class RPCConnection: @unchecked Sendable {
 
   public var stderrTail: [String] { lock.withLock { stderrRing.elements } }
   public var isRunning: Bool { lock.withLock { process?.isRunning == true && !closed } }
-  /// True while a stdout/stderr handler is installed; it must be false once `onExit` ran.
+  /// True while a stdout/stderr handler is still installed on our read ends (kept after
+  /// `finish()` so a test can see the handlers really were cleared).
   package var hasReadHandlers: Bool { lock.withLock { readHandles.contains { $0.readabilityHandler != nil } } }
   public var pid: Int32? { lock.withLock { process?.processIdentifier } }
 
@@ -333,10 +334,7 @@ public final class RPCConnection: @unchecked Sendable {
     guard let p else { return }
     // `closed` makes this run once, so the handles are released exactly once. Clearing a
     // handler cancels its read source, which closes the descriptor when the Pipe goes.
-    let handles = lock.withLock { () -> [FileHandle] in
-      defer { readHandles = [] }
-      return readHandles
-    }
+    let handles = lock.withLock { readHandles }
     for h in handles { h.readabilityHandler = nil }
     // The process is gone: release its stdin now rather than whenever this connection is.
     _ = stopWriting()
