@@ -140,7 +140,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     ScratchWindows.terminating = true
     let updater = AppUpdater.shared
     let request = updater.takeRelaunchRequest()
-    if terminationWait != nil { return .terminateLater }
+    // A plain Quit is already waiting on its handoff. A relaunch arriving now must not be lost
+    // with the request just taken, so replace that wait with one that ends as a relaunch. AppKit
+    // still holds the one outstanding `.terminateLater`, which the new wait answers. A wait that
+    // is already a relaunch (`statusUpdatePending`) is kept: the second request is redundant.
+    var upgradingWait = false
+    if let wait = terminationWait {
+      guard request != nil, !model.statusUpdatePending else { return .terminateLater }
+      wait.cancel()
+      terminationWait = nil
+      upgradingWait = true
+    }
     if model.statusUpdatePending { return .terminateNow }
     if let request {
       model.statusUpdatePending = true
@@ -165,7 +175,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       }
       return prepareUpdate(model) ? .terminateNow : .terminateCancel
     }
-    guard needsPreparation() else { return decision() }
+    // An upgraded wait must answer through `reply`, since AppKit is already waiting on one.
+    guard upgradingWait || needsPreparation() else { return decision() }
     let start = ContinuousClock.now
     terminationWait = Task {
       while needsPreparation() {
