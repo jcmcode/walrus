@@ -131,6 +131,7 @@ package enum SessionWire {
   }
   package static func unqueueAction() throws -> Data { try JSONEncoder().encode(SessionAction.unqueue("q1", true)) }
   package static func steerAction() throws -> Data { try JSONEncoder().encode(SessionAction.steer("q1")) }
+  package static func switchAgentAction() throws -> Data { try JSONEncoder().encode(SessionAction.switchAgent("codex")) }
 
   /// Whether this build's host decodes the action.
   package static func decodes(_ action: Data) -> Bool {

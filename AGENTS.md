@@ -118,7 +118,7 @@ Read [agent-docs/diff-landing.md](agent-docs/diff-landing.md) before changing an
 
 ### Agent handoffs
 
-Thread → Hand Off to Agent, a sidebar thread's context menu and the command palette open the same sheet. `HandoffBrief` builds the summarizer input; the disposable read-only summarizer `ThreadSession` lives in the GUI process, outside the thread index, and the edited brief starts an ordinary thread through `AppModel.startThread`. Threads sharing a Walrus-managed worktree keep its root alive until the last one is deleted; a shared external checkout stays under its owner's control. Run `swift run walrus-tests handoff`, and read [agent-docs/handoffs.md](agent-docs/handoffs.md) for the checkout rules and the snapshot flow tests.
+Thread → Hand Off to Agent, a sidebar thread's context menu and the command palette open the same sheet. `HandoffBrief` builds the summarizer input; the disposable read-only summarizer `ThreadSession` lives in the GUI process, outside the thread index, and the edited brief starts an ordinary thread through `AppModel.startThread`. Threads sharing a Walrus-managed worktree keep its root alive until the last one is deleted; a shared external checkout stays under its owner's control. Switch Agent instead keeps the thread: `ThreadSession.switchAgent` marks the transcript and the next prompt carries an `AgentHandoff` block that replays strip again. Run `swift run walrus-tests agent-switch` and `handoff`, and read [agent-docs/handoffs.md](agent-docs/handoffs.md).
 
 ### ACP fixtures
 

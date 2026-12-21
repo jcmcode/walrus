@@ -451,6 +451,13 @@ private extension CommandPalette {
           subtitle: source.title, symbol: "arrowshape.turn.up.right", tint: Theme.accent,
           action: { [model] in model.openHandoff(source) }))
     }
+    if let source = model.selectedThread, model.canSwitchAgent(source) {
+      out.append(
+        PaletteItem(
+          id: "agent-switch", category: "Actions", title: "Switch Agent…",
+          subtitle: "Continue \(source.title) with another agent", symbol: "arrow.left.arrow.right", tint: Theme.accent,
+          action: { [model] in model.openAgentSwitch(source) }))
+    }
     out += model.transcriptPaletteItems()
     if let p = model.newThreadTarget {
       out.append(

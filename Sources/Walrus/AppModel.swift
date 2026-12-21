@@ -391,6 +391,8 @@ final class AppModel {
   var githubFeeds: [UUID: GitHubFeed] = [:]
   var githubLoading: Set<UUID> = []
   var handoffDraft: HandoffDraft?
+  /// The confirmation sheet for switching a thread's agent mid-conversation.
+  var agentSwitchRequest: AgentSwitchRequest?
   var newThreadProject: Project?  // non-nil → new-thread sheet open
   /// Remove / rename prompts raised from the shared project context menu (`AppModel+Projects`).
   var projectPrompts = ProjectPrompts()
@@ -2001,6 +2003,10 @@ final class AppModel {
     // invalidates every view that reads the list.
     guard let i = threads.firstIndex(where: { $0.id == info.id }), threads[i] != info else { return }
     threads[i] = info
+    // An agent switch (made here or in the session host) changes which spec the session runs.
+    if let s = sessions[info.id], s.spec.id != info.agent {
+      s.updateSpec(resolvedSpec(info.agent, directStatus: info.isStatusAgent == true))
+    }
     persist()
   }
 

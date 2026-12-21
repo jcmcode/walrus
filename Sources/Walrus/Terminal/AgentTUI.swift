@@ -131,7 +131,9 @@ enum OpenInTerminal {
       TerminalCache.shared.states[name]?.requestFocus()
       return
     }
-    guard canSwitch(session, model: model) else { return }
+    // The agent's own TUI would resume the new session without the earlier conversation:
+    // the handoff only travels with a chat message (`AgentHandoff`).
+    guard canSwitch(session, model: model), session.thread.pendingAgentHandoff == nil else { return }
     // A TUI that ended earlier left a dead surface behind: start over.
     if TerminalCache.shared.ended.contains(name) { TerminalCache.shared.remove(name) }
     AgentTUIState.shared.started[t.id] = Date()
@@ -242,7 +244,8 @@ struct ThreadModeSwitch: View {
 
   var body: some View {
     let tui = session.handedOff
-    let enabled = OpenInTerminal.canSwitch(session, model: model)
+    let awaitingHandoff = !tui && session.thread.pendingAgentHandoff != nil
+    let enabled = OpenInTerminal.canSwitch(session, model: model) && !awaitingHandoff
     HStack(spacing: 1) {
       segment("Chat", symbol: "bubble.left", active: !tui) {
         OpenInTerminal.setTerminalUI(false, session: session, model: model)
@@ -260,7 +263,9 @@ struct ThreadModeSwitch: View {
     .disabled(!enabled)
     .opacity(enabled ? 1 : 0.55)
     .help(
-      tui
+      awaitingHandoff
+        ? "Send a chat message first: it carries the conversation to \(session.spec.name)."
+        : tui
         ? "Back to Walrus chat (⇧⌘T)"
         : "Switch to \(session.spec.name)'s own terminal UI — plugins, settings, everything (⇧⌘T)")
   }

@@ -902,7 +902,8 @@ func sessionWireTests(_ t: T) throws {
     t.eq(legacy.count, 9)
     t.expect(legacy.allSatisfy(SessionWire.decodes))
     // This window, older host: the new actions don't decode there, so they are gated.
-    for action in [try SessionWire.retryAction(), try SessionWire.unqueueAction(), try SessionWire.steerAction()] {
+    for action in [try SessionWire.retryAction(), try SessionWire.unqueueAction(), try SessionWire.steerAction(),
+      try SessionWire.switchAgentAction()] {
       t.expect(SessionWire.decodes(action))
       t.expect(!SessionWire.legacyDecodes(action))
     }

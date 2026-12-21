@@ -1405,6 +1405,110 @@ public class ThreadSession {
     if agent != nil && !turnActive { shutdown() }  // its view of the session is stale
   }
 
+  // MARK: - Switching agents
+
+  /// Whether the user can hand this conversation to another agent now. Not mid-turn, with
+  /// prompts waiting (they were written for the current agent), in Terminal UI mode (the
+  /// agent's own TUI owns the session), or for subagents and hidden helpers, whose agent
+  /// was chosen by whoever started them.
+  public var canSwitchAgent: Bool {
+    !handedOff && !thread.isSubagent && !thread.isHidden && status != .working
+      && status != .needsInput && !hasPendingPrompts
+  }
+
+  /// Continue this thread with another agent. The transcript stays as it is, with a row
+  /// marking the switch; the old agent stops, the new one starts a fresh ACP session, and
+  /// the next prompt carries a text record of the conversation so far (`AgentHandoff`).
+  /// Model, mode and settings were the old agent's ids, so they start at the new agent's
+  /// defaults. Returns false when the switch isn't possible right now.
+  @discardableResult
+  public func switchAgent(to newSpec: AgentSpec) -> Bool {
+    guard canSwitchAgent, newSpec.id != thread.agent else { return false }
+    let from = spec
+    shutdown()
+    failedPrompt = nil
+    if retryItemID != nil { retryItemID = nil }
+    var note = AgentSwitchNote(from: from.id, fromName: from.name, to: newSpec.id, toName: newSpec.name)
+    // Switching again before anything was sent: the newest switch is the one that counts,
+    // and the context still runs up to the first one, which never went out.
+    let earlier = thread.pendingAgentHandoff.flatMap { id in items.lastIndex { $0.id == id } }
+    if let earlier, let first = items[earlier].agentSwitch {
+      note.from = first.from
+      note.fromName = first.fromName
+    }
+    var marker = ChatItem(kind: .info, text: AgentHandoff.noticeText(note))
+    marker.agentSwitch = note
+    if let earlier, earlier == items.count - 1 {
+      // Nothing happened since the last switch: one row says where the thread went.
+      marker.id = items[earlier].id
+      replaceRow(marker, at: earlier)
+    } else {
+      if let earlier, var old = items[earlier].agentSwitch {
+        old.superseded = true
+        var row = items[earlier]
+        row.agentSwitch = old
+        replaceRow(row, at: earlier)
+      }
+      appendItem(marker)
+    }
+    flushItems()
+    spec = newSpec
+    options = SessionOptions()
+    modes = []
+    models = []
+    settings = []
+    commands = []
+    currentMode = nil
+    currentModel = nil
+    contextUsed = nil
+    contextSize = nil
+    agentVersion = nil
+    modeRestoreFailed = false
+    preferencesFailed = false
+    lastError = nil
+    if status == .error { setStatus(.idle) }
+    // No `onOptionsChange` here: empty options would make the subagent catalog forget an
+    // agent's models. The new connection publishes its own (`publishOptions`).
+    updateThread {
+      $0.agent = newSpec.id
+      $0.acpSessionID = nil
+      $0.model = nil
+      $0.mode = nil
+      $0.settings = nil
+      $0.terminalHandoff = nil
+      $0.pendingAgentHandoff = marker.id
+    }
+    if newSpec.enabled { connect() }
+    return true
+  }
+
+  /// What the next prompt hands the new agent, if a switch is waiting: the rows before the
+  /// switch marker (or, if an older build dropped the marker, everything before `prompt`).
+  private func handoffSource(before prompt: String) -> (marker: String, items: [ChatItem], from: String)? {
+    guard let marker = thread.pendingAgentHandoff else { return nil }
+    let all = reducer.items
+    let end = all.firstIndex { $0.id == marker } ?? all.firstIndex { $0.id == prompt } ?? all.count
+    let from = all.indices.contains(end) ? all[end].agentSwitch?.fromName : nil
+    return (marker, Array(all[..<end]), from ?? "another agent")
+  }
+
+  /// The handoff went out with a prompt: clear it and say on the marker what it carried.
+  private func handoffDelivered(_ marker: String, _ context: AgentHandoff.Context?) {
+    if thread.pendingAgentHandoff == marker { updateThread { $0.pendingAgentHandoff = nil } }
+    flushStream()
+    guard let i = reducer.items.lastIndex(where: { $0.id == marker }), var note = reducer.items[i].agentSwitch else { return }
+    if let context {
+      note.sentRows = context.keptRows
+      note.totalRows = context.totalRows
+    } else {
+      note.empty = true
+    }
+    var item = reducer.items[i]
+    item.agentSwitch = note
+    replaceRow(item, at: i)
+    flushItems()
+  }
+
   public func updateThread(_ change: (inout ThreadInfo) -> Void) {
     change(&thread)
     thread.updated = Date()
@@ -1826,6 +1930,10 @@ public class ThreadSession {
     reducer.breakMerge()
     setStatus(.working)
     let gen = generation
+    // A Retry's prompt already reached this agent once; the handoff went with it then.
+    let handoff = msg.isRetry && msg.sent ? nil : handoffSource(before: msg.id)
+    let thread = self.thread
+    let toName = spec.name
     Task {
       if self.turnStopped(gen, a) { return }
       do {
@@ -1833,8 +1941,19 @@ public class ThreadSession {
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
         let request: RPCConnection.PreparedRequest
         let digests: [Data]?
+        var context: AgentHandoff.Context?
+        if let handoff {
+          // Bounded, but it walks the whole transcript: off the main thread.
+          context = await Task.detached(priority: .userInitiated) {
+            AgentHandoff.context(items: handoff.items, thread: thread, from: handoff.from, to: toName)
+          }.value
+          if self.turnStopped(gen, a) { return }
+        }
+        // The handoff is its own block ahead of the user's. Replays strip it again
+        // (`AgentHandoff.strip`), so fingerprints cover only the user's blocks.
+        let lead: [JSON] = context.map { [["type": "text", "text": .string($0.text + "\n\n")]] } ?? []
         if msg.attachments.isEmpty {
-          request = encoder.encode(sid, blocks: [["type": "text", "text": .string(msg.text)]])
+          request = encoder.encode(sid, blocks: lead + [["type": "text", "text": .string(msg.text)]])
           digests = nil
         } else {
           // Reading and encoding attachments is slow: off the main thread, and a Stop
@@ -1843,7 +1962,7 @@ public class ThreadSession {
           let name = a.agentInfo?["name"]?.string
           (request, digests) = await Task.detached(priority: .userInitiated) {
             let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
-            return (encoder.encode(sid, blocks: blocks), PromptReplay.digests(blocks, agentName: name))
+            return (encoder.encode(sid, blocks: lead + blocks), PromptReplay.digests(blocks, agentName: name))
           }.value
           if self.turnStopped(gen, a) { return }
         }
@@ -1871,6 +1990,7 @@ public class ThreadSession {
           self.activeMessage?.sent = true
           self.markWritten(msg.id)
           if msg.isRetry, msg.sent { self.noteResent(msg.id, digests: digests) }
+          if let handoff { self.handoffDelivered(handoff.marker, context) }
         } else {
           self.markDispatched(msg.id, false)
         }

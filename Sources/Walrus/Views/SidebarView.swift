@@ -565,6 +565,8 @@ struct SidebarView: View {
       }
       if model.canHandOff(thread) {
         Button("Hand Off to Agent…") { model.openHandoff(thread) }
+        Button("Switch Agent…") { model.openAgentSwitch(thread) }
+          .disabled(!model.canSwitchAgent(thread))
       }
       if thread.isWorktree {
         Button("Merge Branch into Base…") { model.mergeThreadBranch(thread) }

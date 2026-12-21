@@ -108,6 +108,11 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   /// Title of the ramble a task came from. Kept after the ramble deletes itself, so its
   /// sessions still read as a group.
   public var rambleTitle: String?
+  /// Set when the user switched this thread to another agent and the new one hasn't yet
+  /// been sent the conversation so far: the id of the transcript row that marks the switch
+  /// (`ChatItem.agentSwitch`). The next prompt carries the handoff (`AgentHandoff`) and
+  /// clears it. Older indexes omit it.
+  public var pendingAgentHandoff: String?
 
   public var isSubagent: Bool { parentThreadID != nil }
   /// Hidden helper threads (ramble planners, status runs) stay out of the sidebar, palette,
@@ -247,6 +252,9 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   /// Exact rendered forms of an outgoing attachment prompt. Keeping their hashes lets a
   /// replay identify the turn even after an embedded file changes or its volume goes away.
   package var promptDigests: [Data]?
+  /// On an info row: the thread switched agents here (additive; nil otherwise). Older builds
+  /// show the row's text instead.
+  public var agentSwitch: AgentSwitchNote?
 
   public init(
     id: String = UUID().uuidString, kind: Kind, text: String = "", tool: ToolInfo? = nil,

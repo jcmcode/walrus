@@ -23,7 +23,7 @@ public enum HandoffBrief {
     let head = StatusDigest.clipBytes(header(source, files: fileList(items, cwd: cwd)), budget / 4)
     let room = budget - head.utf8.count - 1 - transcriptClose.utf8.count - 1
     guard room > 0, let body = pack(items, cwd: cwd, room: room) else { return nil }
-    return head + "\n" + body + "\n" + transcriptClose
+    return head + "\n" + body.text + "\n" + transcriptClose
   }
 
   // MARK: - Header
@@ -76,7 +76,15 @@ public enum HandoffBrief {
   /// Reserve half the transcript for the newest activity when picking user instructions.
   /// Each selected row changes at most two neighboring gaps, so sizing the prompt takes
   /// one pass even when a session contains thousands of short messages.
-  private static func pack(_ items: [ChatItem], cwd: String, room: Int) -> String? {
+  /// The rows that fit, and how many of the rows worth showing they are.
+  struct Packed {
+    var text: String
+    var kept: Int
+    var total: Int
+  }
+
+  /// Shared with `AgentHandoff`, which hands the same fitted record straight to the next agent.
+  static func pack(_ items: [ChatItem], cwd: String, room: Int) -> Packed? {
     let indices = items.indices.filter { present(items[$0]) }
     guard !indices.isEmpty else { return nil }
     var kept: [Int: String] = [:]
@@ -117,7 +125,7 @@ public enum HandoffBrief {
       if let row = kept[position] { parts.append(row) }
       else if position == 0 || kept[position - 1] != nil { parts.append(omission) }
     }
-    return parts.joined(separator: "\n")
+    return Packed(text: parts.joined(separator: "\n"), kept: kept.count, total: indices.count)
   }
 
   // MARK: - Rows
@@ -448,17 +456,26 @@ public enum HandoffBrief {
     }
   }
 
-  /// Transcript text is evidence, so a row cannot close the wrapper early.
-  private static func defuse(_ text: String) -> String {
-    guard text.range(of: "transcript", options: .caseInsensitive) != nil else { return text }
-    return text.replacingOccurrences(
-      of: "<\\s*/?\\s*transcript\\s*>", with: "‹transcript›",
-      options: [.regularExpression, .caseInsensitive])
+  /// Transcript text is evidence, so a row cannot close the wrapper early, nor the
+  /// `AgentHandoff` block around it.
+  static func defuse(_ text: String) -> String {
+    var text = text
+    if text.range(of: "transcript", options: .caseInsensitive) != nil {
+      text = text.replacingOccurrences(
+        of: "<\\s*/?\\s*transcript\\s*>", with: "‹transcript›",
+        options: [.regularExpression, .caseInsensitive])
+    }
+    if text.range(of: "walrus-handoff", options: .caseInsensitive) != nil {
+      text = text.replacingOccurrences(
+        of: "<\\s*/?\\s*walrus-handoff[^>]*>", with: "‹walrus-handoff›",
+        options: [.regularExpression, .caseInsensitive])
+    }
+    return text
   }
 
   // MARK: - Paths
 
-  private static func fileList(_ items: [ChatItem], cwd: String) -> [String] {
+  static func fileList(_ items: [ChatItem], cwd: String) -> [String] {
     var seen: [String: Int] = [:]
     var ranks: [String: Int] = [:]
     var out: [String] = []

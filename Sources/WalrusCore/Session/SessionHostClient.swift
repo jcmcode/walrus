@@ -42,7 +42,7 @@ public final class SessionHostClient {
   /// What the attached host listed. Empty for a host from before the list, which also
   /// can't decode the actions these gate.
   package private(set) var hostFeatures: Set<String> = []
-  func supports(_ feature: SessionHostFeature) -> Bool { hostFeatures.contains(feature.rawValue) }
+  package func supports(_ feature: SessionHostFeature) -> Bool { hostFeatures.contains(feature.rawValue) }
   /// What this window tells the host it reads.
   private let listedFeatures: [String]
   public var isStale: Bool {

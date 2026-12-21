@@ -587,16 +587,58 @@ struct ChatItemView: View {
     case .error:
       ErrorItemCard(text: item.text)
     case .info:
+      if let note = item.agentSwitch {
+        AgentSwitchRow(note: note)
+      } else {
+        infoLine
+      }
+    }
+  }
+
+  private var infoLine: some View {
+    HStack(spacing: 8) {
+      Hairline()
+      Text(item.text)
+        .font(Theme.mono(10.5))
+        .foregroundStyle(Theme.textMuted)
+        .fixedSize()
+      Hairline()
+    }
+    .padding(.vertical, 2)
+  }
+}
+
+/// Where the thread changed agents. The history above stays as it was; this says what the
+/// new agent was handed (or will be, with the next message) and what it wasn't.
+private struct AgentSwitchRow: View {
+  let note: AgentSwitchNote
+
+  var body: some View {
+    VStack(spacing: 6) {
       HStack(spacing: 8) {
         Hairline()
-        Text(item.text)
-          .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textMuted)
+        AgentLogo(agent: note.from, size: 11)
+        Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textMuted)
+        AgentLogo(agent: note.to, size: 11)
+        Text("Switched from \(note.fromName) to \(note.toName)")
+          .font(Theme.ui(11.5, .medium))
+          .foregroundStyle(Theme.textDim)
           .fixedSize()
         Hairline()
       }
-      .padding(.vertical, 2)
+      VStack(spacing: 2) {
+        Text(AgentHandoff.deliverySummary(note))
+        if note.superseded != true {
+          Text("Attachments, tool state and \(note.fromName)’s private reasoning weren’t transferred.")
+        }
+      }
+      .font(Theme.ui(10.5))
+      .foregroundStyle(Theme.textMuted)
+      .multilineTextAlignment(.center)
+      .fixedSize(horizontal: false, vertical: true)
     }
+    .padding(.vertical, 4)
+    .frame(maxWidth: .infinity)
   }
 }
 

@@ -440,6 +440,13 @@ struct WalrusCommands: Commands {
         }
       }
       .disabled(model.selectedThread.map { model.canHandOff($0) } != true)
+      Button("Switch Agent…") {
+        if let thread = model.selectedThread {
+          model.showMainWindow()
+          model.openAgentSwitch(thread)
+        }
+      }
+      .disabled(model.selectedThread.map { model.canSwitchAgent($0) } != true)
       Button("Toggle Terminal Drawer") { model.showTerminal.toggle() }
         .keyboardShortcut("j")
       Button(

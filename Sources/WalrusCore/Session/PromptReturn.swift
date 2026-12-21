@@ -103,6 +103,9 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case submissionIDs
   /// Host: understands `SessionAction.steer` and reports `SessionPresentation.steerableIDs`.
   case steering
+  /// Host: understands `SessionAction.switchAgent`, keeps `ThreadInfo.pendingAgentHandoff`
+  /// and sends the handoff with the next prompt (`AgentHandoff`).
+  case agentSwitch
 
   package static let all = allCases.map(\.rawValue)
 }

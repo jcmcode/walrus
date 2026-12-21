@@ -14,3 +14,37 @@ Run `swift run walrus-tests handoff` for the core tests. With `WALRUS_SNAPSHOT=/
 both launch paths using fixture ACP agents. Set `WALRUS_HANDOFF_SUMMARIZER=claude` on the flow
 test to exercise an installed summarizer with the synthetic transcript. Set
 `WALRUS_HANDOFF_RECIPIENT=codex` to have a real receiving agent read back a checkout-specific marker.
+
+## Switching agents mid-thread
+
+Switch Agent (the agent pill in the composer, Thread → Switch Agent…, the sidebar context menu
+and the palette) continues the same thread with another agent instead of starting a new one.
+`AgentSwitchSheet` shows what the new agent will get, measured from the same rows, and the
+limits: a fitted text record, not attachments, tool state, permissions or the old agent's
+private reasoning; model, mode and effort start at the new agent's defaults.
+
+- `ThreadSession.switchAgent` refuses mid-turn, with prompts queued or held for Retry, in
+  Terminal UI mode, and for subagents and hidden helpers (`canSwitchAgent`). It stops the old
+  agent, appends an info row carrying `ChatItem.agentSwitch`, clears `acpSessionID`, model,
+  mode and settings, sets `ThreadInfo.pendingAgentHandoff` to the row's id and connects the
+  new agent, which starts a fresh ACP session. A second switch before anything was sent
+  replaces the row (or marks the earlier one `superseded`) and keeps the original source agent.
+- The next prompt (`pump`) builds `AgentHandoff.context` off the main thread from the rows
+  before that marker and sends it as its own text block ahead of the user's blocks. Fitting
+  reuses `HandoffBrief.pack` (first ask, later user messages, then the newest rows; gaps
+  marked), within `AgentHandoff.defaultBudget`. Terminal UI stays off until then, because the
+  agent's own TUI would resume the new session without it. Thoughts, unsent prompts and attachment
+  contents stay out; attachments are listed by name and path. Once the prompt is written the
+  pending id is cleared and the marker records how many rows went (`sentRows`/`totalRows`).
+- The transcript shows only what the user typed. `TranscriptReducer` drops a leading
+  `<walrus-handoff>…</walrus-handoff>` block from user chunks, live or replayed, and every row
+  inside the block is defused so its first close tag is the real one. Attachment fingerprints
+  cover only the user's blocks. A `session/load` replay of the new agent therefore lines up
+  with the cached turns after the switch, and the old agent's rows stay as they were.
+- Across the session host it is `SessionAction.switchAgent`, sent only to a host listing
+  `SessionHostFeature.agentSwitch`; with an older host the control is disabled. The host
+  resolves the spec itself, and `AppModel.threadChanged` gives a mirror the new spec.
+
+`swift run walrus-tests agent-switch` covers fitting, stripping, replay alignment, a direct
+session switching between two fake agents and the hosted path. `WALRUS_SNAPSHOT_ONLY=Handoff`
+renders the sheet and the transcript rows.

@@ -148,7 +148,10 @@ public struct TranscriptReducer: Sendable {
   // MARK: Chunks
 
   private mutating func chunk(_ kind: ChatItem.Kind, _ u: JSON, _ now: Date) -> Int? {
-    let text = Self.text(of: u["content"])
+    // A prompt that carried an agent switch's handoff comes back with it in front; the
+    // transcript shows the user's own words only (and replays line up against them).
+    let raw = Self.text(of: u["content"])
+    let text = kind == .user ? AgentHandoff.strip(raw) : raw
     let mid = u["messageId"]?.string
     defer {
       lastMessageID = mid

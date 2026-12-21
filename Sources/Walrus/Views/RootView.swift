@@ -95,6 +95,9 @@ struct RootView: View {
     .sheet(item: Binding(get: { model.handoffDraft }, set: { if $0 == nil { model.dismissHandoff() } })) { draft in
       HandoffSheet(draft: draft)
     }
+    .sheet(item: Binding(get: { model.agentSwitchRequest }, set: { if $0 == nil { model.dismissAgentSwitch() } })) { request in
+      AgentSwitchSheet(request: request)
+    }
     .sheet(item: $model.threadGroupEditor) { request in
       ThreadGroupEditor(request: request)
     }

@@ -527,6 +527,16 @@ final class SessionHost: SubagentHost {
         if let errorID, errorID == s.retryItemID { s.retry() }
       case .unqueue(let id, let edit): s.removeQueued(id, edit: edit)
       case .steer(let id): s.steerQueued(id)
+      case .switchAgent(let id) where id == s.thread.agent:
+        break  // a repeat of a switch already made
+      case .switchAgent(let id):
+        let spec = resolvedSpec(id)
+        guard spec.enabled else {
+          throw RPCError(code: RPCError.invalidParams, message: "Enable \(spec.name) in Settings before switching to it.")
+        }
+        guard s.switchAgent(to: spec) else {
+          throw RPCError(code: RPCError.invalidParams, message: "Wait for the current turn to finish before switching agents.")
+        }
       case .editThread(let original, let edit):
         // A GUI edit must preserve agent-assigned IDs and preferences changed since delivery.
         let merged = try ThreadInfo.mergingChanges(from: original, to: edit, into: s.thread)

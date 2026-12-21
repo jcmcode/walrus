@@ -470,6 +470,7 @@ struct ComposerView: View {
 
   private func controls(_ d: Density) -> some View {
     HStack(spacing: 6) {
+      if offersAgentSwitch { agentPill(iconOnly: d == .iconMode || d == .tiny) }
       if !session.models.isEmpty {
         pill("Model", "cpu", session.models, session.currentModel) {
           session.setModel($0)
@@ -499,6 +500,50 @@ struct ComposerView: View {
       }
       actionButtons
     }
+  }
+
+  /// Subagents and hidden helpers keep the agent they were started with.
+  private var offersAgentSwitch: Bool {
+    !session.thread.isSubagent && !session.thread.isHidden && model.availableAgents.count > 1
+  }
+
+  /// The thread's agent. Picking another opens the switch sheet, which says what the new
+  /// agent gets before anything changes (`AgentSwitchSheet`).
+  private func agentPill(iconOnly: Bool) -> some View {
+    let thread = session.thread
+    let blocker = model.agentSwitchBlocker(thread)
+    return Menu {
+      Section("Continue this chat with") {
+        ForEach(model.availableAgents) { agent in
+          let current = agent.id == thread.agent
+          Button {
+            model.requestAgentSwitch(thread, to: agent.id)
+          } label: {
+            if current { Label(agent.name, systemImage: "checkmark") } else { Text(agent.name) }
+          }
+          .disabled(current || blocker != nil)
+        }
+      }
+      if let blocker { Text(blocker) }
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: "arrow.left.arrow.right")
+          .font(.system(size: 9.5))
+          .foregroundStyle(Theme.textMuted)
+        if !iconOnly {
+          Text(session.spec.name)
+            .font(Theme.ui(11.5, .medium))
+            .foregroundStyle(Theme.textDim)
+            .lineLimit(1)
+        }
+      }
+    }
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.visible)
+    .fixedSize()
+    .padding(.horizontal, 8).padding(.vertical, 3.5)
+    .outlined(Theme.raised, radius: Theme.radius)
+    .help("Agent: \(session.spec.name). Switch to another agent and keep this conversation.")
   }
 
   private func modePill(iconOnly: Bool) -> some View {

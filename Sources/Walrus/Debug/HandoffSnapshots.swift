@@ -36,5 +36,38 @@ import WalrusCore
     r.shot("handoff-review", CGSize(width: 480, height: 560)) {
       HandoffSheet(draft: review)
     }
+
+    // Mid-thread agent switch: the confirmation sheet with a measured handoff, and the
+    // transcript row before and after the next message carried it.
+    r.model.threads = [source]
+    let rows = [
+      ChatItem(kind: .user, text: "The login page loops back to itself when the cookie is missing."),
+      ChatItem(kind: .assistant, text: "Session restore returns nil and routes back to /login. I'll add a guard."),
+    ]
+    let request = AgentSwitchRequest(threadID: source.id, from: "claude", to: "codex")
+    request.preview = AgentHandoff.context(items: rows, thread: source, from: "Claude", to: "Codex")
+    request.previewLoaded = true
+    r.shot("agent-switch-sheet", CGSize(width: 500, height: 640)) {
+      AgentSwitchSheet(request: request)
+    }
+    var pending = AgentSwitchNote(from: "claude", fromName: "Claude", to: "codex", toName: "Codex")
+    var sent = pending
+    sent.sentRows = 41
+    sent.totalRows = 58
+    pending.sentRows = nil
+    func row(_ note: AgentSwitchNote) -> ChatItem {
+      var item = ChatItem(kind: .info, text: AgentHandoff.noticeText(note))
+      item.agentSwitch = note
+      return item
+    }
+    r.shot("agent-switch-rows", CGSize(width: 560, height: 150)) {
+      VStack(spacing: 16) {
+        ChatItemView(item: row(pending))
+        ChatItemView(item: row(sent))
+      }
+      .padding(16)
+      .frame(width: 560)
+      .background(Theme.bg)
+    }
   }
 }

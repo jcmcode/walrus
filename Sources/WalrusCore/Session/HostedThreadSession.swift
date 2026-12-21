@@ -122,6 +122,8 @@ enum SessionAction: Codable {
   case unqueue(String, Bool)
   /// Queued prompt id to send into the running turn now (`SessionHostFeature.steering`).
   case steer(String)
+  /// Continue the thread with this agent id (`SessionHostFeature.agentSwitch`).
+  case switchAgent(String)
 }
 
 enum SessionNotice: Codable {
@@ -393,6 +395,16 @@ final class HostedThreadSession: ThreadSession {
       if let self, let hidden, permission == nil { permission = hidden }
       return nil
     })
+  }
+  /// Only a host that can take the action offers the switch.
+  override var canSwitchAgent: Bool { client.supports(.agentSwitch) && super.canSwitchAgent }
+  /// The host stops the old agent, marks the transcript and starts the new one; its
+  /// delivery brings the new thread back (and with it the new spec, see `AppModel`).
+  @discardableResult
+  override func switchAgent(to newSpec: AgentSpec) -> Bool {
+    guard canSwitchAgent, newSpec.id != thread.agent else { return false }
+    perform(.switchAgent(newSpec.id))
+    return true
   }
   override func setMode(_ id: String) { perform(.mode(id)) }
   override func setModel(_ id: String) { perform(.model(id)) }
