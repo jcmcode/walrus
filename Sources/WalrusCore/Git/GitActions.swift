@@ -1037,6 +1037,27 @@ extension Git {
     return bytes.last == 10 ? String(decoding: bytes.dropLast(), as: UTF8.self) : r.stdout
   }
 
+  /// Settings that would let an index other than the live one hide edits or start helpers:
+  /// hooks, a split index (whose shared part git looks for beside the live index), a file
+  /// system monitor's cached answers, and `core.ignoreStat`.
+  static let throwawayIndexConfig = [
+    "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false",
+    "-c", "core.ignoreStat=false",
+  ]
+
+  /// Git reading and writing `index` instead of the checkout's own index. It runs in
+  /// `gitEnvironment`, not through `/usr/bin/env`: an inherited `GIT_CONFIG_COUNT`,
+  /// `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_KEY_*` would otherwise add settings after the
+  /// `-c` overrides were read, and `GIT_DIR` or `GIT_WORK_TREE` would point it elsewhere.
+  static func gitWithIndex(_ index: String, _ args: [String], input: String? = nil, timeout: TimeInterval = 60)
+    -> Shell.Result
+  {
+    guard let git = Shell.which("git") else { return Shell.Result(status: 127, stdout: "", stderr: "not found: git") }
+    var env = Shell.gitEnvironment()
+    env["GIT_INDEX_FILE"] = index
+    return Shell.capture(git, args, env: env, cwd: nil, timeout: timeout, input: input)
+  }
+
   /// A fresh index hashes files tracked by either HEAD or the live index, plus nonignored
   /// untracked files. Neither cached stat information nor status settings can hide edits.
   static func workingTreeForRemoval(_ path: String, headTree: String) throws(GitError) -> String {
@@ -1055,10 +1076,8 @@ extension Git {
     let index = FileManager.default.temporaryDirectory
       .appendingPathComponent("walrus-wt-index-\(UUID().uuidString)").path
     defer { try? FileManager.default.removeItem(atPath: index) }
-    let tempGit = ["GIT_INDEX_FILE=\(index)", "git", "-C", path, "-c", "core.hooksPath=/dev/null",
-                   "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false"]
-    func gi(_ args: [String]) throws(GitError) -> String {
-      try checked(Shell.run(["env"] + tempGit + args, timeout: 60))
+    func gi(_ args: [String], input: String? = nil) throws(GitError) -> String {
+      try checked(gitWithIndex(index, ["-C", path] + throwawayIndexConfig + args, input: input))
     }
     _ = try gi(["read-tree", headTree])
     // Overlay live entries, including intent-to-add. A staged deletion leaves its HEAD path
@@ -1066,8 +1085,7 @@ extension Git {
     // for the line-oriented --index-info format.
     let stagedEntries = g(path, ["-c", "core.quotePath=true", "ls-files", "--stage"])
     guard stagedEntries.ok else { throw fail(stagedEntries) }
-    _ = try checked(Shell.runWithInput("/usr/bin/env", tempGit + ["update-index", "--index-info"],
-      input: stagedEntries.stdout, cwd: path, timeout: 60))
+    _ = try gi(["update-index", "--index-info"], input: stagedEntries.stdout)
     _ = try gi(["add", "-A"])
     // A gitlink records only a commit ID. Removing a populated submodule or embedded repo
     // could discard its files, index and even its object database.

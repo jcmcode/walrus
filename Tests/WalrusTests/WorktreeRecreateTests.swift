@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import WalrusCore
 
@@ -21,9 +22,13 @@ func worktreeRecreateTests(_ t: T) throws {
   write(clean, "work.txt", "w\n")
   _ = Git.stageAll(clean)
   t.expect(Git.commit(clean, message: "work").isOK)
+  let cleanHead = rev(clean, ["rev-parse", "HEAD"])
   t.eq(try Git.removeWorktreeKeepingThreads(path: clean).get(), nil as String?)
   t.expect(!fm.fileExists(atPath: clean))
-  t.eq(refs("refs/walrus/removed/").count, 1)  // the commit it was on; nothing saved
+  let cleanNotes = refs("refs/walrus/removed/")
+  t.eq(cleanNotes.count, 1)  // the commit it was on; nothing saved
+  t.expect(cleanNotes.first?.hasSuffix("/head") == true)
+  t.eq(rev(dir, ["rev-parse", "--verify", cleanNotes.first ?? "missing"]), cleanHead)
   t.eq(try Git.recreateWorktree(repo: dir, path: clean, branch: "feat/clean").get(), RecreatedWorktree())
   t.eq(read(clean + "/work.txt"), "w\n")
   t.eq(rev(clean, ["branch", "--show-current"]), "feat/clean")
@@ -45,9 +50,19 @@ func worktreeRecreateTests(_ t: T) throws {
   write(dirty, "untracked.txt", "u\n")
   try fm.removeItem(atPath: dirty + "/gone.txt")
   let statusBefore = rev(dirty, ["status", "--porcelain"])
+  let dirtyHead = rev(dirty, ["rev-parse", "HEAD"])
+  let dirtyIndex = rev(dirty, ["write-tree"])
   let saved = try Git.removeWorktreeKeepingThreads(path: dirty).get()
   t.expect(saved?.hasPrefix("walrus-wt-delete-") == true)
   t.expect(!fm.fileExists(atPath: dirty))
+  // All four notes, written together: the commit, the saved files, the index and the branch's name.
+  let dirtyNotes = refs("refs/walrus/removed/")
+  t.eq(dirtyNotes.map { String($0.split(separator: "/").last ?? "") }.sorted(), ["head", "index", "recovery", "work"])
+  func dirtyNote(_ name: String) -> String { dirtyNotes.first { $0.hasSuffix("/" + name) } ?? "missing" }
+  t.eq(rev(dir, ["rev-parse", "--verify", dirtyNote("head")]), dirtyHead)
+  t.eq(rev(dir, ["rev-parse", "--verify", dirtyNote("index")]), dirtyIndex)
+  t.eq(rev(dir, ["rev-parse", "--verify", dirtyNote("work")]), rev(dir, ["rev-parse", "--verify", "refs/heads/\(saved ?? "missing")"]))
+  t.eq(rev(dir, ["symbolic-ref", dirtyNote("recovery")]), "refs/heads/\(saved ?? "missing")")
   var expected = RecreatedWorktree()
   expected.restoredChanges = true
   t.eq(try Git.recreateWorktree(repo: dir, path: dirty, branch: "feat/dirty").get(), expected)
@@ -244,4 +259,427 @@ func worktreeRecreateTests(_ t: T) throws {
   Git.forgetRemovedWorktree(repo: dir, path: deleted)
   t.eq(refs("refs/walrus/removed/"), [])
   t.eq(rev(dir, ["show", "\(deletedSaved ?? "missing"):wip.txt"]), "wip")  // forgetting never deletes the branch
+
+  try worktreeRecreateGuardTests(t, dir: dir, wtRoot: wtRoot)
+  try worktreeRecreatePathFormTests(t, dir: dir, wtRoot: wtRoot)
+  try worktreeRecreateRestoreTests(t, dir: dir, wtRoot: wtRoot)
+  try checkoutProcessesTests(t, wtRoot: wtRoot)
+}
+
+/// Notes under `refs/walrus/removed/`, as full ref names.
+private func removedNotes(_ dir: String) -> [String] {
+  rev(dir, ["for-each-ref", "--format=%(refname)", "refs/walrus/removed/"]).split(separator: "\n").map(String.init)
+}
+
+/// The error a failed recreate gave, nil when it succeeded.
+private func failureMessage<V>(_ r: Result<V, GitError>) -> String? {
+  if case .failure(let error) = r { return error.message }
+  return nil
+}
+
+/// The registration folder git keeps for the linked worktree at `path` (read from its `.git` file).
+private func adminDir(_ path: String) -> String {
+  let link = (try? String(contentsOfFile: path + "/.git", encoding: .utf8)) ?? ""
+  let gitdir = link.replacingOccurrences(of: "gitdir: ", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+  // Relative with `worktree.useRelativePaths`.
+  return URL(fileURLWithPath: gitdir, relativeTo: URL(fileURLWithPath: path, isDirectory: true)).standardizedFileURL.path
+}
+
+/// What git lists as worktrees, one path per entry.
+private func registeredPaths(_ dir: String) -> [String] {
+  rev(dir, ["worktree", "list", "--porcelain"]).split(separator: "\n")
+    .filter { $0.hasPrefix("worktree ") }.map { String($0.dropFirst("worktree ".count)) }
+}
+
+/// Everything `recreateWorktree` must check before it clears a stale registration: a refusal
+/// leaves the registration (and its index, HEAD and anything else in it) exactly as it was.
+private func worktreeRecreateGuardTests(_ t: T, dir: String, wtRoot: String) throws {
+  let dir = Git.canonicalPath(dir)
+  let wtRoot = Git.canonicalPath(wtRoot)  // as git lists it: /private/var, not /var
+  let fm = FileManager.default
+  func add(_ branch: String, at name: String) -> String {
+    let path = wtRoot + "/" + name
+    sh(dir, ["worktree", "add", "-q", "-b", branch, path])
+    return path
+  }
+  /// A worktree whose folder was then deleted by hand: git still lists it.
+  func stale(_ branch: String, at name: String) throws -> (path: String, admin: String) {
+    let path = add(branch, at: name)
+    let admin = adminDir(path)
+    try fm.removeItem(atPath: path)
+    t.expect(registeredPaths(dir).contains(path))
+    return (path, admin)
+  }
+
+  // A registration holding local-only submodule repositories is not cleared.
+  let modules = try stale("feat/modules", at: "with-modules")
+  try fm.createDirectory(atPath: modules.admin + "/modules/sub", withIntermediateDirectories: true)
+  t.expect(failureMessage(Git.recreateWorktree(repo: dir, path: modules.path, branch: "feat/modules"))?
+    .contains("git worktree prune") == true)
+  t.expect(fm.fileExists(atPath: modules.admin + "/modules/sub"))
+  t.expect(registeredPaths(dir).contains(modules.path))
+  // Even a dangling symbolic link named `modules` counts: `lstat`, not `fileExists`.
+  try fm.removeItem(atPath: modules.admin + "/modules")
+  try fm.createSymbolicLink(atPath: modules.admin + "/modules", withDestinationPath: "/nonexistent-walrus-modules")
+  t.expect(!Git.recreateWorktree(repo: dir, path: modules.path, branch: "feat/modules").isOK)
+  t.expect(registeredPaths(dir).contains(modules.path))
+  try fm.removeItem(atPath: modules.admin + "/modules")
+  t.expect(Git.recreateWorktree(repo: dir, path: modules.path, branch: "feat/modules").isOK)
+  t.eq(rev(modules.path, ["branch", "--show-current"]), "feat/modules")
+
+  // Nor one in the middle of a merge or a rebase.
+  for marker in ["MERGE_HEAD", "rebase-merge"] {
+    let op = try stale("feat/op-\(marker.lowercased())", at: "op-\(marker.lowercased())")
+    if marker == "MERGE_HEAD" {
+      write(op.admin, marker, rev(dir, ["rev-parse", "main"]) + "\n")
+    } else {
+      try fm.createDirectory(atPath: op.admin + "/" + marker, withIntermediateDirectories: true)
+    }
+    t.expect(!Git.recreateWorktree(repo: dir, path: op.path, branch: "feat/op-\(marker.lowercased())").isOK)
+    t.expect(fm.fileExists(atPath: op.admin + "/" + marker))
+    t.expect(registeredPaths(dir).contains(op.path))
+    t.expect(!fm.fileExists(atPath: op.path))
+    try fm.removeItem(atPath: op.admin + "/" + marker)
+    t.expect(Git.recreateWorktree(repo: dir, path: op.path, branch: "feat/op-\(marker.lowercased())").isOK)
+  }
+
+  // An index that isn't a regular file is not read as "never checked out".
+  let oddIndex = try stale("feat/odd-index", at: "odd-index")
+  try fm.removeItem(atPath: oddIndex.admin + "/index")
+  try fm.createSymbolicLink(atPath: oddIndex.admin + "/index", withDestinationPath: "/nonexistent-walrus-index")
+  t.expect(!Git.recreateWorktree(repo: dir, path: oddIndex.path, branch: "feat/odd-index").isOK)
+  t.expect(registeredPaths(dir).contains(oddIndex.path))
+  try fm.removeItem(atPath: oddIndex.admin + "/index")
+  t.expect(Git.recreateWorktree(repo: dir, path: oddIndex.path, branch: "feat/odd-index").isOK)  // truly absent: nothing staged
+
+  // A dangling symbolic link where the worktree was is something there: refused, link and
+  // registration kept.
+  let link = try stale("feat/link", at: "dangling-link")
+  try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent-walrus-target")
+  t.expect(failureMessage(Git.recreateWorktree(repo: dir, path: link.path, branch: "feat/link"))?.contains("already exists") == true)
+  t.eq(try fm.destinationOfSymbolicLink(atPath: link.path), "/nonexistent-walrus-target")
+  t.expect(registeredPaths(dir).contains(link.path))
+  try fm.removeItem(atPath: link.path)
+
+  // A file where the parent folder was: refused, nothing cleared.
+  let inFile = add("feat/in-file", at: "parent-file/wt")
+  try fm.removeItem(atPath: wtRoot + "/parent-file")
+  write(wtRoot, "parent-file", "not a folder\n")
+  t.expect(failureMessage(Git.recreateWorktree(repo: dir, path: inFile, branch: "feat/in-file"))?.contains("isn't a folder") == true)
+  t.expect(registeredPaths(dir).contains(inFile))
+  t.eq(try? String(contentsOfFile: wtRoot + "/parent-file", encoding: .utf8), "not a folder\n")
+  try fm.removeItem(atPath: wtRoot + "/parent-file")
+
+  // Asked for a branch another worktree has: refused before the stale registration goes.
+  let busyBranch = add("feat/busy-branch", at: "busy-branch")
+  let wanting = try stale("feat/wanting", at: "wanting")
+  let wantingHead = rev(dir, ["rev-parse", "feat/wanting"])
+  t.expect(failureMessage(Git.recreateWorktree(repo: dir, path: wanting.path, branch: "feat/busy-branch"))?
+    .contains(busyBranch) == true)
+  t.expect(registeredPaths(dir).contains(wanting.path))
+  t.eq((try? String(contentsOfFile: wanting.admin + "/HEAD", encoding: .utf8))?.trimmingCharacters(in: .newlines),
+       "ref: refs/heads/feat/wanting")
+  t.eq(rev(dir, ["rev-parse", "feat/wanting"]), wantingHead)
+  // The main checkout's branch counts too.
+  t.expect(!Git.recreateWorktree(repo: dir, path: wanting.path, branch: "main").isOK)
+  t.expect(registeredPaths(dir).contains(wanting.path))
+
+  // A branch that is gone with no commit noted: refused, the registration kept. The message
+  // names the branch; for a detached checkout it doesn't talk about a branch at all.
+  let gone = failureMessage(Git.recreateWorktree(repo: dir, path: wanting.path, branch: "feat/never-existed"))
+  t.expect(gone?.contains("“feat/never-existed” no longer exists") == true)
+  t.expect(registeredPaths(dir).contains(wanting.path))
+  let detached = failureMessage(Git.recreateWorktree(repo: dir, path: wanting.path, branch: nil))
+  t.expect(detached != nil && detached?.contains("branch") == false)
+  t.expect(registeredPaths(dir).contains(wanting.path))
+  // A revision expression is not a branch: `feat/wanting~0` would check out a detached commit.
+  t.expect(!Git.recreateWorktree(repo: dir, path: wanting.path, branch: "feat/wanting~0").isOK)
+  t.expect(registeredPaths(dir).contains(wanting.path))
+  t.expect(!fm.fileExists(atPath: wanting.path))
+  t.expect(Git.recreateWorktree(repo: dir, path: wanting.path, branch: "feat/wanting").isOK)
+  t.eq(rev(wanting.path, ["branch", "--show-current"]), "feat/wanting")
+
+  // A missing branch is created again only under a valid name, checked before anything is cleared.
+  let renamed = add("feat/renamed", at: "renamed")
+  t.eq(try Git.removeWorktreeKeepingThreads(path: renamed).get(), nil as String?)
+  let renamedNotes = removedNotes(dir)
+  t.eq(renamedNotes.count, 1)
+  t.expect(!Git.recreateWorktree(repo: dir, path: renamed, branch: "bad..name").isOK)
+  t.expect(!Git.recreateWorktree(repo: dir, path: renamed, branch: "@{-1}").isOK)
+  t.eq(removedNotes(dir), renamedNotes)
+  t.expect(Git.recreateWorktree(repo: dir, path: renamed, branch: "feat/renamed").isOK)
+  t.eq(removedNotes(dir), [])
+
+  // `worktree.useRelativePaths` writes the registration's `gitdir` relative to its folder.
+  // Its own repository: the setting turns on a repository extension.
+  let relRepo = Git.canonicalPath(makeRepo())
+  defer { try? fm.removeItem(atPath: relRepo); try? fm.removeItem(atPath: relRepo + "-rel") }
+  write(relRepo, "base.txt", "base\n")
+  _ = Git.stageAll(relRepo)
+  t.expect(Git.commit(relRepo, message: "base").isOK)
+  let relPath = relRepo + "-rel"
+  sh(relRepo, ["-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "feat/rel", relPath])
+  let relAdmin = adminDir(relPath)
+  t.expect((try? String(contentsOfFile: relAdmin + "/gitdir", encoding: .utf8))?.hasPrefix("/") == false)
+  write(relPath, "staged.txt", "s\n")
+  _ = Git.stage(relPath, path: "staged.txt")
+  try fm.removeItem(atPath: relPath)
+  // Staged work in it is still found (the relative path is read, not skipped)...
+  t.expect(!Git.recreateWorktree(repo: relRepo, path: relPath, branch: "feat/rel").isOK)
+  t.expect(fm.fileExists(atPath: relAdmin + "/index"))
+  // ...and with nothing staged the clean registration is cleared and the checkout made again.
+  sh(relRepo, ["--git-dir=\(relAdmin)", "--work-tree=\(relRepo)", "rm", "-q", "--cached", "staged.txt"])
+  t.expect(Git.recreateWorktree(repo: relRepo, path: relPath, branch: "feat/rel").isOK)
+  t.eq(rev(relPath, ["branch", "--show-current"]), "feat/rel")
+  t.eq(rev(relPath, ["status", "--porcelain"]), "")
+}
+
+/// The notes are found however the path is spelled: a case-insensitive volume finds a folder
+/// under any casing, APFS finds a name in NFC or NFD, and an earlier build keyed notes by the
+/// path exactly as `realpath` gave it.
+private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) throws {
+  let wtRoot = Git.canonicalPath(wtRoot)  // as git lists it: /private/var, not /var
+  let fm = FileManager.default
+  func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
+  var restored = RecreatedWorktree()
+  restored.restoredChanges = true
+  let ignoresCase = (try? URL(fileURLWithPath: wtRoot).resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+    .volumeSupportsCaseSensitiveNames == false
+
+  if ignoresCase {
+    // Removed as `CaseWT`, asked back as `casewt`: the same folder, the same notes.
+    let upper = wtRoot + "/CaseWT"
+    sh(dir, ["worktree", "add", "-q", "-b", "feat/case", upper])
+    write(upper, "wip.txt", "w\n")
+    let caseSaved = try Git.removeWorktreeKeepingThreads(path: upper).get()
+    t.expect(caseSaved != nil)
+    let lower = wtRoot + "/casewt"
+    t.eq(try Git.recreateWorktree(repo: dir, path: lower, branch: "feat/case").get(), restored)
+    t.eq(read(lower + "/wip.txt"), "w\n")
+    t.eq(removedNotes(dir), [])
+    t.eq(rev(dir, ["for-each-ref", "refs/heads/\(caseSaved ?? "missing")"]), "")
+    // Forgetting under a third spelling drops them too, and keeps the recovery branch.
+    let again = try Git.removeWorktreeKeepingThreads(path: wtRoot + "/CASEWT").get()
+    t.eq(removedNotes(dir).count, 4)
+    Git.forgetRemovedWorktree(repo: dir, path: wtRoot + "/CaseWt")
+    t.eq(removedNotes(dir), [])
+    t.eq(rev(dir, ["show", "\(again ?? "missing"):wip.txt"]), "w")
+    sh(dir, ["branch", "-D", again ?? "missing"])
+
+    // A registration left by a folder deleted by hand matches under another casing too.
+    let staleUpper = wtRoot + "/StaleCase"
+    sh(dir, ["worktree", "add", "-q", "-b", "feat/stale-case", staleUpper])
+    try fm.removeItem(atPath: staleUpper)
+    t.expect(Git.recreateWorktree(repo: dir, path: wtRoot + "/stalecase", branch: "feat/stale-case").isOK)
+    t.eq(rev(wtRoot + "/stalecase", ["branch", "--show-current"]), "feat/stale-case")
+    t.eq(registeredPaths(dir).filter { $0.lowercased().hasSuffix("/stalecase") }.count, 1)
+  }
+
+  // Made with a decomposed name, asked back precomposed (and the other way round to forget).
+  let nfd = wtRoot + "/cafe\u{301}-wt", nfc = wtRoot + "/caf\u{E9}-wt"
+  t.expect(Array(nfd.utf8) != Array(nfc.utf8))
+  // Git on macOS precomposes its arguments, so it registers the NFC name; the folder keeps
+  // the NFD name it was made with (by `mkdir` here, by any other tool in life), which is
+  // what `realpath` returns.
+  func addOverDecomposed(_ args: [String]) {
+    Shell.run(["/bin/mkdir", nfd])
+    sh(dir, ["worktree", "add", "-q"] + args)
+  }
+  func onDiskIsDecomposed() -> Bool {
+    Shell.run(["/bin/ls", wtRoot]).stdout.split(separator: "\n").contains { Array($0.utf8) == Array("cafe\u{301}-wt".utf8) }
+  }
+  addOverDecomposed(["-b", "feat/unicode", nfd])
+  t.expect(onDiskIsDecomposed())
+  write(nfd, "wip.txt", "u\n")
+  t.expect(try Git.removeWorktreeKeepingThreads(path: nfd).get() != nil)
+  t.eq(try Git.recreateWorktree(repo: dir, path: nfc, branch: "feat/unicode").get(), restored)
+  t.eq(read(nfc + "/wip.txt"), "u\n")
+  t.eq(removedNotes(dir), [])
+  let unicodeSaved = try Git.removeWorktreeKeepingThreads(path: nfc).get()
+  t.eq(removedNotes(dir).count, 4)
+  Git.forgetRemovedWorktree(repo: dir, path: nfd)
+  t.eq(removedNotes(dir), [])
+  sh(dir, ["branch", "-D", unicodeSaved ?? "missing"])
+  // A registration left by a folder deleted by hand is matched whichever form is asked for.
+  addOverDecomposed([nfd, "feat/unicode"])
+  t.expect(onDiskIsDecomposed())
+  try fm.removeItem(atPath: nfd)
+  t.expect(Git.recreateWorktree(repo: dir, path: nfd, branch: "feat/unicode").isOK)
+  t.eq(rev(nfc, ["branch", "--show-current"]), "feat/unicode")
+
+  // Notes an earlier build wrote, keyed by the digest of the exact path, are still read.
+  let legacy = wtRoot + "/Legacy-Notes"
+  sh(dir, ["worktree", "add", "-q", "-b", "feat/legacy", legacy])
+  write(legacy, "wip.txt", "l\n")
+  let legacyKey = Git.canonicalPath(legacy)
+  let legacySaved = try Git.removeWorktreeKeepingThreads(path: legacy).get()
+  let digest = SHA256.hash(data: Data(legacyKey.utf8)).prefix(10).map { String(format: "%02x", $0) }.joined()
+  let oldBase = "refs/walrus/removed/\(digest)"
+  let written = removedNotes(dir)
+  t.eq(written.count, 4)
+  let newBase = String(written[0].prefix(upTo: written[0].lastIndex(of: "/") ?? written[0].endIndex))
+  if newBase != oldBase {
+    for name in ["head", "work", "index"] {
+      sh(dir, ["update-ref", "\(oldBase)/\(name)", rev(dir, ["rev-parse", "\(newBase)/\(name)"])])
+    }
+    sh(dir, ["symbolic-ref", "\(oldBase)/recovery", rev(dir, ["symbolic-ref", "\(newBase)/recovery"])])
+    for name in ["head", "work", "index", "recovery"] { sh(dir, ["update-ref", "--no-deref", "-d", "\(newBase)/\(name)"]) }
+    t.eq(removedNotes(dir).filter { $0.hasPrefix(oldBase + "/") }.count, 4)
+  }
+  t.eq(try Git.recreateWorktree(repo: dir, path: legacy, branch: "feat/legacy").get(), restored)
+  t.eq(read(legacy + "/wip.txt"), "l\n")
+  t.eq(removedNotes(dir), [])
+  t.eq(rev(dir, ["for-each-ref", "refs/heads/\(legacySaved ?? "missing")"]), "")
+}
+
+/// Putting saved work back: hooks, failures and recovery notes Walrus didn't write.
+private func worktreeRecreateRestoreTests(_ t: T, dir: String, wtRoot: String) throws {
+  let wtRoot = Git.canonicalPath(wtRoot)  // as git lists it: /private/var, not /var
+  let fm = FileManager.default
+  func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
+  func add(_ branch: String) throws -> String { try Git.addWorktree(repo: dir, branch: branch, root: wtRoot).get() }
+  func branchExists(_ name: String) -> Bool {
+    Shell.run(["git", "-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/\(name)"]).ok
+  }
+  // Its own hooks folder, set in the repository: a global `core.hooksPath` would hide `.git/hooks`.
+  let hooks = rev(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) + "/walrus-test-hooks"
+  func hook(_ body: String?) throws {
+    let file = hooks + "/post-checkout"
+    try? fm.removeItem(atPath: file)
+    guard let body else {
+      sh(dir, ["config", "--unset", "core.hooksPath"])
+      return
+    }
+    sh(dir, ["config", "core.hooksPath", hooks])
+    try fm.createDirectory(atPath: hooks, withIntermediateDirectories: true)
+    write(hooks, "post-checkout", "#!/bin/sh\n" + body)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file)
+  }
+  defer { try? hook(nil) }
+
+  // A recovery note naming a branch that only looks like Walrus's (`walrus-wt-delete-custom`)
+  // is ignored: that branch is never deleted.
+  let custom = try add("feat/custom-recovery")
+  write(custom, "wip.txt", "c\n")
+  let customSaved = try Git.removeWorktreeKeepingThreads(path: custom).get() ?? "missing"
+  let recoveryNote = removedNotes(dir).first { $0.hasSuffix("/recovery") } ?? "missing"
+  sh(dir, ["branch", "walrus-wt-delete-custom", customSaved])
+  sh(dir, ["symbolic-ref", recoveryNote, "refs/heads/walrus-wt-delete-custom"])
+  let customBack = try Git.recreateWorktree(repo: dir, path: custom, branch: "feat/custom-recovery").get()
+  t.expect(customBack.restoredChanges)
+  t.eq(customBack.recoveryBranch, nil as String?)
+  t.expect(branchExists("walrus-wt-delete-custom"))
+  t.expect(branchExists(customSaved))
+  t.eq(read(custom + "/wip.txt"), "c\n")
+  t.eq(removedNotes(dir), [])
+  sh(dir, ["branch", "-D", "walrus-wt-delete-custom", customSaved])
+
+  // A `post-checkout` hook that edits a tracked file and makes another: the saved version
+  // replaces its edit (the restore itself runs no hook), and since the checkout then holds a
+  // file the saved work didn't, the recovery branch is kept.
+  let hooked = try add("feat/hooked")
+  write(hooked, "base.txt", "saved edit\n")
+  let hookedSaved = try Git.removeWorktreeKeepingThreads(path: hooked).get()
+  try hook("echo hook >> base.txt\necho made > hook-made.txt\n")
+  let hookedBack = try Git.recreateWorktree(repo: dir, path: hooked, branch: "feat/hooked").get()
+  try hook(nil)
+  t.expect(hookedBack.restoredChanges)
+  t.expect(!hookedBack.restoreFailed)
+  t.eq(hookedBack.recoveryBranch, hookedSaved)
+  t.eq(read(hooked + "/base.txt"), "saved edit\n")
+  t.eq(read(hooked + "/hook-made.txt"), "made\n")
+  t.expect(branchExists(hookedSaved ?? "missing"))
+  t.eq(removedNotes(dir), [])
+  sh(dir, ["branch", "-D", hookedSaved ?? "missing"])
+
+  // Putting the work back fails (a hook leaves the index locked): reported as a failed
+  // restore, not as a branch that moved on, and the recovery branch keeps everything.
+  let locked = try add("feat/locked")
+  write(locked, "base.txt", "locked edit\n")
+  write(locked, "untracked.txt", "u\n")
+  let lockedSaved = try Git.removeWorktreeKeepingThreads(path: locked).get()
+  try hook("touch \"$(git rev-parse --git-dir)/index.lock\"\n")
+  let lockedBack = try Git.recreateWorktree(repo: dir, path: locked, branch: "feat/locked").get()
+  try hook(nil)
+  try? fm.removeItem(atPath: adminDir(locked) + "/index.lock")
+  t.expect(lockedBack.restoreFailed)
+  t.expect(!lockedBack.restoredChanges)
+  t.expect(!lockedBack.recreatedBranch)
+  t.eq(lockedBack.recoveryBranch, lockedSaved)
+  t.eq(read(locked + "/base.txt"), "base\n")
+  t.expect(!fm.fileExists(atPath: locked + "/untracked.txt"))
+  t.eq(rev(dir, ["show", "\(lockedSaved ?? "missing"):base.txt"]), "locked edit")
+  t.eq(rev(dir, ["show", "\(lockedSaved ?? "missing"):untracked.txt"]), "u")
+  sh(dir, ["branch", "-D", lockedSaved ?? "missing"])
+}
+
+/// Which processes `CheckoutProcesses` counts as running in a folder, from lsof's own escaping.
+private func checkoutProcessesTests(_ t: T, wtRoot: String) throws {
+  let wtRoot = Git.canonicalPath(wtRoot)  // as git lists it: /private/var, not /var
+  func pids(_ output: String, _ root: String) -> [Int32] { CheckoutProcesses.parse(output, root: root).map(\.pid) }
+  let listing = "p10\ncsleep\nn/nowhere-walrus/bar\np11\ncsleep\nn/nowhere-walrus/bar2\np12\ncsleep\nn/nowhere-walrus/bar/sub\n"
+  // A sibling sharing the prefix is outside; a trailing slash on the root changes nothing.
+  t.eq(pids(listing, "/nowhere-walrus/bar"), [10, 12])
+  t.eq(pids(listing, "/nowhere-walrus/bar/"), [10, 12])
+  t.eq(pids(listing, "/nowhere-walrus/bar//"), [10, 12])
+  t.eq(pids(listing, "/nowhere-walrus/ba"), [])
+  t.eq(pids(listing, "/"), [10, 11, 12])
+
+  // lsof's escapes: `\\`, `\t`, `\n`, `\r`, `\b`, `\f`, `^X` for other controls, `\xHH`.
+  let odd = "/nowhere-walrus/a\\b\tc\nd\u{1}e\rf\u{8}g\u{C}h\u{1B}i\u{7F}j"
+  let escaped = "n/nowhere-walrus/a\\\\b\\tc\\nd^Ae\\rf\\bg\\fh^[i\\x7fj"
+  t.eq(pids("p20\ncx\n\(escaped)\n", odd), [20])
+  t.eq(pids("p20\ncx\n\(escaped)/deeper\n", odd), [20])
+  t.eq(pids("p20\ncx\n\(escaped)2\n", odd), [])
+  // Bytes past ASCII come as `\xHH` outside a UTF-8 locale and as they are inside one.
+  t.eq(pids("p21\ncx\nn/nowhere-walrus/caf\\xc3\\xa9/x\n", "/nowhere-walrus/caf\u{E9}"), [21])
+  t.eq(pids("p21\ncx\nn/nowhere-walrus/caf\u{E9}/x\n", "/nowhere-walrus/caf\u{E9}"), [21])
+  // An escape is never its letters: `\b` is a backspace, `\\x41` a backslash and "x41".
+  t.eq(pids("p22\ncx\nn/nowhere-walrus/a\\b\n", "/nowhere-walrus/ab"), [])
+  t.eq(pids("p22\ncx\nn/nowhere-walrus/a\\\\x41\n", "/nowhere-walrus/aA"), [])
+  t.eq(pids("p22\ncx\nn/nowhere-walrus/a\\\\x41\n", "/nowhere-walrus/a\\x41"), [22])
+  // lsof leaves `^` itself alone, so `^A` may be the two characters as well as the control.
+  t.eq(pids("p23\ncx\nn/nowhere-walrus/x^A\n", "/nowhere-walrus/x^A"), [23])
+  t.eq(pids("p23\ncx\nn/nowhere-walrus/x^A\n", "/nowhere-walrus/x\u{1}"), [23])
+  t.eq(pids("p23\ncx\nn/nowhere-walrus/^A^B/in\n", "/nowhere-walrus/\u{1}^B"), [23])
+  t.eq(pids("p23\ncx\nn/nowhere-walrus/x^\n", "/nowhere-walrus/x^"), [23])
+  // The command is unescaped for the message.
+  t.eq(CheckoutProcesses.parse("p24\ncmy\\tcmd\\\\x\nn/nowhere-walrus/c\n", root: "/nowhere-walrus/c").map(\.command), ["my\tcmd\\x"])
+
+  // Only a complete listing counts: lsof's 0 or 1 (some files unreadable), with this process in it.
+  let own: Int32 = 4242
+  let body = "p\(own)\ncwalrus\nn/elsewhere\np30\ncsleep\nn/nowhere-walrus/bar\n"
+  func run(_ status: Int32, _ out: String = body, truncated: Bool = false) -> [Int32]? {
+    var r = Shell.Result(status: status, stdout: out, stderr: "")
+    r.truncated = truncated
+    return CheckoutProcesses.listing(r, root: "/nowhere-walrus/bar", own: own)?.map(\.pid)
+  }
+  t.eq(run(0), [30])
+  t.eq(run(1), [30])
+  for status: Int32 in [2, 9, 15, 124, 126, 127] { t.eq(run(status), nil as [Int32]?) }
+  t.eq(run(0, truncated: true), nil as [Int32]?)
+  t.eq(run(0, "p30\ncsleep\nn/nowhere-walrus/bar\n"), nil as [Int32]?)  // cut short before this process
+  t.eq(run(0, "p\(own)1\nn/elsewhere\n"), nil as [Int32]?)  // a longer pid isn't this one
+  t.eq(CheckoutProcesses.listing(Shell.Result(status: 0, stdout: "p\(own)\nn/nowhere-walrus/bar\n", stderr: ""),
+                                 root: "/nowhere-walrus/bar", own: own)?.count, 0)  // never this process itself
+
+  // For real: a process in a folder whose name lsof has to escape, and one in a sibling that
+  // shares its prefix.
+  let fm = FileManager.default
+  let strange = wtRoot + "/odd\\name\twith ^A é"
+  try fm.createDirectory(atPath: strange + "/sub", withIntermediateDirectories: true)
+  try fm.createDirectory(atPath: strange + "2", withIntermediateDirectories: true)
+  func sleeper(in folder: String) throws -> Process {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    p.arguments = ["30"]
+    p.currentDirectoryURL = URL(fileURLWithPath: folder)
+    try p.run()
+    return p
+  }
+  let inside = try sleeper(in: strange + "/sub"), beside = try sleeper(in: strange + "2")
+  defer { for p in [inside, beside] { p.terminate(); p.waitUntilExit() } }
+  t.eq(CheckoutProcesses.running(in: strange)?.map(\.pid), [inside.processIdentifier])
+  t.eq(CheckoutProcesses.running(in: strange + "/")?.map(\.pid), [inside.processIdentifier])
+  t.eq(CheckoutProcesses.running(in: strange + "2")?.map(\.pid), [beside.processIdentifier])
 }

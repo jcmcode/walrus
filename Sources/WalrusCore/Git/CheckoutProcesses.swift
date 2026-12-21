@@ -15,32 +15,118 @@ public enum CheckoutProcesses {
   public static func running(in root: String, timeout: TimeInterval = 5) -> [Running]? {
     // `-F pcn`: one field per line, a process's `p` and `c` lines before its files' `n` lines.
     let r = Shell.run(["/usr/sbin/lsof", "-a", "-u", NSUserName(), "-d", "cwd", "-F", "pcn"], timeout: timeout)
-    // lsof exits 1 when some file couldn't be read, with the rest listed. This process always
-    // has a working directory, so a listing without it was cut short or never produced.
-    let own = ProcessInfo.processInfo.processIdentifier
+    return listing(r, root: root, own: ProcessInfo.processInfo.processIdentifier)
+  }
+
+  /// What one lsof run says runs in `root`, or nil when it says nothing reliable.
+  package static func listing(_ r: Shell.Result, root: String, own: Int32) -> [Running]? {
+    // lsof exits 1 when some file couldn't be read, with the rest listed. Anything else is
+    // no listing at all: not found (127), cut off by the timeout (124), killed by a signal.
+    guard r.status == 0 || r.status == 1, !r.truncated else { return nil }
+    // This process always has a working directory, so a listing without it was cut short or
+    // never produced.
     guard r.stdout.split(separator: "\n").contains(where: { $0 == "p\(own)" }) else { return nil }
     return parse(r.stdout, root: root).filter { $0.pid != own }
   }
 
-  static func parse(_ output: String, root: String) -> [Running] {
-    let base = Git.canonicalPath(root)
+  package static func parse(_ output: String, root: String) -> [Running] {
+    // lsof names the directory as stored on disk (its casing, NFC or NFD), and so does
+    // `realpath` while it exists, so the bytes compare as they are. Where `canonicalPath`
+    // couldn't ask the disk (a part that is missing) the name may be in the other form, so
+    // both are tried. Trailing slashes go: `/` itself holds everything.
+    let path = Git.canonicalPath(root)
+    let bases = Set([path, path.precomposedStringWithCanonicalMapping, path.decomposedStringWithCanonicalMapping].map {
+      var bytes = Array($0.utf8)
+      while bytes.last == UInt8(ascii: "/") { bytes.removeLast() }
+      return bytes
+    })
     var found: [Running] = []
     var pid: Int32?
     var command = ""
     for line in output.split(separator: "\n") {
       guard let kind = line.first else { continue }
-      let value = String(line.dropFirst())
+      let value = line.dropFirst()
       switch kind {
       case "p":
         pid = Int32(value)
         command = ""
-      case "c": command = value
+      case "c": command = String(decoding: lsofReadings(value).map { $0[0] }.joined(), as: UTF8.self)
       case "n":
-        if let pid, value == base || value.hasPrefix(base + "/") { found.append(Running(pid: pid, command: command)) }
+        if let pid, bases.contains(where: { lsofName(value, isAt: $0) }) { found.append(Running(pid: pid, command: command)) }
       default: break
       }
     }
     return found
+  }
+
+  /// The bytes an `lsof -F` value stands for, as one list of readings per escape. lsof writes
+  /// `\\` for a backslash, `\b \f \n \r \t` for those controls, `^@` to `^_` for the other
+  /// controls below a space, and `\xHH` for any other byte it won't print (DEL, and anything
+  /// past ASCII outside a UTF-8 locale). It doesn't escape `^` itself, so `^A` reads either
+  /// as the control (first) or as the two characters.
+  static func lsofReadings(_ value: Substring) -> [[[UInt8]]] {
+    let bytes = Array(value.utf8)
+    func hex(_ b: UInt8) -> UInt8? {
+      switch b {
+      case 48...57: return b - 48
+      case 65...70: return b - 55
+      case 97...102: return b - 87
+      default: return nil
+      }
+    }
+    let named: [UInt8: UInt8] = [UInt8(ascii: "\\"): 0x5C, UInt8(ascii: "b"): 0x08, UInt8(ascii: "f"): 0x0C,
+                                 UInt8(ascii: "n"): 0x0A, UInt8(ascii: "r"): 0x0D, UInt8(ascii: "t"): 0x09]
+    var out: [[[UInt8]]] = []
+    var i = 0
+    while i < bytes.count {
+      let c = bytes[i], next = i + 1 < bytes.count ? bytes[i + 1] : nil
+      if c == UInt8(ascii: "\\"), let next, let byte = named[next] {
+        out.append([[byte]])
+        i += 2
+      } else if c == UInt8(ascii: "\\"), next == UInt8(ascii: "x"), i + 3 < bytes.count,
+        let high = hex(bytes[i + 2]), let low = hex(bytes[i + 3])
+      {
+        out.append([[high << 4 | low]])
+        i += 4
+      } else if c == UInt8(ascii: "^"), let next, (0x40...0x5F).contains(next) {
+        out.append([[next - 0x40], [c, next]])
+        i += 2
+      } else {
+        out.append([[c]])
+        i += 1
+      }
+    }
+    return out
+  }
+
+  /// Whether some reading of the lsof name `value` is `base` or inside it.
+  static func lsofName(_ value: Substring, isAt base: [UInt8]) -> Bool {
+    guard !value.isEmpty else { return false }
+    // How much of `base` each reading so far has matched; `inside` once a `/` followed all of it.
+    let inside = Int.max
+    var states: Set<Int> = [0]
+    for readings in lsofReadings(value) {
+      var next: Set<Int> = []
+      for state in states {
+        guard state != inside else { next.insert(inside); continue }
+        reading: for reading in readings {
+          var at = state
+          for byte in reading where at != inside {
+            if at < base.count, base[at] == byte {
+              at += 1
+            } else if at == base.count, byte == UInt8(ascii: "/") {
+              at = inside
+            } else {
+              continue reading
+            }
+          }
+          next.insert(at)
+        }
+      }
+      if next.isEmpty { return false }
+      states = next
+    }
+    return states.contains(base.count) || states.contains(inside)
   }
 
   /// Poll until nothing runs in `root`. Nil once it is empty; otherwise, after `timeout`,
