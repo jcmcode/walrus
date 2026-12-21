@@ -136,7 +136,7 @@ struct SidebarView: View {
           pendingDelete = nil
         }
         if !thread.archived {
-          Button(model.archiveRemovesWorktree(of: thread) ? "Archive Instead (Removes Its Worktree)" : "Archive Instead") {
+          Button(model.archiveTitle(for: thread, verb: "Archive Instead")) {
             model.archiveThread(thread)
             pendingDelete = nil
           }
@@ -172,7 +172,9 @@ struct SidebarView: View {
 
   private func threadDeleteMessage(_ t: ThreadInfo) -> String {
     // Same selection the deletion uses: the thread's own worktree plus its subagents'.
+    // A worktree already removed (the thread stayed) has nothing left to remove.
     let targets = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects).worktrees()
+      .filter { !model.missingWorktrees.contains($0.id) }
     guard !targets.isEmpty else { return "This removes the transcript and its terminal sessions." }
     // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
     // kept; a subagent's is removed only when clean, and its branch only if merged.
@@ -572,19 +574,18 @@ struct SidebarView: View {
           .disabled(!model.canMergeBranch(thread))
       }
       WorktreeMenuItems(thread: thread)
-      Button("New Thread in Same Folder") {
-        model.createThread(
-          in: project, agent: thread.agent, cwd: thread.cwd, branch: thread.branch,
-          isWorktree: thread.isWorktree, worktreePath: thread.worktreePath)
-      }
+      Button("New Thread in Same Folder") { model.newThreadInSameFolder(as: thread, in: project) }
+        .disabled(model.worktreeUnavailable(thread.id))
     }
     if let owner = model.companionOwner(for: thread) {
       Button("New Terminal Beside Chat") { model.openTerminal(beside: owner) }
+        .disabled(model.worktreeUnavailable(owner.id))
     }
     Button("Open Terminal Drawer") {
       model.selection = thread.id
       model.showTerminal = true
     }
+    .disabled(model.worktreeUnavailable(thread.id))
     Button("Copy Directory Path") { NSPasteboard.copyText(thread.cwd) }
     Button("Reveal in Finder") {
       NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)

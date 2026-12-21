@@ -231,16 +231,14 @@ private struct TerminalDrawer: View {
   }
 }
 
-private struct ArchivedBanner: View {
+struct ArchivedBanner: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
 
   var body: some View {
     HStack(spacing: 8) {
       Image(systemName: "archivebox").foregroundStyle(Theme.textMuted)
-      Text(model.missingWorktrees.contains(thread.id)
-        ? "This thread is archived. Its worktree was removed; the branch and uncommitted changes are kept."
-        : "This thread is archived")
+      Text(archivedText)
         .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
       Spacer()
       Button("Restore") { model.unarchiveThread(thread) }
@@ -252,11 +250,26 @@ private struct ArchivedBanner: View {
     }
     .slimBanner(border: Theme.borderStrong)
   }
+
+  /// What happened to the checkout, worded like `WorktreeRemovedBanner`: only changes Walrus
+  /// saved when it removed the worktree come back (one deleted outside Walrus kept nothing).
+  private var archivedText: String {
+    let missing = model.missingWorktrees.contains(thread.id)
+    if model.worktreeWork.contains(thread.id) {
+      return missing
+        ? "This thread is archived. Its worktree is being recreated…"
+        : "This thread is archived. Its worktree is being removed…"
+    }
+    guard missing else { return "This thread is archived" }
+    let branch = model.worktreeOwner(of: thread)?.branch.map { "branch “\($0)” is kept" } ?? "the thread stays"
+    return "This thread is archived and its worktree is not on disk; \(branch). "
+      + "Changes Walrus saved when removing it are put back when you recreate it."
+  }
 }
 
 /// The thread's checkout is not on disk. The transcript above stays readable; continuing
 /// the conversation needs the folder back, at the same path the agent knew it by.
-private struct WorktreeRemovedBanner: View {
+struct WorktreeRemovedBanner: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
 
@@ -287,7 +300,7 @@ private struct WorktreeRemovedBanner: View {
 
 /// Shown from the moment a removal starts until the folder is gone: nothing can be sent
 /// into a checkout that is on its way out.
-private struct WorktreeRemovingBanner: View {
+struct WorktreeRemovingBanner: View {
   var body: some View {
     HStack(spacing: 8) {
       Image(systemName: "folder.badge.minus").foregroundStyle(Theme.textMuted)
@@ -315,7 +328,7 @@ struct WorktreeMenuItems: View {
   }
 }
 
-private struct AgentUnavailableBanner: View {
+struct AgentUnavailableBanner: View {
   let message: String
   var body: some View {
     HStack(spacing: 8) {

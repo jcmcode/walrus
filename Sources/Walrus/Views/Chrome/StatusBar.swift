@@ -116,10 +116,14 @@ struct StatusBar: View {
         Text("ctx \(Int(pct.rounded()))%").foregroundStyle(pct > 80 ? Theme.amber : Theme.textMuted)
       }
     }
-    .help(session?.lastError ?? "Agent connection")
+    .help(session?.lastError ?? model.unavailableAgentMessage(for: t) ?? "Agent connection")
   }
 
   private func connection(_ s: ThreadSession?, thread: ThreadInfo) -> (String, Color) {
+    // Work on the checkout first: a recreation runs while the worktree is still missing.
+    if model.worktreeWork.contains(thread.id) {
+      return (model.missingWorktrees.contains(thread.id) ? "recreating" : "removing", Theme.textMuted)
+    }
     if model.missingWorktrees.contains(thread.id) { return ("no worktree", Theme.textMuted) }
     if model.unavailableAgentMessage(for: thread) != nil { return ("unavailable", Theme.red) }
     guard let s else { return ("offline", Theme.textFaint) }

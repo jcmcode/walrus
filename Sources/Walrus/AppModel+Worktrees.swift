@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import WalrusCore
 
 // Removing a worktree while its threads stay, and recreating it.
@@ -19,11 +19,28 @@ extension AppModel {
     }
   }
 
+  /// The thread's checkout is missing, or being removed or recreated: no terminal, agent or
+  /// file write may start in it.
+  func worktreeUnavailable(_ id: UUID) -> Bool {
+    missingWorktrees.contains(id) || worktreeWork.contains(id)
+  }
+
+  /// "New Thread in Same Folder": a new thread sharing `thread`'s checkout. Refused (with a
+  /// beep) while that checkout is missing or being removed or recreated.
+  func newThreadInSameFolder(as thread: ThreadInfo, in project: Project) {
+    guard !worktreeUnavailable(thread.id) else { return NSSound.beep() }
+    createThread(
+      in: project, agent: thread.agent, cwd: thread.cwd, branch: thread.branch,
+      isWorktree: thread.isWorktree, worktreePath: thread.worktreePath)
+  }
+
   /// Whether to offer "Remove Worktree…": the thread has a worktree of its own on disk (a
-  /// subagent working in its parent's folder doesn't offer to remove that) and nothing is
-  /// being done to it. Cheap: menus and rows ask this, and only the action reads the disk.
+  /// subagent working in its parent's folder doesn't offer to remove that), no open project
+  /// lives inside it (as `WorktreeRelease` refuses), and nothing is being done to it. Cheap:
+  /// menus and rows ask this, and only the action reads the disk.
   func offersWorktreeRemoval(_ thread: ThreadInfo) -> Bool {
     thread.isWorktree && !thread.isHidden && !missingWorktrees.contains(thread.id) && !worktreeWork.contains(thread.id)
+      && !projects.contains(where: { Git.path($0.path, isInside: thread.effectiveWorktreePath) })
   }
 
   /// What "Remove Worktree…" would remove for `thread`, with everyone working in it.
@@ -34,25 +51,51 @@ extension AppModel {
 
   /// True when Walrus made this checkout: it is in the folder Walrus keeps the project's
   /// worktrees in. One the user made elsewhere (a GitHub item assigned to an existing
-  /// worktree) is only removed when they ask for that by name, never by archiving.
+  /// worktree) is only removed when they ask for that by name, never by archiving. Both
+  /// paths are resolved through symlinks (`/tmp` is `/private/tmp`), without running git:
+  /// menus ask this.
   func isManagedWorktree(_ thread: ThreadInfo) -> Bool {
     guard thread.isWorktree, let project = project(for: thread) else { return false }
-    let folder = URL(fileURLWithPath: Git.worktreeFolder(repo: project.path, root: config.worktreeRoot)).standardizedFileURL.path
-    return URL(fileURLWithPath: thread.effectiveWorktreePath).standardizedFileURL.path.hasPrefix(folder + "/")
+    let folder = Git.canonicalPath(Git.worktreeFolder(repo: project.path, root: config.worktreeRoot))
+    let path = Git.canonicalPath(thread.effectiveWorktreePath)
+    return path != folder && path.hasPrefix(folder + "/")
+  }
+
+  /// The checkouts archiving `thread` would free: as `removeWorktreesOnArchive` decides, so a
+  /// checkout another listed thread shares, or one an open project lives in, isn't counted.
+  private func worktreesRemovedOnArchive(of thread: ThreadInfo) -> [WorktreeRelease] {
+    guard config.archiveRemovesWorktree, !DemoData.isEnabled else { return [] }
+    // Menus ask this for every row: resolve paths only when the subtree has a candidate.
+    let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
+    guard subtree.contains(where: { $0.isWorktree && !$0.isHidden && !worktreeUnavailable($0.id) }) else { return [] }
+    return WorktreeRelease.onArchive(of: thread.id, in: threads, projects: projects).filter {
+      !missingWorktrees.contains($0.owner.id) && !worktreeWork.contains($0.owner.id) && isManagedWorktree($0.owner)
+    }
+  }
+
+  /// What archiving `thread` does to worktrees, for the wording of every Archive button.
+  enum ArchiveWorktreeEffect { case none, own, subagents }
+
+  func archiveWorktreeEffect(of thread: ThreadInfo) -> ArchiveWorktreeEffect {
+    let removed = worktreesRemovedOnArchive(of: thread)
+    if removed.isEmpty { return .none }
+    return removed.contains { $0.users.contains { $0.id == thread.id } } ? .own : .subagents
   }
 
   /// Archiving this thread will also remove a worktree, its own or a subagent's: say so on
-  /// the button. Cheap (no disk), so a checkout another listed thread shares, which archiving
-  /// then keeps, still reads as removed.
+  /// the button.
   func archiveRemovesWorktree(of thread: ThreadInfo) -> Bool {
-    config.archiveRemovesWorktree
-      && ThreadInfo.subtree(rootedAt: thread.id, in: threads).contains { offersWorktreeRemoval($0) && isManagedWorktree($0) }
+    archiveWorktreeEffect(of: thread) != .none
   }
 
-  func archiveTitle(for thread: ThreadInfo) -> String {
-    guard archiveRemovesWorktree(of: thread) else { return "Archive" }
-    return offersWorktreeRemoval(thread) && isManagedWorktree(thread)
-      ? "Archive and Remove Worktree" : "Archive and Remove Subagent Worktrees"
+  /// "Archive", then what it removes. `verb` is the button's own wording ("Archive Thread",
+  /// "Archive Instead"), so the sidebar, its menus and the palette say the same thing.
+  func archiveTitle(for thread: ThreadInfo, verb: String = "Archive") -> String {
+    switch archiveWorktreeEffect(of: thread) {
+    case .none: verb
+    case .own: verb + " and Remove Worktree"
+    case .subagents: verb + " and Remove Subagent Worktrees"
+    }
   }
 
   /// What "Remove Worktree…" asks before it goes: what stays, what is lost, who else stops.
@@ -122,8 +165,15 @@ extension AppModel {
   }
 
   /// Stop everything running in the checkout, then remove it. `quiet` (archiving) reports
-  /// only a failure.
-  func removeWorktree(_ release: WorktreeRelease, quiet: Bool) {
+  /// only a failure. `archiveRoot`, for archiving, is the thread that was archived: restoring
+  /// it before the checkout is removed calls the removal off.
+  ///
+  /// Stopping is not forgetting: drawer tabs, ⌘T terminals and Terminal UI state are only
+  /// stopped here (their tmux sessions killed so nothing keeps running in the folder), and
+  /// forgotten in `worktreeRemoved` once the folder is really gone. A removal that is refused
+  /// (something still running, `lsof` failing, a locked worktree) leaves them all in place,
+  /// showing "ended" with a Restart.
+  func removeWorktree(_ release: WorktreeRelease, quiet: Bool, archiveRoot: UUID? = nil) {
     let ids = Set(release.users.map(\.id))
     guard worktreeWork.isDisjoint(with: ids) else { return }
     var terminalNames: Set<String> = []
@@ -134,20 +184,27 @@ extension AppModel {
       if let sessionHost { sessionHost.cancelSubagentSpawns(user.id) }
       else { subagentCoordinator.noteSessionCancelled(user.id) }
       closeTerminalDrawer(user.id)
-      // A Terminal UI started with a first prompt must not send it again when it comes back.
-      OpenInTerminal.forgetInitialPrompt(user.id)
+      let tui = OpenInTerminal.sessionName(user)
+      // A Terminal UI that already launched has sent its first prompt: killing it below must
+      // not let a remount send it a second time, whatever the removal's outcome. One still
+      // waiting to launch keeps it.
+      if TerminalCache.shared.states[tui] != nil || TerminalCache.shared.ended.contains(tui) {
+        OpenInTerminal.forgetInitialPrompt(user.id)
+      }
       guard !Snapshots.isIsolatedRun else { continue }
-      // A shell left in a folder that is gone is no use, and keeps its files open.
+      // A shell left in a folder that is gone is no use, and keeps its files open. The TUI's
+      // surface goes now, so its end doesn't read as the user leaving Terminal UI; the
+      // drawer's tabs stay registered and show "ended" until the removal has succeeded.
+      TerminalCache.shared.remove(tui)
       let base = terminalSessionName(user)
-      let names = [base, OpenInTerminal.sessionName(user)] + TerminalTabStore.shared.removeAll(for: user.id)
-      for name in names { TerminalCache.shared.remove(name) }
-      terminalNames.formUnion(names)
+      terminalNames.formUnion([base, tui] + TerminalTabStore.shared.sessionNames(for: user.id))
       tabPrefixes.append(base + "-")
     }
-    for entry in ScratchStore.shared.entries
-    where entry.item.isTerminal && entry.ownerThread.map(ids.contains) == true {
-      if !Snapshots.isIsolatedRun { terminalNames.insert(ScratchWindows.sessionName(entry.id)) }
-      discardScratch(entry)
+    if !Snapshots.isIsolatedRun {
+      for entry in ScratchStore.shared.entries
+      where entry.item.isTerminal && entry.ownerThread.map(ids.contains) == true {
+        terminalNames.insert(ScratchWindows.sessionName(entry.id))
+      }
     }
     worktreeWork.formUnion(ids)
     let root = release.root
@@ -159,6 +216,7 @@ extension AppModel {
       }
       for name in names { Tmux.kill(name) }
       // Already gone (deleted by hand, or by the agent that owned it) is the result asked for.
+      // Checked here, off the main thread; archiving says nothing about it.
       guard FileManager.default.fileExists(atPath: root) else {
         await self?.worktreeRemoved(release, .success(nil), quiet: quiet)
         return
@@ -169,11 +227,29 @@ extension AppModel {
       let result: Result<String?, GitError>
       if let running = await CheckoutProcesses.waitUntilEmpty(root) {
         result = .failure(GitError("\(running) Stop it, then choose Remove Worktree again."))
+      } else if let archiveRoot, await self?.archiveStillReleases(release, root: archiveRoot) != true {
+        // Restored while its agents were stopping: the user wants the thread back, with its
+        // checkout. Nothing was removed, so nothing is said.
+        await self?.worktreeRemovalAbandoned(release)
+        return
       } else {
         result = Git.removeWorktreeKeepingThreads(path: root)
       }
       await self?.worktreeRemoved(release, result, quiet: quiet)
     }
+  }
+
+  /// True while archiving `root` still frees this checkout, by `WorktreeRelease.onArchive`'s
+  /// rule: `root` is still archived, and every thread using the checkout is in its subtree or
+  /// archived itself (or gone).
+  private func archiveStillReleases(_ release: WorktreeRelease, root: UUID) -> Bool {
+    guard threadInfo(for: root)?.archived != false else { return false }
+    let leaving = Set(ThreadInfo.subtree(rootedAt: root, in: threads).map(\.id))
+    return release.users.allSatisfy { leaving.contains($0.id) || threadInfo(for: $0.id)?.archived != false }
+  }
+
+  private func worktreeRemovalAbandoned(_ release: WorktreeRelease) {
+    worktreeWork.subtract(release.users.map(\.id))
   }
 
   private func worktreeRemoved(_ release: WorktreeRelease, _ result: Result<String?, GitError>, quiet: Bool) {
@@ -184,8 +260,9 @@ extension AppModel {
     switch result {
     case .success(let saved):
       missingWorktrees.formUnion(ids.filter { threadInfo(for: $0) != nil })
-      // Archiving says nothing about a clean checkout, but saved work is always named:
-      // this may be the only time its branch is mentioned.
+      forgetTerminals(of: release)
+      // Archiving says nothing about a clean (or already missing) checkout, but saved work is
+      // always named: this may be the only time its branch is mentioned.
       guard !quiet || saved != nil else { return }
       let kept = owner.branch.map { "Branch “\($0)” is kept. " } ?? ""
       let work = saved.map { "Uncommitted changes were saved to branch \($0) and are put back with the worktree. " } ?? ""
@@ -200,15 +277,31 @@ extension AppModel {
     }
   }
 
+  /// The folder is gone: forget the terminals and Terminal UI state that lived in it. Their
+  /// tmux sessions were already killed; a recreated worktree starts them fresh.
+  private func forgetTerminals(of release: WorktreeRelease) {
+    let ids = Set(release.users.map(\.id))
+    for user in release.users {
+      OpenInTerminal.forgetTUIState(user.id)
+      let names = [terminalSessionName(user), OpenInTerminal.sessionName(user)]
+        + TerminalTabStore.shared.removeAll(for: user.id)
+      for name in names { TerminalCache.shared.remove(name) }
+    }
+    for entry in ScratchStore.shared.entries
+    where entry.item.isTerminal && entry.ownerThread.map(ids.contains) == true {
+      discardScratch(entry)
+    }
+  }
+
   /// Archiving frees the thread's worktree (Settings › General). The checkout stays when a
-  /// thread that is still in the list uses it too.
+  /// thread that is still in the list uses it too. Whether the folder is still there is
+  /// checked by the removal itself, off the main thread.
   func removeWorktreesOnArchive(of root: UUID) {
-    guard config.archiveRemovesWorktree else { return }
-    // On disk: a sample thread's folder was never there, and must not read as removed.
+    // A sample thread's folder was never there, and must not read as removed.
+    guard config.archiveRemovesWorktree, !DemoData.isEnabled else { return }
     for release in WorktreeRelease.onArchive(of: root, in: threads, projects: projects)
-    where !missingWorktrees.contains(release.owner.id) && isManagedWorktree(release.owner)
-      && FileManager.default.fileExists(atPath: release.root) {
-      removeWorktree(release, quiet: true)
+    where !missingWorktrees.contains(release.owner.id) && isManagedWorktree(release.owner) {
+      removeWorktree(release, quiet: true, archiveRoot: root)
     }
   }
 

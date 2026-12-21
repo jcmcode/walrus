@@ -8,7 +8,7 @@ import WalrusCore
 @MainActor
 enum TerminalModeSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    if ProcessInfo.processInfo.environment["WALRUS_WORKTREE_LIVE"] != nil { WorktreeLiveCheck.run() }
+    if ProcessInfo.processInfo.environment["WALRUS_WORKTREE_LIVE"] == "1" { WorktreeLiveCheck.run() }
     var thread = ThreadInfo(
       projectID: UUID(), agent: "claude", title: "Add --verbose flag and strict parsing",
       cwd: "/Users/dev/walrus", branch: "feat/cli-flags")

@@ -958,9 +958,18 @@ private struct CrossSubagentDetailView: View {
       header(session: session)
       Hairline()
       if let session {
-        let canCompose = !session.thread.archived && !session.handedOff
+        let unavailable = model.unavailableAgentMessage(for: session.thread)
+        let canCompose = !session.thread.archived && unavailable == nil && !session.handedOff
         VStack(spacing: 0) {
           TranscriptView(session: session)
+          // As in `ThreadView`: a subagent whose worktree is gone, or going, says so here too.
+          if model.missingWorktrees.contains(session.thread.id) {
+            WorktreeRemovedBanner(thread: session.thread)
+          } else if model.worktreeWork.contains(session.thread.id) {
+            WorktreeRemovingBanner()
+          } else if let unavailable, !session.thread.archived {
+            AgentUnavailableBanner(message: unavailable)
+          }
           SubagentStrip(session: session, presentsSheet: false)
           ComposerView(session: session, dropTargeted: $composerDropTargeted)
             .disabled(!canCompose)

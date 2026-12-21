@@ -94,6 +94,12 @@ final class TerminalTabStore {
     tabsByThread[thread.id] = list
   }
 
+  /// The tmux sessions of the thread's registered tabs, leaving them registered (a removal
+  /// stops them first and forgets the tabs only once it has succeeded).
+  func sessionNames(for threadID: UUID) -> [String] {
+    (tabsByThread[threadID] ?? []).map(\.sessionName)
+  }
+
   func removeAll(for threadID: UUID) -> [String] {
     let names = (tabsByThread.removeValue(forKey: threadID) ?? []).map(\.sessionName)
     activeByThread[threadID] = nil

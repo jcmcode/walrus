@@ -442,12 +442,16 @@ struct WalrusCommands: Commands {
       .disabled(model.selectedThread.map { model.canHandOff($0) } != true)
       Button("Toggle Terminal Drawer") { model.showTerminal.toggle() }
         .keyboardShortcut("j")
-      Button(
-        model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
-          ? "Switch to Chat" : "Switch to Terminal UI"
-      ) { OpenInTerminal.toggleSelected(model: model) }
+        // Closing always works; opening needs the thread's folder (`showTerminal`).
+        .disabled(!model.showTerminal && model.selectedThread.map { model.worktreeUnavailable($0.id) } == true)
+      let inTUI = model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
+      Button(inTUI ? "Switch to Chat" : "Switch to Terminal UI") { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
-        .disabled(model.selectedThread == nil)
+        // Going back to chat always works; a TUI can't start for an archived thread or one
+        // whose agent can't (its worktree missing or being removed, among others).
+        .disabled(model.selectedThread.map { t in
+          !inTUI && (t.archived || model.unavailableAgentMessage(for: t) != nil)
+        } ?? true)
       Button("Focus Next Pane") { if !model.showPalette { model.cyclePane(by: 1) } }
         .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
         .disabled(model.showPalette || model.workspace.threadIDs.count < 2)

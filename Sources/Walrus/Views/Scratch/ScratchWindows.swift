@@ -280,6 +280,9 @@ extension AppModel {
 
   /// A terminal that belongs to `thread`, split beside its chat (opening the chat if needed).
   func openTerminal(beside thread: ThreadInfo) {
+    // No shell in a folder that isn't there (tmux would start it in the home folder), or in
+    // one on its way out: like the ⌘J drawer (`showTerminal`).
+    guard !worktreeUnavailable(thread.id) else { return NSSound.beep() }
     let item = ScratchItem.terminal(id: UUID(), cwd: thread.cwd)
     ScratchStore.shared.add(ScratchEntry(
       item: item, projectID: thread.projectID, title: (thread.cwd as NSString).lastPathComponent,
