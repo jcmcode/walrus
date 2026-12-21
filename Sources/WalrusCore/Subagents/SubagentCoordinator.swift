@@ -21,11 +21,14 @@ public protocol SubagentHost: AnyObject {
   func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)?
   /// Surface a subagent's worktree setup failure or fork-PR skip to the user.
   func reportWorktreeSetup(_ notice: WorktreeSetupNotice)
+  /// `finish_agent_worktree remove` took a subagent's checkout away; the thread stays.
+  func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice)
 }
 
 extension SubagentHost {
   public func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { nil }
   public func reportWorktreeSetup(_ notice: WorktreeSetupNotice) {}
+  public func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {}
 }
 
 /// Orchestrates cross-agent subagent sessions inside Walrus.
@@ -82,6 +85,12 @@ public final class SubagentCoordinator {
   /// A checkout occupies a child slot before its ThreadSession exists. Tickets let a
   /// cancellation invalidate an old checkout without releasing a later spawn's slot.
   private var pendingSpawns: [UUID: Set<UUID>] = [:]
+  /// `finish_agent_worktree remove`s under way, by the checkout's canonical path, with the
+  /// threads each one stops. The removal awaits several times (setup, processes, git), so
+  /// another removal, a `send_to_agent` or a delete of the thread could otherwise start
+  /// in between and act on a checkout that is half gone.
+  private var worktreeRemovals: [String: Set<UUID>] = [:]
+  private var removalWaiters: [CheckedContinuation<Void, Never>] = []
   private var lastStopReason: [UUID: String] = [:]
   private var lastErrorMessage: [UUID: String] = [:]
   /// Callers can supply a walrus-mcp executable when automatic discovery is unavailable.
@@ -364,6 +373,52 @@ public final class SubagentCoordinator {
     checkWaiters(changedThread: threadID)
   }
 
+  /// Return once no `finish_agent_worktree remove` touching `ids` is under way. A delete of
+  /// the thread (`host/delete`) and the window's own removal (`host/prepareWorktreeRemoval`)
+  /// wait here, so neither runs git on a checkout the coordinator is still removing.
+  public func waitForWorktreeRemovals(for ids: Set<UUID>) async {
+    while worktreeRemovals.values.contains(where: { !$0.isDisjoint(with: ids) }) {
+      await withCheckedContinuation { removalWaiters.append($0) }
+    }
+  }
+
+  /// Whether `thread` works in a checkout a `finish_agent_worktree remove` is taking away.
+  package func isRemovingWorktree(of thread: ThreadInfo) -> Bool {
+    worktreeRemovals.contains { path, ids in ids.contains(thread.id) || WorktreeRelease.uses(thread, root: path) }
+  }
+
+  private func endWorktreeRemoval(_ path: String) {
+    worktreeRemovals[path] = nil
+    // Each waiter checks again for its own threads.
+    let waiting = removalWaiters
+    removalWaiters.removeAll()
+    for waiter in waiting { waiter.resume() }
+  }
+
+  /// Get `ids`' threads out of their checkout before the window removes it while they
+  /// stay (Remove Worktree, archiving). With `requireIdle`, a thread mid-turn (or with a
+  /// prompt or spawn on its way) is named and nothing is stopped. Otherwise every agent is
+  /// stopped and has exited, every setup has ended and no `finish_agent_worktree remove` of
+  /// theirs is still running when this returns.
+  package func prepareWorktreeRemoval(ids: [UUID], requireIdle: Bool) async -> WorktreeRemovalPrep {
+    let sessions = ids.compactMap { id in host?.existingSession(id).map { (id, $0) } }
+    if requireIdle {
+      let busy = ids.first { id in
+        pendingSpawns[id]?.isEmpty == false
+          || sessions.contains { $0.0 == id && ($0.1.isBusy || $0.1.hasPendingPrompts) }
+      }
+      if let busy { return .busy(busy) }
+    }
+    // Each stops at once; the group returns once every agent process has exited.
+    await withTaskGroup(of: Void.self) { group in
+      for (_, session) in sessions { group.addTask { @MainActor in await session.shutdownAndWait() } }
+      for id in ids { noteSessionCancelled(id) }
+    }
+    await WorktreeSetupRuns.cancelAndWait(ids)
+    await waitForWorktreeRemovals(for: Set(ids))
+    return .ready
+  }
+
   public func noteThreadDeleted(_ threadID: UUID) {
     WorktreeSetupRuns.cancel([threadID])
     pendingSpawns.removeValue(forKey: threadID)
@@ -638,14 +693,30 @@ public final class SubagentCoordinator {
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
     let wait = args["wait"]?.bool ?? true
     let timeout = clampedTimeout(args["timeout_seconds"])
+    let childIDStr = child.id.uuidString.lowercased()
+    // A message now would start the agent in a checkout on its way out.
+    if isRemovingWorktree(of: child) {
+      throw CoordinatorError(
+        "Subagent '\(childIDStr)' can't continue: its worktree is being removed (finish_agent_worktree remove).")
+    }
     // After finish_agent_worktree remove the thread still points into the deleted
     // checkout; the agent would fail to start there with a less useful error.
     if child.isWorktree, !FileManager.default.fileExists(atPath: child.effectiveWorktreePath) {
       throw CoordinatorError(
-        "Subagent '\(child.id.uuidString.lowercased())' can't continue: its worktree at '\(child.effectiveWorktreePath)' was removed. "
+        "Subagent '\(childIDStr)' can't continue: its worktree at '\(child.effectiveWorktreePath)' was removed. "
           + (child.branch.map { "Its branch '\($0)' still exists; spawn a new subagent with base: \"\($0)\" to continue that work" }
             ?? "Spawn a new subagent to continue")
           + ", or ask the user to recreate the worktree from the subagent's menu in Walrus.")
+    }
+    // A subagent that inherited its parent's folder loses it when the parent's worktree is
+    // removed (or that subdirectory is deleted). Queued, the message would wait on a start
+    // that can only fail.
+    if let missing = child.missingFolderMessage {
+      throw CoordinatorError(
+        "Subagent '\(childIDStr)' can't continue: \(missing) "
+          + (child.isWorktree
+            ? "Spawn a new subagent to continue."
+            : "It shared its parent's folder; recreate that worktree in Walrus, or spawn a new subagent to continue."))
     }
 
     let session = host.sessionForSubagent(child)
@@ -896,29 +967,33 @@ public final class SubagentCoordinator {
       }
 
     case .remove:
-      guard isSettled(child.id) else {
-        throw CoordinatorError(
-          "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before removing its worktree."
-        )
+      let canonicalWT = Git.canonicalPath(wtRoot)
+      // One removal per checkout. Its thread is also refused `send_to_agent` meanwhile, and a
+      // delete of it waits (`waitForWorktreeRemovals`).
+      guard worktreeRemovals[canonicalWT] == nil else {
+        throw CoordinatorError("Worktree '\(wtRoot)' is already being removed.")
       }
       // Same owners `ThreadDeletion` protects: archived threads come back with their
       // cwd, and a project opened on this checkout would point at a missing folder.
-      let canonicalWT = Git.canonicalPath(wtRoot)
-      let users = host.allThreads().filter { other in
-        other.id != child.id
-          && (Git.path(other.cwd, isInside: wtRoot)
-            || (other.isWorktree && Git.canonicalPath(other.effectiveWorktreePath) == canonicalWT))
+      @MainActor func refusal(_ child: ThreadInfo) -> String? {
+        guard isSettled(child.id) else {
+          return "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before removing its worktree."
+        }
+        if let other = host.allThreads().first(where: { $0.id != child.id && WorktreeRelease.uses($0, root: wtRoot) }) {
+          let state = other.archived ? "an archived thread" : "another thread"
+          return "Cannot remove worktree '\(wtRoot)': \(state) ('\(other.title)', id \(other.id.uuidString.lowercased())) uses this checkout."
+        }
+        if let project = host.projectPaths().first(where: { Git.path($0, isInside: wtRoot) }) {
+          return "Cannot remove worktree '\(wtRoot)': it is open as the project at '\(project)'."
+        }
+        return nil
       }
-      if let other = users.first {
-        let state = other.archived ? "an archived thread" : "another thread"
-        throw CoordinatorError(
-          "Cannot remove worktree '\(wtRoot)': \(state) ('\(other.title)', id \(other.id.uuidString.lowercased())) uses this checkout."
-        )
-      }
-      if let project = host.projectPaths().first(where: { Git.path($0, isInside: wtRoot) }) {
-        throw CoordinatorError("Cannot remove worktree '\(wtRoot)': it is open as the project at '\(project)'.")
-      }
-      // Stop any idle agent process sitting inside the worktree before removing the directory.
+      if let refused = refusal(child) { throw CoordinatorError(refused) }
+      worktreeRemovals[canonicalWT] = [child.id]
+      defer { endWorktreeRemoval(canonicalWT) }
+      // Stop any idle agent process sitting inside the worktree before removing the
+      // directory, and any spawn of its own that hasn't made a session yet.
+      pendingSpawns.removeValue(forKey: child.id)
       host.existingSession(child.id)?.shutdown()
       var out: [String: JSON] = [
         "subagent_id": .string(childIDStr),
@@ -938,11 +1013,32 @@ public final class SubagentCoordinator {
       if let running = await CheckoutProcesses.waitUntilEmpty(wtRoot) {
         throw CoordinatorError("Worktree '\(wtRoot)' was kept. \(running) Stop it and call finish_agent_worktree remove again.")
       }
+      // Everything above may have changed while this waited: the thread deleted or moved,
+      // another thread or project opened in the checkout, the user restarting the agent, or
+      // the folder already gone.
+      guard let current = self.host?.threadInfo(for: child.id), current.isWorktree,
+        Git.canonicalPath(current.effectiveWorktreePath) == canonicalWT
+      else {
+        throw CoordinatorError("Worktree '\(wtRoot)' was kept: subagent '\(childIDStr)' was deleted or moved meanwhile.")
+      }
+      if let refused = refusal(current) { throw CoordinatorError("\(refused) The worktree was kept.") }
+      if let s = host.existingSession(child.id), s.isConnected || s.isBusy || s.hasPendingPrompts {
+        throw CoordinatorError(
+          "Worktree '\(wtRoot)' was kept: subagent '\(childIDStr)' was started again while it was stopping.")
+      }
+      guard FileManager.default.fileExists(atPath: wtRoot) else {
+        out["removed"] = false
+        out["already_removed"] = true
+        return .object(out)
+      }
       // The subagent stays, so note what recreating its worktree needs (`Git.recreateWorktree`).
       switch await Task.detached(operation: { Git.removeWorktreeKeepingThreads(path: wtRoot) }).value {
       case .failure(let err):
         throw CoordinatorError("Failed to remove worktree '\(wtRoot)': \(err.message)")
       case .success(let savedBranch):
+        // The window shows the thread without its checkout now, not at its next scan.
+        self.host?.noteWorktreeRemoved(WorktreeRemovedNotice(
+          thread: self.host?.threadInfo(for: child.id) ?? current, path: wtRoot, savedBranch: savedBranch))
         out["removed"] = true
         if let savedBranch {
           out["saved_uncommitted_branch"] = .string(savedBranch)
@@ -1234,6 +1330,9 @@ public final class SubagentCoordinator {
         obj["changes_carried"] = true
       }
       if !FileManager.default.fileExists(atPath: thread.effectiveWorktreePath) { obj["worktree_removed"] = true }
+    } else if thread.missingFolderMessage != nil {
+      // An inherited folder goes with its parent's worktree: it can't run until that comes back.
+      obj["worktree_removed"] = true
     }
     if state == "needs_input" {
       let what = session?.permission?.tool.map { "“\($0.title)”" } ?? "a permission prompt"

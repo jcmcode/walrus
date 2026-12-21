@@ -1367,6 +1367,15 @@ public class ThreadSession {
     flushItems()
   }
 
+  /// `shutdown`, then return once the agent process has exited (or was killed after
+  /// `grace`). Unlike `terminate`, the queue goes back the way `shutdown` sends it, since
+  /// the thread stays (its worktree is about to be removed).
+  package func shutdownAndWait(grace: TimeInterval = 1.5) async {
+    let a = agent
+    shutdown()
+    await a?.terminate(grace: grace)
+  }
+
   /// Stop the agent process synchronously: SIGTERM, wait up to `grace` seconds,
   /// then SIGKILL. Blocks the main thread; meant for app termination
   /// (`applicationWillTerminate`), where async cleanup would never run.
@@ -1464,6 +1473,9 @@ public class ThreadSession {
     func stale() -> Bool { gen != generation || Task.isCancelled }
     do {
       guard !stale() else { return }
+      // A folder that is gone fails here, before any adapter install: installing would take
+      // minutes (or fail on its own) only to end in the same refusal.
+      if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       let dir = adapterInstallDir
       let needsInstall = await Task.detached { AdapterInstaller.needsInstall(spec, dir: dir) }.value
       guard !stale() else { return }
@@ -1483,7 +1495,8 @@ public class ThreadSession {
         guard !stale() else { return }
       }
 
-      // Starting a process in a folder that is gone fails with "The file doesn't exist".
+      // Again: the folder can go while the adapter installs. Starting a process in a folder
+      // that is gone fails with "The file doesn't exist".
       if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       let a = ACPAgent(spec: spec, cwd: thread.cwd)
       a.allowWrites = !preferReadOnlyMode

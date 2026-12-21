@@ -125,9 +125,12 @@ public enum ArchivedThreads {
 
 extension ThreadDeletion {
   /// One confirmation for many threads, with the same promises about worktrees as a single delete.
-  public func bulkMessage(count: Int) -> String {
+  /// `missingWorktrees` are threads whose checkout is already gone (`AppModel.missingWorktrees`,
+  /// read from disk off the main thread): there is no folder left to remove, so they aren't
+  /// counted. `worktrees()` still lists them, so deleting drops their recreate notes.
+  public func bulkMessage(count: Int, missingWorktrees: Set<UUID> = []) -> String {
     let noun = count == 1 ? "1 archived thread" : "\(count) archived threads"
-    let targets = worktrees()
+    let targets = worktrees().filter { !missingWorktrees.contains($0.id) }
     guard !targets.isEmpty else {
       return "This removes \(noun), \(count == 1 ? "its transcript" : "their transcripts") and terminal sessions."
     }

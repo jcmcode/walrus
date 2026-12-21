@@ -103,6 +103,10 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case submissionIDs
   /// Host: understands `SessionAction.steer` and reports `SessionPresentation.steerableIDs`.
   case steering
+  /// Host: understands `host/prepareWorktreeRemoval`, and `host/delete` waits for a
+  /// `finish_agent_worktree remove` of the thread still under way. Window: reads
+  /// `SessionDelivery.worktreeRemovedNotices`.
+  case worktreeControl
 
   package static let all = allCases.map(\.rawValue)
 }

@@ -60,6 +60,9 @@ final class SessionHost: SubagentHost {
   private var setupNotices: [WorktreeSetupNotice] = [] {
     didSet { if !setupNotices.isEmpty { wakeClient() } }
   }
+  private var worktreeRemovedNotices: [WorktreeRemovedNotice] = [] {
+    didSet { if !worktreeRemovedNotices.isEmpty { wakeClient() } }
+  }
   /// Prompts on their way back to composers. Their bubbles have left the transcript, so one
   /// stays here until a window answers that it saved it (`host/returned`): delivering it is
   /// not enough, the window can die between reading a delivery and writing the draft.
@@ -79,6 +82,8 @@ final class SessionHost: SubagentHost {
   private var takesPrompts: Bool { windowFeatures.contains(SessionHostFeature.returnReceipts.rawValue) }
   /// Whether the attached window reads `SessionDelivery.setupNotices`.
   private var takesSetupNotices: Bool { windowFeatures.contains(SessionHostFeature.worktreeSetupNotices.rawValue) }
+  /// Whether the attached window reads `SessionDelivery.worktreeRemovedNotices`.
+  private var takesWorktreeNotices: Bool { windowFeatures.contains(SessionHostFeature.worktreeControl.rawValue) }
   private var pending: SessionDelivery?
   private var sequence = 0
   private var ownerWatch: DispatchSourceProcess?
@@ -155,6 +160,11 @@ final class SessionHost: SubagentHost {
   func reportWorktreeSetup(_ notice: WorktreeSetupNotice) {
     guard threads[notice.thread.id] != nil else { return }
     setupNotices.append(notice)
+  }
+
+  func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
+    guard threads[notice.thread.id] != nil else { return }
+    worktreeRemovedNotices.append(notice)
   }
   func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
   func childThreads(of parentID: UUID) -> [ThreadInfo] {
@@ -343,6 +353,7 @@ final class SessionHost: SubagentHost {
       if restoring {
         notices = last.notices + notices
         if let prev = last.setupNotices { setupNotices = prev + setupNotices }
+        if let prev = last.worktreeRemovedNotices { worktreeRemovedNotices = prev + worktreeRemovedNotices }
       } else {
         return last
       }
@@ -353,6 +364,7 @@ final class SessionHost: SubagentHost {
     }
     let back = takesPrompts ? returnsToSend(all: restoring) : []
     let setup = takesSetupNotices && !setupNotices.isEmpty ? setupNotices : nil
+    let removed = takesWorktreeNotices && !worktreeRemovedNotices.isEmpty ? worktreeRemovedNotices : nil
     let changes = dirty.compactMap { id -> SessionChange? in
       guard let s = sessions[id] else { return nil }
       let change = SessionChange(s, changedRows: rowEdits[id])
@@ -362,13 +374,15 @@ final class SessionHost: SubagentHost {
     }.sorted { ($0.state.thread.subagentDepth ?? 0) < ($1.state.thread.subagentDepth ?? 0) }
     dirty.removeAll()
     sequence += 1
-    let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
+    var batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
       installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
       features: restoring ? features : nil, returned: back.isEmpty ? nil : back, setupNotices: setup)
+    batch.worktreeRemovedNotices = removed
     installRequested = false
     pending = batch
     notices.removeAll()
     setupNotices.removeAll()
+    worktreeRemovedNotices.removeAll()
     return batch
   }
 
@@ -438,6 +452,7 @@ final class SessionHost: SubagentHost {
       return .null
     case "host/wake":
       if !dirty.isEmpty || !notices.isEmpty || (takesSetupNotices && !setupNotices.isEmpty)
+        || (takesWorktreeNotices && !worktreeRemovedNotices.isEmpty)
         || (takesPrompts && returned.contains { !$0.sent }) || installRequested || finished { return true }
       // A reattached GUI supersedes an outstanding wait from the previous connection.
       return await withCheckedContinuation { next in
@@ -537,6 +552,17 @@ final class SessionHost: SubagentHost {
       reply.accepted = accepted
       reply.submissionRefusal = submissionRefusal
       return try .packet(reply)
+    case "host/prepareWorktreeRemoval":
+      // The window is about to remove a checkout its threads stay on (Remove Worktree,
+      // archiving). Only a window that saw `worktreeControl` in the attach reply sends it.
+      let ids = try p["ids"].required([UUID].self)
+      let requireIdle = p["requireIdle"]?.bool ?? true
+      switch await coordinator.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle) {
+      case .busy(let id): return .string(id.uuidString)
+      case .ready, .unsupported:
+        for id in ids where sessions[id] != nil { dirty.insert(id) }
+        return .null
+      }
     case "host/cancelSpawns":
       coordinator.noteSessionCancelled(try p["id"].required(UUID.self))
       return .null
@@ -555,12 +581,16 @@ final class SessionHost: SubagentHost {
       // ended before the reply: the GUI removes the worktree next, and a copy still running
       // would write into it or bring its terminal back.
       await WorktreeSetupRuns.cancelAndWait([id])
+      // Nor while a `finish_agent_worktree remove` of it still runs: that one re-checks the
+      // thread after each wait and stops, or finishes its git work before this goes on.
       threads[id] = nil
+      await coordinator.waitForWorktreeRemovals(for: [id])
       rowEdits[id] = nil
       observed.remove(id)
       dirty.remove(id)
       notices.removeAll { $0.threadID == id }
       setupNotices.removeAll { $0.thread.id == id }
+      worktreeRemovedNotices.removeAll { $0.thread.id == id }
       returned.removeAll { $0.thread.id == id }
       saveReturns()
       store.deleteTranscript(id)
@@ -620,7 +650,8 @@ final class SessionHost: SubagentHost {
   /// Only the host can tell whether an adapter can reload or a bridge caller is still waiting.
   /// Check and shut down in one main-actor turn so no new work can start between them.
   private func canRetire(after ack: Int) -> Bool {
-    dirty.isEmpty && notices.isEmpty && (!takesSetupNotices || setupNotices.isEmpty) && !installRequested
+    dirty.isEmpty && notices.isEmpty && (!takesSetupNotices || setupNotices.isEmpty)
+      && (!takesWorktreeNotices || worktreeRemovedNotices.isEmpty) && !installRequested
       && (pending == nil || pending?.sequence == ack) && idleEnoughToStop
   }
 

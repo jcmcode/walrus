@@ -52,6 +52,8 @@ public final class SessionHostClient {
   public var sessionForDelivery: ((ThreadInfo) -> ThreadSession?)?
   public var onTurnEnd: ((ThreadInfo, String?, String?) -> Void)?
   public var onWorktreeSetupNotice: ((WorktreeSetupNotice) -> Void)?
+  /// A subagent's worktree removed by `finish_agent_worktree remove` (`worktreeControl` hosts).
+  public var onWorktreeRemovedNotice: ((WorktreeRemovedNotice) -> Void)?
   public var onInstallRequested: (() -> Void)?
   public var onFailure: ((String) -> Void)?
   /// Hosts the browser pages. The host forwards each `browser_*` call it has authenticated.
@@ -382,6 +384,35 @@ public final class SessionHostClient {
     return done
   }
 
+  /// Before the window removes a checkout whose threads stay: the host stops `ids`' agents
+  /// (and waits for them to exit), their worktree setups and any `finish_agent_worktree
+  /// remove` of theirs still under way. With `requireIdle`, a thread mid-turn is named
+  /// instead and nothing is stopped. Queued like a control, so it follows earlier ones.
+  /// `.unsupported` from a host without `worktreeControl` (never sent: it can't decode
+  /// it), or one that couldn't be asked; the caller then stops the agents its own way and
+  /// still waits for `CheckoutProcesses` before removing anything.
+  public func prepareWorktreeRemoval(ids: Set<UUID>, requireIdle: Bool) async -> WorktreeRemovalPrep {
+    guard !closed, supports(.worktreeControl) else { return .unsupported }
+    guard !ids.isEmpty else { return .ready }
+    let params: [String: JSON]
+    do {
+      params = ["ids": try .packet(ids.sorted { $0.uuidString < $1.uuidString }), "requireIdle": .bool(requireIdle)]
+    } catch { return .unsupported }
+    return await withCheckedContinuation { done in
+      channel.submit("host/prepareWorktreeRemoval", params: params, timeout: Self.controlTimeout,
+        decode: { $0 }) { result in
+        switch result {
+        case .success(let reply):
+          if let busy = reply.string.flatMap(UUID.init(uuidString:)) { done.resume(returning: .busy(busy)) }
+          else { done.resume(returning: .ready) }
+        case .failure(let error):
+          NSLog("walrus: session host host/prepareWorktreeRemoval failed: %@", error.localizedDescription)
+          done.resume(returning: .unsupported)
+        }
+      }
+    }
+  }
+
   /// Queued like a control, so it sees the index and deletions issued before it.
   public func tui(_ command: String, thread: ThreadInfo) async throws -> String {
     let params: [String: JSON] = ["command": .string(command), "thread": try .packet(thread),
@@ -466,7 +497,8 @@ public final class SessionHostClient {
     // After a crash the next launch reattaches with the recorded sequence, and the host
     // repeats the last batch's notices if that is behind. Keep it current when there are
     // notices to repeat (rare: turn ends, permissions, errors) rather than on every token.
-    if (!batch.notices.isEmpty || !(batch.setupNotices ?? []).isEmpty), !closed,
+    if (!batch.notices.isEmpty || !(batch.setupNotices ?? []).isEmpty
+      || !(batch.worktreeRemovedNotices ?? []).isEmpty), !closed,
       FileManager.default.fileExists(atPath: manifest.path)
     {
       try? writeHandoff()
@@ -484,6 +516,7 @@ public final class SessionHostClient {
       }
     }
     for notice in batch.setupNotices ?? [] { onWorktreeSetupNotice?(notice) }
+    for notice in batch.worktreeRemovedNotices ?? [] { onWorktreeRemovedNotice?(notice) }
   }
 
   /// Hand returned prompts to their threads. Nothing is acknowledged here: whatever takes
