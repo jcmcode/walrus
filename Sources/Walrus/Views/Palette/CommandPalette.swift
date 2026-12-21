@@ -410,12 +410,15 @@ private extension CommandPalette {
           action: { [model] in model.jumpToProject(p.id) }))
     }
 
-    out.append(
-      PaletteItem(
-        id: "term", category: "Actions",
-        title: model.showTerminal ? "Hide Terminal Drawer" : "Show Terminal Drawer",
-        symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom panel",
-        action: { [model] in model.showTerminal.toggle() }))
+    // Opening the drawer needs the thread's folder (`showTerminal`); hiding it always works.
+    if model.showTerminal || model.selectedThread.map({ model.worktreeUnavailable($0.id) }) != true {
+      out.append(
+        PaletteItem(
+          id: "term", category: "Actions",
+          title: model.showTerminal ? "Hide Terminal Drawer" : "Show Terminal Drawer",
+          symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom panel",
+          action: { [model] in model.showTerminal.toggle() }))
+    }
     out.append(
       PaletteItem(
         id: "diff", category: "Actions",
@@ -493,12 +496,15 @@ private extension CommandPalette {
 
     if let t = model.selectedThread, !t.isHidden {
       if model.missingWorktrees.contains(t.id) {
-        out.append(
-          PaletteItem(
-            id: "worktree-recreate", category: "Actions",
-            title: "Recreate Worktree", subtitle: t.title,
-            symbol: "folder.badge.plus", tint: Theme.accent,
-            action: { [model] in model.recreateWorktree(for: t) }))
+        // Not while it is being recreated already.
+        if !model.worktreeWork.contains(t.id) {
+          out.append(
+            PaletteItem(
+              id: "worktree-recreate", category: "Actions",
+              title: "Recreate Worktree", subtitle: t.title,
+              symbol: "folder.badge.plus", tint: Theme.accent,
+              action: { [model] in model.recreateWorktree(for: t) }))
+        }
       } else if model.offersWorktreeRemoval(t) {
         out.append(
           PaletteItem(
@@ -559,7 +565,7 @@ private extension CommandPalette {
     }
     out += githubItems()
 
-    if let owner = model.companionOwner {
+    if let owner = model.companionOwner, !model.worktreeUnavailable(owner.id) {
       out.append(
         PaletteItem(
           id: "scratch-term", category: "Actions",

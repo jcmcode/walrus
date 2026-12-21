@@ -374,7 +374,7 @@ struct FilesPanel: View {
               .padding(.horizontal, 7).padding(.vertical, 2.5)
               .background(isDirty ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
               .buttonStyle(.plain)
-              .disabled(!isDirty)
+              .disabled(!isDirty || worktreeLocked)
               // The markdown panel's ⌘S wins while the user is working in it.
               .keyboardShortcut(model.markdownPanelFocused ? nil : KeyboardShortcut("s", modifiers: .command))
             Button("Done") {
@@ -687,8 +687,17 @@ struct FilesPanel: View {
     FilePreview.read(url, displayPath: displayPath)
   }
 
+  /// The thread's checkout is missing, or being removed or recreated.
+  private var worktreeLocked: Bool { threadID.map(model.worktreeUnavailable) ?? false }
+
   @discardableResult
   private func saveFile(_ relPath: String) -> Bool {
+    // A checkout that is missing or on its way out takes no writes: a file saved into it
+    // would be left behind where the worktree has to come back.
+    guard !worktreeLocked else {
+      saveError = "This thread’s worktree is not available (removed, or being removed or recreated). Recreate it to save."
+      return false
+    }
     guard let full = safeFileURL(relPath) else {
       saveError = "Cannot save outside working directory"
       return false

@@ -17,6 +17,8 @@ struct ActivityRail: View {
     let s = git.summary
     let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
       && model.gitGraphProject == nil
+    // Nothing writes to a checkout that is missing or on its way out.
+    let locked = model.worktreeUnavailable(thread.id)
     VStack(spacing: 4) {
       ChromeIconButton(
         symbol: "plusminus", help: changesHelp(s),
@@ -45,17 +47,17 @@ struct ActivityRail: View {
         symbol: "checkmark.circle", help: commitHelp(s), badge: GitSyncSummary.badge(s?.staged ?? 0),
         badgeColor: Theme.green
       ) { model.openInspector(.diff); model.githubProject = nil }
-      .disabled(!(s?.canCommit ?? false))
+      .disabled(locked || !(s?.canCommit ?? false))
       ChromeIconButton(
         symbol: "arrow.up", help: pushHelp(s), badge: GitSyncSummary.badge(s?.ahead ?? 0),
         busy: git.busy == "push"
       ) { git.push() }
-      .disabled(!(s?.canPush ?? false) || git.busy != nil)
+      .disabled(locked || !(s?.canPush ?? false) || git.busy != nil)
       ChromeIconButton(
         symbol: "arrow.down", help: pullHelp(s), badge: GitSyncSummary.badge(s?.behind ?? 0),
         badgeColor: Theme.blue, busy: git.busy == "pull"
       ) { git.pull() }
-      .disabled(!(s?.canPull ?? false) || git.busy != nil)
+      .disabled(locked || !(s?.canPull ?? false) || git.busy != nil)
 
       divider
 
@@ -76,7 +78,7 @@ struct ActivityRail: View {
       ChromeIconButton(
         symbol: "arrow.triangle.2.circlepath", help: "Fetch from remote", busy: git.busy == "fetch"
       ) { git.fetch() }
-      .disabled(s == nil || git.busy != nil)
+      .disabled(locked || s == nil || git.busy != nil)
     }
     .padding(.vertical, 7)
     .frame(width: Theme.railWidth)
@@ -123,7 +125,8 @@ struct ActivityRail: View {
         // A detached HEAD has no branch to open a pull request from.
         if s?.detached == false { branchMenu.toggle() } else { model.toggleInspector(.diff) }
       }
-      .disabled(s == nil)
+      // The branch menu's only action is Create Pull Request, which pushes from the checkout.
+      .disabled(s == nil || model.worktreeUnavailable(thread.id))
       .popover(isPresented: $branchMenu, arrowEdge: .leading) {
         BranchLandingMenu(branch: s?.branch ?? "") {
           branchMenu = false

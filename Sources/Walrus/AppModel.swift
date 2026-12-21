@@ -1404,9 +1404,12 @@ final class AppModel {
       threads[i].updated = Date()
       persist()
     }
+    // Restored while its worktree is gone (or after the folder came back meanwhile): look at
+    // the disk again, so the banner and the guards are right from the start.
+    if !missingWorktrees.isEmpty || thread.isWorktree || thread.isSubagent { refreshMissingWorktrees() }
     // Its terminals were kept while it was archived, unless its worktree went with it (they
-    // had no folder left). After a
-    // relaunch the layout no longer knows them: queue them with it so they come back now.
+    // had no folder left). After a relaunch the layout no longer knows them: queue them with
+    // it so they come back now.
     // One left on screen meanwhile is re-owned where it is (no focus change).
     for entry in ScratchStore.shared.entries where entry.ownerThread == thread.id && !entry.windowed {
       if !spaces.allPaneIDs.contains(entry.id) {
@@ -1970,6 +1973,21 @@ final class AppModel {
       discardScratch(entry)
     }
 
+    // A worktree removed earlier while the thread stayed: nothing will ask for it back now, so
+    // drop its `refs/walrus/removed` notes (the recovery branch stays). Apart from the sweep
+    // below, which isolated runs and hidden threads skip; a checkout a surviving thread still
+    // uses keeps them.
+    let removedEarlier = deletion.worktrees(protecting: workingDirectories)
+      .filter { !cleanup.sharedIDs.contains($0.id) }
+      .compactMap { t in projects.first { $0.id == t.projectID }.map { (repo: $0.path, path: t.effectiveWorktreePath) } }
+    if !removedEarlier.isEmpty {
+      Task.detached(priority: .utility) {
+        for (repo, path) in removedEarlier where !FileManager.default.fileExists(atPath: path) {
+          Git.forgetRemovedWorktree(repo: repo, path: path)
+        }
+      }
+    }
+
     guard !terminalNames.isEmpty else { return }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
       // A new worktree's setup still running would start a terminal after this sweep.
@@ -1984,13 +2002,8 @@ final class AppModel {
       where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
-        guard FileManager.default.fileExists(atPath: path) else {
-          // Removed earlier while the thread stayed: nothing will ask for it back now.
-          if let repo = projects.first(where: { $0.id == thread.projectID })?.path {
-            Git.forgetRemovedWorktree(repo: repo, path: path)
-          }
-          continue
-        }
+        // Removed earlier while the thread stayed: its notes were dropped above.
+        guard FileManager.default.fileExists(atPath: path) else { continue }
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
           if case .failure(let error) = Git.removeWorktreeAndBranch(repo: repo, path: path, branch: thread.branch, force: false) {

@@ -130,7 +130,7 @@ enum NavigationPalette {
     add("rename", "Rename Thread…", in: category, subtitle: thread.title, symbol: "pencil", search: "title") {
       askSidebar { model.threadRenameRequest = thread.id }
     }
-    add("archive", model.archiveRemovesWorktree(of: thread) ? "Archive Thread and Remove Its Worktree" : "Archive Thread",
+    add("archive", model.archiveTitle(for: thread, verb: "Archive Thread"),
         in: category, subtitle: thread.title, symbol: "archivebox", search: "hide done") {
       model.archiveThread(thread)
     }
