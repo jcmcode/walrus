@@ -72,6 +72,8 @@ public final class ACPAgent {
   public var mcpServers: [JSON] = []
 
   private var connection: RPCConnection?
+  /// `_meta` for `session/new` and `session/load` (`claudeStdinDelivery`), set at launch.
+  private var sessionMeta: JSON?
   private let launchQueue = DispatchQueue(label: "walrus.agent-launch")
   private var stopped = false
 
@@ -111,33 +113,68 @@ public final class ACPAgent {
     return (exe, spec.command.dropFirst().map { Paths.expand($0) })
   }
 
-  /// The managed Codex adapter otherwise uses its npm-bundled CLI, whose catalog can lag
-  /// behind the installed CLI and omit models or their supported reasoning efforts.
-  nonisolated package static func launchEnvironment(
-    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment
-  ) -> [String: String] {
+  /// The managed adapters otherwise use their npm-bundled CLI, whose catalog lags behind the
+  /// installed CLI: it omits models (Claude's picker missed Opus 5.6 and Sonnet 5.6 with
+  /// claude-agent-acp 0.113's bundled Claude Code 2.1.331) or their reasoning efforts. Each
+  /// adapter reads its CLI from an env var; a value the user set in the spec or environment
+  /// wins (an empty `CLAUDE_CODE_EXECUTABLE` keeps Claude's bundled CLI).
+  nonisolated static let installedCLIOverrides: [(agent: String, variable: String, cli: String)] = [
+    ("codex", "CODEX_PATH", "codex"),
+    ("claude", "CLAUDE_CODE_EXECUTABLE", "claude"),
+  ]
+
+  /// The adapter's environment, and whether Walrus pointed Claude's adapter at the installed
+  /// CLI, whose sessions then ask for `claudeStdinDelivery`. The CLI is looked up on the
+  /// spec's PATH, then the base PATH, as `AgentSpec.isInstalled` does, and must pass
+  /// `accepts` (`InstalledCLI.accepts`: no Claude CLI older than the bundled one).
+  nonisolated package static func launchSetup(
+    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment,
+    accepts: (_ agent: String, _ cli: String, _ adapter: String, _ path: String?) -> Bool = InstalledCLI.accepts
+  ) -> (env: [String: String], installedClaude: Bool) {
     var env = base
     for (key, value) in spec.env { env[key] = Paths.expand(value) }
-    if executable == Paths.expand(AgentSpec.defaults.first { $0.id == "codex" }?.command.first ?? ""),
-      env["CODEX_PATH"] == nil
-    {
-      env["CODEX_PATH"] = Shell.which("codex", path: env["PATH"] ?? "")
+    var installedClaude = false
+    for o in installedCLIOverrides where env[o.variable] == nil {
+      guard executable == Paths.expand(AgentSpec.defaults.first { $0.id == o.agent }?.command.first ?? ""),
+        let cli = Shell.which(o.cli, path: env["PATH"] ?? "") ?? Shell.which(o.cli, path: base["PATH"] ?? ""),
+        accepts(o.agent, cli, executable, env["PATH"])
+      else { continue }
+      env[o.variable] = cli
+      if o.agent == "claude" { installedClaude = true }
     }
-    return env
+    return (env, installedClaude)
   }
+
+  /// `launchSetup`'s environment alone.
+  nonisolated package static func launchEnvironment(
+    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment,
+    accepts: (_ agent: String, _ cli: String, _ adapter: String, _ path: String?) -> Bool = InstalledCLI.accepts
+  ) -> [String: String] {
+    launchSetup(for: spec, executable: executable, base: base, accepts: accepts).env
+  }
+
+  /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and
+  /// passes MCP servers and settings in `--mcp-config` / `--settings`, putting the walrus
+  /// MCP's bridge token (`WALRUS_BRIDGE_TOKEN`) on the CLI's command line, where any process
+  /// can list it. Walrus only picks a CLI at least as new as the bundled one, which reads
+  /// them over stdin, so it asks for that; a client's options override the adapter's choice.
+  nonisolated static let claudeStdinDelivery: JSON = [
+    "claudeCode": ["options": ["mcpServersDelivery": "initialize", "settingsDelivery": "initialize"]]
+  ]
 
   /// Spawn the process and run `initialize`.
   public func start() async throws {
     stopped = false
-    let c = try await Task.detached(priority: .userInitiated) { [spec, cwd] in
+    let (c, installed) = try await Task.detached(priority: .userInitiated) { [spec, cwd] in
       try AdapterInstaller.validateNodeRuntime(for: spec)
       guard let first = spec.command.first else { throw LaunchError.noCommand }
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
-      var env = Self.launchEnvironment(for: spec, executable: exe)
+      var (env, installedClaude) = Self.launchSetup(for: spec, executable: exe)
       // Whatever the agent `open`s from its commands stays in the background.
       AgentShims.apply(to: &env)
-      return RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd)
+      return (RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd), installedClaude)
     }.value
+    sessionMeta = installed ? Self.claudeStdinDelivery : nil
     guard !stopped, !Task.isCancelled else { throw CancellationError() }
     c.onTrace = onTrace
     c.onNotification = { [weak self] method, params in
@@ -200,7 +237,7 @@ public final class ACPAgent {
   // MARK: Session methods
 
   public func newSession() async throws -> ACPSessionSetup {
-    let r = try await call("session/new", ["cwd": .string(cwd), "mcpServers": .array(mcpServers)])
+    let r = try await call("session/new", sessionParams(["cwd": .string(cwd), "mcpServers": .array(mcpServers)]))
     guard r["sessionId"]?.string != nil else {
       throw RPCError(code: RPCError.internalError, message: "session/new returned no sessionId")
     }
@@ -209,8 +246,15 @@ public final class ACPAgent {
 
   public func loadSession(_ id: String) async throws -> ACPSessionSetup {
     let r = try await call(
-      "session/load", ["sessionId": .string(id), "cwd": .string(cwd), "mcpServers": .array(mcpServers)])
+      "session/load",
+      sessionParams(["sessionId": .string(id), "cwd": .string(cwd), "mcpServers": .array(mcpServers)]))
     return ACPSessionSetup(sessionID: id, result: r)
+  }
+
+  private func sessionParams(_ params: [String: JSON]) -> JSON {
+    var params = params
+    if let sessionMeta { params["_meta"] = sessionMeta }
+    return .object(params)
   }
 
   /// Encodes `session/prompt` requests off the main thread for `send(_:)`. Nil when no

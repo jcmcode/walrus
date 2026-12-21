@@ -288,6 +288,85 @@ func adapterRuntimeTests(_ t: T) throws {
   t.eq(codexPath(adapter, base: ["CODEX_PATH": "/custom/codex"]), "/custom/codex")
   t.eq(codexPath("/custom/agent"), nil)
 
+  // Claude's adapter likewise runs the installed `claude`, so its picker lists that CLI's
+  // models, but only one at least as new as the CLI its SDK bundles.
+  guard var claudeSpec = AgentSpec.defaults.first(where: { $0.id == "claude" }),
+    let claudeAdapterCommand = claudeSpec.command.first
+  else { return t.expect(false, "managed Claude adapter") }
+  let claudeAdapter = Paths.expand(claudeAdapterCommand)
+  let claude = dir.appendingPathComponent("claude")
+  claudeSpec.env["PATH"] = dir.path
+  func claudeSetup(
+    _ executable: String, base: [String: String] = [:], accept: Bool = true
+  ) -> (env: [String: String], installedClaude: Bool) {
+    ACPAgent.launchSetup(for: claudeSpec, executable: executable, base: base) { _, _, _, _ in accept }
+  }
+  func claudePath(_ executable: String, base: [String: String] = [:], accept: Bool = true) -> String? {
+    claudeSetup(executable, base: base, accept: accept).env["CLAUDE_CODE_EXECUTABLE"]
+  }
+  t.eq(claudePath(claudeAdapter), nil)
+  t.eq(claudeSetup(claudeAdapter).installedClaude, false)
+  try writeExecutable(claude, "exit 0")
+  t.eq(claudePath(claudeAdapter), claude.path)
+  t.expect(claudeSetup(claudeAdapter).installedClaude, "Walrus's own pick asks for stdin delivery")
+  t.expect(claudeSetup(claudeAdapter).env["CODEX_PATH"] == nil, "Claude's adapter gets no Codex CLI")
+  t.expect(claudePath(claudeAdapter, accept: false) == nil, "a rejected CLI leaves the bundled one")
+  t.eq(claudeSetup(claudeAdapter, accept: false).installedClaude, false)
+  t.eq(claudePath(claudeAdapter, base: ["CLAUDE_CODE_EXECUTABLE": "/custom/claude"]), "/custom/claude")
+  t.expect(
+    !claudeSetup(claudeAdapter, base: ["CLAUDE_CODE_EXECUTABLE": "/custom/claude"]).installedClaude,
+    "a CLI the user named keeps the adapter's own delivery")
+  t.expect(claudePath(claudeAdapter, base: ["CLAUDE_CODE_EXECUTABLE": ""]) == "", "empty keeps the bundled CLI")
+  var pinnedSpec = claudeSpec
+  pinnedSpec.env["CLAUDE_CODE_EXECUTABLE"] = "/spec/claude"
+  t.eq(
+    ACPAgent.launchSetup(for: pinnedSpec, executable: claudeAdapter, base: [:]) { _, _, _, _ in true }
+      .env["CLAUDE_CODE_EXECUTABLE"], "/spec/claude")
+  t.eq(claudePath(adapter), nil)
+  t.eq(claudePath("/custom/agent"), nil)
+  // A spec PATH without `claude` still finds it on the base PATH, as `isInstalled` does.
+  var otherPathSpec = claudeSpec
+  otherPathSpec.env["PATH"] = "/nonexistent"
+  t.eq(
+    ACPAgent.launchSetup(for: otherPathSpec, executable: claudeAdapter, base: ["PATH": dir.path]) { _, _, _, _ in true }
+      .env["CLAUDE_CODE_EXECUTABLE"], claude.path)
+
+  // The version floor against a fake adapter install and fake CLIs.
+  t.eq(InstalledCLI.parseVersion("2.1.354 (Claude Code)\n"), "2.1.354")
+  t.eq(InstalledCLI.parseVersion("Claude Code"), nil)
+  t.expect(InstalledCLI.isAtLeast("2.1.354", "2.1.331"))
+  t.expect(InstalledCLI.isAtLeast("2.1.331", "2.1.331"))
+  t.expect(!InstalledCLI.isAtLeast("2.1.40", "2.1.331"))
+  t.expect(InstalledCLI.isAtLeast("3.0", "2.1.331"))
+  t.expect(!InstalledCLI.isAtLeast("2.1", "2.1.1"))
+  let modules = dir.appendingPathComponent("adapter-install/node_modules")
+  let fakeAdapter = modules.appendingPathComponent(".bin/claude-agent-acp").path
+  t.eq(InstalledCLI.bundledClaudeCodeVersion(adapter: fakeAdapter), nil)
+  let nested = modules.appendingPathComponent(
+    "@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk")
+  try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+  try #"{"version":"0.3.331","claudeCodeVersion":"2.1.331"}"#.write(
+    to: nested.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+  t.expect(InstalledCLI.bundledClaudeCodeVersion(adapter: fakeAdapter) == "2.1.331", "nested SDK")
+  let newCLI = dir.appendingPathComponent("claude-new"), oldCLI = dir.appendingPathComponent("claude-old")
+  let mute = dir.appendingPathComponent("claude-mute")
+  try writeExecutable(newCLI, "echo '2.1.354 (Claude Code)'")
+  try writeExecutable(oldCLI, "echo '2.1.323 (Claude Code)'")
+  try writeExecutable(mute, "exit 1")
+  t.expect(InstalledCLI.accepts(agent: "claude", cli: newCLI.path, adapter: fakeAdapter, path: nil))
+  t.expect(!InstalledCLI.accepts(agent: "claude", cli: oldCLI.path, adapter: fakeAdapter, path: nil), "older than bundled")
+  t.expect(!InstalledCLI.accepts(agent: "claude", cli: mute.path, adapter: fakeAdapter, path: nil), "unreadable version")
+  t.expect(!InstalledCLI.accepts(agent: "claude", cli: newCLI.path, adapter: "/nowhere/.bin/x", path: nil), "no bundled version")
+  // The probe runs with the launch's PATH: a wrapper that needs a tool only on it still reads.
+  let tools = dir.appendingPathComponent("tools")
+  try fm.createDirectory(at: tools, withIntermediateDirectories: true)
+  try writeExecutable(tools.appendingPathComponent("fake-node"), "echo '2.1.400 (Claude Code)'")
+  let wrapper = dir.appendingPathComponent("claude-wrapper")
+  try writeExecutable(wrapper, "exec fake-node")
+  t.expect(InstalledCLI.accepts(agent: "claude", cli: wrapper.path, adapter: fakeAdapter, path: tools.path + ":/usr/bin:/bin"))
+  t.expect(!InstalledCLI.accepts(agent: "claude", cli: wrapper.path, adapter: fakeAdapter, path: "/usr/bin:/bin"))
+  t.expect(InstalledCLI.accepts(agent: "codex", cli: mute.path, adapter: "/nowhere/.bin/x", path: nil), "Codex has no floor")
+
   try writeExecutable(node, "echo v20.0.0")
   try writeExecutable(npm, "echo ran > npm-ran")
   do {
