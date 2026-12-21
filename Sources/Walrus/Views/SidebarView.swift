@@ -156,7 +156,7 @@ struct SidebarView: View {
         let archived = ArchivedThreads.stillDeletable(ids, in: model.threads)
         Text(
           ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
-            .bulkMessage(count: archived.count))
+            .bulkMessage(count: archived.count, missingWorktrees: model.missingWorktrees))
       case nil: EmptyView()
       }
     }

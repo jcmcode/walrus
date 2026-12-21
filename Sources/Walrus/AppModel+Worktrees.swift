@@ -161,28 +161,68 @@ extension AppModel {
         threadID: thread.id, agent: thread.agent))
       return
     }
-    removeWorktree(release, quiet: false)
+    removeWorktree(release, quiet: false, requireIdle: true)
   }
 
   /// Stop everything running in the checkout, then remove it. `quiet` (archiving) reports
   /// only a failure. `archiveRoot`, for archiving, is the thread that was archived: restoring
-  /// it before the checkout is removed calls the removal off.
+  /// it before the checkout is removed calls the removal off. `requireIdle` asks the session
+  /// host to refuse without stopping anything if any session (even one with no GUI mirror) is
+  /// mid-turn or still starting.
   ///
   /// Stopping is not forgetting: drawer tabs, ⌘T terminals and Terminal UI state are only
   /// stopped here (their tmux sessions killed so nothing keeps running in the folder), and
   /// forgotten in `worktreeRemoved` once the folder is really gone. A removal that is refused
   /// (something still running, `lsof` failing, a locked worktree) leaves them all in place,
   /// showing "ended" with a Restart.
-  func removeWorktree(_ release: WorktreeRelease, quiet: Bool, archiveRoot: UUID? = nil) {
+  func removeWorktree(
+    _ release: WorktreeRelease, quiet: Bool, archiveRoot: UUID? = nil, requireIdle: Bool = false
+  ) {
     let ids = Set(release.users.map(\.id))
     guard worktreeWork.isDisjoint(with: ids) else { return }
+    worktreeWork.formUnion(ids)
+    if let sessionHost {
+      Task {
+        let prep = await sessionHost.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle)
+        switch prep {
+        case .busy(let busyID):
+          worktreeWork.subtract(ids)
+          let name = release.users.first(where: { $0.id == busyID })?.title
+            ?? threadInfo(for: busyID)?.title ?? "Another thread"
+          postNotification(AppNotification(
+            kind: .error, title: "Kept worktree for “\(release.owner.title)”",
+            body: "“\(name)” is still working in it. Stop it or wait for it to finish, then remove the worktree.",
+            threadID: release.owner.id, agent: release.owner.agent))
+          return
+        case .unsupported:
+          for user in release.users {
+            existingSession(user.id)?.shutdown()
+            sessionHost.cancelSubagentSpawns(user.id)
+          }
+        case .ready:
+          break
+        }
+        if let archiveRoot, !archiveStillReleases(release, root: archiveRoot) {
+          worktreeRemovalAbandoned(release)
+          return
+        }
+        finishWorktreeRemoval(release, ids: ids, quiet: quiet, archiveRoot: archiveRoot, waitedOnHost: true)
+      }
+      return
+    }
+    for user in release.users {
+      existingSession(user.id)?.shutdown()
+      subagentCoordinator.noteSessionCancelled(user.id)
+    }
+    finishWorktreeRemoval(release, ids: ids, quiet: quiet, archiveRoot: archiveRoot, waitedOnHost: false)
+  }
+
+  private func finishWorktreeRemoval(
+    _ release: WorktreeRelease, ids: Set<UUID>, quiet: Bool, archiveRoot: UUID?, waitedOnHost: Bool
+  ) {
     var terminalNames: Set<String> = []
     var tabPrefixes: [String] = []
     for user in release.users {
-      existingSession(user.id)?.shutdown()
-      // A checkout may still be preparing before its child session exists.
-      if let sessionHost { sessionHost.cancelSubagentSpawns(user.id) }
-      else { subagentCoordinator.noteSessionCancelled(user.id) }
       closeTerminalDrawer(user.id)
       let tui = OpenInTerminal.sessionName(user)
       // A Terminal UI that already launched has sent its first prompt: killing it below must
@@ -206,10 +246,10 @@ extension AppModel {
         terminalNames.insert(ScratchWindows.sessionName(entry.id))
       }
     }
-    worktreeWork.formUnion(ids)
     let root = release.root
     Task.detached { [weak self, terminalNames, tabPrefixes] in
       await WorktreeSetupRuns.cancelAndWait(ids)
+      if !waitedOnHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: ids) }
       var names = terminalNames
       if !tabPrefixes.isEmpty {
         for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
@@ -221,7 +261,7 @@ extension AppModel {
         await self?.worktreeRemoved(release, .success(nil), quiet: quiet)
         return
       }
-      // The agents were only told to stop, and the session host may run one this window
+      // The agents were only told to stop, and an older session host may run one this window
       // never opened. Nothing is removed while anything still runs in the folder: a late
       // write would leave files behind where the worktree has to come back.
       let result: Result<String?, GitError>
@@ -237,6 +277,22 @@ extension AppModel {
       }
       await self?.worktreeRemoved(release, result, quiet: quiet)
     }
+  }
+
+  /// `SubagentHost` and `SessionHostClient`: an agent removed a subagent's worktree through
+  /// `finish_agent_worktree remove`. Refresh the missing-worktree set right away and announce
+  /// any recovery branch where uncommitted work was saved.
+  func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
+    refreshMissingWorktrees()
+    guard let saved = notice.savedBranch else { return }
+    let owner = threadInfo(for: notice.thread.id) ?? notice.thread
+    let kept = owner.branch.map { "Branch “\($0)” is kept. " } ?? ""
+    postNotification(AppNotification(
+      kind: .finished, title: "Removed worktree for “\(owner.title)”",
+      body: kept
+        + "Uncommitted changes were saved to branch \(saved) and are put back with the worktree. "
+        + "The thread and its transcript stay; use Recreate Worktree to continue it.",
+      threadID: owner.id, agent: owner.agent))
   }
 
   /// True while archiving `root` still frees this checkout, by `WorktreeRelease.onArchive`'s
@@ -337,9 +393,13 @@ extension AppModel {
         var notes: [String] = []
         if info.recreatedBranch, let branch { notes.append("Branch “\(branch)” had been deleted and was created again at its last commit.") }
         if let recovery = info.recoveryBranch {
-          notes.append(info.restoredChanges
-            ? "Your uncommitted changes are back. A copy is also kept on branch \(recovery)."
-            : "The worktree came back on a different commit than it was removed at, so what was saved then was not applied. It is on branch \(recovery).")
+          if info.restoredChanges {
+            notes.append("Your uncommitted changes are back. A copy is also kept on branch \(recovery).")
+          } else if info.restoreFailed {
+            notes.append("Walrus couldn’t apply the saved uncommitted changes cleanly. They are still on branch \(recovery).")
+          } else {
+            notes.append("The worktree came back on a different commit than it was removed at, so what was saved then was not applied. It is on branch \(recovery).")
+          }
         }
         guard !notes.isEmpty else { return }
         postNotification(AppNotification(

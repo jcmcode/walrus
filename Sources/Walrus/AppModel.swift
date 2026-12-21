@@ -1974,14 +1974,17 @@ final class AppModel {
     }
 
     // A worktree removed earlier while the thread stayed: nothing will ask for it back now, so
-    // drop its `refs/walrus/removed` notes (the recovery branch stays). Apart from the sweep
-    // below, which isolated runs and hidden threads skip; a checkout a surviving thread still
-    // uses keeps them.
+    // drop its `refs/walrus/removed` notes (the recovery branch stays). Wait for any in-flight
+    // `finish_agent_worktree remove` (in the host via `agentsStopped`, or in-process) first so
+    // we don't drop notes before that removal writes them.
     let removedEarlier = deletion.worktrees(protecting: workingDirectories)
       .filter { !cleanup.sharedIDs.contains($0.id) }
       .compactMap { t in projects.first { $0.id == t.projectID }.map { (repo: $0.path, path: t.effectiveWorktreePath) } }
+    let hasHost = sessionHost != nil
     if !removedEarlier.isEmpty {
-      Task.detached(priority: .utility) {
+      Task.detached(priority: .utility) { [weak self, agentsStopped] in
+        for stopped in agentsStopped { await stopped.value }
+        if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
         for (repo, path) in removedEarlier where !FileManager.default.fileExists(atPath: path) {
           Git.forgetRemovedWorktree(repo: repo, path: path)
         }
@@ -1997,6 +2000,7 @@ final class AppModel {
       for name in names { Tmux.kill(name) }
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       for stopped in agentsStopped { await stopped.value }
+      if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
       let directories = await self?.workingDirectories ?? []
       for thread in deletion.worktrees(protecting: directories).reversed()
       where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
@@ -2169,6 +2173,7 @@ final class AppModel {
       }
       host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
       host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
+      host.onWorktreeRemovedNotice = { [weak self] in self?.noteWorktreeRemoved($0) }
       host.onFailure = { [weak self] message in
         guard let self else { return }
         sessionHostError = message
