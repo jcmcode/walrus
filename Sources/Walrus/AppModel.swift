@@ -335,10 +335,13 @@ final class AppModel {
     var symbol: String { self == .diff ? "plusminus" : "folder" }
   }
   private(set) var terminalThreads = Set<UUID>()
+  func closeTerminalDrawer(_ thread: UUID) { terminalThreads.remove(thread) }
   var showTerminal: Bool {
     get { selection.map(terminalThreads.contains) ?? false }
     set {
       guard let selection else { return }
+      // No shell in a folder that isn't there: tmux would start it in the home folder.
+      if newValue, missingWorktrees.contains(selection) || worktreeWork.contains(selection) { return NSSound.beep() }
       if newValue { terminalThreads.insert(selection) } else { terminalThreads.remove(selection) }
     }
   }
@@ -474,6 +477,15 @@ final class AppModel {
   /// palette, answered by the sidebar's own editor and confirmation dialog.
   var threadRenameRequest: UUID?
   var threadDeleteRequest: UUID?
+  /// A thread whose "Remove Worktree…" the sidebar should confirm (asked from a menu elsewhere).
+  var worktreeRemovalRequest: UUID?
+  /// Threads whose worktree is not on disk: they show their transcript and offer to recreate
+  /// it, and no agent starts (see `AppModel+Worktrees`).
+  var missingWorktrees: Set<UUID> = []
+  /// Threads whose worktree is being removed or recreated right now.
+  var worktreeWork: Set<UUID> = []
+  /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
+  @ObservationIgnored var worktreeEpoch = 0
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
@@ -778,9 +790,13 @@ final class AppModel {
     // their wakeups with others.
     activityTimer?.tolerance = 0.1
     reapTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.reapIdleSessions() }
+      MainActor.assumeIsolated {
+        self?.reapIdleSessions()
+        self?.refreshMissingWorktrees()
+      }
     }
     reapTimer?.tolerance = 5
+    refreshMissingWorktrees()
     if !Snapshots.isIsolatedRun {
       let watchdog = MainThreadWatchdog { [weak self] in self?.layoutRecoveries += 1 }
       watchdog.start()
@@ -1461,6 +1477,7 @@ final class AppModel {
     forgetThread(root)
     persist()
     refreshActivity()
+    removeWorktreesOnArchive(of: root.id)
   }
 
   func unarchiveThread(_ thread: ThreadInfo) {
@@ -1472,8 +1489,12 @@ final class AppModel {
       threads[i].updated = Date()
       persist()
     }
-    // Its terminals were kept while it was archived (only deleting a chat ends them). After a
-    // relaunch the layout no longer knows them: queue them with it so they come back now.
+    // Restored while its worktree is gone (or after the folder came back meanwhile): look at
+    // the disk again, so the banner and the guards are right from the start.
+    if !missingWorktrees.isEmpty || thread.isWorktree || thread.isSubagent { refreshMissingWorktrees() }
+    // Its terminals were kept while it was archived, unless its worktree went with it (they
+    // had no folder left). After a relaunch the layout no longer knows them: queue them with
+    // it so they come back now.
     // One left on screen meanwhile is re-owned where it is (no focus change).
     for entry in ScratchStore.shared.entries where entry.ownerThread == thread.id && !entry.windowed {
       if !spaces.allPaneIDs.contains(entry.id) {
@@ -1609,6 +1630,8 @@ final class AppModel {
   /// Non-nil when the thread's agent can't be started.
   func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
     if let sessionHostError { return sessionHostError }
+    if missingWorktrees.contains(thread.id) { return "This thread’s worktree is not on disk. Recreate it to continue." }
+    if worktreeWork.contains(thread.id) { return "This thread’s worktree is being removed." }
     if let a = config.agent(thread.agent), a.enabled { return nil }
     return "Agent ‘\(agentName(thread.agent))’ is missing or disabled — enable it in Settings"
   }
@@ -1922,6 +1945,8 @@ final class AppModel {
       let folder = FreshWorktrees.claimedFolder(freshWorktree, at: t.effectiveWorktreePath)
       runWorktreeSetup(for: t, claimedFolder: folder)
     }
+    // "New Thread in Same Folder" or a handoff into a checkout that was removed.
+    if !missingWorktrees.isEmpty { refreshMissingWorktrees() }
     return t
   }
 
@@ -1929,7 +1954,9 @@ final class AppModel {
     if thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[thread.projectID]?.threadID) {
       removeStatusThread(thread)
     } else {
-      deleteThreads(ThreadDeletion(deletingThread: thread.id, from: threads, projects: projects))
+      let deletion = ThreadDeletion(deletingThread: thread.id, from: threads, projects: projects)
+      guard worktreeIdle(for: deletion.threads) else { return }
+      deleteThreads(deletion)
     }
     persist()
   }
@@ -1938,7 +1965,9 @@ final class AppModel {
   func deleteArchivedThreads(_ listed: [UUID]) {
     // Read again: a thread restored while the confirmation was open is no longer archived.
     let ids = ArchivedThreads.stillDeletable(listed, in: threads).map(\.id)
-    deleteThreads(ThreadDeletion(deletingThreads: ids, from: threads, projects: projects))
+    let deletion = ThreadDeletion(deletingThreads: ids, from: threads, projects: projects)
+    guard worktreeIdle(for: deletion.threads) else { return }
+    deleteThreads(deletion)
     persist()
   }
 
@@ -2039,6 +2068,24 @@ final class AppModel {
       discardScratch(entry)
     }
 
+    // A worktree removed earlier while the thread stayed: nothing will ask for it back now, so
+    // drop its `refs/walrus/removed` notes (the recovery branch stays). Wait for any in-flight
+    // `finish_agent_worktree remove` (in the host via `agentsStopped`, or in-process) first so
+    // we don't drop notes before that removal writes them.
+    let removedEarlier = deletion.worktrees(protecting: workingDirectories)
+      .filter { !cleanup.sharedIDs.contains($0.id) }
+      .compactMap { t in projects.first { $0.id == t.projectID }.map { (repo: $0.path, path: t.effectiveWorktreePath) } }
+    let hasHost = sessionHost != nil
+    if !removedEarlier.isEmpty {
+      Task.detached(priority: .utility) { [weak self, agentsStopped] in
+        for stopped in agentsStopped { await stopped.value }
+        if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
+        for (repo, path) in removedEarlier where !FileManager.default.fileExists(atPath: path) {
+          Git.forgetRemovedWorktree(repo: repo, path: path)
+        }
+      }
+    }
+
     guard !terminalNames.isEmpty else { return }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
       // A new worktree's setup still running would start a terminal after this sweep.
@@ -2048,19 +2095,45 @@ final class AppModel {
       for name in names { Tmux.kill(name) }
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       for stopped in agentsStopped { await stopped.value }
+      if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
       let directories = await self?.workingDirectories ?? []
       for thread in deletion.worktrees(protecting: directories).reversed()
       where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
+        // Removed earlier while the thread stayed: its notes were dropped above.
         guard FileManager.default.fileExists(atPath: path) else { continue }
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
           if case .failure(let error) = Git.removeWorktreeAndBranch(repo: repo, path: path, branch: thread.branch, force: false) {
-            await self?.postNotification(
-              AppNotification(
-                kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
-                body: "\(path)\n\(error.message)", agent: thread.agent))
+            // Refused (uncommitted work, usually) and the thread is gone: save the work to a
+            // recovery branch rather than leave a checkout no thread points at.
+            var problem: String? = error.message
+            // Only while the folder is still this repository's checkout of the subagent's
+            // branch: one switched to another branch, or replaced, is not this thread's to remove.
+            let target = Git.canonicalPath(path)
+            let stillOurs = Git.worktrees(repo).dropFirst().contains {
+              Git.canonicalPath($0.path) == target && $0.branch != nil && $0.branch == thread.branch
+            }
+            if stillOurs, FileManager.default.fileExists(atPath: path) {
+              switch Git.removeWorktreeKeepingBranch(path: path) {
+              case .success(let saved):
+                problem = nil
+                await self?.postNotification(
+                  AppNotification(
+                    kind: .finished, title: "Saved work from “\(thread.title)”",
+                    body: saved.map { "Recovery branch \($0) contains the worktree’s last saved state." }
+                      ?? "Its branch\(thread.branch.map { " \($0)" } ?? "") is kept.",
+                    agent: thread.agent))
+              case .failure(let e): problem = e.message
+              }
+            }
+            if let problem {
+              await self?.postNotification(
+                AppNotification(
+                  kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+                  body: "\(path)\n\(problem)", agent: thread.agent))
+            }
           }
           continue
         }
@@ -2199,6 +2272,7 @@ final class AppModel {
       }
       host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
       host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
+      host.onWorktreeRemovedNotice = { [weak self] in self?.noteWorktreeRemoved($0) }
       host.onFailure = { [weak self] message in
         guard let self else { return }
         sessionHostError = message

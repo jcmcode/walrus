@@ -60,6 +60,7 @@ struct DiffPanel: View {
             detail: model.branchBase.map { "Switch to Branch to review the commits since \($0.label)" })
         } else {
           CommitBar(model: model, threadID: threadID, appModel: appModel)
+            .disabled(model.locked)
           Hairline()
           FileListView(model: model, threadID: threadID, appModel: appModel)
           Hairline()
@@ -87,6 +88,9 @@ struct DiffPanel: View {
       }
     }
     .onDisappear { model.cancelDiffLoad() }
+    .onChange(of: threadID.map(appModel.worktreeUnavailable) ?? false, initial: true) { _, locked in
+      if model.locked != locked { model.locked = locked }
+    }
     .alert(
       "Discard changes?",
       isPresented: Binding(get: { model.pendingDiscard != nil }, set: { if !$0 { model.pendingDiscard = nil } }),
@@ -144,6 +148,9 @@ struct DiffPanel: View {
 final class DiffModel {
   let cwd: String
   var isStaticPreview = false
+  /// The thread's checkout is missing or being removed or recreated: the panel still shows
+  /// what it last read, but nothing stages, discards or commits into it (`DiffPanel` sets it).
+  var locked = false
   var status = GitStatus() {
     didSet {
       sections = Dictionary(grouping: status.files, by: \.area)
@@ -453,6 +460,7 @@ final class DiffModel {
 
   /// Runs a git operation on `cwd` off the main actor, then refreshes.
   private func mutate(_ op: @escaping @Sendable (String) -> Result<Void, GitError>) {
+    guard !locked else { return }
     let cwd = cwd
     Task {
       let r = await Task.detached { op(cwd) }.value
@@ -476,7 +484,7 @@ final class DiffModel {
   enum HunkOps { case none, unstaged, staged }
 
   func hunkOps(_ c: GitFileChange, _ d: DiffPresentation) -> HunkOps {
-    guard mode == .workingTree, c.status == "M", !d.isBinary, d.hunkable else { return .none }
+    guard !locked, mode == .workingTree, c.status == "M", !d.isBinary, d.hunkable else { return .none }
     switch c.area {
     case .unstaged: return .unstaged
     case .staged: return .staged
@@ -515,7 +523,7 @@ final class DiffModel {
 
   func commit(stageAllIfNone: Bool = false) {
     let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !msg.isEmpty, !committing else { return }
+    guard !msg.isEmpty, !committing, !locked else { return }
     let cwd = cwd
     let shouldStageAll = stageAllIfNone && stagedCount == 0
     committing = true
@@ -923,6 +931,7 @@ private struct FileListView: View {
           .font(Theme.ui(10.5))
           .foregroundStyle(Theme.textMuted)
           .buttonStyle(.plain)
+          .disabled(model.locked)
       }
       ForEach(items) { c in
         FileRow(model: model, change: c, threadID: threadID, appModel: appModel)
@@ -996,7 +1005,7 @@ private struct FileRow: View {
     .onTapGesture { model.select(change) }
     .onHover { hover = $0 }
     .contextMenu {
-      if !readOnly {
+      if !readOnly && !model.locked {
         if change.area == .staged {
           Button("Unstage") { model.unstage(change) }
         } else {
@@ -1031,7 +1040,7 @@ private struct FileRow: View {
         .buttonStyle(.plain)
         .help("Mention @\(change.path) in chat")
       }
-      if readOnly {
+      if readOnly || model.locked {
         EmptyView()
       } else if change.area == .staged {
         icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }

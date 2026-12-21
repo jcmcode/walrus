@@ -218,7 +218,8 @@ struct TopBar: View {
               : "Open a terminal beside this chat (⌘T)",
         active: hasTerminal
       ) { model.newTerminal() }
-      .disabled(model.activeProjectID == nil)
+      // No new terminal in a chat's folder that is missing or on its way out.
+      .disabled(model.activeProjectID == nil || (!focusesTerminal && owner.map { model.worktreeUnavailable($0.id) } == true))
       let browserThread = model.browserThread
       ChromeIconButton(
         symbol: "globe", help: "Browser (⇧⌘O): a page you and this thread's agent share",

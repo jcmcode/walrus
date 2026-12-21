@@ -125,9 +125,12 @@ public enum ArchivedThreads {
 
 extension ThreadDeletion {
   /// One confirmation for many threads, with the same promises about worktrees as a single delete.
-  public func bulkMessage(count: Int) -> String {
+  /// `missingWorktrees` are threads whose checkout is already gone (`AppModel.missingWorktrees`,
+  /// read from disk off the main thread): there is no folder left to remove, so they aren't
+  /// counted. `worktrees()` still lists them, so deleting drops their recreate notes.
+  public func bulkMessage(count: Int, missingWorktrees: Set<UUID> = []) -> String {
     let noun = count == 1 ? "1 archived thread" : "\(count) archived threads"
-    let targets = worktrees()
+    let targets = worktrees().filter { !missingWorktrees.contains($0.id) }
     guard !targets.isEmpty else {
       return "This removes \(noun), \(count == 1 ? "its transcript" : "their transcripts") and terminal sessions."
     }
@@ -144,7 +147,7 @@ extension ThreadDeletion {
     if subagents > 0 {
       text +=
         "\(subagents) subagent worktree\(subagents == 1 ? "" : "s") \(subagents == 1 ? "is" : "are") "
-        + "removed only if clean, and their branches deleted only if already merged. "
+        + "removed too: uncommitted work is saved to a walrus-wt-delete branch, and a branch is deleted only if clean and already merged. "
     }
     return text + "Ignored untracked files are deleted with a removed worktree."
   }

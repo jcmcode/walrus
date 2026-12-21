@@ -88,6 +88,8 @@ struct RootView: View {
         }
       }
     }
+    // "Remove Worktree…" is confirmed in `ProjectDialogs`, not the sidebar: the request also
+    // comes from a subagent's menu and the palette, and the sidebar may be hidden.
     .sheet(item: $model.newThreadProject) { project in
       NewThreadSheet(project: project)
     }

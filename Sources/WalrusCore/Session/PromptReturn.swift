@@ -106,6 +106,10 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// Host: understands `SessionAction.switchAgent`, keeps `ThreadInfo.pendingAgentHandoff`
   /// and sends the handoff with the next prompt (`AgentHandoff`).
   case agentSwitch
+  /// Host: understands `host/prepareWorktreeRemoval`, and `host/delete` waits for a
+  /// `finish_agent_worktree remove` of the thread still under way. Window: reads
+  /// `SessionDelivery.worktreeRemovedNotices`.
+  case worktreeControl
 
   package static let all = allCases.map(\.rawValue)
 }

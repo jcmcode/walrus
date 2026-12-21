@@ -112,6 +112,9 @@ private struct GeneralSettings: View {
         }
       }
 
+      Toggle("Remove a thread’s worktree when it is archived", isOn: $model.config.archiveRemovesWorktree)
+        .help("Only worktrees Walrus made. The thread, its transcript and its branch are kept, and uncommitted changes are saved. Choose Recreate Worktree on the thread to continue it.")
+
       Toggle("Notifications when an agent needs input or finishes", isOn: $model.config.notifications)
       NotificationEventToggles()
       Toggle("Play a sound", isOn: $model.config.notifySound)

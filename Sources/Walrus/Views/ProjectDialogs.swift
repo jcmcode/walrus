@@ -1,7 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// The project prompts, and the inspector's saved state, attached once at the window root.
+/// The project prompts, the "Remove Worktree…" confirmation, and the inspector's saved state,
+/// attached once at the window root.
 struct ProjectDialogs: ViewModifier {
   @Environment(AppModel.self) private var model
 
@@ -11,23 +12,76 @@ struct ProjectDialogs: ViewModifier {
     var wide: Bool
   }
 
+  private enum Confirmation {
+    case projectRemoval(Project)
+    case worktreeRemoval(ThreadInfo)
+
+    var title: String {
+      switch self {
+      case .projectRemoval(let project): "Remove “\(project.name)” from Walrus?"
+      case .worktreeRemoval(let thread): "Remove the worktree for “\(thread.title)”?"
+      }
+    }
+  }
+
+  /// The project prompt first: it is asked from the project switcher, which is in front.
+  /// A worktree request only while its removal is still possible.
+  private var confirmation: Confirmation? {
+    if let project = model.pendingProjectRemoval { return .projectRemoval(project) }
+    guard let id = model.worktreeRemovalRequest, let thread = model.threadInfo(for: id),
+      model.worktreeRelease(for: thread) != nil
+    else { return nil }
+    return .worktreeRemoval(thread)
+  }
+
+  private var staleWorktreeRequest: Bool {
+    guard let id = model.worktreeRemovalRequest else { return false }
+    return model.threadInfo(for: id).flatMap(model.worktreeRelease(for:)) == nil
+  }
+
   func body(content: Content) -> some View {
     @Bindable var model = model
     content
+      // One dialog for both confirmations: of two chained on a view, SwiftUI presents only one
+      // (see `SidebarView.DeleteRequest`).
       .confirmationDialog(
-        "Remove “\(model.pendingProjectRemoval?.name ?? "")” from Walrus?",
+        confirmation?.title ?? "",
         isPresented: Binding(
-          get: { model.pendingProjectRemoval != nil }, set: { if !$0 { model.pendingProjectRemoval = nil } }),
+          get: { confirmation != nil },
+          set: {
+            guard !$0 else { return }
+            model.pendingProjectRemoval = nil
+            model.worktreeRemovalRequest = nil
+          }),
         titleVisibility: .visible,
-        presenting: model.pendingProjectRemoval
-      ) { project in
-        Button("Remove Project", role: .destructive) {
-          model.pendingProjectRemoval = nil
-          model.removeProject(project)
+        presenting: confirmation
+      ) { confirmation in
+        switch confirmation {
+        case .projectRemoval(let project):
+          Button("Remove Project", role: .destructive) {
+            model.pendingProjectRemoval = nil
+            model.removeProject(project)
+          }
+          Button("Cancel", role: .cancel) { model.pendingProjectRemoval = nil }
+        case .worktreeRemoval(let thread):
+          Button("Remove Worktree", role: .destructive) {
+            model.worktreeRemovalRequest = nil
+            // Read again: the thread may have changed while the dialog was open.
+            if let current = model.threadInfo(for: thread.id) { model.removeWorktree(for: current) }
+          }
+          .disabled(model.threadInfo(for: thread.id).flatMap(model.worktreeRelease(for:)) == nil)
+          Button("Cancel", role: .cancel) { model.worktreeRemovalRequest = nil }
         }
-        Button("Cancel", role: .cancel) { model.pendingProjectRemoval = nil }
-      } message: { project in
-        Text(model.projectRemovalSummary(project).message)
+      } message: { confirmation in
+        switch confirmation {
+        case .projectRemoval(let project): Text(model.projectRemovalSummary(project).message)
+        case .worktreeRemoval(let thread): Text(model.worktreeRemovalMessage(for: thread))
+        }
+      }
+      // A thread deleted, or whose worktree went or started going, while the request waited:
+      // drop it rather than ask about a removal that can't happen.
+      .onChange(of: staleWorktreeRequest) { _, stale in
+        if stale { model.worktreeRemovalRequest = nil }
       }
       .alert(
         "Rename Project",

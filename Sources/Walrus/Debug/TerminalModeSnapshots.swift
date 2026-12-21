@@ -8,6 +8,7 @@ import WalrusCore
 @MainActor
 enum TerminalModeSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
+    if ProcessInfo.processInfo.environment["WALRUS_WORKTREE_LIVE"] == "1" { WorktreeLiveCheck.run() }
     var thread = ThreadInfo(
       projectID: UUID(), agent: "claude", title: "Add --verbose flag and strict parsing",
       cwd: "/Users/dev/walrus", branch: "feat/cli-flags")
@@ -18,6 +19,19 @@ enum TerminalModeSnapshots: SnapshotArea {
     r.shot("terminal-mode-chat", CGSize(width: 760, height: 520)) {
       ThreadView(session: chat)
     }
+
+    // Its worktree was removed: the transcript stays, and a banner offers to recreate it.
+    var removed = thread
+    removed.id = UUID()
+    removed.isWorktree = true
+    removed.cwd = "/Users/dev/walrus.worktrees/feat__cli-flags"
+    let removedChat = ThreadSession(thread: removed, spec: AgentSpec.defaults[0])
+    removedChat.items = Array(DemoData.items.prefix(4))
+    r.model.missingWorktrees.insert(removed.id)
+    r.shot("worktree-removed-chat", CGSize(width: 760, height: 520)) {
+      ThreadView(session: removedChat)
+    }
+    r.model.missingWorktrees.remove(removed.id)
 
     var tuiThread = thread
     tuiThread.id = UUID()

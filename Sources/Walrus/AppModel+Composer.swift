@@ -51,6 +51,12 @@ extension AppModel {
   func submitComposerDraft(_ text: String, in session: ThreadSession) {
     let id = session.thread.id
     guard existingSession(id) === session, session.acceptsSends, !session.returningEdit else { return }
+    // Nothing goes into a checkout that is missing or on its way out: the composer is
+    // disabled then, and a key path that slips past it stops here.
+    guard !worktreeUnavailable(id) else {
+      if !Snapshots.isIsolatedRun { NSSound.beep() }
+      return
+    }
     let tray = draftAttachments[id] ?? []
     guard !tray.isEmpty else { return sendComposerDraft(text, attachments: [], in: session) }
     guard session.composerFileCheck == nil else { return }
@@ -61,7 +67,7 @@ extension AppModel {
       guard !Task.isCancelled, let self, let session else { return }
       session.composerFileCheck = nil
       guard existingSession(id) === session, session.acceptsSends, !session.returningEdit,
-        session.stopCount == stops, composerRevision(id) == revision, drafts[id] == draft,
+        !worktreeUnavailable(id), session.stopCount == stops, composerRevision(id) == revision, drafts[id] == draft,
         draftAttachments[id] == tray
       else { return }
       let missing = found?.filter { !$0 }.count ?? tray.count

@@ -38,7 +38,8 @@ final class HandoffDraft: Identifiable {
 
 extension AppModel {
   func canHandOff(_ source: ThreadInfo) -> Bool {
-    !source.isHidden && source.terminalHandoff != true
+    // The brief's new thread would start in a checkout that is missing or on its way out.
+    !source.isHidden && source.terminalHandoff != true && !worktreeUnavailable(source.id)
   }
 
   func openHandoff(_ source: ThreadInfo) {

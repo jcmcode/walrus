@@ -107,6 +107,27 @@ func configTests(_ t: T) throws {
   t.eq(cfg.defaultAgent, "codex")
   t.eq(cfg.configuredDefaultAgent, "codex")
   t.eq(cfg.rememberLastAgent, true)
+  // Older configs have no such switch (archiving removes the worktree), and a garbled one reads as on.
+  t.eq(cfg.archiveRemovesWorktree, true)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"archiveRemovesWorktree":"no"}"#.utf8)).archiveRemovesWorktree, true)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"archiveRemovesWorktree":false}"#.utf8)).archiveRemovesWorktree, false)
+  // Both values survive a save and load.
+  for value in [false, true] {
+    var saved = WalrusConfig()
+    saved.archiveRemovesWorktree = value
+    let encoded = try JSONEncoder().encode(saved)
+    let json = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    t.eq(json?["archiveRemovesWorktree"] as? Bool, value)
+    t.eq(try JSONDecoder().decode(WalrusConfig.self, from: encoded).archiveRemovesWorktree, value)
+  }
+  // An explicit null, and values of the wrong type, read as on, and leave the fields beside it alone.
+  for garbled in ["null", "0", "1", "{}", "[]", #""false""#] {
+    let raw = #"{"rememberLastAgent":false,"archiveRemovesWorktree":"# + garbled + #","worktreeRoot":"/tmp/wts"}"#
+    let decoded = try JSONDecoder().decode(WalrusConfig.self, from: Data(raw.utf8))
+    t.eq(decoded.archiveRemovesWorktree, true)
+    t.eq(decoded.rememberLastAgent, false)
+    t.eq(decoded.worktreeRoot, "/tmp/wts")
+  }
   t.eq(cfg.componentFinish, "automatic")
   // App icon: older configs get the classic icon, a garbled value doesn't fail the config,
   // and a choice round-trips.

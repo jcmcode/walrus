@@ -385,7 +385,10 @@ extension AppModel {
     NotificationCenter.default.addObserver(
       forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
     ) { [weak self] _ in
-      MainActor.assumeIsolated { self?.notificationPrefs.reload() }
+      MainActor.assumeIsolated {
+        self?.notificationPrefs.reload()
+        self?.refreshMissingWorktrees()
+      }
     }
     mainWindowKeyChanged()
     watchVisibleThread()

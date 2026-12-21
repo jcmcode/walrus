@@ -49,6 +49,10 @@ struct ThreadView: View {
             }
           if thread.archived {
             ArchivedBanner(thread: thread)
+          } else if model.missingWorktrees.contains(thread.id) {
+            WorktreeRemovedBanner(thread: thread)
+          } else if model.worktreeWork.contains(thread.id) {
+            WorktreeRemovingBanner()
           } else if let msg = unavailable {
             AgentUnavailableBanner(message: msg)
           }
@@ -230,14 +234,15 @@ private struct TerminalDrawer: View {
   }
 }
 
-private struct ArchivedBanner: View {
+struct ArchivedBanner: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
 
   var body: some View {
     HStack(spacing: 8) {
       Image(systemName: "archivebox").foregroundStyle(Theme.textMuted)
-      Text("This thread is archived").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      Text(archivedText)
+        .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
       Spacer()
       Button("Restore") { model.unarchiveThread(thread) }
         .font(Theme.ui(11.5, .medium))
@@ -248,9 +253,85 @@ private struct ArchivedBanner: View {
     }
     .slimBanner(border: Theme.borderStrong)
   }
+
+  /// What happened to the checkout, worded like `WorktreeRemovedBanner`: only changes Walrus
+  /// saved when it removed the worktree come back (one deleted outside Walrus kept nothing).
+  private var archivedText: String {
+    let missing = model.missingWorktrees.contains(thread.id)
+    if model.worktreeWork.contains(thread.id) {
+      return missing
+        ? "This thread is archived. Its worktree is being recreated…"
+        : "This thread is archived. Its worktree is being removed…"
+    }
+    guard missing else { return "This thread is archived" }
+    let branch = model.worktreeOwner(of: thread)?.branch.map { "branch “\($0)” is kept" } ?? "the thread stays"
+    return "This thread is archived and its worktree is not on disk; \(branch). "
+      + "Changes Walrus saved when removing it are put back when you recreate it."
+  }
 }
 
-private struct AgentUnavailableBanner: View {
+/// The thread's checkout is not on disk. The transcript above stays readable; continuing
+/// the conversation needs the folder back, at the same path the agent knew it by.
+struct WorktreeRemovedBanner: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+
+  var body: some View {
+    let working = model.worktreeWork.contains(thread.id)
+    let branch = model.worktreeOwner(of: thread)?.branch
+    HStack(spacing: 8) {
+      Image(systemName: "folder.badge.minus").foregroundStyle(Theme.textMuted)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("This thread’s worktree is not on disk").font(Theme.ui(12)).foregroundStyle(Theme.text)
+        Text((branch.map { "Branch “\($0)” is kept. " } ?? "")
+          + "Recreate it to continue; changes Walrus saved when removing it are put back.")
+          .font(Theme.ui(11)).foregroundStyle(Theme.textDim)
+      }
+      Spacer()
+      Button(working ? "Recreating…" : "Recreate Worktree") { model.recreateWorktree(for: thread) }
+        .font(Theme.ui(11.5, .medium))
+        .foregroundStyle(Theme.onAccent)
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(Theme.accent.opacity(working ? 0.5 : 1), in: RoundedRectangle(cornerRadius: Theme.radius))
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(working)
+    }
+    .slimBanner(border: Theme.borderStrong)
+  }
+}
+
+/// Shown from the moment a removal starts until the folder is gone: nothing can be sent
+/// into a checkout that is on its way out.
+struct WorktreeRemovingBanner: View {
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "folder.badge.minus").foregroundStyle(Theme.textMuted)
+      Text("Removing this thread’s worktree… The thread and its transcript stay.")
+        .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      Spacer()
+    }
+    .slimBanner(border: Theme.borderStrong)
+  }
+}
+
+/// "Remove Worktree…" or "Recreate Worktree" for a thread's context menu, whichever applies.
+/// Nothing for a thread on the project's own checkout.
+struct WorktreeMenuItems: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+
+  var body: some View {
+    if model.missingWorktrees.contains(thread.id) {
+      Button("Recreate Worktree") { model.recreateWorktree(for: thread) }
+        .disabled(model.worktreeWork.contains(thread.id))
+    } else if model.offersWorktreeRemoval(thread) {
+      Button("Remove Worktree…") { model.worktreeRemovalRequest = thread.id }
+    }
+  }
+}
+
+struct AgentUnavailableBanner: View {
   let message: String
   var body: some View {
     HStack(spacing: 8) {

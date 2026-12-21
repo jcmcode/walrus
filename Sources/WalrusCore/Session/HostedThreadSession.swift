@@ -151,6 +151,9 @@ struct SessionDelivery: Codable {
   /// Subagent worktree setup failures and fork-PR skips. Only sent to a window that listed
   /// `worktreeSetupNotices`.
   var setupNotices: [WorktreeSetupNotice]? = nil
+  /// Worktrees `finish_agent_worktree remove` took away. Only sent to a window that listed
+  /// `worktreeControl`.
+  var worktreeRemovedNotices: [WorktreeRemovedNotice]? = nil
   /// The submission ids of sends this reply's action queued (`SessionHostFeature.submissionIDs`).
   var accepted: [String]? = nil
   /// Why this send was withdrawn. Older hosts can return the prompt without an explanation.
