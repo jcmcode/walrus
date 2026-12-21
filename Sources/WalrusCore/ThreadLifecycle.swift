@@ -93,14 +93,17 @@ public struct WorktreeRelease: Equatable, Sendable {
   public init?(thread: ThreadInfo, in all: [ThreadInfo], projects: [Project]) {
     guard thread.isWorktree, !thread.isHidden else { return nil }
     let root = thread.effectiveWorktreePath
-    let canonical = Git.canonicalPath(root)
     guard !projects.contains(where: { Git.path($0.path, isInside: root) }) else { return nil }
     self.root = root
-    users = [thread] + all.filter { other in
-      other.id != thread.id
-        && (Git.path(other.cwd, isInside: root)
-          || (other.isWorktree && Git.canonicalPath(other.effectiveWorktreePath) == canonical))
-    }
+    users = [thread] + all.filter { other in other.id != thread.id && Self.uses(other, root: root) }
+  }
+
+  /// Whether `other` works in the checkout at `root`: its folder is in it, or its own
+  /// worktree is it or sits inside it. The second covers a thread whose `cwd` has moved
+  /// elsewhere (a handoff, a nested worktree): removing `root` would still take its checkout.
+  package static func uses(_ other: ThreadInfo, root: String) -> Bool {
+    Git.path(other.cwd, isInside: root)
+      || (other.isWorktree && Git.path(other.effectiveWorktreePath, isInside: root))
   }
 
   /// The checkouts archiving `root`'s subtree frees: each worktree in it that no thread
@@ -116,5 +119,35 @@ public struct WorktreeRelease: Equatable, Sendable {
       else { return nil }
       return release
     }
+  }
+}
+
+/// What the session host answers before the window removes a worktree whose threads stay
+/// (`SessionHostClient.prepareWorktreeRemoval`).
+public enum WorktreeRemovalPrep: Equatable, Sendable {
+  /// Every listed thread's agent and setup has stopped, and no `finish_agent_worktree
+  /// remove` of theirs is still running.
+  case ready
+  /// This thread is mid-turn (or has a prompt or spawn on its way); nothing was stopped.
+  case busy(UUID)
+  /// The host predates `SessionHostFeature.worktreeControl`, or couldn't be asked: the
+  /// window stops the agents its own way and relies on `CheckoutProcesses` alone.
+  case unsupported
+}
+
+/// A worktree the session host removed on an agent's request (`finish_agent_worktree
+/// remove`), for the window to show the thread without its checkout at once rather than
+/// on its next scan. Only sent to a window that lists `SessionHostFeature.worktreeControl`.
+public struct WorktreeRemovedNotice: Codable, Equatable, Sendable {
+  public var thread: ThreadInfo
+  /// The checkout's root as it was removed.
+  public var path: String
+  /// Where its uncommitted work went, when there was any.
+  public var savedBranch: String?
+
+  public init(thread: ThreadInfo, path: String, savedBranch: String?) {
+    self.thread = thread
+    self.path = path
+    self.savedBranch = savedBranch
   }
 }

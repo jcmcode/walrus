@@ -339,4 +339,458 @@ func sessionHostTests(_ t: T) throws {
     t.expect(rig.wait(3) { !FakeAgentRig.alive(askingPID) })
     try? FileManager.default.removeItem(at: handoffs)
   }
+  try worktreeRemovalCoordinatorTests(t)
+  try worktreeControlHostTests(t)
+}
+
+// MARK: - Worktree removal while threads stay
+
+/// A `SubagentHost` that records the worktrees `finish_agent_worktree remove` took away.
+@MainActor
+private final class RemovalTestHost: SubagentHost {
+  var config: WalrusConfig
+  var threads: [ThreadInfo] = []
+  var sessions: [UUID: ThreadSession] = [:]
+  var projects: [String] = []
+  var removed: [WorktreeRemovedNotice] = []
+  let coordinator: SubagentCoordinator
+
+  init(config: WalrusConfig, coordinator: SubagentCoordinator) {
+    self.config = config
+    self.coordinator = coordinator
+    coordinator.host = self
+  }
+
+  func threadInfo(for id: UUID) -> ThreadInfo? { threads.first { $0.id == id } }
+  func childThreads(of parentID: UUID) -> [ThreadInfo] { threads.filter { $0.parentThreadID == parentID } }
+  func allThreads() -> [ThreadInfo] { threads }
+  func projectPaths() -> [String] { projects }
+  func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) { removed.append(notice) }
+
+  func createSubagentThread(
+    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
+    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
+    worktreeBaselineSHA: String?, model: String?, mode: String?, settings: [String: String]?
+  ) -> ThreadInfo {
+    let child = ThreadInfo(
+      projectID: parent.projectID, agent: agent, title: title, cwd: cwd, branch: branch,
+      isWorktree: isWorktree, worktreePath: worktreePath, parentThreadID: parent.id,
+      subagentDepth: (parent.subagentDepth ?? 0) + 1, subagentRole: role)
+    threads.append(child)
+    return child
+  }
+
+  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
+    if let s = sessions[thread.id] { return s }
+    let s = ThreadSession(thread: thread, spec: config.agent(thread.agent)!)
+    s.onTurnEnd = { [weak self] info, reason in self?.coordinator.noteTurnFinished(info.id, stopReason: reason) }
+    s.onError = { [weak self] info, message in self?.coordinator.noteTurnError(info.id, message: message) }
+    sessions[thread.id] = s
+    return s
+  }
+
+  func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
+}
+
+/// A `bridge/call` answered later, so several can be in flight while the main run loop serves them.
+private final class PendingCall: @unchecked Sendable {
+  var reply: JSON?
+  var failed: String?
+  var done: Bool { reply != nil || failed != nil }
+  var isError: Bool { reply?["isError"]?.bool != false }
+  var text: String { reply?["text"]?.string ?? failed ?? "" }
+  /// A successful reply's payload.
+  var payload: JSON? { isError ? nil : try? JSON.parse(Data(text.utf8)) }
+}
+
+@MainActor
+private func startCall(_ client: SubagentBridgeClient, _ tool: String, _ args: JSON) -> PendingCall {
+  let call = PendingCall()
+  DispatchQueue.global().async {
+    let result = Result { try client.requestSync("bridge/call", params: ["tool": .string(tool), "arguments": args]) }
+    DispatchQueue.main.async {
+      switch result {
+      case .success(let reply): call.reply = reply
+      case .failure(let error): call.failed = "\(error)"
+      }
+    }
+  }
+  return call
+}
+
+@MainActor
+private func finishCall(_ t: T, _ rig: FakeAgentRig, _ client: SubagentBridgeClient, _ tool: String, _ args: JSON,
+  timeout: TimeInterval = 30) -> PendingCall {
+  let call = startCall(client, tool, args)
+  t.expect(rig.wait(timeout) { call.done }, "\(tool) answered")
+  return call
+}
+
+/// A process with its working directory in `folder`, standing in for anything still running in a checkout.
+private func occupy(_ folder: String, seconds: Int) throws -> Process {
+  let p = Process()
+  p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+  p.arguments = [String(seconds)]
+  p.currentDirectoryURL = URL(fileURLWithPath: folder)
+  try p.run()
+  return p
+}
+
+/// `finish_agent_worktree remove`, `send_to_agent` and `prepareWorktreeRemoval` against one
+/// in-process coordinator: concurrent removals, re-checks after each wait, and threads whose
+/// folder is gone.
+private func worktreeRemovalCoordinatorTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
+    defer { rig.cleanup() }
+    let fm = FileManager.default
+    let repo = makeRepo()
+    let wtRoot = scratchDir("removal-wts")
+    defer {
+      removeCheckout(repo)
+      try? fm.removeItem(atPath: wtRoot)
+    }
+    try fm.createDirectory(atPath: repo + "/pkg", withIntermediateDirectories: true)
+    write(repo, "a.txt", "x\n")
+    write(repo, "pkg/b.txt", "y\n")
+    try git(repo, ["add", "-A"])
+    try git(repo, ["commit", "-q", "-m", "init"])
+
+    let pidfile = rig.dir.appendingPathComponent("agent.pid").path
+    let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
+    var config = WalrusConfig()
+    config.agents = [spec]
+    config.subagentsEnabled = true
+    config.subagentAutoApprove = true
+    config.worktreeRoot = wtRoot
+    let bridge = SubagentBridgeServer(
+      socketPath: "/tmp/walrus-rm-\(UUID().uuidString.prefix(8)).sock",
+      keyFileURL: rig.dir.appendingPathComponent("bridge.key"))
+    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: nil)
+    coordinator.installedCheck = { _ in true }
+    let host = RemovalTestHost(config: config, coordinator: coordinator)
+    try bridge.start()
+    defer {
+      for s in host.sessions.values { s.shutdown() }
+      bridge.stop()
+    }
+    host.projects = [repo]
+
+    @MainActor func worktree(_ branch: String) throws -> String {
+      guard case .success(let path) = Git.addWorktree(repo: repo, branch: branch, root: wtRoot) else {
+        throw GitError("addWorktree \(branch)")
+      }
+      return path
+    }
+    let projectID = UUID()
+    let parentWT = try worktree("feat/parent")
+    let parent = ThreadInfo(projectID: projectID, agent: "fake", title: "Parent", cwd: parentWT, branch: "feat/parent",
+      isWorktree: true)
+    @MainActor func subagent(_ title: String, cwd: String, worktree: Bool) -> ThreadInfo {
+      ThreadInfo(projectID: projectID, agent: "fake", title: title, cwd: cwd, branch: worktree ? "feat/\(title)" : nil,
+        isWorktree: worktree, worktreePath: worktree ? cwd : nil, parentThreadID: parent.id, subagentDepth: 1)
+    }
+    let inherited = subagent("inherited", cwd: parentWT + "/pkg", worktree: false)
+    let childWT = try worktree("feat/child")
+    let child = subagent("child", cwd: childWT, worktree: true)
+    host.threads = [parent, inherited, child]
+    let token = bridge.register(threadID: parent.id, depth: 0)
+    @MainActor func connect() throws -> SubagentBridgeClient {
+      let c = SubagentBridgeClient(socketPath: bridge.socketPath, token: token)
+      try c.connect()
+      return c
+    }
+    let a = try connect()
+    let b = try connect()
+    defer {
+      a.close()
+      b.close()
+    }
+    @MainActor func id(_ thread: ThreadInfo) -> JSON { .string(thread.id.uuidString.lowercased()) }
+    @MainActor func prepare(_ ids: Set<UUID>, requireIdle: Bool) -> WorktreeRemovalPrep? {
+      var out: WorktreeRemovalPrep?
+      Task { @MainActor in out = await coordinator.prepareWorktreeRemoval(ids: Array(ids), requireIdle: requireIdle) }
+      t.expect(rig.wait(20) { out != nil }, "prepareWorktreeRemoval answered")
+      return out
+    }
+
+    // 1. prepareWorktreeRemoval: a thread mid-turn is named and left running; without
+    // requireIdle it is stopped, and its agent has exited by the time the answer comes.
+    let session = host.sessionForSubagent(child)
+    session.send("hold")
+    t.expect(rig.wait { session.isBusy && FakeAgentRig.alive(session.agentPID) }, "the child is mid-turn")
+    let pid = session.agentPID
+    t.eq(prepare([child.id, inherited.id], requireIdle: true), .busy(child.id))
+    t.expect(session.isBusy && FakeAgentRig.alive(pid), "a busy answer stops nothing")
+    t.eq(prepare([child.id], requireIdle: false), .ready)
+    t.expect(!FakeAgentRig.alive(pid), "the agent has exited when the host answers ready")
+    t.expect(!session.isBusy && !session.isConnected)
+    t.eq(prepare([inherited.id], requireIdle: true), .ready)  // no session at all
+
+    // …and a setup still running for one of them has ended.
+    if Tmux.available {
+      let socket = "walrus-test-\(UUID().uuidString.prefix(8))"
+      let setupDst = scratchDir("removal-setup")
+      defer {
+        Shell.run(["tmux", "-L", socket, "kill-server"])
+        try? fm.removeItem(atPath: setupDst)
+      }
+      if let folder = FreshWorktrees.Folder(setupDst) {
+        let setupThread = UUID()
+        WorktreeSetupRuns.start(thread: setupThread, setup: WorktreeSetup(command: "sleep 60"), from: repo,
+          to: setupDst, folder: folder, session: Tmux.threadSessionName(setupThread), socket: socket) { _ in }
+        t.expect(WorktreeSetupRuns.isRunning(setupThread), "setup is running")
+        t.eq(prepare([setupThread], requireIdle: true), .ready)
+        t.expect(!WorktreeSetupRuns.isRunning(setupThread), "the setup ended before ready")
+      } else {
+        t.fail("setup folder identity")
+      }
+    }
+
+    // 2. A removal under way: one per checkout, its thread takes no messages, and a delete or
+    // the window's own removal waits for it.
+    write(childWT, "dirty.txt", "uncommitted\n")
+    var occupant = try occupy(childWT, seconds: 3)
+    let removing = startCall(a, "finish_agent_worktree", ["subagent_id": id(child), "action": "remove"])
+    t.expect(rig.wait { coordinator.isRemovingWorktree(of: child) }, "the removal is under way")
+    let again = finishCall(t, rig, b, "finish_agent_worktree", ["subagent_id": id(child), "action": "remove"])
+    t.expect(again.isError && again.text.contains("already being removed"), again.text)
+    let message = finishCall(t, rig, b, "send_to_agent", ["subagent_id": id(child), "message": "hi", "wait": false])
+    t.expect(message.isError && message.text.contains("being removed"), message.text)
+    t.expect(!session.isConnected && !session.isBusy, "the refused message started nothing")
+    // A thread working inside the checkout counts too, and other threads aren't held up.
+    t.expect(coordinator.isRemovingWorktree(of: subagent("inside", cwd: childWT + "/sub", worktree: false)))
+    var unrelatedDone = false
+    Task { @MainActor in
+      await coordinator.waitForWorktreeRemovals(for: [UUID()])
+      unrelatedDone = true
+    }
+    t.expect(rig.wait(2) { unrelatedDone }, "a waiter for other threads returns at once")
+    t.expect(coordinator.isRemovingWorktree(of: child), "…while the removal still runs")
+    var deleteWaited: Bool?
+    Task { @MainActor in
+      await coordinator.waitForWorktreeRemovals(for: [child.id])
+      deleteWaited = !fm.fileExists(atPath: childWT)
+    }
+    let windowPrep = prepare([child.id], requireIdle: false)
+    t.eq(windowPrep, .ready)
+    t.expect(!fm.fileExists(atPath: childWT), "the window's prepare returned only after the removal")
+    t.expect(rig.wait(15) { removing.done && deleteWaited != nil }, "the removal finished")
+    t.eq(deleteWaited, true)
+    t.expect(!removing.isError, removing.text)
+    let removedReply = removing.payload
+    t.eq(removedReply?["removed"]?.bool, true)
+    let saved = removedReply?["saved_uncommitted_branch"]?.string
+    t.expect(saved?.hasPrefix("walrus-wt-delete") == true, "dirty work saved: \(removing.text)")
+    t.eq(host.removed.count, 1)
+    t.eq(host.removed.first?.thread.id, child.id)
+    t.eq(host.removed.first?.path, childWT)
+    t.eq(host.removed.first?.savedBranch, saved)
+    t.expect(!coordinator.isRemovingWorktree(of: child))
+    occupant.waitUntilExit()
+
+    // Afterwards: no message gets through, status says so, and a second removal is a no-op.
+    let late = finishCall(t, rig, a, "send_to_agent", ["subagent_id": id(child), "message": "hi"])
+    t.expect(late.isError && late.text.contains("was removed") && late.text.contains("feat/child"), late.text)
+    let status = finishCall(t, rig, a, "agent_status", ["subagent_id": id(child)])
+    t.eq(status.payload?["worktree_removed"]?.bool, true)
+    let twice = finishCall(t, rig, a, "finish_agent_worktree", ["subagent_id": id(child), "action": "remove"])
+    t.eq(twice.payload?["already_removed"]?.bool, true)
+    t.eq(host.removed.count, 1)
+
+    // 3. A nested worktree inside the checkout, its cwd moved elsewhere, still holds it.
+    let secondWT = try worktree("feat/second")
+    let second = subagent("second", cwd: secondWT, worktree: true)
+    var nested = subagent("nested", cwd: repo, worktree: true)
+    nested.worktreePath = secondWT + "/.nested/wt"
+    host.threads += [second, nested]
+    let blocked = finishCall(t, rig, a, "finish_agent_worktree", ["subagent_id": id(second), "action": "remove"])
+    t.expect(blocked.isError && blocked.text.contains("uses this checkout") && blocked.text.contains("nested"), blocked.text)
+    t.expect(fm.fileExists(atPath: secondWT))
+    host.threads.removeAll { $0.id == nested.id }
+
+    // 4. Every check is made again after the waits. A thread that started working in the
+    // checkout meanwhile keeps it…
+    occupant = try occupy(secondWT, seconds: 2)
+    let raced = startCall(a, "finish_agent_worktree", ["subagent_id": id(second), "action": "remove"])
+    t.expect(rig.wait { coordinator.isRemovingWorktree(of: second) })
+    let newcomer = subagent("newcomer", cwd: secondWT + "/pkg", worktree: false)
+    host.threads.append(newcomer)
+    t.expect(rig.wait(15) { raced.done })
+    t.expect(raced.isError && raced.text.contains("uses this checkout") && raced.text.contains("kept"), raced.text)
+    t.expect(fm.fileExists(atPath: secondWT), "kept for the newcomer")
+    t.eq(host.removed.count, 1)
+    occupant.waitUntilExit()
+    host.threads.removeAll { $0.id == newcomer.id }
+
+    // …and so does a delete of the thread itself.
+    occupant = try occupy(secondWT, seconds: 2)
+    let orphaned = startCall(a, "finish_agent_worktree", ["subagent_id": id(second), "action": "remove"])
+    t.expect(rig.wait { coordinator.isRemovingWorktree(of: second) })
+    host.threads.removeAll { $0.id == second.id }
+    t.expect(rig.wait(15) { orphaned.done })
+    t.expect(orphaned.isError && orphaned.text.contains("deleted or moved"), orphaned.text)
+    t.expect(fm.fileExists(atPath: secondWT), "a deleted thread's checkout is left to the delete")
+    t.eq(host.removed.count, 1)
+    occupant.waitUntilExit()
+
+    // 5. A subagent that inherited its parent's folder fails at once once that worktree is
+    // gone, instead of queueing a start that can only fail.
+    try git(repo, ["worktree", "remove", "--force", parentWT])
+    let stranded = finishCall(t, rig, a, "send_to_agent", ["subagent_id": id(inherited), "message": "hi"])
+    t.expect(stranded.isError && stranded.text.contains("can't continue") && stranded.text.contains("no longer exists"),
+      stranded.text)
+    t.expect(host.sessions[inherited.id] == nil, "no session was made for it")
+    let strandedStatus = finishCall(t, rig, a, "agent_status", ["subagent_id": id(inherited)])
+    t.eq(strandedStatus.payload?["worktree_removed"]?.bool, true)
+    t.eq(strandedStatus.payload?["is_worktree"], nil)
+    // A worktree subagent whose subdirectory alone is gone gets the folder wording.
+    let thirdWT = try worktree("feat/third")
+    var third = subagent("third", cwd: thirdWT, worktree: true)
+    third.cwd = thirdWT + "/gone"
+    host.threads.append(third)
+    let subdir = finishCall(t, rig, a, "send_to_agent", ["subagent_id": id(third), "message": "hi"])
+    t.expect(subdir.isError && subdir.text.contains("The folder") && subdir.text.contains("/gone"), subdir.text)
+
+    // 6. A session whose folder is gone refuses before installing an adapter.
+    // Its PATH has no node or npm, so a regression fails on the runtime check, never reaching the network.
+    let npmSpec = AgentSpec(id: "npm", name: "Needs Install", command: ["$ADAPTERS/none"], env: ["PATH": rig.dir.path],
+      npmPackage: "walrus-test-never")
+    let missing = ThreadSession(
+      thread: ThreadInfo(projectID: projectID, agent: "npm", cwd: rig.dir.appendingPathComponent("nope").path), spec: npmSpec)
+    missing.adapterInstallDir = rig.dir.appendingPathComponent("adapters")
+    var sawInstall = false
+    missing.connect()
+    t.expect(rig.wait {
+      sawInstall = sawInstall || missing.installingAdapter
+      return missing.status == .error
+    }, "a missing folder fails the connect")
+    t.expect(missing.lastError?.contains("no longer exists") == true, missing.lastError ?? "")
+    t.expect(!sawInstall, "no adapter install was started")
+  }
+}
+
+/// `SessionHostFeature.worktreeControl` across the socket: the host's prepare answers,
+/// `worktreeRemovedNotices` for windows that list it, and both kinds of older peer.
+private func worktreeControlHostTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
+    defer { rig.cleanup() }
+    let fm = FileManager.default
+    let repo = makeRepo()
+    let wtRoot = scratchDir("host-removal-wts")
+    defer {
+      removeCheckout(repo)
+      try? fm.removeItem(atPath: wtRoot)
+    }
+    write(repo, "a.txt", "x\n")
+    try git(repo, ["add", "-A"])
+    try git(repo, ["commit", "-q", "-m", "init"])
+
+    let helper = Bundle.main.executableURL!
+    let store = makeStore(in: rig.dir)
+    let handoffs = rig.dir.appendingPathComponent("handoffs")
+    let hostBridge = "/tmp/walrus-wtc-\(UUID().uuidString.prefix(8)).sock"
+    let pidfile = rig.dir.appendingPathComponent("agent.pid").path
+    let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
+    var config = WalrusConfig()
+    config.agents = [spec]
+    config.subagentsEnabled = true
+    config.subagentAutoApprove = true
+    config.worktreeRoot = wtRoot
+    let project = Project(name: "Repo", path: repo)
+    let parent = ThreadInfo(projectID: project.id, agent: "fake", title: "Parent", cwd: repo)
+    store.seed(project, [parent])
+    store.flush()
+
+    var mirrors: [UUID: ThreadSession] = [:]
+    var notices: [WorktreeRemovedNotice] = []
+    @MainActor func open(hostFeatures: [String]? = nil, windowFeatures: [String]? = nil) throws -> SessionHostClient {
+      mirrors.removeAll()
+      let c = try SessionHostClient(helper: helper, store: store, handoffs: handoffs, bridgePath: hostBridge,
+        guiBuild: "1", hostFeatures: hostFeatures, windowFeatures: windowFeatures)
+      c.sessionForDelivery = { [weak c] info in
+        if let s = mirrors[info.id] { return s }
+        guard let c, let spec = config.agent(info.agent) else { return nil }
+        let s = c.session(info, spec: spec, cached: [])
+        mirrors[info.id] = s
+        return s
+      }
+      c.onWorktreeRemovedNotice = { notices.append($0) }
+      try c.start()
+      try c.configure(config, projects: [project])
+      c.startDrain()
+      return c
+    }
+    @MainActor func prepare(_ c: SessionHostClient, _ ids: Set<UUID>, requireIdle: Bool) -> WorktreeRemovalPrep? {
+      var out: WorktreeRemovalPrep?
+      Task { @MainActor in out = await c.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle) }
+      t.expect(rig.wait(30) { out != nil }, "prepareWorktreeRemoval answered")
+      return out
+    }
+    let keys = SubagentBridgeServer(socketPath: hostBridge, keyFileURL: rig.dir.appendingPathComponent("bridge.key"))
+    /// Spawns a worktree subagent through the host and removes its worktree again.
+    @MainActor func spawnAndRemove(_ title: String) throws -> (id: UUID, path: String)? {
+      let mcp = SubagentBridgeClient(socketPath: hostBridge, token: keys.token(for: parent.id))
+      try mcp.connect()
+      defer { mcp.close() }
+      let spawned = finishCall(t, rig, mcp, "spawn_agent", [
+        "agent": "fake", "title": .string(title), "prompt": "hi", "workspace": "worktree", "wait": true,
+      ])
+      guard let raw = spawned.payload?["subagent_id"]?.string, let id = UUID(uuidString: raw),
+        let path = spawned.payload?["worktree_path"]?.string
+      else {
+        t.fail("spawn failed: \(spawned.text)")
+        return nil
+      }
+      t.expect(fm.fileExists(atPath: path))
+      let removed = finishCall(t, rig, mcp, "finish_agent_worktree", ["subagent_id": .string(raw), "action": "remove"])
+      t.eq(removed.payload?["removed"]?.bool, true)
+      t.expect(!fm.fileExists(atPath: path), "removed: \(removed.text)")
+      return (id, path)
+    }
+
+    // A host from before the feature is never sent the request.
+    let older = try open(hostFeatures: [])
+    t.eq(prepare(older, [parent.id], requireIdle: true), .unsupported)
+    try older.quit()
+
+    let current = try open()
+    defer { try? current.quit() }
+    t.eq(prepare(current, [], requireIdle: true), .ready)
+    // A removal by an agent reaches the window that lists the feature.
+    if let removed = try spawnAndRemove("Removed") {
+      t.expect(rig.wait { notices.contains { $0.thread.id == removed.id } }, "the notice is delivered: \(notices)")
+      t.eq(notices.first?.path, removed.path)
+      t.eq(notices.first?.thread.isWorktree, true)
+      t.eq(notices.first?.savedBranch, nil)  // nothing uncommitted
+    }
+    // A busy thread is named and left running; without requireIdle the host stops it and
+    // answers once its agent has exited.
+    let mirror = current.sessionForDelivery!(parent)!
+    mirror.send("hold")
+    t.expect(rig.wait { mirror.isBusy && FakeAgentRig.alive(mirror.agentPID) }, "the parent is mid-turn")
+    let pid = mirror.agentPID
+    t.eq(prepare(current, [parent.id], requireIdle: true), .busy(parent.id))
+    current.settle()
+    t.expect(mirror.isBusy && FakeAgentRig.alive(pid), "a busy answer stops nothing")
+    t.eq(prepare(current, [parent.id], requireIdle: false), .ready)
+    t.expect(!FakeAgentRig.alive(pid), "the agent had exited when the host answered")
+    t.expect(rig.wait { !mirror.isBusy }, "the mirror shows the stop")
+    try current.quit()
+
+    // A window from before the feature gets no notices, and its deliveries keep decoding.
+    notices.removeAll()
+    let legacyWindow = try open(windowFeatures: SessionHostFeature.all.filter { $0 != SessionHostFeature.worktreeControl.rawValue })
+    defer { try? legacyWindow.quit() }
+    let unseen = try spawnAndRemove("Unseen")
+    t.expect(unseen != nil)
+    legacyWindow.settle()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    t.expect(notices.isEmpty, "an older window receives no worktreeRemovedNotices: \(notices)")
+    t.expect(unseen.map { mirrors[$0.id] != nil } == true, "it still receives the subagent's delivery")
+    // The host still answers its prepare (the host lists the feature).
+    t.eq(prepare(legacyWindow, [parent.id], requireIdle: true), .ready)
+    try legacyWindow.quit()
+  }
 }
