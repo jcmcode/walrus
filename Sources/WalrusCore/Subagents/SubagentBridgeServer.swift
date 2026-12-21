@@ -223,7 +223,10 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       throw BridgeError.bindFailed(err)
     }
     chmod(targetPath, 0o600)
-    guard Darwin.listen(fd, 32) == 0 else {
+    // The system maximum, not 32: a Unix socket refuses `connect` once the backlog is full,
+    // and every walrus-mcp reconnects at once when a session host starts. On a slow runner
+    // the accept loop (a reader thread per client) fell 32 behind `subagents.bridge.connections`.
+    guard Darwin.listen(fd, SOMAXCONN) == 0 else {
       let err = Self.errnoString()
       Darwin.close(fd)
       unlink(targetPath)
