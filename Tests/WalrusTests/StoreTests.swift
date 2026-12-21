@@ -107,6 +107,10 @@ func configTests(_ t: T) throws {
   t.eq(cfg.defaultAgent, "codex")
   t.eq(cfg.configuredDefaultAgent, "codex")
   t.eq(cfg.rememberLastAgent, true)
+  // Older configs have no such switch (archiving removes the worktree), and a garbled one reads as on.
+  t.eq(cfg.archiveRemovesWorktree, true)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"archiveRemovesWorktree":"no"}"#.utf8)).archiveRemovesWorktree, true)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"archiveRemovesWorktree":false}"#.utf8)).archiveRemovesWorktree, false)
   t.eq(cfg.componentFinish, "automatic")
   // App icon: older configs get the classic icon, a garbled value doesn't fail the config,
   // and a choice round-trips.

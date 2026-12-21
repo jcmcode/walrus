@@ -29,6 +29,7 @@
 !/agent-docs/status.md
 !/agent-docs/subagents.md
 !/agent-docs/worktree-setup.md
+!/agent-docs/worktrees.md
 
 # Reviewed test data. Add an exact path here after sanitizing a new fixture.
 !/Tests/Fixtures/acp/agy/a_basic.jsonl

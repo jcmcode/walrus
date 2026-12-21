@@ -12,7 +12,9 @@ extension AppModel {
   /// Subagent worktrees branch off their parent's checkout and land through the parent
   /// (`finish_agent_worktree`), so only a user thread's own worktree is offered.
   func canMergeBranch(_ thread: ThreadInfo) -> Bool {
+    // The merge is worked out in the thread's checkout, so it needs one.
     thread.isWorktree && thread.parentThreadID == nil && !mergesInFlight.contains(thread.id)
+      && !missingWorktrees.contains(thread.id) && !worktreeWork.contains(thread.id)
   }
 
   /// Sidebar › "Merge Branch into Base…". Reads the repository off the main thread, asks,

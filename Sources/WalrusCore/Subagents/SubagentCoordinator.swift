@@ -643,8 +643,9 @@ public final class SubagentCoordinator {
     if child.isWorktree, !FileManager.default.fileExists(atPath: child.effectiveWorktreePath) {
       throw CoordinatorError(
         "Subagent '\(child.id.uuidString.lowercased())' can't continue: its worktree at '\(child.effectiveWorktreePath)' was removed. "
-          + (child.branch.map { "Its branch '\($0)' still exists; spawn a new subagent with base: \"\($0)\" to continue that work." }
-            ?? "Spawn a new subagent to continue."))
+          + (child.branch.map { "Its branch '\($0)' still exists; spawn a new subagent with base: \"\($0)\" to continue that work" }
+            ?? "Spawn a new subagent to continue")
+          + ", or ask the user to recreate the worktree from the subagent's menu in Walrus.")
     }
 
     let session = host.sessionForSubagent(child)
@@ -931,7 +932,14 @@ public final class SubagentCoordinator {
         out["already_removed"] = true
         return .object(out)
       }
-      switch await Task.detached(operation: { Git.removeWorktreeKeepingBranch(path: wtRoot) }).value {
+      // The agent was only told to stop, and its worktree setup may still be running. Nothing
+      // is removed while anything runs in the folder.
+      await WorktreeSetupRuns.cancelAndWait([child.id])
+      if let running = await CheckoutProcesses.waitUntilEmpty(wtRoot) {
+        throw CoordinatorError("Worktree '\(wtRoot)' was kept. \(running) Stop it and call finish_agent_worktree remove again.")
+      }
+      // The subagent stays, so note what recreating its worktree needs (`Git.recreateWorktree`).
+      switch await Task.detached(operation: { Git.removeWorktreeKeepingThreads(path: wtRoot) }).value {
       case .failure(let err):
         throw CoordinatorError("Failed to remove worktree '\(wtRoot)': \(err.message)")
       case .success(let savedBranch):
@@ -939,7 +947,8 @@ public final class SubagentCoordinator {
         if let savedBranch {
           out["saved_uncommitted_branch"] = .string(savedBranch)
           out["note"] = .string(
-            "Worktree had uncommitted changes; saved to branch '\(savedBranch)' before removing the checkout."
+            "Worktree had uncommitted changes; saved to branch '\(savedBranch)' before removing the checkout. "
+              + "They return if the user recreates the worktree in Walrus."
           )
         }
         return .object(out)

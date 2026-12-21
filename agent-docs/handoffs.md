@@ -7,7 +7,8 @@ Thread → Hand Off to Agent, a sidebar thread’s context menu, and the command
 read-only `ThreadSession` lives in the GUI process, outside the thread index. The edited brief starts
 an ordinary thread through `AppModel.startThread`. A shared checkout keeps its working files. A new
 worktree starts at the source HEAD and can carry uncommitted edits into a baseline commit. Threads sharing
-a Walrus-managed worktree keep its root alive until the last thread is deleted. A shared external checkout
+a Walrus-managed worktree keep its root alive until the last thread is deleted, or until it is
+removed while they stay (see [worktrees.md](worktrees.md)). A shared external checkout
 stays under its owner's control.
 Run `swift run walrus-tests handoff` for the core tests. With `WALRUS_SNAPSHOT=/tmp/snaps`,
 `WALRUS_SNAPSHOT_ONLY=Handoff` renders the sheet and `WALRUS_SNAPSHOT_ONLY=HandoffFlow` tests

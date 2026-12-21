@@ -120,6 +120,7 @@ struct StatusBar: View {
   }
 
   private func connection(_ s: ThreadSession?, thread: ThreadInfo) -> (String, Color) {
+    if model.missingWorktrees.contains(thread.id) { return ("no worktree", Theme.textMuted) }
     if model.unavailableAgentMessage(for: thread) != nil { return ("unavailable", Theme.red) }
     guard let s else { return ("offline", Theme.textFaint) }
     if s.handedOff { return ("in terminal", Theme.accent) }

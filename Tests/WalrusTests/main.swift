@@ -181,4 +181,5 @@ runSuites([
   ("landing.log-fetch", landingLogFetchTests),
   ("landing.checks", landingChecksTests),
   ("cleanup.gitcore", cleanupGitCoreTests),
+  ("worktree-recreate", worktreeRecreateTests),
 ])

@@ -7,6 +7,18 @@ extension ThreadInfo {
     return [cwd]
   }
 
+  /// Why an agent can't start here, when the thread's folder is gone. The worktree wording
+  /// only when the whole checkout is missing: a subagent can start in a subdirectory of one
+  /// that is still there, and recreating would not bring that back.
+  package var missingFolderMessage: String? {
+    guard !FileManager.default.fileExists(atPath: cwd) else { return nil }
+    guard isWorktree, !FileManager.default.fileExists(atPath: effectiveWorktreePath) else {
+      return "The folder \(cwd) no longer exists."
+    }
+    return "This thread's worktree is not on disk. Recreate it to continue"
+      + (branch.map { " (branch “\($0)” is kept)." } ?? ".")
+  }
+
   /// Lifecycle operations follow persisted parent links, including children hidden in the sidebar.
   public static func subtree(rootedAt id: UUID, in threads: [ThreadInfo]) -> [ThreadInfo] {
     guard let root = threads.first(where: { $0.id == id }) else { return [] }
@@ -60,6 +72,49 @@ public struct ThreadDeletion: Sendable {
     return worktreeCandidates.filter { thread in
       let path = Git.canonicalPath(thread.effectiveWorktreePath)
       return seen.insert(path).inserted && !protected.contains { $0 == path || $0.hasPrefix(path + "/") }
+    }
+  }
+}
+
+/// Removing a worktree while its threads stay ("Remove Worktree", and archiving). One checkout
+/// can serve several threads: handoffs share it, and a subagent that inherits its parent's
+/// folder runs inside it.
+public struct WorktreeRelease: Equatable, Sendable {
+  /// The checkout's root.
+  public let root: String
+  /// Every thread whose folder is this checkout or inside it. Their agents and terminals
+  /// stop before it goes, and each shows as having no worktree afterwards.
+  public let users: [ThreadInfo]
+  /// The thread whose branch the checkout holds: the one that recreates it.
+  public var owner: ThreadInfo { users[0] }
+
+  /// Nil when `thread` has no worktree of its own to remove, or when a project is opened on
+  /// a folder inside it (the project would point at a missing folder).
+  public init?(thread: ThreadInfo, in all: [ThreadInfo], projects: [Project]) {
+    guard thread.isWorktree, !thread.isHidden else { return nil }
+    let root = thread.effectiveWorktreePath
+    let canonical = Git.canonicalPath(root)
+    guard !projects.contains(where: { Git.path($0.path, isInside: root) }) else { return nil }
+    self.root = root
+    users = [thread] + all.filter { other in
+      other.id != thread.id
+        && (Git.path(other.cwd, isInside: root)
+          || (other.isWorktree && Git.canonicalPath(other.effectiveWorktreePath) == canonical))
+    }
+  }
+
+  /// The checkouts archiving `root`'s subtree frees: each worktree in it that no thread
+  /// still in the list uses. An archived thread elsewhere doesn't hold a checkout.
+  public static func onArchive(of root: UUID, in all: [ThreadInfo], projects: [Project]) -> [WorktreeRelease] {
+    let subtree = ThreadInfo.subtree(rootedAt: root, in: all)
+    let leaving = Set(subtree.map(\.id))
+    var seen: Set<String> = []
+    return subtree.compactMap { thread in
+      guard let release = WorktreeRelease(thread: thread, in: all, projects: projects),
+        seen.insert(Git.canonicalPath(release.root)).inserted,
+        release.users.allSatisfy({ leaving.contains($0.id) || $0.archived })
+      else { return nil }
+      return release
     }
   }
 }

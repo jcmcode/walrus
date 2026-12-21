@@ -118,7 +118,7 @@ Read [agent-docs/diff-landing.md](agent-docs/diff-landing.md) before changing an
 
 ### Agent handoffs
 
-Thread → Hand Off to Agent, a sidebar thread's context menu and the command palette open the same sheet. `HandoffBrief` builds the summarizer input; the disposable read-only summarizer `ThreadSession` lives in the GUI process, outside the thread index, and the edited brief starts an ordinary thread through `AppModel.startThread`. Threads sharing a Walrus-managed worktree keep its root alive until the last one is deleted; a shared external checkout stays under its owner's control. Run `swift run walrus-tests handoff`, and read [agent-docs/handoffs.md](agent-docs/handoffs.md) for the checkout rules and the snapshot flow tests.
+Thread → Hand Off to Agent, a sidebar thread's context menu and the command palette open the same sheet. `HandoffBrief` builds the summarizer input; the disposable read-only summarizer `ThreadSession` lives in the GUI process, outside the thread index, and the edited brief starts an ordinary thread through `AppModel.startThread`. Threads sharing a Walrus-managed worktree keep its root alive until the last one is deleted or it is removed; a shared external checkout stays under its owner's control. Run `swift run walrus-tests handoff`, and read [agent-docs/handoffs.md](agent-docs/handoffs.md) for the checkout rules and the snapshot flow tests.
 
 ### ACP fixtures
 
@@ -134,6 +134,10 @@ Thread → Hand Off to Agent, a sidebar thread's context menu and the command pa
 ### New-worktree setup
 
 A project can copy files from its main checkout and run a command in each worktree Walrus creates (`Project.worktreeSetup`). It is kept only in the user's state, never read from the repository, so a clone can't run code or pull files out of the main checkout. Only a checkout Walrus just made and the thread claimed with its creation's single-use token (`FreshWorktrees.claim`, `AppModel.runWorktreeSetup`, `SubagentCoordinator` for subagents) gets setup; reused checkouts are skipped. `WorktreeSetup.apply` never overwrites and never reads or writes outside the two trees. The command runs in a tmux window of its own behind the thread's ⌘J drawer, and nothing is typed into a shell the user opened; `WorktreeSetupRuns` stops it before a deleted thread's terminal is cleaned up. A pull request that may come from a fork (`GitHubItem.mayBeFromFork`) gets no setup, nor does anything cut from its thread (`WorktreeSetup.withheld`). Run `swift run walrus-tests worktree-setup`, and read [agent-docs/worktree-setup.md](agent-docs/worktree-setup.md) before changing setup.
+
+### Removing and recreating worktrees
+
+A thread owns its transcript and branch; its worktree can be removed and recreated ("Remove Worktree…", archiving, `finish_agent_worktree remove`; `Git.removeWorktreeKeepingThreads`, `Git.recreateWorktree`). `AppModel.missingWorktrees` is read from disk, never stored. Read [agent-docs/worktrees.md](agent-docs/worktrees.md) before changing archive, delete or removal.
 
 ### Cross-agent subagents
 

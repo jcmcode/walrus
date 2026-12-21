@@ -151,6 +151,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var rememberLastAgent: Bool = true
   /// "sibling" → <repo>.worktrees/<branch>; otherwise an absolute directory.
   public var worktreeRoot: String
+  /// Archiving a thread also removes its worktree (the branch and uncommitted work are kept,
+  /// and the thread can recreate it). Off keeps the checkout on disk. Older configs omit it.
+  public var archiveRemovesWorktree: Bool = true
   public var notifications: Bool
   /// Which thread events raise a system banner while `notifications` is on. The in-app feed
   /// records all of them regardless.
@@ -295,6 +298,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     hasExplicitDefaultAgent = savedDefault != nil && (savedExplicit ?? true)
     rememberLastAgent = try value(.rememberLastAgent, d.rememberLastAgent)
     worktreeRoot = try value(.worktreeRoot, d.worktreeRoot)
+    archiveRemovesWorktree = (try? value(.archiveRemovesWorktree, d.archiveRemovesWorktree)) ?? d.archiveRemovesWorktree
     notifications = try value(.notifications, d.notifications)
     // Tolerant on their own: a garbled switch reads as on instead of failing the config.
     notifyNeedsInput = (try? value(.notifyNeedsInput, d.notifyNeedsInput)) ?? d.notifyNeedsInput

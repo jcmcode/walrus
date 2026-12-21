@@ -624,6 +624,7 @@ struct CrossSubagentChip: View {
           NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
         }
       }
+      WorktreeMenuItems(thread: thread)
       Divider()
       Button("Delete Subagent", role: .destructive) {
         if SubagentNavigator.shared.path.contains(.session(threadID: thread.id)) {

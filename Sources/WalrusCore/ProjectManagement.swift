@@ -144,7 +144,7 @@ extension ThreadDeletion {
     if subagents > 0 {
       text +=
         "\(subagents) subagent worktree\(subagents == 1 ? "" : "s") \(subagents == 1 ? "is" : "are") "
-        + "removed only if clean, and their branches deleted only if already merged. "
+        + "removed too: uncommitted work is saved to a walrus-wt-delete branch, and a branch is deleted only if clean and already merged. "
     }
     return text + "Ignored untracked files are deleted with a removed worktree."
   }

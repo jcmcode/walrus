@@ -112,6 +112,10 @@ enum OpenInTerminal {
     if !p.isEmpty, acceptsInitialPrompt(spec) { AgentTUIState.shared.initialPrompt[t.id] = p }
   }
 
+  /// The thread's folder is going away with its TUI: a later start resumes the conversation
+  /// and must not send the first prompt a second time.
+  static func forgetInitialPrompt(_ id: UUID) { AgentTUIState.shared.initialPrompt[id] = nil }
+
   /// True when the pane should show the TUI (not while it's handing back to chat).
   static func isTerminalUI(_ session: ThreadSession) -> Bool {
     session.handedOff && !AgentTUIState.shared.returning.contains(session.thread.id)

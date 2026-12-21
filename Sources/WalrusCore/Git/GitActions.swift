@@ -947,6 +947,26 @@ extension Git {
   /// Keep the original branch. A recovery branch anchors detached HEAD and saves the working
   /// tree, with a separate parent for the staged tree when both versions are needed.
   public static func removeWorktreeKeepingBranch(path: String) -> Result<String?, GitError> {
+    removeWorktreeSaving(path: path).map(\.recoveryBranch)
+  }
+
+  /// What `removeWorktreeSaving` kept of a checkout it removed.
+  struct WorktreeSave: Equatable, Sendable {
+    /// The repository's main checkout.
+    var main: String
+    /// The commit the checkout was on.
+    var head: String
+    /// The `walrus-wt-delete-<n>` branch made for it: uncommitted work, or a detached HEAD.
+    var recoveryBranch: String?
+    /// The commit holding the files as they were on disk, when anything was uncommitted.
+    var workingCommit: String?
+    /// The index's tree, whenever `workingCommit` is set (it equals HEAD's when nothing was staged).
+    var indexTree: String?
+  }
+
+  /// `removeWorktreeKeepingBranch`, saying exactly what was saved, so a caller that brings
+  /// the checkout back doesn't have to infer it from the shape of the recovery commits.
+  static func removeWorktreeSaving(path: String) -> Result<WorktreeSave, GitError> {
     let wts = worktrees(path)
     guard let main = wts.first else { return .failure(GitError("not a git worktree")) }
     let target = realPath(path)
@@ -959,6 +979,7 @@ extension Git {
     }
 
     var savedBranch: String?
+    var save = WorktreeSave(main: main.path, head: head)
     do throws(GitError) {
       let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
       let writeStagedTree = ["-c", "core.hooksPath=/dev/null", "write-tree"]
@@ -975,9 +996,12 @@ extension Git {
           let from = wt.branch.map { " on \($0)" } ?? ""
           let msg = "WIP: uncommitted changes\(from) from a deleted Walrus thread"
           commit = try checked(g(path, ["commit-tree", working, "-p", commit, "-m", msg]))
+          save.workingCommit = commit
+          save.indexTree = staged
         }
         let name = try createDeleteBranch(path, commit: commit)
         savedBranch = name
+        save.recoveryBranch = name
 
         // Ref creation can run hooks, and an editor or another Git process can change the
         // checkout during the save. Compare contents, even if the porcelain status is identical.
@@ -992,7 +1016,7 @@ extension Git {
       // Git has no atomic compare-and-remove. Keep the final identity check next to removal.
       let remove = ["-c", "status.showUntrackedFiles=all", "worktree", "remove"]
       _ = try checked(g(main.path, remove + (dirty ? ["--force"] : []) + ["--", target]))
-      return .success(savedBranch)
+      return .success(save)
     } catch {
       let saved = savedBranch.map { " The recovery branch is \($0)." } ?? ""
       return .failure(GitError("Worktree kept. \(error.message)\(saved)"))
@@ -1006,7 +1030,7 @@ extension Git {
     "MERGE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
   ]
 
-  private static func checked(_ r: Shell.Result) throws(GitError) -> String {
+  static func checked(_ r: Shell.Result) throws(GitError) -> String {
     guard r.ok else { throw fail(r) }
     // Paths may end in CR or LF. Drop only Git's terminating LF, even after a CR.
     let bytes = r.stdout.utf8
@@ -1015,7 +1039,7 @@ extension Git {
 
   /// A fresh index hashes files tracked by either HEAD or the live index, plus nonignored
   /// untracked files. Neither cached stat information nor status settings can hide edits.
-  private static func workingTreeForRemoval(_ path: String, headTree: String) throws(GitError) -> String {
+  static func workingTreeForRemoval(_ path: String, headTree: String) throws(GitError) -> String {
     let sparse = try checked(g(path, ["config", "--type=bool", "--default=false", "--get", "core.sparseCheckout"]))
     guard sparse == "false" else {
       throw GitError("Save your work and disable sparse checkout before retrying removal.")

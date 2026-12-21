@@ -491,6 +491,23 @@ private extension CommandPalette {
         symbol: "point.3.connected.trianglepath.dotted", tint: Theme.purple,
         action: { [model] in model.showSubagentSetup = true }))
 
+    if let t = model.selectedThread, !t.isHidden {
+      if model.missingWorktrees.contains(t.id) {
+        out.append(
+          PaletteItem(
+            id: "worktree-recreate", category: "Actions",
+            title: "Recreate Worktree", subtitle: t.title,
+            symbol: "folder.badge.plus", tint: Theme.accent,
+            action: { [model] in model.recreateWorktree(for: t) }))
+      } else if model.offersWorktreeRemoval(t) {
+        out.append(
+          PaletteItem(
+            id: "worktree-remove", category: "Actions",
+            title: "Remove Worktree…", subtitle: "Keeps the thread, transcript and branch · \(t.title)",
+            symbol: "folder.badge.minus", tint: Theme.amber,
+            action: { [model] in model.worktreeRemovalRequest = t.id }))
+      }
+    }
     if let t = model.selectedThread, !t.archived, model.unavailableAgentMessage(for: t) == nil {
       let inTUI = model.existingSession(t.id)?.handedOff == true
       let agent = model.resolvedSpec(t.agent).name

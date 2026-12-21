@@ -88,6 +88,18 @@ struct RootView: View {
         }
       }
     }
+    // Here, not in the sidebar: the request also comes from a subagent's menu and the
+    // palette, and the sidebar may be hidden.
+    .confirmationDialog(
+      model.worktreeRemovalRequest.flatMap(model.threadInfo(for:)).map { "Remove the worktree for “\($0.title)”?" } ?? "",
+      isPresented: Binding(get: { model.worktreeRemovalRequest != nil }, set: { if !$0 { model.worktreeRemovalRequest = nil } }),
+      titleVisibility: .visible, presenting: model.worktreeRemovalRequest.flatMap(model.threadInfo(for:))
+    ) { thread in
+      Button("Remove Worktree", role: .destructive) { model.removeWorktree(for: thread) }
+      Button("Cancel", role: .cancel) {}
+    } message: { thread in
+      Text(model.worktreeRemovalMessage(for: thread))
+    }
     .sheet(item: $model.newThreadProject) { project in
       NewThreadSheet(project: project)
     }

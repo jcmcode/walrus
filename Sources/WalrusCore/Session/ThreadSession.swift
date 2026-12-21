@@ -1483,6 +1483,8 @@ public class ThreadSession {
         guard !stale() else { return }
       }
 
+      // Starting a process in a folder that is gone fails with "The file doesn't exist".
+      if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       let a = ACPAgent(spec: spec, cwd: thread.cwd)
       a.allowWrites = !preferReadOnlyMode
       a.extraReadRoots = extraReadRoots

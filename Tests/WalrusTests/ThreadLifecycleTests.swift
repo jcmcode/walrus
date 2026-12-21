@@ -22,6 +22,27 @@ func threadLifecycleTests(_ t: T) throws {
   let family = [root, hidden, child, grandchild, leaf, sibling]
   let projects = [project, other]
 
+  // Remove Worktree: the thread's own checkout, with everyone working in it. A thread on the
+  // project's checkout has nothing to remove.
+  let release = WorktreeRelease(thread: root, in: all, projects: projects)
+  t.eq(release?.root, "/trees/user")
+  t.eq(release?.owner, root)
+  t.eq(release.map { Set($0.users) }, Set([root, hidden, sibling]))
+  t.expect(WorktreeRelease(thread: unrelated, in: all, projects: projects) == nil)
+  t.expect(WorktreeRelease(thread: sibling, in: all, projects: projects) == nil)
+  // A project opened on a folder inside the worktree would be left pointing at nothing.
+  let inside = Project(name: "inside", path: "/trees/user/packages/app")
+  t.expect(WorktreeRelease(thread: root, in: all, projects: projects + [inside]) == nil)
+  // Archiving frees each worktree in the subtree, once each.
+  t.eq(WorktreeRelease.onArchive(of: root.id, in: all, projects: projects).map(\.root), ["/trees/user", "/trees/subagent"])
+  t.eq(WorktreeRelease.onArchive(of: child.id, in: all, projects: projects).map(\.root), ["/trees/subagent"])
+  // A handoff shares the checkout: it stays while the other thread is in the list, and goes
+  // once that one is archived too.
+  var sharer = thread(cwd: root.cwd, worktree: true)
+  t.eq(WorktreeRelease.onArchive(of: root.id, in: all + [sharer], projects: projects).map(\.root), ["/trees/subagent"])
+  sharer.archived = true
+  t.eq(WorktreeRelease.onArchive(of: root.id, in: all + [sharer], projects: projects).map(\.root), ["/trees/user", "/trees/subagent"])
+
   // Archiving stops these sessions even across an archived intermediate and past the current depth setting.
   let stopped = ThreadInfo.subtree(rootedAt: root.id, in: all)
   t.eq(stopped.first, root)

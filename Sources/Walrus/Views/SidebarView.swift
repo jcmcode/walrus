@@ -136,7 +136,7 @@ struct SidebarView: View {
           pendingDelete = nil
         }
         if !thread.archived {
-          Button("Archive Instead") {
+          Button(model.archiveRemovesWorktree(of: thread) ? "Archive Instead (Removes Its Worktree)" : "Archive Instead") {
             model.archiveThread(thread)
             pendingDelete = nil
           }
@@ -181,7 +181,7 @@ struct SidebarView: View {
     let ownText =
       own.map { o in
         o.isSubagent
-          ? "Its worktree is removed only if it has no uncommitted work; its branch is deleted only if already merged. "
+          ? "Uncommitted work in its worktree is saved to a walrus-wt-delete branch; its branch is deleted only if clean and already merged. "
           : "The branch\(o.branch.map { " “\($0)”" } ?? "") is kept. Staged changes, working edits and untracked "
             + "files are saved to a walrus-wt-delete branch. "
       } ?? ""
@@ -189,7 +189,7 @@ struct SidebarView: View {
       own?.isSubagent == true || subagentCount == 0
         ? ""
         : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
-          + "removed only if clean, and their branches deleted only if already merged. "
+          + "removed too: uncommitted work is saved to a walrus-wt-delete branch, and a branch is deleted only if clean and already merged. "
     return "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
       + ownText + childText + "Ignored untracked files are deleted with a removed worktree."
   }
@@ -495,6 +495,7 @@ struct SidebarView: View {
           )
           .contextMenu {
             Button("Restore Thread") { model.unarchiveThread(thread) }
+            WorktreeMenuItems(thread: thread)
             Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
           }
         }
@@ -570,6 +571,7 @@ struct SidebarView: View {
         Button("Merge Branch into Base…") { model.mergeThreadBranch(thread) }
           .disabled(!model.canMergeBranch(thread))
       }
+      WorktreeMenuItems(thread: thread)
       Button("New Thread in Same Folder") {
         model.createThread(
           in: project, agent: thread.agent, cwd: thread.cwd, branch: thread.branch,
@@ -593,7 +595,7 @@ struct SidebarView: View {
     if thread.archived {
       Button("Restore") { model.unarchiveThread(thread) }
     } else {
-      Button("Archive") { model.archiveThread(thread) }
+      Button(model.archiveTitle(for: thread)) { model.archiveThread(thread) }
     }
     Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
   }
@@ -896,6 +898,7 @@ private struct ArchivedThreadRow: View {
     let started = thread.created.formatted(date: .abbreviated, time: .shortened)
     var lines = [thread.title]
     if let b = thread.branch, !b.isEmpty { lines.append("Branch \(b)") }
+    if model.missingWorktrees.contains(thread.id) { lines.append("Worktree removed (it can be recreated)") }
     lines.append("Started \(started) · last active \(thread.updated.formatted(date: .abbreviated, time: .shortened))")
     return lines.joined(separator: "\n")
   }
@@ -1013,6 +1016,12 @@ struct ThreadRow: View {
           }
           if thread.rambleTitle != nil {
             RambleThreadChip(thread: thread)
+          }
+          if model.missingWorktrees.contains(thread.id) {
+            Image(systemName: "folder.badge.minus")
+              .font(.system(size: 8.5))
+              .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
+              .help("Its worktree is not on disk. Open the thread to recreate it.")
           }
           if let b = thread.branch {
             Text("·").foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)

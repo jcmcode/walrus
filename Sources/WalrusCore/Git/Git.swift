@@ -30,9 +30,14 @@ public enum Git {
   static func worktreePath(repo: String, branch: String, root: String) -> String {
     // "/" → "__" keeps feature/api and feature-api distinct.
     let safe = branch.replacingOccurrences(of: "/", with: "__")
-    let base = root == "sibling" || root.isEmpty
+    return worktreeFolder(repo: repo, root: root) + "/" + safe
+  }
+
+  /// The folder Walrus makes this repository's worktrees in (`config.worktreeRoot`). A
+  /// checkout outside it was made by the user or another tool, and is theirs to remove.
+  public static func worktreeFolder(repo: String, root: String) -> String {
+    root == "sibling" || root.isEmpty
       ? repo + ".worktrees" : Paths.expand(root) + "/" + URL(fileURLWithPath: repo).lastPathComponent
-    return base + "/" + safe
   }
 
   /// The caller supplies HEAD even in a nested or detached checkout. The main checkout
