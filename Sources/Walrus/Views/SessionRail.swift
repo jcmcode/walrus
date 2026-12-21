@@ -36,10 +36,12 @@ struct SessionRail: View {
         }
       }
       if let project = model.newThreadTarget {
-        ChromeIconButton(symbol: "plus", help: "New thread in \(project.name) (⌘N)") {
+        let title = AppModel.newSessionTitle(unified: model.config.unifiedByDefault)
+        ChromeIconButton(symbol: "plus", help: "\(title) in \(project.name) (⌘N)") {
           model.newThreadProject = project
         }
-        .accessibilityLabel("New thread in \(project.name)")
+        .accessibilityLabel("\(title) in \(project.name)")
+        .contextMenu { NewSessionMenuItems(project: project) }
         .padding(.vertical, 6)
       }
     }
@@ -82,7 +84,7 @@ private struct RailThreadButton: View {
       hovered = false
       model.selection = thread.id
     } label: {
-      AgentLogo(agent: thread.agent, size: 16)
+      ChatLogo(thread: thread, size: 16)
         .frame(width: 29, height: 29)
         .background(selected || hovered ? Theme.selected : Theme.panel, in: Circle())
         .overlay {

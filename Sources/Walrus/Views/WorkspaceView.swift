@@ -317,7 +317,7 @@ private struct PaneHeader: View {
     VStack(spacing: 0) {
       HStack(spacing: 6) {
         HStack(spacing: 7) {
-          AgentLogo(agent: session.spec.id, size: 12)
+          ChatLogo(thread: thread, size: 12)
             .frame(width: 14, height: 14)
             .opacity(active ? 1 : 0.7)
           StatusDot(status: session.status)

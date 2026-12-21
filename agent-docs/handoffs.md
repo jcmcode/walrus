@@ -17,11 +17,15 @@ test to exercise an installed summarizer with the synthetic transcript. Set
 
 ## Switching agents mid-thread
 
-Switch Agent (the agent pill in the composer, Thread → Switch Agent…, the sidebar context menu
-and the palette) continues the same thread with another agent instead of starting a new one.
-`AgentSwitchSheet` shows what the new agent will get, measured from the same rows, and the
-limits: a fitted text record, not attachments, tool state, permissions or the old agent's
-private reasoning; model, mode and effort start at the new agent's defaults.
+Switch Agent continues the same thread with another agent instead of starting a new one. It
+belongs to unified chats only (`AppModel.offersAgentSwitching(_:)`, gating `canSwitchAgent`):
+agent sessions keep the agent they started with. There, picking another agent's model in
+the composer's model menu switches at once (`AppModel.switchAgent(_:to:model:)`, then the model
+is set and applied on connect), and the transcript row says what was handed over. Thread →
+Switch Agent…, the sidebar context menu and the palette open `AgentSwitchSheet` instead, which
+shows what the new agent will get, measured from the same rows, and the limits: a fitted text
+record, not attachments, tool state, permissions or the old agent's private reasoning; mode and
+effort start at the new agent's defaults.
 
 - `ThreadSession.switchAgent` refuses mid-turn, with prompts queued or held for Retry, in
   Terminal UI mode, and for subagents and hidden helpers (`canSwitchAgent`). It stops the old

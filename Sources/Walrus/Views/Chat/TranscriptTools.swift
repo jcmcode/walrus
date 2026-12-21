@@ -53,7 +53,7 @@ final class TranscriptCommands {
   /// unless hidden behind a zoomed pane or the markdown panel (`WorkspaceLayout.watchedPane`).
   func activeThread(_ model: AppModel) -> UUID? {
     guard model.githubProject == nil, model.gitGraphProject == nil, model.kanbanProject == nil,
-      model.openRambleID == nil
+      model.openRambleID == nil, !model.showingNewChat
     else { return nil }
     return model.workspace.watchedPane(covered: model.markdownCoveredPanes)
       .flatMap { model.threadInfo(for: $0)?.id }

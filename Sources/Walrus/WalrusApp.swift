@@ -169,7 +169,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     // During worktree creation the branch may exist before its new thread is indexed.
     // An ordinary Quit must let the handoff finish before deciding which agents to keep.
     func needsPreparation() -> Bool {
-      request == nil ? model.handoffDraft?.phase == .launching : model.preparingSessions
+      // A new chat's first message may be cutting its worktree: let it land as a thread.
+      request == nil
+        ? model.handoffDraft?.phase == .launching || !model.newChatStarting.isEmpty
+        : model.preparingSessions
     }
     func decision() -> NSApplication.TerminateReply {
       if request == nil { return confirmQuit(model) }
@@ -339,11 +342,19 @@ struct WalrusCommands: Commands {
   var body: some Commands {
     CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
     CommandGroup(replacing: .newItem) {
-      Button("New Thread") {
+      // ⌘N makes the kind Settings picks; ⇧⌘N the other, so both are always a chord away.
+      let unifiedFirst = model.config.unifiedByDefault
+      Button(AppModel.newSessionTitle(unified: unifiedFirst)) {
         model.showMainWindow()
-        model.newThreadProject = model.newThreadTarget
+        if let project = model.newThreadTarget { model.openNewSession(in: project, unified: unifiedFirst) }
       }
       .keyboardShortcut("n")
+      .disabled(model.projects.isEmpty)
+      Button(AppModel.newSessionTitle(unified: !unifiedFirst)) {
+        model.showMainWindow()
+        if let project = model.newThreadTarget { model.openNewSession(in: project, unified: !unifiedFirst) }
+      }
+      .keyboardShortcut("n", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
       Button("New Ramble") {
         model.showMainWindow()
@@ -422,6 +433,7 @@ struct WalrusCommands: Commands {
         .disabled(model.projects.count < 2)
       Divider()
       Button("New Thread in \(model.activeProject?.name ?? "Project")") {
+        model.showMainWindow()
         model.newThreadProject = model.newThreadTarget
       }
       .disabled(model.projects.isEmpty)
@@ -440,13 +452,26 @@ struct WalrusCommands: Commands {
         }
       }
       .disabled(model.selectedThread.map { model.canHandOff($0) } != true)
-      Button("Switch Agent…") {
-        if let thread = model.selectedThread {
-          model.showMainWindow()
-          model.openAgentSwitch(thread)
+      if let thread = model.selectedThread, model.offersAgentSwitching(thread) {
+        Button("Switch Agent…") {
+          if let thread = model.selectedThread {
+            model.showMainWindow()
+            model.openAgentSwitch(thread)
+          }
         }
+        .disabled(!model.showingWorkspace || model.selectedThread.map { model.canSwitchAgent($0) } != true)
       }
-      .disabled(model.selectedThread.map { model.canSwitchAgent($0) } != true)
+      // Each thread keeps its own kind; this turns an agent session into a unified chat
+      // (and back) without touching its history or agent.
+      Toggle(
+        "Unified Chat",
+        isOn: Binding(
+          get: { model.selectedThread.map { model.isUnified($0) } ?? false },
+          set: { on in if let thread = model.selectedThread { model.setUnified(thread, on) } })
+      )
+      // Not while a new chat or a board covers the workspace: it would change a thread the
+      // user can't see.
+      .disabled(!model.showingWorkspace || (model.selectedThread.map { $0.isSubagent || $0.isHidden } ?? true))
       Button("Toggle Terminal Drawer") { model.showTerminal.toggle() }
         .keyboardShortcut("j")
       Button(

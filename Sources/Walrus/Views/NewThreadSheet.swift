@@ -70,10 +70,25 @@ struct NewThreadSheet: View {
     VStack(spacing: 0) {
       // Header
       HStack {
-        Text("New Thread")
+        Text("New Agent Session")
           .font(Theme.ui(14, .semibold))
           .foregroundStyle(Theme.text)
         Spacer()
+        // The other kind of session: agent and model picked in the chat, switchable later.
+        Button {
+          let p = project
+          let m = model
+          dismiss()
+          m.openNewChat(in: p)
+        } label: {
+          Text("Unified chat instead")
+            .font(Theme.ui(11.5))
+            .foregroundStyle(Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help("A unified chat: one chat where you pick, and can later switch, the agent and model")
+        .disabled(working)
+        .padding(.trailing, 8)
         Button { dismiss() } label: {
           Image(systemName: "xmark")
             .font(.system(size: 11, weight: .semibold))

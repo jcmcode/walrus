@@ -77,10 +77,7 @@ extension AppModel {
 
   /// The workspace (not GitHub, a graph or a board) shows the panel.
   private func revealWorkspace() {
-    kanbanProject = nil
-    githubProject = nil
-    openRambleID = nil
-    closeGitGraph()
+    leaveBoards()
   }
 
   private func present(_ dock: MarkdownDock, focus: Bool = true) {

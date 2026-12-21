@@ -28,9 +28,9 @@ struct TopBar: View {
   var body: some View {
     GeometryReader { geo in
       let contentStart = segmentWidth + 1 + 12  // + divider + leading padding
-      // A thread title needs room; plain crumbs ("walrus", GitHub, Git Graph) need much less.
+      // A thread title needs room; plain crumbs ("walrus", New chat, GitHub, Git Graph) need much less.
       let showsThread = model.chromeThread != nil && model.githubProject == nil
-        && model.kanbanProject == nil && model.gitGraphProject == nil
+        && model.kanbanProject == nil && model.gitGraphProject == nil && !model.showingNewChat
       let minLeading: CGFloat = showsThread ? 300 : 170
       let collapsedSearch = Self.layout(
         geo.size.width, contentStart, trailingWidth(search: false), minLeading
@@ -99,10 +99,11 @@ struct TopBar: View {
       .keyboardShortcut("s", modifiers: [.command, .control])
       if sidebarVisible {
         Spacer(minLength: 0)
-        ChromeIconButton(symbol: "plus", help: "New thread (⌘N)") {
+        ChromeIconButton(symbol: "plus", help: "\(AppModel.newSessionTitle(unified: model.config.unifiedByDefault)) (⌘N)") {
           model.newThreadProject = model.newThreadTarget
         }
         .disabled(model.projects.isEmpty)
+        .contextMenu { if let project = model.newThreadTarget { NewSessionMenuItems(project: project) } }
         .padding(.trailing, 6)
       }
     }
@@ -117,6 +118,10 @@ struct TopBar: View {
       crumb(p.name, detail: "GitHub issues & pull requests", symbol: "smallcircle.filled.circle")
     } else if let pid = model.gitGraphProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "Git branch graph", symbol: "arrow.triangle.merge")
+    } else if let p = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
+      ?? (model.config.unifiedByDefault && model.workspace.root == nil ? model.newThreadTarget : nil)
+    {
+      crumb(p.name, detail: "New chat", symbol: "square.and.pencil")
     } else if let t = model.chromeThread {
       HStack(spacing: 8) {
         if let p = model.activeProject, room >= 420 {
@@ -183,7 +188,7 @@ struct TopBar: View {
   private func trailing(searchCollapsed: Bool) -> some View {
     let thread = model.chromeThread
     let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
-      && model.gitGraphProject == nil
+      && model.gitGraphProject == nil && !model.showingNewChat
     return HStack(spacing: Self.spacing) {
       if searchCollapsed {
         ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)") { model.showPalette.toggle() }

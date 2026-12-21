@@ -226,6 +226,14 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   /// Editor for "Open in Editor": an app name or bundle id, or a command template such as
   /// `zed {path}:{line}` (see `ExternalEditor`). Empty opens files in their default app.
   public var externalEditor: String = ""
+  /// Which kind of session New Thread (⌘N) makes: an agent session (pick the agent first, the
+  /// original flow) or, when true, a unified chat (pick agent and model in the chat). The other
+  /// kind is always one step away (⇧⌘N), and each thread keeps its own kind
+  /// (`Project.unifiedThreads`).
+  public var unifiedByDefault: Bool = false
+  /// A new unified chat starts in a new worktree (named from its first message) unless the
+  /// user picks Local. Projects that aren't git repositories always start Local.
+  public var unifiedWorktreeByDefault: Bool = true
   /// Built-in agent ids this config has been offered, so new built-ins get added to saved
   /// agent lists once without resurrecting ones the user deleted.
   public var knownDefaultAgents: [String] = AgentSpec.defaults.map(\.id)
@@ -339,6 +347,10 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     browserAllowExternal = try value(.browserAllowExternal, d.browserAllowExternal)
     // Tolerant: a non-string here must not fail the whole config.
     externalEditor = (try? c.decodeIfPresent(String.self, forKey: .externalEditor)) ?? d.externalEditor
+    // Tolerant like the other switches: a garbled value reads as the default.
+    unifiedByDefault = (try? c.decodeIfPresent(Bool.self, forKey: .unifiedByDefault)) ?? d.unifiedByDefault
+    unifiedWorktreeByDefault =
+      (try? c.decodeIfPresent(Bool.self, forKey: .unifiedWorktreeByDefault)) ?? d.unifiedWorktreeByDefault
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }

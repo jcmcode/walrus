@@ -209,7 +209,7 @@ enum Snapshots {
       WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, SessionKanbanSnapshots.self, SubagentSnapshots.self,
       ScratchSnapshots.self, ThemeSnapshots.self, RambleSnapshots.self, StatusSnapshots.self, HandoffSnapshots.self,
       UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self,
-      LandingSnapshots.self, MarkdownSnapshots.self,
+      LandingSnapshots.self, MarkdownSnapshots.self, UnifiedChatSnapshots.self,
     ]
     var strays: [String] = []
     for area in areas where want(area) {

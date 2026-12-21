@@ -28,6 +28,10 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   /// Files to copy and a command to run in each worktree Walrus creates for this project.
   /// Only ever set by the user in the app, never read from the repository. Older indexes omit it.
   public var worktreeSetup: WorktreeSetup?
+  /// Threads shown as unified chats (one chat, any agent underneath) rather than agent
+  /// sessions. Stored here, like `pinnedThreads`, because live sessions overwrite
+  /// `ThreadInfo`. Older indexes omit it.
+  public internal(set) var unifiedThreads: [UUID]?
 
   public init(id: UUID = UUID(), name: String, path: String) {
     self.id = id
@@ -56,6 +60,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     pinnedThreads = field(.pinnedThreads, [UUID].self)
     lastLaunch = field(.lastLaunch, [String: ThreadLaunchOptions].self)
     worktreeSetup = field(.worktreeSetup, WorktreeSetup.self)
+    unifiedThreads = field(.unifiedThreads, [UUID].self)
   }
 }
 

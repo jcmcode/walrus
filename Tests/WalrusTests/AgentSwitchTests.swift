@@ -282,6 +282,25 @@ func agentSwitchHostTests(_ t: T) throws {
       t.expect(history.contains("walrus-handoff") && history.contains("first question"))
     }
 
+    // A model picked with the switch goes only once the host has switched: when the host
+    // refuses (here it has the second agent turned off), the old agent never gets it.
+    do {
+      var off = second
+      off.enabled = false
+      config.agents = [first, off]
+      defer { config.agents = [first, second] }
+      let (client, s) = try open()
+      defer { try? client.quit() }
+      s.connect()
+      t.expect(rig.wait { s.isConnected }, "the refusing host's session connects")
+      t.expect(s.switchAgent(to: second, thenModel: "second-model"), "the window sends the switch")
+      t.expect(rig.wait { s.lastError != nil }, "the host refuses the switch")
+      client.settle()
+      t.eq(s.thread.agent, "fake")
+      t.expect(s.thread.model != "second-model", "the refused switch's model never reached the old agent")
+      t.expect(s.canSwitchAgent || s.status == .error, "a refused switch doesn't leave the window waiting")
+    }
+
     // An older host can't decode the action, so the window never offers the switch.
     do {
       let (client, s) = try open(host: [])

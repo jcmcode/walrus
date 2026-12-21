@@ -43,6 +43,7 @@ enum TerminalShortcutCheck {
     Chord(name: "⇧⌘]", keyCode: 30, mods: [GHOSTTY_MODS_SUPER, GHOSTTY_MODS_SHIFT], character: "]"),
     Chord(name: "⌘1", keyCode: 18, mods: [GHOSTTY_MODS_SUPER], character: "1"),
     Chord(name: "⌘N", keyCode: 45, mods: [GHOSTTY_MODS_SUPER], character: "n"),
+    Chord(name: "⇧⌘N", keyCode: 45, mods: [GHOSTTY_MODS_SUPER, GHOSTTY_MODS_SHIFT], character: "n"),
     Chord(name: "⌘.", keyCode: 47, mods: [GHOSTTY_MODS_SUPER], character: "."),
   ]
 

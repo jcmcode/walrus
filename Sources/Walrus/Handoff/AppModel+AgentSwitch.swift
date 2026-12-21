@@ -24,9 +24,13 @@ final class AgentSwitchRequest: Identifiable {
 }
 
 extension AppModel {
+  /// Changing a thread's agent belongs to unified chats (one chat, any agent underneath);
+  /// agent sessions keep the agent they started with.
+  func offersAgentSwitching(_ thread: ThreadInfo) -> Bool { isUnified(thread) }
+
   /// A visible thread whose session can change agents now, with somewhere to switch to.
   func canSwitchAgent(_ thread: ThreadInfo) -> Bool {
-    guard !thread.isHidden, !thread.isSubagent, thread.terminalHandoff != true, !thread.archived,
+    guard offersAgentSwitching(thread), !thread.isHidden, !thread.isSubagent, thread.terminalHandoff != true, !thread.archived,
       availableAgents.contains(where: { $0.id != thread.agent })
     else { return false }
     // An unopened thread has no session yet; opening it for the switch is fine.
@@ -36,11 +40,15 @@ extension AppModel {
   /// Why the switch is unavailable right now, for a disabled control's tooltip.
   func agentSwitchBlocker(_ thread: ThreadInfo) -> String? {
     if canSwitchAgent(thread) { return nil }
-    if thread.terminalHandoff == true { return "Switch back to Chat to change agents." }
     if thread.isSubagent { return "A subagent keeps the agent it was started with." }
+    if existingSession(thread.id)?.isSwitchingAgent == true { return "Switching agents…" }
+    if !offersAgentSwitching(thread) { return "Make this a unified chat (Thread › Unified Chat) to switch agents." }
+    if thread.archived { return "Restore this thread to switch agents." }
+    if thread.isHidden { return "This helper session keeps its agent." }
+    if thread.terminalHandoff == true { return "Switch back to Chat to change agents." }
     if !availableAgents.contains(where: { $0.id != thread.agent }) { return "No other agent is turned on and installed." }
     if let s = existingSession(thread.id), s.status == .working || s.status == .needsInput || s.hasPendingPrompts {
-      return "Wait for the current turn and queued messages to finish."
+      return "Stop or finish the current turn and queued messages to switch agents."
     }
     return "This Walrus session host can’t switch agents. Restart Walrus after updating."
   }
@@ -95,16 +103,28 @@ extension AppModel {
       request.error = "The thread is no longer available."
       return
     }
-    guard let spec = availableAgents.first(where: { $0.id == request.to }), spec.enabled else {
-      request.error = "\(agentName(request.to)) is turned off or isn’t installed."
+    if let error = switchAgent(thread, to: request.to, model: nil) {
+      request.error = error
       return
     }
+    dismissAgentSwitch()
+  }
+
+  /// Continue `thread` on `agent` now, then pick `model` (nil: the agent's default). The
+  /// transcript's switch row says what the new agent gets; the unified chat's model menu
+  /// calls this directly, without the sheet. Returns why it didn't switch, or nil.
+  @discardableResult
+  func switchAgent(_ thread: ThreadInfo, to agent: String, model: String?) -> String? {
+    guard let spec = availableAgents.first(where: { $0.id == agent }), spec.enabled else {
+      return "\(agentName(agent)) is turned off or isn’t installed."
+    }
+    guard canSwitchAgent(thread) else { return agentSwitchBlocker(thread) ?? "The thread can’t switch agents right now." }
     let session = existingSession(thread.id) ?? session(for: thread)
-    guard session.canSwitchAgent, session.switchAgent(to: spec) else {
-      request.error = agentSwitchBlocker(thread) ?? "The thread can’t switch agents right now."
-      return
+    // One call: a session host sends the model only after it has made the switch.
+    guard session.canSwitchAgent, session.switchAgent(to: spec, thenModel: model) else {
+      return agentSwitchBlocker(thread) ?? "The thread can’t switch agents right now."
     }
     lastAgent = spec.id
-    dismissAgentSwitch()
+    return nil
   }
 }

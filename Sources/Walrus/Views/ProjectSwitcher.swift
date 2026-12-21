@@ -221,7 +221,7 @@ struct ProjectContextMenu: View {
     if current.id != model.activeProjectID {
       Button("Switch to Project") { model.switchProject(current.id) }
     }
-    Button("New Thread") { model.newThreadProject = current }
+    NewSessionMenuItems(project: current)
     Button("New Group…") { model.threadGroupEditor = ThreadGroupEditRequest(projectID: current.id) }
     Button("Session Board") { model.openKanban(current) }
     Button("GitHub Issues & PRs") { model.openGitHub(current) }

@@ -611,15 +611,19 @@ private extension CommandPalette {
     }
 
     for p in model.projects {
-      out.append(
-        PaletteItem(
-          id: "n-" + p.id.uuidString,
-          category: "New Thread",
-          title: "New thread in \(p.name)",
-          subtitle: (p.path as NSString).abbreviatingWithTildeInPath,
-          symbol: "plus.bubble",
-          tint: Theme.accent,
-          action: { [model] in model.newThreadProject = p }))
+      // One entry per kind, the default first; icon and subtitle follow the kind.
+      let unifiedFirst = model.config.unifiedByDefault
+      for (unified, id) in [(unifiedFirst, "n-"), (!unifiedFirst, "n-alt-")] {
+        out.append(
+          PaletteItem(
+            id: id + p.id.uuidString,
+            category: "New Thread",
+            title: unified ? "New unified chat in \(p.name)" : "New agent session in \(p.name)",
+            subtitle: unified ? "Pick and switch the agent and model in the chat" : "Pick the agent first",
+            symbol: unified ? "square.and.pencil" : "plus.bubble",
+            tint: Theme.accent,
+            action: { [model] in model.openNewSession(in: p, unified: unified) }))
+      }
     }
     return out
   }

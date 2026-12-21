@@ -87,6 +87,7 @@ struct TranscriptView: View {
         EmptyTranscript(
           agentID: session.spec.id,
           name: session.spec.name,
+          unified: model.isUnified(session.thread),
           cwd: cwd,
           setupNote: session.installingAdapter ? "Setting up \(session.spec.name)…" : nil,
           onSuggest: { prompt in
@@ -293,6 +294,8 @@ private struct TranscriptActivity: View {
 struct EmptyTranscript: View {
   let agentID: String
   let name: String
+  /// The unified chat shows Walrus, not the agent, as the chat's identity.
+  var unified = false
   let cwd: String
   /// One-time setup in progress (e.g. installing the agent's adapter).
   var setupNote: String? = nil
@@ -318,7 +321,15 @@ struct EmptyTranscript: View {
     .clipped()
   }
 
-  private var badge: some View {
+  @ViewBuilder private var badge: some View {
+    if unified {
+      AppIconMark(size: 48)
+    } else {
+      agentBadge
+    }
+  }
+
+  private var agentBadge: some View {
     let color = Theme.agentColor(agentID)
     return ZStack {
       Circle()
@@ -332,8 +343,8 @@ struct EmptyTranscript: View {
   }
 
   private var title: some View {
-    Text("Start working with \(name)")
-      .font(Theme.ui(15, .semibold))
+    Text(unified ? "What should we build?" : "Start working with \(name)")
+      .font(unified ? .system(size: 20, weight: .regular, design: .serif) : Theme.ui(15, .semibold))
       .foregroundStyle(Theme.text)
       .lineLimit(1).minimumScaleFactor(0.85)
   }
@@ -397,7 +408,7 @@ struct EmptyTranscript: View {
   }
 
   private func chipRow(_ items: [(icon: String, label: String, prompt: String)]) -> some View {
-    let color = Theme.agentColor(agentID)
+    let color = unified ? Theme.textMuted : Theme.agentColor(agentID)
     return HStack(spacing: 8) {
       ForEach(items, id: \.label) { s in
         Button { onSuggest(s.prompt) } label: {

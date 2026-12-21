@@ -16,7 +16,7 @@ struct ActivityRail: View {
   var body: some View {
     let s = git.summary
     let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
-      && model.gitGraphProject == nil
+      && model.gitGraphProject == nil && !model.showingNewChat
     VStack(spacing: 4) {
       ChromeIconButton(
         symbol: "plusminus", help: changesHelp(s),

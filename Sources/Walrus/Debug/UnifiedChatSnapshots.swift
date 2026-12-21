@@ -1,0 +1,230 @@
+import SwiftUI
+import WalrusCore
+
+/// The optional unified chat: the new-chat composer, a running thread in the unified layout
+/// (agent-and-model menu, subagent widget) beside the same thread in the classic layout, and
+/// headless checks of how New Thread is routed. Prints `PASS` / `FAIL` lines.
+@MainActor
+enum UnifiedChatSnapshots: SnapshotArea {
+  static func render(_ r: Snapshots.Renderer) {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-snap-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let model = Snapshots.scratchModel(in: tmp)
+    // Seed built-in agents so the snapshots never depend on the user's local config.
+    let defaults = WalrusConfig()
+    var cfg = model.config
+    cfg.agents = defaults.agents
+    cfg.defaultAgent = defaults.defaultAgent
+    cfg.unifiedByDefault = true
+    cfg.unifiedWorktreeByDefault = true
+    model.config = cfg
+    model.previewInstalledAgents(Set(cfg.agents.map(\.id)))
+
+    let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
+    let other = Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk")
+    model.projects = [project, other]
+
+    let offers = [
+      AgentOffer(
+        id: "claude", name: "Claude",
+        models: [SessionChoice(id: "opus", name: "Opus 4.7"), SessionChoice(id: "sonnet", name: "Sonnet 4.6")],
+        effortsByModel: ["opus": ["low", "medium", "high", "max"], "sonnet": ["low", "high"]],
+        modes: [SessionChoice(id: "default", name: "Ask"), SessionChoice(id: "auto", name: "Auto"),
+                SessionChoice(id: "plan", name: "Plan")]),
+      AgentOffer(
+        id: "codex", name: "Codex",
+        models: [SessionChoice(id: "gpt-5.5", name: "GPT-5.5")], effortsByModel: ["gpt-5.5": ["low", "medium", "high"]],
+        modes: [SessionChoice(id: "agent", name: "Approve for me"), SessionChoice(id: "read-only", name: "Read Only")]),
+    ]
+
+    let pr = Snapshots.Renderer(dir: r.dir, model: model)
+    // A git project: the new chat starts in a new worktree (Settings' default).
+    pr.shot("unified-new-chat", CGSize(width: 1100, height: 720), settle: 0.3) {
+      NewChatView(project: project, previewOffers: offers, previewIsRepository: true)
+    }
+    pr.shot("unified-new-chat-draft", CGSize(width: 760, height: 560), settle: 0.3) {
+      NewChatView(
+        project: project, previewOffers: offers,
+        previewText: "Add a --verbose flag to the CLI and cover it with a test.\nKeep the help text in sync.")
+    }
+    // Clear the preview draft NewChatView wrote to `newChatDrafts` so later shots start clean.
+    model.newChatDrafts.removeAll()
+    model.newChatAttachments.removeAll()
+
+    // A running Claude thread with native subagents and a Codex subagent of its own.
+    let thread = ThreadInfo(
+      projectID: project.id, agent: "claude", title: "Audit the parser", cwd: project.path, branch: "main")
+    var child = ThreadInfo(
+      projectID: project.id, agent: "codex", title: "Benchmark the parser", cwd: project.path, branch: "main")
+    child.parentThreadID = thread.id
+    child.subagentDepth = 1
+    // An agent session beside it: each thread keeps its own kind.
+    let agentSession = ThreadInfo(
+      projectID: project.id, agent: "codex", title: "Fix the flaky upload test", cwd: project.path, branch: "main")
+    model.threads = [thread, child, agentSession]
+    model.setUnified(thread, true)
+    model.setUnified(child, true)  // refused: a subagent stays an agent session
+    let session = model.session(for: thread, cachedItems: [])
+    session.items = [ChatItem(kind: .user, text: "Audit the argument parser for unknown-flag handling.")]
+      + SubagentSnapshots.demoItems()
+    session.status = .working
+    session.models = offers[0].models
+    session.currentModel = "opus"
+    session.modes = offers[0].modes
+    session.currentMode = "auto"
+    session.settings = [
+      SessionSetting(
+        id: "effort", name: "Effort", current: "high",
+        choices: [SessionChoice(id: "low", name: "Low"), SessionChoice(id: "high", name: "High")],
+        category: "thought_level")
+    ]
+    session.contextUsed = 64_000
+    session.contextSize = 200_000
+    model.session(for: child, cachedItems: []).status = .working
+
+    pr.shot("unified-thread", CGSize(width: 1000, height: 720), settle: 0.4) {
+      ThreadView(session: session, paneHeight: 720)
+    }
+
+    for width in [380.0, 520.0] {
+      pr.shot("unified-composer-\(Int(width))", CGSize(width: width, height: 150), settle: 0.3) {
+        VStack { Spacer(); ComposerView(session: session, unified: true) }
+      }
+    }
+    pr.shot("unified-new-chat-narrow", CGSize(width: 520, height: 520), settle: 0.3) {
+      NewChatView(project: project, previewOffers: offers)
+    }
+
+    let empty = ThreadInfo(projectID: project.id, agent: "codex", title: "New thread", cwd: project.path)
+    model.threads.append(empty)
+    model.setUnified(empty, true)
+    let emptySession = model.session(for: empty, cachedItems: [])
+    emptySession.models = offers[1].models
+    emptySession.currentModel = "gpt-5.5"
+    pr.shot("unified-thread-empty", CGSize(width: 900, height: 620), settle: 0.3) {
+      ThreadView(session: emptySession, paneHeight: 620)
+    }
+
+    // The chat's logo follows the app icon setting: a mascot glyph on the Ocean palette
+    // here, in the new chat's header, an empty chat and the sidebar's chat logos.
+    let savedIcon = model.config.appIcon
+    var icon = savedIcon
+    icon.glyph = AppIconGlyph.all.first { if case .mascot = $0 { return true } else { return false } }?.id ?? "classic-solid"
+    icon.palette = "ocean"
+    var withIcon = model.config
+    withIcon.appIcon = icon
+    model.config = withIcon
+    pr.shot("unified-custom-icon", CGSize(width: 900, height: 560), settle: 0.3) {
+      HStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 14) {
+          ForEach([thread, empty, agentSession]) { t in
+            HStack(spacing: 8) {
+              ChatLogo(thread: t, size: 15)
+              Text(t.title).font(Theme.ui(12)).foregroundStyle(Theme.text)
+            }
+          }
+          HStack(spacing: 8) {
+            ChatLogo(thread: child, size: 15)
+            Text("\(child.title) (subagent keeps its agent)").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+          }
+          Spacer()
+        }
+        .padding(16).frame(width: 260, alignment: .leading)
+        NewChatView(project: project, previewOffers: offers)
+      }
+    }
+    withIcon.appIcon = savedIcon
+    model.config = withIcon
+
+    // The same thread turned back into an agent session: the classic layout, untouched.
+    model.setUnified(thread, false)
+    pr.shot("unified-off-thread", CGSize(width: 1000, height: 720), settle: 0.4) {
+      ThreadView(session: session, paneHeight: 720)
+    }
+    model.setUnified(thread, true)
+
+    checkRouting(model, project: project, other: other, thread: thread)
+  }
+
+  private static func check(_ ok: Bool, _ what: String) {
+    if ok {
+      print("PASS unified: \(what)")
+    } else {
+      print("FAIL unified: \(what)")
+      Snapshots.record("unified: \(what)")
+    }
+  }
+
+  /// New Thread makes the kind Settings picks and the other kind is one step away; picking a
+  /// thread, switching project or opening another board puts the workspace back.
+  private static func checkRouting(_ model: AppModel, project: Project, other: Project, thread: ThreadInfo) {
+    var cfg = model.config
+    cfg.unifiedByDefault = false
+    model.config = cfg
+    model.newThreadProject = project
+    check(model.newThreadProject?.id == project.id && model.newChatProject == nil,
+      "agent sessions by default: New Thread opens the sheet")
+    model.newThreadProject = nil
+    model.openNewSession(in: project, unified: true)
+    check(model.newChatProject == project.id && model.newThreadProject == nil,
+      "agent sessions by default: the other kind opens a new unified chat")
+    model.leaveBoards()
+
+    cfg.unifiedByDefault = true
+    model.config = cfg
+    model.newThreadProject = project
+    check(model.newChatProject == project.id && model.newThreadProject == nil,
+      "unified chats by default: New Thread opens a new chat")
+    check(!model.showingWorkspace, "a new chat replaces the workspace")
+    model.openKanban(project)
+    check(model.newChatProject == nil, "another board closes the new chat")
+    model.kanbanProject = nil
+
+    model.openNewSession(in: project, unified: false)
+    check(model.newThreadSheetForced && model.newThreadProject?.id == project.id,
+      "unified chats by default: an agent session still opens the sheet")
+    model.newThreadProject = nil
+    check(!model.newThreadSheetForced, "closing the sheet resets the request")
+
+    model.openNewChat(in: project)
+    model.selection = thread.id
+    check(model.newChatProject == nil && model.showingWorkspace, "picking a thread closes the new chat")
+
+    model.openNewChat(in: project)
+    model.switchProject(other.id)
+    check(model.newChatProject == nil, "switching project closes the new chat")
+    model.openNewChat(in: other)
+    check(model.newChatProject == other.id, "a new chat opens in the other project")
+    model.leaveBoards()
+
+    // Each thread keeps its kind, whatever New Thread makes.
+    let agentSession = model.threads.first { $0.title == "Fix the flaky upload test" }
+    check(model.isUnified(thread), "a chat started unified stays unified")
+    check(agentSession.map { !model.isUnified($0) } ?? false, "an agent session stays one with unified chats the default")
+    check(!model.threads.contains { $0.isSubagent && model.isUnified($0) }, "a subagent is never a unified chat")
+
+    // Switching agents: only in unified chats, and never mid-turn. (No switch is
+    // performed here: it would connect a real agent, which an isolated run must not start.)
+    let groups = model.unifiedModelGroups(live: model.existingSession(thread.id))
+    let claude = groups.first { $0.agent == "claude" }
+    check(claude?.entries.map(\.model) == ["opus", "sonnet"], "the live session's models list under its agent")
+    if let idle = model.threads.first(where: { $0.agent == "codex" && model.isUnified($0) }) {
+      check(model.canSwitchAgent(idle) && model.agentSwitchBlocker(idle) == nil, "an idle unified chat can switch agents")
+      model.setUnified(idle, false)
+      check(!model.canSwitchAgent(idle) && model.agentSwitchBlocker(idle) != nil,
+        "an agent session can't switch agents, and says how to")
+      model.setUnified(idle, true)
+    } else {
+      check(false, "the idle thread for the switch check exists")
+    }
+    if let busy = model.existingSession(thread.id),
+      let gpt = groups.first(where: { $0.agent == "codex" })?.entries.first
+    {
+      check(model.agentSwitchBlocker(thread) != nil, "a chat mid-turn says why it can't switch")
+      model.applyUnifiedPick(gpt, in: busy)
+      check(busy.thread.agent == "claude" && model.handoffDraft == nil && model.agentSwitchRequest == nil,
+        "a pick mid-turn changes nothing and opens no sheet")
+    }
+    model.leaveBoards()
+  }
+}

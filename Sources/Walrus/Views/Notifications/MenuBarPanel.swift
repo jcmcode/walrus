@@ -118,7 +118,7 @@ private struct MenuThreadRow: View {
     let needs = st == .needsInput
     Button(action: action) {
       HStack(spacing: 9) {
-        AgentLogo(agent: thread.agent, size: 13)
+        ChatLogo(thread: thread, size: 13)
           .frame(width: 18)
         VStack(alignment: .leading, spacing: 1) {
           Text(thread.title).font(Theme.ui(12, .medium)).foregroundStyle(Theme.text).lineLimit(1)

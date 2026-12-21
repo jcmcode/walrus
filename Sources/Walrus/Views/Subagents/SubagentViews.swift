@@ -464,19 +464,44 @@ struct SubagentStrip: View {
   let session: ThreadSession
   /// True on top-level panes (presents the sheet). False inside the sheet itself (pushes onto the stack).
   var presentsSheet: Bool = true
+  /// The unified chat's top-right widget: a small summary that drops down the list, instead
+  /// of a strip above the composer. Opens the same detail sheet.
+  var compact = false
   @Environment(AppModel.self) private var model
+  @State private var listShown = false
+  /// Holds the detail sheet for one run loop tick while the popover finishes closing.
+  @State private var deferringSheet = false
   private var nav: SubagentNavigator { SubagentNavigator.shared }
 
   var body: some View {
     let nativeSubs = session.recentSubagents
     let crossSubs = model.childThreads(of: session.thread.id)
+    let hasSubagents = !nativeSubs.isEmpty || !crossSubs.isEmpty
     let _ = nav.path  // observe so the sheet reacts when a card/chip is clicked
     let _ = nav.ownerThreadID
-    VStack(spacing: 0) {
-      Color.clear.frame(height: 0)
-      if !nativeSubs.isEmpty || !crossSubs.isEmpty {
-        strip(nativeSubs: nativeSubs, crossSubs: crossSubs)
+    Group {
+      if compact {
+        // Sits beside the mode switch at the top right; no outer fixedSize so the label
+        // can degrade with ViewThatFits in narrow panes.
+        HStack(spacing: 0) {
+          Color.clear.frame(width: 0, height: 0)
+          if hasSubagents { widget(nativeSubs: nativeSubs, crossSubs: crossSubs) }
+        }
+      } else {
+        VStack(spacing: 0) {
+          Color.clear.frame(height: 0)
+          if hasSubagents { strip(nativeSubs: nativeSubs, crossSubs: crossSubs) }
+        }
       }
+    }
+    .onChange(of: hasSubagents) { _, has in if !has { listShown = false } }
+    // A chip in the dropdown opened a subagent: close the popover first, then open the sheet
+    // on the next run loop tick so AppKit never presents a sheet over an open popover.
+    .onChange(of: nav.path) { _, path in
+      guard !path.isEmpty, listShown else { return }
+      deferringSheet = true
+      listShown = false
+      DispatchQueue.main.async { deferringSheet = false }
     }
     .sheet(isPresented: presented) {
       SubagentDetailView(
@@ -503,7 +528,7 @@ struct SubagentStrip: View {
   private var presented: Binding<Bool> {
     Binding(
       get: {
-        guard presentsSheet, let first = nav.path.first else { return false }
+        guard presentsSheet, !listShown, !deferringSheet, let first = nav.path.first else { return false }
         if let owner = nav.ownerThreadID {
           return owner == session.thread.id
         }
@@ -515,6 +540,100 @@ struct SubagentStrip: View {
         }
       },
       set: { if !$0 { nav.close() } })
+  }
+
+  private func widget(nativeSubs: [SubagentEntry], crossSubs: [ThreadInfo]) -> some View {
+    let nativeRunning = nativeSubs.filter(\.info.isRunning).count
+    let crossRunning = crossSubs.filter { model.existingSession($0.id)?.isBusy == true }.count
+    let running = nativeRunning + crossRunning
+    let total = nativeSubs.count + crossSubs.count
+    // Up to three distinct agents, newest first; native subagents run on the chat's own agent.
+    var agents: [String] = []
+    for id in crossSubs.reversed().map(\.agent) + (nativeSubs.isEmpty ? [] : [session.thread.agent])
+    where !agents.contains(id) && agents.count < 3 { agents.append(id) }
+
+    return Button { listShown.toggle() } label: {
+      ViewThatFits(in: .horizontal) {
+        widgetLabel(agents: agents, total: total, running: running, showWord: true, showRunningText: true, showLogos: true)
+        if running > 0 {
+          widgetLabel(agents: agents, total: total, running: running, showWord: true, showRunningText: false, showLogos: true)
+        }
+        widgetLabel(agents: agents, total: total, running: running, showWord: false, showRunningText: false, showLogos: true)
+        widgetLabel(agents: agents, total: total, running: running, showWord: false, showRunningText: false, showLogos: false)
+      }
+      .padding(.leading, 5).padding(.trailing, 9).padding(.vertical, 4)
+      .frame(height: 26)
+      .background {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        shape.fill(Theme.panel)
+          .overlay(shape.strokeBorder(running > 0 ? Theme.accent.opacity(0.35) : Theme.border, lineWidth: 1))
+      }
+    }
+    .buttonStyle(.plain)
+    .help("Subagents of this chat")
+    .accessibilityLabel((total == 1 ? "1 subagent" : "\(total) subagents") + (running > 0 ? ", \(running) running" : ""))
+    .popover(isPresented: $listShown, arrowEdge: .bottom) {
+      VStack(alignment: .leading, spacing: 6) {
+        Text("SUBAGENTS")
+          .font(Theme.mono(9.5, .semibold))
+          .foregroundStyle(Theme.textMuted)
+          .padding(.bottom, 2)
+        // Fixed-size chips, eager: a chat rarely has more than a handful.
+        ScrollView(.vertical) {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(crossSubs) { child in
+              CrossSubagentChip(thread: child, inSheet: false, ownerThreadID: session.thread.id)
+            }
+            ForEach(nativeSubs) { s in
+              SubagentChip(entry: s, inSheet: false, ownerThreadID: session.thread.id)
+            }
+          }
+          .padding(1)
+        }
+        .frame(maxHeight: 320)
+        .fixedSize(horizontal: false, vertical: true)
+      }
+      .padding(12)
+      .frame(minWidth: 240, maxWidth: 360, alignment: .leading)
+    }
+  }
+
+  private func widgetLabel(
+    agents: [String], total: Int, running: Int, showWord: Bool, showRunningText: Bool, showLogos: Bool
+  ) -> some View {
+    HStack(spacing: 6) {
+      if showLogos {
+        HStack(spacing: -4) {
+          ForEach(agents, id: \.self) { agent in
+            AgentLogo(agent: agent, size: 10)
+              .frame(width: 16, height: 16)
+              .background(Theme.panel, in: Circle())
+              .overlay(Circle().stroke(Theme.border, lineWidth: 1))
+          }
+        }
+      } else if running == 0 {
+        Image(systemName: "point.3.connected.trianglepath.dotted")
+          .font(.system(size: 10, weight: .medium))
+          .foregroundStyle(Theme.purple)
+      }
+      Text(showWord ? (total == 1 ? "1 subagent" : "\(total) subagents") : "\(total)")
+        .font(Theme.ui(11.5, .medium))
+        .foregroundStyle(Theme.textDim)
+        .lineLimit(1)
+      if running > 0 {
+        HStack(spacing: 4) {
+          Circle().fill(Theme.accent).frame(width: 5, height: 5)
+          if showRunningText {
+            Text("\(running) running").font(Theme.ui(11)).foregroundStyle(Theme.accent).lineLimit(1)
+          }
+        }
+      }
+      Image(systemName: "chevron.down")
+        .font(.system(size: 8, weight: .semibold))
+        .foregroundStyle(Theme.textMuted)
+        .rotationEffect(.degrees(listShown ? 180 : 0))
+    }
+    .fixedSize()
   }
 
   private func strip(nativeSubs: [SubagentEntry], crossSubs: [ThreadInfo]) -> some View {

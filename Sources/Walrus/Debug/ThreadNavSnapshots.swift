@@ -470,7 +470,9 @@ enum ThreadNavSnapshots: SnapshotArea {
       func collect(_ menu: NSMenu) {
         for entry in menu.items {
           if let submenu = entry.submenu { collect(submenu) }
-          guard !entry.keyEquivalent.isEmpty, !entry.isAlternate else { continue }
+          // Alternates count too: AppKit marks an item as the alternate of the one before it
+          // when only the modifiers differ, which hid a ⌥⌘N clash between two File items.
+          guard !entry.keyEquivalent.isEmpty else { continue }
           let held = entry.keyEquivalentModifierMask.intersection([.command, .option, .control, .shift])
           // An uppercase letter means Shift, as AppKit reads it.
           let shifted = entry.keyEquivalent != entry.keyEquivalent.lowercased()

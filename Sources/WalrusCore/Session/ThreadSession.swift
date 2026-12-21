@@ -1482,6 +1482,21 @@ public class ThreadSession {
     return true
   }
 
+  /// A switch sent to a session host that hasn't answered yet (always false in process,
+  /// where a switch is immediate).
+  public var isSwitchingAgent: Bool { false }
+
+  /// Switch, then pick `model` for the new agent (nil: its default). The new session is still
+  /// connecting, so the model is saved on the thread and applied on connect. A session host
+  /// sends it only once the host has made the switch (`HostedThreadSession`), so a refused
+  /// switch can never set the new agent's model on the old one.
+  @discardableResult
+  public func switchAgent(to newSpec: AgentSpec, thenModel model: String?) -> Bool {
+    guard switchAgent(to: newSpec) else { return false }
+    if let model { setModel(model) }
+    return true
+  }
+
   /// What the next prompt hands the new agent, if a switch is waiting: the rows before the
   /// switch marker (or, if an older build dropped the marker, everything before `prompt`).
   private func handoffSource(before prompt: String) -> (marker: String, items: [ChatItem], from: String)? {

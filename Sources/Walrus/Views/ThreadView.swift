@@ -23,6 +23,7 @@ struct ThreadView: View {
     let canCompose = !thread.archived && unavailable == nil && !session.handedOff
     /// Composer starts centered under the empty state and drops to the bottom on the first prompt.
     let empty = TranscriptView.showsEmptyState(session)
+    let unified = model.isUnified(thread)
     VStack(spacing: 0) {
       if showTUI {
         AgentTUIView(session: session)
@@ -32,11 +33,13 @@ struct ThreadView: View {
             // Inset (not overlay) so the first message starts below the switch; scrolled
             // content slides under it.
             .safeAreaInset(edge: .top, spacing: 0) {
-              HStack {
-                Spacer()
-                ThreadModeSwitch(session: session)
+              HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                // The unified chat keeps subagents up here, out of the conversation's way.
+                if unified { SubagentStrip(session: session, compact: true) }
+                ThreadModeSwitch(session: session).fixedSize()
               }
-              .padding(.top, 7).padding(.bottom, 3).padding(.trailing, 10)
+              .padding(.top, 7).padding(.bottom, 3).padding(.horizontal, 10)
               .background {
                 if !Theme.isGlass {
                   LinearGradient(colors: [Theme.bg, Theme.bg, Theme.bg.opacity(0)],
@@ -49,8 +52,8 @@ struct ThreadView: View {
           } else if let msg = unavailable {
             AgentUnavailableBanner(message: msg)
           }
-          SubagentStrip(session: session)
-          ComposerView(session: session, dropTargeted: $composerDropTargeted)
+          if !unified { SubagentStrip(session: session) }
+          ComposerView(session: session, dropTargeted: $composerDropTargeted, unified: unified)
             .disabled(!canCompose)
           EmptyComposerFooter(empty: empty)
         }

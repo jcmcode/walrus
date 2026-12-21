@@ -15,6 +15,8 @@ runSuites([
   ("state.tolerant-decode", stateTolerantDecodeTests),
   ("state.lossy-entry", stateLossyEntryPointTests),
   ("session.launchOptions", threadLaunchOptionsTests),
+  ("session.unified-chat", unifiedChatTests),
+  ("session.unified-threads", unifiedThreadsTests),
   ("ramble.parse", rambleParseTests),
   ("ramble.merge", rambleMergeTests),
   ("ramble.schedule", rambleScheduleTests),

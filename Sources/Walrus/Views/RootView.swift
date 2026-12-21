@@ -147,20 +147,34 @@ struct RootView: View {
 // The children below are the only parts of the window that read the selection or the
 // workspace layout, so switching threads doesn't re-evaluate RootView's whole body.
 
-/// The workspace with its inspector, or the empty state.
+/// The workspace with its inspector, the unified new chat, or the empty state.
 private struct WorkspaceDetail: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
     if let root = model.workspace.root {
-      HSplitView {
-        MarkdownDockHost(root: root) { WorkspaceView(root: root) }
-        if model.showDiff, let thread = model.chromeThread {
-          InspectorPanel(cwd: thread.cwd, threadID: thread.id)
-            .id(thread.cwd)
-            .frame(minWidth: model.inspectorWide ? 680 : 340, idealWidth: model.inspectorWide ? 760 : 470)
+      if let id = model.newChatProject,
+        let project = model.projects.first(where: { $0.id == id })
+      {
+        NewChatView(project: project)
+          .id(id)
+      } else {
+        HSplitView {
+          MarkdownDockHost(root: root) { WorkspaceView(root: root) }
+          if model.showDiff, let thread = model.chromeThread {
+            InspectorPanel(cwd: thread.cwd, threadID: thread.id)
+              .id(thread.cwd)
+              .frame(minWidth: model.inspectorWide ? 680 : 340, idealWidth: model.inspectorWide ? 760 : 470)
+          }
         }
       }
+    } else if let project = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
+      ?? (model.config.unifiedByDefault ? model.newThreadTarget : nil)
+    {
+      // When new sessions are unified chats, a project with nothing open is a new chat.
+      // Keeping explicit `newChatProject` in this same branch avoids remounting NewChatView
+      // (and losing its picks) when ⌘N is pressed on an already-empty workspace.
+      MarkdownDockHost(root: nil) { NewChatView(project: project).id(project.id) }
     } else {
       MarkdownDockHost(root: nil) { EmptyStateView() }
     }
@@ -282,18 +296,24 @@ struct EmptyStateView: View {
         }
 
         primaryButton(
-          project.map { "New Thread in \($0.name)" } ?? "New Thread",
+          project.map { "New Agent Session in \($0.name)" } ?? "New Agent Session",
           icon: Image(systemName: "plus").font(.system(size: 11.5, weight: .bold))
         ) { model.newThreadProject = project }
 
         if let project {
+          // The empty state shows only when agent sessions are the default; the other kind
+          // is right here too.
+          secondaryButton("Or a unified chat: pick and switch agents in the chat", symbol: "square.and.pencil", spacing: 6) {
+            model.openNewChat(in: project)
+          }
           secondaryButton("Or Ramble: talk it out, get agent sessions", symbol: "megaphone", spacing: 6) {
             model.newRamble(in: project)
           }
         }
 
         HStack(spacing: 14) {
-          shortcutPill("⌘N", "New thread")
+          shortcutPill("⌘N", "Agent session")
+          shortcutPill("⇧⌘N", "Unified chat")
           shortcutPill("⇧⌘B", "Ramble")
           if model.projects.count > 1 { shortcutPill("⇧⌘]", "Next project") }
           shortcutPill("⌘K", "Palette")

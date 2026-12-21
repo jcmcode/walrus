@@ -247,6 +247,7 @@ final class HostedThreadSession: ThreadSession {
     if client !== host {
       hostStopCount = 0
       hostHasSession = false
+      switchingAgent = false  // the retired host's reply never comes; the new one is asked afresh
       stopCount += 1  // a check begun against the retired host cannot send to its replacement
     }
     client = host
@@ -396,14 +397,39 @@ final class HostedThreadSession: ThreadSession {
       return nil
     })
   }
-  /// Only a host that can take the action offers the switch.
-  override var canSwitchAgent: Bool { client.supports(.agentSwitch) && super.canSwitchAgent }
+  /// Only a host that can take the action offers the switch, and not while one is on its
+  /// way: until the host's reply `thread.agent` still names the old agent, so a second
+  /// pick would be judged against the wrong one.
+  override var canSwitchAgent: Bool {
+    client.supports(.agentSwitch) && !switchingAgent && super.canSwitchAgent
+  }
+  /// A switch was sent and the host hasn't answered yet.
+  private var switchingAgent = false
+  override var isSwitchingAgent: Bool { switchingAgent }
   /// The host stops the old agent, marks the transcript and starts the new one; its
   /// delivery brings the new thread back (and with it the new spec, see `AppModel`).
   @discardableResult
   override func switchAgent(to newSpec: AgentSpec) -> Bool {
+    switchAgent(to: newSpec, thenModel: nil)
+  }
+  /// The model goes only after the host has applied the switch (the delivery is applied
+  /// before `applied` runs, so `thread.agent` is the new one by then). Sent behind it on
+  /// the same queue instead, it would still run if the host refused the switch, on the old
+  /// agent. A file check still running for a prompt would send it to the new agent; it
+  /// stops here, as the in-process switch's shutdown stops it.
+  @discardableResult
+  override func switchAgent(to newSpec: AgentSpec, thenModel model: String?) -> Bool {
     guard canSwitchAgent, newSpec.id != thread.agent else { return false }
-    perform(.switchAgent(newSpec.id))
+    cancelComposerFileCheck()
+    switchingAgent = true
+    perform(
+      .switchAgent(newSpec.id), prepare: { [weak self] in self?.switchingAgent = false },
+      applied: { [weak self] _ in
+        // `confirmedThread`, not `thread`: an edit queued behind the switch (a rename) keeps
+        // `thread` at the window's copy until its own reply, which still names the old agent.
+        guard let self, let model, confirmedThread.agent == newSpec.id else { return }
+        setModel(model)
+      })
     return true
   }
   override func setMode(_ id: String) { perform(.mode(id)) }

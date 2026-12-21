@@ -11,6 +11,7 @@ extension AppModel {
   /// the branch graph, each of which replaces the workspace (see `RootView.detail`).
   var showingWorkspace: Bool {
     kanbanProject == nil && openRambleID == nil && githubProject == nil && gitGraphProject == nil
+      && newChatProject == nil
   }
 
   /// Threads in the order the sidebar lists them (groups keep their members together):

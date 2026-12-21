@@ -20,6 +20,9 @@ struct ComposerView: View {
   @State private var editor = ComposerEditorSync()
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
   var dropTargeted: Binding<Bool> = .constant(false)
+  /// The unified chat's layout: one agent-and-model menu at the bottom right (which can
+  /// also hand the chat to another agent), an attach button, and quieter chrome.
+  var unified = false
 
   /// Anything but whitespace. Asked by every option-bar density in each pass (several
   /// times per keystroke), so it stops at the first such character instead of trimming
@@ -103,6 +106,7 @@ struct ComposerView: View {
   private var popupCount: Int { !slashMatches.isEmpty ? min(slashMatches.count, 8) : fileMatches.count }
 
   var body: some View {
+    let unifiedGroups = unified ? model.unifiedModelGroups(live: session) : []
     VStack(spacing: 0) {
       if !session.queued.isEmpty { queuedBar }
       if !slashMatches.isEmpty {
@@ -119,7 +123,7 @@ struct ComposerView: View {
       }
 
       VStack(spacing: 10) {
-        if Theme.finish == .racing { controlsRow }
+        if Theme.finish == .racing { controlsRow(unifiedGroups: unifiedGroups) }
         if let notice = session.submissionNotice {
           Text(notice)
             .font(Theme.ui(11)).foregroundStyle(Theme.amber)
@@ -140,11 +144,7 @@ struct ComposerView: View {
         }
         ZStack(alignment: .topLeading) {
           if text.isEmpty {
-            Text(
-              turnRunning
-                ? "Queue a follow-up for \(session.spec.name)…  (@ files, / commands)"
-                : "Message \(session.spec.name)…  (@ files, / commands)"
-            )
+            Text(placeholder)
             .font(Theme.ui(13))
             .foregroundStyle(Theme.textFaint)
             .lineLimit(1)
@@ -159,13 +159,19 @@ struct ComposerView: View {
           .frame(height: editorHeight)
         }
 
-        if Theme.finish != .racing { controlsRow }
+        if Theme.finish != .racing { controlsRow(unifiedGroups: unifiedGroups) }
       }
-      .padding(.horizontal, 14).padding(.vertical, 11)
+      .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, unified ? 8 : 11)
       .finishedSurface(.composer, emphasized: focused, shadow: (Theme.floatShadow(0.24), 10, 3)) {
-        let shape = RoundedRectangle(cornerRadius: Theme.corner(12))
-        Color.clear.themedSurface(.panel, in: shape)
-          .overlay(shape.stroke(focused ? Theme.accent : Theme.borderStrong, lineWidth: focused ? 1.5 : 1))
+        if unified {
+          let shape = RoundedRectangle(cornerRadius: Theme.corner(16), style: .continuous)
+          Color.clear.themedSurface(.panel, in: shape)
+            .overlay(shape.stroke(focused ? Theme.textFaint : Theme.borderStrong, lineWidth: 1))
+        } else {
+          let shape = RoundedRectangle(cornerRadius: Theme.corner(12))
+          Color.clear.themedSurface(.panel, in: shape)
+            .overlay(shape.stroke(focused ? Theme.accent : Theme.borderStrong, lineWidth: focused ? 1.5 : 1))
+        }
       }
       .animation(.spring(response: 0.28, dampingFraction: 0.85), value: attachments.map(\.id))
     }
@@ -184,6 +190,12 @@ struct ComposerView: View {
       if focused, !handleKey(pending.key, []), pending.key == .tab {
         NSApp.keyWindow?.selectNextKeyView(nil)
       }
+    }
+    .task(id: unified) {
+      // The model menu lists every agent's models; fetch what they advertised when unified
+      // chat is on, including if it is turned on mid-session.
+      guard unified, model.statusOffers == nil, !Snapshots.isIsolatedRun else { return }
+      model.refreshStatusOffers()
     }
     .onAppear {
       reloadDraft()
@@ -215,6 +227,16 @@ struct ComposerView: View {
       history.reset()
       reloadDraft()
     }
+  }
+
+  private var placeholder: String {
+    if unified {
+      if turnRunning { return "Queue a follow-up…" }
+      return session.rows.isEmpty ? "Describe a task or ask a question" : "Ask for follow-up changes"
+    }
+    return turnRunning
+      ? "Queue a follow-up for \(session.spec.name)…  (@ files, / commands)"
+      : "Message \(session.spec.name)…  (@ files, / commands)"
   }
 
   /// Show the model's draft as it is now, and count its revision as seen.
@@ -462,16 +484,17 @@ struct ComposerView: View {
     }
   }
 
-  private var controlsRow: some View {
+  private func controlsRow(unifiedGroups: [UnifiedModelCatalog.Group]) -> some View {
     ViewThatFits(in: .horizontal) {
-      ForEach(Density.allCases, id: \.rawValue) { d in controls(d) }
+      ForEach(Density.allCases, id: \.rawValue) { d in controls(d, unifiedGroups: unifiedGroups) }
     }
   }
 
-  private func controls(_ d: Density) -> some View {
+  private func controls(_ d: Density, unifiedGroups: [UnifiedModelCatalog.Group]) -> some View {
     HStack(spacing: 6) {
-      if offersAgentSwitch { agentPill(iconOnly: d == .iconMode || d == .tiny) }
-      if !session.models.isEmpty {
+      if unified {
+        UnifiedAttachButton { model.attach($0, to: session.thread.id) }
+      } else if !session.models.isEmpty {
         pill("Model", "cpu", session.models, session.currentModel) {
           session.setModel($0)
         }
@@ -495,55 +518,29 @@ struct ComposerView: View {
         .padding(.leading, 4)
       }
       Spacer(minLength: 0)
-      if let pct = session.contextPercent {
-        ContextRing(percent: pct, used: session.contextUsed, size: session.contextSize)
+      // The unified chat's narrowest row keeps the agent's logo and the model, and drops the ring.
+      if let pct = session.contextPercent, !(unified && d == .tiny) {
+        ContextRing(percent: pct, used: session.contextUsed, size: session.contextSize).fixedSize()
       }
+      if unified { unifiedPicker(groups: unifiedGroups, showsAgentName: d == .full || d == .compact) }
       actionButtons
     }
   }
 
-  /// Subagents and hidden helpers keep the agent they were started with.
-  private var offersAgentSwitch: Bool {
-    !session.thread.isSubagent && !session.thread.isHidden && model.availableAgents.count > 1
-  }
-
-  /// The thread's agent. Picking another opens the switch sheet, which says what the new
-  /// agent gets before anything changes (`AgentSwitchSheet`).
-  private func agentPill(iconOnly: Bool) -> some View {
+  /// The harness and model this chat runs on, and every other agent's models: picking one of
+  /// those continues this chat on that agent (`AppModel.applyUnifiedPick`).
+  private func unifiedPicker(groups: [UnifiedModelCatalog.Group], showsAgentName: Bool) -> some View {
     let thread = session.thread
     let blocker = model.agentSwitchBlocker(thread)
-    return Menu {
-      Section("Continue this chat with") {
-        ForEach(model.availableAgents) { agent in
-          let current = agent.id == thread.agent
-          Button {
-            model.requestAgentSwitch(thread, to: agent.id)
-          } label: {
-            if current { Label(agent.name, systemImage: "checkmark") } else { Text(agent.name) }
-          }
-          .disabled(current || blocker != nil)
-        }
-      }
-      if let blocker { Text(blocker) }
-    } label: {
-      HStack(spacing: 4) {
-        Image(systemName: "arrow.left.arrow.right")
-          .font(.system(size: 9.5))
-          .foregroundStyle(Theme.textMuted)
-        if !iconOnly {
-          Text(session.spec.name)
-            .font(Theme.ui(11.5, .medium))
-            .foregroundStyle(Theme.textDim)
-            .lineLimit(1)
-        }
-      }
-    }
-    .menuStyle(.borderlessButton)
-    .menuIndicator(.visible)
-    .fixedSize()
-    .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .outlined(Theme.raised, radius: Theme.radius)
-    .help("Agent: \(session.spec.name). Switch to another agent and keep this conversation.")
+    // Off only when the menu offers nothing: no model of this agent to pick (cached offers
+    // count, so a session still connecting can be set up) and no other agent to switch to.
+    let ownModels = groups.first { $0.agent == thread.agent }?.entries.contains { $0.model != nil } ?? false
+    let otherAgents = blocker == nil && groups.contains { $0.agent != thread.agent }
+    return UnifiedModelPicker(
+      groups: groups, agent: thread.agent, agentName: session.spec.name,
+      model: session.currentModel, otherAgentsBlocked: blocker, showsAgentName: showsAgentName
+    ) { model.applyUnifiedPick($0, in: session) }
+    .disabled(!ownModels && !otherAgents)
   }
 
   private func modePill(iconOnly: Bool) -> some View {
@@ -627,7 +624,7 @@ struct ComposerView: View {
     .menuIndicator(.hidden)
     .fixedSize()
     .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .outlined(Theme.raised, radius: Theme.radius)
+    .modifier(PillChrome(quiet: unified))
     .help("More settings")
   }
 
@@ -692,7 +689,7 @@ struct ComposerView: View {
     .menuIndicator(.visible)
     .fixedSize()
     .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .outlined(Theme.raised, radius: Theme.radius)
+    .modifier(PillChrome(quiet: unified))
     .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
   }
 
@@ -881,6 +878,14 @@ struct ComposerView: View {
       return
     }
     model.submitComposerDraft(text, in: session)
+  }
+}
+
+/// The option pills' outline; the unified chat draws them as plain text.
+private struct PillChrome: ViewModifier {
+  let quiet: Bool
+  func body(content: Content) -> some View {
+    if quiet { content } else { content.outlined(Theme.raised, radius: Theme.radius) }
   }
 }
 

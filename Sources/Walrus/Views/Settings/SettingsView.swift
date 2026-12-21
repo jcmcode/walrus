@@ -67,6 +67,24 @@ private struct GeneralSettings: View {
   var body: some View {
     @Bindable var model = model
     Form {
+      Section {
+        Picker(selection: $model.config.unifiedByDefault) {
+          Text("Agent session").tag(false)
+          Text("Unified chat").tag(true)
+        } label: {
+          Text("New sessions open as")
+          Text(model.config.unifiedByDefault
+            ? "⌘N opens a unified chat: one chat where you pick, and can later switch, the agent and model. ⇧⌘N starts an agent session."
+            : "⌘N starts an agent session: pick the agent first, as always. ⇧⌘N opens a unified chat, where you pick and switch agents in the chat.")
+        }
+        Toggle(isOn: $model.config.unifiedWorktreeByDefault) {
+          Text("Unified chats start in a new worktree")
+          Text("On a new branch named from the first message. You can still pick Local in the chat; projects that aren't git repositories always start Local.")
+        }
+      } header: {
+        Text("New Sessions")
+      }
+
       Picker("Default agent", selection: $model.config.configuredDefaultAgent) {
         Text("Automatic").tag(nil as String?)
         ForEach(model.agentChoices(keeping: model.config.configuredDefaultAgent)) { Text($0.name).tag(Optional($0.id)) }

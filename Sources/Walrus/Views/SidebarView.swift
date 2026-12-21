@@ -299,6 +299,7 @@ struct SidebarView: View {
       .padding(.horizontal, 14).padding(.vertical, 5)
     }
     .buttonStyle(.plain)
+    .contextMenu { NewSessionMenuItems(project: project) }
   }
 
   private func threadRow(_ thread: ThreadInfo, pinned: Bool = false) -> some View {
@@ -399,10 +400,11 @@ struct SidebarView: View {
         if inside { drag.show(.newGroup, on: newGroupButtonID) } else { drag.exit(newGroupButtonID) }
       }
       .disabled(model.projects.isEmpty)
-      ChromeIconButton(symbol: "plus", help: "New thread (⌘N)", size: 20, iconSize: 10.5) {
+      ChromeIconButton(symbol: "plus", help: "\(AppModel.newSessionTitle(unified: model.config.unifiedByDefault)) (⌘N)", size: 20, iconSize: 10.5) {
         model.newThreadProject = model.newThreadTarget
       }
       .disabled(model.projects.isEmpty)
+      .contextMenu { if let project = model.newThreadTarget { NewSessionMenuItems(project: project) } }
       ChromeIconButton(symbol: "folder.badge.plus", help: "Add project (⌘O)", size: 20, iconSize: 10.5) {
         ProjectPicker.present(model)
       }
@@ -565,8 +567,13 @@ struct SidebarView: View {
       }
       if model.canHandOff(thread) {
         Button("Hand Off to Agent…") { model.openHandoff(thread) }
-        Button("Switch Agent…") { model.openAgentSwitch(thread) }
-          .disabled(!model.canSwitchAgent(thread))
+        if model.offersAgentSwitching(thread) {
+          Button("Switch Agent…") { model.openAgentSwitch(thread) }
+            .disabled(!model.canSwitchAgent(thread))
+        }
+      }
+      if !thread.isSubagent && !thread.isHidden {
+        Toggle("Unified Chat", isOn: Binding(get: { model.isUnified(thread) }, set: { model.setUnified(thread, $0) }))
       }
       if thread.isWorktree {
         Button("Merge Branch into Base…") { model.mergeThreadBranch(thread) }
@@ -656,6 +663,7 @@ struct ProjectHeader: View {
           .background(hover ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
       }
       .buttonStyle(.plain)
+      .contextMenu { NewSessionMenuItems(project: project) }
       .help("New thread in \(project.name)")
     }
     .padding(.horizontal, 6).padding(.vertical, 3)
@@ -837,7 +845,7 @@ private struct ArchivedThreadRow: View {
     let emphasized = selected || hovered || pressed
     Button(action: select) {
       HStack(spacing: 7) {
-        AgentLogo(agent: thread.agent, size: 11)
+        ChatLogo(thread: thread, size: 11)
           .opacity(emphasized ? 0.85 : 0.6)
           .frame(width: 14)
         VStack(alignment: .leading, spacing: 1) {
@@ -962,7 +970,7 @@ struct ThreadRow: View {
     let status = model.status(of: thread)
     return HStack(spacing: 8) {
       if Theme.finish.agentTile {
-        AgentLogo(agent: thread.agent, size: compact ? 12 : 15)
+        ChatLogo(thread: thread, size: compact ? 12 : 15)
           .frame(width: compact ? 23 : 29, height: compact ? 23 : 29)
           .background(Theme.raised, in: RoundedRectangle(cornerRadius: 7))
           .overlay(alignment: .bottomTrailing) { StatusDot(status: status, scale: 0.65).offset(x: 1.9, y: 1.9) }
