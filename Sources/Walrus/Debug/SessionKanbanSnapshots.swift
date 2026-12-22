@@ -65,6 +65,7 @@ enum SessionKanbanSnapshots: SnapshotArea {
     renderer.shot("sessions-all-narrow", CGSize(width: 640, height: 500)) {
       SessionsView(scope: .all, styleOverride: .board)
     }
+    checkKeys(model)
     model.sessionScope = nil
     renderer.shot("sessions-project-sidebar", CGSize(width: Theme.sidebarDefaultWidth, height: 500)) { SidebarView() }
     renderer.shot("session-kanban-sidebar", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 450)) {
@@ -77,5 +78,38 @@ enum SessionKanbanSnapshots: SnapshotArea {
       SidebarView(allProjectsOverride: true)
     }
     model.store.flush()
+  }
+
+  /// ⌘F lands in the view's own filter, and Esc clears that before it leaves the view.
+  private static func checkKeys(_ model: AppModel) {
+    var failures: [String] = []
+    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    model.openSessions()
+    let window = Snapshots.hiddenWindow(
+      NSHostingView(rootView: SessionsView(scope: .all, styleOverride: .list).environment(model)),
+      size: CGSize(width: 900, height: 500))
+    Snapshots.spin(0.3)
+    model.sidebarFilterRequested = true
+    Snapshots.spin(0.3)
+    let editor = window.firstResponder as? NSTextView
+    expect(editor != nil && !model.sidebarFilterRequested && model.sessionScope != nil, "⌘F didn't reach the filter")
+    editor?.insertText("locale", replacementRange: NSRange(location: NSNotFound, length: 0))
+    Snapshots.spin(0.2)
+    func esc() {
+      if let e = Snapshots.keyDown("\u{1b}", code: 53, [], in: window) { window.sendEvent(e) }
+      Snapshots.spin(0.2)
+    }
+    expect(editor?.string == "locale", "typing didn't reach the filter")
+    esc()
+    expect(model.sessionScope != nil && editor?.string.isEmpty != false, "Esc didn't just clear the filter")
+    esc()
+    expect(model.sessionScope == nil, "Esc didn't leave the view")
+    window.contentView = nil
+    window.close()
+    if failures.isEmpty { return print("sessions keys: ok") }
+    for f in failures {
+      print("FAIL sessions keys: \(f)")
+      Snapshots.record("sessions keys: \(f)")
+    }
   }
 }

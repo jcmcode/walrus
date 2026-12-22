@@ -83,7 +83,8 @@ struct GitHubView: View {
   private var assignShortcut: some View {
     Button("") { if let item = selectedItem { model.assign(item, in: project) } }
       .keyboardShortcut(.return, modifiers: .command)
-      .disabled(selectedItem == nil)
+      // Not under the palette, whose ⌘↩ opens a split, nor for a list that isn't on screen.
+      .disabled(selectedItem == nil || !showsList || model.showPalette)
       .buttonStyle(.plain)
       .opacity(0)
       .accessibilityHidden(true)
@@ -91,6 +92,8 @@ struct GitHubView: View {
 
   /// There is a list to show, if only the one from before a failed refresh.
   private var hasLoaded: Bool { feed?.fetchedAt != nil || !(feed?.items.isEmpty ?? true) }
+  /// `content` shows the list, not a message in its place (which can still hold old items).
+  private var showsList: Bool { hasLoaded && feed?.hasNoGitHubRemote != true }
 
   /// Select the item the model asked to focus (switching tab, clearing the filter), then clear it.
   private func consumeFocusItem() {
@@ -114,16 +117,16 @@ struct GitHubView: View {
         .padding(.trailing, 4)
         .layoutPriority(1)
       HStack(spacing: 0) {
-        GitScreenTab(title: "Issues", count: hasLoaded ? feed?.issues.count : nil, active: kind == .issue) {
+        GitScreenTab(title: "Issues", count: showsList ? feed?.issues.count : nil, active: kind == .issue) {
           kind = .issue
         }
         GitScreenTab(
-          title: "Pull requests", count: hasLoaded ? feed?.pullRequests.count : nil, active: kind == .pullRequest
+          title: "Pull requests", count: showsList ? feed?.pullRequests.count : nil, active: kind == .pullRequest
         ) { kind = .pullRequest }
       }
       .layoutPriority(2)
       Spacer(minLength: 4).layoutPriority(-1)
-      if hasLoaded {
+      if showsList {
         // The time is the first thing to go when the window is narrow; Refresh repeats it.
         ViewThatFits(in: .horizontal) {
           UpdatedLabel(date: feed?.fetchedAt)
@@ -187,6 +190,10 @@ struct GitHubView: View {
       GitScreenMessage(
         symbol: kind == .issue ? "smallcircle.filled.circle" : "arrow.triangle.pull",
         title: kind == .issue ? "No open issues" : "No open pull requests")
+        // It replaces the list, so it takes over the keyboard too: Esc has to keep working.
+        .focusable().focusEffectDisabled().focused($listFocused)
+        // A turn later: the list still holds this focus value while it is being replaced.
+        .onAppear { DispatchQueue.main.async { listFocused = true } }
     } else {
       HSplitView {
         list
@@ -250,6 +257,7 @@ struct GitHubView: View {
               selectedID = item.id
               listFocused = true
             }
+            .accessibilityAction { selectedID = item.id }
             .contextMenu { itemMenu(item) }
           }
         }
@@ -369,6 +377,7 @@ struct GitHubItemRow: View {
     .onHover { hover = $0 }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    .accessibilityActions { if let t = linked { Button("Open Chat") { model.select(t.id) } } }
   }
 
   private func linkedChat(_ t: ThreadInfo) -> some View {

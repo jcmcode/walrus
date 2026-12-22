@@ -35,6 +35,7 @@ Logic that lives in the app target can't be reached by `walrus-tests`, so some s
 - `TerminalMode` with `WALRUS_TERMINAL_FOCUS_CHECK=1`: clicks and types between a chat, its drawer and a terminal beside it, and prints `terminal focus: ok`. Hit-test with `visibleBounds`, never `visibleRect` (unclipped since macOS 14).
 - `GitHub`: `GitScreenKeyChecks` presses real keys in the issue list and the branch graph (arrows, ⌘↩, Esc) and prints `git screen keys: ok`.
 - `Settings`: search offers exactly the rows each page shows, results scroll to their row, ⌘F stays in the window, and saved page names still open (`PASS` / `FAIL` lines).
+- `SessionKanban`: real keys in the Sessions view (⌘F reaches its filter, Esc clears it, then closes); prints `sessions keys: ok`.
 - `Landing`: the branch menu, Create Pull Request sheet and checks list with sample data. It never runs git or `gh`.
 - `LayoutSoak` also checks prompt jumps and find on its long transcript (`TranscriptToolsSoak`). `WALRUS_SOAK_WORKING=1` soaks it mid-turn with the "Working…" indicator and its elapsed time (`untimed` leaves the timer out).
 

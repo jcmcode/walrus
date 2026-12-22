@@ -1331,8 +1331,11 @@ final class AppModel {
       globalDefaultIsExplicit: config.hasExplicitDefaultAgent) ?? ""
   }
 
-  /// Project New Thread (⌘N, +) targets: the active project.
-  var newThreadTarget: Project? { activeProject ?? projects.first }
+  /// Project New Thread (⌘N, +) and the other project commands target: the one the Sessions
+  /// view is narrowed to, else the active project.
+  var newThreadTarget: Project? {
+    sessionScope?.projectID.flatMap { id in projects.first { $0.id == id } } ?? activeProject ?? projects.first
+  }
 
   /// A click inside a visible pane makes it active without moving keyboard focus.
   func activatePane(_ id: UUID) {
@@ -1911,7 +1914,7 @@ final class AppModel {
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
     if githubProject == project.id { closeGitHub() }
-    if sessionScope?.projectID == project.id { sessionScope = .all }
+    if projects.isEmpty { sessionScope = nil } else if sessionScope?.projectID == project.id { sessionScope = .all }
     if gitGraphProject == project.id { closeGitGraph() }
     if newChatProject == project.id { newChatProject = nil }
     if newThreadProject?.id == project.id { newThreadProject = nil }

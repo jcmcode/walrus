@@ -80,7 +80,8 @@ struct RootView: View {
     }
     .background { ChromeGitWatch(git: git) }
     .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
-      if requested { sidebarVisible = true }
+      // The Sessions view has a filter of its own.
+      if requested && model.sessionScope == nil { sidebarVisible = true }
     }
     .onAppear {
       ScratchWindows.openWindowAction = openWindow

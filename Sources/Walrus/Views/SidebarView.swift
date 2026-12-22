@@ -13,6 +13,7 @@ struct SidebarView: View {
   @State private var filter = ""
   /// The filter field is open (it also shows while it holds text).
   @State private var filterShown = false
+  @State private var focusNewFilter = false
   private var showsFilter: Bool { filterShown || filtering }
   @State private var renaming: UUID?
   @State private var renameText = ""
@@ -63,10 +64,8 @@ struct SidebarView: View {
     .themedSurface(.sidebar)
     .onDisappear { drag.clear() }
     .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
-      if requested {
-        model.sessionScope = nil
-        filterShown = true
-        filterFocused = true  // already open; a new field focuses itself
+      if requested, model.sessionScope == nil {
+        openFilter()
         model.sidebarFilterRequested = false
       }
     }
@@ -74,10 +73,16 @@ struct SidebarView: View {
     .onChange(of: model.threadRenameRequest, initial: true) { _, id in
       guard let id else { return }
       model.threadRenameRequest = nil
-      model.sessionScope = nil
       guard let thread = model.threadInfo(for: id), !thread.archived else { return }
-      revealForRename(thread)
-      beginRename(thread)
+      let rename = {
+        revealForRename(thread)
+        beginRename(thread)
+      }
+      guard model.sessionScope != nil else { return rename() }
+      // The chat comes back with its composer taking the keyboard, and a title field that loses
+      // it saves and closes: start once that is done.
+      model.sessionScope = nil
+      DispatchQueue.main.async(execute: rename)
     }
     .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
       guard let id else { return }
@@ -390,11 +395,21 @@ struct SidebarView: View {
     )
     .padding(.horizontal, 8).padding(.bottom, 4)
     // The field takes the keyboard as it appears: it can't be focused before it exists.
-    .onAppear { if Snapshots.requested == nil { filterFocused = true } }
+    // Only when just opened: coming back from the Sessions view must not take it from a chat.
+    .onAppear {
+      guard focusNewFilter else { return }
+      focusNewFilter = false
+      if Snapshots.requested == nil { filterFocused = true }
+    }
     // Left empty, it gives its row back to the list.
     .onChange(of: filterFocused) { was, now in
       if was && !now && !filtering { filterShown = false }
     }
+  }
+
+  private func openFilter() {
+    if showsFilter { filterFocused = true } else { focusNewFilter = true }
+    filterShown = true
   }
 
   private func closeFilter() {
@@ -420,7 +435,7 @@ struct SidebarView: View {
         ChromeIconButton(
           symbol: "magnifyingglass", help: "Filter chats in every project (⇧⌘F)", active: showsFilter, size: 22, iconSize: 11
         ) {
-          if showsFilter { closeFilter() } else { filterShown = true }
+          if showsFilter { closeFilter() } else { openFilter() }
         }
         .accessibilityLabel("Filter chats")
         .disabled(model.projects.isEmpty)

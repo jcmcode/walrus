@@ -581,7 +581,7 @@ public final class SubagentCoordinator {
     if let explicit = requestedWorkspace {
       if (explicit == "inherit" && policy == .require) || (explicit == "worktree" && policy == .forbid) {
         throw CoordinatorError(
-          "Subagent worktree policy is set to '\(policy.rawValue)' in Walrus Settings; workspace '\(explicit)' is not allowed."
+          "Walrus Settings › Subagents › Where subagents work is set to “\(policy == .require ? "Always a new worktree" : "Never a new worktree")”; workspace '\(explicit)' is not allowed."
         )
       }
       workspace = explicit

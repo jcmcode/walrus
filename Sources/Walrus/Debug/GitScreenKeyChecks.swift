@@ -63,6 +63,30 @@ enum GitScreenKeyChecks {
       press(esc, in: w)
       expect(model.githubProject == nil, "Esc didn't close the screen")
     }
+    // The list goes away under the keyboard: every issue was closed.
+    model.githubProject = project.id
+    model.githubFocusItem = feed.issues[0].id
+    mounted(GitHubView(project: project)) { w in
+      model.githubFeeds[project.id] = GitHubFeed(items: feed.pullRequests, fetchedAt: Date())
+      Snapshots.spin(0.3)
+      press(esc, in: w)
+      expect(model.githubProject == nil, "Esc didn't close a tab that became empty")
+    }
+    // ⌘↩ belongs to the palette while it is open, and to nothing once the list is hidden.
+    model.githubFeeds[project.id] = feed
+    model.githubProject = project.id
+    mounted(GitHubView(project: project)) { w in
+      model.showPalette = true
+      Snapshots.spin(0.2)
+      press(enter, .command, in: w)
+      expect(assigned() == nil, "⌘↩ assigned an issue under the palette")
+      model.showPalette = false
+      model.githubFeeds[project.id] = GitHubFeed(
+        items: feed.items, fetchedAt: Date(), error: "No GitHub remote", errorKind: .notGitHubRepo)
+      Snapshots.spin(0.2)
+      press(enter, .command, in: w)
+      expect(assigned() == nil, "⌘↩ assigned an issue that isn't shown")
+    }
     model.githubProject = nil
     model.githubFeeds[project.id] = nil
 

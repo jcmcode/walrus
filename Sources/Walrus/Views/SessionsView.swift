@@ -19,7 +19,9 @@ struct SessionsView: View {
   /// Snapshots pick a style without touching user defaults.
   var styleOverride: Style?
   @AppStorage("sessionsStyle") private var storedStyle = Style.board
+  @AppStorage("sidebarVisible") private var sidebarVisible = true
   @State private var filter = ""
+  @FocusState private var filterFocused: Bool
   @State private var drag = DragPreview<Int>()
   @State private var renaming: ThreadInfo?
   @State private var title = ""
@@ -27,17 +29,30 @@ struct SessionsView: View {
   private var projects: [Project] { model.projects.filter { scope.includes($0.id) } }
 
   var body: some View {
+    let waiting = model.sessionsWaitingOnSubagents
+    let status = { (t: ThreadInfo) in waiting.contains(t.id) ? .needsInput : model.status(of: t) }
     VStack(spacing: 0) {
       let columns = SessionOverview.columns(
         projects: projects, threads: projects.flatMap(model.kanbanThreads(in:)), matching: filter,
-        status: model.status(of:))
-      header(columns)
+        status: status)
+      header(SessionOverview.counts(threads: projects.flatMap(model.threads(in:)), status: status))
       switch style {
-      case .board: board(columns)
-      case .list: SessionList(projects: projects, filter: filter, onRename: rename)
+      case .board: board(columns, status: status)
+      case .list: SessionList(projects: projects, filter: filter, status: status, onRename: rename)
       }
     }
     .onDisappear { drag.clear() }
+    // ⌘F and ⇧⌘F, which otherwise go to the chat or the sidebar.
+    .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
+      guard requested else { return }
+      model.sidebarFilterRequested = false
+      filterFocused = true
+    }
+    // Esc clears a filter before it closes the view.
+    .background {
+      Button("") { if filter.isEmpty { model.sessionScope = nil } else { filter = "" } }
+        .keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true)
+    }
     // An automatic card can move to another column while its rename sheet is open.
     .alert(
       "Rename Session",
@@ -60,7 +75,9 @@ struct SessionsView: View {
     renaming = thread
   }
 
-  private func board(_ columns: [SessionKanbanColumn: [ThreadInfo]]) -> some View {
+  private func board(
+    _ columns: [SessionKanbanColumn: [ThreadInfo]], status: @escaping (ThreadInfo) -> ThreadStatus
+  ) -> some View {
     GeometryReader { geometry in
       let spacing: CGFloat = 12
       let inset: CGFloat = 16
@@ -69,7 +86,8 @@ struct SessionsView: View {
         HStack(spacing: spacing) {
           ForEach(SessionOverview.columnOrder, id: \.self) { column in
             KanbanLane(
-              scope: scope, column: column, threads: columns[column] ?? [], filtered: !filter.isEmpty, drag: drag,
+              scope: scope, column: column, threads: columns[column] ?? [], filtered: !filter.isEmpty,
+              ordered: filter.isEmpty && projects.count == 1, showsProject: projects.count > 1, status: status, drag: drag,
               onRename: rename
             )
             .frame(width: width)
@@ -82,9 +100,29 @@ struct SessionsView: View {
     }
   }
 
+  /// Stands in for the sidebar's project list while that is collapsed.
+  private var projectMenu: some View {
+    Menu {
+      Button("All projects") { model.openSessions() }
+      Divider()
+      ForEach(model.projects) { project in Button(project.name) { model.openSessions(.project(project.id)) } }
+    } label: {
+      HStack(spacing: 5) {
+        Text(scope.projectID == nil ? "All projects" : projects.first?.name ?? "").lineLimit(1)
+        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold))
+      }
+      .font(Theme.ui(12, .medium)).foregroundStyle(Theme.textDim)
+      .padding(.horizontal, 9).frame(height: 28)
+      .outlined(Theme.sidebar, radius: Theme.radius)
+    }
+    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+    .frame(maxWidth: 180).fixedSize()
+    .accessibilityLabel("Project shown")
+  }
+
   /// The top bar names the view and the project; this says how things stand.
-  private func header(_ columns: [SessionKanbanColumn: [ThreadInfo]]) -> some View {
-    let waiting = columns[.needsInput]?.count ?? 0, working = columns[.working]?.count ?? 0
+  private func header(_ counts: (needsYou: Int, working: Int)) -> some View {
+    let waiting = counts.needsYou, working = counts.working
     return HStack(spacing: 10) {
       Text(waiting == 0 ? "Nothing needs you" : waiting == 1 ? "1 session needs you" : "\(waiting) sessions need you")
         .font(Theme.ui(16, .semibold))
@@ -94,10 +132,16 @@ struct SessionsView: View {
       Text(working == 0 ? "" : "\(working) working")
         .font(Theme.ui(13)).foregroundStyle(Theme.textMuted).lineLimit(1)
       Spacer(minLength: 8)
+      if !sidebarVisible && model.projects.count > 1 { projectMenu }
       HStack(spacing: 6) {
         Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
         TextField("Filter sessions", text: $filter)
           .textFieldStyle(.plain).font(Theme.ui(12)).foregroundStyle(Theme.text)
+          .focused($filterFocused)
+          .onKeyPress(.escape) {
+            if filter.isEmpty { model.sessionScope = nil } else { filter = "" }
+            return .handled
+          }
         if !filter.isEmpty {
           Button { filter = "" } label: {
             Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textMuted)
@@ -117,7 +161,6 @@ struct SessionsView: View {
       .fixedSize()
       ChromeIconButton(symbol: "xmark", help: "Back to the project (Esc)", size: 26) { model.sessionScope = nil }
         .accessibilityLabel("Back to the project")
-        .keyboardShortcut(.cancelAction)
     }
     .padding(.leading, 20).padding(.trailing, 12)
     .frame(height: 52)
@@ -165,8 +208,12 @@ struct SidebarModeSwitch: View {
       SegmentButton(title: "Project", symbol: "folder", active: !sessions, fills: true) { model.sessionScope = nil }
         .help("One project and its chats")
       // The project view can't show what waits in other projects, so the way there does.
+      let waiting = model.sessionsWaitingOnSubagents
+      let needsYou = sessions ? 0 : SessionOverview.counts(
+        threads: model.projects.flatMap(model.threads(in:)),
+        status: { waiting.contains($0.id) ? .needsInput : model.status(of: $0) }).needsYou
       SegmentButton(
-        title: "Sessions", symbol: SessionsView.symbol, active: sessions, badge: sessions ? 0 : model.attention,
+        title: "Sessions", symbol: SessionsView.symbol, active: sessions, badge: needsYou,
         fills: true
       ) { if !sessions { model.openSessions() } }
       .help("Every project's sessions at once (⇧⌘K)")
@@ -185,31 +232,37 @@ struct SessionProjectList: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 2) {
-        let all = model.projects.reduce(into: (count: 0, activity: ProjectActivity())) { sum, project in
-          sum.count += model.threads(in: project).count
-          let own = model.projectActivity[project.id] ?? ProjectActivity()
-          sum.activity.running += own.running
-          sum.activity.needsInput += own.needsInput
+        let waiting = model.sessionsWaitingOnSubagents
+        let activity = { (threads: [ThreadInfo]) in
+          let counts = SessionOverview.counts(
+            threads: threads, status: { waiting.contains($0.id) ? .needsInput : model.status(of: $0) })
+          return ProjectActivity(running: counts.working, needsInput: counts.needsYou)
         }
+        let all = model.projects.flatMap(model.threads(in:))
         SessionProjectRow(
-          name: "All projects", color: nil, count: all.count, activity: all.activity, active: scope == .all
+          name: "All projects", color: nil, count: all.count, activity: activity(all), active: scope == .all
         ) { model.openSessions() }
         SectionLabel("Projects").padding(.leading, 6).padding(.top, 12).padding(.bottom, 4)
         ForEach(model.projects) { project in
           SessionProjectRow(
             name: project.name, color: Theme.projectColor(project), count: model.threads(in: project).count,
-            activity: model.projectActivity[project.id] ?? ProjectActivity(),
+            activity: activity(model.threads(in: project)),
             active: scope.projectID == project.id
           ) { model.openSessions(.project(project.id)) }
           .contextMenu {
             Button("Open Project") { model.jumpToProject(project.id) }
-            NewSessionMenuItems(project: project)
+            Divider()
+            ProjectContextMenu(project: project)
           }
         }
       }
       .padding(.horizontal, 8).padding(.vertical, 8)
     }
     .scrollBounceBehavior(.basedOnSize)
+    .dropDestination(for: URL.self) { urls, _ in
+      for u in urls where u.hasDirectoryPath { model.addProject(path: u.path) }
+      return true
+    }
   }
 }
 
@@ -240,8 +293,7 @@ private struct SessionProjectRow: View {
           .foregroundStyle(active || hover ? Theme.text : Theme.textDim)
           .lineLimit(1).truncationMode(.middle)
         Spacer(minLength: 4)
-        // Unread is for banners; here only what a session is doing counts.
-        ProjectActivityBadges(activity: ProjectActivity(running: activity.running, needsInput: activity.needsInput))
+        ProjectActivityBadges(activity: activity)
         Text("\(count)").font(Theme.ui(11)).monospacedDigit().foregroundStyle(Theme.textMuted)
           .frame(minWidth: 16, alignment: .trailing)
       }
@@ -294,6 +346,8 @@ private extension UTType {
 }
 
 private struct KanbanCardDrag: Codable, Transferable {
+  /// The column a drag started in, so a lane doesn't offer a drop that would do nothing.
+  @MainActor static var source: SessionKanbanColumn?
   let id: UUID
   let projectID: UUID
   let column: SessionKanbanColumn
@@ -310,11 +364,13 @@ private struct KanbanLane: View, DropDelegate {
   let threads: [ThreadInfo]
   /// A filter is hiding cards, so a position among those left says nothing about the order.
   let filtered: Bool
+  /// The cards are one project's, all of them: only then is there an order of the user's own.
+  let ordered: Bool
+  let showsProject: Bool
+  let status: (ThreadInfo) -> ThreadStatus
   let drag: DragPreview<Int>
   let onRename: (ThreadInfo) -> Void
   @State private var dropID = UUID()
-  /// Cards have an order of the user's own only within one project.
-  private var ordered: Bool { scope != .all && !filtered }
   private let inset: CGFloat = 8
   private let spacing: CGFloat = 8
   private var stride: CGFloat { KanbanCard.height + spacing }
@@ -341,8 +397,13 @@ private struct KanbanLane: View, DropDelegate {
           // coordinates and needs no row measurements or changes to the layout during a drag.
           LazyVStack(spacing: spacing) {
             ForEach(threads) { thread in
-              KanbanCard(column: column, thread: thread, showsProject: scope == .all, onRename: onRename)
-                .draggable(KanbanCardDrag(id: thread.id, projectID: thread.projectID, column: column)) {
+              KanbanCard(
+                column: column, thread: thread, status: thread.archived ? .idle : status(thread), showsProject: showsProject,
+                onRename: onRename)
+                .draggable({
+                  KanbanCardDrag.source = column
+                  return KanbanCardDrag(id: thread.id, projectID: thread.projectID, column: column)
+                }()) {
                   Text(thread.title)
                     .font(Theme.ui(12))
                     .foregroundStyle(Theme.text)
@@ -379,7 +440,7 @@ private struct KanbanLane: View, DropDelegate {
     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
     .overlay {
       RoundedRectangle(cornerRadius: Theme.radiusLarge)
-        .strokeBorder(drag.target?.id == dropID ? Theme.accent.opacity(0.7) : Theme.border)
+        .strokeBorder(drag.target?.id == dropID && (ordered || KanbanCardDrag.source != column) ? Theme.accent.opacity(0.7) : Theme.border)
         .allowsHitTesting(false)
     }
   }
@@ -407,7 +468,12 @@ private struct KanbanLane: View, DropDelegate {
         guard model.sessionScope == scope, ordered || payload.column != column,
           let project = model.projects.first(where: { $0.id == payload.projectID })
         else { return }
-        model.moveKanbanThread(payload.id, in: project, from: payload.column, to: column, before: anchor)
+        if ordered {
+          model.moveKanbanThread(payload.id, in: project, from: payload.column, to: column, before: anchor)
+        } else if let thread = model.threadInfo(for: payload.id) {
+          // Only the column: placing it would write an order for the whole project.
+          model.editSidebar(in: project.id) { $0.pinKanbanThread(thread, to: column) }
+        }
       }
     }
     return true
@@ -418,6 +484,7 @@ private struct KanbanCard: View {
   @Environment(AppModel.self) private var model
   let column: SessionKanbanColumn
   let thread: ThreadInfo
+  let status: ThreadStatus
   let showsProject: Bool
   let onRename: (ThreadInfo) -> Void
   @State private var hovered = false
@@ -426,7 +493,7 @@ private struct KanbanCard: View {
   var body: some View {
     let project = model.project(for: thread)
     let pinned = project?.kanban?.overrides[thread.id] != nil
-    let status = thread.archived ? .idle : model.status(of: thread)
+    let activity = sessionActivity(thread, status: status, model: model)
     let shape = RoundedRectangle(cornerRadius: Theme.radius)
     Button {
       model.selection = thread.id
@@ -438,7 +505,7 @@ private struct KanbanCard: View {
           .lineLimit(2)
           .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
           .padding(.trailing, 20)
-        Text(sessionActivity(thread, model: model) ?? thread.branch ?? " ")
+        Text(activity ?? thread.branch ?? " ")
           .font(Theme.ui(11)).foregroundStyle(Theme.textDim)
           .lineLimit(1).truncationMode(.tail)
           .padding(.top, 4)
@@ -466,14 +533,16 @@ private struct KanbanCard: View {
       .background(hovered ? Theme.raised : Theme.panel, in: shape)
       .overlay {
         shape.strokeBorder(
-          column == .needsInput && !pinned ? Theme.amber.opacity(0.45) : (hovered ? Theme.borderStrong : Theme.border))
+          status == .needsInput || status == .error ? Theme.amber.opacity(0.45) : (hovered ? Theme.borderStrong : Theme.border))
       }
       .contentShape(Rectangle())
     }
     .help(thread.title)
     .accessibilityLabel(
-      [thread.title, model.agentName(thread.agent), project?.name, threadStatusLabel(status)]
-        .compactMap { $0 }.joined(separator: ", "))
+      [
+        thread.title, model.agentName(thread.agent), project?.name, statusNote(status) ?? threadStatusLabel(status), activity,
+        "updated \(thread.updated.formatted(.relative(presentation: .named)))",
+      ].compactMap { $0 }.joined(separator: ", "))
     .buttonStyle(.plain)
     .accessibilityHint("Opens the session")
     .onHover { hovered = $0 }
@@ -483,7 +552,9 @@ private struct KanbanCard: View {
         Menu("Move to") {
           ForEach(SessionOverview.columnOrder.filter { $0 != column }, id: \.self) { target in
             Button(target.title) {
-              if let project { model.moveKanbanThread(thread.id, in: project, from: column, to: target) }
+              if let latest = model.threadInfo(for: thread.id) {
+                model.editSidebar(in: thread.projectID) { $0.pinKanbanThread(latest, to: target) }
+              }
             }
           }
         }
@@ -525,12 +596,13 @@ private struct KanbanCard: View {
 /// What a session is doing or last said. Nil until it has been opened in this run: reading every
 /// transcript from disk to fill in a line would make the view slow to open.
 @MainActor
-private func sessionActivity(_ thread: ThreadInfo, model: AppModel) -> String? {
-  guard let session = model.existingSession(thread.id) else { return nil }
+private func sessionActivity(_ thread: ThreadInfo, status: ThreadStatus, model: AppModel) -> String? {
+  guard let session = model.existingSession(thread.id), session.status == .needsInput || status != .needsInput
+  else { return status == .needsInput ? "A subagent needs you" : nil }
   if session.status == .needsInput {
     // The request itself is read in full on its card in the chat; this only says what it is about.
     guard let tool = session.permission?.tool else { return "Waiting for your answer" }
-    return NotificationText.command(of: tool).map { "Asks to run " + CommandRequest.visible(subagentFirstLine($0)) } ?? tool.title
+    return CommandRequest.preview(of: tool) ?? CommandRequest.visible(tool.title)
   }
   return crossSubagentActivityLine(session)
 }
@@ -541,12 +613,13 @@ private struct SessionList: View {
   @Environment(AppModel.self) private var model
   let projects: [Project]
   let filter: String
+  let status: (ThreadInfo) -> ThreadStatus
   let onRename: (ThreadInfo) -> Void
 
   var body: some View {
     let groups = projects.map { project in
       (project: project, rows: SessionOverview.rows(
-        in: project, threads: model.threads(in: project), matching: filter, status: model.status(of:)))
+        in: project, threads: model.threads(in: project), matching: filter, status: status))
     }.filter { !$0.rows.isEmpty }
     ScrollView {
       // Lazy: every row and heading has a fixed height, and there can be hundreds.
@@ -563,7 +636,7 @@ private struct SessionList: View {
           }
           .padding(.horizontal, 10).frame(height: 40, alignment: .center)
           .accessibilityElement(children: .contain)
-          ForEach(group.rows) { SessionListRow(thread: $0, onRename: onRename) }
+          ForEach(group.rows) { SessionListRow(thread: $0, status: status($0), onRename: onRename) }
         }
         if groups.isEmpty {
           Text(filter.isEmpty ? "No sessions yet" : "No sessions match “\(filter)”")
@@ -579,11 +652,11 @@ private struct SessionList: View {
 private struct SessionListRow: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
+  let status: ThreadStatus
   let onRename: (ThreadInfo) -> Void
   @State private var hover = false
 
   var body: some View {
-    let status = model.status(of: thread)
     Button { model.selection = thread.id } label: {
       HStack(spacing: 10) {
         StatusDot(status: status)
@@ -593,7 +666,7 @@ private struct SessionListRow: View {
           .foregroundStyle(Theme.text)
           .lineLimit(1)
           .layoutPriority(1)
-        Text(sessionActivity(thread, model: model) ?? "")
+        Text(sessionActivity(thread, status: status, model: model) ?? "")
           .font(Theme.ui(12)).foregroundStyle(Theme.textMuted).lineLimit(1)
           .frame(maxWidth: .infinity, alignment: .leading)
         if status != .idle {

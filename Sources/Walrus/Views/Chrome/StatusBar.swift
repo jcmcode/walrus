@@ -25,7 +25,9 @@ struct StatusBar: View {
           .help(msg.detail ?? msg.text)
         } else if let t = thread {
           location(t)
-        } else if let p = model.activeProject {
+        } else if model.sessionScope == .all {
+          item(model.projects.count == 1 ? "1 project" : "\(model.projects.count) projects", symbol: "square.stack", color: Theme.textDim)
+        } else if let p = model.newThreadTarget {
           projectItem(p)
         } else {
           item("No projects", symbol: "folder", color: Theme.textMuted)

@@ -51,6 +51,13 @@ extension AppModel {
     return out
   }
 
+  /// Sessions with a subagent that waits on the user. A subagent has no card or row, so its
+  /// owner is what needs them.
+  var sessionsWaitingOnSubagents: Set<UUID> {
+    Set(threads.lazy.filter { $0.isSubagent && !$0.isHidden && self.status(of: $0) == .needsInput }
+      .compactMap { IslandActivity.owner(of: $0, in: self.threads) })
+  }
+
   private func attentionCandidates(waiting: [UUID: UUID]) -> [ThreadNavigation.Candidate] {
     allSidebarThreads.map {
       ThreadNavigation.Candidate(

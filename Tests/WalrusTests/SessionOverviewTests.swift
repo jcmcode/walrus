@@ -43,6 +43,22 @@ func sessionOverviewTests(_ t: T) throws {
   t.eq(titles([api, docs], .ready), ["New", "Between", "Old"])
   t.eq(titles([api, docs], .done), ["Archived", "Asking"])
 
+  // Counts follow what sessions are doing, not where their cards were put.
+  let counts = SessionOverview.counts(threads: threads, status: status)
+  t.eq(counts.needsYou, 1)
+  t.eq(counts.working, 1)
+  t.eq(SessionOverview.counts(threads: [old], status: { _ in .error }).needsYou, 1)
+  t.eq(SessionOverview.counts(threads: [archived, child], status: { _ in .needsInput }).needsYou, 0)
+
+  // Keeping a card in a column leaves the project's order unset, so it still sorts by activity.
+  var kept = Project(name: "kept", path: "/tmp/kept")
+  let first = thread("First", kept, updated: 1), second = thread("Second", kept, updated: 2)
+  kept.pinKanbanThread(first, to: .done)
+  let later = thread("Later", kept, updated: 3)
+  let columns = SessionOverview.columns(projects: [kept], threads: [first, second, later], status: { _ in .idle })
+  t.eq(columns[.ready]?.map(\.title), ["Later", "Second"])
+  t.eq(columns[.done]?.map(\.title), ["First"])
+
   // The filter reads titles, branches, agents and project names, a word at a time.
   t.eq(titles([api, docs], .ready, "links"), ["Between"])
   t.eq(titles([api, docs], .ready, "DOCS claude"), ["Between"])

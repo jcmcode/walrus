@@ -46,7 +46,10 @@ struct SubagentsSettings: View {
         .setting(.subagentBridge)
       }
 
-      SettingsSection(SettingID.subagentRoles.title) {
+      SettingsSection(
+        SettingID.subagentRoles.title,
+        note: "An agent that can start others gets Walrus's subagent tools and skill in its sessions."
+      ) {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 9) {
           GridRow {
             Text("Agent").frame(maxWidth: .infinity, alignment: .leading)

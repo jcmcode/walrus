@@ -32,6 +32,23 @@ public enum SessionOverview {
     return out
   }
 
+  /// How many sessions wait on the user (errors included) and how many work, from what they are
+  /// doing now. Where a card was put on the board, and any filter, don't change either, so
+  /// "nothing needs you" is only said when it is so.
+  public static func counts(
+    threads: [ThreadInfo], status: (ThreadInfo) -> ThreadStatus
+  ) -> (needsYou: Int, working: Int) {
+    var out = (needsYou: 0, working: 0)
+    for thread in threads where !thread.archived && !thread.isHidden && !thread.isSubagent {
+      switch SessionKanbanColumn.derived(for: thread, status: status(thread)) {
+      case .needsInput: out.needsYou += 1
+      case .working: out.working += 1
+      case .ready, .done: break
+      }
+    }
+    return out
+  }
+
   /// One project's sessions for the list: waiting on the user, then working, then the rest,
   /// newest first within each. Archived ones are left to the board's Done column.
   public static func rows(
@@ -51,6 +68,7 @@ public enum SessionOverview {
 
   /// Every word has to appear somewhere in the title, branch, agent or project name.
   public static func matches(_ thread: ThreadInfo, project: Project, filter: String) -> Bool {
+    guard filter.contains(where: { !$0.isWhitespace }) else { return true }
     let text = [thread.title, thread.branch ?? "", thread.agent, project.name].joined(separator: "\n")
     return filter.split(whereSeparator: \.isWhitespace).allSatisfy { text.localizedCaseInsensitiveContains($0) }
   }

@@ -16,17 +16,24 @@ struct RambleSettings: View {
       SettingsSection(
         "Planner", note: "Changes apply to new rambles. To switch an open one, use Restart Planner in it."
       ) {
-        Picker(selection: $model.config.planner.agent) {
+        // Cleared here rather than in `onChange`, which would also wipe what Reset just set.
+        Picker(
+          selection: Binding(
+            get: { model.config.planner.agent },
+            set: { agent in
+              guard agent != model.config.planner.agent else { return }
+              var planner = model.config.planner
+              planner.agent = agent
+              planner.model = nil
+              planner.effort = nil
+              model.config.planner = planner
+            })
+        ) {
           ForEach(model.agentChoices(keeping: model.config.planner.agent)) { Text($0.name).tag($0.id) }
         } label: {
           SettingLabel(.planner, "Reads your ramble and the project, never edits it, and proposes agent sessions.")
         }
         .setting(.planner)
-        .onChange(of: model.config.planner.agent) { old, new in
-          guard old != new else { return }
-          model.config.planner.model = nil
-          model.config.planner.effort = nil
-        }
         Picker(selection: $model.config.planner.model) {
           Text("Agent default").tag(String?.none)
           ForEach(modelChoices, id: \.self) { Text($0).tag(String?.some($0)) }
