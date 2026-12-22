@@ -91,6 +91,22 @@ struct NewThreadSheet: View {
         // Agent selector cards
         VStack(alignment: .leading, spacing: 6) {
           sectionLabel("AGENT")
+          if enabledAgents.isEmpty {
+            // No agent to pick is otherwise a blank row over a dead Create button.
+            VStack(alignment: .leading, spacing: 8) {
+              Text("No coding agent is installed and turned on. Install one (Claude Code, Codex, Antigravity, Cursor or Grok), or turn one on in Settings › Agents.")
+                .font(Theme.ui(11.5))
+                .foregroundStyle(Theme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+              Button {
+                dismiss()
+                model.showSetup = true
+              } label: {
+                Text("Set Up Walrus…").font(Theme.ui(11.5, .semibold)).foregroundStyle(Theme.accent)
+              }
+              .buttonStyle(.plain)
+            }
+          }
           HStack(spacing: 8) {
             ForEach(enabledAgents) { spec in
               let active = agent == spec.id

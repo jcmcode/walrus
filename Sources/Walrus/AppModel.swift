@@ -338,6 +338,10 @@ final class AppModel {
   var showPalette = false
   /// Presents the Cross-Agent Subagents setup flow (first-run or reopened from Settings / ⌘K).
   var showSubagentSetup = false
+  /// The "Set Up Walrus" checklist of tools the app needs on this Mac (`SetupSheet`).
+  var showSetup = false
+  /// What this Mac is missing, refreshed with the agent probe. nil until the first check.
+  var setupReport: SetupReport?
   /// Mirrors `subagentCoordinator.bridge.isRunning` so Settings / Setup views observe live status.
   private(set) var subagentBridgeRunning = false
   /// Non-nil → the detail area shows this project's GitHub issues & PRs instead of a thread.
@@ -1533,10 +1537,15 @@ final class AppModel {
     let specs = config.agents
     readinessTask?.cancel()
     readinessTask = Task { [weak self] in
-      let (probed, installed) = await Task.detached(priority: .utility) {
-        (SubagentCoordinator.probeReadiness(for: specs.filter(\.enabled)), specs.filter(\.isInstalled))
+      let (probed, installed, setup) = await Task.detached(priority: .utility) {
+        let installed = specs.filter(\.isInstalled)
+        return (
+          SubagentCoordinator.probeReadiness(for: specs.filter(\.enabled)), installed,
+          SetupCheck.run(installedAgents: installed.filter(\.enabled))
+        )
       }.value
       guard !Task.isCancelled, let self else { return }
+      if self.setupReport != setup { self.setupReport = setup }
       let ready = Set(probed.filter(\.isInstalled).map(\.id)).intersection(installed.map(\.id))
       if self.readyAgentIDs != ready { self.readyAgentIDs = ready }
       let ids = Set(installed.map(\.id))

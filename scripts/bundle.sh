@@ -22,6 +22,9 @@ cp "$BIN/walrus-mcp" "$APP/Contents/MacOS/walrus-mcp"
 # SwiftPM resource bundles (libghostty resources etc.)
 for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$APP/Contents/Resources/"; done
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+# The installer, for Set Up Walrus › Install Missing Tools (`install.sh --deps-only` in Terminal):
+# a disk image install never ran it, and the bundled copy always matches this build.
+cp scripts/install.sh "$APP/Contents/Resources/install.sh"
 # Sparkle (auto-updates). The executable's rpath includes @executable_path/../Frameworks.
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"

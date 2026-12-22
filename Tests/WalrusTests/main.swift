@@ -11,6 +11,7 @@ if CommandLine.arguments.dropFirst().first == "--session-host" {
 runSuites([
   ("handoff.workspace", handoffWorkspaceTests),
   ("launch.activation", launchActivationTests),
+  ("setup.check", setupCheckTests),
   ("store", storeTests),
   ("session.launchOptions", threadLaunchOptionsTests),
   ("ramble.parse", rambleParseTests),

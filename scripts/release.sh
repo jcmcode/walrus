@@ -131,7 +131,8 @@ may say it can't verify the developer: open **System Settings › Privacy & Secu
 
 Apple silicon, macOS 14+. The one-line installer checks your system, installs missing
 prerequisites via Homebrew (git, tmux, Node.js 22+, optional gh), and can help install Claude Code
-or Codex if no agent CLIs are found (use \`--skip-deps\` to install Walrus.app only)."
+or Codex if no agent CLIs are found (use \`--skip-deps\` to install Walrus.app only). After a disk
+image install, Walrus lists what is missing on first launch and can install it for you."
 gh release create "$TAG" "$OUT/$DMG" "$OUT/$ZIP" "$OUT/appcast.xml" -R "$REPO" \
   --title "$TITLE" --notes "$BODY"
 echo "published $TAG"

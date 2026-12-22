@@ -46,26 +46,32 @@ A lightweight native macOS app for working with all your coding agents in one pl
 
 > **Beta:** Walrus is in beta until 1.0. Expect rough edges, and please file issues.
 
-Requires an Apple silicon Mac on macOS 14+ and at least one coding agent signed in (Claude Code,
-Codex, or Antigravity `agy`).
+Requires an Apple silicon Mac on macOS 14+ and an account with at least one coding agent (Claude
+Code, Codex, Antigravity `agy`, Cursor or Grok). Nothing else has to be installed first.
 
-**One line** (assesses your Mac, installs missing prerequisites via Homebrew — git, tmux,
-Node.js 22+, optional `gh` — optionally offers to install Claude Code or Codex if none are found,
-and installs or updates `/Applications/Walrus.app`):
+**One line.** Paste this into Terminal. It checks your Mac, lists what is missing (git, tmux,
+Node.js 22+ and optionally `gh`) and asks before installing it with Homebrew, offers to install
+Claude Code or Codex if you have no agent yet, and installs or updates `/Applications/Walrus.app`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jcmcode/walrus/main/scripts/install.sh | bash
 ```
 
-Pass `--check` to preview without changing anything, or `--skip-deps` to install only `Walrus.app`
-(on macOS 14 Sonoma where Homebrew may not have a prebuilt Node bottle, install Node.js 22+ from
-nodejs.org if needed).
+Pass `--check` to preview without changing anything, `--yes` to install the missing tools without
+being asked, or `--skip-deps` to install only `Walrus.app`.
+Append flags as `| bash -s -- --check`.
+
+Homebrew needs an administrator account. Without one the installer still works: it installs
+Node.js from nodejs.org into `~/.local`, puts Walrus in `~/Applications`, and lists what an
+administrator would have to add (tmux, and git if the Command Line Tools are missing). It does the
+same for Node.js when Homebrew has no build for your macOS.
 
 **Or the disk image:** download [Walrus.dmg](https://github.com/jcmcode/walrus/releases/latest/download/Walrus.dmg),
-open it and drag Walrus to Applications (requires `git`, `tmux`, and Node.js 22+ for the Claude/Codex
-ACP adapters, which install automatically on first use; `gh` is optional for GitHub PR/CI badges).
-Walrus isn't notarized by Apple yet, so the first launch may be blocked: open
-**System Settings › Privacy & Security** and click **Open Anyway** (once).
+open it and drag Walrus to Applications. Walrus isn't notarized by Apple yet, so the first launch
+is blocked: open **System Settings › Privacy & Security** and click **Open Anyway** (once).
+On first launch Walrus checks for a coding agent, Node.js, git and tmux, and **Set Up Walrus**
+lists what is missing; **Install Missing Tools…** runs the same installer for those in Terminal.
+Open it again any time from the command palette (⌘K › Set Up Walrus…).
 
 The installer links the global `walrus-subagents` skill in `~/.agents/skills` to the copy inside
 Walrus.app. A disk image install sets up the link on first launch. App updates then update the

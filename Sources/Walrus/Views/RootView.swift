@@ -14,6 +14,7 @@ struct RootView: View {
   @Environment(\.surfacePreview) private var preview
   @State private var git: ChromeGitMonitor
   @State private var fullScreen = false
+  @State private var firstRunSheetOffered = false
   @AppStorage("sidebarVisible") private var sidebarVisible = true
   @AppStorage("sidebarWidth") private var sidebarWidthStored: Double = Theme.sidebarDefaultWidth
 
@@ -82,10 +83,25 @@ struct RootView: View {
     }
     .onAppear {
       ScratchWindows.openWindowAction = openWindow
-      if Snapshots.requested == nil && !model.config.subagentsSetupComplete {
+      // These runs never probe the Mac, so there is no setup report to wait for.
+      if Snapshots.requested == nil, DemoData.isEnabled || Snapshots.isIsolatedRun,
+        !model.config.subagentsSetupComplete
+      {
         DispatchQueue.main.async {
           if !model.config.subagentsSetupComplete { model.showSubagentSetup = true }
         }
+      }
+    }
+    // Once per launch, when the first check of this Mac comes back: a Mac that can't run
+    // a chat yet gets the setup checklist, and the subagent flow waits for a later launch
+    // (it configures agents, and there are none).
+    .onChange(of: model.setupReport == nil, initial: true) { _, pending in
+      guard !pending, !firstRunSheetOffered, Snapshots.requested == nil else { return }
+      firstRunSheetOffered = true
+      if model.setupReport?.isBlocked == true {
+        model.showSetup = true
+      } else if !model.config.subagentsSetupComplete {
+        model.showSubagentSetup = true
       }
     }
     .sheet(item: $model.newThreadProject) { project in
@@ -107,6 +123,9 @@ struct RootView: View {
     .sheet(isPresented: $model.showSubagentSetup) {
       SubagentSetupSheet(isFirstRun: !model.config.subagentsSetupComplete)
         .environment(model)
+    }
+    .sheet(isPresented: $model.showSetup) {
+      SetupSheet().environment(model)
     }
     .overlay {
       if model.showPalette {
@@ -252,6 +271,7 @@ struct EmptyStateView: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: 340)
         }
+        SetupNotice()
         primaryButton("Add Project…", icon: Image(systemName: "folder.badge.plus").font(.system(size: 12))) {
           ProjectPicker.present(model)
         }
@@ -275,6 +295,7 @@ struct EmptyStateView: View {
           }
         }
 
+        SetupNotice()
         primaryButton(
           project.map { "New Thread in \($0.name)" } ?? "New Thread",
           icon: Image(systemName: "plus").font(.system(size: 11.5, weight: .bold))

@@ -165,6 +165,7 @@ enum Snapshots {
       (ThreadNavSnapshots.self, ThreadNavSnapshots.render),
       (LandingSnapshots.self, LandingSnapshots.render),
       (MarkdownSnapshots.self, MarkdownSnapshots.render),
+      (SetupSnapshots.self, SetupSnapshots.render),
     ]
     for (area, render) in areas where want(area) { autoreleasepool { render(r) } }
     if only == ["HandoffFlow"] {

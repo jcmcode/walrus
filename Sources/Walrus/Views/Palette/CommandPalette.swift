@@ -480,6 +480,13 @@ private extension CommandPalette {
     }
     out.append(
       PaletteItem(
+        id: "setup-check", category: "Actions",
+        title: "Set Up Walrus…",
+        subtitle: model.setupReport?.headline ?? "Check the agents and tools Walrus uses on this Mac",
+        symbol: "checklist", tint: Theme.accent,
+        action: { [model] in model.showSetup = true }))
+    out.append(
+      PaletteItem(
         id: "subagent-setup", category: "Actions",
         title: "Set Up Cross-Agent Subagents…",
         subtitle: "Configure which agents can invoke and run as subagents",

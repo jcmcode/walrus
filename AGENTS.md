@@ -176,6 +176,10 @@ Read [agent-docs/status.md](agent-docs/status.md) before changing Status; it als
 
 Read [agent-docs/state-layout.md](agent-docs/state-layout.md) before changing persisted state, workspace layouts or pane ownership.
 
+### Install and first-run setup
+
+`scripts/install.sh` is served from `main` and shipped in the bundle. `SetupCheck` (`WalrusCore/Setup/`) is the app's check for an agent, Node.js, git and tmux; `SetupSheet` shows it and runs the bundled script with `--deps-only` in Terminal. The app installs nothing itself. A new requirement goes in both. Test the script with a throwaway `HOME` and `--deps-only`: skill sync writes the real `~/.agents/skills` whatever `HOME` says.
+
 ### Other subsystems in WalrusCore
 
 `Git/` (status/diff parsing and stage/unstage/discard, driven by the diff panel), `GitHub/` (feed and PR/CI badges via the `gh` CLI), `Usage/` (Claude, agy and Cursor limits probed from each CLI's own `/usage` screen in hidden tmux, Codex limits read from its local session logs), `Notifications/`, `Files/` (file index, tree, syntax, content search, external editor).

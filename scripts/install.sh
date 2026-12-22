@@ -7,13 +7,18 @@
 # installs anything outstanding via Homebrew (installing Homebrew first if needed),
 # optionally helps install coding agent CLIs (Claude Code / Codex) when none are found,
 # then downloads Walrus.zip from the latest GitHub release into /Applications/Walrus.app.
+# Without an administrator account there is no Homebrew: Node.js then comes from
+# nodejs.org into ~/.local, and Walrus goes to ~/Applications.
 # Files fetched with curl aren't quarantined, so there's no Gatekeeper prompt.
 # After this, Walrus keeps itself up to date.
 #
 # Options (pass via `bash -s -- <flags>`):
 #   --check, --dry-run   Assess the system and print what would be installed, then exit.
 #   --skip-deps          Install/update Walrus.app without installing system dependencies.
+#   --deps-only          Install missing dependencies only; leave Walrus.app alone
+#                        (what Walrus's own "Install Missing Tools" runs).
 #   --skip-agents        Do not prompt to install coding agent CLIs when none are found.
+#   -y, --yes            Install missing dependencies without asking first.
 #   --no-open            Do not launch Walrus after installing.
 #   -h, --help           Show this help message.
 set -euo pipefail
@@ -24,20 +29,28 @@ main() {
   local DEST="/Applications/Walrus.app"
   local MIN_MACOS_MAJOR=14
   local MIN_NODE_MAJOR=22
+  # Release line fetched from nodejs.org when Homebrew can't provide Node.js.
+  local NODE_FALLBACK_LINE=24
 
   local CHECK_ONLY=0
   local SKIP_DEPS="${WALRUS_SKIP_DEPS:-0}"
+  local DEPS_ONLY=0
   local SKIP_AGENTS="${WALRUS_SKIP_AGENTS:-0}"
   local NO_OPEN="${WALRUS_NO_OPEN:-0}"
+  local ASSUME_YES="${WALRUS_YES:-0}"
 
   usage() {
     cat <<'EOF'
-Usage: install.sh [--check | --dry-run] [--skip-deps] [--skip-agents] [--no-open] [-h | --help]
+Usage: install.sh [--check | --dry-run] [--skip-deps | --deps-only] [--skip-agents] [-y | --yes] [--no-open] [-h | --help]
 
 Assesses your Mac for Walrus's requirements (git, tmux, Node.js >= 22 + npm,
-GitHub CLI), installs any missing dependencies via Homebrew, optionally offers
+GitHub CLI), lists what is missing and asks before installing it via Homebrew
+(--yes skips the question), optionally offers
 to install Claude Code or Codex if no agent CLIs are found, and installs the
 latest Walrus release into /Applications/Walrus.app.
+
+Without an administrator account, Homebrew can't be installed: Node.js is then
+installed from nodejs.org into ~/.local and Walrus into ~/Applications.
 EOF
   }
 
@@ -45,13 +58,19 @@ EOF
     case "$1" in
       --check|--dry-run) CHECK_ONLY=1 ;;
       --skip-deps) SKIP_DEPS=1 ;;
+      --deps-only) DEPS_ONLY=1 ;;
       --skip-agents) SKIP_AGENTS=1 ;;
       --no-open) NO_OPEN=1 ;;
+      -y|--yes) ASSUME_YES=1 ;;
       -h|--help) usage; exit 0 ;;
       *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
     shift
   done
+  if [ "$SKIP_DEPS" = 1 ] && [ "$DEPS_ONLY" = 1 ]; then
+    echo "--skip-deps and --deps-only can't be combined." >&2
+    exit 2
+  fi
 
   if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     C_BOLD=$'\033[1m'
@@ -141,6 +160,16 @@ EOF
     TARGET_HOME="$HOME"
     TARGET_SHELL="${SHELL:-/bin/zsh}"
   fi
+
+  # Homebrew's installer, the Command Line Tools and /Applications all need an administrator.
+  local IS_ADMIN=0
+  if [ "$EUID" -eq 0 ]; then
+    IS_ADMIN=1
+  elif /usr/bin/id -Gn 2>/dev/null | /usr/bin/tr ' ' '\n' | /usr/bin/grep -qx admin; then
+    IS_ADMIN=1
+  fi
+  # The PATH the user's shell really has, before this script adds to it.
+  local ORIG_PATH="$PATH"
 
   # Prefer native Apple silicon Homebrew (/opt/homebrew/bin/brew); ignore migrated Intel /usr/local/bin/brew.
   local BREW_BIN=""
@@ -273,7 +302,8 @@ EOF
     if ! /usr/bin/sudo -n true 2>/dev/null; then
       if has_tty; then
         say "Administrator password may be required"
-        /usr/bin/sudo -v </dev/tty
+        /usr/bin/sudo -v </dev/tty \
+          || die "Could not get administrator privileges. Re-run from an administrator account, or pass --skip-deps to install only Walrus.app."
       else
         die "Administrator privileges are required, but no interactive terminal is available."
       fi
@@ -339,7 +369,8 @@ EOF
   install_homebrew() {
     say "Installing Homebrew (and macOS Command Line Tools if needed)"
     local hb_script
-    hb_script="$(/usr/bin/curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh </dev/null)"
+    hb_script="$(/usr/bin/curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh </dev/null)" \
+      || die "Could not download the Homebrew installer. Check your internet connection and re-run."
     if [ "$EUID" -eq 0 ]; then
       if has_tty; then
         as_installing_user /bin/bash -c "$hb_script" </dev/tty
@@ -358,6 +389,94 @@ EOF
       configure_brew_shellenv
     else
       die "Homebrew installation finished, but native 'brew' was not found on PATH."
+    fi
+  }
+
+  node_ready() {
+    command -v node >/dev/null 2>&1 && has_working_npm && [ "$(node_major)" -ge "$MIN_NODE_MAJOR" ]
+  }
+
+  # Node.js without Homebrew or an administrator: the official nodejs.org build, checked
+  # against its published SHA-256 and unpacked into ~/.local (bin/node, bin/npm, lib/…).
+  # npm's global prefix is then ~/.local too, so `npm install -g` needs no sudo.
+  install_node_tarball() {
+    local base="https://nodejs.org/dist/latest-v${NODE_FALLBACK_LINE}.x"
+    local sums file expected actual dl top
+    sums="$(/usr/bin/curl -fsSL "$base/SHASUMS256.txt" </dev/null)" || return 1
+    file="$(printf '%s\n' "$sums" | /usr/bin/awk '$2 ~ /^node-v[0-9.]+-darwin-arm64\.tar\.gz$/ {print $2; exit}')"
+    expected="$(printf '%s\n' "$sums" | /usr/bin/awk '$2 ~ /^node-v[0-9.]+-darwin-arm64\.tar\.gz$/ {print $1; exit}')"
+    [ -n "$file" ] && [ -n "$expected" ] || return 1
+    top="${file%.tar.gz}"
+    say "Installing Node.js (${top#node-}) from nodejs.org into $TARGET_HOME/.local"
+    dl="$(/usr/bin/mktemp -d)" || return 1
+    /bin/chmod 755 "$dl"
+    if ! /usr/bin/curl -fL --progress-bar "$base/$file" -o "$dl/$file" </dev/null; then
+      /bin/rm -rf "$dl"
+      return 1
+    fi
+    actual="$(/usr/bin/shasum -a 256 "$dl/$file" | /usr/bin/awk '{print $1}')"
+    if [ "$actual" != "$expected" ]; then
+      /bin/rm -rf "$dl"
+      warn "The Node.js download did not match its published checksum; not installing it."
+      return 1
+    fi
+    local status=0
+    as_installing_user /bin/mkdir -p "$TARGET_HOME/.local" </dev/null \
+      && as_installing_user /usr/bin/tar -xzf "$dl/$file" -C "$TARGET_HOME/.local" --strip-components=1 \
+        --exclude "$top/CHANGELOG.md" --exclude "$top/LICENSE" --exclude "$top/README.md" </dev/null \
+      || status=1
+    /bin/rm -rf "$dl"
+    [ "$status" = 0 ] || return 1
+    # Ahead of an older Node elsewhere on PATH.
+    PATH="$TARGET_HOME/.local/bin:$PATH"
+    export PATH
+    hash -r 2>/dev/null || true
+    INSTALLED_TO_LOCAL_BIN=1
+  }
+
+  # ~/.local/bin isn't on a fresh Mac's PATH, so `claude` or `node` installed there would be
+  # "command not found" in Terminal. Walrus itself always looks there.
+  local INSTALLED_TO_LOCAL_BIN=0
+  local ADDED_LOCAL_BIN=0
+  configure_local_bin_path() {
+    case ":$ORIG_PATH:" in
+      *":$TARGET_HOME/.local/bin:"*) return 0 ;;
+    esac
+    local profile line
+    case "$(basename "$TARGET_SHELL")" in
+      zsh)
+        profile="${ZDOTDIR:-$TARGET_HOME}/.zprofile"
+        line='export PATH="$HOME/.local/bin:$PATH"'
+        ;;
+      bash)
+        if [ -f "$TARGET_HOME/.bash_profile" ]; then
+          profile="$TARGET_HOME/.bash_profile"
+        elif [ -f "$TARGET_HOME/.bash_login" ]; then
+          profile="$TARGET_HOME/.bash_login"
+        elif [ -f "$TARGET_HOME/.profile" ]; then
+          profile="$TARGET_HOME/.profile"
+        else
+          profile="$TARGET_HOME/.bash_profile"
+        fi
+        line='export PATH="$HOME/.local/bin:$PATH"'
+        ;;
+      fish)
+        profile="${XDG_CONFIG_HOME:-$TARGET_HOME/.config}/fish/config.fish"
+        line='fish_add_path $HOME/.local/bin'
+        as_installing_user /bin/mkdir -p "$(dirname "$profile")" </dev/null
+        ;;
+      *)
+        return 0
+        ;;
+    esac
+    if [ -f "$profile" ] && grep -Eq '^[[:space:]]*[^#]*\.local/bin' "$profile"; then
+      return 0
+    fi
+    say "Adding ~/.local/bin to PATH in $profile"
+    if as_installing_user /bin/sh -c 'printf "\n# Added by Walrus installer\n%s\n" "$1" >> "$2"' -- "$line" "$profile" </dev/null; then
+      ADDED_LOCAL_BIN=1
+    else
+      warn "Could not update $profile automatically; add this line to your shell profile: $line"
     fi
   }
 
@@ -437,7 +556,7 @@ EOF
   # Agent CLIs
   local FOUND_AGENTS=()
   local agent
-  for agent in claude codex agy; do
+  for agent in claude codex agy cursor-agent grok; do
     if command -v "$agent" >/dev/null 2>&1; then
       FOUND_AGENTS+=("$agent")
     fi
@@ -445,7 +564,7 @@ EOF
   if [ "${#FOUND_AGENTS[@]}" -gt 0 ]; then
     ok "Agent CLIs: ${FOUND_AGENTS[*]}"
   else
-    info "Agent CLIs: none found yet (claude, codex, agy)"
+    info "Agent CLIs: none found yet (claude, codex, agy, cursor-agent, grok)"
   fi
 
   local NEEDS_INSTALL=0
@@ -454,9 +573,40 @@ EOF
     NEEDS_INSTALL=1
   fi
 
+  # Homebrew is usable when it is already here or an administrator can install it.
+  local CAN_BREW=0
+  if [ "$RUNNING_AS_PURE_ROOT" = 0 ] && { [ -n "$BREW_BIN" ] || [ "$IS_ADMIN" = 1 ]; }; then
+    CAN_BREW=1
+  fi
+  # --deps-only leaves the app alone, so the plan doesn't mention it.
+  local AND_APP=" and Walrus.app" THEN_APP="; would install/update Walrus.app"
+  if [ "$DEPS_ONLY" = 1 ]; then
+    AND_APP=""
+    THEN_APP=""
+  fi
+
+  # What only an administrator can add, for accounts that can't use Homebrew.
+  admin_only_tools() {
+    local out=""
+    if ! has_working_git; then out="$out git (xcode-select --install),"; fi
+    if ! command -v tmux >/dev/null 2>&1; then out="$out tmux (brew install tmux),"; fi
+    if ! command -v gh >/dev/null 2>&1; then out="$out gh (optional; brew install gh),"; fi
+    out="${out%,}"
+    printf '%s' "${out# }"
+  }
+
   if [ "$CHECK_ONLY" = 1 ]; then
     if [ "$SKIP_DEPS" = 1 ]; then
       say "Dry run (--skip-deps): skipping system dependencies; would install/update Walrus.app"
+    elif [ "$NEEDS_INSTALL" = 1 ] && [ "$CAN_BREW" = 0 ]; then
+      say "Dry run: this account can't install Homebrew (it needs an administrator)"
+      if ! node_ready && [ "$NODE_MANAGER_OUTDATED" = 0 ]; then
+        info "Would install Node.js from nodejs.org into $TARGET_HOME/.local"
+      fi
+      local left
+      left="$(admin_only_tools)"
+      [ -z "$left" ] || info "An administrator would need to install: $left"
+      [ "$DEPS_ONLY" = 1 ] || info "Would install Walrus.app"
     elif [ "$NEEDS_INSTALL" = 1 ]; then
       local plan=()
       if [ -z "$BREW_BIN" ]; then
@@ -474,11 +624,11 @@ EOF
       if [ "${#BREW_OPTIONAL[@]}" -gt 0 ]; then
         plan+=("${BREW_OPTIONAL[@]}")
       fi
-      say "Dry run: would install ${plan[*]} and Walrus.app"
+      say "Dry run: would install ${plan[*]}$AND_APP"
     elif [ "$NODE_MANAGER_OUTDATED" = 1 ]; then
-      say "Dry run: no Homebrew installs needed (see Node.js warning below); would install/update Walrus.app"
+      say "Dry run: no Homebrew installs needed (see Node.js warning below)$THEN_APP"
     else
-      say "Dry run: all system requirements are satisfied; would install/update Walrus.app"
+      say "Dry run: all system requirements are satisfied$THEN_APP"
     fi
     if [ "$NODE_MANAGER_OUTDATED" = 1 ]; then
       warn "Node.js $NODE_OUTDATED_VER at $NODE_OUTDATED_BIN is managed outside Homebrew; upgrade it to Node $MIN_NODE_MAJOR+ in your version manager."
@@ -490,11 +640,68 @@ EOF
   # 5. Install any outstanding dependencies
   # ---------------------------------------------------------------------------
 
+  # Nothing outside Walrus.app is installed without a yes: say exactly what would be added
+  # and wait for an answer. Declining still installs the app, which lists what is missing.
+  local DEPS_DECLINED=0
+  if [ "$NEEDS_INSTALL" = 1 ] && [ "$SKIP_DEPS" != 1 ] && [ "$RUNNING_AS_PURE_ROOT" = 0 ] \
+    && { [ "$CAN_BREW" = 1 ] || { [ "$NODE_MANAGER_OUTDATED" = 0 ] && ! node_ready; }; }; then
+    say "Walrus uses a few tools that aren't on this Mac yet. This would install:"
+    if [ "$CAN_BREW" = 1 ]; then
+      if [ -z "$BREW_BIN" ]; then
+        info "Homebrew — the package manager that installs the rest (asks for your Mac password)"
+      fi
+      if [ "$NEED_GIT" = 1 ]; then
+        info "git — Apple's Command Line Tools, for diffs and worktrees"
+      fi
+      local dep
+      if [ "${#BREW_REQUIRED[@]}" -gt 0 ]; then
+        for dep in "${BREW_REQUIRED[@]}"; do
+          case "$dep" in
+            tmux) info "tmux — terminals that survive restarts, Terminal UI mode, usage limits" ;;
+            node) info "Node.js — runs the Claude and Codex chat adapters" ;;
+            *) info "$dep" ;;
+          esac
+        done
+      fi
+      if [ "$NEED_NODE_UPGRADE" = 1 ]; then
+        info "Node.js — upgrade to $MIN_NODE_MAJOR or later for the Claude and Codex chat adapters"
+      fi
+      if [ "${#BREW_OPTIONAL[@]}" -gt 0 ]; then
+        info "GitHub CLI (gh) — optional, for pull requests, issues and CI status"
+      fi
+    else
+      info "Node.js — from nodejs.org into $TARGET_HOME/.local, for the Claude and Codex chat adapters"
+    fi
+    if [ "$ASSUME_YES" = 1 ]; then
+      info "Installing (--yes)."
+    elif has_tty; then
+      local answer=""
+      printf '  Install these now? [Y/n]: '
+      read -r answer </dev/tty || answer="n"
+      case "$answer" in
+        ''|[Yy]|[Yy][Ee][Ss]) ;;
+        *) DEPS_DECLINED=1 ;;
+      esac
+    else
+      DEPS_DECLINED=1
+      warn "No terminal to ask in, so nothing was installed. Re-run with --yes to install these."
+    fi
+    if [ "$DEPS_DECLINED" = 1 ]; then
+      SKIP_DEPS=1
+      info "Skipped. Walrus shows what is missing under Set Up Walrus, and you can re-run this installer any time."
+    fi
+  fi
+
   if [ "$NEEDS_INSTALL" = 1 ]; then
-    if [ "$SKIP_DEPS" = 1 ]; then
+    if [ "$DEPS_DECLINED" = 1 ]; then
+      :
+    elif [ "$SKIP_DEPS" = 1 ]; then
       warn "Skipping missing system dependencies (--skip-deps)."
     elif [ "$RUNNING_AS_PURE_ROOT" = 1 ]; then
       warn "Running as root without a user account; skipping Homebrew dependency install. Re-run as your normal user account to install missing dependencies automatically."
+    elif [ "$CAN_BREW" = 0 ]; then
+      say "This account isn't an administrator, so Homebrew can't be installed here"
+      info "Continuing with what doesn't need one."
     else
       if [ -z "$BREW_BIN" ]; then
         install_homebrew
@@ -534,17 +741,27 @@ EOF
       fi
 
       hash -r 2>/dev/null || true
+    fi
+
+    if [ "$SKIP_DEPS" != 1 ] && [ "$RUNNING_AS_PURE_ROOT" = 0 ]; then
+      # Homebrew couldn't provide Node.js (no administrator, or no bottle for this macOS).
+      if [ "$NODE_MANAGER_OUTDATED" = 0 ] && ! node_ready; then
+        install_node_tarball \
+          || warn "Could not install Node.js from nodejs.org."
+      fi
 
       # Verify required tools are now usable.
+      local admin_hint=""
+      [ "$CAN_BREW" = 1 ] || admin_hint=" Ask an administrator of this Mac to install it."
       if ! has_working_git; then
-        warn "git still does not appear ready; run 'xcode-select --install' or 'brew install git' for diffs and worktrees."
+        warn "git is not ready; run 'xcode-select --install' or 'brew install git' for diffs and worktrees.$admin_hint"
       fi
       if ! command -v tmux >/dev/null 2>&1; then
-        warn "tmux still not found on PATH; embedded terminals and Terminal UI mode need it (brew install tmux)."
+        warn "tmux was not found; chats work without it, but persistent terminals, Terminal UI mode and usage tracking need it (brew install tmux).$admin_hint"
       fi
       if ! command -v node >/dev/null 2>&1 || ! has_working_npm; then
         warn "Node.js / npm still not ready on PATH; install Node.js $MIN_NODE_MAJOR+ from https://nodejs.org for the Claude and Codex chat adapters."
-      elif [ "$(node_major)" -lt "$MIN_NODE_MAJOR" ]; then
+      elif [ "$NODE_MANAGER_OUTDATED" = 0 ] && [ "$(node_major)" -lt "$MIN_NODE_MAJOR" ]; then
         warn "Node.js $(node_version) at $(command -v node) is still older than v$MIN_NODE_MAJOR (another Node on PATH is taking precedence)."
       fi
     fi
@@ -558,6 +775,7 @@ EOF
   # 6. Optional interactive agent CLI setup (only when zero CLIs are found)
   # ---------------------------------------------------------------------------
 
+  local JUST_INSTALLED_AGENTS=0
   if [ "${#FOUND_AGENTS[@]}" -eq 0 ] && [ "$SKIP_DEPS" != 1 ] && [ "$SKIP_AGENTS" != 1 ] \
     && [ "$RUNNING_AS_PURE_ROOT" = 0 ] && has_tty; then
     say "No coding agent CLIs found yet"
@@ -585,7 +803,9 @@ EOF
         hash -r 2>/dev/null || true
         if command -v claude >/dev/null 2>&1; then
           FOUND_AGENTS+=("claude")
-          ok "Installed Claude Code (run 'claude' in Terminal to sign in)"
+          JUST_INSTALLED_AGENTS=1
+          [ ! -x "$TARGET_HOME/.local/bin/claude" ] || INSTALLED_TO_LOCAL_BIN=1
+          ok "Installed Claude Code"
         fi
         ;;
     esac
@@ -597,7 +817,8 @@ EOF
             hash -r 2>/dev/null || true
             if command -v codex >/dev/null 2>&1; then
               FOUND_AGENTS+=("codex")
-              ok "Installed Codex CLI (run 'codex login' in Terminal to sign in)"
+              JUST_INSTALLED_AGENTS=1
+              ok "Installed Codex CLI"
             fi
           else
             warn "Codex CLI install failed; install later with 'npm install -g @openai/codex'"
@@ -609,14 +830,66 @@ EOF
     esac
   fi
 
+  if [ "$INSTALLED_TO_LOCAL_BIN" = 1 ] && [ "$RUNNING_AS_PURE_ROOT" = 0 ]; then
+    configure_local_bin_path
+  fi
+
+  print_next_steps() {
+    if [ "$ADDED_BREW_SHELLENV" = 1 ] || [ "$ADDED_LOCAL_BIN" = 1 ]; then
+      info "Open a new Terminal window to use the newly installed tools there."
+    fi
+
+    if command -v gh >/dev/null 2>&1 && ! as_installing_user gh auth status </dev/null >/dev/null 2>&1; then
+      info "Optional: run 'gh auth login' to enable GitHub issues, PRs and CI badges."
+    fi
+
+    if [ "${#FOUND_AGENTS[@]}" -eq 0 ]; then
+      say "Next step: install and sign into at least one coding agent"
+      info "Claude Code:  curl -fsSL https://claude.ai/install.sh | bash   (https://code.claude.com/docs/en/setup)"
+      info "Codex:        npm install -g @openai/codex                      (https://github.com/openai/codex#quickstart)"
+      info "Antigravity:  https://antigravity.google/docs/getting-started?tab=cli"
+      info "Walrus automatically installs the Claude/Codex chat adapters on first use."
+    elif [ "$JUST_INSTALLED_AGENTS" = 1 ]; then
+      say "Next step: sign in to your coding agent"
+      info "Open a new Terminal window and run 'claude' (Claude Code) or 'codex login' (Codex), then follow the prompts."
+      info "After that, add a project in Walrus and start a thread."
+    else
+      info "Detected agents: ${FOUND_AGENTS[*]} — make sure you're signed in (e.g. 'claude', 'codex login', or 'agy'), then add a project in Walrus."
+    fi
+  }
+
+  if [ "$DEPS_ONLY" = 1 ]; then
+    print_next_steps
+    say "Done. Return to Walrus: it picks up the new tools when you switch back to it."
+    exit 0
+  fi
+
   # ---------------------------------------------------------------------------
   # 7. Download, validate & install Walrus.app
   # ---------------------------------------------------------------------------
 
+  # /Applications takes an administrator. Without one Walrus goes to ~/Applications, which
+  # Launchpad and Spotlight list too. A copy already installed in either place is updated
+  # where it is, so there are never two.
+  local USER_DEST="$TARGET_HOME/Applications/Walrus.app"
+  if [ ! -e "$DEST" ] && [ "$RUNNING_AS_PURE_ROOT" = 0 ]; then
+    if [ -e "$USER_DEST" ]; then
+      DEST="$USER_DEST"
+    elif [ ! -w /Applications ] && [ "$IS_ADMIN" = 0 ]; then
+      as_installing_user /bin/mkdir -p "$TARGET_HOME/Applications" </dev/null
+      DEST="$USER_DEST"
+    fi
+  elif [ -e "$DEST" ] && [ "$IS_ADMIN" = 0 ] && { [ ! -w "$DEST" ] || [ ! -O "$DEST" ]; }; then
+    die "Walrus is already installed at $DEST by another account. Ask an administrator of this Mac to update it there (or to remove it, then re-run this installer)."
+  fi
+  local DEST_DIR
+  DEST_DIR="$(dirname "$DEST")"
+
   tmp="$(/usr/bin/mktemp -d)"
 
   say "Downloading the latest Walrus release"
-  /usr/bin/curl -fL --progress-bar "$URL" -o "$tmp/Walrus.zip" </dev/null
+  /usr/bin/curl -fL --progress-bar "$URL" -o "$tmp/Walrus.zip" </dev/null \
+    || die "Could not download Walrus. Check your internet connection and re-run."
   /usr/bin/ditto -x -k "$tmp/Walrus.zip" "$tmp" </dev/null
   [ -d "$tmp/Walrus.app" ] || die "Download didn't contain Walrus.app."
 
@@ -646,7 +919,7 @@ EOF
 
   say "Installing Walrus $version to $DEST"
   local SUDO=""
-  if [ ! -w /Applications ] || { [ -e "$DEST" ] && { [ ! -w "$DEST" ] || [ ! -O "$DEST" ]; }; }; then
+  if [ ! -w "$DEST_DIR" ] || { [ -e "$DEST" ] && { [ ! -w "$DEST" ] || [ ! -O "$DEST" ]; }; }; then
     ensure_sudo
     SUDO="/usr/bin/sudo"
   fi
@@ -654,8 +927,8 @@ EOF
     $SUDO "$tmp/Walrus.app/Contents/MacOS/walrus-mcp" --replace-app "$tmp/Walrus.app" "$DEST" </dev/null
   else
     # Pre-handoff fallback: same-volume stage and atomic swap with rollback.
-    stage_app="/Applications/.Walrus.app.new.$$"
-    local backup_app="/Applications/.Walrus.app.old.$$"
+    stage_app="$DEST_DIR/.Walrus.app.new.$$"
+    local backup_app="$DEST_DIR/.Walrus.app.old.$$"
     $SUDO /bin/rm -rf "$stage_app" "$backup_app"
     $SUDO /usr/bin/ditto "$tmp/Walrus.app" "$stage_app" </dev/null
     $SUDO /usr/bin/xattr -dr com.apple.quarantine "$stage_app" 2>/dev/null || true
@@ -688,23 +961,7 @@ EOF
       || warn "Walrus will retry syncing the subagent skill on launch."
   fi
 
-  if [ "$ADDED_BREW_SHELLENV" = 1 ]; then
-    info "Open a new terminal (or run 'eval \"\$($BREW_BIN shellenv)\"') to use newly installed tools in this shell."
-  fi
-
-  if command -v gh >/dev/null 2>&1 && ! as_installing_user gh auth status </dev/null >/dev/null 2>&1; then
-    info "Optional: run 'gh auth login' to enable GitHub issues, PRs and CI badges."
-  fi
-
-  if [ "${#FOUND_AGENTS[@]}" -eq 0 ]; then
-    say "Next step: install and sign into at least one coding agent"
-    info "Claude Code:  curl -fsSL https://claude.ai/install.sh | bash   (https://code.claude.com/docs/en/setup)"
-    info "Codex:        npm install -g @openai/codex                      (https://github.com/openai/codex#quickstart)"
-    info "Antigravity:  https://antigravity.google/docs/getting-started?tab=cli"
-    info "Walrus automatically installs the Claude/Codex chat adapters on first use."
-  else
-    info "Detected agents: ${FOUND_AGENTS[*]} — make sure you're signed in (e.g. 'claude', 'codex login', or 'agy'), then add a project in Walrus."
-  fi
+  print_next_steps
 
   if [ "$NO_OPEN" != 1 ]; then
     as_installing_user /usr/bin/open "$DEST" </dev/null \
