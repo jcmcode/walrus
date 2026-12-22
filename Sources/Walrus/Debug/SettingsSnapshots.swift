@@ -39,6 +39,7 @@ enum SettingsSnapshots: SnapshotArea {
     shot("appearance-full", .appearance, height: 960)
     shot("subagents-full", .subagents, height: 900)
     shot("status-full", .status, height: 1100)
+    tokenUsage(s, m, theme)
     shot("search", .notifications, query: "font")
     shot("search-empty", .general, query: "zzz")
     s.shot("settings-agents-open-\(theme)", CGSize(width: 624, height: 720), settle: 0.4) {
@@ -65,6 +66,39 @@ enum SettingsSnapshots: SnapshotArea {
     checkWindow(m)
     // Leaves the run's own theme in place for later areas.
     Theme.apply(r.model.config)
+  }
+
+  /// Settings > Usage with synthetic history, and while it is first being read.
+  private static func tokenUsage(_ s: Snapshots.Renderer, _ m: AppModel, _ theme: String) {
+    func shot(_ name: String, _ preview: TokenUsagePreview, height: CGFloat = 900) {
+      s.shot("settings-usage-\(name)-\(theme)", CGSize(width: SettingsView.size.width, height: height), settle: 0.6) {
+        SettingsView(previewTab: .usage).environment(\.tokenUsagePreview, preview)
+      }
+    }
+    let today = Calendar.current.startOfDay(for: Date())
+    let models: [(agent: String, model: String, project: String, size: Int)] = [
+      ("claude", "claude-opus-5-6", "website", 9), ("claude", "claude-haiku-5-5", "website", 30),
+      ("claude", "claude-sonnet-5-6", "agent-sdk", 7), ("codex", "gpt-6.3-astra", "agent-sdk", 4),
+      ("codex", "codex-auto-review", "agent-sdk", 3), ("agy", "gemini-4-neon", "a-project-with-quite-a-long-name-for-one-row", 3),
+    ]
+    var rows: [TokenUsageRow] = []
+    for back in 0..<240 where back % 7 != 5 {
+      let day = Calendar.current.date(byAdding: .day, value: -back, to: today) ?? today
+      for (i, e) in models.enumerated() {
+        let n = e.size * (3 + (back * (i + 3) * 7) % 11) * 1000
+        rows.append(TokenUsageRow(
+          day: day, agent: e.agent, model: e.model, project: e.project,
+          tokens: TokenCounts(input: n * 12, cached: n * 900, cacheWrite: n * 20, output: n * 9)))
+      }
+    }
+    m.tokenUsage.seed([], loaded: false)
+    shot("first", .init(range: .month, grouping: .model), height: 640)
+    m.tokenUsage.seed(rows, needZstd: 12)
+    shot("month", .init(range: .month, grouping: .model))
+    shot("week", .init(range: .week, grouping: .agent, pointer: today))
+    shot("all", .init(range: .all, grouping: .project))
+    m.tokenUsage.seed([])
+    shot("none", .init(range: .month, grouping: .model), height: 640)
   }
 
   private static func check(_ ok: Bool, _ what: String) {
@@ -110,7 +144,7 @@ enum SettingsSnapshots: SnapshotArea {
     let cases: [(String, SettingID)] = [
       ("sound", .notifySound), ("font", .codeFont), ("cyber", .theme), ("ghostty", .terminalStyle),
       ("worktree", .worktreeLocation), ("claude", .agentList), ("vs code", .editor), ("localhost", .browserExternal),
-      ("notch", .islandDisplay), ("dark mode", .theme), ("update", .updates), ("STATUS", .status),
+      ("notch", .islandDisplay), ("dark mode", .theme), ("update", .updates), ("cost", .tokenUsage), ("STATUS", .status),
     ]
     for (query, id) in cases {
       let found = SettingID.search(query, in: m.config)

@@ -23,7 +23,8 @@ struct NotificationSettings: View {
   }
 }
 
-/// How often agents' usage is read, and which limit the compact view shows.
+/// What the agents have used, then how often their plan limits are read and which one the
+/// compact view shows.
 struct UsageSettings: View {
   @Environment(AppModel.self) private var model
 
@@ -31,7 +32,8 @@ struct UsageSettings: View {
     @Bindable var model = model
     let agents = UsageMerge.compactWindowAgents.filter { model.config.agent($0) != nil }
     SettingsPage {
-      SettingsSection {
+      TokenUsageSections(store: model.tokenUsage)
+      SettingsSection("Plan limits") {
         Picker(selection: $model.config.usageRefresh) {
           Text("Every 15 seconds").tag(15.0)
           Text("Every 30 seconds").tag(30.0)

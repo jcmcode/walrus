@@ -308,6 +308,8 @@ final class AppModel {
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor: UsageMonitor
+  /// Tokens and API-price cost per agent, model and project (Settings > Usage).
+  @ObservationIgnored let tokenUsage = TokenUsageStore(url: Snapshots.isIsolatedRun ? nil : TokenUsageStore.defaultURL)
   /// Banked usage resets per agent, read on demand by the expanded usage panel.
   /// Isolated runs get no providers so they never start a real agent.
   @ObservationIgnored let bankedResets = BankedResetStore(

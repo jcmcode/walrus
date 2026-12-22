@@ -88,7 +88,7 @@ enum SettingID: String, CaseIterable, Identifiable {
   // Browser
   case browser, browserAutoOpen, browserExternal, openBrowsers
   // Usage
-  case usageRefresh, usageCompact
+  case tokenUsage, usageRefresh, usageCompact
   // GitHub
   case githubPolling, githubInterval
 
@@ -173,7 +173,8 @@ enum SettingID: String, CaseIterable, Identifiable {
     case .browserExternal: (.browser, "Allow sites beyond this Mac", "external internet local addresses localhost safety")
     case .openBrowsers: (.browser, "Open browsers", "pages show close")
 
-    case .usageRefresh: (.usage, "Refresh usage", "interval seconds minutes quota")
+    case .tokenUsage: (.usage, "Tokens and cost", "spend spending money price api analytics history statistics model agent project")
+    case .usageRefresh: (.usage, "Refresh limits", "interval seconds minutes quota")
     case .usageCompact: (.usage, "Compact view shows", "window 5h weekly session limit most used")
 
     case .githubPolling: (.github, "Check for issues and pull requests", "github poll gh")

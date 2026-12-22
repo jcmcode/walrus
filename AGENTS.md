@@ -68,3 +68,4 @@ scripts/bundle.sh [--install]     # build/Walrus.app
 | File search, external editor | [files.md](agent-docs/files.md) |
 | Rambles | [rambles.md](agent-docs/rambles.md) |
 | Status | [status.md](agent-docs/status.md) |
+| Token and cost history, model prices | [usage.md](agent-docs/usage.md) |

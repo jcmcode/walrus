@@ -89,6 +89,8 @@ runSuites([
   ("shell", shellTests),
   ("cmdline", cmdlineTests),
   ("usage", usageTests),
+  ("usage.tokens", tokenUsageTests),
+  ("usage.token-import", tokenImportTests),
   ("usage.compact", usageCompactWindowTests),
   ("usage.monitor", usageMonitorTests),
   ("usage.numeric", usageNumericTests),

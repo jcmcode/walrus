@@ -114,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if foreground { model.resumeGitHubPolling() }
       }
       model.usageMonitor.start(interval: model.config.usageRefresh)
+      model.tokenUsage.startUpkeep()
       model.startGitHubPolling()
       _ = AppUpdater.shared  // starts Sparkle's scheduled update checks
       NavigationKeys.install(model)
