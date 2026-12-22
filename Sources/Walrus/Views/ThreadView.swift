@@ -14,6 +14,8 @@ struct ThreadView: View {
   @AppStorage("terminalDrawerHeight") private var drawerHeight: Double = 260
   /// A file/image drag is over the composer's editor (which takes it before SwiftUI does).
   @State private var composerDropTargeted = false
+  /// Never read here (only handed on), so subagents starting don't re-evaluate the chat.
+  @State private var subagents = SubagentPanelState()
 
   var body: some View {
     let thread = session.thread
@@ -28,38 +30,40 @@ struct ThreadView: View {
       if showTUI {
         AgentTUIView(session: session)
       } else {
-        VStack(spacing: 0) {
-          TranscriptView(session: session)
-            // Inset (not overlay) so the first message starts below the switch; scrolled
-            // content slides under it.
-            .safeAreaInset(edge: .top, spacing: 0) {
-              HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                // The unified chat keeps subagents up here, out of the conversation's way.
-                if unified { SubagentStrip(session: session, compact: true) }
-                ThreadModeSwitch(session: session).fixedSize()
-              }
-              .padding(.top, 7).padding(.bottom, 3).padding(.horizontal, 10)
-              .background {
+        ChatBesidePanel {
+          VStack(spacing: 0) {
+            // A row of its own, not laid over the transcript: messages never run under it.
+            HStack(spacing: 8) {
+              Spacer(minLength: 0)
+              SubagentButton(session: session, panel: subagents)
+              ThreadModeSwitch(session: session).fixedSize()
+            }
+            .padding(.horizontal, 10).frame(height: 38)
+            TranscriptView(session: session)
+              // Messages fade out at the header instead of being sliced by it.
+              .overlay(alignment: .top) {
                 if !Theme.isGlass {
-                  LinearGradient(colors: [Theme.bg, Theme.bg, Theme.bg.opacity(0)],
-                                 startPoint: .top, endPoint: .bottom)
+                  LinearGradient(colors: [Theme.bg, Theme.bg.opacity(0)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 14).allowsHitTesting(false)
                 }
               }
+            if thread.archived {
+              ArchivedBanner(thread: thread)
+            } else if model.missingWorktrees.contains(thread.id) {
+              WorktreeRemovedBanner(thread: thread)
+            } else if model.worktreeWork.contains(thread.id) {
+              WorktreeRemovingBanner()
+            } else if let msg = unavailable {
+              AgentUnavailableBanner(message: msg)
             }
-          if thread.archived {
-            ArchivedBanner(thread: thread)
-          } else if model.missingWorktrees.contains(thread.id) {
-            WorktreeRemovedBanner(thread: thread)
-          } else if model.worktreeWork.contains(thread.id) {
-            WorktreeRemovingBanner()
-          } else if let msg = unavailable {
-            AgentUnavailableBanner(message: msg)
+            ComposerView(session: session, dropTargeted: $composerDropTargeted, unified: unified)
+              .disabled(!canCompose)
+            EmptyComposerFooter(empty: empty)
           }
-          if !unified { SubagentStrip(session: session) }
-          ComposerView(session: session, dropTargeted: $composerDropTargeted, unified: unified)
-            .disabled(!canCompose)
-          EmptyComposerFooter(empty: empty)
+          SubagentSidePanel(session: session, panel: subagents)
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width >= SubagentPanelState.minimumPaneWidth } action: {
+          subagents.wide = $0
         }
         .animation(.smooth(duration: 0.3), value: empty)
         .attachmentDropZone(thread: thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)

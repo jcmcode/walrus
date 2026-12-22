@@ -258,7 +258,7 @@ struct GitGraphView: View {
         RoundedRectangle(cornerRadius: Theme.radius)
           .fill(Theme.accent.opacity(0.14))
           .frame(width: 28, height: 28)
-        Image(systemName: "arrow.triangle.merge")
+        Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(Theme.accent)
       }
@@ -284,7 +284,7 @@ struct GitGraphView: View {
           }
           if let g = model.graph, g.state == .loaded {
             if g.isDetachedHead {
-              statusBadge("DETACHED HEAD", symbol: "circle.dashed", tint: Theme.amber)
+              statusBadge("Detached HEAD", symbol: "circle.dashed", tint: Theme.amber)
             } else if let branch = g.currentBranch {
               let headTint = g.nodes.first(where: { $0.commit.isHead })
                 .map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.accent
@@ -520,10 +520,7 @@ struct GitGraphView: View {
     return HStack(spacing: 10) {
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
-          Text("BRANCHES")
-            .font(Theme.mono(9.5, .semibold))
-            .tracking(0.5)
-            .foregroundStyle(Theme.textFaint)
+          SectionLabel("Branches")
             .padding(.trailing, 2)
 
           ForEach(shownBranches) { b in
@@ -1105,7 +1102,7 @@ private struct GitGraphInspectorContent: View {
       // 3. Branches containing this commit
       if !containingBranches.isEmpty {
         VStack(alignment: .leading, spacing: 5) {
-          sectionHeader("CONTAINED IN BRANCHES", detail: "\(containingBranches.count)")
+          sectionHeader("Contained in branches", detail: "\(containingBranches.count)")
           ChipFlowLayout {
             ForEach(containingBranches, id: \.self) { name in
               let tint = graph.branches.first { $0.name == name }
@@ -1131,7 +1128,7 @@ private struct GitGraphInspectorContent: View {
       // 5. Contextual Git Commands (Copy-Only)
       VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 6) {
-          sectionTitle("GIT COMMANDS")
+          sectionTitle("Git commands")
           Spacer()
           HStack(spacing: 3) {
             Image(systemName: "doc.on.clipboard").font(.system(size: 9))
@@ -1204,7 +1201,7 @@ private struct GitGraphInspectorContent: View {
   private var filesSection: some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 6) {
-        sectionTitle("FILES CHANGED")
+        sectionTitle("Files changed")
         if let d = detail {
           Text("\(d.files.count)")
             .font(Theme.mono(10))
@@ -1276,10 +1273,7 @@ private struct GitGraphInspectorContent: View {
   }
 
   private func sectionTitle(_ title: String) -> some View {
-    Text(title)
-      .font(Theme.mono(10, .semibold))
-      .tracking(0.5)
-      .foregroundStyle(Theme.textMuted)
+    SectionLabel(title)
   }
 
   private func rolePill(text: String, tint: Color) -> some View {

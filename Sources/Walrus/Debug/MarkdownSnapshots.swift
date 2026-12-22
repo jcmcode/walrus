@@ -133,11 +133,10 @@ enum MarkdownSnapshots: SnapshotArea {
       m.openFile("docs/notes.md:120", in: a)
     })
 
-    // The top bar's markdown button (shown in the Chrome area's full bar too).
+    // The Markdown mark at two sizes.
     Snapshots.Renderer(dir: r.dir, model: model(6) { _ in }).shot("markdown-button", CGSize(width: 160, height: 44)) {
       HStack(spacing: 6) {
-        MarkdownChromeButton()
-        ChromeIconButton(symbol: "megaphone", help: "", action: {})
+        MarkdownGlyph().frame(width: 17, height: 10.5).foregroundStyle(Theme.textDim)
         MarkdownGlyph().frame(width: 40, height: 25).foregroundStyle(Theme.accent)
       }
       .padding(8)

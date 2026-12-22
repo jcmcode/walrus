@@ -46,17 +46,16 @@ struct ProjectSwitcher: View {
     }
     .padding(.leading, 8).padding(.trailing, 6)
     .background(
-      open ? Theme.selected : (hover ? Theme.raised : Theme.bg.opacity(0.5)),
+      open ? Theme.selected : (hover ? Theme.raised : .clear),
       in: RoundedRectangle(cornerRadius: Theme.radius)
     )
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
     .onHover { hover = $0 }
     .contextMenu { if let project { ProjectContextMenu(project: project) } }
     .popover(isPresented: $open, arrowEdge: .bottom) {
       ProjectSwitcherList { open = false }
         .environment(model)
     }
-    .padding(.horizontal, 8).padding(.top, 8)
+    .padding(.horizontal, 8).padding(.top, 4)
   }
 
   /// Everything happening outside the active project, summed.
@@ -79,9 +78,7 @@ struct ProjectSwitcherList: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      Text("PROJECTS")
-        .font(Theme.mono(9.5, .medium)).tracking(0.6)
-        .foregroundStyle(Theme.textFaint)
+      SectionLabel("Projects")
         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
       VStack(spacing: 1) {
         ForEach(Array(model.projects.enumerated()), id: \.element.id) { i, p in

@@ -5,8 +5,8 @@ A second kind of session beside agent sessions. An agent session is the original
 ## Kinds and defaults
 
 - The kind belongs to the thread: `Project.unifiedThreads` lists a project's unified chats (stored on the project like `pinnedThreads`, because live sessions overwrite `ThreadInfo`; decoded leniently; forgotten when a thread is deleted). `AppModel.isUnified(_:)` reads the derived `unifiedThreadIDs` set, published only when it changes. Known limit, shared with pins: a session host from an older build that rewrites `state.json` itself (`saveIndexForNextLaunch`, after the window died during an update) drops the list, and those chats show as agent sessions until marked again. Subagents and hidden helpers are never unified. Every unified code path asks about the thread, so an agent session looks and behaves exactly as before.
-- Settings › General › New Sessions: `WalrusConfig.unifiedByDefault` (off by default) picks which kind New Thread (⌘N, the sidebar's +, the palette, the menu bar, Add Project) makes; ⇧⌘N, the right-click menu of every + (`NewSessionMenuItems`) and the palette make the other (`AppModel.openNewSession(in:unified:)`). `unifiedWorktreeByDefault` (on by default) starts new unified chats in a new worktree; a project that isn't a git repository always starts Local.
-- Each kind links to the other: the new chat's "Agent session…" opens the New Thread sheet (now titled New Agent Session), whose "Unified chat instead" opens a new chat. The agent-session empty state offers a unified chat too.
+- Settings › General › New Sessions: `WalrusConfig.unifiedByDefault` (on by default; a saved choice is kept) picks which kind New Thread (⌘N, the sidebar's +, the palette, the menu bar, Add Project) makes; ⇧⌘N, the right-click menu of every + (`NewSessionMenuItems`) and the palette make the other (`AppModel.openNewSession(in:unified:)`). `unifiedWorktreeByDefault` (on by default) starts new unified chats in a new worktree; a project that isn't a git repository always starts Local.
+- Each kind links to the other: the new chat's "Agent session…" opens the New Thread sheet (now titled New Agent Session), whose "New chat instead" opens a new chat. The agent-session empty state offers a unified chat too.
 - Thread › Unified Chat and a thread's context menu turn an existing thread into a unified chat or back (`AppModel.setUnified`); its history and agent stay, only its layout and model menu change.
 
 ## New chat
@@ -31,7 +31,7 @@ A second kind of session beside agent sessions. An agent session is the original
 
 ## Thread layout
 
-`ThreadView` passes `unified` to `ComposerView` (round attach button, quiet pills, the agent-and-model menu at the bottom right, dropping the context ring on the narrowest `.tiny` row) and moves subagents from the strip above the composer to a widget at the top right (`SubagentStrip(compact: true)`, which opens the same detail sheet). 
+`ThreadView` passes `unified` to `ComposerView` (round attach button, quiet pills, the agent-and-model menu at the bottom right, dropping the context ring on the narrowest `.tiny` row). Subagents sit beside the chat in both kinds (see [subagents.md](subagents.md)).
 
 The chat's logo is the app icon as the user has it set (`AppIconMark`: glyph, palette, colors and glow from `config.appIcon`, the same drawing as the Dock icon), because one chat can run on any agent. It heads the new chat and an empty chat, and `ChatLogo` shows it wherever a chat itself is named: the sidebar row, the session rail, the pane header and the menu bar panel. Subagents and helper sessions keep their agent's logo, and the chips that say which agent is running now (the sidebar's second line, the top bar, session board cards, the composer's model menu) keep the agent's too. For an agent session, `ChatLogo` is just `AgentLogo`.
 

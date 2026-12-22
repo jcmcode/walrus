@@ -18,7 +18,7 @@ final class SubagentNavigator {
   static let shared = SubagentNavigator()
   /// Outermost-first navigation stack.
   var path: [SubagentTarget] = []
-  /// Root thread whose `SubagentStrip` owns the sheet presentation.
+  /// Root thread whose `SubagentButton` owns the sheet presentation.
   var ownerThreadID: UUID?
 
   func show(_ target: SubagentTarget, owner: UUID? = nil) {
@@ -35,7 +35,7 @@ final class SubagentNavigator {
     path = [target]
   }
 
-  /// A strip chip: inside the sheet it pushes onto the stack, otherwise it opens the sheet.
+  /// A row in the panel or list: inside the sheet it pushes onto the stack, otherwise it opens the sheet.
   func select(_ target: SubagentTarget, inSheet: Bool, owner: UUID?) {
     if inSheet { show(target) } else { open(target, owner: owner) }
   }
@@ -196,47 +196,47 @@ struct ElapsedText: View {
   }
 }
 
-private func displayName(_ info: SubagentInfo) -> String {
+func subagentName(_ info: SubagentInfo) -> String {
   info.name.isEmpty ? (info.agentType ?? "Subagent") : info.name
 }
 
-private func crossDisplayName(_ thread: ThreadInfo) -> String {
+func crossSubagentName(_ thread: ThreadInfo) -> String {
   if let role = thread.subagentRole, !role.isEmpty { return role }
   return thread.title
 }
 
 /// What the subagent is doing now (running) or what it concluded.
-private func activityLine(_ info: SubagentInfo) -> String? {
+func subagentActivityLine(_ info: SubagentInfo) -> String? {
   if info.isRunning {
     if let last = info.visibleChildren.last(where: { $0.kind == .tool })?.tool { return last.title }
-    return info.prompt.map(firstLine)
+    return info.prompt.map(subagentFirstLine)
   }
-  if let r = info.result, !r.isEmpty { return firstLine(r) }
+  if let r = info.result, !r.isEmpty { return subagentFirstLine(r) }
   switch info.status {
   case .stopped: return "Stopped before reporting back"
   case .failed: return "Failed"
-  default: return info.prompt.map(firstLine)
+  default: return info.prompt.map(subagentFirstLine)
   }
 }
 
 @MainActor
-private func crossActivityLine(_ session: ThreadSession?) -> String? {
+func crossSubagentActivityLine(_ session: ThreadSession?) -> String? {
   guard let session else { return nil }
   // `summary`, not `items`: a streaming child would otherwise re-render this card in its
   // parent's transcript on every flush and rescan the child's whole transcript each time.
   let summary = session.summary
   if session.isBusy {
     if let title = summary.lastToolTitle { return title }
-    if let prompt = summary.lastUserPrompt { return firstLine(prompt) }
+    if let prompt = summary.lastUserPrompt { return subagentFirstLine(prompt) }
     return "Working…"
   }
-  if let err = session.lastError, !err.isEmpty { return firstLine(err) }
-  if let reply = summary.replyLine { return firstLine(reply) }
-  return summary.lastUserPrompt.map(firstLine)
+  if let err = session.lastError, !err.isEmpty { return subagentFirstLine(err) }
+  if let reply = summary.replyLine { return subagentFirstLine(reply) }
+  return summary.lastUserPrompt.map(subagentFirstLine)
 }
 
 /// First non-empty line, with light markdown markup removed (for one-line previews).
-private func firstLine(_ s: String) -> String {
+func subagentFirstLine(_ s: String) -> String {
   var line = s.split(whereSeparator: \.isNewline)
     .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     .map { String($0).trimmingCharacters(in: .whitespaces) } ?? s
@@ -246,7 +246,7 @@ private func firstLine(_ s: String) -> String {
 }
 
 @MainActor
-private func copySubagentID(_ id: UUID) { NSPasteboard.copyText(id.uuidString.lowercased()) }
+func copySubagentID(_ id: UUID) { NSPasteboard.copyText(id.uuidString.lowercased()) }
 
 /// The one-line summary under a detail header: whatever is known, in order.
 @MainActor
@@ -309,10 +309,10 @@ private func subagentCloseButton(action: @escaping () -> Void) -> some View {
 extension View {
   /// Panel fill, rounded clip and hover border shared by both transcript cards.
   fileprivate func subagentCardChrome(hover: Bool) -> some View {
-    background(hover ? Theme.raised : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius + 1))
-      .clipShape(RoundedRectangle(cornerRadius: Theme.radius + 1))
+    background(hover ? Theme.raised : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+      .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
       .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius + 1)
+        RoundedRectangle(cornerRadius: Theme.radiusLarge)
           .stroke(hover ? Theme.borderStrong : Theme.border, lineWidth: 1)
       )
       .contentShape(Rectangle())
@@ -329,27 +329,21 @@ struct SubagentCard: View {
 
   var body: some View {
     let info = tool.subagent!
-    let tint = subagentTint(info.status)
     Button {
       SubagentNavigator.shared.show(.native(toolID: tool.id, ownerThreadID: nil))
     } label: {
       HStack(spacing: 0) {
-        Rectangle().fill(tint.opacity(info.isRunning ? 0.9 : 0.55)).frame(width: 2.5)
         VStack(alignment: .leading, spacing: 6) {
           HStack(spacing: 7) {
-            Image(systemName: "point.3.connected.trianglepath.dotted")
+            Image(systemName: "arrow.triangle.branch")
               .font(.system(size: 11, weight: .medium))
-              .foregroundStyle(Theme.purple)
-            Text(displayName(info))
+              .foregroundStyle(Theme.textMuted)
+            Text(subagentName(info))
               .font(Theme.ui(12.5, .semibold))
               .foregroundStyle(Theme.text)
               .lineLimit(1).truncationMode(.tail)
             if let type = info.agentType {
-              Text(type)
-                .font(Theme.mono(9.5, .medium))
-                .foregroundStyle(Theme.purple)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(Theme.purple.opacity(0.13), in: Capsule())
+              Text(type).font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
             }
             if info.isAsync {
               Image(systemName: "moon.zzz")
@@ -362,7 +356,7 @@ struct SubagentCard: View {
             ElapsedText(info: info)
           }
           HStack(spacing: 6) {
-            if let line = activityLine(info) {
+            if let line = subagentActivityLine(info) {
               Text(line)
                 .font(Theme.ui(11.5))
                 .foregroundStyle(info.isRunning ? Theme.textDim : Theme.textMuted)
@@ -407,11 +401,10 @@ struct CrossSubagentCard: View {
       SubagentNavigator.shared.show(.session(threadID: thread.id), owner: thread.parentThreadID)
     } label: {
       HStack(spacing: 0) {
-        Rectangle().fill(tint.opacity(running ? 0.95 : 0.55)).frame(width: 2.5)
         VStack(alignment: .leading, spacing: 6) {
           HStack(spacing: 7) {
             AgentLogo(agent: thread.agent, size: 12)
-            Text(crossDisplayName(thread))
+            Text(crossSubagentName(thread))
               .font(Theme.ui(12.5, .semibold))
               .foregroundStyle(Theme.text)
               .lineLimit(1).truncationMode(.tail)
@@ -430,7 +423,7 @@ struct CrossSubagentCard: View {
               .foregroundStyle(running ? tint : Theme.textMuted)
           }
           HStack(spacing: 6) {
-            if let line = crossActivityLine(liveSession) {
+            if let line = crossSubagentActivityLine(liveSession) {
               Text(line)
                 .font(Theme.ui(11.5))
                 .foregroundStyle(running ? Theme.textDim : Theme.textMuted)
@@ -452,348 +445,6 @@ struct CrossSubagentCard: View {
     .buttonStyle(.plain)
     .onHover { hover = $0 }
     .help("Open this \(agentName) subagent session")
-  }
-}
-
-// MARK: - Strip hovering above the composer
-
-/// Unified subagents bar hovering above the chatbar: shows both harness-native subagents
-/// and Walrus cross-agent subagent sessions (Claude, Codex, Antigravity, etc.).
-/// Click any chip to open its detailed interactive view.
-struct SubagentStrip: View {
-  let session: ThreadSession
-  /// True on top-level panes (presents the sheet). False inside the sheet itself (pushes onto the stack).
-  var presentsSheet: Bool = true
-  /// The unified chat's top-right widget: a small summary that drops down the list, instead
-  /// of a strip above the composer. Opens the same detail sheet.
-  var compact = false
-  @Environment(AppModel.self) private var model
-  @State private var listShown = false
-  /// Holds the detail sheet for one run loop tick while the popover finishes closing.
-  @State private var deferringSheet = false
-  private var nav: SubagentNavigator { SubagentNavigator.shared }
-
-  var body: some View {
-    let nativeSubs = session.recentSubagents
-    let crossSubs = model.childThreads(of: session.thread.id)
-    let hasSubagents = !nativeSubs.isEmpty || !crossSubs.isEmpty
-    let _ = nav.path  // observe so the sheet reacts when a card/chip is clicked
-    let _ = nav.ownerThreadID
-    Group {
-      if compact {
-        // Sits beside the mode switch at the top right; no outer fixedSize so the label
-        // can degrade with ViewThatFits in narrow panes.
-        HStack(spacing: 0) {
-          Color.clear.frame(width: 0, height: 0)
-          if hasSubagents { widget(nativeSubs: nativeSubs, crossSubs: crossSubs) }
-        }
-      } else {
-        VStack(spacing: 0) {
-          Color.clear.frame(height: 0)
-          if hasSubagents { strip(nativeSubs: nativeSubs, crossSubs: crossSubs) }
-        }
-      }
-    }
-    .onChange(of: hasSubagents) { _, has in if !has { listShown = false } }
-    // A chip in the dropdown opened a subagent: close the popover first, then open the sheet
-    // on the next run loop tick so AppKit never presents a sheet over an open popover.
-    .onChange(of: nav.path) { _, path in
-      guard !path.isEmpty, listShown else { return }
-      deferringSheet = true
-      listShown = false
-      DispatchQueue.main.async { deferringSheet = false }
-    }
-    .sheet(isPresented: presented) {
-      SubagentDetailView(
-        session: session,
-        onOpenFile: { path, thread in
-          if let target = FileReference.resolve(path, cwd: thread.cwd),
-            FileReference.isMarkdown(target.absolutePath) || CSVTable.isCSV(target.absolutePath)
-              || PromptBuilder.isImage(path: target.absolutePath)
-          {
-            model.openFile(path, in: thread.id)
-          } else {
-            model.openFile(path, in: thread.cwd)
-          }
-        }
-      )
-      .environment(model)
-      .font(.system(size: model.config.chatFontSize))
-      .environment(\.chatFontSize, model.config.chatFontSize)
-      .frame(minWidth: 680, idealWidth: 840, minHeight: 520, idealHeight: 720)
-    }
-  }
-
-  /// Shown when this strip's session owns the open subagent sheet.
-  private var presented: Binding<Bool> {
-    Binding(
-      get: {
-        guard presentsSheet, !listShown, !deferringSheet, let first = nav.path.first else { return false }
-        if let owner = nav.ownerThreadID {
-          return owner == session.thread.id
-        }
-        switch first {
-        case .native(let toolID, _):
-          return session.subagentTool(toolID) != nil
-        case .session(let childID):
-          return model.childThreads(of: session.thread.id).contains { $0.id == childID }
-        }
-      },
-      set: { if !$0 { nav.close() } })
-  }
-
-  private func widget(nativeSubs: [SubagentEntry], crossSubs: [ThreadInfo]) -> some View {
-    let nativeRunning = nativeSubs.filter(\.info.isRunning).count
-    let crossRunning = crossSubs.filter { model.existingSession($0.id)?.isBusy == true }.count
-    let running = nativeRunning + crossRunning
-    let total = nativeSubs.count + crossSubs.count
-    // Up to three distinct agents, newest first; native subagents run on the chat's own agent.
-    var agents: [String] = []
-    for id in crossSubs.reversed().map(\.agent) + (nativeSubs.isEmpty ? [] : [session.thread.agent])
-    where !agents.contains(id) && agents.count < 3 { agents.append(id) }
-
-    return Button { listShown.toggle() } label: {
-      ViewThatFits(in: .horizontal) {
-        widgetLabel(agents: agents, total: total, running: running, showWord: true, showRunningText: true, showLogos: true)
-        if running > 0 {
-          widgetLabel(agents: agents, total: total, running: running, showWord: true, showRunningText: false, showLogos: true)
-        }
-        widgetLabel(agents: agents, total: total, running: running, showWord: false, showRunningText: false, showLogos: true)
-        widgetLabel(agents: agents, total: total, running: running, showWord: false, showRunningText: false, showLogos: false)
-      }
-      .padding(.leading, 5).padding(.trailing, 9).padding(.vertical, 4)
-      .frame(height: 26)
-      .background {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        shape.fill(Theme.panel)
-          .overlay(shape.strokeBorder(running > 0 ? Theme.accent.opacity(0.35) : Theme.border, lineWidth: 1))
-      }
-    }
-    .buttonStyle(.plain)
-    .help("Subagents of this chat")
-    .accessibilityLabel((total == 1 ? "1 subagent" : "\(total) subagents") + (running > 0 ? ", \(running) running" : ""))
-    .popover(isPresented: $listShown, arrowEdge: .bottom) {
-      VStack(alignment: .leading, spacing: 6) {
-        Text("SUBAGENTS")
-          .font(Theme.mono(9.5, .semibold))
-          .foregroundStyle(Theme.textMuted)
-          .padding(.bottom, 2)
-        // Fixed-size chips, eager: a chat rarely has more than a handful.
-        ScrollView(.vertical) {
-          VStack(alignment: .leading, spacing: 6) {
-            ForEach(crossSubs) { child in
-              CrossSubagentChip(thread: child, inSheet: false, ownerThreadID: session.thread.id)
-            }
-            ForEach(nativeSubs) { s in
-              SubagentChip(entry: s, inSheet: false, ownerThreadID: session.thread.id)
-            }
-          }
-          .padding(1)
-        }
-        .frame(maxHeight: 320)
-        .fixedSize(horizontal: false, vertical: true)
-      }
-      .padding(12)
-      .frame(minWidth: 240, maxWidth: 360, alignment: .leading)
-    }
-  }
-
-  private func widgetLabel(
-    agents: [String], total: Int, running: Int, showWord: Bool, showRunningText: Bool, showLogos: Bool
-  ) -> some View {
-    HStack(spacing: 6) {
-      if showLogos {
-        HStack(spacing: -4) {
-          ForEach(agents, id: \.self) { agent in
-            AgentLogo(agent: agent, size: 10)
-              .frame(width: 16, height: 16)
-              .background(Theme.panel, in: Circle())
-              .overlay(Circle().stroke(Theme.border, lineWidth: 1))
-          }
-        }
-      } else if running == 0 {
-        Image(systemName: "point.3.connected.trianglepath.dotted")
-          .font(.system(size: 10, weight: .medium))
-          .foregroundStyle(Theme.purple)
-      }
-      Text(showWord ? (total == 1 ? "1 subagent" : "\(total) subagents") : "\(total)")
-        .font(Theme.ui(11.5, .medium))
-        .foregroundStyle(Theme.textDim)
-        .lineLimit(1)
-      if running > 0 {
-        HStack(spacing: 4) {
-          Circle().fill(Theme.accent).frame(width: 5, height: 5)
-          if showRunningText {
-            Text("\(running) running").font(Theme.ui(11)).foregroundStyle(Theme.accent).lineLimit(1)
-          }
-        }
-      }
-      Image(systemName: "chevron.down")
-        .font(.system(size: 8, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .rotationEffect(.degrees(listShown ? 180 : 0))
-    }
-    .fixedSize()
-  }
-
-  private func strip(nativeSubs: [SubagentEntry], crossSubs: [ThreadInfo]) -> some View {
-    let nativeRunning = nativeSubs.filter(\.info.isRunning).count
-    let crossRunning = crossSubs.filter { model.existingSession($0.id)?.isBusy == true }.count
-    let running = nativeRunning + crossRunning
-    let total = nativeSubs.count + crossSubs.count
-
-    return HStack(spacing: 8) {
-      HStack(spacing: 5) {
-        Image(systemName: "point.3.connected.trianglepath.dotted")
-          .font(.system(size: 10, weight: .medium))
-          .foregroundStyle(running > 0 ? Theme.accent : Theme.purple)
-        Text(running > 0 ? "\(running) RUNNING" : "SUBAGENTS (\(total))")
-          .font(Theme.mono(9.5, .semibold))
-          .foregroundStyle(Theme.textMuted)
-          .fixedSize()
-      }
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          ForEach(crossSubs) { child in
-            CrossSubagentChip(thread: child, inSheet: !presentsSheet, ownerThreadID: session.thread.id)
-          }
-          ForEach(nativeSubs) { s in
-            SubagentChip(entry: s, inSheet: !presentsSheet, ownerThreadID: session.thread.id)
-          }
-        }
-        .padding(.vertical, 1).padding(.horizontal, 1)
-      }
-    }
-    .padding(.horizontal, 12).padding(.vertical, 6)
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radiusLarge + 2))
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.radiusLarge + 2)
-        .stroke(running > 0 ? Theme.accent.opacity(0.32) : Theme.border, lineWidth: 1)
-    )
-    .padding(.horizontal, 26).padding(.top, 4)
-    .frame(maxWidth: 832)
-    .frame(maxWidth: .infinity)
-  }
-}
-
-struct CrossSubagentChip: View {
-  @Environment(AppModel.self) private var model
-  let thread: ThreadInfo
-  var inSheet: Bool = false
-  var ownerThreadID: UUID
-  @State private var hover = false
-
-  var body: some View {
-    let liveSession = model.existingSession(thread.id)
-    let status = liveSession?.status ?? .idle
-    let running = liveSession?.isBusy == true
-    let accent = Theme.agentColor(thread.agent)
-    let nested = model.childThreads(of: thread.id).count + (liveSession?.subagents.count ?? 0)
-    let agentName = model.config.agent(thread.agent)?.name ?? thread.agent
-
-    HStack(spacing: 0) {
-      Button(action: openThread) {
-        HStack(spacing: 5) {
-          AgentLogo(agent: thread.agent, size: 11)
-          CrossSubagentStatusIcon(status: status, agent: thread.agent, size: 9)
-          Text(crossDisplayName(thread))
-            .font(Theme.ui(11.5, .medium))
-            .foregroundStyle(running ? Theme.text : Theme.textDim)
-            .lineLimit(1).truncationMode(.tail)
-            .frame(maxWidth: 180, alignment: .leading)
-            .fixedSize(horizontal: true, vertical: false)
-          if nested > 0 {
-            Text("+\(nested)")
-              .font(Theme.mono(9.5, .semibold))
-              .foregroundStyle(Theme.purple)
-              .padding(.horizontal, 4).padding(.vertical, 0.5)
-              .background(Theme.purple.opacity(0.14), in: Capsule())
-          }
-        }
-        .padding(.leading, 7).padding(.trailing, 8).padding(.vertical, 3.5)
-        .contentShape(Capsule())
-      }
-      .buttonStyle(.plain)
-      .help("\(agentName) subagent — click to open full interactive view")
-      if let page = model.browsers.page(thread: thread.id) {
-        ShowBrowserButton(page: page, compact: true)
-          .padding(.trailing, 3)
-      }
-    }
-    .background(hover ? Theme.raised : Theme.panel, in: Capsule())
-    .overlay(
-      Capsule().strokeBorder(
-        running ? accent.opacity(0.55) : (hover ? Theme.borderStrong : Theme.border),
-        lineWidth: 1)
-      .allowsHitTesting(false)
-    )
-    .onHover { hover = $0 }
-    .contextMenu {
-      Button("Open Full View", action: openThread)
-      Button("Open in Split Pane") {
-        model.placeThread(thread.id, beside: ownerThreadID, edge: .trailing)
-      }
-      if running, let liveSession {
-        Button("Stop Subagent") { liveSession.cancel() }
-      }
-      Divider()
-      Button("Copy Subagent ID") { copySubagentID(thread.id) }
-      if thread.isWorktree {
-        Button("Reveal Worktree in Finder") {
-          NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
-        }
-      }
-      WorktreeMenuItems(thread: thread)
-      Divider()
-      Button("Delete Subagent", role: .destructive) {
-        if SubagentNavigator.shared.path.contains(.session(threadID: thread.id)) {
-          SubagentNavigator.shared.close()
-        }
-        model.deleteThread(thread)
-      }
-    }
-  }
-
-  private func openThread() {
-    SubagentNavigator.shared.select(.session(threadID: thread.id), inSheet: inSheet, owner: ownerThreadID)
-  }
-}
-
-struct SubagentChip: View {
-  let entry: SubagentEntry
-  var inSheet: Bool = false
-  var ownerThreadID: UUID? = nil
-  @State private var hover = false
-
-  var body: some View {
-    let info = entry.info
-    Button {
-      SubagentNavigator.shared.select(
-        .native(toolID: entry.id, ownerThreadID: ownerThreadID), inSheet: inSheet, owner: ownerThreadID)
-    } label: {
-      HStack(spacing: 5) {
-        SubagentStatusIcon(status: info.status, size: 9)
-        Text(displayName(info))
-          .font(Theme.ui(11.5, .medium))
-          .foregroundStyle(info.isRunning ? Theme.text : Theme.textDim)
-          .lineLimit(1).truncationMode(.tail)
-          .frame(maxWidth: 180, alignment: .leading)
-          .fixedSize(horizontal: true, vertical: false)
-        ElapsedText(info: info, size: 10, color: Theme.textFaint)
-      }
-      .padding(.leading, 6).padding(.trailing, 8).padding(.vertical, 3.5)
-      .background(hover ? Theme.raised : Theme.panel, in: Capsule())
-      .overlay(
-        Capsule().stroke(
-          info.isRunning ? Theme.purple.opacity(0.45) : (hover ? Theme.borderStrong : Theme.border),
-          lineWidth: 1)
-      )
-      .contentShape(Capsule())
-    }
-    .buttonStyle(.plain)
-    .onHover { hover = $0 }
-    .help(
-      [info.agentType, info.prompt.map(firstLine)].compactMap { $0 }.joined(separator: " — "))
   }
 }
 
@@ -884,10 +535,10 @@ struct SubagentDetailView: View {
     let prev = nav.path[nav.path.count - 2]
     switch prev {
     case .session(let id):
-      return model.threadInfo(for: id).map(crossDisplayName) ?? "Back"
+      return model.threadInfo(for: id).map(crossSubagentName) ?? "Back"
     case .native(let toolID, let ownerID):
       let s = ownerID.flatMap { model.existingSession($0) } ?? session
-      return s.subagentTool(toolID)?.subagent.map(displayName) ?? "Back"
+      return s.subagentTool(toolID)?.subagent.map(subagentName) ?? "Back"
     }
   }
 
@@ -905,7 +556,7 @@ struct SubagentDetailView: View {
         Image(systemName: "point.3.connected.trianglepath.dotted")
           .font(.system(size: 13, weight: .medium))
           .foregroundStyle(Theme.purple)
-        Text(displayName(info))
+        Text(subagentName(info))
           .font(Theme.ui(14, .semibold))
           .foregroundStyle(Theme.text)
           .lineLimit(1).truncationMode(.tail)
@@ -947,10 +598,10 @@ struct SubagentDetailView: View {
         // every pass and never settled. A subagent holds tens of mostly collapsed rows.
         VStack(alignment: .leading, spacing: 0) {
           if let prompt = info.prompt, !prompt.isEmpty {
-            section("PROMPT")
+            section("Prompt")
             promptBox(prompt).padding(.bottom, 18)
           }
-          section("ACTIVITY")
+          section("Activity")
           if kids.isEmpty && !info.isRunning {
             Text(
               info.agentID != nil && info.prompt == nil
@@ -971,7 +622,7 @@ struct SubagentDetailView: View {
             WorkingIndicator(agentColor: Theme.purple).padding(.top, 12)
           }
           if let result = info.result, !result.isEmpty {
-            section("RESULT").padding(.top, 20)
+            section("Result").padding(.top, 20)
             resultBox(result, failed: info.status == .failed)
           }
           Color.clear.frame(height: 24).id("bottom")
@@ -1012,10 +663,7 @@ struct SubagentDetailView: View {
   }
 
   private func section(_ title: String) -> some View {
-    Text(title)
-      .font(Theme.mono(9.5, .semibold))
-      .foregroundStyle(Theme.textFaint)
-      .padding(.bottom, 7)
+    SectionLabel(title).padding(.bottom, 7)
   }
 
   private func promptBox(_ prompt: String) -> some View {
@@ -1047,16 +695,16 @@ struct SubagentDetailView: View {
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .background(tint.opacity(0.05), in: RoundedRectangle(cornerRadius: Theme.radius + 1))
-    .clipShape(RoundedRectangle(cornerRadius: Theme.radius + 1))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius + 1).stroke(tint.opacity(0.25), lineWidth: 1))
+    .background(tint.opacity(0.05), in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(tint.opacity(0.25), lineWidth: 1))
   }
 }
 
 // MARK: - Full interactive detail view for a Walrus cross-agent subagent
 
 /// Renders a spawned cross-agent subagent as a complete interactive session:
-/// full live transcript, nested SubagentStrip above its composer, and its own ComposerView
+/// full live transcript, its own subagents in the header, and its own ComposerView
 /// so you can talk to it directly or dock it into a split pane.
 private struct CrossSubagentDetailView: View {
   @Environment(AppModel.self) private var model
@@ -1089,7 +737,6 @@ private struct CrossSubagentDetailView: View {
           } else if let unavailable, !session.thread.archived {
             AgentUnavailableBanner(message: unavailable)
           }
-          SubagentStrip(session: session, presentsSheet: false)
           ComposerView(session: session, dropTargeted: $composerDropTargeted)
             .disabled(!canCompose)
         }
@@ -1121,7 +768,7 @@ private struct CrossSubagentDetailView: View {
       HStack(spacing: 8) {
         if canGoBack { subagentBackButton(backLabel, action: onBack) }
         AgentLogo(agent: childThread.agent, size: 14)
-        Text(crossDisplayName(childThread))
+        Text(crossSubagentName(childThread))
           .font(Theme.ui(14, .semibold))
           .foregroundStyle(Theme.text)
           .lineLimit(1).truncationMode(.tail)
@@ -1131,6 +778,7 @@ private struct CrossSubagentDetailView: View {
           .padding(.horizontal, 6).padding(.vertical, 1.5)
           .background(Theme.agentColor(childThread.agent).opacity(0.14), in: Capsule())
         Spacer(minLength: 8)
+        if let session { SubagentButton(session: session, presentsSheet: false) }
         HStack(spacing: 5) {
           CrossSubagentStatusIcon(status: status, agent: childThread.agent, size: 10)
           Text(threadStatusLabel(status))

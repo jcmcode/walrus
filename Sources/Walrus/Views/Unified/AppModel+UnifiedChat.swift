@@ -26,7 +26,7 @@ extension AppModel {
   }
 
   /// Menu titles for each kind, so every entry point names them the same way.
-  static func newSessionTitle(unified: Bool) -> String { unified ? "New Unified Chat" : "New Agent Session…" }
+  static func newSessionTitle(unified: Bool) -> String { unified ? "New Chat" : "New Agent Session…" }
 
   /// New Thread in the kind the user asked for: nil follows Settings (`unifiedByDefault`),
   /// true is a unified chat, false the agent session flow (the New Thread sheet).

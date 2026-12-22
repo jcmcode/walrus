@@ -94,7 +94,7 @@ private struct RambleHeader: View {
 
   var body: some View {
     HStack(spacing: 10) {
-      Image(systemName: "megaphone")
+      Image(systemName: "waveform")
         .font(.system(size: 15))
         .foregroundStyle(Theme.purple)
       VStack(alignment: .leading, spacing: 1) {

@@ -11,6 +11,9 @@ enum AgentStyle {
 struct SidebarView: View {
   @Environment(AppModel.self) private var model
   @State private var filter = ""
+  /// The filter field is open (it also shows while it holds text).
+  @State private var filterShown = false
+  private var showsFilter: Bool { filterShown || filtering }
   @State private var renaming: UUID?
   @State private var renameText = ""
   /// One dialog serves both deletions: of two chained on a view, SwiftUI presents only one.
@@ -48,8 +51,9 @@ struct SidebarView: View {
   var body: some View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { ProjectSwitcher() }
-      filterBar
+      newChatButton
       sectionHeader
+      if showsFilter { filterBar }
       ScrollView {
         // Eager on purpose: the sidebar holds tens of rows, and a LazyVStack here kept
         // re-enqueuing its own item-phase updates (each one re-laying out the whole window),
@@ -107,7 +111,8 @@ struct SidebarView: View {
     .onDisappear { drag.clear() }
     .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
       if requested {
-        filterFocused = true
+        filterShown = true
+        filterFocused = true  // already open; a new field focuses itself
         model.sidebarFilterRequested = false
       }
     }
@@ -211,7 +216,11 @@ struct SidebarView: View {
     let threads = model.threads(in: project)
     RambleSidebarSection(project: project)
     sectionRows(project.sidebarSections(ordered: threads, matching: ""), in: project)
-    if threads.isEmpty { newThreadButton(project).padding(.top, 2) }
+    if threads.isEmpty {
+      Text("No chats in \(project.name) yet")
+        .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+        .padding(.horizontal, 6).padding(.vertical, 5)
+    }
     projectArchive(project, archived: archivedThreads(in: project))
   }
 
@@ -295,7 +304,7 @@ struct SidebarView: View {
     } label: {
       HStack(spacing: 6) {
         Image(systemName: "plus").font(.system(size: 9.5))
-        Text("New thread").font(Theme.ui(11.5))
+        Text("New chat").font(Theme.ui(11.5))
       }
       .foregroundStyle(Theme.textFaint)
       .padding(.horizontal, 14).padding(.vertical, 5)
@@ -323,96 +332,121 @@ struct SidebarView: View {
     .contextMenu { threadMenu(thread) }
   }
 
+  /// Starting work is what the sidebar is for, so it gets a button with a name.
+  private var newChatButton: some View {
+    let unified = model.config.unifiedByDefault
+    return NewChatRow(title: unified ? "New Chat" : "New Agent Session", key: "⌘N") {
+      model.newThreadProject = model.newThreadTarget
+    }
+    .disabled(model.projects.isEmpty)
+    .contextMenu { if let project = model.newThreadTarget { NewSessionMenuItems(project: project) } }
+    .padding(.horizontal, 8).padding(.top, 6)
+  }
+
   private var filterBar: some View {
     HStack(spacing: 6) {
-      Image(systemName: "line.3.horizontal.decrease")
+      Image(systemName: "magnifyingglass")
         .font(.system(size: 10.5))
         .foregroundStyle(Theme.textMuted)
-      TextField("Filter threads", text: $filter)
+      TextField("Filter chats", text: $filter)
         .textFieldStyle(.plain)
-        .font(Theme.ui(11.5))
+        .font(Theme.ui(12))
         .foregroundStyle(Theme.text)
         .focused($filterFocused)
         .onKeyPress(.escape) {
-          filter = ""
-          filterFocused = false
+          closeFilter()
           return .handled
         }
-      if filtering {
-        Button { filter = "" } label: {
-          Image(systemName: "xmark")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-        }
-        .buttonStyle(.plain)
-      } else if !filterFocused {
-        KeyHint("⇧⌘F")
-      }
-    }
-    .padding(.horizontal, 7)
-    .frame(height: 24)
-    .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.radiusSmall)
-        .stroke(filterFocused ? Theme.accent : Theme.border, lineWidth: filterFocused ? 1.5 : 1)
-    )
-    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 4)
-  }
-
-  private var sectionHeader: some View {
-    HStack(spacing: 4) {
-      ViewThatFits(in: .horizontal) {
-        if allProjects { Text("ALL PROJECTS").fixedSize() }
-        Text(allProjects ? "PROJECTS" : "THREADS").fixedSize()
-        Color.clear.frame(width: 0, height: 0)
-      }
-      .font(Theme.mono(9.5, .medium))
-      .tracking(0.6)
-      .foregroundStyle(Theme.textFaint)
-      Spacer(minLength: 0)
-      ChromeIconButton(
-        symbol: "square.stack", help: allProjects ? "Show only this project" : "Show all projects",
-        active: allProjects, size: 20, iconSize: 10.5
-      ) {
-        withAnimation(Theme.snappy) { allProjects.toggle() }
-      }
-      .disabled(model.projects.isEmpty)
-      Button {
-        if let project = model.newThreadTarget {
-          model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
-        }
-      } label: {
-        Text("New Group")
-          .fixedSize()
-          .font(Theme.ui(10, .medium))
-          .foregroundStyle(targetingNewGroup ? Theme.accent : Theme.textDim)
-          .padding(.horizontal, 6)
-          .frame(height: 20)
-          .background(targetingNewGroup ? Theme.selected : Theme.raised, in: Capsule())
+      Button(action: closeFilter) {
+        Image(systemName: "xmark")
+          .font(.system(size: 9, weight: .semibold))
+          .foregroundStyle(Theme.textMuted)
+          .frame(width: 16, height: 16)
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("New Group")
-      .help("Choose threads for a new group, or drag one here")
-      .dropDestination(for: SessionDrag.self) { sessions, _ in
-        guard sessions.count == 1, let source = sessions.first else { return false }
-        drag.clear()
-        return model.beginGroup(dragging: source.id)
-      } isTargeted: { inside in
-        if inside { drag.show(.newGroup, on: newGroupButtonID) } else { drag.exit(newGroupButtonID) }
-      }
-      .disabled(model.projects.isEmpty)
-      ChromeIconButton(symbol: "plus", help: "\(AppModel.newSessionTitle(unified: model.config.unifiedByDefault)) (⌘N)", size: 20, iconSize: 10.5) {
-        model.newThreadProject = model.newThreadTarget
-      }
-      .disabled(model.projects.isEmpty)
-      .contextMenu { if let project = model.newThreadTarget { NewSessionMenuItems(project: project) } }
-      ChromeIconButton(symbol: "folder.badge.plus", help: "Add project (⌘O)", size: 20, iconSize: 10.5) {
-        ProjectPicker.present(model)
+      .accessibilityLabel("Close filter")
+    }
+    .padding(.leading, 8).padding(.trailing, 5)
+    .frame(height: 28)
+    .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .overlay(
+      RoundedRectangle(cornerRadius: Theme.radius)
+        .stroke(filterFocused ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1)
+    )
+    .padding(.horizontal, 8).padding(.bottom, 4)
+    // The field takes the keyboard as it appears: it can't be focused before it exists.
+    .onAppear { if Snapshots.requested == nil { filterFocused = true } }
+    // Left empty, it gives its row back to the list.
+    .onChange(of: filterFocused) { was, now in
+      if was && !now && !filtering { filterShown = false }
+    }
+  }
+
+  private func closeFilter() {
+    filter = ""
+    filterFocused = false
+    filterShown = false
+  }
+
+  private var sectionHeader: some View {
+    HStack(spacing: 2) {
+      SectionLabel(allProjects ? "All projects" : "Chats")
+      Spacer(minLength: 0)
+      if drag.active {
+        // Only a drag needs a target here; the menu makes a group otherwise.
+        Text("New Group")
+          .fixedSize()
+          .font(Theme.ui(11, .medium))
+          .foregroundStyle(targetingNewGroup ? Theme.accent : Theme.textDim)
+          .padding(.horizontal, 8).frame(height: 20)
+          .background(targetingNewGroup ? Theme.selected : Theme.raised, in: Capsule())
+          .overlay { Capsule().strokeBorder(targetingNewGroup ? Theme.accent : Theme.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [3, 2])) }
+      } else {
+        ChromeIconButton(
+          symbol: "magnifyingglass", help: "Filter chats in every project (⇧⌘F)", active: showsFilter, size: 22, iconSize: 11
+        ) {
+          if showsFilter { closeFilter() } else { filterShown = true }
+        }
+        .accessibilityLabel("Filter chats")
+        .disabled(model.projects.isEmpty)
+        Menu {
+          Button("New Group…") {
+            if let project = model.newThreadTarget {
+              model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
+            }
+          }
+          .disabled(model.projects.isEmpty)
+          Toggle("Show All Projects", isOn: Binding(
+            get: { allProjects }, set: { on in withAnimation(Theme.snappy) { allProjects = on } }))
+            .disabled(model.projects.isEmpty)
+          Divider()
+          Button("Add Project…") { ProjectPicker.present(model) }
+        } label: {
+          Image(systemName: "ellipsis")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Theme.textDim)
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("New group, all projects, add project")
+        .accessibilityLabel("Chat list options")
       }
     }
     .padding(.leading, 14).padding(.trailing, 8)
-    .frame(height: 24)
+    .frame(height: 30)
+    .contentShape(Rectangle())
+    // The whole header takes the drop and is always mounted, so nothing is registered mid-drag.
+    .dropDestination(for: SessionDrag.self) { sessions, _ in
+      guard sessions.count == 1, let source = sessions.first else { return false }
+      drag.clear()
+      return model.beginGroup(dragging: source.id)
+    } isTargeted: { inside in
+      if inside { drag.show(.newGroup, on: newGroupButtonID) } else { drag.exit(newGroupButtonID) }
+    }
   }
 
   private var emptyProjectsView: some View {
@@ -672,6 +706,35 @@ struct ProjectHeader: View {
     .padding(.horizontal, 6).padding(.vertical, 3)
     .onHover { hover = $0 }
     .contextMenu { ProjectContextMenu(project: project) }
+  }
+}
+
+/// The sidebar's full-width button for a new chat.
+private struct NewChatRow: View {
+  let title: String
+  let key: String
+  let action: () -> Void
+  @State private var hover = false
+  @Environment(\.isEnabled) private var enabled
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: Theme.radius)
+    Button(action: action) {
+      HStack(spacing: 8) {
+        Image(systemName: "square.and.pencil").font(.system(size: 12.5)).foregroundStyle(Theme.accent)
+        Text(title).font(Theme.ui(12, .medium)).foregroundStyle(enabled ? Theme.text : Theme.textFaint).lineLimit(1)
+        Spacer(minLength: 4)
+        KeyHint(key)
+      }
+      .padding(.leading, 10).padding(.trailing, 7)
+      .frame(height: 32)
+      .background(hover && enabled ? Theme.selected : Theme.raised, in: shape)
+      .overlay { shape.strokeBorder(Theme.border, lineWidth: 1) }
+      .contentShape(shape)
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .help("\(title) (\(key))")
   }
 }
 
@@ -1003,9 +1066,10 @@ struct ThreadRow: View {
               Circle().fill(Theme.accent).frame(width: 6, height: 6)
                 .accessibilityLabel("Unread")
             }
-            Text(thread.updated, format: .relative(presentation: .named, unitsStyle: .narrow))
-              .font(Theme.mono(9.5))
-              // The title gives way, never the time: a wrapped "15 mins ago" would grow the row.
+            Text(CompactAge.text(since: thread.updated))
+              .font(Theme.ui(11)).monospacedDigit()
+              .accessibilityLabel(thread.updated.formatted(.relative(presentation: .named)))
+              // The title gives way, never the time.
               .lineLimit(1).fixedSize()
               .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
           }

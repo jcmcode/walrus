@@ -304,17 +304,11 @@ struct SubagentSetupSheet: View {
           // Agents matrix
           VStack(alignment: .leading, spacing: 8) {
             HStack {
-              Text("AGENTS TO CONFIGURE")
-                .font(Theme.mono(9.5, .semibold))
-                .foregroundStyle(Theme.textMuted)
+              SectionLabel("Agents to configure")
               Spacer()
-              Text("INVOKE")
-                .font(Theme.mono(9, .semibold))
-                .foregroundStyle(Theme.textFaint)
+              SectionLabel("Invoke")
                 .frame(width: 58, alignment: .center)
-              Text("TARGET")
-                .font(Theme.mono(9, .semibold))
-                .foregroundStyle(Theme.textFaint)
+              SectionLabel("Target")
                 .frame(width: 58, alignment: .center)
             }
             .padding(.horizontal, 4)
@@ -362,9 +356,7 @@ struct SubagentSetupSheet: View {
 
           // Execution defaults
           VStack(alignment: .leading, spacing: 8) {
-            Text("DEFAULTS")
-              .font(Theme.mono(9.5, .semibold))
-              .foregroundStyle(Theme.textMuted)
+            SectionLabel("Defaults")
               .padding(.horizontal, 4)
 
             VStack(spacing: 0) {

@@ -1005,10 +1005,7 @@ struct ScratchSidebarSection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 2) {
       HStack(spacing: 4) {
-        Text("TERMINALS & NOTES")
-          .font(Theme.mono(9.5, .medium))
-          .tracking(0.6)
-          .foregroundStyle(Theme.textFaint)
+        SectionLabel("Terminals and notes")
         Spacer()
         Menu {
           Button("New Project Terminal") { model.newProjectTerminal() }

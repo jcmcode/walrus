@@ -35,7 +35,7 @@ struct RootView: View {
     let cardLead: CGFloat = glass && sidebarVisible ? sidebarWidth + 1 : 0
     VStack(spacing: 0) {
       TopBar(git: git, sidebarVisible: $sidebarVisible, sidebarWidth: sidebarWidth, fullScreen: fullScreen)
-      Hairline().padding(.leading, cardLead)
+      if glass { Hairline().padding(.leading, cardLead) }
       HStack(spacing: 0) {
         if sidebarVisible {
           SidebarView()
@@ -48,14 +48,14 @@ struct RootView: View {
           SessionRail()
             .modifier(SessionRailHoverOverlay())
             .zIndex(1)
-          if !glass { Hairline(vertical: true) }
         }
         detail
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-        SelectedActivityRail(git: git, glass: glass)
+          .modifier(ContentSheet(enabled: !glass))
+        SelectedActivityRail(git: git)
       }
       .coordinateSpace(name: SessionRailHoverOverlay.workspace)
-      Hairline().padding(.leading, cardLead)
+      if glass { Hairline().padding(.leading, cardLead) }
       StatusBar(git: git)
     }
     .ignoresSafeArea(.container, edges: .top)
@@ -71,6 +71,7 @@ struct RootView: View {
           .transition(.move(edge: .leading).combined(with: .opacity))
       }
     }
+    .background { (glass ? Color.clear : Theme.chrome).ignoresSafeArea() }
     .background { WindowSurface().ignoresSafeArea() }
     .background {
       WindowChrome(fullScreen: $fullScreen, glass: glass && !reduceTransparency,
@@ -183,16 +184,16 @@ private struct WorkspaceDetail: View {
   }
 }
 
-/// The activity rail of the thread the chrome is about (`chromeThread`), with its divider.
+/// The activity rail of the thread the chrome is about (`chromeThread`).
 private struct SelectedActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
-  let glass: Bool
 
   var body: some View {
     if let thread = model.chromeThread {
-      if !glass { Hairline(vertical: true) }
       ActivityRail(git: git, thread: thread)
+    } else if !Theme.isGlass {
+      Color.clear.frame(width: 8)  // the sheet's margin, where the rail would be
     }
   }
 }
@@ -211,7 +212,7 @@ private struct ChromeGitWatch: View {
   }
 }
 
-/// 1px sidebar divider with a wider invisible drag handle; double-click resets the width.
+/// The gap between sidebar and content, drawn only under the pointer, with a wider invisible drag handle; double-click resets the width.
 private struct SidebarResizer: View {
   @Binding var width: Double
   @State private var start: Double?
@@ -219,7 +220,7 @@ private struct SidebarResizer: View {
 
   var body: some View {
     Rectangle()
-      .fill(hover || start != nil ? Theme.borderStrong : (Theme.isGlass ? .clear : Theme.border))
+      .fill(hover || start != nil ? Theme.borderStrong : Color.clear)
       .frame(width: 1)
       .overlay {
         Color.clear
@@ -248,20 +249,27 @@ private struct SidebarResizer: View {
   }
 }
 
+/// The detail area as one rounded sheet set into the window's frame. The bars, sidebar and rail
+/// around it share a single surface, so the sheet's edge is the only line between them. Glass
+/// themes keep their own look: there the sidebar and rail are the floating pieces.
+private struct ContentSheet: ViewModifier {
+  let enabled: Bool
+
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: enabled ? Theme.radiusLarge : 0, style: .continuous)
+    content
+      .background(enabled ? Theme.bg : .clear)
+      .clipShape(shape)
+      .overlay { shape.strokeBorder(enabled ? Theme.border : .clear, lineWidth: 1).allowsHitTesting(false) }
+  }
+}
+
 struct EmptyStateView: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
     VStack(spacing: 18) {
-      ZStack {
-        RoundedRectangle(cornerRadius: Theme.radiusLarge)
-          .fill(Theme.panel)
-          .frame(width: 48, height: 48)
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
-        Image(systemName: "terminal")
-          .font(.system(size: 20, weight: .regular))
-          .foregroundStyle(Theme.accent)
-      }
+      AppIconMark(size: 56)
 
       if model.projects.isEmpty {
         VStack(spacing: 6) {
@@ -305,22 +313,18 @@ struct EmptyStateView: View {
         if let project {
           // The empty state shows only when agent sessions are the default; the other kind
           // is right here too.
-          secondaryButton("Or a unified chat: pick and switch agents in the chat", symbol: "square.and.pencil", spacing: 6) {
+          secondaryButton("New chat: pick and switch agents as you go", symbol: "square.and.pencil", spacing: 6) {
             model.openNewChat(in: project)
           }
-          secondaryButton("Or Ramble: talk it out, get agent sessions", symbol: "megaphone", spacing: 6) {
+          secondaryButton("Ramble: think out loud, get tasks to approve", symbol: "waveform", spacing: 6) {
             model.newRamble(in: project)
           }
         }
 
         HStack(spacing: 14) {
           shortcutPill("⌘N", "Agent session")
-          shortcutPill("⇧⌘N", "Unified chat")
-          shortcutPill("⇧⌘B", "Ramble")
-          if model.projects.count > 1 { shortcutPill("⇧⌘]", "Next project") }
-          shortcutPill("⌘K", "Palette")
-          shortcutPill("⌘T", "Terminal")
-          shortcutPill("⇧⌘D", "Changes")
+          shortcutPill("⇧⌘N", "New chat")
+          shortcutPill("⌘K", "Search everything")
         }
         .padding(.top, 4)
       }

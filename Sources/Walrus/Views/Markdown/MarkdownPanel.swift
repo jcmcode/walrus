@@ -719,38 +719,3 @@ struct MarkdownGlyph: View {
     .accessibilityHidden(true)
   }
 }
-
-/// The top bar's markdown button: opens a blank document (or shows the open ones), and
-/// hides the panel when it's showing. Its menu always offers a new or existing file.
-struct MarkdownChromeButton: View {
-  @Environment(AppModel.self) private var model
-
-  var body: some View {
-    let dock = model.markdownDock
-    let shown = dock?.isShown ?? false
-    let count = dock?.docs.count ?? 0
-    ChromeIconButton(
-      symbol: "doc.text",
-      help: shown
-        ? "Hide markdown panel (⇧⌘M)"
-        : count > 0 ? "Show markdown panel (⇧⌘M)" : "New markdown file (⇧⌘M)",
-      active: shown,
-      badge: !shown && dock?.hasUnsaved == true ? "•" : "",
-      badgeColor: Theme.amber,
-      glyph: AnyView(MarkdownGlyph().frame(width: 17, height: 10.5))
-    ) {
-      model.toggleMarkdownPanel()
-    }
-    .disabled(model.projects.isEmpty)
-    .contextMenu {
-      Button("New Markdown File") { model.newMarkdown() }
-      Button("Open Markdown File…") { model.choosePanelDocuments() }
-      Button("Open CSV File…") { model.choosePanelDocuments(contentTypes: [.commaSeparatedText]) }
-      if shown {
-        Divider()
-        Button("Hide Panel") { model.hideMarkdownPanel() }
-      }
-    }
-    .accessibilityLabel("Markdown")
-  }
-}

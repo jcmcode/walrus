@@ -188,8 +188,11 @@ enum Theme {
   // MARK: Type
   /// UI text: SF at small dev-tool sizes.
   /// Themes may swap the design (Cyber and Phosphor use a monospaced UI).
-  static func ui(_ size: CGFloat = 12.5, _ weight: Font.Weight = .regular) -> Font {
-    .system(size: size, weight: weight, design: palette.uiDesign)
+  ///
+  /// Sizes snap up to whole points: half-point steps (10.5 beside 11 beside 11.5) read as
+  /// uneven rather than as a hierarchy.
+  static func ui(_ size: CGFloat = 13, _ weight: Font.Weight = .regular) -> Font {
+    .system(size: max(10, size.rounded(.up)), weight: weight, design: palette.uiDesign)
   }
 
   /// Monospace for metadata, paths, branches, counts, code, keyboard hints.
@@ -209,16 +212,17 @@ enum Theme {
 
   // MARK: Metrics
   // Corner radii scale per theme (Cyber is sharp-cornered, glass themes are rounder).
-  static var radiusSmall: CGFloat { 4 * palette.radiusScale }  // chips, icon buttons
-  static var radius: CGFloat { 5 * palette.radiusScale }  // rows, inputs, buttons
-  static var radiusLarge: CGFloat { 6 * palette.radiusScale }  // cards, popovers
+  static var radiusSmall: CGFloat { 5 * palette.radiusScale }  // chips, icon buttons
+  static var radius: CGFloat { 7 * palette.radiusScale }  // rows, inputs, buttons
+  static var radiusLarge: CGFloat { 10 * palette.radiusScale }  // cards, popovers
   @MainActor static var rowHeight: CGFloat { ThemeState.shared.compact ? 22 : 26 }
   static let hairline: CGFloat = 1
 
   // MARK: Chrome
-  static let topBarHeight: CGFloat = 34
-  static let statusBarHeight: CGFloat = 24
-  static let railWidth: CGFloat = 38
+  static let topBarHeight: CGFloat = 40
+  static let statusBarHeight: CGFloat = 26
+  /// Wide enough for a label under each of the rail's icons.
+  static let railWidth: CGFloat = 60
   /// Room reserved for the traffic lights at the top bar's leading edge.
   static let trafficLightsWidth: CGFloat = 76
   static let sidebarWidthRange: ClosedRange<CGFloat> = 200...380
@@ -275,6 +279,15 @@ struct KeyHint: View {
       .foregroundStyle(Theme.textMuted)
       .padding(.horizontal, 4).padding(.vertical, 1)
       .outlined(Theme.raised, radius: Theme.corner(3))
+  }
+}
+
+/// The one style for a small heading over a list or a group of controls.
+struct SectionLabel: View {
+  let title: String
+  init(_ title: String) { self.title = title }
+  var body: some View {
+    Text(title).font(Theme.ui(11, .semibold)).foregroundStyle(Theme.textMuted).lineLimit(1)
   }
 }
 

@@ -173,6 +173,7 @@ runSuites([
   ("notifications.state", notificationStateTests),
   ("chrome", chromeTests),
   ("chrome.git-sync", chromeGitSyncTests),
+  ("chrome.compact-age", compactAgeTests),
   ("chrome.full-screen-exit", fullScreenExitRepairTests),
   ("landing.merge-plan", landingMergePlanTests),
   ("landing.merge-repo", landingMergeRepoTests),

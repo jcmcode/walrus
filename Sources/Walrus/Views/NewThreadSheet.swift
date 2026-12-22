@@ -81,7 +81,7 @@ struct NewThreadSheet: View {
           dismiss()
           m.openNewChat(in: p)
         } label: {
-          Text("Unified chat instead")
+          Text("New chat instead")
             .font(Theme.ui(11.5))
             .foregroundStyle(Theme.textMuted)
         }
@@ -105,7 +105,7 @@ struct NewThreadSheet: View {
       VStack(alignment: .leading, spacing: 14) {
         // Agent selector cards
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("AGENT")
+          sectionLabel("Agent")
           HStack(spacing: 8) {
             ForEach(enabledAgents) { spec in
               let active = agent == spec.id
@@ -131,7 +131,7 @@ struct NewThreadSheet: View {
 
         // Project selector
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("PROJECT")
+          sectionLabel("Project")
           HStack {
             Image(systemName: "folder")
               .font(.system(size: 11.5))
@@ -212,7 +212,7 @@ struct NewThreadSheet: View {
 
         // Interface
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("OPEN IN")
+          sectionLabel("Open in")
           HStack(spacing: 6) {
             interfaceOption("Chat", symbol: "bubble.left", detail: "Walrus chat", selected: !terminalUI) {
               terminalUI = false
@@ -226,7 +226,7 @@ struct NewThreadSheet: View {
 
         // First prompt
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("FIRST MESSAGE (OPTIONAL)")
+          sectionLabel("First message (optional)")
           ZStack(alignment: .topLeading) {
             if firstMessage.isEmpty {
               Text(promptDisabled
@@ -287,7 +287,7 @@ struct NewThreadSheet: View {
             } else {
               Image(systemName: terminalUI ? "terminal" : "bubble.left").font(.system(size: 11))
             }
-            Text(working ? "Creating…" : "Create Thread")
+            Text(working ? "Creating…" : "Start Session")
               .font(Theme.ui(12, .semibold))
           }
           .foregroundStyle(canCreate ? Theme.onAccent : Theme.textMuted)
@@ -323,7 +323,7 @@ struct NewThreadSheet: View {
   /// Everything stays on Default, and can still be changed in chat afterwards.
   @ViewBuilder private var optionsSection: some View {
     VStack(alignment: .leading, spacing: 6) {
-      sectionLabel("OPTIONS")
+      sectionLabel("Options")
       let efforts = offer?.efforts(for: launch.model) ?? []
       if let offer, !offer.models.isEmpty || !efforts.isEmpty || !offer.modes.isEmpty {
         HStack(spacing: 8) {
@@ -354,9 +354,7 @@ struct NewThreadSheet: View {
   }
 
   private func sectionLabel(_ title: String) -> some View {
-    Text(title)
-      .font(Theme.mono(10, .semibold))
-      .foregroundStyle(Theme.textMuted)
+    SectionLabel(title)
   }
 
   private func optionMenu(

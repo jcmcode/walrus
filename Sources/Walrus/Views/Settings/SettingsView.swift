@@ -34,7 +34,7 @@ struct SettingsView: View {
         .tabItem { Label("Browser", systemImage: "globe") }
         .tag(SettingsTab.browser)
       RambleSettings()
-        .tabItem { Label("Ramble", systemImage: "megaphone") }
+        .tabItem { Label("Ramble", systemImage: "waveform") }
         .tag(SettingsTab.ramble)
       StatusSettingsTab()
         .tabItem { Label(StatusFeature.name, systemImage: StatusFeature.symbol) }
@@ -69,8 +69,8 @@ private struct GeneralSettings: View {
     Form {
       Section {
         Picker(selection: $model.config.unifiedByDefault) {
-          Text("Agent session").tag(false)
           Text("Unified chat").tag(true)
+          Text("Agent session").tag(false)
         } label: {
           Text("New sessions open as")
           Text(model.config.unifiedByDefault

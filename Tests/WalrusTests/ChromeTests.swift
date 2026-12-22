@@ -124,3 +124,14 @@ func chromeGitSyncTests(_ t: T) throws {
   git(b, ["checkout", "-q", "-b", "local-only"])
   if case .success = Git.pull(b) { t.fail("pull without upstream should fail") }
 }
+
+/// Sidebar ages: short, never negative, and steady at each boundary.
+func compactAgeTests(_ t: T) throws {
+  let now = Date(timeIntervalSince1970: 1_000_000_000)
+  let minute = 60.0, hour = 3600.0, day = 86_400.0
+  let cases: [(Double, String)] = [
+    (-30, "now"), (0, "now"), (59, "now"), (minute, "1m"), (59 * minute + 59, "59m"), (hour, "1h"),
+    (day - 1, "23h"), (day, "1d"), (14 * day - 1, "13d"), (14 * day, "2w"), (364 * day, "52w"), (365 * day, "1y"),
+  ]
+  for (age, text) in cases { t.eq(CompactAge.text(since: now.addingTimeInterval(-age), now: now), text) }
+}

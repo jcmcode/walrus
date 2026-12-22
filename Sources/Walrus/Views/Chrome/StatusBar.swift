@@ -4,9 +4,9 @@ import WalrusCore
 /// Full-width 24pt bar at the bottom of the window.
 ///   left:  project · branch ↑↓ · changes   (or the last git action result)
 ///   mid:   agent connection status
-///   right: quick config toggles (notifications, chat font size, default agent, density,
-///          accent) and the Settings gear.
-/// Toggles write straight to `model.config` and save, like the Settings window.
+///   right: what is waiting or running, a View menu (notifications, text size, default
+///          agent, density, accent) and the Settings gear.
+/// The View menu writes straight to `model.config` and save, like the Settings window.
 struct StatusBar: View {
   @Environment(AppModel.self) private var model
   @State private var confirmHostRestart = false
@@ -27,7 +27,7 @@ struct StatusBar: View {
         } else if let p = model.activeProject {
           projectItem(p)
         } else {
-          item("no projects", symbol: "folder", color: Theme.textMuted)
+          item("No projects", symbol: "folder", color: Theme.textMuted)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -51,16 +51,10 @@ struct StatusBar: View {
       .fixedSize()
       .frame(maxWidth: .infinity, alignment: .trailing)
     }
-    .font(Theme.mono(10.5))
-    .padding(.leading, 10).padding(.trailing, 4)
+    .font(Theme.ui(11))
+    .padding(.leading, 14).padding(.trailing, 4)
     .frame(height: Theme.statusBarHeight)
     .themedSurface(.bar)
-    .overlay(alignment: .leading) {
-      // Thin project accent: tells projects apart at a glance.
-      if let p = model.activeProject {
-        Rectangle().fill(Theme.projectColor(p)).frame(width: 3)
-      }
-    }
   }
 
   /// Active project name in its accent.
@@ -105,16 +99,12 @@ struct StatusBar: View {
 
   private func agentStatus(_ t: ThreadInfo) -> some View {
     let session = model.existingSession(t.id)
-    let name = (model.config.agent(t.agent)?.name ?? t.agent).lowercased()
+    let name = model.config.agent(t.agent)?.name ?? t.agent
     let (label, color) = connection(session, thread: t)
     return HStack(spacing: 5) {
       Circle().fill(color).frame(width: 6, height: 6)
       Text(name).foregroundStyle(Theme.textDim)
       Text(label).foregroundStyle(Theme.textMuted)
-      if let pct = session?.contextPercent {
-        Text("·").foregroundStyle(Theme.textFaint)
-        Text("ctx \(Int(pct.rounded()))%").foregroundStyle(pct > 80 ? Theme.amber : Theme.textMuted)
-      }
     }
     .help(session?.lastError ?? model.unavailableAgentMessage(for: t) ?? "Agent connection")
   }
@@ -177,88 +167,52 @@ struct StatusBar: View {
   private var toggles: some View {
     let cfg = model.config
     return HStack(spacing: 1) {
-      BarButton(
-        symbol: cfg.notifications ? "bell" : "bell.slash",
-        help: cfg.notifications ? "Notifications on" : "Notifications off",
-        tint: cfg.notifications ? Theme.textDim : Theme.textFaint
-      ) { update { $0.notifications.toggle() } }
-
-      HStack(spacing: 0) {
-        BarButton(symbol: "minus", help: "Smaller chat text") {
-          update { $0.chatFontSize = FontSizeStep.next($0.chatFontSize, up: false) }
-        }
-        .disabled(cfg.chatFontSize <= FontSizeStep.range.lowerBound)
-        Text("\(Int(cfg.chatFontSize.rounded()))pt")
-          .foregroundStyle(Theme.textDim)
-          .frame(minWidth: 26)
-          .help("Chat font size")
-        BarButton(symbol: "plus", help: "Larger chat text") {
-          update { $0.chatFontSize = FontSizeStep.next($0.chatFontSize, up: true) }
-        }
-        .disabled(cfg.chatFontSize >= FontSizeStep.range.upperBound)
-      }
-
       Menu {
-        Button {
-          update { $0.configuredDefaultAgent = nil }
-        } label: {
-          checkLabel("Automatic", checked: cfg.configuredDefaultAgent == nil)
+        Toggle("Notifications", isOn: Binding(get: { cfg.notifications }, set: { on in update { $0.notifications = on } }))
+        Toggle("Compact Sidebar", isOn: Binding(get: { cfg.compact }, set: { on in update { $0.compact = on } }))
+        Section("Chat Text: \(Int(cfg.chatFontSize.rounded())) pt") {
+          Button("Larger") { update { $0.chatFontSize = FontSizeStep.next($0.chatFontSize, up: true) } }
+            .disabled(cfg.chatFontSize >= FontSizeStep.range.upperBound)
+          Button("Smaller") { update { $0.chatFontSize = FontSizeStep.next($0.chatFontSize, up: false) } }
+            .disabled(cfg.chatFontSize <= FontSizeStep.range.lowerBound)
         }
-        ForEach(model.agentChoices(keeping: cfg.configuredDefaultAgent)) { a in
-          Button {
-            update { $0.defaultAgent = a.id }
-          } label: {
-            checkLabel(a.name, checked: a.id == cfg.configuredDefaultAgent)
+        Divider()
+        Menu("Default Agent") {
+          Button { update { $0.configuredDefaultAgent = nil } } label: {
+            checkLabel("Automatic", checked: cfg.configuredDefaultAgent == nil)
+          }
+          ForEach(model.agentChoices(keeping: cfg.configuredDefaultAgent)) { a in
+            Button { update { $0.defaultAgent = a.id } } label: {
+              checkLabel(a.name, checked: a.id == cfg.configuredDefaultAgent)
+            }
+          }
+        }
+        Menu("Accent Color") {
+          ForEach(Theme.accentPresets, id: \.hex) { preset in
+            Button { update { $0.accentHex = preset.hex } } label: {
+              checkLabel(preset.name, checked: preset.hex.caseInsensitiveCompare(cfg.accentHex) == .orderedSame)
+            }
           }
         }
       } label: {
-        HStack(spacing: 4) {
-          if let explicit = cfg.configuredDefaultAgent {
-            AgentLogo(agent: explicit, size: 9)
-          }
-          Text(cfg.configuredDefaultAgent.map { cfg.agent($0)?.name.lowercased() ?? $0 } ?? "automatic")
-            .font(Theme.mono(10.5))
-            .foregroundStyle(Theme.textDim)
-        }
-        .padding(.horizontal, 5).frame(height: 18)
-        .contentShape(Rectangle())
+        Image(systemName: "slider.horizontal.3").font(.system(size: 11)).foregroundStyle(Theme.textDim)
+          .frame(width: 24, height: 20).contentShape(Rectangle())
       }
-      .menuStyle(.borderlessButton)
+      .menuStyle(.button).buttonStyle(.plain)
       .menuIndicator(.hidden)
       .fixedSize()
-      .help("Default agent for new threads")
-
-      BarButton(
-        symbol: cfg.compact ? "rectangle.compress.vertical" : "rectangle.expand.vertical",
-        help: cfg.compact ? "Density: compact" : "Density: comfortable"
-      ) { update { $0.compact.toggle() } }
-
-      Menu {
-        ForEach(Theme.accentPresets, id: \.hex) { preset in
-          Button {
-            update { $0.accentHex = preset.hex }
-          } label: {
-            checkLabel(preset.name, checked: preset.hex.caseInsensitiveCompare(cfg.accentHex) == .orderedSame)
-          }
-        }
-      } label: {
-        Circle().fill(Theme.accent).frame(width: 8, height: 8)
-          .frame(width: 20, height: 18)
-          .contentShape(Rectangle())
-      }
-      .menuStyle(.borderlessButton)
-      .menuIndicator(.hidden)
-      .fixedSize()
-      .help("Accent color")
+      .help("Quick settings: notifications, text size, default agent, accent")
+      .accessibilityLabel("Quick settings")
 
       SettingsLink {
         Image(systemName: "gearshape")
           .font(.system(size: 11))
           .foregroundStyle(Theme.textDim)
-          .frame(width: 22, height: 18)
+          .frame(width: 24, height: 20)
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
+      .accessibilityLabel("Settings")
       .help("Settings (⌘,)")
     }
   }
@@ -279,29 +233,5 @@ struct StatusBar: View {
       }
       Text(text).foregroundStyle(color).lineLimit(1).truncationMode(.middle)
     }
-  }
-}
-
-/// Small flat status-bar button.
-private struct BarButton: View {
-  let symbol: String
-  var help = ""
-  var tint: Color = Theme.textDim
-  let action: () -> Void
-  @State private var hover = false
-  @Environment(\.isEnabled) private var enabled
-
-  var body: some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 10.5))
-        .foregroundStyle(enabled ? (hover ? Theme.text : tint) : Theme.textFaint)
-        .frame(width: 20, height: 18)
-        .background(hover && enabled ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .onHover { hover = $0 }
-    .help(help)
   }
 }

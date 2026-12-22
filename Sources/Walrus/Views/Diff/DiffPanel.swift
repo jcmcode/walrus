@@ -914,7 +914,7 @@ private struct FileListView: View {
   /// One flat, read-only list: a branch review has no staging areas.
   @ViewBuilder
   private var branchSection: some View {
-    header("CHANGED ON BRANCH", count: model.branchFiles.count) {}
+    header("Changed on branch", count: model.branchFiles.count) {}
     ForEach(model.branchFiles) { c in
       FileRow(model: model, change: c, threadID: threadID, appModel: appModel, readOnly: true)
     }
@@ -926,7 +926,7 @@ private struct FileListView: View {
   ) -> some View {
     let items = model.sections[area] ?? []
     if !items.isEmpty {
-      header(title.uppercased(), count: items.count) {
+      header(title, count: items.count) {
         Button(bulkTitle, action: bulkAction)
           .font(Theme.ui(10.5))
           .foregroundStyle(Theme.textMuted)
@@ -941,9 +941,7 @@ private struct FileListView: View {
 
   private func header(_ title: String, count: Int, @ViewBuilder trailing: () -> some View) -> some View {
     HStack(spacing: 6) {
-      Text(title)
-        .font(Theme.mono(10, .semibold))
-        .foregroundStyle(Theme.textMuted)
+      SectionLabel(title)
       Text("\(count)")
         .font(Theme.mono(10))
         .foregroundStyle(Theme.textFaint)

@@ -61,7 +61,7 @@ struct FinishedSurface: View {
         ctx.stroke(shape, with: .color(ink), lineWidth: 1.5)
       case .matte:
         ctx.fill(shape, with: .color(palette.raised.opacity(0.50)))
-        ctx.stroke(shape, with: .color(ink), lineWidth: emphasized ? 2 : 1.2)
+        ctx.stroke(shape, with: .color(palette.border), lineWidth: 1.2)
       case .inlay:
         ctx.stroke(shape, with: .color(ink), lineWidth: 1.5)
         guard rect.width > 6, rect.height > 6 else { return }
@@ -69,7 +69,9 @@ struct FinishedSurface: View {
                    with: .color(palette.border), lineWidth: 1)
       case .classic: break
       }
-      if emphasized { ctx.stroke(shape, with: .color(accent), lineWidth: 3) }
+      // A quiet edge, not a frame: a selected row already has its fill and marker, and the
+      // composer only has to show that it holds the keyboard. (Clipped, so half is visible.)
+      if emphasized { ctx.stroke(shape, with: .color(accent.opacity(role == .row ? 0.28 : 0.7)), lineWidth: 2) }
     }
     .allowsHitTesting(false)
     .accessibilityHidden(true)

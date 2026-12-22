@@ -102,9 +102,7 @@ struct NotificationList: View {
   @ViewBuilder
   private func section(_ title: String, _ items: [AppNotification]) -> some View {
     if !items.isEmpty {
-      Text(title.uppercased())
-        .font(Theme.ui(9.5, .semibold)).tracking(0.6)
-        .foregroundStyle(Theme.textFaint)
+      SectionLabel(title)
         .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 3)
       ForEach(items) { n in
         NotificationRow(n: n) {

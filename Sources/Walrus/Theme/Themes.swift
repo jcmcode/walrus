@@ -14,7 +14,8 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
   var material: WindowMaterial = .opaque
   var adjustableSurfaces = false
   var tintHex: String?
-  var colorCacheKey: String { tintHex.map { id + $0 } ?? id }
+  /// Text levels depend on the tint and the material (see `quietedText`), so both are in the key.
+  var colorCacheKey: String { "\(id)\(tintHex ?? "")\(material)" }
   var isGlass: Bool { material != .opaque }
   /// Font design for UI text (`Theme.ui`). Mono text always uses the mono font.
   var uiDesign: Font.Design = .default

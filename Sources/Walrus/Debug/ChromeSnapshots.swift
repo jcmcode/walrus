@@ -58,6 +58,28 @@ enum ChromeSnapshots: SnapshotArea {
     pr.shot("chrome-window", CGSize(width: 1280, height: 780), settle: 0.4) {
       window(git)
     }
+    pr.shot("chrome-tools", CGSize(width: 310, height: 400), settle: 0.3) {
+      ToolsList {}.background(Theme.panel)
+    }
+    // Subagents of both kinds beside the chat, one of them waiting on the user.
+    var child = ThreadInfo(
+      projectID: p1.id, agent: "codex", title: "Check the rail at narrow widths", cwd: p1.path, branch: "main")
+    child.parentThreadID = t1.id
+    child.subagentDepth = 1
+    var nested = ThreadInfo(
+      projectID: p1.id, agent: "cursor", title: "Measure label widths", cwd: p1.path, branch: "main")
+    nested.parentThreadID = child.id
+    nested.subagentDepth = 2
+    m.threads += [child, nested]
+    m.session(for: child, cachedItems: []).status = .needsInput
+    m.session(for: nested, cachedItems: []).status = .working
+    let before = s1.items
+    s1.items = SubagentSnapshots.demoItems()
+    pr.shot("chrome-window-subagents", CGSize(width: 1440, height: 820), settle: 0.8) {
+      window(git)
+    }
+    s1.items = before
+    m.threads.removeAll { $0.id == child.id || $0.id == nested.id }
     if Theme.isGlass {
       pr.shot("chrome-window-reduced-transparency", CGSize(width: 1280, height: 780), settle: 0.4, preview: .reducedTransparency) {
         window(git)

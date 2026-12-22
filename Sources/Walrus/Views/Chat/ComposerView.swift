@@ -114,7 +114,7 @@ struct ComposerView: View {
       } else if !fileMatches.isEmpty {
         mentionPopup
       } else if let failure = mentionError {
-        popup("FILES") {
+        popup("Files") {
           Text(failure)
             .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
             .padding(.horizontal, 10).padding(.vertical, 6)
@@ -304,8 +304,8 @@ struct ComposerView: View {
     VStack(alignment: .leading, spacing: 4) {
       ForEach(Array(session.queued.enumerated()), id: \.offset) { idx, msg in
         HStack(spacing: 7) {
-          Text("QUEUED")
-            .font(Theme.mono(9, .semibold))
+          Text("Queued")
+            .font(Theme.ui(10, .semibold))
             .foregroundStyle(Theme.accent)
             .padding(.horizontal, 5).padding(.vertical, 1.5)
             .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.corner(3)))
@@ -381,7 +381,7 @@ struct ComposerView: View {
   }
 
   private var slashPopup: some View {
-    popup("COMMANDS") {
+    popup("Commands") {
       ForEach(Array(slashMatches.prefix(8).enumerated()), id: \.element.id) { i, c in
         popupRow(i, onTap: { completeSlash(c) }) {
           HStack(spacing: 8) {
@@ -399,7 +399,7 @@ struct ComposerView: View {
   }
 
   private var mentionPopup: some View {
-    popup("FILES") {
+    popup("Files") {
       ForEach(Array(fileMatches.enumerated()), id: \.element) { i, path in
         let name = (path as NSString).lastPathComponent
         let dir = (path as NSString).deletingLastPathComponent
@@ -430,7 +430,7 @@ struct ComposerView: View {
   private func popup(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
     VStack(alignment: .leading, spacing: 1) {
       HStack {
-        Text(title).font(Theme.mono(9.5, .semibold)).foregroundStyle(Theme.textMuted)
+        SectionLabel(title)
         Spacer()
         KeyHint("⇥")
       }

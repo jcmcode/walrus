@@ -179,9 +179,7 @@ private struct PalettePanel: View {
               } else {
                 ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
                   if query.isEmpty && (i == 0 || items[i - 1].category != item.category) {
-                    Text(item.category.uppercased())
-                      .font(Theme.mono(9.5, .semibold))
-                      .foregroundStyle(Theme.textFaint)
+                    SectionLabel(item.category)
                       .padding(.horizontal, 10)
                       .padding(.top, i == 0 ? 4 : 10)
                       .padding(.bottom, 2)
@@ -437,7 +435,7 @@ private extension CommandPalette {
           id: "git-graph", category: "Actions",
           title: model.gitGraphProject != nil ? "Close Git Branch Graph" : "Git Branch Graph — \(p.name)",
           subtitle: "Visualize main, branches, HEAD & contextual git commands",
-          symbol: "arrow.triangle.merge", tint: Theme.accent, shortcut: "⇧⌘Y",
+          symbol: "point.topleft.down.to.point.bottomright.curvepath", tint: Theme.accent, shortcut: "⇧⌘Y",
           searchText: "git graph branch history commits tree",
           action: { [model] in
             if model.gitGraphProject != nil {
@@ -468,7 +466,7 @@ private extension CommandPalette {
           id: "ramble-new", category: "Actions",
           title: "New Ramble — \(p.name)",
           subtitle: "Talk it out; a planner turns it into agent sessions to approve",
-          symbol: "megaphone", tint: Theme.purple,
+          symbol: "waveform", tint: Theme.purple,
           action: { [model] in model.newRamble(in: p) }))
     }
     // The master switch hides Status everywhere but Settings.
@@ -490,7 +488,7 @@ private extension CommandPalette {
         PaletteItem(
           id: "ramble-" + d.id.uuidString, category: "Rambles",
           title: d.title, subtitle: "\(proj) · \(d.visibleTasks.count) tasks",
-          symbol: "megaphone", tint: Theme.purple,
+          symbol: "waveform", tint: Theme.purple,
           action: { [model] in model.openRamble(d.id) }))
     }
     out.append(
@@ -567,7 +565,7 @@ private extension CommandPalette {
         PaletteItem(
           id: "gh-" + p.id.uuidString, category: "GitHub",
           title: "GitHub Issues & PRs — \(p.name)", subtitle: counts,
-          symbol: "smallcircle.filled.circle", shortcut: "⇧⌘G",
+          symbol: "tray.full", shortcut: "⇧⌘G",
           action: { [model] in model.openGitHub(p) }))
     }
     out += githubItems()

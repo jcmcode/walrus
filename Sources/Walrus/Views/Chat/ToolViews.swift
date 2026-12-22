@@ -81,18 +81,17 @@ struct ToolBody: View {
           } label: {
             HStack(spacing: 4) {
               Image(systemName: "chevron.right").font(.system(size: 7.5, weight: .semibold))
-              Text("SHOW INPUT")
+              Text("Show input")
             }
-            .font(Theme.mono(9.5, .semibold))
+            .font(Theme.ui(11, .semibold))
             .foregroundStyle(Theme.textMuted)
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
         } else {
-          Text("INPUT")
-            .font(Theme.mono(9.5, .semibold))
-            .foregroundStyle(Theme.textMuted)
-          OutputText(text: raw, maxHeight: 120, disclosure: disclosure, index: nil)
+          let command = tool.plainCommand
+          SectionLabel(command == nil ? "Input" : "Command")
+          OutputText(text: command ?? raw, maxHeight: 120, disclosure: disclosure, index: nil)
         }
       }
     }
@@ -100,6 +99,19 @@ struct ToolBody: View {
 }
 
 extension ToolInfo {
+  /// The shell command when that is all the input holds, so it can be read as typed instead of
+  /// as escaped JSON. Nil when anything else is set (a working directory, a timeout, a sandbox
+  /// override): hiding those from someone approving the call would misstate it. An agent's own
+  /// description of the command is not part of what runs.
+  fileprivate var plainCommand: String? {
+    guard let raw = rawInput, let data = raw.data(using: .utf8),
+      let input = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let command = input["command"] as? String, !command.isEmpty,
+      input.keys.allSatisfy({ $0 == "command" || $0 == "description" })
+    else { return nil }
+    return command
+  }
+
   fileprivate var hasDiff: Bool {
     content.contains { if case .diff = $0 { return true } else { return false } }
   }
@@ -402,8 +414,7 @@ struct PermissionCard: View {
 
   var body: some View {
     HStack(spacing: 0) {
-      Rectangle().fill(Theme.amber).frame(width: 3)
-      VStack(alignment: .leading, spacing: 10) {
+      VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 8) {
           Image(systemName: toolIcon(prompt.tool?.kind))
             .font(.system(size: 12, weight: .semibold))
@@ -413,8 +424,8 @@ struct PermissionCard: View {
             .foregroundStyle(Theme.text)
             .lineLimit(2)
           Spacer()
-          Text("APPROVAL REQUIRED")
-            .font(Theme.mono(9.5, .semibold))
+          Text("Needs approval")
+            .font(Theme.ui(11, .semibold))
             .foregroundStyle(Theme.amber)
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(Theme.amber.opacity(0.14), in: Capsule())
@@ -451,9 +462,9 @@ struct PermissionCard: View {
           }
         }
       }
-      .padding(12)
+      .padding(14)
     }
-    .outlined(Theme.panel, stroke: Theme.amber.opacity(0.38), radius: Theme.radiusLarge)
+    .outlined(Theme.panel, stroke: Theme.amber.opacity(0.5), radius: Theme.radiusLarge)
     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
   }
 

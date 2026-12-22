@@ -98,6 +98,37 @@ enum LayoutSoakSnapshots {
     if cpu > idleBudget { exit(1) }
     checkRevealOrdering(window: window)
     checkHistoryDiffHeights(window: window, model: r.model)
+    checkSubagentPanel(r)
+  }
+
+  /// The subagent tree with an agent running, as it sits beside a chat for a whole turn. Its
+  /// arcs and pulses have to be layer animations that cost the main thread nothing.
+  private static func checkSubagentPanel(_ r: Snapshots.Renderer) {
+    let thread = ThreadInfo(projectID: UUID(), agent: "claude", title: "Panel soak", cwd: "/Users/dev/walrus")
+    let session = ThreadSession(thread: thread, spec: AgentSpec.defaults[0])
+    session.items = SubagentSnapshots.demoItems()
+    session.status = .working
+    let panel = SubagentPanelState()
+    panel.wide = true
+    let host = NSHostingView(
+      rootView: SubagentSidePanel(session: session, panel: panel).environment(r.model).background(Theme.bg))
+    let window = soakWindow(
+      size: NSSize(width: SubagentPanelState.panelWidth, height: 600), styleMask: [.borderless])
+    window.contentView = host
+    window.orderFrontRegardless()
+    defer { window.close() }
+    host.layoutSubtreeIfNeeded()
+    spin(1.5)
+    func flowing(in view: NSView) -> Bool {
+      (view as? TreeBranch.BranchView)?.isFlowing == true || view.subviews.contains(where: flowing)
+    }
+    guard panel.isOpen, flowing(in: host) else {
+      print("layout-soak: the subagent panel isn't open and animating for a running subagent"); exit(1)
+    }
+    requireVisible(window, else: "layout-soak: the subagent panel's window is occluded; result is meaningless")
+    let cpu = mainThreadCPU(during: 3)
+    print(String(format: "layout-soak subagent panel: main-thread CPU with an agent running %.1f%%", cpu * 100))
+    if cpu > idleBudget { exit(1) }
   }
 
   /// The window every soak runs in. It has to be on screen: AppKit marks an offscreen

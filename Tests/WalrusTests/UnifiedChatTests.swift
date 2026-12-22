@@ -260,10 +260,10 @@ func unifiedChatTests(_ t: T) throws {
       fromAgent: "claude", offer: modelFree),
     ThreadLaunchOptions())
 
-  // New sessions are agent sessions unless saved otherwise; unified chats start in a
+  // New sessions are unified chats unless saved otherwise; unified chats start in a
   // worktree by default; a garbled value doesn't fail the config.
   let plain = try JSONDecoder().decode(WalrusConfig.self, from: Data("{}".utf8))
-  t.eq(plain.unifiedByDefault, false)
+  t.eq(plain.unifiedByDefault, true)
   t.eq(plain.unifiedWorktreeByDefault, true)
   let on = try JSONDecoder().decode(
     WalrusConfig.self, from: Data(#"{"unifiedByDefault":true,"unifiedWorktreeByDefault":false}"#.utf8))
@@ -271,7 +271,10 @@ func unifiedChatTests(_ t: T) throws {
   t.eq(on.unifiedWorktreeByDefault, false)
   let garbled = try JSONDecoder().decode(
     WalrusConfig.self, from: Data(#"{"unifiedByDefault":"yes","unifiedWorktreeByDefault":3}"#.utf8))
-  t.eq(garbled.unifiedByDefault, false)
+  t.eq(garbled.unifiedByDefault, true)
+  // Someone who picked agent sessions keeps them.
+  let off = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"unifiedByDefault":false}"#.utf8))
+  t.eq(off.unifiedByDefault, false)
   t.eq(garbled.unifiedWorktreeByDefault, true)
   let round = try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(on))
   t.eq(round.unifiedByDefault, true)

@@ -274,7 +274,7 @@ struct ThreadModeSwitch: View {
       }
     }
     .padding(2)
-    .outlined(Theme.panel, radius: 7)
+    .outlined(Theme.panel, radius: Theme.radius)
     .disabled(!enabled)
     .opacity(enabled ? 1 : 0.55)
     .help(
@@ -333,6 +333,7 @@ struct AgentTUIView: View {
           .foregroundStyle(Theme.textFaint)
           .lineLimit(1).truncationMode(.middle)
         Spacer(minLength: 8)
+        SubagentButton(session: session)
         ThreadModeSwitch(session: session)
       }
       .padding(.leading, 12).padding(.trailing, 10)
@@ -363,8 +364,6 @@ struct AgentTUIView: View {
           makeCommand: { await OpenInTerminal.launchCommand(for: session, model: model) },
           focusOnShow: true)
       }
-      SubagentStrip(session: session)
-        .padding(.bottom, model.childThreads(of: t.id).isEmpty && session.recentSubagents.isEmpty ? 0 : 6)
     }
     .background(Theme.bg)
     .onChange(of: ended, initial: true) { _, e in

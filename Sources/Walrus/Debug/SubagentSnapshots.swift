@@ -15,10 +15,13 @@ enum SubagentSnapshots: SnapshotArea {
     r.shot("subagents-chat", CGSize(width: 860, height: 760)) {
       VStack(spacing: 0) {
         TranscriptView(session: session, overrideItems: session.items)
-        SubagentStrip(session: session)
         ComposerView(session: session)
       }
       .background(Theme.bg)
+    }
+
+    r.shot("subagents-tree", CGSize(width: 288, height: 420)) {
+      SubagentTree(session: session) {}.background(Theme.sidebar)
     }
 
     for (name, id) in [("running", "sa-1"), ("done", "sa-2")] {

@@ -101,8 +101,7 @@ struct MenuBarPanelView: View {
   }
 
   private func sectionTitle(_ s: String) -> some View {
-    Text(s.uppercased())
-      .font(Theme.ui(9.5, .semibold)).tracking(0.6).foregroundStyle(Theme.textFaint)
+    SectionLabel(s)
       .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
   }
 }

@@ -2,9 +2,11 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Thin always-visible rail on the window's right edge with the git tools: panels
-/// (Changes with a changed-file count, Files, GitHub), branch / PR + CI status, and quick
-/// commit / push / pull / fetch. Panel buttons toggle the InspectorPanel to that tab.
+/// The rail on the window's right edge: the one place for the open chat's code and git. Every
+/// button has its name under its icon. Panels first (Changes with a changed-file count, Files,
+/// GitHub, the branch graph), then the branch's pull request and checks, then sync. Push and
+/// Pull appear only when there is something to push or pull. Panel buttons toggle the
+/// InspectorPanel to that tab.
 struct ActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
@@ -19,18 +21,17 @@ struct ActivityRail: View {
       && model.gitGraphProject == nil && !model.showingNewChat
     // Nothing writes to a checkout that is missing or on its way out.
     let locked = model.worktreeUnavailable(thread.id)
-    VStack(spacing: 4) {
-      ChromeIconButton(
-        symbol: "plusminus", help: changesHelp(s),
-        active: inspector && model.inspectorTab == .diff,
+    VStack(spacing: 2) {
+      RailButton(
+        "Changes", symbol: "plusminus", help: changesHelp(s), active: inspector && model.inspectorTab == .diff,
         badge: GitSyncSummary.badge(s?.changed ?? 0), badgeColor: Theme.amber
       ) { model.toggleInspector(.diff) }
-      ChromeIconButton(
-        symbol: "folder", help: "Files (⇧⌘E)", active: inspector && model.inspectorTab == .files
-      ) { model.toggleInspector(.files) }
-      ChromeIconButton(
-        symbol: "smallcircle.filled.circle", help: githubHelp,
-        active: model.githubProject != nil, badge: GitSyncSummary.badge(githubCount)
+      RailButton("Files", symbol: "folder", help: "Files (⇧⌘E)", active: inspector && model.inspectorTab == .files) {
+        model.toggleInspector(.files)
+      }
+      RailButton(
+        "GitHub", symbol: "tray.full", help: githubHelp, active: model.githubProject != nil,
+        badge: GitSyncSummary.badge(githubCount)
       ) {
         if model.githubProject != nil {
           model.closeGitHub()
@@ -38,33 +39,9 @@ struct ActivityRail: View {
           model.openGitHub(p)
         }
       }
-
-      divider
-
-      prStatus(s)
-
-      ChromeIconButton(
-        symbol: "checkmark.circle", help: commitHelp(s), badge: GitSyncSummary.badge(s?.staged ?? 0),
-        badgeColor: Theme.green
-      ) { model.openInspector(.diff); model.githubProject = nil }
-      .disabled(locked || !(s?.canCommit ?? false))
-      ChromeIconButton(
-        symbol: "arrow.up", help: pushHelp(s), badge: GitSyncSummary.badge(s?.ahead ?? 0),
-        busy: git.busy == "push"
-      ) { git.push() }
-      .disabled(locked || !(s?.canPush ?? false) || git.busy != nil)
-      ChromeIconButton(
-        symbol: "arrow.down", help: pullHelp(s), badge: GitSyncSummary.badge(s?.behind ?? 0),
-        badgeColor: Theme.blue, busy: git.busy == "pull"
-      ) { git.pull() }
-      .disabled(locked || !(s?.canPull ?? false) || git.busy != nil)
-
-      divider
-
-      ChromeIconButton(
-        symbol: "arrow.triangle.merge",
-        help: "Git Branch Graph: visualize branches, HEAD & git commands (⇧⌘Y)",
-        active: model.gitGraphProject != nil
+      RailButton(
+        "Graph", symbol: "point.topleft.down.to.point.bottomright.curvepath",
+        help: "Branch graph: branches, commits and merges (⇧⌘Y)", active: model.gitGraphProject != nil
       ) {
         if model.gitGraphProject != nil {
           model.closeGitGraph()
@@ -73,13 +50,36 @@ struct ActivityRail: View {
         }
       }
 
+      divider
+
+      prStatus(s)
+
       Spacer(minLength: 8)
 
-      ChromeIconButton(
-        symbol: "arrow.triangle.2.circlepath", help: "Fetch from remote", busy: git.busy == "fetch"
-      ) { git.fetch() }
-      .disabled(locked || s == nil || git.busy != nil)
+      if let s {
+        if s.canPush || git.busy == "push" {
+          RailButton(
+            s.hasUpstream ? "Push" : "Publish", symbol: "arrow.up", help: pushHelp(s),
+            badge: GitSyncSummary.badge(s.ahead), busy: git.busy == "push"
+          ) { git.push() }
+          .disabled(locked || git.busy != nil)
+          .transition(.opacity)
+        }
+        if s.canPull || git.busy == "pull" {
+          RailButton(
+            "Pull", symbol: "arrow.down", help: pullHelp(s), badge: GitSyncSummary.badge(s.behind),
+            badgeColor: Theme.blue, busy: git.busy == "pull"
+          ) { git.pull() }
+          .disabled(locked || git.busy != nil)
+          .transition(.opacity)
+        }
+        RailButton(
+          "Fetch", symbol: "arrow.triangle.2.circlepath", help: "Fetch from the remote", busy: git.busy == "fetch"
+        ) { git.fetch() }
+        .disabled(locked || git.busy != nil)
+      }
     }
+    .animation(Theme.snappy, value: s)
     .padding(.vertical, 7)
     .frame(width: Theme.railWidth)
     .frame(maxHeight: .infinity)
@@ -94,21 +94,19 @@ struct ActivityRail: View {
   }
 
   private var divider: some View {
-    Rectangle().fill(Theme.border).frame(width: 18, height: 1).padding(.vertical, 3)
+    Rectangle().fill(Theme.border).frame(width: 28, height: 1).padding(.vertical, 6)
   }
 
   @ViewBuilder
   private func prStatus(_ s: GitSyncSummary?) -> some View {
     if let pr = git.pr {
-      ChromeIconButton(
-        symbol: "arrow.triangle.pull", help: prHelp(pr), tint: prColor(pr)
-      ) {
+      RailButton("#\(pr.number)", symbol: "arrow.triangle.pull", help: prHelp(pr), tint: prColor(pr)) {
         if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) }
       }
       if pr.ci != .none, let cwd = git.cwd {
         // The roll-up says that something failed; this lists what, fetched on click.
-        ChromeIconButton(
-          symbol: "checklist", help: "\(GitHubCIDot.label(pr.ci)) · show checks", active: checksShown,
+        RailButton(
+          "Checks", symbol: "checklist", help: "\(GitHubCIDot.label(pr.ci)) · show checks", active: checksShown,
           tint: checksShown ? nil : GitHubCIDot.color(pr.ci)
         ) { checksShown.toggle() }
         .popover(isPresented: $checksShown, arrowEdge: .leading) {
@@ -116,11 +114,12 @@ struct ActivityRail: View {
         }
       }
     } else {
-      ChromeIconButton(
+      RailButton(
+        s?.detached == true ? "Detached" : "Branch",
         symbol: s?.detached == true ? "circle.dashed" : "arrow.triangle.branch",
         help: s.map { "On \($0.branch)\($0.syncLabel.isEmpty ? " · in sync" : " · \($0.syncLabel)") · no pull request" }
           ?? "Not a git repository",
-        active: branchMenu, tint: branchMenu ? nil : Theme.textMuted
+        active: branchMenu
       ) {
         // A detached HEAD has no branch to open a pull request from.
         if s?.detached == false { branchMenu.toggle() } else { model.toggleInspector(.diff) }
@@ -156,11 +155,6 @@ struct ActivityRail: View {
     return "Changes · \(s.changed) files (\(s.staged) staged, \(s.unstaged) modified, \(s.untracked) new) (⇧⌘D)"
   }
 
-  private func commitHelp(_ s: GitSyncSummary?) -> String {
-    guard let s, s.canCommit else { return "Commit · nothing to commit" }
-    return s.staged > 0 ? "Commit \(s.staged) staged" : "Commit… (opens Changes)"
-  }
-
   private func pushHelp(_ s: GitSyncSummary?) -> String {
     guard let s else { return "Push" }
     if s.detached { return "Push · detached HEAD" }
@@ -186,5 +180,66 @@ struct ActivityRail: View {
     case .pending: return Theme.amber
     case .none: return Theme.textDim
     }
+  }
+}
+
+/// A rail button: an icon with its name under it, so nothing in the rail has to be guessed.
+private struct RailButton: View {
+  let title: String
+  let symbol: String
+  let help: String
+  var active: Bool
+  var badge: String
+  var badgeColor: Color
+  var tint: Color?
+  var busy: Bool
+  let action: () -> Void
+  @State private var hover = false
+  @Environment(\.isEnabled) private var enabled
+
+  @MainActor init(
+    _ title: String, symbol: String, help: String, active: Bool = false, badge: String = "",
+    badgeColor: Color? = nil, tint: Color? = nil, busy: Bool = false, action: @escaping () -> Void
+  ) {
+    self.title = title
+    self.symbol = symbol
+    self.help = help
+    self.active = active
+    self.badge = badge
+    self.badgeColor = badgeColor ?? Theme.accent
+    self.tint = tint
+    self.busy = busy
+    self.action = action
+  }
+
+  var body: some View {
+    let ink = !enabled ? Theme.textFaint : active ? Theme.accent : hover ? Theme.text : Theme.textDim
+    Button(action: action) {
+      VStack(spacing: 3) {
+        ZStack {
+          if busy {
+            ProgressView().controlSize(.mini)
+          } else {
+            Image(systemName: symbol).font(.system(size: 14)).foregroundStyle(enabled ? tint ?? ink : ink)
+          }
+        }
+        .frame(width: 24, height: 18)
+        .overlay(alignment: .topTrailing) {
+          if !badge.isEmpty { ChromeBadge(text: badge, color: badgeColor).offset(x: 7, y: -4) }
+        }
+        Text(title).font(Theme.ui(10, .medium)).foregroundStyle(ink).lineLimit(1)
+      }
+      .frame(width: 52, height: 44)
+      .background(
+        active ? Theme.selected : (hover && enabled ? Theme.raised : .clear),
+        in: RoundedRectangle(cornerRadius: Theme.radius))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .opacity(enabled ? 1 : 0.6)
+    .onHover { hover = $0 }
+    .help(help)
+    .accessibilityLabel(badge.isEmpty ? title : "\(title), \(badge)")
+    .accessibilityAddTraits(active ? .isSelected : [])
   }
 }

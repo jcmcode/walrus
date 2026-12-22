@@ -229,11 +229,11 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   /// Editor for "Open in Editor": an app name or bundle id, or a command template such as
   /// `zed {path}:{line}` (see `ExternalEditor`). Empty opens files in their default app.
   public var externalEditor: String = ""
-  /// Which kind of session New Thread (⌘N) makes: an agent session (pick the agent first, the
-  /// original flow) or, when true, a unified chat (pick agent and model in the chat). The other
+  /// Which kind of session New Thread (⌘N) makes: a unified chat (pick agent and model in the
+  /// chat, the default) or, when false, an agent session (pick the agent first). The other
   /// kind is always one step away (⇧⌘N), and each thread keeps its own kind
   /// (`Project.unifiedThreads`).
-  public var unifiedByDefault: Bool = false
+  public var unifiedByDefault: Bool = true
   /// A new unified chat starts in a new worktree (named from its first message) unless the
   /// user picks Local. Projects that aren't git repositories always start Local.
   public var unifiedWorktreeByDefault: Bool = true
