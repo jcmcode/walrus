@@ -1,36 +1,90 @@
 import SwiftUI
 import WalrusCore
 
-/// GitHub feed view + sidebar pieces with fake items (no gh calls).
+/// The GitHub screen, its assign sheet and sidebar pieces, with fake items (no gh calls).
 @MainActor enum GitHubSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "walrus", path: "/tmp/walrus")
-    // ImageRenderer can't draw AppKit-backed controls (HSplitView, pickers, text fields,
-    // bordered buttons), so the panes are rendered on their own in a plain HStack.
     let items = fakeItems
-    r.shot("github-panes", CGSize(width: 1100, height: 720)) {
-      HStack(spacing: 0) {
-        VStack(spacing: 0) {
-          ForEach(items) { item in
-            GitHubItemRow(project: project, item: item, selected: item.number == 42)
-            Divider().opacity(0.4)
-          }
-          Spacer(minLength: 0)
-        }
-        .frame(width: 380)
-        Divider()
-        GitHubItemDetailContent(project: project, item: items[0]).frame(maxHeight: .infinity, alignment: .top)
-      }
+    let feed = GitHubFeed(items: items, fetchedAt: Date().addingTimeInterval(-130))
+    func screen(
+      _ feed: GitHubFeed?, _ kind: GitHubItem.Kind = .issue, selecting id: String? = nil, query: String = ""
+    ) -> GitHubView {
+      GitHubView(project: project, feedOverride: feed, kind: kind, selectedID: id, query: query)
     }
-    r.shot("github-pr-detail", CGSize(width: 720, height: 360)) {
-      GitHubItemDetailContent(project: project, item: items[3]).frame(maxHeight: .infinity, alignment: .top)
+
+    // One issue and one pull request already have a chat.
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-github-snap-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let staffed = Snapshots.scratchModel(in: tmp)
+    staffed.projects = [project]
+    staffed.threads = [(items[1], "codex"), (items[4], "claude")].map { item, agent in
+      var t = ThreadInfo(projectID: project.id, agent: agent, title: item.title, cwd: project.path)
+      t.linkedItem = item.ref
+      return t
     }
-    r.shot("github-sidebar-bits", CGSize(width: 300, height: 120)) {
-      VStack(alignment: .leading, spacing: 12) {
-        GitHubErrorBanner(message: "gh is not authenticated. Run `gh auth login`.") {}
-        HStack { GitHubRefChip(ref: items[0].ref); GitHubRefChip(ref: items[3].ref) }
-      }.padding()
+    let s = Snapshots.Renderer(dir: r.dir, model: staffed)
+
+    s.shot("github-issues", CGSize(width: 1100, height: 720)) { screen(feed) }
+    s.shot("github-issue-assigned", CGSize(width: 1100, height: 560)) { screen(feed, selecting: items[1].id) }
+    s.shot("github-prs", CGSize(width: 1100, height: 720)) { screen(feed, .pullRequest) }
+    s.shot("github-prs-medium", CGSize(width: 760, height: 560)) { screen(feed, .pullRequest, selecting: items[5].id) }
+    s.shot("github-prs-narrow", CGSize(width: 550, height: 560)) { screen(feed, .pullRequest, selecting: items[4].id) }
+    s.shot("github-long-names", CGSize(width: 760, height: 560)) { screen(crowdedFeed, .pullRequest) }
+    s.shot("github-no-match", CGSize(width: 900, height: 420)) { screen(feed, query: "websocket") }
+
+    // States without a list, and a list whose refresh failed.
+    let small = CGSize(width: 760, height: 360)
+    func failed(_ message: String, _ kind: GitHubError.Kind, items: [GitHubItem] = []) -> GitHubFeed {
+      GitHubFeed(items: items, error: message, errorKind: kind)
     }
+    r.shot("github-stale", small) {
+      screen(failed("Couldn't reach GitHub. Check your network connection.", .offline, items: items))
+    }
+    r.shot("github-signed-out", small) {
+      screen(failed("GitHub CLI isn't signed in. Run `gh auth login` in a terminal.", .notAuthed))
+    }
+    r.shot("github-no-gh", small) {
+      screen(failed(
+        "GitHub CLI (gh) isn't installed. Install it with `brew install gh`, then run `gh auth login`.", .ghMissing))
+    }
+    r.shot("github-no-remote", small) {
+      screen(failed("This project doesn't have a GitHub remote.", .notGitHubRepo))
+    }
+    r.shot("github-none-open", small) { screen(GitHubFeed(fetchedAt: Date())) }
+    r.shot("github-polling-off", small) { screen(nil) }
+    staffed.githubLoading = [project.id]
+    s.shot("github-loading", small) { screen(nil) }
+
+    GitScreenKeyChecks.run(staffed, project: project, feed: feed)
+
+    r.shot("github-assign-issue", CGSize(width: 540, height: 640)) {
+      AssignGitHubItemSheet(request: GitHubAssignRequest(project: project, item: items[0]))
+    }
+    r.shot("github-assign-pr", CGSize(width: 540, height: 640)) {
+      AssignGitHubItemSheet(request: GitHubAssignRequest(project: project, item: items[3]))
+    }
+    r.shot("github-sidebar-bits", CGSize(width: 300, height: 60)) {
+      HStack { GitHubRefChip(ref: items[0].ref); GitHubRefChip(ref: items[3].ref) }.padding()
+    }
+  }
+
+  private static var crowdedFeed: GitHubFeed {
+    let labels = ["needs product decision before merging", "ui", "good first issue", "bug", "enhancement", "p2"]
+    let long = "Restore every open session, its split layout and its unsent drafts after an unexpected shutdown, including worktrees"
+    let people = ["octocat", "hubot", "a-contributor-with-a-long-login"]
+    let items: [GitHubItem] = (0..<9).map { (i: Int) -> GitHubItem in
+      let first = i == 0
+      let updated = Date().addingTimeInterval(-Double(i) * 90_000)
+      return GitHubItem(
+        kind: .pullRequest, number: 12_840 - i, title: first ? long : "Follow-up \(i): split the restore step",
+        author: people[2], labels: first ? labels : [], assignees: first ? people : [], commentCount: 128,
+        createdAt: Date().addingTimeInterval(-900_000), updatedAt: updated,
+        headBranch: "feature/rework-session-restore-after-unexpected-shutdown", baseBranch: "release/2.0-stabilization",
+        ci: .failing, reviewDecision: "CHANGES_REQUESTED",
+        labelColors: labelColors)
+    }
+    return GitHubFeed(items: items, fetchedAt: Date())
   }
 
   /// Colors from real GitHub default/custom labels, including near-black and pale ones.
@@ -87,6 +141,11 @@ import WalrusCore
         reviewDecision: "CHANGES_REQUESTED"),
     ]
     // "needs-design" stays uncolored to show the grey fallback.
-    return items.map { var it = $0; it.labelColors = labelColors.filter { it.labels.contains($0.key) }; return it }
+    return items.map {
+      var it = $0
+      it.labelColors = labelColors.filter { it.labels.contains($0.key) }
+      if it.url.isEmpty { it.url = "https://github.com/example/walrus/issues/\(it.number)" }
+      return it
+    }
   }
 }

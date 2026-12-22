@@ -35,14 +35,16 @@ final class GitGraphModel {
   /// Snapshot / preview initializer with pre-populated graph and details (no shell calls).
   init(
     cwd: String,
-    previewGraph: GitGraphData,
+    previewGraph: GitGraphData?,
     previewDetails: [String: GitCommitDetail] = [:],
-    initialSelection: String? = nil
+    initialSelection: String? = nil,
+    query: String = ""
   ) {
     self.cwd = cwd
+    self.query = query
     self.graph = previewGraph
     self.detailCache = previewDetails
-    self.selectedHash = initialSelection ?? previewGraph.headHash ?? previewGraph.nodes.first?.commit.hash
+    self.selectedHash = initialSelection ?? previewGraph?.headHash ?? previewGraph?.nodes.first?.commit.hash
     self.isStaticPreview = true
   }
 
@@ -179,39 +181,50 @@ final class GitGraphModel {
 
 // MARK: - Main Screen
 
-/// Educational Git Branch Graph screen.
-/// Shows `main` as a linear vertical spine with offshoot branches, HEAD / detached HEAD state,
-/// commit inspection (files changed, containing branches, parent links), and copy-only
-/// contextual git command suggestions.
+/// The repository's branches and commits as a graph: `main` as a straight line, other branches
+/// beside it, and a panel with what the selected commit did and the git commands that apply
+/// to it (copied, never run).
 struct GitGraphView: View {
   @Environment(AppModel.self) private var appModel
   let project: Project
   let cwd: String
   @State private var model: GitGraphModel
+  @State private var tab: GitGraphInspectorTab
+  /// Kept here so the chosen group survives moving to another commit.
+  @State private var commandCategory: GitCommandSuggestion.Category?
+  @State private var keyShown = false
   @FocusState private var listFocused: Bool
+
+  /// Below this the panel goes under the graph: side by side, neither would be readable.
+  private static let stackedBelow: CGFloat = 640
 
   init(project: Project, cwd: String) {
     self.project = project
     self.cwd = cwd
     _model = State(initialValue: GitGraphModel(cwd: cwd))
+    _tab = State(initialValue: .commit)
   }
 
-  /// Snapshot / preview initializer with pre-populated graph state.
+  /// Snapshot / preview initializer with pre-populated graph state. A nil graph is still loading.
   init(
     project: Project,
     cwd: String,
-    previewGraph: GitGraphData,
+    previewGraph: GitGraphData?,
     previewDetails: [String: GitCommitDetail] = [:],
-    initialSelection: String? = nil
+    initialSelection: String? = nil,
+    query: String = "",
+    tab: GitGraphInspectorTab = .commit
   ) {
     self.project = project
     self.cwd = cwd
+    _tab = State(initialValue: tab)
     _model = State(
       initialValue: GitGraphModel(
         cwd: cwd,
         previewGraph: previewGraph,
         previewDetails: previewDetails,
-        initialSelection: initialSelection
+        initialSelection: initialSelection,
+        query: query
       )
     )
   }
@@ -253,152 +266,64 @@ struct GitGraphView: View {
   // MARK: Header
 
   private var header: some View {
-    HStack(spacing: 10) {
-      ZStack {
-        RoundedRectangle(cornerRadius: Theme.radius)
-          .fill(Theme.accent.opacity(0.14))
-          .frame(width: 28, height: 28)
-        Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(Theme.accent)
-      }
-
-      VStack(alignment: .leading, spacing: 1.5) {
-        HStack(spacing: 7) {
-          Text(project.name)
-            .font(Theme.ui(13.5, .semibold))
-            .foregroundStyle(Theme.text)
-            .lineLimit(1)
-          Text("Git Branch Graph")
-            .font(Theme.ui(12, .medium))
-            .foregroundStyle(Theme.textMuted)
-            .lineLimit(1)
-          if isWorktreeCheckout {
-            Text(URL(fileURLWithPath: cwd).lastPathComponent)
-              .font(Theme.mono(10))
-              .foregroundStyle(Theme.textDim)
-              .padding(.horizontal, 6).padding(.vertical, 1.5)
-              .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-              .lineLimit(1)
-              .help("Inspecting worktree checkout at \(cwd)")
-          }
-          if let g = model.graph, g.state == .loaded {
-            if g.isDetachedHead {
-              statusBadge("Detached HEAD", symbol: "circle.dashed", tint: Theme.amber)
-            } else if let branch = g.currentBranch {
-              let headTint = g.nodes.first(where: { $0.commit.isHead })
-                .map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.accent
-              statusBadge("HEAD → \(branch)", symbol: "arrow.triangle.branch", tint: headTint)
-            }
-            if g.workingTreeDirty > 0 {
-              Button {
-                appModel.openInspector(.diff)
-              } label: {
-                statusBadge(
-                  "\(g.workingTreeDirty) uncommitted",
-                  symbol: "pencil.line",
-                  tint: Theme.amber
-                )
-              }
-              .buttonStyle(.plain)
-              .help("Working-tree edits aren't committed to the graph yet — click to view Changes")
-            }
-          }
+    HStack(spacing: 8) {
+      Text(project.name)
+        .font(Theme.ui(13, .semibold)).foregroundStyle(Theme.text)
+        .lineLimit(1).layoutPriority(1)
+      if isWorktreeCheckout {
+        HStack(spacing: 4) {
+          Image(systemName: "folder").font(.system(size: 10))
+          Text(URL(fileURLWithPath: cwd).lastPathComponent)
+            .font(Theme.ui(12)).lineLimit(1).truncationMode(.middle)
         }
-        if let g = model.graph {
-          InlineCodeText(
-            GitGraphCommands.repoOverview(graph: g),
-            baseFont: Theme.ui(11),
-            monoFont: Theme.mono(10.5, .medium),
-            baseColor: Theme.textMuted,
-            codeColor: Theme.textDim
-          )
-          .lineLimit(1)
-        } else {
-          Text("Reading repository history…")
-            .font(Theme.ui(11))
-            .foregroundStyle(Theme.textMuted)
+        .foregroundStyle(Theme.textMuted)
+        .help("Showing the worktree at \(cwd)")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Worktree \(URL(fileURLWithPath: cwd).lastPathComponent)")
+      }
+      if let g = model.graph, g.state == .loaded {
+        if g.isDetachedHead {
+          notice("Detached HEAD", help: "Commit \(String((g.headHash ?? "HEAD").prefix(7))) is checked out, not a branch")
+        }
+        if g.workingTreeDirty > 0 {
+          Button { appModel.openInspector(.diff) } label: {
+            notice("\(g.workingTreeDirty) uncommitted", help: "Not in the graph until you commit. Click to see the changes.")
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
         }
       }
-      .layoutPriority(1)
-
       Spacer(minLength: 6)
-
       if model.graph?.state == .loaded {
-        HStack(spacing: 6) {
-          Image(systemName: "magnifyingglass")
-            .font(.system(size: 11))
-            .foregroundStyle(Theme.textMuted)
-          TextField("Filter commits or branches", text: $model.query)
-            .textFieldStyle(.plain)
-            .font(Theme.ui(11.5))
-            .foregroundStyle(Theme.text)
-            .onKeyPress(.escape) { escape(refocusList: false) }
-            .onKeyPress(.downArrow) { _ = model.moveSelection(by: 1); return .handled }
-            .onKeyPress(.upArrow) { _ = model.moveSelection(by: -1); return .handled }
-            .onSubmit { listFocused = true }
-          if !model.query.isEmpty {
-            Button { model.query = "" } label: {
-              Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.textMuted)
-            }
-            .buttonStyle(.plain)
-          }
-        }
-        .padding(.horizontal, 8)
-        .frame(minWidth: 130, idealWidth: 195, maxWidth: 210)
-        .frame(height: 24)
-        .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
-
-        Button {
-          model.showRemotes.toggle()
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: "cloud")
-              .font(.system(size: 10))
-            Text("Remotes")
-              .font(Theme.ui(11, .medium))
-          }
-          .foregroundStyle(model.showRemotes ? Theme.accent : Theme.textMuted)
-          .padding(.horizontal, 8).frame(height: 24)
-          .outlined(
-            model.showRemotes ? Theme.selected : Theme.raised,
-            stroke: model.showRemotes ? Theme.accent.opacity(0.4) : Theme.border)
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .help(model.showRemotes ? "Hide remote-tracking branch labels" : "Show remote-tracking branch labels")
+        GitFilterField(
+          placeholder: "Filter commits", text: $model.query,
+          onEscape: { escape(refocusList: false) },
+          onMove: { _ = model.moveSelection(by: $0) },
+          onSubmit: { listFocused = true })
+          .help("Filter by message, hash, author or branch")
       }
-
-      ChromeIconButton(
-        symbol: "arrow.clockwise",
-        help: "Refresh git history",
-        busy: model.loading
-      ) {
-        model.refresh()
-      }
-      .disabled(model.loading)
-
-      ChromeIconButton(symbol: "xmark", help: "Close (Esc)") {
-        appModel.closeGitGraph()
+      HStack(spacing: 2) {
+        ChromeIconButton(symbol: "arrow.clockwise", help: "Refresh git history", busy: model.loading) {
+          model.refresh()
+        }
+        .disabled(model.loading)
+        .accessibilityLabel("Refresh git history")
+        ChromeIconButton(symbol: "xmark", help: "Close (Esc)", iconSize: 11.5) { appModel.closeGitGraph() }
+          .accessibilityLabel("Close branch graph")
       }
     }
-    .padding(.horizontal, 14).padding(.vertical, 9)
-    .background(Theme.sidebar)
+    .padding(.leading, 16).padding(.trailing, 8)
+    .frame(height: 42)
   }
 
-  private func statusBadge(_ text: String, symbol: String, tint: Color) -> some View {
-    HStack(spacing: 4) {
-      Image(systemName: symbol).font(.system(size: 9.5, weight: .semibold))
-      Text(text).font(Theme.mono(10.5, .medium)).lineLimit(1)
+  private func notice(_ text: String, help: String) -> some View {
+    HStack(spacing: 5) {
+      Circle().fill(Theme.amber).frame(width: 6, height: 6)
+      Text(text).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
     }
-    .foregroundStyle(tint)
-    .padding(.horizontal, 7).padding(.vertical, 2)
-    .background(tint.opacity(0.13), in: Capsule())
-    .overlay(Capsule().strokeBorder(tint.opacity(0.28), lineWidth: 1))
-    .fixedSize()
+    .lineLimit(1).fixedSize()
+    .padding(.leading, 4)
+    .help(help)
   }
 
   // MARK: Content
@@ -413,42 +338,43 @@ struct GitGraphView: View {
         emptyState(
           symbol: "questionmark.folder",
           title: "Not a Git repository",
-          message: "This folder isn't tracked by Git yet. Initialize a repository to start recording commits and branches.",
+          message: "Create a repository here to start recording commits and branches.",
           suggestions: [
             GitCommandSuggestion(
               category: .navigate,
-              title: "Initialize a new Git repository",
+              title: "Create a repository",
               command: "git init -b main",
-              explanation: "Creates a `.git` folder here and sets `main` as your initial branch.",
+              explanation: "Creates a `.git` folder here and names the first branch `main`.",
               isReadOnly: false
             ),
             GitCommandSuggestion(
               category: .inspect,
-              title: "Check repository status",
+              title: "Check for a repository",
               command: "git status",
-              explanation: "Shows whether the current directory is inside a Git repository.",
+              explanation: "Shows whether this folder is inside a Git repository.",
               isReadOnly: true
             ),
           ]
         )
       case .emptyRepo:
+        let branch = graph.currentBranch ?? "main"
         emptyState(
           symbol: "tray",
           title: "No commits yet",
-          message: "This repository is initialized on branch `\(graph.currentBranch ?? "main")`, but the graph starts once you record your first commit.",
+          message: "The graph starts with your first commit on `\(branch)`.",
           suggestions: [
             GitCommandSuggestion(
               category: .inspect,
-              title: "See untracked files ready to commit",
+              title: "See what would be committed",
               command: "git status",
-              explanation: "Lists files in your folder that Git hasn't snapshotted yet.",
+              explanation: "Lists files in this folder that Git hasn't recorded yet.",
               isReadOnly: true
             ),
             GitCommandSuggestion(
               category: .navigate,
-              title: "Stage files and create your first commit",
+              title: "Make the first commit",
               command: "git add . && git commit -m \"Initial commit\"",
-              explanation: "Snapshots your files into the root commit on `\(graph.currentBranch ?? "main")`.",
+              explanation: "Records every file here as the first commit on `\(branch)`.",
               isReadOnly: false
             ),
           ]
@@ -463,31 +389,27 @@ struct GitGraphView: View {
         )
       }
     } else {
-      VStack(spacing: 10) {
-        ProgressView().controlSize(.small)
-        Text("Loading commit graph…")
-          .font(Theme.ui(12.5))
-          .foregroundStyle(Theme.textMuted)
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .background(Theme.bg)
+      GitScreenMessage(symbol: nil, title: "Loading commits…")
     }
   }
 
   private func loadedBody(_ graph: GitGraphData) -> some View {
     ScrollViewReader { scrollProxy in
       GeometryReader { geo in
-        let inspectorWidth = min(410, max(300, geo.size.width * 0.36))
+        let stacked = geo.size.width < Self.stackedBelow
+        // One layout that turns, so neither pane loses its scroll position on a resize.
+        let panes = stacked
+          ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         VStack(spacing: 0) {
           branchBar(graph, scrollProxy: scrollProxy)
           Hairline()
-          HStack(spacing: 0) {
+          panes {
             graphPane(graph, scrollProxy: scrollProxy)
               .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Hairline(vertical: true)
+            Hairline(vertical: !stacked)
             inspectorPane(graph, scrollProxy: scrollProxy)
-              .frame(width: inspectorWidth)
-              .frame(maxHeight: .infinity)
+              .frame(width: stacked ? nil : min(410, max(300, geo.size.width * 0.36)))
+              .frame(height: stacked ? geo.size.height * 0.42 : nil)
           }
         }
       }
@@ -512,109 +434,47 @@ struct GitGraphView: View {
     if hadFilter { Task { @MainActor in scroll() } } else { scroll() }
   }
 
-  // MARK: Branch Quick-Jump & Educational Legend Bar
+  // MARK: Branches
 
   private func branchBar(_ graph: GitGraphData, scrollProxy: ScrollViewProxy) -> some View {
     let shownBranches = graph.branches.filter { model.showRemotes || !$0.isRemote }
     let selectedHash = model.selectedNode?.commit.hash
-    return HStack(spacing: 10) {
+    return HStack(spacing: 6) {
       ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          SectionLabel("Branches")
-            .padding(.trailing, 2)
-
+        HStack(spacing: 2) {
           ForEach(shownBranches) { b in
-            let color = GitGraphStyle.laneColor(b.colorIndex)
-            let isTipSelected = selectedHash == b.tipHash
-            Button {
+            GitBranchButton(branch: b, main: graph.mainBranch, selected: selectedHash == b.tipHash) {
               jumpToCommit(b.tipHash, scrollProxy: scrollProxy)
-            } label: {
-              HStack(spacing: 5) {
-                Circle()
-                  .fill(b.isRemote ? color.opacity(0.6) : color)
-                  .frame(width: 6.5, height: 6.5)
-                if b.isCurrent {
-                  Text("HEAD →")
-                    .font(Theme.mono(9.5, .semibold))
-                    .foregroundStyle(color)
-                }
-                Text(b.name)
-                  .font(Theme.mono(10.5, b.isMain || b.isCurrent ? .semibold : .medium))
-                  .foregroundStyle(isTipSelected ? Theme.text : Theme.textDim)
-                  .lineLimit(1)
-                if let ahead = b.aheadOfMain, ahead > 0 {
-                  Text("+\(ahead)")
-                    .font(Theme.mono(9.5))
-                    .foregroundStyle(Theme.green)
-                }
-                if let behind = b.behindMain, behind > 0 {
-                  Text("-\(behind)")
-                    .font(Theme.mono(9.5))
-                    .foregroundStyle(Theme.textMuted)
-                }
-              }
-              .padding(.horizontal, 8).padding(.vertical, 3.5)
-              .outlined(
-                isTipSelected ? color.opacity(0.16) : Theme.raised,
-                stroke: isTipSelected ? color.opacity(0.65) : Theme.border)
             }
-            .buttonStyle(.plain)
-            .help(branchTooltip(b, main: graph.mainBranch))
           }
         }
-        .padding(.vertical, 6)
+        .padding(.leading, 8)
       }
-
-      Spacer(minLength: 4)
-
-      HStack(spacing: 10) {
-        legendItem(dot: Theme.accent, label: "\(graph.mainBranch ?? "main") spine")
-        legendRingItem("HEAD", tint: graph.isDetachedHead ? Theme.amber : Theme.accent, ring: 9, pip: 4)
-        legendRingItem("merge", tint: Theme.textDim, ring: 7.5, pip: 2.5)
-        Text("newest on top")
-          .font(Theme.ui(10))
-          .foregroundStyle(Theme.textMuted)
-        HStack(spacing: 4) {
-          KeyHint("↑↓")
-          Text("step").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+      Button { model.showRemotes.toggle() } label: {
+        HStack(spacing: 5) {
+          Image(systemName: model.showRemotes ? "checkmark.square.fill" : "square")
+            .font(.system(size: 11))
+            .foregroundStyle(model.showRemotes ? Theme.accent : Theme.textMuted)
+          Text("Remotes").font(Theme.ui(11, .medium)).foregroundStyle(Theme.textDim)
         }
+        .fixedSize()
+        .padding(.horizontal, 6).frame(height: 24)
+        .contentShape(Rectangle())
       }
-      .fixedSize()
-    }
-    .padding(.horizontal, 14)
-    .background(Theme.panel.opacity(0.65))
-  }
-
-  private func branchTooltip(_ b: GitBranchSummary, main: String?) -> String {
-    var parts = [b.isRemote ? "Remote branch \(b.name)" : "Branch \(b.name)"]
-    if b.isCurrent { parts.append("checked out") }
-    if b.isMain { parts.append("main spine") }
-    if let main, !b.isMain, let a = b.aheadOfMain, let beh = b.behindMain {
-      parts.append("\(a) ahead, \(beh) behind \(main)")
-    }
-    parts.append("click to jump to tip")
-    return parts.joined(separator: " · ")
-  }
-
-  private func legendItem(dot: Color, label: String) -> some View {
-    HStack(spacing: 4) {
-      Circle().fill(dot).frame(width: 6.5, height: 6.5)
-      Text(label).font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
-    }
-  }
-
-  /// A ring with a center pip, echoing how the canvas draws HEAD and merge commits.
-  private func legendRingItem(_ label: String, tint: Color, ring: CGFloat, pip: CGFloat) -> some View {
-    HStack(spacing: 4) {
-      ZStack {
-        Circle().stroke(tint, lineWidth: 1.5).frame(width: ring, height: ring)
-        Circle().fill(tint).frame(width: pip, height: pip)
+      .buttonStyle(.plain)
+      .help(model.showRemotes ? "Hide remote branches" : "Show remote branches")
+      .accessibilityAddTraits(model.showRemotes ? .isSelected : [])
+      ChromeIconButton(symbol: "questionmark.circle", help: "What the graph's marks mean", active: keyShown, size: 24) {
+        keyShown.toggle()
       }
-      Text(label).font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+      .accessibilityLabel("Graph key")
+      .popover(isPresented: $keyShown, arrowEdge: .bottom) { GitGraphKey(graph: graph) }
     }
+    .padding(.trailing, 9)
+    .frame(height: 34)
   }
 
-  // MARK: Left Pane — Interactive Commit Graph
+  // MARK: Commits
 
   private func graphPane(_ graph: GitGraphData, scrollProxy: ScrollViewProxy) -> some View {
     let filtering = !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -623,40 +483,30 @@ struct GitGraphView: View {
     let activeSelectedHash = model.selectedNode?.commit.hash
 
     return VStack(spacing: 0) {
-      if filtering {
+      if filtering && !rows.isEmpty {
         HStack(spacing: 6) {
-          Image(systemName: "line.3.horizontal.decrease.circle")
-            .font(.system(size: 11))
-            .foregroundStyle(Theme.accent)
-          Text("Showing \(rows.count) of \(graph.nodes.count) commits matching “\(model.query)”")
-            .font(Theme.ui(11.5))
-            .foregroundStyle(Theme.textDim)
+          Text("\(rows.count) of \(graph.nodes.count) commits match")
+            .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
           Spacer()
-          Button("Clear filter to show graph") {
-            model.query = ""
-            listFocused = true
-          }
-          .font(Theme.ui(11, .medium))
-          .foregroundStyle(Theme.accent)
-          .buttonStyle(.plain)
+          Button("Show all commits", action: clearFilter)
+            .font(Theme.ui(11, .medium))
+            .foregroundStyle(Theme.accent)
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(Theme.selected.opacity(0.6))
-        Hairline()
+        .lineLimit(1)
+        .padding(.leading, 28).padding(.trailing, 14).frame(height: 28)
       }
 
       ScrollView {
         if rows.isEmpty {
-          VStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-              .font(.system(size: 22, weight: .light))
-              .foregroundStyle(Theme.textFaint)
+          VStack(spacing: 12) {
             Text("No commits match “\(model.query)”")
-              .font(Theme.ui(12.5, .medium))
-              .foregroundStyle(Theme.textMuted)
+              .font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
+              .multilineTextAlignment(.center)
+            GitScreenButton(title: "Clear Filter", action: clearFilter)
           }
           .frame(maxWidth: .infinity)
-          .padding(.top, 72)
+          .padding(.horizontal, 20).padding(.top, 72)
         } else if filtering {
           VStack(spacing: 0) {
             ForEach(rows) { row($0, selected: activeSelectedHash, railWidth: 28, inlineDot: true) }
@@ -669,20 +519,15 @@ struct GitGraphView: View {
             }
             GitGraphCanvas(graph: graph, selectedHash: activeSelectedHash)
           }
-          .padding(.bottom, 12)
+          .padding(.top, 4).padding(.bottom, 12)
         }
 
         if graph.wasTruncated && !filtering {
-          HStack(spacing: 6) {
-            Image(systemName: "ellipsis.circle")
-              .font(.system(size: 11))
-              .foregroundStyle(Theme.textFaint)
-            Text("Showing the latest \(graph.commitCap) commits to keep the graph fast.")
-              .font(Theme.ui(11))
-              .foregroundStyle(Theme.textMuted)
-          }
-          .padding(.vertical, 10)
-          .frame(maxWidth: .infinity)
+          Text("Showing the latest \(graph.commitCap) commits")
+            .font(Theme.ui(11))
+            .foregroundStyle(Theme.textMuted)
+            .padding(.bottom, 14)
+            .frame(maxWidth: .infinity)
         }
       }
       .background(Theme.bg)
@@ -692,6 +537,11 @@ struct GitGraphView: View {
       .onKeyPress(.downArrow) { step(1, scrollProxy) }
       .onKeyPress(.upArrow) { step(-1, scrollProxy) }
     }
+  }
+
+  private func clearFilter() {
+    model.query = ""
+    listFocused = true
   }
 
   private func step(_ delta: Int, _ scrollProxy: ScrollViewProxy) -> KeyPress.Result {
@@ -711,41 +561,55 @@ struct GitGraphView: View {
     .id(node.commit.hash)
   }
 
-  // MARK: Right Pane — Commit Inspector & Educational Command Suggestions
+  // MARK: Panel
 
   private func inspectorPane(_ graph: GitGraphData, scrollProxy: ScrollViewProxy) -> some View {
-    ScrollView {
-      if let node = model.selectedNode {
-        GitGraphInspectorContent(
-          node: node,
-          graph: graph,
-          detail: model.selectedDetail,
-          loadingDetail: model.loadingDetailHash == node.commit.hash,
-          copiedCommandID: model.copiedCommandID,
-          copiedHash: model.copiedHash,
-          onCopyHash: { model.copyShortHash(node.commit.shortHash) },
-          onCopyCommand: { model.copyCommand($0) },
-          onJumpToCommit: { hash in jumpToCommit(hash, scrollProxy: scrollProxy) }
-        )
-      } else {
-        VStack(spacing: 8) {
-          Image(systemName: "cursorarrow.click")
-            .font(.system(size: 24, weight: .light))
-            .foregroundStyle(Theme.textFaint)
-          Text("Select any commit node")
-            .font(Theme.ui(13, .medium))
-            .foregroundStyle(Theme.textMuted)
-          Text("Click a commit or use ↑ / ↓ to inspect its changes and see contextual Git commands.")
-            .font(Theme.ui(11.5))
-            .foregroundStyle(Theme.textFaint)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 260)
+    VStack(spacing: 0) {
+      HStack(spacing: 0) {
+        ForEach(GitGraphInspectorTab.allCases, id: \.self) { t in
+          GitScreenTab(title: t.title, active: tab == t) { tab = t }
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 6)
+      .frame(height: 32)
+      Hairline()
+      ScrollView {
+        if let node = model.selectedNode {
+          switch tab {
+          case .commit:
+            GitCommitInspector(
+              node: node,
+              graph: graph,
+              detail: model.selectedDetail,
+              loadingDetail: model.loadingDetailHash == node.commit.hash,
+              copiedHash: model.copiedHash,
+              onCopyHash: { model.copyShortHash(node.commit.shortHash) },
+              onJumpToCommit: { hash in jumpToCommit(hash, scrollProxy: scrollProxy) },
+              onShowCommands: {
+                commandCategory = .navigate
+                tab = .commands
+              }
+            )
+            .id(node.commit.hash)
+          case .commands:
+            GitCommandsInspector(
+              node: node,
+              graph: graph,
+              detail: model.selectedDetail,
+              copiedCommandID: model.copiedCommandID,
+              category: $commandCategory,
+              onCopy: { model.copyCommand($0) }
+            )
+          }
+        } else {
+          Text("Select a commit to see what it changed.")
+            .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+            .padding(24)
+            .frame(maxWidth: .infinity)
+        }
       }
     }
-    .background(Theme.sidebar)
   }
 
   // MARK: Empty / Error State
@@ -757,64 +621,75 @@ struct GitGraphView: View {
     suggestions: [GitCommandSuggestion],
     showRetry: Bool = false
   ) -> some View {
-    VStack(spacing: 14) {
-      ZStack {
-        RoundedRectangle(cornerRadius: Theme.radiusLarge)
-          .fill(Theme.panel)
-          .frame(width: 48, height: 48)
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
-        Image(systemName: symbol)
-          .font(.system(size: 20, weight: .light))
-          .foregroundStyle(Theme.textMuted)
-      }
-      VStack(spacing: 5) {
-        Text(title)
-          .font(Theme.ui(15, .semibold))
-          .foregroundStyle(Theme.text)
-        InlineCodeText(
-          message,
-          baseFont: Theme.ui(12),
-          monoFont: Theme.mono(11.5, .medium),
-          baseColor: Theme.textMuted,
-          codeColor: Theme.text
-        )
-        .multilineTextAlignment(.center)
-        .frame(maxWidth: 420)
-      }
+    GitScreenMessage(symbol: symbol, title: title, message: message) {
       if showRetry {
-        Button { model.refresh() } label: {
-          HStack(spacing: 5) {
-            Image(systemName: "arrow.clockwise").font(.system(size: 11))
-            Text("Retry").font(Theme.ui(12, .medium))
-          }
-          .foregroundStyle(Theme.text)
-          .padding(.horizontal, 12).padding(.vertical, 5)
-          .outlined(Theme.panel, radius: Theme.radius)
-        }
-        .buttonStyle(.plain)
+        GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refresh() }
       }
       if !suggestions.isEmpty {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 14) {
           ForEach(suggestions) { s in
-            GitCommandCard(
-              suggestion: s,
-              copied: model.copiedCommandID == s.id,
-              onCopy: { model.copyCommand(s) }
-            )
+            GitCommandRow(suggestion: s, copied: model.copiedCommandID == s.id) { model.copyCommand(s) }
           }
         }
-        .frame(maxWidth: 460)
-        .padding(.top, 4)
+        .frame(maxWidth: 420)
+        .padding(.top, 8)
       }
     }
-    .padding(24)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Theme.bg)
+  }
+}
+
+// MARK: - Branch Button
+
+/// One branch in the bar over the graph; a click goes to its latest commit.
+private struct GitBranchButton: View {
+  let branch: GitBranchSummary
+  let main: String?
+  let selected: Bool
+  let action: () -> Void
+  @State private var hover = false
+
+  var body: some View {
+    let color = GitGraphStyle.laneColor(branch.colorIndex)
+    Button(action: action) {
+      HStack(spacing: 5) {
+        if branch.isCurrent {
+          Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(color)
+        } else if branch.isRemote {
+          Image(systemName: "cloud").font(.system(size: 9)).foregroundStyle(color)
+        } else {
+          Circle().fill(color).frame(width: 6, height: 6)
+        }
+        Text(branch.name.middleTruncated(to: 32))
+          .font(Theme.mono(11, branch.isCurrent ? .semibold : .regular))
+          .foregroundStyle(selected || branch.isCurrent || hover ? Theme.text : Theme.textDim)
+        if !branch.isMain {
+          HStack(spacing: 3) {
+            if let ahead = branch.aheadOfMain, ahead > 0 { Text("↑\(ahead)") }
+            if let behind = branch.behindMain, behind > 0 { Text("↓\(behind)") }
+          }
+          .font(Theme.ui(11)).monospacedDigit()
+          .foregroundStyle(Theme.textMuted)
+        }
+      }
+      .lineLimit(1).fixedSize()
+      .padding(.horizontal, 8).frame(height: 24)
+      .background(
+        selected ? Theme.selected : (hover ? Theme.raised : .clear),
+        in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .help(GitGraphWording.branchHelp(branch, main: main))
+    .accessibilityLabel(GitGraphWording.branchHelp(branch, main: main))
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }
 
 // MARK: - Commit Graph Row
 
+/// The message leads and always starts at the same edge; branch names sit under it with the
+/// author, so a long one never pushes the message aside.
 private struct GitGraphRow: View {
   let node: GitGraphNode
   let isSelected: Bool
@@ -827,7 +702,7 @@ private struct GitGraphRow: View {
   var body: some View {
     let c = node.commit
     let laneColor = GitGraphStyle.laneColor(node.colorIndex)
-    let visibleRefs = c.refs.filter { showRemotes || $0.kind != .remote }
+    let labels = GitRefLabel.labels(c.refs, showRemotes: showRemotes)
 
     HStack(spacing: 0) {
       ZStack {
@@ -837,651 +712,135 @@ private struct GitGraphRow: View {
       }
       .frame(width: railWidth, height: GitGraphStyle.rowHeight)
 
-      VStack(alignment: .leading, spacing: 2.5) {
-        HStack(spacing: 5) {
-          ForEach(visibleRefs.prefix(4)) { ref in
-            GitRefPill(ref: ref, laneColor: laneColor)
-          }
-          if visibleRefs.count > 4 {
-            Text("+\(visibleRefs.count - 4)")
-              .font(Theme.mono(9.5, .medium))
-              .foregroundStyle(Theme.textMuted)
-              .padding(.horizontal, 4).padding(.vertical, 1)
-              .background(Theme.raised, in: Capsule())
-          }
-
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 10) {
           Text(c.subject)
-            .font(Theme.ui(12.5, isSelected || c.isHead ? .semibold : .regular))
-            .foregroundStyle(isSelected ? Theme.text : (node.isOnMainSpine ? Theme.text : Theme.textDim))
+            .font(Theme.ui(13, c.isHead ? .semibold : .regular))
+            .foregroundStyle(Theme.text)
             .lineLimit(1)
-            .truncationMode(.tail)
-            .layoutPriority(1)
-
-          Spacer(minLength: 6)
+          Spacer(minLength: 0)
+          Text(CompactAge.text(since: c.date))
+            .font(Theme.ui(11)).monospacedDigit()
+            .foregroundStyle(Theme.textMuted)
+            .lineLimit(1).fixedSize()
+            .accessibilityLabel(c.date.formatted(.relative(presentation: .named)))
         }
-
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
+          if labels.count > 1 {
+            // As many names as fit whole; the rest are counted.
+            ViewThatFits(in: .horizontal) {
+              if labels.count > 2 { names(labels, showing: 3, laneColor) }
+              names(labels, showing: 2, laneColor)
+              names(labels, showing: 1, laneColor)
+            }
+          } else {
+            names(labels, showing: 1, laneColor)
+          }
           Text(c.shortHash)
             .font(Theme.mono(10.5))
-            .foregroundStyle(isSelected ? Theme.accent : Theme.textMuted)
-          if !c.author.isEmpty {
-            Text("·").foregroundStyle(Theme.textFaint)
-            Text(c.author)
-              .font(Theme.ui(10.5))
-              .foregroundStyle(Theme.textMuted)
-              .lineLimit(1)
-          }
-          Text("·").foregroundStyle(Theme.textFaint)
-          Text(Self.relativeDate(c.date))
-            .font(Theme.mono(10))
             .foregroundStyle(Theme.textMuted)
-            .lineLimit(1)
-          if c.isMerge {
-            Text("merge")
-              .font(Theme.mono(9, .medium))
-              .foregroundStyle(Theme.purple)
-              .padding(.horizontal, 4.5).padding(.vertical, 0.5)
-              .background(Theme.purple.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-          }
-          Spacer(minLength: 0)
+            .lineLimit(1).fixedSize()
         }
+        .frame(height: 16)
       }
-      .padding(.trailing, 12)
+      .padding(.trailing, 14)
     }
     .frame(height: GitGraphStyle.rowHeight)
     .background(isSelected ? Theme.selected : (hover ? Theme.raised.opacity(0.45) : .clear))
-    .overlay(alignment: .leading) {
-      if isSelected {
-        Rectangle().fill(Theme.accent).frame(width: 2.5)
-      }
-    }
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Theme.border.opacity(0.35)).frame(height: 0.5)
-    }
     .contentShape(Rectangle())
     .onTapGesture(perform: onSelect)
     .onHover { hover = $0 }
     .accessibilityElement(children: .combine)
-    .accessibilityAddTraits(.isButton)
+    .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
   }
 
-  static func relativeDate(_ date: Date) -> String {
-    let s = Int(Date().timeIntervalSince(date))
-    if s < 60 { return "just now" }
-    if s < 3600 { return "\(s / 60)m ago" }
-    if s < 86400 { return "\(s / 3600)h ago" }
-    if s < 86400 * 30 { return "\(s / 86400)d ago" }
-    if s < 86400 * 365 { return "\(s / (86400 * 30))mo ago" }
-    return "\(s / (86400 * 365))y ago"
+  private func names(_ labels: [GitRefLabel], showing count: Int, _ laneColor: Color) -> some View {
+    let c = node.commit
+    let hidden = labels.dropFirst(count).map(\.ref.name)
+    return HStack(spacing: 7) {
+      ForEach(labels.prefix(count)) { GitRefLabelView(label: $0, laneColor: laneColor) }
+      if !hidden.isEmpty {
+        Text("+\(hidden.count)")
+          .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+          .fixedSize()
+          .help(hidden.joined(separator: "\n"))
+          .accessibilityLabel("and " + hidden.joined(separator: ", "))
+      }
+      // A small ideal width: the author gives way before a name is dropped.
+      Text(c.isMerge ? (c.author.isEmpty ? "Merge" : "\(c.author) · merge") : c.author)
+        .font(Theme.ui(11))
+        .foregroundStyle(Theme.textMuted)
+        .lineLimit(1)
+        .frame(minWidth: 0, idealWidth: 48, maxWidth: .infinity, alignment: .leading)
+    }
   }
 }
 
-/// Compact ref pill shown on branch tips in the graph rows.
-private struct GitRefPill: View {
+/// A branch, tag or HEAD on a commit. A remote branch at the same commit as the local branch
+/// of that name is told by a cloud on the local one instead of repeating the name.
+private struct GitRefLabel: Identifiable {
   let ref: GitRef
+  var remotes: [String] = []
+  var id: String { ref.id }
+
+  static func labels(_ refs: [GitRef], showRemotes: Bool) -> [GitRefLabel] {
+    guard !refs.isEmpty else { return [] }
+    let remotes = showRemotes ? refs.filter { $0.kind == .remote } : []
+    var folded: Set<String> = []
+    var out: [GitRefLabel] = []
+    for ref in refs where ref.kind != .remote {
+      let same = ref.kind == .local
+        ? remotes.map(\.name).filter { GitGraph.stripRemotePrefix($0) == ref.name } : []
+      folded.formUnion(same)
+      out.append(GitRefLabel(ref: ref, remotes: same))
+    }
+    // Local branches first, then remote-only ones, then tags: the order people look for them.
+    let tags = out.filter { $0.ref.kind == .tag }
+    return out.filter { $0.ref.kind != .tag }
+      + remotes.filter { !folded.contains($0.name) }.map { GitRefLabel(ref: $0) } + tags
+  }
+
+  var help: String {
+    switch ref.kind {
+    case .head: "Detached HEAD: this commit is checked out, not a branch"
+    case .tag: "Tag \(ref.name)"
+    case .remote: "Remote branch \(ref.name)"
+    case .local:
+      "Branch \(ref.name)" + (ref.isCurrent ? ", checked out" : "")
+        + (remotes.isEmpty ? "" : ", same as \(remotes.joined(separator: ", "))")
+    }
+  }
+}
+
+private struct GitRefLabelView: View {
+  let label: GitRefLabel
   let laneColor: Color
 
   var body: some View {
-    let tint = ref.kind == .local ? laneColor : ref.kind == .remote ? Theme.textDim : Theme.amber
-    // HEAD and the checked-out branch get a solid fill so they stand out among other refs.
-    let solid = ref.isCurrent || ref.kind == .head
-    let g = glyph
-
-    HStack(spacing: 3) {
-      Image(systemName: g.symbol).font(.system(size: g.size, weight: g.weight))
-      Text(g.label)
+    let ref = label.ref
+    let here = ref.isCurrent || ref.kind == .head
+    let branch = here || ref.kind == .local
+    let tint = ref.kind == .head ? Theme.amber : laneColor
+    HStack(spacing: 4) {
+      if here { icon("checkmark", 8, .bold) }
+      if ref.kind == .remote { icon("cloud", 9) }
+      if ref.kind == .tag { icon("tag", 9) }
+      Text(ref.name.middleTruncated(to: 28)).font(Theme.mono(10.5, here ? .semibold : .medium))
+      if !label.remotes.isEmpty { icon("cloud", 9).opacity(0.75) }
     }
-    .font(Theme.mono(9.5, solid ? .semibold : .medium))
-    .foregroundStyle(solid ? tint.contrastingInk : tint)
-    .lineLimit(1)
-    .truncationMode(.middle)
-    .frame(maxWidth: 165)
-    .padding(.horizontal, 5.5).padding(.vertical, 1.5)
+    .foregroundStyle(here ? tint.contrastingInk : branch ? tint : Theme.textMuted)
+    .lineLimit(1).truncationMode(.middle)
+    .padding(.horizontal, branch ? 5 : 0).frame(height: 16)
     .background(
-      solid ? tint : tint.opacity(ref.kind == .remote ? 0.08 : 0.14),
-      in: RoundedRectangle(cornerRadius: Theme.corner(4))
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.corner(4))
-        .strokeBorder(solid ? .clear : tint.opacity(ref.kind == .remote ? 0.25 : 0.35), lineWidth: 1)
-    )
-    .fixedSize(horizontal: false, vertical: true)
+      here ? tint : branch ? tint.opacity(0.13) : .clear,
+      in: RoundedRectangle(cornerRadius: Theme.corner(4)))
+    .layoutPriority(1)
+    .help(label.help)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(label.help)
   }
 
-  private var glyph: (symbol: String, size: CGFloat, weight: Font.Weight?, label: String) {
-    switch ref.kind {
-    case .head: ("circle.dashed", 8.5, .bold, "HEAD")
-    case .local where ref.isCurrent: ("arrow.triangle.branch", 8.5, .bold, "HEAD → \(ref.name)")
-    case .local: ("arrow.triangle.branch", 8.5, nil, ref.name)
-    case .tag: ("tag.fill", 8, nil, ref.name)
-    case .remote: ("cloud", 8, nil, ref.name)
-    }
-  }
-}
-
-// MARK: - Right Inspector Content
-
-private struct GitGraphInspectorContent: View {
-  let node: GitGraphNode
-  let graph: GitGraphData
-  let detail: GitCommitDetail?
-  let loadingDetail: Bool
-  let copiedCommandID: String?
-  let copiedHash: Bool
-  let onCopyHash: () -> Void
-  let onCopyCommand: (GitCommandSuggestion) -> Void
-  let onJumpToCommit: (String) -> Void
-  @State private var selectedCategory: GitCommandSuggestion.Category? = nil
-
-  private var containingBranches: [String] {
-    if let loaded = detail?.containingBranches, !loaded.isEmpty {
-      return loaded
-    }
-    return node.reachableFromBranches
-  }
-
-  private var suggestions: [GitCommandSuggestion] {
-    GitGraphCommands.suggestions(for: node, in: graph, containingBranches: containingBranches)
-  }
-
-  var body: some View {
-    let c = node.commit
-    let laneColor = GitGraphStyle.laneColor(node.colorIndex)
-    let detachedHere = graph.isDetachedHead && c.isHead
-    let calloutTint = detachedHere ? Theme.amber : laneColor
-
-    VStack(alignment: .leading, spacing: 11) {
-      // 1. Commit header card
-      VStack(alignment: .leading, spacing: 6) {
-        HStack(spacing: 6) {
-          Button(action: onCopyHash) {
-            HStack(spacing: 4) {
-              Text(c.shortHash)
-                .font(Theme.mono(11, .semibold))
-                .foregroundStyle(Theme.accent)
-              Image(systemName: copiedHash ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 9))
-                .foregroundStyle(copiedHash ? Theme.green : Theme.textMuted)
-            }
-            .padding(.horizontal, 7).padding(.vertical, 2.5)
-            .outlined(Theme.raised)
-          }
-          .buttonStyle(.plain)
-          .help("Copy commit hash \(c.hash)")
-
-          rolePill(
-            text: node.isOnMainSpine ? "\(graph.mainBranch ?? "main") spine" : "offshoot branch",
-            tint: laneColor
-          )
-          if c.isHead {
-            rolePill(
-              text: graph.isDetachedHead ? "Detached HEAD" : "HEAD",
-              tint: graph.isDetachedHead ? Theme.amber : laneColor
-            )
-          }
-          if c.isMerge {
-            rolePill(text: "Merge", tint: Theme.purple)
-          }
-          Spacer()
-        }
-
-        Text(c.subject)
-          .font(Theme.ui(13.5, .semibold))
-          .foregroundStyle(Theme.text)
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-
-        if !c.body.isEmpty {
-          Text(c.body)
-            .font(Theme.ui(11.5))
-            .foregroundStyle(Theme.textDim)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-
-        HStack(spacing: 6) {
-          if !c.author.isEmpty {
-            Image(systemName: "person.fill").font(.system(size: 9.5)).foregroundStyle(Theme.textFaint)
-            Text(c.author).font(Theme.ui(11, .medium)).foregroundStyle(Theme.textDim)
-            Text("·").foregroundStyle(Theme.textFaint)
-          }
-          Text(c.date.formatted(date: .abbreviated, time: .shortened))
-            .font(Theme.mono(10.5))
-            .foregroundStyle(Theme.textMuted)
-        }
-
-        if !c.parents.isEmpty {
-          HStack(spacing: 5) {
-            Text(c.parents.count == 1 ? "Parent:" : "Parents:")
-              .font(Theme.ui(10.5))
-              .foregroundStyle(Theme.textMuted)
-            ForEach(c.parents, id: \.self) { parentHash in
-              let exists = graph.nodes.contains { $0.commit.hash == parentHash }
-              Button {
-                if exists { onJumpToCommit(parentHash) }
-              } label: {
-                Text(String(parentHash.prefix(7)))
-                  .font(Theme.mono(10.5, .medium))
-                  .foregroundStyle(exists ? Theme.accent : Theme.textMuted)
-                  .padding(.horizontal, 5).padding(.vertical, 1.5)
-                  .outlined(Theme.raised, radius: Theme.corner(3))
-              }
-              .buttonStyle(.plain)
-              .disabled(!exists)
-              .help(exists ? "Jump to parent commit \(String(parentHash.prefix(7)))" : "Parent commit is outside the loaded window")
-            }
-          }
-        }
-      }
-      .padding(11)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .outlined(Theme.panel, radius: Theme.radiusLarge)
-
-      // 2. Plain-English educational callout ("Where this commit sits")
-      HStack(alignment: .top, spacing: 8) {
-        Image(systemName: detachedHere ? "exclamationmark.triangle.fill" : "lightbulb.fill")
-          .font(.system(size: 11.5))
-          .foregroundStyle(calloutTint)
-          .padding(.top, 1)
-        InlineCodeText(
-          GitGraphCommands.explain(node: node, in: graph),
-          baseFont: Theme.ui(11.5),
-          monoFont: Theme.mono(11, .medium),
-          baseColor: Theme.textDim,
-          codeColor: Theme.text
-        )
-        .fixedSize(horizontal: false, vertical: true)
-      }
-      .padding(9)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(calloutTint.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(calloutTint.opacity(0.22), lineWidth: 1)
-      )
-
-      // 3. Branches containing this commit
-      if !containingBranches.isEmpty {
-        VStack(alignment: .leading, spacing: 5) {
-          sectionHeader("Contained in branches", detail: "\(containingBranches.count)")
-          ChipFlowLayout {
-            ForEach(containingBranches, id: \.self) { name in
-              let tint = graph.branches.first { $0.name == name }
-                .map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.textDim
-              HStack(spacing: 4) {
-                Circle().fill(tint).frame(width: 5.5, height: 5.5)
-                Text(name)
-                  .font(Theme.mono(10.5, name == graph.mainBranch ? .semibold : .regular))
-                  .foregroundStyle(Theme.text)
-              }
-              .padding(.horizontal, 7).padding(.vertical, 2.5)
-              .outlined(Theme.panel)
-            }
-          }
-        }
-      }
-
-      // 4. Files changed summary
-      filesSection
-
-      Hairline()
-
-      // 5. Contextual Git Commands (Copy-Only)
-      VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 6) {
-          sectionTitle("Git commands")
-          Spacer()
-          HStack(spacing: 3) {
-            Image(systemName: "doc.on.clipboard").font(.system(size: 9))
-            Text("Copy to run · never auto-run")
-          }
-          .font(Theme.mono(9.5))
-          .foregroundStyle(Theme.textMuted)
-        }
-
-        // Quick category filter pills
-        HStack(spacing: 4) {
-          categoryFilterPill(nil, label: "All")
-          categoryFilterPill(.inspect, label: "Diff & Log")
-          categoryFilterPill(.navigate, label: "Switch & Branch")
-          categoryFilterPill(.integrate, label: "Merge / Rebase")
-          Spacer(minLength: 0)
-        }
-
-        let categories: [GitCommandSuggestion.Category] = selectedCategory.map { [$0] }
-          ?? GitCommandSuggestion.Category.allCases
-        let visibleCommands = categories.flatMap { cat in suggestions.filter { $0.category == cat } }
-
-        if visibleCommands.isEmpty, let chosen = selectedCategory {
-          Text("No \(chosen.rawValue.lowercased()) commands apply to this commit.")
-            .font(Theme.ui(11.5))
-            .foregroundStyle(Theme.textMuted)
-            .padding(.vertical, 6)
-        } else {
-          ForEach(categories, id: \.self) { category in
-            let items = suggestions.filter { $0.category == category }
-            if !items.isEmpty {
-              VStack(alignment: .leading, spacing: 6) {
-                if selectedCategory == nil {
-                  Text(category.rawValue)
-                    .font(Theme.ui(10.5, .semibold))
-                    .foregroundStyle(Theme.textMuted)
-                    .padding(.top, 1)
-                }
-                ForEach(items) { s in
-                  GitCommandCard(
-                    suggestion: s,
-                    copied: copiedCommandID == s.id,
-                    onCopy: { onCopyCommand(s) }
-                  )
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    .padding(12)
-  }
-
-  private func categoryFilterPill(_ category: GitCommandSuggestion.Category?, label: String) -> some View {
-    let active = selectedCategory == category
-    return Button {
-      selectedCategory = category
-    } label: {
-      Text(label)
-        .font(Theme.ui(10.5, active ? .semibold : .medium))
-        .foregroundStyle(active ? Theme.accent : Theme.textMuted)
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .outlined(active ? Theme.selected : Theme.panel, stroke: active ? Theme.accent.opacity(0.45) : Theme.border)
-    }
-    .buttonStyle(.plain)
-  }
-
-  @ViewBuilder
-  private var filesSection: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack(spacing: 6) {
-        sectionTitle("Files changed")
-        if let d = detail {
-          Text("\(d.files.count)")
-            .font(Theme.mono(10))
-            .foregroundStyle(Theme.textFaint)
-          Spacer()
-          if d.totalAdded > 0 || d.totalRemoved > 0 {
-            HStack(spacing: 5) {
-              if d.totalAdded > 0 {
-                Text("+\(d.totalAdded)").foregroundStyle(Theme.green)
-              }
-              if d.totalRemoved > 0 {
-                Text("-\(d.totalRemoved)").foregroundStyle(Theme.red)
-              }
-            }
-            .font(Theme.mono(10.5, .medium))
-          }
-        } else if loadingDetail {
-          ProgressView().controlSize(.mini)
-          Spacer()
-        } else {
-          Spacer()
-        }
-      }
-
-      if let d = detail {
-        if d.files.isEmpty {
-          Text("No file changes recorded in this commit.")
-            .font(Theme.ui(11.5))
-            .foregroundStyle(Theme.textFaint)
-            .padding(.vertical, 4)
-        } else {
-          VStack(spacing: 0) {
-            ForEach(d.files.prefix(12)) { file in
-              CommitFileRow(file: file)
-              if file.id != d.files.prefix(12).last?.id {
-                Rectangle().fill(Theme.border.opacity(0.4)).frame(height: 0.5)
-              }
-            }
-            if d.files.count > 12 {
-              InlineCodeText(
-                "+\(d.files.count - 12) more file\(d.files.count - 12 == 1 ? "" : "s") — copy `git show --stat` to view all",
-                baseFont: Theme.ui(10.5),
-                monoFont: Theme.mono(10, .medium),
-                baseColor: Theme.textMuted,
-                codeColor: Theme.textDim
-              )
-              .padding(.horizontal, 8).padding(.vertical, 6)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(Theme.raised.opacity(0.4))
-            }
-          }
-          .outlined(Theme.panel, radius: Theme.radius)
-          .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
-        }
-      }
-    }
-  }
-
-  private func sectionHeader(_ title: String, detail: String? = nil) -> some View {
-    HStack(spacing: 5) {
-      sectionTitle(title)
-      if let detail {
-        Text(detail)
-          .font(Theme.mono(10))
-          .foregroundStyle(Theme.textFaint)
-      }
-      Spacer()
-    }
-  }
-
-  private func sectionTitle(_ title: String) -> some View {
-    SectionLabel(title)
-  }
-
-  private func rolePill(text: String, tint: Color) -> some View {
-    Text(text)
-      .font(Theme.mono(9.5, .medium))
-      .foregroundStyle(tint)
-      .padding(.horizontal, 6).padding(.vertical, 2)
-      .background(tint.opacity(0.13), in: Capsule())
-      .overlay(Capsule().strokeBorder(tint.opacity(0.25), lineWidth: 1))
-  }
-}
-
-private struct CommitFileRow: View {
-  let file: GitCommitFileStat
-
-  var body: some View {
-    let name = (file.path as NSString).lastPathComponent
-    let dir = (file.path as NSString).deletingLastPathComponent
-    HStack(spacing: 6) {
-      Text(file.status)
-        .font(Theme.mono(10, .bold))
-        .foregroundStyle(statusColor)
-        .frame(width: 14)
-      Text(name)
-        .font(Theme.ui(11.5, .medium))
-        .foregroundStyle(Theme.text)
-        .lineLimit(1)
-      if !dir.isEmpty {
-        Text(dir)
-          .font(Theme.mono(10))
-          .foregroundStyle(Theme.textMuted)
-          .lineLimit(1)
-          .truncationMode(.head)
-      }
-      Spacer(minLength: 4)
-      if file.isBinary {
-        Text("bin")
-          .font(Theme.mono(10))
-          .foregroundStyle(Theme.textFaint)
-      } else {
-        HStack(spacing: 4) {
-          if let a = file.added, a > 0 {
-            Text("+\(a)").foregroundStyle(Theme.green)
-          }
-          if let r = file.removed, r > 0 {
-            Text("-\(r)").foregroundStyle(Theme.red)
-          }
-        }
-        .font(Theme.mono(10))
-      }
-    }
-    .padding(.horizontal, 8).padding(.vertical, 5)
-  }
-
-  private var statusColor: Color {
-    switch file.status {
-    case "A": Theme.green
-    case "D": Theme.red
-    case "R", "C": Theme.purple
-    default: Theme.blue
-    }
-  }
-}
-
-// MARK: - Copyable Command Suggestion Card
-
-private struct GitCommandCard: View {
-  let suggestion: GitCommandSuggestion
-  let copied: Bool
-  let onCopy: () -> Void
-  @State private var hover = false
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 4.5) {
-      HStack(spacing: 6) {
-        InlineCodeText(
-          suggestion.title,
-          baseFont: Theme.ui(11.5, .semibold),
-          monoFont: Theme.mono(11, .semibold),
-          baseColor: Theme.text,
-          codeColor: Theme.accent
-        )
-        .lineLimit(1)
-        Spacer(minLength: 4)
-        let effect = suggestion.isReadOnly ? Theme.green : Theme.amber
-        Text(suggestion.isReadOnly ? "read-only" : "changes repo")
-          .font(Theme.mono(9, .medium))
-          .foregroundStyle(effect)
-          .padding(.horizontal, 5).padding(.vertical, 1)
-          .background(effect.opacity(0.12), in: Capsule())
-      }
-
-      HStack(spacing: 6) {
-        Text(suggestion.command)
-          .font(Theme.mono(11))
-          .foregroundStyle(Theme.text)
-          .textSelection(.enabled)
-          .lineLimit(2)
-          .frame(maxWidth: .infinity, alignment: .leading)
-
-        Button(action: onCopy) {
-          HStack(spacing: 3.5) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-              .font(.system(size: 9.5, weight: .semibold))
-            Text(copied ? "Copied" : "Copy")
-              .font(Theme.ui(10.5, .medium))
-          }
-          .foregroundStyle(copied ? Theme.green : (hover ? Theme.text : Theme.textDim))
-          .padding(.horizontal, 7).padding(.vertical, 2.5)
-          .outlined(
-            copied ? Theme.green.opacity(0.14) : Theme.panel,
-            stroke: copied ? Theme.green.opacity(0.35) : Theme.border)
-        }
-        .buttonStyle(.plain)
-        .help("Copy command to clipboard")
-      }
-      .padding(.horizontal, 8).padding(.vertical, 5)
-      .outlined(Theme.raised)
-
-      InlineCodeText(
-        suggestion.explanation,
-        baseFont: Theme.ui(11),
-        monoFont: Theme.mono(10.5, .medium),
-        baseColor: Theme.textMuted,
-        codeColor: Theme.textDim
-      )
-      .fixedSize(horizontal: false, vertical: true)
-    }
-    .padding(8)
-    .outlined(Theme.panel, stroke: hover ? Theme.borderStrong : Theme.border, radius: Theme.radius)
-    .onHover { hover = $0 }
-  }
-}
-
-/// Renders backtick-delimited inline code spans (e.g. `` `main` ``) cleanly in monospace
-/// without showing raw backtick characters.
-private struct InlineCodeText: View {
-  let raw: String
-  let baseFont: Font
-  let monoFont: Font
-  let baseColor: Color
-  let codeColor: Color
-
-  init(
-    _ raw: String,
-    baseFont: Font,
-    monoFont: Font,
-    baseColor: Color,
-    codeColor: Color
-  ) {
-    self.raw = raw
-    self.baseFont = baseFont
-    self.monoFont = monoFont
-    self.baseColor = baseColor
-    self.codeColor = codeColor
-  }
-
-  var body: some View {
-    Text(attributed)
-  }
-
-  private var attributed: AttributedString {
-    var result = AttributedString()
-    let parts = raw.split(separator: "`", omittingEmptySubsequences: false)
-    for (idx, part) in parts.enumerated() where !part.isEmpty {
-      var chunk = AttributedString(String(part))
-      let isCode = idx % 2 == 1 && idx < parts.count - 1
-      chunk.font = isCode ? monoFont : baseFont
-      chunk.foregroundColor = isCode ? codeColor : baseColor
-      result.append(chunk)
-    }
-    return result
-  }
-}
-
-/// Simple wrapping horizontal flow layout for branch chips (avoids LazyVGrid hangs).
-private struct ChipFlowLayout: Layout {
-  var spacing: CGFloat = 5
-
-  /// Each subview's size and wrapped origin, plus the overall size, within `maxWidth`.
-  private func arrange(_ subviews: Subviews, maxWidth: CGFloat) -> (frames: [CGRect], size: CGSize) {
-    var frames: [CGRect] = []
-    var x: CGFloat = 0
-    var y: CGFloat = 0
-    var rowH: CGFloat = 0
-    for view in subviews {
-      let s = view.sizeThatFits(.unspecified)
-      if x > 0 && x + s.width > maxWidth {
-        x = 0
-        y += rowH + spacing
-        rowH = 0
-      }
-      frames.append(CGRect(origin: CGPoint(x: x, y: y), size: s))
-      x += s.width + spacing
-      rowH = max(rowH, s.height)
-    }
-    return (frames, CGSize(width: min(maxWidth, x), height: y + rowH))
-  }
-
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    arrange(subviews, maxWidth: proposal.width ?? .infinity).size
-  }
-
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    let frames = arrange(subviews, maxWidth: bounds.width).frames
-    for (view, f) in zip(subviews, frames) {
-      view.place(
-        at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY), proposal: ProposedViewSize(f.size))
-    }
+  private func icon(_ name: String, _ size: CGFloat, _ weight: Font.Weight = .regular) -> some View {
+    Image(systemName: name).font(.system(size: size, weight: weight))
   }
 }

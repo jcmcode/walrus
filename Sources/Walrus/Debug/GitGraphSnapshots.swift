@@ -1,7 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// Offscreen design snapshots for the educational Git Branch Graph screen and rail entry.
+/// Offscreen design snapshots for the branch graph and its rail entry.
 @MainActor
 enum GitGraphSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
@@ -9,18 +9,20 @@ enum GitGraphSnapshots: SnapshotArea {
     let (graph, details) = fixtureGraph()
     let authTip = "a4f91c2000000000000000000000000000000001"
     func graphView(
-      _ graph: GitGraphData, _ details: [String: GitCommitDetail] = [:], selecting selection: String? = nil
+      _ graph: GitGraphData?, _ details: [String: GitCommitDetail] = [:], selecting selection: String? = nil,
+      query: String = "", tab: GitGraphInspectorTab = .commit, cwd: String? = nil
     ) -> GitGraphView {
       GitGraphView(
-        project: project, cwd: project.path, previewGraph: graph, previewDetails: details, initialSelection: selection)
+        project: project, cwd: cwd ?? project.path, previewGraph: graph, previewDetails: details,
+        initialSelection: selection, query: query, tab: tab)
     }
 
-    // 1. Main view: offshoot branch tip selected (HEAD -> feat/oauth-pkce)
+    // 1. Main view: checked-out branch's tip selected (HEAD -> feat/oauth-pkce)
     r.shot("git-graph-offshoot", CGSize(width: 1180, height: 740), settle: 0.2) {
       graphView(graph, details, selecting: authTip)
     }
 
-    // 2. Merge commit on main spine selected
+    // 2. Merge commit on main selected
     r.shot("git-graph-merge", CGSize(width: 1180, height: 740), settle: 0.2) {
       graphView(graph, details, selecting: "8e7d6c5000000000000000000000000000000003")
     }
@@ -35,6 +37,34 @@ enum GitGraphSnapshots: SnapshotArea {
     let emptyGraph = GitGraphData(state: .emptyRepo, repoRoot: project.path, mainBranch: "main", currentBranch: "main")
     r.shot("git-graph-empty", CGSize(width: 980, height: 540), settle: 0.2) {
       graphView(emptyGraph)
+    }
+
+    r.shot("git-graph-commands", CGSize(width: 1180, height: 740), settle: 0.2) {
+      graphView(graph, details, selecting: authTip, tab: .commands)
+    }
+    r.shot("git-graph-filter", CGSize(width: 900, height: 420), settle: 0.2) {
+      graphView(graph, details, selecting: "8e7d6c5000000000000000000000000000000003", query: "theme")
+    }
+    r.shot("git-graph-no-match", CGSize(width: 900, height: 420), settle: 0.2) {
+      graphView(graph, details, selecting: authTip, query: "websocket")
+    }
+    r.shot("git-graph-not-a-repo", CGSize(width: 900, height: 480), settle: 0.2) {
+      graphView(GitGraphData(state: .notARepo))
+    }
+    r.shot("git-graph-error", CGSize(width: 900, height: 360), settle: 0.2) {
+      graphView(GitGraphData(state: .error("fatal: bad object HEAD")))
+    }
+    r.shot("git-graph-loading", CGSize(width: 900, height: 360), settle: 0.2) { graphView(nil) }
+    r.shot("git-graph-key", CGSize(width: 330, height: 280)) { GitGraphKey(graph: graph) }
+
+    // Long names, a crowded commit, many files and a worktree, at both ends of the width range.
+    let crowded = crowdedFixture()
+    for (name, width, height) in [("wide", 1180.0, 740.0), ("medium", 760, 640), ("narrow", 520, 760)] {
+      r.shot("git-graph-crowded-\(name)", CGSize(width: width, height: height), settle: 0.2) {
+        graphView(
+          crowded.graph, crowded.details, selecting: crowded.graph.headHash,
+          cwd: "/Users/dev/Projects/walrus.worktrees/rework-session-restore-after-unexpected-shutdown")
+      }
     }
 
     // 5. ActivityRail showing the Git Branch Graph icon below commit/push/pull
@@ -74,7 +104,7 @@ enum GitGraphSnapshots: SnapshotArea {
     }
   }
 
-  /// Fixture graph with linear `main`, 3 offshoot branches (one merged, two active), tags, remotes & HEAD.
+  /// Fixture graph with linear `main`, 3 other branches (one merged, two active), tags, remotes & HEAD.
   static func fixtureGraph() -> (GitGraphData, [String: GitCommitDetail]) {
     let now = Date()
     func ago(_ hours: Double) -> Date { now.addingTimeInterval(-hours * 3600) }
@@ -192,6 +222,44 @@ enum GitGraphSnapshots: SnapshotArea {
     ]
 
     return (graph, details)
+  }
+
+  /// Everything that strains the layout: names longer than any label, more refs on a commit
+  /// than fit, a parent outside the loaded commits, and more files than the panel shows.
+  private static func crowdedFixture() -> (graph: GitGraphData, details: [String: GitCommitDetail]) {
+    func hash(_ i: Int) -> String { String(format: "%07x", 0xc0de00 + i) + String(repeating: "0", count: 33) }
+    let now = Date()
+    let long = "feature/rework-session-restore-after-unexpected-shutdown"
+    func commit(_ i: Int, _ subject: String, parents: [Int], refs: [GitRef] = [], head: Bool = false) -> GitGraphCommit {
+      GitGraphCommit(
+        hash: hash(i), parents: parents.map(hash), subject: subject,
+        author: i.isMultiple(of: 2) ? "Maya Lin" : "Alexandria Montgomery-Rivera",
+        date: now.addingTimeInterval(-Double(i * i) * 40_000), refs: refs, isHead: head)
+    }
+    let commits = [
+      commit(0, "Restore every open session, its split layout and its unsent drafts after an unexpected shutdown", parents: [2],
+             refs: [
+              GitRef(kind: .local, name: long, isCurrent: true), GitRef(kind: .local, name: "backup/restore"),
+              GitRef(kind: .remote, name: "origin/\(long)"), GitRef(kind: .remote, name: "upstream/session-restore"),
+              GitRef(kind: .tag, name: "v2.0.0-beta.4"),
+             ], head: true),
+      commit(1, "Merge branch 'fix/acp-wake'", parents: [4, 3],
+             refs: [GitRef(kind: .local, name: "main"), GitRef(kind: .remote, name: "origin/main")]),
+      commit(2, "Save drafts as they are typed", parents: [4]),
+      commit(3, "Reconnect after sleep", parents: [6], refs: [GitRef(kind: .remote, name: "origin/fix/acp-wake")]),
+      commit(4, "Cache file index scans", parents: [6]),
+      commit(5, "Try a ring buffer", parents: [6], refs: [GitRef(kind: .local, name: "spike/ring-buffer")]),
+      commit(6, "Persist workspace splits", parents: [9], refs: [GitRef(kind: .tag, name: "v1.9.0")]),
+    ]
+    let graph = GitGraph.build(
+      commits: commits, mainBranch: "main", currentBranch: long, headHash: hash(0),
+      repoRoot: "/Users/dev/Projects/walrus", commitCap: 7, wasTruncated: true)
+    let files = (1...31).map { i in
+      GitCommitFileStat(
+        path: "Sources/WalrusCore/Session/Restore/RestoreStep\(i).swift", status: i % 5 == 0 ? "D" : i % 3 == 0 ? "A" : "M",
+        added: i % 5 == 0 ? 0 : i * 7, removed: i % 3 == 0 ? 0 : i * 2)
+    } + [GitCommitFileStat(path: "docs/restore.png", status: "A")]
+    return (graph, [hash(0): GitCommitDetail(hash: hash(0), files: files, containingBranches: [long, "backup/restore"])])
   }
 
   private static func detachedFixture() -> (graph: GitGraphData, details: [String: GitCommitDetail]) {

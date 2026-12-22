@@ -2,7 +2,7 @@ import SwiftUI
 import WalrusCore
 
 /// Assign an issue/PR to an agent: pick the agent, (optionally) a fresh worktree, and edit the
-/// prefilled first message. Sibling of NewThreadSheet.
+/// prefilled first message. Sibling of NewThreadSheet, and laid out like it.
 struct AssignGitHubItemSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -30,72 +30,130 @@ struct AssignGitHubItemSheet: View {
   }
 
   var body: some View {
-    Form {
-      Section {
-        HStack(alignment: .top, spacing: 8) {
-          GitHubKindIcon(item: item).padding(.top, 2)
-          VStack(alignment: .leading, spacing: 2) {
-            Text(item.title).font(.headline).lineLimit(2)
-            Text("\(project.name) #\(item.number)\(item.author.isEmpty ? "" : " · \(item.author)")")
-              .font(.caption).foregroundStyle(Theme.textDim)
+    VStack(spacing: 0) {
+      HStack(alignment: .top, spacing: 8) {
+        GitHubKindIcon(item: item).frame(height: 18)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(item.title).font(Theme.ui(14, .semibold)).foregroundStyle(Theme.text).lineLimit(2)
+          Text(verbatim: "\(project.name) #\(item.number)\(item.author.isEmpty ? "" : " · \(item.author)")")
+            .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 18).padding(.vertical, 13)
+      .background(Theme.sidebar)
+
+      Hairline()
+
+      VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 6) {
+          SectionLabel("Agent")
+          HStack(spacing: 8) { ForEach(model.availableAgents) { agentCard($0) } }
+        }
+        VStack(alignment: .leading, spacing: 6) {
+          SectionLabel("First message")
+          TextEditor(text: $message)
+            .font(Theme.ui(13))
+            .foregroundStyle(Theme.text)
+            .scrollContentBackground(.hidden)
+            .padding(.horizontal, 5).padding(.vertical, 8)
+            .frame(minHeight: 140, maxHeight: 260)
+            .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
+            .accessibilityLabel("First message")
+        }
+        workspace
+        if let error {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
+            Text(error).font(Theme.ui(12)).textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
           }
+          .foregroundStyle(Theme.red)
         }
       }
-      Section {
-        Picker("Agent", selection: Binding(get: { agent }, set: { selectedAgent = $0 })) {
-          ForEach(model.availableAgents) { Text($0.name).tag($0.id) }
-        }
-        .pickerStyle(.segmented)
-        Toggle("Work in a new worktree", isOn: $newWorktree)
-        TextField("Branch", text: $branch, prompt: Text("issue-12-fix-thing"))
-          .font(Theme.mono(12))
-          .disabled(!newWorktree)
-          .foregroundStyle(newWorktree ? Theme.text : Theme.textMuted)
-        if item.kind == .pullRequest {
-          Text(
-            newWorktree
-              ? (item.isCrossRepository
-                ? "Fetches the fork's head\(item.headBranch.map { " (\($0))" } ?? "") into the local branch above, in a new worktree."
-                : "Checks out the PR's head branch\(item.headBranch.map { " (\($0))" } ?? "") in a new worktree.")
-              : "Works in the project checkout as-is."
-          )
-          .font(.caption).foregroundStyle(Theme.textDim)
-        } else if !newWorktree {
-          Text("Works in the project checkout as-is.").font(.caption).foregroundStyle(Theme.textDim)
-        }
+      .padding(18)
+
+      Hairline()
+
+      HStack(spacing: 8) {
+        GitScreenButton(title: "Cancel") { dismiss() }
+          .keyboardShortcut(.cancelAction)
+        Spacer()
+        if working { ProgressView().controlSize(.small) }
+        GitScreenButton(
+          title: working ? "Starting…" : "Start Chat", symbol: working ? nil : "sparkles", prominent: true
+        ) { create() }
+          .keyboardShortcut(.defaultAction)
+          .disabled(!canCreate)
       }
-      Section("First message") {
-        TextEditor(text: $message)
-          .font(.system(size: 12.5))
-          .frame(minHeight: 140, maxHeight: 260)
-          .scrollContentBackground(.hidden)
-      }
-      if let error {
-        Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
-      }
+      .padding(.horizontal, 18).padding(.vertical, 12)
+      .background(Theme.sidebar)
     }
-    .formStyle(.grouped)
+    .background(Theme.bg)
+    .frame(width: 540)
     .disabled(working)
     .interactiveDismissDisabled(working)
-    .frame(width: 540)
-    .toolbar {
-      ToolbarItem(placement: .cancellationAction) {
-        Button("Cancel") { dismiss() }.disabled(working)
-      }
-      ToolbarItem(placement: .confirmationAction) {
-        HStack(spacing: 6) {
-          if working { ProgressView().controlSize(.small) }
-          Button("Create") { create() }
-            .keyboardShortcut(.defaultAction)
-            .disabled(!canCreate)
-        }
-      }
-    }
     .onAppear {
       branch = GitHubAssign.branchName(for: item)
       if branch.isEmpty, item.kind == .pullRequest { branch = item.headBranch ?? "" }
       message = GitHubAssign.prompt(for: item)
     }
+  }
+
+  private func agentCard(_ spec: AgentSpec) -> some View {
+    let active = agent == spec.id
+    let tint = Theme.agentColor(spec.id)
+    return Button { selectedAgent = spec.id } label: {
+      HStack(spacing: 7) {
+        AgentLogo(agent: spec.id, size: 13).opacity(active ? 1 : 0.55)
+        Text(spec.name)
+          .font(Theme.ui(12, active ? .semibold : .regular))
+          .foregroundStyle(active ? Theme.text : Theme.textDim)
+          .lineLimit(1)
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 9)
+      .outlined(
+        active ? tint.opacity(0.14) : Theme.panel, stroke: active ? tint.opacity(0.65) : Theme.border,
+        radius: Theme.radius)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(active ? .isSelected : [])
+  }
+
+  private var workspace: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Toggle(isOn: $newWorktree) {
+        Text("Work in a new worktree").font(Theme.ui(12, .medium)).foregroundStyle(Theme.text)
+      }
+      .toggleStyle(.switch)
+      .controlSize(.small)
+      if newWorktree {
+        TextField("Branch", text: $branch, prompt: Text("issue-12-fix-thing"))
+          .textFieldStyle(.plain)
+          .font(Theme.mono(12))
+          .foregroundStyle(Theme.text)
+          .padding(.horizontal, 10).padding(.vertical, 7)
+          .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
+      }
+      if let note = workspaceNote {
+        InlineCodeText(
+          note, baseFont: Theme.ui(11), monoFont: Theme.mono(11), baseColor: Theme.textMuted, codeColor: Theme.textDim
+        )
+        .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+  }
+
+  /// What the choice above does to the checkout, when the branch field doesn't already say it.
+  private var workspaceNote: String? {
+    guard newWorktree else { return "Works in the project's own checkout, as it is now." }
+    guard item.kind == .pullRequest else { return nil }
+    let head = item.headBranch.map { " `\($0)`" } ?? ""
+    return item.isCrossRepository
+      ? "Fetches the fork's branch\(head) into the local branch above."
+      : "Checks out the pull request's branch\(head)."
   }
 
   private func create() {

@@ -16,12 +16,13 @@ struct GitHubView: View {
 
   init(
     project: Project, feedOverride: GitHubFeed? = nil, kind: GitHubItem.Kind = .issue,
-    selectedID: String? = nil
+    selectedID: String? = nil, query: String = ""
   ) {
     self.project = project
     self.feedOverride = feedOverride
     _kind = State(initialValue: kind)
     _selectedID = State(initialValue: selectedID)
+    _query = State(initialValue: query)
   }
 
   private var feed: GitHubFeed? { feedOverride ?? model.githubFeeds[project.id] }
@@ -53,13 +54,16 @@ struct GitHubView: View {
   var body: some View {
     VStack(spacing: 0) {
       header
-      Divider()
-      if let error = feed?.error, feed?.hasNoGitHubRemote != true {
+      Hairline()
+      // With nothing loaded the message takes the whole screen instead (see `content`).
+      if let error = feed?.error, hasLoaded, feed?.hasNoGitHubRemote != true {
         GitHubErrorBanner(message: error) { model.refreshGitHub(project) }
-        Divider()
+        Hairline()
       }
       content
     }
+    .background { assignShortcut }
+    .themedSurface(.content)
     .navigationTitle("\(project.name) — GitHub")
     // Palette "jump to #N": appearing fresh (other project) or already showing this one.
     .onAppear { consumeFocusItem() }
@@ -73,6 +77,20 @@ struct GitHubView: View {
       return .handled
     }
   }
+
+  /// ⌘↩ for the detail's Assign button. It can't sit on that button: the detail is rebuilt for
+  /// each item, and SwiftUI kept firing the first one's shortcut, assigning the wrong item.
+  private var assignShortcut: some View {
+    Button("") { if let item = selectedItem { model.assign(item, in: project) } }
+      .keyboardShortcut(.return, modifiers: .command)
+      .disabled(selectedItem == nil)
+      .buttonStyle(.plain)
+      .opacity(0)
+      .accessibilityHidden(true)
+  }
+
+  /// There is a list to show, if only the one from before a failed refresh.
+  private var hasLoaded: Bool { feed?.fetchedAt != nil || !(feed?.items.isEmpty ?? true) }
 
   /// Select the item the model asked to focus (switching tab, clearing the filter), then clear it.
   private func consumeFocusItem() {
@@ -89,42 +107,51 @@ struct GitHubView: View {
   // MARK: Header
 
   private var header: some View {
-    HStack(spacing: 12) {
-      VStack(alignment: .leading, spacing: 1) {
-        Text(project.name).font(.headline)
-        Text("Issues & pull requests").font(.caption).foregroundStyle(Theme.textDim)
-      }
-      Picker("", selection: $kind) {
-        Text("Issues  \(feed?.issues.count ?? 0)").tag(GitHubItem.Kind.issue)
-        Text("Pull Requests  \(feed?.pullRequests.count ?? 0)").tag(GitHubItem.Kind.pullRequest)
-      }
-      .pickerStyle(.segmented)
-      .labelsHidden()
-      .fixedSize()
-      Spacer(minLength: 8)
-      HStack(spacing: 6) {
-        Image(systemName: "magnifyingglass").foregroundStyle(Theme.textMuted).imageScale(.small)
-        TextField("Filter by title, #, label, author", text: $query)
-          .textFieldStyle(.plain)
-          .onSubmit { listFocused = true }
-        if !query.isEmpty {
-          Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-            .buttonStyle(.plain).foregroundStyle(Theme.textMuted)
+    HStack(spacing: 8) {
+      Text(project.name)
+        .font(Theme.ui(13, .semibold)).foregroundStyle(Theme.text)
+        .lineLimit(1).truncationMode(.middle)
+        .padding(.trailing, 4)
+        .layoutPriority(1)
+      HStack(spacing: 0) {
+        GitScreenTab(title: "Issues", count: hasLoaded ? feed?.issues.count : nil, active: kind == .issue) {
+          kind = .issue
         }
+        GitScreenTab(
+          title: "Pull requests", count: hasLoaded ? feed?.pullRequests.count : nil, active: kind == .pullRequest
+        ) { kind = .pullRequest }
       }
-      .padding(.horizontal, 8).padding(.vertical, 5)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-      .frame(minWidth: 160, maxWidth: 260)
-      UpdatedLabel(date: feed?.fetchedAt, loading: loading)
-      Button { model.refreshGitHub(project) } label: { Image(systemName: "arrow.clockwise") }
-        .buttonStyle(.borderless)
+      .layoutPriority(2)
+      Spacer(minLength: 4).layoutPriority(-1)
+      if hasLoaded {
+        // The time is the first thing to go when the window is narrow; Refresh repeats it.
+        ViewThatFits(in: .horizontal) {
+          UpdatedLabel(date: feed?.fetchedAt)
+          Color.clear.frame(width: 0, height: 0)
+        }
+        .layoutPriority(-1)
+        GitFilterField(
+          placeholder: "Filter", text: $query, onMove: { move($0, visibleItems) },
+          onSubmit: { listFocused = true })
+          .help("Filter by title, number, label, author or branch")
+      }
+      HStack(spacing: 2) {
+        ChromeIconButton(symbol: "arrow.clockwise", help: refreshHelp, busy: loading) {
+          model.refreshGitHub(project)
+        }
         .disabled(loading)
-        .help("Refresh now")
-      Button { model.closeGitHub() } label: { Image(systemName: "xmark") }
-        .buttonStyle(.borderless)
-        .help("Close (Esc)")
+        .accessibilityLabel(loading ? "Refreshing" : "Refresh")
+        ChromeIconButton(symbol: "xmark", help: "Close (Esc)", iconSize: 11.5) { model.closeGitHub() }
+          .accessibilityLabel("Close GitHub")
+      }
     }
-    .padding(.horizontal, 14).padding(.vertical, 10)
+    .padding(.leading, 16).padding(.trailing, 8)
+    .frame(height: 42)
+  }
+
+  private var refreshHelp: String {
+    if loading { return "Refreshing…" }
+    return feed?.fetchedAt.map { "Refresh (updated \(UpdatedLabel.ago($0, now: .now)))" } ?? "Refresh"
   }
 
   // MARK: Content
@@ -132,44 +159,74 @@ struct GitHubView: View {
   @ViewBuilder
   private var content: some View {
     if feed?.hasNoGitHubRemote == true {
-      GitHubEmptyState(
-        symbol: "point.3.connected.trianglepath.dotted", title: "Not a GitHub repository",
+      GitScreenMessage(
+        symbol: "point.3.connected.trianglepath.dotted", title: "Not on GitHub",
         message: feed?.error ?? "")
-    } else if feed?.fetchedAt == nil && (feed?.items.isEmpty ?? true) {
+    } else if !hasLoaded {
       if loading {
-        GitHubEmptyState(
-          symbol: nil, title: "Loading issues & pull requests…",
-          message: "Asking GitHub via the gh CLI.")
-      } else if feed?.error != nil {
-        GitHubEmptyState(
-          symbol: "exclamationmark.triangle", title: "Couldn't load from GitHub",
-          message: "See the message above, then refresh.")
+        GitScreenMessage(symbol: nil, title: "Loading issues and pull requests…")
+      } else if let feed, let error = feed.error {
+        failure(error, kind: feed.errorKind)
       } else if !model.githubPollingEnabled {
-        GitHubEmptyState(
-          symbol: "pause.circle", title: "GitHub polling is off",
-          message: "Turn it on in Settings, or fetch once now."
+        GitScreenMessage(
+          symbol: "pause.circle", title: "GitHub updates are off",
+          message: "Load the list once, or keep it up to date in the background."
         ) {
-          HStack {
-            Button("Fetch Now") { model.refreshGitHub(project) }
-            Button("Turn On Polling") { model.config.githubPolling = true; model.saveConfig() }
+          HStack(spacing: 8) {
+            GitScreenButton(title: "Load Now", prominent: true) { model.refreshGitHub(project) }
+            GitScreenButton(title: "Turn On Updates") {
+              model.config.githubPolling = true
+              model.saveConfig()
+            }
           }
         }
       } else {
-        GitHubEmptyState(symbol: nil, title: "Waiting for the first poll…", message: "")
+        GitScreenMessage(symbol: nil, title: "Waiting for GitHub…")
       }
+    } else if kindItems.isEmpty {
+      GitScreenMessage(
+        symbol: kind == .issue ? "smallcircle.filled.circle" : "arrow.triangle.pull",
+        title: kind == .issue ? "No open issues" : "No open pull requests")
     } else {
       HSplitView {
         list
-          .frame(minWidth: 300, idealWidth: 380, maxWidth: 520)
+          .frame(minWidth: 230, idealWidth: 360, maxWidth: 480)
         Group {
           if let item = selectedItem {
             ScrollView { GitHubItemDetailContent(project: project, item: item) }
               .id(item.id)
           } else {
-            GitHubEmptyState(symbol: "tray", title: "Nothing selected", message: "")
+            Color.clear
           }
         }
-        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+  }
+
+  /// The first load failed: say what is wrong and give the command that fixes it.
+  private func failure(_ error: String, kind: GitHubError.Kind?) -> some View {
+    let title =
+      switch kind {
+      case .notAuthed: "Sign in to GitHub"
+      case .ghMissing: "GitHub CLI isn't installed"
+      case .offline: "Can't reach GitHub"
+      case .timedOut: "GitHub took too long to answer"
+      default: "Couldn't load from GitHub"
+      }
+    let command: String? =
+      switch kind {
+      case .notAuthed: "gh auth login"
+      case .ghMissing: "brew install gh"
+      default: nil
+      }
+    return GitScreenMessage(symbol: "exclamationmark.triangle", title: title, message: error) {
+      HStack(spacing: 8) {
+        GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refreshGitHub(project) }
+        if let command {
+          GitScreenButton(title: "Copy Command", symbol: "doc.on.doc") { NSPasteboard.copyText(command) }
+            .help("Copy “\(command)”")
+        }
       }
     }
   }
@@ -181,7 +238,7 @@ struct GitHubView: View {
       ScrollView {
         // Eager: rows vary in height (one- or two-line titles, labels), the shape that keeps a
         // lazy stack re-laying out at the viewport edge, and a feed holds at most 100 per kind.
-        VStack(spacing: 0) {
+        VStack(spacing: 2) {
           ForEach(items) { item in
             GitHubItemRow(
               project: project, item: item, selected: item.id == sel,
@@ -194,17 +251,21 @@ struct GitHubView: View {
               listFocused = true
             }
             .contextMenu { itemMenu(item) }
-            Divider().opacity(0.4)
           }
         }
-      }
-      .overlay {
+        .padding(8)
         if items.isEmpty {
-          Text(
-            query.isEmpty
-              ? (kind == .issue ? "No open issues" : "No open pull requests") : "No matches"
-          )
-          .foregroundStyle(Theme.textDim)
+          VStack(spacing: 12) {
+            Text("Nothing matches “\(query)”")
+              .font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
+              .multilineTextAlignment(.center)
+            GitScreenButton(title: "Clear Filter") {
+              query = ""
+              listFocused = true
+            }
+          }
+          .frame(maxWidth: .infinity)
+          .padding(.horizontal, 20).padding(.top, 56)
         }
       }
       .focusable()
@@ -212,8 +273,8 @@ struct GitHubView: View {
       .focused($listFocused)
       .onAppear { if let sel { proxy.scrollTo(sel) } }
       .onChange(of: selectedID) { _, id in if let id { proxy.scrollTo(id) } }
-      .onKeyPress(.downArrow) { move(1, items, proxy) }
-      .onKeyPress(.upArrow) { move(-1, items, proxy) }
+      .onKeyPress(.downArrow) { move(1, items) ? .handled : .ignored }
+      .onKeyPress(.upArrow) { move(-1, items) ? .handled : .ignored }
       .onKeyPress(.return) {
         if let item = selectedItem { model.assign(item, in: project) }
         return .handled
@@ -221,13 +282,13 @@ struct GitHubView: View {
     }
   }
 
-  private func move(_ d: Int, _ items: [GitHubItem], _ proxy: ScrollViewProxy) -> KeyPress.Result {
-    guard !items.isEmpty else { return .ignored }
+  /// The list scrolls to the new selection by itself (`onChange` of `selectedID`).
+  @discardableResult
+  private func move(_ d: Int, _ items: [GitHubItem]) -> Bool {
+    guard !items.isEmpty else { return false }
     let cur = items.firstIndex { $0.id == selectedItem?.id } ?? 0
-    let next = min(max(cur + d, 0), items.count - 1)
-    selectedID = items[next].id
-    proxy.scrollTo(items[next].id)
-    return .handled
+    selectedID = items[min(max(cur + d, 0), items.count - 1)].id
+    return true
   }
 
   @ViewBuilder
@@ -238,7 +299,7 @@ struct GitHubView: View {
     }
     if let t = model.thread(linkedTo: item, in: project) {
       Divider()
-      Button("Open Thread “\(t.title)”") { model.select(t.id) }
+      Button("Open Chat “\(t.title)”") { model.select(t.id) }
     }
     Divider()
     Button("Open on GitHub") { GitHubLinks.open(item.url) }
@@ -255,71 +316,102 @@ struct GitHubItemRow: View {
   let item: GitHubItem
   var selected = false
   var linked: ThreadInfo?
+  @State private var hover = false
 
   var body: some View {
-    HStack(alignment: .top, spacing: 9) {
-      GitHubKindIcon(item: item).padding(.top, 1)
+    let shape = RoundedRectangle(cornerRadius: Theme.radius)
+    HStack(alignment: .top, spacing: 8) {
+      GitHubKindIcon(item: item).frame(height: 17)
       VStack(alignment: .leading, spacing: 4) {
-        Text(item.title)
-          .font(.system(size: 13, weight: .medium))
-          .lineLimit(2)
-          .fixedSize(horizontal: false, vertical: true)
-        HStack(spacing: 5) {
-          Text("#\(item.number)").font(Theme.mono(11))
-          if !item.author.isEmpty {
-            Text("·")
-            Text(item.author).lineLimit(1)
-          }
-          Text("·")
-          Text(item.updatedAt, format: .relative(presentation: .named, unitsStyle: .narrow))
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Text(item.title)
+            .font(Theme.ui(13, .medium))
+            .foregroundStyle(Theme.text)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 0)
+          Text(CompactAge.text(since: item.updatedAt))
+            .font(Theme.ui(11)).monospacedDigit().foregroundStyle(Theme.textMuted)
+            .lineLimit(1).fixedSize()
+            .accessibilityLabel("updated \(item.updatedAt.formatted(.relative(presentation: .named)))")
+        }
+        HStack(spacing: 8) {
+          Text(verbatim: "#\(item.number)" + (item.author.isEmpty ? "" : " · \(item.author)") + (item.isDraft ? " · draft" : ""))
             .lineLimit(1)
-          if item.isDraft { GitHubChip(text: "Draft", tint: Theme.textMuted) }
-        }
-        .font(.caption).foregroundStyle(Theme.textDim)
-        if !item.labels.isEmpty {
-          HStack(spacing: 4) {
-            ForEach(item.labels.prefix(4), id: \.self) { GitHubLabelChip(name: $0, hex: item.labelColors[$0]) }
-            if item.labels.count > 4 {
-              Text("+\(item.labels.count - 4)").font(.caption2).foregroundStyle(Theme.textMuted)
-            }
-          }
-        }
-      }
-      Spacer(minLength: 4)
-      VStack(alignment: .trailing, spacing: 6) {
-        HStack(spacing: 6) {
-          if item.kind == .pullRequest {
-            GitHubReviewGlyph(decision: item.reviewDecision)
-            if let ci = item.ci, ci != .none { GitHubCIDot(ci: ci) }
-          }
           if item.commentCount > 0 {
-            HStack(spacing: 2) {
-              Image(systemName: "bubble.left").imageScale(.small)
-              Text("\(item.commentCount)")
-            }
-            .font(.caption2).foregroundStyle(Theme.textMuted)
-          }
-        }
-        if let t = linked {
-          Button { model.select(t.id) } label: {
             HStack(spacing: 3) {
-              AgentLogo(agent: t.agent, size: 10)
-              Text(model.config.agent(t.agent)?.name ?? t.agent)
+              Image(systemName: "bubble.left").font(.system(size: 10))
+              Text("\(item.commentCount)").monospacedDigit()
             }
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(AgentStyle.color(t.agent))
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(AgentStyle.color(t.agent).opacity(0.14), in: Capsule())
+            .fixedSize()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(GitHubItemDetailContent.comments(item.commentCount))
           }
-          .buttonStyle(.plain)
-          .help("A thread is working on this — open it")
+          Spacer(minLength: 0)
+          if let t = linked { linkedChat(t) }
+        }
+        .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+        if item.kind == .pullRequest { GitHubPRStatus(item: item) }
+        if !item.labels.isEmpty {
+          HStack(spacing: 10) {
+            ForEach(item.labels.prefix(3), id: \.self) { GitHubLabelChip(name: $0, hex: item.labelColors[$0]) }
+            if item.labels.count > 3 {
+              Text("+\(item.labels.count - 3)")
+                .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).fixedSize()
+                .help(item.labels.dropFirst(3).joined(separator: ", "))
+            }
+          }
         }
       }
     }
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(selected ? Theme.accent.opacity(0.18) : .clear)
-    .overlay(alignment: .leading) {
-      if selected { Rectangle().fill(Theme.accent).frame(width: 2) }
+    .padding(.leading, 8).padding(.trailing, 10).padding(.vertical, 8)
+    .background(selected ? Theme.selected : hover ? Theme.raised.opacity(0.6) : .clear, in: shape)
+    .onHover { hover = $0 }
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+  }
+
+  private func linkedChat(_ t: ThreadInfo) -> some View {
+    let name = model.config.agent(t.agent)?.name ?? t.agent
+    return Button { model.select(t.id) } label: {
+      HStack(spacing: 4) {
+        AgentLogo(agent: t.agent, size: 11)
+        Text(name).font(Theme.ui(11, .medium)).foregroundStyle(Theme.textDim)
+      }
+      .lineLimit(1).fixedSize()
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help("\(name) is working on this. Open the chat.")
+    .accessibilityLabel("Open \(name)'s chat about this")
+  }
+}
+
+/// Checks and review in words: two bare glyphs side by side needed a key to read.
+struct GitHubPRStatus: View {
+  let item: GitHubItem
+
+  var body: some View {
+    let ci = item.ci.flatMap { $0 == .none ? nil : $0 }
+    let review = item.reviewDecision.flatMap { $0.isEmpty ? nil : $0 }
+    if ci != nil || review != nil {
+      ChipFlowLayout(spacing: 10, lineSpacing: 3) {
+        if let ci {
+          HStack(spacing: 5) {
+            GitHubCIDot(ci: ci)
+            Text(GitHubCIDot.label(ci)).foregroundStyle(ci == .failing ? Theme.red : Theme.textDim)
+          }
+        }
+        if let review {
+          HStack(spacing: 4) {
+            GitHubReviewGlyph(decision: review)
+            Text(GitHubReviewGlyph.label(review))
+              .foregroundStyle(review == "CHANGES_REQUESTED" ? Theme.red : Theme.textDim)
+          }
+        }
+      }
+      .font(Theme.ui(11))
+      .lineLimit(1)
     }
   }
 }
@@ -335,35 +427,24 @@ struct GitHubItemDetailContent: View {
 
   var body: some View {
     let linked = model.thread(linkedTo: item, in: project)
-    VStack(alignment: .leading, spacing: 14) {
-      HStack(spacing: 8) {
-        GitHubStateBadge(item: item)
-        Text("#\(item.number)").font(Theme.mono(12)).foregroundStyle(Theme.textDim)
-        Spacer()
+    VStack(alignment: .leading, spacing: 16) {
+      VStack(alignment: .leading, spacing: 6) {
+        GitHubStateLine(item: item)
+        Text(item.title)
+          .font(Theme.ui(18, .semibold))
+          .foregroundStyle(Theme.text)
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+        Text(meta)
+          .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
       }
-      Text(item.title)
-        .font(.system(size: 19, weight: .semibold))
-        .textSelection(.enabled)
-        .fixedSize(horizontal: false, vertical: true)
-      meta
-      if !item.labels.isEmpty || !item.assignees.isEmpty {
-        HStack(spacing: 5) {
-          ForEach(item.labels, id: \.self) { GitHubLabelChip(name: $0, hex: item.labelColors[$0]) }
-          if !item.assignees.isEmpty {
-            Image(systemName: "person.2").imageScale(.small).foregroundStyle(Theme.textMuted)
-              .padding(.leading, item.labels.isEmpty ? 0 : 6)
-            Text(item.assignees.joined(separator: ", "))
-              .font(.caption).foregroundStyle(Theme.textDim)
-          }
-        }
-      }
-      if item.kind == .pullRequest { prStatus }
-      if let t = linked { linkedBanner(t) }
       actions(linked: linked)
-      Divider()
+      facts(linked: linked)
+      Hairline()
       let body = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
       if body.isEmpty {
-        Text("No description provided.").italic().foregroundStyle(Theme.textMuted)
+        Text("No description").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
       } else {
         MarkdownView(text: body)
           .environment(\.chatFontSize, CGFloat(model.config.chatFontSize))
@@ -375,118 +456,153 @@ struct GitHubItemDetailContent: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  private var meta: some View {
-    HStack(spacing: 5) {
-      if !item.author.isEmpty {
-        Text(item.author).fontWeight(.medium).foregroundStyle(Theme.text)
-        Text("opened")
-      } else {
-        Text("Opened")
-      }
-      Text(item.createdAt, format: .relative(presentation: .named))
-      Text("·")
-      Text("updated")
-      Text(item.updatedAt, format: .relative(presentation: .named))
-      if item.commentCount > 0 {
-        Text("·")
-        Text("\(item.commentCount) comment\(item.commentCount == 1 ? "" : "s")")
-      }
-    }
-    .font(.callout).foregroundStyle(Theme.textDim)
-    .lineLimit(1)
+  private var meta: String {
+    func ago(_ d: Date) -> String { d.formatted(.relative(presentation: .named)) }
+    var parts = [
+      (item.author.isEmpty ? "Opened " : "\(item.author) opened ") + ago(item.createdAt),
+      "updated \(ago(item.updatedAt))",
+    ]
+    if item.commentCount > 0 { parts.append(Self.comments(item.commentCount)) }
+    return parts.joined(separator: " · ")
   }
 
-  private var prStatus: some View {
-    HStack(spacing: 14) {
-      if let head = item.headBranch {
-        HStack(spacing: 4) {
-          Image(systemName: "arrow.triangle.branch").imageScale(.small)
-          Text(head).font(Theme.mono(11.5)).lineLimit(1)
-          if let base = item.baseBranch {
-            Image(systemName: "arrow.right").imageScale(.small).foregroundStyle(Theme.textMuted)
-            Text(base).font(Theme.mono(11.5)).lineLimit(1)
-          }
-        }
-        .foregroundStyle(Theme.textDim)
-      }
-      if let ci = item.ci, ci != .none {
-        // The list of checks is fetched when this is clicked, not with the feed.
-        Button {
-          checksShown.toggle()
-        } label: {
-          HStack(spacing: 5) {
-            GitHubCIDot(ci: ci)
-            Text(GitHubCIDot.label(ci))
-            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-          }
-          .font(.callout).foregroundStyle(Theme.textDim)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Show this pull request's checks")
-        .popover(isPresented: $checksShown, arrowEdge: .bottom) {
-          PRChecksPopover(
-            repo: project.path, number: item.number, title: item.title,
-            thread: model.thread(linkedTo: item, in: project)?.id
-          )
-          .id(item.number)
-        }
-      }
-      if let d = item.reviewDecision, !d.isEmpty {
-        HStack(spacing: 5) {
-          GitHubReviewGlyph(decision: d)
-          Text(GitHubReviewGlyph.label(d))
-        }
-        .font(.callout).foregroundStyle(Theme.textDim)
-      }
-    }
-  }
+  static func comments(_ n: Int) -> String { "\(n) comment\(n == 1 ? "" : "s")" }
 
-  private func linkedBanner(_ t: ThreadInfo) -> some View {
-    HStack(spacing: 8) {
-      AgentLogo(agent: t.agent, size: 13)
-      Text("\(model.config.agent(t.agent)?.name ?? t.agent) is on this in “\(t.title)”")
-        .lineLimit(1)
-      StatusDot(status: model.status(of: t))
-      Spacer()
-      Button("Open Thread") { model.select(t.id) }
-    }
-    .font(.callout)
-    .padding(.horizontal, 10).padding(.vertical, 7)
-    .background(AgentStyle.color(t.agent).opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.corner(8)))
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.corner(8)).strokeBorder(AgentStyle.color(t.agent).opacity(0.25)))
-  }
+  // MARK: Actions
 
+  /// Putting an agent on it is what the screen is for. Once one is, its chat comes first.
   private func actions(linked: ThreadInfo?) -> some View {
-    HStack(spacing: 8) {
-      Button {
-        model.assign(item, in: project)
-      } label: {
-        Label(linked == nil ? "Assign to Agent…" : "Assign Again…", systemImage: "sparkles")
+    ChipFlowLayout(spacing: 8, lineSpacing: 8) {
+      if let t = linked {
+        GitScreenButton(title: "Open Chat", symbol: "bubble.left", prominent: true) { model.select(t.id) }
       }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.large)
-      .keyboardShortcut(.return, modifiers: .command)
-      Menu {
-        ForEach(model.availableAgents) { a in
-          Button("Assign to \(a.name)") { model.assign(item, in: project, agent: a.id) }
+      HStack(spacing: 1) {
+        assignButton(again: linked != nil)
+        agentMenu(prominent: linked == nil)
+      }
+      GitScreenButton(title: "Open on GitHub") { GitHubLinks.open(item.url) }
+        .disabled(URL(string: item.url) == nil || item.url.isEmpty)
+    }
+  }
+
+  private func assignButton(again: Bool) -> some View {
+    GitScreenButton(
+      title: again ? "Assign Again…" : "Assign to Agent…", symbol: again ? nil : "sparkles", prominent: !again,
+      key: again ? nil : "⌘↩", corners: .leading
+    ) { model.assign(item, in: project) }
+    .help("Pick an agent and edit its first message (⌘↩)")
+  }
+
+  private func agentMenu(prominent: Bool) -> some View {
+    Menu {
+      ForEach(model.availableAgents) { a in
+        Button("Assign to \(a.name)") { model.assign(item, in: project, agent: a.id) }
+      }
+    } label: {
+      GitScreenButton.face(prominent: prominent, corners: .trailing) {
+        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+      }
+    }
+    .menuStyle(.button).buttonStyle(.plain)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .help("Assign to a specific agent")
+    .accessibilityLabel("Assign to a specific agent")
+  }
+
+  // MARK: Facts
+
+  @ViewBuilder
+  private func facts(linked: ThreadInfo?) -> some View {
+    let ci = item.ci.flatMap { $0 == .none ? nil : $0 }
+    let review = item.reviewDecision.flatMap { $0.isEmpty ? nil : $0 }
+    if linked != nil || item.headBranch != nil || ci != nil || review != nil || !item.labels.isEmpty
+      || !item.assignees.isEmpty
+    {
+      VStack(alignment: .leading, spacing: 9) {
+        if let t = linked {
+          fact("Agent") {
+            HStack(spacing: 6) {
+              AgentLogo(agent: t.agent, size: 12)
+              Text("\(model.config.agent(t.agent)?.name ?? t.agent) in “\(t.title)”")
+                .lineLimit(1)
+              StatusDot(status: model.status(of: t))
+            }
+          }
         }
-      } label: {
-        Image(systemName: "chevron.down")
+        if let head = item.headBranch {
+          fact("Branch") {
+            ChipFlowLayout(spacing: 6, lineSpacing: 3) {
+              Text(head)
+              if let base = item.baseBranch {
+                HStack(spacing: 6) {
+                  Image(systemName: "arrow.right").font(.system(size: 9)).foregroundStyle(Theme.textMuted)
+                    .accessibilityLabel("into")
+                  Text(base)
+                }
+              }
+            }
+            .font(Theme.mono(11.5))
+            .lineLimit(1).truncationMode(.middle)
+            .help(item.baseBranch.map { "\(head) into \($0)" } ?? head)
+          }
+        }
+        if let ci { fact("Checks") { checks(ci) } }
+        if let review {
+          fact("Review") {
+            HStack(spacing: 5) {
+              GitHubReviewGlyph(decision: review)
+              Text(GitHubReviewGlyph.label(review))
+            }
+          }
+        }
+        if !item.labels.isEmpty {
+          fact("Labels") {
+            ChipFlowLayout(spacing: 12) {
+              ForEach(item.labels, id: \.self) { GitHubLabelChip(name: $0, hex: item.labelColors[$0]) }
+            }
+          }
+        }
+        if !item.assignees.isEmpty {
+          fact("Assigned") {
+            Text(item.assignees.joined(separator: ", ")).fixedSize(horizontal: false, vertical: true)
+          }
+        }
       }
-      .menuStyle(.borderlessButton)
-      .menuIndicator(.hidden)
-      .fixedSize()
-      .help("Assign to a specific agent")
-      Spacer()
-      Button {
-        GitHubLinks.open(item.url)
-      } label: {
-        Label("Open on GitHub", systemImage: "arrow.up.right.square")
+      .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+    }
+  }
+
+  private func fact(_ name: String, @ViewBuilder _ value: () -> some View) -> some View {
+    // Same first-line height on both sides: a baseline would shift with each value's icon.
+    HStack(alignment: .top, spacing: 0) {
+      Text(name).foregroundStyle(Theme.textMuted).frame(width: 72, height: 16, alignment: .leading)
+      value().frame(minHeight: 16)
+      Spacer(minLength: 0)
+    }
+  }
+
+  private func checks(_ ci: PullRequest.CI) -> some View {
+    // The list of checks is fetched when this is clicked, not with the feed.
+    Button {
+      checksShown.toggle()
+    } label: {
+      HStack(spacing: 5) {
+        GitHubCIDot(ci: ci)
+        Text(GitHubCIDot.short(ci)).foregroundStyle(ci == .failing ? Theme.red : Theme.textDim)
+        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textMuted)
       }
-      .controlSize(.large)
-      .disabled(URL(string: item.url) == nil || item.url.isEmpty)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help("Show this pull request's checks")
+    .accessibilityLabel("\(GitHubCIDot.label(ci)), show checks")
+    .popover(isPresented: $checksShown, arrowEdge: .bottom) {
+      PRChecksPopover(
+        repo: project.path, number: item.number, title: item.title,
+        thread: model.thread(linkedTo: item, in: project)?.id
+      )
+      .id(item.number)
     }
   }
 }
@@ -509,9 +625,10 @@ struct GitHubKindIcon: View {
 
   var body: some View {
     Image(systemName: Self.symbol(item))
-      .font(.system(size: 13, weight: .semibold))
+      .font(.system(size: 12, weight: .medium))
       .foregroundStyle(Self.tint(item))
       .frame(width: 16)
+      .accessibilityLabel(GitHubStateLine.label(item))
   }
 
   static func symbol(_ item: GitHubItem) -> String {
@@ -527,65 +644,44 @@ struct GitHubKindIcon: View {
   }
 }
 
-struct GitHubStateBadge: View {
+/// "Open issue #42" over a detail title.
+struct GitHubStateLine: View {
   let item: GitHubItem
 
   var body: some View {
-    HStack(spacing: 4) {
-      Image(systemName: GitHubKindIcon.symbol(item)).imageScale(.small)
-      Text(label)
+    HStack(spacing: 6) {
+      Image(systemName: GitHubKindIcon.symbol(item)).font(.system(size: 11, weight: .medium))
+      Text(Self.label(item))
+      Text(verbatim: "#\(item.number)").foregroundStyle(Theme.textMuted).textSelection(.enabled)
     }
-    .font(.caption.weight(.semibold))
+    .font(Theme.ui(12, .medium))
     .foregroundStyle(GitHubKindIcon.tint(item))
-    .padding(.horizontal, 8).padding(.vertical, 3)
-    .background(GitHubKindIcon.tint(item).opacity(0.14), in: Capsule())
   }
 
-  private var label: String {
-    let state = item.state.capitalized
-    if item.kind == .issue { return "Issue · \(state)" }
-    return item.isDraft ? "Draft PR" : "Pull Request · \(state)"
+  static func label(_ item: GitHubItem) -> String {
+    let state = item.isDraft && item.state.uppercased() == "OPEN" ? "Draft" : item.state.capitalized
+    return "\(state) \(item.kind == .issue ? "issue" : "pull request")"
   }
 }
 
-struct GitHubChip: View {
-  let text: String
-  var tint: Color?
-
-  var body: some View {
-    Text(text)
-      .font(.system(size: 10.5, weight: .medium))
-      .lineLimit(1)
-      .foregroundStyle(tint ?? Theme.textDim)
-      .padding(.horizontal, 6).padding(.vertical, 1.5)
-      .background((tint ?? Theme.text).opacity(0.08), in: Capsule())
-      .overlay(Capsule().strokeBorder((tint ?? Theme.text).opacity(0.12)))
-  }
-}
-
-/// A repo label, tinted GitHub-style from its color (translucent fill, legibility-adjusted
-/// text + border). Grey chip when the color is unknown.
+/// A repo label: its color as a dot beside its name. The dot uses the legibility-adjusted
+/// color, so a black label still shows on a dark theme. Grey when the color is unknown.
 struct GitHubLabelChip: View {
   let name: String
   let hex: String?
+
   var body: some View {
-    if let hex, let rgb = GitHubLabelColor.parse(hex) {
-      let dark = !Theme.isLight
-      let fg = Self.color(dark ? GitHubLabelColor.darkForeground(rgb) : GitHubLabelColor.lightForeground(rgb))
-      Text(name)
-        .font(.system(size: 10.5, weight: .medium))
-        .lineLimit(1)
-        .foregroundStyle(fg)
-        .padding(.horizontal, 6).padding(.vertical, 1.5)
-        .background(Self.color(rgb).opacity(dark ? 0.18 : 0.22), in: Capsule())
-        .overlay(Capsule().strokeBorder(fg.opacity(dark ? 0.3 : 0.35)))
-    } else {
-      GitHubChip(text: name)
+    HStack(spacing: 5) {
+      Circle().fill(color).frame(width: 7, height: 7)
+      Text(name).font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1)
     }
+    .help(name)
   }
 
-  static func color(_ c: GitHubLabelColor.RGB) -> Color {
-    Color(.sRGB, red: c.r, green: c.g, blue: c.b, opacity: 1)
+  private var color: Color {
+    guard let hex, let rgb = GitHubLabelColor.parse(hex) else { return Theme.textMuted }
+    let c = Theme.isLight ? GitHubLabelColor.lightForeground(rgb) : GitHubLabelColor.darkForeground(rgb)
+    return Color(.sRGB, red: c.r, green: c.g, blue: c.b, opacity: 1)
   }
 }
 
@@ -594,7 +690,6 @@ struct GitHubCIDot: View {
 
   var body: some View {
     Circle().fill(Self.color(ci)).frame(width: 7, height: 7)
-      .help("Checks: \(Self.label(ci))")
   }
 
   static func color(_ ci: PullRequest.CI) -> Color {
@@ -614,6 +709,16 @@ struct GitHubCIDot: View {
     case .none: "No checks"
     }
   }
+
+  /// Beside a "Checks" heading.
+  static func short(_ ci: PullRequest.CI) -> String {
+    switch ci {
+    case .passing: "Passing"
+    case .failing: "Failing"
+    case .pending: "Running"
+    case .none: "None"
+    }
+  }
 }
 
 struct GitHubReviewGlyph: View {
@@ -622,16 +727,16 @@ struct GitHubReviewGlyph: View {
   var body: some View {
     if let d = decision, let symbol = Self.symbol(d) {
       Image(systemName: symbol)
-        .font(.system(size: 10.5, weight: .semibold))
+        .font(.system(size: 10, weight: .medium))
         .foregroundStyle(Self.color(d))
-        .help(Self.label(d))
+        .accessibilityHidden(true)
     }
   }
 
   static func symbol(_ d: String) -> String? {
     switch d {
-    case "APPROVED": "checkmark.circle.fill"
-    case "CHANGES_REQUESTED": "exclamationmark.circle.fill"
+    case "APPROVED": "checkmark"
+    case "CHANGES_REQUESTED": "exclamationmark.circle"
     case "REVIEW_REQUIRED": "eye"
     default: nil
     }
@@ -641,7 +746,7 @@ struct GitHubReviewGlyph: View {
     switch d {
     case "APPROVED": Theme.green
     case "CHANGES_REQUESTED": Theme.red
-    default: Theme.textDim
+    default: Theme.textMuted
     }
   }
 
@@ -649,31 +754,25 @@ struct GitHubReviewGlyph: View {
     switch d {
     case "APPROVED": "Approved"
     case "CHANGES_REQUESTED": "Changes requested"
-    case "REVIEW_REQUIRED": "Review required"
-    default: d.capitalized
+    case "REVIEW_REQUIRED": "Needs review"
+    default: d.replacingOccurrences(of: "_", with: " ").capitalized
     }
   }
 }
 
-/// "Updated 2m ago" (ticks every 30s) or a spinner while a fetch is in flight.
+/// "Updated 2m ago" (ticks every 30s). A fetch in flight shows on the refresh button.
 struct UpdatedLabel: View {
   let date: Date?
-  let loading: Bool
 
   var body: some View {
-    HStack(spacing: 5) {
-      if loading {
-        ProgressView().controlSize(.small)
-        Text("Refreshing…")
-      } else if let date {
-        TimelineView(.periodic(from: .now, by: 30)) { ctx in
-          Text("Updated \(Self.ago(date, now: ctx.date))")
-        }
+    if let date {
+      TimelineView(.periodic(from: .now, by: 30)) { ctx in
+        Text("Updated \(Self.ago(date, now: ctx.date))")
       }
+      .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+      .lineLimit(1)
+      .fixedSize()
     }
-    .font(.caption).foregroundStyle(Theme.textDim)
-    .lineLimit(1)
-    .fixedSize()
   }
 
   static func ago(_ date: Date, now: Date) -> String {
@@ -685,52 +784,26 @@ struct UpdatedLabel: View {
   }
 }
 
+/// Over a list that is still showing what loaded before.
 struct GitHubErrorBanner: View {
   let message: String
   var retry: () -> Void
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber)
-      Text(message)
-        .font(.callout)
-        .textSelection(.enabled)
-        .fixedSize(horizontal: false, vertical: true)
-      Spacer()
-      Button("Retry", action: retry).controlSize(.small)
+      Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.amber)
+      InlineCodeText(
+        message, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textDim, codeColor: Theme.text
+      )
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 8)
+      Button("Try Again", action: retry)
+        .buttonStyle(.plain)
+        .font(Theme.ui(12, .medium)).foregroundStyle(Theme.accent)
+        .fixedSize()
     }
-    .padding(.horizontal, 14).padding(.vertical, 8)
-    .background(Theme.amber.opacity(0.10))
-  }
-}
-
-struct GitHubEmptyState<Actions: View>: View {
-  let symbol: String?
-  let title: String
-  let message: String
-  @ViewBuilder var actions: () -> Actions
-
-  var body: some View {
-    VStack(spacing: 10) {
-      if let symbol {
-        Image(systemName: symbol)
-          .font(.system(size: 30, weight: .light))
-          .foregroundStyle(Theme.textMuted)
-      } else {
-        ProgressView()
-      }
-      Text(title).font(.title3)
-      if !message.isEmpty {
-        Text(message).font(.callout).foregroundStyle(Theme.textDim)
-      }
-      actions()
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-  }
-}
-
-extension GitHubEmptyState where Actions == EmptyView {
-  init(symbol: String?, title: String, message: String) {
-    self.init(symbol: symbol, title: title, message: message) { EmptyView() }
+    .padding(.horizontal, 16).padding(.vertical, 8)
+    .background(Theme.amber.opacity(0.08))
   }
 }
