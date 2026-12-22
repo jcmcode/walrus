@@ -1,0 +1,165 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// The Settings window, one shot per page plus search, and checks that the search list matches
+/// what the pages show, that every page can be opened by its saved name, and that a result
+/// scrolls its row into view.
+@MainActor
+enum SettingsSnapshots: SnapshotArea {
+  /// Rows that `.setting(_:)` has put on screen since this was last emptied.
+  static var mounted: Set<SettingID> = []
+
+  static func render(_ r: Snapshots.Renderer) {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-settings-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let m = Snapshots.scratchModel(in: dir)
+    // Synthetic, so the shots don't depend on (or show) the user's own settings.
+    var config = WalrusConfig()
+    config.appearance = r.model.config.appearance
+    config.accentHex = ThemePalette.resolve(config.appearance).accentHex
+    config.globalSubagentSkillEnabled = true
+    config.island.enabled = true
+    config.agents[3].enabled = false
+    m.config = config
+    m.previewInstalledAgents(["claude", "codex", "cursor"])
+    var site = Project(name: "website", path: "/Users/dev/Projects/website")
+    site.status = ProjectStatus(lastRun: Date().addingTimeInterval(-3600), lastError: "Timed out after 8 minutes.")
+    m.projects = [Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk"), site]
+    let theme = config.appearance
+    let s = Snapshots.Renderer(dir: r.dir, model: m)
+
+    func shot(_ name: String, _ tab: SettingsTab, height: CGFloat = SettingsView.size.height, query: String? = nil) {
+      s.shot("settings-\(name)-\(theme)", CGSize(width: SettingsView.size.width, height: height), settle: 0.4) {
+        SettingsView(previewTab: tab, previewQuery: query)
+      }
+    }
+
+    for tab in SettingsTab.allCases { shot(tab.rawValue, tab) }
+    shot("appearance-full", .appearance, height: 960)
+    shot("subagents-full", .subagents, height: 900)
+    shot("status-full", .status, height: 1100)
+    shot("search", .notifications, query: "font")
+    shot("search-empty", .general, query: "zzz")
+    s.shot("settings-agents-open-\(theme)", CGSize(width: 624, height: 720), settle: 0.4) {
+      AgentsSettings(expanded: "claude")
+    }
+    let found = SettingsNavigator()
+    found.highlighted = .accentColor
+    s.shot("settings-found-\(theme)", CGSize(width: 624, height: 420), settle: 0.4) {
+      AppearanceSettings().environment(found)
+    }
+    var custom = AppIconSettings()
+    custom.glyph = "headphones"
+    custom.palette = AppIconSettings.customPalette
+    custom.background = "#6E56CF"
+    custom.backgroundEnd = "#2A1F5C"
+    custom.ink = "#7CFFB2"
+    custom.glow = 0.5
+    m.config.appIcon = custom
+    shot("appIcon-custom", .appIcon, height: 900)
+    m.config.appIcon = AppIconSettings()
+
+    checkCatalog(m)
+    checkSearch(m)
+    checkWindow(m)
+    // Leaves the run's own theme in place for later areas.
+    Theme.apply(r.model.config)
+  }
+
+  private static func check(_ ok: Bool, _ what: String) {
+    print("\(ok ? "PASS" : "FAIL") settings: \(what)")
+    if !ok { Snapshots.record("settings: \(what)") }
+  }
+
+  /// Search must offer exactly the rows a page has, whatever the settings hide or reveal.
+  private static func checkCatalog(_ m: AppModel) {
+    let saved = m.config
+    defer { m.config = saved }
+    let grouped = SettingsTab.groups.flatMap { $0 }
+    check(grouped.count == SettingsTab.allCases.count && Set(grouped) == Set(SettingsTab.allCases),
+          "the sidebar lists every page once")
+    // What earlier versions saved, and what other views set to open a page.
+    let known = ["general", "appearance", "island", "agents", "subagents", "browser", "ramble", "status", "terminal"]
+    check(known.allSatisfy { SettingsTab(rawValue: $0) != nil }, "every page saved by an earlier version still opens")
+    var plain = saved
+    plain.appearance = ThemePalette.walrus.id
+    var other = plain
+    other.appearance = ThemePalette.all.first { !$0.adjustableSurfaces }?.id ?? plain.appearance
+    other.worktreeRoot = "/tmp/worktrees"
+    other.terminalUsesGhosttyConfig = true
+    other.status.enabled = false
+    other.agents.removeAll { UsageMerge.compactWindowAgents.contains($0.id) }
+    for (name, config) in [("defaults", plain), ("the other branch of each condition", other)] {
+      m.config = config
+      var wrong: [String] = []
+      for tab in SettingsTab.allCases {
+        mounted = []
+        let window = host(SettingsView(previewTab: tab), m, height: 1800)
+        Snapshots.spin(0.15)
+        window.contentView = nil
+        window.close()
+        let listed = Set(SettingID.allCases.filter { $0.tab == tab && $0.isShown(config) })
+        for id in mounted.symmetricDifference(listed) { wrong.append("\(tab.rawValue).\(id.rawValue)") }
+      }
+      check(wrong.isEmpty, "search matches the pages with \(name)" + (wrong.isEmpty ? "" : ": \(wrong.sorted())"))
+    }
+  }
+
+  private static func checkSearch(_ m: AppModel) {
+    let cases: [(String, SettingID)] = [
+      ("sound", .notifySound), ("font", .codeFont), ("cyber", .theme), ("ghostty", .terminalStyle),
+      ("worktree", .worktreeLocation), ("claude", .agentList), ("vs code", .editor), ("localhost", .browserExternal),
+      ("notch", .islandDisplay), ("dark mode", .theme), ("update", .updates), ("STATUS", .status),
+    ]
+    for (query, id) in cases {
+      let found = SettingID.search(query, in: m.config)
+      check(found.contains(id), "“\(query)” finds \(id.rawValue)")
+    }
+    check(SettingID.search("zzz", in: m.config).isEmpty && SettingID.search("  ", in: m.config).isEmpty, "no false matches")
+  }
+
+  /// In a real titled window: the content fills it under the title bar, and opening a page by
+  /// its saved name or from a search result lands there.
+  private static func checkWindow(_ m: AppModel) {
+    let window = host(SettingsView(previewTab: .appearance), m, height: SettingsView.size.height)
+    defer {
+      window.contentView = nil
+      window.close()
+    }
+    Snapshots.spin(0.3)
+    let scroll = window.contentView?.descendants(of: NSScrollView.self).max { $0.frame.height < $1.frame.height }
+    check(window.titleVisibility == .hidden && window.styleMask.contains(.fullSizeContentView), "one frame, no title bar")
+    if let scroll {
+      let top = window.frame.height - scroll.convert(scroll.bounds, to: nil).maxY
+      check(abs(top - Theme.topBarHeight) < 1, "the page starts under the 40 pt top bar (\(top))")
+    } else {
+      check(false, "the page scrolls")
+    }
+
+    let find = Snapshots.keyDown("f", code: 3, .command, in: window)
+    check(find.map(window.performKeyEquivalent) == true, "⌘F stays in the Settings window")
+    check(Snapshots.wait(upTo: 1, step: 0.05) { window.firstResponder is NSTextView }, "⌘F puts the cursor in the search field")
+
+    let navigator = SettingsNavigator()
+    let page = NSHostingView(rootView: AppearanceSettings().environment(navigator).environment(m))
+    let small = Snapshots.hiddenWindow(page, size: CGSize(width: 620, height: 260))
+    defer {
+      small.contentView = nil
+      small.close()
+    }
+    Snapshots.spin(0.3)
+    func offset() -> CGFloat { page.firstDescendant(of: NSScrollView.self)?.contentView.bounds.origin.y ?? 0 }
+    let before = offset()
+    navigator.reveal(.theme)
+    let moved = Snapshots.wait(upTo: 3, step: 0.05) { offset() > before + 50 }
+    check(moved && navigator.highlighted == .theme, "a result scrolls to its row and marks it")
+  }
+
+  private static func host<V: View>(_ view: V, _ m: AppModel, height: CGFloat) -> NSWindow {
+    let window = Snapshots.hiddenWindow(
+      NSHostingView(rootView: view.environment(m)), size: CGSize(width: SettingsView.size.width, height: height))
+    window.styleMask = [.titled, .closable, .miniaturizable]
+    return window
+  }
+}

@@ -2,350 +2,251 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-enum SettingsTab: String {
-  case general, appearance, island, agents, subagents, browser, ramble, status, terminal
-
-  static let selectionKey = "selectedSettingsTab"
-}
-
-/// Settings window (⌘,). Every change is saved to config.json immediately.
+/// Settings window (⌘,): named pages in a sidebar, with a search that finds a single setting.
+/// It is drawn like the main window (one frame around a content sheet) in the active theme, so
+/// a theme or color change shows here as you make it. Every change is saved to config.json
+/// immediately.
 struct SettingsView: View {
   @Environment(AppModel.self) private var model
-  @AppStorage(SettingsTab.selectionKey) private var selection = SettingsTab.general
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.surfacePreview) private var preview
+  @AppStorage(SettingsTab.selectionKey) private var savedTab = SettingsTab.general
+  @State private var navigator = SettingsNavigator()
+  @State private var query = ""
+  @State private var fullScreen = false
+  /// Snapshots show one page or search without touching the user's saved choice.
+  var previewTab: SettingsTab?
+  var previewQuery: String?
+
+  nonisolated static let size = CGSize(width: 820, height: 640)
+  private static let sidebarWidth: CGFloat = 196
+
+  private var tab: SettingsTab { previewTab ?? savedTab }
 
   var body: some View {
-    TabView(selection: $selection) {
-      GeneralSettings()
-        .tabItem { Label("General", systemImage: "gearshape") }
-        .tag(SettingsTab.general)
-      AppearanceSettings()
-        .tabItem { Label("Appearance", systemImage: "paintbrush") }
-        .tag(SettingsTab.appearance)
-      IslandSettings()
-        .tabItem { Label("Island", systemImage: "capsule") }
-        .tag(SettingsTab.island)
-      AgentsSettings()
-        .tabItem { Label("Agents", systemImage: "person.2") }
-        .tag(SettingsTab.agents)
-      SubagentsSettings()
-        .tabItem { Label("Subagents", systemImage: "point.3.connected.trianglepath.dotted") }
-        .tag(SettingsTab.subagents)
-      BrowserSettings()
-        .tabItem { Label("Browser", systemImage: "globe") }
-        .tag(SettingsTab.browser)
-      RambleSettings()
-        .tabItem { Label("Ramble", systemImage: "waveform") }
-        .tag(SettingsTab.ramble)
-      StatusSettingsTab()
-        .tabItem { Label(StatusFeature.name, systemImage: StatusFeature.symbol) }
-        .tag(SettingsTab.status)
-      TerminalSettings()
-        .tabItem { Label("Terminal", systemImage: "terminal") }
-        .tag(SettingsTab.terminal)
+    let glass = Theme.isGlass
+    HStack(spacing: 0) {
+      SettingsSidebar(tab: tab, query: $query) { tab, setting in
+        savedTab = tab
+        if let setting { navigator.reveal(setting) }
+      }
+      .padding(.top, Theme.topBarHeight)
+      .padding(.leading, glass ? Theme.floatingInset : 0)
+      .frame(width: Self.sidebarWidth)
+      .background {
+        if glass {
+          Color.clear
+            .themedSurface(.floating, in: RoundedRectangle(cornerRadius: Theme.floatingRadius, style: .continuous))
+            .padding(.leading, Theme.floatingInset).padding(.vertical, Theme.floatingInset)
+        }
+      }
+      VStack(spacing: 0) {
+        Text(tab.title)
+          .font(Theme.ui(14, .semibold)).foregroundStyle(Theme.text)
+          .accessibilityAddTraits(.isHeader)
+          .padding(.leading, 20)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .frame(height: Theme.topBarHeight)
+          .background(ChromeDragArea())
+        page
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .modifier(SettingsSheet(enabled: !glass))
+          .padding([.trailing, .bottom], glass ? 0 : 8)
+      }
     }
-    .frame(width: 660, height: 600)
+    .background(alignment: .top) { ChromeDragArea().frame(height: Theme.topBarHeight) }
+    .ignoresSafeArea(.container, edges: .top)
+    .frame(width: Self.size.width)
+    .frame(minHeight: Self.size.height, idealHeight: Self.size.height, maxHeight: .infinity)
+    .background { (glass ? Color.clear : Theme.chrome).ignoresSafeArea() }
+    .background { WindowSurface().ignoresSafeArea() }
+    .background {
+      WindowChrome(fullScreen: $fullScreen, glass: glass && !reduceTransparency && preview != .reducedTransparency,
+                   background: Theme.bg)
+    }
+    .environment(navigator)
+    .onAppear { if let previewQuery { query = previewQuery } }
     .onChange(of: model.config) { _, _ in model.saveConfig() }
   }
-}
 
-/// A point-size slider with its value beside it.
-private func fontSizeRow(_ title: String, value: Binding<Double>, in range: ClosedRange<Double>) -> some View {
-  LabeledContent(title) {
-    HStack {
-      Slider(value: value, in: range, step: 1).frame(width: 170)
-      Text("\(Int(value.wrappedValue)) pt").monospacedDigit().frame(width: 44)
+  @ViewBuilder private var page: some View {
+    switch tab {
+    case .general: GeneralSettings()
+    case .appearance: AppearanceSettings()
+    case .appIcon: AppIconSettingsPage()
+    case .notifications: NotificationSettings()
+    case .island: IslandSettings()
+    case .agents: AgentsSettings()
+    case .subagents: SubagentsSettings()
+    case .ramble: RambleSettings()
+    case .status: StatusSettingsTab()
+    case .terminal: TerminalSettings()
+    case .browser: BrowserSettings()
+    case .usage: UsageSettings()
+    case .github: GitHubSettings()
     }
   }
 }
 
-private struct GeneralSettings: View {
-  @Environment(AppModel.self) private var model
+/// The page as a rounded sheet set into the window's frame, like the main window's content.
+private struct SettingsSheet: ViewModifier {
+  let enabled: Bool
 
-  /// An empty root means "sibling" everywhere worktrees are made (`Git.worktreePath`).
-  private var customRoot: Bool { model.config.worktreeRoot != "sibling" && !model.config.worktreeRoot.isEmpty }
-
-  var body: some View {
-    @Bindable var model = model
-    Form {
-      Section {
-        Picker(selection: $model.config.unifiedByDefault) {
-          Text("Unified chat").tag(true)
-          Text("Agent session").tag(false)
-        } label: {
-          Text("New sessions open as")
-          Text(model.config.unifiedByDefault
-            ? "⌘N opens a unified chat: one chat where you pick, and can later switch, the agent and model. ⇧⌘N starts an agent session."
-            : "⌘N starts an agent session: pick the agent first, as always. ⇧⌘N opens a unified chat, where you pick and switch agents in the chat.")
-        }
-        Toggle(isOn: $model.config.unifiedWorktreeByDefault) {
-          Text("Unified chats start in a new worktree")
-          Text("On a new branch named from the first message. You can still pick Local in the chat; projects that aren't git repositories always start Local.")
-        }
-      } header: {
-        Text("New Sessions")
-      }
-
-      Picker("Default agent", selection: $model.config.configuredDefaultAgent) {
-        Text("Automatic").tag(nil as String?)
-        ForEach(model.agentChoices(keeping: model.config.configuredDefaultAgent)) { Text($0.name).tag(Optional($0.id)) }
-      }
-      Toggle("Remember last used agent for new threads", isOn: $model.config.rememberLastAgent)
-
-      Picker(
-        "Worktrees",
-        selection: Binding(
-          get: { customRoot ? "folder" : "sibling" },
-          set: { v in
-            if v == "sibling" { model.config.worktreeRoot = "sibling" } else { chooseFolder() }
-          })
-      ) {
-        Text("Next to the repo (<repo>.worktrees/)").tag("sibling")
-        Text("In a folder…").tag("folder")
-      }
-      if customRoot {
-        LabeledContent("Folder") {
-          HStack {
-            Text(model.config.worktreeRoot).lineLimit(1).truncationMode(.middle)
-              .foregroundStyle(.secondary)
-            Button("Choose…") { chooseFolder() }
-          }
-        }
-      }
-
-      Toggle("Remove a thread’s worktree when it is archived", isOn: $model.config.archiveRemovesWorktree)
-        .help("Only worktrees Walrus made. The thread, its transcript and its branch are kept, and uncommitted changes are saved. Choose Recreate Worktree on the thread to continue it.")
-
-      Toggle("Notifications when an agent needs input or finishes", isOn: $model.config.notifications)
-      NotificationEventToggles()
-      Toggle("Play a sound", isOn: $model.config.notifySound)
-        .disabled(!model.config.notifications)
-      Toggle("Notify on pull request CI and review changes", isOn: $model.config.notifyGitHub)
-      Toggle("Notify when usage nears its limit", isOn: $model.config.notifyUsage)
-
-      Picker("Usage refresh", selection: $model.config.usageRefresh) {
-        Text("15 seconds").tag(15.0)
-        Text("30 seconds").tag(30.0)
-        Text("1 minute").tag(60.0)
-        Text("2 minutes").tag(120.0)
-        Text("5 minutes").tag(300.0)
-        if ![15, 30, 60, 120, 300].contains(model.config.usageRefresh) {
-          Text("\(model.config.usageRefreshDisplaySeconds) seconds").tag(model.config.usageRefresh)
-        }
-      }
-
-      ForEach(UsageMerge.compactWindowAgents.filter { model.config.agent($0) != nil }, id: \.self) { agent in
-        Picker("\(model.config.agent(agent)?.name ?? agent.capitalized) in compact usage", selection: compactBinding(agent)) {
-          let options = UsageMerge.compactOptions(
-            snapshot: model.usageMonitor.snapshots.first { $0.agent == agent },
-            saved: model.config.usageCompactWindow[agent])
-          ForEach(options, id: \.self) { w in
-            Text(w == "auto" ? "Most used" : UsageMerge.windowTitle(w)).tag(w)
-          }
-        }
-      }
-
-      Toggle("Poll GitHub for issues & PRs", isOn: $model.config.githubPolling)
-      Picker("GitHub refresh", selection: $model.config.githubPollInterval) {
-        Text("1 minute").tag(60.0)
-        Text("2 minutes").tag(120.0)
-        Text("5 minutes").tag(300.0)
-        Text("15 minutes").tag(900.0)
-        if ![60, 120, 300, 900].contains(model.config.githubPollInterval) {
-          Text("\(Int(model.config.githubPollInterval)) seconds").tag(model.config.githubPollInterval)
-        }
-      }
-      .disabled(!model.config.githubPolling)
-
-      ExternalEditorSettingsSection()
-      UpdateSettingsSection()
-    }
-    .formStyle(.grouped)
-  }
-
-  private func compactBinding(_ agent: String) -> Binding<String> {
-    Binding(
-      get: { model.config.usageCompactWindow[agent] ?? "auto" },
-      set: { model.config.usageCompactWindow[agent] = $0 == "auto" ? nil : $0 })
-  }
-
-  @MainActor
-  private func chooseFolder() {
-    let panel = NSOpenPanel()
-    panel.canChooseDirectories = true
-    panel.canChooseFiles = false
-    panel.canCreateDirectories = true
-    panel.prompt = "Use Folder"
-    if panel.runModal() == .OK, let url = panel.url { model.config.worktreeRoot = url.path }
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: enabled ? Theme.radiusLarge : 0, style: .continuous)
+    content
+      .background(enabled ? Theme.bg : .clear)
+      .clipShape(shape)
+      .overlay { shape.strokeBorder(enabled ? Theme.border : .clear, lineWidth: 1).allowsHitTesting(false) }
   }
 }
 
-struct AppearanceSettings: View {
+/// The pages by name, or what the search found. ↑ and ↓ in the search field move through
+/// whichever is showing, so the window works without the pointer.
+private struct SettingsSidebar: View {
   @Environment(AppModel.self) private var model
+  let tab: SettingsTab
+  @Binding var query: String
+  let open: (SettingsTab, SettingID?) -> Void
+  /// The result Return opens, and the one that is open.
+  @State private var picked = 0
+  @State private var opened: SettingID?
+  @FocusState private var searching: Bool
 
-  /// The active theme's own accent first, then the presets (minus any duplicate of it).
-  private var swatches: [(name: String, hex: String)] {
-    let theme = ThemePalette.resolve(model.config.appearance)
-    let own = (name: "\(theme.name) default", hex: theme.accentHex)
-    return [own] + Theme.accentPresets.filter { $0.hex.caseInsensitiveCompare(own.hex) != .orderedSame }
-  }
+  private var isFiltering: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
   var body: some View {
-    @Bindable var model = model
-    Form {
-      Section(model.config.appearance == ThemePalette.systemID ? "Match System" : Theme.palette.name) {
-        if Theme.palette.adjustableSurfaces {
-          ThemeSurfaceControls(themeID: model.config.appearance).id(model.config.appearance)
-        }
-        Picker("Component finish", selection: Binding(
-          get: { ComponentFinish(rawValue: model.config.componentFinish)?.rawValue ?? "automatic" },
-          set: { model.config.componentFinish = $0 }
-        )) {
-          Text("Theme default").tag("automatic")
-          ForEach(ComponentFinish.allCases, id: \.self) { finish in
-            Text(finish.rawValue.capitalized).tag(finish.rawValue)
-          }
-        }
-
-        LabeledContent("Accent color") {
-          HStack(spacing: 8) {
-            ForEach(Array(swatches.enumerated()), id: \.element.hex) { i, swatch in
-              let active = model.config.accentHex.caseInsensitiveCompare(swatch.hex) == .orderedSame
-              Button {
-                model.config.accentHex = swatch.hex
-              } label: {
-                Circle()
-                  .fill(Color(hexString: swatch.hex) ?? Theme.accent)
-                  .frame(width: 18, height: 18)
-                  .overlay(Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
-                  .overlay(
-                    Circle().strokeBorder(active ? Color.primary.opacity(0.75) : .clear, lineWidth: 1.5)
-                      .padding(-3.5)
-                  )
-                  .padding(3.5)
-              }
-              .buttonStyle(.plain)
-              .help(swatch.name)
-              .accessibilityLabel(swatch.name)
-              .accessibilityAddTraits(active ? .isSelected : [])
-              if i == 0 { Divider().frame(height: 16) }
+    let results = isFiltering ? SettingID.search(query, in: model.config) : []
+    VStack(alignment: .leading, spacing: 0) {
+      searchField(results)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 1) {
+          if isFiltering {
+            if results.isEmpty {
+              Text("No settings match “\(query)”.").settingsNote().padding(8)
             }
-            TextField("Accent hex", text: $model.config.accentHex, prompt: Text("#7C9CFF"))
-              .labelsHidden()
-              .font(Theme.mono(11.5))
-              .frame(width: 78)
+            ForEach(Array(results.enumerated()), id: \.element) { i, id in
+              SettingsSidebarRow(
+                title: id.title, detail: id.tab.title, symbol: id.tab.symbol, selected: id == opened, suggested: i == picked
+              ) {
+                reveal(i, results)
+              }
+            }
+          } else {
+            ForEach(Array(SettingsTab.groups.enumerated()), id: \.offset) { i, group in
+              if i > 0 { Hairline().padding(.horizontal, 8).padding(.vertical, 8) }
+              ForEach(group) { t in
+                SettingsSidebarRow(title: t.title, symbol: t.symbol, selected: t == tab) { open(t, nil) }
+              }
+            }
           }
         }
-
-        Toggle("Compact sidebar density", isOn: $model.config.compact)
+        .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 12)
       }
+      .scrollIndicators(.never)
+    }
+    .onChange(of: query) { _, _ in
+      picked = 0
+      opened = nil
+    }
+    .background {
+      // In the window, so it wins over the menu's Find, which would bring the main window forward.
+      Button("Find a setting") { searching = true }.keyboardShortcut("f").opacity(0).accessibilityHidden(true)
+    }
+  }
 
-      Section("Theme") { ThemePicker() }
-
-      AppIconSettingsSections()
-
-      Section("Typography") {
-        fontSizeRow("Chat font size", value: $model.config.chatFontSize, in: 10...20)
-
-        TextField(
-          "Monospace font",
-          text: $model.config.monoFont,
-          prompt: Text(ThemeState.shared.ghosttyDetectedFont ?? "SF Mono (System Default)")
-        )
-        .font(Theme.mono(12))
+  private func searchField(_ results: [SettingID]) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
+      TextField("Search settings", text: $query, prompt: Text(verbatim: ""))
+        .textFieldStyle(.plain)
+        .font(Theme.ui(12))
+        .foregroundStyle(Theme.text)
+        // Drawn here because the field ignores a color set on its own prompt.
+        .overlay(alignment: .leading) {
+          if query.isEmpty {
+            Text("Search settings").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+              .allowsHitTesting(false).accessibilityHidden(true)
+          }
+        }
+        .focused($searching)
+        .onSubmit { reveal(picked, results) }
+        .onKeyPress(.downArrow) { move(1, results) }
+        .onKeyPress(.upArrow) { move(-1, results) }
+        .onKeyPress(.escape) {
+          guard !query.isEmpty else { return .ignored }
+          query = ""
+          return .handled
+        }
+      if !query.isEmpty {
+        Button { query = "" } label: {
+          Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
+            .frame(width: 16, height: 16).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Clear search")
       }
     }
-    .formStyle(.grouped)
+    .padding(.leading, 8).padding(.trailing, 5)
+    .frame(height: 28)
+    .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .overlay {
+      RoundedRectangle(cornerRadius: Theme.radius)
+        .strokeBorder(searching ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1)
+    }
+    .padding(.horizontal, 10)
+  }
+
+  private func reveal(_ i: Int, _ results: [SettingID]) {
+    guard results.indices.contains(i) else { return }
+    picked = i
+    opened = results[i]
+    open(results[i].tab, results[i])
+  }
+
+  private func move(_ step: Int, _ results: [SettingID]) -> KeyPress.Result {
+    if isFiltering {
+      guard !results.isEmpty else { return .handled }
+      // The first press of ↓ opens the suggested result; later ones move on from it.
+      reveal(opened == nil ? picked : min(max(picked + step, 0), results.count - 1), results)
+    } else {
+      let tabs = SettingsTab.groups.flatMap { $0 }
+      let i = (tabs.firstIndex(of: tab) ?? 0) + step
+      if tabs.indices.contains(i) { open(tabs[i], nil) }
+    }
+    return .handled
   }
 }
 
-private struct TerminalSettings: View {
-  @Environment(AppModel.self) private var model
+private struct SettingsSidebarRow: View {
+  let title: String
+  var detail: String?
+  let symbol: String
+  let selected: Bool
+  var suggested = false
+  let action: () -> Void
+  @State private var hover = false
 
   var body: some View {
-    @Bindable var model = model
-    Form {
-      Section {
-        Picker("Terminal style", selection: $model.config.terminalUsesGhosttyConfig) {
-          Text("Match Walrus theme").tag(false)
-          Text("Use my Ghostty config").tag(true)
+    let shape = RoundedRectangle(cornerRadius: Theme.radius)
+    Button(action: action) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Image(systemName: symbol)
+          .font(.system(size: 12)).foregroundStyle(selected ? Theme.accent : Theme.textMuted)
+          .frame(width: 18)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(title).font(Theme.ui(13)).foregroundStyle(selected ? Theme.text : Theme.textDim)
+            .lineLimit(2).multilineTextAlignment(.leading)
+          if let detail { Text(detail).font(Theme.ui(11)).foregroundStyle(Theme.textMuted) }
         }
-        .pickerStyle(.radioGroup)
-        Text(
-          model.config.terminalUsesGhosttyConfig
-            ? "Fonts, colors and themes come from ~/.config/ghostty/config.ghostty (or config)."
-            : "Colors follow the active theme and accent, and the font follows the monospace font in Appearance. Ghostty.app isn't needed."
-        )
-        .font(.callout).foregroundStyle(.secondary)
+        Spacer(minLength: 0)
       }
-
-      if !model.config.terminalUsesGhosttyConfig {
-        Section("Font") {
-          fontSizeRow("Font size", value: $model.config.terminalFontSize, in: 9...22)
-        }
-        Section("Advanced") {
-          Text("Optional overrides in Ghostty config syntax, applied on top of the theme.")
-            .font(.callout).foregroundStyle(.secondary)
-          HStack(spacing: 10) {
-            Button("Open terminal.conf") { Self.openOverrides() }
-            Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
-          }
-        }
-      } else {
-        Section {
-          HStack(spacing: 10) {
-            Button("Open Ghostty config") { Self.openGhosttyConfig() }
-            Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
-          }
-        }
-      }
+      .padding(.horizontal, 7).padding(.vertical, 5)
+      .background(selected ? Theme.selected : hover || suggested ? Theme.raised : .clear, in: shape)
+      .contentShape(shape)
     }
-    .formStyle(.grouped)
-  }
-
-  @MainActor
-  static func openOverrides() {
-    let path = TerminalThemeConfig.overridesPath
-    let fm = FileManager.default
-    if !fm.fileExists(atPath: path) {
-      try? fm.createDirectory(
-        atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-      fm.createFile(
-        atPath: path,
-        contents: Data(
-          """
-          # Walrus terminal overrides (Ghostty config syntax), applied after the theme.
-          # Save, then use View › Reload Terminal Config. Examples:
-          # font-family = "JetBrains Mono"
-          # cursor-style = block
-          # palette = 4=#5f87ff
-
-          """.utf8))
-    }
-    openInEditor(URL(fileURLWithPath: path))
-  }
-
-  @MainActor
-  static func openInEditor(_ url: URL) {
-    // An isolated run (snapshots, soaks) opens nothing, not even the fallback editor.
-    guard !Snapshots.isIsolatedRun else { return }
-    if AppModel.shared.openInConfiguredEditor(url) { return }
-    if let editor = NSWorkspace.shared.urlForApplication(toOpen: .plainText) {
-      NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
-    } else {
-      NSWorkspace.shared.open(url)
-    }
-  }
-
-  @MainActor
-  static func openGhosttyConfig() {
-    let fm = FileManager.default
-    let dir = NSHomeDirectory() + "/.config/ghostty"
-    var path = [dir + "/config.ghostty", dir + "/config"].first { fm.fileExists(atPath: $0) }
-    if path == nil {
-      try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-      path = dir + "/config.ghostty"
-      fm.createFile(atPath: path!, contents: Data())
-    }
-    openInEditor(URL(fileURLWithPath: path!))
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }

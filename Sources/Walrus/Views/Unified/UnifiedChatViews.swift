@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The app icon as the user has it set (Settings › Appearance › App Icon: glyph, palette,
+/// The app icon as the user has it set (Settings › App icon: glyph, palette,
 /// colors, glow, or the theme accent), drawn like the Dock icon. The unified chat's identity:
 /// one chat can run on any agent, so it shows Walrus where agent-specific chats show their
 /// agent's logo, and changes with the icon setting.

@@ -12,44 +12,47 @@ struct RambleSettings: View {
 
   var body: some View {
     @Bindable var model = model
-    Form {
-      Section {
-        Picker("Planner agent", selection: $model.config.planner.agent) {
+    SettingsPage {
+      SettingsSection(
+        "Planner", note: "Changes apply to new rambles. To switch an open one, use Restart Planner in it."
+      ) {
+        Picker(selection: $model.config.planner.agent) {
           ForEach(model.agentChoices(keeping: model.config.planner.agent)) { Text($0.name).tag($0.id) }
+        } label: {
+          SettingLabel(.planner, "Reads your ramble and the project, never edits it, and proposes agent sessions.")
         }
+        .setting(.planner)
         .onChange(of: model.config.planner.agent) { old, new in
           guard old != new else { return }
           model.config.planner.model = nil
           model.config.planner.effort = nil
         }
-        Picker("Model", selection: $model.config.planner.model) {
+        Picker(selection: $model.config.planner.model) {
           Text("Agent default").tag(String?.none)
           ForEach(modelChoices, id: \.self) { Text($0).tag(String?.some($0)) }
+        } label: {
+          SettingLabel(.plannerModel)
         }
-        Picker("Effort", selection: $model.config.planner.effort) {
+        .setting(.plannerModel)
+        Picker(selection: $model.config.planner.effort) {
           Text("Agent default").tag(String?.none)
           ForEach(effortChoices, id: \.self) { Text($0).tag(String?.some($0)) }
+        } label: {
+          SettingLabel(.plannerEffort)
         }
-        Button("Reset to Default (Claude · Sonnet · medium)") {
-          model.config.planner = PlannerSettings()
+        .setting(.plannerEffort)
+        LabeledContent {
+          Button("Reset") { model.config.planner = PlannerSettings() }
+        } label: {
+          SettingLabel("Reset the planner", "Back to Claude, Sonnet, medium effort.")
         }
-      } header: {
-        Text("Planner")
-      } footer: {
-        Text(
-          "The planner reads your ramble, can read (never edit) the project, and proposes agent sessions. "
-            + "It runs in Walrus's own folder, so it stays out of the project's agent history. "
-            + "Changes apply to new rambles; use “Restart Planner” in a ramble to switch an existing one."
-        )
-        .font(.caption).foregroundStyle(.secondary)
       }
-      Section("Sessions") {
-        LabeledContent("Workspace", value: "A new worktree per session")
-        LabeledContent("When done", value: "The Ramble deletes itself once every session has started")
+      SettingsSection("The sessions it starts") {
+        LabeledContent("Workspace", value: "A new worktree each")
         LabeledContent("Permissions", value: "The agent's auto mode")
+        LabeledContent("The ramble itself", value: "Deleted once every session has started")
       }
     }
-    .formStyle(.grouped)
     .onAppear { model.refreshStatusOffers() }
   }
 

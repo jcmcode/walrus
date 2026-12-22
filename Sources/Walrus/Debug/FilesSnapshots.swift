@@ -60,10 +60,7 @@ enum FilesSnapshots {
 
     func editorSettings(_ name: String) {
       r.shot(name, CGSize(width: 520, height: 300), settle: 0.3) {
-        Form {
-          ExternalEditorSettingsSection()
-        }
-        .formStyle(.grouped)
+        SettingsPage { EditorSetting() }
       }
     }
     editorSettings("settings-editor")

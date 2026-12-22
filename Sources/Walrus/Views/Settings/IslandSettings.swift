@@ -1,34 +1,33 @@
 import SwiftUI
 import WalrusCore
 
-/// Settings › Island: the optional Dynamic Island, which display hosts it, and when it stays up.
+/// The optional Dynamic Island, which display hosts it, and when it stays up.
 struct IslandSettings: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
     @Bindable var model = model
-    Form {
-      Section {
-        Toggle("Show the Dynamic Island", isOn: $model.config.island.enabled)
-        Group {
-          Picker("Display", selection: $model.config.island.display) {
-            Text("Built-in notch (or primary)").tag(IslandDisplayMode.auto)
-            Text("Primary display").tag(IslandDisplayMode.primary)
-            Text("Active display").tag(IslandDisplayMode.active)
-          }
-          Toggle("Show permission banner", isOn: $model.config.island.showPermissionPeek)
-          Toggle("Show when an agent finishes", isOn: $model.config.island.showCompletions)
-          Toggle("Keep it on screen when idle", isOn: $model.config.island.showWhenIdle)
-        }
-        .disabled(!model.config.island.enabled)
-      } footer: {
-        Text(
-          "The island anchors to your display while agents are working or waiting for approval. "
-            + "Approve requests inline, send a quick follow-up, or stop a turn without leaving your current app."
-        )
-        .font(.caption).foregroundStyle(.secondary)
+    SettingsPage {
+      SettingsSection {
+        SettingToggle(
+          .island,
+          "Appears at the top of your display while agents work or wait for you. Approve requests, reply or stop a turn from any app.",
+          isOn: $model.config.island.enabled)
       }
+      SettingsSection {
+        Picker(selection: $model.config.island.display) {
+          Text("Built-in notch (or primary)").tag(IslandDisplayMode.auto)
+          Text("Primary display").tag(IslandDisplayMode.primary)
+          Text("Active display").tag(IslandDisplayMode.active)
+        } label: {
+          SettingLabel(.islandDisplay)
+        }
+        .setting(.islandDisplay)
+        SettingToggle(.islandPermissions, isOn: $model.config.island.showPermissionPeek)
+        SettingToggle(.islandFinished, isOn: $model.config.island.showCompletions)
+        SettingToggle(.islandIdle, isOn: $model.config.island.showWhenIdle)
+      }
+      .disabled(!model.config.island.enabled)
     }
-    .formStyle(.grouped)
   }
 }

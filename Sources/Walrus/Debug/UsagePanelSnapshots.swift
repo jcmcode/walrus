@@ -49,13 +49,5 @@ enum UsagePanelSnapshots: SnapshotArea {
       panel(UsagePanel(overrideSnapshots: snaps, previewExpanded: true, previewSelected: "cursor"))
     }
     r.shot("usage-empty", CGSize(width: 270, height: 60)) { panel(UsagePanel(overrideSnapshots: [], previewExpanded: false)) }
-    // Agents settings: built-ins on by default, the missing ones marked, one switched off.
-    let saved = r.model.config
-    r.model.config.agents = AgentSpec.defaults
-    r.model.config.agents[3].enabled = false
-    r.model.previewInstalledAgents(["claude", "codex", "cursor"])
-    r.shot("settings-agents", CGSize(width: 640, height: 460), settle: 0.3) { AgentsSettings() }
-    r.model.previewInstalledAgents(nil)
-    r.model.config = saved
   }
 }

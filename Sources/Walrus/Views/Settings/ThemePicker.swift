@@ -21,38 +21,34 @@ extension AppModel {
   }
 }
 
-/// Appearance → Theme: a "Match System" banner over a grid of live preview cards, each a
-/// miniature of the app drawn entirely from that theme's own palette. Card chrome (labels,
-/// outlines, selection ring) uses system colors so the grid stays crisp inside the native
-/// Settings form whichever theme is active.
+/// Appearance › Theme: Match System, then every theme, as live preview cards. Each is a
+/// miniature of the app drawn entirely from that theme's own palette; its tagline is in the
+/// tooltip, and the page shows the selected one's under the grid.
 struct ThemePicker: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    // Five to a row in the Settings window, so all of them fit without much scrolling.
+    AdaptiveGrid(minimum: 94, maximum: 150, spacing: 12) {
       SystemThemeCard(
         selected: model.config.appearance == ThemePalette.systemID,
         accent: model.config.appearance == ThemePalette.systemID ? Theme.accent : nil,
         surface: model.config.themeSurfaces[ThemePalette.systemID] ?? ThemeSurfaceOptions()
       ) { model.selectTheme(ThemePalette.systemID) }
-
-      AdaptiveGrid(minimum: 150, maximum: 200, spacing: 16) {
-        ForEach(ThemePalette.all) { palette in
-          let selected = model.config.appearance == palette.id
-          ThemeCard(palette: palette.applying(model.config.themeSurfaces[palette.id] ?? ThemeSurfaceOptions()), selected: selected, accent: selected ? Theme.accent : nil) {
-            model.selectTheme(palette.id)
-          }
+      ForEach(ThemePalette.all) { palette in
+        let selected = model.config.appearance == palette.id
+        ThemeCard(palette: palette.applying(model.config.themeSurfaces[palette.id] ?? ThemeSurfaceOptions()), selected: selected, accent: selected ? Theme.accent : nil) {
+          model.selectTheme(palette.id)
         }
       }
     }
-    .padding(.vertical, 4)
+    .padding(.vertical, 6)
   }
 }
 
 // MARK: - Cards
 
-/// Shared selection chrome: a ring in the system accent (matching the Form's own controls)
-/// plus a check badge.
+/// Shared selection chrome: a ring in the accent plus a check badge.
 private struct SelectionChrome: ViewModifier {
   let selected: Bool
   let hovering: Bool
@@ -62,12 +58,12 @@ private struct SelectionChrome: ViewModifier {
     content
       .overlay {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
-          .strokeBorder(Color.primary.opacity(hovering ? 0.28 : 0.14), lineWidth: 1)
+          .strokeBorder(Theme.text.opacity(hovering ? 0.32 : 0.16), lineWidth: 1)
       }
       .overlay {
         if selected {
           RoundedRectangle(cornerRadius: radius + 3.5, style: .continuous)
-            .strokeBorder(Color.accentColor, lineWidth: 2.5)
+            .strokeBorder(Theme.accent, lineWidth: 2)
             .padding(-3.5)
         }
       }
@@ -75,9 +71,8 @@ private struct SelectionChrome: ViewModifier {
         if selected {
           Image(systemName: "checkmark.circle.fill")
             .symbolRenderingMode(.palette)
-            .foregroundStyle(.white, Color.accentColor)
-            .font(.system(size: 15, weight: .semibold))
-            .background(Circle().fill(.white).padding(2))
+            .foregroundStyle(Theme.onAccent, Theme.accent)
+            .font(.system(size: 14, weight: .semibold))
             .shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
             .padding(5)
             .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -103,19 +98,10 @@ private struct ThemeCard: View {
           .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
           .modifier(SelectionChrome(selected: selected, hovering: hovering, radius: 8))
 
-        VStack(alignment: .leading, spacing: 2) {
-          HStack(spacing: 5) {
-            Text(palette.name)
-              .font(.system(size: 12.5, weight: .semibold))
-              .foregroundStyle(.primary)
-            Spacer(minLength: 0)
-            ThemeBadges(palette: palette)
-          }
-          Text(palette.tagline)
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .lineLimit(2, reservesSpace: true)
-            .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 4) {
+          ThemeCardName(name: palette.name, selected: selected)
+          Spacer(minLength: 0)
+          ThemeBadges(palette: palette)
         }
         .padding(.horizontal, 2)
       }
@@ -130,6 +116,17 @@ private struct ThemeCard: View {
   }
 }
 
+private struct ThemeCardName: View {
+  let name: String
+  let selected: Bool
+  var body: some View {
+    Text(name)
+      .font(Theme.ui(11, selected ? .semibold : .regular))
+      .foregroundStyle(selected ? Theme.text : Theme.textDim)
+      .lineLimit(1)
+  }
+}
+
 /// Tiny glyphs for a theme's traits (light/dark, glass), in secondary tint.
 private struct ThemeBadges: View {
   let palette: ThemePalette
@@ -141,12 +138,12 @@ private struct ThemeBadges: View {
       Image(systemName: palette.isLight ? "sun.max" : "moon")
         .help(palette.isLight ? "Light" : "Dark")
     }
-    .font(.system(size: 10, weight: .medium))
-    .foregroundStyle(.tertiary)
+    .font(.system(size: 9))
+    .foregroundStyle(Theme.textFaint)
   }
 }
 
-/// "Match System": a wide card whose preview is split diagonally between the dark and light
+/// "Match System": a card whose preview is split diagonally between the dark and light
 /// themes it alternates between.
 private struct SystemThemeCard: View {
   let selected: Bool
@@ -159,39 +156,22 @@ private struct SystemThemeCard: View {
 
   var body: some View {
     Button(action: action) {
-      HStack(spacing: 14) {
+      VStack(alignment: .leading, spacing: 7) {
         ZStack {
           mock(.walrus)
           mock(.daylight).mask(DiagonalHalf())
         }
-        .frame(width: 136, height: 85)
+        .aspectRatio(16 / 10, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .modifier(SelectionChrome(selected: selected, hovering: hovering, radius: 8))
-
-        VStack(alignment: .leading, spacing: 3) {
-          HStack(spacing: 6) {
-            Image(systemName: "circle.lefthalf.filled")
-              .font(.system(size: 12, weight: .medium))
-              .foregroundStyle(.secondary)
-            Text("Match System")
-              .font(.system(size: 13, weight: .semibold))
-          }
-          Text("Follows macOS: Walrus when it's dark, Daylight when it's light.")
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-          Text("Now showing \(resolved.name)")
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.secondary)
-            .padding(.top, 2)
-        }
-        Spacer(minLength: 0)
+        ThemeCardName(name: "Match System", selected: selected).padding(.horizontal, 2)
       }
       .contentShape(Rectangle())
     }
     .themeCardButton(hovering: $hovering, selected: selected)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel("Match System theme")
+    .help("Follows macOS: Walrus when it's dark, Daylight when it's light.")
     .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
   }
 
@@ -488,7 +468,9 @@ struct ThemeSurfaceControls: View {
   ]
 
   var body: some View {
-    Picker("Window material", selection: Binding(
+    LabeledContent { tintControls } label: { SettingLabel(.surfaceTint) }
+      .setting(.surfaceTint)
+    Picker(selection: Binding(
       get: { Theme.palette.material },
       set: { material in
         let original = ThemePalette.resolve(model.config.appearance).material
@@ -498,61 +480,63 @@ struct ThemeSurfaceControls: View {
       ForEach(WindowMaterial.allCases, id: \.self) { material in
         Text(material.rawValue.capitalized).tag(material)
       }
+    } label: {
+      SettingLabel(
+        .windowMaterial,
+        reduceTransparency && Theme.isGlass
+          ? "Reduce Transparency is on in macOS, so the window stays solid." : nil)
     }
     .pickerStyle(.segmented)
-
-    LabeledContent("Surface tint") {
-      HStack(spacing: 6) {
-        let tint = (draftTint ?? model.config.themeSurfaces[themeID]?.tintHex).flatMap(Color.init(hexString:))
-        Button("Original") {
-          draftTint = nil
-          model.config.currentSurface.tintHex = nil
-        }
-          .controlSize(.small)
-          .help("Restore the theme’s original surface colors")
-          .disabled(tint == nil)
-          .accessibilityAddTraits(tint == nil ? .isSelected : [])
-        ForEach(Self.tints, id: \.1) { name, hex in
-          let selected = tint?.hexString == hex
-          Button {
-            draftTint = nil
-            model.config.currentSurface.tintHex = hex
-          } label: {
-            Circle().fill(Color(hexString: hex)!)
-              .overlay(Circle().strokeBorder(Color.primary.opacity(0.3)))
-              .overlay {
-                if selected {
-                  Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color.black)
-                }
-              }
-              .frame(width: 18, height: 18)
-              .frame(width: 24, height: 24)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("\(name) surface tint")
-          .accessibilityAddTraits(selected ? .isSelected : [])
-          .help(name)
-        }
-        Divider().frame(height: 16)
-        ColorPicker("Custom surface tint", selection: Binding(
-          get: { tint ?? Theme.palette.sidebar },
-          set: { draftTint = $0.hexString }
-        ), supportsOpacity: false)
-        .labelsHidden()
-        .help("Choose a custom surface tint")
-      }
-    }
+    .setting(.windowMaterial)
     .task(id: draftTint) {
       guard draftTint != nil else { return }
       do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
       commitTint()
     }
     .onDisappear { commitTint() }
-    if reduceTransparency && Theme.isGlass {
-      Text("Reduce Transparency is on in macOS. The window uses solid surfaces.")
-        .font(.callout).foregroundStyle(.secondary)
+  }
+
+  private var tintControls: some View {
+    HStack(spacing: 6) {
+      let tint = (draftTint ?? model.config.themeSurfaces[themeID]?.tintHex).flatMap(Color.init(hexString:))
+      Button("Original") {
+        draftTint = nil
+        model.config.currentSurface.tintHex = nil
+      }
+        .controlSize(.small)
+        .help("Restore the theme’s original surface colors")
+        .disabled(tint == nil)
+        .accessibilityAddTraits(tint == nil ? .isSelected : [])
+      ForEach(Self.tints, id: \.1) { name, hex in
+        let selected = tint?.hexString == hex
+        Button {
+          draftTint = nil
+          model.config.currentSurface.tintHex = hex
+        } label: {
+          Circle().fill(Color(hexString: hex)!)
+            .overlay(Circle().strokeBorder(Theme.text.opacity(0.3)))
+            .overlay {
+              if selected {
+                Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                  .foregroundStyle(Color.black)
+              }
+            }
+            .frame(width: 18, height: 18)
+            .frame(width: 24, height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(name) background tint")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(name)
+      }
+      Hairline(vertical: true).frame(height: 16)
+      ColorPicker("Custom background tint", selection: Binding(
+        get: { tint ?? Theme.palette.sidebar },
+        set: { draftTint = $0.hexString }
+      ), supportsOpacity: false)
+      .labelsHidden()
+      .help("Choose a custom background tint")
     }
   }
 

@@ -35,17 +35,8 @@ enum NotificationSnapshots: SnapshotArea {
       }
     }
     s.shot("notif-popover", CGSize(width: 340, height: 420)) { NotificationList() }
-    // Settings: the per-event switches under the master toggle, and a muted sidebar row's glyph.
+    // A muted sidebar row's glyph.
     m.setMuted(true, thread: t3.id)
-    s.shot("notif-settings", CGSize(width: 460, height: 230)) {
-      @Bindable var model = m
-      Form {
-        Toggle("Notifications when an agent needs input or finishes", isOn: $model.config.notifications)
-        NotificationEventToggles()
-        Toggle("Play a sound", isOn: $model.config.notifySound)
-      }
-      .formStyle(.grouped)
-    }
     s.shot("notif-muted-row", CGSize(width: 260, height: 70)) {
       VStack(alignment: .leading, spacing: 8) {
         ForEach([t2, t3]) { thread in

@@ -158,35 +158,3 @@ enum ExternalEditorTarget: Equatable {
     var isInvalid = false
   }
 }
-
-/// Settings › General: the editor "Open in Editor" and ⌘-clicked file links use.
-struct ExternalEditorSettingsSection: View {
-  @Environment(AppModel.self) private var model
-  /// What the setting does. Kept in state: working it out stats app folders and every PATH
-  /// entry, which `body` (re-run on each keystroke and redraw) must not do.
-  @State private var summary: ExternalEditorTarget.Summary?
-
-  var body: some View {
-    @Bindable var model = model
-    let setting = model.config.externalEditor
-    Section("Editor") {
-      TextField(
-        "Open files in", text: $model.config.externalEditor,
-        prompt: Text("Default app")
-      )
-      .font(Theme.mono(12))
-      .autocorrectionDisabled()
-      Text(summary?.text ?? " ")
-        .font(.callout).foregroundStyle(summary?.isInvalid == true ? AnyShapeStyle(Theme.red) : AnyShapeStyle(.secondary))
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    // Once when the section appears, so it never shows blank (and offscreen snapshots have it).
-    .onAppear { if summary == nil { summary = ExternalEditorTarget.summary(setting) } }
-    .task(id: setting) {
-      // While typing: after a pause, and off the main thread.
-      do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-      let fresh = await Task.detached(priority: .userInitiated) { ExternalEditorTarget.summary(setting) }.value
-      if !Task.isCancelled { summary = fresh }
-    }
-  }
-}

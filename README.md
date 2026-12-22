@@ -45,7 +45,7 @@ A lightweight native macOS app for working with all your coding agents in one pl
   session logs).
 - Notifications that say what happened, with **Allow Once** / **Deny** on the banner when it shows
   the whole shell command on one line (with its folder when that isn't the thread's checkout), plus a dock badge, unread dots in the sidebar, a menu bar extra and the ⌘K
-  command palette. Choose which events notify in Settings › General, or mute a single thread.
+  command palette. Choose which events notify in Settings › Notifications, or mute a single thread.
 
 ## Install
 

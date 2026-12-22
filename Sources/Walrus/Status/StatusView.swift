@@ -36,7 +36,7 @@ struct StatusView: View {
         // The settings replace the report rather than share the height with it, so a grouped
         // Form row is never sliced in half; the Form scrolls on its own.
         Form { StatusProjectControls(project: current, showSwitch: true) }
-          .formStyle(.grouped)
+          .settingsForm()
           .frame(maxHeight: .infinity)
       } else {
         content
@@ -548,10 +548,9 @@ struct StatusProjectControls: View {
       )
       .disabled(!isOn)
     } else {
-      LabeledContent("Settings", value: "The defaults in Settings › \(StatusFeature.name)")
+      LabeledContent("Settings", value: showSwitch ? "The defaults in Settings › \(StatusFeature.name)" : "The defaults above")
     }
-    Text(isOn ? scheduleSummary : "Off: nothing runs for this project.")
-      .font(.caption).foregroundStyle(.secondary)
+    Text(isOn ? scheduleSummary : "Off: nothing runs for this project.").settingsNote()
     if showSwitch {
       Button("All \(StatusFeature.name) Settings…") {
         settingsTab = .status
@@ -580,62 +579,49 @@ struct StatusSettingsTab: View {
   var expandedProject: UUID?
 
   static let about =
-    "\(StatusFeature.name) reads the saved transcripts of a project's open threads and lists, one row per "
-    + "thread, what needs your decision, what work is outstanding and what is blocked. Finished work isn't listed. "
-    + "It only reads: it never sends anything to your threads or resumes or stops them, and it can't change "
-    + "files. Each run is one short agent session in the agent's read-only mode, in Walrus's own folder and "
-    + "without Walrus's agent tools, deleted when it finishes."
+    "Lists what needs your decision, what is unfinished and what is blocked, from the saved transcripts of a "
+    + "project's open threads. It only reads: it never messages, resumes or stops your threads, and can't change "
+    + "files. Each run is one short read-only agent session, deleted when it finishes."
 
   var body: some View {
     @Bindable var model = model
     let status = model.config.status
-    Form {
-      Section {
-        Toggle("Enable \(StatusFeature.name)", isOn: $model.config.status.enabled)
-      } footer: {
-        Text(
-          Self.about
-            + (status.enabled
-              ? ""
-              : " Turned off, it is hidden everywhere but here and nothing runs. Saved reports are kept.")
-        )
-        .font(.caption).foregroundStyle(.secondary)
+    SettingsPage {
+      SettingsSection(
+        note: status.enabled
+          ? nil : "While it's off, it is hidden everywhere but here and nothing runs. Saved reports are kept."
+      ) {
+        SettingToggle(.status, Self.about, isOn: $model.config.status.enabled)
       }
       if status.enabled {
-        Section {
-          Toggle("Show the \(StatusFeature.name) button in the top bar", isOn: $model.config.status.showButton)
-          Toggle("Show how many threads have something open", isOn: $model.config.status.showBadge)
+        SettingsSection("Top bar") {
+          SettingToggle(
+            .statusButton, status.showButton ? nil : "Open it from the command palette (⌘K) instead.",
+            isOn: $model.config.status.showButton)
+          SettingToggle(.statusBadge, isOn: $model.config.status.showBadge)
             .disabled(!status.showButton)
-        } header: {
-          Text("Top bar")
-        } footer: {
-          if !status.showButton {
-            Text("Open it from the command palette (⌘K) instead.").font(.caption).foregroundStyle(.secondary)
-          }
         }
-        Section {
-          StatusSettingsFields(settings: $model.config.status.defaults)
-        } header: {
-          Text("Defaults")
-        } footer: {
-          Text(
-            StatusSchedule.summary(status.defaults) + " Projects use these unless they have separate settings. "
-              + "The default is Claude Sonnet at low effort. The “haiku” alias isn't offered: Claude Code runs it "
-              + "as Sonnet in the read-only mode \(StatusFeature.name) needs."
-          )
-          .font(.caption).foregroundStyle(.secondary)
+        SettingsSection(
+          "Defaults",
+          note: StatusSchedule.summary(status.defaults) + " Projects use these unless they have separate settings. "
+            + "Claude's “haiku” isn't offered: Claude Code runs it as Sonnet in the read-only mode "
+            + "\(StatusFeature.name) needs."
+        ) {
+          StatusSettingsFields(settings: $model.config.status.defaults, isDefaults: true)
         }
-        Section("Projects") {
-          if model.projects.isEmpty {
-            Text("Add a project to use \(StatusFeature.name).").foregroundStyle(.secondary)
+        SettingsSection(SettingID.statusProjects.title) {
+          Group {
+            if model.projects.isEmpty {
+              Text("Add a project to use \(StatusFeature.name).").foregroundStyle(Theme.textMuted)
+            }
+            ForEach(model.projects) { project in
+              StatusProjectRow(project: project, initiallyExpanded: project.id == expandedProject)
+            }
           }
-          ForEach(model.projects) { project in
-            StatusProjectRow(project: project, initiallyExpanded: project.id == expandedProject)
-          }
+          .setting(.statusProjects)
         }
       }
     }
-    .formStyle(.grouped)
   }
 }
 
@@ -656,35 +642,47 @@ struct StatusProjectRow: View {
     let status = project.status
     let isOn = status?.isOn != false
     let running = model.isStatusRunning(projectID)
-    DisclosureGroup(isExpanded: $expanded) {
-      StatusProjectControls(project: project, showSwitch: false)
-      HStack {
-        Button("Run Now") { model.runStatus(projectID) }
-          .disabled(!isOn || running)
-        if running { Button("Stop") { model.cancelStatus(projectID) } }
-        Button("Clear Result") { model.clearStatusResult(projectID) }
-          .disabled(!running && status?.lastRun == nil && status?.report == nil && status?.lastError == nil)
-        Spacer()
-      }
-    } label: {
-      HStack {
-        VStack(alignment: .leading, spacing: 1) {
-          Text(project.name).lineLimit(1)
-          Text(Self.line(status, isOn: isOn, running: running))
-            .font(.caption)
-            .foregroundStyle(isOn && !running && status?.lastError != nil ? Color.red : Color.secondary)
-            .lineLimit(1)
-            .truncationMode(.tail)
+    HStack(spacing: 10) {
+      Button { withAnimation(Theme.snappy) { expanded.toggle() } } label: {
+        HStack(spacing: 10) {
+          Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Theme.textMuted)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+          VStack(alignment: .leading, spacing: 2) {
+            Text(project.name).lineLimit(1)
+            Text(Self.line(status, isOn: isOn, running: running))
+              .font(Theme.ui(11))
+              .foregroundStyle(isOn && !running && status?.lastError != nil ? Theme.red : Theme.textMuted)
+              .lineLimit(1)
+              .truncationMode(.tail)
+          }
+          Spacer(minLength: 8)
         }
-        Spacer()
-        Toggle(
-          "\(StatusFeature.name) for \(project.name)",
-          isOn: Binding(get: { isOn }, set: { model.setStatusOn($0, for: projectID) })
-        )
-        .labelsHidden()
-        .toggleStyle(.switch)
-        .controlSize(.small)
+        .contentShape(Rectangle())
       }
+      .buttonStyle(.plain)
+      .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+      Toggle(
+        "\(StatusFeature.name) for \(project.name)",
+        isOn: Binding(get: { isOn }, set: { model.setStatusOn($0, for: projectID) })
+      )
+      .labelsHidden()
+      .toggleStyle(.switch)
+      .controlSize(.mini)
+    }
+    if expanded {
+      Group {
+        StatusProjectControls(project: project, showSwitch: false)
+        HStack {
+          Button("Run Now") { model.runStatus(projectID) }
+            .disabled(!isOn || running)
+          if running { Button("Stop") { model.cancelStatus(projectID) } }
+          Button("Clear Result") { model.clearStatusResult(projectID) }
+            .disabled(!running && status?.lastRun == nil && status?.report == nil && status?.lastError == nil)
+          Spacer()
+        }
+      }
+      .padding(.leading, 20)
     }
   }
 
@@ -704,21 +702,33 @@ struct StatusProjectRow: View {
   }
 }
 
+private struct StatusDefaultsAnchor: ViewModifier {
+  let id: SettingID
+  let isDefaults: Bool
+  func body(content: Content) -> some View {
+    if isDefaults { content.setting(id) } else { content }
+  }
+}
+
 /// The fields shared by the defaults and a project's own settings.
 struct StatusSettingsFields: View {
   @Environment(AppModel.self) private var model
   @Binding var settings: StatusSettings
+  /// The defaults are what search finds; a project's own copy of a field is not.
+  var isDefaults = false
 
   private var offer: AgentOffer? { model.statusOffers?.first { $0.id == settings.agent } }
 
   var body: some View {
-    Picker("Run", selection: $settings.intervalMinutes) {
+    Picker(SettingID.statusSchedule.title, selection: $settings.intervalMinutes) {
       ForEach(Self.withCurrent(StatusSettings.intervalChoices, settings.intervalMinutes), id: \.self) {
         Text(StatusSettings.intervalLabel($0)).tag($0)
       }
     }
+    .modifier(anchor(.statusSchedule))
     .onAppear { model.refreshStatusOffers() }
-    Toggle("Only when threads have had new activity", isOn: $settings.onlyWhenActive)
+    Toggle(SettingID.statusOnlyActive.title, isOn: $settings.onlyWhenActive)
+      .modifier(anchor(.statusOnlyActive))
       .disabled(settings.intervalMinutes == nil)
     // Clear model/effort only when the user picks a different agent; using onChange would
     // also fire after "Reset to Default" and wipe the defaults it just installed.
@@ -740,9 +750,10 @@ struct StatusSettingsFields: View {
         Text("\(model.agentName(settings.agent)) (off)").tag(settings.agent)
       }
     }
+    .modifier(anchor(.statusAgent))
     if let warning = model.statusAgentWarning(settings) {
       Label(warning, systemImage: "exclamationmark.triangle.fill")
-        .font(.caption)
+        .font(Theme.ui(11))
         .foregroundStyle(Theme.amber)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -750,24 +761,34 @@ struct StatusSettingsFields: View {
       Text("Agent default").tag(String?.none)
       ForEach(modelChoices, id: \.self) { Text($0).tag(String?.some($0)) }
     }
+    .modifier(anchor(.statusModel))
     Picker("Effort", selection: $settings.effort) {
       Text("Agent default").tag(String?.none)
       ForEach(effortChoices, id: \.self) { Text($0).tag(String?.some($0)) }
     }
+    .modifier(anchor(.statusEffort))
     Picker("Threads per run", selection: $settings.maxThreads) {
       ForEach(Self.withCurrent(StatusSettings.maxThreadsChoices, settings.maxThreads), id: \.self) {
         Text("Up to \($0)").tag($0)
       }
     }
+    .modifier(anchor(.statusThreads))
     .help("Threads waiting on a permission are picked first, then the most recent")
     Picker("Time limit", selection: $settings.timeoutMinutes) {
       ForEach(Self.withCurrent(StatusSettings.timeoutChoices, settings.timeoutMinutes), id: \.self) {
         Text("\($0) minute\($0 == 1 ? "" : "s")").tag($0)
       }
     }
+    .modifier(anchor(.statusTimeLimit))
     .help("A run that takes longer is stopped and reported as failed")
-    Button("Reset Agent to Default (\(StatusSettings.defaultAgentLabel))") { settings = settings.resettingAgent() }
+    LabeledContent {
+      Button("Reset") { settings = settings.resettingAgent() }
+    } label: {
+      SettingLabel("Reset the agent", "Back to \(StatusSettings.defaultAgentLabel).")
+    }
   }
+
+  private func anchor(_ id: SettingID) -> StatusDefaultsAnchor { StatusDefaultsAnchor(id: id, isDefaults: isDefaults) }
 
   /// A hand-edited value outside the presets stays selectable instead of showing blank.
   static func withCurrent<V: Hashable>(_ choices: [V], _ current: V) -> [V] {

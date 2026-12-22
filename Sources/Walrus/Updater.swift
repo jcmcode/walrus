@@ -121,31 +121,3 @@ struct CheckForUpdatesButton: View {
       .disabled(!updater.isAvailable || !updater.canCheckForUpdates)
   }
 }
-
-/// Settings › General › Updates.
-struct UpdateSettingsSection: View {
-  @State private var updater = AppUpdater.shared
-
-  var body: some View {
-    @Bindable var updater = updater
-    Section("Updates") {
-      LabeledContent("Version", value: AppUpdater.currentVersion)
-      if updater.isAvailable {
-        Toggle("Automatically check for updates", isOn: $updater.automaticallyChecks)
-        Toggle("Automatically download and install updates", isOn: $updater.automaticallyDownloads)
-          .disabled(!updater.automaticallyChecks)
-        HStack {
-          Button("Check for Updates…") { updater.checkForUpdates() }
-            .disabled(!updater.canCheckForUpdates)
-          if let last = updater.lastCheck {
-            Text("Last checked \(last.formatted(.relative(presentation: .named)))")
-              .font(.callout).foregroundStyle(.secondary)
-          }
-        }
-      } else {
-        Text("Updates are available in the bundled app (scripts/bundle.sh), not `swift run` builds.")
-          .font(.callout).foregroundStyle(.secondary)
-      }
-    }
-  }
-}

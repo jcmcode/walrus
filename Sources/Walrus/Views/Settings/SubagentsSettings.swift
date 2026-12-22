@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Settings → Subagents: configure cross-agent MCP + skill injection per agent,
-/// inspect live bridge health, apply immediately to open sessions, or relaunch the setup flow.
+/// Settings › Subagents: which agents can start each other and how those subagents run, the
+/// bridge's live health, applying changes to open sessions, and the setup flow again.
 struct SubagentsSettings: View {
   @Environment(AppModel.self) private var model
   @State private var readiness: [String: SubagentCoordinator.AgentReadiness] = [:]
@@ -15,129 +15,112 @@ struct SubagentsSettings: View {
     @Bindable var model = model
     let helperFound = model.subagentCoordinator.resolvedHelperPath != nil
 
-    Form {
-      Section("Bridge Status") {
-        Toggle("Enable cross-agent subagents", isOn: $model.config.subagentsEnabled)
-
-        HStack(spacing: 8) {
-          Circle()
-            .fill(statusColor(helperFound: helperFound))
-            .frame(width: 8, height: 8)
-          VStack(alignment: .leading, spacing: 2) {
-            Text(statusHeadline(helperFound: helperFound))
-              .font(.callout.weight(.medium))
-            Text(statusSubtitle(helperFound: helperFound))
-              .font(.system(.caption, design: .monospaced))
-              .foregroundStyle(.secondary)
-              .lineLimit(1).truncationMode(.middle)
-          }
-          Spacer()
-          Button("Setup Flow…") { showSetupSheet = true }
-          Button("Apply to Sessions") { applyNow() }
-            .disabled(!model.config.subagentsEnabled || !helperFound)
-        }
-
-        if let applyStatus {
-          HStack(spacing: 6) {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            Text(applyStatus).font(.caption).foregroundStyle(.secondary)
-          }
-        }
-      }
-
-      Section {
-        HStack {
-          Text("Agent").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-          Spacer()
-          Text("Can invoke").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            .frame(width: 78, alignment: .center)
-          Text("As subagent").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            .frame(width: 82, alignment: .center)
-        }
-
-        ForEach($model.config.agents) { $spec in
-          let info = readiness[spec.id]
+    let on = model.config.subagentsEnabled
+    SettingsPage {
+      SettingsSection {
+        SettingToggle(
+          .subagents, "Any agent you allow below can hand work to another as a full session.",
+          isOn: $model.config.subagentsEnabled)
+        VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 8) {
-            AgentLogo(agent: spec.id, size: 14)
-              .frame(width: 18)
+            Circle()
+              .fill(statusColor(helperFound: helperFound))
+              .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 2) {
-              HStack(spacing: 6) {
-                Text(spec.name)
-                  .foregroundStyle(spec.enabled ? .primary : .secondary)
-                readinessPill(spec: spec, info: info)
-              }
-              if spec.enabled, let info {
-                Text(info.transportCaption)
-                  .font(.caption2)
-                  .foregroundStyle(.secondary)
-              }
+              Text(statusHeadline(helperFound: helperFound))
+              Text(statusSubtitle(helperFound: helperFound))
+                .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
+                .lineLimit(1).truncationMode(.middle)
             }
             Spacer()
-            Toggle("", isOn: $spec.canInvokeSubagents)
-              .labelsHidden()
-              .toggleStyle(.switch)
-              .controlSize(.small)
-              .disabled(!spec.enabled || !model.config.subagentsEnabled)
-              .frame(width: 78, alignment: .center)
-            Toggle("", isOn: $spec.allowAsSubagent)
-              .labelsHidden()
-              .toggleStyle(.switch)
-              .controlSize(.small)
-              .disabled(!spec.enabled || !model.config.subagentsEnabled)
-              .frame(width: 82, alignment: .center)
+            Button("Setup…") { showSetupSheet = true }
+              .help("Go through the subagent setup again")
+            Button("Apply to Sessions") { applyNow() }
+              .disabled(!on || !helperFound)
+              .help("Reconnect open sessions with these settings")
           }
-          .padding(.vertical, 2)
+          if let applyStatus {
+            Label(applyStatus, systemImage: "checkmark.circle.fill").settingsNote()
+          }
         }
-      } header: {
-        Text("Participating Agents")
-      } footer: {
-        Text("“Can invoke” attaches the Walrus MCP bridge and skill to that agent. “As subagent” lets other agents launch it.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
+        .setting(.subagentBridge)
       }
 
-      Section("Execution & Safety") {
-        Toggle("Auto-approve permissions inside spawned subagents", isOn: $model.config.subagentAutoApprove)
-          .disabled(!model.config.subagentsEnabled)
-        Picker("Max nesting depth", selection: $model.config.subagentMaxDepth) {
-          Text("1 (direct subagents only)").tag(1)
+      SettingsSection(SettingID.subagentRoles.title) {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 9) {
+          GridRow {
+            Text("Agent").frame(maxWidth: .infinity, alignment: .leading)
+            Text("Can start others").gridColumnAlignment(.center)
+            Text("Can be started").gridColumnAlignment(.center)
+          }
+          .font(Theme.ui(11, .semibold)).foregroundStyle(Theme.textMuted)
+          ForEach($model.config.agents) { $spec in
+            let info = readiness[spec.id]
+            Hairline().gridCellColumns(3)
+            GridRow {
+              HStack(spacing: 10) {
+                AgentLogo(agent: spec.id, size: 16).frame(width: 18).opacity(spec.enabled ? 1 : 0.5)
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(spec.name).foregroundStyle(spec.enabled ? Theme.text : Theme.textMuted)
+                  if !spec.enabled {
+                    Text("Off in Agents").settingsNote()
+                  } else if let info {
+                    (Text(info.chatStatus).foregroundStyle(info.acpReady ? Theme.green : Theme.amber)
+                      + Text(" · \(info.transportCaption)").foregroundStyle(Theme.textMuted))
+                      .font(Theme.ui(11)).lineLimit(1)
+                  }
+                }
+              }
+              roleSwitch("\(spec.name) can start others", $spec.canInvokeSubagents)
+                .disabled(!spec.enabled || !on)
+              roleSwitch("\(spec.name) can be started", $spec.allowAsSubagent)
+                .disabled(!spec.enabled || !on)
+            }
+          }
+        }
+        .padding(.vertical, 3)
+        .setting(.subagentRoles)
+      }
+
+      SettingsSection("How subagents run") {
+        SettingToggle(.subagentApprove, isOn: $model.config.subagentAutoApprove)
+        Picker(selection: $model.config.subagentMaxDepth) {
+          Text("1 level (no subagents of subagents)").tag(1)
           Text("2 levels").tag(2)
           Text("3 levels").tag(3)
           Text("4 levels").tag(4)
           if ![1, 2, 3, 4].contains(model.config.subagentMaxDepth) {
             Text("\(model.config.subagentMaxDepth) levels").tag(model.config.subagentMaxDepth)
           }
+        } label: {
+          SettingLabel(.subagentDepth)
         }
-        .disabled(!model.config.subagentsEnabled)
-        Picker("Worktree policy", selection: $model.config.subagentWorktreePolicy) {
-          Text("Prefer inherit (default)").tag(SubagentWorktreePolicy.preferInherit)
-          Text("Prefer worktree").tag(SubagentWorktreePolicy.preferWorktree)
-          Text("Require worktree").tag(SubagentWorktreePolicy.require)
-          Text("Forbid worktree").tag(SubagentWorktreePolicy.forbid)
+        .setting(.subagentDepth)
+        Picker(selection: $model.config.subagentWorktreePolicy) {
+          Text("Same folder unless asked (default)").tag(SubagentWorktreePolicy.preferInherit)
+          Text("New worktree unless asked").tag(SubagentWorktreePolicy.preferWorktree)
+          Text("Always a new worktree").tag(SubagentWorktreePolicy.require)
+          Text("Never a new worktree").tag(SubagentWorktreePolicy.forbid)
+        } label: {
+          SettingLabel(.subagentWorktrees)
         }
-        .disabled(!model.config.subagentsEnabled)
+        .setting(.subagentWorktrees)
       }
+      .disabled(!on)
 
-      Section {
-        Toggle(
-          "Install walrus-subagents skill globally",
+      SettingsSection {
+        SettingToggle(
+          .subagentSkill,
+          "In ~/.agents/skills, kept current by app updates. Subagent tools work in Chat and Terminal UI without it.",
           isOn: Binding(
             get: { model.globalSubagentSkillEnabled },
             set: { setGlobalSkill($0) }
-          )
-        )
+          ))
         if let skillError {
-          Text(skillError).font(.caption).foregroundStyle(.red)
+          Text(skillError).settingsNote(Theme.red)
         }
-      } header: {
-        Text("Packaged Skill")
-      } footer: {
-        Text("Walrus installs the global skill in ~/.agents/skills and keeps it current with app updates. You can turn it off and still use the subagent tools in Chat and Terminal UI.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
       }
     }
-    .formStyle(.grouped)
     .task(id: model.config.agents) { await refreshDiagnostics() }
     .sheet(isPresented: $showSetupSheet) {
       SubagentSetupSheet(isFirstRun: false)
@@ -145,40 +128,27 @@ struct SubagentsSettings: View {
     }
   }
 
+  private func roleSwitch(_ title: String, _ isOn: Binding<Bool>) -> some View {
+    Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+  }
+
   private func statusColor(helperFound: Bool) -> Color {
-    if !model.config.subagentsEnabled { return .secondary }
-    if !helperFound || !model.subagentBridgeRunning { return .orange }
-    return .green
+    if !model.config.subagentsEnabled { return Theme.textFaint }
+    if !helperFound || !model.subagentBridgeRunning { return Theme.amber }
+    return Theme.green
   }
 
   private func statusHeadline(helperFound: Bool) -> String {
-    if !model.config.subagentsEnabled { return "Cross-agent subagents disabled" }
-    if !helperFound { return "walrus-mcp helper binary not found" }
-    if !model.subagentBridgeRunning { return "Bridge not running" }
-    return "Bridge active — auto-applied to Chat, and to Claude, Codex and Antigravity Terminal UI"
+    if !model.config.subagentsEnabled { return "Subagents are off" }
+    if !helperFound { return "The walrus-mcp helper is missing" }
+    if !model.subagentBridgeRunning { return "The bridge isn't running" }
+    return "Ready in Chat, and in Claude, Codex and Antigravity Terminal UI"
   }
 
   private func statusSubtitle(helperFound: Bool) -> String {
     if !model.config.subagentsEnabled { return "Turn on to let agents spawn and message each other" }
     if !helperFound { return "Rebuild with scripts/bundle.sh --install or swift build" }
     return model.sessionHost?.bridgePath ?? model.subagentCoordinator.bridge.socketPath
-  }
-
-  @ViewBuilder
-  private func readinessPill(spec: AgentSpec, info: SubagentCoordinator.AgentReadiness?) -> some View {
-    if !spec.enabled {
-      pill("Disabled", color: .secondary)
-    } else if let info {
-      pill(info.chatStatus, color: info.acpReady ? .green : .orange)
-    }
-  }
-
-  private func pill(_ text: String, color: Color) -> some View {
-    Text(text)
-      .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-      .foregroundStyle(color)
-      .padding(.horizontal, 5).padding(.vertical, 1)
-      .background(color.opacity(0.14), in: Capsule())
   }
 
   private func refreshDiagnostics() async {
@@ -198,7 +168,7 @@ struct SubagentsSettings: View {
       applyStatus =
         "Saved. \(result.deferred) active/TUI session\(result.deferred == 1 ? "" : "s") will apply on next reconnect or restart."
     } else {
-      applyStatus = "Saved and active — applies automatically when sessions start."
+      applyStatus = "Saved. It applies when sessions start."
     }
   }
 

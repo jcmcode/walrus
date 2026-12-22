@@ -2,36 +2,37 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Appearance › App Icon: pick a glyph (classic or a mascot) and its colors, from a preset
+/// Settings › App icon: pick a glyph (classic or a mascot) and its colors, from a preset
 /// palette, the theme accent, or custom colors. Changes apply live to the Dock and menu bar.
-struct AppIconSettingsSections: View {
+struct AppIconSettingsPage: View {
   @Environment(AppModel.self) private var model
 
   private var settings: AppIconSettings { model.config.appIcon }
   private var look: AppIconLook { AppIconLook(settings, accentHex: model.config.accentHex) }
 
   var body: some View {
-    Section {
-      AppIconPreview(glyph: AppIconGlyph.resolve(settings.glyph), look: look)
-      AdaptiveGrid(minimum: 74, maximum: 92, spacing: 10) {
-        ForEach(AppIconGlyph.all) { glyph in
-          GlyphTile(glyph: glyph, look: look, selected: AppIconGlyph.resolve(settings.glyph) == glyph) {
-            model.config.appIcon.glyph = glyph.id
-          }
+    SettingsPage {
+      SettingsSection(note: "Shown in the Dock, Finder, the app switcher and the menu bar.") {
+        AppIconPreview(glyph: AppIconGlyph.resolve(settings.glyph), look: look)
+      }
+
+      SettingsSection(SettingID.iconColors.title) {
+        PaletteRow().setting(.iconColors)
+        if settings.palette == AppIconSettings.customPalette {
+          CustomIconColors()
         }
       }
-      .padding(.vertical, 4)
-    } header: {
-      Text("App Icon")
-    } footer: {
-      Text("Shown in the Dock, Finder, the app switcher and the menu bar.")
-        .font(.caption).foregroundStyle(.secondary)
-    }
 
-    Section("App Icon Colors") {
-      PaletteRow()
-      if settings.palette == AppIconSettings.customPalette {
-        CustomIconColors()
+      SettingsSection(SettingID.iconGlyph.title) {
+        AdaptiveGrid(minimum: 68, maximum: 92, spacing: 8) {
+          ForEach(AppIconGlyph.all) { glyph in
+            GlyphTile(glyph: glyph, look: look, selected: AppIconGlyph.resolve(settings.glyph) == glyph) {
+              model.config.appIcon.glyph = glyph.id
+            }
+          }
+        }
+        .padding(.vertical, 4)
+        .setting(.iconGlyph)
       }
     }
   }
@@ -44,10 +45,10 @@ private struct AppIconPreview: View {
 
   var body: some View {
     HStack(spacing: 16) {
-      Image(nsImage: look.image(glyph, size: 96)).frame(width: 96, height: 96)
+      Image(nsImage: look.image(glyph, size: 80)).frame(width: 80, height: 80)
       VStack(alignment: .leading, spacing: 6) {
-        Text(glyph.name).font(.headline)
-        Text(glyph.detail).font(.caption).foregroundStyle(.secondary)
+        Text(glyph.name).font(Theme.ui(14, .semibold))
+        Text(glyph.detail).settingsNote()
         HStack(spacing: 0) {
           ForEach([false, true], id: \.self) { dark in
             Image(nsImage: glyph.menuBarIcon).renderingMode(.template)
@@ -80,10 +81,10 @@ private struct GlyphTile: View {
           .padding(3)
           .overlay(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
-              .strokeBorder(selected ? Color.accentColor : hovering ? Color.primary.opacity(0.2) : .clear, lineWidth: 2)
+              .strokeBorder(selected ? Theme.accent : hovering ? Theme.text.opacity(0.2) : .clear, lineWidth: 2)
           )
-        Text(glyph.name).font(.system(size: 10.5)).lineLimit(1).truncationMode(.tail)
-          .foregroundStyle(selected ? .primary : .secondary)
+        Text(glyph.name).font(Theme.ui(10)).lineLimit(1).truncationMode(.tail)
+          .foregroundStyle(selected ? Theme.text : Theme.textMuted)
       }
       .frame(maxWidth: .infinity)
       .contentShape(Rectangle())
@@ -103,7 +104,7 @@ private struct PaletteRow: View {
   private var entries: [(id: String, name: String, look: AppIconLook?)] {
     AppIconPalette.presets.map { ($0.id, $0.name, AppIconLook($0)) }
       + [
-        (AppIconSettings.accentPalette, "Theme Accent", AppIconLook(AppIconLook.accentPalette(model.config.accentHex))),
+        (AppIconSettings.accentPalette, "Theme accent", AppIconLook(AppIconLook.accentPalette(model.config.accentHex))),
         (AppIconSettings.customPalette, "Custom", nil),
       ]
   }
@@ -112,7 +113,7 @@ private struct PaletteRow: View {
     let current = model.config.appIcon.palette
     let known = AppIconPalette.preset(current) != nil
       || current == AppIconSettings.accentPalette || current == AppIconSettings.customPalette
-    AdaptiveGrid(minimum: 30, maximum: 34, spacing: 3) {
+    AdaptiveGrid(minimum: 30, maximum: 34, spacing: 2) {
       ForEach(entries, id: \.id) { entry in
         let selected = entry.id == current || (!known && entry.id == AppIconPalette.classic.id)
         Button { select(entry.id) } label: {
@@ -158,8 +159,8 @@ private struct PaletteSwatch: View {
       }
     }
     .frame(width: 24, height: 24)
-    .overlay(Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
-    .overlay(Circle().strokeBorder(selected ? Color.primary.opacity(0.75) : .clear, lineWidth: 1.5).padding(-3.5))
+    .overlay(Circle().strokeBorder(Theme.text.opacity(0.15), lineWidth: 1))
+    .overlay(Circle().strokeBorder(selected ? Theme.text.opacity(0.75) : .clear, lineWidth: 1.5).padding(-3.5))
     .padding(3.5)
   }
 }
@@ -186,7 +187,7 @@ private struct CustomIconColors: View {
     if !model.config.appIcon.backgroundEnd.isEmpty {
       colorRow("Gradient end", hex: $model.config.appIcon.backgroundEnd, tints: Self.backgroundTints)
     }
-    colorRow("Walrus", hex: $model.config.appIcon.ink, tints: Self.inkTints)
+    colorRow("Walrus drawing", hex: $model.config.appIcon.ink, tints: Self.inkTints)
     LabeledContent("Glow") {
       Slider(value: $model.config.appIcon.glow, in: 0...1).frame(maxWidth: 220)
     }
@@ -199,8 +200,8 @@ private struct CustomIconColors: View {
           let active = hex.wrappedValue.caseInsensitiveCompare(ColorHex.string(tint)) == .orderedSame
           Button { hex.wrappedValue = ColorHex.string(tint) } label: {
             Circle().fill(Color(hex: tint)).frame(width: 16, height: 16)
-              .overlay(Circle().strokeBorder(Color.primary.opacity(0.15), lineWidth: 1))
-              .overlay(Circle().strokeBorder(active ? Color.primary.opacity(0.75) : .clear, lineWidth: 1.5).padding(-3))
+              .overlay(Circle().strokeBorder(Theme.text.opacity(0.15), lineWidth: 1))
+              .overlay(Circle().strokeBorder(active ? Theme.text.opacity(0.75) : .clear, lineWidth: 1.5).padding(-3))
               .padding(3)
           }
           .buttonStyle(.plain)
