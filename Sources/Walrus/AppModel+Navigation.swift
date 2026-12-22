@@ -78,7 +78,7 @@ extension AppModel {
     // Only an owner actually in view: behind its zoomed terminal (or under the markdown
     // panel) the chat isn't in front, so jumping to it is not "already there".
     guard let owner = workspace.owner(of: active), owner != active,
-      workspace.watchedPane(covered: markdownCoveredPanes) == owner
+      watchedPane == owner
     else { return active }
     return owner
   }

@@ -271,6 +271,7 @@ final class AppModel {
         id != workspace.active || projectID != spaces.active
       else { return }
       spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
+      revealPanes()
       focusPaneContent(id)
       persist()
     }
@@ -296,6 +297,7 @@ final class AppModel {
     let token = UUID()
   }
   func focusComposer(_ id: UUID) {
+    guard !codeHidesPanes else { return }  // see `revealPanes`
     releaseMarkdownFocus()
     composerFocus = ComposerFocusRequest(thread: id)
   }
@@ -349,6 +351,7 @@ final class AppModel {
       guard let selection else { return }
       // No shell in a folder that isn't there: tmux would start it in the home folder.
       if newValue, missingWorktrees.contains(selection) || worktreeWork.contains(selection) { return NSSound.beep() }
+      if newValue { revealPanes() }
       if newValue { terminalThreads.insert(selection) } else { terminalThreads.remove(selection) }
     }
   }
@@ -550,9 +553,9 @@ final class AppModel {
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
-  /// Panes lying under the markdown panel, reported by `MarkdownDockHost` (only it knows the
-  /// geometry) for the layout it measured. Read through `markdownCoveredPanes`.
-  var markdownCoverage = MarkdownCoverage()
+  /// The window has no room for a chat beside the editor. The one thing about Code view that
+  /// has to be measured (`MarkdownDockHost`); which panes it hides follows from the model.
+  var codeIsNarrow = false
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
   /// Why a checkout's file list is empty when `git ls-files` failed (nil entry: no failure).
@@ -701,7 +704,10 @@ final class AppModel {
     existingSession(thread)?.cancelComposerFileCheck()
     drafts[thread] = merged
     draftRestores[thread, default: 0] += 1
-    if focus { focusComposer(thread) }
+    if focus {
+      if paneProject(thread) == spaces.active { revealPanes() }
+      focusComposer(thread)
+    }
   }
 
   /// Unsent composer drafts, keyed by thread. Every change is saved (debounced) so a
@@ -1002,6 +1008,7 @@ final class AppModel {
     guard isAvailable(id) else { showMainWindow(); return }
     selection = id
     showMainWindow()
+    revealPanes()
     // Asked for by name: seen now if the window already has the keyboard (otherwise when
     // it gets it), even when it was the thread in front all along.
     threadBecameVisible(force: true)
@@ -1043,6 +1050,7 @@ final class AppModel {
         threadInfo(for: target).flatMap(companionOwner(for:))?.id == owner
       })
     else { return false }
+    if edge != nil { showSplit() }
     didPlace(id, previousOwner: owner)
     return true
   }
@@ -1057,6 +1065,7 @@ final class AppModel {
         threadInfo(for: pane).flatMap(companionOwner(for:))?.id == owner
       })
     else { return false }
+    showSplit()
     didPlace(id, previousOwner: owner)
     return true
   }
@@ -1137,6 +1146,7 @@ final class AppModel {
   /// it focus. A chat that is off screen is opened first so the two appear together.
   func attachCompanion(_ pane: UUID, to owner: ThreadInfo) {
     releaseMarkdownFocus()  // the new pane takes the keys, so the panel's shortcuts let go
+    revealPanes()
     leaveBoards()
     showMainWindow()
     if spaces.active != owner.projectID || !workspace.threadIDs.contains(owner.id) {
@@ -1300,9 +1310,13 @@ final class AppModel {
     return threadInfo(for: page.thread.id)
   }
 
-  /// The browser pane for `thread` is in its project's workspace.
+  /// The browser pane for `thread` is in its project's workspace, and not behind the code.
   func isBrowserShown(for thread: ThreadInfo) -> Bool {
     guard let page = browsers.page(thread: thread.id) else { return false }
+    if thread.projectID == spaces.active {
+      if codeHidesPanes { return false }
+      if let beside = codeViewPane, beside != page.id { return false }
+    }
     return spaces.layout(for: thread.projectID).threadIDs.contains(page.id)
   }
 
@@ -1435,6 +1449,7 @@ final class AppModel {
     guard workspace.threadIDs.contains(id) else { return }
     leaveBoards()
     workspace.open(id)
+    revealPanes()
     focusPaneContent(id)
     persist()
   }
@@ -1444,6 +1459,7 @@ final class AppModel {
   /// navigation and clicks on a pane's bar use it, so the highlighted pane and the one receiving
   /// keys never diverge.
   func focusPaneContent(_ id: UUID) {
+    guard !codeHidesPanes else { return }  // see `revealPanes`
     // The keyboard leaves the markdown panel, so its ⌘S / ⇧⌘P / Esc must stop winning.
     releaseMarkdownFocus()
     if let thread = threadInfo(for: id) {
@@ -1466,6 +1482,10 @@ final class AppModel {
   /// ⌥⌘→ / ⌥⌘←: the next or previous visible pane, in screen order, wrapping around.
   func cyclePane(by offset: Int) {
     guard isMainWindowKey else { return }
+    stepPane(by: offset)
+  }
+
+  func stepPane(by offset: Int) {
     let ids = workspace.threadIDs
     guard ids.count > 1 else { return }
     let index = workspace.active.flatMap { ids.firstIndex(of: $0) } ?? 0
@@ -1499,6 +1519,11 @@ final class AppModel {
     // The markdown panel floats over the panes: ⌘W there is its tab's close (asking about
     // unsaved edits; the last tab hides the panel), never the pane or window underneath.
     if markdownPanelFocused, let dock = markdownDock, MarkdownPanelHitArea.holdsKeyboard(in: main) {
+      if let doc = dock.selected { closeMarkdown(doc, in: dock) } else { hideMarkdownPanel() }
+      return
+    }
+    // Nothing behind the editor closes unseen: with no pane in sight ⌘W is the editor's.
+    if codeHidesPanes, let dock = markdownDock {
       if let doc = dock.selected { closeMarkdown(doc, in: dock) } else { hideMarkdownPanel() }
       return
     }

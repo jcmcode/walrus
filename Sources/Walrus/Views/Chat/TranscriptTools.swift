@@ -55,7 +55,7 @@ final class TranscriptCommands {
     guard model.githubProject == nil, model.gitGraphProject == nil,
       model.openRambleID == nil, !model.showingNewChat
     else { return nil }
-    return model.workspace.watchedPane(covered: model.markdownCoveredPanes)
+    return model.watchedPane
       .flatMap { model.threadInfo(for: $0)?.id }
   }
 

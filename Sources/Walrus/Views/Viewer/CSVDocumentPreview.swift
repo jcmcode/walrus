@@ -145,10 +145,9 @@ extension AppModel {
     return chat
   }
 
-  /// An expanded panel or a panel covering the receiving chat would hide the draft.
+  /// The chat is brought beside the editor, so the draft is in view (`revealPanes`).
   func insertCSVSelection(_ prompt: String, in thread: UUID) {
     if selection != thread { selection = thread }
-    if markdownDock?.expanded == true || markdownCoveredPanes.contains(thread) { hideMarkdownPanel() }
     insertIntoComposer(prompt, thread: thread)
   }
 }

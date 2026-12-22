@@ -256,6 +256,7 @@ enum EditorSnapshots: SnapshotArea {
       try checkIntelligence(m, chat: chat, checkout: checkout, window: window, tmp: tmp, shots: shots, live: true)
     }
     try checkTabs(m, tmp: tmp)
+    try checkViews(tmp: tmp, checkout: checkout)
 
     // Typing in a long file: the main thread's share of one key, with the panel mounted.
     let long = checkout.appendingPathComponent("Long.swift")
@@ -281,6 +282,131 @@ enum EditorSnapshots: SnapshotArea {
     print(String(format: "editor typing, 20,000 lines: %.1f ms a key, slowest %.1f", ms(total) / 20, ms(slowest)))
     session.cancel()
     for open in dock.docs { open.close() }
+  }
+
+  /// Agents and Code are two views of one workspace: the split survives the trip, one chat is
+  /// beside the code and it can be changed, and the others count as out of sight.
+  private static func checkViews(tmp: URL, checkout: URL) throws {
+    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "views: " + what) } }
+    let project = Project(name: "app", path: checkout.path)
+    let chats = ["claude", "codex", "agy"].map { ThreadInfo(projectID: project.id, agent: $0, title: $0, cwd: checkout.path) }
+    let m = Snapshots.scratchModel(in: tmp, prefix: "views-")
+    m.projects = [project]
+    m.threads = chats
+    m.selection = chats[0].id
+    for chat in chats { _ = m.session(for: chat, cachedItems: []) }
+    m.placeThread(chats[1].id, beside: chats[0].id, edge: .trailing)
+    m.placeThread(chats[2].id, beside: chats[1].id, edge: .bottom)
+    m.activatePane(chats[0].id)
+    let split = m.workspace.root
+    let size = CGSize(width: 1100, height: 700)
+    let host = NSHostingView(rootView: MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
+      .environment(m).frame(width: size.width, height: size.height))
+    let window = Snapshots.hiddenWindow(host, size: size)
+    defer {
+      window.contentView = nil
+      window.close()
+      for doc in m.markdownDock?.docs ?? [] { doc.close() }
+    }
+    /// The width each chat's composer is laid out at, as mounted.
+    func composers() -> [ComposerNSTextView] { host.descendants(of: ComposerNSTextView.self) }
+    func settle(_ covered: Set<UUID>) -> Bool {
+      Snapshots.wait(upTo: 4, step: 0.03) { m.markdownCoveredPanes == covered }
+    }
+    try expect(!m.showingCode && settle([]), "starts with the agents")
+    let mounted = Set(composers().map(ObjectIdentifier.init))
+    try expect(mounted.count == 3, "three chats are mounted: \(mounted.count)")
+
+    m.openFile("package.json", in: chats[0].id)
+    try expect(m.showingCode && m.codeViewPane == chats[0].id && settle([chats[1].id, chats[2].id]), "code with the chat it was opened from")
+    m.focusPane(chats[2].id)
+    try expect(m.showingCode && m.codeViewPane == chats[2].id && settle([chats[0].id, chats[1].id]), "another chat beside the code")
+    m.markdownDock?.expanded = true
+    try expect(settle(Set(chats.map(\.id))), "no chat in sight with the chat hidden")
+    m.insertCSVSelection("look", in: chats[1].id)
+    try expect(m.showingCode && m.markdownDock?.expanded == false && settle([chats[0].id, chats[2].id])
+      && m.drafts[chats[1].id] == "look", "a hand-off shows the chat it went to, beside the code")
+
+    m.toggleMarkdownPanel()
+    try expect(!m.showingCode && settle([]) && m.workspace.root == split && m.workspace.zoomed == nil, "the split comes back untouched")
+    try expect(Set(composers().map(ObjectIdentifier.init)) == mounted, "no chat was remounted")
+    m.toggleMarkdownPanel()
+
+    // Asking for a pane shows it; hiding the chats takes the keyboard from them.
+    m.focusPane(chats[0].id)
+    guard let dock = m.markdownDock else { throw MarkdownSnapshots.Failure(description: "no dock") }
+    try expect(Snapshots.wait(upTo: 3, step: 0.03) { window.firstResponder is ComposerNSTextView }, "the chat has the keyboard")
+    let field = NSTextField(frame: NSRect(x: 600, y: 300, width: 100, height: 20))
+    host.addSubview(field)
+    dock.expanded = true
+    try expect(Snapshots.wait(upTo: 3, step: 0.03) { !(window.firstResponder is ComposerNSTextView) } && m.codeHidesPanes,
+      "a hidden chat loses the keyboard: \(String(describing: window.firstResponder)), hides \(m.codeHidesPanes), focused \(dock.focused), requests \(dock.focusRequests) seen \(dock.selected?.editorIfCode?.focusRequests ?? -1), window \(dock.selected?.editorIfCode?.text.window === window)")
+    // Only a chat's keyboard is moved: someone typing a question for an agent keeps their place.
+    dock.expanded = false
+    _ = settle(Set(chats.map(\.id)).subtracting([m.selection!]))
+    window.makeFirstResponder(field)
+    let typing = window.firstResponder
+    dock.expanded = true
+    Snapshots.spin(0.3)
+    try expect(window.firstResponder === typing, "a field in the editor keeps the keyboard")
+    field.removeFromSuperview()
+    m.stepPane(by: 1)
+    try expect(!dock.expanded && settle(Set(chats.map(\.id)).subtracting([m.selection!])), "stepping to a pane shows it")
+    // What happens by itself leaves the user in the code.
+    dock.expanded = true
+    m.focusComposer(chats[0].id)
+    m.focusPaneContent(chats[1].id)
+    try expect(dock.expanded && m.showingCode, "a pane closing in the background doesn't bring the chats back")
+    m.select(m.selection!)  // a notification for the chat already in front
+    try expect(!dock.expanded, "so does asking for the one behind the editor")
+    dock.expanded = true
+    m.showTerminal = true
+    try expect(!dock.expanded, "and a terminal drawer")
+    m.showTerminal = false
+    // Too narrow for both: the pane wins and the window goes back to the agents.
+    _ = settle([])
+    m.codeIsNarrow = true
+    m.focusPane(chats[0].id)
+    m.codeIsNarrow = false
+    try expect(!m.showingCode && dock.docs.count == 1, "no room: back to the agents")
+    window.makeFirstResponder(nil)
+    Snapshots.spin(0.3)
+    m.toggleZoom(chats[0].id)
+    m.showCode()
+    try expect(settle([chats[1].id, chats[2].id]), "code beside the zoomed chat: beside \(chats.firstIndex { $0.id == m.codeViewPane }.map(String.init) ?? "none"), covered \(m.markdownCoveredPanes.compactMap { id in chats.firstIndex { $0.id == id } }.sorted()), code \(m.showingCode), alone \(dock.expanded) \(m.codeIsNarrow), zoomed \(chats.firstIndex { $0.id == m.workspace.zoomed } ?? -1)")
+    // Let the focus asked for above land first: a composer that takes the keyboard selects its chat.
+    window.makeFirstResponder(nil)
+    Snapshots.spin(0.3)
+    m.activatePane(chats[1].id)
+    try expect(settle([chats[0].id, chats[2].id]) && m.watchedPane == chats[1].id, "the chat on screen is the one watched, whatever is zoomed")
+    m.hideMarkdownPanel()
+    try expect(m.workspace.zoomed == nil, "going back shows the split, not another chat's zoom")
+    m.showCode()
+    _ = m.placeThread(chats[1].id, beside: chats[0].id, edge: .trailing)
+    try expect(!m.showingCode, "asking for a split shows it")
+    m.showCode()
+    let rearranged = m.workspace.root
+    host.rootView = MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
+      .environment(m).frame(width: size.width, height: size.height)
+
+    // Squeezing the editor, or showing it again, never slides the code under the line numbers.
+    guard let doc = m.markdownDock?.selected else { throw MarkdownSnapshots.Failure(description: "no file") }
+    let scroll = doc.editor.scroll
+    try expect(Snapshots.wait(upTo: 3, step: 0.03) { scroll.window === window }, "mounted")
+    for fraction in [0.3, 0.7, 0.5] {
+      m.markdownDock?.widthFraction = fraction
+      Snapshots.spin(0.15)
+      try expect(scroll.leftEdge < 0 && scroll.isAtLeft, "code starts beside the numbers at \(fraction): \(scroll.contentView.bounds.minX) of \(scroll.leftEdge)")
+    }
+    m.toggleMarkdownPanel()
+    Snapshots.spin(0.1)
+    m.toggleMarkdownPanel()
+    try expect(Snapshots.wait(upTo: 3, step: 0.03) { scroll.window === window } && scroll.isAtLeft, "and after coming back")
+
+    m.toggleMarkdownPanel()
+    try expect(!m.showingCode && settle([]) && m.workspace.root == rearranged && m.workspace.zoomed == nil, "back to the same split")
+    try expect(m.markdownDock?.docs.count == 1, "the file is still open")
+    print("editor views: ok")
   }
 
   /// Marks "wrong" as an error, offers two names, and defines everything on line 2 of Defs.swift.
@@ -514,4 +640,66 @@ enum EditorSnapshots: SnapshotArea {
     try expect(Snapshots.wait(upTo: 6, step: 0.03) { back.docs.count == tabs.tabs.count - 1 }, "a deleted file's tab goes")
     print("editor tabs: ok")
   }
+
+  /// The whole window in the layouts people work in: one chat, a pair and a quartet, with the
+  /// editor open and with Files beside it, at a laptop's size.
+  static func layouts(_ r: Snapshots.Renderer) {
+    let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+      .appendingPathComponent("walrus-editor-layouts-\(UUID().uuidString)")
+    let checkout = tmp.appendingPathComponent("walrus")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let files = ["Sources/App/Measure.swift", "Sources/App/Main.swift", "Sources/Core/Store.swift", "Tests/StoreTests.swift", "README.md"]
+    for file in files {
+      let url = checkout.appendingPathComponent(file)
+      try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? committed.write(to: url, atomically: true, encoding: .utf8)
+    }
+    _ = Shell.run(["git", "-C", checkout.path, "init", "-q"])
+    let project = Project(name: "walrus", path: checkout.path)
+    let titles = [("claude", "Tidy the table layout"), ("codex", "Migration tests"), ("agy", "Release notes"), ("claude", "Audit file watchers")]
+    let chats = titles.map { ThreadInfo(projectID: project.id, agent: $0.0, title: $0.1, cwd: checkout.path, branch: "main") }
+    for panes in [1, 2, 4] {
+      for withFiles in [false, true] {
+        let m = Snapshots.scratchModel(in: tmp, prefix: "\(panes)\(withFiles)-")
+        m.projects = [project]
+        m.threads = chats
+        m.selection = chats[0].id
+        for chat in chats { _ = m.session(for: chat, cachedItems: Array(DemoData.items.prefix(4))) }
+        if panes > 1 { m.placeThread(chats[1].id, beside: chats[0].id, edge: .trailing) }
+        if panes > 2 {
+          m.placeThread(chats[2].id, beside: chats[0].id, edge: .bottom)
+          m.placeThread(chats[3].id, beside: chats[1].id, edge: .bottom)
+        }
+        m.activatePane(chats[0].id)
+        for file in files.prefix(3) { m.openFile(file, in: chats[0].id) }
+        if withFiles { m.openInspector(.files) }
+        Snapshots.Renderer(dir: r.dir, model: m).shot(
+          "layout-\(panes)\(withFiles ? "-files" : "")", CGSize(width: 1440, height: 860), settle: 0.7) { RootView() }
+        if panes == 4, !withFiles {
+          let shots = Snapshots.Renderer(dir: r.dir, model: m)
+          // One of the others wants an answer while you are in the code.
+          m.existingSession(chats[1].id)?.status = .needsInput
+          m.existingSession(chats[2].id)?.status = .working
+          shots.shot("layout-small", CGSize(width: 1000, height: 640), settle: 0.7) { RootView() }
+          m.markdownDock?.selected?.text += "// edited\n"
+          m.toggleMarkdownPanel()
+          shots.shot("layout-agents", CGSize(width: 1440, height: 860), settle: 0.7) { RootView() }
+          for doc in m.markdownDock?.docs ?? [] {
+            if let dock = m.markdownDock { m.removeMarkdown(doc, from: dock) }
+          }
+          m.showCode()
+          shots.shot("layout-empty", CGSize(width: 1440, height: 860), settle: 0.7) { RootView() }
+          m.openFile("README.md", in: chats[0].id)
+          m.showDiff = false
+          shots.shot("layout-document", CGSize(width: 1440, height: 860), settle: 0.7) { RootView() }
+        }
+        for doc in m.markdownDock?.docs ?? [] { doc.close() }
+      }
+    }
+  }
+}
+
+@MainActor
+enum LayoutSnapshots: SnapshotArea {
+  static func render(_ r: Snapshots.Renderer) { EditorSnapshots.layouts(r) }
 }

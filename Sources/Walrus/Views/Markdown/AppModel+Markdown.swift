@@ -11,7 +11,7 @@ final class MarkdownDock {
   var docs: [MarkdownDocument] = []
   var selectedID: UUID?
   var visible = false
-  /// Fills the whole workspace instead of its right side.
+  /// The chat beside the editor is hidden.
   var expanded = false
   /// The user's own width (fraction of the workspace), nil follows the layout.
   var widthFraction: Double?
@@ -21,48 +21,76 @@ final class MarkdownDock {
   var focusRequests = 0
 
   var selected: MarkdownDocument? { docs.first { $0.id == selectedID } ?? docs.last }
-  var isShown: Bool { visible && !docs.isEmpty }
+  /// Code view is on. It can be on with nothing open: the user picks a file there.
+  var isShown: Bool { visible }
   var hasUnsaved: Bool { docs.contains(where: \.isDirty) }
-  /// The user's width, else half the workspace once there is code to read: lines of code need
-  /// more room than the prose the default was made for.
-  var preferredFraction: Double? { widthFraction ?? (docs.contains(where: \.isCode) ? 0.5 : nil) }
-}
-
-/// What the markdown panel covers, with the layout it was measured on (`MarkdownDockHost`
-/// reports it a view update after the layout changes). A report for another project or
-/// another arrangement of panes says nothing about this one.
-struct MarkdownCoverage: Equatable {
-  struct Layout: Equatable {
-    var project: UUID?
-    var root: WorkspaceNode?
-    var zoomed: UUID?
-  }
-  var layout: Layout?
-  var panes: Set<UUID> = []
+  /// Only documents are open, no code.
+  var isProse: Bool { !docs.isEmpty && !docs.contains(where: \.isCode) }
 }
 
 extension AppModel {
   /// The active project's markdown panel, if it has ever had one.
   var markdownDock: MarkdownDock? { markdownProjectID.flatMap { markdownDocks[$0] } }
 
-  /// The layout the window shows now, as `MarkdownCoverage` keys it.
-  var markdownCoverageLayout: MarkdownCoverage.Layout {
-    MarkdownCoverage.Layout(project: markdownProjectID, root: workspace.root, zoomed: workspace.zoomed)
-  }
-
-  /// Panes of the active workspace lying under the markdown panel right now. A chat there
-  /// isn't being watched. Empty while the panel hasn't measured the current layout (see
-  /// `markdownCoveragePending`). Setting it reports coverage for the current layout.
+  /// Panes of the active workspace that Code view keeps out of sight: all but the one beside
+  /// the editor, or every one when it fills the window. Chats there aren't being watched.
+  /// Worked out, not reported by the views: a report that came late, or not at all, had
+  /// notifications count a hidden chat as seen.
   var markdownCoveredPanes: Set<UUID> {
-    get { markdownCoverage.layout == markdownCoverageLayout ? markdownCoverage.panes : [] }
-    set { markdownCoverage = MarkdownCoverage(layout: markdownCoverageLayout, panes: newValue) }
+    guard let dock = markdownDock, dock.isShown else { return [] }
+    let all = Set(workspace.threadIDs)
+    guard !dock.expanded, !codeIsNarrow, let beside = workspace.active else { return all }
+    return all.subtracting([beside])
   }
 
-  /// The panel is up over a layout it hasn't reported on yet (just after a project switch, a
-  /// pane opening or a zoom), so which panes it hides is unknown. Visibility isn't settled
-  /// until it reports: a chat under it must not be marked read in the meantime.
-  var markdownCoveragePending: Bool {
-    markdownDock?.isShown == true && markdownCoverage.layout != markdownCoverageLayout
+  /// The one pane beside the editor in Code view; nil while the workspace shows its split. It
+  /// follows the selection, so picking a chat anywhere puts that chat beside the code.
+  var codeViewPane: UUID? {
+    guard markdownDock?.isShown == true, workspace.threadIDs.count > 1 else { return nil }
+    return workspace.active
+  }
+
+  /// A new chat in a project with no panes is laid out like any other, with the code beside it.
+  var showingCode: Bool {
+    markdownDock?.isShown == true && (showingWorkspace || (newChatProject != nil && workspace.root == nil && !coveredByBoard))
+  }
+
+  private var coveredByBoard: Bool { openRambleID != nil || githubProject != nil || gitGraphProject != nil }
+
+  /// The editor fills the window: no pane can be seen, so none may be typed into or closed.
+  var codeHidesPanes: Bool {
+    guard let dock = markdownDock, showingCode else { return false }
+    return dock.expanded || codeIsNarrow
+  }
+
+  /// The pane being watched, as the window shows it: in Code view that is the one beside the
+  /// editor, whatever is zoomed in the split behind it.
+  var watchedPane: UUID? {
+    workspace.watchedPane(covered: markdownCoveredPanes, ignoringZoom: codeViewPane != nil)
+  }
+
+  /// The user asked for a pane (picked a chat, stepped to one, opened a terminal, handed code
+  /// to a chat): an editor filling the window makes room for it, or gives way when there is
+  /// none. Only for that. What happens by itself (an agent closing its browser, a shell
+  /// ending, a project switch) must not move the user out of the code; it goes through
+  /// `focusComposer` and `focusPaneContent`, which do nothing while the panes are hidden.
+  func revealPanes() {
+    guard let dock = markdownDock, dock.isShown else { return }
+    if dock.expanded { dock.expanded = false }
+    if codeIsNarrow { leaveCode(dock) }
+  }
+
+  private func leaveCode(_ dock: MarkdownDock) {
+    dock.focused = false
+    let active = workspace.active
+    // Another chat was picked beside the code: the split comes back, not the zoom of the old one.
+    if let zoomed = workspace.zoomed, zoomed != active { toggleZoom(zoomed) }
+    dock.visible = false
+  }
+
+  /// A split was asked for: show it. Code view has room for one of the two.
+  func showSplit() {
+    if let dock = markdownDock, dock.isShown { leaveCode(dock) }
   }
 
   /// The panel has the user's attention (its ⌘S, not a note pane's).
@@ -171,19 +199,17 @@ extension AppModel {
     for url in panel.urls { openPanelDocument(url.path) }
   }
 
-  /// The top bar's button and ⇧⌘M: hide the panel, show it again, or, with nothing open,
-  /// list the project's files to pick from (a new document when there is no chat to list for).
+  /// ⇧⌘M: from the agents to the code and back.
   func toggleMarkdownPanel() {
-    if let dock = markdownDock, dock.isShown {
-      hideMarkdownPanel()
-    } else if let dock = markdownDock, !dock.docs.isEmpty {
-      present(dock)
-    } else if chromeThread != nil {
-      leaveBoards()
-      openInspector(.files)
-    } else {
-      newMarkdown()
-    }
+    if showingCode { hideMarkdownPanel() } else { showCode() }
+  }
+
+  /// Code view, with the project's files listed when there is nothing open to show.
+  func showCode() {
+    guard let pid = markdownProjectID else { return }
+    let dock = dock(for: pid)
+    present(dock)
+    if dock.docs.isEmpty, chromeThread != nil { openInspector(.files) }
   }
 
   /// The keyboard is being moved into a pane (navigation, a composer focus request): the panel
@@ -194,14 +220,10 @@ extension AppModel {
     dock.focused = false
   }
 
-  /// Slide the panel away. Its documents stay open (unsaved edits included).
+  /// Back to the agents, in the split they were in. Documents stay open (unsaved edits included).
   func hideMarkdownPanel() {
     guard let dock = markdownDock, dock.visible else { return }
-    dock.focused = false
-    withAnimation(Self.markdownAnimation) {
-      dock.visible = false
-      dock.expanded = false
-    }
+    withAnimation(Self.markdownAnimation) { leaveCode(dock) }
     if let id = selection { focusComposer(id) }
   }
 
@@ -239,9 +261,8 @@ extension AppModel {
     doc.close()
     if dock.docs.count == 1 {
       // The last tab: slide the panel out first so its content doesn't vanish mid-animation.
-      dock.focused = false
       withAnimation(Self.markdownAnimation) {
-        dock.visible = false
+        leaveCode(dock)
         dock.expanded = false
       }
       dock.docs.removeAll()

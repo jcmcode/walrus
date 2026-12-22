@@ -266,9 +266,9 @@ enum MarkdownSnapshots: SnapshotArea {
     m.closeMarkdown(doc, in: dock)
     try expect(dock.docs.isEmpty && !dock.isShown, "panel gone with its last tab")
 
-    // With nothing open the toggle lists the files to pick from; it hides a shown panel.
+    // With nothing open Code view lists the files to pick from; the toggle goes back again.
     m.toggleMarkdownPanel()
-    try expect(!dock.isShown && m.showDiff && m.inspectorTab == .files, "toggle offers the files")
+    try expect(dock.isShown && dock.docs.isEmpty && m.showDiff && m.inspectorTab == .files, "code view offers the files")
     m.newMarkdown()
     try expect(dock.isShown && dock.selected?.isUntitled == true, "a new document")
     m.toggleMarkdownPanel()

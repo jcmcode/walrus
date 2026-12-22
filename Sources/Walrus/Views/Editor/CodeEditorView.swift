@@ -42,11 +42,40 @@ struct CodeEditorView: NSViewRepresentable {
   }
 }
 
+/// Keeps the start of the lines in view through a resize. The line numbers lie over the left of
+/// the scrolled area, so its left edge is a negative offset, and AppKit goes back to zero when
+/// the view is squeezed or moved to another window: the code then starts under the numbers.
+final class CodeScrollView: NSScrollView {
+  /// The offset at which a line's first character is just clear of the line numbers.
+  var leftEdge: CGFloat {
+    contentView.constrainBoundsRect(NSRect(origin: NSPoint(x: -10_000, y: contentView.bounds.minY), size: contentView.bounds.size)).minX
+  }
+  var isAtLeft: Bool { contentView.bounds.minX <= leftEdge + 0.5 }
+
+  func scrollToLeft() {
+    guard contentView.bounds.minX != leftEdge else { return }
+    contentView.scroll(to: NSPoint(x: leftEdge, y: contentView.bounds.minY))
+    reflectScrolledClipView(contentView)
+  }
+
+  override func tile() {
+    let left = isAtLeft
+    super.tile()
+    if left { scrollToLeft() }
+  }
+
+  override func setFrameSize(_ size: NSSize) {
+    let left = isAtLeft
+    super.setFrameSize(size)
+    if left { scrollToLeft() }
+  }
+}
+
 /// One document's text view and what drives it. Highlighting and change marks are computed
 /// off the main thread for one revision of the text and dropped if it has moved on.
 @MainActor
 final class CodeEditorHost: NSObject, NSTextViewDelegate {
-  let scroll = NSScrollView()
+  let scroll = CodeScrollView()
   let text: CodeTextView
   var focusRequests = 0
   private(set) var index = LineIndex()
@@ -145,10 +174,12 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
 
   func move(into container: NSView) {
     completion.dismiss()
+    let left = scroll.isAtLeft
     scroll.removeFromSuperview()
     scroll.frame = container.bounds
     scroll.autoresizingMask = [.width, .height]
     container.addSubview(scroll)
+    if left { scroll.scrollToLeft() }
   }
 
   func takeKeyboard() {
@@ -279,7 +310,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     if on {
       text.setFrameSize(NSSize(width: scroll.contentSize.width, height: text.frame.height))
       container.size = NSSize(width: scroll.contentSize.width, height: .greatestFiniteMagnitude)
-      scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.contentView.bounds.minY))
+      scroll.scrollToLeft()
     } else {
       container.size = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
       text.sizeToFit()

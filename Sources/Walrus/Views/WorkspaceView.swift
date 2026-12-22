@@ -17,6 +17,7 @@ struct SessionDrag: Codable, Transferable {
 
 struct WorkspaceView: View {
   @Environment(AppModel.self) private var model
+  @Environment(\.workspaceCovered) private var covered
   let root: WorkspaceNode
   @State private var drop = DragPreview<PaneDropZone>()
   /// A divider drag in progress. It stays local until the drag ends: writing the model on
@@ -30,13 +31,15 @@ struct WorkspaceView: View {
 
   var body: some View {
     GeometryReader { proxy in
-      let zoomed = model.workspace.zoomed.flatMap { root.threadIDs.contains($0) ? $0 : nil }
+      // Code view shows one pane the way zooming does, without changing what is zoomed.
+      let solo = model.codeViewPane.flatMap { root.threadIDs.contains($0) ? $0 : nil }
+      let zoomed = solo ?? model.workspace.zoomed.flatMap { root.threadIDs.contains($0) ? $0 : nil }
       let shown = liveResize.map { root.resizing($0.divider, fraction: $0.fraction) } ?? root
       let layout = WorkspaceGeometry(root: shown, viewport: proxy.size) { id in
         model.terminalThreads.contains(id)
           ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
       }
-      let multiple = layout.panes.count > 1
+      let multiple = layout.panes.count > 1 && solo == nil
       let paneIDs = Set(layout.panes.map(\.id))
       let current = model.workspace
       let content = zoomed == nil ? layout.size : proxy.size
@@ -53,14 +56,14 @@ struct WorkspaceView: View {
               let hidden = zoomed != nil && zoomed != pane.id
               let frame = zoomed == pane.id ? CGRect(origin: .zero, size: proxy.size) : pane.frame
               SessionPane(
-                id: pane.id, size: frame.size, multiple: multiple, zoomed: zoomed == pane.id,
+                id: pane.id, size: frame.size, multiple: multiple, zoomed: solo == nil && zoomed == pane.id,
                 anyZoomed: zoomed != nil, paneIDs: paneIDs,
                 group: current.group(containing: pane.id), closeHelp: Self.closeHelp(pane.id, in: current), drop: drop,
                 frame: pane.frame, workspace: layout.size, panes: zoomed == nil ? layout.panes.count : 1
               )
               .frame(width: frame.width, height: frame.height)
               .offset(x: frame.minX, y: frame.minY)
-              .environment(\.terminalPaneVisible, !hidden)
+              .environment(\.terminalPaneVisible, !hidden && !covered)
               .opacity(hidden ? 0 : 1)
               .allowsHitTesting(!hidden)
               .accessibilityHidden(hidden)
@@ -99,7 +102,7 @@ struct WorkspaceView: View {
       }
     }
     .background {
-      if multiple {
+      if multiple, model.codeViewPane == nil {
         // ⇧⌘↩ zooms the active pane (or restores the split), like iTerm.
         Button("Zoom Pane") { if let id = model.selection { model.toggleZoom(id) } }
           .keyboardShortcut(.return, modifiers: [.command, .shift])
@@ -107,7 +110,7 @@ struct WorkspaceView: View {
       }
     }
     .background {
-      if model.workspace.zoomed != nil { ZoomEscape { unzoomOnEscape() } }
+      if model.workspace.zoomed != nil, model.codeViewPane == nil { ZoomEscape { unzoomOnEscape() } }
     }
     .onDisappear { drop.clear() }
   }

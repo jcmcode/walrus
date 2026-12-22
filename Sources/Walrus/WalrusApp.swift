@@ -500,7 +500,7 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("d", modifiers: [.command, .shift])
       Button("Toggle Files") { model.toggleInspector(.files) }
         .keyboardShortcut("e", modifiers: [.command, .shift])
-      Button("Toggle Editor") {
+      Button(model.showingCode ? "Show Agents" : "Show Code") {
         model.showMainWindow()
         model.toggleMarkdownPanel()
       }

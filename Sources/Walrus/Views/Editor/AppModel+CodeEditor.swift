@@ -12,6 +12,21 @@ extension AppModel {
       ?? FileReference.relativePath(of: file.resolvingSymlinksInPath(), inside: folder.resolvingSymlinksInPath())
   }
 
+  /// `url`'s folder as the editor's header shows it: from its checkout down, with the branch
+  /// when that is a worktree. Nil outside the project.
+  func editorPlace(_ url: URL) -> (path: String, branch: String?)? {
+    guard let project = activeProject else { return nil }
+    let trees = threads.filter { $0.projectID == project.id && $0.isWorktree }
+    func folder(_ root: String) -> String? {
+      editorPath(url, in: root).map { ($0 as NSString).deletingLastPathComponent }
+    }
+    let name = (project.path as NSString).lastPathComponent
+    for tree in trees {
+      if let path = folder(tree.effectiveWorktreePath) { return (path.isEmpty ? name : path, tree.branch ?? "worktree") }
+    }
+    return folder(project.path).map { ($0.isEmpty ? name : $0, nil) }
+  }
+
   /// What is selected in `doc`, named for a chat in `cwd` (absolute from another checkout).
   func editorSelection(_ doc: MarkdownDocument, for cwd: String) -> EditorSelection? {
     guard let url = doc.url, doc.loaded, doc.loadError == nil else { return nil }
@@ -142,6 +157,7 @@ extension AppModel {
       submitComposerDraft(draft.trimmingCharacters(in: .whitespacesAndNewlines), in: session)
     }
     guard drafts[id] != nil else { return .sent(id) }
+    revealPanes()
     focusComposer(id)
     return .added(id)
   }

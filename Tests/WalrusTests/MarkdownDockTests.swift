@@ -2,97 +2,37 @@ import CoreGraphics
 import Foundation
 import WalrusCore
 
-/// The markdown panel's placement over the workspace, and names for new documents.
+/// How the editor and a chat share the window, and names for new documents.
 func markdownDockTests(_ t: T) throws {
   placementTests(t)
   namingTests(t)
   lineLocationTests(t)
 }
 
-private let A = UUID(uuidString: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")!
-private let B = UUID(uuidString: "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB")!
-private let C = UUID(uuidString: "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC")!
-private let D = UUID(uuidString: "DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD")!
-
-private func split(_ axis: SplitAxis, _ fraction: Double, _ a: WorkspaceNode, _ b: WorkspaceNode) -> WorkspaceNode {
-  .split(id: UUID(), axis: axis, fraction: fraction, first: a, second: b)
-}
-
 private func placementTests(_ t: T) {
   typealias G = MarkdownDockGeometry
-  let viewport = CGSize(width: 1200, height: 800)
-  func place(_ root: WorkspaceNode?, zoomed: Bool = false, expanded: Bool = false, fraction: Double? = nil,
-             width: CGFloat = 1200) -> G.Placement {
-    G.placement(root: root, viewport: CGSize(width: width, height: 800), zoomed: zoomed, expanded: expanded,
-                widthFraction: fraction)
+  func place(_ width: CGFloat = 1200, alone: Bool = false, fraction: Double? = nil, prose: Bool = false) -> G.Placement {
+    G.placement(viewport: width, alone: alone, widthFraction: fraction, prose: prose)
   }
+  // Code gets what the chat beside it doesn't need; documents get half.
+  t.eq(place(), G.Placement(mode: .push, width: 1200 - G.chatWidth))
+  t.eq(place().workspaceWidth(in: 1200), G.chatWidth)
+  t.eq(place(prose: true).width, 600)
+  t.eq(place(700).width, 350)  // a small window is shared evenly
+  t.eq(place(630).width, 630 - G.minimumWorkspace)  // but the chat keeps its minimum
+  // A dragged width is kept, and both sides keep their room.
+  t.eq(place(fraction: 0.6).width, 720)
+  t.eq(place(fraction: 0.95).width, 1200 - G.minimumWorkspace)
+  t.eq(place(fraction: 0.01).width, G.minimumWidth)
+  t.eq(place(fraction: .nan), place())
+  // The chat hidden, or a window too narrow for both: the editor alone.
+  t.eq(place(alone: true), G.Placement(mode: .cover, width: 1200))
+  t.eq(place(600), G.Placement(mode: .cover, width: 600))
+  t.eq(place(600).workspaceWidth(in: 600), 600)
 
-  // One session: the panel sits beside it, taking the smaller share.
-  let single = place(.pane(A))
-  t.eq(single.mode, .push)
-  t.eq(single.width, 456)
-  t.eq(single.workspaceWidth(in: 1200), 744)
-
-  // Left/right pair: covers most of the right session.
-  let pair = place(split(.horizontal, 0.5, .pane(A), .pane(B)))
-  t.eq(pair.mode, .cover)
-  t.eq(pair.width, 456)
-  t.eq(pair.workspaceWidth(in: 1200), 1200)
-
-  // What the panel hides (so a chat under it doesn't count as being watched): the right
-  // column of a pair, nothing when it sits beside a single session, everything when expanded.
-  func covered(_ root: WorkspaceNode, _ placement: G.Placement) -> Set<UUID> {
-    G.coveredPanes(root: root, viewport: viewport, placement: placement)
-  }
-  let pairRoot = split(.horizontal, 0.5, .pane(A), .pane(B))
-  t.eq(covered(pairRoot, place(pairRoot)), [B])
-  t.eq(covered(.pane(A), single), [])
-  t.eq(covered(pairRoot, place(pairRoot, expanded: true)), [A, B])
-  let grid = split(.horizontal, 0.5, split(.vertical, 0.5, .pane(A), .pane(C)), split(.vertical, 0.5, .pane(B), .pane(D)))
-  t.eq(covered(grid, place(grid)), [B, D])
-  // Dragged to under half of the column, the pane counts as in view again.
-  let wideRight = split(.horizontal, 0.3, .pane(A), .pane(B))
-  t.eq(covered(wideRight, place(wideRight, fraction: 0.3)), [])
-  t.eq(G.coveredPanes(root: nil, viewport: viewport, placement: pair), [])
-
-  // Quartet (two columns of two rows): covers the right column.
-  let quartet = place(split(.horizontal, 0.5, split(.vertical, 0.5, .pane(A), .pane(C)),
-                            split(.vertical, 0.5, .pane(B), .pane(D))))
-  t.eq(quartet.mode, .cover)
-  t.eq(quartet.width, pair.width)
-
-  // An uneven split follows its divider, but never gets narrower than the minimum.
-  let narrowRight = place(split(.horizontal, 0.8, .pane(A), .pane(B)))
-  t.eq(narrowRight.mode, .cover)
-  t.eq(narrowRight.width, G.minimumWidth)
-
-  // Top/bottom split has no right column: push.
-  t.eq(place(split(.vertical, 0.5, .pane(A), .pane(B))).mode, .push)
-  // A zoomed pane fills the workspace: push beside it.
-  t.eq(place(split(.horizontal, 0.5, .pane(A), .pane(B)), zoomed: true).mode, .push)
-  // No sessions at all: push (beside the empty state).
-  t.eq(place(nil).mode, .push)
-
-  // A layout wider than the viewport scrolls, so there's no fixed column to line up with.
-  let four = split(.horizontal, 0.25, .pane(A), split(.horizontal, 0.33, .pane(B), split(.horizontal, 0.5, .pane(C), .pane(D))))
-  t.eq(place(four, width: 900).mode, .push)
-
-  // The user's own width wins, in either mode, clamped.
-  let dragged = place(split(.horizontal, 0.5, .pane(A), .pane(B)), fraction: 0.7)
-  t.eq(dragged.mode, .cover)
-  t.eq(dragged.width, 840)
-  t.eq(place(.pane(A), fraction: 0.95).width, 1200 - G.minimumWorkspace)  // sessions keep room
-  t.eq(place(.pane(A), fraction: 0.01).width, G.minimumWidth)
-  t.eq(place(.pane(A), fraction: .nan).width, 456)
-
-  // Expanded, or a window too narrow for both: the panel covers everything.
-  t.eq(place(.pane(A), expanded: true), G.Placement(mode: .cover, width: 1200))
-  t.eq(place(.pane(A), width: 600), G.Placement(mode: .cover, width: 600))
-
-  // Dragging the leading edge sets the width.
   t.eq(G.fraction(width: 720, viewport: 1200), 0.6)
   t.eq(G.fraction(width: -400, viewport: 1200), Double(G.minimumWidth / 1200))
-  t.eq(G.fraction(width: 600, viewport: 0), G.defaultFraction)
+  t.eq(G.fraction(width: 600, viewport: 0), 0.5)
 
   // The inspector opens narrow, keeps a dragged width and leaves the sessions room.
   typealias I = InspectorGeometry
@@ -103,7 +43,9 @@ private func placementTests(_ t: T) {
   t.eq(I.width(stored: 2000, wide: false, viewport: 1200), 1200 - I.minimumWorkspace)
   t.eq(I.width(stored: 100, wide: false, viewport: 1200), I.minimumWidth)
   t.eq(I.width(stored: 500, wide: false, viewport: 400), I.minimumWidth)
-  _ = viewport
+  // Files has a narrower width of its own.
+  t.eq(I.width(stored: 0, wide: false, viewport: 1200, files: true), I.filesWidth)
+  t.eq(I.width(stored: 50, wide: false, viewport: 1200, files: true), I.filesMinimumWidth)
 }
 
 private func namingTests(_ t: T) {

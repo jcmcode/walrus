@@ -39,8 +39,8 @@ enum NavigationPalette {
     }
     if !model.projects.isEmpty {
       add(
-        "markdown", model.markdownDock?.isShown == true ? "Hide Editor" : "Show Editor",
-        symbol: "curlybraces", shortcut: "⇧⌘M", search: "toggle code markdown md document plan file"
+        "markdown", model.showingCode ? "Show Agents" : "Show Code",
+        symbol: "curlybraces", shortcut: "⇧⌘M", search: "toggle editor view split code markdown md document plan file"
       ) { model.toggleMarkdownPanel() }
     }
     add(
@@ -100,13 +100,14 @@ enum NavigationPalette {
     }
     // Zoom and close only while the panes are what the window shows, not behind a
     // board, where ⌘W closes the window and the layout would change unseen.
-    if model.showingWorkspace, let active = model.workspace.active, panes > 1 {
-      add(
+    if model.showingWorkspace, !model.codeHidesPanes, let active = model.workspace.active, panes > 1 {
+      // Code view shows one pane already; zooming would only change the split behind it.
+      if !model.showingCode { add(
         "zoom", model.workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane", in: "Navigation",
         symbol: model.workspace.zoomed != nil
           ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
         shortcut: "⇧⌘↩", search: "maximize split fullscreen"
-      ) { model.toggleZoom(active) }
+      ) { model.toggleZoom(active) } }
       // ⌘W's own rule decides what closing means for the pane (a terminal asks before ending
       // a running process, a browser is hidden, a chat leaves with its companions).
       add("pane-close", "Close Pane", in: "Navigation", symbol: "xmark.square", shortcut: "⌘W",

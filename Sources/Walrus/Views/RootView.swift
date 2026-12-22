@@ -173,6 +173,7 @@ private struct WorkspaceDetail: View {
   @Environment(AppModel.self) private var model
   /// The width the user dragged the inspector to, 0 until they have.
   @AppStorage("inspectorWidth") private var inspectorWidth: Double = 0
+  @AppStorage("filesPanelWidth") private var filesWidth: Double = 0
   /// Held here until the drag ends, so the defaults aren't written on every frame.
   @State private var liveInspectorWidth: CGFloat?
 
@@ -185,22 +186,25 @@ private struct WorkspaceDetail: View {
           .id(id)
       } else {
         GeometryReader { proxy in
+          let files = model.inspectorTab == .files
           let width = InspectorGeometry.width(
-            stored: liveInspectorWidth ?? CGFloat(inspectorWidth),
-            wide: liveInspectorWidth == nil && model.inspectorWide, viewport: proxy.size.width)
+            stored: liveInspectorWidth ?? CGFloat(files ? filesWidth : inspectorWidth),
+            wide: liveInspectorWidth == nil && model.inspectorWide, viewport: proxy.size.width, files: files)
           HStack(spacing: 0) {
             MarkdownDockHost(root: root) { WorkspaceView(root: root) }
               .frame(maxWidth: .infinity)
             if model.showDiff, let thread = model.chromeThread {
               PanelResizeHandle(label: "Resize inspector", panelWidth: width) { asked in
-                liveInspectorWidth = InspectorGeometry.clamp(asked, viewport: proxy.size.width)
+                liveInspectorWidth = InspectorGeometry.clamp(
+                  asked, viewport: proxy.size.width,
+                  minimum: files ? InspectorGeometry.filesMinimumWidth : InspectorGeometry.minimumWidth)
               } end: {
                 guard let live = liveInspectorWidth else { return }
-                inspectorWidth = Double(live)
+                if files { filesWidth = Double(live) } else { inspectorWidth = Double(live) }
                 model.inspectorWide = false  // the dragged width is the one to keep
                 liveInspectorWidth = nil
               } reset: {
-                inspectorWidth = 0
+                if files { filesWidth = 0 } else { inspectorWidth = 0 }
                 model.inspectorWide = false
               }
               InspectorPanel(cwd: thread.cwd, threadID: thread.id)

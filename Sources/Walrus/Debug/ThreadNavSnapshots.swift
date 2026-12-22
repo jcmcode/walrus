@@ -327,15 +327,15 @@ enum ThreadNavSnapshots: SnapshotArea {
         model.nextAttentionThread == chat.id && model.canNavigate(.attention, from: .palette))
       (waitingSession.status, erroredSession.status, chatSession.status) = statuses
       if let terminal { model.toggleZoom(terminal) }
-      model.markdownCoveredPanes = [chat.id]
+      model.showCode()  // the terminal is in focus, so it is what is beside the code
       model.threadBecameVisible()
-      check("not watched under the markdown panel",
+      check("not watched behind the code",
         model.watchedSessions.isEmpty && TranscriptCommands.shared.activeThread(model) == nil)
       model.notifyFinished(chat)
-      check("news for a chat under the markdown panel", model[unread: chat.id])
-      model.markdownCoveredPanes = []
+      check("news for a chat behind the code", model[unread: chat.id])
+      model.hideMarkdownPanel()
       model.threadBecameVisible()
-      check("read once the panel uncovers it", !model[unread: chat.id] && model.watchedSessions == [chat.id])
+      check("read once back with the agents", !model[unread: chat.id] && model.watchedSessions == [chat.id])
       // With the chat itself in focus the drawer's tab is read while it is open, else the
       // terminal beside it.
       model.cyclePane(by: 1)
@@ -347,15 +347,15 @@ enum ThreadNavSnapshots: SnapshotArea {
         model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
       model.showTerminal = false
       // A terminal not on screen beside the chat is never read: behind the zoomed chat, or
-      // under the markdown panel. Then it falls back to the (closed) drawer's tab.
+      // behind the code. Then it falls back to the (closed) drawer's tab.
       model.toggleZoom(chat.id)
       check("insert output skips a terminal behind the zoomed chat",
         model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
       model.toggleZoom(chat.id)
-      if let terminal { model.markdownCoveredPanes = [terminal] }
-      check("insert output skips a terminal under the markdown panel",
+      model.showCode()
+      check("insert output skips a terminal behind the code",
         model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
-      model.markdownCoveredPanes = []
+      model.hideMarkdownPanel()
       check("insert output reads the terminal beside the chat again",
         terminal.map { model.terminalOutputSource(for: chat).session == ScratchWindows.sessionName($0) } == true)
       // ⌘W on the terminal goes through its own close; the pane leaves and focus returns.
@@ -367,27 +367,23 @@ enum ThreadNavSnapshots: SnapshotArea {
       check("a chat pane is left", false)
     }
 
-    // Opening a notification for a chat in another project whose markdown panel is up: the
-    // panel measures the new layout a view update later, so until it reports, the chat is
-    // not settled as seen (it may lie under the panel).
+    // Opening a notification for a chat in another project that is showing code: the chat
+    // comes up beside it and is seen, even if the editor filled the window.
     let selectedBefore = model.selection
     model.selection = errored.id
-    model.newMarkdown()  // the other project's panel, shown
+    model.newMarkdown()  // the other project shows code
     let otherDock = model.markdownDock
+    otherDock?.expanded = true
+    model.threadBecameVisible()
+    check("not watched with the chat hidden", model.watchedSessions.isEmpty)
     model.selection = quiet.id
-    model.markdownCoveredPanes = []
     model.threadBecameVisible()
     postFinished(errored)
+    check("still unread in a project showing code", model[unread: errored.id])
     model.select(errored.id)
-    check("project switch waits for its panel's coverage",
-      model.activeProjectID == p2.id && model.markdownCoveragePending && model[unread: errored.id]
-        && model.watchedSessions.isEmpty)
-    model.markdownCoveredPanes = [errored.id]
-    model.threadBecameVisible()
-    check("still unread under that panel", model[unread: errored.id] && model.watchedSessions.isEmpty)
-    model.markdownCoveredPanes = []
-    model.threadBecameVisible()
-    check("read once its panel reports it uncovered", !model[unread: errored.id])
+    check("a notification brings its chat beside the code", model.activeProjectID == p2.id
+      && otherDock?.isShown == true && otherDock?.expanded == false && !model[unread: errored.id]
+      && model.watchedSessions == [errored.id])
     if let otherDock { for doc in otherDock.docs { model.closeMarkdown(doc, in: otherDock) } }
     model.selection = selectedBefore
     model.threadBecameVisible()
@@ -425,7 +421,7 @@ enum ThreadNavSnapshots: SnapshotArea {
     let expected = [
       "Collapse Sidebar", "Next Theme", "Previous Theme", "Open Note…", "Reload Terminal Config",
       "Next Thread", "Previous Thread", "Next Thread Needing Attention", "Focus Next Pane",
-      "Focus Previous Pane", "Zoom Pane", "Close Pane", "Show Editor",
+      "Focus Previous Pane", "Zoom Pane", "Close Pane", "Show Code",
       "Rename Thread…", "Archive Thread", "Delete Thread…",
     ]
     let missing = expected.filter { !titles.contains($0) }

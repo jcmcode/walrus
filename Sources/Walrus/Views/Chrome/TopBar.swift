@@ -53,7 +53,7 @@ struct TopBar: View {
             .frame(maxWidth: layout.leadingMaxWidth, alignment: .leading)
             .padding(.leading, 12)
           Spacer(minLength: 0)
-          trailing(searchCollapsed: layout.searchWidth == nil)
+          trailing(searchCollapsed: collapsedSearch)
             .padding(.horizontal, Theme.isGlass ? Self.glassPad : 0)
             .frame(height: Theme.isGlass ? Theme.topBarHeight - 6 : nil)
             .themedSurface(.controls, in: Capsule())
@@ -61,7 +61,7 @@ struct TopBar: View {
         }
         .frame(height: Theme.topBarHeight)
 
-        if let w = layout.searchWidth {
+        if !collapsedSearch, let w = layout.searchWidth {
           SearchField()
             .frame(width: w)
             .position(x: layout.searchCenterX, y: Theme.topBarHeight / 2)
@@ -88,7 +88,8 @@ struct TopBar: View {
     let count: CGFloat = (collapsed ? 4 : 3) + (showsStatusButton ? 1 : 0)
     // + hairline separator and the notifications bell.
     let glassExtra: CGFloat = Theme.isGlass ? 2 * Self.glassPad - 3 : 0
-    return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra
+    let views = model.projects.isEmpty ? 0 : ViewSwitch.width(labels: !collapsed) + 8
+    return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra + views
   }
 
   // MARK: Leading segment (over the sidebar)
@@ -187,6 +188,7 @@ struct TopBar: View {
 
   private func trailing(searchCollapsed: Bool) -> some View {
     HStack(spacing: Self.spacing) {
+      if !model.projects.isEmpty { ViewSwitch(labels: !searchCollapsed).padding(.trailing, 8) }
       if searchCollapsed {
         ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.showPalette.toggle() }
       }
@@ -225,6 +227,54 @@ struct TopBar: View {
         }
       NotificationBell()
     }
+  }
+}
+
+/// Agents or Code: the two things the window can be, always named and in one place. Code keeps
+/// one chat beside it; Agents is the split as it was left.
+struct ViewSwitch: View {
+  @Environment(AppModel.self) private var model
+  let labels: Bool
+
+  /// Fixed, because the top bar's layout is worked out from it.
+  static func width(labels: Bool) -> CGFloat { labels ? 148 : 66 }
+
+  var body: some View {
+    let code = model.showingCode
+    let unsaved = !code && model.markdownDock?.hasUnsaved == true
+    HStack(spacing: 0) {
+      side("Agents", symbol: "bubble.left.and.bubble.right", on: model.showingWorkspace && !code, help: "Your agents (⇧⌘M)") {
+        model.leaveBoards()
+        model.hideMarkdownPanel()
+      }
+      side("Code", symbol: "curlybraces", on: code, dot: unsaved,
+           help: unsaved ? "Code: unsaved changes (⇧⌘M)" : "Code, with one chat beside it (⇧⌘M)") { model.showCode() }
+    }
+    .padding(2)
+    .frame(width: Self.width(labels: labels), height: 26)
+    .outlined(Theme.raised, radius: Theme.radius)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("View")
+  }
+
+  private func side(
+    _ title: String, symbol: String, on: Bool, dot: Bool = false, help: String, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        Image(systemName: symbol).font(.system(size: 10.5, weight: .medium))
+        if labels { Text(title).font(Theme.ui(11.5, on ? .semibold : .medium)).fixedSize() }
+        if dot { Circle().fill(Theme.amber).frame(width: 5, height: 5) }
+      }
+      .foregroundStyle(on ? Theme.text : Theme.textMuted)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .background(on ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help(help)
+    .accessibilityLabel(dot ? "\(title), unsaved changes" : title)
+    .accessibilityAddTraits(on ? .isSelected : [])
   }
 }
 

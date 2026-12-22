@@ -141,18 +141,19 @@ struct FilesPanel: View {
           }
           .buttonStyle(.plain)
         }
+        let contents = searchMode == .contents
+        Button { searchMode = contents ? .names : .contents } label: {
+          Image(systemName: "text.magnifyingglass")
+            .font(.system(size: 11, weight: contents ? .semibold : .regular))
+            .foregroundStyle(contents ? Theme.accent : Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help(contents ? "Searching the text inside files. Click to search names." : "Search the text inside files")
+        .accessibilityLabel("Search the text inside files")
+        .accessibilityAddTraits(contents ? .isSelected : [])
       }
       .padding(.horizontal, 7).padding(.vertical, 4)
       .outlined(Theme.raised, radius: Theme.radius)
-
-      Picker("Search", selection: $searchMode) {
-        ForEach(FileSearchMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-      }
-      .pickerStyle(.segmented)
-      .labelsHidden()
-      .controlSize(.small)
-      .fixedSize()
-      .help("Search file names, or the text inside files")
 
       iconButton("doc.badge.plus", size: 11.5, help: "New file") { ask(.create(folder: "")) }
         .disabled(worktreeLocked)

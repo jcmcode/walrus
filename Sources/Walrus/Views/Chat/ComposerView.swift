@@ -5,6 +5,7 @@ import WalrusCore
 /// follow-up queuing, and prompt history. Enter sends, Shift-Enter inserts a newline.
 struct ComposerView: View {
   @Environment(AppModel.self) private var model
+  @Environment(\.workspaceCovered) private var covered
   @Bindable var session: ThreadSession
   @State private var text = ""
   @State private var popupIndex = 0
@@ -152,7 +153,7 @@ struct ComposerView: View {
             .allowsHitTesting(false)
           }
           ComposerTextView(
-            text: editorText, focused: $focused, height: $editorHeight, dropTargeted: dropTargeted,
+            text: editorText, focused: editorFocus, height: $editorHeight, dropTargeted: dropTargeted,
             revision: restoresSeen, sync: editor,
             onKey: { handleKey($0, $1) },
             onAttach: { model.attach($0, to: session.thread.id) }
@@ -200,7 +201,7 @@ struct ComposerView: View {
     }
     .onAppear {
       reloadDraft()
-      focused = model.selection == session.thread.id
+      focused = !covered && model.selection == session.thread.id
       // Another composer of this thread edited the draft: show it. Not this one's own edits.
       editor.adopt = { [self] in reloadDraft() }
       model.composerPeers.join(session.thread.id, editor)
@@ -212,6 +213,9 @@ struct ComposerView: View {
       if !isFocused { pendingMentionKey = nil }
       if isFocused { model.warmPromptRecall(for: session.thread) }
       if isFocused, model.workspace.threadIDs.contains(session.thread.id) { model.selection = session.thread.id }
+    }
+    .onChange(of: covered) { _, covered in
+      if covered { focused = false }
     }
     .onChange(of: model.selection) { _, id in
       if id != session.thread.id { focused = false }
@@ -244,6 +248,12 @@ struct ComposerView: View {
   private func reloadDraft() {
     text = model.drafts[session.thread.id] ?? ""
     restoresSeen = currentRevision
+  }
+
+  /// A focus request made just before the pane was covered lands after it. Read when it does,
+  /// so a composer that can't be seen never takes the keyboard.
+  private var editorFocus: Binding<Bool> {
+    Binding(get: { focused && !covered }, set: { focused = $0 })
   }
 
   /// The editor writes through here, so the model's draft changes in the same step as the

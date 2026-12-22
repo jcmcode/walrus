@@ -22,9 +22,6 @@ final class NotificationPrefs {
   /// The sessions last handled as visible, so layout changes that leave the same thread in
   /// front (a split being resized) don't mark it read or ask Notification Center again.
   @ObservationIgnored fileprivate var visible: Set<UUID> = []
-  /// A forced settle asked for while the markdown panel's coverage was pending, for when
-  /// it reports (`threadBecameVisible`).
-  @ObservationIgnored fileprivate var forceWhenCovered = false
   /// Which permission banner may still answer, per session. In memory only: banners from
   /// an earlier run can open their thread but never answer.
   @ObservationIgnored fileprivate var tickets = BannerTickets()
@@ -220,9 +217,7 @@ extension AppModel {
   var watchedSessions: Set<UUID> {
     guard showingWorkspace, !showPalette else { return [] }
     if mainWindowHasKeyboard {
-      // Until the markdown panel has measured this layout, nothing is known to be in view.
-      guard !markdownCoveragePending else { return [] }
-      return workspace.watchedPane(covered: markdownCoveredPanes).map { [$0] } ?? []
+      return watchedPane.map { [$0] } ?? []
     }
     if viewerSheetHasKeyboard, case .session(let child)? = SubagentNavigator.shared.path.last { return [child] }
     return []
@@ -262,17 +257,8 @@ extension AppModel {
       if jump.thread != active, jump.thread != active.flatMap({ workspace.owner(of: $0) }) { attentionJump = nil }
     }
     let prefs = notificationPrefs
-    // The markdown panel hasn't reported what it covers in this layout yet (a project
-    // switch, say): settle nothing until it has. Its report runs this again, once, and
-    // then with the force a call made meanwhile asked for (`select` of the thread in front).
-    if mainWindowHasKeyboard, markdownCoveragePending {
-      prefs.forceWhenCovered = prefs.forceWhenCovered || force
-      return
-    }
-    let forced = force || prefs.forceWhenCovered
-    prefs.forceWhenCovered = false
     let watched = watchedSessions
-    let seen = forced ? watched : watched.subtracting(prefs.visible)
+    let seen = force ? watched : watched.subtracting(prefs.visible)
     prefs.visible = watched
     for id in seen { sessionSeen(id) }
   }
@@ -418,7 +404,6 @@ extension AppModel {
       _ = workspace.active
       _ = workspace.zoomed
       _ = markdownCoveredPanes
-      _ = markdownCoveragePending
       _ = showingWorkspace
       _ = showPalette
       _ = SubagentNavigator.shared.path

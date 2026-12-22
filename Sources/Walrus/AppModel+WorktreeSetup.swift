@@ -198,8 +198,9 @@ extension AppModel {
     // too: the keyboard can stay on a pane the user can no longer see.
     let layout = spaces.layout(for: thread.projectID)
     let covered = spaces.active == thread.projectID ? markdownCoveredPanes : []
+    let inCode = spaces.active == thread.projectID && codeViewPane != nil
     let shown = visibleTerminals(of: thread).filter { pane in
-      (layout.zoomed.map { $0 == pane } ?? true) && !covered.contains(pane)
+      (inCode || layout.zoomed.map { $0 == pane } ?? true) && !covered.contains(pane)
     }
     if spaces.active == thread.projectID, let active = workspace.active, shown.contains(active) {
       return companion(active)

@@ -1,19 +1,16 @@
 import CoreGraphics
 import Foundation
 
-/// Where the markdown panel sits over the workspace.
+/// How Code view shares the workspace between the editor and one chat.
 ///
-/// The panel is a slide-over, not a pane: it never edits the split tree, so closing it
-/// leaves every session exactly where it was. When the workspace is split left/right it
-/// covers the right-hand column exactly (lined up with the root divider), so a pair or a
-/// quartet keeps its left sessions in view. A single session (or a top/bottom split,
-/// or a zoomed pane) has no right-hand column to cover, so the panel pushes the sessions
-/// over and sits beside them instead.
+/// The window shows either the agents, in whatever split the user made, or the editor with
+/// one of those chats beside it. The editor never lies over a split: that hid agents without
+/// a word. The split tree isn't touched, so going back finds it as it was.
 public enum MarkdownDockGeometry {
   public enum Mode: Equatable, Sendable {
-    /// Laid over the workspace's right side; the panes underneath keep their size.
+    /// The editor alone, no chat beside it.
     case cover
-    /// Beside the workspace, which narrows to make room.
+    /// Beside one chat.
     case push
   }
 
@@ -24,79 +21,39 @@ public enum MarkdownDockGeometry {
       self.mode = mode
       self.width = width
     }
-    /// Width left for the workspace's own layout (the full viewport when covering).
+    /// Width left for the chat (the full viewport, unseen, when the editor is alone).
     public func workspaceWidth(in viewport: CGFloat) -> CGFloat {
       mode == .cover ? viewport : max(0, viewport - width)
     }
   }
 
   public static let minimumWidth: CGFloat = 300
-  /// Room the sessions keep beside a pushed panel.
+  /// The narrowest the chat gets.
   public static let minimumWorkspace: CGFloat = 320
-  /// The panel's default share of the workspace, in either mode. Small enough to read beside
-  /// the chat; the edge drags wider.
-  public static let defaultFraction: Double = 0.38
+  /// What the chat takes by default beside code. Its lines wrap and code's don't, so the
+  /// rest of the window goes to the code.
+  public static let chatWidth: CGFloat = 400
 
   /// - Parameters:
-  ///   - widthFraction: the user's own width (panel width / viewport width), from dragging
-  ///     the panel's edge; nil follows the layout.
-  ///   - expanded: the panel fills the whole workspace.
-  public static func placement(
-    root: WorkspaceNode?, viewport: CGSize, zoomed: Bool, expanded: Bool, widthFraction: Double?,
-    minimum: (UUID) -> CGSize = { _ in WorkspaceGeometry.minimumPane }
-  ) -> Placement {
-    let full = max(0, viewport.width)
-    if expanded || full < minimumWidth + minimumWorkspace {
-      return Placement(mode: .cover, width: full)
+  ///   - alone: the user hid the chat.
+  ///   - widthFraction: the user's own width (editor width / viewport width), from dragging
+  ///     the edge; nil follows the content.
+  ///   - prose: only documents are open. They read best at half the window at most.
+  public static func placement(viewport: CGFloat, alone: Bool, widthFraction: Double?, prose: Bool) -> Placement {
+    let full = max(0, viewport)
+    guard !alone, full >= minimumWidth + minimumWorkspace else { return Placement(mode: .cover, width: full) }
+    let wanted: CGFloat = if let widthFraction, widthFraction.isFinite, widthFraction > 0 {
+      full * CGFloat(widthFraction)
+    } else {
+      prose ? full * 0.5 : max(full - chatWidth, full * 0.5)
     }
-    let column = zoomed ? nil : rightColumn(root: root, viewport: viewport, minimum: minimum)
-    let mode: Mode = column == nil ? .push : .cover
-    let upper = mode == .cover ? full : full - minimumWorkspace
-    func clamp(_ w: CGFloat) -> CGFloat { min(upper, max(minimumWidth, w.rounded())) }
-    if let widthFraction, widthFraction.isFinite, widthFraction > 0 {
-      return Placement(mode: mode, width: clamp(full * CGFloat(widthFraction)))
-    }
-    let preferred = full * CGFloat(defaultFraction)
-    // Over a split, never wider than the column it lies on.
-    return Placement(mode: mode, width: clamp(min(preferred, column ?? preferred)))
+    return Placement(mode: .push, width: min(full - minimumWorkspace, max(minimumWidth, wanted.rounded())))
   }
 
-  /// Whether a pane spanning `frame` is mostly under a panel whose edge is at `edge`. The
-  /// default panel is narrower than a half-width column, and a chat showing only a strip
-  /// beside it can't be read.
-  public static func hides(_ frame: CGRect, edge: CGFloat) -> Bool {
-    frame.midX > edge
-  }
-
-  /// The panes a panel placed as `placement` hides (`hides`). None when it
-  /// sits beside the workspace (`push`); all of them when it is expanded. The same test that
-  /// hides the panel when the user picks a session beneath it.
-  public static func coveredPanes(
-    root: WorkspaceNode?, viewport: CGSize, placement: Placement,
-    minimum: (UUID) -> CGSize = { _ in WorkspaceGeometry.minimumPane }
-  ) -> Set<UUID> {
-    guard let root, placement.mode == .cover else { return [] }
-    let edge = viewport.width - placement.width
-    let geometry = WorkspaceGeometry(root: root, viewport: viewport, minimum: minimum)
-    return Set(geometry.panes.filter { hides($0.frame, edge: edge) }.map(\.id))
-  }
-
-  /// Width of the right-hand column of a left/right split, when the layout fits the
-  /// viewport (a scrolled layout has no fixed right column to line up with).
-  static func rightColumn(root: WorkspaceNode?, viewport: CGSize, minimum: (UUID) -> CGSize) -> CGFloat? {
-    guard let root, case .split(_, .horizontal, _, _, _) = root else { return nil }
-    let geometry = WorkspaceGeometry(root: root, viewport: viewport, minimum: minimum)
-    guard geometry.size.width <= viewport.width + 0.5,
-      let divider = geometry.dividers.first  // the root's divider is laid out first
-    else { return nil }
-    return viewport.width - divider.frame.maxX
-  }
-
-  /// The width fraction for a panel dragged to `width` points.
+  /// The width fraction for an editor dragged to `width` points.
   public static func fraction(width: CGFloat, viewport: CGFloat) -> Double {
-    guard viewport > 0 else { return defaultFraction }
-    let w = min(viewport, max(minimumWidth, width))
-    return Double(w / viewport)
+    guard viewport > 0 else { return 0.5 }
+    return Double(min(viewport, max(minimumWidth, width)) / viewport)
   }
 }
 

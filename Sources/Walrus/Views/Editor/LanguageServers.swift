@@ -291,7 +291,7 @@ extension AppModel {
   }
 
   var editorTabs: [UUID: EditorTabs] {
-    var all = editorTabsShape.filter { !$0.value.tabs.isEmpty }
+    var all = editorTabsShape.filter { !$0.value.tabs.isEmpty || $0.value.visible }
     for (id, dock) in markdownDocks {
       let lines = Dictionary(dock.docs.compactMap { doc in
         doc.url.map { ($0.path, doc.restoredLine ?? (doc.loaded && doc.isCode ? doc.caret.lines.lowerBound : nil)) }
@@ -330,7 +330,7 @@ extension AppModel {
         return doc
       }
       dock.selectedID = dock.docs.first { $0.url?.path == tabs.selected }?.id ?? dock.docs.first?.id
-      dock.visible = tabs.visible && !dock.docs.isEmpty
+      dock.visible = tabs.visible
       dock.expanded = tabs.expanded
       dock.widthFraction = tabs.width
       markdownDocks[id] = dock

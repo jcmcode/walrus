@@ -251,11 +251,13 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
   /// pane isn't actually in view: hidden behind another zoomed pane, or in `covered` (panes
   /// under something laid over the workspace, the markdown panel). A companion on screen
   /// without its owner stands for itself. Notifications ask this to decide what is news.
-  public func watchedPane(covered: Set<UUID> = []) -> UUID? {
+  /// With `ignoringZoom`, Code view's: it shows the active pane beside the editor whatever is
+  /// zoomed in the split behind it.
+  public func watchedPane(covered: Set<UUID> = [], ignoringZoom: Bool = false) -> UUID? {
     let ids = threadIDs
     guard let active, ids.contains(active) else { return nil }
     let pane = owners[active].flatMap { ids.contains($0) ? $0 : nil } ?? active
-    if let zoomed, zoomed != pane { return nil }
+    if !ignoringZoom, let zoomed, zoomed != pane { return nil }
     return covered.contains(pane) ? nil : pane
   }
 
