@@ -145,11 +145,24 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   private var tokensBySecret: [String: SubagentCaller] = [:]
   private var secretByThread: [UUID: String] = [:]
 
-  public init(socketPath: String? = nil, secretKey: Data? = nil, keyFileURL: URL? = nil) {
+  /// `socketPath: nil` uses `Paths.defaultBridgeSocketPath` with PID fallback when busy.
+  /// Both `socketPath` and a key source are required so callers can't accidentally bind the
+  /// user's real socket or create/read `Paths.bridgeKeyFile`.
+  public init(socketPath: String?, secretKey: Data) {
     preferredSocketPath = socketPath ?? Paths.defaultBridgeSocketPath
     boundPath = preferredSocketPath
     allowPIDFallback = socketPath == nil
-    self.secretKey = secretKey ?? Self.loadOrCreateKey(at: keyFileURL ?? Paths.bridgeKeyFile)
+    self.secretKey = secretKey
+  }
+
+  public convenience init(socketPath: String?, keyFileURL: URL) {
+    self.init(socketPath: socketPath, secretKey: Self.loadOrCreateKey(at: keyFileURL))
+  }
+
+  /// Fresh 256-bit key for isolated runs that must not read or create `bridge.key`.
+  public static func randomKey() -> Data {
+    var rng = SystemRandomNumberGenerator()
+    return Data((0..<32).map { _ in UInt8.random(in: 0...255, using: &rng) })
   }
 
   deinit { stop() }
@@ -331,8 +344,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
 
   private static func loadOrCreateKey(at url: URL) -> Data {
     if let existing = try? Data(contentsOf: url), existing.count >= 32 { return Data(existing.prefix(32)) }
-    var rng = SystemRandomNumberGenerator()
-    let bytes = Data((0..<32).map { _ in UInt8.random(in: 0...255, using: &rng) })
+    let bytes = randomKey()
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try? bytes.write(to: url, options: .atomic)
     chmod(url.path, 0o600)
@@ -340,6 +352,26 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   }
 
   fileprivate static func errnoString() -> String { String(cString: strerror(errno)) }
+}
+
+/// Short private temp directory (`0700`) holding an isolated bridge socket and staged session files.
+/// Lives under `/tmp` so the Unix socket path stays well below `sun_path`'s 104-byte limit.
+public struct IsolatedBridgeDir: Sendable {
+  public let directory: URL
+  public var socketPath: String { directory.appendingPathComponent("bridge.sock").path }
+  public var stagingDir: URL { directory.appendingPathComponent("sessions") }
+
+  public init(prefix: String = "walrus-iso") throws {
+    let tag = String(UUID().uuidString.prefix(8)).lowercased()
+    let dir = URL(fileURLWithPath: "/tmp/\(prefix)-\(getpid())-\(tag)")
+    try FileManager.default.createDirectory(
+      at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    directory = dir
+  }
+
+  public func cleanup() {
+    try? FileManager.default.removeItem(at: directory)
+  }
 }
 
 /// Thread-safe Unix-domain JSON-RPC client used by `walrus-mcp` (and tests) to talk

@@ -51,6 +51,9 @@ var statusMode = false
 /// Digest refs for parsing the reply. Declared up here: a global below `dispatchMain()` is never
 /// initialised (top-level code stops there), which the compiler flags as unreachable.
 nonisolated(unsafe) var currentStatusRefs: [String: StatusDigest.ThreadRef] = [:]
+/// Private bridge socket and temp directory cleaned up on every `exit()`.
+nonisolated(unsafe) var smokeBridgeToStop: SubagentBridgeServer?
+nonisolated(unsafe) var smokeTempDirToRemove: IsolatedBridgeDir?
 var effort: String?
 var enableBrowser = false
 var browserExternal = false
@@ -249,7 +252,23 @@ MainActor.assumeIsolated {
   let session = ThreadSession(thread: thread, spec: spec)
   var smokeHost: SmokeSubagentHost?
   if enableSubagents || enableBrowser {
-    let coord = SubagentCoordinator(catalogURL: nil)
+    let iso: IsolatedBridgeDir
+    do {
+      iso = try IsolatedBridgeDir(prefix: "walrus-smoke")
+    } catch {
+      print("!!! failed to create temporary bridge directory: \(error)")
+      exit(1)
+    }
+    let bridge = SubagentBridgeServer(
+      socketPath: iso.socketPath, secretKey: SubagentBridgeServer.randomKey())
+    smokeBridgeToStop = bridge
+    smokeTempDirToRemove = iso
+    atexit {
+      smokeBridgeToStop?.stop()
+      smokeTempDirToRemove?.cleanup()
+    }
+    let coord = SubagentCoordinator(
+      bridge: bridge, catalogURL: nil, stagingBaseDir: iso.stagingDir)
     if enableBrowser { coord.browser = SmokeBrowser() }
     let host = SmokeSubagentHost(config: config, coordinator: coord)
     host.threads.append(thread)
@@ -262,6 +281,10 @@ MainActor.assumeIsolated {
       smokeHost = host
     } catch {
       print("!!! failed to start the walrus MCP bridge: \(error)")
+      bridge.stop()
+      iso.cleanup()
+      smokeBridgeToStop = nil
+      smokeTempDirToRemove = nil
       exit(1)
     }
   }
@@ -290,6 +313,10 @@ MainActor.assumeIsolated {
   @MainActor func finish(_ code: Int32) -> Never {
     smokeHost?.shutdownAll()
     session.shutdown()
+    smokeBridgeToStop?.stop()
+    smokeTempDirToRemove?.cleanup()
+    smokeBridgeToStop = nil
+    smokeTempDirToRemove = nil
     exit(code)
   }
   session.onTurnEnd = { _, reason in

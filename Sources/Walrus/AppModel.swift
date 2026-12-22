@@ -313,17 +313,22 @@ final class AppModel {
   @ObservationIgnored let bankedResets = BankedResetStore(
     providers: Snapshots.isIsolatedRun ? [] : nil, hub: UsageHub.shared)
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
-  /// Isolated runs get an ephemeral bridge key and a private socket path: the real
-  /// `bridge.key` must not be created or read by a snapshot or E2E process.
+  /// Isolated runs get an ephemeral bridge key, private socket path and temp staging dir:
+  /// real `bridge.key`, socket and `bridge-sessions` must not be touched by snapshot or E2E runs.
   @ObservationIgnored let subagentCoordinator =
     Snapshots.isIsolatedRun
     ? SubagentCoordinator(
       bridge: SubagentBridgeServer(
         socketPath: FileManager.default.temporaryDirectory
           .appendingPathComponent("walrus-isolated-\(getpid()).sock").path,
-        secretKey: Data((0..<32).map { _ in UInt8.random(in: 0...255) })),
-      catalogURL: nil)
-    : SubagentCoordinator(catalogURL: Paths.agentCatalogURL)
+        secretKey: SubagentBridgeServer.randomKey()),
+      catalogURL: nil,
+      stagingBaseDir: FileManager.default.temporaryDirectory
+        .appendingPathComponent("walrus-isolated-sessions-\(getpid())"))
+    : SubagentCoordinator(
+      bridge: SubagentBridgeServer(socketPath: nil, keyFileURL: Paths.bridgeKeyFile),
+      catalogURL: Paths.agentCatalogURL,
+      stagingBaseDir: Paths.bridgeSessionsDir)
   /// Agents' Walrus browsers (`browser_*` tools). The pages live here so panes can show them,
   /// whether the bridge runs in this process or in the session host.
   let browsers = BrowserManager()

@@ -466,7 +466,9 @@ private func worktreeRemovalCoordinatorTests(_ t: T) throws {
     let bridge = SubagentBridgeServer(
       socketPath: "/tmp/walrus-rm-\(UUID().uuidString.prefix(8)).sock",
       keyFileURL: rig.dir.appendingPathComponent("bridge.key"))
-    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: nil)
+    let coordinator = SubagentCoordinator(
+      bridge: bridge, helperPath: "/bin/echo", catalogURL: nil,
+      stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions"))
     coordinator.installedCheck = { _ in true }
     let host = RemovalTestHost(config: config, coordinator: coordinator)
     try bridge.start()

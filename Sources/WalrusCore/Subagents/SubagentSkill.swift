@@ -143,7 +143,7 @@ public enum SubagentSkill {
   /// `.mcp.json`, and `skills/walrus-subagents/SKILL.md`.
   public static func stageClaudePlugin(
     threadID: UUID, socketPath: String, token: String, helperExecutable: String,
-    baseDir: URL = Paths.bridgeSessionsDir
+    baseDir: URL
   ) throws -> URL {
     let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
     let pluginDir = sessionDir.appendingPathComponent("claude-plugin")
@@ -171,7 +171,7 @@ public enum SubagentSkill {
   /// `.agents/plugins/walrus/{plugin.json, mcp_config.json, skills/walrus-subagents/SKILL.md}`.
   public static func stageAgyPlugin(
     threadID: UUID, socketPath: String, token: String, helperExecutable: String,
-    baseDir: URL = Paths.bridgeSessionsDir
+    baseDir: URL
   ) throws -> URL {
     let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
     let rootDir = sessionDir.appendingPathComponent("agy-workspace")
@@ -218,7 +218,7 @@ public enum SubagentSkill {
     ]
   }
 
-  public static func cleanupStagedSession(threadID: UUID, baseDir: URL = Paths.bridgeSessionsDir) {
+  public static func cleanupStagedSession(threadID: UUID, baseDir: URL) {
     let dir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
     try? FileManager.default.removeItem(at: dir)
   }

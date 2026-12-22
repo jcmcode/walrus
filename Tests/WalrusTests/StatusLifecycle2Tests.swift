@@ -65,7 +65,11 @@ func statusLifecycle2Tests(_ t: T) throws {
   t.eq(state.coveredActivityPrecise, nil)
 
   try MainActor.assumeIsolated {
-    let coordinator = SubagentCoordinator(bridge: SubagentBridgeServer(secretKey: Data("test".utf8)), catalogURL: nil)
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-status-\(UUID().uuidString.prefix(8))")
+    let coordinator = SubagentCoordinator(
+      bridge: SubagentBridgeServer(
+        socketPath: tempDir.appendingPathComponent("unused.sock").path, secretKey: Data("test".utf8)),
+      catalogURL: nil, stagingBaseDir: tempDir.appendingPathComponent("sessions"))
     let spec = AgentSpec(id: user.agent, name: "Example", command: [])
     let current = try encoder.encode(coordinator.offer(for: spec))
     // An older host omits the key entirely: that reads as "modes unknown" (empty).

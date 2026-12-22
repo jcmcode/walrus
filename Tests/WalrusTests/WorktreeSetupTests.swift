@@ -1035,7 +1035,9 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
     let directSock = "/tmp/walrus-setup-direct-\(UUID()).sock"
     let directBridge = SubagentBridgeServer(
       socketPath: directSock, keyFileURL: rig.dir.appendingPathComponent("direct.key"))
-    let coord = SubagentCoordinator(bridge: directBridge, catalogURL: nil)
+    let coord = SubagentCoordinator(
+      bridge: directBridge, catalogURL: nil,
+      stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions"))
     coord.installedCheck = { _ in true }
     coord.host = host
     try directBridge.start()

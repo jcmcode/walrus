@@ -111,7 +111,9 @@ final class SessionHost: SubagentHost {
     let dir = boot.stateURL.deletingLastPathComponent()
     returnsURL = dir.appendingPathComponent("session-returns.json")
     let bridge = SubagentBridgeServer(socketPath: boot.bridgePath, keyFileURL: dir.appendingPathComponent("bridge.key"))
-    coordinator = SubagentCoordinator(bridge: bridge, catalogURL: dir.appendingPathComponent("agent-catalog.json"))
+    coordinator = SubagentCoordinator(
+      bridge: bridge, catalogURL: dir.appendingPathComponent("agent-catalog.json"),
+      stagingBaseDir: dir.appendingPathComponent("bridge-sessions"))
     control = boot.endpoint.server()
     control.register(threadID: boot.endpoint.id, depth: 0)
     control.register(threadID: SessionHostEndpoint.installer, depth: 0)

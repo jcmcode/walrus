@@ -43,8 +43,8 @@ public final class SubagentCoordinator {
   public var maxConcurrentPerParent = 8
   /// Default wait timeout in seconds when omitted by the caller.
   public var defaultTimeoutSeconds: Double = 600
-  /// Where per-thread Terminal UI plugin/MCP files are staged (overridable in tests).
-  public var stagingBaseDir: URL = Paths.bridgeSessionsDir
+  /// Where per-thread Terminal UI plugin/MCP files are staged.
+  public var stagingBaseDir: URL
   /// Whether an agent is on this Mac; not-installed agents aren't offered as subagents.
   package var installedCheck: (AgentSpec) -> Bool = { $0.isInstalled } {
     didSet { installedCache = [:] }
@@ -99,15 +99,17 @@ public final class SubagentCoordinator {
   /// or `acp-smoke`'s headless pages. Nil means no browser tools.
   public var browser: (any BrowserDriver)?
 
-  /// `catalogURL` has no default on purpose: a test that left it out saved its fake agent's
-  /// models over the user's real list. Pass a temporary URL or nil to isolate a session.
+  /// `bridge`, `catalogURL` and `stagingBaseDir` have no defaults on purpose: a caller that
+  /// left them out could touch the user's real socket, `bridge.key`, model catalog or staged
+  /// session files. Pass temporary paths (or nil for `catalogURL`) and an ephemeral key to isolate.
   public init(
-    bridge: SubagentBridgeServer = SubagentBridgeServer(), helperPath: String? = nil,
-    catalogURL: URL?
+    bridge: SubagentBridgeServer, helperPath: String? = nil,
+    catalogURL: URL?, stagingBaseDir: URL
   ) {
     self.bridge = bridge
     self.helperPath = helperPath
     self.catalogURL = catalogURL
+    self.stagingBaseDir = stagingBaseDir
     catalog = catalogURL.flatMap { url in
       guard let data = try? Data(contentsOf: url) else { return nil }
       return try? JSONDecoder().decode([String: AgentOptions].self, from: data)

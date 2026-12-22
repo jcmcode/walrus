@@ -227,7 +227,11 @@ func subagentCatalogWriteTests(_ t: T) throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let url = dir.appendingPathComponent("agent-catalog.json")
-    let coordinator = SubagentCoordinator(bridge: SubagentBridgeServer(secretKey: Data("test".utf8)), catalogURL: url)
+    let stagingDir = dir.appendingPathComponent("bridge-sessions")
+    let unusedSock = dir.appendingPathComponent("unused.sock").path
+    let coordinator = SubagentCoordinator(
+      bridge: SubagentBridgeServer(socketPath: unusedSock, secretKey: Data("test".utf8)),
+      catalogURL: url, stagingBaseDir: stagingDir)
     let spec = AgentSpec(id: "custom", name: "Custom", command: [])
     let thread = ThreadInfo(projectID: UUID(), agent: spec.id, cwd: dir.path)
     let session = ThreadSession(thread: thread, spec: spec)
@@ -237,7 +241,9 @@ func subagentCatalogWriteTests(_ t: T) throws {
     ]
     coordinator.noteOptions(from: session)
     coordinator.flushCatalog()
-    let reopened = SubagentCoordinator(bridge: SubagentBridgeServer(secretKey: Data("test".utf8)), catalogURL: url)
+    let reopened = SubagentCoordinator(
+      bridge: SubagentBridgeServer(socketPath: unusedSock, secretKey: Data("test".utf8)),
+      catalogURL: url, stagingBaseDir: stagingDir)
     let packet = try JSONEncoder().encode(reopened.offer(for: spec))
     let offer = try JSONDecoder().decode(AgentOffer.self, from: packet)
     t.eq(offer.models, [])
@@ -419,7 +425,8 @@ func subagentBridgeTests(_ t: T) throws {
     // Simulate a previous launch learning options after a corrupt cache file.
     try Data("invalid JSON".utf8).write(to: catalogURL)
     do {
-      let previous = SubagentCoordinator(bridge: bridge, catalogURL: catalogURL)
+      let previous = SubagentCoordinator(
+        bridge: bridge, catalogURL: catalogURL, stagingBaseDir: stagingDir)
       let thread = ThreadInfo(projectID: UUID(), agent: "agy", cwd: rig.dir.path)
       let session = ThreadSession(thread: thread, spec: agySpec)
       session.modes = [
@@ -436,8 +443,8 @@ func subagentBridgeTests(_ t: T) throws {
       previous.noteOptions(from: session)
       previous.flushCatalog()
     }
-    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: catalogURL)
-    coordinator.stagingBaseDir = stagingDir
+    let coordinator = SubagentCoordinator(
+      bridge: bridge, helperPath: "/bin/echo", catalogURL: catalogURL, stagingBaseDir: stagingDir)
     // Test specs use made-up CLIs; only "ghost" stands for an agent this Mac lacks.
     coordinator.installedCheck = { $0.id != "ghost" }
     let host = TestSubagentHost(config: config, coordinator: coordinator)
@@ -1223,8 +1230,9 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
     let sockPath = "/tmp/walrus-wt-test-\(UUID().uuidString.prefix(8)).sock"
     let keyFile = rig.dir.appendingPathComponent("bridge-wt.key")
     let bridge = SubagentBridgeServer(socketPath: sockPath, keyFileURL: keyFile)
-    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: nil)
-    coordinator.stagingBaseDir = rig.dir.appendingPathComponent("bridge-sessions-wt")
+    let coordinator = SubagentCoordinator(
+      bridge: bridge, helperPath: "/bin/echo", catalogURL: nil,
+      stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions-wt"))
     let host = TestSubagentHost(config: config, coordinator: coordinator)
     defer { host.shutdownAll() }
     try coordinator.bridge.start()
@@ -1617,4 +1625,47 @@ func bridgeFeatureTests(_ t: T) throws {
   t.expect(!BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: true, recovered: []))
   t.expect(!BridgeFeatures.metaRetryDelays.isEmpty && BridgeFeatures.metaRetryDelays.reduce(0, +) < 600)
   t.expect(BridgeFeatures.metaTimeout + BridgeFeatures.listMetaTimeout < 10)
+}
+
+func subagentIsolatedBridgeTests(_ t: T) throws {
+  let iso = try IsolatedBridgeDir(prefix: "walrus-smoke")
+  var cleaned = false
+  defer { if !cleaned { iso.cleanup() } }
+  let fm = FileManager.default
+
+  // Private 0700 dir outside the user's Walrus support directory.
+  let attrs = try fm.attributesOfItem(atPath: iso.directory.path)
+  let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+  t.eq(perms, 0o700)
+  t.expect(!iso.directory.path.hasPrefix(Paths.supportDir.path))
+  t.expect(!iso.stagingDir.path.hasPrefix(Paths.bridgeSessionsDir.path))
+  t.expect(iso.stagingDir.path.hasPrefix(iso.directory.path + "/"))
+  t.expect(iso.socketPath != Paths.defaultBridgeSocketPath)
+  t.expect(iso.socketPath.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path))
+
+  // Ephemeral random keys are 256-bit and distinct.
+  let k1 = SubagentBridgeServer.randomKey()
+  let k2 = SubagentBridgeServer.randomKey()
+  t.eq(k1.count, 32)
+  t.eq(k2.count, 32)
+  t.expect(k1 != k2)
+
+  // Bridge binds the temp socket, staging writes inside temp dir, and cleanup removes everything.
+  let bridge = SubagentBridgeServer(socketPath: iso.socketPath, secretKey: k1)
+  try bridge.start()
+  t.eq(bridge.socketPath, iso.socketPath)
+  t.expect(fm.fileExists(atPath: iso.socketPath))
+
+  let threadID = UUID()
+  let pluginDir = try SubagentSkill.stageClaudePlugin(
+    threadID: threadID, socketPath: iso.socketPath, token: bridge.token(for: threadID),
+    helperExecutable: "/bin/echo", baseDir: iso.stagingDir)
+  t.expect(pluginDir.path.hasPrefix(iso.stagingDir.path + "/"))
+  t.expect(fm.fileExists(atPath: pluginDir.appendingPathComponent(".mcp.json").path))
+
+  bridge.stop()
+  t.expect(!fm.fileExists(atPath: iso.socketPath))
+  iso.cleanup()
+  cleaned = true
+  t.expect(!fm.fileExists(atPath: iso.directory.path))
 }

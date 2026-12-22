@@ -560,8 +560,9 @@ func browserBridgeTests(_ t: T) throws {
     let host = BrowserTestHost(config: config)
     let bridge = SubagentBridgeServer(
       socketPath: "/tmp/walrus-browser-test-\(UUID().uuidString.prefix(8)).sock", keyFileURL: dir.appendingPathComponent("bridge.key"))
-    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: nil)
-    coordinator.stagingBaseDir = dir.appendingPathComponent("bridge-sessions")
+    let coordinator = SubagentCoordinator(
+      bridge: bridge, helperPath: "/bin/echo", catalogURL: nil,
+      stagingBaseDir: dir.appendingPathComponent("bridge-sessions"))
     coordinator.host = host
     try bridge.start()
     defer { bridge.stop() }

@@ -152,6 +152,7 @@ runSuites([
   ("subagents.bridge.connections", subagentBridgeManyConnectionsTests),
   ("subagents.worktree", subagentWorktreeBridgeTests),
   ("subagents.features", bridgeFeatureTests),
+  ("subagents.isolated", subagentIsolatedBridgeTests),
   ("browser.protocol", browserProtocolTests),
   ("browser.policy", browserURLPolicyTests),
   ("browser.reply", browserReplyTests),

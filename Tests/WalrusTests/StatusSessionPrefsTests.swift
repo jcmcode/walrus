@@ -109,10 +109,13 @@ func statusCatalogModesTests(_ t: T) throws {
     defer { rig.cleanup() }
     try statusAgentScript.write(to: rig.script, atomically: true, encoding: .utf8)
     let catalog = rig.dir.appendingPathComponent("catalog.json")
-    let bridge = SubagentBridgeServer(secretKey: Data("test".utf8))
+    let stagingDir = rig.dir.appendingPathComponent("bridge-sessions")
+    let bridge = SubagentBridgeServer(
+      socketPath: rig.dir.appendingPathComponent("unused.sock").path, secretKey: Data("test".utf8))
     let legacy = #"{"fake":{"models":[{"id":"cached","name":"Cached"}],"modes":[{"id":"auto","name":"Auto"}],"effortsByModel":{}}}"#
     try Data(legacy.utf8).write(to: catalog)
-    let coordinator = SubagentCoordinator(bridge: bridge, catalogURL: catalog)
+    let coordinator = SubagentCoordinator(
+      bridge: bridge, catalogURL: catalog, stagingBaseDir: stagingDir)
     let spec = AgentSpec(id: "fake", name: "Fake", command: [])
     t.eq(coordinator.offer(for: spec).models.map(\.id), ["cached"])
     t.eq(coordinator.knownModes(agent: "fake"), nil)
@@ -127,7 +130,8 @@ func statusCatalogModesTests(_ t: T) throws {
       t.eq(coordinator.offer(for: s.spec).modes.map(\.id), all)
     }
     coordinator.flushCatalog()
-    let reopened = SubagentCoordinator(bridge: bridge, catalogURL: catalog)
+    let reopened = SubagentCoordinator(
+      bridge: bridge, catalogURL: catalog, stagingBaseDir: stagingDir)
     t.eq(reopened.knownModes(agent: "fake")?.map(\.id), ["auto", "plan", "full-access"])
 
     // A fresh advertisement can establish that auto really is the agent's only mode.
@@ -137,7 +141,8 @@ func statusCatalogModesTests(_ t: T) throws {
     limited.connect()
     t.expect(rig.wait { limited.status == .idle && limited.isConnected })
     reopened.flushCatalog()
-    let updated = SubagentCoordinator(bridge: bridge, catalogURL: catalog)
+    let updated = SubagentCoordinator(
+      bridge: bridge, catalogURL: catalog, stagingBaseDir: stagingDir)
     t.eq(updated.knownModes(agent: "fake")?.map(\.id), ["auto"])
   }
 }
