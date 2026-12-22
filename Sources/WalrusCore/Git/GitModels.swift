@@ -243,7 +243,11 @@ extension Git {
 
   /// Repo top-level directory, or nil when `cwd` isn't in a git work tree.
   public static func topLevel(_ cwd: String) -> String? {
-    let r = git(cwd, ["rev-parse", "--show-toplevel"])
+    // An inherited GIT_DIR or GIT_WORK_TREE would name another repository's top.
+    let r = Shell.runBytes(
+      ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd, "rev-parse", "--show-toplevel"],
+      env: Shell.gitEnvironment()
+    ).result
     // rev-parse appends one LF, even when the directory name itself ends in whitespace.
     guard r.ok, r.stdout.utf8.last == 10 else { return nil }
     return String(decoding: r.stdout.utf8.dropLast(), as: UTF8.self)
@@ -253,9 +257,7 @@ extension Git {
 
   /// Short branch name, or nil when detached / not a repo.
   public static func currentBranch(_ cwd: String) -> String? {
-    let r = git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
+    output(git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]))
   }
 
   /// Summary polling can use Git's directory rollups. Per-file actions need individual paths.
@@ -329,8 +331,9 @@ extension Git {
   }
 
   /// In a no-index diff a lone "-" means stdin, even after the option terminator.
+  /// `--no-ext-diff`: a `diff.external` tool (some open a window) would print its own format.
   static func untrackedDiff(_ root: String, path: String) -> String {
-    git(root, ["diff", "--no-index", "--no-color", "--", "/dev/null", path == "-" ? "./-" : path]).stdout
+    git(root, ["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", path == "-" ? "./-" : path]).stdout
   }
 
   public static func fileDiff(_ cwd: String, path: String, staged: Bool) -> String {
@@ -367,21 +370,19 @@ extension Git {
   public static func unstageAll(_ cwd: String) -> Result<Void, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     let hasHead = git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).ok
-    if hasHead {
-      return result(git(root, ["restore", "--staged", "--", "."]))
-    }
-    return result(git(root, ["rm", "--cached", "-r", "-q", "."]))
+    return result(git(root, hasHead ? ["restore", "--staged", "--", "."] : ["rm", "--cached", "-r", "-q", "."]))
   }
 
   public static func commit(_ cwd: String, message: String) -> Result<String, GitError> {
     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return .failure(GitError("commit message is empty")) }
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
-    let r = git(root, ["commit", "-m", trimmed])
-    if r.ok {
-      let out = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-      return .success(out)
-    }
+    // Commit hooks (linters, tests) often take longer than `Shell.run`'s 30 seconds; the
+    // default would end the commit midway with only "exit 124" to show for it.
+    let r = Shell.run(
+      ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", root, "commit", "-m", trimmed], timeout: 600)
+    if r.ok { return .success(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    if r.status == 124 { return .failure(GitError("git commit timed out (a commit hook may still be running)")) }
     let msg = [r.stderr, r.stdout]
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .first { !$0.isEmpty } ?? "commit failed"

@@ -8,7 +8,7 @@ struct MenuBarLabel: View {
 
   var body: some View {
     HStack(spacing: 3) {
-      Image(nsImage: WalrusLogo.menuBarIcon)
+      Image(nsImage: AppIconGlyph.resolve(model.config.appIcon.glyph).menuBarIcon)
         .renderingMode(.template)
         .accessibilityLabel("Walrus")
       if model.attention > 0 {
@@ -85,7 +85,7 @@ struct MenuBarPanelView: View {
       UsagePanel()
       divider
       VStack(spacing: 0) {
-        PanelButton(title: "New Thread", symbol: "plus", shortcut: "⌘N", action: onNewThread)
+        PanelButton(title: "New Chat", symbol: "square.and.pencil", shortcut: "⌘N", action: onNewThread)
           .disabled(model.projects.isEmpty)
         PanelButton(title: "Open Walrus", symbol: "macwindow", shortcut: nil, action: onOpen)
         PanelButton(title: "Quit Walrus", symbol: "power", shortcut: "⌘Q", action: onQuit)
@@ -101,8 +101,7 @@ struct MenuBarPanelView: View {
   }
 
   private func sectionTitle(_ s: String) -> some View {
-    Text(s.uppercased())
-      .font(Theme.ui(9.5, .semibold)).tracking(0.6).foregroundStyle(Theme.textFaint)
+    SectionLabel(s)
       .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 4)
   }
 }
@@ -118,7 +117,7 @@ private struct MenuThreadRow: View {
     let needs = st == .needsInput
     Button(action: action) {
       HStack(spacing: 9) {
-        AgentLogo(agent: thread.agent, size: 13)
+        ChatLogo(thread: thread, size: 13)
           .frame(width: 18)
         VStack(alignment: .leading, spacing: 1) {
           Text(thread.title).font(Theme.ui(12, .medium)).foregroundStyle(Theme.text).lineLimit(1)

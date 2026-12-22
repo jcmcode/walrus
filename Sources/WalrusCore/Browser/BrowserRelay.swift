@@ -22,6 +22,9 @@ public struct BrowserEnvelope: Codable, Equatable, Sendable {
 public final class BrowserRelay: BrowserDriver {
   private var queue: [BrowserEnvelope] = []
   private var waiting: [UUID: CheckedContinuation<BrowserReply, Never>] = [:]
+  /// Each call's timeout timer, cancelled once the call ends so a finished call doesn't leave a
+  /// task asleep for up to a minute.
+  private var timers: [UUID: Task<Void, Never>] = [:]
   private var poller: (id: UUID, continuation: CheckedContinuation<BrowserEnvelope?, Never>)?
   private var lastPoll: Date?
   /// Bumped by `detach`, so a poll that was waiting when the GUI went away can't mark it attached again.
@@ -55,8 +58,9 @@ public final class BrowserRelay: BrowserDriver {
       } else {
         queue.append(envelope)
       }
-      Task { [weak self] in
+      timers[envelope.id] = Task { [weak self] in
         try? await Task.sleep(for: .seconds(timeout))
+        guard !Task.isCancelled else { return }
         self?.finish(envelope.id, .error("The Walrus window didn't answer within \(Int(timeout))s."))
       }
     }
@@ -100,6 +104,7 @@ public final class BrowserRelay: BrowserDriver {
   }
 
   private func finish(_ id: UUID, _ reply: BrowserReply) {
+    timers.removeValue(forKey: id)?.cancel()
     guard let continuation = waiting.removeValue(forKey: id) else { return }
     queue.removeAll { $0.id == id }
     continuation.resume(returning: reply)

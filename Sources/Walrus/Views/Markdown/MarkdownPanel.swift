@@ -18,16 +18,15 @@ struct MarkdownDockHost<Content: View>: View {
       let dock = model.markdownDock
       let shown = dock?.isShown == true
       let zoomed = model.workspace.zoomed.map { root?.threadIDs.contains($0) == true } ?? false
+      let minimum = { (id: UUID) in
+        model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
+      }
       let placement = MarkdownDockGeometry.placement(
         root: root, viewport: proxy.size, zoomed: zoomed, expanded: dock?.expanded ?? false,
-        widthFraction: liveFraction ?? dock?.widthFraction,
-        minimum: { id in
-          model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-        })
+        widthFraction: liveFraction ?? dock?.widthFraction, minimum: minimum)
       let covered = shown
-        ? MarkdownDockGeometry.coveredPanes(root: root, viewport: proxy.size, placement: placement) { id in
-          model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-        } : []
+        ? MarkdownDockGeometry.coveredPanes(root: root, viewport: proxy.size, placement: placement, minimum: minimum)
+        : []
       ZStack(alignment: .topLeading) {
         content
           .frame(width: shown ? placement.workspaceWidth(in: proxy.size.width) : proxy.size.width,
@@ -45,19 +44,22 @@ struct MarkdownDockHost<Content: View>: View {
         }
       }
       // Notifications treat a chat under the panel as out of view (`AppModel.watchedSessions`).
-      .onChange(of: covered, initial: true) { _, now in
-        if model.markdownCoveredPanes != now { model.markdownCoveredPanes = now }
+      // Reported with the layout it was measured on, so a project switch (whose panel may
+      // cover the same panes, or none) is reported too, and nothing is settled before it is.
+      .onChange(of: MarkdownCoverage(layout: model.markdownCoverageLayout, panes: covered), initial: true) { _, now in
+        if model.markdownCoverage != now { model.markdownCoverage = now }
       }
-      .onDisappear { if !model.markdownCoveredPanes.isEmpty { model.markdownCoveredPanes = [] } }
+      .onDisappear {
+        // Only this host's own report: the host for the other branch may have reported already.
+        if model.markdownCoverage.layout?.root == root { model.markdownCoverage = MarkdownCoverage() }
+      }
       .onChange(of: model.selection) { old, id in
         // Picking a session the panel hides (from the sidebar or palette) brings it back.
         // Switching projects isn't picking one: each project keeps its own panel.
         guard let id, let old, model.paneProject(old) == model.paneProject(id),
           let dock, dock.isShown, placement.mode == .cover, let root, model.workspace.zoomed == nil
         else { return }
-        let geometry = WorkspaceGeometry(root: root, viewport: proxy.size) { id in
-          model.terminalThreads.contains(id) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-        }
+        let geometry = WorkspaceGeometry(root: root, viewport: proxy.size, minimum: minimum)
         let edge = proxy.size.width - placement.width
         if let pane = geometry.panes.first(where: { $0.id == id }), pane.frame.minX >= edge - 1 {
           model.hideMarkdownPanel()
@@ -148,7 +150,7 @@ private struct MarkdownPanelEdge: View {
           .onTapGesture(count: 2) { reset() }
       }
       .help("Drag to resize. Double-click to line up with the sessions again.")
-      .accessibilityLabel("Resize markdown panel")
+      .accessibilityLabel("Resize document panel")
       .zIndex(1)
   }
 }
@@ -217,9 +219,14 @@ private struct MarkdownTab: View {
 
   var body: some View {
     HStack(spacing: 5) {
-      MarkdownGlyph()
-        .frame(width: 13, height: 8)
-        .foregroundStyle(selected ? Theme.accent : Theme.textMuted)
+      Group {
+        if doc.isCSV {
+          Image(systemName: "tablecells").font(.system(size: 11))
+        } else {
+          MarkdownGlyph().frame(width: 13, height: 8)
+        }
+      }
+      .foregroundStyle(selected ? Theme.accent : Theme.textMuted)
       Text(doc.title)
         .font(Theme.ui(11.5, selected ? .semibold : .medium))
         .foregroundStyle(selected ? Theme.text : Theme.textDim)
@@ -266,10 +273,7 @@ private struct MarkdownTab: View {
       if let url = doc.url {
         Divider()
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        Button("Copy Path") {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(url.path, forType: .string)
-        }
+        Button("Copy Path") { NSPasteboard.copyText(url.path) }
       }
     }
   }
@@ -306,8 +310,8 @@ private struct MarkdownDocumentPane: View {
         doc.recheckMissing()
       }
     }
-    .task(id: doc.text) {
-      guard previewText != doc.text else { return }
+    .task(id: doc.isCSV ? nil : doc.text) {
+      guard !doc.isCSV, previewText != doc.text else { return }
       if doc.mode == .split { try? await Task.sleep(for: .milliseconds(150)) }
       if !Task.isCancelled { previewText = doc.text }
     }
@@ -351,7 +355,9 @@ private struct MarkdownDocumentPane: View {
         if doc.mode != .preview {
           PlainTextEditor(
             text: $doc.text, reloads: doc.reloads, focus: dock.focused,
-            markdownStyling: true, lineJump: doc.lineJump)
+            csvRevision: doc.isCSV ? doc.textRevision : nil,
+            markdownStyling: !doc.isCSV, lineJump: doc.lineJump)
+            .id(doc.isCSV)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if doc.mode != .edit {
@@ -363,7 +369,12 @@ private struct MarkdownDocumentPane: View {
   }
 
   @ViewBuilder private var preview: some View {
-    if previewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if doc.isCSV, let url = doc.url {
+      CSVDocumentPreview(text: doc.text, revision: doc.textRevision, path: url.path, project: model.newThreadTarget,
+                         threadID: doc.discussionThread ?? model.selectedThread?.id ?? model.companionOwner?.id,
+                         hasUnsavedEdits: doc.isDirty,
+                         onDiscuss: { doc.discussionThread = $0 })
+    } else if previewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       VStack(spacing: 10) {
         MarkdownGlyph().frame(width: 34, height: 21).foregroundStyle(Theme.textFaint)
         Text(doc.isUntitled ? "A blank page" : "This file is empty")
@@ -376,11 +387,16 @@ private struct MarkdownDocumentPane: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(Theme.bg)
     } else {
-      MarkdownDocumentView(text: previewText, directory: doc.baseDirectory, acceptsLine: true) { path in
+      // `open` reads only this document (a class, so its thread is read at call time) and the
+      // model, so one owner per document keeps the link context equal across passes.
+      MarkdownDocumentView(
+        text: previewText, directory: doc.baseDirectory, acceptsLine: true,
+        linkOwner: "markdown-panel-\(ObjectIdentifier(doc).hashValue)"
+      ) { path in
         let target = FileReference.resolve(path, cwd: doc.baseDirectory)
         let abs = target?.absolutePath ?? path
-        if FileReference.isMarkdown(abs) {
-          model.openMarkdown(abs, line: target?.line)
+        if FileReference.isMarkdown(abs) || CSVTable.isCSV(abs) {
+          model.openPanelDocument(abs, line: target?.line, from: doc.discussionThread)
         } else {
           // Like a ⌘-clicked file link in chat: the configured editor, else the default app,
           // and never something that would run (`ExternalEditor.defaultOpen`).
@@ -409,12 +425,7 @@ private struct MarkdownDocumentPane: View {
     let reload = alert.addButton(withTitle: "Reload")
     reload.hasDestructiveAction = true
     let doc = doc
-    let handle: (NSApplication.ModalResponse) -> Void = { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
-    if let window = model.mainWindow, window.attachedSheet == nil {
-      alert.beginSheetModal(for: window, completionHandler: handle)
-    } else {
-      handle(alert.runModal())
-    }
+    alert.run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
   }
 
   private func errorBanner(_ error: String) -> some View {
@@ -449,20 +460,16 @@ private struct MarkdownToolbar: View {
   var body: some View {
     VStack(spacing: 0) {
       // The path truncates; the view switch drops its labels when the panel is narrow.
-      row(labels: width >= 600, location: true)
+      HStack(spacing: 8) {
+        location
+        modePicker(labels: width >= 600)
+        saveButton
+        moreMenu
+      }
       .padding(.horizontal, 10)
       .frame(height: 34)
       .background(Theme.panel)
       Hairline()
-    }
-  }
-
-  private func row(labels: Bool, location: Bool) -> some View {
-    HStack(spacing: 8) {
-      if location { self.location } else { Spacer(minLength: 0) }
-      modePicker(labels: labels)
-      saveButton
-      moreMenu
     }
   }
 
@@ -513,8 +520,7 @@ private struct MarkdownToolbar: View {
       }
     }
     .padding(2)
-    .background(Theme.bg, in: RoundedRectangle(cornerRadius: Theme.corner(5)))
-    .overlay(RoundedRectangle(cornerRadius: Theme.corner(5)).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.bg, radius: Theme.corner(5))
     .fixedSize()
   }
 
@@ -545,10 +551,7 @@ private struct MarkdownToolbar: View {
         Divider()
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         Button("Open in Default App") { NSWorkspace.shared.open(url) }
-        Button("Copy Path") {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(url.path, forType: .string)
-        }
+        Button("Copy Path") { NSPasteboard.copyText(url.path) }
         Divider()
         Button("Reload from Disk", action: reload)
       }
@@ -636,7 +639,7 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
       guard let view = responder as? NSView, view.window === window else { return false }
       if view === self { return true }
       let mine = convert(bounds, to: nil)
-      let theirs = view.convert(view.visibleRect, to: nil)
+      let theirs = view.convert(view.visibleBounds, to: nil)
       return !theirs.isEmpty && mine.contains(CGPoint(x: theirs.midX, y: theirs.midY))
     }
 
@@ -655,7 +658,9 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
           // A click on the tab bar, toolbar or preview doesn't move the keyboard; don't
           // leave it in a composer the panel covers. (After the click, which may have
           // focused the editor itself.)
-          DispatchQueue.main.async { [weak self] in self?.claimFocus() }
+          DispatchQueue.main.async { [weak self] in
+            if self?.dock?.focused == true { self?.claimFocus() }
+          }
         }
         return event
       }
@@ -665,7 +670,7 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
       // Sliding out, the panel is still in the window for a moment but no longer there.
       guard window != nil, event.window === window, !isHiddenOrHasHiddenAncestor, dock?.isShown == true
       else { return false }
-      return visibleRect.contains(convert(event.locationInWindow, from: nil))
+      return visibleBounds.contains(convert(event.locationInWindow, from: nil))
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -712,39 +717,5 @@ struct MarkdownGlyph: View {
       context.fill(Self.letters.applying(t), with: .foreground)
     }
     .accessibilityHidden(true)
-  }
-}
-
-/// The top bar's markdown button: opens a blank document (or shows the open ones), and
-/// hides the panel when it's showing. Its menu always offers a new or existing file.
-struct MarkdownChromeButton: View {
-  @Environment(AppModel.self) private var model
-
-  var body: some View {
-    let dock = model.markdownDock
-    let shown = dock?.isShown ?? false
-    let count = dock?.docs.count ?? 0
-    ChromeIconButton(
-      symbol: "doc.text",
-      help: shown
-        ? "Hide markdown panel (⇧⌘M)"
-        : count > 0 ? "Show markdown panel (⇧⌘M)" : "New markdown file (⇧⌘M)",
-      active: shown,
-      badge: !shown && dock?.hasUnsaved == true ? "•" : "",
-      badgeColor: Theme.amber,
-      glyph: AnyView(MarkdownGlyph().frame(width: 17, height: 10.5))
-    ) {
-      model.toggleMarkdownPanel()
-    }
-    .disabled(model.projects.isEmpty)
-    .contextMenu {
-      Button("New Markdown File") { model.newMarkdown() }
-      Button("Open Markdown File…") { model.openMarkdownWithPanel() }
-      if shown {
-        Divider()
-        Button("Hide Panel") { model.hideMarkdownPanel() }
-      }
-    }
-    .accessibilityLabel("Markdown")
   }
 }

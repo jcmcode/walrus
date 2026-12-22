@@ -2,6 +2,12 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
+/// What a panel's poll loop belongs to: the base it pins is the thread's, not the worktree's.
+private struct PanelKey: Equatable {
+  let cwd: String
+  let threadID: UUID?
+}
+
 /// Git status, staging, inline commit box, and unified diff viewer for a thread's working tree.
 struct DiffPanel: View {
   let cwd: String
@@ -54,6 +60,7 @@ struct DiffPanel: View {
             detail: model.branchBase.map { "Switch to Branch to review the commits since \($0.label)" })
         } else {
           CommitBar(model: model, threadID: threadID, appModel: appModel)
+            .disabled(model.locked)
           Hairline()
           FileListView(model: model, threadID: threadID, appModel: appModel)
           Hairline()
@@ -62,7 +69,8 @@ struct DiffPanel: View {
       }
     }
     .background(Theme.sidebar)
-    .task(id: cwd) {
+    // Keyed by thread as well: two threads can share one worktree but not a branch base.
+    .task(id: PanelKey(cwd: cwd, threadID: threadID)) {
       guard !model.isStaticPreview else { return }
       // Poll while visible; the task is cancelled when the view goes away. Polling
       // pauses while Walrus is in the background (refreshing on return) and eases off
@@ -80,6 +88,9 @@ struct DiffPanel: View {
       }
     }
     .onDisappear { model.cancelDiffLoad() }
+    .onChange(of: threadID.map(appModel.worktreeUnavailable) ?? false, initial: true) { _, locked in
+      if model.locked != locked { model.locked = locked }
+    }
     .alert(
       "Discard changes?",
       isPresented: Binding(get: { model.pendingDiscard != nil }, set: { if !$0 { model.pendingDiscard = nil } }),
@@ -137,6 +148,9 @@ struct DiffPanel: View {
 final class DiffModel {
   let cwd: String
   var isStaticPreview = false
+  /// The thread's checkout is missing or being removed or recreated: the panel still shows
+  /// what it last read, but nothing stages, discards or commits into it (`DiffPanel` sets it).
+  var locked = false
   var status = GitStatus() {
     didSet {
       sections = Dictionary(grouping: status.files, by: \.area)
@@ -446,6 +460,7 @@ final class DiffModel {
 
   /// Runs a git operation on `cwd` off the main actor, then refreshes.
   private func mutate(_ op: @escaping @Sendable (String) -> Result<Void, GitError>) {
+    guard !locked else { return }
     let cwd = cwd
     Task {
       let r = await Task.detached { op(cwd) }.value
@@ -469,7 +484,7 @@ final class DiffModel {
   enum HunkOps { case none, unstaged, staged }
 
   func hunkOps(_ c: GitFileChange, _ d: DiffPresentation) -> HunkOps {
-    guard mode == .workingTree, c.status == "M", !d.isBinary, d.hunkable else { return .none }
+    guard !locked, mode == .workingTree, c.status == "M", !d.isBinary, d.hunkable else { return .none }
     switch c.area {
     case .unstaged: return .unstaged
     case .staged: return .staged
@@ -508,7 +523,7 @@ final class DiffModel {
 
   func commit(stageAllIfNone: Bool = false) {
     let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !msg.isEmpty, !committing else { return }
+    guard !msg.isEmpty, !committing, !locked else { return }
     let cwd = cwd
     let shouldStageAll = stageAllIfNone && stagedCount == 0
     committing = true
@@ -651,8 +666,7 @@ private struct DiffModeBar: View {
           "Branch", .branch,
           help: "Everything changed since this branch left \(base.label), uncommitted work included. Read-only.")
       }
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised, radius: Theme.radius)
       if model.mode == .branch {
         Text("since \(base.label)")
           .font(Theme.mono(10.5))
@@ -831,8 +845,7 @@ private struct CommitBar: View {
         if let generator { generateButton(generator) }
       }
       .padding(.horizontal, 8).padding(.vertical, 6)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised, radius: Theme.radius)
 
       generateNote
 
@@ -901,17 +914,7 @@ private struct FileListView: View {
   /// One flat, read-only list: a branch review has no staging areas.
   @ViewBuilder
   private var branchSection: some View {
-    HStack(spacing: 6) {
-      Text("CHANGED ON BRANCH")
-        .font(Theme.mono(10, .semibold))
-        .foregroundStyle(Theme.textMuted)
-      Text("\(model.branchFiles.count)")
-        .font(Theme.mono(10))
-        .foregroundStyle(Theme.textFaint)
-      Spacer()
-    }
-    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
-
+    header("Changed on branch", count: model.branchFiles.count) {}
     ForEach(model.branchFiles) { c in
       FileRow(model: model, change: c, threadID: threadID, appModel: appModel, readOnly: true)
     }
@@ -923,25 +926,29 @@ private struct FileListView: View {
   ) -> some View {
     let items = model.sections[area] ?? []
     if !items.isEmpty {
-      HStack(spacing: 6) {
-        Text(title.uppercased())
-          .font(Theme.mono(10, .semibold))
-          .foregroundStyle(Theme.textMuted)
-        Text("\(items.count)")
-          .font(Theme.mono(10))
-          .foregroundStyle(Theme.textFaint)
-        Spacer()
+      header(title, count: items.count) {
         Button(bulkTitle, action: bulkAction)
           .font(Theme.ui(10.5))
           .foregroundStyle(Theme.textMuted)
           .buttonStyle(.plain)
+          .disabled(model.locked)
       }
-      .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
-
       ForEach(items) { c in
         FileRow(model: model, change: c, threadID: threadID, appModel: appModel)
       }
     }
+  }
+
+  private func header(_ title: String, count: Int, @ViewBuilder trailing: () -> some View) -> some View {
+    HStack(spacing: 6) {
+      SectionLabel(title)
+      Text("\(count)")
+        .font(Theme.mono(10))
+        .foregroundStyle(Theme.textFaint)
+      Spacer()
+      trailing()
+    }
+    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
   }
 }
 
@@ -996,7 +1003,7 @@ private struct FileRow: View {
     .onTapGesture { model.select(change) }
     .onHover { hover = $0 }
     .contextMenu {
-      if !readOnly {
+      if !readOnly && !model.locked {
         if change.area == .staged {
           Button("Unstage") { model.unstage(change) }
         } else {
@@ -1031,7 +1038,7 @@ private struct FileRow: View {
         .buttonStyle(.plain)
         .help("Mention @\(change.path) in chat")
       }
-      if readOnly {
+      if readOnly || model.locked {
         EmptyView()
       } else if change.area == .staged {
         icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }
@@ -1075,8 +1082,15 @@ private let charWidth: CGFloat = {
   return ("M" as NSString).size(withAttributes: [.font: f]).width
 }()
 private let gutterWidth: CGFloat = 38
+/// Space after each line-number gutter.
+private let gutterGap: CGFloat = 4
+private let signWidth: CGFloat = 16
+/// Space after the text, inside the row.
+private let textTrailing: CGFloat = 12
+/// Everything in a code row that isn't text. `DiffRowView.line` lays out from these same
+/// constants, so the width reserved for the longest line can't drift from the drawn row.
+private let rowFixedWidth = (gutterWidth + gutterGap) * 2 + signWidth + textTrailing
 private let rowCap = 5000
-private let maxLineChars = 1500
 
 /// The SwiftUI body reads this immutable layout as selection, hover, and poll state
 /// change. Splitting and measuring a large patch belongs on the diff-loading task.
@@ -1129,8 +1143,8 @@ struct DiffPresentation: Sendable {
     removed = diff.removed
     var width = 0
     for (index, row) in rows.enumerated() {
-      if width < maxLineChars {
-        width = max(width, row.text.prefix(maxLineChars).count)
+      if width < DiffDisplay.maxLineChars + 1 {
+        width = max(width, DiffDisplay.columns(row.text))
       }
       if (index + 1).isMultiple(of: rowCap) || index + 1 == rows.count {
         pageWidths.append(width)
@@ -1203,8 +1217,7 @@ private struct DiffViewer: View {
             .font(Theme.ui(10.5, .medium))
             .foregroundStyle(c.area == .staged ? Theme.textDim : Theme.green)
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+            .outlined(Theme.raised)
         }
         .buttonStyle(.plain)
       }
@@ -1236,7 +1249,7 @@ private struct DiffViewer: View {
       let all = d.rows
       let ops = model.hunkOps(c, d)
       let shown = min(limit, all.count)
-      let width = gutterWidth * 2 + 22 + charWidth * CGFloat(d.columns(showing: shown))
+      let width = rowFixedWidth + charWidth * CGFloat(d.columns(showing: shown))
       GeometryReader { geo in
         let rowWidth = max(width, geo.size.width)
         ScrollView([.horizontal, .vertical]) {
@@ -1280,6 +1293,10 @@ private struct DiffRowView: View {
   let appModel: AppModel
   @State private var hover = false
   @State private var commenting = false
+  /// The line the popover was opened on. Rows are matched by index, so a poll that changes
+  /// the file can put another line here while the popover is open; the comment still goes
+  /// to the line the user chose, and the popover quotes it.
+  @State private var commentTarget: DiffLine?
 
   var body: some View {
     switch row.kind {
@@ -1303,6 +1320,7 @@ private struct DiffRowView: View {
 
   private func commentButton(_ threadID: UUID) -> some View {
     Button {
+      commentTarget = row
       commenting = true
     } label: {
       Image(systemName: "plus")
@@ -1316,20 +1334,16 @@ private struct DiffRowView: View {
     .padding(.leading, 3)
     .help("Comment on this line for the agent")
     .popover(isPresented: $commenting, arrowEdge: .bottom) {
-      DiffCommentPopover(reference: DiffComment.reference(path: path, row: row), quoted: DiffComment.text(row)) {
+      let target = commentTarget ?? row
+      DiffCommentPopover(reference: DiffComment.reference(path: path, row: target), quoted: DiffComment.text(target)) {
         comment in
         commenting = false
-        let block = DiffComment.line(path: path, row: row, comment: comment)
-        // After the popover lets go of the keyboard, so the composer can take it.
-        DispatchQueue.main.async { insert(block, threadID) }
+        let block = DiffComment.line(path: path, row: target, comment: comment)
+        // After the popover lets go of the keyboard, so the composer can take it. The insert
+        // decides how the block is set off from the text already there, and never sends.
+        DispatchQueue.main.async { appModel.insertIntoComposer(block, thread: threadID) }
       }
     }
-  }
-
-  /// Puts a block in the thread's composer and focuses it. `insertIntoComposer` decides how
-  /// it is set off from the text already there. Never sends.
-  private func insert(_ block: String, _ threadID: UUID) {
-    appModel.insertIntoComposer(block, thread: threadID)
   }
 
   @ViewBuilder private var hunkButtons: some View {
@@ -1356,8 +1370,7 @@ private struct DiffRowView: View {
         .foregroundStyle(color)
         .padding(.horizontal, 5)
         .frame(height: 14)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-        .overlay(RoundedRectangle(cornerRadius: Theme.corner(3)).stroke(Theme.border, lineWidth: 1))
+        .outlined(Theme.raised, radius: Theme.corner(3))
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -1380,7 +1393,7 @@ private struct DiffRowView: View {
     if let threadID {
       Button("Ask Agent About This Hunk") {
         guard let h = model.diff?.hunk(at: index) else { return }
-        insert(DiffComment.hunk(path: path, header: h.header, lines: h.lines), threadID)
+        appModel.insertIntoComposer(DiffComment.hunk(path: path, header: h.header, lines: h.lines), thread: threadID)
       }
     }
     Button("Copy Hunk") {
@@ -1400,12 +1413,12 @@ private struct DiffRowView: View {
         gutter(row.oldNo)
         gutter(row.newNo)
         Text(verbatim: sign)
-          .frame(width: 16)
+          .frame(width: signWidth)
           .foregroundStyle(signColor)
         Text(verbatim: display)
           .foregroundStyle(row.kind == .del ? Theme.textDim : Theme.text)
           .fixedSize()
-          .padding(.trailing, 12)
+          .padding(.trailing, textTrailing)
       }
       Spacer(minLength: 0)
     }
@@ -1419,15 +1432,11 @@ private struct DiffRowView: View {
   private func gutter(_ line: Int?) -> some View {
     Text(verbatim: line.map(String.init) ?? "")
       .frame(width: gutterWidth, alignment: .trailing)
-      .padding(.trailing, 4)
+      .padding(.trailing, gutterGap)
       .foregroundStyle(Theme.textFaint)
   }
 
-  private var display: String {
-    var t = row.text.prefix(maxLineChars + 1).replacingOccurrences(of: "\t", with: "    ")
-    if t.count > maxLineChars { t = String(t.prefix(maxLineChars)) + "…" }
-    return t
-  }
+  private var display: String { DiffDisplay.text(row.text) }
 
   private var sign: String {
     switch row.kind {
@@ -1477,8 +1486,7 @@ private struct DiffCommentPopover: View {
           .focused($focused)
           .onSubmit { if ready { submit(text) } }
           .padding(.horizontal, 7).padding(.vertical, 5)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.raised, radius: Theme.radius)
         Button {
           submit(text)
         } label: {

@@ -7,7 +7,7 @@ import WalrusCore
 /// with a schedule and the project list, master switch off, and an agent that can't run it).
 /// No agent runs; reports are canned. Every shot seeds the config's Status section, the agent
 /// list and the projects itself, so nothing depends on the real user's config.
-@MainActor enum StatusSnapshots {
+@MainActor enum StatusSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let now = Date()
     var project = Project(name: "walrus", path: "/tmp/walrus")

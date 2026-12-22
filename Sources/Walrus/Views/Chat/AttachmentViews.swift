@@ -68,13 +68,14 @@ struct AttachmentThumbnail: View {
 /// The composer's attachment tray: image thumbnails and file chips, each removable.
 struct AttachmentTray: View {
   let attachments: [Attachment]
+  let onOpenImage: (String) -> Void
   let onRemove: (Attachment) -> Void
 
   var body: some View {
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 8) {
         ForEach(attachments) { a in
-          TrayItem(attachment: a) { onRemove(a) }
+          TrayItem(attachment: a, onOpenImage: onOpenImage) { onRemove(a) }
             .transition(.scale(scale: 0.85).combined(with: .opacity))
         }
       }
@@ -86,13 +87,39 @@ struct AttachmentTray: View {
 
 private struct TrayItem: View {
   let attachment: Attachment
+  let onOpenImage: (String) -> Void
   let onRemove: () -> Void
   @State private var hover = false
+  /// Its file is there. One that isn't (a volume not mounted yet) stays in the tray, dimmed
+  /// and marked, and the composer won't send while it is (`DraftStore.probeAvailable`).
+  @State private var available = true
 
   static let side: CGFloat = 52
 
   var body: some View {
     content
+      .opacity(available ? 1 : 0.45)
+      .overlay(alignment: .bottomLeading) {
+        if !available {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Theme.amber)
+            .padding(4)
+            .accessibilityLabel("Unavailable")
+        }
+      }
+      .task(id: attachment.path) {
+        // Checked off the main thread (a file on a stalled network mount would otherwise
+        // freeze input and drawing), and again every few seconds only while missing, so it
+        // comes back on its own when the volume does. No answer in time reads as missing.
+        while !Task.isCancelled {
+          let found = await DraftStore.probeAvailable([attachment])
+          guard !Task.isCancelled else { return }
+          available = found?.first ?? false
+          if available { return }
+          try? await Task.sleep(for: .seconds(2))
+        }
+      }
       .overlay(alignment: .topTrailing) {
         Button(action: onRemove) {
           Image(systemName: "xmark")
@@ -109,7 +136,9 @@ private struct TrayItem: View {
       }
       .onHover { hover = $0 }
       .onTapGesture(count: 2, perform: open)
-      .help(attachment.name + "\nDouble-click to open")
+      .help(available
+        ? attachment.name + "\nDouble-click to open"
+        : attachment.name + "\nUnavailable: nothing at \(attachment.path). It is not sent while it is missing; remove it to send without it.")
       .contextMenu {
         Button("Open", action: open)
         Button("Show in Finder") {
@@ -120,7 +149,10 @@ private struct TrayItem: View {
       }
   }
 
-  private func open() { NSWorkspace.shared.open(URL(fileURLWithPath: attachment.path)) }
+  private func open() {
+    if attachment.kind == .image { onOpenImage(attachment.path) }
+    else { NSWorkspace.shared.open(URL(fileURLWithPath: attachment.path)) }
+  }
 
   @ViewBuilder
   private var content: some View {
@@ -155,6 +187,7 @@ private struct TrayItem: View {
 /// Attachments shown above a sent message in the transcript.
 struct MessageAttachments: View {
   let attachments: [Attachment]
+  var onOpenImage: ((String) -> Void)?
 
   var body: some View {
     let images = attachments.filter { $0.kind == .image }
@@ -169,7 +202,7 @@ struct MessageAttachments: View {
               .clipShape(RoundedRectangle(cornerRadius: Theme.corner(10)))
               .overlay(RoundedRectangle(cornerRadius: Theme.corner(10)).stroke(Theme.borderStrong, lineWidth: 1))
               .contentShape(Rectangle())
-              .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: a.path)) }
+              .onTapGesture { onOpenImage?(a.path) }
               .help(a.name + "\nClick to open")
           }
         }
@@ -181,8 +214,7 @@ struct MessageAttachments: View {
           Text(a.name).font(Theme.ui(11.5)).foregroundStyle(Theme.textDim).lineLimit(1)
         }
         .padding(.horizontal, 9).padding(.vertical, 5)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        .outlined(Theme.raised, radius: Theme.radius)
         .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: a.path)) }
         .help(a.path)
       }
@@ -268,18 +300,27 @@ extension View {
 
 private struct AttachmentDropZone: ViewModifier {
   @Environment(AppModel.self) private var model
+  /// The workspace pane this chat is in. AppKit gives a drag only to the frontmost drop target
+  /// under the pointer, which over a chat is this one, so a session dragged here to split the
+  /// pane is passed on to the pane (see `PaneDropTarget`).
+  @Environment(\.paneDropTarget) private var pane
   let thread: UUID
   let enabled: Bool
   let composerTargeted: Bool
   @State private var targeted = false
+  /// This zone's origin in the pane, to turn a drop location into the pane's.
+  @State private var origin: CGPoint = .zero
 
   private var showing: Bool { enabled && (targeted || composerTargeted) }
 
   func body(content: Content) -> some View {
     content
+      .onGeometryChange(for: CGPoint.self) { $0.frame(in: .named(PaneDropTarget.space)).origin } action: {
+        if origin != $0 { origin = $0 }
+      }
       .onDrop(
-        of: AttachmentDrop.types,
-        delegate: Delegate(enabled: enabled, targeted: $targeted) { providers in
+        of: AttachmentDrop.types + (pane == nil ? [] : [.walrusSession]),
+        delegate: Delegate(enabled: enabled, targeted: $targeted, pane: pane, origin: origin) { providers in
           Task { @MainActor in
             let attachments = await AttachmentDrop.load(providers)
             model.attach(attachments, to: thread)
@@ -299,16 +340,48 @@ private struct AttachmentDropZone: ViewModifier {
 
   /// A delegate rather than the closure form so a disabled (archived, handed-off)
   /// thread refuses the drag up front instead of showing a copy cursor and then failing.
+  /// A session drag goes to the pane whatever the thread's state, so a split still works
+  /// beside an archived chat.
   struct Delegate: DropDelegate {
     let enabled: Bool
     @Binding var targeted: Bool
+    let pane: PaneDropTarget?
+    let origin: CGPoint
     let perform: ([NSItemProvider]) -> Void
 
-    func validateDrop(info: DropInfo) -> Bool { enabled && info.hasItemsConforming(to: AttachmentDrop.types) }
-    func dropEntered(info: DropInfo) { targeted = true }
-    func dropExited(info: DropInfo) { targeted = false }
-    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
+    /// The pane, when the drag is a session rather than files or images.
+    private func session(_ info: DropInfo) -> PaneDropTarget? {
+      info.hasItemsConforming(to: [.walrusSession]) ? pane : nil
+    }
+
+    private func inPane(_ info: DropInfo) -> CGPoint {
+      CGPoint(x: info.location.x + origin.x, y: info.location.y + origin.y)
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+      session(info) != nil || (enabled && info.hasItemsConforming(to: AttachmentDrop.types))
+    }
+    func dropEntered(info: DropInfo) {
+      if let pane = session(info) {
+        _ = MainActor.assumeIsolated { pane.update(at: inPane(info), from: .content) }
+      } else {
+        targeted = true
+      }
+    }
+    func dropExited(info: DropInfo) {
+      if let pane = session(info) { MainActor.assumeIsolated { pane.exit(from: .content) } } else { targeted = false }
+    }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+      if let pane = session(info) {
+        return DropProposal(operation: MainActor.assumeIsolated { pane.update(at: inPane(info), from: .content) })
+      }
+      return DropProposal(operation: .copy)
+    }
     func performDrop(info: DropInfo) -> Bool {
+      if let pane = session(info) {
+        let providers = info.itemProviders(for: [.walrusSession])
+        return MainActor.assumeIsolated { pane.perform(at: inPane(info), providers: providers) }
+      }
       targeted = false
       perform(info.itemProviders(for: AttachmentDrop.types))
       return true

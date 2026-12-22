@@ -29,144 +29,209 @@ enum GitGraphStyle {
   }
 }
 
+/// Geometry and drawing shared by the two layers of `GitGraphCanvas`.
+struct GitGraphPainter {
+  let graph: GitGraphData
+  let spacing: CGFloat
+  let height: CGFloat
+  let rowH = GitGraphStyle.rowHeight
+  let leftPad = GitGraphStyle.leftPadding
+  let bgColor: Color
+  let selectedBgColor: Color
+  let selectedRingColor: Color
+  let headRingColor: Color
+  /// `laneColor` cycles six offshoot colors after the spine, so indices 0...6 cover every lane.
+  let palette: [Color]
+
+  @MainActor init(graph: GitGraphData) {
+    self.graph = graph
+    spacing = GitGraphStyle.laneSpacing(for: graph.laneCount)
+    height = CGFloat(graph.nodes.count) * GitGraphStyle.rowHeight
+    bgColor = Theme.bg
+    selectedBgColor = Theme.selected
+    selectedRingColor = Theme.accent
+    palette = (0...6).map { GitGraphStyle.laneColor($0) }
+    headRingColor = graph.isDetachedHead ? Theme.amber : Theme.accent
+  }
+
+  func colorFor(_ idx: Int) -> Color { idx == 0 ? palette[0] : palette[1 + (idx - 1) % 6] }
+  func x(_ lane: Int) -> CGFloat { leftPad + CGFloat(lane) * spacing }
+  func y(_ row: Int) -> CGFloat { CGFloat(row) * rowH + rowH / 2 }
+  func circle(_ center: CGPoint, _ r: CGFloat) -> Path {
+    Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+  }
+
+  /// Pre-sorted edges: offshoots first, main spine on top.
+  func drawEdges(_ ctx: GraphicsContext) {
+    let height = self.height
+    // 1. Draw pre-sorted edges (offshoots first, main spine on top).
+    for edge in graph.edges {
+      let p1 = CGPoint(x: x(edge.fromLane), y: y(edge.fromRow))
+      let color = colorFor(edge.colorIndex)
+      let isMainSpineEdge = edge.fromLane == 0 && edge.toLane == 0
+      let strokeWidth: CGFloat = isMainSpineEdge ? 2.5 : 2.0
+
+      if edge.isTruncated {
+        var stub = Path()
+        stub.move(to: p1)
+        stub.addLine(to: CGPoint(x: p1.x, y: min(height - 2, p1.y + rowH * 0.45)))
+        ctx.stroke(
+          stub,
+          with: .color(color.opacity(0.55)),
+          style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round, dash: [3, 3])
+        )
+        continue
+      }
+
+      let p2 = CGPoint(x: x(edge.toLane), y: y(edge.toRow))
+      var path = Path()
+      path.move(to: p1)
+
+      if edge.fromLane == edge.toLane {
+        path.addLine(to: p2)
+      } else {
+        let rowSpan = edge.toRow - edge.fromRow
+        if rowSpan <= 1 {
+          // Adjacent rows: smooth monotonic vertical S-curve.
+          let midY = (p1.y + p2.y) / 2
+          path.addCurve(
+            to: p2,
+            control1: CGPoint(x: p1.x, y: midY),
+            control2: CGPoint(x: p2.x, y: midY)
+          )
+        } else if edge.isMerge || edge.fromLane < edge.toLane {
+          // Merge edge (including a secondary parent curving back inward) or outer branch merge:
+          // exit immediately below `fromRow` so the edge doesn't pass through `fromLane`'s
+          // own first-parent commits below `fromRow`, then drop vertically along `toLane`.
+          let bendEndY = p1.y + rowH * 0.78
+          let midY = (p1.y + bendEndY) / 2
+          path.addCurve(
+            to: CGPoint(x: p2.x, y: bendEndY),
+            control1: CGPoint(x: p1.x, y: midY),
+            control2: CGPoint(x: p2.x, y: midY)
+          )
+          path.addLine(to: p2)
+        } else {
+          // First-parent fork edge (offshoot -> inner lane such as `main`):
+          // drop straight down on the branch's own lane, then curve monotonically into the parent.
+          let bendStartY = p2.y - rowH * 0.78
+          let midY = (bendStartY + p2.y) / 2
+          path.addLine(to: CGPoint(x: p1.x, y: bendStartY))
+          path.addCurve(
+            to: p2,
+            control1: CGPoint(x: p1.x, y: midY),
+            control2: CGPoint(x: p2.x, y: midY)
+          )
+        }
+      }
+
+      ctx.stroke(
+        path,
+        with: .color(color.opacity(isMainSpineEdge ? 0.92 : 0.82)),
+        style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round, lineJoin: .round)
+      )
+    }
+  }
+
+  /// One commit node. A selected node is drawn again over the static layer: its opaque
+  /// background disc covers the unselected dot underneath.
+  func drawNode(_ node: GitGraphNode, selected isSelected: Bool, _ ctx: GraphicsContext) {
+    let center = CGPoint(x: x(node.lane), y: y(node.row))
+    let color = colorFor(node.colorIndex)
+    let isHead = node.commit.isHead
+    let isMerge = node.commit.isMerge
+    let rowBg = isSelected ? selectedBgColor : bgColor
+
+    // Subtle selection halo
+    if isSelected {
+      let haloR: CGFloat = isHead ? 10.5 : 9.0
+      let halo = circle(center, haloR)
+      ctx.fill(halo, with: .color(selectedRingColor.opacity(0.16)))
+      ctx.stroke(halo, with: .color(selectedRingColor.opacity(0.75)), lineWidth: 1.25)
+    }
+
+    // HEAD double-ring indicator in the branch's own lane color (amber when detached)
+    let activeHeadColor = graph.isDetachedHead ? headRingColor : color
+    if isHead {
+      let outer = circle(center, 8)
+      ctx.fill(outer, with: .color(rowBg))
+      ctx.stroke(outer, with: .color(activeHeadColor), lineWidth: 2.0)
+    }
+
+    let baseR: CGFloat = node.isOnMainSpine ? 5.2 : 4.5
+    if !isHead { ctx.fill(circle(center, baseR + 1.6), with: .color(rowBg)) }
+    let dot = circle(center, baseR)
+
+    if isMerge {
+      // Hollow ring with a small center pip visually signals a merge commit.
+      ctx.fill(dot, with: .color(rowBg))
+      ctx.stroke(dot, with: .color(color), lineWidth: 2.2)
+      ctx.fill(circle(center, 1.8), with: .color(color))
+    } else {
+      ctx.fill(dot, with: .color(isHead ? activeHeadColor : color))
+    }
+  }
+}
+
 /// High-DPI vector canvas that draws the vertical `main` spine, offshoot rails, smooth
 /// cubic Bézier fork/merge curves, and commit nodes aligned row-for-row with the commit list.
+///
+/// Two layers, so a selection change redraws one node and not the whole graph: the static
+/// layer (every edge and node) only redraws when the graph or theme changes.
 struct GitGraphCanvas: View {
   let graph: GitGraphData
   let selectedHash: String?
 
+  /// Read in `body`, so a theme switch reaches the equatable static layer as a new key.
+  @MainActor private static var themeKey: Int {
+    var hasher = Hasher()
+    hasher.combine(Theme.palette.colorCacheKey)
+    hasher.combine(ThemeState.shared.accent)
+    return hasher.finalize()
+  }
+
   var body: some View {
-    let spacing = GitGraphStyle.laneSpacing(for: graph.laneCount)
     let width = GitGraphStyle.railWidth(for: graph.laneCount)
-    let height = CGFloat(graph.nodes.count) * GitGraphStyle.rowHeight
-    let rowH = GitGraphStyle.rowHeight
-    let leftPad = GitGraphStyle.leftPadding
+    let height = max(CGFloat(graph.nodes.count) * GitGraphStyle.rowHeight, 1)
+    let selected = selectedHash.flatMap { hash in graph.nodes.first { $0.commit.hash == hash } }
 
-    // Resolve palette colors on MainActor before entering Canvas draw closure.
-    let bgColor = Theme.bg
-    let selectedBgColor = Theme.selected
-    let headRingColor = graph.isDetachedHead ? Theme.amber : Theme.accent
-    let selectedRingColor = Theme.accent
-    // `laneColor` cycles six offshoot colors after the spine, so indices 0...6 cover every lane.
-    let palette: [Color] = (0...6).map { GitGraphStyle.laneColor($0) }
-    let colorFor: (Int) -> Color = { idx in idx == 0 ? palette[0] : palette[1 + (idx - 1) % 6] }
-
-    Canvas { ctx, _ in
-      func x(_ lane: Int) -> CGFloat { leftPad + CGFloat(lane) * spacing }
-      func y(_ row: Int) -> CGFloat { CGFloat(row) * rowH + rowH / 2 }
-      func circle(_ center: CGPoint, _ r: CGFloat) -> Path {
-        Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-      }
-
-      // 1. Draw pre-sorted edges (offshoots first, main spine on top).
-      for edge in graph.edges {
-        let p1 = CGPoint(x: x(edge.fromLane), y: y(edge.fromRow))
-        let color = colorFor(edge.colorIndex)
-        let isMainSpineEdge = edge.fromLane == 0 && edge.toLane == 0
-        let strokeWidth: CGFloat = isMainSpineEdge ? 2.5 : 2.0
-
-        if edge.isTruncated {
-          var stub = Path()
-          stub.move(to: p1)
-          stub.addLine(to: CGPoint(x: p1.x, y: min(height - 2, p1.y + rowH * 0.45)))
-          ctx.stroke(
-            stub,
-            with: .color(color.opacity(0.55)),
-            style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round, dash: [3, 3])
-          )
-          continue
-        }
-
-        let p2 = CGPoint(x: x(edge.toLane), y: y(edge.toRow))
-        var path = Path()
-        path.move(to: p1)
-
-        if edge.fromLane == edge.toLane {
-          path.addLine(to: p2)
-        } else {
-          let rowSpan = edge.toRow - edge.fromRow
-          if rowSpan <= 1 {
-            // Adjacent rows: smooth monotonic vertical S-curve.
-            let midY = (p1.y + p2.y) / 2
-            path.addCurve(
-              to: p2,
-              control1: CGPoint(x: p1.x, y: midY),
-              control2: CGPoint(x: p2.x, y: midY)
-            )
-          } else if edge.isMerge || edge.fromLane < edge.toLane {
-            // Merge edge (including a secondary parent curving back inward) or outer branch merge:
-            // exit immediately below `fromRow` so the edge doesn't pass through `fromLane`'s
-            // own first-parent commits below `fromRow`, then drop vertically along `toLane`.
-            let bendEndY = p1.y + rowH * 0.78
-            let midY = (p1.y + bendEndY) / 2
-            path.addCurve(
-              to: CGPoint(x: p2.x, y: bendEndY),
-              control1: CGPoint(x: p1.x, y: midY),
-              control2: CGPoint(x: p2.x, y: midY)
-            )
-            path.addLine(to: p2)
-          } else {
-            // First-parent fork edge (offshoot -> inner lane such as `main`):
-            // drop straight down on the branch's own lane, then curve monotonically into the parent.
-            let bendStartY = p2.y - rowH * 0.78
-            let midY = (bendStartY + p2.y) / 2
-            path.addLine(to: CGPoint(x: p1.x, y: bendStartY))
-            path.addCurve(
-              to: p2,
-              control1: CGPoint(x: p1.x, y: midY),
-              control2: CGPoint(x: p2.x, y: midY)
-            )
-          }
-        }
-
-        ctx.stroke(
-          path,
-          with: .color(color.opacity(isMainSpineEdge ? 0.92 : 0.82)),
-          style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round, lineJoin: .round)
-        )
-      }
-
-      // 2. Draw commit nodes on top of edges.
-      for node in graph.nodes {
-        let center = CGPoint(x: x(node.lane), y: y(node.row))
-        let color = colorFor(node.colorIndex)
-        let isSelected = node.commit.hash == selectedHash
-        let isHead = node.commit.isHead
-        let isMerge = node.commit.isMerge
-        let rowBg = isSelected ? selectedBgColor : bgColor
-
-        // Subtle selection halo
-        if isSelected {
-          let haloR: CGFloat = isHead ? 10.5 : 9.0
-          let halo = circle(center, haloR)
-          ctx.fill(halo, with: .color(selectedRingColor.opacity(0.16)))
-          ctx.stroke(halo, with: .color(selectedRingColor.opacity(0.75)), lineWidth: 1.25)
-        }
-
-        // HEAD double-ring indicator in the branch's own lane color (amber when detached)
-        let activeHeadColor = graph.isDetachedHead ? headRingColor : color
-        if isHead {
-          let outer = circle(center, 8)
-          ctx.fill(outer, with: .color(rowBg))
-          ctx.stroke(outer, with: .color(activeHeadColor), lineWidth: 2.0)
-        }
-
-        let baseR: CGFloat = node.isOnMainSpine ? 5.2 : 4.5
-        if !isHead { ctx.fill(circle(center, baseR + 1.6), with: .color(rowBg)) }
-        let dot = circle(center, baseR)
-
-        if isMerge {
-          // Hollow ring with a small center pip visually signals a merge commit.
-          ctx.fill(dot, with: .color(rowBg))
-          ctx.stroke(dot, with: .color(color), lineWidth: 2.2)
-          ctx.fill(circle(center, 1.8), with: .color(color))
-        } else {
-          ctx.fill(dot, with: .color(isHead ? activeHeadColor : color))
-        }
+    ZStack(alignment: .topLeading) {
+      GitGraphStaticLayer(graph: graph, themeKey: Self.themeKey).equatable()
+      if let selected {
+        GitGraphSelectionLayer(graph: graph, node: selected)
       }
     }
-    .frame(width: width, height: max(height, 1))
+    .frame(width: width, height: height)
     .allowsHitTesting(false)
+    .accessibilityElement(children: .ignore)
     .accessibilityLabel("Git commit graph with \(graph.nodes.count) commits across \(graph.laneCount) lanes")
+  }
+}
+
+/// Every edge and every node, unselected. Equatable so a selection change in the parent never
+/// re-runs the draw closure.
+private struct GitGraphStaticLayer: View, Equatable {
+  let graph: GitGraphData
+  let themeKey: Int
+
+  var body: some View {
+    let painter = GitGraphPainter(graph: graph)
+    Canvas { ctx, _ in
+      painter.drawEdges(ctx)
+      for node in graph.nodes { painter.drawNode(node, selected: false, ctx) }
+    }
+    .frame(width: GitGraphStyle.railWidth(for: graph.laneCount), height: max(painter.height, 1))
+  }
+}
+
+/// The selected node alone (halo and selected-row background), over the static layer.
+private struct GitGraphSelectionLayer: View {
+  let graph: GitGraphData
+  let node: GitGraphNode
+
+  var body: some View {
+    let painter = GitGraphPainter(graph: graph)
+    Canvas { ctx, _ in painter.drawNode(node, selected: true, ctx) }
+      .frame(width: GitGraphStyle.railWidth(for: graph.laneCount), height: max(painter.height, 1))
   }
 }

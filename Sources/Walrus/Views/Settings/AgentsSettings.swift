@@ -152,6 +152,15 @@ private struct AgentEditor: View {
       command = CommandLine.join(spec.command)
       env = formatEnv(spec.env)
     }
+    // Reset keeps the same agent selected, so this editor (keyed by id) stays mounted while
+    // its spec is replaced. Show the new values, or the next keystroke would write the old
+    // text back over the reset. A user's own edit already matches and is left as typed.
+    .onChange(of: spec.command) { _, new in
+      if CommandLine.split(command) != new { command = CommandLine.join(new) }
+    }
+    .onChange(of: spec.env) { _, new in
+      if parseEnv(env) != new { env = formatEnv(new) }
+    }
   }
 
   /// Built-ins are on by default but only offered where installed, so a fresh setup
@@ -225,15 +234,42 @@ private struct AgentEditor: View {
     p.standardError = err
     p.standardOutput = FileHandle.nullDevice
     p.standardInput = Pipe()  // open but silent: agents wait for input
-    do { try p.run() } catch { return (false, error.localizedDescription) }
+    // Drained while the agent runs: a chatty one would otherwise fill the pipe and block
+    // before it exits, which read as a healthy "stayed up".
+    let captured = StderrCapture()
+    err.fileHandleForReading.readabilityHandler = { handle in captured.append(handle.availableData) }
+    do { try p.run() } catch {
+      err.fileHandleForReading.readabilityHandler = nil
+      return (false, error.localizedDescription)
+    }
     let deadline = Date().addingTimeInterval(2)
     while p.isRunning && Date() < deadline { usleep(50_000) }
     if p.isRunning {
+      err.fileHandleForReading.readabilityHandler = nil
       p.terminate()
       return (true, "OK: started and stayed up for 2s")
     }
-    let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    p.waitUntilExit()
+    err.fileHandleForReading.readabilityHandler = nil
+    captured.append(err.fileHandleForReading.readDataToEndOfFile())
+    let msg = String(decoding: captured.data, as: UTF8.self)
       .trimmingCharacters(in: .whitespacesAndNewlines)
     return (false, "exited with status \(p.terminationStatus)" + (msg.isEmpty ? "" : ": \(msg.prefix(200))"))
+  }
+}
+
+/// Collects an agent's stderr from the pipe's readability handler (another thread).
+private final class StderrCapture: @unchecked Sendable {
+  private let lock = NSLock()
+  private var buffer = Data()
+  func append(_ d: Data) {
+    lock.lock()
+    if buffer.count < 64 * 1024 { buffer.append(d) }
+    lock.unlock()
+  }
+  var data: Data {
+    lock.lock()
+    defer { lock.unlock() }
+    return buffer
   }
 }

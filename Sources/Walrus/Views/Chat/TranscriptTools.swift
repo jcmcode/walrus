@@ -53,7 +53,7 @@ final class TranscriptCommands {
   /// unless hidden behind a zoomed pane or the markdown panel (`WorkspaceLayout.watchedPane`).
   func activeThread(_ model: AppModel) -> UUID? {
     guard model.githubProject == nil, model.gitGraphProject == nil, model.kanbanProject == nil,
-      model.openRambleID == nil
+      model.openRambleID == nil, !model.showingNewChat
     else { return nil }
     return model.workspace.watchedPane(covered: model.markdownCoveredPanes)
       .flatMap { model.threadInfo(for: $0)?.id }
@@ -613,7 +613,7 @@ extension AppModel {
   /// Command palette entries for the selected thread's (or focused companion's) transcript.
   func transcriptPaletteItems() -> [PaletteItem] {
     let watched = TranscriptCommands.shared.activeThread(self).flatMap(threadInfo(for:))
-    guard let target = selectedThread ?? watched else { return [] }
+    guard selectedThread != nil || watched != nil else { return [] }
     var out: [PaletteItem] = []
     if let findThread = watched ?? selectedThread,
       TranscriptCommands.shared.active(self, underPalette: true) != nil
@@ -639,7 +639,6 @@ extension AppModel {
           searchText: "save markdown conversation file",
           action: { [self] in exportTranscript(thread) }))
     }
-    _ = target
     return out
   }
 }

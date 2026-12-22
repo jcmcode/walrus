@@ -79,6 +79,11 @@ public class ThreadSession {
   public var status: ThreadStatus = .idle
   public var permission: PermissionPrompt?
   public var lastError: String?
+  /// Shown beside a prompt restored by the host until the next send. A queued follow-up
+  /// can be refused while its preceding turn is still running or waiting for permission.
+  public package(set) var submissionNotice: String?
+  package static let transcriptSaveRefusal =
+    "Message not sent. Walrus couldn’t confirm the transcript was saved. Try sending again."
 
   public var modes: [SessionChoice] = []
   public var currentMode: String?
@@ -104,7 +109,10 @@ public class ThreadSession {
     return queue.filter { !$0.isRetry }.map(\.text)
   }
   @ObservationIgnored private var queue: [QueuedMessage] = [] {
-    didSet { queueRevision += 1 }
+    didSet {
+      queueRevision += 1
+      reducer.waitingIDs = Set(queue.lazy.filter { !$0.isRetry }.map(\.id))
+    }
   }
   /// Bumps with `queue` so observers of `queued` update.
   private var queueRevision = 0
@@ -128,7 +136,7 @@ public class ThreadSession {
   /// is not idle, whatever its status says.
   public var hasPendingPrompts: Bool {
     _ = queueRevision
-    return !queue.isEmpty
+    return !queue.isEmpty || steering != nil
   }
   /// One id per `queued` entry, for removing or editing it. Nil when the queue can only be
   /// shown: a session host from before queue editing, or a subagent, whose parent may be
@@ -137,6 +145,37 @@ public class ThreadSession {
     _ = queueRevision
     return thread.isSubagent ? nil : queue.filter { !$0.isRetry }.map(\.id)
   }
+  /// The `queuedIDs` that "Send now" can steer into the running turn (`steerQueued`): all
+  /// of them once the turn's own prompt is written to an agent that takes
+  /// `_session/steering`; none otherwise, or while one steer is still on its way.
+  public var steerableIDs: [String] {
+    _ = queueRevision
+    guard steeringSupported, steering == nil, turnActive, promptSent, !thread.isSubagent, !thread.isHidden
+    else { return [] }
+    return queue.filter { !$0.isRetry }.map(\.id)
+  }
+  /// Rows the transcript leaves out: follow-ups waiting behind the running turn, shown in
+  /// the composer's queued bar instead. Each moves to where the agent reads it when it is
+  /// handed over (`moveToEnd`), and any still waiting when the turn ends move below its
+  /// reply (`turnEnded`). Only while a turn runs, so a prompt sent while connecting shows
+  /// at once; never a Retry or a prompt held after a failure, which aren't in the queue.
+  public var hiddenQueuedIDs: Set<String> {
+    guard turnStarted != nil, let ids = queuedIDs, !ids.isEmpty else { return [] }
+    return Set(ids)
+  }
+  /// The connected agent takes `_session/steering` (`ACPAgent.supportsSteering`).
+  public private(set) var steeringSupported = false
+  /// The follow-up being steered into the running turn. Out of the queue but not yet known
+  /// to be the agent's: a Stop or a lost connection before it is written puts it back
+  /// with the queue (`dropQueue`, `resetConnection`).
+  private var steering: QueuedMessage?
+  /// `steering` is on the writer, so the agent may have it whatever happens next.
+  @ObservationIgnored private var steerWritten = false
+  /// Bumped by every Stop this process applies (`cancelTurn`), including one the session
+  /// host applies for its window, which doesn't touch `stopCount` here. A steer handed back
+  /// after one is returned rather than run.
+  @ObservationIgnored private var cancels = 0
+
   /// Prompts the agent never received (Stop, a crash, "edit" on a queued row) come back
   /// through here for the composer, after their bubbles have left the transcript.
   @ObservationIgnored public var onPromptsReturned: ((ThreadInfo, [ReturnedPrompt]) -> Void)?
@@ -252,9 +291,11 @@ public class ThreadSession {
   /// Bumped whenever the connection is torn down or replaced; async work
   /// started under an older generation is ignored when it completes.
   @ObservationIgnored private var generation = 0
-  @ObservationIgnored private var turnActive = false
-  /// Whether the active turn's session/prompt has actually been written.
-  @ObservationIgnored private var promptSent = false
+  /// Observed: `steerableIDs` reads it.
+  private var turnActive = false
+  /// Whether the active turn's session/prompt has actually been written. Observed:
+  /// `steerableIDs` reads it.
+  private var promptSent = false
   /// Tests: the turn in flight has its prompt on the writer.
   package var promptWritten: Bool { turnActive && promptSent }
   /// cancel() arrived before the prompt went out: drop it instead.
@@ -274,12 +315,17 @@ public class ThreadSession {
   /// after a load replay.
   @ObservationIgnored private var preConnectIDs: Set<String> = []
 
-  public init(thread: ThreadInfo, spec: AgentSpec, cachedItems: [ChatItem] = []) {
+  /// `holdsQueue`: this session runs the agent and its prompt queue, so a cached row still
+  /// marked `awaitingSend` was left by a queue that died with an earlier process (see
+  /// `settleOrphanedQueue`). False for a window's mirror of a session host, whose host may
+  /// still hold that queue.
+  public init(thread: ThreadInfo, spec: AgentSpec, cachedItems: [ChatItem] = [], holdsQueue: Bool = true) {
     self.thread = thread
     self.spec = spec
     var cached = cachedItems
     // No agent is running yet: subagents cached as running can't still be.
     TranscriptReducer.stopSubagents(in: &cached, includeAsync: true)
+    if holdsQueue, let settled = Self.settleOrphanedQueue(cached) { cached = settled }
     self.reducer = TranscriptReducer(items: cached)
     self.rows = TranscriptRow.rows(for: cached)
     self.currentModel = thread.model
@@ -397,23 +443,76 @@ public class ThreadSession {
   public func send(_ text: String) { send(text, attachments: []) }
 
   /// Send a user message with attached files / images.
-  public func send(_ text: String, attachments: [Attachment]) {
+  public func send(_ text: String, attachments: [Attachment]) { submit(text, attachments: attachments, id: nil) }
+
+  /// Whether `send(_:attachments:submission:)` is worth calling: the window then keeps the
+  /// prompt in its outbox (`DraftStore`) until the session host says it queued it. Only a
+  /// mirror of a host that names bubbles after submissions.
+  public var namesSubmissions: Bool { false }
+
+  /// A send from the composer whose text the window keeps in its outbox under `submission`
+  /// until `onSubmissionAccepted` reports it. In-process there is nothing in between: it is
+  /// queued at once, like `send`.
+  public func send(_ text: String, attachments: [Attachment], submission: String) {
+    send(text, attachments: attachments)
+  }
+
+  /// Invalidates a composer's pending file check. A window counts its own Stops at once,
+  /// and a mirror also counts Stops initiated on the host (including by a parent).
+  public internal(set) var stopCount = 0 {
+    didSet { cancelComposerFileCheck() }
+  }
+  /// A GUI submit can outlive the editor that started it. All editors of this session
+  /// share one check, and tearing down the session invalidates its result.
+  @ObservationIgnored package var composerFileCheck: Task<Void, Never>?
+  package func cancelComposerFileCheck() {
+    composerFileCheck?.cancel()
+    composerFileCheck = nil
+  }
+  /// Kept with the tray's session so a failed check is still visible on return.
+  package var missingComposerFiles = 0
+
+  /// Whether a send would be taken now: not with the agent switched off, the thread
+  /// archived, or the conversation open in the terminal (where `send` only explains).
+  public var acceptsSends: Bool { spec.enabled && !thread.archived && !handedOff }
+
+  /// "Edit" on a queued prompt was asked for and its text hasn't come back yet. In-process
+  /// it comes back at once; a session host's mirror waits for the reply.
+  public var returningEdit: Bool { false }
+
+  /// The session host queued the submission (see `send(_:attachments:submission:)`).
+  @ObservationIgnored public var onSubmissionAccepted: ((ThreadInfo, String) -> Void)?
+
+  /// `send`, with the bubble named `id` when one is given (a window's submission id, so a
+  /// later return of the prompt carries it). Returns whether the prompt is queued: false
+  /// for an empty one, a Terminal UI thread or an attachment check overtaken by a Stop.
+  /// An id already in the transcript is a repeat of a prompt queued before.
+  @discardableResult
+  package func submit(_ text: String, attachments: [Attachment], id: String?, ifStopCount expected: Int? = nil) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+    guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
     if handedOff {
-      appendItem(
-        ChatItem(
-          kind: .info,
-          text: "This conversation is open in the terminal — close it there first or click Continue here."))
+      appendItem(ChatItem(kind: .info,
+        text: "This conversation is open in the terminal — close it there first or click Continue here."))
       flushItems()
-      return
+      return false
     }
+    let id = id.flatMap { $0.isEmpty || $0.utf8.count > 128 ? nil : $0 }
+    if let id, items.contains(where: { $0.id == id }) { return true }
+    // A repeat still acknowledges the original submission. Only a new prompt must pass
+    // the window's check before this session connects, creates a bubble or queues it.
+    if let expected, expected != stopCount { return false }
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
     // A new message supersedes the failed one: Retry would run that one after this, out of order.
     failedPrompt = nil
     if retryItemID != nil { retryItemID = nil }
-    let bubble = ChatItem(kind: .user, text: trimmed, attachments: attachments.isEmpty ? nil : attachments)
+    var bubble = ChatItem(id: id ?? UUID().uuidString, kind: .user, text: trimmed,
+      attachments: attachments.isEmpty ? nil : attachments)
+    bubble.awaitingSend = true
+    // Queued before its bubble is appended, so the reducer knows the row waits (and a reply
+    // still streaming merges past it rather than splitting around it).
+    queue.append(QueuedMessage(id: bubble.id, text: trimmed, attachments: attachments))
     appendItem(bubble)
     updateThread {
       if $0.title == "New thread" {
@@ -422,8 +521,104 @@ public class ThreadSession {
       }
     }
     flushItems()
-    queue.append(QueuedMessage(id: bubble.id, text: trimmed, attachments: attachments))
     if !needsConnect { pump() }
+    return true
+  }
+
+  /// Take back the prompt `id` the agent hasn't been sent (it waits in the queue, or its
+  /// turn is still preparing it), bubble and all, without handing it to the composer: the
+  /// caller tells the window it wasn't queued. A prompt that already left the queue
+  /// may have been written, returned, or removed.
+  @discardableResult
+  package func withdraw(_ id: String) -> Bool {
+    // A failed dispatch save may have returned this submission before the host's
+    // acceptance wait failed. If its return journal failed too, putBack left an unsent
+    // row only in memory. Hand ownership back to the window's outbox in that order too.
+    flushStream()
+    if let i = items.firstIndex(where: { $0.id == id && $0.unsent == true && $0.dispatched != true }) {
+      var kept = items
+      kept.remove(at: i)
+      if i > 0, kept[i - 1].kind == .info, kept[i - 1].text == Self.notSentHeader,
+        i == kept.count || kept[i].unsent != true {
+        kept.remove(at: i - 1)
+      }
+      items = kept
+      flushItems()
+      return true
+    }
+    if let i = queue.firstIndex(where: { $0.id == id && !$0.sent }) {
+      let msg = queue.remove(at: i)
+      removeBubbles([msg])
+      flushItems()
+      return true
+    }
+    // Being steered but not yet written: its task finds `steering` gone and stops.
+    if let s = steering, s.id == id, !steerWritten {
+      steering = nil
+      removeBubbles([s])
+      flushItems()
+      pump()
+      return true
+    }
+    if let failed = failedPrompt, failed.id == id, !failed.sent {
+      failedPrompt = nil
+      retryItemID = nil
+      removeBubbles([failed])
+      flushItems()
+      return true
+    }
+    guard turnActive, !promptSent, let active = activeMessage, active.id == id, !active.sent else { return false }
+    turnDropped = true  // its turn ends, unsent, at its next step
+    activeMessage = nil
+    removeBubbles([active])
+    flushItems()
+    return true
+  }
+
+  /// Concurrent host actions for one outbox entry share the same delivery evidence.
+  /// The host releases it once it knows whether the window can drop its copy.
+  package final class NamedSubmission {
+    fileprivate let id: String
+    fileprivate var written = false
+    package fileprivate(set) var accepted: Bool?
+
+    fileprivate init(_ id: String, accepted: Bool? = nil) {
+      self.id = id
+      self.accepted = accepted
+    }
+  }
+
+  @ObservationIgnored private var pendingSubmissions: [String: NamedSubmission] = [:]
+
+  package func submitNamed(_ text: String, attachments: [Attachment], id: String,
+    ifStopCount expected: Int? = nil) -> NamedSubmission? {
+    guard !id.isEmpty, id.utf8.count <= 128 else { return nil }
+    if let pending = pendingSubmissions[id] { return pending }
+    // An existing bubble outside an outstanding action belongs to the session already,
+    // including legacy rows loaded from its cache. Never withdraw it for a duplicate.
+    if items.contains(where: { $0.kind == .user && $0.id == id }) { return NamedSubmission(id, accepted: true) }
+    guard submit(text, attachments: attachments, id: id, ifStopCount: expected) else { return nil }
+    let submission = NamedSubmission(id)
+    pendingSubmissions[id] = submission
+    return submission
+  }
+
+  /// A failed or stalled save cannot take back a message the writer already accepted.
+  /// Every waiter for this submission gets the same answer, even after a later retry.
+  package func acceptsSubmission(_ submission: NamedSubmission, transcriptSaved: Bool, returned: Bool = false) -> Bool {
+    if let accepted = submission.accepted { return accepted }
+    let id = submission.id
+    let present = items.contains { $0.kind == .user && $0.id == id }
+    let accepted = submission.written || returned || (transcriptSaved && present)
+    if !accepted, !withdraw(id), present {
+      // A subagent or an older window keeps a dropped prompt's bubble. The outbox
+      // is taking it back and the writer never took it, even if its turn already ended.
+      items = items.filter { !($0.kind == .user && $0.id == id) }
+      flushItems()
+    }
+    submission.accepted = accepted
+    pendingSubmissions.removeValue(forKey: id)
+    return accepted
   }
 
   /// Take one waiting follow-up out of the queue and its bubble out of the transcript.
@@ -437,6 +632,162 @@ public class ThreadSession {
     flushItems()
   }
 
+  /// "Send now" on a waiting follow-up: steer it into the running turn
+  /// (`_session/steering`) instead of waiting for the turn to end. The agent takes it in at
+  /// its next step (Claude interrupts the reply it is writing, or slots it in between tool
+  /// calls; Codex adds it to the turn), and the turn's own `session/prompt` reply covers
+  /// it. Its bubble moves to the end of the transcript, where the agent reads it.
+  ///
+  /// The agent has it only once it answers `injected`. A turn that ended meanwhile hands it
+  /// back (`promptRequired`) and it goes first in the queue as an ordinary turn; a refusal
+  /// leaves it there with a note; a Stop before the answer returns it to the composer.
+  /// Does nothing unless `steerableIDs` lists it.
+  public func steerQueued(_ id: String) {
+    guard steerableIDs.contains(id), let a = agent, let sid = sessionID,
+      let i = queue.firstIndex(where: { $0.id == id && !$0.isRetry })
+    else { return }
+    let msg = queue.remove(at: i)
+    steering = msg
+    steerWritten = false
+    // Out of the queue, so no longer hidden: placed where the agent will read it in the same
+    // step, never shown back where it was queued.
+    moveToEnd(msg.id)
+    let gen = generation
+    let stops = cancels
+    Task {
+      /// Still this steer's to settle: no Stop, withdrawal, reconnect or crash took it over.
+      @MainActor func current() -> Bool { self.isLive(gen, a) && self.steering?.id == msg.id }
+      guard let encoder = a.promptEncoder else { return self.unsteer(msg, stops) }
+      // As for a turn: a file that is gone (or a mount that doesn't answer) is never sent
+      // as a dead link. Checked again just before the write.
+      if await self.steerFilesGone(msg) {
+        guard current() else { return }
+        return self.unsteer(msg, stops, note: "an attachment can't be found")
+      }
+      guard current() else { return }
+      let request: RPCConnection.PreparedRequest
+      let digests: [Data]?
+      if msg.attachments.isEmpty {
+        request = encoder.encodeSteer(sid, blocks: [["type": "text", "text": .string(msg.text)]])
+        digests = nil
+      } else {
+        let caps = a.promptCapabilities
+        let name = a.agentInfo?["name"]?.string
+        (request, digests) = await Task.detached(priority: .userInitiated) {
+          let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
+          return (encoder.encodeSteer(sid, blocks: blocks), PromptReplay.digests(blocks, agentName: name))
+        }.value
+        guard current() else { return }
+      }
+      // Below anything streamed while its files were read, then on disk as being handed
+      // over before it is, as a turn's prompt is.
+      self.moveToEnd(msg.id)
+      if self.markDispatched(msg.id, true, digests: digests), let saved = self.itemsSaved {
+        let written = await saved()
+        guard current() else { return }
+        guard written else { return self.unsteer(msg, stops, note: "the transcript couldn't be saved") }
+      }
+      if await self.steerFilesGone(msg) {
+        guard current() else { return }
+        return self.unsteer(msg, stops, note: "an attachment can't be found")
+      }
+      guard current() else { return }
+      let sent = a.send(request)
+      guard sent.accepted else { return self.unsteer(msg, stops) }
+      self.steerWritten = true
+      self.pendingSubmissions[msg.id]?.written = true
+      do {
+        let outcome = try await sent.steerOutcome()
+        guard current() else { return }
+        switch outcome {
+        case .injected:
+          self.steering = nil
+          self.steerWritten = false
+          self.markWritten(msg.id)
+          self.reducer.breakMerge()
+          self.pump()
+        case .promptRequired:
+          self.unsteer(msg, stops)
+        case .other(let o):
+          // `failed`, or an adapter that ignored `promptRequired` and ran it as a turn of its
+          // own: not known to be in this turn, so it goes again as an ordinary one.
+          self.unsteer(msg, stops, note: o == "failed" || o.isEmpty ? "the agent couldn't take it" : "the agent answered “\(o)”")
+        }
+      } catch let error as RPCError {
+        guard current() else { return }
+        self.unsteer(msg, stops, note: error.message)
+      } catch {
+        // The connection failed after the write: shown as sent, as a turn's prompt is.
+        guard current() else { return }
+        self.steering = nil
+        self.steerWritten = false
+        self.markWritten(msg.id)
+      }
+    }
+  }
+
+  /// Whether `msg` names a file that can't be read now (`DraftStore.probeAvailable`, which
+  /// is bounded, so a stalled mount counts as missing).
+  private func steerFilesGone(_ msg: QueuedMessage) async -> Bool {
+    guard !msg.attachments.isEmpty else { return false }
+    guard let found = await DraftStore.probeAvailable(msg.attachments) else { return true }
+    return found.contains(false)
+  }
+
+  /// A steer the agent didn't take. After a Stop (`stops` is out of date) it goes back to
+  /// the composer on its own: anything queued now was sent after that Stop and stays. Else
+  /// it is first in the queue again, sent when the turn ends (at once if it already has),
+  /// with an info row saying why when there is a reason worth showing.
+  private func unsteer(_ msg: QueuedMessage, _ stops: Int, note: String? = nil) {
+    guard steering?.id == msg.id else { return }
+    steering = nil
+    steerWritten = false
+    markDispatched(msg.id, false)
+    if stops != cancels {
+      let after = queue
+      queue = []
+      dropQueue(first: msg)
+      queue = after
+      flushItems()
+      pump()
+      return
+    }
+    queue.insert(msg, at: 0)
+    if let note {
+      let when = turnActive ? "it will be sent when this turn ends" : "it will be sent next"
+      appendItem(ChatItem(kind: .info,
+        text: "Couldn't send “\(Self.title(from: msg.text))” into the running turn (\(note)), so \(when)."))
+      flushItems()
+    }
+    pump()
+  }
+
+  /// Puts the waiting bubble `id` where the agent is about to read it: after everything
+  /// but the follow-ups still queued behind it. A follow-up's bubble is added when it is
+  /// queued, so the reply it waited behind has streamed in under it since (hidden
+  /// meanwhile, see `hiddenQueuedIDs`).
+  private func moveToEnd(_ id: String) {
+    moveToTail([id])
+    reducer.breakMerge()
+    reducer.endPlan()
+  }
+
+  /// Moves the bubbles `ids` (in that order) below every row that isn't a queued bubble,
+  /// in one transcript replacement. No-op when they are already there.
+  private func moveToTail(_ ids: [String]) {
+    flushStream()
+    let moving = Set(ids)
+    let waiting = reducer.waitingIDs.union(moving)
+    let all = reducer.items
+    // Rows that aren't queued keep their order; the moved ones follow, then the rest of the queue.
+    let kept = all.filter { !($0.kind == .user && moving.contains($0.id)) }
+    let byID = Dictionary(all.filter { $0.kind == .user && moving.contains($0.id) }.map { ($0.id, $0) },
+      uniquingKeysWith: { a, _ in a })
+    let split = (kept.lastIndex { !($0.kind == .user && waiting.contains($0.id)) } ?? -1) + 1
+    let reordered = Array(kept[..<split]) + ids.compactMap { byID[$0] } + kept[split...]
+    if reordered.map(\.id) != all.map(\.id) { items = reordered }
+  }
+
   /// Prompts that were on their way back to a composer when the window that was to take
   /// them went away for good. Their bubbles left the transcript, so they go back in, marked
   /// as unsent, rather than vanish.
@@ -447,7 +798,7 @@ public class ThreadSession {
     let present = Set(items.map(\.id))
     let prompts = prompts.filter { p in p.id.map { !present.contains($0) } ?? true }
     guard !prompts.isEmpty else { return }
-    appendItem(ChatItem(kind: .info, text: "Not sent to the agent:"))
+    appendItem(ChatItem(kind: .info, text: Self.notSentHeader))
     for p in prompts {
       var row = ChatItem(id: p.id ?? UUID().uuidString, kind: .user, text: p.text,
         attachments: p.attachments.isEmpty ? nil : p.attachments)
@@ -455,6 +806,106 @@ public class ThreadSession {
       appendItem(row)
     }
     flushItems()
+  }
+
+  /// The line above prompts the agent never received.
+  package nonisolated static let notSentHeader = "Not sent to the agent:"
+
+  /// A cached transcript whose queued prompts outlived their queue: the process that held
+  /// them (a session host, or this window running sessions itself) died before writing
+  /// them to the agent, so their rows still say `awaitingSend`. They stay where they are,
+  /// marked `unsent` under the "Not sent to the agent:" line, rather than as bubbles that
+  /// look sent. Nil when there are none. The line's id follows the row's, so the result is
+  /// the same every time the file is read until it is saved again.
+  package nonisolated static func settleOrphanedQueue(_ items: [ChatItem]) -> [ChatItem]? {
+    guard items.contains(where: { $0.awaitingSend == true }) else { return nil }
+    var out: [ChatItem] = []
+    out.reserveCapacity(items.count + 1)
+    for item in items {
+      guard item.awaitingSend == true else {
+        out.append(item)
+        continue
+      }
+      var row = item
+      row.awaitingSend = nil
+      if row.kind == .user {
+        row.unsent = true
+        let headed = out.last.map {
+          ($0.kind == .info && $0.text == notSentHeader) || ($0.kind == .user && $0.unsent == true)
+        } ?? false
+        if !headed { out.append(ChatItem(id: "unsent-" + row.id, kind: .info, text: notSentHeader, date: row.date)) }
+      }
+      out.append(row)
+    }
+    return out
+  }
+
+  /// The prompt `id` is on its way to the agent: its bubble no longer waits. Saved at once,
+  /// so a crash from here on doesn't show it as never sent.
+  private func markWritten(_ id: String) {
+    editWaitingRow(id) {
+      $0.awaitingSend = nil
+      $0.dispatched = nil
+    }
+  }
+
+  /// The waiting prompt `id` is about to be handed to the agent (`dispatching`), or was
+  /// refused before anything was written. False when it isn't waiting (a Retry of a
+  /// prompt the agent already had).
+  @discardableResult
+  private func markDispatched(_ id: String, _ dispatching: Bool, digests: [Data]? = nil) -> Bool {
+    editWaitingRow(id) {
+      $0.dispatched = dispatching ? true : nil
+      $0.promptDigests = digests
+    }
+  }
+
+  /// Edit the bubble of the waiting prompt `id` in place and save the transcript.
+  @discardableResult
+  private func editWaitingRow(_ id: String, _ change: (inout ChatItem) -> Void) -> Bool {
+    flushStream()
+    guard let i = reducer.items.lastIndex(where: { $0.id == id && $0.awaitingSend == true }) else { return false }
+    var item = reducer.items[i]
+    change(&item)
+    guard item != reducer.items[i] else { return true }
+    replaceRow(item, at: i)
+    flushItems()
+    return true
+  }
+
+  /// One row edited in place: a mirror gets that row, not a snapshot.
+  private func replaceRow(_ item: ChatItem, at i: Int) {
+    withMutation(keyPath: \.items) {
+      reducer.replacePresentationItem(item, at: i)
+      updateRow(item, at: i)
+    }
+    onRowEdits?(IndexSet(integer: i))
+  }
+
+  /// Returns once what `onItemsChange` was last handed is on disk. Set by whatever saves
+  /// transcripts; a prompt is marked `dispatched` and saved through this before it is
+  /// written to the agent, so a crash can't leave a delivered prompt looking unsent.
+  @ObservationIgnored package var itemsSaved: (@MainActor () async -> Bool)?
+
+  /// Capture the marked save's version on the session actor. A follow-up may supersede
+  /// that write while we wait, in which case its replacement must reach disk first.
+  package func persistTranscript(in store: Store, didChange: (() -> Void)? = nil) {
+    let id = thread.id
+    onItemsChange = { items in
+      store.saveTranscript(id, items)
+      didChange?()
+    }
+    itemsSaved = {
+      let version = store.transcriptVersion(id)
+      return await Task.detached(priority: .userInitiated) {
+        store.waitForTranscript(id, version: version)
+      }.value
+    }
+  }
+
+  /// Queued prompts dropped the old way (bubbles kept, as cancelled) no longer wait.
+  private func settleKept(_ ids: [String]) {
+    for id in ids { markWritten(id) }
   }
 
   /// Snapshots only: a waiting queue and a failed turn, without starting an agent.
@@ -500,10 +951,18 @@ public class ThreadSession {
   /// their bubbles leave the transcript, so it never shows a message the agent didn't get.
   /// `first` is the prompt of a turn in flight that was never written to the agent.
   private func dropQueue(first: QueuedMessage? = nil) {
+    // A steer not yet written goes back too, ahead of the follow-ups queued after it.
+    var steered: [QueuedMessage] = []
+    if let s = steering, !steerWritten {
+      steering = nil
+      markDispatched(s.id, false)
+      steered = [s]
+    }
     // A Retry attempt is only dropped: its bubble stays where the failed attempt left it.
-    let unsent = ((first.map { [$0] } ?? []) + queue).filter { !$0.isRetry }
+    let unsent = ((first.map { [$0] } ?? []) + steered + queue).filter { !$0.isRetry }
     queue.removeAll()
-    guard !unsent.isEmpty, !thread.isSubagent, !thread.isHidden else { return }
+    guard !unsent.isEmpty else { return }
+    guard !thread.isSubagent, !thread.isHidden else { return settleKept(unsent.map(\.id)) }
     if returnsUnsentPrompts {
       removeBubbles(unsent)
       onPromptsReturned?(thread, unsent.map(\.returned))
@@ -511,6 +970,8 @@ public class ThreadSession {
       // Still in the transcript, but under a line that says the agent never got them.
       removeBubbles(unsent)
       putBack(unsent.map(\.returned))
+    } else {
+      settleKept(unsent.map(\.id))
     }
   }
 
@@ -529,6 +990,7 @@ public class ThreadSession {
   /// After a failure: keep the interrupted prompt for `retry()` and give the rest of the
   /// queue back. A connection that failed before any turn interrupts the first one waiting.
   private func holdForRetry(_ active: QueuedMessage?, clearingQueue: Bool) -> QueuedMessage? {
+    if let active, !active.sent { markDispatched(active.id, false) }
     var failed = active
     // An earlier failure's prompt is not what this error interrupted.
     failedPrompt = nil
@@ -543,6 +1005,14 @@ public class ThreadSession {
 
   /// Cancel the running turn (and anything still queued while connecting).
   public func cancel() {
+    stopCount += 1
+    cancelTurn()
+  }
+
+  /// The host also calls this for a Stop its window already counted. Any busy children
+  /// stopped by `onCancel` go through their own `cancel()`, so their mirrors hear of it.
+  func cancelTurn() {
+    cancels += 1
     onCancel?()
     declinePermissions()
     if turnActive {
@@ -553,13 +1023,15 @@ public class ThreadSession {
         turnDropped = true  // not sent yet: never send it
         // The agent never got this one either, so it goes back with the queue.
         dropQueue(first: returnsPrompts ? activeMessage : nil)
+        // Kept as a bubble, cancelled, where nothing takes it back.
+        if !returnsPrompts, let kept = activeMessage { settleKept([kept.id]) }
         activeMessage = nil
       }
       // The turn can run on for a while after Stop: save the transcript without the
       // returned bubbles now, or a crash meanwhile brings them back beside the draft.
       flushItems()
       setStatus(.working)
-    } else if !queue.isEmpty {
+    } else if !queue.isEmpty || (steering != nil && !steerWritten) {
       // A dropped Retry attempt leaves its bubble, so it is said to be cancelled.
       let returned = returnsPrompts && !queue.contains { $0.isRetry }
       dropQueue()
@@ -676,9 +1148,7 @@ public class ThreadSession {
     do {
       let r = try await a.setConfigOption(sid, id, value)
       guard isLive(gen, a) else { return false }
-      if let i = options.settings.firstIndex(where: { $0.id == id }) {
-        options.settings[i].current = value
-      }
+      if let i = options.settings.firstIndex(where: { $0.id == id }) { options.settings[i].current = value }
       applyConfigOptions(r["configOptions"])
       publishOptions()
       rememberSetting(id, value)
@@ -739,26 +1209,12 @@ public class ThreadSession {
     }
 
     var problems: [String] = []
-    var modelID: String?
-    if let model {
-      if let hit = Self.matchChoice(model, in: models) {
-        modelID = hit
-      } else {
-        problems.append(Self.unavailable("model", model, offered: models))
-      }
-    }
-    var modeID: String?
+    let modelID = model.flatMap { Self.matchChoice($0, in: models) }
+    if let model, modelID == nil { problems.append(Self.unavailable("model", model, offered: models)) }
     // Applied after validation, so a refused request elsewhere changes nothing.
-    var defaultAuto = false
-    if let mode, Self.isDefaultAutoRequest(mode, modes: options.modes) {
-      defaultAuto = true
-    } else if let mode {
-      if let hit = Self.matchMode(mode, in: modes) {
-        modeID = hit
-      } else {
-        problems.append(Self.unavailable("mode", mode, offered: modes))
-      }
-    }
+    let defaultAuto = mode.map { Self.isDefaultAutoRequest($0, modes: options.modes) } ?? false
+    let modeID = defaultAuto ? nil : mode.flatMap { Self.matchMode($0, in: modes) }
+    if let mode, !defaultAuto, modeID == nil { problems.append(Self.unavailable("mode", mode, offered: modes)) }
     // A model change can change the levels on offer (effort differs per model),
     // so values are then checked again once the new model's options are in.
     let modelChanging = modelID != nil && modelID != options.currentModel
@@ -911,6 +1367,15 @@ public class ThreadSession {
     flushItems()
   }
 
+  /// `shutdown`, then return once the agent process has exited (or was killed after
+  /// `grace`). Unlike `terminate`, the queue goes back the way `shutdown` sends it, since
+  /// the thread stays (its worktree is about to be removed).
+  package func shutdownAndWait(grace: TimeInterval = 1.5) async {
+    let a = agent
+    shutdown()
+    await a?.terminate(grace: grace)
+  }
+
   /// Stop the agent process synchronously: SIGTERM, wait up to `grace` seconds,
   /// then SIGKILL. Blocks the main thread; meant for app termination
   /// (`applicationWillTerminate`), where async cleanup would never run.
@@ -939,6 +1404,7 @@ public class ThreadSession {
 
   /// Use a new launch spec from the next connect on (a running agent keeps going).
   public func updateSpec(_ spec: AgentSpec) {
+    if !spec.enabled { cancelComposerFileCheck() }
     self.spec = spec
   }
 
@@ -946,6 +1412,125 @@ public class ThreadSession {
   public func resumeHere() {
     handedOff = false
     if agent != nil && !turnActive { shutdown() }  // its view of the session is stale
+  }
+
+  // MARK: - Switching agents
+
+  /// Whether the user can hand this conversation to another agent now. Not mid-turn, with
+  /// prompts waiting (they were written for the current agent), in Terminal UI mode (the
+  /// agent's own TUI owns the session), or for subagents and hidden helpers, whose agent
+  /// was chosen by whoever started them.
+  public var canSwitchAgent: Bool {
+    !handedOff && !thread.isSubagent && !thread.isHidden && status != .working
+      && status != .needsInput && !hasPendingPrompts
+  }
+
+  /// Continue this thread with another agent. The transcript stays as it is, with a row
+  /// marking the switch; the old agent stops, the new one starts a fresh ACP session, and
+  /// the next prompt carries a text record of the conversation so far (`AgentHandoff`).
+  /// Model, mode and settings were the old agent's ids, so they start at the new agent's
+  /// defaults. Returns false when the switch isn't possible right now.
+  @discardableResult
+  public func switchAgent(to newSpec: AgentSpec) -> Bool {
+    guard canSwitchAgent, newSpec.id != thread.agent else { return false }
+    let from = spec
+    shutdown()
+    failedPrompt = nil
+    if retryItemID != nil { retryItemID = nil }
+    var note = AgentSwitchNote(from: from.id, fromName: from.name, to: newSpec.id, toName: newSpec.name)
+    // Switching again before anything was sent: the newest switch is the one that counts,
+    // and the context still runs up to the first one, which never went out.
+    let earlier = thread.pendingAgentHandoff.flatMap { id in items.lastIndex { $0.id == id } }
+    if let earlier, let first = items[earlier].agentSwitch {
+      note.from = first.from
+      note.fromName = first.fromName
+    }
+    var marker = ChatItem(kind: .info, text: AgentHandoff.noticeText(note))
+    marker.agentSwitch = note
+    if let earlier, earlier == items.count - 1 {
+      // Nothing happened since the last switch: one row says where the thread went.
+      marker.id = items[earlier].id
+      replaceRow(marker, at: earlier)
+    } else {
+      if let earlier, var old = items[earlier].agentSwitch {
+        old.superseded = true
+        var row = items[earlier]
+        row.agentSwitch = old
+        replaceRow(row, at: earlier)
+      }
+      appendItem(marker)
+    }
+    flushItems()
+    spec = newSpec
+    options = SessionOptions()
+    modes = []
+    models = []
+    settings = []
+    commands = []
+    currentMode = nil
+    currentModel = nil
+    contextUsed = nil
+    contextSize = nil
+    agentVersion = nil
+    modeRestoreFailed = false
+    preferencesFailed = false
+    lastError = nil
+    if status == .error { setStatus(.idle) }
+    // No `onOptionsChange` here: empty options would make the subagent catalog forget an
+    // agent's models. The new connection publishes its own (`publishOptions`).
+    updateThread {
+      $0.agent = newSpec.id
+      $0.acpSessionID = nil
+      $0.model = nil
+      $0.mode = nil
+      $0.settings = nil
+      $0.terminalHandoff = nil
+      $0.pendingAgentHandoff = marker.id
+    }
+    if newSpec.enabled { connect() }
+    return true
+  }
+
+  /// A switch sent to a session host that hasn't answered yet (always false in process,
+  /// where a switch is immediate).
+  public var isSwitchingAgent: Bool { false }
+
+  /// Switch, then pick `model` for the new agent (nil: its default). The new session is still
+  /// connecting, so the model is saved on the thread and applied on connect. A session host
+  /// sends it only once the host has made the switch (`HostedThreadSession`), so a refused
+  /// switch can never set the new agent's model on the old one.
+  @discardableResult
+  public func switchAgent(to newSpec: AgentSpec, thenModel model: String?) -> Bool {
+    guard switchAgent(to: newSpec) else { return false }
+    if let model { setModel(model) }
+    return true
+  }
+
+  /// What the next prompt hands the new agent, if a switch is waiting: the rows before the
+  /// switch marker (or, if an older build dropped the marker, everything before `prompt`).
+  private func handoffSource(before prompt: String) -> (marker: String, items: [ChatItem], from: String)? {
+    guard let marker = thread.pendingAgentHandoff else { return nil }
+    let all = reducer.items
+    let end = all.firstIndex { $0.id == marker } ?? all.firstIndex { $0.id == prompt } ?? all.count
+    let from = all.indices.contains(end) ? all[end].agentSwitch?.fromName : nil
+    return (marker, Array(all[..<end]), from ?? "another agent")
+  }
+
+  /// The handoff went out with a prompt: clear it and say on the marker what it carried.
+  private func handoffDelivered(_ marker: String, _ context: AgentHandoff.Context?) {
+    if thread.pendingAgentHandoff == marker { updateThread { $0.pendingAgentHandoff = nil } }
+    flushStream()
+    guard let i = reducer.items.lastIndex(where: { $0.id == marker }), var note = reducer.items[i].agentSwitch else { return }
+    if let context {
+      note.sentRows = context.keptRows
+      note.totalRows = context.totalRows
+    } else {
+      note.empty = true
+    }
+    var item = reducer.items[i]
+    item.agentSwitch = note
+    replaceRow(item, at: i)
+    flushItems()
   }
 
   public func updateThread(_ change: (inout ThreadInfo) -> Void) {
@@ -967,6 +1552,7 @@ public class ThreadSession {
 
   /// Forget the current agent/session and invalidate in-flight work.
   private func resetConnection() {
+    cancelComposerFileCheck()
     flushStream()
     generation += 1
     connectTask?.cancel()
@@ -974,6 +1560,19 @@ public class ThreadSession {
     agent = nil
     sessionID = nil
     isConnected = false
+    steeringSupported = false
+    if let s = steering {
+      steering = nil
+      defer { steerWritten = false }
+      if steerWritten {
+        // The agent may have taken it before the connection went: shown as sent, like a
+        // turn's prompt.
+        markWritten(s.id)
+      } else {
+        markDispatched(s.id, false)
+        queue.insert(s, at: 0)
+      }
+    }
     installingAdapter = false
     replay = nil
     turnActive = false
@@ -993,6 +1592,9 @@ public class ThreadSession {
     func stale() -> Bool { gen != generation || Task.isCancelled }
     do {
       guard !stale() else { return }
+      // A folder that is gone fails here, before any adapter install: installing would take
+      // minutes (or fail on its own) only to end in the same refusal.
+      if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       let dir = adapterInstallDir
       let needsInstall = await Task.detached { AdapterInstaller.needsInstall(spec, dir: dir) }.value
       guard !stale() else { return }
@@ -1012,6 +1614,9 @@ public class ThreadSession {
         guard !stale() else { return }
       }
 
+      // Again: the folder can go while the adapter installs. Starting a process in a folder
+      // that is gone fails with "The file doesn't exist".
+      if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       let a = ACPAgent(spec: spec, cwd: thread.cwd)
       a.allowWrites = !preferReadOnlyMode
       a.extraReadRoots = extraReadRoots
@@ -1037,6 +1642,7 @@ public class ThreadSession {
       started = a
       try await a.start()
       guard !stale() else { return a.stop() }
+      steeringSupported = a.supportsSteering
       agentVersion = [a.agentInfo?["name"]?.string, a.agentInfo?["version"]?.string]
         .compactMap { $0 }.joined(separator: " ")
 
@@ -1049,22 +1655,35 @@ public class ThreadSession {
           guard !stale() else { return a.stop() }
           let replayed = replay?.items ?? []
           replay = nil
+          let sampled = items.filter { preConnectIDs.contains($0.id) }
+          // The alignment is quadratic in long histories, so it runs off the main actor.
+          // Nothing below depends on it until it is back, and the cache is read again
+          // afterwards: a prompt queued or edited meanwhile changes rows, and the result
+          // is only used if the cached rows are still the ones it was computed from.
+          // Updates that arrive meanwhile take the live path: a chunk must not merge into
+          // the last cached row.
+          reducer.breakMerge()
+          var aligned = await Task.detached(priority: .userInitiated) {
+            Self.replayAlignment(cache: sampled, replay: replayed)
+          }.value
+          guard !stale() else { return a.stop() }
+          // Chunks queued while waiting aren't in `items` yet, and the `items =` below would
+          // drop them.
+          flushStream()
           let cache = items.filter { preConnectIDs.contains($0.id) }
+          if cache != sampled { aligned = Self.replayAlignment(cache: cache, replay: replayed) }
           let tail = items.filter { !preConnectIDs.contains($0.id) }
-          let extra = Self.replayTail(cache: cache, replay: replayed)
-          if !extra.isEmpty {
-            items = cache + extra + tail
+          let (extra, sent) = aligned
+          if !extra.isEmpty || !sent.isEmpty {
+            items = Self.confirmingSent(sent, in: cache) + extra + tail
             reducer.breakMerge()
           }
         } catch {
           guard !stale(), agent === a, a.isRunning else { throw error }
           replay = nil
           sessionID = nil
-          appendItem(
-            ChatItem(
-              kind: .info,
-              text: "Couldn't restore the previous \(spec.name) session (\(Self.describe(error))). Started a new one."
-            ))
+          appendItem(ChatItem(kind: .info,
+            text: "Couldn't restore the previous \(spec.name) session (\(Self.describe(error))). Started a new one."))
           setup = try await a.newSession()
         }
       } else {
@@ -1075,9 +1694,8 @@ public class ThreadSession {
       if thread.acpSessionID != setup.sessionID {
         updateThread { $0.acpSessionID = setup.sessionID }
       }
-      options = SessionOptions(
-        modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
-      publishOptions(onConnect: true)
+      options = SessionOptions(modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
+      publishOptions(refreshCatalog: true)
       isConnected = true
       let statusRequest = thread.isStatusAgent == true ? thread : nil
       await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
@@ -1195,14 +1813,12 @@ public class ThreadSession {
     if preferReadOnlyMode {
       guard let ro = Self.preferredReadOnlyModeID(in: modes) else {
         if isHandoffSummarizer {
-          failReadOnly("\(spec.name) has no read-only mode. Choose another summarizer.")
-          return
+          return failReadOnly("\(spec.name) has no read-only mode. Choose another summarizer.")
         }
-        failReadOnly(
+        return failReadOnly(
           thread.isStatusAgent == true
             ? "\(spec.name) doesn't offer a plan or read-only mode, so it can't run \(StatusFeature.name). Pick another agent in Settings › \(StatusFeature.name)."
             : "\(spec.name) doesn't offer a plan or read-only mode, so it can't plan rambles. Pick another planner agent in Settings › Ramble.")
-        return
       }
       if ro != options.currentMode {
         do {
@@ -1211,8 +1827,7 @@ public class ThreadSession {
           options.currentMode = ro
         } catch {
           guard isLive(gen, a) else { return }
-          failReadOnly("Couldn't switch \(spec.name) to its read-only mode: \(Self.describe(error))")
-          return
+          return failReadOnly("Couldn't switch \(spec.name) to its read-only mode: \(Self.describe(error))")
         }
       }
       currentMode = ro
@@ -1292,20 +1907,19 @@ public class ThreadSession {
   @discardableResult
   private func applyModel(_ id: String, agent a: ACPAgent, session sid: String, gen: Int) async -> Bool {
     do {
-      if let cid = options.modelConfigID {
-        let r = try await a.setConfigOption(sid, cid, id)
-        guard isLive(gen, a) else { return false }
-        applyConfigOptions(r["configOptions"])
-        // Preserve the provider's actual selection for the Status cost check.
-        if thread.isStatusAgent == true, r["configOptions"]?.array != nil, options.currentModel != id {
-          return false
-        }
+      let result: JSON
+      if let configID = options.modelConfigID {
+        result = try await a.setConfigOption(sid, configID, id)
       } else {
-        try await a.setModel(sid, id)
-        guard isLive(gen, a) else { return false }
+        result = try await a.setModel(sid, id)
       }
-      options.currentModel = id
-      currentModel = id
+      guard isLive(gen, a) else { return false }
+      applyConfigOptions(result["configOptions"], fallbackModel: id)
+      guard options.currentModel == id else {
+        reportSetterError("model", OptionsError(
+          "\(spec.name) reported “\(options.currentModel ?? "unknown")” after selecting “\(id)”."))
+        return false
+      }
       if thread.model != id { updateThread { $0.model = id } }
       reconcileSavedSettings()
       return true
@@ -1326,12 +1940,14 @@ public class ThreadSession {
 
   private func pump() {
     guard !turnActive, connectTask == nil, let a = agent, let sid = sessionID, isConnected,
-      !modeRestoreFailed, modeChanges == 0, !queue.isEmpty
+      !modeRestoreFailed, modeChanges == 0, !queue.isEmpty, steering == nil
     else { return }
     // A read-only session only ever prompts while the agent reports a read-only mode, so a
     // failed switch (or the agent changing mode) holds prompts instead of running them.
     if preferReadOnlyMode && !inReadOnlyMode { return }
     let msg = queue.removeFirst()
+    // A Retry's bubble already has the failed attempt's output under it.
+    if !msg.isRetry { moveToEnd(msg.id) }
     turnActive = true
     promptSent = false
     turnDropped = false
@@ -1344,36 +1960,70 @@ public class ThreadSession {
     reducer.breakMerge()
     setStatus(.working)
     let gen = generation
+    // A Retry's prompt already reached this agent once; the handoff went with it then.
+    let handoff = msg.isRetry && msg.sent ? nil : handoffSource(before: msg.id)
+    let thread = self.thread
+    let toName = spec.name
     Task {
-      guard self.isLive(gen, a) else { return }
-      if self.turnDropped {
-        self.turnEnded("cancelled")
-        return
-      }
+      if self.turnStopped(gen, a) { return }
       do {
+        if await self.filesGone(msg, gen, a) { return }
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
         let request: RPCConnection.PreparedRequest
+        let digests: [Data]?
+        var context: AgentHandoff.Context?
+        if let handoff {
+          // Bounded, but it walks the whole transcript: off the main thread.
+          context = await Task.detached(priority: .userInitiated) {
+            AgentHandoff.context(items: handoff.items, thread: thread, from: handoff.from, to: toName)
+          }.value
+          if self.turnStopped(gen, a) { return }
+        }
+        // The handoff is its own block ahead of the user's. Replays strip it again
+        // (`AgentHandoff.strip`), so fingerprints cover only the user's blocks.
+        let lead: [JSON] = context.map { [["type": "text", "text": .string($0.text + "\n\n")]] } ?? []
         if msg.attachments.isEmpty {
-          request = encoder.encode(sid, blocks: [["type": "text", "text": .string(msg.text)]])
+          request = encoder.encode(sid, blocks: lead + [["type": "text", "text": .string(msg.text)]])
+          digests = nil
         } else {
           // Reading and encoding attachments is slow: off the main thread, and a Stop
           // meanwhile withdraws the prompt before it is written.
           let caps = a.promptCapabilities
-          request = await Task.detached(priority: .userInitiated) {
-            encoder.encode(sid, blocks: PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps))
+          let name = a.agentInfo?["name"]?.string
+          (request, digests) = await Task.detached(priority: .userInitiated) {
+            let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
+            return (encoder.encode(sid, blocks: lead + blocks), PromptReplay.digests(blocks, agentName: name))
           }.value
-          guard self.isLive(gen, a) else { return }
-          if self.turnDropped {
-            self.turnEnded("cancelled")
+          if self.turnStopped(gen, a) { return }
+        }
+        // On disk as being handed over before it is: a crash from here on leaves a row a
+        // later replay can confirm, not one that says the agent never got it.
+        if self.markDispatched(msg.id, true, digests: digests), let saved = self.itemsSaved {
+          let written = await saved()
+          if self.turnStopped(gen, a) { return }
+          guard written else {
+            self.refuseBeforeSend(msg, reason: "The transcript couldn't be saved.")
             return
           }
         }
+        // A file can go while it is read or while the mark is saved (a volume ejected):
+        // checked again last, so it is never sent as a dead link.
+        if await self.filesGone(msg, gen, a) { return }
         // Queued on the writer in the same main-actor step that marks it sent: a cancel
         // after this is written after the prompt, never ahead of it.
         let sent = a.send(request)
-        self.promptSent = true
-        self.activeMessage?.sent = true
-        if msg.isRetry, msg.sent { self.noteResent(msg.id) }
+        // Refused before anything was written (the connection closed meanwhile): the agent
+        // never had it, so it is neither sent nor resent. `reply()` fails with the reason.
+        if sent.accepted {
+          self.pendingSubmissions[msg.id]?.written = true
+          self.promptSent = true
+          self.activeMessage?.sent = true
+          self.markWritten(msg.id)
+          if msg.isRetry, msg.sent { self.noteResent(msg.id, digests: digests) }
+          if let handoff { self.handoffDelivered(handoff.marker, context) }
+        } else {
+          self.markDispatched(msg.id, false)
+        }
         let r = try await sent.reply()
         guard self.isLive(gen, a) else { return }
         self.turnEnded(r.stopReason)
@@ -1385,6 +2035,53 @@ public class ThreadSession {
         self.fail(error, fatal: !canContinue)
       }
     }
+  }
+
+  /// After a suspension in a turn that hasn't written its prompt: true when the turn can't
+  /// go on, because the connection was replaced or a Stop dropped it (which ends it here).
+  private func turnStopped(_ gen: Int, _ a: ACPAgent) -> Bool {
+    guard isLive(gen, a) else { return true }
+    guard turnDropped else { return false }
+    turnEnded("cancelled")
+    return true
+  }
+
+  /// Checks `msg`'s files off the main actor (`DraftStore.probeAvailable`, bounded, so a
+  /// stalled mount can't freeze the sessions); a check that doesn't answer counts as
+  /// missing. True when the turn stops here: the files are gone (the prompt is refused,
+  /// see `refuseBeforeSend`), it was stopped meanwhile, or the connection was replaced.
+  private func filesGone(_ msg: QueuedMessage, _ gen: Int, _ a: ACPAgent) async -> Bool {
+    guard !msg.attachments.isEmpty else { return false }
+    let found = await DraftStore.probeAvailable(msg.attachments)
+    if turnStopped(gen, a) { return true }
+    let missing = found.map { zip(msg.attachments, $0).filter { !$0.1 }.map(\.0) } ?? msg.attachments
+    guard !missing.isEmpty else { return false }
+    let names = missing.map(\.name).joined(separator: ", ")
+    refuseBeforeSend(msg, reason: "\(names) can't be found. Reconnect its volume, or remove it to send without it.")
+    return true
+  }
+
+  /// The prompt failed before the writer took it. Return it with the queue in submission
+  /// order. A Retry keeps its existing bubble and can be tried again after recovery.
+  private func refuseBeforeSend(_ msg: QueuedMessage, reason: String) {
+    markDispatched(msg.id, false)
+    turnActive = false
+    activeMessage = nil
+    if turnStarted != nil { turnStarted = nil }
+    let back = returnsPrompts && !msg.isRetry
+    let note = "Not sent: " + reason + (back ? " Your message is back in the composer." : "")
+    if msg.isRetry {
+      dropQueue()
+      var again = msg
+      again.isRetry = false
+      showError(note, retrying: thread.isHidden || thread.isSubagent ? nil : again)
+    } else {
+      dropQueue(first: msg)
+      showError(note)
+    }
+    flushItems()
+    setStatus(.error)
+    onError?(thread, note)
   }
 
   private func turnEnded(_ stopReason: String) {
@@ -1409,6 +2106,9 @@ public class ThreadSession {
     case "refusal": appendItem(ChatItem(kind: .info, text: "The agent refused to continue."))
     default: appendItem(ChatItem(kind: .info, text: "Stopped: \(stopReason)."))
     }
+    // Follow-ups still waiting were hidden while it ran: below its reply now, in queue order.
+    let waiting = queue.filter { !$0.isRetry }.map(\.id)
+    if !waiting.isEmpty { moveToTail(waiting) }
     reducer.breakMerge()
     flushItems()
     // Record activity at turn boundaries so session lists can read the index without watching streaming rows.
@@ -1427,60 +2127,206 @@ public class ThreadSession {
     else { return }
     var item = reducer.items[i]
     item.worked = seconds
-    withMutation(keyPath: \.items) {
-      reducer.replacePresentationItem(item, at: i)
-      updateRow(item, at: i)
-    }
-    onRowEdits?(IndexSet(integer: i))
+    replaceRow(item, at: i)
   }
 
   /// A Retry of a prompt the agent had already been sent: its history may now hold that turn
   /// twice under the one bubble shown here. The count lets a later `session/load` line the
   /// replay up with the cache instead of appending the second attempt again.
-  private func noteResent(_ id: String) {
+  private func noteResent(_ id: String, digests: [Data]?) {
     flushStream()
     guard let i = reducer.items.lastIndex(where: { $0.kind == .user && $0.id == id }) else { return }
     var item = reducer.items[i]
     item.resent = (item.resent ?? 0) + 1
-    withMutation(keyPath: \.items) {
-      reducer.replacePresentationItem(item, at: i)
-      updateRow(item, at: i)
+    if let digests {
+      let previous = item.promptDigests ?? []
+      item.promptDigests = previous + digests.filter { !previous.contains($0) }
     }
-    onRowEdits?(IndexSet(integer: i))
+    replaceRow(item, at: i)
   }
 
   /// What a `session/load` replay adds after the cached transcript: the turns that
-  /// continued elsewhere (the agent's own TUI). The cache is authoritative for what it
-  /// has; turns are lined up by user-message text, as `TranscriptReducer.mergeReplay` does,
-  /// with two differences. A row marked `unsent` was never a turn and is left out. A prompt
-  /// Retry sent again (`resent`) may be in the agent's history once per attempt or only
-  /// once, so it takes as many consecutive copies as the replay really has, up to that
-  /// count, instead of assuming a number.
+  /// continued elsewhere (the agent's own TUI). See `replayAlignment`.
   package nonisolated static func replayTail(cache: [ChatItem], replay: [ChatItem]) -> [ChatItem] {
-    if cache.isEmpty { return replay }
+    replayAlignment(cache: cache, replay: replay).tail
+  }
+
+  /// How a `session/load` replay lines up with the cached transcript: `tail` is what it
+  /// adds after the cache (turns continued in the agent's own TUI), and `sent` the cached
+  /// rows shown as never sent that the replay shows the agent did get.
+  ///
+  /// The cache is authoritative for what it has; turns are lined up by user-message text,
+  /// as `TranscriptReducer.mergeReplay` does, with these differences. A row marked `unsent`
+  /// (or still `awaitingSend`) was never a turn and is left out, unless it was `dispatched`:
+  /// its process died while handing it to the agent, so it may or may not be a turn, and it
+  /// is one exactly when the replay has it there. A prompt Retry sent again (`resent`) may
+  /// be in the agent's history once per attempt or only once, so each cached turn takes
+  /// one copy of its prompt plus up to that many more.
+  ///
+  /// The copies are chosen for the whole cache at once: taking every copy a turn may have,
+  /// turn by turn, would let a retried "continue" take a later, real "continue" as its copy
+  /// and push the rest of the cache off the replay. Every way of lining the whole cache up
+  /// is weighed. Each replay prompt a cached turn takes must find its reply in that turn's
+  /// replies after the previous copy's (one cached reply is evidence for one attempt only):
+  /// found, it counts for the pairing; not found, against; with no reply on either side, it
+  /// is neutral. The best weighed alignment wins, then the one that confirms more dispatched
+  /// rows, then the one that keeps the most replay turns: a prompt shown twice is better
+  /// than a real turn hidden.
+  package nonisolated static func replayAlignment(cache: [ChatItem], replay: [ChatItem])
+    -> (tail: [ChatItem], sent: Set<String>) {
+    if cache.isEmpty { return (replay, []) }
     func norm(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
-    let turns = cache.filter { $0.kind == .user && $0.unsent != true }
+    func maybeSent(_ item: ChatItem) -> Bool { item.unsent == true && item.dispatched == true }
+    let turnIndices = cache.indices.filter {
+      cache[$0].kind == .user && cache[$0].awaitingSend != true && (cache[$0].unsent != true || maybeSent(cache[$0]))
+    }
+    let turns = turnIndices.map { cache[$0] }
+    let required = turns.filter { !maybeSent($0) }
     let at = replay.indices.filter { replay[$0].kind == .user }
     let said = at.map { norm(replay[$0].text) }
-    guard said.count > turns.count else { return [] }
-    if turns.isEmpty { return replay }  // the cache held only notices
+    guard said.count > required.count else { return ([], []) }
+    if turns.isEmpty { return (replay, []) }  // the cache held only notices
     func from(_ next: Int) -> [ChatItem] { next < at.count ? Array(replay[at[next]...]) : [] }
-    var next = 0
-    for turn in turns {
-      let text = norm(turn.text)
-      guard next < said.count, said[next] == text else {
-        // Not the same history from the start: continue after the last cached turn, if
-        // the replay has it at all.
-        return said.lastIndex(of: norm(turns[turns.count - 1].text)).map { from($0 + 1) } ?? []
-      }
-      next += 1
-      var again = max(turn.resent ?? 0, 0)
-      while again > 0, next < said.count, said[next] == text {
-        next += 1
-        again -= 1
-      }
+    let digests = turns.map { turn -> Set<Data>? in
+      guard let files = turn.attachments, !files.isEmpty else { return nil }
+      return Set(turn.promptDigests ?? PromptReplay.legacyDigests(turn, attachments: files))
     }
-    return from(next)
+    let replayDigests = digests.contains { $0 != nil } ? at.map { PromptReplay.digest(replay[$0].text) } : []
+    let captions = turns.map { norm($0.text) }
+    func says(_ i: Int, _ j: Int) -> Bool {
+      if let forms = digests[i] {
+        if forms.contains(replayDigests[j]) { return true }
+        // Some agents replay only the caption. It can anchor an already delivered turn,
+        // but is no evidence that an interrupted attachment was actually delivered.
+        guard !maybeSent(turns[i]), !captions[i].isEmpty else { return false }
+      }
+      return captions[i] == said[j]
+    }
+
+    // What each turn's agent said, whitespace aside: the replies after its prompt, up to
+    // the next prompt.
+    func replies(_ items: [ChatItem], after start: Int) -> String {
+      var out = ""
+      for item in items[(start + 1)...] {
+        if item.kind == .user { break }
+        if item.kind == .assistant {
+          out.unicodeScalars.append(contentsOf: item.text.unicodeScalars.lazy.filter { !$0.properties.isWhitespace })
+        }
+      }
+      return out
+    }
+    let cached = turnIndices.map { replies(cache, after: $0) }
+    let replayed = at.map { replies(replay, after: $0) }
+    /// The weight of turn `turn` taking replay prompt `prompt`, its reply looked for in the
+    /// cached replies from `cursor` on; a match moves `cursor` past it.
+    func weight(_ turn: Int, _ prompt: Int, _ cursor: inout String.Index) -> Int {
+      let c = cached[turn], r = replayed[prompt]
+      if c.isEmpty || r.isEmpty { return 0 }
+      guard let found = c.range(of: r, range: cursor..<c.endIndex) else { return -1 }
+      cursor = found.upperBound
+      return 1
+    }
+
+    struct Path {
+      var score = 0
+      var sent: [String] = []
+      /// The replay prompt a dispatched row took last, if no turn followed it.
+      var lastDispatched: (prompt: Int, turn: Int)?
+      func beats(_ other: Path) -> Bool { (score, sent.count) > (other.score, other.sent.count) }
+    }
+    // The best way of lining up the first `i` turns so that they end before replay prompt
+    // `j`, for every `j` that can be reached (rolled over `i`).
+    var reached: [Int: Path] = [0: Path()]
+    var unrecognizedAttachment: Int?
+    for (i, turn) in turns.enumerated() {
+      var next: [Int: Path] = [:]
+      func offer(_ end: Int, _ path: Path) {
+        if next[end].map({ path.beats($0) }) ?? true { next[end] = path }
+      }
+      if maybeSent(turn) {
+        for (j, path) in reached {
+          offer(j, path)  // never reached the agent
+          guard j < said.count, says(i, j) else { continue }
+          var taken = path
+          taken.sent.append(turn.id)
+          taken.lastDispatched = (j, i)
+          offer(j + 1, taken)
+        }
+      } else {
+        let extra = min(max(turn.resent ?? 0, 0), said.count)
+        for (j, path) in reached where j < said.count {
+          // Old caches lack the embedded bytes. For a required turn in its original
+          // position, its recorded reply can corroborate the surviving prompt blocks.
+          // Extra retry copies and interrupted sends still need a prompt match.
+          guard says(i, j) || (!cached[i].isEmpty && cached[i] == replayed[j]
+            && PromptReplay.matchesLegacyEmbedded(turn, text: replay[at[j]].text)) else { continue }
+          var cursor = cached[i].startIndex
+          var taken = path
+          taken.lastDispatched = nil
+          taken.score += weight(i, j, &cursor)
+          var end = j + 1
+          var again = 0
+          while true {
+            offer(end, taken)
+            guard again < extra, end < said.count, says(i, end) else { break }
+            taken.score += weight(i, end, &cursor)
+            end += 1
+            again += 1
+          }
+        }
+      }
+      if next.isEmpty, digests[i] != nil, let j = reached.keys.min(), j < at.count,
+        j > 0 || (!cached[i].isEmpty && cached[i] == replayed[j]) {
+        // The prefix or the reply overlaps, but we can't verify the attachment (e.g.
+        // an old embedded file). Keep that part visible if no later cached turn aligns.
+        unrecognizedAttachment = j
+      }
+      reached = next
+      if reached.isEmpty { break }
+    }
+    guard let best = reached.min(by: { a, b in
+      a.value.beats(b.value) || (!b.value.beats(a.value) && a.key < b.key)
+    }) else {
+      // Not the same history from the start: continue after the last cached turn, if
+      // the replay has it at all.
+      guard let last = turns.lastIndex(where: { !maybeSent($0) }) else { return (replay, []) }
+      if let j = said.indices.last(where: { says(last, $0) }) { return (from(j + 1), []) }
+      return (unrecognizedAttachment.map(from) ?? [], [])
+    }
+    // A dispatched row the agent got, last and with nothing under it here: its process
+    // died before the reply arrived, so the replay's reply follows it.
+    if let (prompt, turn) = best.value.lastDispatched, cached[turn].isEmpty {
+      let start = at[prompt] + 1
+      return (start < replay.count ? Array(replay[start...]) : [], Set(best.value.sent))
+    }
+    return (from(best.key), Set(best.value.sent))
+  }
+
+  /// `items` with the rows in `ids` shown as sent after all (a replay has them), and the
+  /// "Not sent to the agent:" lines left with nothing under them removed.
+  package nonisolated static func confirmingSent(_ ids: Set<String>, in items: [ChatItem]) -> [ChatItem] {
+    guard !ids.isEmpty else { return items }
+    var out: [ChatItem] = []
+    var header: ChatItem?
+    for var item in items {
+      if item.kind == .info, item.text == notSentHeader {
+        header = item
+        continue
+      }
+      if ids.contains(item.id) {
+        item.unsent = nil
+        item.dispatched = nil
+      } else if item.unsent == true {
+        if out.last?.unsent != true {
+          out.append(header ?? ChatItem(id: "unsent-" + item.id, kind: .info, text: notSentHeader, date: item.date))
+        }
+        header = nil
+      } else {
+        header = nil
+      }
+      out.append(item)
+    }
+    return out
   }
 
   // MARK: - Incoming
@@ -1534,7 +2380,8 @@ public class ThreadSession {
         for i in edited { updateRow(items[i], at: i) }
         if oldCount < items.count {
           rows.append(contentsOf: (oldCount..<items.count).map { i in
-            let row = TranscriptRow(items[i], previousKind: i > 0 ? items[i - 1].kind : nil)
+            // Spaced after the last row on screen, not a hidden queued follow-up.
+            let row = TranscriptRow(items[i], previousKind: items[..<i].last { !isWaiting($0) }?.kind)
             indexSubagentRow(row, at: i)
             return row
           })
@@ -1656,28 +2503,30 @@ public class ThreadSession {
 
   // MARK: - Helpers
 
-  private func applyConfigOptions(_ o: JSON?) {
-    guard o?.array != nil else { return }
+  private func applyConfigOptions(_ o: JSON?, fallbackModel: String? = nil) {
+    guard o?.array != nil || fallbackModel != nil else { return }
     let previousModes = options.modes
+    let previousModel = options.currentModel
+    if let fallbackModel { options.currentModel = fallbackModel }
     options.apply(configOptions: o)
-    publishOptions(onConnect: options.modes != previousModes)
+    publishOptions(refreshCatalog: options.modes != previousModes || options.currentModel != previousModel)
   }
 
   /// Every mode the agent advertises, before any subagent narrowing.
   public var advertisedModes: [SessionChoice] { Self.presentedModes(options.modes) }
 
-  private func publishOptions(onConnect: Bool = false) {
+  private func publishOptions(refreshCatalog: Bool = false) {
     var changed = false
     let all = Self.presentedModes(options.modes)
     let offered = preferReadOnlyMode ? all : Self.offeredModes(all, subagent: thread.isSubagent)
     if modes != offered { modes = offered; changed = true }
     if let m = options.currentMode, currentMode != m { currentMode = m }
     if models != options.models { models = options.models; changed = true }
-    if let m = options.currentModel, currentModel != m { currentModel = m }
+    if currentModel != options.currentModel { currentModel = options.currentModel }
     if settings != options.settings { settings = options.settings; changed = true }
-    // A fresh connection, or a mode hidden from this picker, can supersede the catalog even if this
-    // session's own choices stayed the same (including an agent that now offers no choices).
-    if changed || onConnect { onOptionsChange?(self) }
+    // A new connection, a hidden mode, or the same effort list on a different model can
+    // supersede the catalog even if the choices displayed by the composer are unchanged.
+    if changed || refreshCatalog { onOptionsChange?(self) }
   }
 
   private func fail(_ error: Error, fatal: Bool) {
@@ -1695,11 +2544,7 @@ public class ThreadSession {
     if fatal {
       let a = agent
       resetConnection()
-      if isHandoffSummarizer {
-        a?.terminateNow(grace: 0.1)
-      } else {
-        a?.stop()
-      }
+      if isHandoffSummarizer { a?.terminateNow(grace: 0.1) } else { a?.stop() }
     }
     let failed = holdForRetry(active, clearingQueue: fatal)
     showError(msg, retrying: failed)
@@ -1758,7 +2603,8 @@ public class ThreadSession {
     flushStream()
     withMutation(keyPath: \.items) {
       appendRow(item)
-      reducer.breakMerge()
+      // A queued follow-up isn't where the turn's output ends (see `waitingIDs`).
+      if !isWaiting(item) { reducer.breakMerge() }
       publishSummary()
     }
     onRowEdits?(IndexSet(integer: rows.count - 1))
@@ -1786,9 +2632,12 @@ public class ThreadSession {
     }
   }
 
+  private func isWaiting(_ item: ChatItem) -> Bool { item.kind == .user && reducer.waitingIDs.contains(item.id) }
+
   /// Callers wrap this in `withMutation(keyPath: \.items)`.
   private func appendRow(_ item: ChatItem) {
-    let row = TranscriptRow(item, previousKind: reducer.items.last?.kind)
+    // Spaced after the last row on screen, not a hidden queued follow-up.
+    let row = TranscriptRow(item, previousKind: reducer.items.last { !isWaiting($0) }?.kind)
     indexSubagentRow(row, at: rows.count)
     rows.append(row)
     reducer.append(item)
@@ -1875,14 +2724,9 @@ public class ThreadSession {
   public nonisolated static func matchSetting(_ key: String, in settings: [SessionSetting]) -> SessionSetting? {
     let want = norm(key)
     guard !want.isEmpty else { return nil }
-    if let hit = settings.first(where: { norm($0.id) == want || norm($0.name) == want }) {
-      return hit
-    }
-    if let hit = settings.first(where: { $0.category.map(norm) == want }) { return hit }
-    if isEffortKey(key) {
-      return settings.first { $0.category == "thought_level" }
-    }
-    return nil
+    return settings.first { norm($0.id) == want || norm($0.name) == want }
+      ?? settings.first { $0.category.map(norm) == want }
+      ?? (isEffortKey(key) ? settings.first { $0.category == "thought_level" } : nil)
   }
 
   /// Names callers use for the reasoning-effort option across agents.

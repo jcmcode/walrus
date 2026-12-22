@@ -123,7 +123,7 @@ extension TranscriptReducer {
         sa.children = []
         upsertTool(u, into: &kids, folded: &folded, now: now)
         sa.children = kids
-        noteChildActivity(u, childID: id, in: &sa, now: now)
+        noteChildActivity(u, in: &sa, now: now)
         p.subagent = sa
       }
       if let found { return found }
@@ -166,7 +166,7 @@ extension TranscriptReducer {
   }
 
   /// Child event bookkeeping on the parent subagent.
-  private static func noteChildActivity(_ u: JSON, childID: String, in sa: inout SubagentInfo, now: Date) {
+  private static func noteChildActivity(_ u: JSON, in sa: inout SubagentInfo, now: Date) {
     let toolName = u["_meta"]?["claudeCode"]?["toolName"]?.string ?? u["name"]?.string
     guard toolName == SubagentInfo.handbackTool else { return }
     if let msg = u["rawInput"]?["message"]?.string, !msg.isEmpty { sa.result = msg }

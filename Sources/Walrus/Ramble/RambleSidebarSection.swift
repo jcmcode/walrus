@@ -31,7 +31,7 @@ private struct RambleSidebarRow: View {
   var body: some View {
     Button { model.openRamble(ramble.id) } label: {
       HStack(spacing: 7) {
-        Image(systemName: "megaphone")
+        Image(systemName: "waveform")
           .font(.system(size: 11))
           .foregroundStyle(Theme.purple)
           .frame(width: 14)
@@ -84,7 +84,7 @@ struct RambleThreadChip: View {
       Button {
         if let live { model.openRamble(live.id) }
       } label: {
-        Image(systemName: "megaphone")
+        Image(systemName: "waveform")
           .font(.system(size: 8.5))
           .foregroundStyle(Theme.purple.opacity(0.85))
       }

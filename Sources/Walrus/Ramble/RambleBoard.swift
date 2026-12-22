@@ -132,8 +132,7 @@ struct RambleBoard: View {
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Theme.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.purple.opacity(0.18), lineWidth: 1))
+    .outlined(Theme.purple.opacity(0.06), stroke: Theme.purple.opacity(0.18), radius: Theme.radiusLarge)
   }
 
   private var dismissedSection: some View {

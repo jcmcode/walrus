@@ -29,13 +29,10 @@ func fail(_ message: String) -> Never {
 }
 
 func usage() -> Never {
-  FileHandle.standardError.write(
-    Data(
-      """
-      usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble] [--status] [--effort level] [--subagents] [--browser [--browser-external]]
-
-      """.utf8))
-  exit(2)
+  fail(
+    """
+    usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble] [--status] [--effort level] [--subagents] [--browser [--browser-external]]
+    """)
 }
 
 var positional: [String] = []
@@ -93,8 +90,9 @@ if rambleMode && (mode != nil || enableSubagents || enableBrowser) {
 if statusMode && resume != nil {
   fail("--status can't resume a conversation (--session): the Status prompt would be sent into it.")
 }
-if statusMode && (rambleMode || mode != nil || enableSubagents) {
-  fail("--status runs read-only and without Walrus tools; drop --ramble / --mode / --subagents.")
+// --browser too: it would attach the walrus MCP, which the app never gives a Status agent.
+if statusMode && (rambleMode || mode != nil || enableSubagents || enableBrowser) {
+  fail("--status runs read-only and without Walrus tools; drop --ramble / --mode / --subagents / --browser.")
 }
 var config = WalrusConfig.load()
 if enableBrowser {

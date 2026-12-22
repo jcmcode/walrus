@@ -596,7 +596,7 @@ private func statusStateTests(_ t: T) throws {
   let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: dir) }
   try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-  let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  let store = makeStore(in: dir)
 
   let garbage = [
     "\"nope\"", "42", "[1,2]", "true",

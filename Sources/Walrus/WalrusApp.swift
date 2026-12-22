@@ -6,7 +6,14 @@ import WalrusCore
 @main
 struct WalrusApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-  @State private var model = AppModel.shared
+  @State private var model = WalrusApp.bootModel()
+
+  /// Runs before `AppModel.shared` and everything else that could spawn a process, so the
+  /// agents and terminals Walrus starts never inherit a hook's `GIT_DIR`.
+  private static func bootModel() -> AppModel {
+    Shell.dropInheritedRepositoryVariables()
+    return AppModel.shared
+  }
 
   init() {
     // Isolated runs (snapshots, Status E2E) must not reopen the windows a previous session
@@ -91,12 +98,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       AppModel.shared.startNotificationHooks()  // no-op in isolated runs
     }
     // Resolve the login-shell environment (spawns a shell) before anything needs it.
-    Task.detached(priority: .utility) { _ = Shell.environment }
+    Shell.warmEnvironment()
     // Isolated runs (snapshots, Status E2E) skip all maintenance: it would act on the user's real
     // usage, GitHub, updater and scratch state against a synthetic project list.
     guard !Snapshots.isIsolatedRun else { return }
     MainActor.assumeIsolated {
       let model = AppModel.shared
+      AppIconApplier.apply(model.config.appIcon, accentHex: model.config.accentHex)
       model.syncUsageAgents()  // before the first probe, so switched-off agents never run
       // Scheduled usage probes and GitHub polls wait while Walrus is in the background.
       let activity = AppActivity.shared
@@ -139,7 +147,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     ScratchWindows.terminating = true
     let updater = AppUpdater.shared
     let request = updater.takeRelaunchRequest()
-    if terminationWait != nil { return .terminateLater }
+    // A plain Quit is already waiting on its handoff. A relaunch arriving now must not be lost
+    // with the request just taken, so replace that wait with one that ends as a relaunch. AppKit
+    // still holds the one outstanding `.terminateLater`, which the new wait answers. A wait that
+    // is already a relaunch (`statusUpdatePending`) is kept: the second request is redundant.
+    var upgradingWait = false
+    if let wait = terminationWait {
+      guard request != nil, !model.statusUpdatePending else { return .terminateLater }
+      wait.cancel()
+      terminationWait = nil
+      upgradingWait = true
+    }
     if model.statusUpdatePending { return .terminateNow }
     if let request {
       model.statusUpdatePending = true
@@ -151,7 +169,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     // During worktree creation the branch may exist before its new thread is indexed.
     // An ordinary Quit must let the handoff finish before deciding which agents to keep.
     func needsPreparation() -> Bool {
-      request == nil ? model.handoffDraft?.phase == .launching : model.preparingSessions
+      // A new chat's first message may be cutting its worktree: let it land as a thread.
+      request == nil
+        ? model.handoffDraft?.phase == .launching || !model.newChatStarting.isEmpty
+        : model.preparingSessions
     }
     func decision() -> NSApplication.TerminateReply {
       if request == nil { return confirmQuit(model) }
@@ -164,7 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       }
       return prepareUpdate(model) ? .terminateNow : .terminateCancel
     }
-    guard needsPreparation() else { return decision() }
+    // An upgraded wait must answer through `reply`, since AppKit is already waiting on one.
+    guard upgradingWait || needsPreparation() else { return decision() }
     let start = ContinuousClock.now
     terminationWait = Task {
       while needsPreparation() {
@@ -320,11 +342,19 @@ struct WalrusCommands: Commands {
   var body: some Commands {
     CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
     CommandGroup(replacing: .newItem) {
-      Button("New Thread") {
+      // ⌘N makes the kind Settings picks; ⇧⌘N the other, so both are always a chord away.
+      let unifiedFirst = model.config.unifiedByDefault
+      Button(AppModel.newSessionTitle(unified: unifiedFirst)) {
         model.showMainWindow()
-        model.newThreadProject = model.newThreadTarget
+        if let project = model.newThreadTarget { model.openNewSession(in: project, unified: unifiedFirst) }
       }
       .keyboardShortcut("n")
+      .disabled(model.projects.isEmpty)
+      Button(AppModel.newSessionTitle(unified: !unifiedFirst)) {
+        model.showMainWindow()
+        if let project = model.newThreadTarget { model.openNewSession(in: project, unified: !unifiedFirst) }
+      }
+      .keyboardShortcut("n", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
       Button("New Ramble") {
         model.showMainWindow()
@@ -355,9 +385,13 @@ struct WalrusCommands: Commands {
       .disabled(model.projects.isEmpty)
       Button("Open Markdown File…") {
         model.showMainWindow()
-        model.openMarkdownWithPanel()
+        model.choosePanelDocuments()
       }
       .disabled(model.projects.isEmpty)
+      Button("Open CSV File…") {
+        model.showMainWindow()
+        model.choosePanelDocuments(contentTypes: [.commaSeparatedText])
+      }
     }
     // ⌘W closes the active pane of a split workspace (or hides a focused ⌘J drawer), else the
     // key window as usual (a single pane, Settings, a popped-out terminal window or tab).
@@ -399,6 +433,7 @@ struct WalrusCommands: Commands {
         .disabled(model.projects.count < 2)
       Divider()
       Button("New Thread in \(model.activeProject?.name ?? "Project")") {
+        model.showMainWindow()
         model.newThreadProject = model.newThreadTarget
       }
       .disabled(model.projects.isEmpty)
@@ -417,14 +452,38 @@ struct WalrusCommands: Commands {
         }
       }
       .disabled(model.selectedThread.map { model.canHandOff($0) } != true)
+      if let thread = model.selectedThread, model.offersAgentSwitching(thread) {
+        Button("Switch Agent…") {
+          if let thread = model.selectedThread {
+            model.showMainWindow()
+            model.openAgentSwitch(thread)
+          }
+        }
+        .disabled(!model.showingWorkspace || model.selectedThread.map { model.canSwitchAgent($0) } != true)
+      }
+      // Each thread keeps its own kind; this turns an agent session into a unified chat
+      // (and back) without touching its history or agent.
+      Toggle(
+        "Unified Chat",
+        isOn: Binding(
+          get: { model.selectedThread.map { model.isUnified($0) } ?? false },
+          set: { on in if let thread = model.selectedThread { model.setUnified(thread, on) } })
+      )
+      // Not while a new chat or a board covers the workspace: it would change a thread the
+      // user can't see.
+      .disabled(!model.showingWorkspace || (model.selectedThread.map { $0.isSubagent || $0.isHidden } ?? true))
       Button("Toggle Terminal Drawer") { model.showTerminal.toggle() }
         .keyboardShortcut("j")
-      Button(
-        model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
-          ? "Switch to Chat" : "Switch to Terminal UI"
-      ) { OpenInTerminal.toggleSelected(model: model) }
+        // Closing always works; opening needs the thread's folder (`showTerminal`).
+        .disabled(!model.showTerminal && model.selectedThread.map { model.worktreeUnavailable($0.id) } == true)
+      let inTUI = model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
+      Button(inTUI ? "Switch to Chat" : "Switch to Terminal UI") { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
-        .disabled(model.selectedThread == nil)
+        // Going back to chat always works; a TUI can't start for an archived thread or one
+        // whose agent can't (its worktree missing or being removed, among others).
+        .disabled(model.selectedThread.map { t in
+          !inTUI && (t.archived || model.unavailableAgentMessage(for: t) != nil)
+        } ?? true)
       Button("Focus Next Pane") { if !model.showPalette { model.cyclePane(by: 1) } }
         .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
         .disabled(model.showPalette || model.workspace.threadIDs.count < 2)

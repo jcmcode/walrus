@@ -172,6 +172,25 @@ func sessionPreferenceTests(_ t: T) throws {
       s.shutdown()
     }
 
+    do {
+      let (session, _) = rig.session(flags: ["--legacy-models"])
+      var observed: [String: [String]] = [:]
+      session.onOptionsChange = { changed in
+        if let model = changed.currentModel { observed[model] = changed.effortSetting?.choices.map(\.id) }
+      }
+      session.connect()
+      t.expect(rig.wait { session.isConnected && session.status == .idle }, "legacy-model agent connects")
+      t.eq(observed["small"], ["low", "high"])
+      session.setModel("big")
+      t.expect(rig.wait { observed["big"] == ["low", "high", "max"] }, "model switch refreshes model-specific efforts")
+      session.setSetting("reasoning_effort", value: "max")
+      t.expect(rig.wait { session.thread.settings?["reasoning_effort"] == "max" }, "newly offered effort applies")
+      session.setModel("small")
+      t.expect(rig.wait { session.thread.settings?["reasoning_effort"] == "high" }, "agent's new effort is saved")
+      t.eq(session.effortSetting?.choices.map(\.id), ["low", "high"])
+      session.shutdown()
+    }
+
     // applyRequestedOptions validates before touching anything.
     do {
       let (s, _) = rig.session(subagent: true)

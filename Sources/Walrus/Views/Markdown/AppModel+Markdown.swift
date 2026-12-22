@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import WalrusCore
 
 /// A project's markdown panel: its open documents (tabs) and how it is shown. Not
@@ -24,9 +25,42 @@ final class MarkdownDock {
   var hasUnsaved: Bool { docs.contains(where: \.isDirty) }
 }
 
+/// What the markdown panel covers, with the layout it was measured on (`MarkdownDockHost`
+/// reports it a view update after the layout changes). A report for another project or
+/// another arrangement of panes says nothing about this one.
+struct MarkdownCoverage: Equatable {
+  struct Layout: Equatable {
+    var project: UUID?
+    var root: WorkspaceNode?
+    var zoomed: UUID?
+  }
+  var layout: Layout?
+  var panes: Set<UUID> = []
+}
+
 extension AppModel {
   /// The active project's markdown panel, if it has ever had one.
   var markdownDock: MarkdownDock? { markdownProjectID.flatMap { markdownDocks[$0] } }
+
+  /// The layout the window shows now, as `MarkdownCoverage` keys it.
+  var markdownCoverageLayout: MarkdownCoverage.Layout {
+    MarkdownCoverage.Layout(project: markdownProjectID, root: workspace.root, zoomed: workspace.zoomed)
+  }
+
+  /// Panes of the active workspace lying under the markdown panel right now. A chat there
+  /// isn't being watched. Empty while the panel hasn't measured the current layout (see
+  /// `markdownCoveragePending`). Setting it reports coverage for the current layout.
+  var markdownCoveredPanes: Set<UUID> {
+    get { markdownCoverage.layout == markdownCoverageLayout ? markdownCoverage.panes : [] }
+    set { markdownCoverage = MarkdownCoverage(layout: markdownCoverageLayout, panes: newValue) }
+  }
+
+  /// The panel is up over a layout it hasn't reported on yet (just after a project switch, a
+  /// pane opening or a zoom), so which panes it hides is unknown. Visibility isn't settled
+  /// until it reports: a chat under it must not be marked read in the meantime.
+  var markdownCoveragePending: Bool {
+    markdownDock?.isShown == true && markdownCoverage.layout != markdownCoverageLayout
+  }
 
   /// The panel has the user's attention (its ⌘S, not a note pane's).
   var markdownPanelFocused: Bool { markdownDock.map { $0.isShown && $0.focused } ?? false }
@@ -43,10 +77,7 @@ extension AppModel {
 
   /// The workspace (not GitHub, a graph or a board) shows the panel.
   private func revealWorkspace() {
-    kanbanProject = nil
-    githubProject = nil
-    openRambleID = nil
-    closeGitGraph()
+    leaveBoards()
   }
 
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
@@ -66,12 +97,13 @@ extension AppModel {
 
   static let markdownAnimation = Animation.spring(response: 0.3, dampingFraction: 0.92)
 
-  /// Open a markdown file in the panel of `project` (default: the active one), or show the
+  /// Open a document beside the project's chats, or show the
   /// tab already open on it. When `line` is given, scroll to and mark that 1-based line
   /// (switching out of Preview to Code view when needed; re-clicking scrolls again).
-  func openMarkdown(_ path: String, project: UUID? = nil, line: Int? = nil) {
+  func openPanelDocument(_ path: String, project: UUID? = nil, line: Int? = nil, from thread: UUID? = nil) {
     guard let pid = project ?? markdownProjectID else {
-      NSWorkspace.shared.open(URL(fileURLWithPath: path))
+      let url = URL(fileURLWithPath: path)
+      if CSVTable.isCSV(path) { openInEditor(url) } else { NSWorkspace.shared.open(url) }
       return
     }
     if pid != activeProjectID, projects.contains(where: { $0.id == pid }) { switchProject(pid) }
@@ -89,6 +121,7 @@ extension AppModel {
       dock.selectedID = created.id
       doc = created
     }
+    doc.discussionThread = thread
     if let line {
       doc.jumpTo(line: line)
     } else {
@@ -109,17 +142,17 @@ extension AppModel {
     present(dock)
   }
 
-  /// Pick markdown files to open in the panel, starting in the project folder.
-  func openMarkdownWithPanel() {
+  /// A user-picked document may live outside the checkout.
+  func choosePanelDocuments(contentTypes: [UTType] = MarkdownPanelActions.contentTypes) {
     let panel = NSOpenPanel()
     panel.directoryURL = (activeProject ?? newThreadTarget).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = true
-    panel.allowedContentTypes = MarkdownPanelActions.contentTypes
+    panel.allowedContentTypes = contentTypes
     panel.prompt = "Open"
     guard panel.runModal() == .OK else { return }
-    for url in panel.urls { openMarkdown(url.path) }
+    for url in panel.urls { openPanelDocument(url.path) }
   }
 
   /// The top bar's button and ⇧⌘M: hide the panel, show it again, or start a document
@@ -213,7 +246,7 @@ extension AppModel {
     let discard = alert.addButton(withTitle: "Don't Save")
     discard.hasDestructiveAction = true
     let window = mainWindow
-    let handle: (NSApplication.ModalResponse) -> Void = { response in
+    alert.run(on: window) { response in
       switch response {
       case .alertFirstButtonReturn:
         // Let the alert sheet finish closing before a save panel takes its place.
@@ -221,11 +254,6 @@ extension AppModel {
       case .alertThirdButtonReturn: done(true)
       default: done(false)
       }
-    }
-    if let window, window.attachedSheet == nil {
-      alert.beginSheetModal(for: window, completionHandler: handle)
-    } else {
-      handle(alert.runModal())
     }
   }
 
@@ -236,7 +264,7 @@ extension AppModel {
     let alert = NSAlert()
     alert.messageText = dirty.count == 1
       ? "Save changes to \(dirty[0].title) before quitting?"
-      : "\(dirty.count) markdown documents have unsaved changes"
+      : "\(dirty.count) documents have unsaved changes"
     alert.informativeText = "Your changes will be lost if you don't save them."
     alert.addButton(withTitle: "Save")
     alert.addButton(withTitle: "Cancel")
@@ -247,7 +275,7 @@ extension AppModel {
       for doc in dirty {
         var saved = false
         // No window: the panel runs modally, so `done` is called before this returns.
-        MarkdownPanelActions.save(doc, in: nil) { saved = $0 }
+        MarkdownPanelActions.save(doc, in: nil, blocking: true) { saved = $0 }
         if !saved {
           reveal(doc)
           return false
@@ -280,13 +308,13 @@ extension AppModel {
       let alert = NSAlert()
       alert.messageText = dirty.count == 1
         ? "Save changes to \(dirty[0].title)?"
-        : "Save changes to \(dirty.count) markdown documents?"
-      alert.informativeText = "They were open in the markdown panel of the project you're removing."
+        : "Save changes to \(dirty.count) documents?"
+      alert.informativeText = "They were open in the document panel of the project you're removing."
       alert.addButton(withTitle: "Save")
       let discard = alert.addButton(withTitle: "Don't Save")
       discard.hasDestructiveAction = true
       if alert.runModal() == .alertFirstButtonReturn {
-        for doc in dirty { MarkdownPanelActions.save(doc, in: nil) }
+        for doc in dirty { MarkdownPanelActions.save(doc, in: nil, blocking: true) }
       }
     }
     for doc in dock.docs { doc.close() }

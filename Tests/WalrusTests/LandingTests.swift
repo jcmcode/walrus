@@ -1,19 +1,6 @@
 import Foundation
 import WalrusCore
 
-private func sh(_ cwd: String, _ args: [String]) {
-  Shell.run(["git", "-C", cwd] + args)
-}
-
-extension Result {
-  fileprivate var isOK: Bool { if case .success = self { return true } else { return false } }
-}
-
-/// Git's output without the trailing newline.
-private func rev(_ cwd: String, _ args: [String]) -> String {
-  Shell.run(["git", "-C", cwd] + args).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-}
-
 private func commit(_ dir: String, _ name: String, _ message: String) {
   try? "\(message)\n".write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
   sh(dir, ["add", "-A"])
@@ -371,7 +358,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["checkout", "-q", "main"])
   sh(dir, ["branch", "-q", "-D", "elsewhere"])
 
-  // A merge Git starts and can't finish (a hook says no) is ours to undo, and is undone.
+  // The pre-merge-commit hook still gets its say, and a no leaves everything as it was.
   let hook = dir + "/.git/hooks/pre-merge-commit"
   try fm.createDirectory(atPath: dir + "/.git/hooks", withIntermediateDirectories: true)
   try "#!/bin/sh\nexit 1\n".write(toFile: hook, atomically: true, encoding: .utf8)
@@ -380,7 +367,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   if case .failure(let e) = Git.mergeIntoBase(
     mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase)
   {
-    t.expect(e.nothingChanged, e.message)
+    t.expect(e.nothingChanged && e.message.contains("pre-merge-commit"), e.message)
   } else {
     t.fail("merged past a failing hook")
   }
@@ -442,41 +429,593 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.expect(!merging())
   sh(dir, ["config", "--unset", "branch.main.mergeOptions"])
 
-  // The checkout switches branch after the last check, before Git moves HEAD (a hook stands
-  // in for the other process). The merge commit lands where HEAD then points, and the
-  // report says so instead of "partly merged".
+  // The race the merge is built to lose safely: another process changes the main checkout
+  // after the last check, while the merge commit is being published (`stage` stands in for
+  // it). The merge lands on the confirmed base or nowhere, never on the branch HEAD moved to.
+  func race(_ name: String, at when: Git.MergeStage, _ act: @escaping () -> Void) -> Result<String, MergeFailure> {
+    Git.mergeIntoBase(
+      mainRepo: dir, branch: name, base: "main", tip: rev(dir, ["rev-parse", name]), baseTip: head(),
+      stage: { if $0 == when { act() } })
+  }
   branch("feat/race", adding: "race.txt")
   commit(dir, "f.txt", "main moves a fifth time")
   before = head()
-  sh(dir, ["branch", "-q", "side", before])
-  try fm.createDirectory(atPath: dir + "/.git/hooks", withIntermediateDirectories: true)
-  try "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/side\n".write(toFile: hook, atomically: true, encoding: .utf8)
-  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
   let raceTip = rev(dir, ["rev-parse", "feat/race"])
-  if case .failure(let e) = Git.mergeIntoBase(
-    mainRepo: dir, branch: "feat/race", base: "main", tip: raceTip, baseTip: before)
-  {
-    t.expect(e.message.contains("merged into 'side' instead of 'main'"), e.message)
-    t.expect(!e.nothingChanged && !e.baseMoved && !e.sourceMoved)
+  // 1. The checkout switches to another branch at the same commit: the merge still goes to
+  // 'main', and the checkout, now on 'side', keeps its files.
+  sh(dir, ["branch", "-q", "side", before])
+  var raced = race("feat/race", at: .publishing) { sh(dir, ["symbolic-ref", "HEAD", "refs/heads/side"]) }
+  if case .failure(let e) = raced {
+    t.expect(e.landed && !e.nothingChanged && !e.baseMoved, e.message)
+    t.expect(e.message.contains("switched to 'side'"), e.message)
   } else {
-    t.fail("a merge that landed on another branch was reported as merged")
+    t.fail("a merge whose checkout switched away was reported as a plain success")
   }
-  t.eq(rev(dir, ["rev-parse", "main"]), before)
-  t.eq(rev(dir, ["rev-parse", "side^2"]), raceTip)
+  t.eq(rev(dir, ["rev-parse", "main^1"]), before)
+  t.eq(rev(dir, ["rev-parse", "main^2"]), raceTip)
+  t.eq(rev(dir, ["rev-parse", "side"]), before)
+  t.expect(!fm.fileExists(atPath: dir + "/race.txt"), "the checkout on 'side' wasn't touched")
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
   sh(dir, ["checkout", "-q", "main"])
-  // A commit lands on the base in that gap: Git moves the branch only from the commit it
-  // read, so the merge commit is refused and the base keeps the other commit.
+  t.eq(read("race.txt"), "from feat/race\n")
+  sh(dir, ["branch", "-q", "-D", "side"])
+  // 2. A commit lands on 'main' in that gap: the merge isn't published at all, and that
+  // commit stays where it is.
+  branch("feat/race2", adding: "race2.txt")
+  before = head()
   let foreign = rev(dir, ["commit-tree", "\(before)^{tree}", "-p", before, "-m", "someone else"])
-  try "#!/bin/sh\ngit update-ref refs/heads/main \(foreign)\n".write(toFile: hook, atomically: true, encoding: .utf8)
-  if case .failure(let e) = Git.mergeIntoBase(
-    mainRepo: dir, branch: "feat/race", base: "main", tip: raceTip, baseTip: before)
-  {
-    t.expect(!e.nothingChanged && e.message.contains("needs your attention"), e.message)
+  raced = race("feat/race2", at: .publishing) { sh(dir, ["update-ref", "refs/heads/main", foreign]) }
+  if case .failure(let e) = raced {
+    t.expect(e.baseMoved && e.nothingChanged && !e.landed, e.message)
   } else {
     t.fail("merged onto a commit that arrived during the merge")
   }
   t.eq(rev(dir, ["rev-parse", "main"]), foreign)
-  try fm.removeItem(atPath: hook)
+  t.expect(!fm.fileExists(atPath: dir + "/race2.txt"))
+  t.expect(!merging())
+  // 3. An ignored file appears where the merge puts one, after the scan for them: bringing
+  // the checkout along refuses instead of overwriting it, before anything is written.
+  try "*.local\n".write(toFile: dir + "/.git/info/exclude", atomically: true, encoding: .utf8)
+  branch("feat/race3", adding: "cfg.local", force: true)
+  before = head()
+  raced = race("feat/race3", at: .publishing) {
+    try? "mine\n".write(toFile: dir + "/cfg.local", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced {
+    t.expect(e.nothingChanged && !e.landed && e.message.contains("doesn't track"), e.message)
+  } else {
+    t.fail("merged over an ignored file that appeared after the scan")
+  }
+  t.eq(read("cfg.local"), "mine\n")
+  t.eq(head(), before)
+  t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
+  try fm.removeItem(atPath: dir + "/cfg.local")
+  // 4. An edit to a file the merge changes, made once 'main' has moved: refused, not
+  // overwritten, and 'main' never moves.
+  sh(dir, ["checkout", "-q", "-b", "feat/race4"])
+  try "branch edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  sh(dir, ["commit", "-q", "-am", "edit a"])
+  sh(dir, ["checkout", "-q", "main"])
+  raced = race("feat/race4", at: .updatingCheckout) {
+    try? "my edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced {
+    t.expect(!e.landed && e.nothingChanged && e.message.contains("left as found"), e.message)
+  } else {
+    t.fail("merged over an uncommitted edit")
+  }
+  t.eq(read("a.txt"), "my edit\n")
+  t.eq(head(), before)
+  t.eq(rev(dir, ["rev-parse", "main"]), before)
+  sh(dir, ["checkout", "--", "a.txt"])
+  // 5. 'main' moves while the files are being brought along: the merge isn't published, and
+  // the files go back to the confirmed commit.
+  before = head()
+  let foreign5 = rev(dir, ["commit-tree", "\(before)^{tree}", "-p", before, "-m", "someone else again"])
+  raced = race("feat/race4", at: .updatingCheckout) { sh(dir, ["update-ref", "refs/heads/main", foreign5]) }
+  if case .failure(let e) = raced { t.expect(e.baseMoved && e.nothingChanged, e.message) } else { t.fail("published over a moved base") }
+  t.eq(rev(dir, ["rev-parse", "main"]), foreign5)
+  t.eq(read("a.txt"), "first\n")
+  t.eq(rev(dir, ["write-tree"]), rev(dir, ["rev-parse", "\(before)^{tree}"]))
+  sh(dir, ["update-ref", "refs/heads/main", before])
+  // 6. The checkout update fails partway (a required smudge filter fails on a file the merge
+  // adds, after Git has already deleted and rewritten others): every file it changed is put
+  // back, and nothing is merged.
+  try "*.dat filter=walrusfail\n".write(toFile: dir + "/.git/info/attributes", atomically: true, encoding: .utf8)
+  sh(dir, ["config", "filter.walrusfail.clean", "cat"])
+  sh(dir, ["config", "filter.walrusfail.required", "true"])
+  sh(dir, ["config", "filter.walrusfail.smudge", "cat"])  // fails only once the merge runs
+  commit(dir, "m.dat", "original data")
+  commit(dir, "d.txt", "doomed")
+  sh(dir, ["checkout", "-q", "-b", "feat/smudge"])
+  try "smudged edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  try "replaced data\n".write(toFile: dir + "/m.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["rm", "-q", "b.txt"])
+  try "data\n".write(toFile: dir + "/zz.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "-A"])
+  sh(dir, ["commit", "-q", "-m", "smudge"])
+  sh(dir, ["checkout", "-q", "main"])
+  sh(dir, ["config", "filter.walrusfail.smudge", "false"])
+  before = head()
+  let smudged = Git.mergeIntoBase(mainRepo: dir, branch: "feat/smudge", base: "main", tip: nil, baseTip: before)
+  if case .failure(let e) = smudged {
+    t.expect(e.nothingChanged && !e.landed && e.message.contains("put back"), e.message)
+  } else {
+    t.fail("a checkout update that failed partway was reported as merged")
+  }
+  t.eq(head(), before)
+  t.eq(read("a.txt"), "first\n")
+  t.eq(read("b.txt"), "main moves on\n")
+  t.expect(!fm.fileExists(atPath: dir + "/zz.dat"))
+  // A tracked file whose replacement failed (Git removed it first) is back, not missing.
+  t.eq(read("m.dat"), "original data\n")
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
+  // 7. An editor saved exactly the incoming version into a file the merge changes, so Git
+  // refuses the update without writing anything: that save is the user's, and stays.
+  sh(dir, ["checkout", "-q", "-b", "feat/same"])
+  try "incoming\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  sh(dir, ["commit", "-q", "-am", "incoming a"])
+  sh(dir, ["checkout", "-q", "main"])
+  raced = race("feat/same", at: .updatingCheckout) {
+    try? "incoming\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced { t.expect(!e.landed, e.message) } else { t.fail("merged over a dirty file") }
+  t.eq(read("a.txt"), "incoming\n")
+  t.eq(head(), before)
+  sh(dir, ["checkout", "--", "a.txt"])
+  // 8. A tracked file the merge deletes was turned into a folder of the user's files: the
+  // failed update's undo leaves that folder and what is in it alone.
+  sh(dir, ["checkout", "-q", "-b", "feat/dir"])
+  sh(dir, ["rm", "-q", "d.txt"])
+  try "more data\n".write(toFile: dir + "/zz2.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "-A"])
+  sh(dir, ["commit", "-q", "-m", "drop d, add data"])
+  sh(dir, ["checkout", "-q", "main"])
+  raced = race("feat/dir", at: .updatingCheckout) {
+    try? fm.removeItem(atPath: dir + "/d.txt")
+    try? fm.createDirectory(atPath: dir + "/d.txt", withIntermediateDirectories: true)
+    try? "keep me\n".write(toFile: dir + "/d.txt/keep.txt", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced { t.expect(!e.landed, e.message) } else { t.fail("merged with a folder in the way") }
+  t.eq(read("d.txt/keep.txt"), "keep me\n")
+  t.eq(head(), before)
+  try fm.removeItem(atPath: dir + "/d.txt")
+  sh(dir, ["checkout", "--", "d.txt"])
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
+  // 9. A merge that only flips a file's executable bit (in place, same inode) and then fails
+  // on a later file: the mode goes back too, not just the contents.
+  sh(dir, ["checkout", "-q", "-b", "feat/mode"])
+  sh(dir, ["update-index", "--chmod=+x", "a.txt"])
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/a.txt")
+  try "mode data\n".write(toFile: dir + "/zz4.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "zz4.dat"])
+  sh(dir, ["commit", "-q", "-m", "exec a"])
+  sh(dir, ["checkout", "-q", "main"])
+  let modeBefore = (try fm.attributesOfItem(atPath: dir + "/a.txt")[.posixPermissions] as? NSNumber)?.intValue
+  raced = race("feat/mode", at: .updatingCheckout) {}
+  if case .failure(let e) = raced { t.expect(e.nothingChanged, e.message) } else { t.fail("merged past a failing filter") }
+  t.eq((try fm.attributesOfItem(atPath: dir + "/a.txt")[.posixPermissions] as? NSNumber)?.intValue, modeBefore)
+  t.eq(rev(dir, ["status", "--porcelain"]), "")
+  // 10. The merge turns a folder into a link pointing outside the checkout and then fails:
+  // nothing is put back through that link, and the place it points at stays untouched.
+  let outside = dir + "-outside"
+  try fm.createDirectory(atPath: outside, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(atPath: outside) }
+  try fm.createDirectory(atPath: dir + "/sub", withIntermediateDirectories: true)
+  commit(dir, "sub/f.txt", "inside")
+  before = head()
+  sh(dir, ["checkout", "-q", "-b", "feat/link"])
+  sh(dir, ["rm", "-q", "sub/f.txt"])
+  try fm.createSymbolicLink(atPath: dir + "/sub", withDestinationPath: outside)
+  try "link data\n".write(toFile: dir + "/zz5.dat", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "-A"])
+  sh(dir, ["commit", "-q", "-m", "folder to link"])
+  sh(dir, ["checkout", "-q", "main"])
+  raced = race("feat/link", at: .updatingCheckout) {}
+  var keptIn = ""
+  if case .failure(let e) = raced {
+    t.expect(!e.landed && !e.nothingChanged && e.message.contains("sub/f.txt"), e.message)
+    keptIn = e.message.components(separatedBy: "copies of the originals are in ").last?
+      .components(separatedBy: ")").first ?? ""
+  } else {
+    t.fail("merged past a failing filter")
+  }
+  t.eq(try fm.contentsOfDirectory(atPath: outside), [])
+  t.eq(head(), before)
+  // The saved original is still there, in this attempt's own folder.
+  t.expect(keptIn.contains("/walrus-merge-undo/") && !keptIn.hasSuffix("/walrus-merge-undo"), keptIn)
+  let keptFiles = (try? fm.contentsOfDirectory(atPath: keptIn)) ?? []
+  t.expect(keptFiles.contains { (try? String(contentsOfFile: keptIn + "/" + $0, encoding: .utf8)) == "inside\n" }, "\(keptFiles)")
+  try? fm.removeItem(atPath: dir + "/sub")
+  // 11. Something appears where the merge adds a file after the obstacle scan, as late as
+  // the snapshot: the update is refused before anything is written.
+  sh(dir, ["checkout", "-q", "-f", "main"])
+  try "*.late\n".write(toFile: dir + "/.git/info/exclude", atomically: true, encoding: .utf8)
+  sh(dir, ["checkout", "-q", "-b", "feat/late-file"])
+  try "tracked\n".write(toFile: dir + "/cfg.late", atomically: true, encoding: .utf8)
+  sh(dir, ["add", "-f", "cfg.late"])
+  sh(dir, ["commit", "-q", "-m", "late file"])
+  sh(dir, ["checkout", "-q", "main"])
+  before = head()
+  // Another attempt's kept copies, left by a failed undo: never removed by this one.
+  let otherAttempt = dir + "/.git/walrus-merge-undo/earlier-attempt"
+  try fm.createDirectory(atPath: otherAttempt, withIntermediateDirectories: true)
+  try "original\n".write(toFile: otherAttempt + "/0", atomically: true, encoding: .utf8)
+  raced = race("feat/late-file", at: .updatingCheckout) {
+    try? "mine\n".write(toFile: dir + "/cfg.late", atomically: true, encoding: .utf8)
+  }
+  if case .failure(let e) = raced {
+    t.expect(e.nothingChanged && e.message.contains("doesn't track"), e.message)
+  } else {
+    t.fail("overwrote a file that appeared after the scan")
+  }
+  t.eq(read("cfg.late"), "mine\n")
+  t.eq(head(), before)
+  try fm.removeItem(atPath: dir + "/cfg.late")
+  t.expect(race("feat/late-file", at: .updatingCheckout) {}.isOK)
+  t.eq(read(".git/walrus-merge-undo/earlier-attempt/0"), "original\n")
+  t.expect(try fm.contentsOfDirectory(atPath: dir + "/.git/walrus-merge-undo").contains("earlier-attempt"))
+  sh(dir, ["reset", "-q", "--keep", before])
+  sh(dir, ["config", "--remove-section", "filter.walrusfail"])
+  try fm.removeItem(atPath: dir + "/.git/info/attributes")
+  // Out of the way, it lands, and the post-merge hook runs as after `git merge`.
+  try "#!/bin/sh\necho \"$1\" > .git/post-merge-ran\n".write(
+    toFile: dir + "/.git/hooks/post-merge", atomically: true, encoding: .utf8)
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/.git/hooks/post-merge")
+  t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/race3", base: "main", tip: nil, baseTip: before).isOK)
+  t.eq(read("cfg.local"), "from feat/race3\n")
+  t.eq(rev(dir, ["rev-parse", "HEAD^1"]), before)
+  t.eq(rev(dir, ["rev-parse", "ORIG_HEAD"]), before)
+  t.eq(read(".git/post-merge-ran"), "0\n")
+  t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
+  try fm.removeItem(atPath: dir + "/.git/hooks/post-merge")
+}
+
+/// Each interleaving is synchronous. A separate gitdir plus a refused hard link exercises
+/// the cross-volume path on machines with only one writable volume.
+func landingMergeCheckoutTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  let gitDir = dir + "-metadata"
+  defer {
+    try? fm.removeItem(atPath: dir)
+    try? fm.removeItem(atPath: gitDir)
+  }
+  try git(dir, ["init", "-q", "--separate-git-dir", gitDir])
+  func write(_ path: String, _ text: String) throws {
+    try text.write(toFile: dir + "/" + path, atomically: true, encoding: .utf8)
+  }
+  func metadata(_ name: String) throws -> stat {
+    var st = stat()
+    guard lstat(dir + "/" + name, &st) == 0 else { throw GitError("Missing " + name) }
+    return st
+  }
+  try write(".gitattributes", "m.dat text eol=crlf filter=sample\n")
+  try git(dir, ["config", "filter.sample.required", "true"])
+  try git(dir, ["config", "filter.sample.clean", "cat"])
+  try git(dir, ["config", "filter.sample.smudge", "cat"])
+  try write("a.txt", "original\n")
+  try write("exec.txt", "same bytes\n")
+  try write("m.dat", "working bytes\r\n")
+  try write("side.txt", "base side\n")
+  try fm.createSymbolicLink(atPath: dir + "/link", withDestinationPath: "absent")
+  try git(dir, ["add", "."])
+  try git(dir, ["commit", "-qm", "originals"])
+  let before = rev(dir, ["rev-parse", "HEAD"])
+  let index = rev(dir, ["write-tree"])
+  try git(dir, ["branch", "sibling"])
+  try git(dir, ["switch", "-qc", "other-tree"])
+  try write("side.txt", "other side\n")
+  try git(dir, ["commit", "-qam", "disjoint sibling change"])
+  try git(dir, ["switch", "-q", "main"])
+  try git(dir, ["switch", "-qc", "incoming"])
+  try git(dir, ["rm", "-q", "link"])
+  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/exec.txt")
+  try write("a.txt", "incoming\n")
+  try write("m.dat", "different bytes\r\n")
+  try git(dir, ["commit", "-qam", "replace the files"])
+  let tip = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-q", "main"])
+  let execMode = try metadata("exec.txt").st_mode
+  try fm.setAttributes([.posixPermissions: 0o640], ofItemAtPath: dir + "/m.dat")
+  // The filter records that Git already replaced one path and removed the link before
+  // failing. checkout-index would run the same filter again.
+  try git(dir, ["config", "filter.sample.smudge",
+    "test ! -L link && test \"$(cat a.txt)\" = incoming && echo partial >> \"$(git rev-parse --git-dir)/filter-runs\"; exit 1"])
+  var unlinked: [String] = []
+  var switchDuringUndo: Shell.Result?
+  let failed = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before,
+    linkFile: { source, _ in unlinked.append((source as NSString).lastPathComponent); return false }, stage: { stage in
+      guard stage == .recoveringCheckout else { return }
+      switchDuringUndo = Shell.run(["git", "-C", dir, "switch", "-q", "other-tree"])
+    })
+  if case .failure(let e) = failed { t.expect(e.nothingChanged && !e.landed, e.message) } else { t.fail("merged past the filter") }
+  t.eq(switchDuringUndo?.status, 128)
+  t.expect(switchDuringUndo?.stderr.contains("index.lock") == true)
+  t.eq(rev(dir, ["show", ":side.txt"]), "base side")
+  t.eq(try String(contentsOfFile: dir + "/side.txt", encoding: .utf8), "base side\n")
+  t.eq(Set(unlinked), Set(["a.txt", "exec.txt", "link", "m.dat"]))
+  t.eq(try String(contentsOfFile: gitDir + "/filter-runs", encoding: .utf8), "partial\n")
+  t.eq(try fm.destinationOfSymbolicLink(atPath: dir + "/link"), "absent")
+  t.eq(try Data(contentsOf: URL(fileURLWithPath: dir + "/m.dat")), Data("working bytes\r\n".utf8))
+  t.eq(try metadata("m.dat").st_mode & 0o7777, 0o640)
+  t.eq(try metadata("exec.txt").st_mode, execMode)
+  t.eq(try git(dir, ["status", "--porcelain"]), "")
+  t.eq(rev(dir, ["write-tree"]), index)
+  t.eq(rev(dir, ["rev-parse", "HEAD"]), before)
+  t.eq(try fm.contentsOfDirectory(atPath: gitDir + "/walrus-merge-undo"), [])
+
+  func merge(_ stage: (Git.MergeStage) -> Void) -> Result<String, MergeFailure> {
+    Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before, stage: stage)
+  }
+  // The second save is born after the timestamp undo uses. Git's real preflight
+  // refuses it without writing anything, even though the replacement looks incoming.
+  for when in [Git.MergeStage.recordedPath("a.txt"), .startingCheckout] {
+    var saved: ino_t?
+    let edited = merge { stage in
+      guard stage == when else { return }
+      do {
+        let original = try metadata("a.txt").st_ino
+        let replacement = "editor-save"
+        try Data("incoming\n".utf8).write(to: URL(fileURLWithPath: dir + "/" + replacement), options: .withoutOverwriting)
+        saved = try metadata(replacement).st_ino
+        t.eq(rename(dir + "/" + replacement, dir + "/a.txt"), 0)
+        t.expect(saved != original)
+      } catch { t.fail("atomic save: \(error)") }
+    }
+    if case .failure(let e) = edited {
+      t.expect(!e.landed && e.message.contains("a.txt"), e.message)
+      t.eq(e.nothingChanged, when == .recordedPath("a.txt"))
+    } else { t.fail("merged over a save") }
+    t.expect(saved != nil)
+    t.eq(try metadata("a.txt").st_ino, saved)
+    t.eq(try String(contentsOfFile: dir + "/a.txt", encoding: .utf8), "incoming\n")
+    t.eq(try fm.destinationOfSymbolicLink(atPath: dir + "/link"), "absent")
+    t.eq(rev(dir, ["write-tree"]), index)
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    try git(dir, ["restore", "--", "a.txt"])
+  }
+  let recovery = gitDir + "/walrus-merge-undo"
+  let attempts = try fm.contentsOfDirectory(atPath: recovery)
+  t.eq(attempts.count, 1)
+  if let attempt = attempts.first {
+    let folder = recovery + "/" + attempt
+    let backups = try fm.contentsOfDirectory(atPath: folder)
+    t.expect(backups.contains { (try? String(contentsOfFile: folder + "/" + $0, encoding: .utf8)) == "original\n" })
+    t.expect(!backups.contains("checkout-trace"))
+  }
+
+  let switched = merge { stage in
+    if stage == .observedHead {
+      t.expect(Shell.run(["git", "-C", dir, "switch", "-q", "sibling"]).ok)
+    }
+  }
+  if case .failure(let e) = switched { t.expect(e.baseMoved && !e.landed && e.nothingChanged, e.message) }
+  else { t.fail("accepted a sibling at the confirmed commit") }
+  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/sibling")
+  t.eq(rev(dir, ["rev-parse", "sibling"]), before)
+  t.eq(rev(dir, ["rev-parse", "main"]), before)
+  t.eq(rev(dir, ["write-tree"]), index)
+  t.eq(try git(dir, ["status", "--porcelain"]), "")
+  try git(dir, ["switch", "-q", "main"])
+  try git(dir, ["config", "filter.sample.smudge", "cat"])
+
+  var locked: [Git.MergeStage] = []
+  let landed = merge { stage in
+    if stage == .checkoutLocked || stage == .checkoutUpdated {
+      locked.append(stage)
+      t.expect(!Shell.run(["git", "-C", dir, "symbolic-ref", "HEAD", "refs/heads/sibling"]).ok)
+      t.expect(!Shell.run(["git", "-C", dir, "update-ref", "refs/heads/main", tip, before]).ok)
+    }
+  }
+  t.expect(landed.isOK, "\(landed)")
+  t.eq(locked, [.checkoutLocked, .checkoutUpdated])
+  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+  t.eq(rev(dir, ["rev-parse", "sibling"]), before)
+  t.eq(rev(dir, ["rev-parse", "main^1"]), before)
+  t.eq(rev(dir, ["rev-parse", "main^2"]), tip)
+  t.eq(try git(dir, ["status", "--porcelain"]), "")
+}
+
+/// A failed git switch can still change the index and working files. The refs alone
+/// cannot tell us whether the checkout matches the tree Walrus intended to publish.
+func landingMergeSwitchTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  defer { try? fm.removeItem(atPath: dir) }
+  func write(_ path: String, _ text: String) throws {
+    try text.write(toFile: dir + "/" + path, atomically: true, encoding: .utf8)
+  }
+  func hook(_ name: String, _ script: String) throws {
+    let path = ".git/hooks/" + name
+    try write(path, "#!/bin/sh\n" + script + "\n")
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/" + path)
+  }
+  try write("feature", "base\n")
+  try write("side", "base\n")
+  try write("notes", "base\n")
+  try write("empty", "")
+  try git(dir, ["add", "."])
+  try git(dir, ["commit", "-qm", "base"])
+  let before = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "sibling"])
+  commit(dir, "side", "from sibling")
+  let sibling = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "incoming", "main"])
+  commit(dir, "feature", "from feature")
+  let tip = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-q", "main"])
+  try git(dir, ["config", "core.hooksPath", ".git/hooks"])
+  try hook("post-merge", "echo ran > .git/post-merge-ran")
+
+  for when in [Git.MergeStage.checkoutLocked, .checkoutUpdated] {
+    var switchIndex: String?
+    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+      guard stage == when else { return }
+      do { try write("notes", "editor's unstaged text\n") } catch { t.fail("editor save: \(error)") }
+      let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
+      t.eq(switched.status, 128)
+      t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+      t.eq(rev(dir, ["show", ":side"]), "from sibling")
+      switchIndex = rev(dir, ["write-tree"])
+    }
+    if case .failure(let e) = result {
+      t.expect(!e.landed && !e.nothingChanged && !e.baseMoved && e.message.contains("staged"), e.message)
+      if when == .checkoutUpdated, let switchIndex {
+        t.expect(e.message.contains(String(switchIndex.prefix(12))), e.message)
+      }
+    } else { t.fail("reported a clean merge after the failed switch at \(when)") }
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
+    t.eq(rev(dir, ["write-tree"]), switchIndex)
+    t.eq(rev(dir, ["show", ":feature"]), when == .checkoutUpdated ? "from feature" : "base")
+    t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "from sibling\n")
+    t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "editor's unstaged text\n")
+    t.expect(!fm.fileExists(atPath: dir + "/.git/post-merge-ran"))
+    try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+  }
+
+  // An intent-to-add entry for a tracked empty file can look identical in a diff.
+  // Git would commit a different tree, so the locked comparison must refuse it.
+  var intentTree: String?
+  let intent = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+    guard stage == .checkoutUpdated else { return }
+    do {
+      try git(dir, ["rm", "-q", "--cached", "--", "empty"])
+      try git(dir, ["add", "-N", "--", "empty"])
+      intentTree = try git(dir, ["write-tree"])
+    } catch { t.fail("stage intent to add: \(error)") }
+  }
+  if case .failure(let e) = intent {
+    t.expect(!e.landed && !e.nothingChanged && e.message.contains("staged tree"), e.message)
+  } else { t.fail("published despite a different staged tree") }
+  t.eq(rev(dir, ["rev-parse", "main"]), before)
+  t.eq(try git(dir, ["write-tree"]), intentTree)
+  t.expect(fm.fileExists(atPath: dir + "/empty"))
+  try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+
+  // While another writer still holds index.lock, neither undo nor publication may
+  // touch its working file or remove its lock. The old index may still be readable.
+  for when in [Git.MergeStage.startingCheckout, .checkoutUpdated] {
+    let busy = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+      guard stage == when else { return }
+      do {
+        try Data("writer".utf8).write(to: URL(fileURLWithPath: dir + "/.git/index.lock"), options: .withoutOverwriting)
+        try fm.removeItem(atPath: dir + "/feature")
+      } catch { t.fail("stage concurrent checkout: \(error)") }
+    }
+    if case .failure(let e) = busy {
+      t.expect(!e.landed && !e.nothingChanged, e.message)
+    } else { t.fail("merged over a busy index") }
+    t.expect(!fm.fileExists(atPath: dir + "/feature"))
+    t.eq(try String(contentsOfFile: dir + "/.git/index.lock", encoding: .utf8), "writer")
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    try fm.removeItem(atPath: dir + "/.git/index.lock")
+    try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+  }
+
+  // The committed reference hook runs before update-ref acknowledges publication. A
+  // real switch in that interval must fail on the index lock, before installing even
+  // the disjoint sibling file. An independent working-file edit must still survive.
+  try hook("reference-transaction", """
+    if test "$1" = committed && grep -q ' refs/heads/main$'; then
+      git switch -q sibling 2>.git/switch-error
+      echo "$?" > .git/switch-status
+      echo concurrent > notes
+    fi
+    """)
+  let published = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before)
+  if case .failure(let e) = published {
+    t.expect(e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
+  } else { t.fail("reported clean after the hook edited a tracked file during publication") }
+  t.eq(try String(contentsOfFile: dir + "/.git/switch-status", encoding: .utf8), "128\n")
+  t.expect(try String(contentsOfFile: dir + "/.git/switch-error", encoding: .utf8).contains("index.lock"))
+  t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+  t.eq(rev(dir, ["rev-parse", "main^1"]), before)
+  t.eq(rev(dir, ["rev-parse", "main^2"]), tip)
+  t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
+  t.eq(rev(dir, ["write-tree"]), rev(dir, ["rev-parse", "main^{tree}"]))
+  t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "base\n")
+  t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "concurrent\n")
+  t.expect(!fm.fileExists(atPath: dir + "/.git/post-merge-ran"))
+
+  // Normal post-merge hooks can stage changes once the publication lock is released.
+  try fm.removeItem(atPath: dir + "/.git/hooks/reference-transaction")
+  try git(dir, ["restore", "--", "notes"])
+  let landed = rev(dir, ["rev-parse", "main"])
+  try git(dir, ["switch", "-qc", "followup"])
+  commit(dir, "feature", "followup")
+  let followup = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-q", "main"])
+  try hook("post-merge", "echo concurrent > notes && git add -- notes && echo base > notes")
+  let afterHook = Git.mergeIntoBase(mainRepo: dir, branch: "followup", base: "main", tip: followup, baseTip: landed)
+  if case .failure(let e) = afterHook {
+    t.expect(e.landed && !e.nothingChanged && e.message.contains("staged tree"), e.message)
+  } else { t.fail("reported clean after the hook staged a different tree") }
+  t.eq(rev(dir, ["rev-parse", "main^2"]), followup)
+  t.eq(rev(dir, ["show", ":notes"]), "concurrent")
+  t.eq(try String(contentsOfFile: dir + "/notes", encoding: .utf8), "base\n")
+}
+
+/// A switch can replace a disjoint file and fail a later smudge before writing any
+/// index. The exact staged tree then still matches the merge about to be published.
+func landingMergeSwitchSmudgeTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  defer { try? fm.removeItem(atPath: dir) }
+  commit(dir, "side", "original")
+  commit(dir, "omitted", "sparse file")
+  let before = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "sibling"])
+  commit(dir, "side", "sibling change")
+  commit(dir, "zz-filtered", "fails after side")
+  let sibling = rev(dir, ["rev-parse", "HEAD"])
+  try git(dir, ["switch", "-qc", "incoming", "main"])
+  commit(dir, "feature", "incoming change")
+  let tip = rev(dir, ["rev-parse", "HEAD"])
+  let tree = rev(dir, ["rev-parse", "HEAD^{tree}"])
+  try git(dir, ["switch", "-q", "main"])
+  try "zz-filtered filter=fail-switch\n".write(toFile: dir + "/.git/info/attributes", atomically: true, encoding: .utf8)
+  try git(dir, ["config", "filter.fail-switch.smudge", "false"])
+  try git(dir, ["config", "filter.fail-switch.required", "true"])
+
+  try git(dir, ["config", "sparse.expectFilesOutsideOfPatterns", "true"])
+  for (flag, tag) in [("", "H"), ("--assume-unchanged", "h"), ("--skip-worktree", "S")] {
+    if !flag.isEmpty { try git(dir, ["update-index", flag, "--", "side"]) }
+    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+      guard stage == .checkoutUpdated else { return }
+      let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
+      t.eq(switched.status, 128)
+      t.expect(switched.stderr.contains("zz-filtered"), switched.stderr)
+      t.eq(rev(dir, ["write-tree"]), tree)
+    }
+    if case .failure(let e) = result {
+      t.expect(!e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
+    } else { t.fail("published with a partial sibling checkout") }
+    t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
+    t.eq(rev(dir, ["rev-parse", "main"]), before)
+    t.eq(rev(dir, ["rev-parse", "sibling"]), sibling)
+    t.eq(rev(dir, ["write-tree"]), tree)
+    t.eq(rev(dir, ["show", ":side"]), "original")
+    t.eq(try String(contentsOfFile: dir + "/side", encoding: .utf8), "sibling change\n")
+    t.eq(try String(contentsOfFile: dir + "/feature", encoding: .utf8), "incoming change\n")
+    t.eq(rev(dir, ["ls-files", "-v", "--", "side"]), tag + " side")
+    try git(dir, ["update-index", "--no-assume-unchanged", "--", "side"])
+    try git(dir, ["update-index", "--no-skip-worktree", "--", "side"])
+    try git(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "."])
+  }
+
+  // A clean flagged file still allows publication. Its flags survive verification.
+  try git(dir, ["update-index", "--assume-unchanged", "--", "side"])
+  try git(dir, ["update-index", "--skip-worktree", "--", "side"])
+  try git(dir, ["update-index", "--skip-worktree", "--", "omitted"])
+  try fm.removeItem(atPath: dir + "/omitted")
+  let clean = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before)
+  if case .failure(let e) = clean { t.fail(e.message) }
+  t.eq(rev(dir, ["rev-parse", "main^2"]), tip)
+  t.eq(rev(dir, ["ls-files", "-v", "--", "side"]), "s side")
+  t.eq(rev(dir, ["ls-files", "-v", "--", "omitted"]), "S omitted")
+  t.expect(!fm.fileExists(atPath: dir + "/omitted"))
 }
 
 /// A value shared between test threads.
@@ -494,6 +1033,9 @@ private final class Locked<Value>: @unchecked Sendable {
 /// Create Pull Request: prefills from a temp repo with a local bare remote, the argv, and
 /// the error wording. No `gh` runs.
 func landingPullRequestTests(_ t: T) throws {
+  // Local paths stand in for GitHub addresses here; the rule itself is checked below.
+  PullRequestDefaults.acceptsLocalPushes = true
+  defer { PullRequestDefaults.acceptsLocalPushes = false }
   t.eq(PullRequestDefaults.title(lastSubject: "feat: x", ahead: 2, threadTitle: "Thread", branch: "b"), "feat: x")
   t.eq(PullRequestDefaults.title(lastSubject: "base commit", ahead: 0, threadTitle: " Thread ", branch: "b"), "Thread")
   t.eq(PullRequestDefaults.title(lastSubject: "base commit", ahead: 0, threadTitle: "", branch: "b"), "base commit")
@@ -711,7 +1253,34 @@ func landingPullRequestTests(_ t: T) throws {
   t.eq(GitHub.repoArg(PullRequestRepository(nameWithOwner: "o/r")), "o/r")
   t.eq(
     GitHub.pushRepoCheckArgs(owner: "old", name: "widget", host: "github.com"),
-    ["gh", "repo", "view", "github.com/old/widget", "--json", "nameWithOwner"])
+    ["gh", "repo", "view", "github.com/old/widget", "--json", "nameWithOwner,isInOrganization"])
+  t.eq(GitHub.parseIsInOrganization("{\"nameWithOwner\":\"acme/w\",\"isInOrganization\":true}"), true)
+  t.eq(GitHub.parseIsInOrganization("{\"nameWithOwner\":\"me/w\",\"isInOrganization\":false}"), false)
+  t.eq(GitHub.parseIsInOrganization("{\"nameWithOwner\":\"me/w\"}"), nil)
+  // An organization's fork: `gh pr create --head org:branch` can't take it, the REST API can.
+  t.eq(
+    GitHub.createPRAPIArgs(
+      repository: upstream, title: "@T", body: "B", base: "trunk", head: "org:feat", headRepo: "org/widget", draft: true),
+    [
+      "gh", "api", "--method", "POST", "--hostname", "github.com", "repos/acme/widget/pulls", "-f", "title=@T", "-f",
+      "body=B", "-f", "base=trunk", "-f", "head=org:feat", "-f", "head_repo=widget", "-F", "draft=true", "--jq",
+      ".html_url",
+    ])
+  t.eq(
+    GitHub.createPRAPIArgs(
+      repository: upstream, title: "T", body: "", base: "trunk", head: "acme:feat", headRepo: "acme/widget-fork",
+      draft: false
+    ).suffix(6),
+    ["-f", "head_repo=widget-fork", "-F", "draft=false", "--jq", ".html_url"])
+  var orgFork = r
+  orgFork.pushURLs = ["git@github.com:org/widget.git"]
+  orgFork.pushRepositoryName = "org/widget"
+  // Every fork names its head repository, whoever owns it.
+  t.expect(orgFork.headNeedsAPI)
+  orgFork.pushOwnerIsOrganization = false
+  t.expect(orgFork.headNeedsAPI)
+  orgFork.pushRepositoryName = "acme/widget"  // not a fork after all
+  t.expect(!orgFork.headNeedsAPI)
   // The body is passed through untouched: nothing is appended.
   t.eq(GitHub.createPRArgs(title: "T", body: "line 1\n\nline 2", base: nil, draft: false)[6], "line 1\n\nline 2")
 
@@ -739,11 +1308,76 @@ func landingPullRequestTests(_ t: T) throws {
   t.expect(GitHub.pushErrorForPR("fatal: Authentication failed for 'https://github.com/o/r.git/'").contains("gh auth login"))
   t.expect(GitHub.pushErrorForPR("\n ! [rejected] feat -> feat (fetch first)\nmore").contains("has commits this one doesn't"))
   t.eq(GitHub.pushErrorForPR("\nfatal: unable to connect\nmore"), "Push failed: fatal: unable to connect")
+  // Asked without any way to prompt, "needs credentials" and "unknown host key" say what to do.
+  t.expect(
+    GitHub.pushErrorForPR("fatal: could not read Username for 'https://github.com': terminal prompts disabled")
+      .contains("can't ask you for a password"))
+  t.expect(GitHub.pushErrorForPR("git@github.com: Permission denied (publickey).").contains("ssh-add"))
+  t.expect(GitHub.pushErrorForPR("Host key verification failed.\nfatal: Could not read from remote").contains("host key"))
+  t.expect(GitHub.pushErrorForPR("\nwalrus: timed out after 60 seconds waiting for the remote").contains("didn't answer in time"))
+  t.expect(GitHub.createPRError(Shell.Result(status: 1, stdout: "", stderr: "A pull request already exists for org:feat."))
+    .message.contains("already open"))
+}
+
+/// Create's `ls-remote` and push can't wait on a prompt: they run with every prompt off, with
+/// no terminal, and are ended whole at their deadline. A local `ext::` remote stands in for a
+/// remote that hangs or asks.
+func landingRemoteAccessTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = makeRepo()
+  defer { try? fm.removeItem(atPath: dir) }
+  commit(dir, "a.txt", "first")
+  var env = Git.nonInteractiveEnvironment(dir, base: ["PATH": "/usr/bin:/bin"])
+  t.eq(env["GIT_TERMINAL_PROMPT"], "0")
+  t.eq(env["GIT_ASKPASS"], "/usr/bin/false")
+  t.eq(env["SSH_ASKPASS_REQUIRE"], "never")
+  t.eq(env["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
+  env = Git.nonInteractiveEnvironment(dir, base: ["GIT_SSH_COMMAND": "my-ssh -i key"])
+  t.eq(env["GIT_SSH_COMMAND"], "my-ssh -i key")  // the user's own SSH command stays
+  sh(dir, ["config", "core.sshCommand", "ssh -i other"])
+  t.eq(Git.nonInteractiveEnvironment(dir, base: [:])["GIT_SSH_COMMAND"], nil)  // and so does core.sshCommand
+  sh(dir, ["config", "--unset", "core.sshCommand"])
+
+  sh(dir, ["config", "protocol.ext.allow", "always"])
+  let scripts = dir + "-scripts"
+  try fm.createDirectory(atPath: scripts, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(atPath: scripts) }
+  func script(_ name: String, _ body: String) throws -> String {
+    let path = scripts + "/" + name
+    try "#!/bin/sh\n\(body)\n".write(toFile: path, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    return "ext::" + path
+  }
+  // A remote that never answers: the deadline ends git and what it started.
+  let hang = try script("hang.sh", "echo $$ > \(scripts)/pid\necho \"$GIT_TERMINAL_PROMPT\" > \(scripts)/prompt\nexec sleep 30")
+  var started = Date()
+  if case .failure(let e) = Git.remoteBranchTip(dir, url: hang, branch: "main", timeout: 1) {
+    t.expect(GitHub.pushErrorForPR(e.message).contains("didn't answer in time"), e.message)
+  } else {
+    t.fail("a remote that never answered gave an answer")
+  }
+  t.expect(Date().timeIntervalSince(started) < 6, "\(Date().timeIntervalSince(started))")
+  t.eq(try String(contentsOfFile: scripts + "/prompt", encoding: .utf8), "0\n")
+  let helper = Int32((try String(contentsOfFile: scripts + "/pid", encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+  Thread.sleep(forTimeInterval: 0.3)
+  t.expect(helper > 0 && kill(helper, 0) != 0, "the transport git started was ended too")
+  // One that would ask on the terminal finds none and fails at once.
+  let ask = try script("ask.sh", "if ( exec < /dev/tty ) 2>/dev/null; then sleep 30; fi\nexit 1")
+  started = Date()
+  if case .success = Git.remoteBranchTip(dir, url: ask, branch: "main", timeout: 10) { t.fail("no answer is an answer") }
+  t.expect(Date().timeIntervalSince(started) < 5, "it waited on a terminal: \(Date().timeIntervalSince(started))")
+  // And an ordinary command's output and status come back as they were.
+  let r = Git.runInOwnSession(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"], env: [:], timeout: 10)
+  t.eq(r.status, 3)
+  t.eq(r.stdout, "out\n")
+  t.eq(r.stderr, "err\n")
 }
 
 /// The Create button end to end against local bare remotes, with a stand-in for `gh`:
 /// nothing reaches a remote until every check has passed, and then exactly one ref does.
 func landingPullRequestCreateTests(_ t: T) throws {
+  PullRequestDefaults.acceptsLocalPushes = true
+  defer { PullRequestDefaults.acceptsLocalPushes = false }
   let fm = FileManager.default
   let dir = makeRepo()
   // The remotes' paths end in owner/name, like a GitHub address: `o/r` is the repository
@@ -776,8 +1410,16 @@ func landingPullRequestCreateTests(_ t: T) throws {
     var branches: Set<String> = []
     /// What `gh repo view <host/owner/name>` answers: GitHub's current name for a push
     /// address. Missing ones fail like a repository gh can't see.
-    var names = ["github.com/me/r": "me/r"]
+    var names = ["github.com/me/r": "me/r", "github.com/org/r": "org/r"]
+    /// `isInOrganization` per repository; left out of the answer for the rest.
+    var organizations = ["me/r": false, "org/r": true]
+    /// The root of each repository's fork network.
+    var networks = ["o/r": "o/r", "me/r": "o/r", "org/r": "o/r"]
     var branchCheckFails: Shell.Result?
+    /// Where the bare repositories standing in for GitHub's are.
+    var remotesRoot = ""
+    /// Answers every head check with this commit instead.
+    var headOverride: String?
     var tools: GitHub.PRTools {
       GitHub.PRTools(
         installed: { self.installed },
@@ -790,7 +1432,29 @@ func landingPullRequestCreateTests(_ t: T) throws {
             guard let name = self.names[args[3]] else {
               return Shell.Result(status: 1, stdout: "", stderr: "GraphQL: Could not resolve to a Repository")
             }
-            return Shell.Result(status: 0, stdout: "{\"nameWithOwner\":\"\(name)\"}", stderr: "")
+            let org = self.organizations[name].map { ",\"isInOrganization\":\($0)" } ?? ""
+            return Shell.Result(status: 0, stdout: "{\"nameWithOwner\":\"\(name)\"\(org)}", stderr: "")
+          }
+          // GitHub's copy of a branch: the stand-in remote of that owner/name.
+          if args.prefix(2) == ["gh", "api"], let path = args.first(where: { $0.contains("/git/ref/heads/") }) {
+            let parts = path.components(separatedBy: "/git/ref/heads/")
+            let repoPath = self.remotesRoot + "/" + parts[0].dropFirst("repos/".count) + ".git"
+            let branch = parts[1].removingPercentEncoding ?? parts[1]
+            let r = Shell.run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"])
+            if let headOverride = self.headOverride { return Shell.Result(status: 0, stdout: headOverride + "\n", stderr: "") }
+            return r.ok ? r : Shell.Result(status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)")
+          }
+          if args.prefix(2) == ["gh", "api"], args.last == ".source.full_name // .full_name",
+            let path = args.first(where: { $0.hasPrefix("repos/") })
+          {
+            let name = String(path.dropFirst("repos/".count))
+            guard let root = self.networks[name] else {
+              return Shell.Result(status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)")
+            }
+            return Shell.Result(status: 0, stdout: root + "\n", stderr: "")
+          }
+          if args.prefix(4) == ["gh", "api", "--method", "POST"] {
+            return Shell.Result(status: 0, stdout: "https://github.com/o/r/pull/8\n", stderr: "")
           }
           if args.prefix(2) == ["gh", "api"] {
             if let failure = self.branchCheckFails { return failure }
@@ -808,12 +1472,20 @@ func landingPullRequestCreateTests(_ t: T) throws {
     GitHub.resolveRepository(Git.pullRequestDefaults(dir, threadTitle: ""), cwd: dir, tools: gh.tools)
   }
   func create(_ gh: FakeGH, _ confirmed: PullRequestDefaults, base: String = "main") -> PullRequestOutcome {
-    GitHub.createPullRequest(
+    gh.remotesRoot = remotes
+    return GitHub.createPullRequest(
       cwd: dir, confirmed: confirmed, title: "T", body: "B", base: base, draft: false, tools: gh.tools)
   }
   func message(_ o: PullRequestOutcome) -> String {
     if case .failed(let e) = o { return e.message }
     return ""
+  }
+  func headCheck(_ branch: String, owner: String = "o") -> [String] {
+    GitHub.headCheckArgs(host: "github.com", owner: owner, name: "r", branch: branch)
+  }
+  func apiArgs(base: String, head: String, headRepo: String) -> [String] {
+    GitHub.createPRAPIArgs(
+      repository: repository, title: "T", body: "B", base: base, head: head, headRepo: headRepo, draft: false)
   }
   func prArgs(base: String, head: String) -> [String] {
     GitHub.createPRArgs(title: "T", body: "B", base: base, draft: false, head: head, repo: "github.com/o/r")
@@ -943,7 +1615,7 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(remoteRef(origin, "main"), published)  // local main is ahead and matches a remote branch, and stayed home
   t.eq(remoteRef(backup, "feat/one"), nil)
   t.eq(rev(origin, ["tag", "-l"]), "")  // no tags followed
-  t.eq(gh.calls, [GitHub.repoCheckArgs, prArgs(base: "main", head: "feat/one")])
+  t.eq(gh.calls, [GitHub.repoCheckArgs, headCheck("feat/one"), prArgs(base: "main", head: "feat/one")])
   t.eq(Git.currentUpstream(dir), "origin/feat/one")  // a branch without an upstream gets one
   plan = shown()
   t.expect(!plan.needsPush)
@@ -952,7 +1624,7 @@ func landingPullRequestCreateTests(_ t: T) throws {
   // repository's default branch, and another existing branch is accepted.
   gh = FakeGH()
   if case .created = create(gh, plan, base: "") {} else { t.fail("create without push") }
-  t.eq(gh.calls, [GitHub.repoCheckArgs, prArgs(base: "main", head: "feat/one")])
+  t.eq(gh.calls, [GitHub.repoCheckArgs, headCheck("feat/one"), prArgs(base: "main", head: "feat/one")])
   gh = FakeGH()
   gh.branches = ["release"]
   if case .created = create(gh, plan, base: "release") {} else { t.fail("create into another base") }
@@ -986,8 +1658,52 @@ func landingPullRequestCreateTests(_ t: T) throws {
   if case .created = create(gh, plan) {} else { t.fail("create fork") }
   t.eq(remoteRef(backup, "feat/fork"), head())
   t.eq(remoteRef(origin, "feat/fork"), nil)
-  t.eq(gh.calls.last, prArgs(base: "main", head: "me:feat/fork"))
+  t.eq(gh.calls.last, apiArgs(base: "main", head: "me:feat/fork", headRepo: "me/r"))
   t.expect(gh.calls.contains(GitHub.pushRepoCheckArgs(owner: "me", name: "r", host: "github.com")))
+  t.expect(gh.calls.contains(GitHub.networkArgs(host: "github.com", owner: "me", name: "r")))
+  // A repository of the same owner that isn't in the base's fork network (a standalone
+  // mirror): refused before the push, instead of GitHub opening the pull request from the
+  // owner's real fork.
+  commit(dir, "four-b.txt", "feat: four b")
+  plan = shown()
+  gh = FakeGH()
+  gh.networks["me/r"] = "me/r"
+  t.expect(message(create(gh, plan)).contains("isn't a fork of o/r"), message(create(gh, plan)))
+  t.expect(remoteRef(backup, "feat/fork") != head(), "nothing was pushed")
+  t.expect(!gh.calls.contains { $0.contains("POST") || $0.prefix(3) == ["gh", "pr", "create"] })
+
+  // An organization's fork: found out before the push, and opened through the API, which
+  // can name its branch, instead of `gh pr create`, which can't.
+  let orgFork = remotes + "/org/r.git"
+  try fm.createDirectory(atPath: orgFork, withIntermediateDirectories: true)
+  sh(orgFork, ["init", "-q", "--bare"])
+  sh(dir, ["remote", "add", "orgfork", orgFork])
+  sh(dir, ["checkout", "-q", "-b", "feat/org"])
+  commit(dir, "org.txt", "feat: org")
+  sh(dir, ["config", "branch.feat/org.remote", "orgfork"])
+  gh = FakeGH()
+  plan = shown(gh)
+  t.eq(plan.pushOwnerIsOrganization, true)
+  t.expect(plan.headNeedsAPI)
+  gh = FakeGH()
+  if case .created(let url) = create(gh, plan) { t.eq(url, "https://github.com/o/r/pull/8") } else {
+    t.fail("create from an organization's fork: \(message(create(gh, plan)))")
+  }
+  t.eq(remoteRef(orgFork, "feat/org"), head())
+  t.eq(
+    gh.calls.last,
+    GitHub.createPRAPIArgs(
+      repository: repository, title: "T", body: "B", base: "main", head: "org:feat/org", headRepo: "org/r", draft: false))
+  t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
+  // GitHub didn't say who owns the fork: the API, which takes either, is used too.
+  commit(dir, "org2.txt", "feat: org 2")
+  gh = FakeGH()
+  gh.organizations = [:]
+  plan = shown(gh)
+  t.eq(plan.pushOwnerIsOrganization, nil)
+  if case .created = create(gh, plan) {} else { t.fail("create from a fork of unknown owner: \(message(create(gh, plan)))") }
+  t.eq(gh.calls.last?.prefix(4), ["gh", "api", "--method", "POST"])
+  sh(dir, ["checkout", "-q", "feat/fork"])
 
   // The fork's own `main` into the upstream's `main` is an ordinary pull request.
   sh(dir, ["checkout", "-q", "main"])
@@ -999,7 +1715,7 @@ func landingPullRequestCreateTests(_ t: T) throws {
   if case .created = create(gh, plan, base: "") {} else { t.fail("fork main into upstream main") }
   t.eq(remoteRef(backup, "main"), head())
   t.eq(remoteRef(origin, "main"), published)  // the upstream's main was not pushed to
-  t.eq(gh.calls.last, prArgs(base: "main", head: "me:main"))
+  t.eq(gh.calls.last, apiArgs(base: "main", head: "me:main", headRepo: "me/r"))
   sh(dir, ["config", "branch.main.remote", "origin"])
 
   // Whether to push is the remote's answer at Create time, not the last fetch's.
@@ -1112,6 +1828,41 @@ func landingPullRequestCreateTests(_ t: T) throws {
   t.eq(remoteRef(origin, "feat/sub"), head())
   t.expect(!Shell.run(["git", "-C", subRemote, "cat-file", "-e", subTip + "^{commit}"]).ok, "the submodule's commit stayed home")
   sh(dir, ["config", "--unset", "push.recurseSubmodules"])
+
+  // A `pushInsteadOf` rule would send a push of the resolved address to a mirror: Create
+  // refuses before anything is pushed, rather than push where the sheet didn't say.
+  let mirror = remotes + "/mirror"
+  try fm.createDirectory(atPath: mirror + "/o/r.git", withIntermediateDirectories: true)
+  sh(mirror + "/o/r.git", ["init", "-q", "--bare"])
+  sh(dir, ["checkout", "-q", "-b", "feat/rewrite"])
+  commit(dir, "rw.txt", "feat: rewrite")
+  // An explicit pushurl isn't rewritten by `pushInsteadOf`, so the sheet shows origin; the
+  // same address given to `git push` on its own would be.
+  sh(dir, ["config", "remote.origin.pushurl", origin])
+  sh(dir, ["config", "url.\(mirror)/.pushInsteadOf", remotes + "/"])
+  plan = shown()
+  t.eq(plan.pushURLs, [origin])
+  t.eq(Git.rewrittenURLs(dir, origin).push, mirror + "/o/r.git")
+  gh = FakeGH()
+  t.expect(message(create(gh, plan)).contains("pushInsteadOf"), message(create(gh, plan)))
+  t.eq(remoteRef(origin, "feat/rewrite"), nil)
+  t.eq(remoteRef(mirror + "/o/r.git", "feat/rewrite"), nil)
+  t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
+  sh(dir, ["config", "--remove-section", "url.\(mirror)/"])
+  sh(dir, ["config", "--unset", "remote.origin.pushurl"])
+  t.eq(Git.rewrittenURLs(dir, origin).push, origin)
+
+  // GitHub's copy of the branch isn't the checked commit (the push went elsewhere): pushed,
+  // but no pull request is opened from it.
+  gh = FakeGH()
+  gh.headOverride = String(repeating: "e", count: 40)
+  t.expect(message(create(gh, plan)).contains("not the commit that was checked"), message(create(gh, plan)))
+  t.expect(!gh.calls.contains { $0.prefix(3) == ["gh", "pr", "create"] })
+  // And a push address with no GitHub host (a local path here) is refused outright when
+  // local stand-ins aren't allowed.
+  PullRequestDefaults.acceptsLocalPushes = false
+  t.expect(plan.refusal(base: "main")?.contains("isn't an address on github.com") == true, plan.refusal(base: "main") ?? "")
+  PullRequestDefaults.acceptsLocalPushes = true
 
   // A checkout that switched branch since the sheet was shown gets no pull request under
   // the old title.

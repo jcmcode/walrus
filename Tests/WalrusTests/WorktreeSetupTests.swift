@@ -1,12 +1,6 @@
 import Foundation
 import WalrusCore
 
-private func scratchDir(_ label: String) -> String {
-  let url = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-\(label)-\(UUID().uuidString)")
-  try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-  return url.resolvingSymlinksInPath().path
-}
-
 private func write(_ text: String, _ path: String) {
   let dir = (path as NSString).deletingLastPathComponent
   try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -403,7 +397,206 @@ func worktreeSetupFreshTests(_ t: T) throws {
   FreshWorktrees.forget(fifth.path, token: fifth.freshToken)
   t.expect(!FreshWorktrees.claim(fifth.freshToken, at: fifth.path), "forgotten")
 
+  // The claim hands over which folder was claimed, for setup to check every later step against.
+  let sixth = try Git.addWorktreeWithReceipt(repo: repo, branch: "task-six", root: root).get()
+  t.eq(FreshWorktrees.claimedFolder(sixth.freshToken, at: sixth.path), FreshWorktrees.Folder(sixth.path))
+
   try subagentWorktreeSetupNoticeTests(t)
+}
+
+/// Exercise approval's git entry point against a private state directory. A claim is the
+/// observable setup decision, so these cases never copy project files or start a command.
+func rambleSetupRecoveryTests(_ t: T) throws {
+  let fm = FileManager.default
+  let repo = makeRepo()
+  let root = scratchDir("ramble-recovery")
+  let stateURL = URL(fileURLWithPath: root).appendingPathComponent("state.json")
+  defer {
+    try? fm.removeItem(atPath: repo)
+    try? fm.removeItem(atPath: root)
+  }
+  try git(repo, ["commit", "--allow-empty", "-m", "initial"])
+
+  func checkout(_ branch: String, _ recovery: FreshWorktrees.Recovery) throws -> (worktree: Git.NewWorktree, reused: Bool) {
+    try Git.addOrReuseWorktree(from: repo, newBranch: branch, root: root, recovery: recovery).get()
+  }
+  let launchID = UUID()
+  let recovery = FreshWorktrees.Recovery(launchID: launchID, stateURL: stateURL)
+  let other = FreshWorktrees.Recovery(launchID: UUID(), stateURL: stateURL)
+  let branch = "ramble/interrupted"
+  var board = Ramble(projectID: UUID())
+  var task = RambleTask(key: "k", title: "Task", prompt: "Work", agent: "claude", branch: branch, status: .launching)
+  task.worktreeLaunchID = launchID
+  board.tasks = [task]
+  let store = Store(stateURL: stateURL, threadsDir: stateURL.deletingLastPathComponent().appendingPathComponent("threads"))
+  var state = AppState()
+  state.rambles = [board]
+  store.save(state)
+  store.flush()
+  let original = try checkout(branch, recovery)
+  t.expect(!original.reused && original.worktree.freshToken != nil)
+  let path = original.worktree.path
+  guard let folder = FreshWorktrees.Folder(path) else { return t.fail("missing original folder") }
+  FreshWorktrees.forget(path)  // lose all in-process notes
+
+  guard var restored = store.load().rambles?.first else { return t.fail("interrupted Ramble was not saved") }
+  t.eq(restored.task("k")?.status, .proposed)
+  t.eq(restored.task("k")?.worktreeLaunchID, launchID)
+  RamblePlanner.apply(RambleProposal(tasks: [RambleTask(key: "k", title: "Task", prompt: "Work", agent: "claude")]),
+    to: &restored, agents: ["claude"], defaultAgent: "claude")
+  guard let retryID = restored.task("k")?.worktreeLaunchID else { return t.fail("retry lost its launch ID") }
+  let retry = FreshWorktrees.Recovery(launchID: retryID, stateURL: stateURL)
+  let recovered = try checkout(branch, retry)
+  t.expect(recovered.reused && recovered.worktree.freshToken != nil)
+  t.expect(try checkout(branch, other).worktree.freshToken == nil, "another approval cannot steal this receipt")
+  t.eq(retry.recover(at: repo, branch: branch), nil)
+  t.eq(retry.recover(at: path, branch: "other"), nil)
+  let link = root + "/alias"
+  try fm.createSymbolicLink(atPath: link, withDestinationPath: path)
+  t.expect(retry.recover(at: link, branch: branch) == nil, "a symlink to the original directory cannot claim it")
+  t.eq(FreshWorktrees.claimedFolder(recovered.worktree.freshToken, at: path), folder)
+  t.expect(!FreshWorktrees.claim(original.worktree.freshToken, at: path), "the creator shares the same single use")
+  t.expect(try checkout(branch, retry).worktree.freshToken == nil, "even a stale copy of the task cannot replay setup")
+
+  // The saved launch preceded git. A manual checkout at exactly the expected branch and
+  // path must remain usable by the task, including tasks migrated from timestamp-only state.
+  let legacy = try JSONDecoder().decode(RambleTask.self, from: Data(
+    #"{"key":"manual","branch":"manual","status":"launching","launchStarted":"2001-01-01T00:00:00Z"}"#.utf8))
+  t.eq(legacy.worktreeLaunchID, nil)
+  let malformed = try JSONDecoder().decode(RambleTask.self, from: Data(#"{"key":"k","worktreeLaunchID":1}"#.utf8))
+  t.eq(malformed.worktreeLaunchID, nil)
+  let manualPath = (path as NSString).deletingLastPathComponent + "/manual"
+  try git(repo, ["worktree", "add", "-b", "manual", manualPath])
+  let manual = try checkout("manual", other)
+  t.expect(manual.reused && manual.worktree.freshToken == nil, "an interrupted launch ID alone proves nothing")
+
+  // Replace a receipted checkout while Walrus is down, after another retry already read
+  // the receipt. Both recovery and the later claim must check the original identity.
+  let replaced = try checkout("replace", other).worktree
+  let previouslyRead = try checkout("replace", other).worktree.freshToken
+  t.expect(previouslyRead != nil)
+  try git(repo, ["worktree", "remove", replaced.path])
+  try git(repo, ["worktree", "add", replaced.path, "replace"])
+  let replacement = try checkout("replace", other)
+  t.expect(replacement.reused && replacement.worktree.freshToken == nil)
+  t.eq(FreshWorktrees.claimedFolder(previouslyRead, at: replaced.path), nil)
+
+  // A retry that actually creates a new checkout gets normal setup, even after an earlier
+  // git failure. Abandoning it before the setup claim revokes live and recovered tokens.
+  try git(repo, ["branch", "retry"])
+  t.expect((try? checkout("retry", other)) == nil)
+  try git(repo, ["branch", "-d", "retry"])
+  let fresh = try checkout("retry", other)
+  t.expect(!fresh.reused)
+  let secondReader = try checkout("retry", other).worktree.freshToken
+  let claimants = [fresh.worktree.freshToken, secondReader]
+  let lock = NSLock()
+  var claims = 0
+  DispatchQueue.concurrentPerform(iterations: 8) { i in
+    if FreshWorktrees.claim(claimants[i % claimants.count], at: fresh.worktree.path) {
+      lock.withLock { claims += 1 }
+    }
+  }
+  t.eq(claims, 1)
+  t.eq(try checkout("retry", other).worktree.freshToken, nil)
+  let abandoned = try checkout("abandon", other).worktree
+  other.discard()
+  t.eq(FreshWorktrees.claimedFolder(abandoned.freshToken, at: abandoned.path), nil)
+  t.eq(try checkout("abandon", other).worktree.freshToken, nil)
+
+  // A partial or unreadable receipt cannot be reconstructed from the live checkout.
+  let damagedID = UUID()
+  let damaged = FreshWorktrees.Recovery(launchID: damagedID, stateURL: stateURL)
+  _ = try checkout("damaged", damaged)
+  let records = stateURL.deletingLastPathComponent()
+    .appendingPathComponent("ramble-worktree-receipts").appendingPathComponent(damagedID.uuidString)
+  guard let record = try fm.contentsOfDirectory(at: records, includingPropertiesForKeys: nil).first else {
+    return t.fail("missing creation receipt")
+  }
+  try Data("{".utf8).write(to: record)
+  let reused = try checkout("damaged", damaged)
+  t.expect(reused.reused && reused.worktree.freshToken == nil)
+
+  // Storage unavailable at creation: the live creator can claim, but there is no
+  // authority for a later retry even if private state becomes writable again.
+  let obstruction = URL(fileURLWithPath: root).appendingPathComponent("regular-file")
+  try Data().write(to: obstruction)
+  let blocked = obstruction.appendingPathComponent("state.json")
+  let unavailable = FreshWorktrees.Recovery(launchID: UUID(), stateURL: blocked)
+  let volatile = try checkout("volatile", unavailable).worktree
+  try fm.removeItem(at: obstruction)
+  t.eq(try checkout("volatile", unavailable).worktree.freshToken, nil)
+  t.expect(FreshWorktrees.claim(volatile.freshToken, at: volatile.path))
+}
+
+/// A failed or superseded index save must leave both git and any earlier creation receipt
+/// alone. Repairing the index lets the same card retry the original checkout.
+func rambleSavedLaunchTests(_ t: T) throws {
+  let fm = FileManager.default
+  let repo = makeRepo()
+  let root = scratchDir("ramble-saved-launch")
+  defer {
+    try? fm.removeItem(atPath: repo)
+    try? fm.removeItem(atPath: root)
+  }
+  try git(repo, ["commit", "--allow-empty", "-m", "initial"])
+  let dir = URL(fileURLWithPath: root)
+  let store = makeStore(in: dir)
+  let project = Project(name: "Fixture", path: repo)
+  var board = Ramble(projectID: project.id)
+  let branch = "ramble/saved"
+  let launchID = UUID()
+  let receipt = FreshWorktrees.Recovery(launchID: launchID, stateURL: store.stateURL)
+  var task = RambleTask(key: "k", title: "Task", prompt: "Work", agent: "claude", branch: branch, status: .launching)
+  task.worktreeLaunchID = launchID
+  func save(_ savedTask: RambleTask) {
+    board.tasks = [savedTask]
+    var state = AppState()
+    state.projects = [project]
+    state.rambles = [board]
+    store.save(state)
+  }
+  func launch() throws -> (worktree: Git.NewWorktree, reused: Bool)? {
+    try store.withSavedRambleLaunch(launchID, task: task.key, in: board.id, branch: branch, project: project) {
+      Git.addOrReuseWorktree(from: repo, newBranch: branch, root: root, recovery: receipt)
+    }?.get()
+  }
+
+  // A directory in place of state.json makes the real atomic write fail.
+  try fm.createDirectory(at: store.stateURL, withIntermediateDirectories: false)
+  save(task)
+  t.expect(try launch() == nil)
+  t.eq(try git(repo, ["branch", "--list", branch]), "")
+  try fm.removeItem(at: store.stateURL)
+
+  for change: (inout RambleTask) -> Void in [
+    { $0.worktreeLaunchID = UUID() }, { $0.key = "other" }, { $0.branch = "other" }, { $0.status = .proposed },
+  ] {
+    var superseding = task
+    change(&superseding)
+    save(task)
+    save(superseding)
+    t.expect(try launch() == nil, "only the matching persisted launch may start git")
+  }
+  t.eq(try git(repo, ["branch", "--list", branch]), "")
+
+  save(task)
+  guard let created = try launch(), !created.reused else { return t.fail("verified launch should create its worktree") }
+  try fm.removeItem(at: store.stateURL)
+  try fm.createDirectory(at: store.stateURL, withIntermediateDirectories: false)
+  save(task)
+  t.expect(try launch() == nil)
+  task.retryUnsavedLaunch(launchID, branch: branch)
+  t.eq(task.status, .proposed)
+  t.eq(task.worktreeLaunchID, launchID)
+  t.eq(task.branch, branch)
+  try fm.removeItem(at: store.stateURL)
+  task.status = .launching
+  save(task)
+  guard let retry = try launch(), retry.reused else { return t.fail("repaired save should reuse the checkout") }
+  guard let original = FreshWorktrees.Folder(created.worktree.path) else { return t.fail("missing original worktree") }
+  t.eq(FreshWorktrees.claimedFolder(retry.worktree.freshToken, at: retry.worktree.path), original)
+  t.expect(!FreshWorktrees.claim(created.worktree.freshToken, at: created.worktree.path))
 }
 
 /// The command runs in the thread's tmux session where the user can watch it, and leaves a
@@ -424,6 +617,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
     try? FileManager.default.removeItem(atPath: dst)
   }
   write("SECRET=1\n", src + "/.env")
+  guard let dstFolder = FreshWorktrees.Folder(dst) else { return t.fail("the worktree's identity") }
 
   // Whatever the user's shell is, tmux must not hand it the wrapper to parse: fish reads
   // quoting differently. A stand-in shell records how it is started; only the script's own
@@ -547,7 +741,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let lateReports = Reported()
   WorktreeSetupRuns.commandTimeout = 0.5
   WorktreeSetupRuns.start(
-    thread: late, setup: WorktreeSetup(command: "sleep 3"), from: src, to: dst,
+    thread: late, setup: WorktreeSetup(command: "sleep 3"), from: src, to: dst, folder: dstFolder,
     session: Tmux.threadSessionName(late), socket: socket
   ) { lateReports.add($0) }
   let lateEnd = Date().addingTimeInterval(20)
@@ -562,7 +756,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let doomedSession = Tmux.threadSessionName(doomed)
   let reported = Reported()
   WorktreeSetupRuns.start(
-    thread: doomed, setup: WorktreeSetup(command: "sleep 60; exit 4"), from: src, to: dst,
+    thread: doomed, setup: WorktreeSetup(command: "sleep 60; exit 4"), from: src, to: dst, folder: dstFolder,
     session: doomedSession, socket: socket
   ) { reported.add($0) }
   let up = Date().addingTimeInterval(10)
@@ -581,7 +775,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   // A setup that runs to the end reports a failing command once, and leaves nothing tracked.
   let failing = UUID()
   WorktreeSetupRuns.start(
-    thread: failing, setup: WorktreeSetup(copy: ["../nope"], command: "exit 5"), from: src, to: dst,
+    thread: failing, setup: WorktreeSetup(copy: ["../nope"], command: "exit 5"), from: src, to: dst, folder: dstFolder,
     session: Tmux.threadSessionName(failing), socket: socket
   ) { reported.add($0) }
   let ended = Date().addingTimeInterval(20)
@@ -600,12 +794,54 @@ func worktreeSetupCommandTests(_ t: T) throws {
     .trimmingCharacters(in: .whitespacesAndNewlines) != "1", Date() < watching { Thread.sleep(forTimeInterval: 0.1) }
   let notices = Reported()
   WorktreeSetupRuns.start(
-    thread: busy, setup: WorktreeSetup(command: "true"), from: src, to: dst, session: busySession, socket: socket
+    thread: busy, setup: WorktreeSetup(command: "true"), from: src, to: dst, folder: dstFolder, session: busySession, socket: socket
   ) { notices.add($0) }
   let noticed = Date().addingTimeInterval(20)
   while WorktreeSetupRuns.isRunning(busy), Date() < noticed { Thread.sleep(forTimeInterval: 0.1) }
   t.expect(notices.updates.count == 1 && notices.updates.first?.isFailure == false
     && notices.lines.first?.contains("second tmux window") == true, "a notice says where it runs: \(notices.lines)")
+
+  // The worktree was moved after its claim and its old path now leads to another folder:
+  // nothing is copied there, and the command never runs in it.
+  let fm = FileManager.default
+  let other = scratchDir("setup-cmd-other")
+  let claimed = scratchDir("setup-cmd-claimed")
+  defer { for path in [other, claimed, claimed + "-moved"] { try? fm.removeItem(atPath: path) } }
+  guard let claimedFolder = FreshWorktrees.Folder(claimed) else { return t.fail("the claimed folder's identity") }
+  try fm.moveItem(atPath: claimed, toPath: claimed + "-moved")
+  try fm.createSymbolicLink(atPath: claimed, withDestinationPath: other)
+  let swapped = WorktreeSetup(copy: [".env"], command: "touch ran.txt").run(
+    from: src, to: claimed, folder: claimedFolder, session: Tmux.threadSessionName(UUID()), socket: socket)
+  t.expect(swapped.report.folderReplaced && swapped.report.copied.isEmpty, "\(swapped.report)")
+  t.eq(swapped.command, .none)
+  t.expect(!fm.fileExists(atPath: other + "/.env") && !fm.fileExists(atPath: other + "/ran.txt"))
+  let bare = WorktreeSetup(command: "touch ran.txt").run(
+    from: src, to: claimed, folder: claimedFolder, session: Tmux.threadSessionName(UUID()), socket: socket)
+  t.expect(bare.report.folderReplaced && bare.command == .none, "with nothing to copy too: \(bare)")
+  // A link back to the folder that was claimed still leads to the worktree, which is set up.
+  try fm.removeItem(atPath: claimed)
+  try fm.createSymbolicLink(atPath: claimed, withDestinationPath: claimed + "-moved")
+  t.eq(WorktreeSetup(copy: [".env"]).apply(from: src, to: claimed, folder: claimedFolder).copied, [".env"])
+  // The wrapper checks for itself, after tmux has resolved the path again.
+  let wrapped = WorktreeSetup(command: "touch ran.txt").startCommand(
+    session: Tmux.threadSessionName(UUID()), cwd: other, folder: claimedFolder, socket: socket)
+  guard case .started(let wrongRun) = wrapped else { return t.fail("wrapper started: \(wrapped)") }
+  t.eq(WorktreeSetup.waitForExit(wrongRun, timeout: 20, socket: socket), .folderReplaced)
+  t.expect(!fm.fileExists(atPath: other + "/ran.txt"), "the command didn't run in the other folder")
+  let rightStart = WorktreeSetup(command: "touch ran.txt").startCommand(
+    session: Tmux.threadSessionName(UUID()), cwd: claimed, folder: claimedFolder, socket: socket)
+  guard case .started(let rightRun) = rightStart else { return t.fail("wrapper started: \(rightStart)") }
+  t.eq(WorktreeSetup.waitForExit(rightRun, timeout: 20, socket: socket), .exited(0))
+  t.expect(fm.fileExists(atPath: claimed + "-moved/ran.txt"), "and does in the claimed one")
+  let replacedRun = UUID()
+  let replacedReports = Reported()
+  WorktreeSetupRuns.start(
+    thread: replacedRun, setup: WorktreeSetup(command: "true"), from: src, to: other, folder: claimedFolder,
+    session: Tmux.threadSessionName(replacedRun), socket: socket
+  ) { replacedReports.add($0) }
+  let replacedEnd = Date().addingTimeInterval(20)
+  while WorktreeSetupRuns.isRunning(replacedRun), Date() < replacedEnd { Thread.sleep(forTimeInterval: 0.1) }
+  t.expect(replacedReports.lines.first?.contains("moved or replaced") == true, "reported: \(replacedReports.lines)")
 
   let left = (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? []
   for file in [statusFile, secondFile, goneFile, slowRun.statusFile, thirdRun.statusFile] {
@@ -836,10 +1072,7 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
     let hostBridge = "/tmp/walrus-setup-host-\(UUID()).sock"
     var project = Project(id: projectID, name: "SetupRepo", path: repo)
     project.worktreeSetup = setup
-    var index = AppState()
-    index.projects = [project]
-    index.threads = [parent, forkParent]
-    store.save(index)
+    store.seed(project, [parent, forkParent])
     store.flush()
 
     var mirrors: [UUID: ThreadSession] = [:]

@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
-"""ACP capture client. usage: capture.py <agent> <scenario> [--state state.json]
-agent: agy|claude|codex ; scenario: a_basic|b_tools|c_cancel|d_load|e_setters
-Logs every line both directions to Fixtures/acp/<agent>/<scenario>.jsonl as {"t":..,"dir":"in|out|err","msg":..}"""
-import json, os, subprocess, sys, threading, time, queue
+"""Record raw ACP traffic under the ignored raw/ directory beside this script."""
+import argparse
+import json, os, subprocess, threading, time
+from pathlib import Path
 HOME = os.path.expanduser("~")
 AD = f"{HOME}/Library/Application Support/walrus/adapters/node_modules/.bin"
 REPO = os.environ.get("ACP_REPO", "/tmp/acp-repo")
-OUT = f"{HOME}/Projects/walrus/Tests/Fixtures/acp"
-STATE = f"{HOME}/Projects/walrus/scripts/acp-capture/.state.json"
+OUT = Path(__file__).resolve().parent / "raw"
+STATE = OUT / ".state.json"
 CMDS = {"agy": ["agy", "acp"], "claude": [f"{AD}/claude-agent-acp"], "codex": [f"{AD}/codex-acp"]}
 PROMPTS = {
  "a_basic": "Reply with just OK",
  "b_tools": "Read hello.py, then create a file NOTES.md containing one line 'hi'. Then run `ls`.",
  "c_cancel": "Count slowly from 1 to 50, explaining each number in a full sentence.",
 }
-agent, scenario = sys.argv[1], sys.argv[2]
-os.makedirs(f"{OUT}/{agent}", exist_ok=True)
-logf = open(f"{OUT}/{agent}/{scenario}.jsonl", "w")
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("agent", choices=CMDS)
+parser.add_argument("scenario", choices=(*PROMPTS, "d_load", "e_setters", "f_perm"))
+args = parser.parse_args()
+agent, scenario = args.agent, args.scenario
+OUT.mkdir(mode=0o700, exist_ok=True)
+agent_dir = OUT / agent
+agent_dir.mkdir(exist_ok=True)
+logf = (agent_dir / f"{scenario}.jsonl").open("w")
 lock = threading.Lock(); t0 = time.time()
 def log(d, msg):
     with lock:

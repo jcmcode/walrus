@@ -11,6 +11,9 @@ enum AgentStyle {
 struct SidebarView: View {
   @Environment(AppModel.self) private var model
   @State private var filter = ""
+  /// The filter field is open (it also shows while it holds text).
+  @State private var filterShown = false
+  private var showsFilter: Bool { filterShown || filtering }
   @State private var renaming: UUID?
   @State private var renameText = ""
   /// One dialog serves both deletions: of two chained on a view, SwiftUI presents only one.
@@ -48,8 +51,9 @@ struct SidebarView: View {
   var body: some View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { ProjectSwitcher() }
-      filterBar
+      newChatButton
       sectionHeader
+      if showsFilter { filterBar }
       ScrollView {
         // Eager on purpose: the sidebar holds tens of rows, and a LazyVStack here kept
         // re-enqueuing its own item-phase updates (each one re-laying out the whole window),
@@ -107,7 +111,8 @@ struct SidebarView: View {
     .onDisappear { drag.clear() }
     .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
       if requested {
-        filterFocused = true
+        filterShown = true
+        filterFocused = true  // already open; a new field focuses itself
         model.sidebarFilterRequested = false
       }
     }
@@ -136,7 +141,7 @@ struct SidebarView: View {
           pendingDelete = nil
         }
         if !thread.archived {
-          Button("Archive Instead") {
+          Button(model.archiveTitle(for: thread, verb: "Archive Instead")) {
             model.archiveThread(thread)
             pendingDelete = nil
           }
@@ -156,7 +161,7 @@ struct SidebarView: View {
         let archived = ArchivedThreads.stillDeletable(ids, in: model.threads)
         Text(
           ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
-            .bulkMessage(count: archived.count))
+            .bulkMessage(count: archived.count, missingWorktrees: model.missingWorktrees))
       case nil: EmptyView()
       }
     }
@@ -172,7 +177,9 @@ struct SidebarView: View {
 
   private func threadDeleteMessage(_ t: ThreadInfo) -> String {
     // Same selection the deletion uses: the thread's own worktree plus its subagents'.
+    // A worktree already removed (the thread stayed) has nothing left to remove.
     let targets = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects).worktrees()
+      .filter { !model.missingWorktrees.contains($0.id) }
     guard !targets.isEmpty else { return "This removes the transcript and its terminal sessions." }
     // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
     // kept; a subagent's is removed only when clean, and its branch only if merged.
@@ -181,7 +188,7 @@ struct SidebarView: View {
     let ownText =
       own.map { o in
         o.isSubagent
-          ? "Its worktree is removed only if it has no uncommitted work; its branch is deleted only if already merged. "
+          ? "Uncommitted work in its worktree is saved to a walrus-wt-delete branch; its branch is deleted only if clean and already merged. "
           : "The branch\(o.branch.map { " “\($0)”" } ?? "") is kept. Staged changes, working edits and untracked "
             + "files are saved to a walrus-wt-delete branch. "
       } ?? ""
@@ -189,7 +196,7 @@ struct SidebarView: View {
       own?.isSubagent == true || subagentCount == 0
         ? ""
         : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
-          + "removed only if clean, and their branches deleted only if already merged. "
+          + "removed too: uncommitted work is saved to a walrus-wt-delete branch, and a branch is deleted only if clean and already merged. "
     return "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
       + ownText + childText + "Ignored untracked files are deleted with a removed worktree."
   }
@@ -209,7 +216,11 @@ struct SidebarView: View {
     let threads = model.threads(in: project)
     RambleSidebarSection(project: project)
     sectionRows(project.sidebarSections(ordered: threads, matching: ""), in: project)
-    if threads.isEmpty { newThreadButton(project).padding(.top, 2) }
+    if threads.isEmpty {
+      Text("No chats in \(project.name) yet")
+        .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+        .padding(.horizontal, 6).padding(.vertical, 5)
+    }
     projectArchive(project, archived: archivedThreads(in: project))
   }
 
@@ -293,12 +304,13 @@ struct SidebarView: View {
     } label: {
       HStack(spacing: 6) {
         Image(systemName: "plus").font(.system(size: 9.5))
-        Text("New thread").font(Theme.ui(11.5))
+        Text("New chat").font(Theme.ui(11.5))
       }
       .foregroundStyle(Theme.textFaint)
       .padding(.horizontal, 14).padding(.vertical, 5)
     }
     .buttonStyle(.plain)
+    .contextMenu { NewSessionMenuItems(project: project) }
   }
 
   private func threadRow(_ thread: ThreadInfo, pinned: Bool = false) -> some View {
@@ -320,95 +332,121 @@ struct SidebarView: View {
     .contextMenu { threadMenu(thread) }
   }
 
+  /// Starting work is what the sidebar is for, so it gets a button with a name.
+  private var newChatButton: some View {
+    let unified = model.config.unifiedByDefault
+    return NewChatRow(title: unified ? "New Chat" : "New Agent Session", key: "⌘N") {
+      model.newThreadProject = model.newThreadTarget
+    }
+    .disabled(model.projects.isEmpty)
+    .contextMenu { if let project = model.newThreadTarget { NewSessionMenuItems(project: project) } }
+    .padding(.horizontal, 8).padding(.top, 6)
+  }
+
   private var filterBar: some View {
     HStack(spacing: 6) {
-      Image(systemName: "line.3.horizontal.decrease")
+      Image(systemName: "magnifyingglass")
         .font(.system(size: 10.5))
         .foregroundStyle(Theme.textMuted)
-      TextField("Filter threads", text: $filter)
+      TextField("Filter chats", text: $filter)
         .textFieldStyle(.plain)
-        .font(Theme.ui(11.5))
+        .font(Theme.ui(12))
         .foregroundStyle(Theme.text)
         .focused($filterFocused)
         .onKeyPress(.escape) {
-          filter = ""
-          filterFocused = false
+          closeFilter()
           return .handled
         }
-      if filtering {
-        Button { filter = "" } label: {
-          Image(systemName: "xmark")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-        }
-        .buttonStyle(.plain)
-      } else if !filterFocused {
-        KeyHint("⇧⌘F")
-      }
-    }
-    .padding(.horizontal, 7)
-    .frame(height: 24)
-    .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.radiusSmall)
-        .stroke(filterFocused ? Theme.accent : Theme.border, lineWidth: filterFocused ? 1.5 : 1)
-    )
-    .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 4)
-  }
-
-  private var sectionHeader: some View {
-    HStack(spacing: 4) {
-      ViewThatFits(in: .horizontal) {
-        if allProjects { Text("ALL PROJECTS").fixedSize() }
-        Text(allProjects ? "PROJECTS" : "THREADS").fixedSize()
-        Color.clear.frame(width: 0, height: 0)
-      }
-      .font(Theme.mono(9.5, .medium))
-      .tracking(0.6)
-      .foregroundStyle(Theme.textFaint)
-      Spacer(minLength: 0)
-      ChromeIconButton(
-        symbol: "square.stack", help: allProjects ? "Show only this project" : "Show all projects",
-        active: allProjects, size: 20, iconSize: 10.5
-      ) {
-        withAnimation(Theme.snappy) { allProjects.toggle() }
-      }
-      .disabled(model.projects.isEmpty)
-      Button {
-        if let project = model.newThreadTarget {
-          model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
-        }
-      } label: {
-        Text("New Group")
-          .fixedSize()
-          .font(Theme.ui(10, .medium))
-          .foregroundStyle(targetingNewGroup ? Theme.accent : Theme.textDim)
-          .padding(.horizontal, 6)
-          .frame(height: 20)
-          .background(targetingNewGroup ? Theme.selected : Theme.raised, in: Capsule())
+      Button(action: closeFilter) {
+        Image(systemName: "xmark")
+          .font(.system(size: 9, weight: .semibold))
+          .foregroundStyle(Theme.textMuted)
+          .frame(width: 16, height: 16)
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("New Group")
-      .help("Choose threads for a new group, or drag one here")
-      .dropDestination(for: SessionDrag.self) { sessions, _ in
-        guard sessions.count == 1, let source = sessions.first else { return false }
-        drag.clear()
-        return model.beginGroup(dragging: source.id)
-      } isTargeted: { inside in
-        if inside { drag.show(.newGroup, on: newGroupButtonID) } else { drag.exit(newGroupButtonID) }
-      }
-      .disabled(model.projects.isEmpty)
-      ChromeIconButton(symbol: "plus", help: "New thread (⌘N)", size: 20, iconSize: 10.5) {
-        model.newThreadProject = model.newThreadTarget
-      }
-      .disabled(model.projects.isEmpty)
-      ChromeIconButton(symbol: "folder.badge.plus", help: "Add project (⌘O)", size: 20, iconSize: 10.5) {
-        ProjectPicker.present(model)
+      .accessibilityLabel("Close filter")
+    }
+    .padding(.leading, 8).padding(.trailing, 5)
+    .frame(height: 28)
+    .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .overlay(
+      RoundedRectangle(cornerRadius: Theme.radius)
+        .stroke(filterFocused ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1)
+    )
+    .padding(.horizontal, 8).padding(.bottom, 4)
+    // The field takes the keyboard as it appears: it can't be focused before it exists.
+    .onAppear { if Snapshots.requested == nil { filterFocused = true } }
+    // Left empty, it gives its row back to the list.
+    .onChange(of: filterFocused) { was, now in
+      if was && !now && !filtering { filterShown = false }
+    }
+  }
+
+  private func closeFilter() {
+    filter = ""
+    filterFocused = false
+    filterShown = false
+  }
+
+  private var sectionHeader: some View {
+    HStack(spacing: 2) {
+      SectionLabel(allProjects ? "All projects" : "Chats")
+      Spacer(minLength: 0)
+      if drag.active && !drag.movesGroup {
+        // Only a drag needs a target here; the menu makes a group otherwise.
+        Text("New Group")
+          .fixedSize()
+          .font(Theme.ui(11, .medium))
+          .foregroundStyle(targetingNewGroup ? Theme.accent : Theme.textDim)
+          .padding(.horizontal, 8).frame(height: 20)
+          .background(targetingNewGroup ? Theme.selected : Theme.raised, in: Capsule())
+          .overlay { Capsule().strokeBorder(targetingNewGroup ? Theme.accent : Theme.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [3, 2])) }
+      } else {
+        ChromeIconButton(
+          symbol: "magnifyingglass", help: "Filter chats in every project (⇧⌘F)", active: showsFilter, size: 22, iconSize: 11
+        ) {
+          if showsFilter { closeFilter() } else { filterShown = true }
+        }
+        .accessibilityLabel("Filter chats")
+        .disabled(model.projects.isEmpty)
+        Menu {
+          Button("New Group…") {
+            if let project = model.newThreadTarget {
+              model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
+            }
+          }
+          .disabled(model.projects.isEmpty)
+          Toggle("Show All Projects", isOn: Binding(
+            get: { allProjects }, set: { on in withAnimation(Theme.snappy) { allProjects = on } }))
+            .disabled(model.projects.isEmpty)
+          Divider()
+          Button("Add Project…") { ProjectPicker.present(model) }
+        } label: {
+          Image(systemName: "ellipsis")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Theme.textDim)
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("New group, all projects, add project")
+        .accessibilityLabel("Chat list options")
       }
     }
     .padding(.leading, 14).padding(.trailing, 8)
-    .frame(height: 24)
+    .frame(height: 30)
+    .contentShape(Rectangle())
+    // The whole header takes the drop and is always mounted, so nothing is registered mid-drag.
+    .dropDestination(for: SessionDrag.self) { sessions, _ in
+      guard sessions.count == 1, let source = sessions.first else { return false }
+      drag.clear()
+      return model.beginGroup(dragging: source.id)
+    } isTargeted: { inside in
+      if inside { drag.show(.newGroup, on: newGroupButtonID) } else { drag.exit(newGroupButtonID) }
+    }
   }
 
   private var emptyProjectsView: some View {
@@ -495,6 +533,7 @@ struct SidebarView: View {
           )
           .contextMenu {
             Button("Restore Thread") { model.unarchiveThread(thread) }
+            WorktreeMenuItems(thread: thread)
             Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
           }
         }
@@ -565,28 +604,32 @@ struct SidebarView: View {
       }
       if model.canHandOff(thread) {
         Button("Hand Off to Agent…") { model.openHandoff(thread) }
+        if model.offersAgentSwitching(thread) {
+          Button("Switch Agent…") { model.openAgentSwitch(thread) }
+            .disabled(!model.canSwitchAgent(thread))
+        }
+      }
+      if !thread.isSubagent && !thread.isHidden {
+        Toggle("Unified Chat", isOn: Binding(get: { model.isUnified(thread) }, set: { model.setUnified(thread, $0) }))
       }
       if thread.isWorktree {
         Button("Merge Branch into Base…") { model.mergeThreadBranch(thread) }
           .disabled(!model.canMergeBranch(thread))
       }
-      Button("New Thread in Same Folder") {
-        model.createThread(
-          in: project, agent: thread.agent, cwd: thread.cwd, branch: thread.branch,
-          isWorktree: thread.isWorktree, worktreePath: thread.worktreePath)
-      }
+      WorktreeMenuItems(thread: thread)
+      Button("New Thread in Same Folder") { model.newThreadInSameFolder(as: thread, in: project) }
+        .disabled(model.worktreeUnavailable(thread.id))
     }
     if let owner = model.companionOwner(for: thread) {
       Button("New Terminal Beside Chat") { model.openTerminal(beside: owner) }
+        .disabled(model.worktreeUnavailable(owner.id))
     }
     Button("Open Terminal Drawer") {
       model.selection = thread.id
       model.showTerminal = true
     }
-    Button("Copy Directory Path") {
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(thread.cwd, forType: .string)
-    }
+    .disabled(model.worktreeUnavailable(thread.id))
+    Button("Copy Directory Path") { NSPasteboard.copyText(thread.cwd) }
     Button("Reveal in Finder") {
       NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
     }
@@ -596,7 +639,7 @@ struct SidebarView: View {
     if thread.archived {
       Button("Restore") { model.unarchiveThread(thread) }
     } else {
-      Button("Archive") { model.archiveThread(thread) }
+      Button(model.archiveTitle(for: thread)) { model.archiveThread(thread) }
     }
     Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
   }
@@ -657,11 +700,41 @@ struct ProjectHeader: View {
           .background(hover ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
       }
       .buttonStyle(.plain)
+      .contextMenu { NewSessionMenuItems(project: project) }
       .help("New thread in \(project.name)")
     }
     .padding(.horizontal, 6).padding(.vertical, 3)
     .onHover { hover = $0 }
     .contextMenu { ProjectContextMenu(project: project) }
+  }
+}
+
+/// The sidebar's full-width button for a new chat.
+private struct NewChatRow: View {
+  let title: String
+  let key: String
+  let action: () -> Void
+  @State private var hover = false
+  @Environment(\.isEnabled) private var enabled
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: Theme.radius)
+    Button(action: action) {
+      HStack(spacing: 8) {
+        Image(systemName: "square.and.pencil").font(.system(size: 12.5)).foregroundStyle(Theme.accent)
+        Text(title).font(Theme.ui(12, .medium)).foregroundStyle(enabled ? Theme.text : Theme.textFaint).lineLimit(1)
+        Spacer(minLength: 4)
+        KeyHint(key)
+      }
+      .padding(.leading, 10).padding(.trailing, 7)
+      .frame(height: 32)
+      .background(hover && enabled ? Theme.selected : Theme.raised, in: shape)
+      .overlay { shape.strokeBorder(Theme.border, lineWidth: 1) }
+      .contentShape(shape)
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .help("\(title) (\(key))")
   }
 }
 
@@ -715,7 +788,7 @@ struct SidebarPointerObserver: NSViewRepresentable {
         switch event.type {
         case .leftMouseDown:
           guard event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
-            self.visibleRect.contains(self.convert(event.locationInWindow, from: nil))
+            self.visibleBounds.contains(self.convert(event.locationInWindow, from: nil))
           else { return event }
           self.downPoint = event.locationInWindow
           self.onPressStart?()
@@ -838,7 +911,7 @@ private struct ArchivedThreadRow: View {
     let emphasized = selected || hovered || pressed
     Button(action: select) {
       HStack(spacing: 7) {
-        AgentLogo(agent: thread.agent, size: 11)
+        ChatLogo(thread: thread, size: 11)
           .opacity(emphasized ? 0.85 : 0.6)
           .frame(width: 14)
         VStack(alignment: .leading, spacing: 1) {
@@ -899,6 +972,7 @@ private struct ArchivedThreadRow: View {
     let started = thread.created.formatted(date: .abbreviated, time: .shortened)
     var lines = [thread.title]
     if let b = thread.branch, !b.isEmpty { lines.append("Branch \(b)") }
+    if model.missingWorktrees.contains(thread.id) { lines.append("Worktree removed (it can be recreated)") }
     lines.append("Started \(started) · last active \(thread.updated.formatted(date: .abbreviated, time: .shortened))")
     return lines.joined(separator: "\n")
   }
@@ -963,10 +1037,10 @@ struct ThreadRow: View {
     let status = model.status(of: thread)
     return HStack(spacing: 8) {
       if Theme.finish.agentTile {
-        AgentLogo(agent: thread.agent, size: compact ? 12 : 15)
+        ChatLogo(thread: thread, size: compact ? 12 : 15)
           .frame(width: compact ? 23 : 29, height: compact ? 23 : 29)
           .background(Theme.raised, in: RoundedRectangle(cornerRadius: 7))
-          .overlay(alignment: .bottomTrailing) { StatusDot(status: status).scaleEffect(0.65).offset(x: 4, y: 4) }
+          .overlay(alignment: .bottomTrailing) { StatusDot(status: status, scale: 0.65).offset(x: 1.9, y: 1.9) }
       } else {
         StatusDot(status: status)
       }
@@ -992,9 +1066,10 @@ struct ThreadRow: View {
               Circle().fill(Theme.accent).frame(width: 6, height: 6)
                 .accessibilityLabel("Unread")
             }
-            Text(thread.updated, format: .relative(presentation: .named, unitsStyle: .narrow))
-              .font(Theme.mono(9.5))
-              // The title gives way, never the time: a wrapped "15 mins ago" would grow the row.
+            Text(CompactAge.text(since: thread.updated))
+              .font(Theme.ui(11)).monospacedDigit()
+              .accessibilityLabel(thread.updated.formatted(.relative(presentation: .named)))
+              // The title gives way, never the time.
               .lineLimit(1).fixedSize()
               .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
           }
@@ -1016,6 +1091,12 @@ struct ThreadRow: View {
           }
           if thread.rambleTitle != nil {
             RambleThreadChip(thread: thread)
+          }
+          if model.missingWorktrees.contains(thread.id) {
+            Image(systemName: "folder.badge.minus")
+              .font(.system(size: 8.5))
+              .foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
+              .help("Its worktree is not on disk. Open the thread to recreate it.")
           }
           if let b = thread.branch {
             Text("·").foregroundStyle(emphasized ? Theme.textMuted : Theme.textFaint)
@@ -1059,8 +1140,7 @@ private struct ThreadTitleEditor: View {
       .font(Theme.ui(12))
       .foregroundStyle(Theme.text)
       .padding(.horizontal, 5).padding(.vertical, 2)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(4)).stroke(Theme.accent, lineWidth: 1))
+      .outlined(Theme.raised, stroke: Theme.accent, radius: Theme.corner(4))
       .focused($fieldFocused)
       .onSubmit(commit)
       .onChange(of: fieldFocused) { wasFocused, nowFocused in
@@ -1076,60 +1156,29 @@ private struct ThreadTitleEditor: View {
 
 struct StatusDot: View {
   let status: ThreadStatus
-  @State private var pulse = false
+  /// Shrinks the whole dot (an agent tile's corner badge). Applied to the sizes rather than
+  /// with `scaleEffect`, so the AppKit halo below is sized by layout like everything else.
+  var scale: CGFloat = 1
 
   private var isAnimated: Bool { status == .working || status == .needsInput }
-  private var foreground: Bool { AppActivity.shared.isForeground }
 
-  /// Every pulse frame re-renders the sidebar, and a row can wait on the user for hours.
-  /// Needs-input dots pulse a few times and then hold the halo; working dots pulse until
-  /// the turn ends. In the background (and in snapshots) the halo holds still.
-  private var pulseAnimation: Animation? {
-    guard foreground else { return nil }
-    let base = Animation.easeInOut(duration: 1.1)
-    // Odd, so the last swing ends on the held state (`pulse == true`).
-    return status == .needsInput ? base.repeatCount(7, autoreverses: true) : base.repeatForever(autoreverses: true)
-  }
-
-  private struct PulseKey: Equatable {
-    var status: ThreadStatus
-    var foreground: Bool
-  }
-
+  /// The halo pulses in a Core Animation layer (`StatusHalo`), so the render server runs it
+  /// and the main thread does nothing between frames. It used to be a SwiftUI `repeatForever`
+  /// animation, which re-evaluated the hosting view on every display frame for as long as a
+  /// thread worked: the sidebar row, the top bar and every split's pane header (see `Shimmer`).
   var body: some View {
     ZStack {
       if isAnimated {
-        // Scale rather than resize: a changing frame re-lays out the row and sidebar every
-        // animation frame. Scope the repeating animation to opacity and scale (like `Shimmer`):
-        // a plain `.animation(_:value:)` also animates any geometry change in the same
-        // transaction, so a dot that appeared mid-layout kept animating its position forever
-        // and re-laid out the sidebar every frame.
-        Circle()
-          .fill(Self.color(for: status))
-          .frame(width: 14, height: 14)
-          .animation(pulseAnimation) {
-            $0.opacity(pulse ? 0.08 / 0.35 : 1).scaleEffect(pulse ? 1 : 9.0 / 14.0)
-          }
-          .opacity(0.35)
+        StatusHalo(color: Self.color(for: status), repeats: status == .working, foreground: AppActivity.shared.isForeground)
+          .frame(width: 14 * scale, height: 14 * scale)
+          .allowsHitTesting(false)
       }
       Circle()
         .fill(Self.color(for: status))
-        .frame(width: 7, height: 7)
+        .frame(width: 7 * scale, height: 7 * scale)
         .opacity(status == .idle ? 0.35 : 1)
     }
-    .frame(width: 12, height: 12)
-    .onAppear {
-      if isAnimated { pulse = true }
-    }
-    .onChange(of: PulseKey(status: status, foreground: foreground)) { _, key in
-      // A running repeat only stops when the value changes without animation.
-      var reset = Transaction()
-      reset.disablesAnimations = true
-      withTransaction(reset) { pulse = false }
-      if key.status == .working || key.status == .needsInput {
-        DispatchQueue.main.async { pulse = true }
-      }
-    }
+    .frame(width: 12 * scale, height: 12 * scale)
     .help(status.rawValue)
   }
 
@@ -1140,6 +1189,90 @@ struct StatusDot: View {
     case .working: Theme.blue
     case .needsInput: Theme.amber
     case .error: Theme.red
+    }
+  }
+}
+
+/// `StatusDot`'s halo: a circle layer that swings between a small, stronger ring (9pt at 35%)
+/// and a wide, faint one (14pt at 8%). Working dots pulse until the turn ends; needs-input
+/// dots pulse a few times and then hold the wide halo, since a row can wait on the user for
+/// hours. In the background (and in snapshots) the halo holds still.
+private struct StatusHalo: NSViewRepresentable {
+  /// Passed in rather than read in `updateNSView`, so a theme switch changes this value and
+  /// SwiftUI updates the view, without relying on Observation tracking the update.
+  let color: Color
+  let repeats: Bool
+  let foreground: Bool
+
+  func makeNSView(context: Context) -> HaloView { HaloView() }
+
+  func updateNSView(_ view: HaloView, context: Context) {
+    view.show(color: NSColor(color), repeats: repeats, animate: foreground)
+  }
+
+  final class HaloView: NSView {
+    private let halo = CALayer()
+    /// What the running animation was started for; only a change to it restarts the pulse.
+    private var motion: (repeats: Bool, animate: Bool)?
+
+    init() {
+      super.init(frame: .zero)
+      wantsLayer = true
+      layerContentsRedrawPolicy = .never
+      halo.actions = [
+        "bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull(), "cornerRadius": NSNull(),
+        "opacity": NSNull(), "transform": NSNull(),
+      ]
+      // The held state: wide and faint.
+      halo.opacity = 0.08
+      layer?.addSublayer(halo)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+      super.layout()
+      halo.bounds = bounds
+      halo.position = CGPoint(x: bounds.midX, y: bounds.midY)
+      halo.cornerRadius = min(bounds.width, bounds.height) / 2
+    }
+
+    func show(color: NSColor, repeats: Bool, animate: Bool) {
+      halo.backgroundColor = color.cgColor
+      if let motion, motion.repeats == repeats, motion.animate == animate { return }
+      motion = (repeats, animate)
+      restart()
+    }
+
+    /// A layer drops its animations when it leaves the window, so each arrival starts one
+    /// (as the SwiftUI version restarted on appear).
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      restart()
+    }
+
+    private func restart() {
+      halo.removeAnimation(forKey: "pulse")
+      guard window != nil, let motion, motion.animate else { return }
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = 0.35
+      fade.toValue = 0.08
+      let grow = CABasicAnimation(keyPath: "transform.scale")
+      grow.fromValue = 9.0 / 14.0
+      grow.toValue = 1.0
+      for swing in [fade, grow] {
+        swing.duration = 1.1
+        swing.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+      }
+      let pulse = CAAnimationGroup()
+      pulse.animations = [fade, grow]
+      pulse.duration = 1.1
+      pulse.autoreverses = true
+      // Seven half-swings end on the held state, which is also the layer's own value.
+      pulse.repeatCount = motion.repeats ? .infinity : 3.5
+      halo.add(pulse, forKey: "pulse")
     }
   }
 }

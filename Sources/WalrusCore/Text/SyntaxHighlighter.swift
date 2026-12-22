@@ -64,24 +64,27 @@ public enum SyntaxHighlighter {
     var plain = ""
     func flush() { if !plain.isEmpty { out.append(Token(.plain, plain)); plain = "" } }
     func emit(_ k: Kind, _ t: String) { flush(); out.append(Token(k, t)) }
-    func has(_ p: String, at i: Int) -> Bool {
-      let a = Array(p)
+    /// Patterns are split into characters once up front: converting one per position
+    /// allocated an array for every character of every code block.
+    func has(_ a: [Character], at i: Int) -> Bool {
       guard i + a.count <= s.count else { return false }
       for j in 0..<a.count where s[i + j] != a[j] { return false }
       return true
     }
+    let lineComments = l.lineComment.map(Array.init)
+    let blockComment = l.blockComment.map { (Array($0.0), Array($0.1)) }
     var i = 0
     while i < s.count {
       let c = s[i]
       // comments
-      if l.lineComment.contains(where: { has($0, at: i) }) {
+      if lineComments.contains(where: { has($0, at: i) }) {
         var j = i
         while j < s.count, s[j] != "\n" { j += 1 }
         emit(.comment, String(s[i..<j]))
         i = j
         continue
       }
-      if let (open, close) = l.blockComment, has(open, at: i) {
+      if let (open, close) = blockComment, has(open, at: i) {
         var j = i + open.count
         while j < s.count, !has(close, at: j) { j += 1 }
         j = min(s.count, j + close.count)
@@ -91,7 +94,7 @@ public enum SyntaxHighlighter {
       }
       // strings
       if l.quotes.contains(c) {
-        let q = String(repeating: c, count: 3)
+        let q = [Character](repeating: c, count: 3)
         if l.tripleQuote, has(q, at: i) {
           var j = i + 3
           while j < s.count, !has(q, at: j) { j += 1 }

@@ -9,7 +9,7 @@ extension ThemePalette {
     guard adjustableSurfaces else { return self }
     var result = self
     result.material = options.material ?? material
-    guard let hex = options.tintHex, let tint = Color(hexString: hex) else { return result }
+    guard let hex = options.tintHex, let tint = Color(hexString: hex) else { return result.quietedText() }
     result.tintHex = hex
     result.bg = bg.mixed(with: tint, fraction: 0.07)
     result.sidebar = sidebar.mixed(with: tint, fraction: 0.12)
@@ -18,7 +18,48 @@ extension ThemePalette {
     result.selected = selected.mixed(with: tint, fraction: 0.10)
     result.border = border.mixed(with: tint, fraction: 0.14)
     result.borderStrong = borderStrong.mixed(with: tint, fraction: 0.14)
+    return result.quietedText()
+  }
+
+  /// Spreads the three quieter text levels apart so timestamps and paths step back behind
+  /// titles. Each goes as quiet as its target on the background allows while staying readable
+  /// (4.6:1) on this theme's least favorable surface. A see-through window needs brighter ink, so
+  /// there the quietest levels can meet. Themes with fixed surfaces keep their hand-picked inks.
+  private func quietedText() -> Self {
+    let limit = leastFavorableSurface
+    func ratio(_ ink: Double, _ surface: Double) -> Double {
+      (max(ink, surface) + 0.05) / (min(ink, surface) + 0.05)
+    }
+    func level(_ target: Double) -> Color {
+      var ink = text
+      for step in 1...80 {
+        let next = text.mixed(with: bg, fraction: Double(step) / 100)
+        guard ratio(next.luminance, bg.luminance) >= target, ratio(next.luminance, limit) >= 4.6 else { break }
+        ink = next
+      }
+      return ink
+    }
+    var result = self
+    result.textDim = level(10.5)
+    result.textMuted = level(7)
+    result.textFaint = level(5.4)
     return result
+  }
+
+  /// Luminance of the surface that leaves text the least contrast: a selected row, a changed
+  /// diff line (`Theme.diffAddBg`), or a see-through panel over the worst possible desktop.
+  private var leastFavorableSurface: Double {
+    let desktop: Color = isLight ? .black : .white
+    var surfaces = [selected, raised, panel, sidebar, bg, bg.mixed(with: desktop, fraction: 1 - windowOpacity)]
+    for changed in [green, red] {
+      surfaces += [bg, sidebar, panel].map { $0.mixed(with: changed, fraction: isLight ? 0.16 : 0.11) }
+    }
+    if material == .glass {
+      for role in [SurfaceRole.floating, .panel, .controls] {
+        surfaces.append(role.chromeFill(in: self).mixed(with: desktop, fraction: 1 - role.chromeOpacity(in: self)))
+      }
+    }
+    return surfaces.map(\.luminance).reduce(bg.luminance, isLight ? min : max)
   }
 
   /// This layer covers the whole window, including the narrow gaps between controls.

@@ -12,13 +12,14 @@ public struct FileReferenceTarget: Equatable, Sendable {
 
 public enum FileReference {
   /// Cheap lexical filter: could this string be a file path worth a `stat`?
-  /// Rejects URLs, commands, flags, numbers and anything with whitespace.
+  /// Allows spaces in explicitly delimited image names, such as a screenshot in backticks.
   public static func isCandidate(_ raw: String) -> Bool {
     let s = raw.trimmingCharacters(in: .whitespaces)
     guard !s.isEmpty, s.count <= 300 else { return false }
     if s.hasPrefix("file://") { return true }
     if s.contains("://") || s.hasPrefix("#") || s.hasPrefix("mailto:") { return false }
     if s.hasPrefix("-") || s.hasSuffix("/") { return false }
+    if PromptBuilder.isImage(path: s) { return s.rangeOfCharacter(from: .controlCharacters) == nil }
     let banned = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "<>|*?\"'`;(){}$=,"))
     if s.rangeOfCharacter(from: banned) != nil { return false }
     let (path, _) = splitLineSuffix(s)
@@ -31,16 +32,13 @@ public enum FileReference {
       && ext.contains(where: { $0.isLetter }) && !name.deletingPathExtension.isEmpty
   }
 
-  /// Pure path resolution (no filesystem access): handles `file://`, `~`, relative paths,
-  /// `..` and `:line` / `#L12` suffixes.
+  /// Resolve a filesystem path or file URL. Percent signs in filesystem paths are literal.
   public static func resolve(_ raw: String, cwd: String) -> FileReferenceTarget? {
     var s = raw.trimmingCharacters(in: .whitespaces)
     guard !s.isEmpty else { return nil }
     if s.hasPrefix("file://") {
       guard let u = URL(string: s), u.isFileURL else { return nil }
       s = u.path
-    } else if s.contains("%"), let decoded = s.removingPercentEncoding {
-      s = decoded
     }
     let (p, line) = splitLineSuffix(s)
     guard !p.isEmpty else { return nil }
@@ -57,22 +55,57 @@ public enum FileReference {
     return FileReferenceTarget(absolutePath: abs, relativePath: relative(abs, to: base), line: line)
   }
 
+  /// Markdown URL destinations encode spaces and literal percent signs. Decode once at
+  /// the markdown boundary; file URLs stay intact until `resolve` reads their path.
+  package static func markdownPath(_ destination: String) -> String {
+    destination.hasPrefix("file://") ? destination : (destination.removingPercentEncoding ?? destination)
+  }
+
+  /// An explicit local link can name any file, including one with spaces or punctuation.
+  /// Bare `name:line` destinations can acquire a URL scheme in the markdown parser.
+  package static func localMarkdownPath(_ url: URL) -> String? {
+    let path = markdownPath(url.relativeString)
+    guard (url.scheme == nil && url.host == nil) || url.isFileURL || MarkdownLinkDestination.isLocalLineReference(path)
+    else { return nil }
+    return path
+  }
+
   /// Resolve and verify the file exists (regular file, not a directory).
   public static func existing(_ raw: String, cwd: String) -> FileReferenceTarget? {
-    guard isCandidate(raw), let t = resolve(raw, cwd: cwd) else { return nil }
+    guard isCandidate(raw) else { return nil }
+    return existingPath(raw, cwd: cwd)
+  }
+
+  /// The markdown scanner has already distinguished actual link destinations from prose.
+  package static func existingPath(_ raw: String, cwd: String) -> FileReferenceTarget? {
+    guard let t = resolve(raw, cwd: cwd) else { return nil }
     var isDir: ObjCBool = false
     guard FileManager.default.fileExists(atPath: t.absolutePath, isDirectory: &isDir), !isDir.boolValue
     else { return nil }
     return t
   }
 
-  /// Raw strings in markdown that might be files: inline-code spans and link destinations.
+  /// An unformatted image name in prose ends at punctuation or whitespace. Match the
+  /// whole path so a web URL or a longer filename can't turn into a partial local link.
+  private static let imageName = try! NSRegularExpression(pattern:
+    #"(?i)(?<![^\s(\[<"'`])(?:file://)?[\p{L}\p{M}\p{N}_./~%+@\-]{1,300}\.(?:"# +
+    PromptBuilder.imageExtensions.sorted().joined(separator: "|") +
+    #")(?=$|[\s,;:!?)}\]>"'`]|\.(?=$|\s))"#)
+
+  package static func imageReferences(in text: String) -> [Range<String.Index>] {
+    guard text.contains(".") else { return [] }
+    return imageName.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+      Range($0.range, in: text)
+    }
+  }
+
+  /// Raw strings in markdown that might be files: inline code, links and image names.
   /// Fenced code blocks are skipped.
   public static func candidates(inMarkdown text: String) -> [String] {
     var out: [String] = []
     var seen = Set<String>()
-    func add(_ s: String) {
-      if isCandidate(s), seen.insert(s).inserted { out.append(s) }
+    func add(_ s: String, explicit: Bool = false) {
+      if (explicit || isCandidate(s)), seen.insert(s).inserted { out.append(s) }
     }
     var inFence = false
     for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -90,16 +123,17 @@ public enum FileReference {
         add(String(line[after..<b]))
         cur = line.index(after: b)
       }
-      // link destinations: ](dest)
-      var rest = line[...]
-      while let r = rest.range(of: "](") {
-        let after = r.upperBound
-        guard let close = rest[after...].firstIndex(of: ")") else { break }
-        var dest = String(rest[after..<close])
-        if let sp = dest.firstIndex(of: " ") { dest = String(dest[..<sp]) }  // `path "title"`
-        add(dest.trimmingCharacters(in: CharacterSet(charactersIn: "<>")))
-        rest = rest[close...]
+      // Use the renderer's markdown grammar for escaped characters, angle brackets,
+      // balanced parentheses and titles. A filename's first ')' needn't end the link.
+      if t.contains("]("), let parsed = try? AttributedString(
+        markdown: t, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+      {
+        for run in parsed.runs {
+          if let path = run.link.flatMap(localMarkdownPath) { add(path, explicit: true) }
+          if let path = run.imageURL.flatMap(localMarkdownPath) { add(path, explicit: true) }
+        }
       }
+      for range in imageReferences(in: t) { add(String(t[range])) }
     }
     return out
   }
@@ -118,6 +152,8 @@ public enum FileReference {
 
   static func splitLineSuffix(_ s: String) -> (String, Int?) {
     var s = s
+    // A hash in the name of a screenshot (e.g. "Issue #12.png") belongs to the file.
+    if s.contains("#"), PromptBuilder.isImage(path: s) { return (s, nil) }
     if let h = s.range(of: "#L", options: .backwards),
       let n = Int(s[h.upperBound...].prefix { $0.isNumber })
     {

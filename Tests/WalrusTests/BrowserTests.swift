@@ -47,13 +47,6 @@ private final class BrowserTestHost: SubagentHost {
   func existingSession(_ id: UUID) -> ThreadSession? { nil }
 }
 
-@MainActor
-private func spin(_ timeout: TimeInterval = 5, until done: () -> Bool) -> Bool {
-  let deadline = Date().addingTimeInterval(timeout)
-  while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-  return done()
-}
-
 func browserProtocolTests(_ t: T) throws {
   func parse(_ tool: String, _ args: JSON = [:]) throws -> BrowserCommand {
     try BrowserCommand(tool: tool, arguments: args)
@@ -750,15 +743,11 @@ func browserSessionHostTests(_ t: T) throws {
   try MainActor.assumeIsolated {
     guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
     defer { rig.cleanup() }
-    let store = Store(stateURL: rig.dir.appendingPathComponent("state.json"),
-      threadsDir: rig.dir.appendingPathComponent("threads"))
+    let store = makeStore(in: rig.dir)
     let bridge = "/tmp/walrus-host-browser-\(UUID().uuidString.prefix(8)).sock"
     let project = Project(name: "Test", path: rig.dir.path)
     let thread = ThreadInfo(projectID: project.id, agent: "claude", cwd: rig.dir.path)
-    var index = AppState()
-    index.projects = [project]
-    index.threads = [thread]
-    store.save(index)
+    store.seed(project, [thread])
     store.flush()
     var config = WalrusConfig(subagentsEnabled: false)
     config.browserEnabled = true

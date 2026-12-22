@@ -38,6 +38,9 @@ func rambleParseTests(_ t: T) throws {
   let json = "ok\n```json\n{\"tasks\":[{\"title\":\"A\",\"prompt\":\"do a\"}]}\n```"
   t.eq(RamblePlanner.parse(json)?.tasks.map(\.key), ["t1"])
   t.expect(RamblePlanner.parse("```json\n{\"x\":1}\n```") == nil)
+  // A runaway reply is cut at the task cap rather than becoming hundreds of cards.
+  let many = (0..<(RamblePlanner.maxTasks + 50)).map { "{\"title\":\"T\($0)\",\"prompt\":\"p\"}" }.joined(separator: ",")
+  t.eq(RamblePlanner.parse("```walrus-plan\n{\"tasks\":[\(many)]}\n```")?.tasks.count, RamblePlanner.maxTasks)
   // An empty plan block must not crash (closing fence right after the opening line).
   t.expect(RamblePlanner.parse("```walrus-plan\n```") == nil)
   t.eq(RamblePlanner.prose("hi\n```walrus-plan\n```"), "hi")

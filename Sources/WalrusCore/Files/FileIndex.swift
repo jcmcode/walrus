@@ -3,13 +3,37 @@ import Foundation
 /// Files in a working directory (tracked + untracked, respecting .gitignore when in a repo).
 /// Synchronous: call off the main thread.
 public enum FileIndex {
-  public static func list(cwd: String, limit: Int = 20000) -> [String] {
-    guard limit > 0 else { return [] }
-    let r = Shell.run(["git", "-C", cwd, "ls-files", "-z", "-co", "--exclude-standard"], timeout: 10)
-    if r.ok {
-      return r.stdout.utf8.split(separator: 0, maxSplits: limit).prefix(limit)
-        .map { String(decoding: $0, as: UTF8.self) }
+  /// The files plus, when the listing failed, a short reason. An empty `files` with a nil
+  /// `error` is a genuinely empty folder; views show the error instead of an unexplained blank.
+  public struct Listing: Equatable, Sendable {
+    public var files: [String]
+    public var error: String?
+    public init(files: [String], error: String? = nil) {
+      self.files = files
+      self.error = error
     }
+  }
+
+  /// `git ls-files` on a huge monorepo can take well over 10 s the first time (cold cache), and
+  /// the index is the only source of truth inside a repository (see below), so give it room
+  /// before reporting a timeout.
+  public static let listTimeout: TimeInterval = 30
+
+  public static func list(cwd: String, limit: Int = 20000) -> [String] {
+    listing(cwd: cwd, limit: limit).files
+  }
+
+  public static func listing(cwd: String, limit: Int = 20000, timeout: TimeInterval = listTimeout) -> Listing {
+    guard limit > 0 else { return Listing(files: []) }
+    let r = Shell.run(["git", "-C", cwd, "ls-files", "-z", "-co", "--exclude-standard"], timeout: timeout)
+    if r.ok {
+      return Listing(files: r.stdout.utf8.split(separator: 0, maxSplits: limit).prefix(limit)
+        .map { String(decoding: $0, as: UTF8.self) })
+    }
+    /// git failing inside a repository (a timeout on a huge tree, a broken index) must not fall
+    /// back to a walk: it knows no `.gitignore` and would list ignored files such as `.env`.
+    /// Same rule as `FileContentSearch`. Say why the list is empty instead.
+    if FileContentSearch.isRepository(cwd) { return Listing(files: [], error: failureMessage(r)) }
     // Outside a repository, skip hidden and expensive directories.
     var out: [String] = []
     let skip = skippedDirectories
@@ -17,14 +41,22 @@ public enum FileIndex {
     guard let e = FileManager.default.enumerator(
       at: base, includingPropertiesForKeys: [.isDirectoryKey],
       options: [.skipsHiddenFiles, .producesRelativePathURLs])
-    else { return [] }
+    else { return Listing(files: []) }
     for case let url as URL in e {
       if skip.contains(url.lastPathComponent) { e.skipDescendants(); continue }
       if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { continue }
       out.append(url.relativePath)
       if out.count >= limit { break }
     }
-    return out
+    return Listing(files: out)
+  }
+
+  /// One line for a failed `git ls-files`: a timeout, or the first line git printed.
+  package static func failureMessage(_ r: Shell.Result) -> String {
+    if r.status == 124 { return "Listing files timed out" }
+    let first = r.stderr.split(whereSeparator: \.isNewline)
+      .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+    return "Couldn't list files: " + (first ?? "git exited with status \(r.status)")
   }
 
   /// Directories not worth walking outside a repository, where no ignore rules say so.

@@ -156,10 +156,10 @@ private struct UsageChip: View {
         .foregroundStyle(head.map { $0.percent >= 60 ? levelColor($0.percent) : Theme.textDim } ?? Theme.textMuted)
         .opacity(stale ? 0.6 : 1)
     }
-    .help(tooltip(head, stale: stale))
+    .help(tooltip(stale: stale))
   }
 
-  private func tooltip(_ head: UsageGauge?, stale: Bool) -> String {
+  private func tooltip(stale: Bool) -> String {
     var lines = [snapshot.agent]
     lines += snapshot.gauges.map { gaugeSummary($0, now: now) }
     if let u = snapshot.updated {

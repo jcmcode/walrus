@@ -129,7 +129,6 @@ struct DiffView: View {
   var cwd: String? = nil
   var maxHeight: CGFloat = 320
   var onOpenFile: ((String) -> Void)? = nil
-  @State private var pathHover = false
   @State private var result: LineDiff.Result?
 
   private final class Cached {
@@ -146,7 +145,10 @@ struct DiffView: View {
     return cache
   }()
 
-  static func purgeCache() { cache.removeAllObjects() }
+  static func purgeCache() {
+    cache.removeAllObjects()
+    blockTextCache.removeAllObjects()
+  }
   static func isCached(_ key: String) -> Bool { cache.object(forKey: key as NSString) != nil }
 
   private func store(_ diff: LineDiff.Result) {
@@ -169,6 +171,56 @@ struct DiffView: View {
     let diff = availableDiff(source, compactHistory: compactHistory)
     let lines = diff?.lines ?? []
     VStack(alignment: .leading, spacing: 0) {
+      DiffHeader(path: path, cwd: cwd, adds: diff?.adds ?? 0, dels: diff?.dels ?? 0, onOpenFile: onOpenFile)
+
+      Hairline()
+
+      let rowCount = lines.count
+      // Large history diffs reserve their scroll viewport on the very first pass, even
+      // after cache eviction. Finishing a background diff cannot move the lazy boundary.
+      let contentHeight = (history && !compactHistory) || rowCount >= 18
+        ? maxHeight : max(CGFloat(rowCount) * 19 + 8, 28)
+      GeometryReader { geo in
+        ScrollView([.horizontal, .vertical]) {
+          if rowCount <= Self.blockLimit {
+            block(diff, lines, minWidth: geo.size.width)
+              .frame(minWidth: geo.size.width, minHeight: contentHeight, alignment: .topLeading)
+          } else {
+            LazyVStack(alignment: .leading, spacing: 0) {
+              ForEach(lines) { l in
+                row(l, minWidth: geo.size.width)
+              }
+            }
+            .frame(minWidth: geo.size.width, minHeight: contentHeight, alignment: .topLeading)
+            .textSelection(.enabled)
+          }
+        }
+      }
+      .frame(height: contentHeight)
+      .overlay { if diff == nil { ProgressView().controlSize(.small) } }
+      .background(Theme.bg)
+    }
+    .outlined(Theme.sidebar, radius: Theme.corner(7))
+    .clipShape(RoundedRectangle(cornerRadius: Theme.corner(7)))
+    .task(id: diff == nil ? source : nil) {
+      guard diff == nil else { return }
+      guard let computed = try? await LineDiff.compute(source), !Task.isCancelled else { return }
+      store(computed)
+      result = computed
+    }
+  }
+
+  /// The file name and counts. Its own view so hovering the name redraws only this bar,
+  /// not the diff below, whose text `block` builds afresh on every pass.
+  private struct DiffHeader: View {
+    let path: String
+    let cwd: String?
+    let adds: Int
+    let dels: Int
+    let onOpenFile: ((String) -> Void)?
+    @State private var pathHover = false
+
+    var body: some View {
       HStack(spacing: 7) {
         Image(systemName: FileIcon.symbol(for: path))
           .font(.system(size: 10.5))
@@ -190,49 +242,13 @@ struct DiffView: View {
         }
         Spacer()
         HStack(spacing: 5) {
-          if let diff, diff.adds > 0 { Text("+\(diff.adds)").foregroundStyle(Theme.green) }
-          if let diff, diff.dels > 0 { Text("−\(diff.dels)").foregroundStyle(Theme.red) }
+          if adds > 0 { Text("+\(adds)").foregroundStyle(Theme.green) }
+          if dels > 0 { Text("−\(dels)").foregroundStyle(Theme.red) }
         }
       }
       .font(Theme.mono(11))
       .padding(.horizontal, 10).padding(.vertical, 6)
       .background(Theme.panel)
-
-      Hairline()
-
-      let rowCount = lines.count
-      // Large history diffs reserve their scroll viewport on the very first pass, even
-      // after cache eviction. Finishing a background diff cannot move the lazy boundary.
-      let contentHeight = (history && !compactHistory) || rowCount >= 18
-        ? maxHeight : max(CGFloat(rowCount) * 19 + 8, 28)
-      GeometryReader { geo in
-        ScrollView([.horizontal, .vertical]) {
-          if rowCount <= Self.blockLimit {
-            block(lines, minWidth: geo.size.width)
-              .frame(minWidth: geo.size.width, minHeight: contentHeight, alignment: .topLeading)
-          } else {
-            LazyVStack(alignment: .leading, spacing: 0) {
-              ForEach(lines) { l in
-                row(l, minWidth: geo.size.width)
-              }
-            }
-            .frame(minWidth: geo.size.width, minHeight: contentHeight, alignment: .topLeading)
-            .textSelection(.enabled)
-          }
-        }
-      }
-      .frame(height: contentHeight)
-      .overlay { if diff == nil { ProgressView().controlSize(.small) } }
-      .background(Theme.bg)
-    }
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-    .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
-    .clipShape(RoundedRectangle(cornerRadius: Theme.corner(7)))
-    .task(id: diff == nil ? source : nil) {
-      guard diff == nil else { return }
-      guard let computed = try? await LineDiff.compute(source), !Task.isCancelled else { return }
-      store(computed)
-      result = computed
     }
   }
 
@@ -248,25 +264,10 @@ struct DiffView: View {
   /// one selectable `Text` per line, a 20-line edit built about 200 views and ~20
   /// separate text selections. The code is now one selection, so several lines can be
   /// copied at once, and still without the line numbers.
-  private func block(_ lines: [EditDiffLine], minWidth: CGFloat) -> some View {
-    let digits = max(3, String(lines.compactMap { max($0.oldNo ?? 0, $0.newNo ?? 0) }.max() ?? 0).count)
-    var gutter = AttributedString()
-    var code = AttributedString()
-    for (i, l) in lines.enumerated() {
-      let end = i == lines.count - 1 ? "" : "\n"
-      func number(_ n: Int?) -> String {
-        let s = n.map(String.init) ?? ""
-        return String(repeating: " ", count: max(0, digits - s.count)) + s + " "
-      }
-      var numbers = AttributedString(l.kind == .gap ? String(repeating: " ", count: 2 * (digits + 1)) : number(l.oldNo) + number(l.newNo))
-      numbers.foregroundColor = Theme.textFaint
-      var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
-      sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
-      gutter += numbers + sign
-      var text = AttributedString((l.kind == .gap ? "⋯" : Self.singleLine(l.text)) + end)
-      text.foregroundColor = l.kind == .gap ? Theme.textFaint : l.kind == .del ? Theme.textDim : Theme.text
-      code += text
-    }
+  private func block(_ diff: LineDiff.Result?, _ lines: [EditDiffLine], minWidth: CGFloat) -> some View {
+    let text = blockText(diff, lines)
+    let gutter = text.gutter
+    let code = text.code
     let kinds = lines.map(\.kind)
     return HStack(alignment: .top, spacing: 0) {
       Text(gutter)
@@ -296,6 +297,60 @@ struct DiffView: View {
         }
       }
     }
+  }
+
+  /// The two attributed strings of `block`. Building them walks every line, so they are kept
+  /// beside the diff result and rebuilt only for another source or another theme (their
+  /// colors are resolved when built).
+  private final class BlockText {
+    let source: LineDiff.Source?
+    let themeKey: Int
+    let gutter: AttributedString
+    let code: AttributedString
+    init(source: LineDiff.Source?, themeKey: Int, gutter: AttributedString, code: AttributedString) {
+      self.source = source
+      self.themeKey = themeKey
+      self.gutter = gutter
+      self.code = code
+    }
+  }
+
+  private static let blockTextCache: NSCache<NSString, BlockText> = {
+    let cache = NSCache<NSString, BlockText>()
+    cache.countLimit = 120
+    return cache
+  }()
+
+  private func blockText(_ diff: LineDiff.Result?, _ lines: [EditDiffLine]) -> BlockText {
+    var hasher = Hasher()
+    hasher.combine(Theme.palette.colorCacheKey)
+    let themeKey = hasher.finalize()
+    if let source = diff?.source,
+      let hit = Self.blockTextCache.object(forKey: cacheKey as NSString),
+      hit.source == source, hit.themeKey == themeKey
+    {
+      return hit
+    }
+    let digits = max(3, String(lines.compactMap { max($0.oldNo ?? 0, $0.newNo ?? 0) }.max() ?? 0).count)
+    var gutter = AttributedString()
+    var code = AttributedString()
+    for (i, l) in lines.enumerated() {
+      let end = i == lines.count - 1 ? "" : "\n"
+      var numbers = AttributedString(
+        l.kind == .gap
+          ? String(repeating: " ", count: 2 * (digits + 1))
+          : Self.number(l.oldNo, digits: digits) + Self.number(l.newNo, digits: digits))
+      numbers.foregroundColor = Theme.textFaint
+      var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
+      sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
+      gutter += numbers + sign
+      var text = AttributedString((l.kind == .gap ? "⋯" : Self.singleLine(l.text)) + end)
+      text.foregroundColor = l.kind == .gap ? Theme.textFaint : l.kind == .del ? Theme.textDim : Theme.text
+      code += text
+    }
+    let built = BlockText(source: diff?.source, themeKey: themeKey, gutter: gutter, code: code)
+    if diff != nil { Self.blockTextCache.setObject(built, forKey: cacheKey as NSString) }
+    return built
   }
 
   /// Characters text layout treats as line breaks even inside one diff line.
@@ -349,15 +404,17 @@ struct DiffView: View {
   /// costliest rows to mount when switching threads, and three separately framed
   /// columns per line tripled the views each card built.
   private func gutter(_ l: EditDiffLine) -> Text {
-    func number(_ n: Int?) -> String {
-      let s = n.map(String.init) ?? ""
-      return String(repeating: " ", count: max(0, 5 - s.count)) + s + " "
-    }
-    var numbers = AttributedString(number(l.oldNo) + number(l.newNo))
+    var numbers = AttributedString(Self.number(l.oldNo, digits: 5) + Self.number(l.newNo, digits: 5))
     numbers.foregroundColor = Theme.textFaint
     var sign = AttributedString(l.kind == .add ? " + " : l.kind == .del ? " − " : "   ")
     sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
     return Text(numbers + sign)
+  }
+
+  /// A line number right-aligned in `digits` columns (blank for none), with a trailing space.
+  private static func number(_ n: Int?, digits: Int) -> String {
+    let s = n.map(String.init) ?? ""
+    return String(repeating: " ", count: max(0, digits - s.count)) + s + " "
   }
 
   private func bg(_ k: EditDiffLine.Kind) -> Color {

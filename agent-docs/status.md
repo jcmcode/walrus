@@ -1,6 +1,6 @@
 # Status
 
-Full detail behind AGENTS.md's section of the same name. Read it before changing the Status digest, parser, settings, scheduler, helper sessions or isolated runs.
+Read this before changing the Status digest, parser, settings, scheduler, helper sessions or isolated runs.
 
 Status (`StatusFeature.name` in `WalrusCore/Status/StatusSettings.swift`, the one place to rename it; the top-bar checklist button or ⌘K) is an exploratory per-project report of what is left to do. ⇧⌘U (Thread menu) also opens it. It reuses the Ramble planner's hidden-session pattern (`ThreadInfo.isStatusAgent`, `isHidden`, read-only mode, `answerPlannerPermission`, no walrus MCP, refused by the bridge) but runs in `AppModel.statusWorkDir` (`Paths.statusDir`), deletes its own session when it finishes, and is always a direct in-process `ThreadSession` (never created through the session host, whose older versions would ignore `isStatusAgent` and run it without the read-only rules).
 

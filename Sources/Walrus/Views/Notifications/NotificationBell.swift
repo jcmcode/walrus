@@ -102,9 +102,7 @@ struct NotificationList: View {
   @ViewBuilder
   private func section(_ title: String, _ items: [AppNotification]) -> some View {
     if !items.isEmpty {
-      Text(title.uppercased())
-        .font(Theme.ui(9.5, .semibold)).tracking(0.6)
-        .foregroundStyle(Theme.textFaint)
+      SectionLabel(title)
         .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 3)
       ForEach(items) { n in
         NotificationRow(n: n) {
@@ -127,7 +125,6 @@ struct NotificationLinkStyle: ButtonStyle {
 }
 
 struct NotificationRow: View {
-  @Environment(AppModel.self) private var model
   let n: AppNotification
   var action: () -> Void
   @State private var hover = false
@@ -169,13 +166,10 @@ struct NotificationRow: View {
       }
     }
     .overlay(alignment: .bottomTrailing) {
-      if n.kind == .needsInput {
-        Image(systemName: "exclamationmark.circle.fill")
-          .font(.system(size: 9)).foregroundStyle(Theme.amber)
-          .background(Circle().fill(Theme.panel)).offset(x: 3, y: 3)
-      } else if n.kind == .finished {
-        Image(systemName: "checkmark.circle.fill")
-          .font(.system(size: 9)).foregroundStyle(Theme.green)
+      if n.kind == .needsInput || n.kind == .finished {
+        let waiting = n.kind == .needsInput
+        Image(systemName: waiting ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+          .font(.system(size: 9)).foregroundStyle(waiting ? Theme.amber : Theme.green)
           .background(Circle().fill(Theme.panel)).offset(x: 3, y: 3)
       }
     }

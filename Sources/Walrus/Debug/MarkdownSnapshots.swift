@@ -7,7 +7,7 @@ import WalrusCore
 /// and the top bar button. Also checks the open → live reload → edit → save path and
 /// exits non-zero if it breaks.
 @MainActor
-enum MarkdownSnapshots {
+enum MarkdownSnapshots: SnapshotArea {
   static let plan = """
     # Plan: tidy the split layout
 
@@ -133,19 +133,17 @@ enum MarkdownSnapshots {
       m.openFile("docs/notes.md:120", in: a)
     })
 
-    // The top bar's markdown button (shown in the Chrome area's full bar too).
+    // The Markdown mark at two sizes.
     Snapshots.Renderer(dir: r.dir, model: model(6) { _ in }).shot("markdown-button", CGSize(width: 160, height: 44)) {
       HStack(spacing: 6) {
-        MarkdownChromeButton()
-        ChromeIconButton(symbol: "megaphone", help: "", action: {})
+        MarkdownGlyph().frame(width: 17, height: 10.5).foregroundStyle(Theme.textDim)
         MarkdownGlyph().frame(width: 40, height: 25).foregroundStyle(Theme.accent)
       }
       .padding(8)
     }
 
     do { try checkFlow(model(7) { _ in }, plan: planURL, threadID: a, projectDir: projectDir) } catch {
-      print("FAIL markdown flow: \(error)")
-      exit(EXIT_FAILURE)
+      Snapshots.fail("markdown flow: \(error)")
     }
     print("markdown flow ok")
   }
@@ -159,8 +157,7 @@ enum MarkdownSnapshots {
   private static func checkFlow(_ m: AppModel, plan: URL, threadID: UUID, projectDir: URL) throws {
     func expect(_ ok: Bool, _ what: String) throws { if !ok { throw Failure(description: what) } }
     func spin(_ seconds: TimeInterval = 0.6, until done: () -> Bool = { false }) {
-      let end = Date().addingTimeInterval(seconds)
-      while Date() < end, !done() { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+      Snapshots.wait(upTo: seconds, step: 0.03, until: done)
     }
 
     m.openFile("docs/plan.md", in: threadID)
@@ -182,6 +179,14 @@ enum MarkdownSnapshots {
     try expect(doc.mode == .split && doc.lineJump?.line == 5, "split stays split at line 5")
     m.openFile("docs/plan.md", in: threadID)
     try expect(doc.lineJump == nil, "opening without a line clears the line jump")
+    // An edit moves lines: the jump is dropped, so a recreated editor can't re-apply it.
+    m.openFile("docs/plan.md:12", in: threadID)
+    let original = doc.text
+    doc.text = "\n\n" + original
+    try expect(doc.lineJump == nil, "an edit drops the line jump")
+    doc.text = original
+    // So does a later replacement of a clean document from disk.
+    m.openFile("docs/plan.md:3", in: threadID)
     doc.mode = .preview
 
     // An agent rewrites the file: a clean document follows it.
@@ -189,6 +194,7 @@ enum MarkdownSnapshots {
     try "# Plan v2\n".write(to: plan, atomically: true, encoding: .utf8)
     spin(3) { doc.text == "# Plan v2\n" }
     try expect(doc.text == "# Plan v2\n" && !doc.isDirty, "clean document follows a rewrite")
+    try expect(doc.lineJump == nil, "a replacement from disk drops the line jump")
 
     // Unsaved edits survive another rewrite; the banner offers the disk version.
     doc.text = "# Plan v2\n\nMine.\n"
@@ -223,29 +229,35 @@ enum MarkdownSnapshots {
     try "# Agent v5\n".write(to: plan, atomically: true, encoding: .utf8)
     try expect(doc.diskConflict(), "newer disk version is a conflict")
     doc.keepMine()
-    try expect(!doc.diskConflict(), "kept edits save without asking")
+    var asyncConflict: Bool?
+    Task { @MainActor in asyncConflict = await doc.diskConflictAsync() }
+    spin(3) { asyncConflict != nil }
+    try expect(asyncConflict == false, "kept edits save without asking")
+    try expect(!doc.diskConflict(), "kept edits save without asking (blocking check)")
     try expect(doc.write(), "save after keeping mine")
 
     // A link clicked before the agent wrote the file: it shows up once written.
     let later = projectDir.appendingPathComponent("docs/later.md")
-    m.openMarkdown(later.path)
+    m.openPanelDocument(later.path, line: 2)
     guard let pending = dock.selected, pending.url == later.standardizedFileURL else { throw Failure(description: "missing file tab") }
     try expect(pending.missing && pending.loadError != nil && !pending.canSave, "missing file can't be saved over")
     try expect(!pending.write(), "write refused before load")
-    try "# Later\n".write(to: later, atomically: true, encoding: .utf8)
+    try "# Later\n\nSecond.\n".write(to: later, atomically: true, encoding: .utf8)
     pending.recheckMissing()
-    spin(3) { pending.text == "# Later\n" }
-    try expect(pending.text == "# Later\n" && pending.loadError == nil && !pending.missing, "missing file loads once written")
+    spin(3) { pending.text == "# Later\n\nSecond.\n" }
+    try expect(pending.text == "# Later\n\nSecond.\n" && pending.loadError == nil && !pending.missing, "missing file loads once written")
+    try expect(pending.lineJump?.line == 2, "a jump waiting for the file survives its load")
     spin(0.3)
     try "# Later v2\n".write(to: later, atomically: true, encoding: .utf8)
     spin(3) { pending.text == "# Later v2\n" }
     try expect(pending.text == "# Later v2\n", "watching resumes after a missing file appears")
+    try expect(pending.lineJump == nil, "the next replacement drops it")
 
     // One file through a symlinked path shares its tab.
     let link = projectDir.appendingPathComponent("plan-link.md")
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: plan)
     let tabs = dock.docs.count
-    m.openMarkdown(link.path)
+    m.openPanelDocument(link.path)
     try expect(dock.docs.count == tabs && dock.selected === doc, "symlink reuses the tab")
     m.closeMarkdown(pending, in: dock)
 

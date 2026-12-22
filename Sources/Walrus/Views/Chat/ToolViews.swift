@@ -81,18 +81,19 @@ struct ToolBody: View {
           } label: {
             HStack(spacing: 4) {
               Image(systemName: "chevron.right").font(.system(size: 7.5, weight: .semibold))
-              Text("SHOW INPUT")
+              Text("Show input")
             }
-            .font(Theme.mono(9.5, .semibold))
+            .font(Theme.ui(11, .semibold))
             .foregroundStyle(Theme.textMuted)
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
         } else {
-          Text("INPUT")
-            .font(Theme.mono(9.5, .semibold))
-            .foregroundStyle(Theme.textMuted)
-          OutputText(text: raw, maxHeight: 120, disclosure: disclosure, index: nil)
+          let request = CommandRequest(tool)
+          SectionLabel(request == nil ? "Input" : "Command")
+          OutputText(
+            text: request?.command ?? CommandRequest.visible(raw), maxHeight: 120, disclosure: disclosure, index: nil)
+          if let request { CommandFields(fields: request.fields) }
         }
       }
     }
@@ -159,8 +160,7 @@ struct OutputText: View {
       .frame(height: estimatedHeight)
 
       Button {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        NSPasteboard.copyText(text)
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
       } label: {
@@ -168,15 +168,13 @@ struct OutputText: View {
           .font(.system(size: 10))
           .foregroundStyle(copied ? Theme.green : Theme.textMuted)
           .padding(5)
-          .background(Theme.panel.opacity(0.9), in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.panel.opacity(0.9))
       }
       .buttonStyle(.plain)
       .padding(6)
       .help("Copy output")
     }
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.sidebar, radius: Theme.radius)
   }
 }
 
@@ -186,8 +184,6 @@ struct ToolRow: View {
   var cwd: String? = nil
   var onOpenFile: ((String) -> Void)? = nil
   @State var disclosure = RowDisclosure()
-  @State private var hover = false
-  @State private var chipHover = false
 
   private var hasDetail: Bool {
     !tool.content.isEmpty || !(tool.rawInput ?? "").isEmpty
@@ -214,74 +210,9 @@ struct ToolRow: View {
 
   private var row: some View {
     VStack(alignment: .leading, spacing: 6) {
-      HStack(spacing: 6) {
-        Button {
-          if hasDetail { toggleExpanded() }
-        } label: {
-          HStack(spacing: 8) {
-            Image(systemName: toolIcon(tool.kind))
-              .font(.system(size: 10.5))
-              .foregroundStyle(tool.status == "failed" ? Theme.red : toolTint(tool.kind))
-              .frame(width: 15)
-            Text(tool.title)
-              .font(Theme.ui(12, .medium))
-              .lineLimit(1).truncationMode(.middle)
-              .foregroundStyle(tool.status == "failed" ? Theme.red : Theme.textDim)
-            Spacer(minLength: 4)
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-
-        if let loc = tool.locations.first, onOpenFile != nil || !tool.title.contains(lastComponent(loc)) {
-          if let onOpenFile {
-            Button {
-              FileActions.open(FileReference.resolve(loc, cwd: cwd ?? "/")?.absolutePath ?? loc) { _ in
-                onOpenFile(normalizePath(loc, cwd: cwd))
-              }
-            } label: {
-              Text(lastComponent(loc))
-                .font(Theme.mono(11))
-                .foregroundStyle(chipHover ? Theme.text : Theme.textMuted)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-                .fileHoverStyle($chipHover)
-            }
-            .buttonStyle(.plain)
-            .fileContextMenu(path: loc, cwd: cwd)
-            .help("Open \(loc) in the viewer (⌘-click: default app)")
-          } else {
-            Text(lastComponent(loc))
-              .font(Theme.mono(11))
-              .foregroundStyle(Theme.textMuted)
-              .lineLimit(1)
-          }
-        }
-
-        ToolStatusIcon(status: tool.status)
-
-        if hasDetail {
-          Button(action: toggleExpanded) {
-            Image(systemName: "chevron.right")
-              .font(.system(size: 8.5, weight: .semibold))
-              .foregroundStyle(Theme.textFaint)
-              .rotationEffect(.degrees(expanded ? 90 : 0))
-              .frame(width: 14, height: 14)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.horizontal, 9).padding(.vertical, 5)
-      .background(
-        expanded ? Theme.panel : (hover ? Theme.raised.opacity(0.65) : Theme.sidebar.opacity(0.45)),
-        in: RoundedRectangle(cornerRadius: Theme.radius)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius)
-          .stroke(expanded ? Theme.border : (hover ? Theme.border.opacity(0.6) : .clear), lineWidth: 1)
-      )
-      .onHover { hover = $0 }
+      ToolRowHeader(
+        tool: tool, cwd: cwd, onOpenFile: onOpenFile, expanded: expanded, hasDetail: hasDetail,
+        toggle: toggleExpanded)
 
       if expanded && hasDetail {
         ToolBody(tool: tool, cwd: cwd, onOpenFile: onOpenFile, disclosure: disclosure)
@@ -295,6 +226,91 @@ struct ToolRow: View {
     .onChange(of: tool.status) { _, newStatus in
       if newStatus == "failed" { disclosure.expanded = true }
     }
+  }
+}
+
+/// A tool row's title bar. Its own view so the pointer passing over it re-renders only
+/// the bar: with the hover state on `ToolRow`, every enter and exit also rebuilt an
+/// expanded row's output (`OutputPreview` scans all of it) and its diff's text.
+private struct ToolRowHeader: View {
+  let tool: ToolInfo
+  let cwd: String?
+  let onOpenFile: ((String) -> Void)?
+  let expanded: Bool
+  let hasDetail: Bool
+  let toggle: () -> Void
+  @State private var hover = false
+  @State private var chipHover = false
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Button {
+        if hasDetail { toggle() }
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: toolIcon(tool.kind))
+            .font(.system(size: 10.5))
+            .foregroundStyle(tool.status == "failed" ? Theme.red : toolTint(tool.kind))
+            .frame(width: 15)
+          Text(tool.title)
+            .font(Theme.ui(12, .medium))
+            .lineLimit(1).truncationMode(.middle)
+            .foregroundStyle(tool.status == "failed" ? Theme.red : Theme.textDim)
+          Spacer(minLength: 4)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if let loc = tool.locations.first, onOpenFile != nil || !tool.title.contains(lastComponent(loc)) {
+        if let onOpenFile {
+          Button {
+            FileActions.open(FileReference.resolve(loc, cwd: cwd ?? "/")?.absolutePath ?? loc) { _ in
+              onOpenFile(normalizePath(loc, cwd: cwd))
+            }
+          } label: {
+            Text(lastComponent(loc))
+              .font(Theme.mono(11))
+              .foregroundStyle(chipHover ? Theme.text : Theme.textMuted)
+              .padding(.horizontal, 5).padding(.vertical, 1)
+              .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+              .fileHoverStyle($chipHover)
+          }
+          .buttonStyle(.plain)
+          .fileContextMenu(path: loc, cwd: cwd)
+          .help("Open \(loc) in the viewer (⌘-click: default app)")
+        } else {
+          Text(lastComponent(loc))
+            .font(Theme.mono(11))
+            .foregroundStyle(Theme.textMuted)
+            .lineLimit(1)
+        }
+      }
+
+      ToolStatusIcon(status: tool.status)
+
+      if hasDetail {
+        Button(action: toggle) {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(Theme.textFaint)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+            .frame(width: 14, height: 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+    }
+    .padding(.horizontal, 9).padding(.vertical, 5)
+    .background(
+      expanded ? Theme.panel : (hover ? Theme.raised.opacity(0.65) : Theme.sidebar.opacity(0.45)),
+      in: RoundedRectangle(cornerRadius: Theme.radius)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: Theme.radius)
+        .stroke(expanded ? Theme.border : (hover ? Theme.border.opacity(0.6) : .clear), lineWidth: 1)
+    )
+    .onHover { hover = $0 }
   }
 
   private func lastComponent(_ p: String) -> String {
@@ -351,15 +367,11 @@ struct PlanCard: View {
     }
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, radius: Theme.radiusLarge)
     // A menu rather than `.textSelection` on every entry: many small selectable Texts are
     // the costliest thing to mount in a transcript (see DiffView.block).
     .contextMenu {
-      Button("Copy Plan") {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(planText, forType: .string)
-      }
+      Button("Copy Plan") { NSPasteboard.copyText(planText) }
     }
   }
 
@@ -377,6 +389,58 @@ struct PlanCard: View {
   }
 }
 
+/// The fields sent beside a command, one per line.
+private struct CommandFields: View {
+  let fields: [CommandRequest.Field]
+
+  var body: some View {
+    if !fields.isEmpty {
+      Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
+        ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+          GridRow {
+            Text(field.name).font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
+            Text(field.value).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+        }
+      }
+      .textSelection(.enabled)
+    }
+  }
+}
+
+/// What an approval would run or send, in full: long lines wrap instead of running off the
+/// side, and text too long for the card says how much there is before it scrolls.
+private struct ApprovalText: View {
+  let text: String
+  private static let maxLines = 24
+
+  var body: some View {
+    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+    let long = lines > Self.maxLines || text.count > 2_000
+    VStack(alignment: .leading, spacing: 6) {
+      Group {
+        if long { ScrollView { content }.scrollIndicators(.visible).frame(height: 360) } else { content }
+      }
+      .outlined(Theme.sidebar, radius: Theme.radius)
+      if long {
+        Text(lines > 1 ? "\(lines) lines. Scroll to read them all before you allow it." : "Long text. Scroll to read it all before you allow it.")
+          .font(Theme.ui(11, .medium)).foregroundStyle(Theme.amber)
+      }
+    }
+  }
+
+  private var content: some View {
+    Text(text)
+      .font(Theme.mono(12)).foregroundStyle(Theme.text)
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(10)
+  }
+}
+
 struct PermissionCard: View {
   let prompt: PermissionPrompt
   let respond: (String) -> Void
@@ -389,26 +453,57 @@ struct PermissionCard: View {
     return o?.id == firstAllow?.id ? nil : o
   }
 
+  private var request: CommandRequest? { prompt.tool.flatMap(CommandRequest.init) }
+
+  /// Agents title a request with the command itself, cut to fit. The whole command is right
+  /// below, so the title only says what is being asked.
+  private var title: String {
+    guard let tool = prompt.tool else { return "Permission requested" }
+    return request == nil ? tool.title : "Run this command?"
+  }
+
+  private func content(besides request: CommandRequest) -> ToolInfo? {
+    guard var tool = prompt.tool else { return nil }
+    let shown = Set(request.fields.map(\.value) + [request.command])
+    tool.content.removeAll {
+      if case .text(let t) = $0 { return shown.contains(t.trimmingCharacters(in: .whitespacesAndNewlines)) }
+      return false
+    }
+    return tool.content.isEmpty ? nil : tool
+  }
+
   var body: some View {
+    let request = request
     HStack(spacing: 0) {
-      Rectangle().fill(Theme.amber).frame(width: 3)
-      VStack(alignment: .leading, spacing: 10) {
+      VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 8) {
           Image(systemName: toolIcon(prompt.tool?.kind))
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(Theme.amber)
-          Text(prompt.tool?.title ?? "Permission requested")
+          Text(title)
             .font(Theme.ui(12.5, .semibold))
             .foregroundStyle(Theme.text)
             .lineLimit(2)
           Spacer()
-          Text("APPROVAL REQUIRED")
-            .font(Theme.mono(9.5, .semibold))
+          Text("Needs approval")
+            .font(Theme.ui(11, .semibold))
             .foregroundStyle(Theme.amber)
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(Theme.amber.opacity(0.14), in: Capsule())
         }
-        if let t = prompt.tool { ToolBody(tool: t, showRaw: t.content.isEmpty) }
+        if let request {
+          ApprovalText(text: request.command)
+          CommandFields(fields: request.fields)
+          // Agents repeat the description as content; anything else they attach still shows.
+          if let extra = content(besides: request) { ToolBody(tool: extra, showRaw: false) }
+        } else if let t = prompt.tool {
+          // A diff already shows what an edit does, with its raw input behind "Show input".
+          ToolBody(tool: t, showRaw: t.hasDiff)
+          if !t.hasDiff, let raw = t.rawInput, !raw.isEmpty {
+            SectionLabel("Input")
+            ApprovalText(text: CommandRequest.visible(raw))
+          }
+        }
         HStack(spacing: 8) {
           ForEach(prompt.options) { o in
             let isAllow = o.kind.hasPrefix("allow")
@@ -440,10 +535,9 @@ struct PermissionCard: View {
           }
         }
       }
-      .padding(12)
+      .padding(14)
     }
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.amber.opacity(0.38), lineWidth: 1))
+    .outlined(Theme.panel, stroke: Theme.amber.opacity(0.5), radius: Theme.radiusLarge)
     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
   }
 

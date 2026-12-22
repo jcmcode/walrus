@@ -3,7 +3,7 @@ import SwiftUI
 import WalrusCore
 
 @MainActor
-enum ComposerSnapshots {
+enum ComposerSnapshots: SnapshotArea {
   private static func ch(_ id: String, _ name: String, _ d: String? = nil) -> SessionChoice {
     SessionChoice(id: id, name: name, detail: d)
   }
@@ -84,22 +84,33 @@ enum ComposerSnapshots {
     return path
   }
 
+  /// A real file for the tray's file chip: a chip whose file is missing renders as unavailable.
+  private static func sampleFile(_ name: String) -> String {
+    let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("walrus-snap-files")
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = (dir as NSString).appendingPathComponent(name)
+    try? Data("// swift-tools-version: 6.2\n".utf8).write(to: URL(fileURLWithPath: path))
+    return path
+  }
+
   static func render(_ r: Snapshots.Renderer) {
     let s = session("claude")
     let atts = [
       PromptBuilder.attachment(path: sampleImage("a", .systemTeal, .systemIndigo)),
       PromptBuilder.attachment(path: sampleImage("b", .systemOrange, .systemPink)),
-      Attachment(kind: .file, path: "/Users/dev/walrus/Package.swift"),
+      Attachment(kind: .file, path: sampleFile("Package.swift")),
     ]
     r.model.draftAttachments[s.thread.id] = atts
     r.model.drafts[s.thread.id] = "The sidebar overlaps the header at narrow widths.\nScreenshots attached."
-    r.shot("composer-attachments", CGSize(width: 800, height: 200), settle: 0.6) {
+    /// The composer at the foot of its pane.
+    func composer(_ s: ThreadSession) -> some View {
       VStack {
         Spacer(minLength: 0)
         ComposerView(session: s)
       }
       .background(Theme.bg)
     }
+    r.shot("composer-attachments", CGSize(width: 800, height: 200), settle: 0.6) { composer(s) }
     r.model.drafts[s.thread.id] = nil
     r.shot("composer-drop-overlay", CGSize(width: 800, height: 320), settle: 0.3) {
       VStack {
@@ -122,16 +133,17 @@ enum ComposerSnapshots {
     }
     r.model.draftAttachments[s.thread.id] = nil
 
+    let refused = session("claude")
+    r.model.restoreDraft(refused.thread.id, [ReturnedPrompt(text: "Run the tests again.")])
+    refused.submissionNotice = ThreadSession.transcriptSaveRefusal
+    r.shot("composer-transcript-refusal", CGSize(width: 380, height: 170)) {
+      ComposerView(session: refused)
+    }
+
     for agent in ["claude", "codex", "antigravity"] {
       let s = session(agent)
       for w in [800.0, 380.0, 340.0] {
-        r.shot("composer-\(agent)-\(Int(w))", CGSize(width: w, height: 110)) {
-          VStack {
-            Spacer(minLength: 0)
-            ComposerView(session: s)
-          }
-          .background(Theme.bg)
-        }
+        r.shot("composer-\(agent)-\(Int(w))", CGSize(width: w, height: 110)) { composer(s) }
       }
     }
     ComposerKeyChecks.run(r, session: session("claude"))

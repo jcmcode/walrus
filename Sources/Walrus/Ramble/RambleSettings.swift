@@ -7,7 +7,7 @@ struct RambleSettings: View {
   @Environment(AppModel.self) private var model
 
   private var offer: AgentOffer? {
-    model.rambleAgentOffers.first { $0.id == model.config.planner.agent }
+    model.cachedAgentOffers.first { $0.id == model.config.planner.agent }
   }
 
   var body: some View {
@@ -50,6 +50,7 @@ struct RambleSettings: View {
       }
     }
     .formStyle(.grouped)
+    .onAppear { model.refreshStatusOffers() }
   }
 
   private var modelChoices: [String] {

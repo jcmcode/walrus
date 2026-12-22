@@ -60,6 +60,9 @@ final class SessionHost: SubagentHost {
   private var setupNotices: [WorktreeSetupNotice] = [] {
     didSet { if !setupNotices.isEmpty { wakeClient() } }
   }
+  private var worktreeRemovedNotices: [WorktreeRemovedNotice] = [] {
+    didSet { if !worktreeRemovedNotices.isEmpty { wakeClient() } }
+  }
   /// Prompts on their way back to composers. Their bubbles have left the transcript, so one
   /// stays here until a window answers that it saved it (`host/returned`): delivering it is
   /// not enough, the window can die between reading a delivery and writing the draft.
@@ -79,6 +82,8 @@ final class SessionHost: SubagentHost {
   private var takesPrompts: Bool { windowFeatures.contains(SessionHostFeature.returnReceipts.rawValue) }
   /// Whether the attached window reads `SessionDelivery.setupNotices`.
   private var takesSetupNotices: Bool { windowFeatures.contains(SessionHostFeature.worktreeSetupNotices.rawValue) }
+  /// Whether the attached window reads `SessionDelivery.worktreeRemovedNotices`.
+  private var takesWorktreeNotices: Bool { windowFeatures.contains(SessionHostFeature.worktreeControl.rawValue) }
   private var pending: SessionDelivery?
   private var sequence = 0
   private var ownerWatch: DispatchSourceProcess?
@@ -124,6 +129,17 @@ final class SessionHost: SubagentHost {
         returned += back.prompts.map { (threads[back.thread.id] ?? back.thread, $0, false) }
       }
     }
+    // The journal is written before the transcript that drops the bubbles; a host that died
+    // in between left both. The journal is the copy that goes back to a composer, so the
+    // bubbles go now, before any window or session sees them.
+    var journaled: [UUID: Set<String>] = [:]
+    for entry in returned { if let id = entry.prompt.id { journaled[entry.thread.id, default: []].insert(id) } }
+    for (thread, ids) in journaled {
+      let items = store.loadTranscript(thread)
+      let kept = items.filter { !($0.kind == .user && ids.contains($0.id)) }
+      if kept.count != items.count { store.saveTranscript(thread, kept) }
+    }
+    store.flush()
     coordinator.host = self
     coordinator.browser = browser
     try control.start()
@@ -144,6 +160,11 @@ final class SessionHost: SubagentHost {
   func reportWorktreeSetup(_ notice: WorktreeSetupNotice) {
     guard threads[notice.thread.id] != nil else { return }
     setupNotices.append(notice)
+  }
+
+  func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
+    guard threads[notice.thread.id] != nil else { return }
+    worktreeRemovedNotices.append(notice)
   }
   func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
   func childThreads(of parentID: UUID) -> [ThreadInfo] {
@@ -180,8 +201,10 @@ final class SessionHost: SubagentHost {
     let (cached, fingerprint) = await Task.detached(priority: .userInitiated) {
       var items = store.loadTranscript(id)
       guard fingerprinting else { return (items, nil as TranscriptFingerprint?) }
-      // What the session's init will make of it, so the digest is of the rows it shows.
+      // What the session's init will make of it, so the digest is of the rows it shows: a
+      // window that still shows a dead queue's prompts as waiting gets the settled rows.
       TranscriptReducer.stopSubagents(in: &items, includeAsync: true)
+      if let settled = ThreadSession.settleOrphanedQueue(items) { items = settled }
       return (items, TranscriptFingerprint(items))
     }.value
     // Another request (a subagent spawn, an older GUI's overlapping control) may have built it meanwhile.
@@ -207,7 +230,7 @@ final class SessionHost: SubagentHost {
       else { rowEdits[thread.id] = nil }
       dirty.insert(thread.id)
     }
-    s.onItemsChange = { [weak self] items in self?.store.saveTranscript(thread.id, items) }
+    s.persistTranscript(in: store)
     s.onNeedsInput = { [weak self, weak s] info in
       if info.isHidden { s?.answerPlannerPermission() }
       else { self?.notices.append(.permission(info)) }
@@ -322,13 +345,18 @@ final class SessionHost: SubagentHost {
     return true
   }
 
-  private func deliver(after ack: Int, restoring: Bool) throws -> JSON {
+  /// Only replayable changes belong here. A send adds its own result to the reply,
+  /// even when it repeats a delivery the window hasn't acknowledged yet.
+  private func delivery(after ack: Int, restoring: Bool) -> SessionDelivery {
     if let last = pending, ack < last.sequence {
       // Its returned prompts are still in `returned`, waiting for their receipts.
       if restoring {
         notices = last.notices + notices
         if let prev = last.setupNotices { setupNotices = prev + setupNotices }
-      } else { return try .packet(last) }
+        if let prev = last.worktreeRemovedNotices { worktreeRemovedNotices = prev + worktreeRemovedNotices }
+      } else {
+        return last
+      }
     }
     if restoring {
       rowEdits.removeAll()
@@ -336,6 +364,7 @@ final class SessionHost: SubagentHost {
     }
     let back = takesPrompts ? returnsToSend(all: restoring) : []
     let setup = takesSetupNotices && !setupNotices.isEmpty ? setupNotices : nil
+    let removed = takesWorktreeNotices && !worktreeRemovedNotices.isEmpty ? worktreeRemovedNotices : nil
     let changes = dirty.compactMap { id -> SessionChange? in
       guard let s = sessions[id] else { return nil }
       let change = SessionChange(s, changedRows: rowEdits[id])
@@ -345,14 +374,16 @@ final class SessionHost: SubagentHost {
     }.sorted { ($0.state.thread.subagentDepth ?? 0) < ($1.state.thread.subagentDepth ?? 0) }
     dirty.removeAll()
     sequence += 1
-    let batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
+    var batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
       installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
       features: restoring ? features : nil, returned: back.isEmpty ? nil : back, setupNotices: setup)
+    batch.worktreeRemovedNotices = removed
     installRequested = false
     pending = batch
     notices.removeAll()
     setupNotices.removeAll()
-    return try .packet(batch)
+    worktreeRemovedNotices.removeAll()
+    return batch
   }
 
   private func requestInstall(_ method: String, pid: Int?) throws -> JSON {
@@ -383,7 +414,7 @@ final class SessionHost: SubagentHost {
       if !takesPrompts, !returned.isEmpty { putBackReturns() }
       // A new GUI can fail to decode a newer host. Keep the update handoff live
       // until it has successfully applied the snapshot and claimed ownership.
-      return try deliver(after: ack, restoring: true)
+      return try .packet(delivery(after: ack, restoring: true))
     case "host/claim":
       guard let pid = p["pid"]?.int, pid > 1, pid <= Int(Int32.max),
         handingOff || owner == pid_t(pid) else {
@@ -393,10 +424,23 @@ final class SessionHost: SubagentHost {
       releaseGeneration += 1  // cancels the release timer
       watchOwner(pid_t(pid))
       return .null
-    case "host/drain": return try deliver(after: ack, restoring: false)
+    case "host/drain": return try .packet(delivery(after: ack, restoring: false))
     case "host/returned":
       // The window has these in a saved draft: only now are they no longer the host's to keep.
       let ids = Set(p["ids"]?.array?.compactMap(\.string) ?? [])
+      // Only once the transcripts without their bubbles are on disk: the journal entry is
+      // what removes a bubble a crash left behind (see `init`).
+      let owners = Set(returned.filter { $0.prompt.id.map(ids.contains) ?? false }.map(\.thread.id))
+      // The newest save of each asked for now postdates the bubbles' removal; wait for that
+      // one, not just for whatever was queued (a replacement save can sit behind a flush).
+      let store = store
+      let versions = owners.map { ($0, store.transcriptVersion($0)) }
+      let landed = await Task.detached(priority: .utility) {
+        versions.allSatisfy { $0.1 == 0 || store.waitForTranscript($0.0, version: $0.1) }
+      }.value
+      guard landed else {
+        throw RPCError(code: RPCError.internalError, message: "Could not save the transcript")
+      }
       let before = returned
       returned.removeAll { $0.prompt.id.map(ids.contains) ?? false }
       guard saveReturns() else {
@@ -408,6 +452,7 @@ final class SessionHost: SubagentHost {
       return .null
     case "host/wake":
       if !dirty.isEmpty || !notices.isEmpty || (takesSetupNotices && !setupNotices.isEmpty)
+        || (takesWorktreeNotices && !worktreeRemovedNotices.isEmpty)
         || (takesPrompts && returned.contains { !$0.sent }) || installRequested || finished { return true }
       // A reattached GUI supersedes an outstanding wait from the previous connection.
       return await withCheckedContinuation { next in
@@ -441,14 +486,48 @@ final class SessionHost: SubagentHost {
       if fresh, let cache, let fingerprint, cache.matches(fingerprint) {
         rowEdits[info.id] = []
       }
+      var accepted: [String]?
+      var submissionRefusal: String?
       switch action {
       case .connect, .send:
         guard s.spec.enabled else {
           throw RPCError(code: RPCError.invalidParams, message: "Enable this agent in Settings before starting a turn.")
         }
-        if case .send(let text, let files) = action { s.send(text, attachments: files) }
-        else { s.connect() }
-      case .cancel: s.cancel()
+        if case .send(let text, let files) = action {
+          // A window that keeps an outbox names the prompt; the reply says it is queued.
+          let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
+          let expected = p["ifHostStopCount"]?.int
+          let thread = info.id
+          if let submission {
+            func journaled() -> Bool {
+              returned.contains { $0.thread.id == thread && $0.prompt.id == submission }
+            }
+            if journaled() {
+              accepted = [submission]
+            } else if let pending = s.submitNamed(text, attachments: files, id: submission, ifStopCount: expected) {
+              // The writer may take the prompt or Stop may return it while the wait
+              // for the transcript is outstanding. Resolve all copies of this action once.
+              let saved: Bool
+              if pending.accepted == nil {
+                let version = store.transcriptVersion(thread), store = store
+                saved = await Task.detached(priority: .userInitiated) {
+                  store.waitForTranscript(thread, version: version)
+                }.value
+              } else { saved = false }
+              if s.acceptsSubmission(pending, transcriptSaved: saved, returned: journaled()) {
+                accepted = [submission]
+              } else {
+                submissionRefusal = ThreadSession.transcriptSaveRefusal
+              }
+            } else if let expected, expected != s.stopCount {
+              submissionRefusal = "Your message wasn’t sent because the thread was stopped."
+            }
+          } else if !s.submit(text, attachments: files, id: nil, ifStopCount: expected),
+            let expected, expected != s.stopCount {
+            submissionRefusal = "Your message wasn’t sent because the thread was stopped."
+          }
+        } else { s.connect() }
+      case .cancel: s.cancelTurn()  // the requesting mirror already counted this Stop
       case .respond(let id, let choice): s.respond(promptID: id, optionID: choice)
       case .mode(let id): s.setMode(id)
       case .model(let id): s.setModel(id)
@@ -462,13 +541,38 @@ final class SessionHost: SubagentHost {
         // while the click travelled, a different prompt has failed since and is not resent.
         if let errorID, errorID == s.retryItemID { s.retry() }
       case .unqueue(let id, let edit): s.removeQueued(id, edit: edit)
+      case .steer(let id): s.steerQueued(id)
+      case .switchAgent(let id) where id == s.thread.agent:
+        break  // a repeat of a switch already made
+      case .switchAgent(let id):
+        let spec = resolvedSpec(id)
+        guard spec.enabled else {
+          throw RPCError(code: RPCError.invalidParams, message: "Enable \(spec.name) in Settings before switching to it.")
+        }
+        guard s.switchAgent(to: spec) else {
+          throw RPCError(code: RPCError.invalidParams, message: "Wait for the current turn to finish before switching agents.")
+        }
       case .editThread(let original, let edit):
         // A GUI edit must preserve agent-assigned IDs and preferences changed since delivery.
         let merged = try ThreadInfo.mergingChanges(from: original, to: edit, into: s.thread)
         s.updateThread { $0 = merged }
       }
       dirty.insert(info.id)
-      return try deliver(after: ack, restoring: false)
+      var reply = delivery(after: ack, restoring: false)
+      reply.accepted = accepted
+      reply.submissionRefusal = submissionRefusal
+      return try .packet(reply)
+    case "host/prepareWorktreeRemoval":
+      // The window is about to remove a checkout its threads stay on (Remove Worktree,
+      // archiving). Only a window that saw `worktreeControl` in the attach reply sends it.
+      let ids = try p["ids"].required([UUID].self)
+      let requireIdle = p["requireIdle"]?.bool ?? true
+      switch await coordinator.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle) {
+      case .busy(let id): return .string(id.uuidString)
+      case .ready, .unsupported:
+        for id in ids where sessions[id] != nil { dirty.insert(id) }
+        return .null
+      }
     case "host/cancelSpawns":
       coordinator.noteSessionCancelled(try p["id"].required(UUID.self))
       return .null
@@ -487,11 +591,16 @@ final class SessionHost: SubagentHost {
       // ended before the reply: the GUI removes the worktree next, and a copy still running
       // would write into it or bring its terminal back.
       await WorktreeSetupRuns.cancelAndWait([id])
+      // Nor while a `finish_agent_worktree remove` of it still runs: that one re-checks the
+      // thread after each wait and stops, or finishes its git work before this goes on.
       threads[id] = nil
+      await coordinator.waitForWorktreeRemovals(for: [id])
       rowEdits[id] = nil
+      observed.remove(id)
       dirty.remove(id)
       notices.removeAll { $0.threadID == id }
       setupNotices.removeAll { $0.thread.id == id }
+      worktreeRemovedNotices.removeAll { $0.thread.id == id }
       returned.removeAll { $0.thread.id == id }
       saveReturns()
       store.deleteTranscript(id)
@@ -536,13 +645,10 @@ final class SessionHost: SubagentHost {
       release("Walrus is restarting or quitting. Try again in a moment.")
       return true
     case "host/quit":
+      shutdown()
       // A window that asks for them gets the queues it is stopping back in the reply, with
       // anything still waiting for a receipt (it skips what it had saved).
-      guard p["returns"]?.bool == true, takesPrompts else {
-        shutdown()
-        return try .packet(sessions.values.map(\.thread))
-      }
-      shutdown()
+      guard p["returns"]?.bool == true, takesPrompts else { return try .packet(sessions.values.map(\.thread)) }
       // The file keeps them: this reply may never be read. The next host offers them
       // again and that window's receipt, or its skipping them, settles it.
       let back = returnsToSend(all: true)
@@ -554,7 +660,8 @@ final class SessionHost: SubagentHost {
   /// Only the host can tell whether an adapter can reload or a bridge caller is still waiting.
   /// Check and shut down in one main-actor turn so no new work can start between them.
   private func canRetire(after ack: Int) -> Bool {
-    dirty.isEmpty && notices.isEmpty && (!takesSetupNotices || setupNotices.isEmpty) && !installRequested
+    dirty.isEmpty && notices.isEmpty && (!takesSetupNotices || setupNotices.isEmpty)
+      && (!takesWorktreeNotices || worktreeRemovedNotices.isEmpty) && !installRequested
       && (pending == nil || pending?.sequence == ack) && idleEnoughToStop
   }
 
@@ -587,9 +694,11 @@ final class SessionHost: SubagentHost {
   /// No window came back, so nobody will receive the threads' final state the way Quit
   /// delivers it. Merge it into the saved index for the next launch: the session IDs that let
   /// a thread resume, and subagent threads spawned since the window left (with any worktree).
-  /// Only into an index that was read successfully, never over an unreadable or missing one.
+  /// Only into an index that decoded, never over an unreadable or missing one. A partly readable
+  /// one is merged too, because the sessions' state matters more, but only after `loadMergeable`
+  /// keeps a copy of the file, since saving rewrites it without what couldn't be read.
   private func saveIndexForNextLaunch() {
-    guard var index = store.loadIfReadable() else { return }
+    guard var index = store.loadMergeable() else { return }
     let projectIDs = Set(index.projects.map(\.id))
     var changed = false
     for thread in sessions.values.map(\.thread) {

@@ -4,7 +4,7 @@ import WalrusCore
 func statusLifecycle2Tests(_ t: T) throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: root) }
-  let store = Store(stateURL: root.appendingPathComponent("state.json"), threadsDir: root.appendingPathComponent("threads"))
+  let store = makeStore(in: root)
   let workDir = root.appendingPathComponent("status")
   let user = ThreadInfo(projectID: UUID(), agent: "example", cwd: root.appendingPathComponent("project").path)
   let encoder = JSONEncoder()

@@ -18,7 +18,7 @@ final class SubagentNavigator {
   static let shared = SubagentNavigator()
   /// Outermost-first navigation stack.
   var path: [SubagentTarget] = []
-  /// Root thread whose `SubagentStrip` owns the sheet presentation.
+  /// Root thread whose `SubagentButton` owns the sheet presentation.
   var ownerThreadID: UUID?
 
   func show(_ target: SubagentTarget, owner: UUID? = nil) {
@@ -33,6 +33,11 @@ final class SubagentNavigator {
   func open(_ target: SubagentTarget, owner: UUID?) {
     ownerThreadID = owner
     path = [target]
+  }
+
+  /// A row in the panel or list: inside the sheet it pushes onto the stack, otherwise it opens the sheet.
+  func select(_ target: SubagentTarget, inSheet: Bool, owner: UUID?) {
+    if inSheet { show(target) } else { open(target, owner: owner) }
   }
 
   func back() {
@@ -57,16 +62,9 @@ enum WalrusSubagentLink {
 
   static func extractThreadID(from tool: ToolInfo) -> UUID? {
     guard isWalrusSubagentTool(tool) else { return nil }
-    var candidates: [String] = []
-    for c in tool.content {
-      if case .text(let s) = c { candidates.append(s) }
-    }
-    if let out = tool.rawOutput { candidates.append(out) }
-    if let inp = tool.rawInput { candidates.append(inp) }
-    for text in candidates {
-      if let id = extractUUID(named: "subagent_id", in: text) { return id }
-    }
-    return nil
+    let texts = tool.content.compactMap { if case .text(let s) = $0 { s } else { nil } }
+    return (texts + [tool.rawOutput, tool.rawInput].compactMap { $0 }).lazy
+      .compactMap { extractUUID(named: "subagent_id", in: $0) }.first
   }
 
   private static func extractUUID(named key: String, in text: String) -> UUID? {
@@ -165,23 +163,29 @@ struct CrossSubagentStatusIcon: View {
 }
 
 /// "12s", "3m 04s"; ticks every second while running.
+///
+/// A running subagent's time is an AppKit text layer set on a timer (`LiveElapsedLabel`), not
+/// a `TimelineView`: that re-lays out the enclosing transcript card, strip or header every
+/// tick for as long as the subagent runs.
 struct ElapsedText: View {
   let info: SubagentInfo
-  var font: Font = Theme.mono(10.5)
+  /// Bumped when the label gets wider, so SwiftUI asks for its size again (see `LiveElapsedLabel`).
+  @State private var widthRevision = 0
+  var size: CGFloat = 10.5
   var color: Color = Theme.textMuted
 
   var body: some View {
     if info.isRunning {
-      TimelineView(.periodic(from: .now, by: 1)) { ctx in
-        label(info.elapsed(at: ctx.date))
-      }
+      LiveElapsedLabel(
+        startedAt: info.startedAt, size: size, color: color,
+        fontName: ThemeState.shared.resolvedMonoFontName, revision: widthRevision,
+        onResize: { widthRevision &+= 1 }
+      )
+      .accessibilityLabel(Self.format(info.elapsed()))
     } else {
-      label(info.reportedDurationMs.map { Double($0) / 1000 } ?? info.elapsed())
+      Text(Self.format(info.reportedDurationMs.map { Double($0) / 1000 } ?? info.elapsed()))
+        .font(Theme.mono(size)).foregroundStyle(color).monospacedDigit()
     }
-  }
-
-  private func label(_ t: TimeInterval) -> some View {
-    Text(Self.format(t)).font(font).foregroundStyle(color).monospacedDigit()
   }
 
   static func format(_ t: TimeInterval) -> String {
@@ -192,47 +196,47 @@ struct ElapsedText: View {
   }
 }
 
-private func displayName(_ info: SubagentInfo) -> String {
+func subagentName(_ info: SubagentInfo) -> String {
   info.name.isEmpty ? (info.agentType ?? "Subagent") : info.name
 }
 
-private func crossDisplayName(_ thread: ThreadInfo) -> String {
+func crossSubagentName(_ thread: ThreadInfo) -> String {
   if let role = thread.subagentRole, !role.isEmpty { return role }
   return thread.title
 }
 
 /// What the subagent is doing now (running) or what it concluded.
-private func activityLine(_ info: SubagentInfo) -> String? {
+func subagentActivityLine(_ info: SubagentInfo) -> String? {
   if info.isRunning {
     if let last = info.visibleChildren.last(where: { $0.kind == .tool })?.tool { return last.title }
-    return info.prompt.map(firstLine)
+    return info.prompt.map(subagentFirstLine)
   }
-  if let r = info.result, !r.isEmpty { return firstLine(r) }
+  if let r = info.result, !r.isEmpty { return subagentFirstLine(r) }
   switch info.status {
   case .stopped: return "Stopped before reporting back"
   case .failed: return "Failed"
-  default: return info.prompt.map(firstLine)
+  default: return info.prompt.map(subagentFirstLine)
   }
 }
 
 @MainActor
-private func crossActivityLine(thread: ThreadInfo, session: ThreadSession?) -> String? {
+func crossSubagentActivityLine(_ session: ThreadSession?) -> String? {
   guard let session else { return nil }
   // `summary`, not `items`: a streaming child would otherwise re-render this card in its
   // parent's transcript on every flush and rescan the child's whole transcript each time.
   let summary = session.summary
   if session.isBusy {
     if let title = summary.lastToolTitle { return title }
-    if let prompt = summary.lastUserPrompt { return firstLine(prompt) }
+    if let prompt = summary.lastUserPrompt { return subagentFirstLine(prompt) }
     return "Working…"
   }
-  if let err = session.lastError, !err.isEmpty { return firstLine(err) }
-  if let reply = summary.replyLine { return firstLine(reply) }
-  return summary.lastUserPrompt.map(firstLine)
+  if let err = session.lastError, !err.isEmpty { return subagentFirstLine(err) }
+  if let reply = summary.replyLine { return subagentFirstLine(reply) }
+  return summary.lastUserPrompt.map(subagentFirstLine)
 }
 
 /// First non-empty line, with light markdown markup removed (for one-line previews).
-private func firstLine(_ s: String) -> String {
+func subagentFirstLine(_ s: String) -> String {
   var line = s.split(whereSeparator: \.isNewline)
     .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     .map { String($0).trimmingCharacters(in: .whitespaces) } ?? s
@@ -241,14 +245,21 @@ private func firstLine(_ s: String) -> String {
   return line
 }
 
-private func copySubagentID(_ id: UUID) {
-  NSPasteboard.general.clearContents()
-  NSPasteboard.general.setString(id.uuidString.lowercased(), forType: .string)
+@MainActor
+func copySubagentID(_ id: UUID) { NSPasteboard.copyText(id.uuidString.lowercased()) }
+
+/// The one-line summary under a detail header: whatever is known, in order.
+@MainActor
+private func subagentMetaLine(_ parts: [String?]) -> some View {
+  Text(parts.compactMap { $0 }.joined(separator: "  ·  "))
+    .font(Theme.mono(10.5))
+    .foregroundStyle(Theme.textMuted)
+    .lineLimit(1)
 }
 
-/// Small capsule tag (agent name, nested count) on a cross-agent card.
+/// Small capsule tag: agent name and nested count on a cross-agent card, readiness in setup.
 @MainActor
-private func subagentTag(_ text: String, color: Color) -> some View {
+func subagentTag(_ text: String, color: Color) -> some View {
   Text(text)
     .font(Theme.mono(9.5, .medium))
     .foregroundStyle(color)
@@ -298,10 +309,10 @@ private func subagentCloseButton(action: @escaping () -> Void) -> some View {
 extension View {
   /// Panel fill, rounded clip and hover border shared by both transcript cards.
   fileprivate func subagentCardChrome(hover: Bool) -> some View {
-    background(hover ? Theme.raised : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius + 1))
-      .clipShape(RoundedRectangle(cornerRadius: Theme.radius + 1))
+    background(hover ? Theme.raised : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+      .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
       .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius + 1)
+        RoundedRectangle(cornerRadius: Theme.radiusLarge)
           .stroke(hover ? Theme.borderStrong : Theme.border, lineWidth: 1)
       )
       .contentShape(Rectangle())
@@ -318,27 +329,21 @@ struct SubagentCard: View {
 
   var body: some View {
     let info = tool.subagent!
-    let tint = subagentTint(info.status)
     Button {
       SubagentNavigator.shared.show(.native(toolID: tool.id, ownerThreadID: nil))
     } label: {
       HStack(spacing: 0) {
-        Rectangle().fill(tint.opacity(info.isRunning ? 0.9 : 0.55)).frame(width: 2.5)
         VStack(alignment: .leading, spacing: 6) {
           HStack(spacing: 7) {
-            Image(systemName: "point.3.connected.trianglepath.dotted")
+            Image(systemName: "arrow.triangle.branch")
               .font(.system(size: 11, weight: .medium))
-              .foregroundStyle(Theme.purple)
-            Text(displayName(info))
+              .foregroundStyle(Theme.textMuted)
+            Text(subagentName(info))
               .font(Theme.ui(12.5, .semibold))
               .foregroundStyle(Theme.text)
               .lineLimit(1).truncationMode(.tail)
             if let type = info.agentType {
-              Text(type)
-                .font(Theme.mono(9.5, .medium))
-                .foregroundStyle(Theme.purple)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(Theme.purple.opacity(0.13), in: Capsule())
+              Text(type).font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
             }
             if info.isAsync {
               Image(systemName: "moon.zzz")
@@ -351,7 +356,7 @@ struct SubagentCard: View {
             ElapsedText(info: info)
           }
           HStack(spacing: 6) {
-            if let line = activityLine(info) {
+            if let line = subagentActivityLine(info) {
               Text(line)
                 .font(Theme.ui(11.5))
                 .foregroundStyle(info.isRunning ? Theme.textDim : Theme.textMuted)
@@ -396,11 +401,10 @@ struct CrossSubagentCard: View {
       SubagentNavigator.shared.show(.session(threadID: thread.id), owner: thread.parentThreadID)
     } label: {
       HStack(spacing: 0) {
-        Rectangle().fill(tint.opacity(running ? 0.95 : 0.55)).frame(width: 2.5)
         VStack(alignment: .leading, spacing: 6) {
           HStack(spacing: 7) {
             AgentLogo(agent: thread.agent, size: 12)
-            Text(crossDisplayName(thread))
+            Text(crossSubagentName(thread))
               .font(Theme.ui(12.5, .semibold))
               .foregroundStyle(Theme.text)
               .lineLimit(1).truncationMode(.tail)
@@ -419,7 +423,7 @@ struct CrossSubagentCard: View {
               .foregroundStyle(running ? tint : Theme.textMuted)
           }
           HStack(spacing: 6) {
-            if let line = crossActivityLine(thread: thread, session: liveSession) {
+            if let line = crossSubagentActivityLine(liveSession) {
               Text(line)
                 .font(Theme.ui(11.5))
                 .foregroundStyle(running ? Theme.textDim : Theme.textMuted)
@@ -444,248 +448,41 @@ struct CrossSubagentCard: View {
   }
 }
 
-// MARK: - Strip hovering above the composer
-
-/// Unified subagents bar hovering above the chatbar: shows both harness-native subagents
-/// and Walrus cross-agent subagent sessions (Claude, Codex, Antigravity, etc.).
-/// Click any chip to open its detailed interactive view.
-struct SubagentStrip: View {
-  let session: ThreadSession
-  /// True on top-level panes (presents the sheet). False inside the sheet itself (pushes onto the stack).
-  var presentsSheet: Bool = true
-  @Environment(AppModel.self) private var model
-  private var nav: SubagentNavigator { SubagentNavigator.shared }
-
-  var body: some View {
-    let nativeSubs = session.recentSubagents
-    let crossSubs = model.childThreads(of: session.thread.id)
-    let _ = nav.path  // observe so the sheet reacts when a card/chip is clicked
-    let _ = nav.ownerThreadID
-    VStack(spacing: 0) {
-      Color.clear.frame(height: 0)
-      if !nativeSubs.isEmpty || !crossSubs.isEmpty {
-        strip(nativeSubs: nativeSubs, crossSubs: crossSubs)
-      }
-    }
-    .sheet(isPresented: presented) {
-      SubagentDetailView(
-        session: session,
-        onOpenFile: { path in
-          let thread = session.thread
-          if let target = FileReference.resolve(path, cwd: thread.cwd), FileReference.isMarkdown(target.absolutePath) {
-            presented.wrappedValue = false
-            model.openMarkdown(target.absolutePath, project: thread.projectID)
-          } else {
-            model.openFile(path, in: thread.cwd)
-          }
-        }
-      )
-      .environment(model)
-      .font(.system(size: model.config.chatFontSize))
-      .environment(\.chatFontSize, model.config.chatFontSize)
-      .frame(minWidth: 680, idealWidth: 840, minHeight: 520, idealHeight: 720)
-    }
-  }
-
-  /// Shown when this strip's session owns the open subagent sheet.
-  private var presented: Binding<Bool> {
-    Binding(
-      get: {
-        guard presentsSheet, let first = nav.path.first else { return false }
-        if let owner = nav.ownerThreadID {
-          return owner == session.thread.id
-        }
-        switch first {
-        case .native(let toolID, _):
-          return session.subagentTool(toolID) != nil
-        case .session(let childID):
-          return model.childThreads(of: session.thread.id).contains { $0.id == childID }
-        }
-      },
-      set: { if !$0 { nav.close() } })
-  }
-
-  private func strip(nativeSubs: [SubagentEntry], crossSubs: [ThreadInfo]) -> some View {
-    let nativeRunning = nativeSubs.filter(\.info.isRunning).count
-    let crossRunning = crossSubs.filter { model.existingSession($0.id)?.isBusy == true }.count
-    let running = nativeRunning + crossRunning
-    let total = nativeSubs.count + crossSubs.count
-
-    return HStack(spacing: 8) {
-      HStack(spacing: 5) {
-        Image(systemName: "point.3.connected.trianglepath.dotted")
-          .font(.system(size: 10, weight: .medium))
-          .foregroundStyle(running > 0 ? Theme.accent : Theme.purple)
-        Text(running > 0 ? "\(running) RUNNING" : "SUBAGENTS (\(total))")
-          .font(Theme.mono(9.5, .semibold))
-          .foregroundStyle(Theme.textMuted)
-          .fixedSize()
-      }
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          ForEach(crossSubs) { child in
-            CrossSubagentChip(thread: child, inSheet: !presentsSheet, ownerThreadID: session.thread.id)
-          }
-          ForEach(nativeSubs) { s in
-            SubagentChip(entry: s, inSheet: !presentsSheet, ownerThreadID: session.thread.id)
-          }
-        }
-        .padding(.vertical, 1).padding(.horizontal, 1)
-      }
-    }
-    .padding(.horizontal, 12).padding(.vertical, 6)
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radiusLarge + 2))
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.radiusLarge + 2)
-        .stroke(running > 0 ? Theme.accent.opacity(0.32) : Theme.border, lineWidth: 1)
-    )
-    .padding(.horizontal, 26).padding(.top, 4)
-    .frame(maxWidth: 832)
-    .frame(maxWidth: .infinity)
-  }
-}
-
-struct CrossSubagentChip: View {
-  @Environment(AppModel.self) private var model
-  let thread: ThreadInfo
-  var inSheet: Bool = false
-  var ownerThreadID: UUID
-  @State private var hover = false
-
-  var body: some View {
-    let liveSession = model.existingSession(thread.id)
-    let status = liveSession?.status ?? .idle
-    let running = liveSession?.isBusy == true
-    let accent = Theme.agentColor(thread.agent)
-    let nested = model.childThreads(of: thread.id).count + (liveSession?.subagents.count ?? 0)
-    let agentName = model.config.agent(thread.agent)?.name ?? thread.agent
-
-    HStack(spacing: 0) {
-      Button(action: openThread) {
-        HStack(spacing: 5) {
-          AgentLogo(agent: thread.agent, size: 11)
-          CrossSubagentStatusIcon(status: status, agent: thread.agent, size: 9)
-          Text(crossDisplayName(thread))
-            .font(Theme.ui(11.5, .medium))
-            .foregroundStyle(running ? Theme.text : Theme.textDim)
-            .lineLimit(1).truncationMode(.tail)
-            .frame(maxWidth: 180, alignment: .leading)
-            .fixedSize(horizontal: true, vertical: false)
-          if nested > 0 {
-            Text("+\(nested)")
-              .font(Theme.mono(9.5, .semibold))
-              .foregroundStyle(Theme.purple)
-              .padding(.horizontal, 4).padding(.vertical, 0.5)
-              .background(Theme.purple.opacity(0.14), in: Capsule())
-          }
-        }
-        .padding(.leading, 7).padding(.trailing, 8).padding(.vertical, 3.5)
-        .contentShape(Capsule())
-      }
-      .buttonStyle(.plain)
-      .help("\(agentName) subagent — click to open full interactive view")
-      if let page = model.browsers.page(thread: thread.id) {
-        ShowBrowserButton(page: page, compact: true)
-          .padding(.trailing, 3)
-      }
-    }
-    .background(hover ? Theme.raised : Theme.panel, in: Capsule())
-    .overlay(
-      Capsule().strokeBorder(
-        running ? accent.opacity(0.55) : (hover ? Theme.borderStrong : Theme.border),
-        lineWidth: 1)
-      .allowsHitTesting(false)
-    )
-    .onHover { hover = $0 }
-    .contextMenu {
-      Button("Open Full View", action: openThread)
-      Button("Open in Split Pane") {
-        model.placeThread(thread.id, beside: ownerThreadID, edge: .trailing)
-      }
-      if running, let liveSession {
-        Button("Stop Subagent") { liveSession.cancel() }
-      }
-      Divider()
-      Button("Copy Subagent ID") { copySubagentID(thread.id) }
-      if thread.isWorktree {
-        Button("Reveal Worktree in Finder") {
-          NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
-        }
-      }
-      Divider()
-      Button("Delete Subagent", role: .destructive) {
-        if SubagentNavigator.shared.path.contains(.session(threadID: thread.id)) {
-          SubagentNavigator.shared.close()
-        }
-        model.deleteThread(thread)
-      }
-    }
-  }
-
-  private func openThread() {
-    let target = SubagentTarget.session(threadID: thread.id)
-    if inSheet {
-      SubagentNavigator.shared.show(target)
-    } else {
-      SubagentNavigator.shared.open(target, owner: ownerThreadID)
-    }
-  }
-}
-
-struct SubagentChip: View {
-  let entry: SubagentEntry
-  var inSheet: Bool = false
-  var ownerThreadID: UUID? = nil
-  @State private var hover = false
-
-  var body: some View {
-    let info = entry.info
-    Button {
-      let target = SubagentTarget.native(toolID: entry.id, ownerThreadID: ownerThreadID)
-      if inSheet {
-        SubagentNavigator.shared.show(target)
-      } else {
-        SubagentNavigator.shared.open(target, owner: ownerThreadID)
-      }
-    } label: {
-      HStack(spacing: 5) {
-        SubagentStatusIcon(status: info.status, size: 9)
-        Text(displayName(info))
-          .font(Theme.ui(11.5, .medium))
-          .foregroundStyle(info.isRunning ? Theme.text : Theme.textDim)
-          .lineLimit(1).truncationMode(.tail)
-          .frame(maxWidth: 180, alignment: .leading)
-          .fixedSize(horizontal: true, vertical: false)
-        ElapsedText(info: info, font: Theme.mono(10), color: Theme.textFaint)
-      }
-      .padding(.leading, 6).padding(.trailing, 8).padding(.vertical, 3.5)
-      .background(hover ? Theme.raised : Theme.panel, in: Capsule())
-      .overlay(
-        Capsule().stroke(
-          info.isRunning ? Theme.purple.opacity(0.45) : (hover ? Theme.borderStrong : Theme.border),
-          lineWidth: 1)
-      )
-      .contentShape(Capsule())
-    }
-    .buttonStyle(.plain)
-    .onHover { hover = $0 }
-    .help(
-      [info.agentType, info.prompt.map(firstLine)].compactMap { $0 }.joined(separator: " — "))
-  }
-}
-
 // MARK: - Detail ("jump into" a subagent)
+
+/// Where the top and bottom of the transcript sit in the detail scroll view's space. The top
+/// moves only when the user scrolls; the bottom also moves when content grows.
+private struct DetailMarkers: Equatable {
+  var top: CGFloat?
+  var bottom: CGFloat?
+}
+
+private struct DetailMarkersKey: PreferenceKey {
+  static let defaultValue = DetailMarkers()
+  static func reduce(value: inout DetailMarkers, nextValue: () -> DetailMarkers) {
+    let n = nextValue()
+    if let t = n.top { value.top = t }
+    if let b = n.bottom { value.bottom = b }
+  }
+}
+
+/// Last seen content top. A reference type so updating it on every scroll frame redraws nothing.
+private final class ScrollMemory { var top: CGFloat? }
 
 /// Detailed view for either a harness-native subagent transcript OR a full interactive
 /// Walrus cross-agent subagent session (with its own composer and nested subagents).
 struct SubagentDetailView: View {
   let session: ThreadSession
-  var onOpenFile: ((String) -> Void)? = nil
+  var onOpenFile: ((String, ThreadInfo) -> Void)? = nil
   /// Snapshot/testing: show this native tool id instead of the navigator's.
   var fixedID: String? = nil
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var promptExpanded = false
+  @State private var pinnedToBottom = true
+  @State private var viewportHeight: CGFloat = 0
+  /// Plain storage, not state: only read in the preference callback, never drawn.
+  @State private var memory = ScrollMemory()
   private var nav: SubagentNavigator { SubagentNavigator.shared }
 
   private var currentTarget: SubagentTarget? {
@@ -712,8 +509,8 @@ struct SubagentDetailView: View {
         }
       case .native(let toolID, let ownerID):
         let ownerSession = ownerID.flatMap { model.existingSession($0) } ?? session
-        if let tool = ownerSession.subagentTool(toolID), let info = tool.subagent {
-          header(tool, info)
+        if let info = ownerSession.subagentTool(toolID)?.subagent {
+          header(info)
           Hairline()
           content(info, ownerSession: ownerSession)
         } else {
@@ -738,10 +535,10 @@ struct SubagentDetailView: View {
     let prev = nav.path[nav.path.count - 2]
     switch prev {
     case .session(let id):
-      return model.threadInfo(for: id).map(crossDisplayName) ?? "Back"
+      return model.threadInfo(for: id).map(crossSubagentName) ?? "Back"
     case .native(let toolID, let ownerID):
       let s = ownerID.flatMap { model.existingSession($0) } ?? session
-      return s.subagentTool(toolID)?.subagent.map(displayName) ?? "Back"
+      return s.subagentTool(toolID)?.subagent.map(subagentName) ?? "Back"
     }
   }
 
@@ -750,7 +547,7 @@ struct SubagentDetailView: View {
     dismiss()
   }
 
-  private func header(_ tool: ToolInfo, _ info: SubagentInfo) -> some View {
+  private func header(_ info: SubagentInfo) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 8) {
         if fixedID == nil && nav.path.count > 1 {
@@ -759,7 +556,7 @@ struct SubagentDetailView: View {
         Image(systemName: "point.3.connected.trianglepath.dotted")
           .font(.system(size: 13, weight: .medium))
           .foregroundStyle(Theme.purple)
-        Text(displayName(info))
+        Text(subagentName(info))
           .font(Theme.ui(14, .semibold))
           .foregroundStyle(Theme.text)
           .lineLimit(1).truncationMode(.tail)
@@ -769,25 +566,19 @@ struct SubagentDetailView: View {
           Text(subagentStatusLabel(info.status))
             .font(Theme.ui(11.5, .medium))
             .foregroundStyle(subagentTint(info.status))
-          ElapsedText(info: info, font: Theme.mono(11))
+          ElapsedText(info: info, size: 11)
         }
         .padding(.horizontal, 8).padding(.vertical, 3)
         .background(subagentTint(info.status).opacity(0.1), in: Capsule())
         subagentCloseButton { close() }
       }
-      HStack(spacing: 6) {
-        let meta: [String] = [
-          info.agentType,
-          info.model,
-          info.toolCount == 1 ? "1 tool call" : "\(info.toolCount) tool calls",
-          info.isAsync ? "background" : nil,
-          info.startedAt.formatted(date: .omitted, time: .shortened),
-        ].compactMap { $0 }
-        Text(meta.joined(separator: "  ·  "))
-          .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textMuted)
-          .lineLimit(1)
-      }
+      subagentMetaLine([
+        info.agentType,
+        info.model,
+        info.toolCount == 1 ? "1 tool call" : "\(info.toolCount) tool calls",
+        info.isAsync ? "background" : nil,
+        info.startedAt.formatted(date: .omitted, time: .shortened),
+      ])
     }
     .padding(.horizontal, 18).padding(.vertical, 12)
     .background(Theme.sidebar)
@@ -795,6 +586,10 @@ struct SubagentDetailView: View {
 
   private func content(_ info: SubagentInfo, ownerSession: ThreadSession) -> some View {
     let kids = info.visibleChildren
+    let thread = ownerSession.thread
+    let links = FileLinkContext(baseDir: thread.cwd, owner: "subagent-\(thread.id)", acceptsLine: true) { path in
+      onOpenFile?(path, thread)
+    }
     return ScrollViewReader { proxy in
       ScrollView {
         // Eager on purpose, like the sidebar (603b094). A live sample of a hung 0.1.77 showed
@@ -803,10 +598,10 @@ struct SubagentDetailView: View {
         // every pass and never settled. A subagent holds tens of mostly collapsed rows.
         VStack(alignment: .leading, spacing: 0) {
           if let prompt = info.prompt, !prompt.isEmpty {
-            section("PROMPT")
+            section("Prompt")
             promptBox(prompt).padding(.bottom, 18)
           }
-          section("ACTIVITY")
+          section("Activity")
           if kids.isEmpty && !info.isRunning {
             Text(
               info.agentID != nil && info.prompt == nil
@@ -819,7 +614,7 @@ struct SubagentDetailView: View {
           ForEach(Array(kids.enumerated()), id: \.element.id) { i, item in
             ChatItemView(
               item: item, agentID: ownerSession.spec.id, cwd: ownerSession.thread.cwd,
-              live: info.isRunning && i == kids.count - 1, onOpenFile: onOpenFile
+              live: info.isRunning && i == kids.count - 1, onOpenFile: links.open
             )
             .padding(.top, i == 0 ? 0 : (item.kind == .tool && kids[i - 1].kind == .tool ? 3 : 12))
           }
@@ -827,24 +622,48 @@ struct SubagentDetailView: View {
             WorkingIndicator(agentColor: Theme.purple).padding(.top, 12)
           }
           if let result = info.result, !result.isEmpty {
-            section("RESULT").padding(.top, 20)
+            section("Result").padding(.top, 20)
             resultBox(result, failed: info.status == .failed)
           }
           Color.clear.frame(height: 24).id("bottom")
+            .background(GeometryReader { g in
+              Color.clear.preference(
+                key: DetailMarkersKey.self,
+                value: DetailMarkers(bottom: g.frame(in: .named("detailScroll")).minY))
+            })
         }
+        .background(GeometryReader { g in
+          Color.clear.preference(
+            key: DetailMarkersKey.self,
+            value: DetailMarkers(top: g.frame(in: .named("detailScroll")).minY))
+        })
         .padding(.horizontal, 22).padding(.top, 16)
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
       }
-      .onChange(of: kids.count) { proxy.scrollTo("bottom", anchor: .bottom) }
+      .coordinateSpace(name: "detailScroll")
+      .background(GeometryReader { g in
+        Color.clear.onChange(of: g.size.height, initial: true) { _, h in viewportHeight = h }
+      })
+      .onPreferenceChange(DetailMarkersKey.self) { m in
+        // Unpin only when the content top rises (the user scrolled up): growth at the end
+        // moves the bottom marker but never the top. Re-pin once the end is back in view.
+        if let top = m.top {
+          if let last = memory.top, top > last + 1, pinnedToBottom { pinnedToBottom = false }
+          memory.top = top
+        }
+        if let bottom = m.bottom, bottom <= viewportHeight + 24, !pinnedToBottom {
+          pinnedToBottom = true
+        }
+      }
+      // Follow new activity only while the user is at the bottom; scrolling up to read stays put.
+      .onChange(of: kids.count) { if pinnedToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+      .environment(\.fileLinks, links)
     }
   }
 
   private func section(_ title: String) -> some View {
-    Text(title)
-      .font(Theme.mono(9.5, .semibold))
-      .foregroundStyle(Theme.textFaint)
-      .padding(.bottom, 7)
+    SectionLabel(title).padding(.bottom, 7)
   }
 
   private func promptBox(_ prompt: String) -> some View {
@@ -865,8 +684,7 @@ struct SubagentDetailView: View {
       }
     }
     .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, radius: Theme.radiusLarge)
   }
 
   private func resultBox(_ text: String, failed: Bool) -> some View {
@@ -874,20 +692,19 @@ struct SubagentDetailView: View {
     return HStack(spacing: 0) {
       Rectangle().fill(tint.opacity(0.6)).frame(width: 2.5)
       MarkdownView(text: text, selectableProse: true)
-        .textSelection(.enabled)
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .background(tint.opacity(0.05), in: RoundedRectangle(cornerRadius: Theme.radius + 1))
-    .clipShape(RoundedRectangle(cornerRadius: Theme.radius + 1))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius + 1).stroke(tint.opacity(0.25), lineWidth: 1))
+    .background(tint.opacity(0.05), in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(tint.opacity(0.25), lineWidth: 1))
   }
 }
 
 // MARK: - Full interactive detail view for a Walrus cross-agent subagent
 
 /// Renders a spawned cross-agent subagent as a complete interactive session:
-/// full live transcript, nested SubagentStrip above its composer, and its own ComposerView
+/// full live transcript, its own subagents in the header, and its own ComposerView
 /// so you can talk to it directly or dock it into a split pane.
 private struct CrossSubagentDetailView: View {
   @Environment(AppModel.self) private var model
@@ -908,10 +725,18 @@ private struct CrossSubagentDetailView: View {
       header(session: session)
       Hairline()
       if let session {
-        let canCompose = !session.thread.archived && !session.handedOff
+        let unavailable = model.unavailableAgentMessage(for: session.thread)
+        let canCompose = !session.thread.archived && unavailable == nil && !session.handedOff
         VStack(spacing: 0) {
           TranscriptView(session: session)
-          SubagentStrip(session: session, presentsSheet: false)
+          // As in `ThreadView`: a subagent whose worktree is gone, or going, says so here too.
+          if model.missingWorktrees.contains(session.thread.id) {
+            WorktreeRemovedBanner(thread: session.thread)
+          } else if model.worktreeWork.contains(session.thread.id) {
+            WorktreeRemovingBanner()
+          } else if let unavailable, !session.thread.archived {
+            AgentUnavailableBanner(message: unavailable)
+          }
           ComposerView(session: session, dropTargeted: $composerDropTargeted)
             .disabled(!canCompose)
         }
@@ -943,7 +768,7 @@ private struct CrossSubagentDetailView: View {
       HStack(spacing: 8) {
         if canGoBack { subagentBackButton(backLabel, action: onBack) }
         AgentLogo(agent: childThread.agent, size: 14)
-        Text(crossDisplayName(childThread))
+        Text(crossSubagentName(childThread))
           .font(Theme.ui(14, .semibold))
           .foregroundStyle(Theme.text)
           .lineLimit(1).truncationMode(.tail)
@@ -953,6 +778,7 @@ private struct CrossSubagentDetailView: View {
           .padding(.horizontal, 6).padding(.vertical, 1.5)
           .background(Theme.agentColor(childThread.agent).opacity(0.14), in: Capsule())
         Spacer(minLength: 8)
+        if let session { SubagentButton(session: session, presentsSheet: false) }
         HStack(spacing: 5) {
           CrossSubagentStatusIcon(status: status, agent: childThread.agent, size: 10)
           Text(threadStatusLabel(status))
@@ -997,21 +823,15 @@ private struct CrossSubagentDetailView: View {
         subagentCloseButton(action: onClose)
       }
 
-      HStack(spacing: 6) {
-        let meta: [String] = [
-          session?.currentModel ?? childThread.model,
-          session?.currentMode ?? childThread.mode,
-          childThread.branch.map { childThread.isWorktree ? "worktree: \($0)" : $0 },
-          turns > 0 ? (turns == 1 ? "1 turn" : "\(turns) turns") : nil,
-          toolCount > 0 ? (toolCount == 1 ? "1 tool call" : "\(toolCount) tool calls") : nil,
-          nested > 0 ? "\(nested) nested" : nil,
-          childThread.created.formatted(date: .omitted, time: .shortened),
-        ].compactMap { $0 }
-        Text(meta.joined(separator: "  ·  "))
-          .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textMuted)
-          .lineLimit(1)
-      }
+      subagentMetaLine([
+        session?.currentModel ?? childThread.model,
+        session?.currentMode ?? childThread.mode,
+        childThread.branch.map { childThread.isWorktree ? "worktree: \($0)" : $0 },
+        turns > 0 ? (turns == 1 ? "1 turn" : "\(turns) turns") : nil,
+        toolCount > 0 ? (toolCount == 1 ? "1 tool call" : "\(toolCount) tool calls") : nil,
+        nested > 0 ? "\(nested) nested" : nil,
+        childThread.created.formatted(date: .omitted, time: .shortened),
+      ])
     }
     .padding(.horizontal, 18).padding(.vertical, 12)
     .background(Theme.sidebar)
@@ -1028,5 +848,125 @@ private struct CrossSubagentDetailView: View {
         .background(Theme.raised, in: RoundedRectangle(cornerRadius: 5))
     }
     .buttonStyle(.plain)
+  }
+}
+
+/// A running subagent's elapsed time. Like `TurnElapsedLabel`, the string lives in a text layer
+/// that a timer sets once a second, so a tick costs no SwiftUI body pass and no layout. Unlike
+/// it, the label hugs its text (it sits in chips and headers of different fonts); its width
+/// changes only when the text gets longer ("9s" to "10s", "59s" to "1m 00s"), which is
+/// rare, and only then is the intrinsic size invalidated.
+struct LiveElapsedLabel: NSViewRepresentable {
+  let startedAt: Date
+  let size: CGFloat
+  let color: Color
+  /// The configured mono font, passed in so a Settings change reaches `updateNSView`.
+  let fontName: String?
+  /// Changes when the label widens; it makes SwiftUI call `updateNSView` and `sizeThatFits`
+  /// again, which `invalidateIntrinsicContentSize` alone doesn't promise once `sizeThatFits`
+  /// is implemented.
+  let revision: Int
+  let onResize: () -> Void
+
+  func makeNSView(context: Context) -> LiveView { LiveView(startedAt: startedAt, size: size) }
+
+  func updateNSView(_ view: LiveView, context: Context) {
+    view.onResize = onResize
+    view.configure(startedAt: startedAt, size: size, color: NSColor(color), fontName: fontName)
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: LiveView, context: Context) -> CGSize? {
+    nsView.intrinsicContentSize
+  }
+
+  final class LiveView: NSView {
+    private var startedAt: Date
+    private var size: CGFloat
+    private var color = NSColor.secondaryLabelColor
+    private var timer: Timer?
+    private var shown = ""
+    var onResize: (() -> Void)?
+    private var fontName: String?
+    private var textSize = CGSize(width: 1, height: 12)
+    private let text = CATextLayer()
+
+    init(startedAt: Date, size: CGFloat) {
+      self.startedAt = startedAt
+      self.size = size
+      super.init(frame: .zero)
+      wantsLayer = true
+      layerContentsRedrawPolicy = .never
+      text.alignmentMode = .left
+      text.actions = ["contents": NSNull(), "string": NSNull(), "foregroundColor": NSNull(), "bounds": NSNull(), "position": NSNull()]
+      layer?.addSublayer(text)
+      applyFont()
+      tick()
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { textSize }
+
+    func configure(startedAt: Date, size: CGFloat, color: NSColor, fontName: String?) {
+      var dirty = false
+      if self.fontName != fontName { self.fontName = fontName; applyFont(); dirty = true }
+      if self.startedAt != startedAt { self.startedAt = startedAt; dirty = true }
+      if self.size != size { self.size = size; applyFont(); dirty = true }
+      if self.color != color { self.color = color; dirty = true }
+      if dirty { shown = ""; tick() }
+    }
+
+    /// The `NSFont` twin of `Theme.mono`.
+    private func monoFont(_ size: CGFloat) -> NSFont {
+      if let name = fontName, let font = NSFont(name: name, size: size) { return font }
+      return .monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    private func applyFont() {
+      let font = monoFont(size)
+      text.font = font
+      text.fontSize = size
+      shown = ""
+    }
+
+    /// Only a view in a window ticks: a closed transcript stops its timer.
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      timer?.invalidate()
+      timer = nil
+      guard let window else { return }
+      text.contentsScale = window.backingScaleFactor
+      tick()
+      let next = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.tick() }
+      }
+      next.tolerance = 0.2
+      RunLoop.main.add(next, forMode: .common)
+      timer = next
+    }
+
+    override func viewDidChangeBackingProperties() {
+      super.viewDidChangeBackingProperties()
+      if let window { text.contentsScale = window.backingScaleFactor }
+    }
+
+    private func tick() {
+      let label = ElapsedText.format(max(0, Date().timeIntervalSince(startedAt)))
+      guard label != shown else { return }
+      shown = label
+      let font = monoFont(size)
+      let measured = (label as NSString).size(withAttributes: [.font: font])
+      let fit = CGSize(width: ceil(measured.width), height: ceil(measured.height))
+      text.foregroundColor = color.cgColor
+      text.string = label
+      text.frame = CGRect(origin: .zero, size: fit)
+      if fit != textSize {
+        let grew = fit.width != textSize.width
+        textSize = fit
+        invalidateIntrinsicContentSize()
+        // A wider label must be laid out again. State is changed outside the view update.
+        if grew { DispatchQueue.main.async { [weak self] in self?.onResize?() } }
+      }
+    }
   }
 }

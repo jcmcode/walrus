@@ -11,6 +11,7 @@ extension AppModel {
   /// the branch graph, each of which replaces the workspace (see `RootView.detail`).
   var showingWorkspace: Bool {
     kanbanProject == nil && openRambleID == nil && githubProject == nil && gitGraphProject == nil
+      && newChatProject == nil
   }
 
   /// Threads in the order the sidebar lists them (groups keep their members together):
@@ -57,15 +58,29 @@ extension AppModel {
     }
   }
 
+  /// Where ⇧⌘J walks from: the active pane, or the chat it belongs to when it is that chat's
+  /// own terminal or browser beside it (as `WorkspaceLayout.watchedPane` reads it), so
+  /// focusing the chat's terminal after a jump doesn't restart the walk.
+  private var attentionCursor: UUID? {
+    guard let active = selection else { return nil }
+    // Only an owner actually in view: behind its zoomed terminal (or under the markdown
+    // panel) the chat isn't in front, so jumping to it is not "already there".
+    guard let owner = workspace.owner(of: active), owner != active,
+      workspace.watchedPane(covered: markdownCoveredPanes) == owner
+    else { return active }
+    return owner
+  }
+
   private func nextAttention(in candidates: [ThreadNavigation.Candidate], waiting: [UUID: UUID]) -> UUID? {
-    let arrived = attentionJump.flatMap { $0.thread == selection ? $0.reason : nil }
+    let cursor = attentionCursor
+    let arrived = attentionJump.flatMap { $0.thread == cursor ? $0.reason : nil }
     // The selected thread's own subagent may be what is waiting, with the thread itself
     // already in front: then the jump is to that subagent, not to "nowhere".
-    let childToOpen = selection.flatMap { waiting[$0] }.map {
+    let childToOpen = cursor.flatMap { waiting[$0] }.map {
       !SubagentNavigator.shared.path.contains(.session(threadID: $0))
     }
     return ThreadNavigation.nextAttention(
-      from: selection, in: candidates, arrivedAs: arrived, currentHasMore: childToOpen == true)
+      from: cursor, in: candidates, arrivedAs: arrived, currentHasMore: childToOpen == true)
   }
 
   /// The thread ⇧⌘J would open, or nil when nothing else is waiting. Opening an unread
@@ -88,7 +103,7 @@ extension AppModel {
       return
     }
     let reason = candidates.first { $0.id == next }?.attention
-    let alreadyInFront = selection == next
+    let alreadyInFront = attentionCursor == next
     SubagentNavigator.shared.close()
     selection = next
     attentionJump = reason.map { (next, $0) }
@@ -127,17 +142,21 @@ extension AppModel {
     let state = NavigationGate.State(
       mainWindowKey: MainWindowFocus.shared.isKey && mainWindowHasKeyboard,
       sheetAttached: mainWindow?.attachedSheet != nil, paletteOpen: showPalette, focus: focus ?? keyboardFocus)
-    let possible: Bool
     let kind: NavigationGate.Action
     switch action {
-    case .cycle(let offset):
-      kind = .cycleThreads
-      possible = ThreadNavigation.step(from: selection, in: navigationThreads.map(\.id), by: offset) != nil
-    case .attention:
-      kind = .attention
-      possible = nextAttentionThread != nil
+    case .cycle: kind = .cycleThreads
+    case .attention: kind = .attention
     }
-    return NavigationGate.allows(kind, possible: possible, from: source, state: state)
+    // `possible` walks every thread (twice for attention), so it runs only once the window
+    // state alone would allow the action.
+    return NavigationGate.allows(kind, from: source, state: state) {
+      switch action {
+      case .cycle(let offset):
+        return ThreadNavigation.step(from: selection, in: navigationThreads.map(\.id), by: offset) != nil
+      case .attention:
+        return nextAttentionThread != nil
+      }
+    }
   }
 
   /// What is being typed into in the main window. ⌃Tab switches threads from a composer

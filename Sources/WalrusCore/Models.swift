@@ -28,6 +28,10 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   /// Files to copy and a command to run in each worktree Walrus creates for this project.
   /// Only ever set by the user in the app, never read from the repository. Older indexes omit it.
   public var worktreeSetup: WorktreeSetup?
+  /// Threads shown as unified chats (one chat, any agent underneath) rather than agent
+  /// sessions. Stored here, like `pinnedThreads`, because live sessions overwrite
+  /// `ThreadInfo`. Older indexes omit it.
+  public internal(set) var unifiedThreads: [UUID]?
 
   public init(id: UUID = UUID(), name: String, path: String) {
     self.id = id
@@ -41,16 +45,22 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     id = try c.decode(UUID.self, forKey: .id)
     name = try c.decode(String.self, forKey: .name)
     path = try c.decode(String.self, forKey: .path)
-    threadOrder = try c.decodeIfPresent([UUID].self, forKey: .threadOrder)
-    threadGroups = try c.decodeIfPresent([ThreadGroup].self, forKey: .threadGroups)
-    color = try c.decodeIfPresent(String.self, forKey: .color)
-    defaultAgent = try c.decodeIfPresent(String.self, forKey: .defaultAgent)
-    lastAgent = try c.decodeIfPresent(String.self, forKey: .lastAgent)
-    status = try? c.decodeIfPresent(ProjectStatus.self, forKey: .status)
-    kanban = try? c.decodeIfPresent(SessionKanban.self, forKey: .kanban)
-    pinnedThreads = try? c.decodeIfPresent([UUID].self, forKey: .pinnedThreads)
-    lastLaunch = try? c.decodeIfPresent([String: ThreadLaunchOptions].self, forKey: .lastLaunch)
-    worktreeSetup = try? c.decodeIfPresent(WorktreeSetup.self, forKey: .worktreeSetup)
+    // Only the identity above is essential. Everything else is a preference or cache, so a
+    // wrongly typed value loses that field (logged) and never the project, let alone the file.
+    func field<V: Decodable>(_ key: CodingKeys, _ type: V.Type) -> V? {
+      c.lenient(type, forKey: key, in: "project", decoder: decoder)
+    }
+    threadOrder = field(.threadOrder, [UUID].self)
+    threadGroups = field(.threadGroups, [ThreadGroup].self)
+    color = field(.color, String.self)
+    defaultAgent = field(.defaultAgent, String.self)
+    lastAgent = field(.lastAgent, String.self)
+    status = field(.status, ProjectStatus.self)
+    kanban = field(.kanban, SessionKanban.self)
+    pinnedThreads = field(.pinnedThreads, [UUID].self)
+    lastLaunch = field(.lastLaunch, [String: ThreadLaunchOptions].self)
+    worktreeSetup = field(.worktreeSetup, WorktreeSetup.self)
+    unifiedThreads = field(.unifiedThreads, [UUID].self)
   }
 }
 
@@ -103,6 +113,11 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   /// Title of the ramble a task came from. Kept after the ramble deletes itself, so its
   /// sessions still read as a group.
   public var rambleTitle: String?
+  /// Set when the user switched this thread to another agent and the new one hasn't yet
+  /// been sent the conversation so far: the id of the transcript row that marks the switch
+  /// (`ChatItem.agentSwitch`). The next prompt carries the handoff (`AgentHandoff`) and
+  /// clears it. Older indexes omit it.
+  public var pendingAgentHandoff: String?
 
   public var isSubagent: Bool { parentThreadID != nil }
   /// Hidden helper threads (ramble planners, status runs) stay out of the sidebar, palette,
@@ -230,6 +245,21 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   /// because nothing could take it back to a composer (additive; nil otherwise). Such a row
   /// is not a turn, so a `session/load` replay is not lined up against it.
   public var unsent: Bool?
+  /// On a user message: waiting in the queue of the process that runs the agent, not yet
+  /// written to it (additive; nil otherwise, and from builds before it). That process clears
+  /// it as it writes the prompt, so one found in a cached transcript outlived the queue that
+  /// held it (a crash): `ThreadSession.settleOrphanedQueue` shows it as never sent.
+  public var awaitingSend: Bool?
+  /// On a user message still `awaitingSend` (or settled as `unsent` from it): it was being
+  /// handed to the agent when last saved, so the agent may have it. A `session/load`
+  /// replay decides (`ThreadSession.replayAlignment`). Additive; nil otherwise.
+  public var dispatched: Bool?
+  /// Exact rendered forms of an outgoing attachment prompt. Keeping their hashes lets a
+  /// replay identify the turn even after an embedded file changes or its volume goes away.
+  package var promptDigests: [Data]?
+  /// On an info row: the thread switched agents here (additive; nil otherwise). Older builds
+  /// show the row's text instead.
+  public var agentSwitch: AgentSwitchNote?
 
   public init(
     id: String = UUID().uuidString, kind: Kind, text: String = "", tool: ToolInfo? = nil,

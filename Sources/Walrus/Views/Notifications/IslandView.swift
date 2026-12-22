@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WalrusCore
 
@@ -503,18 +504,7 @@ struct IslandView: View {
           .frame(width: 24, height: 24)
           .background(IslandPalette.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
         VStack(alignment: .leading, spacing: 1) {
-          HStack(spacing: 5) {
-            Text(row.thread.title)
-              .font(Theme.ui(12, .semibold))
-              .foregroundStyle(IslandPalette.ink)
-              .lineLimit(1)
-            if let project = island.model.project(for: row.thread) {
-              Text("· \(project.name)")
-                .font(Theme.ui(10.5))
-                .foregroundStyle(IslandPalette.inkMuted)
-                .lineLimit(1)
-            }
-          }
+          islandRowTitle(row.thread, project: island.model.project(for: row.thread), size: 12)
           HStack(spacing: 5) {
             Circle().fill(IslandPalette.amber).frame(width: 5, height: 5)
             Text(summary)
@@ -735,18 +725,7 @@ private struct IslandStandardRowView: View {
               .offset(x: 1, y: 1)
           }
           VStack(alignment: .leading, spacing: 2.5) {
-            HStack(spacing: 5) {
-              Text(row.thread.title)
-                .font(Theme.ui(12.5, .semibold))
-                .foregroundStyle(IslandPalette.ink)
-                .lineLimit(1)
-              if let project = island.model.project(for: row.thread) {
-                Text("· \(project.name)")
-                  .font(Theme.ui(10.5))
-                  .foregroundStyle(IslandPalette.inkMuted)
-                  .lineLimit(1)
-              }
-            }
+            islandRowTitle(row.thread, project: island.model.project(for: row.thread), size: 12.5)
             HStack(spacing: 5) {
               Text(detail ?? row.phase.label)
                 .lineLimit(1)
@@ -808,6 +787,23 @@ private struct IslandStandardRowView: View {
 
 // MARK: - Supporting Views & Shapes
 
+/// A session row's title with its project after it.
+@MainActor
+private func islandRowTitle(_ thread: ThreadInfo, project: Project?, size: CGFloat) -> some View {
+  HStack(spacing: 5) {
+    Text(thread.title)
+      .font(Theme.ui(size, .semibold))
+      .foregroundStyle(IslandPalette.ink)
+      .lineLimit(1)
+    if let project {
+      Text("· \(project.name)")
+        .font(Theme.ui(10.5))
+        .foregroundStyle(IslandPalette.inkMuted)
+        .lineLimit(1)
+    }
+  }
+}
+
 private struct IslandAgentLogo: View {
   let agent: String
   var size: CGFloat = 14
@@ -823,48 +819,94 @@ private struct IslandAgentLogo: View {
 }
 
 /// Compact 3-bar equalizer indicating live background agent work without distracting motion.
-private struct IslandEqualizer: View {
+///
+/// The bars are Core Animation layers, so the render server runs them and the main thread
+/// does nothing between frames. A `TimelineView` redrew and re-laid out the island 24 times a
+/// second, and the SwiftUI `repeatForever` that replaced it still re-evaluated the island's
+/// hosting view on every display frame (see `Shimmer`), for as long as one session was
+/// running, with Walrus in the background too, since the island stays on screen.
+private struct IslandEqualizer: NSViewRepresentable {
   let tint: Color
   let animate: Bool
-  @State private var raised = false
 
-  /// Each bar is a fixed-size capsule scaled by a `repeatForever` animation, so a long
-  /// turn costs no body or layout passes. A `TimelineView` redrew and re-laid out the
-  /// island 24 times a second for as long as one session was running.
-  var body: some View {
-    let rest: [CGFloat] = [0.45, 0.92, 0.62]
-    HStack(spacing: 2) {
-      ForEach(0..<3, id: \.self) { i in
-        // Scoped to the scale (like `StatusDot`): a plain `.animation(_:value:)` also takes
-        // any geometry change in the same transaction, so a bar mounted during the island's
-        // collapse could keep animating its position forever.
-        Capsule()
-          .fill(tint)
-          .frame(width: 2.2, height: 12)
-          .animation(
-            animate
-              ? .easeInOut(duration: [0.62, 0.5, 0.71][i]).repeatForever(autoreverses: true)
-                .delay(Double(i) * 0.17)
-              : nil
-          ) {
-            $0.scaleEffect(y: Self.scale(animate ? (raised ? 1 : 0) : rest[i]))
-          }
-      }
-    }
-    .frame(width: 14, height: 14)
-    .accessibilityHidden(true)
-    .onAppear { if animate { raised = true } }
-    .onChange(of: animate) { _, on in
-      // A running repeat only stops when the value changes without animation.
-      var reset = Transaction()
-      reset.disablesAnimations = true
-      withTransaction(reset) { raised = false }
-      if on { DispatchQueue.main.async { raised = true } }
-    }
+  func makeNSView(context: Context) -> BarsView { BarsView() }
+
+  func updateNSView(_ view: BarsView, context: Context) {
+    view.show(color: NSColor(tint), animate: animate)
   }
 
-  /// Bar height as a share of the 12pt capsule, matching the old 4.5–12pt range.
-  private static func scale(_ wave: CGFloat) -> CGFloat { (4.5 + wave * 7.5) / 12 }
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: BarsView, context: Context) -> CGSize? {
+    BarsView.size
+  }
+
+  final class BarsView: NSView {
+    static let size = CGSize(width: 14, height: 14)
+    private static let barWidth: CGFloat = 2.2
+    private static let barHeight: CGFloat = 12
+    private static let spacing: CGFloat = 2
+    /// Still heights, and each bar's swing duration and start delay while animating.
+    private static let rest: [CGFloat] = [0.45, 0.92, 0.62]
+    private static let durations: [Double] = [0.62, 0.5, 0.71]
+    private static let delays: [Double] = [0, 0.17, 0.34]
+
+    private let bars = (0..<3).map { _ in CALayer() }
+    private var animating: Bool?
+
+    init() {
+      super.init(frame: NSRect(origin: .zero, size: Self.size))
+      wantsLayer = true
+      layerContentsRedrawPolicy = .never
+      let total = 3 * Self.barWidth + 2 * Self.spacing
+      for (i, bar) in bars.enumerated() {
+        bar.actions = ["bounds": NSNull(), "position": NSNull(), "backgroundColor": NSNull(), "transform": NSNull()]
+        bar.bounds = CGRect(x: 0, y: 0, width: Self.barWidth, height: Self.barHeight)
+        bar.cornerRadius = Self.barWidth / 2
+        bar.position = CGPoint(
+          x: (Self.size.width - total) / 2 + CGFloat(i) * (Self.barWidth + Self.spacing) + Self.barWidth / 2,
+          y: Self.size.height / 2)
+        layer?.addSublayer(bar)
+      }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { Self.size }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func show(color: NSColor, animate: Bool) {
+      for bar in bars { bar.backgroundColor = color.cgColor }
+      guard animating != animate else { return }
+      animating = animate
+      restart()
+    }
+
+    /// A layer drops its animations when it leaves the window, so each arrival starts them.
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      restart()
+    }
+
+    private func restart() {
+      for (i, bar) in bars.enumerated() {
+        bar.removeAnimation(forKey: "bounce")
+        bar.transform = CATransform3DMakeScale(1, Self.scale(Self.rest[i]), 1)
+        guard window != nil, animating == true else { continue }
+        let bounce = CABasicAnimation(keyPath: "transform.scale.y")
+        bounce.fromValue = Self.scale(0)
+        bounce.toValue = Self.scale(1)
+        bounce.duration = Self.durations[i]
+        bounce.autoreverses = true
+        bounce.repeatCount = .infinity
+        bounce.beginTime = bar.convertTime(CACurrentMediaTime(), from: nil) + Self.delays[i]
+        bounce.fillMode = .backwards
+        bounce.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        bar.add(bounce, forKey: "bounce")
+      }
+    }
+
+    /// Bar height as a share of the 12pt capsule, matching the old 4.5–12pt range.
+    private static func scale(_ wave: CGFloat) -> CGFloat { (4.5 + wave * 7.5) / 12 }
+  }
 }
 
 private func islandSmoothstep(_ t: CGFloat) -> CGFloat {
@@ -879,6 +921,28 @@ private func islandNotchCorners(_ rect: CGRect, headerHeight: CGFloat) -> (shoul
   let s = min(8 + 5 * progress, rect.height / 2, rect.width / 4)
   let r = min(11 + 11 * progress, max(0, rect.height - s), max(0, (rect.width - 2 * s) / 2))
   return (s, r)
+}
+
+extension Path {
+  /// The notched outline from under its right shoulder, down round both bottom corners and up
+  /// to under the left shoulder. The fill and its rim trace the same sides.
+  fileprivate mutating func addNotchSides(
+    x0: CGFloat, x1: CGFloat, y0: CGFloat, y1: CGFloat, shoulder s: CGFloat, radius r: CGFloat
+  ) {
+    addLine(to: CGPoint(x: x1 - s, y: y1 - r))
+    addCurve(
+      to: CGPoint(x: x1 - s - r, y: y1),
+      control1: CGPoint(x: x1 - s, y: y1 - r * 0.45),
+      control2: CGPoint(x: x1 - s - r * 0.45, y: y1)
+    )
+    addLine(to: CGPoint(x: x0 + s + r, y: y1))
+    addCurve(
+      to: CGPoint(x: x0 + s, y: y1 - r),
+      control1: CGPoint(x: x0 + s + r * 0.45, y: y1),
+      control2: CGPoint(x: x0 + s, y: y1 - r * 0.45)
+    )
+    addLine(to: CGPoint(x: x0 + s, y: y0 + s))
+  }
 }
 
 /// Smoothly glides wing content between centered (compact) and edge-aligned (expanded)
@@ -946,19 +1010,7 @@ private struct IslandOutline: Shape {
       control1: CGPoint(x: x1 - s * 0.55, y: y0),
       control2: CGPoint(x: x1 - s, y: y0 + s * 0.45)
     )
-    path.addLine(to: CGPoint(x: x1 - s, y: y1 - r))
-    path.addCurve(
-      to: CGPoint(x: x1 - s - r, y: y1),
-      control1: CGPoint(x: x1 - s, y: y1 - r * 0.45),
-      control2: CGPoint(x: x1 - s - r * 0.45, y: y1)
-    )
-    path.addLine(to: CGPoint(x: x0 + s + r, y: y1))
-    path.addCurve(
-      to: CGPoint(x: x0 + s, y: y1 - r),
-      control1: CGPoint(x: x0 + s + r * 0.45, y: y1),
-      control2: CGPoint(x: x0 + s, y: y1 - r * 0.45)
-    )
-    path.addLine(to: CGPoint(x: x0 + s, y: y0 + s))
+    path.addNotchSides(x0: x0, x1: x1, y0: y0, y1: y1, shoulder: s, radius: r)
     path.addCurve(
       to: CGPoint(x: x0, y: y0),
       control1: CGPoint(x: x0 + s, y: y0 + s * 0.45),
@@ -981,19 +1033,7 @@ private struct IslandNotchRim: Shape {
 
     var path = Path()
     path.move(to: CGPoint(x: x1 - s, y: y0 + s))
-    path.addLine(to: CGPoint(x: x1 - s, y: y1 - r))
-    path.addCurve(
-      to: CGPoint(x: x1 - s - r, y: y1),
-      control1: CGPoint(x: x1 - s, y: y1 - r * 0.45),
-      control2: CGPoint(x: x1 - s - r * 0.45, y: y1)
-    )
-    path.addLine(to: CGPoint(x: x0 + s + r, y: y1))
-    path.addCurve(
-      to: CGPoint(x: x0 + s, y: y1 - r),
-      control1: CGPoint(x: x0 + s + r * 0.45, y: y1),
-      control2: CGPoint(x: x0 + s, y: y1 - r * 0.45)
-    )
-    path.addLine(to: CGPoint(x: x0 + s, y: y0 + s))
+    path.addNotchSides(x0: x0, x1: x1, y0: y0, y1: y1, shoulder: s, radius: r)
     return path
   }
 }

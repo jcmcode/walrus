@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Snapshots of the file viewer (rendered + source) and of a transcript with clickable file paths.
 @MainActor
-enum ViewerSnapshots {
+enum ViewerSnapshots: SnapshotArea {
   static let markdown = """
     # Beach Landing Page
 
@@ -60,6 +60,19 @@ enum ViewerSnapshots {
       try? "x".write(to: dir.appendingPathComponent(f), atomically: true, encoding: .utf8)
     }
     let files = ["beach.html", "docs/plan.md", "docs/style.md", "README.md"]
+
+    // `[open](plan.md:3)` parses with the URL scheme `plan.md`; once the file is verified it
+    // must still become a file link carrying its line, not go to the system.
+    let lineLink = "[open](beach.html:3) and [site](https://example.com:8080)"
+    if let parsed = try? AttributedString(markdown: lineLink) {
+      let rewritten = FileLinkRewriter.apply(parsed, map: ["beach.html:3": dir.appendingPathComponent("beach.html").path])
+      let links = rewritten.runs.compactMap(\.link)
+      let ok = links.count == 2 && FileLinkRewriter.line(from: links[0]) == 3
+        && FileLinkRewriter.absolutePath(from: links[0]) == dir.appendingPathComponent("beach.html").path
+        && links[1].scheme == "https"
+      print("\(ok ? "PASS" : "FAIL") viewer name:line link rewritten \(ok ? "" : "\(links)")")
+      if !ok { exit(EXIT_FAILURE) }
+    }
 
     r.shot("viewer-rendered", CGSize(width: 520, height: 820)) {
       FilesPanel(

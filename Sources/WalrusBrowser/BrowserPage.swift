@@ -720,18 +720,22 @@ public final class BrowserPage {
     let id = UUID()
     return try await withCheckedThrowingContinuation { continuation in
       var pending: CheckedContinuation<Value, Error>? = continuation
+      var timer: Task<Void, Never>?
       let finish: (Result<Value, Error>) -> Void = { [weak self] result in
         MainActor.assumeIsolated {
           guard let c = pending else { return }
           pending = nil
+          timer?.cancel()  // don't leave a sleeping task per call for the rest of its timeout
           self?.pendingCalls[id] = nil
           c.resume(with: result)
         }
       }
       pendingCalls[id] = { finish(.failure($0)) }
       start(finish)
-      Task { @MainActor in
-        try? await Task.sleep(for: .seconds(timeout))
+      // WebKit may have answered synchronously (a torn-down view): no timeout left to arm.
+      guard pending != nil else { return }
+      timer = Task { @MainActor in
+        guard (try? await Task.sleep(for: .seconds(timeout))) != nil else { return }
         finish(.failure(BrowserArgumentError(timeoutMessage)))
       }
     }
@@ -746,7 +750,11 @@ public final class BrowserPage {
         done(image.map { .success($0) } ?? .failure(error ?? BrowserArgumentError("The screenshot failed.")))
       }
     }
-    guard let png = Self.png(image, maxWidth: 1600) else { throw BrowserArgumentError("The screenshot couldn't be encoded.") }
+    // Redrawing and PNG-encoding a Retina snapshot is tens of ms, so it runs off the main
+    // actor. The image is handed over whole and not touched here again.
+    let handoff = UnsendableImage(image)
+    let png = await Task.detached(priority: .userInitiated) { Self.png(handoff.image, maxWidth: 1600) }.value
+    guard let png else { throw BrowserArgumentError("The screenshot couldn't be encoded.") }
     return png
   }
 
@@ -772,9 +780,12 @@ public final class BrowserPage {
     let pdf: Data = try await finishOnce(timeout: max(1, budget(20)), timeoutMessage: "The screenshot didn't finish in time.") { done in
       webView.createPDF(configuration: config) { done($0) }
     }
-    guard let image = NSImage(data: pdf), let png = Self.png(image, maxWidth: 1600) else {
-      throw BrowserArgumentError("The screenshot couldn't be encoded.")
-    }
+    // Up to 4000 px a side: the PDF is decoded, drawn and encoded off the main actor, with
+    // an image made there so no AppKit object is shared between threads.
+    let png = await Task.detached(priority: .userInitiated) {
+      NSImage(data: pdf).flatMap { Self.png($0, maxWidth: 1600) }
+    }.value
+    guard let png else { throw BrowserArgumentError("The screenshot couldn't be encoded.") }
     var note: String?
     if size != full {
       note = "The element is \(Int(full.width))×\(Int(full.height))px; this shows the top-left \(Int(size.width))×\(Int(size.height))px."
@@ -799,7 +810,7 @@ public final class BrowserPage {
   }
 
   /// One image pixel per CSS pixel: Retina-sized PNGs cost the agent four times the tokens.
-  static func png(_ image: NSImage, maxWidth: CGFloat) -> Data? {
+  nonisolated static func png(_ image: NSImage, maxWidth: CGFloat) -> Data? {
     var size = image.size
     guard size.width >= 1, size.height >= 1 else { return nil }
     if size.width > maxWidth { size = CGSize(width: maxWidth, height: (size.height * maxWidth / size.width).rounded()) }
@@ -1107,4 +1118,12 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     let level = (body["level"] as? String).flatMap { ["log", "info", "warn", "error", "debug"].contains($0) ? $0 : nil }
     page?.log(level ?? "log", text)
   }
+}
+
+/// A bitmap-backed snapshot moved to a background task for encoding. It has a single owner
+/// at a time (WebKit's completion handler gives it up, the task consumes it), which is what
+/// makes crossing the isolation boundary safe.
+private struct UnsendableImage: @unchecked Sendable {
+  let image: NSImage
+  init(_ image: NSImage) { self.image = image }
 }

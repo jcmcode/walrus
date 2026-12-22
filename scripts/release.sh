@@ -54,9 +54,8 @@ if [ "$DRY" = 0 ]; then
   command -v gh >/dev/null || { echo "gh CLI required" >&2; exit 1; }
 fi
 
-WALRUS_VERSION="$VERSION" scripts/bundle.sh
-# The bundle build resolves Sparkle, including on a clean checkout.
-SIGN_UPDATE="$(find .build/artifacts -path '*/Sparkle/bin/sign_update' -type f -print -quit)"
+SIGN_UPDATE="build/sign_update"
+WALRUS_VERSION="$VERSION" WALRUS_SIGN_TOOL_OUTPUT="$SIGN_UPDATE" scripts/bundle.sh
 [ -x "$SIGN_UPDATE" ] || { echo "Sparkle sign_update not found" >&2; exit 1; }
 
 APP="build/Walrus.app"

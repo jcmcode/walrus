@@ -8,7 +8,7 @@ import WebKit
 /// drives it and after the user takes over, and its settings. The page is real WebKit output
 /// rendered first, because a live WKWebView doesn't draw into an offscreen snapshot.
 @MainActor
-enum BrowserSnapshots {
+enum BrowserSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "storefront", path: "/Users/dev/Projects/storefront")
     var thread = ThreadInfo(
@@ -39,16 +39,17 @@ enum BrowserSnapshots {
     func perform(_ command: BrowserCommand, for owner: ThreadInfo) -> Bool {
       var reply: BrowserReply?
       Task { reply = await m.browsers.perform(BrowserRequest(thread: owner, command: command, allowExternal: false)) }
-      let deadline = Date().addingTimeInterval(10)
-      while reply == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+      Snapshots.wait(upTo: 10, step: 0.01) { reply != nil }
       if reply?.isError == false { return true }
       print("snapshot browser: \(command.activity): \(reply?.text ?? "no reply")")
+      Snapshots.record("browser \(command.activity)")
       return false
     }
     guard perform(.navigate(url: "about:blank"), for: thread), let page = m.browsers.page(thread: thread.id),
       m.workspace.threadIDs.contains(page.id)
     else {
       print("snapshot browser: the app didn't open and dock a browser")
+      Snapshots.record("browser did not open and dock")
       return
     }
     // The page is rendered at each shot's pane size, as a live web view would reflow.
@@ -56,6 +57,7 @@ enum BrowserSnapshots {
       let narrow = load(page, html: checkoutPage, size: CGSize(width: 760, height: 475))
     else {
       print("snapshot browser: the demo page didn't render")
+      Snapshots.record("browser demo page did not render")
       return
     }
     BrowserPaneView.snapshotPreviews[page.id] = wide
@@ -85,8 +87,7 @@ enum BrowserSnapshots {
     }
     m.drafts[thread.id] = nil
     m.attachScreenshot(of: page)
-    let attachDeadline = Date().addingTimeInterval(10)
-    while m.draftAttachments[thread.id] == nil && Date() < attachDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    Snapshots.wait(upTo: 10, step: 0.01) { m.draftAttachments[thread.id] != nil }
     if let shots = m.draftAttachments[thread.id], shots.count == 1, shots[0].kind == .image {
       m.removeAttachments(shots, from: thread.id)
     } else {

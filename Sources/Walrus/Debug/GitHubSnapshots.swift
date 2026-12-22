@@ -2,7 +2,7 @@ import SwiftUI
 import WalrusCore
 
 /// GitHub feed view + sidebar pieces with fake items (no gh calls).
-@MainActor enum GitHubSnapshots {
+@MainActor enum GitHubSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "walrus", path: "/tmp/walrus")
     // ImageRenderer can't draw AppKit-backed controls (HSplitView, pickers, text fields,

@@ -9,6 +9,8 @@ struct ThreadView: View {
   @Environment(AppModel.self) private var model
   @Bindable var session: ThreadSession
   var paneHeight: CGFloat = .infinity
+  /// The pane has room for the subagent panel (`SubagentPanelState.minimumPaneWidth`).
+  var fitsSubagents = false
   /// The drawer stays mounted (just collapsed) once opened, so ⌘J is instant.
   @State private var terminalMounted = false
   @AppStorage("terminalDrawerHeight") private var drawerHeight: Double = 260
@@ -23,36 +25,44 @@ struct ThreadView: View {
     let canCompose = !thread.archived && unavailable == nil && !session.handedOff
     /// Composer starts centered under the empty state and drops to the bottom on the first prompt.
     let empty = TranscriptView.showsEmptyState(session)
+    let unified = model.isUnified(thread)
+    // Only handed on, never read here, so subagents starting don't re-evaluate the chat.
+    let subagents = SubagentPanelState.of(thread.id)
     VStack(spacing: 0) {
       if showTUI {
         AgentTUIView(session: session)
       } else {
-        VStack(spacing: 0) {
-          TranscriptView(session: session)
-            // Inset (not overlay) so the first message starts below the switch; scrolled
-            // content slides under it.
-            .safeAreaInset(edge: .top, spacing: 0) {
-              HStack {
-                Spacer()
-                ThreadModeSwitch(session: session)
-              }
-              .padding(.top, 7).padding(.bottom, 3).padding(.trailing, 10)
-              .background {
+        ChatBesidePanel {
+          VStack(spacing: 0) {
+            // A row of its own, not laid over the transcript: messages never run under it.
+            HStack(spacing: 8) {
+              Spacer(minLength: 0)
+              SubagentButton(session: session, panel: subagents, wide: fitsSubagents)
+              ThreadModeSwitch(session: session).fixedSize()
+            }
+            .padding(.horizontal, 10).frame(height: 38)
+            TranscriptView(session: session)
+              // Messages fade out at the header instead of being sliced by it.
+              .overlay(alignment: .top) {
                 if !Theme.isGlass {
-                  LinearGradient(colors: [Theme.bg, Theme.bg, Theme.bg.opacity(0)],
-                                 startPoint: .top, endPoint: .bottom)
+                  LinearGradient(colors: [Theme.bg, Theme.bg.opacity(0)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 14).allowsHitTesting(false)
                 }
               }
+            if thread.archived {
+              ArchivedBanner(thread: thread)
+            } else if model.missingWorktrees.contains(thread.id) {
+              WorktreeRemovedBanner(thread: thread)
+            } else if model.worktreeWork.contains(thread.id) {
+              WorktreeRemovingBanner()
+            } else if let msg = unavailable {
+              AgentUnavailableBanner(message: msg)
             }
-          if thread.archived {
-            ArchivedBanner(thread: thread)
-          } else if let msg = unavailable {
-            AgentUnavailableBanner(message: msg)
+            ComposerView(session: session, dropTargeted: $composerDropTargeted, unified: unified)
+              .disabled(!canCompose)
+            EmptyComposerFooter(empty: empty)
           }
-          SubagentStrip(session: session)
-          ComposerView(session: session, dropTargeted: $composerDropTargeted)
-            .disabled(!canCompose)
-          EmptyComposerFooter(empty: empty)
+          SubagentSidePanel(session: session, panel: subagents, wide: fitsSubagents)
         }
         .animation(.smooth(duration: 0.3), value: empty)
         .attachmentDropZone(thread: thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)
@@ -86,8 +96,24 @@ struct ThreadView: View {
       if Snapshots.requested == nil && available && !thread.archived && !session.handedOff { session.connect() }  // agent enabled in Settings
     }
     .onChange(of: terminalOpen) { _, open in
-      // Hiding the drawer drops its terminal's focus (TerminalPane `visible`).
-      if open { terminalMounted = true }
+      if open {
+        terminalMounted = true
+        return
+      }
+      // Hiding the drawer drops its terminal's focus (TerminalPane `visible`), which leaves the
+      // window with no first responder: hand the keyboard back to this chat (its composer, or
+      // its agent's TUI) so typing goes on where the user is, instead of beeping. Only fills
+      // that gap, after the terminal has let go; a keyboard already elsewhere stays there.
+      let id = thread.id
+      // The window the drawer is in (it stays mounted, collapsed), not `mainWindow`.
+      let window = TerminalTabStore.shared.tabs(for: thread, model: model).lazy
+        .compactMap { TerminalCache.shared.states[$0.sessionName]?.attachedPlatformView?.window }.first
+      DispatchQueue.main.async { [weak window] in
+        guard let window, window.firstResponder == nil || window.firstResponder === window,
+          model.workspace.active == id
+        else { return }
+        model.focusPaneContent(id)
+      }
     }
   }
 }
@@ -163,7 +189,14 @@ private struct TerminalDrawer: View {
   let open: Bool
   @Binding var height: Double
   let maximumHeight: CGFloat
-  @State private var dragStart: Double?
+  /// The height while the handle is dragged. It stays local until the drag ends: `height` is
+  /// app storage shared by every thread's drawer, so writing it on each frame re-rendered
+  /// every open pane's ThreadView and wrote the defaults (like `WorkspaceView.LiveResize`).
+  /// Gesture state, so a drag cancelled without `onEnded` (the drawer unmounted mid-drag)
+  /// can't leave this drawer pinned to a stale height. `height` itself is unchanged until the
+  /// end, so every frame measures from the same start.
+  @GestureState private var dragHeight: Double?
+  @State private var hover = false
 
   var body: some View {
     VStack(spacing: 0) {
@@ -177,19 +210,19 @@ private struct TerminalDrawer: View {
       .frame(height: 7)
       .contentShape(Rectangle())
       .onHover { inside in
-        if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+        hover = inside
+        // `set()` rather than push/pop: a repeated or skipped hover callback can't unbalance a stack.
+        if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
       }
+      // Closing the drawer under the pointer sends no hover exit: restore the arrow.
+      .onDisappear { if hover { NSCursor.arrow.set() } }
       .gesture(
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
-          .onChanged { v in
-            let start = dragStart ?? min(height, maximumHeight)
-            dragStart = start
-            height = min(max(start - v.translation.height, 120), maximumHeight)
-          }
-          .onEnded { _ in dragStart = nil }
+          .updating($dragHeight) { v, state, _ in state = draggedHeight(v.translation.height) }
+          .onEnded { v in height = draggedHeight(v.translation.height) }
       )
       TerminalTabs(thread: thread, visible: open)
-        .frame(height: min(height, maximumHeight))
+        .frame(height: min(dragHeight ?? height, maximumHeight))
         .background(DrawerFocusMarker(thread: thread.id, open: open))
     }
     .frame(height: open ? nil : 0, alignment: .top)
@@ -198,16 +231,21 @@ private struct TerminalDrawer: View {
     .allowsHitTesting(open)
     .accessibilityHidden(!open)
   }
+
+  private func draggedHeight(_ dy: CGFloat) -> Double {
+    min(max(min(height, maximumHeight) - dy, 120), maximumHeight)
+  }
 }
 
-private struct ArchivedBanner: View {
+struct ArchivedBanner: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
 
   var body: some View {
     HStack(spacing: 8) {
       Image(systemName: "archivebox").foregroundStyle(Theme.textMuted)
-      Text("This thread is archived").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      Text(archivedText)
+        .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
       Spacer()
       Button("Restore") { model.unarchiveThread(thread) }
         .font(Theme.ui(11.5, .medium))
@@ -218,9 +256,85 @@ private struct ArchivedBanner: View {
     }
     .slimBanner(border: Theme.borderStrong)
   }
+
+  /// What happened to the checkout, worded like `WorktreeRemovedBanner`: only changes Walrus
+  /// saved when it removed the worktree come back (one deleted outside Walrus kept nothing).
+  private var archivedText: String {
+    let missing = model.missingWorktrees.contains(thread.id)
+    if model.worktreeWork.contains(thread.id) {
+      return missing
+        ? "This thread is archived. Its worktree is being recreated…"
+        : "This thread is archived. Its worktree is being removed…"
+    }
+    guard missing else { return "This thread is archived" }
+    let branch = model.worktreeOwner(of: thread)?.branch.map { "branch “\($0)” is kept" } ?? "the thread stays"
+    return "This thread is archived and its worktree is not on disk; \(branch). "
+      + "Changes Walrus saved when removing it are put back when you recreate it."
+  }
 }
 
-private struct AgentUnavailableBanner: View {
+/// The thread's checkout is not on disk. The transcript above stays readable; continuing
+/// the conversation needs the folder back, at the same path the agent knew it by.
+struct WorktreeRemovedBanner: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+
+  var body: some View {
+    let working = model.worktreeWork.contains(thread.id)
+    let branch = model.worktreeOwner(of: thread)?.branch
+    HStack(spacing: 8) {
+      Image(systemName: "folder.badge.minus").foregroundStyle(Theme.textMuted)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("This thread’s worktree is not on disk").font(Theme.ui(12)).foregroundStyle(Theme.text)
+        Text((branch.map { "Branch “\($0)” is kept. " } ?? "")
+          + "Recreate it to continue; changes Walrus saved when removing it are put back.")
+          .font(Theme.ui(11)).foregroundStyle(Theme.textDim)
+      }
+      Spacer()
+      Button(working ? "Recreating…" : "Recreate Worktree") { model.recreateWorktree(for: thread) }
+        .font(Theme.ui(11.5, .medium))
+        .foregroundStyle(Theme.onAccent)
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(Theme.accent.opacity(working ? 0.5 : 1), in: RoundedRectangle(cornerRadius: Theme.radius))
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(working)
+    }
+    .slimBanner(border: Theme.borderStrong)
+  }
+}
+
+/// Shown from the moment a removal starts until the folder is gone: nothing can be sent
+/// into a checkout that is on its way out.
+struct WorktreeRemovingBanner: View {
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "folder.badge.minus").foregroundStyle(Theme.textMuted)
+      Text("Removing this thread’s worktree… The thread and its transcript stay.")
+        .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      Spacer()
+    }
+    .slimBanner(border: Theme.borderStrong)
+  }
+}
+
+/// "Remove Worktree…" or "Recreate Worktree" for a thread's context menu, whichever applies.
+/// Nothing for a thread on the project's own checkout.
+struct WorktreeMenuItems: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+
+  var body: some View {
+    if model.missingWorktrees.contains(thread.id) {
+      Button("Recreate Worktree") { model.recreateWorktree(for: thread) }
+        .disabled(model.worktreeWork.contains(thread.id))
+    } else if model.offersWorktreeRemoval(thread) {
+      Button("Remove Worktree…") { model.worktreeRemovalRequest = thread.id }
+    }
+  }
+}
+
+struct AgentUnavailableBanner: View {
   let message: String
   var body: some View {
     HStack(spacing: 8) {
@@ -241,8 +355,7 @@ private struct AgentUnavailableBanner: View {
 extension View {
   fileprivate func slimBanner(border: Color = Theme.border) -> some View {
     padding(.horizontal, 12).padding(.vertical, 8)
-      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(border, lineWidth: 1))
+      .outlined(Theme.panel, stroke: border, radius: Theme.radiusLarge)
       .padding(.horizontal, 26).padding(.top, 4)
       .frame(maxWidth: 832)
       .frame(maxWidth: .infinity)

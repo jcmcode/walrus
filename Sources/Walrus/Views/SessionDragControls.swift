@@ -13,19 +13,29 @@ final class DragPreview<Zone: Equatable> {
   }
 
   private(set) var target: Target?
+  /// Which destination showed `target`, when several share it (a pane and the chat inside it,
+  /// see `PaneDropTarget`). Only that one's exit clears it, so a late exit from the destination
+  /// the pointer just left can't wipe what the new one showed.
+  @ObservationIgnored private var shownBy: AnyHashable?
   /// True from drag start until the drag ends, so views can do drag-only work (like measuring rows) only then.
   private(set) var active = false
+  /// The drag is a whole group, not a chat. Set with `active`, which views observe.
+  @ObservationIgnored private(set) var movesGroup = false
   @ObservationIgnored private var watchdog: Timer?
 
-  func show(_ zone: Zone?, on id: UUID) {
+  func show(_ zone: Zone?, on id: UUID, by source: AnyHashable? = nil) {
     let next = zone.map { Target(id: id, zone: $0) }
     if target != next { target = next }
+    shownBy = source
     trackDrag()
   }
 
   func trackDrag() {
     guard watchdog == nil else { return }
-    if !active { active = true }
+    if !active {
+      movesGroup = ThreadGroupDrag.source != nil
+      active = true
+    }
     let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         if NSEvent.pressedMouseButtons & 1 == 0 || !NSApp.isActive { self?.clear() }
@@ -35,12 +45,15 @@ final class DragPreview<Zone: Equatable> {
     watchdog = timer
   }
 
-  func exit(_ id: UUID) {
-    if target?.id == id { target = nil }
+  /// Clears the preview if it is on `id` and was shown by `source` (the same one that passed to
+  /// `show`). A cancelled drag whose exit never comes is still cleared by the watchdog.
+  func exit(_ id: UUID, by source: AnyHashable? = nil) {
+    if target?.id == id, shownBy == source { target = nil }
   }
 
   func clear() {
     if target != nil { target = nil }
+    shownBy = nil
     if active { active = false }
     watchdog?.invalidate()
     watchdog = nil
@@ -120,12 +133,14 @@ struct PaneDropPreview: View {
   let zone: PaneDropZone
   let moving: Bool
   let size: CGSize
+  /// For an `outer` zone, the part of the workspace (`size`) the docked pane takes.
+  var share: CGFloat = 0.5
   /// Replaces the zone's own title (e.g. "Replace ‘Fix login’ and its terminal").
   var title: String? = nil
   var showsLabel = true
 
   var body: some View {
-    let rect = zone.highlight(in: size).insetBy(dx: 4, dy: 4)
+    let rect = zone.highlight(in: size, share: share).insetBy(dx: 4, dy: 4)
     RoundedRectangle(cornerRadius: Theme.radiusLarge).fill(Theme.accent.opacity(0.14))
       .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).strokeBorder(Theme.accent.opacity(0.9), lineWidth: 1.5))
       .overlay {

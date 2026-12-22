@@ -16,6 +16,25 @@ public struct ACPSessionSetup: Sendable {
   }
 }
 
+/// The reply to `_session/steering`.
+public enum SteerOutcome: Sendable, Equatable {
+  /// It joined the running turn, whose `session/prompt` reply now also covers it.
+  case injected
+  /// No turn was running: the prompt is still the client's to send as a `session/prompt`.
+  case promptRequired
+  /// Anything else (`failed`, or an agent that started a detached turn): not known to be
+  /// in the running turn.
+  case other(String)
+
+  init(_ result: JSON) {
+    switch result["outcome"]?.string {
+    case "injected": self = .injected
+    case "promptRequired": self = .promptRequired
+    case let o: self = .other(o ?? "")
+    }
+  }
+}
+
 public struct ACPPromptResult: Sendable {
   public var stopReason: String
   public var usage: JSON?
@@ -34,6 +53,10 @@ public final class ACPAgent {
   public let cwd: String
   public private(set) var agentInfo: JSON?
   public private(set) var capabilities: JSON?
+  /// The agent takes `_session/steering`: a follow-up injected into the running turn
+  /// instead of waiting for it to end. Claude's and Codex's ACP adapters advertise it in
+  /// `initialize`'s top-level `_meta.steering.supported`.
+  public private(set) var supportsSteering = false
 
   /// `session/update` notifications: (sessionId, update).
   public var onUpdate: ((String, JSON) -> Void)?
@@ -49,6 +72,8 @@ public final class ACPAgent {
   public var mcpServers: [JSON] = []
 
   private var connection: RPCConnection?
+  /// `_meta` for `session/new` and `session/load` (`claudeStdinDelivery`), set at launch.
+  private var sessionMeta: JSON?
   private let launchQueue = DispatchQueue(label: "walrus.agent-launch")
   private var stopped = false
 
@@ -88,19 +113,68 @@ public final class ACPAgent {
     return (exe, spec.command.dropFirst().map { Paths.expand($0) })
   }
 
+  /// The managed adapters otherwise use their npm-bundled CLI, whose catalog lags behind the
+  /// installed CLI: it omits models (Claude's picker missed Opus 5.6 and Sonnet 5.6 with
+  /// claude-agent-acp 0.113's bundled Claude Code 2.1.331) or their reasoning efforts. Each
+  /// adapter reads its CLI from an env var; a value the user set in the spec or environment
+  /// wins (an empty `CLAUDE_CODE_EXECUTABLE` keeps Claude's bundled CLI).
+  nonisolated static let installedCLIOverrides: [(agent: String, variable: String, cli: String)] = [
+    ("codex", "CODEX_PATH", "codex"),
+    ("claude", "CLAUDE_CODE_EXECUTABLE", "claude"),
+  ]
+
+  /// The adapter's environment, and whether Walrus pointed Claude's adapter at the installed
+  /// CLI, whose sessions then ask for `claudeStdinDelivery`. The CLI is looked up on the
+  /// spec's PATH, then the base PATH, as `AgentSpec.isInstalled` does, and must pass
+  /// `accepts` (`InstalledCLI.accepts`: no Claude CLI older than the bundled one).
+  nonisolated package static func launchSetup(
+    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment,
+    accepts: (_ agent: String, _ cli: String, _ adapter: String, _ path: String?) -> Bool = InstalledCLI.accepts
+  ) -> (env: [String: String], installedClaude: Bool) {
+    var env = base
+    for (key, value) in spec.env { env[key] = Paths.expand(value) }
+    var installedClaude = false
+    for o in installedCLIOverrides where env[o.variable] == nil {
+      guard executable == Paths.expand(AgentSpec.defaults.first { $0.id == o.agent }?.command.first ?? ""),
+        let cli = Shell.which(o.cli, path: env["PATH"] ?? "") ?? Shell.which(o.cli, path: base["PATH"] ?? ""),
+        accepts(o.agent, cli, executable, env["PATH"])
+      else { continue }
+      env[o.variable] = cli
+      if o.agent == "claude" { installedClaude = true }
+    }
+    return (env, installedClaude)
+  }
+
+  /// `launchSetup`'s environment alone.
+  nonisolated package static func launchEnvironment(
+    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment,
+    accepts: (_ agent: String, _ cli: String, _ adapter: String, _ path: String?) -> Bool = InstalledCLI.accepts
+  ) -> [String: String] {
+    launchSetup(for: spec, executable: executable, base: base, accepts: accepts).env
+  }
+
+  /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and
+  /// passes MCP servers and settings in `--mcp-config` / `--settings`, putting the walrus
+  /// MCP's bridge token (`WALRUS_BRIDGE_TOKEN`) on the CLI's command line, where any process
+  /// can list it. Walrus only picks a CLI at least as new as the bundled one, which reads
+  /// them over stdin, so it asks for that; a client's options override the adapter's choice.
+  nonisolated static let claudeStdinDelivery: JSON = [
+    "claudeCode": ["options": ["mcpServersDelivery": "initialize", "settingsDelivery": "initialize"]]
+  ]
+
   /// Spawn the process and run `initialize`.
   public func start() async throws {
     stopped = false
-    let c = try await Task.detached(priority: .userInitiated) { [spec, cwd] in
+    let (c, installed) = try await Task.detached(priority: .userInitiated) { [spec, cwd] in
       try AdapterInstaller.validateNodeRuntime(for: spec)
       guard let first = spec.command.first else { throw LaunchError.noCommand }
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
-      var env = Shell.environment
-      for (k, v) in spec.env { env[k] = Paths.expand(v) }
+      var (env, installedClaude) = Self.launchSetup(for: spec, executable: exe)
       // Whatever the agent `open`s from its commands stays in the background.
       AgentShims.apply(to: &env)
-      return RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd)
+      return (RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd), installedClaude)
     }.value
+    sessionMeta = installed ? Self.claudeStdinDelivery : nil
     guard !stopped, !Task.isCancelled else { throw CancellationError() }
     c.onTrace = onTrace
     c.onNotification = { [weak self] method, params in
@@ -129,6 +203,7 @@ public final class ACPAgent {
       ])
     agentInfo = result["agentInfo"]
     capabilities = result["agentCapabilities"]
+    supportsSteering = result["_meta"]?["steering"]?["supported"]?.bool == true
   }
 
   /// Stop the process without blocking (SIGTERM, SIGKILL after a grace period).
@@ -162,7 +237,7 @@ public final class ACPAgent {
   // MARK: Session methods
 
   public func newSession() async throws -> ACPSessionSetup {
-    let r = try await call("session/new", ["cwd": .string(cwd), "mcpServers": .array(mcpServers)])
+    let r = try await call("session/new", sessionParams(["cwd": .string(cwd), "mcpServers": .array(mcpServers)]))
     guard r["sessionId"]?.string != nil else {
       throw RPCError(code: RPCError.internalError, message: "session/new returned no sessionId")
     }
@@ -171,8 +246,15 @@ public final class ACPAgent {
 
   public func loadSession(_ id: String) async throws -> ACPSessionSetup {
     let r = try await call(
-      "session/load", ["sessionId": .string(id), "cwd": .string(cwd), "mcpServers": .array(mcpServers)])
+      "session/load",
+      sessionParams(["sessionId": .string(id), "cwd": .string(cwd), "mcpServers": .array(mcpServers)]))
     return ACPSessionSetup(sessionID: id, result: r)
+  }
+
+  private func sessionParams(_ params: [String: JSON]) -> JSON {
+    var params = params
+    if let sessionMeta { params["_meta"] = sessionMeta }
+    return .object(params)
   }
 
   /// Encodes `session/prompt` requests off the main thread for `send(_:)`. Nil when no
@@ -184,6 +266,18 @@ public final class ACPAgent {
     public func encode(_ sessionID: String, blocks: [JSON]) -> RPCConnection.PreparedRequest {
       connection.prepare("session/prompt", ["sessionId": .string(sessionID), "prompt": .array(blocks)])
     }
+
+    /// `_session/steering` for the turn in flight. `promptRequired` makes an agent with no
+    /// running turn hand the prompt back (`SteerOutcome.promptRequired`) instead of
+    /// starting a turn of its own that no `session/prompt` reply would ever end.
+    public func encodeSteer(_ sessionID: String, blocks: [JSON]) -> RPCConnection.PreparedRequest {
+      connection.prepare(
+        "_session/steering",
+        [
+          "sessionId": .string(sessionID), "prompt": .array(blocks),
+          "_meta": ["steering": ["idleBehavior": "promptRequired"]],
+        ])
+    }
   }
 
   /// Write a prompt encoded by `promptEncoder`. Its place on the wire is taken before this
@@ -192,7 +286,7 @@ public final class ACPAgent {
   public func send(_ prompt: RPCConnection.PreparedRequest) -> SentPrompt {
     let sent = SentPrompt()
     if let c = connection {
-      c.send(prompt) { sent.resolve($0) }
+      sent.accepted = c.send(prompt) { sent.resolve($0) }
     } else {
       sent.resolve(.failure(RPCConnection.Failure.notRunning))
     }
@@ -201,6 +295,9 @@ public final class ACPAgent {
 
   /// A prompt on its way: `reply()` waits for the agent's answer.
   public final class SentPrompt: @unchecked Sendable {
+    /// Whether the prompt is on the writer. False: it was refused before anything was
+    /// written (the connection had closed), and `reply()` fails with the reason.
+    public fileprivate(set) var accepted = false
     private let lock = NSLock()
     private var result: Result<JSON, Error>?
     private var waiter: CheckedContinuation<JSON, Error>?
@@ -215,8 +312,13 @@ public final class ACPAgent {
       w?.resume(with: r)
     }
 
-    public func reply() async throws -> ACPPromptResult {
-      let r = try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSON, Error>) in
+    public func reply() async throws -> ACPPromptResult { ACPPromptResult(try await result()) }
+
+    /// What a steer's reply says happened to it.
+    public func steerOutcome() async throws -> SteerOutcome { SteerOutcome(try await result()) }
+
+    private func result() async throws -> JSON {
+      try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSON, Error>) in
         let ready: Result<JSON, Error>? = lock.withLock {
           if let result { return result }
           waiter = c
@@ -224,7 +326,6 @@ public final class ACPAgent {
         }
         if let ready { c.resume(with: ready) }
       }
-      return ACPPromptResult(r)
     }
   }
 
@@ -242,15 +343,12 @@ public final class ACPAgent {
 
   @discardableResult
   public func setModel(_ sessionID: String, _ modelID: String) async throws -> JSON {
-    try await call(
-      "session/set_model", ["sessionId": .string(sessionID), "modelId": .string(modelID)])
+    try await call("session/set_model", ["sessionId": .string(sessionID), "modelId": .string(modelID)])
   }
 
   /// Returns the result, which carries the full `configOptions` list.
   @discardableResult
-  public func setConfigOption(_ sessionID: String, _ configID: String, _ value: String)
-    async throws -> JSON
-  {
+  public func setConfigOption(_ sessionID: String, _ configID: String, _ value: String) async throws -> JSON {
     try await call(
       "session/set_config_option",
       ["sessionId": .string(sessionID), "configId": .string(configID), "value": .string(value)])
@@ -271,24 +369,16 @@ public final class ACPAgent {
   // MARK: Incoming
 
   private func handleNotification(_ method: String, _ params: JSON) {
-    switch method {
-    case "session/update":
-      guard let update = params["update"] else { return }
-      onUpdate?(params["sessionId"]?.string ?? "", update)
-    default:
-      break  // auth/status_update and other extensions: ignore
-    }
+    // auth/status_update and other extensions: ignore
+    guard method == "session/update", let update = params["update"] else { return }
+    onUpdate?(params["sessionId"]?.string ?? "", update)
   }
 
   private func handleRequest(_ id: RPCID, _ method: String, _ params: JSON) {
     guard let c = connection else { return }
     switch method {
     case "session/request_permission":
-      if let onPermission {
-        onPermission(id, params)
-      } else {
-        respondPermission(id, optionID: nil)
-      }
+      if let onPermission { onPermission(id, params) } else { respondPermission(id, optionID: nil) }
     case "fs/read_text_file":
       let roots = [cwd] + extraReadRoots
       DispatchQueue.global().async {
@@ -396,15 +486,25 @@ public enum ClientFS {
     return suffix.reduce(base) { ($0 as NSString).appendingPathComponent($1) }
   }
 
+  /// Opens `path` for reading and returns it only if it is a regular file. O_NONBLOCK so a
+  /// FIFO can't park the thread in open(2) until a writer shows up; the check on the opened
+  /// descriptor then refuses a FIFO or device before anything reads it.
+  package static func openRegularFile(_ path: String, followLinks: Bool) throws -> FileHandle {
+    let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (followLinks ? 0 : O_NOFOLLOW))
+    guard fd >= 0 else { throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))") }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+      close(fd)
+      throw FSError.io("cannot read \(path): not a regular file")
+    }
+    return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+  }
+
   public static func read(_ params: JSON, root: String) throws -> String {
     guard let path = params["path"]?.string else { throw FSError.badParams }
     let (dir, name) = try resolveParent(path, root: root)
     let full = (dir as NSString).appendingPathComponent(name)
-    let fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-    guard fd >= 0 else {
-      throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))")
-    }
-    let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    let h = try openRegularFile(full, followLinks: false)
     let data: Data
     do { data = try h.readToEnd() ?? Data() } catch {
       throw FSError.io("cannot read \(path): \(error.localizedDescription)")
@@ -439,9 +539,7 @@ public enum ClientFS {
     var st = stat()
     if lstat(target, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG { mode = st.st_mode & 0o7777 }
     let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
-    guard fd >= 0 else {
-      throw FSError.io("cannot write \(path): \(String(cString: strerror(errno)))")
-    }
+    guard fd >= 0 else { throw FSError.io("cannot write \(path): \(String(cString: strerror(errno)))") }
     let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     do {
       try h.write(contentsOf: Data(content.utf8))

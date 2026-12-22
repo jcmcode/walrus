@@ -24,6 +24,11 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Markdown panel.** Clicking a `.md` path in chat opens it (a `notes.md:120` link at that line) in a slide-over panel (⇧⌘M) that covers
   the right column of a split, or sits beside a single session, without touching the layout: tabs,
   Preview / Split / Code views and explicit Save.
+- **CSV viewer.** Choose **File → Open CSV File…**, click a CSV link in chat, or select a CSV in the Files
+  panel. Drag across cells and right-click for **Explain Selection** or **Check Selection for Issues**.
+  Walrus adds the range, source lines and an excerpt to an editable chat draft. **Row 1 labels** includes
+  column names in the grid and the question. Click the issue count to jump to uneven rows or malformed quotes.
+  The grid accepts comma-delimited UTF-8 files up to 4 MB and previews the first 5,000 rows and 64 columns.
 - **Diff panel.** Changed files, unified diffs, stage / unstage / discard by file or by hunk, a
   Working Tree / Branch switch to review everything a worktree branch changed, and line comments or
   **Ask Agent About This Hunk** that land in the composer. The thread's agent can draft the commit message.
@@ -121,7 +126,9 @@ touches a checkout.
 
 Right-click a thread to pin it to the top of its project or mute its notifications. The sidebar
 filter (⇧⌘F) also finds archived threads, and **Delete All Archived…** clears them in one step.
-The New Thread sheet remembers the model, effort and mode you last chose for each agent, and
+⌘N opens a new chat, where you pick the agent and model and can switch them later. ⇧⌘N starts an
+agent session instead, which keeps the agent you pick first; Settings › General swaps the two.
+The New Agent Session sheet remembers the model, effort and mode you last chose for each agent, and
 names a new worktree's branch from your first message when you leave the name empty.
 
 Click the board icon beside a project to open its **Session Board**. The icon stays visible at
@@ -160,19 +167,20 @@ to resize panes. Closing a pane keeps its session in the sidebar.
 Drag sessions up or down within their project to set a custom sidebar order. Walrus restores
 the order, split sizes, and active pane when you reopen the app.
 
-Click **New Group**, give it a name, and check the threads you want to include. To add more
+Open the **…** menu above the chat list, choose **New Group…**, give it a name, and check the threads you want to include. To add more
 later, click **Add Threads…** in the group. A group can include sessions from different
 worktrees in the same project. Its **…** menu lets you rename it, remove members, or move
 the whole group up or down. Removing a group keeps its sessions in the sidebar.
 
-You can also drag sessions into a group, drop one onto **New Group** or the center of another
+You can also drag sessions into a group, drop one onto the **New Group** target that appears above
+the list or onto the center of another
 ungrouped session to create a group, and drag a group’s heading to reposition it.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
-| ⌘N | New thread |
+| ⌘N / ⇧⌘N | New chat / new agent session |
 | ⌘O | Add project |
 | ⌘K | Command palette |
 | ⌘T | New terminal beside the current chat (a project terminal without one) |

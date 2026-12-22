@@ -12,11 +12,6 @@ func hostControlChannelTests(_ t: T) throws {
       var overlapped = false
     }
     struct Delivery: HostDeliveryReply { let deliverySequence: Int }
-    func spin(_ timeout: TimeInterval = 5, _ cond: () -> Bool) -> Bool {
-      let deadline = Date().addingTimeInterval(timeout)
-      while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-      return cond()
-    }
 
     let wire = Wire()
     let channel = HostControlChannel(sequence: 4) { method, params, _ in
@@ -132,11 +127,6 @@ private func hostControlFailureTests(_ t: T) {
       let lock = NSLock()
       var sent: [String] = []
       var lost = 0
-    }
-    func spin(_ timeout: TimeInterval = 5, _ cond: () -> Bool) -> Bool {
-      let deadline = Date().addingTimeInterval(timeout)
-      while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-      return cond()
     }
     let wire = Wire()
     let channel = HostControlChannel(sequence: 0) { method, _, _ in

@@ -34,7 +34,7 @@ struct SettingsView: View {
         .tabItem { Label("Browser", systemImage: "globe") }
         .tag(SettingsTab.browser)
       RambleSettings()
-        .tabItem { Label("Ramble", systemImage: "megaphone") }
+        .tabItem { Label("Ramble", systemImage: "waveform") }
         .tag(SettingsTab.ramble)
       StatusSettingsTab()
         .tabItem { Label(StatusFeature.name, systemImage: StatusFeature.symbol) }
@@ -61,11 +61,30 @@ private func fontSizeRow(_ title: String, value: Binding<Double>, in range: Clos
 private struct GeneralSettings: View {
   @Environment(AppModel.self) private var model
 
-  private var customRoot: Bool { model.config.worktreeRoot != "sibling" }
+  /// An empty root means "sibling" everywhere worktrees are made (`Git.worktreePath`).
+  private var customRoot: Bool { model.config.worktreeRoot != "sibling" && !model.config.worktreeRoot.isEmpty }
 
   var body: some View {
     @Bindable var model = model
     Form {
+      Section {
+        Picker(selection: $model.config.unifiedByDefault) {
+          Text("Unified chat").tag(true)
+          Text("Agent session").tag(false)
+        } label: {
+          Text("New sessions open as")
+          Text(model.config.unifiedByDefault
+            ? "⌘N opens a unified chat: one chat where you pick, and can later switch, the agent and model. ⇧⌘N starts an agent session."
+            : "⌘N starts an agent session: pick the agent first, as always. ⇧⌘N opens a unified chat, where you pick and switch agents in the chat.")
+        }
+        Toggle(isOn: $model.config.unifiedWorktreeByDefault) {
+          Text("Unified chats start in a new worktree")
+          Text("On a new branch named from the first message. You can still pick Local in the chat; projects that aren't git repositories always start Local.")
+        }
+      } header: {
+        Text("New Sessions")
+      }
+
       Picker("Default agent", selection: $model.config.configuredDefaultAgent) {
         Text("Automatic").tag(nil as String?)
         ForEach(model.agentChoices(keeping: model.config.configuredDefaultAgent)) { Text($0.name).tag(Optional($0.id)) }
@@ -92,6 +111,9 @@ private struct GeneralSettings: View {
           }
         }
       }
+
+      Toggle("Remove a thread’s worktree when it is archived", isOn: $model.config.archiveRemovesWorktree)
+        .help("Only worktrees Walrus made. The thread, its transcript and its branch are kept, and uncommitted changes are saved. Choose Recreate Worktree on the thread to continue it.")
 
       Toggle("Notifications when an agent needs input or finishes", isOn: $model.config.notifications)
       NotificationEventToggles()
@@ -218,6 +240,8 @@ struct AppearanceSettings: View {
       }
 
       Section("Theme") { ThemePicker() }
+
+      AppIconSettingsSections()
 
       Section("Typography") {
         fontSizeRow("Chat font size", value: $model.config.chatFontSize, in: 10...20)

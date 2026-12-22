@@ -22,6 +22,9 @@ final class NotificationPrefs {
   /// The sessions last handled as visible, so layout changes that leave the same thread in
   /// front (a split being resized) don't mark it read or ask Notification Center again.
   @ObservationIgnored fileprivate var visible: Set<UUID> = []
+  /// A forced settle asked for while the markdown panel's coverage was pending, for when
+  /// it reports (`threadBecameVisible`).
+  @ObservationIgnored fileprivate var forceWhenCovered = false
   /// Which permission banner may still answer, per session. In memory only: banners from
   /// an earlier run can open their thread but never answer.
   @ObservationIgnored fileprivate var tickets = BannerTickets()
@@ -29,6 +32,12 @@ final class NotificationPrefs {
   /// viewer sheet over it, as holding the keyboard.
   @ObservationIgnored var assumesKeyWindow = false
   @ObservationIgnored var assumesViewerSheet = false
+  /// The usage samples last checked against the file (`checkUsageNotifications`), so each
+  /// new sample is checked once against what is on disk, not only against this process's copy.
+  @ObservationIgnored fileprivate var usageSamplesChecked: [UsageSnapshot] = []
+  /// After a usage write failed (the lock or the file), when to try again: the check runs
+  /// every second and would otherwise retry the failing write each time.
+  @ObservationIgnored fileprivate var usageRetryAfter: Date?
 
   init(url: URL) {
     store = NotificationStateStore(url: url)
@@ -58,7 +67,7 @@ final class NotificationPrefs {
   /// each other. `completion` receives the value computed against the on-disk state.
   func update<T: Sendable>(
     _ change: @escaping @Sendable (inout NotificationState) -> (changed: Bool, value: T),
-    completion: (@MainActor (T) -> Void)? = nil
+    completion: (@MainActor (T) -> Void)? = nil, failed: (@MainActor () -> Void)? = nil
   ) {
     var optimistic = state
     let local = change(&optimistic)
@@ -78,6 +87,7 @@ final class NotificationPrefs {
           completion?(value)
         case .failed(let onDisk):
           if self.generation == gen { self.publish(onDisk) }
+          failed?()
         }
       }
     }
@@ -209,7 +219,11 @@ extension AppModel {
   /// what `threadBecameVisible` marks read and clears.
   var watchedSessions: Set<UUID> {
     guard showingWorkspace, !showPalette else { return [] }
-    if mainWindowHasKeyboard { return workspace.watchedPane(covered: markdownCoveredPanes).map { [$0] } ?? [] }
+    if mainWindowHasKeyboard {
+      // Until the markdown panel has measured this layout, nothing is known to be in view.
+      guard !markdownCoveragePending else { return [] }
+      return workspace.watchedPane(covered: markdownCoveredPanes).map { [$0] } ?? []
+    }
     if viewerSheetHasKeyboard, case .session(let child)? = SubagentNavigator.shared.path.last { return [child] }
     return []
   }
@@ -248,8 +262,17 @@ extension AppModel {
       if jump.thread != active, jump.thread != active.flatMap({ workspace.owner(of: $0) }) { attentionJump = nil }
     }
     let prefs = notificationPrefs
+    // The markdown panel hasn't reported what it covers in this layout yet (a project
+    // switch, say): settle nothing until it has. Its report runs this again, once, and
+    // then with the force a call made meanwhile asked for (`select` of the thread in front).
+    if mainWindowHasKeyboard, markdownCoveragePending {
+      prefs.forceWhenCovered = prefs.forceWhenCovered || force
+      return
+    }
+    let forced = force || prefs.forceWhenCovered
+    prefs.forceWhenCovered = false
     let watched = watchedSessions
-    let seen = force ? watched : watched.subtracting(prefs.visible)
+    let seen = forced ? watched : watched.subtracting(prefs.visible)
     prefs.visible = watched
     for id in seen { sessionSeen(id) }
   }
@@ -362,7 +385,10 @@ extension AppModel {
     NotificationCenter.default.addObserver(
       forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
     ) { [weak self] _ in
-      MainActor.assumeIsolated { self?.notificationPrefs.reload() }
+      MainActor.assumeIsolated {
+        self?.notificationPrefs.reload()
+        self?.refreshMissingWorktrees()
+      }
     }
     mainWindowKeyChanged()
     watchVisibleThread()
@@ -392,6 +418,7 @@ extension AppModel {
       _ = workspace.active
       _ = workspace.zoomed
       _ = markdownCoveredPanes
+      _ = markdownCoveragePending
       _ = showingWorkspace
       _ = showPalette
       _ = SubagentNavigator.shared.path
@@ -509,16 +536,23 @@ extension AppModel {
     let snapshots = usageMonitor.snapshots
     guard !snapshots.isEmpty else { return }
     let now = Date()
-    // Runs on every activity tick: skip disk I/O unless this sample changes our usage state.
+    if let retry = notificationPrefs.usageRetryAfter, now < retry { return }
+    // Runs on every activity tick: skip disk I/O unless the samples are new or would change
+    // our usage state. A new sample goes to the file even when this process's copy says
+    // nothing changes: another Walrus process may have latched the window since, and the
+    // sample may be what re-arms it there.
+    let fresh = snapshots != notificationPrefs.usageSamplesChecked
     var probe = notificationPrefs.state.usage
     _ = probe.check(snapshots, now: now)
-    guard probe != notificationPrefs.state.usage else { return }
+    guard fresh || probe != notificationPrefs.state.usage else { return }
+    notificationPrefs.usageSamplesChecked = snapshots
     notificationPrefs.update { state in
       let before = state.usage
       let alerts = state.usage.check(snapshots, now: now)
       return (state.usage != before, alerts)
     } completion: { [weak self] alerts in
       guard let self else { return }
+      notificationPrefs.usageRetryAfter = nil
       for alert in alerts {
         let name = agentName(alert.agent)
         let n = AppNotification(
@@ -530,6 +564,11 @@ extension AppModel {
           Banner(
             identifier: "usage.\(alert.agent).\(alert.label)", title: n.title, body: n.body, group: "usage"))
       }
+    } failed: { [weak self] in
+      // Try this sample again, but not before a minute is up.
+      guard let prefs = self?.notificationPrefs else { return }
+      prefs.usageSamplesChecked = []
+      prefs.usageRetryAfter = Date().addingTimeInterval(60)
     }
   }
 
@@ -574,6 +613,9 @@ private enum BannerCenter {
   /// Request ids posted this run: group → banner identifier → ids. Clearing removes these
   /// as well as what Notification Center lists, which can lag behind an add.
   private static var posted: [String: [String: Set<String>]] = [:]
+  /// Banner identifiers already posted this run. The first posting of one also removes what
+  /// Notification Center still shows for it from an earlier run, which `posted` doesn't know.
+  private static var reconciled: Set<String> = []
   private static var sequence = 0
 
   private static func enqueue(_ group: String, _ work: @escaping @MainActor () async -> Void) {
@@ -591,7 +633,7 @@ private enum BannerCenter {
   static func post(_ content: UNNotificationContent, identifier: String, group: String) {
     let asked = (group: generations.current(group), banner: generations.current(identifier))
     sequence += 1
-    let requestID = "\(identifier)#\(sequence)"
+    let requestID = BannerRequestID.make(identifier, sequence: sequence)
     enqueue(group) {
       let center = UNUserNotificationCenter.current()
       func wanted() -> Bool {
@@ -599,7 +641,19 @@ private enum BannerCenter {
       }
       guard wanted(), await authorized(center), wanted() else { return }
       // Replace this banner's earlier posting, as one shared request id used to.
-      remove(posted[group]?[identifier] ?? [], from: center)
+      var earlier = posted[group]?[identifier] ?? []
+      if reconciled.insert(identifier).inserted {
+        // The first posting this run: one from an earlier run may still be showing.
+        for delivered in await center.deliveredNotifications()
+        where delivered.request.content.threadIdentifier == group
+          && BannerRequestID.belongs(delivered.request.identifier, to: identifier) {
+          earlier.insert(delivered.request.identifier)
+        }
+        // Cleared while Notification Center answered: this post is no longer wanted (the
+        // clear, queued behind it, removes what was delivered).
+        guard wanted() else { return }
+      }
+      remove(earlier, from: center)
       posted[group, default: [:]][identifier] = [requestID]
       try? await center.add(UNNotificationRequest(identifier: requestID, content: content, trigger: nil))
     }
@@ -622,7 +676,7 @@ private enum BannerCenter {
       for delivered in await center.deliveredNotifications()
       where delivered.request.content.threadIdentifier == group {
         let id = delivered.request.identifier
-        if identifier.map({ id == $0 || id.hasPrefix($0 + "#") }) ?? true { ids.insert(id) }
+        if identifier.map({ BannerRequestID.belongs(id, to: $0) }) ?? true { ids.insert(id) }
       }
       remove(ids, from: center)
     }

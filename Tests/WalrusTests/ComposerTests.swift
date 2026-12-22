@@ -58,7 +58,16 @@ func draftStoreTests(_ t: T) throws {
   var many: [UUID: String] = [:]
   for _ in 0..<(DraftStore.maxDrafts + 20) { many[UUID()] = "x" }
   t.eq(DraftStore.bounded(many).count, DraftStore.maxDrafts)
-  t.eq(DraftStore.bounded(many), DraftStore.bounded(many))
+  // Over the limit it keeps a returned-prompt draft first, then the lowest ids, so every save
+  // keeps the same drafts.
+  let returned = UUID(uuidString: "FFFFFFFF-0000-0000-0000-000000000000")!
+  many[returned] = "returned"
+  let kept = DraftStore.bounded(many, uncapped: [returned])
+  t.eq(kept.count, DraftStore.maxDrafts)
+  t.eq(kept[returned], "returned")
+  let expectedIDs = Set(many.keys.filter { $0 != returned }.sorted { $0.uuidString < $1.uuidString }
+    .prefix(DraftStore.maxDrafts - 1)).union([returned])
+  t.eq(Set(kept.keys), expectedIDs)
   try Data(count: DraftStore.maxFileBytes + 1).write(to: url)
   t.eq(reopened.load(keeping: [a]), [:])
 
@@ -80,7 +89,7 @@ func draftStoreTests(_ t: T) throws {
   t.eq(copy.flatMap { try? Data(contentsOf: $0) }.map(DraftStore.decode), [a: "kept", gone: "also kept"])
   // The launch sequence with a garbled index: `Store.load()` hands back no threads.
   let dir = url.deletingLastPathComponent()
-  let index = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  let index = makeStore(in: dir)
   try Data("{ not an index".utf8).write(to: index.stateURL)
   let readable = index.loadIfReadable()
   t.expect(readable == nil)
@@ -96,6 +105,126 @@ func draftStoreTests(_ t: T) throws {
 
   try draftTrayTests(t, dir: dir)
   try draftLimitTests(t, dir: dir)
+  try draftOutboxTests(t, dir: dir)
+}
+
+/// A prompt sent to a session host stays in the outbox until the host says it queued it,
+/// written together with the cleared composer, and is put back once whichever way it returns.
+private func draftOutboxTests(_ t: T, dir: URL) throws {
+  let url = dir.appendingPathComponent("outbox.json")
+  let a = UUID(), b = UUID()
+  let shot = dir.appendingPathComponent("outbox-shot.png")
+  try Data("png".utf8).write(to: shot)
+  let image = Attachment(kind: .image, path: shot.path)
+
+  // Sent: one synchronous write holds the entry and the cleared composer and tray, never
+  // the text in both places. A save still waiting can't bring the text back.
+  let store = DraftStore(url: url, delay: 60)
+  store.save([a: "typed", b: "other"])
+  store.saveAttachments([a: [image]])
+  let q = DraftStore.Submission(id: "s1", thread: a, text: "typed", attachments: [image])
+  t.expect(store.addSubmission(q, clearing: [b: "other"]))
+  let afterSend = DraftStore(url: url)
+  t.eq(afterSend.load(keeping: nil), [b: "other"])
+  t.eq(afterSend.loadAttachments(keeping: nil), [:])
+  t.eq(afterSend.submissions, [q])
+  store.flush()
+  t.eq(DraftStore(url: url).load(keeping: nil), [b: "other"])
+
+  // Confirmed by the host: gone with the next write.
+  let confirming = DraftStore(url: url, delay: 0.01)
+  confirming.confirmSubmissions(["s1"])
+  confirming.flush()
+  t.eq(DraftStore(url: url).submissions, [])
+  t.eq(DraftStore(url: url).load(keeping: nil), [b: "other"])
+
+  // Never confirmed (the reply was lost, or the window died): put back once under its id.
+  // A later return of the same prompt from the host is skipped, and can be acknowledged.
+  let window = DraftStore(url: url, delay: 60)
+  let r = DraftStore.Submission(id: "s2", thread: a, text: "lost", attachments: [])
+  t.expect(window.addSubmission(r, clearing: [b: "other"]))
+  t.expect(!window.hasTakenReturn("s2"))
+  t.expect(window.takeReturns(["s2"], thread: a, into: [a: "lost", b: "other"]))
+  t.expect(window.hasTakenReturn("s2"))
+  t.eq(window.submissions, [])
+  t.eq(window.savedReturns(among: ["s2"]), ["s2"])
+  let relaunched = DraftStore(url: url)
+  t.eq(relaunched.load(keeping: nil), [a: "lost", b: "other"])
+  t.eq(relaunched.submissions, [])
+  t.expect(relaunched.hasTakenReturn("s2"), "remembered across a relaunch")
+  t.eq(relaunched.returnReceipts, [])  // not a receipt: no host will confirm it
+  // A receipt confirmed for it (the window acknowledges the host's copy) leaves it remembered.
+  relaunched.confirmReturns(["s2"])
+  t.expect(relaunched.hasTakenReturn("s2"))
+  // A host return taken first, then the outbox: the outbox copy is skipped by the caller,
+  // which asks `hasTakenReturn` (AppModel.restoreDraft).
+  let order = DraftStore(url: dir.appendingPathComponent("outbox-order.json"), delay: 60)
+  t.expect(order.addSubmission(DraftStore.Submission(id: "s3", thread: a, text: "x", attachments: []), clearing: [:]))
+  t.expect(order.takeReturns(["s3"], thread: a, into: [a: "x"]))
+  t.expect(order.hasTakenReturn("s3"))
+
+  // Deleted threads lose their entries; an unreadable index (nil) prunes nothing.
+  let pruned = DraftStore(url: url, delay: 60)
+  t.expect(pruned.addSubmission(DraftStore.Submission(id: "s4", thread: b, text: "y", attachments: []), clearing: [:]))
+  t.eq(DraftStore(url: url).loadAttachments(keeping: nil).count, 0)
+  let unread = DraftStore(url: url)
+  _ = unread.loadAttachments(keeping: nil)
+  t.eq(unread.submissions.map(\.id), ["s4"])
+  let gone = DraftStore(url: url)
+  _ = gone.loadAttachments(keeping: [a])
+  t.eq(gone.submissions, [])
+
+  // One that would not fit the file is refused, and nothing is recorded.
+  let small = DraftStore(url: dir.appendingPathComponent("outbox-small.json"), delay: 60, maxFileBytes: 2048)
+  let big = DraftStore.Submission(id: "big", thread: a, text: String(repeating: "x", count: 4096), attachments: [])
+  t.expect(!small.addSubmission(big, clearing: [:]))
+  t.eq(small.submissions, [])
+  // Nor one that can't be written.
+  let blocked = dir.appendingPathComponent("outbox-blocked")
+  try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+  let refused = DraftStore(url: blocked, delay: 60)
+  refused.saveAttachments([a: [image]])
+  t.expect(!refused.addSubmission(q, clearing: [:]))
+  t.eq(refused.submissions, [])
+  t.eq(refused.loadAttachments(keeping: nil), [a: [image]])  // the tray stays with the unsent prompt
+
+  // A save of the typed text due while the submission is written can't put the text back
+  // beside the outbox entry: the cleared draft replaced it in the same step.
+  let racing = DraftStore(url: dir.appendingPathComponent("outbox-race.json"), delay: 0.05)
+  racing.save([a: "typed"])
+  t.expect(racing.addSubmission(DraftStore.Submission(id: "s5", thread: a, text: "typed", attachments: []), clearing: [:]))
+  Thread.sleep(forTimeInterval: 0.2)
+  racing.flush()
+  let raced = DraftStore(url: dir.appendingPathComponent("outbox-race.json"))
+  t.eq(raced.load(keeping: nil), [:])
+  t.eq(raced.submissions.map(\.id), ["s5"])
+
+  // More files than a tray's usual limit: a tray-only return is kept whole (and only then
+  // acknowledged), and so is an outbox entry.
+  let many = (0..<(DraftStore.maxTrayAttachments + 5)).map { Attachment(id: "f\($0)", kind: .file, path: "/tmp/many-\($0)") }
+  let wide = dir.appendingPathComponent("outbox-wide.json")
+  let trayOnly = DraftStore(url: wide, delay: 60)
+  t.expect(trayOnly.takeReturns(["wide"], thread: b, into: [:], tray: many))
+  t.eq(trayOnly.savedReturns(among: ["wide"]), ["wide"])
+  t.eq(DraftStore(url: wide).loadAttachments(keeping: nil)[b]?.count, many.count)
+  trayOnly.confirmReturns(["wide"])
+  trayOnly.save([:])
+  trayOnly.flush()
+  t.eq(DraftStore(url: wide).loadAttachments(keeping: nil)[b]?.count, many.count)  // after the receipt too
+  let wideOut = DraftStore(url: dir.appendingPathComponent("outbox-wide2.json"), delay: 60)
+  let bulky = DraftStore.Submission(id: "bulk", thread: a, text: "", attachments: many)
+  t.expect(wideOut.addSubmission(bulky, clearing: [:]))
+  t.eq(DraftStore(url: dir.appendingPathComponent("outbox-wide2.json")).submissions, [bulky])
+
+  // Tolerant decoding: entries of the wrong shape are skipped one by one.
+  let entry = #"{"id":"ok","thread":"\#(a.uuidString)","text":"t","attachments":[{"kind":"image","path":"\#(shot.path)"},{"kind":"x"}]}"#
+  let mixed = #"{"drafts":{},"outbox":[\#(entry),{"id":"","thread":"\#(a.uuidString)","text":"t"},{"id":"n","thread":"nope","text":"t"},7],"restoredSubmissions":["r",3]}"#
+  let decoded = DraftStore.decodeOutbox(Data(mixed.utf8))
+  t.eq(decoded.map(\.id), ["ok"])
+  t.eq(decoded.first?.attachments.map(\.path), [shot.path])
+  t.eq(DraftStore.decodeRestored(Data(mixed.utf8)), ["r"])
+  t.eq(DraftStore.decodeOutbox(Data(#"{"drafts":{}}"#.utf8)), [])
+  t.eq(DraftStore.decode(Data(mixed.utf8)), [:])
 }
 
 /// A composer tray is saved with the drafts: returned prompts' files and anything else
@@ -119,15 +248,40 @@ private func draftTrayTests(_ t: T, dir: URL) throws {
   launched.flush()
   t.eq(DraftStore(url: url).load(keeping: nil), [a: "text"])  // a tray change keeps the drafts
   t.eq(DraftStore(url: url).loadAttachments(keeping: [a, b, gone]), [a: [image, file], b: [file], gone: [file]])
-  // Pruned with the drafts, and a file that is gone (or is now a folder) is dropped.
+  // Pruned with the drafts. A file that can't be found (an unmounted volume), or is now a
+  // folder, is kept but unavailable: it comes back with its volume or the user removes it.
   try FileManager.default.removeItem(at: notes)
-  try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
   let reopened = DraftStore(url: url, delay: 0.01)
-  t.eq(reopened.loadAttachments(keeping: [a, b]), [a: [image]])
-  // The next write keeps what was loaded, not the stale entries.
+  t.eq(reopened.loadAttachments(keeping: [a, b]), [a: [image, file], b: [file]])
+  t.expect(DraftStore.isAvailable(image) && !DraftStore.isAvailable(file))
+  try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+  t.expect(!DraftStore.isAvailable(file), "a folder is not a file to send")
+  try FileManager.default.removeItem(at: notes)
+  try Data("notes".utf8).write(to: notes)
+  t.expect(DraftStore.isAvailable(file), "back with its volume")
+  // The app asks off the main thread, and shares one check per path.
+  final class ProbeBox: @unchecked Sendable { var found: [Bool]?? = .none; var cancelled: [Bool]?? = .none }
+  let box = ProbeBox()
+  let probed = DispatchSemaphore(value: 0)
+  Task.detached {
+    box.found = .some(await DraftStore.probeAvailable([image, file, file, image]))
+    let gone = Task { await DraftStore.probeAvailable([file], timeout: .seconds(30)) }
+    gone.cancel()
+    box.cancelled = .some(await gone.value)
+    probed.signal()
+  }
+  t.expect(probed.wait(timeout: .now() + 10) == .success)
+  t.eq(box.found, .some([true, true, true, true]))
+  // A cancelled check answers at once (nil, or the answer if it was already in).
+  t.expect(box.cancelled != nil)
+  try FileManager.default.removeItem(at: notes)
+  // The next write keeps what was loaded, the unavailable entries too, but not the
+  // pruned thread's.
   reopened.save([a: "text", b: "more"])
   reopened.flush()
-  t.eq(DraftStore.decodeTrays(try Data(contentsOf: url)), [a: [image]])
+  t.eq(DraftStore.decodeTrays(try Data(contentsOf: url)), [a: [image, file], b: [file]])
+  reopened.saveAttachments([a: [image]])  // the user removed them
+  reopened.flush()
   // A text save never drops a tray it was not told about.
   let typing = DraftStore(url: url, delay: 0.01)
   typing.save([a: "typed"])
@@ -385,9 +539,14 @@ private func draftLimitTests(_ t: T, dir: URL) throws {
   trays.save([a: "see files", b: "typing"])
   trays.flush()
   t.eq(reload().loadAttachments(keeping: nil)[a]?.count, tray.count)
-  // An ordinary tray is still cut to the limit.
+  // Still whole once the receipt is confirmed: the returned files are in no other place.
   trays.confirmReturns(["tray"])
   trays.save([a: "see files", b: "typed on"])
   trays.flush()
-  t.eq(reload().loadAttachments(keeping: nil)[a]?.count, DraftStore.maxTrayAttachments)
+  t.eq(reload().loadAttachments(keeping: nil)[a]?.count, tray.count)
+  // An ordinary tray is still cut to the limit.
+  let plain = DraftStore(url: file, delay: 0)
+  plain.saveAttachments([b: tray])
+  plain.flush()
+  t.eq(reload().loadAttachments(keeping: nil)[b]?.count, DraftStore.maxTrayAttachments)
 }

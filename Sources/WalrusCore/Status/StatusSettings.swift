@@ -96,7 +96,7 @@ public struct StatusSettings: Codable, Hashable, Sendable {
   }
 
   /// Nil-valued optionals are written as explicit `null`, so "agent default" survives a
-  /// round trip instead of turning back into the haiku/low default on the next load.
+  /// round trip instead of turning back into the sonnet/low default on the next load.
   public func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
     try c.encodeIfPresent(intervalMinutes, forKey: .intervalMinutes)

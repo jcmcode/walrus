@@ -5,7 +5,7 @@ import WalrusCore
 /// The setup checklist for a Mac out of the box, one missing only tmux and one with
 /// everything, plus the places that point to it.
 @MainActor
-enum SetupSnapshots {
+enum SetupSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     func report(_ tools: [String: String], agents: [AgentSpec], node: String?) -> SetupReport {
       SetupCheck.run(

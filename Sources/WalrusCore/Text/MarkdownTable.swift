@@ -27,7 +27,7 @@ public struct MarkdownTable: Equatable, Sendable {
   }
 
   /// Split a row on unescaped pipes (pipes inside `code` spans are kept).
-  static func cells(_ line: String) -> [String] {
+  package static func cells(_ line: String) -> [String] {
     var s = line.trimmingCharacters(in: .whitespaces)
     if s.hasPrefix("|") { s.removeFirst() }
     var out: [String] = []
@@ -35,7 +35,12 @@ public struct MarkdownTable: Equatable, Sendable {
     var inCode = false
     var esc = false
     for ch in s {
-      if esc { cur.append(ch); esc = false; continue }
+      // Only `\|` is unescaped here; any other escape stays for the inline parser, which
+      // would otherwise see `*x*` and render emphasis the author escaped.
+      if esc {
+        if ch != "|" { cur.append("\\") }
+        cur.append(ch); esc = false; continue
+      }
       if ch == "\\" { esc = true; continue }
       if ch == "`" { inCode.toggle() }
       if ch == "|" && !inCode {
@@ -45,6 +50,7 @@ public struct MarkdownTable: Equatable, Sendable {
         cur.append(ch)
       }
     }
+    if esc { cur.append("\\") }
     let last = cur.trimmingCharacters(in: .whitespaces)
     if !last.isEmpty || !s.hasSuffix("|") { out.append(last) }
     return out

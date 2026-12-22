@@ -134,188 +134,104 @@ public enum GitGraphCommands {
     }()
 
     var out: [GitCommandSuggestion] = []
+    /// Only the Diff & Log commands leave the repository as it is.
+    func add(_ category: GitCommandSuggestion.Category, _ title: String, _ command: String, _ explanation: String) {
+      out.append(GitCommandSuggestion(
+        category: category, title: title, command: command, explanation: explanation,
+        isReadOnly: category == .inspect))
+    }
 
     // MARK: 1. Diff & Log
 
-    out.append(GitCommandSuggestion(
-      category: .inspect,
-      title: "Inspect this commit's patch",
-      command: "git show \(short)",
-      explanation: "Print this commit's metadata and the exact line-by-line diff it introduced.",
-      isReadOnly: true
-    ))
+    add(.inspect, "Inspect this commit's patch", "git show \(short)",
+      "Print this commit's metadata and the exact line-by-line diff it introduced.")
 
     if isHead && graph.workingTreeDirty > 0 {
-      out.append(GitCommandSuggestion(
-        category: .inspect,
-        title: "Diff uncommitted edits",
-        command: "git diff",
-        explanation: "Show unstaged edits in your working tree compared to the index.",
-        isReadOnly: true
-      ))
+      add(.inspect, "Diff uncommitted edits", "git diff",
+        "Show unstaged edits in your working tree compared to the index.")
       if graph.stagedCount > 0 {
-        out.append(GitCommandSuggestion(
-          category: .inspect,
-          title: "Diff staged changes",
-          command: "git diff --staged",
-          explanation: "Preview the exact changes queued for your next commit.",
-          isReadOnly: true
-        ))
+        add(.inspect, "Diff staged changes", "git diff --staged",
+          "Preview the exact changes queued for your next commit.")
       }
     }
 
     if !isHead {
-      out.append(GitCommandSuggestion(
-        category: .inspect,
-        title: "Compare with HEAD",
-        command: "git diff \(short)..HEAD",
-        explanation: "Show every net change between commit `\(short)` and your current HEAD.",
-        isReadOnly: true
-      ))
+      add(.inspect, "Compare with HEAD", "git diff \(short)..HEAD",
+        "Show every net change between commit `\(short)` and your current HEAD.")
     }
 
     if !node.isOnMainSpine, let mainName = graph.mainBranch, hasMainInGraph {
       let target = offshootBranch ?? short
       let range = "\(shellQuote(mainName))...\(shellQuote(target))"
       let prefix = mainName.hasPrefix("-") ? "-- " : ""
-      out.append(GitCommandSuggestion(
-        category: .inspect,
-        title: "Diff branch since it forked from `\(mainName)`",
-        command: "git diff \(prefix)\(range)",
-        explanation: "Three-dot diff: shows only what `\(target)` changed since diverging from `\(mainName)`, ignoring newer `\(mainName)` commits.",
-        isReadOnly: true
-      ))
+      add(.inspect, "Diff branch since it forked from `\(mainName)`", "git diff \(prefix)\(range)",
+        "Three-dot diff: shows only what `\(target)` changed since diverging from `\(mainName)`, ignoring newer `\(mainName)` commits.")
     } else if node.isOnMainSpine, let cur = current, cur != main {
-      out.append(GitCommandSuggestion(
-        category: .inspect,
-        title: "See what `\(cur)` changed vs `\(short)`",
-        command: "git diff \(short)...\(shellQuote(cur))",
-        explanation: "Three-dot diff comparing `\(cur)` against its common ancestor with `\(short)`.",
-        isReadOnly: true
-      ))
+      add(.inspect, "See what `\(cur)` changed vs `\(short)`", "git diff \(short)...\(shellQuote(cur))",
+        "Three-dot diff comparing `\(cur)` against its common ancestor with `\(short)`.")
     }
 
     let logTargetName = anyLocal ?? short
     let logArg = refArg(logTargetName)
-    out.append(GitCommandSuggestion(
-      category: .inspect,
-      title: "View commit history in terminal",
-      command: "git log --oneline --graph -n 15 \(logArg)",
-      explanation: "Print a compact ASCII commit graph leading up to `\(logTargetName)`.",
-      isReadOnly: true
-    ))
+    add(.inspect, "View commit history in terminal", "git log --oneline --graph -n 15 \(logArg)",
+      "Print a compact ASCII commit graph leading up to `\(logTargetName)`.")
 
     // MARK: 2. Switch & Branch
 
     if isHead && graph.isDetachedHead {
-      out.append(GitCommandSuggestion(
-        category: .navigate,
-        title: "Save detached HEAD to a branch",
-        command: "git switch -c save-work",
-        explanation: "Create and switch to a new branch at this commit so your work stays attached.",
-        isReadOnly: false
-      ))
+      add(.navigate, "Save detached HEAD to a branch", "git switch -c save-work",
+        "Create and switch to a new branch at this commit so your work stays attached.")
     } else if let b = nonCurrentLocal {
-      out.append(GitCommandSuggestion(
-        category: .navigate,
-        title: "Switch to branch `\(b)`",
-        command: "git switch \(refArg(b))",
-        explanation: "Move HEAD and update your working files to match branch `\(b)`.",
-        isReadOnly: false
-      ))
+      add(.navigate, "Switch to branch `\(b)`", "git switch \(refArg(b))",
+        "Move HEAD and update your working files to match branch `\(b)`.")
     } else if let r = remoteOnly, anyLocal == nil {
       let localName = GitGraph.stripRemotePrefix(r)
       let trackCmd = localName.hasPrefix("-") || r.hasPrefix("-")
         ? "git switch -c \(shellQuote(localName)) --track -- \(shellQuote(r))"
         : "git switch -c \(shellQuote(localName)) --track \(shellQuote(r))"
-      out.append(GitCommandSuggestion(
-        category: .navigate,
-        title: "Track remote branch `\(r)` locally",
-        command: trackCmd,
-        explanation: "Create local branch `\(localName)` synced to `\(r)` and switch to it.",
-        isReadOnly: false
-      ))
+      add(.navigate, "Track remote branch `\(r)` locally", trackCmd,
+        "Create local branch `\(localName)` synced to `\(r)` and switch to it.")
     } else if !isHead {
-      out.append(GitCommandSuggestion(
-        category: .navigate,
-        title: "Inspect files at `\(short)` (detached HEAD)",
-        command: "git checkout --detach \(short)",
-        explanation: "Temporarily check out this exact commit without moving any branch pointer.",
-        isReadOnly: false
-      ))
+      add(.navigate, "Inspect files at `\(short)` (detached HEAD)", "git checkout --detach \(short)",
+        "Temporarily check out this exact commit without moving any branch pointer.")
     }
 
-    out.append(GitCommandSuggestion(
-      category: .navigate,
-      title: "Start a new branch from here",
-      command: "git switch -c my-branch \(short)",
-      explanation: "Create a new branch rooted at `\(short)` and switch to it immediately.",
-      isReadOnly: false
-    ))
+    add(.navigate, "Start a new branch from here", "git switch -c my-branch \(short)",
+      "Create a new branch rooted at `\(short)` and switch to it immediately.")
 
     // MARK: 3. Merge, Rebase & Cherry-Pick
 
     if !node.isOnMainSpine, let b = offshootBranch {
       let bArg = refArg(b)
       if current == main {
-        out.append(GitCommandSuggestion(
-          category: .integrate,
-          title: "Merge `\(b)` into `\(main)`",
-          command: "git merge \(bArg)",
-          explanation: "Combine `\(b)`'s commits into `\(main)`, preserving branch history if diverged.",
-          isReadOnly: false
-        ))
+        add(.integrate, "Merge `\(b)` into `\(main)`", "git merge \(bArg)",
+          "Combine `\(b)`'s commits into `\(main)`, preserving branch history if diverged.")
       } else if hasLocalMain {
-        out.append(GitCommandSuggestion(
-          category: .integrate,
-          title: "Merge `\(b)` into `\(main)`",
-          command: "git switch \(refArg(main)) && git merge \(bArg)",
-          explanation: "Switch to `\(main)` and merge `\(b)`'s commits back into the main spine.",
-          isReadOnly: false
-        ))
+        add(.integrate, "Merge `\(b)` into `\(main)`", "git switch \(refArg(main)) && git merge \(bArg)",
+          "Switch to `\(main)` and merge `\(b)`'s commits back into the main spine.")
       }
 
       if hasMainInGraph {
         if b == current {
-          out.append(GitCommandSuggestion(
-            category: .integrate,
-            title: "Rebase `\(b)` onto `\(main)`",
-            command: "git rebase \(refArg(main))",
-            explanation: "Replay `\(b)`'s commits on top of the latest `\(main)` for a straight, linear history.",
-            isReadOnly: false
-          ))
+          add(.integrate, "Rebase `\(b)` onto `\(main)`", "git rebase \(refArg(main))",
+            "Replay `\(b)`'s commits on top of the latest `\(main)` for a straight, linear history.")
         } else {
           let rebaseCmd = main.hasPrefix("-") || b.hasPrefix("-")
             ? "git rebase -- \(qMain) \(shellQuote(b))"
             : "git rebase \(qMain) \(shellQuote(b))"
-          out.append(GitCommandSuggestion(
-            category: .integrate,
-            title: "Rebase `\(b)` onto `\(main)`",
-            command: rebaseCmd,
-            explanation: "Replay `\(b)`'s commits onto the latest `\(main)` so it forks from the tip.",
-            isReadOnly: false
-          ))
+          add(.integrate, "Rebase `\(b)` onto `\(main)`", rebaseCmd,
+            "Replay `\(b)`'s commits onto the latest `\(main)` so it forks from the tip.")
         }
       }
     } else if node.isOnMainSpine, hasMainInGraph, let cur = current, cur != main {
-      out.append(GitCommandSuggestion(
-        category: .integrate,
-        title: "Rebase `\(cur)` onto `\(main)`",
-        command: "git rebase \(refArg(main))",
-        explanation: "Move your current branch `\(cur)` so its commits sit on top of the latest `\(main)`.",
-        isReadOnly: false
-      ))
+      add(.integrate, "Rebase `\(cur)` onto `\(main)`", "git rebase \(refArg(main))",
+        "Move your current branch `\(cur)` so its commits sit on top of the latest `\(main)`.")
     }
 
     if !isHead && !commit.isMerge {
       let dest = current.map { "`\($0)`" } ?? "HEAD"
-      out.append(GitCommandSuggestion(
-        category: .integrate,
-        title: "Cherry-pick `\(short)` onto \(dest)",
-        command: "git cherry-pick \(short)",
-        explanation: "Copy only this single commit's changes as a new commit on \(dest).",
-        isReadOnly: false
-      ))
+      add(.integrate, "Cherry-pick `\(short)` onto \(dest)", "git cherry-pick \(short)",
+        "Copy only this single commit's changes as a new commit on \(dest).")
     }
 
     return out

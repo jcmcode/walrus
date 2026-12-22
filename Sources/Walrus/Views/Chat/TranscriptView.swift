@@ -14,9 +14,14 @@ struct TranscriptView: View {
   @State private var demoPermission: PermissionPrompt? =
     DemoData.isEnabled ? DemoData.permission : nil
 
+  /// The rows on screen. Follow-ups waiting behind the running turn are left out (they show
+  /// in the composer's queued bar until sent), so paging, the live row, the activity
+  /// indicator, find and prompt jumps all see only what is drawn.
   private var rows: [TranscriptRow] {
     if let overrideItems { return TranscriptRow.rows(for: overrideItems) }
-    return DemoData.isEnabled ? demoRows : session.rows
+    if DemoData.isEnabled { return demoRows }
+    let hidden = session.hiddenQueuedIDs
+    return hidden.isEmpty ? session.rows : session.rows.filter { !hidden.contains($0.id) }
   }
   private var permission: PermissionPrompt? {
     if let overridePermission { return overridePermission }
@@ -38,7 +43,10 @@ struct TranscriptView: View {
           TranscriptPage(rowCount: page.count, isLast: isLastPage) { disclosures in
             VStack(alignment: .leading, spacing: 0) {
               ForEach(rows[page]) { row in
-                messageRow(row, lastID: lastID, cwd: cwd, disclosures: disclosures)
+                TranscriptMessageRow(
+                  row: row, agentID: session.spec.id, cwd: cwd,
+                  live: busy && row.id == lastID, threadID: threadID, disclosures: disclosures)
+                  .equatable()
                   .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptSpace.page(page.lowerBound))) } action: { frame in
                     scrolling.updateRow(row.id, in: page.lowerBound, frame: frame)
                   }
@@ -79,6 +87,7 @@ struct TranscriptView: View {
         EmptyTranscript(
           agentID: session.spec.id,
           name: session.spec.name,
+          unified: model.isUnified(session.thread),
           cwd: cwd,
           setupNote: session.installingAdapter ? "Setting up \(session.spec.name)…" : nil,
           onSuggest: { prompt in
@@ -132,14 +141,6 @@ struct TranscriptView: View {
       ErrorItemCard(text: err).padding(.top, 14)
     }
     Color.clear.frame(height: 72)
-  }
-
-  private func messageRow(_ row: TranscriptRow, lastID: String?, cwd: String, disclosures: TranscriptDisclosures) -> some View {
-    TranscriptMessageRow(
-      row: row, agentID: session.spec.id, cwd: cwd,
-      live: busy && row.id == lastID, threadID: session.thread.id, disclosures: disclosures
-    )
-    .equatable()
   }
 
   private static func showsError(_ session: ThreadSession) -> Bool {
@@ -293,6 +294,8 @@ private struct TranscriptActivity: View {
 struct EmptyTranscript: View {
   let agentID: String
   let name: String
+  /// The unified chat shows Walrus, not the agent, as the chat's identity.
+  var unified = false
   let cwd: String
   /// One-time setup in progress (e.g. installing the agent's adapter).
   var setupNote: String? = nil
@@ -318,7 +321,15 @@ struct EmptyTranscript: View {
     .clipped()
   }
 
-  private var badge: some View {
+  @ViewBuilder private var badge: some View {
+    if unified {
+      AppIconMark(size: 48)
+    } else {
+      agentBadge
+    }
+  }
+
+  private var agentBadge: some View {
     let color = Theme.agentColor(agentID)
     return ZStack {
       Circle()
@@ -332,8 +343,8 @@ struct EmptyTranscript: View {
   }
 
   private var title: some View {
-    Text("Start working with \(name)")
-      .font(Theme.ui(15, .semibold))
+    Text(unified ? "What should we build?" : "Start working with \(name)")
+      .font(unified ? .system(size: 20, weight: .regular, design: .serif) : Theme.ui(15, .semibold))
       .foregroundStyle(Theme.text)
       .lineLimit(1).minimumScaleFactor(0.85)
   }
@@ -397,7 +408,7 @@ struct EmptyTranscript: View {
   }
 
   private func chipRow(_ items: [(icon: String, label: String, prompt: String)]) -> some View {
-    let color = Theme.agentColor(agentID)
+    let color = unified ? Theme.textMuted : Theme.agentColor(agentID)
     return HStack(spacing: 8) {
       ForEach(items, id: \.label) { s in
         Button { onSuggest(s.prompt) } label: {
@@ -406,15 +417,13 @@ struct EmptyTranscript: View {
             Text(s.label).font(Theme.ui(11.5, .medium)).foregroundStyle(Theme.textDim)
           }
           .padding(.horizontal, 10).padding(.vertical, 6)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.panel, radius: Theme.radius)
           .fixedSize()
         }
         .buttonStyle(.plain)
       }
     }
   }
-
 }
 
 /// Goes under the composer while a thread is empty. It takes as much height as the
@@ -574,7 +583,8 @@ struct ChatItemView: View {
   var body: some View {
     switch item.kind {
     case .user:
-      UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [], onReuse: onReuse)
+      UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [],
+                 onOpenImage: onOpenFile, onReuse: onReuse)
     case .assistant:
       AssistantMessage(id: item.id, text: item.text, date: item.date, worked: item.worked)
     case .thought:
@@ -588,16 +598,58 @@ struct ChatItemView: View {
     case .error:
       ErrorItemCard(text: item.text)
     case .info:
+      if let note = item.agentSwitch {
+        AgentSwitchRow(note: note)
+      } else {
+        infoLine
+      }
+    }
+  }
+
+  private var infoLine: some View {
+    HStack(spacing: 8) {
+      Hairline()
+      Text(item.text)
+        .font(Theme.mono(10.5))
+        .foregroundStyle(Theme.textMuted)
+        .fixedSize()
+      Hairline()
+    }
+    .padding(.vertical, 2)
+  }
+}
+
+/// Where the thread changed agents. The history above stays as it was; this says what the
+/// new agent was handed (or will be, with the next message) and what it wasn't.
+private struct AgentSwitchRow: View {
+  let note: AgentSwitchNote
+
+  var body: some View {
+    VStack(spacing: 6) {
       HStack(spacing: 8) {
         Hairline()
-        Text(item.text)
-          .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textMuted)
+        AgentLogo(agent: note.from, size: 11)
+        Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textMuted)
+        AgentLogo(agent: note.to, size: 11)
+        Text("Switched from \(note.fromName) to \(note.toName)")
+          .font(Theme.ui(11.5, .medium))
+          .foregroundStyle(Theme.textDim)
           .fixedSize()
         Hairline()
       }
-      .padding(.vertical, 2)
+      VStack(spacing: 2) {
+        Text(AgentHandoff.deliverySummary(note))
+        if note.superseded != true {
+          Text("Attachments, tool state and \(note.fromName)’s private reasoning weren’t transferred.")
+        }
+      }
+      .font(Theme.ui(10.5))
+      .foregroundStyle(Theme.textMuted)
+      .multilineTextAlignment(.center)
+      .fixedSize(horizontal: false, vertical: true)
     }
+    .padding(.vertical, 4)
+    .frame(maxWidth: .infinity)
   }
 }
 
@@ -605,13 +657,14 @@ enum MessageActions {
   /// A message's Copy row stays faintly visible (and clickable) when the pointer is
   /// elsewhere. At zero opacity SwiftUI also stops hit-testing it, so it could vanish
   /// right as the pointer reached it.
-  static let restingOpacity = 0.35
+  static let restingOpacity = 0.6
 }
 
 private struct UserBubble: View {
   let text: String
   let date: Date
   var attachments: [Attachment] = []
+  var onOpenImage: ((String) -> Void)? = nil
   var onReuse: ((String) -> Void)? = nil
   @State private var hover = false
   @State private var copied = false
@@ -620,7 +673,7 @@ private struct UserBubble: View {
     HStack(spacing: 0) {
       Spacer(minLength: 72)
       VStack(alignment: .trailing, spacing: 4) {
-        if !attachments.isEmpty { MessageAttachments(attachments: attachments) }
+        if !attachments.isEmpty { MessageAttachments(attachments: attachments, onOpenImage: onOpenImage) }
         if !text.isEmpty {
           Text(text)
             .foregroundStyle(Theme.text)
@@ -639,8 +692,7 @@ private struct UserBubble: View {
             .foregroundStyle(Theme.textFaint)
           if !text.isEmpty {
             Button {
-              NSPasteboard.general.clearContents()
-              NSPasteboard.general.setString(text, forType: .string)
+              NSPasteboard.copyText(text)
               copied = true
               DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
             } label: {
@@ -686,8 +738,7 @@ private struct AssistantMessage: View {
       MarkdownView(text: text, messageID: id, selectableProse: true).equatable().textSelection(.enabled)
       HStack(spacing: 8) {
         Button {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(text, forType: .string)
+          NSPasteboard.copyText(text)
           copied = true
           DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
         } label: {
@@ -730,8 +781,7 @@ private struct ErrorItemCard: View {
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Theme.red.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-    .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.red.opacity(0.28), lineWidth: 1))
+    .outlined(Theme.red.opacity(0.08), stroke: Theme.red.opacity(0.28), radius: Theme.corner(7))
   }
 }
 

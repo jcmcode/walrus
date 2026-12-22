@@ -213,10 +213,12 @@ public struct StatusReport: Codable, Hashable, Sendable {
   /// order within each). Items it couldn't tie to a thread come last, one each.
   public var threads: [StatusThreadEntry] {
     var entries: [StatusThreadEntry] = []
+    var indexByThread: [UUID: Int] = [:]
     for item in items {
-      if let id = item.threadID, let i = entries.firstIndex(where: { $0.threadID == id }) {
+      if let id = item.threadID, let i = indexByThread[id] {
         entries[i].items.append(item)
       } else {
+        if let id = item.threadID { indexByThread[id] = entries.count }
         entries.append(StatusThreadEntry(threadID: item.threadID, title: item.threadTitle, items: [item]))
       }
     }

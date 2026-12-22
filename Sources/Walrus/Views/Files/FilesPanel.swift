@@ -21,8 +21,8 @@ struct FilesPanel: View {
   @State private var jump: LineJump?
   @State private var expandedDirs: Set<String>
   @State private var selectedPath: String?
-  @State private var content: String
-  @State private var originalContent: String
+  @State private var buffer: FileTextBuffer
+  @State private var image: CGImage?
   @State private var isEditing = false
   @State private var loadError: String?
   @State private var saveError: String?
@@ -46,7 +46,11 @@ struct FilesPanel: View {
     case switchFile(String)
   }
 
-  private var isDirty: Bool { content != originalContent }
+  private var isDirty: Bool { buffer.isDirty }
+  private var content: String { buffer.text }
+  private var contentBinding: Binding<String> {
+    Binding(get: { buffer.text }, set: { buffer.edit($0, csv: selectedPath.map(CSVTable.isCSV) == true) })
+  }
 
   init(
     cwd: String, threadID: UUID? = nil,
@@ -64,8 +68,7 @@ struct FilesPanel: View {
     _loading = State(initialValue: previewFiles == nil)
     _selectedPath = State(initialValue: previewSelected)
     _viewMode = State(initialValue: previewSource ? .source : .preview)
-    _content = State(initialValue: previewContent ?? "")
-    _originalContent = State(initialValue: previewContent ?? "")
+    _buffer = State(initialValue: FileTextBuffer(previewContent ?? ""))
     _expandedDirs = State(initialValue: Set(previewSelected.map(FileTree.ancestors) ?? []))
     _jump = State(initialValue: previewLine.flatMap { line in previewSelected.map { LineJump(path: $0, line: line) } })
     _query = State(initialValue: previewQuery ?? "")
@@ -91,7 +94,11 @@ struct FilesPanel: View {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if files.isEmpty && selectedPath == nil {
-        emptyPlaceholder("No files found", symbol: "folder")
+        if let failure = model.fileIndexErrors[cwd] {
+          emptyPlaceholder(failure, symbol: "exclamationmark.triangle")
+        } else {
+          emptyPlaceholder("No files found", symbol: "folder")
+        }
       } else {
         if showTree && !files.isEmpty {
           treeSection
@@ -110,7 +117,7 @@ struct FilesPanel: View {
     .contentSearch(contentSearch, results: $contentResults, live: !isStaticPreview)
     .task(id: cwd) {
       guard !isStaticPreview else { return }
-      if watcher == nil, let path = selectedPath, let full = safeFileURL(path) {
+      if watcher == nil, let path = selectedPath, let full = previewURL(path) {
         startWatching(path, full)
         reloadFromDisk(path, full)
       }
@@ -141,7 +148,7 @@ struct FilesPanel: View {
         }
       }
       Button("Discard Changes", role: .destructive) {
-        content = originalContent
+        buffer.load(buffer.savedText, csv: selectedPath.map(CSVTable.isCSV) == true)
         performPendingUnsavedAction()
       }
       Button("Cancel", role: .cancel) { pendingUnsavedAction = nil }
@@ -172,8 +179,7 @@ struct FilesPanel: View {
         }
       }
       .padding(.horizontal, 7).padding(.vertical, 4)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised, radius: Theme.radius)
 
       Picker("Search", selection: $searchMode) {
         ForEach(FileSearchMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -193,7 +199,7 @@ struct FilesPanel: View {
         }
       }
 
-      iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles() } }
+      iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles(force: true) } }
         .disabled(loading)
     }
     .padding(.horizontal, 10).padding(.vertical, 7)
@@ -320,6 +326,7 @@ struct FilesPanel: View {
 
   private func fileViewer(path: String) -> some View {
     let lang = SyntaxHighlight.language(forPath: path)
+    let csv = CSVTable.isCSV(path)
     return VStack(spacing: 0) {
       HStack(spacing: 6) {
         Image(systemName: FileIcon.symbol(for: path))
@@ -334,7 +341,7 @@ struct FilesPanel: View {
             .help("Unsaved changes")
         }
         Spacer(minLength: 4)
-        if FileReference.isMarkdown(path), loadError == nil, !isEditing {
+        if csv || FileReference.isMarkdown(path), loadError == nil, !isEditing {
           Picker("", selection: $viewMode) {
             ForEach(ViewerMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
           }
@@ -346,10 +353,8 @@ struct FilesPanel: View {
         if saveToast {
           Text("Saved").font(Theme.mono(10.5)).foregroundStyle(Theme.green)
         }
-        if let tid = threadID {
-          Button {
-            model.insertIntoComposer("@\(path) ", thread: tid)
-          } label: {
+        if threadID != nil {
+          Button { mention(path) } label: {
             HStack(spacing: 3) {
               Text("@").font(Theme.mono(11, .bold))
               Text("Mention").font(Theme.ui(11, .medium))
@@ -361,7 +366,7 @@ struct FilesPanel: View {
           .buttonStyle(.plain)
           .help("Insert @\(path) into message composer")
         }
-        if loadError == nil, !openingFile {
+        if loadError == nil, !openingFile, !PromptBuilder.isImage(path: path) {
           if isEditing {
             Button("Save") { _ = saveFile(path) }
               .font(Theme.ui(11, .medium))
@@ -369,7 +374,7 @@ struct FilesPanel: View {
               .padding(.horizontal, 7).padding(.vertical, 2.5)
               .background(isDirty ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
               .buttonStyle(.plain)
-              .disabled(!isDirty)
+              .disabled(!isDirty || worktreeLocked)
               // The markdown panel's ⌘S wins while the user is working in it.
               .keyboardShortcut(model.markdownPanelFocused ? nil : KeyboardShortcut("s", modifiers: .command))
             Button("Done") {
@@ -383,10 +388,19 @@ struct FilesPanel: View {
             .foregroundStyle(Theme.textDim)
             .buttonStyle(.plain)
           } else {
-            iconButton("pencil", tint: Theme.textDim, help: "Edit file") {
-              saveError = nil
-              viewMode = .source
-              isEditing = true
+            iconButton("pencil", tint: Theme.textDim, help: csv ? "Edit CSV in document panel" : "Edit file") {
+              if csv {
+                guard safeFileURL(path) != nil else { return showLoadError("Path escapes working directory") }
+                // An agent may be rewriting this CSV. The document editor checks disk conflicts on Save.
+                let url = URL(fileURLWithPath: cwd).appendingPathComponent(path)
+                model.openPanelDocument(url.path, line: jump?.path == path ? jump?.line : nil, from: threadID)
+                model.markdownDock?.selected?.mode = .edit
+                model.showDiff = false
+              } else {
+                saveError = nil
+                viewMode = .source
+                isEditing = true
+              }
             }
           }
         }
@@ -442,7 +456,7 @@ struct FilesPanel: View {
             Text(ByteCountFormatter.string(fromByteCount: Int64(fileBytes), countStyle: .file))
               .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
           }
-          if safeFileURL(path) != nil {
+          if previewURL(path) != nil {
             Button("Open Externally") { openExternal(path) }
               .font(Theme.ui(11.5))
               .padding(.horizontal, 10).padding(.vertical, 4)
@@ -453,23 +467,34 @@ struct FilesPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.bg)
+      } else if let image {
+        FileImageView(image: image, name: (path as NSString).lastPathComponent)
+          .id(path)
       } else if isEditing {
-        TextEditor(text: $content)
+        TextEditor(text: contentBinding)
           .font(Theme.mono(11.5))
           .scrollContentBackground(.hidden)
           .foregroundStyle(Theme.text)
           .padding(8)
           .background(Theme.bg)
+      } else if csv, viewMode == .preview {
+        CSVDocumentPreview(
+          text: content, revision: buffer.revision, path: URL(fileURLWithPath: cwd).appendingPathComponent(path).path,
+          project: threadID.flatMap(model.threadInfo(for:)).flatMap(model.project(for:)), threadID: threadID)
       } else if FileReference.isMarkdown(path), viewMode == .preview {
         MarkdownDocumentView(
           text: content,
           directory: safeFileURL(path)?.deletingLastPathComponent().path ?? cwd,
+          // `openFile` takes `path:line`, so a `notes.md:120` link keeps its line.
+          acceptsLine: true,
+          // `open` depends only on the thread, so the link context stays equal across passes.
+          linkOwner: threadID.map { "files-panel-\($0.uuidString)" },
           open: { abs in
             if let tid = threadID { model.openFile(abs, in: tid) }
           }
         )
       } else {
-        CodePreviewView(code: content, language: lang, jump: jump?.path == path ? jump : nil)
+        CodePreviewView(code: content, revision: buffer.revision, language: lang, jump: jump?.path == path ? jump : nil)
       }
     }
   }
@@ -489,6 +514,7 @@ struct FilesPanel: View {
     VStack(spacing: 8) {
       Image(systemName: symbol).font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
       Text(text).font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+        .multilineTextAlignment(.center).padding(.horizontal, 16)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Theme.bg)
@@ -500,24 +526,32 @@ struct FilesPanel: View {
   /// it stays strictly inside `cwd` after normalizing `..` and symlinks.
   private func resolvedFile(_ rawPath: String) -> (url: URL, relativePath: String)? {
     let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
-    let candidate: URL
-    if rawPath.hasPrefix("/") {
-      candidate = URL(fileURLWithPath: rawPath).standardizedFileURL.resolvingSymlinksInPath()
-    } else {
-      candidate = base.appendingPathComponent(rawPath).standardizedFileURL.resolvingSymlinksInPath()
-    }
+    let candidate = (rawPath.hasPrefix("/") ? URL(fileURLWithPath: rawPath) : base.appendingPathComponent(rawPath))
+      .standardizedFileURL.resolvingSymlinksInPath()
     guard let path = FileReference.relativePath(of: candidate, inside: base) else { return nil }
     return (candidate, path)
   }
 
   private func safeFileURL(_ rawPath: String) -> URL? { resolvedFile(rawPath)?.url }
 
+  /// Tree selections stay inside the checkout. Only a reference to an absolute image
+  /// outside it can take the read-only preview path. Saving always uses `safeFileURL`.
+  private func referencedImageURL(_ path: String) -> URL? {
+    guard path.hasPrefix("/"), PromptBuilder.isImage(path: path) else { return nil }
+    let url = URL(fileURLWithPath: path).standardizedFileURL
+    let base = URL(fileURLWithPath: cwd).standardizedFileURL
+    guard FileReference.relativePath(of: url, inside: base) == nil else { return nil }
+    return url
+  }
+
+  private func previewURL(_ path: String) -> URL? { safeFileURL(path) ?? referencedImageURL(path) }
+
   // MARK: - Actions
 
-  private func reloadFiles() async {
+  private func reloadFiles(force: Bool = false) async {
     loading = true
     let dir = cwd
-    let list = await model.loadFileIndex(for: dir)
+    let list = await model.loadFileIndex(for: dir, force: force)
     guard !Task.isCancelled else { return }
     let builtTree = await Task.detached(priority: .userInitiated) { FileTreeNode.build(from: list) }.value
     guard !Task.isCancelled else { return }
@@ -534,11 +568,9 @@ struct FilesPanel: View {
     guard let req = model.openFileRequest, req.cwd == cwd else { return }
     model.openFileRequest = nil
     guard let rel = resolvedFile(req.path)?.relativePath else {
-      readTask?.cancel()
-      watcher?.cancel()
-      openingFile = false
-      selectedPath = req.path
-      showLoadError("File is outside the working directory")
+      // An outside image (or a refused path) obeys the same unsaved-edit prompt as a tree click.
+      jump = nil
+      requestSelectFile(req.path, force: true)
       return
     }
     show(rel, line: req.line)
@@ -561,15 +593,11 @@ struct FilesPanel: View {
       line = n
     }
     jump = line.map { LineJump(path: rel, line: max(1, $0)) }
-    expandAncestors(of: rel)
+    expandedDirs.formUnion(FileTree.ancestors(rel))
     requestSelectFile(rel, force: true)
     // Already open with unsaved edits: nothing reloads, but a markdown preview still has
     // to give way to the source the line is in.
     if jump != nil, selectedPath == rel, !isEditing { viewMode = .source }
-  }
-
-  private func expandAncestors(of path: String) {
-    expandedDirs.formUnion(FileTree.ancestors(path))
   }
 
   private func requestSelectFile(_ relPath: String, force: Bool = false) {
@@ -602,16 +630,18 @@ struct FilesPanel: View {
     watcher?.cancel()
     openingFile = false
     selectedPath = relPath
+    image = nil
     isEditing = false
     loadError = nil
     saveError = nil
     fileBytes = 0
-    guard let full = safeFileURL(relPath) else {
+    guard let full = previewURL(relPath) else {
       showLoadError("Path escapes working directory")
       return
     }
     // A requested line only exists in the source.
-    viewMode = FileReference.isMarkdown(relPath) && jump?.path != relPath ? .preview : .source
+    let hasPreview = FileReference.isMarkdown(relPath) || CSVTable.isCSV(relPath)
+    viewMode = hasPreview && jump?.path != relPath ? .preview : .source
     openingFile = true
     startWatching(relPath, full)
     reloadFromDisk(relPath, full)
@@ -619,29 +649,8 @@ struct FilesPanel: View {
 
   private func showLoadError(_ message: String) {
     loadError = message
-    content = ""
-    originalContent = ""
-  }
-
-  nonisolated private static func readTextFile(_ full: URL) -> (String?, String?, Int) {
-    // A FIFO in the tree must not tie up a worker. Check the opened descriptor,
-    // and bound the read even if another process is still appending to the file.
-    let fd = open(full.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-    guard fd >= 0 else { return (nil, "Could not read file", 0) }
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    defer { try? handle.close() }
-    var info = stat()
-    guard fstat(fd, &info) == 0 else { return (nil, "Could not read file", 0) }
-    let size = Int(info.st_size)
-    guard info.st_mode & S_IFMT == S_IFREG else { return (nil, "Not a regular file", size) }
-    if size > 512_000 { return (nil, "File is too large to preview inline", size) }
-    let data: Data
-    do { data = try handle.read(upToCount: 512_001) ?? Data() }
-    catch { return (nil, "Unable to read file contents", size) }
-    if data.count > 512_000 { return (nil, "File is too large to preview inline", data.count) }
-    if data.prefix(4096).contains(0) { return (nil, "Binary file", size) }
-    guard let text = String(data: data, encoding: .utf8) else { return (nil, "Non-UTF-8 file", size) }
-    return (text, nil, size)
+    image = nil
+    buffer.load("", csv: false)
   }
 
   // MARK: - Live reload
@@ -656,31 +665,46 @@ struct FilesPanel: View {
     guard selectedPath == relPath, !isDirty else { return }
     readTask?.cancel()
     readTask = Task {
-      let r = await Task.detached(priority: .userInitiated) { Self.readTextFile(full) }.value
+      let result = await Self.readPreview(full, displayPath: relPath)
       guard !Task.isCancelled, selectedPath == relPath, !isDirty else { return }
       openingFile = false
-      fileBytes = r.2
-      if let err = r.1 {
-        showLoadError(err)
-      } else {
-        loadError = nil
-        if r.0 != content {
-          content = r.0 ?? ""
-          originalContent = content
-        }
+      fileBytes = result.bytes
+      loadError = nil
+      switch result.content {
+      case .unavailable(let error):
+        showLoadError(error)
+      case .image(let decoded):
+        image = decoded
+        buffer.load("", csv: false)
+      case .text(let text):
+        image = nil
+        buffer.load(text, csv: CSVTable.isCSV(relPath))
       }
     }
   }
 
+  @concurrent private static func readPreview(_ url: URL, displayPath: String) async -> (content: FilePreview, bytes: Int) {
+    FilePreview.read(url, displayPath: displayPath)
+  }
+
+  /// The thread's checkout is missing, or being removed or recreated.
+  private var worktreeLocked: Bool { threadID.map(model.worktreeUnavailable) ?? false }
+
   @discardableResult
   private func saveFile(_ relPath: String) -> Bool {
+    // A checkout that is missing or on its way out takes no writes: a file saved into it
+    // would be left behind where the worktree has to come back.
+    guard !worktreeLocked else {
+      saveError = "This thread’s worktree is not available (removed, or being removed or recreated). Recreate it to save."
+      return false
+    }
     guard let full = safeFileURL(relPath) else {
       saveError = "Cannot save outside working directory"
       return false
     }
     do {
       try content.write(to: full, atomically: true, encoding: .utf8)
-      originalContent = content
+      buffer.saved(content, csv: CSVTable.isCSV(relPath))
       saveError = nil
       saveToast = true
       DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { saveToast = false }
@@ -698,12 +722,12 @@ struct FilesPanel: View {
   }
 
   private func openExternal(_ relPath: String, line: Int? = nil) {
-    guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
+    guard let u = previewURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
     model.openInExternalEditor(u, line: line)
   }
 
   private func reveal(_ relPath: String) {
-    guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
+    guard let u = previewURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
     NSWorkspace.shared.activateFileViewerSelecting([u])
   }
 }
@@ -712,22 +736,22 @@ struct FilesPanel: View {
 
 private struct CodePreviewView: View {
   let code: String
+  let revision: Int
   let language: String
   /// Line to scroll to and mark. Nil shows the file from the top, unmarked.
   var jump: LineJump? = nil
-  @State private var lines: [Substring] = []
-  /// The text `lines` was split from, so a jump waits for the split of the file it is for.
-  @State private var splitCode: String?
+  /// A jump waits for the lines of the revision it is for.
+  @State private var split: (revision: Int, lines: [Substring])?
   /// The last jump scrolled to. A reload of the file (an agent edit) must not scroll again.
   @State private var scrolled: UUID?
 
   private struct Key: Equatable {
-    let code: String
+    let revision: Int
     let jump: UUID?
   }
 
   var body: some View {
-    let rawLines = lines
+    let rawLines = split?.lines ?? []
     let gutterW = max(32, CGFloat(String(max(rawLines.count, 1)).count) * 8 + 14)
     let marked = jump.map { min($0.line, rawLines.count) - 1 }
     GeometryReader { geo in
@@ -746,7 +770,8 @@ private struct CodePreviewView: View {
 
                 Hairline(vertical: true)
 
-                Text(line.isEmpty ? AttributedString(" ") : SyntaxHighlight.highlight(String(line), language: language))
+                Text(sourceLine(line))
+                  .id(language == "csv" ? split?.revision : nil)
                   .font(Theme.mono(11.5))
                   .padding(.horizontal, 12)
                   .fixedSize(horizontal: true, vertical: false)
@@ -760,14 +785,13 @@ private struct CodePreviewView: View {
           .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
           .textSelection(.enabled)
         }
-        .task(id: Key(code: code, jump: jump?.id)) {
-          if splitCode != code {
-            let split = await Self.splitLines(code)
+        .task(id: Key(revision: revision, jump: jump?.id)) {
+          if split?.revision != revision {
+            let lines = await Self.splitLines(code)
             if Task.isCancelled { return }
-            lines = split
-            splitCode = code
+            split = (revision, lines)
           }
-          guard let jump, jump.id != scrolled, !lines.isEmpty else { return }
+          guard let jump, jump.id != scrolled, let lines = split?.lines, !lines.isEmpty else { return }
           let row = min(jump.line, lines.count) - 1
           // The rows of a just-split file exist only after the next layout pass. The second
           // scroll corrects the first once the lazy stack has measured the rows around the target.
@@ -785,7 +809,14 @@ private struct CodePreviewView: View {
   }
 
   @concurrent private static func splitLines(_ code: String) async -> [Substring] {
-    code.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
+    code.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }
+  }
+
+  private func sourceLine(_ line: Substring) -> AttributedString {
+    if line.isEmpty { return AttributedString(" ") }
+    // CSV source selection must preserve spelling even when two lines have the same String hash.
+    if language == "csv" { return AttributedString(String(line)) }
+    return SyntaxHighlight.highlight(String(line), language: language)
   }
 }
 
@@ -906,10 +937,11 @@ enum FileIcon {
     switch ext {
     case "swift": return "swift"
     case "md", "markdown", "txt": return "doc.plaintext"
+    case "csv": return "tablecells"
     case "json", "yaml", "yml", "toml": return "curlybraces"
     case "sh", "bash", "zsh": return "terminal"
-    case "png", "jpg", "jpeg", "svg", "icns", "gif", "webp": return "photo"
-    default: return "doc.text"
+    case "svg", "icns": return "photo"
+    default: return PromptBuilder.imageExtensions.contains(ext) ? "photo" : "doc.text"
     }
   }
 
@@ -919,12 +951,11 @@ enum FileIcon {
     case "swift": return Color(hex: 0xF0714F)
     case "ts", "tsx": return Theme.blue
     case "js", "jsx": return Theme.amber
-    case "py": return Theme.cyan
+    case "py", "go": return Theme.cyan
     case "rs": return Color(hex: 0xE58A5C)
-    case "go": return Theme.cyan
     case "json", "yaml", "yml": return Theme.purple
     case "md", "markdown": return Theme.textDim
-    case "sh", "bash", "zsh": return Theme.green
+    case "csv", "sh", "bash", "zsh": return Theme.green
     default: return Theme.textMuted
     }
   }

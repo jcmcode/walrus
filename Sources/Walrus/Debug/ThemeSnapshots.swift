@@ -5,7 +5,7 @@ import WalrusCore
 /// Theme selection: the Settings → Appearance pane (theme picker, accent, density) and the
 /// picker grid on its own, rendered in whichever theme `WALRUS_SNAPSHOT_THEME` selects.
 @MainActor
-enum ThemeSnapshots {
+enum ThemeSnapshots: SnapshotArea {
   /// Check both ends of the tint and desktop ranges. With bounded sRGB mixing, any
   /// other tint or wallpaper lies between these luminance extremes.
   static func checkContrast() {
@@ -59,10 +59,25 @@ enum ThemeSnapshots {
     let id = ThemeState.shared.selectedID
 
     // The Settings window draws a system background, not the theme's.
-    r.shot("settings-appearance-\(id)", CGSize(width: 660, height: 1600), settle: 0.3) {
+    r.shot("settings-appearance-\(id)", CGSize(width: 660, height: 2700), settle: 0.3) {
       AppearanceSettings()
         .background(Color(nsColor: .windowBackgroundColor))
     }
+    // App icon with custom colors: the color rows, gradient and glow controls.
+    let savedIcon = r.model.config.appIcon
+    var custom = AppIconSettings()
+    custom.glyph = "headphones"
+    custom.palette = AppIconSettings.customPalette
+    custom.background = "#6E56CF"
+    custom.backgroundEnd = "#2A1F5C"
+    custom.ink = "#7CFFB2"
+    custom.glow = 0.5
+    r.model.config.appIcon = custom
+    r.shot("settings-app-icon-custom-\(id)", CGSize(width: 660, height: 1000), settle: 0.3) {
+      Form { AppIconSettingsSections() }.formStyle(.grouped)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+    r.model.config.appIcon = savedIcon
     r.shot("theme-picker-\(id)", CGSize(width: 600, height: 1300), settle: 0.3) {
       ThemePicker()
         .padding(20)

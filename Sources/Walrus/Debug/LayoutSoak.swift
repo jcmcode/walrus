@@ -89,15 +89,8 @@ enum LayoutSoakSnapshots {
     MarkdownParser.purgeCache()
     spin(1.0)
 
-    if !window.occlusionState.contains(.visible) {
-      // Something passed over it (a Space switch, a full-screen app): bring it back first.
-      window.orderFrontRegardless()
-      spin(0.6)
-    }
-    if !window.occlusionState.contains(.visible) {
-      print("layout-soak: window is occluded, so SwiftUI skips the passes that loop; result is meaningless")
-      exit(1)
-    }
+    requireVisible(
+      window, else: "layout-soak: window is occluded, so SwiftUI skips the passes that loop; result is meaningless")
     requireDisplayFrames(host)
     let cpu = mainThreadCPU(during: 3.0)
     let verdict = cpu <= idleBudget ? "settled" : "SPINNING"
@@ -105,6 +98,36 @@ enum LayoutSoakSnapshots {
     if cpu > idleBudget { exit(1) }
     checkRevealOrdering(window: window)
     checkHistoryDiffHeights(window: window, model: r.model)
+    checkSubagentPanel(r)
+  }
+
+  /// The subagent tree with an agent running, as it sits beside a chat for a whole turn. Its
+  /// arcs and pulses have to be layer animations that cost the main thread nothing.
+  private static func checkSubagentPanel(_ r: Snapshots.Renderer) {
+    let thread = ThreadInfo(projectID: UUID(), agent: "claude", title: "Panel soak", cwd: "/Users/dev/walrus")
+    let session = ThreadSession(thread: thread, spec: AgentSpec.defaults[0])
+    session.items = SubagentSnapshots.demoItems()
+    session.status = .working
+    let panel = SubagentPanelState()
+    let host = NSHostingView(
+      rootView: SubagentSidePanel(session: session, panel: panel, wide: true).environment(r.model).background(Theme.bg))
+    let window = soakWindow(
+      size: NSSize(width: SubagentPanelState.panelWidth, height: 600), styleMask: [.borderless])
+    window.contentView = host
+    window.orderFrontRegardless()
+    defer { window.close() }
+    host.layoutSubtreeIfNeeded()
+    spin(1.5)
+    func flowing(in view: NSView) -> Bool {
+      (view as? TreeBranch.BranchView)?.isFlowing == true || view.subviews.contains(where: flowing)
+    }
+    guard panel.activated, flowing(in: host) else {
+      print("layout-soak: the subagent panel isn't open and animating for a running subagent"); exit(1)
+    }
+    requireVisible(window, else: "layout-soak: the subagent panel's window is occluded; result is meaningless")
+    let cpu = mainThreadCPU(during: 3)
+    print(String(format: "layout-soak subagent panel: main-thread CPU with an agent running %.1f%%", cpu * 100))
+    if cpu > idleBudget { exit(1) }
   }
 
   /// The window every soak runs in. It has to be on screen: AppKit marks an offscreen
@@ -125,6 +148,16 @@ enum LayoutSoakSnapshots {
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     window.level = .floating
     return window
+  }
+
+  /// Something may have passed over the window (a Space switch, a full-screen app): bring it
+  /// back, and end the run with `message` if it stays occluded.
+  private static func requireVisible(_ window: NSWindow, else message: String) {
+    if !window.occlusionState.contains(.visible) {
+      window.orderFrontRegardless()
+      spin(0.6)
+    }
+    guard window.occlusionState.contains(.visible) else { print(message); exit(1) }
   }
 
   /// The soak window is at alpha 0 on the bet that macOS still drives its display cycle.
@@ -367,11 +400,7 @@ enum LayoutSoakSnapshots {
     }
     func checkIdle(_ label: String) {
       spin(0.8)
-      if !window.occlusionState.contains(.visible) {
-        window.orderFrontRegardless()
-        spin(0.6)
-      }
-      guard window.occlusionState.contains(.visible) else { print("theme-soak: window occluded"); exit(1) }
+      requireVisible(window, else: "theme-soak: window occluded")
       let cpu = mainThreadCPU(during: 1.5)
       print(String(format: "theme-soak %@ idle %.1f%%", label, cpu * 100))
       if cpu > idleBudget { exit(1) }
@@ -538,16 +567,6 @@ enum LayoutSoakSnapshots {
     let start = threadCPUTime()
     spin(seconds)
     return (threadCPUTime() - start) / seconds
-  }
-}
-
-private extension NSView {
-  func firstDescendant<T: NSView>(of type: T.Type) -> T? {
-    for sub in subviews {
-      if let hit = sub as? T { return hit }
-      if let hit = sub.firstDescendant(of: type) { return hit }
-    }
-    return nil
   }
 }
 

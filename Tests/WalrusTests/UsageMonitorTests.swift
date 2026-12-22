@@ -21,9 +21,7 @@ func usageMonitorTests(_ t: T) throws {
       return monitor
     }
     func eventually(_ reason: String, _ ready: () -> Bool) {
-      let until = Date().addingTimeInterval(3)
-      while !ready() && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-      t.expect(ready(), reason)
+      t.expect(spin(3, until: ready), reason)
     }
     @MainActor func expectSaved(_ monitor: UsageMonitor, _ gauges: [UsageGauge]) {
       eventually("display and cache should both contain \(gauges)") {

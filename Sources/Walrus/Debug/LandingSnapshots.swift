@@ -3,7 +3,7 @@ import WalrusCore
 
 /// The "land the agent's work" surfaces with sample data: the rail's branch menu, the Create
 /// Pull Request sheet and the CI checks list. Nothing here runs git or `gh`.
-@MainActor enum LandingSnapshots {
+@MainActor enum LandingSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let git = ChromeGitMonitor()
     let cwd = "/Users/dev/Projects/walrus.worktrees/fix-acp"

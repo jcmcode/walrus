@@ -36,7 +36,7 @@ struct RootView: View {
     let cardLead: CGFloat = glass && sidebarVisible ? sidebarWidth + 1 : 0
     VStack(spacing: 0) {
       TopBar(git: git, sidebarVisible: $sidebarVisible, sidebarWidth: sidebarWidth, fullScreen: fullScreen)
-      Hairline().padding(.leading, cardLead)
+      if glass { Hairline().padding(.leading, cardLead) }
       HStack(spacing: 0) {
         if sidebarVisible {
           SidebarView()
@@ -49,14 +49,14 @@ struct RootView: View {
           SessionRail()
             .modifier(SessionRailHoverOverlay())
             .zIndex(1)
-          if !glass { Hairline(vertical: true) }
         }
         detail
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-        SelectedActivityRail(git: git, glass: glass)
+          .modifier(ContentSheet(enabled: !glass))
+        SelectedActivityRail(git: git)
       }
       .coordinateSpace(name: SessionRailHoverOverlay.workspace)
-      Hairline().padding(.leading, cardLead)
+      if glass { Hairline().padding(.leading, cardLead) }
       StatusBar(git: git)
     }
     .ignoresSafeArea(.container, edges: .top)
@@ -72,6 +72,7 @@ struct RootView: View {
           .transition(.move(edge: .leading).combined(with: .opacity))
       }
     }
+    .background { (glass ? Color.clear : Theme.chrome).ignoresSafeArea() }
     .background { WindowSurface().ignoresSafeArea() }
     .background {
       WindowChrome(fullScreen: $fullScreen, glass: glass && !reduceTransparency,
@@ -104,12 +105,17 @@ struct RootView: View {
         model.showSubagentSetup = true
       }
     }
+    // "Remove Worktree…" is confirmed in `ProjectDialogs`, not the sidebar: the request also
+    // comes from a subagent's menu and the palette, and the sidebar may be hidden.
     .sheet(item: $model.newThreadProject) { project in
       NewThreadSheet(project: project)
     }
     .modifier(ProjectDialogs())
     .sheet(item: Binding(get: { model.handoffDraft }, set: { if $0 == nil { model.dismissHandoff() } })) { draft in
       HandoffSheet(draft: draft)
+    }
+    .sheet(item: Binding(get: { model.agentSwitchRequest }, set: { if $0 == nil { model.dismissAgentSwitch() } })) { request in
+      AgentSwitchSheet(request: request)
     }
     .sheet(item: $model.threadGroupEditor) { request in
       ThreadGroupEditor(request: request)
@@ -163,36 +169,50 @@ struct RootView: View {
 // The children below are the only parts of the window that read the selection or the
 // workspace layout, so switching threads doesn't re-evaluate RootView's whole body.
 
-/// The workspace with its inspector, or the empty state.
+/// The workspace with its inspector, the unified new chat, or the empty state.
 private struct WorkspaceDetail: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
     if let root = model.workspace.root {
-      HSplitView {
-        MarkdownDockHost(root: root) { WorkspaceView(root: root) }
-        if model.showDiff, let thread = model.selectedThread {
-          InspectorPanel(cwd: thread.cwd, threadID: thread.id)
-            .id(thread.cwd)
-            .frame(minWidth: model.inspectorWide ? 680 : 340, idealWidth: model.inspectorWide ? 760 : 470)
+      if let id = model.newChatProject,
+        let project = model.projects.first(where: { $0.id == id })
+      {
+        NewChatView(project: project)
+          .id(id)
+      } else {
+        HSplitView {
+          MarkdownDockHost(root: root) { WorkspaceView(root: root) }
+          if model.showDiff, let thread = model.chromeThread {
+            InspectorPanel(cwd: thread.cwd, threadID: thread.id)
+              .id(thread.cwd)
+              .frame(minWidth: model.inspectorWide ? 680 : 340, idealWidth: model.inspectorWide ? 760 : 470)
+          }
         }
       }
+    } else if let project = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
+      ?? (model.config.unifiedByDefault ? model.newThreadTarget : nil)
+    {
+      // When new sessions are unified chats, a project with nothing open is a new chat.
+      // Keeping explicit `newChatProject` in this same branch avoids remounting NewChatView
+      // (and losing its picks) when ⌘N is pressed on an already-empty workspace.
+      MarkdownDockHost(root: nil) { NewChatView(project: project).id(project.id) }
     } else {
       MarkdownDockHost(root: nil) { EmptyStateView() }
     }
   }
 }
 
-/// The selected thread's activity rail, with its divider.
+/// The activity rail of the thread the chrome is about (`chromeThread`).
 private struct SelectedActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
-  let glass: Bool
 
   var body: some View {
-    if let thread = model.selectedThread {
-      if !glass { Hairline(vertical: true) }
+    if let thread = model.chromeThread {
       ActivityRail(git: git, thread: thread)
+    } else if !Theme.isGlass {
+      Color.clear.frame(width: 8)  // the sheet's margin, where the rail would be
     }
   }
 }
@@ -203,7 +223,7 @@ private struct ChromeGitWatch: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    let cwd = model.selectedThread?.cwd
+    let cwd = model.chromeThread?.cwd
     Color.clear
       .frame(width: 0, height: 0)
       .accessibilityHidden(true)
@@ -211,7 +231,7 @@ private struct ChromeGitWatch: View {
   }
 }
 
-/// 1px sidebar divider with a wider invisible drag handle; double-click resets the width.
+/// The gap between sidebar and content, drawn only under the pointer, with a wider invisible drag handle; double-click resets the width.
 private struct SidebarResizer: View {
   @Binding var width: Double
   @State private var start: Double?
@@ -219,7 +239,7 @@ private struct SidebarResizer: View {
 
   var body: some View {
     Rectangle()
-      .fill(hover || start != nil ? Theme.borderStrong : (Theme.isGlass ? .clear : Theme.border))
+      .fill(hover || start != nil ? Theme.borderStrong : Color.clear)
       .frame(width: 1)
       .overlay {
         Color.clear
@@ -227,8 +247,11 @@ private struct SidebarResizer: View {
           .contentShape(Rectangle())
           .onHover { inside in
             hover = inside
-            if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+            // `set()` rather than push/pop: a repeated or skipped hover callback can't unbalance a stack.
+            if inside { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
           }
+          // Hiding the sidebar under the pointer sends no hover exit: restore the arrow.
+          .onDisappear { if hover { NSCursor.arrow.set() } }
           .gesture(
             DragGesture(minimumDistance: 1, coordinateSpace: .global)
               .onChanged { v in
@@ -245,20 +268,27 @@ private struct SidebarResizer: View {
   }
 }
 
+/// The detail area as one rounded sheet set into the window's frame. The bars, sidebar and rail
+/// around it share a single surface, so the sheet's edge is the only line between them. Glass
+/// themes keep their own look: there the sidebar and rail are the floating pieces.
+private struct ContentSheet: ViewModifier {
+  let enabled: Bool
+
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: enabled ? Theme.radiusLarge : 0, style: .continuous)
+    content
+      .background(enabled ? Theme.bg : .clear)
+      .clipShape(shape)
+      .overlay { shape.strokeBorder(enabled ? Theme.border : .clear, lineWidth: 1).allowsHitTesting(false) }
+  }
+}
+
 struct EmptyStateView: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
     VStack(spacing: 18) {
-      ZStack {
-        RoundedRectangle(cornerRadius: Theme.radiusLarge)
-          .fill(Theme.panel)
-          .frame(width: 48, height: 48)
-          .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
-        Image(systemName: "terminal")
-          .font(.system(size: 20, weight: .regular))
-          .foregroundStyle(Theme.accent)
-      }
+      AppIconMark(size: 56)
 
       if model.projects.isEmpty {
         VStack(spacing: 6) {
@@ -297,23 +327,25 @@ struct EmptyStateView: View {
 
         SetupNotice()
         primaryButton(
-          project.map { "New Thread in \($0.name)" } ?? "New Thread",
+          project.map { "New Agent Session in \($0.name)" } ?? "New Agent Session",
           icon: Image(systemName: "plus").font(.system(size: 11.5, weight: .bold))
         ) { model.newThreadProject = project }
 
         if let project {
-          secondaryButton("Or Ramble: talk it out, get agent sessions", symbol: "megaphone", spacing: 6) {
+          // The empty state shows only when agent sessions are the default; the other kind
+          // is right here too.
+          secondaryButton("New chat: pick and switch agents as you go", symbol: "square.and.pencil", spacing: 6) {
+            model.openNewChat(in: project)
+          }
+          secondaryButton("Ramble: think out loud, get tasks to approve", symbol: "waveform", spacing: 6) {
             model.newRamble(in: project)
           }
         }
 
         HStack(spacing: 14) {
-          shortcutPill("⌘N", "New thread")
-          shortcutPill("⇧⌘B", "Ramble")
-          if model.projects.count > 1 { shortcutPill("⇧⌘]", "Next project") }
-          shortcutPill("⌘K", "Palette")
-          shortcutPill("⌘T", "Terminal")
-          shortcutPill("⇧⌘D", "Changes")
+          shortcutPill("⌘N", "Agent session")
+          shortcutPill("⇧⌘N", "New chat")
+          shortcutPill("⌘K", "Search everything")
         }
         .padding(.top, 4)
       }
@@ -347,8 +379,7 @@ struct EmptyStateView: View {
       }
       .foregroundStyle(Theme.textDim)
       .padding(.horizontal, 11).padding(.vertical, 5)
-      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.panel, radius: Theme.radius)
     }
     .buttonStyle(.plain)
   }

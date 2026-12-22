@@ -90,6 +90,7 @@ final class TerminalCache {
       guard !Task.isCancelled else { return }  // removed or restarted meanwhile
       self.pending[name] = nil
       let s = TerminalViewState(configSource: .generated(config), theme: TerminalTheme())
+      s.makePlatformView = { WalrusTerminalView(frame: .zero) }
       s.configuration = options
       s.onClose = { [weak self, weak s] _ in
         Task { @MainActor in

@@ -4,6 +4,9 @@ import Foundation
 /// hidden planner session that organizes them, and the agent tasks it proposed.
 /// Approved tasks become ordinary threads tagged with `ThreadInfo.rambleID`.
 public struct Ramble: Codable, Identifiable, Hashable, Sendable {
+  /// A pre-launch read checks the saved status before restart recovery changes it.
+  static let preserveLaunchStatus = CodingUserInfoKey(rawValue: "walrus.preserveRambleLaunchStatus")!
+
   public var id: UUID
   public var projectID: UUID
   public var title: String
@@ -44,17 +47,23 @@ public struct Ramble: Codable, Identifiable, Hashable, Sendable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decode(UUID.self, forKey: .id)
     projectID = try c.decode(UUID.self, forKey: .projectID)
-    title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Ramble"
-    created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
-    updated = try c.decodeIfPresent(Date.self, forKey: .updated) ?? created
-    plannerThreadID = try c.decodeIfPresent(UUID.self, forKey: .plannerThreadID)
-    entries = try c.decodeIfPresent([RambleEntry].self, forKey: .entries) ?? []
-    summary = try c.decodeIfPresent(String.self, forKey: .summary)
-    tasks = try c.decodeIfPresent([RambleTask].self, forKey: .tasks) ?? []
-    draft = try c.decodeIfPresent(String.self, forKey: .draft)
-    archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
-    plannerBriefed = try c.decodeIfPresent(Bool.self, forKey: .plannerBriefed) ?? (plannerThreadID != nil)
-    pendingRevision = try c.decodeIfPresent(Bool.self, forKey: .pendingRevision) ?? false
+    // Only the ids are essential. A wrongly typed field takes its default and a bad task or
+    // entry is dropped on its own, so one bad value never costs the whole saved state.
+    func field<V: Decodable>(_ key: CodingKeys, _ type: V.Type) -> V? {
+      c.lenient(type, forKey: key, in: "ramble", decoder: decoder)
+    }
+    title = field(.title, String.self) ?? "Ramble"
+    created = field(.created, Date.self) ?? Date()
+    updated = field(.updated, Date.self) ?? created
+    plannerThreadID = field(.plannerThreadID, UUID.self)
+    entries = c.lossyArray(RambleEntry.self, forKey: .entries, in: "ramble", decoder: decoder) ?? []
+    summary = field(.summary, String.self)
+    tasks = c.lossyArray(RambleTask.self, forKey: .tasks, in: "ramble", decoder: decoder) ?? []
+    draft = field(.draft, String.self)
+    archived = field(.archived, Bool.self) ?? false
+    plannerBriefed = field(.plannerBriefed, Bool.self) ?? (plannerThreadID != nil)
+    pendingRevision = field(.pendingRevision, Bool.self) ?? false
+    if decoder.userInfo[Self.preserveLaunchStatus] as? Bool == true { return }
     // A launch interrupted by quitting never got its thread: hand the card back. Its saved
     // branch makes the retry reuse any checkout that launch already made.
     for i in tasks.indices where tasks[i].status == .launching {
@@ -135,6 +144,8 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   /// The session took its first prompt (seen working, or a turn ended). Persisted so a
   /// quit before dispatch leaves the card retryable instead of deleting the ramble.
   public var dispatched: Bool
+  /// Names this launch's private receipt across a restart. The ID alone grants no setup.
+  package var worktreeLaunchID: UUID?
 
   public var id: String { key }
 
@@ -160,27 +171,38 @@ public struct RambleTask: Codable, Identifiable, Hashable, Sendable {
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     key = try c.decode(String.self, forKey: .key)
-    title = try c.decodeIfPresent(String.self, forKey: .title) ?? key
-    prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
-    agent = try c.decodeIfPresent(String.self, forKey: .agent) ?? "claude"
-    model = try c.decodeIfPresent(String.self, forKey: .model)
-    effort = try c.decodeIfPresent(String.self, forKey: .effort)
-    branch = try c.decodeIfPresent(String.self, forKey: .branch)
-    phase = try c.decodeIfPresent(String.self, forKey: .phase)
-    rationale = try c.decodeIfPresent(String.self, forKey: .rationale)
+    func field<V: Decodable>(_ key: CodingKeys, _ type: V.Type) -> V? {
+      c.lenient(type, forKey: key, in: "ramble task", decoder: decoder)
+    }
+    title = field(.title, String.self) ?? key
+    prompt = field(.prompt, String.self) ?? ""
+    agent = field(.agent, String.self) ?? "claude"
+    model = field(.model, String.self)
+    effort = field(.effort, String.self)
+    branch = field(.branch, String.self)
+    phase = field(.phase, String.self)
+    rationale = field(.rationale, String.self)
     // Unknown statuses (from other builds) fall back to proposed rather than failing the
     // whole state file.
-    let raw = try c.decodeIfPresent(String.self, forKey: .status)
-    status = raw.flatMap(Status.init(rawValue:)) ?? .proposed
-    userEdited = try c.decodeIfPresent(Bool.self, forKey: .userEdited) ?? false
-    threadID = try c.decodeIfPresent(UUID.self, forKey: .threadID)
-    launchError = try c.decodeIfPresent(String.self, forKey: .launchError)
-    dispatched = try c.decodeIfPresent(Bool.self, forKey: .dispatched) ?? false
+    status = field(.status, String.self).flatMap(Status.init(rawValue:)) ?? .proposed
+    userEdited = field(.userEdited, Bool.self) ?? false
+    threadID = field(.threadID, UUID.self)
+    launchError = field(.launchError, String.self)
+    dispatched = field(.dispatched, Bool.self) ?? false
+    worktreeLaunchID = field(.worktreeLaunchID, UUID.self)
     if status == .started && threadID == nil { status = .proposed }
   }
 
   /// Approved or running: the planner may no longer rewrite it.
   public var isLocked: Bool { status == .launching || status == .started }
+
+  /// Git hasn't run. Return this attempt to the board with any earlier creation receipt
+  /// still attached. A late save failure must not change a different attempt.
+  package mutating func retryUnsavedLaunch(_ launchID: UUID, branch: String) {
+    guard status == .launching, worktreeLaunchID == launchID, self.branch == branch else { return }
+    status = .proposed
+    launchError = "Walrus couldn't verify this launch in saved state. Check disk space and permissions, then approve again."
+  }
 }
 
 /// Which agent the planner runs on. Defaults to Claude Sonnet at medium effort.

@@ -1,0 +1,6 @@
+# Terminals and Terminal UI mode
+
+- All tmux use goes through `Tmux` on a private socket named `walrus`, never the user's own server. Another tool may start that server with its own globals, so options are pinned per session rather than relying on `-f`.
+- Embedded terminals use libghostty (the `GhosttyTerminal` module, hosted by `TerminalPane`) attached to tmux sessions, so they survive app restarts.
+- A chat has two kinds of terminal: the drawer under it (⌘J, tabs in `TerminalTabStore`, sessions named by `AppModel.terminalSessionName`) and terminals beside it (⌘T, companion panes in `ScratchStore`, sessions named by `ScratchWindows.sessionName`). "Insert terminal output" (the drawer's tab bar, a chat terminal's bar, the palette) picks between them in `AppModel.terminalOutputSource`: the terminal in focus, then the open drawer, then a terminal on screen beside the chat. Deleting a thread stops its setup run and then all of these before its worktree is removed (`deleteThreads`).
+- "Terminal UI" mode (`Sources/Walrus/Terminal/AgentTUI.swift`) runs the agent's own TUI (`claude --resume <id>`, `codex resume <id>`, …) in tmux, on the same conversation. Its state is `ThreadSession.handedOff`, persisted as `ThreadInfo.terminalHandoff`. While it is on, the ACP agent stays stopped. Switching back to Chat stops the TUI and reloads the session over ACP.

@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Ramble: empty state, a board mid-flight (proposed / running, multi-step tasks), the
 /// task editor, and the sidebar rows. No agents run; planner replies are faked.
-@MainActor enum RambleSnapshots {
+@MainActor enum RambleSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let project = Project(name: "walrus", path: "/tmp/walrus")
     r.model.projects = [project, Project(name: "website", path: "/tmp/website")]
@@ -68,18 +68,15 @@ import WalrusCore
       ChatItem(kind: .user, text: "<user_ramble>\nalso the settings tabs are messy, tidy them\n</user_ramble>"),
       ChatItem(kind: .assistant, text: "Added a small independent task to tidy the Settings tabs; it runs alongside the others."),
     ]
-    r.shot("ramble-board", CGSize(width: 1280, height: 800)) {
-      RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
+    func board(_ name: String, _ size: CGSize) {
+      r.shot(name, size) {
+        RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
+      }
     }
-    r.shot("ramble-board-tight-columns", CGSize(width: 1024, height: 700)) {
-      RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
-    }
-    r.shot("ramble-board-single-column", CGSize(width: 840, height: 800)) {
-      RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
-    }
-    r.shot("ramble-board-compact", CGSize(width: 480, height: 700)) {
-      RambleView(ramble: ramble, itemsOverride: items, busyOverride: false)
-    }
+    board("ramble-board", CGSize(width: 1280, height: 800))
+    board("ramble-board-tight-columns", CGSize(width: 1024, height: 700))
+    board("ramble-board-single-column", CGSize(width: 840, height: 800))
+    board("ramble-board-compact", CGSize(width: 480, height: 700))
     var drafting = ramble
     drafting.draft = "Keep the existing keyboard shortcuts."
     r.shot("ramble-conversation-compact", CGSize(width: 480, height: 560)) {

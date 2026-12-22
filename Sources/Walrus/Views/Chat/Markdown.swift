@@ -12,6 +12,16 @@ enum MDBlock {
   case quote([MDBlock])
   case table(headers: [AttributedString], rows: [[AttributedString]])
   case rule
+
+  /// A heading's point size for body text of `base`, shared by both renderers.
+  static func headingSize(_ level: Int, base: CGFloat) -> CGFloat {
+    switch level {
+    case 1: (base * 1.38).rounded()
+    case 2: (base * 1.18).rounded()
+    case 3: base * 1.06
+    default: base
+    }
+  }
 }
 
 struct MDListItem {
@@ -440,7 +450,8 @@ private struct MDBlockView: View {
     case .paragraph(let a):
       Text(FileLinkRewriter.apply(a, map: fileMap)).lineSpacing(3.5).fixedSize(horizontal: false, vertical: true)
     case .heading(let level, let a):
-      Text(FileLinkRewriter.apply(a, map: fileMap)).font(headingFont(level)).fontWeight(.semibold)
+      Text(FileLinkRewriter.apply(a, map: fileMap))
+        .font(.system(size: MDBlock.headingSize(level, base: base))).fontWeight(.semibold)
         .foregroundStyle(Theme.text)
         .padding(.top, level <= 2 ? 8 : 3)
         .fixedSize(horizontal: false, vertical: true)
@@ -472,15 +483,6 @@ private struct MDBlockView: View {
       MDTableView(headers: headers, rows: rows)
     case .rule:
       Hairline().padding(.vertical, 6)
-    }
-  }
-
-  private func headingFont(_ l: Int) -> Font {
-    switch l {
-    case 1: .system(size: (base * 1.38).rounded())
-    case 2: .system(size: (base * 1.18).rounded())
-    case 3: .system(size: base * 1.06)
-    default: .system(size: base)
     }
   }
 }
@@ -521,8 +523,7 @@ private struct MDTableView: View {
         }
       }
     }
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.sidebar, radius: Theme.radius)
     .clipShape(RoundedRectangle(cornerRadius: Theme.radius))
   }
 }
@@ -542,8 +543,7 @@ struct CodeBlockView: View {
           .foregroundStyle(Theme.textMuted)
         Spacer()
         Button {
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(code, forType: .string)
+          NSPasteboard.copyText(code)
           copied = true
           DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
         } label: {
@@ -571,8 +571,7 @@ struct CodeBlockView: View {
           .fixedSize(horizontal: true, vertical: true)
       }
     }
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-    .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.sidebar, radius: Theme.corner(7))
     .clipShape(RoundedRectangle(cornerRadius: Theme.corner(7)))
   }
 }

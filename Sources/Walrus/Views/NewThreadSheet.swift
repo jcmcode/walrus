@@ -70,10 +70,25 @@ struct NewThreadSheet: View {
     VStack(spacing: 0) {
       // Header
       HStack {
-        Text("New Thread")
+        Text("New Agent Session")
           .font(Theme.ui(14, .semibold))
           .foregroundStyle(Theme.text)
         Spacer()
+        // The other kind of session: agent and model picked in the chat, switchable later.
+        Button {
+          let p = project
+          let m = model
+          dismiss()
+          m.openNewChat(in: p)
+        } label: {
+          Text("New chat instead")
+            .font(Theme.ui(11.5))
+            .foregroundStyle(Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help("A unified chat: one chat where you pick, and can later switch, the agent and model")
+        .disabled(working)
+        .padding(.trailing, 8)
         Button { dismiss() } label: {
           Image(systemName: "xmark")
             .font(.system(size: 11, weight: .semibold))
@@ -90,7 +105,7 @@ struct NewThreadSheet: View {
       VStack(alignment: .leading, spacing: 14) {
         // Agent selector cards
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("AGENT")
+          sectionLabel("Agent")
           if enabledAgents.isEmpty {
             // No agent to pick is otherwise a blank row over a dead Create button.
             VStack(alignment: .leading, spacing: 8) {
@@ -121,14 +136,7 @@ struct NewThreadSheet: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 9)
-                .background(
-                  active ? tint.opacity(0.14) : Theme.panel,
-                  in: RoundedRectangle(cornerRadius: Theme.corner(7))
-                )
-                .overlay(
-                  RoundedRectangle(cornerRadius: Theme.corner(7))
-                    .stroke(active ? tint.opacity(0.65) : Theme.border, lineWidth: 1)
-                )
+                .sheetCard(active ? tint.opacity(0.14) : Theme.panel, border: active ? tint.opacity(0.65) : Theme.border)
               }
               .buttonStyle(.plain)
             }
@@ -139,7 +147,7 @@ struct NewThreadSheet: View {
 
         // Project selector
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("PROJECT")
+          sectionLabel("Project")
           HStack {
             Image(systemName: "folder")
               .font(.system(size: 11.5))
@@ -156,8 +164,7 @@ struct NewThreadSheet: View {
               .lineLimit(1).truncationMode(.head)
           }
           .padding(.horizontal, 10).padding(.vertical, 6)
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-          .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
+          .sheetCard()
         }
 
         // Worktree toggle + branch
@@ -182,8 +189,7 @@ struct NewThreadSheet: View {
                 .font(Theme.mono(12))
                 .foregroundStyle(Theme.text)
                 .padding(.horizontal, 10).padding(.vertical, 7)
-                .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-                .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.borderStrong, lineWidth: 1))
+                .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
 
               if let derivedBranch {
                 Text("New branch “\(derivedBranch)”, named from the first message")
@@ -222,7 +228,7 @@ struct NewThreadSheet: View {
 
         // Interface
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("OPEN IN")
+          sectionLabel("Open in")
           HStack(spacing: 6) {
             interfaceOption("Chat", symbol: "bubble.left", detail: "Walrus chat", selected: !terminalUI) {
               terminalUI = false
@@ -236,7 +242,7 @@ struct NewThreadSheet: View {
 
         // First prompt
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("FIRST MESSAGE (OPTIONAL)")
+          sectionLabel("First message (optional)")
           ZStack(alignment: .topLeading) {
             if firstMessage.isEmpty {
               Text(promptDisabled
@@ -263,8 +269,7 @@ struct NewThreadSheet: View {
                 return .ignored
               }
           }
-          .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-          .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.borderStrong, lineWidth: 1))
+          .sheetCard(border: Theme.borderStrong)
         }
 
         if let error {
@@ -284,8 +289,7 @@ struct NewThreadSheet: View {
           .font(Theme.ui(12))
           .foregroundStyle(Theme.textDim)
           .padding(.horizontal, 12).padding(.vertical, 6)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.raised, radius: Theme.radius)
           .buttonStyle(.plain)
           .keyboardShortcut(.cancelAction)
           .disabled(working)
@@ -299,7 +303,7 @@ struct NewThreadSheet: View {
             } else {
               Image(systemName: terminalUI ? "terminal" : "bubble.left").font(.system(size: 11))
             }
-            Text(working ? "Creating…" : "Create Thread")
+            Text(working ? "Creating…" : "Start Session")
               .font(Theme.ui(12, .semibold))
           }
           .foregroundStyle(canCreate ? Theme.onAccent : Theme.textMuted)
@@ -323,6 +327,9 @@ struct NewThreadSheet: View {
     }
     .onChange(of: project.id) {
       selectedAgent = nil
+      // Picks made for the old project would otherwise override the new project's remembered
+      // launch (`launch` prefers `launches`), so start each agent from the new defaults.
+      launches = [:]
       loadBranches()
     }
     .task(id: terminalUI) { await loadOffers() }
@@ -332,7 +339,7 @@ struct NewThreadSheet: View {
   /// Everything stays on Default, and can still be changed in chat afterwards.
   @ViewBuilder private var optionsSection: some View {
     VStack(alignment: .leading, spacing: 6) {
-      sectionLabel("OPTIONS")
+      sectionLabel("Options")
       let efforts = offer?.efforts(for: launch.model) ?? []
       if let offer, !offer.models.isEmpty || !efforts.isEmpty || !offer.modes.isEmpty {
         HStack(spacing: 8) {
@@ -363,9 +370,7 @@ struct NewThreadSheet: View {
   }
 
   private func sectionLabel(_ title: String) -> some View {
-    Text(title)
-      .font(Theme.mono(10, .semibold))
-      .foregroundStyle(Theme.textMuted)
+    SectionLabel(title)
   }
 
   private func optionMenu(
@@ -388,8 +393,7 @@ struct NewThreadSheet: View {
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.horizontal, 10).padding(.vertical, 6)
-      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(Theme.border, lineWidth: 1))
+      .sheetCard()
     }
     .menuStyle(.button)
     .buttonStyle(.plain)
@@ -430,10 +434,7 @@ struct NewThreadSheet: View {
       }
       .padding(.horizontal, 10).padding(.vertical, 7)
       .frame(maxWidth: .infinity)
-      .background(selected ? Theme.selected : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.corner(7))
-          .stroke(selected ? Theme.accent.opacity(0.6) : Theme.border, lineWidth: 1))
+      .sheetCard(selected ? Theme.selected : Theme.panel, border: selected ? Theme.accent.opacity(0.6) : Theme.border)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -494,5 +495,13 @@ struct NewThreadSheet: View {
         error = e.message
       }
     }
+  }
+}
+
+extension View {
+  /// Rounded fill with a hairline border: the sheet's pickers, fields and option cards.
+  fileprivate func sheetCard(_ fill: Color = Theme.panel, border: Color = Theme.border) -> some View {
+    background(fill, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
+      .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(border, lineWidth: 1))
   }
 }

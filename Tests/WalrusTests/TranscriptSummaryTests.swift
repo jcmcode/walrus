@@ -7,10 +7,7 @@ import WalrusCore
 /// and stay put while streaming tokens don't change anything it shows.
 func transcriptSummaryTests(_ t: T) {
   MainActor.assumeIsolated {
-    @MainActor func drain(until done: () -> Bool) {
-      let deadline = Date().addingTimeInterval(2)
-      while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-    }
+    @MainActor func drain(until done: () -> Bool) { spin(2, until: done) }
     @MainActor func session(_ cached: [ChatItem] = []) -> ThreadSession {
       ThreadSession(
         thread: ThreadInfo(projectID: UUID(), agent: "fake", cwd: "/tmp"), spec: AgentSpec.defaults[0],

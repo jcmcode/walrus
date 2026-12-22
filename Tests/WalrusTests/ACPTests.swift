@@ -77,6 +77,20 @@ func acpRPCTests(_ t: T) throws {
   var empty = RingBuffer<Int>(capacity: 0)
   empty.append(1)
   t.expect(empty.elements.isEmpty)
+
+  // Diagnostic lines are bounded; the buffer reports what an unended line holds.
+  _ = lb.feed(Data("partial".utf8))
+  t.eq(lb.pendingCount, 7)
+  _ = lb.flush()
+  let long = Data(repeating: 0x61, count: RPCConnection.maxDiagnosticLine + 10)
+  t.eq(RPCConnection.diagnosticLine(long), String(repeating: "a", count: RPCConnection.maxDiagnosticLine) + " …")
+  t.eq(RPCConnection.diagnosticLine(Data("short".utf8)), "short")
+
+  // Agents read these messages: never "The operation couldn't be completed. (… error 1.)".
+  t.eq(errorText(RPCError(code: -32001, message: "Unauthorized bridge token")), "Unauthorized bridge token")
+  t.eq(errorText(SubagentBridgeServer.BridgeError.timedOut("bridge/meta")), "No reply to bridge/meta in time")
+  t.eq(errorText(RPCConnection.Failure.notRunning), "agent process is not running")
+  t.eq(errorText(CocoaError(.fileNoSuchFile)), CocoaError(.fileNoSuchFile).localizedDescription)
 }
 
 /// Real process round trip against a tiny Python stand-in agent.
@@ -165,6 +179,35 @@ func acpConnectionTests(_ t: T) throws {
   t.eq(lock.withLock { exitStatus }, 3)
   // Requests after exit fail fast.
   if case .success = await_({ try await conn.request("initialize", [:]) }) { t.fail("should fail") }
+  // A prepared request sent after the close is refused there and then, so a caller doesn't
+  // count it as sent while its failure is on its way; the failure still reaches `done`.
+  let late = DispatchSemaphore(value: 0)
+  let accepted = conn.send(conn.prepare("session/prompt", [:])) { _ in late.signal() }
+  t.expect(!accepted, "refused at once")
+  t.expect(late.wait(timeout: .now() + 5) == .success, "and reported")
+
+  // Stop with a write actually in progress. The child reads a byte, reports it, then
+  // leaves the pipe full. A prepared follow-up must be refused as soon as Stop returns.
+  let stalls = #"""
+  import sys, time
+  sys.stdin.buffer.read(1)
+  print('{"jsonrpc":"2.0","method":"reading","params":{}}', flush=True)
+  time.sleep(30)
+  """#
+  let stopping = RPCConnection(executable: py, arguments: ["-c", stalls], environment: Shell.environment,
+    cwd: dir.path, deliveryQueue: q)
+  let reading = DispatchSemaphore(value: 0), failed = DispatchSemaphore(value: 0)
+  stopping.onNotification = { _, _ in reading.signal() }
+  try stopping.start()
+  defer { stopping.terminateNow() }
+  let first = stopping.prepare("session/prompt", ["text": .string(String(repeating: "x", count: 1 << 20))])
+  let followup = stopping.prepare("session/prompt", [:])
+  t.expect(stopping.send(first) { if case .failure = $0 { failed.signal() } })
+  t.expect(reading.wait(timeout: .now() + 5) == .success)
+  stopping.terminate()
+  t.expect(!stopping.send(followup) { if case .failure = $0 { failed.signal() } })
+  t.eq(failed.wait(timeout: .now() + 5), .success)
+  t.eq(failed.wait(timeout: .now() + 5), .success)
 }
 
 func acpClientFSTests(_ t: T) throws {
@@ -181,6 +224,21 @@ func acpClientFSTests(_ t: T) throws {
   t.eq(try ClientFS.read(["path": .string(root.path + "/sub/a.txt")], root: root.path), "l1\nl2\nl3\n")
   t.eq(try ClientFS.read(["path": .string(root.path + "/sub/a.txt"), "line": 2, "limit": 1], root: root.path), "l2")
   t.eq(try ClientFS.read(["path": "sub/a.txt", "line": 3], root: root.path), "l3\n")
+  // A FIFO with no writer would block open(2) forever; it and folders are refused at once.
+  t.eq(mkfifo(root.path + "/pipe", 0o600), 0)
+  for special in ["pipe", "sub"] {
+    do {
+      _ = try ClientFS.read(["path": .string(special)], root: root.path)
+      t.fail("read \(special)")
+    } catch { t.expect("\(error)".contains("not a regular file"), "\(error)") }
+  }
+  // An attached FIFO must not hang prompt building either.
+  t.expect(PromptBuilder.readText(URL(fileURLWithPath: root.path + "/pipe")) == nil)
+  let fifoImage = PromptBuilder.blocks(
+    text: "", attachments: [Attachment(kind: .image, path: root.path + "/pipe")],
+    caps: PromptCapabilities(image: true, embeddedContext: true))
+  t.expect(!fifoImage.contains { $0["type"]?.string == "image" })
+  t.eq(PromptBuilder.readText(URL(fileURLWithPath: root.path + "/sub/a.txt")), "l1\nl2\nl3\n")
   for bad in ["/etc/hosts", root.path + "/../escape.txt", root.path + "x/a.txt"] {
     do {
       _ = try ClientFS.confine(bad, root: root.path)
@@ -395,10 +453,10 @@ func acpReducerTests(_ t: T) throws {
   t.eq(r.apply(u(#"{"sessionUpdate":"something_new"}"#)), [])
 
   let gauges = TranscriptReducer.rateLimitGauges(
-    u(#"{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":100},"seven_day":{"utilization":0.26,"resetsAt":1796490000}}}"#))
+    u(#"{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":100},"seven_day":{"utilization":0.25,"resetsAt":1767873600}}}"#))
   t.eq(gauges.map(\.label), ["5h", "7d"])
-  t.eq(gauges.map { Int($0.percent.rounded()) }, [50, 26])
-  t.eq(gauges.last?.resetsAt, Date(timeIntervalSince1970: 1796490000))
+  t.eq(gauges.map { Int($0.percent.rounded()) }, [50, 25])
+  t.eq(gauges.last?.resetsAt, Date(timeIntervalSince1970: 1767873600))
 }
 
 // MARK: - Fixture replay
@@ -554,8 +612,8 @@ func acpFixtureTests(_ t: T) throws {
   }.flatMap { $0 }
   t.expect(!gauges.isEmpty, "claude rate limit")
   t.eq(gauges.first?.label, "7d")
-  t.eq(gauges.first.map { Int($0.percent.rounded()) }, 26)
-  t.eq(gauges.first?.resetsAt, Date(timeIntervalSince1970: 1796490000))
+  t.eq(gauges.first.map { Int($0.percent.rounded()) }, 25)
+  t.eq(gauges.first?.resetsAt, Date(timeIntervalSince1970: 1767873600))
   t.expect(perm.effects.contains(.title("Hello.py and NOTES.md setup")))
   t.expect(perm.effects.contains { if case .usage(let u, let s) = $0 { u != nil && s == 1_000_000 } else { false } })
   t.expect(perm.effects.contains { if case .commands(let c) = $0 { !c.isEmpty } else { false } })
@@ -721,7 +779,7 @@ func acpSessionTests(_ t: T) throws {
   do {
     let cache = [ChatItem(kind: .user, text: "cached"), ChatItem(kind: .assistant, text: "kept")]
     let (s, _, _) = run(
-      "claude", "d_load", prompt: nil, sessionID: "e65d77cf-cd72-4817-bbca-646e7f260714",
+      "claude", "d_load", prompt: nil, sessionID: "00000000-0000-4000-8000-000000000005",
       cached: cache)
     MainActor.assumeIsolated {
       t.eq(s.items.map(\.text), ["cached", "kept"])
@@ -730,11 +788,11 @@ func acpSessionTests(_ t: T) throws {
   // ...and uses the agent's replay when there is no cache.
   do {
     let (s, _, _) = run(
-      "claude", "d_load", prompt: nil, sessionID: "e65d77cf-cd72-4817-bbca-646e7f260714",
+      "claude", "d_load", prompt: nil, sessionID: "00000000-0000-4000-8000-000000000005",
       cached: [])
     MainActor.assumeIsolated {
       t.eq(s.items.map(\.text), ["Reply with just OK", "OK"])
-      t.eq(s.thread.acpSessionID, "e65d77cf-cd72-4817-bbca-646e7f260714")
+      t.eq(s.thread.acpSessionID, "00000000-0000-4000-8000-000000000005")
     }
   }
 
@@ -762,10 +820,7 @@ func acpSessionTests(_ t: T) throws {
 /// update edits a row other than the last one or folds into an existing card.
 func acpStreamingSubagentTests(_ t: T) {
   MainActor.assumeIsolated {
-    @MainActor func drain(_ s: ThreadSession, until done: () -> Bool) {
-      let deadline = Date().addingTimeInterval(2)
-      while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
-    }
+    @MainActor func drain(_ s: ThreadSession, until done: () -> Bool) { spin(2, until: done) }
     @MainActor func session(_ cached: [ChatItem] = []) -> ThreadSession {
       ThreadSession(
         thread: ThreadInfo(projectID: UUID(), agent: "fake", cwd: "/tmp"), spec: AgentSpec.defaults[0],

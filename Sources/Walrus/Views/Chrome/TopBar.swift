@@ -3,7 +3,10 @@ import WalrusCore
 
 /// The single full-width window bar (the system title bar/toolbar is hidden).
 ///
-///   [traffic lights · sidebar toggle · +] [● title  agent  branch] [ search ⌘K ] [actions | bell]
+///   [traffic lights · sidebar toggle] [● title  agent  branch] [ search ⌘K ] [terminal browser tools | bell]
+///
+/// It holds what opens beside the chat; the chat's code and git are in the `ActivityRail`, and
+/// everything else is named in `ToolsButton`.
 ///
 /// The leading segment matches the sidebar's width so the title lines up with the content
 /// column. The search field is centered over the content column and shrinks/collapses
@@ -15,7 +18,7 @@ struct TopBar: View {
   let sidebarWidth: CGFloat
   var fullScreen = false
 
-  private static let button: CGFloat = 26
+  private static let button: CGFloat = 28
   private static let spacing: CGFloat = 2
   /// Glass themes wrap the trailing actions in a glass capsule with this side padding.
   private static let glassPad: CGFloat = 4
@@ -28,9 +31,9 @@ struct TopBar: View {
   var body: some View {
     GeometryReader { geo in
       let contentStart = segmentWidth + 1 + 12  // + divider + leading padding
-      // A thread title needs room; plain crumbs ("walrus", GitHub, Git Graph) need much less.
-      let showsThread = model.selectedThread != nil && model.githubProject == nil
-        && model.kanbanProject == nil && model.gitGraphProject == nil
+      // A thread title needs room; plain crumbs ("walrus", New chat, GitHub, Git Graph) need much less.
+      let showsThread = model.chromeThread != nil && model.githubProject == nil
+        && model.kanbanProject == nil && model.gitGraphProject == nil && !model.showingNewChat
       let minLeading: CGFloat = showsThread ? 300 : 170
       let collapsedSearch = Self.layout(
         geo.size.width, contentStart, trailingWidth(search: false), minLeading
@@ -41,8 +44,7 @@ struct TopBar: View {
         HStack(spacing: 0) {
           sidebarSegment
             .frame(width: segmentWidth, alignment: .leading)
-          Rectangle().fill(sidebarVisible ? Theme.border.opacity(0.6) : .clear)
-            .frame(width: 1, height: 18)
+          Color.clear.frame(width: 1)
           leadingCluster(room: layout.leadingMaxWidth)
             .frame(maxWidth: layout.leadingMaxWidth, alignment: .leading)
             .padding(.leading, 12)
@@ -77,9 +79,9 @@ struct TopBar: View {
 
   /// Trailing cluster width for TopBarLayout (keep in sync with `trailing`).
   private func trailingWidth(search collapsed: Bool) -> CGFloat {
-    // diff, files, terminal, browser, markdown, ramble, status (when shown), GitHub
-    // (+ search when collapsed). Chat ⇄ Terminal UI lives in each chat pane (ThreadModeSwitch).
-    let count: CGFloat = (collapsed ? 8 : 7) + (showsStatusButton ? 1 : 0)
+    // terminal, browser, status (when shown), tools (+ search when collapsed).
+    // Chat ⇄ Terminal UI lives in each chat pane (ThreadModeSwitch).
+    let count: CGFloat = (collapsed ? 4 : 3) + (showsStatusButton ? 1 : 0)
     // + hairline separator and the notifications bell.
     let glassExtra: CGFloat = Theme.isGlass ? 2 * Self.glassPad - 3 : 0
     return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra
@@ -91,20 +93,13 @@ struct TopBar: View {
     HStack(spacing: 2) {
       Color.clear.frame(width: leadingInset)
       ChromeIconButton(
-        symbol: "sidebar.left", help: sidebarVisible ? "Collapse sidebar (⌃⌘S)" : "Expand sidebar (⌃⌘S)"
+        symbol: "sidebar.left", help: sidebarVisible ? "Collapse sidebar (⌃⌘S)" : "Expand sidebar (⌃⌘S)",
+        size: Self.button, iconSize: 13.5
       ) {
         withAnimation(Theme.snappy) { sidebarVisible.toggle() }
       }
       .accessibilityLabel(sidebarVisible ? "Collapse sidebar" : "Expand sidebar")
       .keyboardShortcut("s", modifiers: [.command, .control])
-      if sidebarVisible {
-        Spacer(minLength: 0)
-        ChromeIconButton(symbol: "plus", help: "New thread (⌘N)") {
-          model.newThreadProject = model.newThreadTarget
-        }
-        .disabled(model.projects.isEmpty)
-        .padding(.trailing, 6)
-      }
     }
   }
 
@@ -114,18 +109,23 @@ struct TopBar: View {
     if model.kanbanProject != nil, let project = model.activeProject {
       crumb(project.name, detail: "Session Board", symbol: ProjectKanbanButton.symbol)
     } else if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
-      crumb(p.name, detail: "GitHub issues & pull requests", symbol: "smallcircle.filled.circle")
+      crumb(p.name, detail: "GitHub issues & pull requests", symbol: "tray.full")
     } else if let pid = model.gitGraphProject, let p = model.projects.first(where: { $0.id == pid }) {
-      crumb(p.name, detail: "Git branch graph", symbol: "arrow.triangle.merge")
-    } else if let t = model.selectedThread {
+      crumb(p.name, detail: "Git branch graph", symbol: "point.topleft.down.to.point.bottomright.curvepath")
+    } else if let p = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
+      ?? (model.config.unifiedByDefault && model.workspace.root == nil ? model.newThreadTarget : nil)
+    {
+      crumb(p.name, detail: "New chat", symbol: "square.and.pencil")
+    } else if let t = model.chromeThread {
       HStack(spacing: 8) {
-        if let p = model.activeProject, room >= 420 {
+        // The sidebar already names the project.
+        if let p = model.activeProject, room >= 420, !sidebarVisible {
           ProjectCrumb(project: p)
           Text("/").font(Theme.ui(12)).foregroundStyle(Theme.textFaint)
         }
         ThreadTitleCluster(
           thread: t, session: model.existingSession(t.id), branch: git.summary?.branch,
-          room: room - (room >= 420 ? 120 : 0))
+          room: room - (room >= 420 && !sidebarVisible ? 120 : 0))
       }
     } else if let p = model.activeProject {
       HStack(spacing: 8) {
@@ -145,7 +145,7 @@ struct TopBar: View {
       }
       Text(title).font(Theme.ui(12.5, .semibold)).foregroundStyle(Theme.text).lineLimit(1)
       if let detail {
-        Text(detail).font(Theme.mono(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
+        Text(detail).font(Theme.ui(12)).foregroundStyle(Theme.textMuted).lineLimit(1)
       }
     }
   }
@@ -168,6 +168,7 @@ struct TopBar: View {
         ? "\(StatusFeature.name): what's left to do in this project (⇧⌘U)"
         : "\(StatusFeature.name): turned off for this project",
       active: model.showStatus, badge: open > 0 ? "\(min(open, 99))" : "", badgeColor: Theme.amber,
+      size: Self.button, iconSize: 13.5,
       busy: project.map { model.isStatusRunning($0.id) } ?? false
     ) {
       if model.showStatus {
@@ -181,21 +182,10 @@ struct TopBar: View {
   }
 
   private func trailing(searchCollapsed: Bool) -> some View {
-    let thread = model.selectedThread
-    let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
-      && model.gitGraphProject == nil
-    return HStack(spacing: Self.spacing) {
+    HStack(spacing: Self.spacing) {
       if searchCollapsed {
-        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)") { model.showPalette.toggle() }
+        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.showPalette.toggle() }
       }
-      ChromeIconButton(
-        symbol: "plusminus", help: "Changes (⇧⌘D)", active: inspector && model.inspectorTab == .diff
-      ) { model.toggleInspector(.diff) }
-      .disabled(thread == nil)
-      ChromeIconButton(
-        symbol: "folder", help: "Files (⇧⌘E)", active: inspector && model.inspectorTab == .files
-      ) { model.toggleInspector(.files) }
-      .disabled(thread == nil)
       // ⌘T (`newTerminal`): a terminal of the chat's own, split beside it, that stays with that
       // chat. One of its terminals on screen but not focused gets focus first; once focused,
       // each press adds another. Without a chat, a project terminal beside the active pane.
@@ -211,35 +201,18 @@ struct TopBar: View {
             : hasTerminal
               ? "Open another terminal beside this chat (⌘T)"
               : "Open a terminal beside this chat (⌘T)",
-        active: hasTerminal
+        active: hasTerminal, size: Self.button, iconSize: 13.5
       ) { model.newTerminal() }
-      .disabled(model.activeProjectID == nil)
+      // No new terminal in a chat's folder that is missing or on its way out.
+      .disabled(model.activeProjectID == nil || (!focusesTerminal && owner.map { model.worktreeUnavailable($0.id) } == true))
       let browserThread = model.browserThread
       ChromeIconButton(
         symbol: "globe", help: "Browser (⇧⌘O): a page you and this thread's agent share",
-        active: browserThread.map(model.isBrowserShown) ?? false
+        active: browserThread.map(model.isBrowserShown) ?? false, size: Self.button, iconSize: 13.5
       ) { model.toggleBrowser() }
       .disabled(browserThread == nil)
-      MarkdownChromeButton()
-      ChromeIconButton(
-        symbol: "megaphone", help: "Ramble: talk it out, get agent sessions (⇧⌘B)",
-        active: model.openRambleID != nil
-      ) {
-        model.toggleRamble()
-      }
-      .disabled(model.projects.isEmpty)
       if showsStatusButton { statusButton }
-      ChromeIconButton(
-        symbol: "smallcircle.filled.circle", help: "GitHub issues & PRs (⇧⌘G)",
-        active: model.githubProject != nil
-      ) {
-        if model.githubProject != nil {
-          model.closeGitHub()
-        } else if let p = model.githubTargetProject {
-          model.openGitHub(p)
-        }
-      }
-      .disabled(model.projects.isEmpty)
+      ToolsButton()
 
       Rectangle().fill(Theme.border).frame(width: 1, height: 16).padding(.horizontal, 4)
         // With the button hidden, ⌘K still opens Status: anchor its popover here instead.
@@ -279,7 +252,7 @@ struct ThreadTitleCluster: View {
 
   var body: some View {
     let showModel = room >= 470
-    let branchName = room >= 330 ? (thread.branch ?? branch) : nil
+    let branchName = room >= 430 ? (thread.branch ?? branch) : nil
     HStack(spacing: 8) {
       StatusDot(status: session?.status ?? .idle)
       Text(thread.title)
@@ -327,14 +300,12 @@ struct ThreadTitleCluster: View {
       }
     }
     .padding(.horizontal, 6).frame(height: 20)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusSmall).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.raised)
   }
 }
 
 /// Active project name with its accent dot (top bar breadcrumb).
 struct ProjectCrumb: View {
-  @Environment(AppModel.self) private var model
   let project: Project
 
   var body: some View {
@@ -362,7 +333,7 @@ struct SearchField: View {
         Image(systemName: "magnifyingglass")
           .font(.system(size: 11))
           .foregroundStyle(Theme.textMuted)
-        Text("Search threads, files, commands")
+        Text("Search chats, files, commands")
           .font(Theme.ui(11.5))
           .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
           .lineLimit(1)
@@ -370,7 +341,7 @@ struct SearchField: View {
         KeyHint("⌘K")
       }
       .padding(.leading, 8).padding(.trailing, 4)
-      .frame(height: 22)
+      .frame(height: 26)
       .themedSurface(
         Theme.isGlass ? .controls : .field, in: RoundedRectangle(cornerRadius: Theme.radius), interactive: true
       )

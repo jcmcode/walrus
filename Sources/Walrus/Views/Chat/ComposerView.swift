@@ -20,11 +20,31 @@ struct ComposerView: View {
   @State private var editor = ComposerEditorSync()
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
   var dropTargeted: Binding<Bool> = .constant(false)
+  /// The unified chat's layout: one agent-and-model menu at the bottom right (which can
+  /// also hand the chat to another agent), an attach button, and quieter chrome.
+  var unified = false
 
-  private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+  /// Anything but whitespace. Asked by every option-bar density in each pass (several
+  /// times per keystroke), so it stops at the first such character instead of trimming
+  /// a copy of the whole draft.
+  private var hasText: Bool {
+    !text.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
+  }
+  /// The draft revision this composer should show: rewrites from outside
+  /// (`model.draftRestores`) and edits made in another composer of the same thread
+  /// (`ComposerPeers`), such as a subagent open both in a pane and in its parent's sheet.
+  private var currentRevision: Int {
+    model.composerRevision(session.thread.id)
+  }
+  /// The draft is changing under this composer: a queued prompt's edit is on its way back,
+  /// or a newer revision hasn't reached the editor. Keys that act on the empty composer
+  /// (answering a permission prompt) wait for it.
+  private var draftInFlight: Bool {
+    session.returningEdit || restoresSeen != currentRevision || editor.installed != currentRevision
+  }
   private var attachments: [Attachment] { model.draftAttachments[session.thread.id] ?? [] }
   /// Something to send: text, attachments, or both.
-  private var canSend: Bool { !trimmed.isEmpty || !attachments.isEmpty }
+  private var canSend: Bool { hasText || !attachments.isEmpty }
   /// A turn is in progress (stop button visible). Messages can still be queued!
   private var turnRunning: Bool { session.status == .working || session.status == .needsInput }
 
@@ -38,16 +58,24 @@ struct ComposerView: View {
   }
 
   /// Active `@query` token at the end of `text` (preceded by start or whitespace).
+  ///
+  /// Read several times in every pass, so it walks back only over the last word: the
+  /// token can't hold whitespace, and a search for the last "@" scanned the whole draft.
   private var mentionQuery: (range: Range<String.Index>, query: String)? {
-    guard slashMatches.isEmpty, let atIdx = text.lastIndex(of: "@") else { return nil }
+    var atIdx = text.endIndex
+    while true {
+      guard atIdx > text.startIndex else { return nil }
+      atIdx = text.index(before: atIdx)
+      let c = text[atIdx]
+      if c == "@" { break }
+      if c.isWhitespace { return nil }
+    }
     if atIdx > text.startIndex {
       let prev = text[text.index(before: atIdx)]
       guard prev.isWhitespace else { return nil }
     }
-    let after = text.index(after: atIdx)
-    let tail = String(text[after...])
-    guard !tail.contains(where: { $0.isWhitespace }) else { return nil }
-    return (atIdx..<text.endIndex, tail)
+    guard slashMatches.isEmpty else { return nil }
+    return (atIdx..<text.endIndex, String(text[text.index(after: atIdx)...]))
   }
 
   private var fileSearch: FileSearch? {
@@ -65,31 +93,58 @@ struct ComposerView: View {
 
   private var awaitingMention: Bool {
     guard mentionQuery != nil else { return false }
+    // A failed listing leaves the index nil for good; waiting on it would swallow Enter and Tab.
+    if mentionError != nil { return false }
     return model.fileIndex[session.thread.cwd] == nil || fileSearch != searchResults.request
+  }
+
+  /// Why `@` has nothing to offer: `git ls-files` failed, so the list is missing, not empty.
+  private var mentionError: String? {
+    guard mentionQuery != nil, model.fileIndex[session.thread.cwd] == nil else { return nil }
+    return model.fileIndexErrors[session.thread.cwd]
   }
   private var popupCount: Int { !slashMatches.isEmpty ? min(slashMatches.count, 8) : fileMatches.count }
 
   var body: some View {
+    let unifiedGroups = unified ? model.unifiedModelGroups(live: session) : []
     VStack(spacing: 0) {
       if !session.queued.isEmpty { queuedBar }
       if !slashMatches.isEmpty {
         slashPopup
       } else if !fileMatches.isEmpty {
         mentionPopup
+      } else if let failure = mentionError {
+        popup("Files") {
+          Text(failure)
+            .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
 
       VStack(spacing: 10) {
-        if Theme.finish == .racing { controlsRow }
+        if Theme.finish == .racing { controlsRow(unifiedGroups: unifiedGroups) }
+        if let notice = session.submissionNotice {
+          Text(notice)
+            .font(Theme.ui(11)).foregroundStyle(Theme.amber)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
         if !attachments.isEmpty {
-          AttachmentTray(attachments: attachments) { model.removeAttachments([$0], from: session.thread.id) }
+          AttachmentTray(attachments: attachments, onOpenImage: { model.openFile($0, in: session.thread.id) }) {
+            model.removeAttachments([$0], from: session.thread.id)
+          }
+          let missingFiles = session.missingComposerFiles
+          if missingFiles > 0 {
+            Text(missingFiles == 1
+              ? "Not sent: an attachment can't be found. Reconnect its volume, or remove it to send without it."
+              : "Not sent: \(missingFiles) attachments can't be found. Reconnect their volume, or remove them to send without them.")
+              .font(Theme.ui(11)).foregroundStyle(Theme.amber)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
         }
         ZStack(alignment: .topLeading) {
           if text.isEmpty {
-            Text(
-              turnRunning
-                ? "Queue a follow-up for \(session.spec.name)…  (@ files, / commands)"
-                : "Message \(session.spec.name)…  (@ files, / commands)"
-            )
+            Text(placeholder)
             .font(Theme.ui(13))
             .foregroundStyle(Theme.textFaint)
             .lineLimit(1)
@@ -104,13 +159,19 @@ struct ComposerView: View {
           .frame(height: editorHeight)
         }
 
-        if Theme.finish != .racing { controlsRow }
+        if Theme.finish != .racing { controlsRow(unifiedGroups: unifiedGroups) }
       }
-      .padding(.horizontal, 14).padding(.vertical, 11)
+      .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, unified ? 8 : 11)
       .finishedSurface(.composer, emphasized: focused, shadow: (Theme.floatShadow(0.24), 10, 3)) {
-        let shape = RoundedRectangle(cornerRadius: Theme.corner(12))
-        Color.clear.themedSurface(.panel, in: shape)
-          .overlay(shape.stroke(focused ? Theme.accent : Theme.borderStrong, lineWidth: focused ? 1.5 : 1))
+        if unified {
+          let shape = RoundedRectangle(cornerRadius: Theme.corner(16), style: .continuous)
+          Color.clear.themedSurface(.panel, in: shape)
+            .overlay(shape.stroke(focused ? Theme.textFaint : Theme.borderStrong, lineWidth: 1))
+        } else {
+          let shape = RoundedRectangle(cornerRadius: Theme.corner(12))
+          Color.clear.themedSurface(.panel, in: shape)
+            .overlay(shape.stroke(focused ? Theme.accent : Theme.borderStrong, lineWidth: focused ? 1.5 : 1))
+        }
       }
       .animation(.spring(response: 0.28, dampingFraction: 0.85), value: attachments.map(\.id))
     }
@@ -130,10 +191,21 @@ struct ComposerView: View {
         NSApp.keyWindow?.selectNextKeyView(nil)
       }
     }
+    .task(id: unified) {
+      // The model menu lists every agent's models; fetch what they advertised when unified
+      // chat is on, including if it is turned on mid-session.
+      guard unified, model.statusOffers == nil, !Snapshots.isIsolatedRun else { return }
+      model.refreshStatusOffers()
+    }
     .onAppear {
-      text = model.drafts[session.thread.id] ?? ""
-      restoresSeen = model.draftRestores[session.thread.id] ?? 0
+      reloadDraft()
       focused = model.selection == session.thread.id
+      // Another composer of this thread edited the draft: show it. Not this one's own edits.
+      editor.adopt = { [self] in reloadDraft() }
+      model.composerPeers.join(session.thread.id, editor)
+    }
+    .onDisappear {
+      model.composerPeers.leave(session.thread.id, editor)
     }
     .onChange(of: focused) { _, isFocused in
       if !isFocused { pendingMentionKey = nil }
@@ -148,14 +220,29 @@ struct ComposerView: View {
     }
     .onChange(of: text) {
       if pendingMentionKey?.text != text { pendingMentionKey = nil }
-      popupIndex = 0
+      if popupIndex != 0 { popupIndex = 0 }
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
-      // The draft was rewritten from outside: unsent follow-ups came back (Stop, a crash,
-      // "edit" on a queued row), or something was inserted (`insertIntoComposer`).
-      text = model.drafts[session.thread.id] ?? ""
-      restoresSeen = model.draftRestores[session.thread.id] ?? 0
+      // A send, return or insertion supersedes any recalled prompt this editor was showing.
+      history.reset()
+      reloadDraft()
     }
+  }
+
+  private var placeholder: String {
+    if unified {
+      if turnRunning { return "Queue a follow-up…" }
+      return session.rows.isEmpty ? "Describe a task or ask a question" : "Ask for follow-up changes"
+    }
+    return turnRunning
+      ? "Queue a follow-up for \(session.spec.name)…  (@ files, / commands)"
+      : "Message \(session.spec.name)…  (@ files, / commands)"
+  }
+
+  /// Show the model's draft as it is now, and count its revision as seen.
+  private func reloadDraft() {
+    text = model.drafts[session.thread.id] ?? ""
+    restoresSeen = currentRevision
   }
 
   /// The editor writes through here, so the model's draft changes in the same step as the
@@ -171,7 +258,7 @@ struct ComposerView: View {
   /// instead, from what the view held just before it.
   private func nativeEdit(_ value: String) {
     let id = session.thread.id
-    let current = model.draftRestores[id] ?? 0
+    let current = currentRevision
     guard editor.installed != current else { return setText(value) }
     let rewritten = model.drafts[id] ?? ""
     let placed = ReturnedPrompt.rebase(edit: value, of: editor.editedFrom, onto: rewritten) ?? rewritten
@@ -190,16 +277,25 @@ struct ComposerView: View {
   private func setText(_ value: String) {
     let id = session.thread.id
     var value = value
-    let restores = model.draftRestores[id] ?? 0
+    let restores = currentRevision
     if restores != restoresSeen {
       restoresSeen = restores
       let rewritten = model.drafts[id] ?? ""
       value = ReturnedPrompt.rebase(edit: value, of: text, onto: rewritten) ?? rewritten
     }
-    if text != value { text = value }
+    if text != value {
+      session.cancelComposerFileCheck()
+      text = value
+    }
     let draft = history.draft(showing: value)
     let saved = draft.isEmpty ? nil : draft
-    if model.drafts[id] != saved { model.drafts[id] = saved }
+    guard model.drafts[id] != saved else { return }
+    model.drafts[id] = saved
+    // Other composers of this thread take the edit; this one already shows it.
+    if model.composerPeers.edited(id, by: editor) {
+      restoresSeen = currentRevision
+      if editor.buffer == text { editor.installed = restoresSeen }
+    }
   }
 
   // MARK: Pieces
@@ -208,8 +304,8 @@ struct ComposerView: View {
     VStack(alignment: .leading, spacing: 4) {
       ForEach(Array(session.queued.enumerated()), id: \.offset) { idx, msg in
         HStack(spacing: 7) {
-          Text("QUEUED")
-            .font(Theme.mono(9, .semibold))
+          Text("Queued")
+            .font(Theme.ui(10, .semibold))
             .foregroundStyle(Theme.accent)
             .padding(.horizontal, 5).padding(.vertical, 1.5)
             .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.corner(3)))
@@ -226,6 +322,7 @@ struct ComposerView: View {
           // No ids from a session host that predates queue editing: the rows are display-only.
           if let ids = session.queuedIDs, ids.indices.contains(idx) {
             QueuedRowControls(
+              steer: session.steerableIDs.contains(ids[idx]) ? { session.steerQueued(ids[idx]) } : nil,
               edit: {
                 session.removeQueued(ids[idx], edit: true)
                 focused = true
@@ -236,8 +333,7 @@ struct ComposerView: View {
       }
     }
     .padding(.horizontal, 12).padding(.vertical, 7)
-    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: Theme.radius + 2))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius + 2).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.sidebar, radius: Theme.radius + 2)
     .padding(.bottom, 6)
   }
 
@@ -257,7 +353,9 @@ struct ComposerView: View {
           .buttonStyle(.plain)
           .help("Queue follow-up (⏎)")
         }
-        Button { session.cancel() } label: {
+        Button {
+          session.cancel()
+        } label: {
           Image(systemName: "stop.fill")
             .font(.system(size: 10))
             .frame(width: 26, height: 26)
@@ -283,7 +381,7 @@ struct ComposerView: View {
   }
 
   private var slashPopup: some View {
-    popup("COMMANDS") {
+    popup("Commands") {
       ForEach(Array(slashMatches.prefix(8).enumerated()), id: \.element.id) { i, c in
         popupRow(i, onTap: { completeSlash(c) }) {
           HStack(spacing: 8) {
@@ -301,7 +399,7 @@ struct ComposerView: View {
   }
 
   private var mentionPopup: some View {
-    popup("FILES") {
+    popup("Files") {
       ForEach(Array(fileMatches.enumerated()), id: \.element) { i, path in
         let name = (path as NSString).lastPathComponent
         let dir = (path as NSString).deletingLastPathComponent
@@ -332,7 +430,7 @@ struct ComposerView: View {
   private func popup(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
     VStack(alignment: .leading, spacing: 1) {
       HStack {
-        Text(title).font(Theme.mono(9.5, .semibold)).foregroundStyle(Theme.textMuted)
+        SectionLabel(title)
         Spacer()
         KeyHint("⇥")
       }
@@ -386,15 +484,17 @@ struct ComposerView: View {
     }
   }
 
-  private var controlsRow: some View {
+  private func controlsRow(unifiedGroups: [UnifiedModelCatalog.Group]) -> some View {
     ViewThatFits(in: .horizontal) {
-      ForEach(Density.allCases, id: \.rawValue) { d in controls(d) }
+      ForEach(Density.allCases, id: \.rawValue) { d in controls(d, unifiedGroups: unifiedGroups) }
     }
   }
 
-  private func controls(_ d: Density) -> some View {
+  private func controls(_ d: Density, unifiedGroups: [UnifiedModelCatalog.Group]) -> some View {
     HStack(spacing: 6) {
-      if !session.models.isEmpty {
+      if unified {
+        UnifiedAttachButton { model.attach($0, to: session.thread.id) }
+      } else if !session.models.isEmpty {
         pill("Model", "cpu", session.models, session.currentModel) {
           session.setModel($0)
         }
@@ -418,11 +518,29 @@ struct ComposerView: View {
         .padding(.leading, 4)
       }
       Spacer(minLength: 0)
-      if let pct = session.contextPercent {
-        ContextRing(percent: pct, used: session.contextUsed, size: session.contextSize)
+      // The unified chat's narrowest row keeps the agent's logo and the model, and drops the ring.
+      if let pct = session.contextPercent, !(unified && d == .tiny) {
+        ContextRing(percent: pct, used: session.contextUsed, size: session.contextSize).fixedSize()
       }
+      if unified { unifiedPicker(groups: unifiedGroups, showsAgentName: d == .full || d == .compact) }
       actionButtons
     }
+  }
+
+  /// The harness and model this chat runs on, and every other agent's models: picking one of
+  /// those continues this chat on that agent (`AppModel.applyUnifiedPick`).
+  private func unifiedPicker(groups: [UnifiedModelCatalog.Group], showsAgentName: Bool) -> some View {
+    let thread = session.thread
+    let blocker = model.agentSwitchBlocker(thread)
+    // Off only when the menu offers nothing: no model of this agent to pick (cached offers
+    // count, so a session still connecting can be set up) and no other agent to switch to.
+    let ownModels = groups.first { $0.agent == thread.agent }?.entries.contains { $0.model != nil } ?? false
+    let otherAgents = blocker == nil && groups.contains { $0.agent != thread.agent }
+    return UnifiedModelPicker(
+      groups: groups, agent: thread.agent, agentName: session.spec.name,
+      model: session.currentModel, otherAgentsBlocked: blocker, showsAgentName: showsAgentName
+    ) { model.applyUnifiedPick($0, in: session) }
+    .disabled(!ownModels && !otherAgents)
   }
 
   private func modePill(iconOnly: Bool) -> some View {
@@ -506,8 +624,7 @@ struct ComposerView: View {
     .menuIndicator(.hidden)
     .fixedSize()
     .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .modifier(PillChrome(quiet: unified))
     .help("More settings")
   }
 
@@ -572,8 +689,7 @@ struct ComposerView: View {
     .menuIndicator(.visible)
     .fixedSize()
     .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .modifier(PillChrome(quiet: unified))
     .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
   }
 
@@ -650,6 +766,11 @@ struct ComposerView: View {
     switch key {
     case .enter:
       if completeHighlighted() { return true }
+      if draftInFlight {
+        // Show what is arriving; never answer a prompt (or send) on a draft not yet seen.
+        if restoresSeen != currentRevision { reloadDraft() }
+        return true
+      }
       if let p = session.permission, !canSend {
         if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) {
           session.respond(promptID: p.id, optionID: o.id)
@@ -672,6 +793,7 @@ struct ComposerView: View {
         setText(rest)
         return true
       }
+      if !canSend, session.permission != nil, draftInFlight { return true }
       if !canSend, let p = session.permission,
         let o = p.options.first(where: { $0.kind.hasPrefix("reject") })
       {
@@ -726,6 +848,7 @@ struct ComposerView: View {
 
   /// Only with an empty box, like ⏎ and ⎋: with something to send the chord is left alone.
   private func allowAlways() -> Bool {
+    if draftInFlight, session.permission != nil { return true }
     guard !canSend, let p = session.permission,
       let o = p.options.first(where: { $0.kind == "allow_always" })
     else { return false }
@@ -749,21 +872,20 @@ struct ComposerView: View {
     // Text and tray are sent as one revision. Prompts that just came back put their files
     // in the tray at once but reach the editor's text only on its next update: show them
     // first, and leave sending to the next press.
-    let id = session.thread.id
-    let current = model.draftRestores[id] ?? 0
+    let current = currentRevision
     if restoresSeen != current || editor.installed != current {
-      if restoresSeen != current {
-        text = model.drafts[id] ?? ""
-        restoresSeen = current
-      }
+      if restoresSeen != current { reloadDraft() }
       return
     }
-    let t = text
-    let atts = attachments
-    history.reset()
-    setText("")
-    model.draftAttachments[session.thread.id] = nil
-    session.send(t, attachments: atts)
+    model.submitComposerDraft(text, in: session)
+  }
+}
+
+/// The option pills' outline; the unified chat draws them as plain text.
+private struct PillChrome: ViewModifier {
+  let quiet: Bool
+  func body(content: Content) -> some View {
+    if quiet { content } else { content.outlined(Theme.raised, radius: Theme.radius) }
   }
 }
 
@@ -813,5 +935,43 @@ struct ContextRing: View {
     if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
     if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
     return "\(n)"
+  }
+}
+
+/// The composers mounted for each thread. A thread can show two at once (a subagent in a
+/// pane and in its parent's detail sheet); an edit in one is adopted by the others, which
+/// would otherwise overwrite it with their next keystroke. Not model state: an edit
+/// invalidates only the other composers of that thread, and only when there are any.
+@MainActor
+final class ComposerPeers {
+  private final class Weak {
+    weak var sync: ComposerEditorSync?
+    init(_ sync: ComposerEditorSync) { self.sync = sync }
+  }
+  private var editors: [UUID: [Weak]] = [:]
+  private var revisions: [UUID: Int] = [:]
+
+  /// Bumped by every edit another composer of the thread must adopt.
+  func revision(_ thread: UUID) -> Int { revisions[thread] ?? 0 }
+
+  func join(_ thread: UUID, _ sync: ComposerEditorSync) {
+    var list = (editors[thread] ?? []).filter { $0.sync != nil && $0.sync !== sync }
+    list.append(Weak(sync))
+    editors[thread] = list
+  }
+
+  func leave(_ thread: UUID, _ sync: ComposerEditorSync) {
+    let list = (editors[thread] ?? []).filter { $0.sync != nil && $0.sync !== sync }
+    editors[thread] = list.isEmpty ? nil : list
+  }
+
+  /// `sync`'s composer changed the draft. True when another composer was told (and the
+  /// revision moved); false, at no cost, when it is the only one.
+  func edited(_ thread: UUID, by sync: ComposerEditorSync) -> Bool {
+    let others = (editors[thread] ?? []).compactMap(\.sync).filter { $0 !== sync }
+    guard !others.isEmpty else { return false }
+    revisions[thread, default: 0] &+= 1
+    for other in others { other.adopt?() }
+    return true
   }
 }

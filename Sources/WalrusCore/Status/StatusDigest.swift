@@ -410,7 +410,15 @@ public enum StatusDigest {
   }
 
   static func firstLine(of s: String) -> String {
-    s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+    // Walk line by line and stop at the first non-blank one: a multi-megabyte log needn't be split whole.
+    var rest = s[...]
+    while !rest.isEmpty {
+      let end = rest.firstIndex(of: "\n") ?? rest.endIndex
+      let line = rest[..<end].trimmingCharacters(in: .whitespaces)
+      if !line.isEmpty { return line }
+      rest = end == rest.endIndex ? rest[end...] : rest[rest.index(after: end)...]
+    }
+    return ""
   }
 
   static func quote(_ s: String) -> String { "“\(clip(s.replacingOccurrences(of: "\n", with: " "), 100))”" }

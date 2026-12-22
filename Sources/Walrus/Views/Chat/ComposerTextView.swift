@@ -18,6 +18,9 @@ final class ComposerEditorSync {
   var buffer = ""
   /// The view's contents just before the edit being reported to the binding.
   var editedFrom = ""
+  /// Reloads this composer from the model's draft after another composer of the same
+  /// thread edited it (`ComposerPeers`).
+  var adopt: (() -> Void)?
 }
 
 /// The composer's editor: a plain-text `NSTextView` that grows from one line to
@@ -306,6 +309,10 @@ final class ComposerNSTextView: NSTextView {
   override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
     [.fileURL] + AttachmentPayload.imageTypes + [.string]
   }
+
+  /// A click that brings the window forward also puts the caret here, like a click on a
+  /// terminal (`WalrusTerminalView`): otherwise the keyboard stayed wherever it was before.
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isEditable }
 
   override func becomeFirstResponder() -> Bool {
     let ok = super.becomeFirstResponder()

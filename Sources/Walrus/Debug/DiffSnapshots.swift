@@ -2,7 +2,7 @@ import SwiftUI
 import WalrusCore
 
 @MainActor
-enum DiffSnapshots {
+enum DiffSnapshots: SnapshotArea {
   /// Opt-in (`WALRUS_DIFF_LIVE=1` with `WALRUS_SNAPSHOT_ONLY=Diff`): drives a real `DiffModel`
   /// against a throwaway repo, because the model's refresh, branch review and per-hunk paths
   /// are app-side and the test executable can't reach them. Prints `ok diff live` or fails.
@@ -25,10 +25,9 @@ enum DiffSnapshots {
     func write(_ name: String, _ text: String) {
       try? text.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
     }
+    func read() -> String? { try? String(contentsOfFile: dir + "/f.txt", encoding: .utf8) }
     func wait(_ what: String, _ done: () -> Bool) {
-      let deadline = Date().addingTimeInterval(15)
-      while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-      if !done() { fail(what) }
+      if !Snapshots.wait(upTo: 15, step: 0.02, until: done) { fail(what) }
     }
     let original = (1...30).map { "line \($0)" }.joined(separator: "\n") + "\n"
     let edited = original.replacingOccurrences(of: "line 2\n", with: "line two\n")
@@ -78,12 +77,12 @@ enum DiffSnapshots {
     // Discard asks first; a patch that went stale fails and leaves the file alone.
     m.applyHunk(at: hunkRows()[0], .discard)
     guard let pending = m.pendingHunkDiscard else { fail("discard did not ask") }
-    if (try? String(contentsOfFile: dir + "/f.txt", encoding: .utf8)) != edited { fail("discard ran unconfirmed") }
+    if read() != edited { fail("discard ran unconfirmed") }
     let moved = edited.replacingOccurrences(of: "line two", with: "line II")
     write("f.txt", moved)
     m.discardHunk(pending)
     wait("stale discard error") { m.error != nil }
-    if (try? String(contentsOfFile: dir + "/f.txt", encoding: .utf8)) != moved { fail("stale discard changed the file") }
+    if read() != moved { fail("stale discard changed the file") }
     m.error = nil
     settle()
     wait("reloaded diff") { m.diff?.rows.contains { $0.text == "line II" } == true }
@@ -94,9 +93,7 @@ enum DiffSnapshots {
     m.discardHunk(fresh)
     wait("discard hunk") { hunkRows().count == 1 && m.error == nil }
     settle()
-    if (try? String(contentsOfFile: dir + "/f.txt", encoding: .utf8))
-      != original.replacingOccurrences(of: "line 28\n", with: "line twenty-eight\n")
-    {
+    if read() != original.replacingOccurrences(of: "line 28\n", with: "line twenty-eight\n") {
       fail("discard removed the wrong hunk")
     }
 
@@ -135,7 +132,6 @@ enum DiffSnapshots {
     dm.status = GitStatus()
     dm.status.branch = "feat/ui-polish"
     dm.status.ahead = 2
-    dm.status.behind = 0
     dm.status.upstream = "origin/feat/ui-polish"
     dm.status.files = [
       GitFileChange(path: "Sources/Walrus/Theme/Theme.swift", area: .staged, status: "M"),

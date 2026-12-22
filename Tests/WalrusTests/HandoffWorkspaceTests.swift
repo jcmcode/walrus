@@ -21,10 +21,10 @@ private func sameFolderKeepsDirtyWork(_ t: T) throws {
   let repo = makeRepo()
   defer { removeCheckout(repo) }
   try commitFile(repo, "tracked.txt", "v1\n", "init")
-  writeFile(repo, "tracked.txt", "v3\n")
+  write(repo, "tracked.txt", "v3\n")
   try git(repo, ["add", "tracked.txt"])
-  writeFile(repo, "tracked.txt", "v4 dirty\n")
-  writeFile(repo, "notes.txt", "untracked\n")
+  write(repo, "tracked.txt", "v4 dirty\n")
+  write(repo, "notes.txt", "untracked\n")
   let before = try porcelain(repo)
   let head = try sha(repo)
   let project = Project(name: "Demo", path: repo)
@@ -64,10 +64,10 @@ private func sharedWorktreeStaysOwned(_ t: T) throws {
   }
   try commitFile(repo, "packages/app/lib.txt", "lib\n", "lib")
   let wt = try Git.addWorktree(repo: repo, branch: "feat/api", root: "sibling").get()
-  writeFile(wt + "/packages/app", "lib.txt", "dirty lib\n")
-  writeFile(wt + "/packages/app", "wip.txt", "wip\n")
+  write(wt + "/packages/app", "lib.txt", "dirty lib\n")
+  write(wt + "/packages/app", "wip.txt", "wip\n")
   try FileManager.default.createDirectory(atPath: unrelated, withIntermediateDirectories: true)
-  writeFile(unrelated, "keep.txt", "keep\n")
+  write(unrelated, "keep.txt", "keep\n")
   let before = try porcelain(wt)
   let project = Project(name: "Demo", path: repo)
   let source = thread(
@@ -158,10 +158,10 @@ private func newWorktreeStartsAtSourceHead(_ t: T) throws {
   try commitFile(wt, "feat.txt", "from source\n", "feat")
   let sourceHead = try sha(wt)
   t.expect(sourceHead != mainHead)
-  writeFile(wt, "feat.txt", "dirty source\n")
-  writeFile(wt, "wip.txt", "only in source\n")
-  writeFile(wt, ".gitignore", "ignored.log\n")
-  writeFile(wt, "ignored.log", "ignore\n")
+  write(wt, "feat.txt", "dirty source\n")
+  write(wt, "wip.txt", "only in source\n")
+  write(wt, ".gitignore", "ignored.log\n")
+  write(wt, "ignored.log", "ignore\n")
   let sourceStatus = try porcelain(wt)
   let project = Project(name: "Demo", path: repo)
   let source = thread(
@@ -218,12 +218,12 @@ private func includeChangesCopiesWorktree(_ t: T) throws {
   try commitFile(repo, ".gitignore", "ignored.log\n", "ignore")
   try commitFile(repo, "local settings.txt", "base\n", "settings")
   try git(repo, ["update-index", "--assume-unchanged", "local settings.txt"])
-  writeFile(repo, "local settings.txt", "local override\n")
-  writeFile(repo, "tracked.txt", "edited\n")
-  writeFile(repo, "staged.txt", "staged\n")
+  write(repo, "local settings.txt", "local override\n")
+  write(repo, "tracked.txt", "edited\n")
+  write(repo, "staged.txt", "staged\n")
   try git(repo, ["add", "staged.txt"])
-  writeFile(repo, "untracked.txt", "new\n")
-  writeFile(repo, "ignored.log", "secret\n")
+  write(repo, "untracked.txt", "new\n")
+  write(repo, "ignored.log", "secret\n")
   let status = try porcelain(repo)
   let index = try git(repo, ["write-tree"]).trimmingCharacters(in: .whitespacesAndNewlines)
   let head = try sha(repo)
@@ -254,7 +254,7 @@ private func untrackedDirectoryStaysBehind(_ t: T) throws {
   try commitFile(repo, "root.txt", "v\n", "init")
   let scratch = repo + "/only-local"
   try FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)
-  writeFile(scratch, "note.txt", "local\n")
+  write(scratch, "note.txt", "local\n")
   let project = Project(name: "Demo", path: repo)
   let source = thread(project, cwd: scratch, branch: "main")
 
@@ -274,7 +274,7 @@ private func customRoot(_ t: T) throws {
     try? FileManager.default.removeItem(atPath: custom)
   }
   try commitFile(repo, "root.txt", "v\n", "init")
-  writeFile(repo, "extra.txt", "extra\n")
+  write(repo, "extra.txt", "extra\n")
   let head = try sha(repo)
   let status = try porcelain(repo)
   guard let main = Git.mainWorktreePath(repo) else {
@@ -325,8 +325,8 @@ private func carryRefusesMovingSource(_ t: T) throws {
   try git(repo, ["branch", "other-head"])
   try commitFile(repo, "model.txt", "second\n", "second")
   try git(repo, ["config", "filter.move-source.clean", "git update-ref refs/heads/main refs/heads/other-head && cat"])
-  writeFile(repo + "/.git/info", "attributes", "model.txt filter=move-source\n")
-  writeFile(repo, "model.txt", "working edit\n")
+  write(repo + "/.git/info", "attributes", "model.txt filter=move-source\n")
+  write(repo, "model.txt", "working edit\n")
   let source = thread(Project(name: "Demo", path: repo), cwd: repo, branch: "main")
   do {
     _ = try HandoffWorkspace.prepare(source: source, newWorktree: true, root: "sibling", includeChanges: true)
@@ -346,7 +346,7 @@ private func rollbackRefusesUserEdits(_ t: T) throws {
   let project = Project(name: "Demo", path: repo)
   let source = thread(project, cwd: repo, branch: "main")
   let space = try HandoffWorkspace.prepare(source: source, newWorktree: true, root: "sibling")
-  writeFile(space.worktreePath!, "user.txt", "do not delete\n")
+  write(space.worktreePath!, "user.txt", "do not delete\n")
   do {
     try space.rollback()
     t.fail("rollback removed a checkout that gained a file")
@@ -383,7 +383,7 @@ private func refusesWithoutACommit(_ t: T) throws {
     try? FileManager.default.removeItem(atPath: elsewhere)
   }
   try FileManager.default.createDirectory(atPath: elsewhere, withIntermediateDirectories: true)
-  writeFile(elsewhere, "note.txt", "plain\n")
+  write(elsewhere, "note.txt", "plain\n")
   let loose = Project(name: "Loose", path: elsewhere)
   let looseSource = thread(loose, cwd: elsewhere, branch: nil)
   let shared = try HandoffWorkspace.prepare(
@@ -444,13 +444,9 @@ private func commitFile(_ repo: String, _ path: String, _ contents: String, _ me
   let file = repo + "/" + path
   try FileManager.default.createDirectory(
     atPath: (file as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-  writeFile((file as NSString).deletingLastPathComponent, (file as NSString).lastPathComponent, contents)
+  write((file as NSString).deletingLastPathComponent, (file as NSString).lastPathComponent, contents)
   try git(repo, ["add", "--", path])
   try git(repo, ["commit", "-q", "-m", message])
-}
-
-private func writeFile(_ dir: String, _ name: String, _ contents: String) {
-  try? contents.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
 }
 
 private func text(_ path: String) throws -> String {
@@ -463,11 +459,4 @@ private func sha(_ cwd: String, _ ref: String = "HEAD") throws -> String {
 
 private func porcelain(_ cwd: String) throws -> String {
   try git(cwd, ["status", "--porcelain=v1", "-uall"])
-}
-
-private func removeCheckout(_ path: String) {
-  let fm = FileManager.default
-  // Clean up only the temporary fixture and its sibling checkout directory.
-  try? fm.removeItem(atPath: path + ".worktrees")
-  try? fm.removeItem(atPath: path)
 }

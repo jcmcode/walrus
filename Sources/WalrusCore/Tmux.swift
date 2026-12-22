@@ -23,10 +23,38 @@ public enum Tmux {
     set -g set-titles-string "\(titleFormat)"
     """
 
+  static var copyModeKeysURL: URL { Paths.supportDir.appendingPathComponent("tmux-copy-mode.conf") }
+
+  /// Copy mode as a terminal's scrollback, not a mode with keys of its own.
+  ///
+  /// With `mouse on`, scrolling up or dragging a selection puts the pane in tmux's copy mode,
+  /// and in copy mode every key belongs to tmux: letters are cursor motions, prompts or
+  /// nothing at all, so the shell or agent stopped receiving what the user typed until they
+  /// happened to scroll back to the very bottom (and the pane shows no status line saying
+  /// why). Here every key leaves copy mode and goes on to the program, as typing does in
+  /// Terminal or iTerm; only the mouse keeps tmux's bindings for scrolling and selecting.
+  /// Key tables are server-wide, so this is sourced on each attach (`sessionOptions`) rather
+  /// than relying on `conf`, which only applies when Walrus started the server.
+  static let copyModeKeys = ["copy-mode", "copy-mode-vi"].map { table in
+    """
+    unbind -a -T \(table)
+    bind -T \(table) Any { send -X cancel ; send }
+    bind -T \(table) MouseDown1Pane select-pane
+    bind -T \(table) MouseDrag1Pane { select-pane ; send -X begin-selection }
+    bind -T \(table) MouseDragEnd1Pane send -X copy-pipe-and-cancel
+    bind -T \(table) WheelUpPane { select-pane ; send -X -N 5 scroll-up }
+    bind -T \(table) WheelDownPane { select-pane ; send -X -N 5 scroll-down }
+    bind -T \(table) DoubleClick1Pane { select-pane ; send -X select-word ; run -d 0.3 ; send -X copy-pipe-and-cancel }
+    bind -T \(table) TripleClick1Pane { select-pane ; send -X select-line ; run -d 0.3 ; send -X copy-pipe-and-cancel }
+
+    """
+  }.joined()
+
   static func ensureConf() {
     try? FileManager.default.createDirectory(at: Paths.supportDir, withIntermediateDirectories: true)
-    if (try? String(contentsOf: confURL, encoding: .utf8)) != conf {
-      try? conf.write(to: confURL, atomically: true, encoding: .utf8)
+    for (url, text) in [(confURL, conf), (copyModeKeysURL, copyModeKeys)]
+    where (try? String(contentsOf: url, encoding: .utf8)) != text {
+      try? text.write(to: url, atomically: true, encoding: .utf8)
     }
   }
 
@@ -76,6 +104,7 @@ public enum Tmux {
       "set-option -t \(target) set-titles on",
       "set-option -t \(target) set-titles-string \(Shell.quote(titleFormat))",
       "set-option -w -t \(target) remain-on-exit off",
+      "source-file \(Shell.quote(copyModeKeysURL.path))",
     ]
   }
 
@@ -95,7 +124,15 @@ public enum Tmux {
   /// True when session `name` exists but its process has exited (a pane kept by remain-on-exit).
   public static func isDead(_ name: String) -> Bool {
     let r = Shell.run(["tmux", "-L", socket, "list-panes", "-t", "=\(name)", "-F", "#{pane_dead}"])
-    return r.ok && r.stdout.split(separator: "\n").allSatisfy { $0 == "1" }
+    return r.ok && allPanesDead(r.stdout)
+  }
+
+  /// Parses `list-panes -F #{pane_dead}` output. Empty output says nothing about the panes
+  /// (`allSatisfy` on no lines would be vacuously true and have callers kill a live
+  /// session), so only at least one pane with every pane reporting `1` counts as dead.
+  package static func allPanesDead(_ output: String) -> Bool {
+    let flags = output.split(separator: "\n")
+    return !flags.isEmpty && flags.allSatisfy { $0 == "1" }
   }
 
   public static func kill(_ name: String) {

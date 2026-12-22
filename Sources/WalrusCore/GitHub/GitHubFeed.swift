@@ -100,9 +100,9 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
     baseBranch = try c.decodeIfPresent(String.self, forKey: .baseBranch)
     ci = try? c.decodeIfPresent(PullRequest.CI.self, forKey: .ci)
     reviewDecision = try c.decodeIfPresent(String.self, forKey: .reviewDecision)
-    isCrossRepository = (try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? false
-    let recorded = ((try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? nil) != nil
-    crossRepositoryKnown = ((try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? nil) ?? recorded
+    let cross = (try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? nil
+    isCrossRepository = cross ?? false
+    crossRepositoryKnown = ((try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? nil) ?? (cross != nil)
   }
 }
 
@@ -289,8 +289,9 @@ public enum GitHubAssign {
   }
 
   /// The update `prepareWorkspace(deferUpdate: true)` left for the caller: a fast-forward
-  /// only, so nothing in the worktree can be lost. Blocking; call off the main thread.
-  public static func fastForward(_ worktree: String, to commit: String) {
-    _ = Shell.run(["git", "-C", worktree, "merge", "--ff-only", "--quiet", commit], timeout: 60)
+  /// only, refused rather than overwrite a local file, with no hooks run
+  /// (`Git.fastForwardWithoutHooks`). Blocking; call off the main thread.
+  public static func fastForward(_ worktree: String, to commit: String) -> Result<Void, GitHubError> {
+    Git.fastForwardWithoutHooks(worktree, to: commit).mapError { GitHubError($0.message) }
   }
 }

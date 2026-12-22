@@ -112,6 +112,21 @@ enum OpenInTerminal {
     if !p.isEmpty, acceptsInitialPrompt(spec) { AgentTUIState.shared.initialPrompt[t.id] = p }
   }
 
+  /// The thread's TUI was stopped after it launched: a remount must not send its first prompt
+  /// a second time.
+  static func forgetInitialPrompt(_ id: UUID) { AgentTUIState.shared.initialPrompt[id] = nil }
+
+  /// The thread's folder went away with its TUI: a later start resumes the conversation and
+  /// must not send the first prompt a second time, and the stopped TUI is neither "just
+  /// started" nor already checked. Call only once the folder is really gone: a removal that
+  /// was refused keeps all of it.
+  static func forgetTUIState(_ id: UUID) {
+    let state = AgentTUIState.shared
+    state.initialPrompt[id] = nil
+    state.started[id] = nil
+    state.reconciled.remove(id)
+  }
+
   /// True when the pane should show the TUI (not while it's handing back to chat).
   static func isTerminalUI(_ session: ThreadSession) -> Bool {
     session.handedOff && !AgentTUIState.shared.returning.contains(session.thread.id)
@@ -131,7 +146,9 @@ enum OpenInTerminal {
       TerminalCache.shared.states[name]?.requestFocus()
       return
     }
-    guard canSwitch(session, model: model) else { return }
+    // The agent's own TUI would resume the new session without the earlier conversation:
+    // the handoff only travels with a chat message (`AgentHandoff`).
+    guard canSwitch(session, model: model), session.thread.pendingAgentHandoff == nil else { return }
     // A TUI that ended earlier left a dead surface behind: start over.
     if TerminalCache.shared.ended.contains(name) { TerminalCache.shared.remove(name) }
     AgentTUIState.shared.started[t.id] = Date()
@@ -242,7 +259,8 @@ struct ThreadModeSwitch: View {
 
   var body: some View {
     let tui = session.handedOff
-    let enabled = OpenInTerminal.canSwitch(session, model: model)
+    let awaitingHandoff = !tui && session.thread.pendingAgentHandoff != nil
+    let enabled = OpenInTerminal.canSwitch(session, model: model) && !awaitingHandoff
     HStack(spacing: 1) {
       segment("Chat", symbol: "bubble.left", active: !tui) {
         OpenInTerminal.setTerminalUI(false, session: session, model: model)
@@ -256,12 +274,13 @@ struct ThreadModeSwitch: View {
       }
     }
     .padding(2)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: 7))
-    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, radius: Theme.radius)
     .disabled(!enabled)
     .opacity(enabled ? 1 : 0.55)
     .help(
-      tui
+      awaitingHandoff
+        ? "Send a chat message first: it carries the conversation to \(session.spec.name)."
+        : tui
         ? "Back to Walrus chat (⇧⌘T)"
         : "Switch to \(session.spec.name)'s own terminal UI — plugins, settings, everything (⇧⌘T)")
   }
@@ -314,6 +333,7 @@ struct AgentTUIView: View {
           .foregroundStyle(Theme.textFaint)
           .lineLimit(1).truncationMode(.middle)
         Spacer(minLength: 8)
+        SubagentButton(session: session)
         ThreadModeSwitch(session: session)
       }
       .padding(.leading, 12).padding(.trailing, 10)
@@ -344,8 +364,6 @@ struct AgentTUIView: View {
           makeCommand: { await OpenInTerminal.launchCommand(for: session, model: model) },
           focusOnShow: true)
       }
-      SubagentStrip(session: session)
-        .padding(.bottom, model.childThreads(of: t.id).isEmpty && session.recentSubagents.isEmpty ? 0 : 6)
     }
     .background(Theme.bg)
     .onChange(of: ended, initial: true) { _, e in

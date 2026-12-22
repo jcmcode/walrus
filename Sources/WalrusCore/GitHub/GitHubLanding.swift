@@ -35,6 +35,9 @@ extension GitHub {
   /// `GitHubErrors.classify`.
   package static func createPRError(_ r: Shell.Result) -> GitHubError {
     let s = r.stderr.lowercased()
+    if s.contains("a pull request already exists") {
+      return GitHubError("A pull request for this branch is already open. Find it on GitHub.")
+    }
     if s.contains("no commits between") {
       return GitHubError("This branch has no commits that the base branch doesn't already have.")
     }
@@ -68,17 +71,23 @@ extension GitHub {
     {
       return "You can't push to this remote. If the repository isn't yours, fork it (`gh repo fork --remote`), then try again."
     }
-    if s.contains("authentication failed") || s.contains("could not read username")
-      || s.contains("permission denied (publickey)")
+    // Asked without a terminal or askpass (`Git.remote`), so these mean "needs something
+    // only the user can give" rather than "wrong password".
+    if s.contains("host key verification failed") || s.contains("no matching host key")
+      || s.contains("remote host identification has changed")
     {
-      return "Git couldn't sign in to the remote. Run `gh auth login` (or fix your SSH key), then try again."
+      return "SSH doesn't trust the remote's host key yet, and Walrus never accepts one for you, so nothing was pushed. Connect once from a terminal (for example `ssh -T git@github.com`), check the key it shows, then try again."
+    }
+    if GitRemoteFailure.refusedPrompt(s) {
+      return "Git needs to sign in to the remote and Walrus can't ask you for a password or passphrase, so nothing was pushed. Run `gh auth login` and `gh auth setup-git` for HTTPS, or `ssh-add` to load your SSH key, then try again."
+    }
+    if s.contains("walrus: timed out") {
+      return "The remote didn't answer in time, so nothing was pushed. Check your connection, or run `git ls-remote` on the remote in a terminal to see what it is waiting for."
     }
     if s.contains("[rejected]") || s.contains("non-fast-forward") || s.contains("fetch first") {
       return "The remote's copy of the branch has commits this one doesn't, so nothing was pushed. Fetch and look at them, then try again."
     }
-    let first = message.split(whereSeparator: \.isNewline)
-      .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
-    return "Push failed: \(first ?? "unknown error")"
+    return "Push failed: \(GitHubAssignImpl.firstLine(message) ?? "unknown error")"
   }
 
   /// The `gh` calls behind Create Pull Request, replaceable so the tests never run `gh`.
@@ -122,8 +131,43 @@ extension GitHub {
 
   /// Asks GitHub what the repository a push address names is called now. It follows a
   /// transfer or a rename, so a stale address isn't taken for a fork.
+  /// Also asks whether an organization owns it (`PullRequestDefaults.pushOwnerIsOrganization`).
   package static func pushRepoCheckArgs(owner: String, name: String, host: String?) -> [String] {
-    ["gh", "repo", "view", (host.map { "\($0)/" } ?? "") + "\(owner)/\(name)", "--json", "nameWithOwner"]
+    ["gh", "repo", "view", (host.map { "\($0)/" } ?? "") + "\(owner)/\(name)", "--json", "nameWithOwner,isInOrganization"]
+  }
+
+  /// `isInOrganization` out of `pushRepoCheckArgs`' answer, nil when it isn't there.
+  package static func parseIsInOrganization(_ json: String) -> Bool? {
+    let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+    return o?["isInOrganization"] as? Bool
+  }
+
+  /// Asks GitHub for the root of a repository's fork network (`source`, or the repository
+  /// itself when it isn't a fork). A pull request can only come from the same network.
+  package static func networkArgs(host: String?, owner: String, name: String) -> [String] {
+    ["gh", "api"] + (host.map { ["--hostname", $0] } ?? [])
+      + ["repos/\(owner)/\(name)", "--jq", ".source.full_name // .full_name"]
+  }
+
+  /// Opens a pull request from `head` (`owner:branch`) through the REST API, which accepts
+  /// an organization as the owner where `gh pr create --head` doesn't
+  /// (https://github.com/cli/cli/issues/10093). `-f` passes every text as a plain string, so
+  /// a title starting with `@` isn't read as a file. `head_repo` is only sent when both
+  /// repositories have the same owner, the one case GitHub needs it for. Prints the new pull
+  /// request's address.
+  package static func createPRAPIArgs(
+    repository: PullRequestRepository, title: String, body: String, base: String, head: String, headRepo: String?,
+    draft: Bool
+  ) -> [String] {
+    var args = ["gh", "api", "--method", "POST"] + (repository.host.map { ["--hostname", $0] } ?? [])
+    args += ["repos/\(repository.nameWithOwner)/pulls", "-f", "title=\(title)", "-f", "body=\(body)"]
+    args += ["-f", "base=\(base)", "-f", "head=\(head)"]
+    // Always named, so the owner in `head` can't resolve to another of that owner's
+    // repositories. GitHub takes the name alone; the owner is `head`'s.
+    let parts = headRepo?.split(separator: "/").map(String.init) ?? []
+    if parts.count == 2 { args += ["-f", "head_repo=\(parts[1])"] }
+    args += ["-F", "draft=\(draft)", "--jq", ".html_url"]
+    return args
   }
 
   /// Asks GitHub for one branch of the base repository. It answers 404 for a branch that
@@ -162,6 +206,7 @@ extension GitHub {
   private static func resolvePushRepository(_ d: inout PullRequestDefaults, cwd: String, tools: PRTools) {
     d.pushRepositoryName = nil
     d.pushRepositoryError = nil
+    d.pushOwnerIsOrganization = nil
     guard d.needsPushRepositoryCheck, !d.pushesToOtherHost, let repository = d.repository, let path = d.pushRepository
     else { return }
     let r = tools.run(pushRepoCheckArgs(owner: path.owner, name: path.name, host: repository.host), cwd)
@@ -170,6 +215,7 @@ extension GitHub {
       return
     }
     d.pushRepositoryName = found.nameWithOwner
+    d.pushOwnerIsOrganization = parseIsInOrganization(r.stdout)
   }
 
   private static func repository(cwd: String, tools: PRTools) -> Result<PullRequestRepository, GitHubError> {
@@ -267,6 +313,36 @@ extension GitHub {
     // is for the confirmed commit, so the branch there must end up exactly at it. Asked of,
     // and pushed to, the one address that was shown and checked (`pushRefusal` allows one).
     guard let url = now.pushURLs.first else { return .failed(GitHubError("Couldn't read where '\(remote)' pushes to.")) }
+    // A fork must be in the base repository's network, or GitHub opens the pull request from
+    // another repository of the same owner, or refuses after the push.
+    if now.pushesToBaseRepository == false, let pushed = now.pushRepository {
+      func root(_ owner: String, _ name: String) -> Result<String, GitHubError> {
+        let r = tools.run(networkArgs(host: repository.host, owner: owner, name: name), cwd)
+        let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return r.ok && !s.isEmpty ? .success(s.lowercased()) : .failure(GitHubErrors.classify(r))
+      }
+      let parts = repository.nameWithOwner.split(separator: "/").map(String.init)
+      switch (root(pushed.owner, pushed.name), root(parts.first ?? "", parts.last ?? "")) {
+      case (.success(let fork), .success(let base)) where fork == base: break
+      case (.success, .success):
+        return .failed(
+          GitHubError(
+            "\(pushed.owner)/\(pushed.name), where '\(remote)' pushes, isn't a fork of \(repository.nameWithOwner), so a pull request can't come from it. Nothing was pushed. Push the branch to your fork of \(repository.nameWithOwner), then try again."
+          ))
+      case (.failure(let e), _), (_, .failure(let e)):
+        return .failed(
+          GitHubError("Couldn't ask GitHub whether \(pushed.owner)/\(pushed.name) is a fork of \(repository.nameWithOwner), so nothing was pushed. \(e.message)"))
+      }
+    }
+    // The check and the push go to `url` and nowhere else.
+    let routed = Git.rewrittenURLs(cwd, url)
+    if routed.fetch != url || routed.push != url {
+      let elsewhere = routed.push != url ? routed.push : routed.fetch
+      return .failed(
+        GitHubError(
+          "A `url.<…>.insteadOf` or `pushInsteadOf` rule in your Git config sends \(url) to \(elsewhere), so Create can't push where the sheet says. Nothing was pushed. Push the branch yourself, or narrow the rule, then try again."
+        ))
+    }
     switch Git.remoteBranchTip(cwd, url: url, branch: branch) {
     case .failure(let e):
       return .failed(GitHubError(pushErrorForPR(e.message)))
@@ -290,6 +366,25 @@ extension GitHub {
         return .failed(GitHubError(pushErrorForPR(e.message)))
       }
     }
+    // The pull request is opened from GitHub's copy of the branch: it must be the confirmed
+    // commit, whatever the push address was.
+    if let pushed = now.pushRepository,
+      let refusal = verifyHead(
+        repository: repository, owner: pushed.owner, name: pushed.name, branch: branch, tip: tip, cwd: cwd,
+        tools: tools, pushed: now.needsPush)
+    {
+      return .failed(refusal)
+    }
+    if now.headNeedsAPI {
+      let pushed = now.pushRepository.map { "\($0.owner)/\($0.name)" }
+      let r = tools.run(
+        createPRAPIArgs(
+          repository: repository, title: title, body: body, base: target, head: head, headRepo: pushed, draft: draft),
+        cwd)
+      if r.ok, let url = pullRequestURL(in: r.stdout) { return .created(url) }
+      if r.ok { return .created("") }
+      return .failed(createPRError(Shell.Result(status: r.status, stdout: "", stderr: r.stderr + "\n" + r.stdout)))
+    }
     switch createPR(
       repo: cwd, title: title, body: body, base: target, draft: draft, head: head, repository: repoArg(repository),
       tools: tools)
@@ -297,6 +392,42 @@ extension GitHub {
     case .success(let url): return .created(url)
     case .failure(let e): return .failed(e)
     }
+  }
+}
+
+extension GitHub {
+  /// Asks GitHub which commit a branch of `owner/name` is at.
+  package static func headCheckArgs(host: String?, owner: String, name: String, branch: String) -> [String] {
+    let path = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
+    return ["gh", "api"] + (host.map { ["--hostname", $0] } ?? [])
+      + ["repos/\(owner)/\(name)/git/ref/heads/\(path)", "--jq", ".object.sha"]
+  }
+
+  /// Nil when GitHub's `owner/name` has `branch` at `tip`; otherwise why no pull request is
+  /// opened. Asked a few times over a couple of seconds after a push, which GitHub can take
+  /// a moment to show.
+  fileprivate static func verifyHead(
+    repository: PullRequestRepository, owner: String, name: String, branch: String, tip: String, cwd: String,
+    tools: PRTools, pushed: Bool
+  ) -> GitHubError? {
+    var seen = ""
+    var last = Shell.Result(status: 0, stdout: "", stderr: "")
+    for attempt in 0..<3 {
+      if attempt > 0 { Thread.sleep(forTimeInterval: 1) }
+      last = tools.run(headCheckArgs(host: repository.host, owner: owner, name: name, branch: branch), cwd)
+      seen = last.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+      if last.ok, seen == tip { return nil }
+    }
+    let done = pushed ? "The branch was pushed, but no" : "No"
+    if last.ok, !seen.isEmpty {
+      return GitHubError(
+        "On GitHub, \(owner)/\(name)'s '\(branch)' is at \(seen.prefix(8)), not the commit that was checked (\(tip.prefix(8))). \(done) pull request was opened: check where the remote pushes to.")
+    }
+    if last.stderr.contains("HTTP 404") || last.ok {
+      return GitHubError(
+        "GitHub has no branch '\(branch)' in \(owner)/\(name). \(done) pull request was opened: the push may have gone to another repository. Check where the remote pushes to.")
+    }
+    return GitHubError("Couldn't ask GitHub which commit '\(branch)' is at, so no pull request was opened. \(GitHubErrors.classify(last).message)")
   }
 }
 
@@ -403,8 +534,7 @@ extension GitHub {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
     let r = CIFailures.runKeepingTail(
       failedLogArgs(runID: runID), cwd: repo, timeout: 90, keep: CIFailures.rawLogCap, fetch: fetch)
-    if r.ok { return .success(r.stdout) }
-    return .failure(GitHubErrors.classify(r))
+    return r.ok ? .success(r.stdout) : .failure(GitHubErrors.classify(r))
   }
 
   /// The failed runs' logs, one `gh run view --log-failed` at a time. Nil when `fetch` was
@@ -439,26 +569,22 @@ public final class CILogFetch: @unchecked Sendable {
 
   public init() {}
 
-  public var isCancelled: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return cancelled
-  }
+  public var isCancelled: Bool { lock.withLock { cancelled } }
 
   public func cancel() {
-    lock.lock()
-    cancelled = true
-    let p = process
-    lock.unlock()
+    let p = lock.withLock {
+      cancelled = true
+      return process
+    }
     if let p, p.isRunning { p.terminate() }
   }
 
   /// Registers the running process, or forgets it with nil. False when already cancelled.
   func adopt(_ p: Process?) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    process = p
-    return !cancelled
+    lock.withLock {
+      process = p
+      return !cancelled
+    }
   }
 }
 
@@ -515,7 +641,7 @@ extension CIFailures {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = Array(args.dropFirst())
-    p.environment = Shell.environment
+    p.environment = Shell.repositoryNeutral()
     if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
     let out = Pipe()
     let err = Pipe()
@@ -540,9 +666,7 @@ extension CIFailures {
           drained.signal()
           return
         }
-        lock.lock()
-        tail.append(chunk)
-        lock.unlock()
+        lock.withLock { tail.append(chunk) }
       }
     }
     var stopped: Int32?
@@ -565,10 +689,9 @@ extension CIFailures {
     for _ in 0..<2 { _ = drained.wait(timeout: drainDeadline) }
     out.fileHandleForReading.readabilityHandler = nil
     err.fileHandleForReading.readabilityHandler = nil
-    lock.lock()
-    defer { lock.unlock() }
-    return Shell.Result(
-      status: stopped ?? p.terminationStatus, stdout: outTail.text(), stderr: errTail.text())
+    return lock.withLock {
+      Shell.Result(status: stopped ?? p.terminationStatus, stdout: outTail.text(), stderr: errTail.text())
+    }
   }
 }
 

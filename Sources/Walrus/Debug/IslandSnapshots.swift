@@ -2,7 +2,7 @@ import SwiftUI
 import WalrusCore
 
 @MainActor
-enum IslandSnapshots {
+enum IslandSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-island-\(UUID())")
     defer { try? FileManager.default.removeItem(at: dir) }

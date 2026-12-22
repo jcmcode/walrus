@@ -27,6 +27,11 @@ func diffCommentTests(_ t: T) throws {
   let clipped = DiffComment.line(path: "min.js", row: long, comment: "c")
   t.expect(clipped.count < 500 && clipped.contains("…\n"), "long lines are clipped")
 
+  // A tab is drawn as four columns, so the width reserved for a row counts four.
+  t.eq(DiffDisplay.columns("\tx"), 5)
+  t.eq(DiffDisplay.text("a\tb"), "a    b")
+  t.eq(DiffDisplay.columns(String(repeating: "x", count: 3000)), DiffDisplay.maxLineChars + 1)
+
   let header = "@@ -40,2 +42,2 @@ func main() {"
   let lines = [del, add, ctx, note]
   t.eq(

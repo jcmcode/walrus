@@ -83,6 +83,22 @@ private final class TestSubagentHost: SubagentHost {
   }
 }
 
+/// One `bridge/call` made off the main thread while the main run loop serves the bridge.
+/// Returns the raw `{text, isError}` envelope.
+@MainActor
+private func bridgeCall(
+  _ t: T, _ rig: FakeAgentRig, _ client: SubagentBridgeClient, _ tool: String, _ args: JSON
+) throws -> JSON {
+  var done = false
+  var out: Result<JSON, Error>?
+  DispatchQueue.global().async {
+    out = Result { try client.requestSync("bridge/call", params: ["tool": .string(tool), "arguments": args]) }
+    done = true
+  }
+  t.expect(rig.wait(15) { done }, "tool \(tool) timed out")
+  return try out!.get()
+}
+
 func subagentModeTests(_ t: T) throws {
   MainActor.assumeIsolated {
     let claudeModes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"].map {
@@ -456,30 +472,16 @@ func subagentBridgeTests(_ t: T) throws {
     try client.connect()
     defer { client.close() }
 
+    /// The raw `{text, isError}` envelope, for calls expected to fail.
+    @MainActor func callToolRaw(_ name: String, _ args: JSON = [:]) throws -> JSON {
+      try bridgeCall(t, rig, client, name, args)
+    }
+
     @MainActor func callTool(_ name: String, _ args: JSON = [:]) throws -> JSON {
-      var done = false
-      var out: Result<JSON, Error>?
-      DispatchQueue.global().async {
-        out = Result { try client.requestSync("bridge/call", params: ["tool": .string(name), "arguments": args]) }
-        done = true
-      }
-      t.expect(rig.wait(15) { done }, "tool \(name) timed out")
-      let res = try out!.get()
+      let res = try callToolRaw(name, args)
       t.expect(res["isError"]?.bool == false, "tool \(name) returned error: \(res["text"]?.string ?? "")")
       let text = res["text"]?.string ?? ""
       return try JSON.parse(Data(text.utf8))
-    }
-
-    /// The raw `{text, isError}` envelope, for calls expected to fail.
-    @MainActor func callToolRaw(_ name: String, _ args: JSON = [:]) throws -> JSON {
-      var done = false
-      var out: Result<JSON, Error>?
-      DispatchQueue.global().async {
-        out = Result { try client.requestSync("bridge/call", params: ["tool": .string(name), "arguments": args]) }
-        done = true
-      }
-      t.expect(rig.wait(15) { done }, "tool \(name) timed out")
-      return try out!.get()
     }
 
     // 3a. list_agents
@@ -1254,16 +1256,7 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
     @MainActor func callRaw(
       _ client: SubagentBridgeClient, _ tool: String, _ args: JSON = [:]
     ) throws -> JSON {
-      var done = false
-      var out: Result<JSON, Error>?
-      DispatchQueue.global().async {
-        out = Result {
-          try client.requestSync("bridge/call", params: ["tool": .string(tool), "arguments": args])
-        }
-        done = true
-      }
-      t.expect(rig.wait(15) { done }, "tool \(tool) timed out")
-      return try out!.get()
+      try bridgeCall(t, rig, client, tool, args)
     }
 
     @MainActor func callOK(
@@ -1606,4 +1599,21 @@ func bridgeFeatureTests(_ t: T) throws {
   t.eq(BridgeFeatures.unsupported(tool: "spawn_agent", arguments: ["changes": .null], supported: old), nil)
   t.eq(BridgeFeatures.unsupported(tool: "spawn_agent", arguments: ["agent": "agy"], supported: old), nil)
   t.eq(BridgeFeatures.unsupported(tool: "finish_agent_worktree", arguments: [:], supported: current), nil)
+
+  // No meta (timeout or dropped bridge) takes the most restrictive listing, never the subagent one.
+  let unknown = BridgeFeatures.grants(nil)
+  t.expect(!unknown.subagents && !unknown.browser)
+  t.eq(BridgeFeatures.tools(subagent: tools, browser: [["name": "browser_click"]], meta: nil), [])
+  let older = BridgeFeatures.grants(["enabledAgents": []])
+  t.expect(older.subagents && !older.browser)
+  let browserOnly = BridgeFeatures.grants(["subagentTools": false, "browser": true])
+  t.expect(!browserOnly.subagents && browserOnly.browser)
+  t.expect(BridgeFeatures.metaTimeout > 0 && BridgeFeatures.metaTimeout <= 10)
+
+  // A recovered meta notifies only when the client was served the no-meta listing.
+  t.expect(BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: true, recovered: tools))
+  t.expect(!BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: false, recovered: tools))
+  t.expect(!BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: true, recovered: []))
+  t.expect(!BridgeFeatures.metaRetryDelays.isEmpty && BridgeFeatures.metaRetryDelays.reduce(0, +) < 600)
+  t.expect(BridgeFeatures.metaTimeout + BridgeFeatures.listMetaTimeout < 10)
 }

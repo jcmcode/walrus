@@ -34,7 +34,7 @@ final class AppModel {
   }()
 
   @ObservationIgnored private(set) var sessionHost: SessionHostClient?
-  private var sessionHostError: String?
+  private(set) var sessionHostError: String?
   var sessionHostUpdatePending = false
   @ObservationIgnored private var nextHostUpdateCheck = Date.distantPast
   @ObservationIgnored private var didHandOff = false
@@ -52,6 +52,8 @@ final class AppModel {
 
   var config: WalrusConfig {
     didSet {
+      let look = ChatIconLook(config)
+      if look != chatIconLook { chatIconLook = look }
       let agentsEdited = oldValue.agents != config.agents
       if agentsEdited {
         let names = Self.agentNames(config)
@@ -73,6 +75,8 @@ final class AppModel {
       previous.notifyNeedsInput = config.notifyNeedsInput
       previous.notifyFinished = config.notifyFinished
       previous.notifyErrors = config.notifyErrors
+      previous.unifiedByDefault = config.unifiedByDefault
+      previous.unifiedWorktreeByDefault = config.unifiedWorktreeByDefault
       if (sessionHost != nil && previous != config) || oldValue.bridgeEnabled != config.bridgeEnabled {
         // Agent edits arrive per keystroke from Settings; the host only needs the settled spec.
         var otherThanAgents = previous
@@ -97,6 +101,11 @@ final class AppModel {
       {
         startGitHubPolling()
       }
+      if oldValue.appIcon != config.appIcon
+        || (config.appIcon.palette == AppIconSettings.accentPalette && oldValue.accentHex != config.accentHex)
+      {
+        AppIconApplier.apply(config.appIcon, accentHex: config.accentHex)
+      }
       if oldValue.currentSurface != config.currentSurface || oldValue.componentFinish != config.componentFinish
         || oldValue.accentHex != config.accentHex || oldValue.appearance != config.appearance
         || oldValue.monoFont != config.monoFont || oldValue.compact != config.compact
@@ -117,8 +126,15 @@ final class AppModel {
       if spaces.active.map({ id in !projects.contains { $0.id == id } }) ?? true, let first = projects.first {
         spaces.activate(first.id)
       }
+      // Only a change to the set is published, so editing a project leaves chat rows alone.
+      let unified = Set(projects.flatMap { $0.unifiedThreads ?? [] })
+      if unified != unifiedThreadIDs { unifiedThreadIDs = unified }
     }
   }
+  /// The app icon a unified chat shows (`AppIconMark`), apart from the rest of `config`.
+  private(set) var chatIconLook = ChatIconLook(WalrusConfig())
+  /// Every project's unified chats (`Project.unifiedThreads`), for per-row checks.
+  private(set) var unifiedThreadIDs: Set<UUID> = []
   var threads: [ThreadInfo] = [] {
     didSet {
       let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -249,18 +265,13 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
-      if newValue != nil {  // Picking a session returns to the workspace.
-        githubProject = nil
-        closeGitGraph()
-        openRambleID = nil
-        kanbanProject = nil
-      }
+      if newValue != nil { leaveBoards() }  // Picking a session returns to the workspace.
       guard let id = newValue, let projectID = paneProject(id),
         projects.contains(where: { $0.id == projectID }),
         id != workspace.active || projectID != spaces.active
       else { return }
       spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
-      focusComposer(id)
+      focusPaneContent(id)
       persist()
     }
   }
@@ -324,10 +335,13 @@ final class AppModel {
     var symbol: String { self == .diff ? "plusminus" : "folder" }
   }
   private(set) var terminalThreads = Set<UUID>()
+  func closeTerminalDrawer(_ thread: UUID) { terminalThreads.remove(thread) }
   var showTerminal: Bool {
     get { selection.map(terminalThreads.contains) ?? false }
     set {
       guard let selection else { return }
+      // No shell in a folder that isn't there: tmux would start it in the home folder.
+      if newValue, missingWorktrees.contains(selection) || worktreeWork.contains(selection) { return NSSound.beep() }
       if newValue { terminalThreads.insert(selection) } else { terminalThreads.remove(selection) }
     }
   }
@@ -350,6 +364,48 @@ final class AppModel {
   var kanbanProject: UUID?
   /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
   var gitGraphProject: UUID?
+  /// Non-nil → the detail area shows a new unified chat's composer for this project. No thread
+  /// exists until its first message is sent.
+  var newChatProject: UUID?
+  /// Projects whose unified new-chat first message is currently starting (probing files or
+  /// cutting a worktree). Observed so the composer can show progress and block double sends.
+  var newChatStarting: Set<UUID> = []
+  /// The last failed new-chat send per project, shown in its composer until the next send.
+  var newChatErrors: [UUID: String] = [:]
+  /// What was typed in each project's new chat, kept while the user looks elsewhere.
+  /// Memory only, and not observed: only the new-chat view reads it, on appear.
+  @ObservationIgnored var newChatDrafts: [UUID: String] = [:]
+  /// True while taking ownership of `newChatAttachments` (sending or synchronous quit cleanup)
+  /// so `didSet` doesn't discard staged files being handed off or already cleaned up.
+  @ObservationIgnored private var takingNewChatAttachments = false
+  /// Files and images added to each project's new chat before it was sent. Memory only:
+  /// staged copies are discarded when replaced, removed, or when the app quits.
+  @ObservationIgnored var newChatAttachments: [UUID: [Attachment]] = [:] {
+    didSet {
+      guard !takingNewChatAttachments else { return }
+      let referenced = Set(
+        newChatAttachments.values.flatMap { $0.map(\.path) }
+          + draftAttachments.values.flatMap { $0.map(\.path) })
+      var removed: [Attachment] = []
+      var seen = Set<String>()
+      for list in oldValue.values {
+        for attachment in list
+        where !referenced.contains(attachment.path) && seen.insert(attachment.path).inserted {
+          removed.append(attachment)
+        }
+      }
+      guard !removed.isEmpty else { return }
+      Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
+    }
+  }
+
+  /// Clear `projectID`'s new-chat attachments without discarding their staged files on disk,
+  /// because the caller is taking ownership of them.
+  func takeNewChatAttachments(for projectID: UUID) -> [Attachment] {
+    takingNewChatAttachments = true
+    defer { takingNewChatAttachments = false }
+    return newChatAttachments.removeValue(forKey: projectID) ?? []
+  }
   /// Working directory inspected by the open Git Branch Graph (defaults to the active thread's cwd or project path).
   var gitGraphCWD: String?
   /// Item id (`GitHubItem.id`) the GitHub view should select (switching to its tab) when it
@@ -387,7 +443,7 @@ final class AppModel {
   var preparingThreadWorkspaces = 0
 
   var preparingSessions: Bool {
-    preparingThreadWorkspaces > 0 || !ramblePreparing.isEmpty || !statusRuns.isEmpty
+    preparingThreadWorkspaces > 0 || !newChatStarting.isEmpty || !ramblePreparing.isEmpty || !statusRuns.isEmpty
       || rambles.contains { $0.tasks.contains { $0.status == .launching } }
   }
 
@@ -395,7 +451,26 @@ final class AppModel {
   var githubFeeds: [UUID: GitHubFeed] = [:]
   var githubLoading: Set<UUID> = []
   var handoffDraft: HandoffDraft?
-  var newThreadProject: Project?  // non-nil → new-thread sheet open
+  /// The confirmation sheet for switching a thread's agent mid-conversation.
+  var agentSwitchRequest: AgentSwitchRequest?
+  /// Non-nil → the New Thread sheet is open. When new sessions are unified chats by default
+  /// (`config.unifiedByDefault`), assigning a project routes to `openNewChat(in:)` unless
+  /// `newThreadSheetForced` is set (an agent session asked for by name), so every entry point
+  /// works even when the main window is closed.
+  var newThreadProject: Project? {
+    didSet {
+      guard let project = newThreadProject else {
+        if newThreadSheetForced { newThreadSheetForced = false }
+        return
+      }
+      guard config.unifiedByDefault, !newThreadSheetForced else { return }
+      newThreadProject = nil
+      openNewChat(in: project)
+    }
+  }
+  /// The sheet was asked for by name (an agent session: ⇧⌘N, the new chat's Agent session…),
+  /// so a unified default doesn't turn it into a new chat. Reset when `newThreadProject` is nil.
+  var newThreadSheetForced = false
   /// Remove / rename prompts raised from the shared project context menu (`AppModel+Projects`).
   var projectPrompts = ProjectPrompts()
   var threadGroupEditor: ThreadGroupEditRequest?
@@ -406,27 +481,45 @@ final class AppModel {
   /// palette, answered by the sidebar's own editor and confirmation dialog.
   var threadRenameRequest: UUID?
   var threadDeleteRequest: UUID?
+  /// A thread whose "Remove Worktree…" the sidebar should confirm (asked from a menu elsewhere).
+  var worktreeRemovalRequest: UUID?
+  /// Threads whose worktree is not on disk: they show their transcript and offer to recreate
+  /// it, and no agent starts (see `AppModel+Worktrees`).
+  var missingWorktrees: Set<UUID> = []
+  /// Threads whose worktree is being removed or recreated right now.
+  var worktreeWork: Set<UUID> = []
+  /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
+  @ObservationIgnored var worktreeEpoch = 0
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
-  /// Panes of the active workspace lying under the markdown panel right now, reported by
-  /// `MarkdownDockHost` (only it knows the geometry). A chat there isn't being watched.
-  var markdownCoveredPanes: Set<UUID> = []
+  /// Panes lying under the markdown panel, reported by `MarkdownDockHost` (only it knows the
+  /// geometry) for the layout it measured. Read through `markdownCoveredPanes`.
+  var markdownCoverage = MarkdownCoverage()
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
+  /// Why a checkout's file list is empty when `git ls-files` failed (nil entry: no failure).
+  private(set) var fileIndexErrors: [String: String] = [:]
+  /// When each checkout's listing last failed, so the palette and composer (which retry
+  /// whenever the list is missing) don't re-run a slow failing `git ls-files` on every open.
+  @ObservationIgnored private var fileIndexFailedAt: [String: Date] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   func openInspector(_ tab: InspectorTab) {
     kanbanProject = nil
+    openRambleID = nil
+    newChatProject = nil  // the inspector sits beside the workspace a new chat covers
     inspectorTab = tab
     showDiff = true
     closeGitGraph()
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if kanbanProject == nil && githubProject == nil && gitGraphProject == nil && showDiff && inspectorTab == tab {
+    if kanbanProject == nil && githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
+      && showDiff && inspectorTab == tab
+    {
       showDiff = false
     } else {
       openInspector(tab)
@@ -434,28 +527,33 @@ final class AppModel {
     }
   }
 
-  func openFile(_ relativePath: String, in cwd: String, line: Int? = nil) {
-    openFileRequest = FileOpenRequest(cwd: cwd, path: relativePath, line: line)
+  func openFile(_ path: String, in cwd: String, line: Int? = nil) {
+    if PromptBuilder.isImage(path: path), !SubagentNavigator.shared.path.isEmpty {
+      SubagentNavigator.shared.close()
+    }
+    openFileRequest = FileOpenRequest(cwd: cwd, path: path, line: line)
     openInspector(.files)
   }
 
-  /// Open `path` (relative to the thread's cwd, or absolute) in the inspector's Files tab.
-  /// Files outside the thread's working directory open in the default app instead.
+  /// Documents and image previews open beside the chat, including artifacts outside the checkout.
   func openFile(_ path: String, in threadID: UUID) {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
-    // Markdown an agent wrote (a plan, a report) opens in the markdown panel, wherever it is.
-    if FileReference.isMarkdown(target.absolutePath) {
-      openMarkdown(target.absolutePath, project: thread.projectID, line: target.line)
+    // Keep documents beside the chat that opened them, including artifacts outside the checkout.
+    if FileReference.isMarkdown(target.absolutePath) || CSVTable.isCSV(target.absolutePath) {
+      // A cross-agent detail sheet uses the regular transcript. Its link has to reveal
+      // the document panel in the workspace underneath, just like a native subagent link.
+      if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
+      openPanelDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
       return
     }
-    guard let rel = target.relativePath else {
+    if target.relativePath == nil, !PromptBuilder.isImage(path: target.absolutePath) {
       openInExternalEditor(URL(fileURLWithPath: target.absolutePath), line: target.line)
       return
     }
     if selection != threadID { select(threadID) }
-    openFile(rel, in: thread.cwd, line: target.line)
+    openFile(target.relativePath ?? target.absolutePath, in: thread.cwd, line: target.line)
   }
 
   func refreshFileIndex(for cwd: String) {
@@ -463,11 +561,24 @@ final class AppModel {
   }
 
   /// A palette, file picker and inspector in the same checkout share the disk scan.
-  func loadFileIndex(for cwd: String) async -> [String] {
+  /// A failed listing leaves `fileIndex[cwd]` nil (so the next open retries) and records
+  /// `fileIndexErrors[cwd]`; retries are spaced 10 s apart unless `force` (the Refresh button).
+  func loadFileIndex(for cwd: String, force: Bool = false) async -> [String] {
+    if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
+      return fileIndex[cwd] ?? []
+    }
     if let pending = indexingDirectories[cwd] { return await pending.value }
     let pending = Task {
-      let files = await Task.detached(priority: .utility) { FileIndex.list(cwd: cwd).sorted() }.value
-      if fileIndex[cwd] != files { fileIndex[cwd] = files }
+      let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
+      let files = listing.files.sorted()
+      if listing.error != nil {
+        fileIndexFailedAt[cwd] = Date()
+        if fileIndex[cwd] != nil { fileIndex[cwd] = nil }
+      } else {
+        fileIndexFailedAt[cwd] = nil
+        if fileIndex[cwd] != files { fileIndex[cwd] = files }
+      }
+      if fileIndexErrors[cwd] != listing.error { fileIndexErrors[cwd] = listing.error }
       indexingDirectories[cwd] = nil
       return files
     }
@@ -520,6 +631,7 @@ final class AppModel {
     let draft = drafts[thread] ?? ""
     let merged = ComposerInsertion.merged(draft: draft, inserting: text)
     guard merged != draft else { return }
+    existingSession(thread)?.cancelComposerFileCheck()
     drafts[thread] = merged
     draftRestores[thread, default: 0] += 1
     focusComposer(thread)
@@ -536,12 +648,17 @@ final class AppModel {
   var draftAttachments: [UUID: [Attachment]] = [:] { didSet { draftStore.saveAttachments(draftAttachments) } }
   /// Bumped when a draft is rewritten from outside its composer (see `restoreDraft`).
   var draftRestores: [UUID: Int] = [:]
+  /// The composers mounted per thread, so one adopts another's edits (not observed).
+  @ObservationIgnored let composerPeers = ComposerPeers()
+  @ObservationIgnored var probeComposerFiles: @MainActor ([Attachment]) async -> [Bool]? = {
+    await DraftStore.probeAvailable($0)
+  }
 
   /// Add attachments to a thread's composer tray (paths already there are skipped).
   func attach(_ new: [Attachment], to thread: UUID) {
     guard !new.isEmpty else { return }
     let merged = AttachmentStaging.merge(draftAttachments[thread] ?? [], new)
-    draftAttachments[thread] = merged
+    setComposerAttachments(merged, for: thread)
     focusComposer(thread)
   }
 
@@ -551,7 +668,7 @@ final class AppModel {
     guard !removed.isEmpty else { return }
     let ids = Set(removed.map(\.id))
     let rest = (draftAttachments[thread] ?? []).filter { !ids.contains($0.id) }
-    draftAttachments[thread] = rest.isEmpty ? nil : rest
+    setComposerAttachments(rest.isEmpty ? nil : rest, for: thread)
     Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
   }
 
@@ -596,7 +713,8 @@ final class AppModel {
     }
   }
 
-  init(store: Store = Store()) {
+  init(store: Store = Store(), sessionHost host: SessionHostClient? = nil) {
+    self.sessionHost = host
     self.store = store
     let stateDir = store.stateURL.deletingLastPathComponent()
     if Snapshots.isIsolatedRun {
@@ -610,20 +728,26 @@ final class AppModel {
     draftStore = DraftStore(
       url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent(Paths.draftsFile.lastPathComponent))
     let config = WalrusConfig.load()
-    // `load()` answers an unreadable index with an empty one (and keeps the file aside).
-    let readable = store.loadIfReadable()
-    let state = readable ?? store.load()
+    // An unreadable index loads empty and one with unreadable parts loads without them. Either
+    // way the file is kept aside before anything saves over it.
+    let loaded = store.loadReportingLoss()
+    let state = loaded.state
+    let readable = loaded.isComplete ? state : nil
     self.config = config
     agentNames = Self.agentNames(config)
+    // Derived like `agentNames`: set here rather than relying on observers during init.
+    chatIconLook = ChatIconLook(config)
     self.lastAgent = state.lastAgent
     projects = state.projects
+    unifiedThreadIDs = Set(state.projects.flatMap { $0.unifiedThreads ?? [] })
     threads = state.threads
     rambles = state.rambles ?? []
-    // Prune only against an index that was read: an unreadable one lists no threads, and
-    // pruning against it would have the next keystroke save an empty drafts file.
+    // Prune only against an index that was read in full: an unreadable one lists no threads and
+    // a lossy one lacks the dropped ones, and pruning against either would have the next
+    // keystroke save a drafts file without drafts (maybe returned prompts) that belong to them.
     drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
     draftAttachments = draftStore.loadAttachments(keeping: readable.map { Set($0.threads.map(\.id)) })
-    if readable == nil, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
+    if !loaded.readable, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
     spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
@@ -655,6 +779,7 @@ final class AppModel {
         }
       }
       startSessionHost()
+      resolveSubmissions()
       syncSubagentBridge()
       refreshReadyAgents()
       if sessionHost == nil, !DemoData.isEnabled { AdapterInstaller.prewarm(config.agents) }
@@ -666,9 +791,17 @@ final class AppModel {
         if self.sessionHostUpdatePending && Date() >= self.nextHostUpdateCheck { self.finishHostUpdate() }
       }
     }
+    // Both run for the app's whole life, idle or not: a little slack lets macOS coalesce
+    // their wakeups with others.
+    activityTimer?.tolerance = 0.1
     reapTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.reapIdleSessions() }
+      MainActor.assumeIsolated {
+        self?.reapIdleSessions()
+        self?.refreshMissingWorktrees()
+      }
     }
+    reapTimer?.tolerance = 5
+    refreshMissingWorktrees()
     if !Snapshots.isIsolatedRun {
       let watchdog = MainThreadWatchdog { [weak self] in self?.layoutRecoveries += 1 }
       watchdog.start()
@@ -756,7 +889,7 @@ final class AppModel {
     let visible = Set(workspace.threadIDs)
     for (id, s) in sessions where !visible.contains(id) {
       if let pid = s.thread.parentThreadID, sessions[pid]?.isBusy == true { continue }
-      guard s.isConnected, !s.isBusy, s.permission == nil, !s.hasPendingPrompts,
+      guard s.isConnected, !s.isBusy, s.permission == nil, !s.hasPendingPrompts, s.composerFileCheck == nil,
         let a = activity[id], now.timeIntervalSince(a.at) > Self.idleReapAfter
       else { continue }
       s.shutdown()
@@ -842,15 +975,34 @@ final class AppModel {
         threadInfo(for: target).flatMap(companionOwner(for:))?.id == owner
       })
     else { return false }
-    // Moved beside another chat: it's a project terminal now (listed in the sidebar again), or
-    // a browser that stays standalone.
+    didPlace(id, previousOwner: owner)
+    return true
+  }
+
+  /// Dock a thread (or terminal, note, browser) along a whole side of the active project's
+  /// workspace: a full-height column or full-width row. Threads of another project are refused.
+  @discardableResult
+  func placeThread(_ id: UUID, atWorkspaceEdge edge: PaneEdge) -> Bool {
+    let owner = spaces.owner(of: id)
+    guard canPlace(id), let projectID = paneProject(id),
+      spaces.placeAtEdge(id, of: projectID, edge: edge, ownerRelated: { pane, owner in
+        threadInfo(for: pane).flatMap(companionOwner(for:))?.id == owner
+      })
+    else { return false }
+    didPlace(id, previousOwner: owner)
+    return true
+  }
+
+  /// After a drop moved `id` into the workspace: moved away from its chat it's a project
+  /// terminal now (listed in the sidebar again), or a browser that stays standalone.
+  private func didPlace(_ id: UUID, previousOwner owner: UUID?) {
     if owner != nil, spaces.owner(of: id) == nil { markDetached(id) }
     releaseStrandedCompanion(id)
     githubProject = nil
+    newChatProject = nil
     closeGitGraph()
     focusComposer(id)
     persist()
-    return true
   }
 
   /// A thread can be dropped into the visible workspace: it exists, isn't archived and
@@ -906,10 +1058,11 @@ final class AppModel {
   }
 
   /// The boards that temporarily replace the workspace give way to it.
-  private func leaveBoards() {
+  func leaveBoards() {
     githubProject = nil
     kanbanProject = nil
     openRambleID = nil
+    newChatProject = nil
     closeGitGraph()
   }
 
@@ -962,6 +1115,7 @@ final class AppModel {
     spaces.dock(pane, in: project, beside: workspace.active, edge: .trailing)
     workspace.open(pane)  // focus it; a zoomed pane gives way
     releaseStrandedCompanion(pane)
+    focusPaneContent(pane)
     persist()
   }
 
@@ -981,9 +1135,13 @@ final class AppModel {
   /// than replacing the chat there.
   func showPane(_ id: UUID) {
     let onScreen = spaces.active == paneProject(id) && workspace.threadIDs.contains(id)
-    if !onScreen, let owner = spaces.owner(of: id).flatMap({ threadInfo(for: $0) }), !owner.archived {
+    if onScreen {
+      focusPane(id)
+      return
+    }
+    if let owner = spaces.owner(of: id).flatMap({ threadInfo(for: $0) }), !owner.archived {
       selection = owner.id
-    } else if !onScreen, threadInfo(for: id) == nil, spaces.owner(of: id) == nil,
+    } else if threadInfo(for: id) == nil, spaces.owner(of: id) == nil,
       let project = ScratchStore.shared.dockedProject(id)
     {
       dockBesideActive(id, in: project)
@@ -1116,6 +1274,7 @@ final class AppModel {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     githubProject = nil
     kanbanProject = nil
+    if newChatProject != id { newChatProject = nil }
     closeGitGraph()
     if let d = openRambleID, rambles.first(where: { $0.id == d })?.projectID != id { openRambleID = nil }
     guard id != spaces.active || workspace.root == nil else { return }
@@ -1133,8 +1292,11 @@ final class AppModel {
   }
 
   /// Jump to a project from its switcher entry: switch, then focus a visible thread
-  /// that's waiting on you there.
+  /// that's waiting on you there. Always closes an open new chat so clicking the active
+  /// project in the switcher returns to its workspace.
   func jumpToProject(_ id: UUID) {
+    guard projects.contains(where: { $0.id == id }) else { return }
+    if newChatProject != nil { newChatProject = nil }
     switchProject(id)
     if let waiting = workspace.threadIDs.first(where: { existingSession($0)?.status == .needsInput }) {
       activatePane(waiting)
@@ -1175,6 +1337,7 @@ final class AppModel {
   func activatePane(_ id: UUID) {
     guard workspace.active != id, workspace.threadIDs.contains(id) else { return }
     githubProject = nil
+    newChatProject = nil
     closeGitGraph()
     workspace.focus(id)
     persist()
@@ -1275,8 +1438,7 @@ final class AppModel {
       terminalThreads.remove(thread)
       return
     }
-    let onBoard = githubProject != nil || kanbanProject != nil || gitGraphProject != nil || openRambleID != nil
-    guard !onBoard, workspace.threadIDs.count > 1 else {
+    guard showingWorkspace, workspace.threadIDs.count > 1 else {
       main.performClose(nil)
       return
     }
@@ -1320,6 +1482,7 @@ final class AppModel {
     forgetThread(root)
     persist()
     refreshActivity()
+    removeWorktreesOnArchive(of: root.id)
   }
 
   func unarchiveThread(_ thread: ThreadInfo) {
@@ -1331,8 +1494,12 @@ final class AppModel {
       threads[i].updated = Date()
       persist()
     }
-    // Its terminals were kept while it was archived (only deleting a chat ends them). After a
-    // relaunch the layout no longer knows them: queue them with it so they come back now.
+    // Restored while its worktree is gone (or after the folder came back meanwhile): look at
+    // the disk again, so the banner and the guards are right from the start.
+    if !missingWorktrees.isEmpty || thread.isWorktree || thread.isSubagent { refreshMissingWorktrees() }
+    // Its terminals were kept while it was archived, unless its worktree went with it (they
+    // had no folder left). After a relaunch the layout no longer knows them: queue them with
+    // it so they come back now.
     // One left on screen meanwhile is re-owned where it is (no focus change).
     for entry in ScratchStore.shared.entries where entry.ownerThread == thread.id && !entry.windowed {
       if !spaces.allPaneIDs.contains(entry.id) {
@@ -1386,6 +1553,17 @@ final class AppModel {
 
   var selectedThread: ThreadInfo? { selection.flatMap(threadInfo(for:)) }
 
+  /// The thread the window's chrome is about (title, status bar, activity rail, Changes / Files
+  /// inspector): the selected thread, or the chat the selected terminal or browser belongs to.
+  /// A chat's own terminal (⌘T) is part of that chat, so moving the keyboard into it must not
+  /// take the chat's panels away: with only `selectedThread` the inspector and rail vanished on
+  /// every click into the terminal and came back on every click out, and each time the split
+  /// was laid out again and the shell reflowed to a new width (with the inspector open, the
+  /// terminal was squeezed to its minimum and could end up scrolled out of view).
+  var chromeThread: ThreadInfo? {
+    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
+  }
+
   func threads(in project: Project) -> [ThreadInfo] {
     let members = self[project: project.id]
     if let cached = sidebarOrderCache[project.id], cached.order == project.threadOrder,
@@ -1402,9 +1580,7 @@ final class AppModel {
 
   func openKanban(_ project: Project) {
     if project.id != activeProjectID { switchProject(project.id) }
-    githubProject = nil
-    closeGitGraph()
-    openRambleID = nil
+    leaveBoards()
     kanbanProject = project.id
   }
 
@@ -1459,6 +1635,8 @@ final class AppModel {
   /// Non-nil when the thread's agent can't be started.
   func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
     if let sessionHostError { return sessionHostError }
+    if missingWorktrees.contains(thread.id) { return "This thread’s worktree is not on disk. Recreate it to continue." }
+    if worktreeWork.contains(thread.id) { return "This thread’s worktree is being removed." }
     if let a = config.agent(thread.agent), a.enabled { return nil }
     return "Agent ‘\(agentName(thread.agent))’ is missing or disabled — enable it in Settings"
   }
@@ -1650,10 +1828,7 @@ final class AppModel {
     }
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
-    s.onItemsChange = { [weak self] items in
-      self?.store.saveTranscript(thread.id, items)
-      self?.touch(thread.id)
-    }
+    s.persistTranscript(in: store) { [weak self] in self?.touch(thread.id) }
     s.onNeedsInput = { [weak self] info in
       if info.isHidden, let s = self?.existingSession(info.id) {
         s.answerPlannerPermission()
@@ -1676,6 +1851,7 @@ final class AppModel {
       self?.subagentCoordinator.noteSessionCancelled(thread.id)
     }
     s.onPromptsReturned = { [weak self] info, prompts in self?.restoreDraft(info.id, prompts) }
+    s.onSubmissionAccepted = { [weak self] _, id in self?.draftStore.confirmSubmissions([id]) }
     self[session: thread.id] = s
     activity[thread.id] = (s.status, s.items.count, Date())
     return s
@@ -1719,6 +1895,7 @@ final class AppModel {
   func removeProject(_ project: Project) {
     discardMarkdownDock(for: project.id)
     cancelStatus(project.id)
+    for d in rambles where d.projectID == project.id { discardRambleReceipts(in: d) }
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
@@ -1735,6 +1912,11 @@ final class AppModel {
     if githubProject == project.id { closeGitHub() }
     if kanbanProject == project.id { kanbanProject = nil }
     if gitGraphProject == project.id { closeGitGraph() }
+    if newChatProject == project.id { newChatProject = nil }
+    if newThreadProject?.id == project.id { newThreadProject = nil }
+    newChatDrafts[project.id] = nil
+    newChatAttachments[project.id] = nil
+    newChatErrors[project.id] = nil
     persist()
   }
 
@@ -1743,7 +1925,8 @@ final class AppModel {
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, worktreePath: String? = nil, title: String? = nil, linkedItem: GitHubRef? = nil,
     terminalUI: Bool = false, prompt: String = "", launch: ThreadLaunchOptions = .init(),
-    worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil
+    worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil,
+    select: Bool = true
   ) -> ThreadInfo {
     var t = ThreadInfo(
       projectID: project.id, agent: agent, title: title ?? "New thread",
@@ -1761,11 +1944,19 @@ final class AppModel {
     threads.append(t)
     lastAgent = agent
     if let i = projects.firstIndex(where: { $0.id == project.id }) { projects[i].lastAgent = agent }
-    kanbanProject = nil
-    closeGitGraph()
-    spaces.open(t.id, in: project.id)
+    if select {
+      kanbanProject = nil
+      newChatProject = nil
+      closeGitGraph()
+      spaces.open(t.id, in: project.id)
+    }
     persist()
-    runWorktreeSetup(for: t, freshWorktree: freshWorktree)
+    if t.isWorktree {
+      let folder = FreshWorktrees.claimedFolder(freshWorktree, at: t.effectiveWorktreePath)
+      runWorktreeSetup(for: t, claimedFolder: folder)
+    }
+    // "New Thread in Same Folder" or a handoff into a checkout that was removed.
+    if !missingWorktrees.isEmpty { refreshMissingWorktrees() }
     return t
   }
 
@@ -1773,7 +1964,9 @@ final class AppModel {
     if thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[thread.projectID]?.threadID) {
       removeStatusThread(thread)
     } else {
-      deleteThreads(ThreadDeletion(deletingThread: thread.id, from: threads, projects: projects))
+      let deletion = ThreadDeletion(deletingThread: thread.id, from: threads, projects: projects)
+      guard worktreeIdle(for: deletion.threads) else { return }
+      deleteThreads(deletion)
     }
     persist()
   }
@@ -1782,7 +1975,9 @@ final class AppModel {
   func deleteArchivedThreads(_ listed: [UUID]) {
     // Read again: a thread restored while the confirmation was open is no longer archived.
     let ids = ArchivedThreads.stillDeletable(listed, in: threads).map(\.id)
-    deleteThreads(ThreadDeletion(deletingThreads: ids, from: threads, projects: projects))
+    let deletion = ThreadDeletion(deletingThreads: ids, from: threads, projects: projects)
+    guard worktreeIdle(for: deletion.threads) else { return }
+    deleteThreads(deletion)
     persist()
   }
 
@@ -1832,15 +2027,24 @@ final class AppModel {
     let exclusive = ordinary.filter { !cleanup.sharedIDs.contains($0.id) }
     // The host replies to each delete once its agent has exited; Git waits for those replies.
     var agentsStopped: [Task<Void, Never>] = []
+    // One locked read-modify-write of notification-state.json for the whole batch, not one
+    // per thread (Delete All Archived can remove hundreds).
+    let unmuted = Set(exclusive.map(\.id))
+    if !unmuted.isEmpty {
+      notificationPrefs.update { state in
+        unmuted.reduce(false) { changed, id in state.setMuted(false, thread: id) || changed }
+      }
+    }
     for thread in exclusive.reversed() {
       loadingSessions.removeValue(forKey: thread.id)?.cancel()
       deletedThreadIDs.insert(thread.id)
-      notificationPrefs.update { $0.setMuted(false, thread: thread.id) }
       if let sessionHost { agentsStopped.append(sessionHost.forget(thread.id)) }
       else { sessions[thread.id]?.shutdown() }
       self[session: thread.id] = nil
       activity[thread.id] = nil
-      drafts[thread.id] = nil
+      // Every write to `drafts` invalidates each composer and queues a save, even a no-op
+      // removal of a thread that had no draft.
+      if drafts[thread.id] != nil { drafts[thread.id] = nil }
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }
@@ -1859,6 +2063,7 @@ final class AppModel {
       if let index = projects.firstIndex(where: { $0.id == id }) {
         projects[index].removeFromThreadGroups(deleted)
         projects[index].unpin(deleted)
+        projects[index].forgetUnified(deleted)
         projects[index].removeFromKanban(deleted)
       }
     }
@@ -1873,6 +2078,24 @@ final class AppModel {
       discardScratch(entry)
     }
 
+    // A worktree removed earlier while the thread stayed: nothing will ask for it back now, so
+    // drop its `refs/walrus/removed` notes (the recovery branch stays). Wait for any in-flight
+    // `finish_agent_worktree remove` (in the host via `agentsStopped`, or in-process) first so
+    // we don't drop notes before that removal writes them.
+    let removedEarlier = deletion.worktrees(protecting: workingDirectories)
+      .filter { !cleanup.sharedIDs.contains($0.id) }
+      .compactMap { t in projects.first { $0.id == t.projectID }.map { (repo: $0.path, path: t.effectiveWorktreePath) } }
+    let hasHost = sessionHost != nil
+    if !removedEarlier.isEmpty {
+      Task.detached(priority: .utility) { [weak self, agentsStopped] in
+        for stopped in agentsStopped { await stopped.value }
+        if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
+        for (repo, path) in removedEarlier where !FileManager.default.fileExists(atPath: path) {
+          Git.forgetRemovedWorktree(repo: repo, path: path)
+        }
+      }
+    }
+
     guard !terminalNames.isEmpty else { return }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
       // A new worktree's setup still running would start a terminal after this sweep.
@@ -1882,19 +2105,45 @@ final class AppModel {
       for name in names { Tmux.kill(name) }
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       for stopped in agentsStopped { await stopped.value }
+      if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
       let directories = await self?.workingDirectories ?? []
       for thread in deletion.worktrees(protecting: directories).reversed()
       where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
+        // Removed earlier while the thread stayed: its notes were dropped above.
         guard FileManager.default.fileExists(atPath: path) else { continue }
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
           if case .failure(let error) = Git.removeWorktreeAndBranch(repo: repo, path: path, branch: thread.branch, force: false) {
-            await self?.postNotification(
-              AppNotification(
-                kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
-                body: "\(path)\n\(error.message)", agent: thread.agent))
+            // Refused (uncommitted work, usually) and the thread is gone: save the work to a
+            // recovery branch rather than leave a checkout no thread points at.
+            var problem: String? = error.message
+            // Only while the folder is still this repository's checkout of the subagent's
+            // branch: one switched to another branch, or replaced, is not this thread's to remove.
+            let target = Git.canonicalPath(path)
+            let stillOurs = Git.worktrees(repo).dropFirst().contains {
+              Git.canonicalPath($0.path) == target && $0.branch != nil && $0.branch == thread.branch
+            }
+            if stillOurs, FileManager.default.fileExists(atPath: path) {
+              switch Git.removeWorktreeKeepingBranch(path: path) {
+              case .success(let saved):
+                problem = nil
+                await self?.postNotification(
+                  AppNotification(
+                    kind: .finished, title: "Saved work from “\(thread.title)”",
+                    body: saved.map { "Recovery branch \($0) contains the worktree’s last saved state." }
+                      ?? "Its branch\(thread.branch.map { " \($0)" } ?? "") is kept.",
+                    agent: thread.agent))
+              case .failure(let e): problem = e.message
+              }
+            }
+            if let problem {
+              await self?.postNotification(
+                AppNotification(
+                  kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+                  body: "\(path)\n\(problem)", agent: thread.agent))
+            }
           }
           continue
         }
@@ -1925,10 +2174,15 @@ final class AppModel {
   }
 
   private func threadChanged(_ info: ThreadInfo) {
+    if info.archived || info.terminalHandoff == true { sessions[info.id]?.cancelComposerFileCheck() }
     // Skip echoes: a `threads` write re-sorts the sidebar, re-indexes the session host and
     // invalidates every view that reads the list.
     guard let i = threads.firstIndex(where: { $0.id == info.id }), threads[i] != info else { return }
     threads[i] = info
+    // An agent switch (made here or in the session host) changes which spec the session runs.
+    if let s = sessions[info.id], s.spec.id != info.agent {
+      s.updateSpec(resolvedSpec(info.agent, directStatus: info.isStatusAgent == true))
+    }
     persist()
   }
 
@@ -2028,6 +2282,7 @@ final class AppModel {
       }
       host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
       host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
+      host.onWorktreeRemovedNotice = { [weak self] in self?.noteWorktreeRemoved($0) }
       host.onFailure = { [weak self] message in
         guard let self else { return }
         sessionHostError = message
@@ -2069,6 +2324,7 @@ final class AppModel {
     guard !didHandOff else { return }
     if let sessionHost {
       if !sessionHost.closed { try sessionHost.handOff() }
+      for session in sessions.values { session.cancelComposerFileCheck() }
       didHandOff = true
     } else if quitBusyCount > 0 {
       throw NSError(domain: "Walrus", code: 1, userInfo: [
@@ -2103,7 +2359,16 @@ final class AppModel {
   }
 
   func shutdownAll() {
+    for session in sessions.values { session.cancelComposerFileCheck() }
     handoffDraft?.stopSummarizing()
+    // Memory-only new-chat attachments aren't persisted across launches: clean up their
+    // staged copies synchronously before the process exits.
+    let savedTrayPaths = Set(draftAttachments.values.flatMap { $0.map(\.path) })
+    let unsentNewChat = newChatAttachments.values.flatMap { $0 }
+    takingNewChatAttachments = true
+    newChatAttachments.removeAll()
+    takingNewChatAttachments = false
+    for a in unsentNewChat where !savedTrayPaths.contains(a.path) { AttachmentStaging.discard(a) }
     // Pages are ephemeral: don't save their panes into the layouts.
     browsers.closeAll()
     let tracked = statusRuns.compactMapValues(\.threadID)
@@ -2185,12 +2450,13 @@ final class AppModel {
     in project: Project, agent: String, cwd: String? = nil, branch: String? = nil,
     isWorktree: Bool = false, worktreePath: String? = nil, firstMessage: String = "", title: String? = nil,
     linkedItem: GitHubRef? = nil, terminalUI: Bool = false, launch: ThreadLaunchOptions = .init(),
-    worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil
+    worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil,
+    select: Bool = true
   ) -> ThreadInfo {
     let t = createThread(
       in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath, title: title,
       linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch,
-      worktreeBaseSHA: worktreeBaseSHA, freshWorktree: freshWorktree)
+      worktreeBaseSHA: worktreeBaseSHA, freshWorktree: freshWorktree, select: select)
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !terminalUI, !text.isEmpty {
       session(for: t, cachedItems: []).send(text)
@@ -2274,9 +2540,7 @@ final class AppModel {
 
   /// Show a project's issues & PRs in the detail area, optionally focusing `item`.
   func openGitHub(_ project: Project, item: GitHubItem? = nil) {
-    openRambleID = nil
-    kanbanProject = nil
-    closeGitGraph()
+    leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
     githubFocusItem = item?.id
     githubProject = project.id
@@ -2290,9 +2554,7 @@ final class AppModel {
 
   /// Show a project's educational Git Branch Graph in the detail area.
   func openGitGraph(_ project: Project, cwd: String? = nil) {
-    openRambleID = nil
-    kanbanProject = nil
-    githubProject = nil
+    leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
     gitGraphCWD = cwd ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil) ?? project.path
     gitGraphProject = project.id

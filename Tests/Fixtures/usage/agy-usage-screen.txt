@@ -16,11 +16,11 @@ GEMINI MODELS
   Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orch
 
   Weekly Limit Remaining
-    [███████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 30.37%
-    Refreshes in 3d 5h 46m
+    [████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 23.45%
+    Refreshes in 2d 4h 30m
 
   Five Hour Limit Remaining
-    [█████████████████████████████████████████████████░] 98.81%
+    [███████████████████████████████████████████████░░░] 93.21%
     Refreshes in 4h 18m
 
 
@@ -28,8 +28,8 @@ CLAUDE AND GPT MODELS
   Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B
 
   Weekly Limit Remaining
-    [█████████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░] 50.00%
-    Refreshes in 5d 5h 23m
+    [██████████████████████████████████████░░░░░░░░░░░░] 75.00%
+    Refreshes in 4d 2h 15m
 
   Five Hour Limit Remaining
     [██████████████████████████████████████████████████] 100.00%

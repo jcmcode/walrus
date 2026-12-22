@@ -224,6 +224,9 @@ struct SubagentSetupSheet: View {
   var isFirstRun: Bool = true
 
   @State private var draftAgents: [AgentSpec] = []
+  /// What the sheet opened with: only a field changed from this is written back, so a toggle
+  /// flipped in the Settings window meanwhile isn't rolled back by an untouched control.
+  @State private var loaded = SubagentSheetSnapshot()
   @State private var enabled = true
   @State private var autoApprove = true
   @State private var maxDepth = 3
@@ -277,8 +280,7 @@ struct SubagentSetupSheet: View {
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.amber.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-            .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.amber.opacity(0.35), lineWidth: 1))
+            .outlined(Theme.amber.opacity(0.1), stroke: Theme.amber.opacity(0.35), radius: Theme.radiusLarge)
           }
 
           // Master toggle card
@@ -302,17 +304,11 @@ struct SubagentSetupSheet: View {
           // Agents matrix
           VStack(alignment: .leading, spacing: 8) {
             HStack {
-              Text("AGENTS TO CONFIGURE")
-                .font(Theme.mono(9.5, .semibold))
-                .foregroundStyle(Theme.textMuted)
+              SectionLabel("Agents to configure")
               Spacer()
-              Text("INVOKE")
-                .font(Theme.mono(9, .semibold))
-                .foregroundStyle(Theme.textFaint)
+              SectionLabel("Invoke")
                 .frame(width: 58, alignment: .center)
-              Text("TARGET")
-                .font(Theme.mono(9, .semibold))
-                .foregroundStyle(Theme.textFaint)
+              SectionLabel("Target")
                 .frame(width: 58, alignment: .center)
             }
             .padding(.horizontal, 4)
@@ -360,9 +356,7 @@ struct SubagentSetupSheet: View {
 
           // Execution defaults
           VStack(alignment: .leading, spacing: 8) {
-            Text("DEFAULTS")
-              .font(Theme.mono(9.5, .semibold))
-              .foregroundStyle(Theme.textMuted)
+            SectionLabel("Defaults")
               .padding(.horizontal, 4)
 
             VStack(spacing: 0) {
@@ -423,8 +417,7 @@ struct SubagentSetupSheet: View {
         .font(Theme.ui(12, .medium))
         .foregroundStyle(Theme.textDim)
         .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        .outlined(Theme.raised, radius: Theme.radius)
 
         Button {
           applyAndClose()
@@ -479,20 +472,12 @@ struct SubagentSetupSheet: View {
   @ViewBuilder
   private func statusBadge(spec: AgentSpec, info: SubagentCoordinator.AgentReadiness?) -> some View {
     if !spec.enabled {
-      badge("Disabled", color: Theme.textMuted)
+      subagentTag("Disabled", color: Theme.textMuted)
     } else if let info {
-      badge(info.chatStatus, color: info.acpReady ? Theme.green : Theme.amber)
+      subagentTag(info.chatStatus, color: info.acpReady ? Theme.green : Theme.amber)
     } else {
-      badge("Checking…", color: Theme.textFaint)
+      subagentTag("Checking…", color: Theme.textFaint)
     }
-  }
-
-  private func badge(_ text: String, color: Color) -> some View {
-    Text(text)
-      .font(Theme.mono(9.5, .medium))
-      .foregroundStyle(color)
-      .padding(.horizontal, 5).padding(.vertical, 1)
-      .background(color.opacity(0.14), in: Capsule())
   }
 
   private func loadDraft() {
@@ -501,6 +486,8 @@ struct SubagentSetupSheet: View {
     autoApprove = model.config.subagentAutoApprove
     maxDepth = model.config.subagentMaxDepth
     installGlobalSkill = model.globalSubagentSkillEnabled
+    loaded = SubagentSheetSnapshot(
+      agents: draftAgents, enabled: enabled, autoApprove: autoApprove, maxDepth: maxDepth)
   }
 
   private func probeAgents() async {
@@ -516,14 +503,33 @@ struct SubagentSetupSheet: View {
       errorMessage = "Could not update global skill: \(error.localizedDescription)"
       return
     }
-    model.config.agents = draftAgents
-    model.config.subagentsEnabled = enabled
-    model.config.subagentAutoApprove = autoApprove
-    model.config.subagentMaxDepth = maxDepth
+    // Only fields the user changed here, onto the config as it is now.
+    for draft in draftAgents {
+      guard let i = model.config.agents.firstIndex(where: { $0.id == draft.id }),
+        let before = loaded.agents.first(where: { $0.id == draft.id })
+      else { continue }
+      if draft.canInvokeSubagents != before.canInvokeSubagents {
+        model.config.agents[i].canInvokeSubagents = draft.canInvokeSubagents
+      }
+      if draft.allowAsSubagent != before.allowAsSubagent {
+        model.config.agents[i].allowAsSubagent = draft.allowAsSubagent
+      }
+    }
+    if enabled != loaded.enabled { model.config.subagentsEnabled = enabled }
+    if autoApprove != loaded.autoApprove { model.config.subagentAutoApprove = autoApprove }
+    if maxDepth != loaded.maxDepth { model.config.subagentMaxDepth = maxDepth }
     model.config.subagentsSetupComplete = true
     model.applySubagentConfigToSessions()
     dismiss()
   }
+}
+
+/// The values the setup sheet loaded, to tell what the user changed.
+private struct SubagentSheetSnapshot {
+  var agents: [AgentSpec] = []
+  var enabled = true
+  var autoApprove = true
+  var maxDepth = 3
 }
 
 /// Probes every agent off the main thread; nil when the calling task was cancelled meanwhile.

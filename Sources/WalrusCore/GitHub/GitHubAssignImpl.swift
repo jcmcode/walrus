@@ -114,9 +114,13 @@ package enum GitHubAssignImpl {
 
   // MARK: Workspaces
 
+  /// Where the agent works: the folder, the branch in use, the receipt when the checkout was
+  /// just made, and a commit the caller still has to fast-forward an existing worktree to.
+  typealias Workspace = (cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?, pendingUpdate: String?)
+
   static func prepareWorkspace(
     repo: String, item: GitHubItem, branch: String, worktree: Bool, root: String, deferUpdate: Bool = false
-  ) -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?, pendingUpdate: String?), GitHubError> {
+  ) -> Result<Workspace, GitHubError> {
     // Without a worktree we never touch the user's checkout (no branch switch, no fetch).
     guard worktree else { return .success((repo, nil, nil, nil)) }
     guard Git.isRepo(repo) else { return .failure(GitHubError("\(repo) isn't a git repository.")) }
@@ -134,7 +138,7 @@ package enum GitHubAssignImpl {
         let r = git(repo, ["branch", "--no-track", branch, start])
         if !r.ok { return .failure(gitError(r)) }
       }
-      return addWorktree(repo: repo, branch: branch, root: root).map { ($0.cwd, $0.branch, $0.freshWorktree, nil) }
+      return addWorktree(repo: repo, branch: branch, root: root)
 
     case .pullRequest:
       // Never fetch into / reuse the default branch, and never reuse a fork's head name (it can
@@ -160,19 +164,13 @@ package enum GitHubAssignImpl {
   ///   checkout → left alone; the next free "<branch>-<k>" is used instead.
   /// Branches are never force-moved.
   private static func preparePR(repo: String, item: GitHubItem, branch: String, root: String, deferUpdate: Bool)
-    -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?, pendingUpdate: String?), GitHubError>
+    -> Result<Workspace, GitHubError>
   {
-    func added(_ r: Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?), GitHubError>)
-      -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?, pendingUpdate: String?), GitHubError>
-    {
-      r.map { ($0.cwd, $0.branch, $0.freshWorktree, nil) }
-    }
     let n = item.number
     let remote = remoteFor(repo, url: item.url)
     let scratch = scratchRef(n)
-    let f = Shell.run(
-      ["git", "-C", repo, "fetch", "--quiet", "--no-tags", remote,
-       "+refs/pull/\(n)/head:\(scratch)"], timeout: 120)
+    // Never prompts (`Git.remote`): the sheet that asked can't answer a credential prompt.
+    let f = Git.remote(repo, ["fetch", "--quiet", "--no-tags", remote, "+refs/pull/\(n)/head:\(scratch)"], timeout: 120)
     guard f.ok else {
       // An existing worktree for this PR is the agent's own workspace; still usable offline.
       if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch, nil, nil)) }
@@ -180,27 +178,34 @@ package enum GitHubAssignImpl {
       if f.stderr.lowercased().contains("couldn't find remote ref") {
         return .failure(GitHubError("PR #\(n) wasn't found on remote \"\(remote)\"."))
       }
-      let why = firstLine(f.stderr) ?? "git fetch failed (exit \(f.status))"
+      var why = firstLine(f.stderr) ?? "git fetch failed (exit \(f.status))"
+      // `firstLine` would cut the sign-in advice `Git.remote` adds on its own line.
+      if GitRemoteFailure.refusedPrompt(f.stderr) { why += " " + GitRemoteFailure.hint }
       return .failure(GitHubError("Couldn't fetch PR #\(n) from \"\(remote)\": \(why)"))
     }
     guard let head = sha(repo, scratch) else {
       return .failure(GitHubError("Couldn't read the fetched head of PR #\(n)."))
     }
+    // Nothing in the loop changes the worktree list before it returns, so list once rather
+    // than twice per candidate (up to 50).
+    let wts = Git.worktrees(repo)
     for k in 1...50 {
       let cand = k == 1 ? branch : "\(branch)-\(k)"
       guard let tip = sha(repo, "refs/heads/\(cand)") else {
         let r = git(repo, ["branch", "--no-track", cand, head])
         if !r.ok { return .failure(gitError(r)) }
-        return added(addWorktree(repo: repo, branch: cand, root: root))
+        return addWorktree(repo: repo, branch: cand, root: root)
       }
-      if isCheckedOutInMain(repo, cand) { continue }
+      if isCheckedOutInMain(repo, cand, in: wts) { continue }
       let ffable = tip == head || git(repo, ["merge-base", "--is-ancestor", tip, head]).ok
-      if let wt = existingWorktree(repo, cand, root: root) {
+      if let wt = existingWorktree(repo, cand, root: root, in: wts) {
         // Bring a stale worktree up to date only when that can't lose anything, and when
         // the caller asked, only once it has marked who works there.
         if ffable && tip != head {
           if deferUpdate { return .success((wt, cand, nil, head)) }
-          _ = git(wt, ["merge", "--ff-only", "--quiet", head])
+          if case .failure(let e) = Git.fastForwardWithoutHooks(wt, to: head) {
+            return .failure(GitHubError("Couldn't bring the existing worktree for PR #\(n) up to date: \(e.message)"))
+          }
         }
         return .success((wt, cand, nil, nil))
       }
@@ -209,7 +214,7 @@ package enum GitHubAssignImpl {
         let u = git(repo, ["update-ref", "refs/heads/\(cand)", head, tip])
         if !u.ok { return .failure(gitError(u)) }
       }
-      return added(addWorktree(repo: repo, branch: cand, root: root))
+      return addWorktree(repo: repo, branch: cand, root: root)
     }
     return .failure(
       GitHubError("Couldn't find a free branch name for PR #\(n). Try a different branch name."))
@@ -223,13 +228,11 @@ package enum GitHubAssignImpl {
 
   /// `Git.addWorktreeWithReceipt` mapped to GitHubError; on failure, if the target directory
   /// is already a worktree on `branch`, reuse it without a fresh-worktree token.
-  private static func addWorktree(repo: String, branch: String, root: String)
-    -> Result<(cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?), GitHubError>
-  {
+  private static func addWorktree(repo: String, branch: String, root: String) -> Result<Workspace, GitHubError> {
     switch Git.addWorktreeWithReceipt(repo: repo, branch: branch, root: root) {
-    case .success(let made): return .success((made.path, branch, made.freshToken))
+    case .success(let made): return .success((made.path, branch, made.freshToken, nil))
     case .failure(let e):
-      if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch, nil)) }
+      if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch, nil, nil)) }
       return .failure(GitHubError(firstLine(e.message) ?? "Couldn't create a worktree."))
     }
   }
@@ -240,7 +243,13 @@ package enum GitHubAssignImpl {
   package static func existingWorktree(_ repo: String, _ branch: String, root: String = "sibling")
     -> String?
   {
-    let wts = Git.worktrees(repo)
+    existingWorktree(repo, branch, root: root, in: Git.worktrees(repo))
+  }
+
+  /// `existingWorktree` against a worktree list the caller already has.
+  package static func existingWorktree(_ repo: String, _ branch: String, root: String, in wts: [GitWorktree])
+    -> String?
+  {
     let mains = mainCheckouts(repo, wts)
     guard
       let found = wts.first(where: {
@@ -253,7 +262,11 @@ package enum GitHubAssignImpl {
 
   /// Whether `branch` is checked out in the user's own checkout.
   package static func isCheckedOutInMain(_ repo: String, _ branch: String) -> Bool {
-    let wts = Git.worktrees(repo)
+    isCheckedOutInMain(repo, branch, in: Git.worktrees(repo))
+  }
+
+  /// `isCheckedOutInMain` against a worktree list the caller already has.
+  package static func isCheckedOutInMain(_ repo: String, _ branch: String, in wts: [GitWorktree]) -> Bool {
     let mains = mainCheckouts(repo, wts)
     return wts.contains { $0.branch == branch && mains.contains(Git.realPath($0.path)) }
   }
@@ -266,9 +279,7 @@ package enum GitHubAssignImpl {
   }
 
   private static func sha(_ repo: String, _ ref: String) -> String? {
-    let r = git(repo, ["rev-parse", "--verify", "--quiet", ref + "^{commit}"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
+    Git.output(git(repo, ["rev-parse", "--verify", "--quiet", ref + "^{commit}"]))
   }
 
   private static func git(_ repo: String, _ args: [String]) -> Shell.Result {

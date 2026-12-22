@@ -3,7 +3,8 @@ import WalrusCore
 
 func storeTests(_ t: T) throws {
   let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let store = makeStore(in: dir)
   var s = AppState()
   let p = Project(name: "api", path: "/tmp/api")
   s.projects = [p]
@@ -15,6 +16,46 @@ func storeTests(_ t: T) throws {
   t.eq(loaded.projects, s.projects)
   t.eq(loaded.threads.first?.agent, "claude")
   t.eq(store.loadTranscript(s.threads[0].id).first?.text, "hi")
+
+  // Waiting for one save: a newer save that replaced it stands for it, and a version never
+  // asked for (or a failed write) is not taken as landed.
+  let waited = UUID()
+  t.eq(store.transcriptVersion(waited), 0)
+  t.expect(!store.waitForTranscript(waited, version: 1))
+  for i in 0..<20 { store.saveTranscript(waited, [ChatItem(kind: .user, text: "v\(i)")]) }
+  let version = store.transcriptVersion(waited)
+  t.eq(version, 20)
+  t.expect(store.waitForTranscript(waited, version: 3))
+  t.expect(store.waitForTranscript(waited, version: version))
+  t.eq(store.loadTranscript(waited).first?.text, "v19")
+  t.expect(!store.waitForTranscript(waited, version: version + 1))
+  let blocked = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("state.json"))
+  blocked.saveTranscript(waited, [])
+  t.expect(!blocked.waitForTranscript(waited, version: 1), "a write that failed")
+
+  // The writer has entered I/O but hasn't finished. Waiting for its replacement must
+  // time out independently, and the replacement can still succeed after the wait ends.
+  let writing = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+  var firstWrite = true  // accessed only on the store's serial queue
+  let slow = Store(stateURL: store.stateURL, threadsDir: dir.appendingPathComponent("slow")) { data, url in
+    if firstWrite {
+      firstWrite = false
+      writing.signal()
+      _ = resume.wait(timeout: .now() + 3)
+    }
+    try data.write(to: url, options: .atomic)
+  }
+  slow.saveTranscript(waited, [])
+  t.eq(writing.wait(timeout: .now() + 2), .success)
+  slow.saveTranscript(waited, [ChatItem(kind: .user, text: "superseded")])
+  slow.saveTranscript(waited, [ChatItem(kind: .user, text: "latest")])
+  let start = ContinuousClock.now
+  t.expect(!slow.waitForTranscript(waited, version: 2, timeout: 0.05))
+  let elapsed = start.duration(to: .now)
+  t.expect(elapsed >= .milliseconds(40) && elapsed < .seconds(1), "the waiter uses its own deadline")
+  resume.signal()
+  t.expect(slow.waitForTranscript(waited, version: 2))
+  t.eq(slow.loadTranscript(waited).first?.text, "latest")
 
   let id = s.threads[0].id, other = UUID()
   for i in 0..<100 {
@@ -66,7 +107,47 @@ func configTests(_ t: T) throws {
   t.eq(cfg.defaultAgent, "codex")
   t.eq(cfg.configuredDefaultAgent, "codex")
   t.eq(cfg.rememberLastAgent, true)
+  // Older configs have no such switch (archiving removes the worktree), and a garbled one reads as on.
+  t.eq(cfg.archiveRemovesWorktree, true)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"archiveRemovesWorktree":"no"}"#.utf8)).archiveRemovesWorktree, true)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"archiveRemovesWorktree":false}"#.utf8)).archiveRemovesWorktree, false)
+  // Both values survive a save and load.
+  for value in [false, true] {
+    var saved = WalrusConfig()
+    saved.archiveRemovesWorktree = value
+    let encoded = try JSONEncoder().encode(saved)
+    let json = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    t.eq(json?["archiveRemovesWorktree"] as? Bool, value)
+    t.eq(try JSONDecoder().decode(WalrusConfig.self, from: encoded).archiveRemovesWorktree, value)
+  }
+  // An explicit null, and values of the wrong type, read as on, and leave the fields beside it alone.
+  for garbled in ["null", "0", "1", "{}", "[]", #""false""#] {
+    let raw = #"{"rememberLastAgent":false,"archiveRemovesWorktree":"# + garbled + #","worktreeRoot":"/tmp/wts"}"#
+    let decoded = try JSONDecoder().decode(WalrusConfig.self, from: Data(raw.utf8))
+    t.eq(decoded.archiveRemovesWorktree, true)
+    t.eq(decoded.rememberLastAgent, false)
+    t.eq(decoded.worktreeRoot, "/tmp/wts")
+  }
   t.eq(cfg.componentFinish, "automatic")
+  // App icon: older configs get the classic icon, a garbled value doesn't fail the config,
+  // and a choice round-trips.
+  t.eq(cfg.appIcon, AppIconSettings())
+  t.expect(cfg.appIcon.isDefault)
+  let badIcon = try JSONDecoder().decode(
+    WalrusConfig.self, from: Data(#"{"appIcon": 3, "compact": true}"#.utf8))
+  t.eq(badIcon.appIcon, AppIconSettings())
+  t.expect(badIcon.compact, "a bad icon value doesn't reset the rest")
+  let partIcon = try JSONDecoder().decode(
+    WalrusConfig.self, from: Data(#"{"appIcon": {"glyph": "swimmer", "ink": 7, "glow": 4}}"#.utf8))
+  t.eq(partIcon.appIcon.glyph, "swimmer")
+  t.expect(partIcon.appIcon.ink == "#FFFFFF", "a bad field falls back alone")
+  t.expect(partIcon.appIcon.glow == 1, "glow is clamped")
+  var iconed = cfg
+  iconed.appIcon.glyph = "tiny-crown"
+  iconed.appIcon.palette = AppIconSettings.customPalette
+  iconed.appIcon.backgroundEnd = "#123456"
+  t.expect(!iconed.appIcon.isDefault)
+  t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(iconed)).appIcon, iconed.appIcon)
   var finished = cfg
   finished.componentFinish = "matte"
   t.eq(try JSONDecoder().decode(WalrusConfig.self, from: JSONEncoder().encode(finished)).componentFinish, "matte")
@@ -192,6 +273,100 @@ func adapterRuntimeTests(_ t: T) throws {
     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
   }
 
+  guard var codexSpec = AgentSpec.defaults.first(where: { $0.id == "codex" }),
+    let adapterCommand = codexSpec.command.first
+  else { return t.expect(false, "managed Codex adapter") }
+  let adapter = Paths.expand(adapterCommand)
+  let codex = dir.appendingPathComponent("codex")
+  codexSpec.env["PATH"] = dir.path
+  func codexPath(_ executable: String, base: [String: String] = [:]) -> String? {
+    ACPAgent.launchEnvironment(for: codexSpec, executable: executable, base: base)["CODEX_PATH"]
+  }
+  t.eq(codexPath(adapter), nil)
+  try writeExecutable(codex, "exit 0")
+  t.eq(codexPath(adapter), codex.path)
+  t.eq(codexPath(adapter, base: ["CODEX_PATH": "/custom/codex"]), "/custom/codex")
+  t.eq(codexPath("/custom/agent"), nil)
+
+  // Claude's adapter likewise runs the installed `claude`, so its picker lists that CLI's
+  // models, but only one at least as new as the CLI its SDK bundles.
+  guard var claudeSpec = AgentSpec.defaults.first(where: { $0.id == "claude" }),
+    let claudeAdapterCommand = claudeSpec.command.first
+  else { return t.expect(false, "managed Claude adapter") }
+  let claudeAdapter = Paths.expand(claudeAdapterCommand)
+  let claude = dir.appendingPathComponent("claude")
+  claudeSpec.env["PATH"] = dir.path
+  func claudeSetup(
+    _ executable: String, base: [String: String] = [:], accept: Bool = true
+  ) -> (env: [String: String], installedClaude: Bool) {
+    ACPAgent.launchSetup(for: claudeSpec, executable: executable, base: base) { _, _, _, _ in accept }
+  }
+  func claudePath(_ executable: String, base: [String: String] = [:], accept: Bool = true) -> String? {
+    claudeSetup(executable, base: base, accept: accept).env["CLAUDE_CODE_EXECUTABLE"]
+  }
+  t.eq(claudePath(claudeAdapter), nil)
+  t.eq(claudeSetup(claudeAdapter).installedClaude, false)
+  try writeExecutable(claude, "exit 0")
+  t.eq(claudePath(claudeAdapter), claude.path)
+  t.expect(claudeSetup(claudeAdapter).installedClaude, "Walrus's own pick asks for stdin delivery")
+  t.expect(claudeSetup(claudeAdapter).env["CODEX_PATH"] == nil, "Claude's adapter gets no Codex CLI")
+  t.expect(claudePath(claudeAdapter, accept: false) == nil, "a rejected CLI leaves the bundled one")
+  t.eq(claudeSetup(claudeAdapter, accept: false).installedClaude, false)
+  t.eq(claudePath(claudeAdapter, base: ["CLAUDE_CODE_EXECUTABLE": "/custom/claude"]), "/custom/claude")
+  t.expect(
+    !claudeSetup(claudeAdapter, base: ["CLAUDE_CODE_EXECUTABLE": "/custom/claude"]).installedClaude,
+    "a CLI the user named keeps the adapter's own delivery")
+  t.expect(claudePath(claudeAdapter, base: ["CLAUDE_CODE_EXECUTABLE": ""]) == "", "empty keeps the bundled CLI")
+  var pinnedSpec = claudeSpec
+  pinnedSpec.env["CLAUDE_CODE_EXECUTABLE"] = "/spec/claude"
+  t.eq(
+    ACPAgent.launchSetup(for: pinnedSpec, executable: claudeAdapter, base: [:]) { _, _, _, _ in true }
+      .env["CLAUDE_CODE_EXECUTABLE"], "/spec/claude")
+  t.eq(claudePath(adapter), nil)
+  t.eq(claudePath("/custom/agent"), nil)
+  // A spec PATH without `claude` still finds it on the base PATH, as `isInstalled` does.
+  var otherPathSpec = claudeSpec
+  otherPathSpec.env["PATH"] = "/nonexistent"
+  t.eq(
+    ACPAgent.launchSetup(for: otherPathSpec, executable: claudeAdapter, base: ["PATH": dir.path]) { _, _, _, _ in true }
+      .env["CLAUDE_CODE_EXECUTABLE"], claude.path)
+
+  // The version floor against a fake adapter install and fake CLIs.
+  t.eq(InstalledCLI.parseVersion("2.1.354 (Claude Code)\n"), "2.1.354")
+  t.eq(InstalledCLI.parseVersion("Claude Code"), nil)
+  t.expect(InstalledCLI.isAtLeast("2.1.354", "2.1.331"))
+  t.expect(InstalledCLI.isAtLeast("2.1.331", "2.1.331"))
+  t.expect(!InstalledCLI.isAtLeast("2.1.40", "2.1.331"))
+  t.expect(InstalledCLI.isAtLeast("3.0", "2.1.331"))
+  t.expect(!InstalledCLI.isAtLeast("2.1", "2.1.1"))
+  let modules = dir.appendingPathComponent("adapter-install/node_modules")
+  let fakeAdapter = modules.appendingPathComponent(".bin/claude-agent-acp").path
+  t.eq(InstalledCLI.bundledClaudeCodeVersion(adapter: fakeAdapter), nil)
+  let nested = modules.appendingPathComponent(
+    "@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk")
+  try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+  try #"{"version":"0.3.331","claudeCodeVersion":"2.1.331"}"#.write(
+    to: nested.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+  t.expect(InstalledCLI.bundledClaudeCodeVersion(adapter: fakeAdapter) == "2.1.331", "nested SDK")
+  let newCLI = dir.appendingPathComponent("claude-new"), oldCLI = dir.appendingPathComponent("claude-old")
+  let mute = dir.appendingPathComponent("claude-mute")
+  try writeExecutable(newCLI, "echo '2.1.354 (Claude Code)'")
+  try writeExecutable(oldCLI, "echo '2.1.323 (Claude Code)'")
+  try writeExecutable(mute, "exit 1")
+  t.expect(InstalledCLI.accepts(agent: "claude", cli: newCLI.path, adapter: fakeAdapter, path: nil))
+  t.expect(!InstalledCLI.accepts(agent: "claude", cli: oldCLI.path, adapter: fakeAdapter, path: nil), "older than bundled")
+  t.expect(!InstalledCLI.accepts(agent: "claude", cli: mute.path, adapter: fakeAdapter, path: nil), "unreadable version")
+  t.expect(!InstalledCLI.accepts(agent: "claude", cli: newCLI.path, adapter: "/nowhere/.bin/x", path: nil), "no bundled version")
+  // The probe runs with the launch's PATH: a wrapper that needs a tool only on it still reads.
+  let tools = dir.appendingPathComponent("tools")
+  try fm.createDirectory(at: tools, withIntermediateDirectories: true)
+  try writeExecutable(tools.appendingPathComponent("fake-node"), "echo '2.1.400 (Claude Code)'")
+  let wrapper = dir.appendingPathComponent("claude-wrapper")
+  try writeExecutable(wrapper, "exec fake-node")
+  t.expect(InstalledCLI.accepts(agent: "claude", cli: wrapper.path, adapter: fakeAdapter, path: tools.path + ":/usr/bin:/bin"))
+  t.expect(!InstalledCLI.accepts(agent: "claude", cli: wrapper.path, adapter: fakeAdapter, path: "/usr/bin:/bin"))
+  t.expect(InstalledCLI.accepts(agent: "codex", cli: mute.path, adapter: "/nowhere/.bin/x", path: nil), "Codex has no floor")
+
   try writeExecutable(node, "echo v20.0.0")
   try writeExecutable(npm, "echo ran > npm-ran")
   do {
@@ -273,6 +448,16 @@ func agentReadinessTests(_ t: T) throws {
 }
 
 func shellTests(_ t: T) throws {
+  // A warm-up racing concurrent first reads yields one environment for everyone.
+  Shell.warmEnvironment()
+  nonisolated(unsafe) var paths: [String] = []
+  let lock = NSLock()
+  DispatchQueue.concurrentPerform(iterations: 8) { _ in
+    let path = Shell.environment["PATH"] ?? ""
+    lock.lock(); paths.append(path); lock.unlock()
+  }
+  t.eq(Set(paths).count, 1)
+  t.expect(paths.first?.contains("/usr/bin") == true, "PATH has the fallback entries")
   t.eq(Shell.quote("abc"), "abc")
   t.eq(Shell.quote("a b"), "'a b'")
   t.eq(Shell.quote("it's"), "'it'\\''s'")
@@ -296,5 +481,10 @@ func shellTests(_ t: T) throws {
   t.expect(closed.ok && closed.stdout == "done\n", "a tool may close its input before consuming a prompt")
   let stalled = Shell.runWithInput("/bin/sleep", ["5"], input: input, cwd: nil, timeout: 0.15)
   t.eq(stalled.status, 124)
+  // A synchronous series of Git commands can run without a turn of the run loop.
+  let before = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
+  for _ in 0..<24 { _ = Shell.run(["/usr/bin/true"]) }
+  let after = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
+  t.expect(after < before + 12, "completed commands kept their pipes open: \(before) to \(after)")
   t.expect(Shell.environment["PATH"]?.contains("/opt/homebrew/bin") == true, "login PATH")
 }

@@ -25,8 +25,18 @@ final class MarkdownDocument: Identifiable {
   private(set) var untitledTitle: String
   /// Where Save puts a new document by default (the project folder).
   let defaultDirectory: URL?
-  var text = ""
-  private(set) var savedText = ""
+  /// Any change to the text once it is on screen (an edit, a replacement from disk) moves
+  /// lines, so a line jump made before it would mark, and scroll to, the wrong line when
+  /// the editor is next made (switching tabs back): it is dropped.
+  var text: String {
+    get { buffer.text }
+    set {
+      if buffer.edit(newValue, csv: isCSV), !jumpAwaitsLoad { lineJump = nil }
+    }
+  }
+  private var buffer = FileTextBuffer()
+  var textRevision: Int { buffer.revision }
+  @ObservationIgnored private var savedTarget: URL?
   private(set) var loaded = false
   /// The file couldn't be read (gone, too big, not text); the editor isn't shown.
   private(set) var loadError: String?
@@ -42,18 +52,52 @@ final class MarkdownDocument: Identifiable {
   /// The disk text the user chose to keep their edits over ("Keep Mine"), so saving over
   /// that version doesn't ask again.
   @ObservationIgnored private var overriddenDisk: String?
+  /// Bumped by every write, so a Keep Mine read that was started before it is dropped.
+  @ObservationIgnored private var saveEpoch = 0
+  @ObservationIgnored private var keepMineTask: Task<Void, Never>?
+  /// Keep Mine reads still in flight; `diskConflict` (blocking) must not judge before they land.
+  @ObservationIgnored private var keepMineRunning = 0
+  /// Callers of a save whose disk check (and any overwrite prompt) is still pending. A
+  /// second ⌘S joins it, so one document never has two saves or two alerts at once.
+  @ObservationIgnored var saveWaiters: [(Bool) -> Void]?
   var mode: EditorMode
+  /// A file link belongs to the chat that opened it, even if another split pane has focus.
+  var discussionThread: UUID?
   /// Target line from a `file.md:line` link, shown in Code and Split views.
-  var lineJump: MarkdownLineJump?
+  var lineJump: MarkdownLineJump? {
+    didSet { if lineJump == nil { jumpAwaitsLoad = false } }
+  }
+  /// The jump was asked for before the file's text was here (still loading, or a load that
+  /// failed being tried again), so the load that brings the text keeps it.
+  @ObservationIgnored private var jumpAwaitsLoad = false
 
   /// Show 1-based `line` in the source editor, switching out of Preview when needed.
   func jumpTo(line: Int) {
     if mode == .preview { mode = .edit }
     lineJump = MarkdownLineJump(line: max(1, line))
+    // A read already on its way (the watcher saw the file change just before the click)
+    // brings the text the link was made for, so it doesn't count as a later change.
+    jumpAwaitsLoad = !loaded || loadError != nil || reading == readGeneration
   }
 
   @ObservationIgnored private var watcher: FileWatcher?
   @ObservationIgnored private var readGeneration = 0
+  /// The generation of the read still on its way, if any.
+  @ObservationIgnored private var reading: Int?
+
+  /// Start an asynchronous read; the returned generation identifies it.
+  private func beginRead() -> Int {
+    readGeneration += 1
+    reading = readGeneration
+    return readGeneration
+  }
+
+  /// The current read came back (whatever it found). Once a file's text is in, a jump made
+  /// while waiting for it is settled, even when the text didn't change.
+  private func endRead(_ result: ScratchDocument.DiskRead) {
+    reading = nil
+    if case .text = result { jumpAwaitsLoad = false }
+  }
 
   init(url: URL, mode: EditorMode = .preview) {
     self.url = url.standardizedFileURL
@@ -71,11 +115,12 @@ final class MarkdownDocument: Identifiable {
   }
 
   var isUntitled: Bool { url == nil }
+  var isCSV: Bool { url.map { CSVTable.isCSV($0.path) } ?? false }
   /// The text on screen is the document's real content, so writing it can't blank a file
   /// that failed to load or hasn't loaded yet.
   var canSave: Bool { isUntitled || (loaded && loadError == nil) }
   /// Unsaved edits. A new document counts once it has any text.
-  var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && text != savedText) }
+  var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && buffer.isDirty) }
   var title: String { url?.lastPathComponent ?? untitledTitle }
   var directory: URL? { url?.deletingLastPathComponent() ?? defaultDirectory }
   /// Relative links in the preview resolve from here.
@@ -87,12 +132,12 @@ final class MarkdownDocument: Identifiable {
     if Snapshots.requested != nil {
       accept(ScratchDocument.read(url))
     } else {
-      readGeneration += 1
-      let generation = readGeneration
+      let generation = beginRead()
       Task { [weak self] in
         let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
         guard let self, self.readGeneration == generation else { return }
         self.accept(result)
+        self.endRead(result)
       }
     }
     watch()
@@ -112,27 +157,31 @@ final class MarkdownDocument: Identifiable {
   }
 
   private func diskChanged() {
-    guard let url, loaded else { return }
-    readGeneration += 1
-    let generation = readGeneration
+    guard let url else { return }
+    let generation = beginRead()
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) { ScratchDocument.read(url) }.value
       guard let self, self.readGeneration == generation, self.url == url else { return }
-      guard case .text(let disk) = result else {
-        // Deleted or replaced by something unreadable: keep what's on screen, say so.
-        if case .missing = result {
-          self.missing = true
+      defer { self.endRead(result) }
+      guard self.loaded else { return self.accept(result) }
+      guard case .text(let disk, let target) = result else {
+        // Keep unsaved work recoverable. A clean CSV grid must stop offering its old cells.
+        if self.isDirty || (result == .missing && !self.isCSV) {
+          self.missing = result == .missing
           self.changedOnDisk = true
+        } else {
+          self.accept(result)
         }
         return
       }
       self.missing = false
       // Our own saves fire the watcher too; they match what was saved.
-      guard disk != self.savedText else { return }
+      guard self.savedTarget != target || self.loadError != nil
+        || !FileTextBuffer.matches(disk, self.buffer.savedText, csv: self.isCSV) else { return }
       if self.isDirty {
         self.changedOnDisk = true
       } else {
-        self.replace(with: disk)
+        self.replace(with: disk, target: target)
       }
     }
   }
@@ -142,34 +191,36 @@ final class MarkdownDocument: Identifiable {
     let name = title
     missing = result == .missing
     switch result {
-    case .text(let disk):
-      replace(with: disk)
+    case .text(let disk, let target):
+      replace(with: disk, target: target)
     case .missing: loadError = "\(name) doesn't exist yet, or was deleted"
     case .tooLarge: loadError = "\(name) is too large to open here (over \(ScratchDocument.maxBytes / 1_000_000) MB)"
     case .unreadable: loadError = "\(name) isn't a UTF-8 text file"
     }
   }
 
-  private func replace(with disk: String) {
-    savedText = disk
+  private func replace(with disk: String, target: URL) {
+    savedTarget = target
     loadError = nil
     changedOnDisk = false
     overriddenDisk = nil
-    if text != disk {
-      text = disk
+    if buffer.load(disk, csv: isCSV) {
+      if !jumpAwaitsLoad { lineJump = nil }
       reloads += 1
     }
+    // The text a waiting jump was for is here now; a later change drops it.
+    jumpAwaitsLoad = false
   }
 
   /// Take the file's current contents, dropping unsaved edits.
   func reloadFromDisk() {
     guard let url else { return }
-    readGeneration += 1
-    let generation = readGeneration
+    let generation = beginRead()
     Task { [weak self] in
       let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
       guard let self, self.readGeneration == generation, self.url == url else { return }
       self.accept(result)
+      self.endRead(result)
       // The watcher may have given up while the file was missing or being replaced.
       if case .text = result { self.watch() }
     }
@@ -189,17 +240,55 @@ final class MarkdownDocument: Identifiable {
   }
 
   /// Keep the edits on screen and stop offering the disk version (the next save replaces it).
+  /// The banner goes at once; the file is read off the main thread, and a save that starts
+  /// meanwhile waits for it (`diskConflictAsync`) so it can't ask about a version just kept.
   func keepMine() {
     changedOnDisk = false
-    if let url, case .text(let disk) = ScratchDocument.read(url) { overriddenDisk = disk }
+    guard let url else { return }
+    let epoch = saveEpoch
+    let previous = keepMineTask
+    keepMineRunning += 1
+    keepMineTask = Task { [weak self] in
+      defer { self?.keepMineRunning -= 1 }
+      await previous?.value
+      let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
+      // A save in between made its own text the saved one; this read is older than that.
+      guard let self, self.saveEpoch == epoch, self.url == url,
+        case .text(let disk, let target) = result else { return }
+      self.savedTarget = target
+      self.overriddenDisk = disk
+    }
   }
 
   /// The file holds something other than what this document last loaded or saved (an agent
   /// wrote it since), and the user hasn't chosen to keep their edits over that version.
+  /// Reads the file on the calling thread: only for quit, where the user is already waiting
+  /// on a modal; ⌘S uses `diskConflictAsync`.
   func diskConflict() -> Bool {
     guard let url else { return false }
-    switch ScratchDocument.read(url) {
-    case .text(let disk): return disk != savedText && disk != overriddenDisk
+    let result = ScratchDocument.read(url)
+    // Keep Mine was just chosen and its own read hasn't landed: this read stands in for it.
+    if keepMineRunning > 0, case .text(let disk, let target) = result {
+      savedTarget = target
+      overriddenDisk = disk
+    }
+    return conflict(for: result)
+  }
+
+  /// `diskConflict` with the read off the main thread. It judges the file against the
+  /// document's state when the read lands, so typing during the read isn't lost track of.
+  func diskConflictAsync() async -> Bool {
+    await keepMineTask?.value
+    guard let url else { return false }
+    let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
+    return conflict(for: result)
+  }
+
+  private func conflict(for result: ScratchDocument.DiskRead) -> Bool {
+    switch result {
+    case .text(let disk, _):
+      return !FileTextBuffer.matches(disk, buffer.savedText, csv: isCSV)
+        && overriddenDisk.map { FileTextBuffer.matches(disk, $0, csv: isCSV) } != true
     case .missing: return false  // saving recreates it
     case .tooLarge, .unreadable: return true
     }
@@ -220,9 +309,11 @@ final class MarkdownDocument: Identifiable {
     let snapshot = text
     // A read already in flight is older than this save; don't let it land afterwards.
     readGeneration += 1
+    saveEpoch += 1
     do {
       try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try snapshot.write(to: dest, atomically: true, encoding: .utf8)
+      let expected = url == dest.standardizedFileURL ? savedTarget : nil
+      savedTarget = try ScratchFile.write(snapshot, to: dest, expectedTarget: expected)
     } catch {
       saveError = "Couldn't save: \(error.localizedDescription)"
       return false
@@ -231,7 +322,7 @@ final class MarkdownDocument: Identifiable {
     changedOnDisk = false
     missing = false
     overriddenDisk = nil
-    savedText = snapshot
+    buffer.saved(snapshot, csv: isCSV)
     let moved = url != dest.standardizedFileURL
     url = dest.standardizedFileURL
     loadError = nil
@@ -250,32 +341,51 @@ final class MarkdownDocument: Identifiable {
 /// Saving, with the save panel when a document has no file yet.
 @MainActor
 enum MarkdownPanelActions {
-  static var contentTypes: [UTType] {
+  nonisolated static var contentTypes: [UTType] {
     [UTType(filenameExtension: "md", conformingTo: .plainText) ?? .plainText, .plainText]
   }
 
   /// Save in place, or ask where for a new document. `done` gets whether it was saved.
   /// Nothing is written for a document without edits (so ⌘S can't revert an agent's newer
   /// version), and overwriting a version the user hasn't seen asks first.
-  static func save(_ doc: MarkdownDocument, in window: NSWindow?, done: @escaping (Bool) -> Void = { _ in }) {
+  ///
+  /// The disk check runs off the main thread, so `done` can come later. `blocking` keeps the
+  /// synchronous check for quit and project removal, which need the answer before they return.
+  static func save(
+    _ doc: MarkdownDocument, in window: NSWindow?, blocking: Bool = false,
+    done: @escaping (Bool) -> Void = { _ in }
+  ) {
     guard doc.canSave else { return done(false) }
     if doc.isUntitled { return saveAs(doc, in: window, done: done) }
     guard doc.isDirty else { return done(true) }
-    guard doc.diskConflict() else { return done(doc.write()) }
-    let alert = NSAlert()
-    alert.messageText = "\(doc.title) changed on disk"
-    alert.informativeText = "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours."
-    alert.addButton(withTitle: "Cancel")
-    let overwrite = alert.addButton(withTitle: "Overwrite")
-    overwrite.hasDestructiveAction = true
-    let handle: (NSApplication.ModalResponse) -> Void = { response in
-      if response == .alertSecondButtonReturn { done(doc.write()) } else { done(false) }
+    if doc.saveWaiters != nil {
+      // A blocking caller (quit) can't wait for the pending save; it reveals the document.
+      if blocking { return done(false) }
+      return doc.saveWaiters?.append(done) ?? ()
     }
-    if let window, window.attachedSheet == nil {
-      alert.beginSheetModal(for: window, completionHandler: handle)
-    } else {
-      handle(alert.runModal())
+    doc.saveWaiters = [done]
+    func finish(_ saved: Bool) {
+      let waiters = doc.saveWaiters ?? []
+      doc.saveWaiters = nil
+      for waiter in waiters { waiter(saved) }
     }
+    func proceed(_ conflict: Bool) {
+      // Saved, reloaded or closed while the file was being read.
+      guard doc.canSave else { return finish(false) }
+      guard doc.isDirty else { return finish(true) }
+      guard conflict else { return finish(doc.write()) }
+      let alert = NSAlert()
+      alert.messageText = "\(doc.title) changed on disk"
+      alert.informativeText = "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours."
+      alert.addButton(withTitle: "Cancel")
+      let overwrite = alert.addButton(withTitle: "Overwrite")
+      overwrite.hasDestructiveAction = true
+      alert.run(on: window) { response in
+        finish(response == .alertSecondButtonReturn ? doc.write() : false)
+      }
+    }
+    if blocking { return proceed(doc.diskConflict()) }
+    Task { @MainActor in proceed(await doc.diskConflictAsync()) }
   }
 
   /// Ask for a location (defaulting to the project folder) and save there. The panel is a
@@ -287,7 +397,7 @@ enum MarkdownPanelActions {
     panel.nameFieldStringValue = doc.suggestedFileName
     panel.directoryURL = doc.directory
     panel.canCreateDirectories = true
-    panel.allowedContentTypes = contentTypes
+    panel.allowedContentTypes = doc.isCSV ? [.commaSeparatedText] : contentTypes
     panel.allowsOtherFileTypes = true
     panel.isExtensionHidden = false
     let finish: (NSApplication.ModalResponse) -> Void = { response in
@@ -298,6 +408,17 @@ enum MarkdownPanelActions {
       panel.beginSheetModal(for: window, completionHandler: finish)
     } else {
       finish(panel.runModal())
+    }
+  }
+}
+
+extension NSAlert {
+  /// A sheet on `window` when it can take one, else modal. `handle` gets the answer either way.
+  @MainActor func run(on window: NSWindow?, _ handle: @escaping (NSApplication.ModalResponse) -> Void) {
+    if let window, window.attachedSheet == nil {
+      beginSheetModal(for: window, completionHandler: handle)
+    } else {
+      handle(runModal())
     }
   }
 }

@@ -116,6 +116,14 @@ private struct PaletteSearch: View {
         ))
       }
     }
+    // An empty file list because git failed is not "no match": say so, last.
+    if scored.isEmpty, let cwd = model.selectedThread?.cwd, let failure = model.fileIndexErrors[cwd] {
+      scored.append((
+        PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
+          action: {}),
+        Int.min / 2
+      ))
+    }
     // Stable: equal scores keep their listed order.
     return scored.enumerated()
       .sorted { $0.element.1 != $1.element.1 ? $0.element.1 > $1.element.1 : $0.offset < $1.offset }
@@ -163,19 +171,15 @@ private struct PalettePanel: View {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
               if items.isEmpty {
-                VStack(spacing: 6) {
-                  Text("No matches for “\(query)”")
-                    .font(Theme.ui(12.5))
-                    .foregroundStyle(Theme.textMuted)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
+                Text("No matches for “\(query)”")
+                  .font(Theme.ui(12.5))
+                  .foregroundStyle(Theme.textMuted)
+                  .frame(maxWidth: .infinity)
+                  .padding(.vertical, 28)
               } else {
                 ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
                   if query.isEmpty && (i == 0 || items[i - 1].category != item.category) {
-                    Text(item.category.uppercased())
-                      .font(Theme.mono(9.5, .semibold))
-                      .foregroundStyle(Theme.textFaint)
+                    SectionLabel(item.category)
                       .padding(.horizontal, 10)
                       .padding(.top, i == 0 ? 4 : 10)
                       .padding(.bottom, 2)
@@ -221,8 +225,7 @@ private struct PalettePanel: View {
         .background(Theme.sidebar)
       }
       .frame(width: 580)
-      .background(SurfaceRole.popover.fill, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(12)).stroke(Theme.borderStrong, lineWidth: 1))
+      .outlined(SurfaceRole.popover.fill, stroke: Theme.borderStrong, radius: Theme.corner(12))
       .clipShape(RoundedRectangle(cornerRadius: Theme.corner(12)))
       .surfaceGlass(.popover, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
       .shadow(color: Theme.floatShadow(0.5), radius: 28, y: 12)
@@ -405,12 +408,15 @@ private extension CommandPalette {
           action: { [model] in model.jumpToProject(p.id) }))
     }
 
-    out.append(
-      PaletteItem(
-        id: "term", category: "Actions",
-        title: model.showTerminal ? "Hide Terminal Drawer" : "Show Terminal Drawer",
-        symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom panel",
-        action: { [model] in model.showTerminal.toggle() }))
+    // Opening the drawer needs the thread's folder (`showTerminal`); hiding it always works.
+    if model.showTerminal || model.selectedThread.map({ model.worktreeUnavailable($0.id) }) != true {
+      out.append(
+        PaletteItem(
+          id: "term", category: "Actions",
+          title: model.showTerminal ? "Hide Terminal Drawer" : "Show Terminal Drawer",
+          symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom panel",
+          action: { [model] in model.showTerminal.toggle() }))
+    }
     out.append(
       PaletteItem(
         id: "diff", category: "Actions",
@@ -429,7 +435,7 @@ private extension CommandPalette {
           id: "git-graph", category: "Actions",
           title: model.gitGraphProject != nil ? "Close Git Branch Graph" : "Git Branch Graph — \(p.name)",
           subtitle: "Visualize main, branches, HEAD & contextual git commands",
-          symbol: "arrow.triangle.merge", tint: Theme.accent, shortcut: "⇧⌘Y",
+          symbol: "point.topleft.down.to.point.bottomright.curvepath", tint: Theme.accent, shortcut: "⇧⌘Y",
           searchText: "git graph branch history commits tree",
           action: { [model] in
             if model.gitGraphProject != nil {
@@ -446,6 +452,13 @@ private extension CommandPalette {
           subtitle: source.title, symbol: "arrowshape.turn.up.right", tint: Theme.accent,
           action: { [model] in model.openHandoff(source) }))
     }
+    if let source = model.selectedThread, model.canSwitchAgent(source) {
+      out.append(
+        PaletteItem(
+          id: "agent-switch", category: "Actions", title: "Switch Agent…",
+          subtitle: "Continue \(source.title) with another agent", symbol: "arrow.left.arrow.right", tint: Theme.accent,
+          action: { [model] in model.openAgentSwitch(source) }))
+    }
     out += model.transcriptPaletteItems()
     if let p = model.newThreadTarget {
       out.append(
@@ -453,7 +466,7 @@ private extension CommandPalette {
           id: "ramble-new", category: "Actions",
           title: "New Ramble — \(p.name)",
           subtitle: "Talk it out; a planner turns it into agent sessions to approve",
-          symbol: "megaphone", tint: Theme.purple,
+          symbol: "waveform", tint: Theme.purple,
           action: { [model] in model.newRamble(in: p) }))
     }
     // The master switch hides Status everywhere but Settings.
@@ -475,7 +488,7 @@ private extension CommandPalette {
         PaletteItem(
           id: "ramble-" + d.id.uuidString, category: "Rambles",
           title: d.title, subtitle: "\(proj) · \(d.visibleTasks.count) tasks",
-          symbol: "megaphone", tint: Theme.purple,
+          symbol: "waveform", tint: Theme.purple,
           action: { [model] in model.openRamble(d.id) }))
     }
     out.append(
@@ -493,6 +506,26 @@ private extension CommandPalette {
         symbol: "point.3.connected.trianglepath.dotted", tint: Theme.purple,
         action: { [model] in model.showSubagentSetup = true }))
 
+    if let t = model.selectedThread, !t.isHidden {
+      if model.missingWorktrees.contains(t.id) {
+        // Not while it is being recreated already.
+        if !model.worktreeWork.contains(t.id) {
+          out.append(
+            PaletteItem(
+              id: "worktree-recreate", category: "Actions",
+              title: "Recreate Worktree", subtitle: t.title,
+              symbol: "folder.badge.plus", tint: Theme.accent,
+              action: { [model] in model.recreateWorktree(for: t) }))
+        }
+      } else if model.offersWorktreeRemoval(t) {
+        out.append(
+          PaletteItem(
+            id: "worktree-remove", category: "Actions",
+            title: "Remove Worktree…", subtitle: "Keeps the thread, transcript and branch · \(t.title)",
+            symbol: "folder.badge.minus", tint: Theme.amber,
+            action: { [model] in model.worktreeRemovalRequest = t.id }))
+      }
+    }
     if let t = model.selectedThread, !t.archived, model.unavailableAgentMessage(for: t) == nil {
       let inTUI = model.existingSession(t.id)?.handedOff == true
       let agent = model.resolvedSpec(t.agent).name
@@ -539,12 +572,12 @@ private extension CommandPalette {
         PaletteItem(
           id: "gh-" + p.id.uuidString, category: "GitHub",
           title: "GitHub Issues & PRs — \(p.name)", subtitle: counts,
-          symbol: "smallcircle.filled.circle", shortcut: "⇧⌘G",
+          symbol: "tray.full", shortcut: "⇧⌘G",
           action: { [model] in model.openGitHub(p) }))
     }
     out += githubItems()
 
-    if let owner = model.companionOwner {
+    if let owner = model.companionOwner, !model.worktreeUnavailable(owner.id) {
       out.append(
         PaletteItem(
           id: "scratch-term", category: "Actions",
@@ -585,6 +618,11 @@ private extension CommandPalette {
         action: { [model] in model.openInEditor() }))
     out.append(
       PaletteItem(
+        id: "csv-open", category: "Actions", title: "Open CSV File…",
+        symbol: "tablecells", searchText: "spreadsheet table",
+        action: { [model] in model.choosePanelDocuments(contentTypes: [.commaSeparatedText]) }))
+    out.append(
+      PaletteItem(
         id: "add", category: "Actions",
         title: "Add Project…",
         symbol: "folder.badge.plus", shortcut: "⌘O",
@@ -601,15 +639,19 @@ private extension CommandPalette {
     }
 
     for p in model.projects {
-      out.append(
-        PaletteItem(
-          id: "n-" + p.id.uuidString,
-          category: "New Thread",
-          title: "New thread in \(p.name)",
-          subtitle: (p.path as NSString).abbreviatingWithTildeInPath,
-          symbol: "plus.bubble",
-          tint: Theme.accent,
-          action: { [model] in model.newThreadProject = p }))
+      // One entry per kind, the default first; icon and subtitle follow the kind.
+      let unifiedFirst = model.config.unifiedByDefault
+      for (unified, id) in [(unifiedFirst, "n-"), (!unifiedFirst, "n-alt-")] {
+        out.append(
+          PaletteItem(
+            id: id + p.id.uuidString,
+            category: "New Chat",
+            title: unified ? "New chat in \(p.name)" : "New agent session in \(p.name)",
+            subtitle: unified ? "Pick and switch the agent and model in the chat" : "Pick the agent first",
+            symbol: unified ? "square.and.pencil" : "plus.bubble",
+            tint: Theme.accent,
+            action: { [model] in model.openNewSession(in: p, unified: unified) }))
+      }
     }
     return out
   }

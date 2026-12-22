@@ -37,8 +37,7 @@ extension AppModel {
   /// not merely reused one), copy the project's files into it and start its setup command in
   /// the thread's terminal drawer (⌘J). Nothing waits for it: the agent connects and takes its
   /// first prompt meanwhile, and the user can watch the command by opening the drawer.
-  func runWorktreeSetup(for thread: ThreadInfo, freshWorktree: FreshWorktrees.Token? = nil) {
-    guard thread.isWorktree else { return }
+  func runWorktreeSetup(for thread: ThreadInfo, claimedFolder: FreshWorktrees.Folder?) {
     let path = thread.effectiveWorktreePath
     // A thread that joins a checkout setup was withheld from works on the same code, and
     // so do the worktrees its subagents cut from it.
@@ -48,8 +47,7 @@ extension AppModel {
     }) {
       withholdWorktreeSetup(from: thread, skipped: false, why: .derived)
     }
-    // Claimed even when there is nothing to run, so the checkout stops counting as new.
-    guard FreshWorktrees.claim(freshWorktree, at: path), let plan = worktreeSetup(forProject: thread.projectID) else { return }
+    guard let folder = claimedFolder, let plan = worktreeSetup(forProject: thread.projectID) else { return }
     guard !isWorktreeSetupWithheld(thread) else {
       postWorktreeSetupSkipped(thread, why: .derived)
       return
@@ -58,10 +56,26 @@ extension AppModel {
     let id = thread.id
     // Tracked per thread: deleting the thread stops it (`deleteThreads`).
     WorktreeSetupRuns.start(
-      thread: id, setup: plan.setup, from: plan.source, to: path, session: terminalSessionName(thread)
+      thread: id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: terminalSessionName(thread)
     ) { [weak self] update in
       await self?.worktreeSetupReported(title, update, thread: id)
     }
+  }
+
+  /// A thread starting in a checkout an earlier launch left (an interrupted Ramble launch)
+  /// whose setup can't be claimed: say so, rather than leave it to look set up.
+  func noteWorktreeSetupNotRun(for thread: ThreadInfo) {
+    guard let plan = worktreeSetup(forProject: thread.projectID), !isWorktreeSetupWithheld(thread) else { return }
+    var steps: [String] = []
+    if !plan.setup.normalized.copy.isEmpty {
+      steps.append("copy \(plan.setup.normalized.copy.joined(separator: ", ")) from the project folder")
+    }
+    if let command = plan.setup.normalized.command { steps.append("run `\(command)` in the thread's terminal (⌘J)") }
+    postNotification(AppNotification(
+      kind: .error, title: worktreeSetupTitle(thread),
+      body: "Not run: Walrus couldn't verify that it created this worktree for this task. "
+        + "To set it up, \(steps.joined(separator: ", then ")).",
+      threadID: thread.id))
   }
 
   /// `SubagentHost` and `SessionHostClient`: surface a subagent's worktree setup failure
@@ -167,9 +181,7 @@ extension AppModel {
 
   /// The chat "Insert Terminal Output" writes to from the palette: the selected thread, or the
   /// chat the selected terminal belongs to (a terminal opened beside it with ⌘T).
-  var terminalOutputTarget: ThreadInfo? {
-    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
-  }
+  var terminalOutputTarget: ThreadInfo? { chromeThread }
 
   /// Which of `thread`'s terminals "Insert Terminal Output" reads. A chat has two kinds: the
   /// terminals opened beside it (⌘T, companion panes) and the tabs of its drawer (⌘J). The
@@ -181,11 +193,18 @@ extension AppModel {
       let title = ScratchStore.shared.title(id)
       return (ScratchWindows.sessionName(id), title.isEmpty ? "Terminal" : title)
     }
-    let own = visibleTerminals(of: thread)
-    if spaces.active == thread.projectID, let active = workspace.active, own.contains(active) {
+    // Only terminals on screen, by the rules of `WorkspaceLayout.watchedPane`: not behind
+    // another zoomed pane, nor under the markdown panel. That holds for the one in focus
+    // too: the keyboard can stay on a pane the user can no longer see.
+    let layout = spaces.layout(for: thread.projectID)
+    let covered = spaces.active == thread.projectID ? markdownCoveredPanes : []
+    let shown = visibleTerminals(of: thread).filter { pane in
+      (layout.zoomed.map { $0 == pane } ?? true) && !covered.contains(pane)
+    }
+    if spaces.active == thread.projectID, let active = workspace.active, shown.contains(active) {
       return companion(active)
     }
-    if !terminalThreads.contains(thread.id), let beside = own.last { return companion(beside) }
+    if !terminalThreads.contains(thread.id), let beside = shown.last { return companion(beside) }
     let store = TerminalTabStore.shared
     let tabs = store.tabs(for: thread, model: self)
     let active = store.activeID(for: thread, model: self)

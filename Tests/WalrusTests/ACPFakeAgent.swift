@@ -9,6 +9,10 @@ import WalrusCore
 /// how many prompts it has received, "opts" reports "model=<m> effort=<e>";
 /// "crashonce" exits mid-turn the first time and replies "recovered" after that;
 /// --image advertises inline images; --log appends each method received to <pidfile>.log;
+/// --steer advertises `_session/steering`: "hold" then waits for one steer and answers
+/// "steered=<text>" (a steer "refuse" is refused and the turn answers "held"), and a steer
+/// that arrives between turns gets `promptRequired` (a `<pidfile>.steer` file does the same as --steer);
+/// "drip" streams one reply in two chunks a second apart;
 /// anything else replies "pong mode=<mode>". set_mode "bad" fails (and
 /// "full-access" with --refuse-full), "slow" answers; --no-modes advertises no modes (Grok)
 /// after 0.5s. Config options: `model` ("small" / "big", named "Small Model" /
@@ -23,13 +27,15 @@ offered_modes = ["manual", "safe"] if mode == "manual" else ["auto", "safe", "ba
 if "--refuse-auto" in sys.argv: offered_modes.append("auto")
 if "--plan" in sys.argv: offered_modes.append("plan")
 prompts = 0; model = "small"; effort = "low"
+legacy_models = "--legacy-models" in sys.argv
 def config():
     levels = ["low", "high"] + (["max"] if model == "big" else [])
-    return [
+    options = [
         {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
          "options": [{"value": "small", "name": "Small Model"}, {"value": "big", "name": "Big Model"}]},
         {"id": "reasoning_effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select",
          "currentValue": effort, "options": [{"value": v, "name": v.title()} for v in levels]}]
+    return options[1:] if legacy_models else options
 MODES = {"availableModes": [{"id": m, "name": m.title()} for m in offered_modes]}
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -46,17 +52,32 @@ while True:
         with open(pidfile + ".log", "a") as f: f.write("%s\n" % meth)
     if meth == "initialize":
         caps = {"loadSession": True}
-        if "--image" in sys.argv: caps["promptCapabilities"] = {"image": True}
-        reply(m["id"], {"protocolVersion": 1, "agentCapabilities": caps})
+        caps["promptCapabilities"] = {"image": "--image" in sys.argv, "embeddedContext": "--embedded" in sys.argv}
+        res = {"protocolVersion": 1, "agentCapabilities": caps}
+        if "--steer" in sys.argv or os.path.exists(pidfile + ".steer"): res["_meta"] = {"steering": {"supported": True}}
+        if "--claude" in sys.argv: res["agentInfo"] = {"name": "@agentclientprotocol/claude-agent-acp", "version": "0.113.0"}
+        if "--codex" in sys.argv: res["agentInfo"] = {"name": "@agentclientprotocol/codex-acp", "version": "2.12.1"}
+        reply(m["id"], res)
     elif meth in ("session/new", "session/load"):
         if "--gate-session" in sys.argv:
             while not os.path.exists(pidfile + ".ready"): time.sleep(0.01)
+        if meth == "session/load" and "--replay" in sys.argv and os.path.exists(pidfile + ".history"):
+            with open(pidfile + ".history") as f:
+                for n, line in enumerate(f):
+                    prompt = json.loads(line)
+                    for block in prompt:
+                        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p["sessionId"],
+                            "update": {"sessionUpdate": "user_message_chunk", "messageId": str(n), "content": block}}})
+                    chunk(p["sessionId"], "pong mode=auto")
         res = {"sessionId": p.get("sessionId", "s1"), "configOptions": config()}
         if "--no-modes" not in sys.argv: res["modes"] = dict(MODES, currentModeId=mode)
+        if legacy_models:
+            res["models"] = {"currentModelId": model, "availableModels": [
+                {"modelId": value, "name": value.title()} for value in ("small", "big")]}
         reply(m["id"], res)
-    elif meth == "session/set_config_option":
-        if p["configId"] == "model":
-            model = p["value"]
+    elif meth in ("session/set_config_option", "session/set_model"):
+        if meth == "session/set_model" or p["configId"] == "model":
+            model = p.get("modelId", p.get("value"))
             if model != "big" and effort == "max": effort = "high"
         else: effort = p["value"]
         reply(m["id"], {"configOptions": config()})
@@ -67,9 +88,13 @@ while True:
         else:
             if p["modeId"] == "slow": time.sleep(0.5)
             mode = p["modeId"]; reply(m["id"], {})
+    elif meth == "_session/steering":
+        reply(m["id"], {"outcome": "promptRequired", "reason": "noRunningTurn"})
     elif meth == "session/prompt":
         prompts += 1
-        text = p["prompt"][0]["text"]; sid = p["sessionId"]
+        if "--replay" in sys.argv:
+            with open(pidfile + ".history", "a") as f: f.write(json.dumps(p["prompt"]) + "\n")
+        text = p["prompt"][0].get("text", ""); sid = p["sessionId"]
         if text == "crash":
             sys.stderr.write("boom crash\n"); sys.stderr.flush(); os._exit(9)
         elif text == "crashonce" and not os.path.exists(pidfile + ".crashed"):
@@ -93,6 +118,22 @@ while True:
                 r = json.loads(sys.stdin.readline())
                 got[str(r["id"])] = r["result"]["outcome"].get("optionId", "cancelled")
             chunk(sid, "a=%s,7=%s" % (got.get("a"), got.get("7")))
+            reply(m["id"], {"stopReason": "end_turn"})
+        elif text == "hold":
+            while True:
+                r = json.loads(sys.stdin.readline())
+                if r.get("method") == "session/cancel":
+                    reply(m["id"], {"stopReason": "cancelled"}); break
+                if r.get("method") != "_session/steering": continue
+                said = r["params"]["prompt"][0].get("text", "")
+                if said == "refuse":
+                    send({"jsonrpc": "2.0", "id": r["id"], "error": {"code": -32000, "message": "not now"}})
+                    chunk(sid, "held")
+                else:
+                    reply(r["id"], {"outcome": "injected"}); chunk(sid, "steered=%s" % said)
+                reply(m["id"], {"stopReason": "end_turn"}); break
+        elif text == "drip":
+            chunk(sid, "drip one "); time.sleep(1.0); chunk(sid, "drip two")
             reply(m["id"], {"stopReason": "end_turn"})
         elif text == "empty":
             reply(m["id"], {"stopReason": "end_turn"})

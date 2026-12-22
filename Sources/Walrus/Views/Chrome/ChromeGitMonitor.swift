@@ -13,7 +13,9 @@ enum GitStatusShare {
   /// Directory -> the summary of a panel's last changed status, so a chrome that starts
   /// watching a covered checkout (or reset its own on a selection change) has one to show.
   private static var latest: [String: GitSyncSummary] = [:]
-  private static var listeners: [ObjectIdentifier: (String, GitSyncSummary) -> Void] = [:]
+  /// Kept with their owner held weakly, so a monitor that is gone (SwiftUI builds and drops
+  /// one on every `RootView.init`) is forgotten at the next registration.
+  private static var listeners: [(owner: () -> AnyObject?, body: (String, GitSyncSummary) -> Void)] = []
 
   static func panelAppeared(_ cwd: String) { panels[cwd, default: 0] += 1 }
   static func panelDisappeared(_ cwd: String) {
@@ -31,7 +33,7 @@ enum GitStatusShare {
     polled[cwd] = Date()
     if let summary {
       latest[cwd] = summary
-      for listener in listeners.values { listener(cwd, summary) }
+      for listener in listeners { listener.body(cwd, summary) }
     }
   }
 
@@ -47,7 +49,8 @@ enum GitStatusShare {
   }
 
   static func listen(_ owner: AnyObject, _ body: @escaping (String, GitSyncSummary) -> Void) {
-    listeners[ObjectIdentifier(owner)] = body
+    listeners.removeAll { $0.owner() == nil }
+    listeners.append(({ [weak owner] in owner }, body))
   }
 }
 
@@ -62,6 +65,8 @@ final class ChromeGitMonitor {
   struct Message: Equatable {
     var text: String
     var isError: Bool
+    /// The whole message when `text` is a shortened form, for the status bar's tooltip.
+    var detail: String?
     var at = Date()
   }
 
@@ -185,11 +190,17 @@ final class ChromeGitMonitor {
       guard self.cwd == cwd else { return }
       switch r {
       case .success(let text): message = Message(text: text, isError: false)
-      case .failure(let e): message = Message(text: e.message, isError: true)
+      case .failure(let e):
+        // The bar is one truncated line: a refused sign-in gets a short sentence that fits,
+        // and the full text goes in the tooltip.
+        message = GitRemoteFailure.refusedPrompt(e.message)
+          ? Message(text: "Sign-in needed: run git fetch in a terminal", isError: true, detail: e.message)
+          : Message(text: e.message, isError: true)
       }
       await refresh(cwd, force: true)
       let shown = message
-      try? await Task.sleep(for: .seconds(6))
+      // An error is something to act on, so it stays longer than a confirmation.
+      try? await Task.sleep(for: .seconds(shown?.isError == true ? 15 : 6))
       if message == shown { message = nil }
     }
   }

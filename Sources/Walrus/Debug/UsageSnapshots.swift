@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Banked-reset rows from the expanded usage panel, one per state, with seeded stores
 /// (no agent is started and nothing can be spent).
-@MainActor enum UsageSnapshots {
+@MainActor enum UsageSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let now = Date()
     let day: TimeInterval = 86400

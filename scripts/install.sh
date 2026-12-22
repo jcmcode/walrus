@@ -852,7 +852,7 @@ EOF
     elif [ "$JUST_INSTALLED_AGENTS" = 1 ]; then
       say "Next step: sign in to your coding agent"
       info "Open a new Terminal window and run 'claude' (Claude Code) or 'codex login' (Codex), then follow the prompts."
-      info "After that, add a project in Walrus and start a thread."
+      info "After that, add a project in Walrus and start an agent session."
     else
       info "Detected agents: ${FOUND_AGENTS[*]} — make sure you're signed in (e.g. 'claude', 'codex login', or 'agy'), then add a project in Walrus."
     fi

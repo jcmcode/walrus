@@ -10,8 +10,8 @@ func usageTests(_ t: T) throws {
   t.eq(c?.agent, "codex")
   t.eq(c?.gauges.count, 1)
   t.eq(c?.gauges.first?.label, "7d")
-  t.eq(c?.gauges.first?.percent, 16.0)
-  t.eq(c?.gauges.first?.resetsAt, Date(timeIntervalSince1970: 1796621360))
+  t.eq(c?.gauges.first?.percent, 20.0)
+  t.eq(c?.gauges.first?.resetsAt, Date(timeIntervalSince1970: 1796169600))
   t.expect(c?.updated != nil)
 
   // codex: two windows, resets_in_seconds relative to the event timestamp
@@ -155,8 +155,8 @@ func usageProbeParseTests(_ t: T, _ text: (String) throws -> String) throws {
   // claude /usage screen (weekly windows only)
   let cl = UsageProbe.parseClaude(try text("claude-usage-screen.txt"), now: now)
   t.eq(cl.map(\.label), ["7d", "7d fable"])
-  t.eq(cl.map(\.percent), [28, 14])
-  t.eq(cl.first?.resetsAt, at(2026, 12, 5, 11, 59))
+  t.eq(cl.map(\.percent), [20, 10])
+  t.eq(cl.first?.resetsAt, at(2026, 12, 5, 10, 0))
 
   // claude /usage with a session window, a "(X only)" model and a year rollover
   let cs = UsageProbe.parseClaude(try text("claude-usage-screen-session.txt"), now: at(2026, 12, 30, 13, 0))
@@ -178,12 +178,12 @@ func usageProbeParseTests(_ t: T, _ text: (String) throws -> String) throws {
   let ag = UsageProbe.parseAgy(try text("agy-usage-screen.txt"), now: now)
   t.eq(ag.map(\.label), ["5h claude+gpt", "5h gemini", "7d claude+gpt", "7d gemini"])
   let byLabel = Dictionary(uniqueKeysWithValues: ag.map { ($0.label, $0) })
-  t.eq(byLabel["7d gemini"]?.percent, 69.63)
-  t.eq(byLabel["5h gemini"]?.percent, 1.19)
-  t.eq(byLabel["7d claude+gpt"]?.percent, 50)
+  t.eq(byLabel["7d gemini"]?.percent, 76.55)
+  t.eq(byLabel["5h gemini"]?.percent, 6.79)
+  t.eq(byLabel["7d claude+gpt"]?.percent, 25)
   t.eq(byLabel["5h claude+gpt"]?.percent, 0)
   t.eq(byLabel["5h claude+gpt"]?.resetsAt, nil)
-  t.eq(byLabel["7d gemini"]?.resetsAt, now.addingTimeInterval(3 * 86400 + 5 * 3600 + 46 * 60))
+  t.eq(byLabel["7d gemini"]?.resetsAt, now.addingTimeInterval(2 * 86400 + 4 * 3600 + 30 * 60))
 
   // screen predicates driving the probe
   let claudeShot = try text("claude-usage-screen.txt")
@@ -204,8 +204,8 @@ func usageProbeParseTests(_ t: T, _ text: (String) throws -> String) throws {
   utc.timeZone = TimeZone(identifier: "UTC")!
   let cu = UsageProbe.parseCursor(try text("cursor-usage-screen.txt"), now: now)
   t.eq(cu.map(\.label), ["month", "month api", "month auto"])
-  t.eq(cu.map(\.percent), [1, 0, 1])
-  t.eq(cu.first?.resetsAt, utc.date(from: DateComponents(year: 2026, month: 12, day: 8)))
+  t.eq(cu.map(\.percent), [5, 0, 5])
+  t.eq(cu.first?.resetsAt, utc.date(from: DateComponents(year: 2026, month: 12, day: 10)))
   t.eq(UsageProbe.parse(agent: "cursor", try text("cursor-usage-screen.txt"), now: now), cu)
   // "Resets Jan 3" seen in December is next year; the day itself still counts as this cycle.
   t.eq(UsageProbe.cursorReset(month: "Jan", day: 3, now: now), utc.date(from: DateComponents(year: 2027, month: 1, day: 3)))

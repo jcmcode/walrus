@@ -13,6 +13,8 @@ struct StatusView: View {
   var onOpenThread: () -> Void = {}
 
   @State private var showSettings = false
+  /// Threads whose transcript cache is newer than the report, stat-ed off the main thread.
+  @State private var changedTranscripts: Set<UUID> = []
 
   /// The live project (its status changes as runs finish); the snapshot's copy as a fallback.
   private var current: Project { model.projects.first { $0.id == project.id } ?? project }
@@ -43,6 +45,23 @@ struct StatusView: View {
     .frame(width: 500, height: 580)
     .background(Theme.panel)
     .onAppear { showSettings = showSettingsInitially }
+    .task(id: changeKey) {
+      // A plain reply only rewrites the transcript cache, which nothing observes, so the
+      // files are stat-ed again every 30 s while the popover is up.
+      while !Task.isCancelled {
+        guard let report else { return changedTranscripts = [] }
+        let ids = report.threads.compactMap(\.threadID)
+        let changed = await model.statusTranscriptsChanged(ids, since: report)
+        guard !Task.isCancelled else { return }
+        changedTranscripts = changed
+        try? await Task.sleep(for: .seconds(30))
+      }
+    }
+  }
+
+  /// Restart the polling when the report is replaced.
+  private var changeKey: Double {
+    report.map { ($0.readAt ?? $0.generated).timeIntervalSince1970 } ?? 0
   }
 
   // MARK: Header
@@ -188,8 +207,7 @@ struct StatusView: View {
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Theme.red.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.red.opacity(0.3), lineWidth: 1))
+    .outlined(Theme.red.opacity(0.08), stroke: Theme.red.opacity(0.3), radius: Theme.radiusLarge)
   }
 
   @ViewBuilder private var emptyState: some View {
@@ -298,7 +316,7 @@ struct StatusView: View {
       ? nil
       : entry.threadID == nil ? "Unlinked" : (info?.archived == true ? "Archived" : "Deleted")
     // Activity after the report means the item may already be dealt with (or have changed).
-    let changedSince = target.flatMap { t in report.map { model.statusThreadChanged(t, since: $0) } } ?? false
+    let changedSince = target.flatMap { t in report.map { model.statusThreadChanged(t, since: $0, changedTranscripts: changedTranscripts) } } ?? false
     let unavailableHelp: String =
       entry.threadID == nil
       ? "Couldn't match this item to one thread"
@@ -472,8 +490,36 @@ struct StatusProjectControls: View {
 
   private var status: ProjectStatus? { model.statusReport(for: project.id) }
   private var isOn: Bool { status?.isOn != false }
+  /// Filled in by `.task` (the transcripts are stat-ed off the main thread); the schedule
+  /// reads as "not waiting" until it lands.
+  @State private var waitingForActivity: Bool?
 
   var body: some View {
+    content
+      .task(id: activityKey) {
+        // Also re-checked every 30 s: a reply rewrites a transcript cache without any
+        // observable change.
+        while !Task.isCancelled {
+          let live = model.projects.first { $0.id == project.id } ?? project
+          let waiting = await model.statusWaitingForActivity(for: live)
+          guard !Task.isCancelled else { return }
+          waitingForActivity = waiting
+          try? await Task.sleep(for: .seconds(30))
+        }
+      }
+  }
+
+  /// What restarts the check; the check itself reads the rest (open threads, ignored caches).
+  private var activityKey: [Double] {
+    let settings = model.statusSettings(for: project)
+    return [
+      Double(StatusDigest.openThreads(model.threads, in: project.id).count),
+      status?.activityWatermark?.timeIntervalSince1970 ?? 0, status?.lastRun?.timeIntervalSince1970 ?? 0,
+      Double(settings.intervalMinutes ?? 0), settings.onlyWhenActive ? 1 : 0,
+    ]
+  }
+
+  @ViewBuilder private var content: some View {
     if showSwitch {
       Toggle(
         "\(StatusFeature.name) for this project",
@@ -519,7 +565,8 @@ struct StatusProjectControls: View {
     guard settings.intervalMinutes != nil else { return StatusSchedule.summary(settings) }
     let hasOpenThreads = !StatusDigest.openThreads(model.threads, in: project.id).isEmpty
     if hasOpenThreads, settings.onlyWhenActive, project.status?.coveredActivity != nil {
-      return model.statusScheduleSummary(for: project)
+      guard let waitingForActivity else { return StatusSchedule.summary(settings) }
+      return StatusSchedule.summary(settings, lastRun: project.status?.lastRun, waitingForActivity: waitingForActivity, now: Date())
     }
     return StatusSchedule.summary(
       settings, lastRun: project.status?.lastRun, waitingForActivity: false, hasOpenThreads: hasOpenThreads, now: Date())

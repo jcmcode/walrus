@@ -1,20 +1,6 @@
 import Foundation
 import WalrusCore
 
-private func withDirectory(_ body: (URL) throws -> Void) throws {
-  let dir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-    .appendingPathComponent("walrus-grep-\(UUID())")
-  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-  defer { try? FileManager.default.removeItem(at: dir) }
-  try body(dir)
-}
-
-private func git(_ dir: URL, _ args: String...) throws {
-  let r = Shell.run(["git", "--literal-pathspecs", "-C", dir.path,
-    "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"] + args)
-  guard r.ok else { throw GitError(r.stderr) }
-}
-
 func fileContentSearchTests(_ t: T) throws {
   typealias Hit = FileContentSearch.Hit
 
@@ -74,7 +60,7 @@ func fileContentSearchTests(_ t: T) throws {
   t.expect(long.first?.text.hasSuffix("…") == true)
 
   // MARK: a real checkout
-  try withDirectory { dir in
+  try withDirectory("grep") { dir in
     func write(_ name: String, _ contents: String) throws {
       let url = dir.appendingPathComponent(name)
       try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -285,7 +271,7 @@ func fileContentSearchTests(_ t: T) throws {
     }
 
     // The `isRepository` probe shares the search's cancellation, deadline and process group.
-    try withDirectory { nonRepo in
+    try withDirectory("grep") { nonRepo in
       let binDir = nonRepo.appendingPathComponent("bin")
       try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
       let probePIDFile = nonRepo.appendingPathComponent("probe.pid")
@@ -408,7 +394,7 @@ func externalEditorTests(_ t: T) throws {
   t.eq(ExternalEditor.launch(setting: "Bob's Editor", path: path), .application("Bob's Editor"))
 
   // With no editor to take a file, only a document goes to its default app.
-  try withDirectory { dir in
+  try withDirectory("grep") { dir in
     func make(_ name: String, _ data: Data = Data("echo hi\n".utf8), mode: Int = 0o644) throws -> String {
       let url = dir.appendingPathComponent(name)
       try data.write(to: url)

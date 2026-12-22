@@ -76,7 +76,7 @@ func sessionKanbanTests(_ t: T) throws {
 
   let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-kanban-\(UUID())")
   defer { try? FileManager.default.removeItem(at: dir) }
-  let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
+  let store = makeStore(in: dir)
   var state = AppState()
   state.projects = [project, otherProject]
   state.threads = threads

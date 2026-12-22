@@ -42,7 +42,7 @@ public final class SessionHostClient {
   /// What the attached host listed. Empty for a host from before the list, which also
   /// can't decode the actions these gate.
   package private(set) var hostFeatures: Set<String> = []
-  func supports(_ feature: SessionHostFeature) -> Bool { hostFeatures.contains(feature.rawValue) }
+  package func supports(_ feature: SessionHostFeature) -> Bool { hostFeatures.contains(feature.rawValue) }
   /// What this window tells the host it reads.
   private let listedFeatures: [String]
   public var isStale: Bool {
@@ -52,6 +52,8 @@ public final class SessionHostClient {
   public var sessionForDelivery: ((ThreadInfo) -> ThreadSession?)?
   public var onTurnEnd: ((ThreadInfo, String?, String?) -> Void)?
   public var onWorktreeSetupNotice: ((WorktreeSetupNotice) -> Void)?
+  /// A subagent's worktree removed by `finish_agent_worktree remove` (`worktreeControl` hosts).
+  public var onWorktreeRemovedNotice: ((WorktreeRemovedNotice) -> Void)?
   public var onInstallRequested: (() -> Void)?
   public var onFailure: ((String) -> Void)?
   /// Hosts the browser pages. The host forwards each `browser_*` call it has authenticated.
@@ -382,6 +384,35 @@ public final class SessionHostClient {
     return done
   }
 
+  /// Before the window removes a checkout whose threads stay: the host stops `ids`' agents
+  /// (and waits for them to exit), their worktree setups and any `finish_agent_worktree
+  /// remove` of theirs still under way. With `requireIdle`, a thread mid-turn is named
+  /// instead and nothing is stopped. Queued like a control, so it follows earlier ones.
+  /// `.unsupported` from a host without `worktreeControl` (never sent: it can't decode
+  /// it), or one that couldn't be asked; the caller then stops the agents its own way and
+  /// still waits for `CheckoutProcesses` before removing anything.
+  public func prepareWorktreeRemoval(ids: Set<UUID>, requireIdle: Bool) async -> WorktreeRemovalPrep {
+    guard !closed, supports(.worktreeControl) else { return .unsupported }
+    guard !ids.isEmpty else { return .ready }
+    let params: [String: JSON]
+    do {
+      params = ["ids": try .packet(ids.sorted { $0.uuidString < $1.uuidString }), "requireIdle": .bool(requireIdle)]
+    } catch { return .unsupported }
+    return await withCheckedContinuation { done in
+      channel.submit("host/prepareWorktreeRemoval", params: params, timeout: Self.controlTimeout,
+        decode: { $0 }) { result in
+        switch result {
+        case .success(let reply):
+          if let busy = reply.string.flatMap(UUID.init(uuidString:)) { done.resume(returning: .busy(busy)) }
+          else { done.resume(returning: .ready) }
+        case .failure(let error):
+          NSLog("walrus: session host host/prepareWorktreeRemoval failed: %@", error.localizedDescription)
+          done.resume(returning: .unsupported)
+        }
+      }
+    }
+  }
+
   /// Queued like a control, so it sees the index and deletions issued before it.
   public func tui(_ command: String, thread: ThreadInfo) async throws -> String {
     let params: [String: JSON] = ["command": .string(command), "thread": try .packet(thread),
@@ -422,15 +453,20 @@ public final class SessionHostClient {
   /// its optimistic state first. `shown` is the transcript the mirror already shows: its
   /// fingerprint, computed on the control queue, lets the host skip resending identical rows.
   /// Hosts that predate it ignore the field and send every row.
+  /// `params` go beside the action (a host that predates one ignores it); `applied` runs
+  /// after a successful reply's delivery is applied.
   func perform(_ action: SessionAction, thread: ThreadInfo, shown: [ChatItem]? = nil,
-    prepare: @escaping @MainActor () -> Void = {}, failed: @escaping @MainActor (Error) -> Void) {
+    params extra: [String: JSON] = [:], prepare: @escaping @MainActor () -> Void = {},
+    applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
+    failed: @escaping @MainActor (Error) -> Void) {
     guard !closed else {
       prepare()
       return failed(HostControlChannel.NotSent(SubagentBridgeServer.BridgeError.closed))
     }
-    let params: [String: JSON]
+    var params: [String: JSON]
     do {
       params = ["thread": try .packet(thread), "action": try .packet(action)]
+      params.merge(extra) { current, _ in current }
     } catch {
       prepare()
       return failed(HostControlChannel.NotSent(error))
@@ -442,7 +478,9 @@ public final class SessionHostClient {
     channel.submitDelivery("host/action", params: params, timeout: Self.controlTimeout, extra: extra) { [weak self] result in
       prepare()
       switch result {
-      case .success(let batch): self?.apply(batch)
+      case .success(let batch):
+        self?.apply(batch)
+        applied(batch)
       case .failure(let error): failed(error)
       }
     }
@@ -459,7 +497,8 @@ public final class SessionHostClient {
     // After a crash the next launch reattaches with the recorded sequence, and the host
     // repeats the last batch's notices if that is behind. Keep it current when there are
     // notices to repeat (rare: turn ends, permissions, errors) rather than on every token.
-    if (!batch.notices.isEmpty || !(batch.setupNotices ?? []).isEmpty), !closed,
+    if (!batch.notices.isEmpty || !(batch.setupNotices ?? []).isEmpty
+      || !(batch.worktreeRemovedNotices ?? []).isEmpty), !closed,
       FileManager.default.fileExists(atPath: manifest.path)
     {
       try? writeHandoff()
@@ -477,6 +516,7 @@ public final class SessionHostClient {
       }
     }
     for notice in batch.setupNotices ?? [] { onWorktreeSetupNotice?(notice) }
+    for notice in batch.worktreeRemovedNotices ?? [] { onWorktreeRemovedNotice?(notice) }
   }
 
   /// Hand returned prompts to their threads. Nothing is acknowledged here: whatever takes
@@ -566,6 +606,10 @@ public final class SessionHostClient {
     rpc.close()
   }
 
+  /// The host's control socket. A host killed outright never unlinks it, so a test that does
+  /// that removes this exact path itself; a sweep by name would hit a running Walrus's host.
+  package var hostSocketPath: String { endpoint.socket }
+
   /// Drop the connection without telling the host, as a crash does. Tests only.
   package func abandon() { disconnect() }
 
@@ -594,7 +638,9 @@ public final class SessionHostClient {
         s.onThreadChange?(info)
       }
     }
-    if FileManager.default.fileExists(atPath: manifest.path) { try FileManager.default.removeItem(at: manifest) }
+    // The host has stopped: failing here would report a quit that happened as failed. A
+    // record left behind is dropped by the next launch, whose probe finds no host.
+    try? FileManager.default.removeItem(at: manifest)
   }
 
   /// Entry point of the bundled helper. Its standard input is used only at bootstrap,

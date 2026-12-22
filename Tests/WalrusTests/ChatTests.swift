@@ -71,11 +71,11 @@ func chatMentionTests(_ t: T) throws {
   t.eq(a?.query, "src/ma")
   t.eq(a?.range, NSRange(location: 4, length: 7))
   t.eq(Mentions.active(in: "@", cursor: 1)?.query, "")
-  t.eq(Mentions.active(in: "mail me@x.com", cursor: 13)?.query, nil)  // not at word start
+  t.eq(Mentions.active(in: "mail me@example.com", cursor: 19)?.query, nil)  // not at word start
   t.expect(Mentions.active(in: "see @a b", cursor: 8) == nil)  // whitespace after the mention
   t.eq(Mentions.active(in: "a @b c", cursor: 4)?.query, "b")  // cursor mid-text
   t.eq(Mentions.extract("look at @a/b.swift, and @c.md. @a/b.swift"), ["a/b.swift", "c.md."])
-  t.eq(Mentions.extract("email me@x.com"), [])
+  t.eq(Mentions.extract("email me@example.com"), [])
 
   let dir = NSTemporaryDirectory() + "walrus-mention-\(UUID().uuidString)"
   try FileManager.default.createDirectory(atPath: dir + "/sub", withIntermediateDirectories: true)
@@ -95,6 +95,9 @@ func chatMarkdownTests(_ t: T) throws {
   t.eq(r?.table.aligns, [.left, .right, .center])
   t.eq(r?.table.rows[0], ["a", "1", "`x|y`"])
   t.eq(r?.table.rows[1], ["b", "2", ""])
+  // Only `\|` is unescaped at the cell stage; other escapes stay for the inline parser.
+  t.eq(MarkdownTable.cells("| \\*x\\* | a\\|b | c\\\\ |"), ["\\*x\\*", "a|b", "c\\\\"])
+  t.eq(MarkdownTable.cells("| a \\_b\\_ | `x|y` |"), ["a \\_b\\_", "`x|y`"])
   t.expect(MarkdownTable.parse(["a | b", "not a delimiter"], start: 0) == nil)
   t.expect(MarkdownTable.parse(["just text", "|---|"], start: 0) == nil)
   // delimiter column count must match

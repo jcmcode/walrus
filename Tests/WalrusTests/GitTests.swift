@@ -1,20 +1,39 @@
 import Foundation
 import WalrusCore
 
-private func sh(_ cwd: String, _ args: [String]) {
+// Shared by every suite that builds a throwaway repository.
+
+func sh(_ cwd: String, _ args: [String]) {
   Shell.run(["git", "-C", cwd] + args)
 }
 
-func makeRepo() -> String {
-  let base = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-git-\(UUID().uuidString)")
-  try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+/// Git's output without the trailing newline.
+func rev(_ cwd: String, _ args: [String]) -> String {
+  Shell.run(["git", "-C", cwd] + args).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// A new, empty folder under the temporary directory.
+func scratchDir(_ label: String) -> String {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-\(label)-\(UUID().uuidString)")
+  try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
   // Resolve symlinks (/var -> /private/var) so paths compare equal to git's output.
-  let dir = base.resolvingSymlinksInPath().path
+  return url.resolvingSymlinksInPath().path
+}
+
+func makeRepo() -> String {
+  let dir = scratchDir("git")
   sh(dir, ["init", "-q", "-b", "main"])
   sh(dir, ["config", "user.email", "t@example.com"])
   sh(dir, ["config", "user.name", "T"])
   sh(dir, ["config", "commit.gpgsign", "false"])
   return dir
+}
+
+/// Removes a throwaway repository and its sibling folder of worktrees.
+func removeCheckout(_ path: String) {
+  let fm = FileManager.default
+  try? fm.removeItem(atPath: path + ".worktrees")
+  try? fm.removeItem(atPath: path)
 }
 
 @discardableResult
@@ -24,7 +43,7 @@ func git(_ cwd: String, _ args: [String]) throws -> String {
   return r.stdout
 }
 
-private func write(_ dir: String, _ name: String, _ text: String) {
+func write(_ dir: String, _ name: String, _ text: String) {
   try? text.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
 }
 
@@ -221,7 +240,7 @@ func gitRepoTests(_ t: T) throws {
 }
 
 extension Result {
-  fileprivate var isOK: Bool { if case .success = self { return true } else { return false } }
+  var isOK: Bool { if case .success = self { return true } else { return false } }
 }
 
 func gitActionsTests(_ t: T) throws {

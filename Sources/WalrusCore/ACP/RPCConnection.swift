@@ -47,6 +47,9 @@ public final class RPCConnection: @unchecked Sendable {
   private let writeQueue = DispatchQueue(label: "walrus.rpc.write")
   private var stdoutBuffer = LineBuffer()
   private var stderrBuffer = LineBuffer()
+  /// Our read ends, kept so `finish()` can drop their handlers: a grandchild that inherited
+  /// the pipe would otherwise keep them installed (and the descriptors open) until it exits.
+  private var readHandles: [FileHandle] = []
 
   public init(
     executable: String, arguments: [String], environment: [String: String], cwd: String?,
@@ -61,6 +64,9 @@ public final class RPCConnection: @unchecked Sendable {
 
   public var stderrTail: [String] { lock.withLock { stderrRing.elements } }
   public var isRunning: Bool { lock.withLock { process?.isRunning == true && !closed } }
+  /// True while a stdout/stderr handler is still installed on our read ends (kept after
+  /// `finish()` so a test can see the handlers really were cleared).
+  package var hasReadHandlers: Bool { lock.withLock { readHandles.contains { $0.readabilityHandler != nil } } }
   public var pid: Int32? { lock.withLock { process?.processIdentifier } }
 
   public func start() throws {
@@ -99,10 +105,18 @@ public final class RPCConnection: @unchecked Sendable {
       // If something else still holds stdout open, don't wait forever for EOF.
       DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { self?.finish() }
     }
-    try p.run()
+    do {
+      try p.run()
+    } catch {
+      // An installed handler keeps its pipe's descriptors alive; nothing will ever hit EOF.
+      outPipe.fileHandleForReading.readabilityHandler = nil
+      errPipe.fileHandleForReading.readabilityHandler = nil
+      throw error
+    }
     lock.withLock {
       process = p
       stdin = inPipe.fileHandleForWriting
+      readHandles = [outPipe.fileHandleForReading, errPipe.fileHandleForReading]
     }
   }
 
@@ -136,17 +150,20 @@ public final class RPCConnection: @unchecked Sendable {
 
   /// Queue a prepared request on the writer before returning; `done` gets its response on
   /// `deliveryQueue`. A request prepared by another connection, or one sent to a closed
-  /// one, fails without being written.
-  public func send(_ request: PreparedRequest, done: @escaping (Result<JSON, Error>) -> Void) {
+  /// one, fails without being written: the result says so at once (false), so a caller
+  /// never counts it as sent while its failure is still on its way. True only says it is
+  /// on the writer; a write that fails later still reports through `done`.
+  @discardableResult
+  public func send(_ request: PreparedRequest, done: @escaping (Result<JSON, Error>) -> Void) -> Bool {
     let accepted = lock.withLock {
-      if closed || process == nil || request.connection !== self || pending[request.id] != nil { return false }
+      if closed || stdin == nil || request.connection !== self || pending[request.id] != nil { return false }
       pending[request.id] = done
       return true
     }
     guard accepted else {
       let error = closedError()
       deliveryQueue.async { done(.failure(error)) }
-      return
+      return false
     }
     let id = request.id
     write(line: request.line) { [weak self] ok in
@@ -155,34 +172,38 @@ public final class RPCConnection: @unchecked Sendable {
         self.deliveryQueue.async { c(.failure(self.closedError())) }
       }
     }
+    return true
   }
 
   public func notify(_ method: String, _ params: JSON) {
-    write(.notification(method: method, params: params))
+    write(line: RPCMessage.notification(method: method, params: params).line)
   }
 
   public func respond(_ id: RPCID, result: JSON) {
-    write(.response(id: id, result: result, error: nil))
+    write(line: RPCMessage.response(id: id, result: result, error: nil).line)
   }
 
   public func respond(_ id: RPCID, error: RPCError) {
-    write(.response(id: id, result: nil, error: error))
+    write(line: RPCMessage.response(id: id, result: nil, error: error).line)
   }
 
   /// Stop the process (SIGTERM, then SIGKILL after a grace period).
   public func terminate() {
-    let p: Process? = lock.withLock {
-      let p = process
-      try? stdin?.close()
-      stdin = nil
-      return p
-    }
-    guard let p, p.isRunning else { return }
+    guard let p = stopWriting(), p.isRunning else { return }
     DispatchQueue.global().async { Self.stop(p, grace: 2) }
   }
 
-  private func write(_ msg: RPCMessage, done: ((Bool) -> Void)? = nil) {
-    write(line: msg.line, done: done)
+  /// Refuse new requests immediately. Close on the writer so a shutdown during a pipe
+  /// write cannot invalidate the FileHandle under Foundation. Stopping the child also
+  /// unblocks a write to a full pipe, without making the session actor wait for it.
+  private func stopWriting() -> Process? {
+    lock.withLock {
+      if let handle = stdin {
+        stdin = nil
+        writeQueue.async { try? handle.close() }
+      }
+      return process
+    }
   }
 
   /// Queued in call order: the serial writer is what orders messages on the wire.
@@ -213,7 +234,7 @@ public final class RPCConnection: @unchecked Sendable {
     onTrace?(true, String(decoding: line, as: UTF8.self))
     guard let msg = RPCMessage.parse(line) else {
       // Not JSON-RPC (stray log output on stdout): keep it with stderr for diagnostics.
-      let s = String(decoding: line, as: UTF8.self)
+      let s = Self.diagnosticLine(line)
       lock.withLock { stderrRing.append(s) }
       return
     }
@@ -244,9 +265,21 @@ public final class RPCConnection: @unchecked Sendable {
     return nil
   }
 
+  /// Longest diagnostic line kept. The start of a line is enough to diagnose with, and a
+  /// progress bar redrawn with `\r` never ends its line: unbounded, it would grow forever.
+  package static let maxDiagnosticLine = 4096
+
+  package static func diagnosticLine(_ line: Data) -> String {
+    let s = String(decoding: line.prefix(maxDiagnosticLine), as: UTF8.self)
+    return line.count > maxDiagnosticLine ? s + " …" : s
+  }
+
   private func receiveStderr(_ data: Data) {
     lock.withLock {
-      for l in stderrBuffer.feed(data) { stderrRing.append(String(decoding: l, as: UTF8.self)) }
+      for l in stderrBuffer.feed(data) { stderrRing.append(Self.diagnosticLine(l)) }
+      if stderrBuffer.pendingCount > Self.maxDiagnosticLine * 4, let partial = stderrBuffer.flush() {
+        stderrRing.append(Self.diagnosticLine(partial))
+      }
     }
   }
 
@@ -256,9 +289,7 @@ public final class RPCConnection: @unchecked Sendable {
     // anyway: stop it, and report only once it has actually exited.
     DispatchQueue.global().async { [weak self] in
       guard let self, let p = self.lock.withLock({ self.process }) else { return }
-      if !Self.waitForExit(p, timeout: 1) {
-        Self.stop(p, grace: 1.5)
-      }
+      if !Self.waitForExit(p, timeout: 1) { Self.stop(p, grace: 1.5) }
       self.finish()
     }
   }
@@ -282,12 +313,7 @@ public final class RPCConnection: @unchecked Sendable {
   /// Synchronously stop the process: close stdin, SIGTERM, wait up to `grace`
   /// seconds, then SIGKILL. Blocks the caller (meant for app termination).
   public func terminateNow(grace: TimeInterval = 1.5) {
-    let p: Process? = lock.withLock {
-      try? stdin?.close()
-      stdin = nil
-      return process
-    }
-    guard let p else { return }
+    guard let p = stopWriting() else { return }
     Self.stop(p, grace: grace)
   }
 
@@ -306,6 +332,12 @@ public final class RPCConnection: @unchecked Sendable {
       return (c, process, stderrRing.elements)
     }
     guard let p else { return }
+    // `closed` makes this run once, so the handles are released exactly once. Clearing a
+    // handler cancels its read source, which closes the descriptor when the Pipe goes.
+    let handles = lock.withLock { readHandles }
+    for h in handles { h.readabilityHandler = nil }
+    // The process is gone: release its stdin now rather than whenever this connection is.
+    _ = stopWriting()
     let status = p.isRunning ? -1 : p.terminationStatus
     let err = Failure.exited(status: status, stderr: tail)
     deliveryQueue.async { [weak self] in

@@ -166,6 +166,11 @@ public struct PullRequestDefaults: Equatable, Sendable {
   public var pushRepositoryName: String?
   /// Why `gh` couldn't name the push address's repository when it had to be asked.
   public var pushRepositoryError: String?
+  /// GitHub's `isInOrganization` for the push address's repository, when it was asked:
+  /// true for a fork an organization owns (or a private fork of an organization's
+  /// repository). `gh pr create --head owner:branch` can't name a branch in such a fork,
+  /// so Create opens that pull request through the REST API (`GitHub.createPRAPIArgs`).
+  public var pushOwnerIsOrganization: Bool?
   /// The host the push address reaches, after an SSH alias is resolved (`ssh -G`), lower
   /// case. Nil for a local path, or an address whose host can't be read.
   public var pushHost: String?
@@ -300,6 +305,16 @@ public struct PullRequestDefaults: Equatable, Sendable {
     return same ? branch : "\(pushed.owner):\(branch)"
   }
 
+  /// True when the pull request comes from a fork. `gh pr create --head owner:branch` names
+  /// only an owner, which GitHub resolves to that owner's fork in the network, not
+  /// necessarily the repository that was pushed to (`alice/mirror` against the real fork
+  /// `alice/widget`), and can't name an organization's fork at all. So a fork's pull request
+  /// goes through the REST API with the head repository named (`GitHub.createPRAPIArgs`).
+  public var headNeedsAPI: Bool { pushesToBaseRepository == false }
+
+  /// On in tests, whose remotes are local bare repositories standing in for GitHub.
+  package nonisolated(unsafe) static var acceptsLocalPushes = false
+
   /// The base branch Create asks for: what is typed, else the repository's default branch.
   /// Before `gh` has answered, the local guess stands in. Empty when there is none.
   public func target(base typed: String) -> String {
@@ -339,6 +354,11 @@ public struct PullRequestDefaults: Equatable, Sendable {
       }
       if pushRepository == nil {
         return "Couldn't tell which GitHub repository the remote '\(remote)' pushes to (\(pushURLs.first ?? "no push URL")), so the pull request's branch can't be named."
+      }
+      // A local path or an address with no readable host can't be the GitHub repository the
+      // head names, however its path ends.
+      if !Self.acceptsLocalPushes, pushHost == nil || repository?.host == nil {
+        return "The remote '\(remote)' pushes to \(pushURLs.first ?? "an address with no host"), which isn't an address on \(repository?.host ?? "GitHub"), so the pull request's branch can't be checked there. Nothing was pushed."
       }
       if pushesToOtherHost, let pushHost, let host = repository?.host {
         return "The remote '\(remote)' pushes to \(pushHost), but the pull request would be opened on \(host). A repository on another host is a different repository, so nothing was pushed."
@@ -421,9 +441,10 @@ extension Git {
     return nil
   }
 
-  /// Uncommitted changes to tracked files. Untracked files don't block a merge.
+  /// Uncommitted changes to tracked files. Untracked files don't block a merge. Reads
+  /// without taking `index.lock` (`isDirty`); the answer is the same.
   static func hasTrackedChanges(_ cwd: String) -> Bool {
-    let r = g(cwd, ["status", "--porcelain", "--untracked-files=no"])
+    let r = g(cwd, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"])
     return !r.ok || !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
@@ -442,9 +463,7 @@ extension Git {
 
   /// Full commit id of `rev`, nil when it doesn't name a commit.
   static func commitID(_ cwd: String, _ rev: String) -> String? {
-    let r = g(cwd, ["rev-parse", "--verify", "--quiet", rev + "^{commit}"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
+    output(g(cwd, ["rev-parse", "--verify", "--quiet", rev + "^{commit}"]))
   }
 
   /// Reads everything `MergePlan` needs. Changes nothing. Synchronous: call off the main thread.
@@ -469,11 +488,10 @@ extension Git {
     return MergePlan(f)
   }
 
-  /// Subject line of HEAD's commit, nil in an empty repository.
+  /// Subject line of HEAD's commit, nil in an empty repository. `log.showSignature` would
+  /// put GPG's verification lines into the output, and so into the pull request's title.
   public static func lastCommitSubject(_ cwd: String) -> String? {
-    let r = g(cwd, ["log", "-1", "--format=%s"])
-    let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    return r.ok && !s.isEmpty ? s : nil
+    output(g(cwd, ["log", "-1", "--no-show-signature", "--format=%s"]))
   }
 
   /// True when a pull request for the current branch needs a push first: nothing published
@@ -544,10 +562,13 @@ extension Git {
   }
 
   /// The commit `branch` points at on the remote at `url`, asked of the remote now rather
-  /// than read from the last fetch. Nil when the remote has no such branch.
-  package static func remoteBranchTip(_ cwd: String, url: String, branch: String) -> Result<String?, GitError> {
+  /// than read from the last fetch. Nil when the remote has no such branch. Never prompts
+  /// (`Git.remote`): a remote that needs credentials nobody stored fails instead.
+  package static func remoteBranchTip(_ cwd: String, url: String, branch: String, timeout: TimeInterval = 60)
+    -> Result<String?, GitError>
+  {
     let ref = "refs/heads/\(branch)"
-    let r = g(cwd, ["ls-remote", "--refs", "--", url, ref], timeout: 60)
+    let r = remote(cwd, ["ls-remote", "--refs", "--", url, ref], timeout: timeout)
     guard r.ok else { return .failure(fail(r)) }
     // The pattern matches any ref that ends with it, so pick the exact name.
     for line in r.stdout.split(whereSeparator: \.isNewline) {

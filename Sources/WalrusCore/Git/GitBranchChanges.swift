@@ -80,9 +80,7 @@ extension Git {
     guard let name = baseBranch(cwd), currentBranch(cwd) != name else { return nil }
     var best: String?
     for ref in ["refs/heads/\(name)", "refs/remotes/origin/\(name)"] {
-      let r = lg(cwd, ["merge-base", ref, head])
-      let mb = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard r.ok, !mb.isEmpty else { continue }
+      guard let mb = output(lg(cwd, ["merge-base", ref, head])) else { continue }
       if let b = best {
         if isAncestor(cwd, b, of: mb) { best = mb }
       } else {
@@ -98,17 +96,16 @@ extension Git {
   /// agent has not added yet is part of its work). Nil when Git can't diff against `base`.
   package static func branchChanges(cwd: String, base: String) -> BranchChanges? {
     guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return nil }
-    let names = lg(root, ["diff", "--name-status", "-z", "-M", base, "--"])
-    guard names.ok else { return nil }
+    // One diff gives both lists: `--raw` entries first, then `--numstat` rows (with `-z`).
+    let diff = lg(root, ["diff", "--raw", "--numstat", "-z", "-M", base, "--"])
+    guard diff.ok else { return nil }
     var out = BranchChanges()
-    out.files = parseNameStatusZ(names.stdout).map {
+    let parsed = parseRawNumstatZ(diff.stdout)
+    out.files = parsed.files.map {
       GitFileChange(path: $0.path, origPath: $0.origPath, area: .unstaged, status: $0.status.first ?? "M")
     }
-    let counts = lg(root, ["diff", "--numstat", "-z", "-M", base, "--"])
-    if counts.ok {
-      for (path, c) in parseNumstat(counts.stdout) {
-        out.stats[GitFileChange.Area.unstaged.rawValue + ":" + path] = c
-      }
+    for (path, c) in parsed.stats {
+      out.stats[GitFileChange.Area.unstaged.rawValue + ":" + path] = c
     }
     let others = lg(root, ["ls-files", "--others", "--exclude-standard", "-z"])
     if others.ok {
@@ -124,6 +121,50 @@ extension Git {
     guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return "" }
     if change.area == .untracked { return untrackedDiff(root, path: change.path) }
     let paths = (change.renamedFrom.map { [$0] } ?? []) + [change.path]
-    return lg(root, ["diff", "--no-color", "-M", base, "--"] + paths).stdout
+    return lg(root, ["diff", "--no-color", "--no-ext-diff", "-M", base, "--"] + paths).stdout
+  }
+
+  /// Parse `git diff --raw --numstat -z -M`: `:mode mode sha sha STATUS\0path\0` entries (a
+  /// rename or copy has `old\0new`), then `added\t removed\t path\0` rows (a rename's path is
+  /// empty and followed by `old\0new\0`). Tokens are consumed by position, so a file whose name
+  /// starts with `:` is not mistaken for an entry. Statuses keep git's score ("R080"); callers
+  /// that want the letter take its first character. Same results as `parseNameStatusZ` plus
+  /// `parseNumstat` on the two separate diffs.
+  package static func parseRawNumstatZ(_ raw: String)
+    -> (files: [WorktreeChangedFile], stats: [String: [Int]])
+  {
+    let tokens = raw.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+    var files: [WorktreeChangedFile] = []
+    var stats: [String: [Int]] = [:]
+    var i = 0
+    while i < tokens.count {
+      let token = tokens[i]
+      i += 1
+      if token.hasPrefix(":") {
+        guard let status = token.split(separator: " ").last.map(String.init), let code = status.first else {
+          continue
+        }
+        if code == "R" || code == "C" {
+          guard i + 1 < tokens.count else { break }
+          files.append(WorktreeChangedFile(status: String(code), path: tokens[i + 1], origPath: tokens[i]))
+          i += 2
+        } else {
+          guard i < tokens.count else { break }
+          files.append(WorktreeChangedFile(status: status, path: tokens[i]))
+          i += 1
+        }
+        continue
+      }
+      let f = token.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+      guard f.count == 3 else { continue }
+      let counts = [Int(f[0]) ?? 0, Int(f[1]) ?? 0]
+      if f[2].isEmpty {
+        if i + 1 < tokens.count { stats[tokens[i + 1]] = counts }
+        i += 2
+      } else {
+        stats[String(f[2])] = counts
+      }
+    }
+    return (files, stats)
   }
 }

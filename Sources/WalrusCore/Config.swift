@@ -151,6 +151,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var rememberLastAgent: Bool = true
   /// "sibling" → <repo>.worktrees/<branch>; otherwise an absolute directory.
   public var worktreeRoot: String
+  /// Archiving a thread also removes its worktree (the branch and uncommitted work are kept,
+  /// and the thread can recreate it). Off keeps the checkout on disk. Older configs omit it.
+  public var archiveRemovesWorktree: Bool = true
   public var notifications: Bool
   /// Which thread events raise a system banner while `notifications` is on. The in-app feed
   /// records all of them regardless.
@@ -185,6 +188,9 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     set { themeSurfaces[appearance] = newValue == ThemeSurfaceOptions() ? nil : newValue }
   }
   public var appearance: String
+  /// The Walrus icon the Dock, Finder and menu bar show. Unknown glyph or palette ids fall back
+  /// to the classic ones.
+  public var appIcon = AppIconSettings()
   public var monoFont: String
   public var compact: Bool
   /// Embedded terminals: false → colors and font follow the Walrus theme (no Ghostty
@@ -223,6 +229,14 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   /// Editor for "Open in Editor": an app name or bundle id, or a command template such as
   /// `zed {path}:{line}` (see `ExternalEditor`). Empty opens files in their default app.
   public var externalEditor: String = ""
+  /// Which kind of session New Thread (⌘N) makes: a unified chat (pick agent and model in the
+  /// chat, the default) or, when false, an agent session (pick the agent first). The other
+  /// kind is always one step away (⇧⌘N), and each thread keeps its own kind
+  /// (`Project.unifiedThreads`).
+  public var unifiedByDefault: Bool = true
+  /// A new unified chat starts in a new worktree (named from its first message) unless the
+  /// user picks Local. Projects that aren't git repositories always start Local.
+  public var unifiedWorktreeByDefault: Bool = true
   /// Built-in agent ids this config has been offered, so new built-ins get added to saved
   /// agent lists once without resurrecting ones the user deleted.
   public var knownDefaultAgents: [String] = AgentSpec.defaults.map(\.id)
@@ -292,6 +306,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     hasExplicitDefaultAgent = savedDefault != nil && (savedExplicit ?? true)
     rememberLastAgent = try value(.rememberLastAgent, d.rememberLastAgent)
     worktreeRoot = try value(.worktreeRoot, d.worktreeRoot)
+    archiveRemovesWorktree = (try? value(.archiveRemovesWorktree, d.archiveRemovesWorktree)) ?? d.archiveRemovesWorktree
     notifications = try value(.notifications, d.notifications)
     // Tolerant on their own: a garbled switch reads as on instead of failing the config.
     notifyNeedsInput = (try? value(.notifyNeedsInput, d.notifyNeedsInput)) ?? d.notifyNeedsInput
@@ -308,6 +323,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     componentFinish = (try? c.decode(String.self, forKey: .componentFinish)) ?? "automatic"
     themeSurfaces = (try? c.decode([String: ThemeSurfaceOptions].self, forKey: .themeSurfaces)) ?? [:]
     appearance = try value(.appearance, d.appearance)
+    // Tolerant: a non-string here must not fail the whole config.
+    appIcon = (try? c.decodeIfPresent(AppIconSettings.self, forKey: .appIcon)) ?? d.appIcon
     monoFont = try value(.monoFont, d.monoFont)
     compact = try value(.compact, d.compact)
     terminalUsesGhosttyConfig = try value(.terminalUsesGhosttyConfig, d.terminalUsesGhosttyConfig)
@@ -334,6 +351,10 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     browserAllowExternal = try value(.browserAllowExternal, d.browserAllowExternal)
     // Tolerant: a non-string here must not fail the whole config.
     externalEditor = (try? c.decodeIfPresent(String.self, forKey: .externalEditor)) ?? d.externalEditor
+    // Tolerant like the other switches: a garbled value reads as the default.
+    unifiedByDefault = (try? c.decodeIfPresent(Bool.self, forKey: .unifiedByDefault)) ?? d.unifiedByDefault
+    unifiedWorktreeByDefault =
+      (try? c.decodeIfPresent(Bool.self, forKey: .unifiedWorktreeByDefault)) ?? d.unifiedWorktreeByDefault
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }

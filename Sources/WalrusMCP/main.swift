@@ -185,6 +185,7 @@ do {
   }
   switch args {
   case ["--session-host"]:
+    Shell.dropInheritedRepositoryVariables()
     try MainActor.assumeIsolated { try SessionHostClient.runHelper() }
     exit(0)
   case ["--print-global-skill"]:
@@ -201,7 +202,7 @@ do {
     break
   }
 } catch {
-  writeLog(error.localizedDescription)
+  writeLog(errorText(error))
   exit(1)
 }
 
@@ -220,8 +221,48 @@ try? client.connect()
 let inFlight = DispatchGroup()
 let workQueue = DispatchQueue(label: "walrus.mcp.work", attributes: .concurrent)
 
-func fetchMeta() -> JSON? {
-  try? client.requestSync("bridge/meta", retryOnDrop: true)
+/// Bounded so a stuck host can't block the MCP stdin loop; nil falls back to the most restrictive
+/// listing (`BridgeFeatures.grants`), and the next `tools/list` asks again.
+func fetchMeta(timeout: TimeInterval = BridgeFeatures.metaTimeout, quiet: Bool = false) -> JSON? {
+  do {
+    return try client.requestSync("bridge/meta", retryOnDrop: true, timeout: timeout)
+  } catch {
+    if !quiet { writeLog("bridge/meta unavailable (\(errorText(error)))") }
+    return nil
+  }
+}
+
+/// Agents list tools once at startup, so a listing served without meta (empty, for safety) must be
+/// corrected by notification when the host answers. Guarded by `recoveryLock`.
+private let recoveryLock = NSLock()
+private var servedEmptyListing = false
+private var recoveryRunning = false
+
+private func startMetaRecovery() {
+  let start = recoveryLock.withLock { () -> Bool in
+    guard !recoveryRunning else { return false }
+    recoveryRunning = true
+    return true
+  }
+  guard start else { return }
+  let thread = Thread {
+    defer { recoveryLock.withLock { recoveryRunning = false } }
+    for delay in BridgeFeatures.metaRetryDelays {
+      Thread.sleep(forTimeInterval: delay)
+      guard let meta = fetchMeta(quiet: true) else { continue }
+      let tools = BridgeFeatures.tools(subagent: buildTools(meta), browser: BrowserTools.definitions, meta: meta)
+      let notify = recoveryLock.withLock { () -> Bool in
+        let served = servedEmptyListing
+        servedEmptyListing = false
+        return BridgeFeatures.shouldNotifyListChanged(servedWithoutMeta: served, recovered: tools)
+      }
+      if notify { writeMessage(.notification(method: "notifications/tools/list_changed", params: .object([:]))) }
+      return
+    }
+    writeLog("bridge/meta still unavailable; giving up on refreshing the tool list")
+  }
+  thread.name = "walrus.mcp.meta-recovery"
+  thread.start()
 }
 
 func handleRequest(id: RPCID, method: String, params: JSON) {
@@ -236,14 +277,13 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
   case "initialize":
     let proto = params["protocolVersion"]?.string ?? "2025-11-25"
     let meta = fetchMeta()
-    // Hosts from before the browser send neither flag and always offered the subagent tools.
+    if meta == nil { startMetaRecovery() }
+    let grants = BridgeFeatures.grants(meta)
     let instructions = SubagentSkill.instructions(
-      enabledAgentsSummary: formatAgentSummary(meta),
-      subagents: meta?["subagentTools"]?.bool != false,
-      browser: meta?["browser"]?.bool == true)
+      enabledAgentsSummary: formatAgentSummary(meta), subagents: grants.subagents, browser: grants.browser)
     reply([
       "protocolVersion": .string(proto),
-      "capabilities": ["tools": [:], "prompts": [:]],
+      "capabilities": ["tools": ["listChanged": true], "prompts": [:]],
       "serverInfo": ["name": "walrus", "version": "0.1.0"],
       "instructions": .string(instructions),
     ])
@@ -252,7 +292,9 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
     reply([:])
 
   case "tools/list":
-    let meta = fetchMeta()
+    let meta = fetchMeta(timeout: BridgeFeatures.listMetaTimeout)
+    recoveryLock.withLock { servedEmptyListing = meta == nil }
+    if meta == nil { startMetaRecovery() }
     let tools = BridgeFeatures.tools(subagent: buildTools(meta), browser: BrowserTools.definitions, meta: meta)
     reply(["tools": .array(tools)])
 
@@ -290,7 +332,7 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
         // Screenshots come back as an extra image block.
         reply(["content": .array(BrowserReply.mcpContent(from: res)), "isError": .bool(res["isError"]?.bool ?? false)])
       } catch {
-        toolError("Bridge error: \(error.localizedDescription)")
+        toolError("Bridge error: \(errorText(error))")
       }
     }
 

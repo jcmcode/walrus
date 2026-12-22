@@ -155,15 +155,6 @@ enum ScratchWindows {
     }
   }
 
-  /// ⌘F in a scratch editor: the app-wide "Find Thread" shortcut would otherwise swallow it.
-  static func findInKeyWindow() -> Bool {
-    guard let tv = NSApp.keyWindow?.firstResponder as? ScratchTextView else { return false }
-    let item = NSMenuItem()
-    item.tag = NSTextFinder.Action.showFindInterface.rawValue
-    tv.performTextFinderAction(item)
-    return true
-  }
-
   fileprivate static func attach(_ window: NSWindow, id: UUID, terminal: Bool) {
     window.titlebarAppearsTransparent = true
     window.backgroundColor = windowBackground(terminal: terminal)
@@ -289,6 +280,9 @@ extension AppModel {
 
   /// A terminal that belongs to `thread`, split beside its chat (opening the chat if needed).
   func openTerminal(beside thread: ThreadInfo) {
+    // No shell in a folder that isn't there (tmux would start it in the home folder), or in
+    // one on its way out: like the ⌘J drawer (`showTerminal`).
+    guard !worktreeUnavailable(thread.id) else { return NSSound.beep() }
     let item = ScratchItem.terminal(id: UUID(), cwd: thread.cwd)
     ScratchStore.shared.add(ScratchEntry(
       item: item, projectID: thread.projectID, title: (thread.cwd as NSString).lastPathComponent,
@@ -564,15 +558,24 @@ private struct ScratchContent: View {
 
 // MARK: - Chrome
 
-/// The bar on top of a scratch pane (or editor window): icon, title, status, actions.
+/// One of a pane bar's own trailing buttons.
+struct PaneBarAction {
+  let symbol: String
+  let help: String
+  let run: () -> Void
+}
+
+/// The bar on top of a scratch or browser pane (or editor window): icon, title, status, actions.
 /// In a pane it doubles as the drag handle for splitting, like a thread's pane header.
-private struct ScratchBar<Status: View, Controls: View>: View {
+struct ScratchBar<Status: View, Controls: View>: View {
   @Environment(AppModel.self) private var model
   let id: UUID
   let symbol: String
   let title: String
   var detail: String? = nil
   let context: ScratchContext
+  /// The buttons after zoom. Nil means a scratch pane's own: pop out and close, or dock back.
+  var actions: [PaneBarAction]? = nil
   @ViewBuilder var status: Status
   @ViewBuilder var controls: Controls
   @State private var hovered = false
@@ -609,17 +612,11 @@ private struct ScratchBar<Status: View, Controls: View>: View {
         PaneBarDragFill(id: id, title: title, context: context)
 
         controls
-        switch context {
-        case .pane(_, let multiple, let zoomed):
-          if multiple || zoomed {
-            barButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                      help: zoomed ? "Restore split (⇧⌘↩)" : "Zoom pane (⇧⌘↩)") { model.toggleZoom(id) }
-          }
-          barButton("macwindow.badge.plus", help: "Open in a separate window") { model.popOutScratch(id) }
-          barButton("xmark", help: "Close") { model.requestCloseScratch(id) }
-        case .window:
-          barButton("dock.arrow.down.rectangle", help: "Move back into the main window") { model.dockScratch(id) }
+        if case .pane(_, let multiple, let zoomed) = context, multiple || zoomed {
+          barButton(zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    help: zoomed ? "Restore split (⇧⌘↩)" : "Zoom pane (⇧⌘↩)") { model.toggleZoom(id) }
         }
+        ForEach(actions ?? scratchActions, id: \.symbol) { barButton($0.symbol, help: $0.help, action: $0.run) }
       }
       .padding(.leading, 10).padding(.trailing, 5)
       .frame(height: 29)
@@ -636,6 +633,20 @@ private struct ScratchBar<Status: View, Controls: View>: View {
         PaneBarMenu(id: id, multiple: multiple, zoomed: zoomed)
       }
     }
+  }
+
+  private var scratchActions: [PaneBarAction] {
+    if context.isWindow {
+      return [
+        PaneBarAction(symbol: "dock.arrow.down.rectangle", help: "Move back into the main window") {
+          model.dockScratch(id)
+        }
+      ]
+    }
+    return [
+      PaneBarAction(symbol: "macwindow.badge.plus", help: "Open in a separate window") { model.popOutScratch(id) },
+      PaneBarAction(symbol: "xmark", help: "Close") { model.requestCloseScratch(id) },
+    ]
   }
 
   private func barButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
@@ -776,7 +787,7 @@ private struct ScratchTerminalView: View {
           }
         }
       }
-      if Snapshots.requested != nil {
+      if Snapshots.requested != nil && !TerminalModeSnapshots.liveTerminals {
         Theme.bg  // a snapshot must not start a real shell
       } else {
         TerminalPane(sessionName: name, cwd: cwd, visible: true, focusOnShow: context.takesShortcuts)
@@ -994,10 +1005,7 @@ struct ScratchSidebarSection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 2) {
       HStack(spacing: 4) {
-        Text("TERMINALS & NOTES")
-          .font(Theme.mono(9.5, .medium))
-          .tracking(0.6)
-          .foregroundStyle(Theme.textFaint)
+        SectionLabel("Terminals and notes")
         Spacer()
         Menu {
           Button("New Project Terminal") { model.newProjectTerminal() }
@@ -1182,10 +1190,14 @@ extension View {
 final class ScratchDocument {
   let url: URL
   let isNote: Bool
-  var text = "" {
-    didSet { if text != oldValue { scheduleSave() } }
+  var text: String {
+    get { buffer.text }
+    set { if buffer.edit(newValue, csv: isCSV) { scheduleSave() } }
   }
-  private(set) var savedText = ""
+  private var buffer = FileTextBuffer()
+  var textRevision: Int { buffer.revision }
+  var isCSV: Bool { CSVTable.isCSV(url.path) }
+  @ObservationIgnored private var savedTarget: URL?
   /// The file couldn't be read; the editor isn't shown.
   private(set) var loadError: String?
   /// The last save failed.
@@ -1209,7 +1221,7 @@ final class ScratchDocument {
   /// so a synchronous save at quit or close lands after any autosave still queued.
   private static let writes = DispatchQueue(label: "walrus.scratch-writes", qos: .userInitiated)
   /// Larger files aren't opened in the editor (like the Files panel's inline preview cap).
-  nonisolated static let maxBytes = 4_000_000
+  nonisolated static let maxBytes = ScratchFile.maxDocumentBytes
   @ObservationIgnored private var saveTask: Task<Void, Never>?
   @ObservationIgnored private var watcher: FileWatcher?
   @ObservationIgnored private var quitToken: NSObjectProtocol?
@@ -1230,18 +1242,26 @@ final class ScratchDocument {
     if let quitToken { NotificationCenter.default.removeObserver(quitToken) }
   }
 
-  var isDirty: Bool { text != savedText }
+  var isDirty: Bool { buffer.isDirty }
   /// The text differs from what disk will hold once queued writes finish.
-  private var needsWrite: Bool { text != (queuedText ?? savedText) }
+  private var needsWrite: Bool {
+    queuedText.map { !FileTextBuffer.matches(text, $0, csv: isCSV) } ?? isDirty
+  }
   private var canSave: Bool { loaded && loadError == nil && !retired }
   var isMarkdown: Bool { isNote || ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) }
   var title: String { isNote ? Self.noteTitle(text) : url.lastPathComponent }
 
   /// A note's first non-empty line, without heading marks.
+  /// Walks line by line and stops at the title: the editor's bar, window title and store all
+  /// read it on every keystroke, and `split` would copy out every line of the note each time.
   nonisolated static func noteTitle(_ text: String) -> String {
-    for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-      let t = line.trimmingCharacters(in: CharacterSet(charactersIn: "#>-*").union(.whitespaces))
+    let marks = CharacterSet(charactersIn: "#>-*").union(.whitespaces)
+    var rest = Substring(text)
+    while !rest.isEmpty {
+      let end = rest.firstIndex(of: "\n") ?? rest.endIndex
+      let t = rest[..<end].trimmingCharacters(in: marks)
       if !t.isEmpty { return String(t.prefix(60)) }
+      rest = end == rest.endIndex ? "" : rest[rest.index(after: end)...]
     }
     return "Untitled Note"
   }
@@ -1273,7 +1293,7 @@ final class ScratchDocument {
   }
 
   enum DiskRead: Sendable, Equatable {
-    case text(String)
+    case text(String, target: URL)
     case missing
     case tooLarge
     case unreadable
@@ -1282,7 +1302,8 @@ final class ScratchDocument {
   /// Bounded and FIFO-safe, like `FilesPanel.readTextFile`: checks the opened descriptor
   /// and never reads past the cap even if another process is still appending.
   nonisolated static func read(_ url: URL) -> DiskRead {
-    let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    let target = url.resolvingSymlinksInPath()
+    let fd = open(target.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
     guard fd >= 0 else { return errno == ENOENT ? .missing : .unreadable }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { try? handle.close() }
@@ -1291,14 +1312,17 @@ final class ScratchDocument {
     if info.st_size > maxBytes { return .tooLarge }
     guard let data = try? handle.read(upToCount: maxBytes + 1) ?? Data() else { return .unreadable }
     if data.count > maxBytes { return .tooLarge }
-    guard let text = String(data: data, encoding: .utf8) else { return .unreadable }
-    return .text(text)
+    let source = CSVTable.isCSV(url.path) ? CSVTable.source(from: data) : String(data: data, encoding: .utf8)
+    guard let source else { return .unreadable }
+    return .text(source, target: target)
   }
 
   private func acceptRead(_ result: DiskRead) {
     let name = url.lastPathComponent
     switch result {
-    case .text(let disk): acceptDiskText(disk)
+    case .text(let disk, let target):
+      savedTarget = target
+      acceptDiskText(disk)
     case .missing: if !isNote { loadError = "\(name) no longer exists" }
     case .tooLarge: loadError = "\(name) is too large to edit here (over \(Self.maxBytes / 1_000_000) MB)"
     case .unreadable: loadError = "\(name) isn't a UTF-8 text file"
@@ -1308,11 +1332,7 @@ final class ScratchDocument {
   private func acceptDiskText(_ disk: String) {
     readGeneration += 1
     saveTask?.cancel()
-    savedText = disk
-    if text != disk {
-      text = disk
-      reloads += 1
-    }
+    if buffer.load(disk, csv: isCSV) { reloads += 1 }
     loadError = nil
   }
 
@@ -1332,10 +1352,12 @@ final class ScratchDocument {
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) { Self.read(url) }.value
       guard let self, !self.retired, !self.isDirty, self.queuedText == nil, !self.needsWrite,
-        self.readGeneration == generation,
-        case .text(let disk) = result, disk != self.savedText
+        self.readGeneration == generation
       else { return }
-      self.acceptDiskText(disk)
+      if case .text(let disk, let target) = result, target == self.savedTarget,
+        FileTextBuffer.matches(disk, self.buffer.savedText, csv: self.isCSV),
+        self.loadError == nil { return }
+      self.acceptRead(result)
     }
   }
 
@@ -1357,7 +1379,7 @@ final class ScratchDocument {
     guard needsWrite, canSave else { return }
     // Don't litter the notes folder with empty notes (unless a queued write will create it).
     if isNote && text.isEmpty && queuedText == nil && !FileManager.default.fileExists(atPath: url.path) {
-      savedText = text
+      buffer.saved(text, csv: isCSV)
       return
     }
     // An edit supersedes any external-change read still in flight.
@@ -1365,13 +1387,14 @@ final class ScratchDocument {
     writeSequence += 1
     let sequence = writeSequence
     let snapshot = text
+    let expectedTarget = savedTarget
     queuedText = snapshot
     let url = url
     let write: @Sendable () -> String? = {
       do {
         try FileManager.default.createDirectory(
           at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try snapshot.write(to: url, atomically: true, encoding: .utf8)
+        try ScratchFile.write(snapshot, to: url, expectedTarget: expectedTarget)
         return nil
       } catch {
         return "Couldn't save: \(error.localizedDescription)"
@@ -1396,7 +1419,7 @@ final class ScratchDocument {
     if let failure {
       error = failure
     } else {
-      savedText = snapshot
+      buffer.saved(snapshot, csv: isCSV)
       error = nil
     }
   }
@@ -1457,6 +1480,7 @@ enum EditorMode: String, CaseIterable {
 struct ScratchEditorView: View {
   let id: UUID
   let context: ScratchContext
+  @Environment(AppModel.self) private var model
   @State private var doc: ScratchDocument
   /// Per pane/window; the last choice is the default for the next one.
   @State private var mode: EditorMode
@@ -1469,16 +1493,23 @@ struct ScratchEditorView: View {
     self.context = context
     _doc = State(initialValue: ScratchDocument(id: id, path: path))
     let stored = UserDefaults.standard.string(forKey: "scratchEditorMode")
-    _mode = State(initialValue: stored.flatMap(EditorMode.init(rawValue:)) ?? .edit)
+    let defaultMode = stored.flatMap(EditorMode.init(rawValue:)) ?? .edit
+    _mode = State(initialValue: path.map(CSVTable.isCSV) == true ? .preview : defaultMode)
   }
 
-  private var effectiveMode: EditorMode { doc.isMarkdown ? mode : .edit }
+  private var isCSV: Bool { CSVTable.isCSV(doc.url.path) }
+  private var fileSymbol: String {
+    if isCSV { return "tablecells" }
+    if doc.isNote { return "note.text" }
+    return doc.isMarkdown ? "doc.text" : "chevron.left.forwardslash.chevron.right"
+  }
+  private var effectiveMode: EditorMode { doc.isMarkdown || isCSV ? mode : .edit }
 
   var body: some View {
     VStack(spacing: 0) {
       ScratchBar(
         id: id,
-        symbol: doc.isNote ? "note.text" : (doc.isMarkdown ? "doc.text" : "chevron.left.forwardslash.chevron.right"),
+        symbol: fileSymbol,
         title: doc.title,
         detail: doc.isNote ? nil : (doc.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath,
         context: context
@@ -1501,19 +1532,19 @@ struct ScratchEditorView: View {
       // Closed, not just hidden or moved: `closed` saves synchronously before tidying up.
       if ScratchStore.shared.entry(id) == nil { doc.closed() } else { doc.save() }
     }
-    .task(id: doc.text) {
-      guard previewText != doc.text else { return }
+    .task(id: isCSV ? nil : doc.text) {
+      guard !isCSV, previewText != doc.text else { return }
       if effectiveMode != .edit { try? await Task.sleep(for: .milliseconds(150)) }
       if !Task.isCancelled { previewText = doc.text }
     }
     .onChange(of: doc.title) { _, t in ScratchStore.shared.update(id) { $0.title = t } }
-    .onChange(of: mode) { _, m in lastMode = m.rawValue }
+    .onChange(of: mode) { _, m in if !isCSV { lastMode = m.rawValue } }
     .background {
       if context.takesShortcuts && (context.isWindow || !AppModel.shared.markdownPanelFocused) {
         Group {
           Button("Save") { doc.save() }.keyboardShortcut("s", modifiers: .command)
           Button("Save As") { saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
-          if doc.isMarkdown {
+          if doc.isMarkdown || isCSV {
             Button("Toggle Preview") { mode = mode == .edit ? .split : (mode == .split ? .preview : .edit) }
               .keyboardShortcut("p", modifiers: [.command, .shift])
           }
@@ -1535,7 +1566,7 @@ struct ScratchEditorView: View {
   }
 
   @ViewBuilder private var controls: some View {
-    if doc.isMarkdown && doc.loadError == nil {
+    if (doc.isMarkdown || isCSV) && doc.loadError == nil {
       HStack(spacing: 2) {
         ForEach(EditorMode.allCases, id: \.self) { m in
           Button { mode = m } label: {
@@ -1551,8 +1582,7 @@ struct ScratchEditorView: View {
         }
       }
       .padding(2)
-      .background(Theme.bg, in: RoundedRectangle(cornerRadius: Theme.corner(5)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(5)).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.bg, radius: Theme.corner(5))
     }
     Menu {
       Button("Save As…") { saveAs() }
@@ -1589,12 +1619,27 @@ struct ScratchEditorView: View {
       // The editor keeps its identity across Source ⟷ Split, so the caret and undo survive.
       HSplitView {
         if effectiveMode != .preview {
-          PlainTextEditor(paneID: id, text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts)
+          PlainTextEditor(paneID: id, text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts,
+                          csvRevision: isCSV ? doc.textRevision : nil)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if effectiveMode != .edit {
-          MarkdownDocumentView(text: previewText, directory: doc.url.deletingLastPathComponent().path) { path in
-            openFromPreview(path)
+          Group {
+            if isCSV {
+              let projectID = ScratchStore.shared.entry(id)?.projectID
+              CSVDocumentPreview(text: doc.text, revision: doc.textRevision, path: doc.url.path,
+                                 project: model.projects.first { $0.id == projectID }, threadID: model.selection,
+                                 hasUnsavedEdits: doc.isDirty,
+                                 onDiscuss: { _ in if context.isWindow { model.showMainWindow() } })
+            } else {
+              // `open` depends only on the pane `id` and whether this is a window, so that is the owner.
+              MarkdownDocumentView(
+                text: previewText, directory: doc.url.deletingLastPathComponent().path,
+                linkOwner: "scratch-\(id)-\(context.isWindow)"
+              ) { path in
+                openFromPreview(path)
+              }
+            }
           }
           .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -1605,7 +1650,10 @@ struct ScratchEditorView: View {
   /// A local link clicked in the preview: text files open in an editor tab.
   private func openFromPreview(_ path: String) {
     let url = URL(fileURLWithPath: path)
-    if ["md", "markdown", "txt", "text"].contains(url.pathExtension.lowercased()) {
+    if CSVTable.isCSV(path) {
+      model.openPanelDocument(path, project: ScratchStore.shared.entry(id)?.projectID)
+      if context.isWindow, model.markdownDock?.isShown == true { model.showMainWindow() }
+    } else if ["md", "markdown", "txt", "text"].contains(url.pathExtension.lowercased()) {
       AppModel.shared.openInEditor(url)
     } else {
       NSWorkspace.shared.open(url)
@@ -1637,7 +1685,37 @@ final class ScratchTextView: NSTextView {
   /// 1-based line marked by a `file.md:line` jump. Drawn in the background so it never
   /// touches text storage, undo history or markdown styling.
   var highlightedLine: Int? {
-    didSet { if oldValue != highlightedLine { needsDisplay = true } }
+    didSet {
+      guard oldValue != highlightedLine else { return }
+      if highlightedLine != nil { observeTextEdits() }
+      needsDisplay = true
+    }
+  }
+  /// The marked line's range, kept until the characters change (`textRevision`), so a
+  /// redraw doesn't walk the text from its start.
+  private var lineCache = MarkdownLineCache()
+  /// Bumped on every change to the characters (typing, undo, a replacement from disk);
+  /// restyling only changes attributes and keeps it.
+  private var textRevision = 0
+  nonisolated(unsafe) private var editObserver: NSObjectProtocol?
+
+  deinit {
+    if let editObserver { NotificationCenter.default.removeObserver(editObserver) }
+  }
+
+  private func observeTextEdits() {
+    guard editObserver == nil, let storage = textStorage else { return }
+    editObserver = NotificationCenter.default.addObserver(
+      forName: NSTextStorage.didProcessEditingNotification, object: storage, queue: nil
+    ) { [weak self] note in
+      guard (note.object as? NSTextStorage)?.editedMask.contains(.editedCharacters) == true else { return }
+      MainActor.assumeIsolated { self?.textRevision += 1 }
+    }
+  }
+
+  private func lineRange(_ line: Int) -> (location: Int, length: Int)? {
+    observeTextEdits()
+    return lineCache.range(ofLine: line, revision: textRevision) { string }
   }
 
   override func drawBackground(in rect: NSRect) {
@@ -1653,9 +1731,7 @@ final class ScratchTextView: NSTextView {
 
   /// Bounding rect of 1-based `line` in view coordinates (covers wrapped visual lines too).
   func rectForLine(_ line: Int) -> NSRect? {
-    guard let layoutManager, let textContainer,
-      let found = MarkdownLineLocation.utf16Range(ofLine: line, in: string)
-    else { return nil }
+    guard let layoutManager, let textContainer, let found = lineRange(line) else { return nil }
     let totalLength = (string as NSString).length
     let origin = textContainerOrigin
     if found.location >= totalLength {
@@ -1680,7 +1756,7 @@ final class ScratchTextView: NSTextView {
   /// Put the caret on 1-based `line` and scroll it to roughly 40% from the top of the viewport.
   @discardableResult
   func scrollToLine(_ line: Int) -> Bool {
-    guard let found = MarkdownLineLocation.utf16Range(ofLine: line, in: string) else { return false }
+    guard let found = lineRange(line) else { return false }
     setSelectedRange(NSRange(location: found.location, length: 0))
     guard let clip = enclosingScrollView?.contentView else { return false }
     let visible = clip.bounds.height
@@ -1726,6 +1802,8 @@ struct PlainTextEditor: NSViewRepresentable {
   let reloads: Int
   /// Take keyboard focus when shown.
   let focus: Bool
+  /// A normalization-only CSV edit changes bytes even when AppKit's string compares equal.
+  var csvRevision: Int? = nil
   /// Color headings, code, links and list markers (`MarkdownSourceStyler`).
   var markdownStyling = false
   /// Line to scroll to and mark (a new `id` for the same line scrolls again).
@@ -1774,6 +1852,7 @@ struct PlainTextEditor: NSViewRepresentable {
     setText(tv, text)
     tv.delegate = context.coordinator
     context.coordinator.reloads = reloads
+    context.coordinator.csvRevision = csvRevision
     context.coordinator.restyle(tv)
     context.coordinator.apply(jump: lineJump, to: tv)
     if focus {
@@ -1794,7 +1873,15 @@ struct PlainTextEditor: NSViewRepresentable {
     }
     let reloaded = context.coordinator.reloads != reloads
     context.coordinator.reloads = reloads
-    if tv.string != text {
+    let changed: Bool
+    if let csvRevision {
+      changed = context.coordinator.csvRevision != csvRevision
+        && !FileTextBuffer.matches(tv.string, text, csv: true)
+    } else {
+      changed = tv.string != text
+    }
+    context.coordinator.csvRevision = csvRevision
+    if changed {
       // Replaced from disk: keep the caret roughly in place; old undo steps no longer apply.
       let selection = tv.selectedRange()
       setText(tv, text)
@@ -1839,6 +1926,7 @@ struct PlainTextEditor: NSViewRepresentable {
   final class Coordinator: NSObject, NSTextViewDelegate {
     var text: Binding<String>
     var reloads = 0
+    var csvRevision: Int?
     let styling: Bool
     /// The editor's own font. Not `tv.font`, which is the first character's (bold after a
     /// leading heading is styled).
