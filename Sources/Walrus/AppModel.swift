@@ -360,8 +360,9 @@ final class AppModel {
   private(set) var subagentBridgeRunning = false
   /// Non-nil → the detail area shows this project's GitHub issues & PRs instead of a thread.
   var githubProject: UUID?
-  /// The board temporarily occupies the detail area while the project workspace stays saved.
-  var kanbanProject: UUID?
+  /// Non-nil → the Sessions view (every project's sessions, or one project's) has the detail
+  /// area, and the sidebar lists projects to narrow it. The workspace stays as it was.
+  var sessionScope: SessionScope?
   /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
   var gitGraphProject: UUID?
   /// Non-nil → the detail area shows a new unified chat's composer for this project. No thread
@@ -508,7 +509,7 @@ final class AppModel {
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   func openInspector(_ tab: InspectorTab) {
-    kanbanProject = nil
+    sessionScope = nil
     openRambleID = nil
     newChatProject = nil  // the inspector sits beside the workspace a new chat covers
     inspectorTab = tab
@@ -517,7 +518,7 @@ final class AppModel {
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if kanbanProject == nil && githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
+    if sessionScope == nil && githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
       && showDiff && inspectorTab == tab
     {
       showDiff = false
@@ -1060,7 +1061,7 @@ final class AppModel {
   /// The boards that temporarily replace the workspace give way to it.
   func leaveBoards() {
     githubProject = nil
-    kanbanProject = nil
+    sessionScope = nil
     openRambleID = nil
     newChatProject = nil
     closeGitGraph()
@@ -1273,7 +1274,7 @@ final class AppModel {
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     githubProject = nil
-    kanbanProject = nil
+    sessionScope = nil
     if newChatProject != id { newChatProject = nil }
     closeGitGraph()
     if let d = openRambleID, rambles.first(where: { $0.id == d })?.projectID != id { openRambleID = nil }
@@ -1578,10 +1579,10 @@ final class AppModel {
     self[project: project.id] + archivedThreads.filter { $0.projectID == project.id }
   }
 
-  func openKanban(_ project: Project) {
-    if project.id != activeProjectID { switchProject(project.id) }
-    leaveBoards()
-    kanbanProject = project.id
+  /// Show the Sessions view. The active project stays the one to go back to.
+  func openSessions(_ scope: SessionScope = .all) {
+    if sessionScope == nil { leaveBoards() }
+    sessionScope = scope
   }
 
   @discardableResult
@@ -1910,7 +1911,7 @@ final class AppModel {
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
     if githubProject == project.id { closeGitHub() }
-    if kanbanProject == project.id { kanbanProject = nil }
+    if sessionScope?.projectID == project.id { sessionScope = .all }
     if gitGraphProject == project.id { closeGitGraph() }
     if newChatProject == project.id { newChatProject = nil }
     if newThreadProject?.id == project.id { newThreadProject = nil }
@@ -1945,7 +1946,7 @@ final class AppModel {
     lastAgent = agent
     if let i = projects.firstIndex(where: { $0.id == project.id }) { projects[i].lastAgent = agent }
     if select {
-      kanbanProject = nil
+      sessionScope = nil
       newChatProject = nil
       closeGitGraph()
       spaces.open(t.id, in: project.id)

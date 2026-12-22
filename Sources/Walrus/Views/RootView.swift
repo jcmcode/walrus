@@ -143,9 +143,8 @@ struct RootView: View {
   }
 
   @ViewBuilder private var detail: some View {
-    if let id = model.kanbanProject, let project = model.projects.first(where: { $0.id == id }) {
-      SessionKanbanView(project: project)
-        .id(id)
+    if let scope = model.sessionScope {
+      SessionsView(scope: scope)
     } else if let ramble = model.openRamble {
       RambleView(ramble: ramble)
         .id(ramble.id)
@@ -231,7 +230,8 @@ private struct SelectedActivityRail: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    if let thread = model.chromeThread {
+    // The rail is about the open chat, which the Sessions view covers.
+    if model.sessionScope == nil, let thread = model.chromeThread {
       ActivityRail(git: git, thread: thread)
     } else if !Theme.isGlass {
       Color.clear.frame(width: 8)  // the sheet's margin, where the rail would be

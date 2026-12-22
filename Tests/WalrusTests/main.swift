@@ -71,6 +71,7 @@ runSuites([
   ("sidebar-order.pins", sidebarPinTests),
   ("projects.manage", projectManagementTests),
   ("session-kanban", sessionKanbanTests),
+  ("session.overview", sessionOverviewTests),
   ("transcript-layout", transcriptLayoutTests),
   ("transcript-layout.output-preview", outputPreviewTests),
   ("transcript-tools.navigation", transcriptNavigationTests),

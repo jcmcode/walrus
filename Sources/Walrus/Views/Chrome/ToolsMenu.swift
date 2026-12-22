@@ -27,7 +27,6 @@ struct ToolsList: View {
   let dismiss: () -> Void
 
   var body: some View {
-    let project = model.newThreadTarget
     VStack(alignment: .leading, spacing: 2) {
       SectionLabel("Plan").padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 2)
       row("Ramble", "Think out loud, approve tasks", symbol: "waveform", key: "⇧⌘B",
@@ -37,12 +36,8 @@ struct ToolsList: View {
           model.openStatus()
         }
       }
-      if let project {
-        row("Session Board", "Every chat, by what it's waiting on", symbol: "rectangle.split.3x1",
-            active: model.kanbanProject != nil) {
-          if model.kanbanProject != nil { model.kanbanProject = nil } else { model.openKanban(project) }
-        }
-      }
+      row("All Sessions", "Every project, by what's waiting", symbol: SessionsView.symbol, key: "⇧⌘K",
+          active: model.sessionScope != nil) { model.toggleSessions() }
       SectionLabel("Repository").padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
       row("GitHub", "Issues and pull requests", symbol: "tray.full", key: "⇧⌘G", active: model.githubProject != nil) {
         if model.githubProject != nil {

@@ -7,10 +7,10 @@ import WalrusCore
 /// live model. Moving between split panes (⌥⌘←/→) and closing one (⌘W) are
 /// `AppModel.cyclePane` and `performCloseCommand`.
 extension AppModel {
-  /// The panes are what the main window shows: not the Session Board, a Ramble, GitHub or
+  /// The panes are what the main window shows: not the Sessions view, a Ramble, GitHub or
   /// the branch graph, each of which replaces the workspace (see `RootView.detail`).
   var showingWorkspace: Bool {
-    kanbanProject == nil && openRambleID == nil && githubProject == nil && gitGraphProject == nil
+    sessionScope == nil && openRambleID == nil && githubProject == nil && gitGraphProject == nil
       && newChatProject == nil
   }
 
@@ -115,13 +115,13 @@ extension AppModel {
     }
   }
 
-  /// Session Board for the project New Thread would use; again to go back to the workspace.
-  func toggleSessionBoard() {
-    if kanbanProject != nil {
-      kanbanProject = nil
-    } else if let project = newThreadTarget {
+  /// The Sessions view, showing every project; again to go back to the project.
+  func toggleSessions() {
+    if sessionScope != nil {
+      sessionScope = nil
+    } else if !projects.isEmpty {
       showMainWindow()
-      openKanban(project)
+      openSessions()
     }
   }
 
@@ -230,7 +230,7 @@ enum NavigationKeys {
   }
 }
 
-/// Thread menu: Session Board and the thread-stepping commands.
+/// Thread menu: the Sessions view and the thread-stepping commands.
 struct ThreadNavigationCommands: View {
   let model: AppModel
   /// Which threads there are to step through depends on the sidebar's scope, which only
@@ -239,7 +239,8 @@ struct ThreadNavigationCommands: View {
 
   var body: some View {
     let _ = allProjects
-    Button("Session Board") { model.toggleSessionBoard() }
+    Button("All Sessions") { model.toggleSessions() }
+      .keyboardShortcut("k", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
     Divider()
     Button("Next Thread") { NavigationKeys.run(.cycle(1), model: model) }

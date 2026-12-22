@@ -50,6 +50,81 @@ struct SidebarView: View {
 
   var body: some View {
     VStack(spacing: 0) {
+      if !model.projects.isEmpty { SidebarModeSwitch() }
+      if let scope = model.sessionScope {
+        SessionProjectList(scope: scope)
+      } else {
+        projectChats
+      }
+      Hairline()
+      // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
+      UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
+    }
+    .themedSurface(.sidebar)
+    .onDisappear { drag.clear() }
+    .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
+      if requested {
+        model.sessionScope = nil
+        filterShown = true
+        filterFocused = true  // already open; a new field focuses itself
+        model.sidebarFilterRequested = false
+      }
+    }
+    // The command palette's Rename and Delete use this sidebar's editor and confirmation.
+    .onChange(of: model.threadRenameRequest, initial: true) { _, id in
+      guard let id else { return }
+      model.threadRenameRequest = nil
+      model.sessionScope = nil
+      guard let thread = model.threadInfo(for: id), !thread.archived else { return }
+      revealForRename(thread)
+      beginRename(thread)
+    }
+    .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
+      guard let id else { return }
+      model.threadDeleteRequest = nil
+      pendingDelete = model.threadInfo(for: id).map { .thread($0) }
+    }
+    .confirmationDialog(
+      deleteTitle,
+      isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+      titleVisibility: .visible
+    ) {
+      switch pendingDelete {
+      case .thread(let thread):
+        Button("Delete Thread", role: .destructive) {
+          model.deleteThread(thread)
+          pendingDelete = nil
+        }
+        if !thread.archived {
+          Button(model.archiveTitle(for: thread, verb: "Archive Instead")) {
+            model.archiveThread(thread)
+            pendingDelete = nil
+          }
+        }
+      case .archived(let ids):
+        Button("Delete All Archived", role: .destructive) {
+          model.deleteArchivedThreads(ids)
+          pendingDelete = nil
+        }
+      case nil: EmptyView()
+      }
+      Button("Cancel", role: .cancel) { pendingDelete = nil }
+    } message: {
+      switch pendingDelete {
+      case .thread(let thread): Text(threadDeleteMessage(thread))
+      case .archived(let ids):
+        let archived = ArchivedThreads.stillDeletable(ids, in: model.threads)
+        Text(
+          ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
+            .bulkMessage(count: archived.count, missingWorktrees: model.missingWorktrees))
+      case nil: EmptyView()
+      }
+    }
+  }
+
+  /// The project view of the sidebar: the open project's chats, terminals and notes.
+  private var projectChats: some View {
+    VStack(spacing: 0) {
       if !model.projects.isEmpty { ProjectSwitcher() }
       newChatButton
       sectionHeader
@@ -102,67 +177,6 @@ struct SidebarView: View {
         .scrollBounceBehavior(.basedOnSize)
         .frame(maxHeight: 190)
         .fixedSize(horizontal: false, vertical: true)
-      }
-      Hairline()
-      // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
-      UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
-    }
-    .themedSurface(.sidebar)
-    .onDisappear { drag.clear() }
-    .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
-      if requested {
-        filterShown = true
-        filterFocused = true  // already open; a new field focuses itself
-        model.sidebarFilterRequested = false
-      }
-    }
-    // The command palette's Rename and Delete use this sidebar's editor and confirmation.
-    .onChange(of: model.threadRenameRequest, initial: true) { _, id in
-      guard let id else { return }
-      model.threadRenameRequest = nil
-      guard let thread = model.threadInfo(for: id), !thread.archived else { return }
-      revealForRename(thread)
-      beginRename(thread)
-    }
-    .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
-      guard let id else { return }
-      model.threadDeleteRequest = nil
-      pendingDelete = model.threadInfo(for: id).map { .thread($0) }
-    }
-    .confirmationDialog(
-      deleteTitle,
-      isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
-      titleVisibility: .visible
-    ) {
-      switch pendingDelete {
-      case .thread(let thread):
-        Button("Delete Thread", role: .destructive) {
-          model.deleteThread(thread)
-          pendingDelete = nil
-        }
-        if !thread.archived {
-          Button(model.archiveTitle(for: thread, verb: "Archive Instead")) {
-            model.archiveThread(thread)
-            pendingDelete = nil
-          }
-        }
-      case .archived(let ids):
-        Button("Delete All Archived", role: .destructive) {
-          model.deleteArchivedThreads(ids)
-          pendingDelete = nil
-        }
-      case nil: EmptyView()
-      }
-      Button("Cancel", role: .cancel) { pendingDelete = nil }
-    } message: {
-      switch pendingDelete {
-      case .thread(let thread): Text(threadDeleteMessage(thread))
-      case .archived(let ids):
-        let archived = ArchivedThreads.stillDeletable(ids, in: model.threads)
-        Text(
-          ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
-            .bulkMessage(count: archived.count, missingWorktrees: model.missingWorktrees))
-      case nil: EmptyView()
       }
     }
   }
@@ -686,8 +700,6 @@ struct ProjectHeader: View {
 
       GitHubSidebarBadge(project: project)
         .fixedSize()
-
-      ProjectKanbanButton(project: project)
 
       Button {
         model.switchProject(project.id)

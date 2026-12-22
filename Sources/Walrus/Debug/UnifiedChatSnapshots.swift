@@ -176,9 +176,9 @@ enum UnifiedChatSnapshots: SnapshotArea {
     check(model.newChatProject == project.id && model.newThreadProject == nil,
       "unified chats by default: New Thread opens a new chat")
     check(!model.showingWorkspace, "a new chat replaces the workspace")
-    model.openKanban(project)
+    model.openSessions(.project(project.id))
     check(model.newChatProject == nil, "another board closes the new chat")
-    model.kanbanProject = nil
+    model.sessionScope = nil
 
     model.openNewSession(in: project, unified: false)
     check(model.newThreadSheetForced && model.newThreadProject?.id == project.id,

@@ -24,11 +24,12 @@ enum NavigationPalette {
     }
 
     // App-wide.
-    if let project = model.newThreadTarget {
+    if !model.projects.isEmpty {
       add(
-        "board", model.kanbanProject != nil ? "Close Session Board" : "Session Board — \(project.name)",
-        symbol: "rectangle.split.3x1", tint: Theme.accent, search: "kanban board sessions columns"
-      ) { model.toggleSessionBoard() }
+        "sessions", model.sessionScope != nil ? "Back to Project" : "All Sessions",
+        subtitle: model.sessionScope != nil ? "" : "Every project's sessions, by what they're waiting on",
+        symbol: SessionsView.symbol, tint: Theme.accent, shortcut: "⇧⌘K", search: "kanban session board overview columns"
+      ) { model.toggleSessions() }
     }
     if let thread = model.browserThread {
       add(

@@ -91,7 +91,7 @@ enum ThreadNavSnapshots: SnapshotArea {
       ["Focus Next Pane", "Focus Previous Pane", "Zoom Pane", "Close Pane"].allSatisfy(paneTitles.contains)
         && !paneTitles.contains("Split Right") && !paneTitles.contains { $0.hasPrefix("Focus Pane ") },
       "\(paneTitles)")
-    model.openKanban(p1)
+    model.openSessions(.project(p1.id))
     model.threadBecameVisible()
     check("not read behind the Session Board", model[unread: unread.id] && model.watchedThread == nil)
     check("threads still step behind the board", model.canNavigate(.cycle(1), from: .palette))
@@ -101,7 +101,7 @@ enum ThreadNavSnapshots: SnapshotArea {
     check("palette hides close and zoom behind the board",
       !boardTitles.contains("Close Pane") && !boardTitles.contains("Zoom Pane") && boardTitles.contains("Next Thread")
         && boardTitles.contains("Focus Next Pane"))
-    model.toggleSessionBoard()
+    model.toggleSessions()
     model.threadBecameVisible()
     check("read once the board closes", !model[unread: unread.id])
     postFinished(unread)
@@ -260,9 +260,9 @@ enum ThreadNavSnapshots: SnapshotArea {
     check("focus previous pane", model.selection == waiting.id)
     model.cyclePane(by: 1)
     // From a board, moving to a pane leaves the board (as the menu item does).
-    model.openKanban(p1)
+    model.openSessions(.project(p1.id))
     model.cyclePane(by: 1)
-    check("focus next pane leaves the board", model.kanbanProject == nil && model.selection == unread.id)
+    check("focus next pane leaves the board", model.sessionScope == nil && model.selection == unread.id)
     model.cyclePane(by: -1)
     // What ⌘W does to a chat pane (`performCloseCommand` needs a key window, so its pane step).
     if let active = model.workspace.active { model.closePane(active) }
@@ -429,7 +429,7 @@ enum ThreadNavSnapshots: SnapshotArea {
       "Rename Thread…", "Archive Thread", "Delete Thread…",
     ]
     let missing = expected.filter { !titles.contains($0) }
-    check("palette items", missing.isEmpty && titles.contains { $0.hasPrefix("Session Board") }, "missing \(missing) in \(titles)")
+    check("palette items", missing.isEmpty && titles.contains { $0 == "All Sessions" }, "missing \(missing) in \(titles)")
     check("palette ids unique", Set(NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.id)).count == titles.count)
 
     // The menu shortcuts, when AppKit has built the menu this early.
@@ -461,7 +461,7 @@ enum ThreadNavSnapshots: SnapshotArea {
         check("menu \(title)", found.keyEquivalent.lowercased() == key && held == modifiers,
               "key \(found.keyEquivalent.unicodeScalars.map(\.value)) mods \(held.rawValue)")
       }
-      check("menu Session Board", item("Session Board", in: menu) != nil)
+      check("menu All Sessions", item("All Sessions", in: menu) != nil)
       // One command per key: the directional pane items and ⇧⌘W Close Pane are gone.
       let gone = ["Close Pane", "Focus Pane Left", "Focus Pane Right", "Focus Pane Up", "Focus Pane Down"]
         .filter { item($0, in: menu) != nil }

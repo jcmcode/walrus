@@ -131,14 +131,16 @@ agent session instead, which keeps the agent you pick first; Settings › Genera
 The New Agent Session sheet remembers the model, effort and mode you last chose for each agent, and
 names a new worktree's branch from your first message when you leave the name empty.
 
-Click the board icon beside a project to open its **Session Board**. The icon stays visible at
-narrow sidebar widths. Long project names truncate so the thread count and row actions still fit.
-Threads start in Ready, Working, Needs Input, or Done based on their live status. Errors appear
-in Needs Input and archived threads start in Done. Drag a card across columns to pin it or
-within a column to reorder it. The card menu lets you rename the thread, move it, or choose
-**Follow Live Status** to restore automatic placement. Walrus remembers the order and pins
-for each project. Click a card to open its thread. Moving cards changes their board placement
-independently of archiving or restoring a thread.
+The switch at the top of the sidebar moves between two views. **Project** is one project with its
+chats. **Sessions** (⇧⌘K) shows every project's sessions at once, and the sidebar lists your
+projects so you can narrow it to one. An amber count on the switch says how many wait for you.
+
+See sessions as a board or as a list by project, and filter them by title, branch, agent or
+project. The board's columns are Needs you, Working, Ready and Done. Cards follow each session's
+live status: errors count as Needs you, and archived threads as Done. Drag a card to another column
+to keep it there, or choose **Follow Live Status** in its menu to undo that. With one project
+selected you can also drag cards into your own order. Click a session to open it in its project.
+Moving cards never archives or restores a thread.
 
 Press ⌃⌘S to collapse the sidebar to a strip of agent logos. A line separates projects, and a
 tinted band ties each group’s threads together. Hover over a logo for the full thread name,
@@ -183,6 +185,7 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌘N / ⇧⌘N | New chat / new agent session |
 | ⌘O | Add project |
 | ⌘K | Command palette |
+| ⇧⌘K | All sessions / back to the project |
 | ⌘T | New terminal beside the current chat (a project terminal without one) |
 | ⌘J | Toggle terminal drawer |
 | ⇧⌘T | Switch thread between Chat and the agent's Terminal UI |

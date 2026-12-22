@@ -40,9 +40,6 @@ struct ProjectSwitcher: View {
       }
       .buttonStyle(.plain)
       .help("Switch project (⌃1–9, ⇧⌘])")
-      if let project {
-        ProjectKanbanButton(project: project) { open = false }
-      }
     }
     .padding(.leading, 8).padding(.trailing, 6)
     .background(
@@ -150,7 +147,6 @@ private struct ProjectSwitcherRow: View {
         }
         .padding(.horizontal, 8).frame(height: 38)
       }
-      ProjectKanbanButton(project: project, onOpen: dismiss)
     }
     .contextMenu { ProjectContextMenu(project: project) }
   }
@@ -220,7 +216,7 @@ struct ProjectContextMenu: View {
     }
     NewSessionMenuItems(project: current)
     Button("New Group…") { model.threadGroupEditor = ThreadGroupEditRequest(projectID: current.id) }
-    Button("Session Board") { model.openKanban(current) }
+    Button("Show Sessions") { model.openSessions(.project(current.id)) }
     Button("GitHub Issues & PRs") { model.openGitHub(current) }
     Button("Refresh GitHub") { model.refreshGitHub(current) }
     Divider()
