@@ -19,6 +19,8 @@ final class DragPreview<Zone: Equatable> {
   @ObservationIgnored private var shownBy: AnyHashable?
   /// True from drag start until the drag ends, so views can do drag-only work (like measuring rows) only then.
   private(set) var active = false
+  /// The drag is a whole group, not a chat. Set with `active`, which views observe.
+  @ObservationIgnored private(set) var movesGroup = false
   @ObservationIgnored private var watchdog: Timer?
 
   func show(_ zone: Zone?, on id: UUID, by source: AnyHashable? = nil) {
@@ -30,7 +32,10 @@ final class DragPreview<Zone: Equatable> {
 
   func trackDrag() {
     guard watchdog == nil else { return }
-    if !active { active = true }
+    if !active {
+      movesGroup = ThreadGroupDrag.source != nil
+      active = true
+    }
     let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         if NSEvent.pressedMouseButtons & 1 == 0 || !NSApp.isActive { self?.clear() }

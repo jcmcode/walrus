@@ -393,7 +393,7 @@ struct SidebarView: View {
     HStack(spacing: 2) {
       SectionLabel(allProjects ? "All projects" : "Chats")
       Spacer(minLength: 0)
-      if drag.active {
+      if drag.active && !drag.movesGroup {
         // Only a drag needs a target here; the menu makes a group otherwise.
         Text("New Group")
           .fixedSize()

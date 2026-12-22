@@ -85,7 +85,7 @@ struct MenuBarPanelView: View {
       UsagePanel()
       divider
       VStack(spacing: 0) {
-        PanelButton(title: "New Thread", symbol: "plus", shortcut: "⌘N", action: onNewThread)
+        PanelButton(title: "New Chat", symbol: "square.and.pencil", shortcut: "⌘N", action: onNewThread)
           .disabled(model.projects.isEmpty)
         PanelButton(title: "Open Walrus", symbol: "macwindow", shortcut: nil, action: onOpen)
         PanelButton(title: "Quit Walrus", symbol: "power", shortcut: "⌘Q", action: onQuit)

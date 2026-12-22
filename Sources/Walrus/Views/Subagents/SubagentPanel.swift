@@ -9,7 +9,9 @@ import WalrusCore
 // MARK: - State
 
 /// Whether a chat's subagent panel is open. A reference the chat's column never reads, so
-/// opening the panel or a subagent starting doesn't re-evaluate the transcript.
+/// opening the panel or a subagent starting doesn't re-evaluate the transcript. Kept per chat
+/// for the life of the app (`of(_:)`): a pane's view is destroyed when its chat leaves the
+/// screen, and closing the panel has to outlast that.
 @MainActor
 @Observable
 final class SubagentPanelState {
@@ -17,20 +19,24 @@ final class SubagentPanelState {
   /// The panel opens beside the chat only while the conversation keeps a readable width.
   nonisolated static let minimumPaneWidth: CGFloat = 460 + panelWidth
 
-  /// The pane is wide enough for the panel.
-  var wide = false
+  private static var states: [UUID: SubagentPanelState] = [:]
+
+  static func of(_ thread: UUID) -> SubagentPanelState {
+    if let state = states[thread] { return state }
+    let state = SubagentPanelState()
+    states[thread] = state
+    return state
+  }
+
   /// The user's own choice for this chat; nil follows `activated`.
   var choice: Bool?
   /// A subagent has run while this chat was open. It stays set when they finish, so results
   /// don't slide away as they land; a chat whose subagents all finished long ago opens closed.
   var activated = false
 
-  var isOpen: Bool { wide && (choice ?? activated) }
-
-  func reset() {
-    choice = nil
-    activated = false
-  }
+  /// `active` (a subagent is running now) counts at once, before `activated` is recorded, so a
+  /// chat that opens with one running is laid out once, with the panel.
+  func isOpen(wide: Bool, active: Bool) -> Bool { wide && (choice ?? (activated || active)) }
 }
 
 /// One subagent's state, the same for both kinds.
@@ -130,7 +136,10 @@ struct SubagentButton: View {
   let session: ThreadSession
   /// False inside the detail sheet itself, where a pick pushes onto the open stack.
   var presentsSheet = true
+  /// This chat's side panel; nil where there is none.
   var panel: SubagentPanelState?
+  /// The pane has room for `panel`.
+  var wide = false
   @Environment(AppModel.self) private var model
   @State private var listShown = false
   /// Holds the detail sheet for one run loop tick while the popover finishes closing.
@@ -148,7 +157,7 @@ struct SubagentButton: View {
     }
     .onChange(of: roster.isEmpty) { _, empty in if empty { listShown = false } }
     // The panel took over (the pane got wider): don't leave the same tree open twice.
-    .onChange(of: panel?.isOpen ?? false) { _, open in if open { listShown = false } }
+    .onChange(of: panelOpen(roster)) { _, open in if open { listShown = false } }
     // A row in the popover opened a subagent: close the popover first, then open the sheet
     // on the next run loop tick so AppKit never presents a sheet over an open popover.
     .onChange(of: nav.path) { _, path in
@@ -196,14 +205,18 @@ struct SubagentButton: View {
       set: { if !$0 { nav.close() } })
   }
 
+  private func panelOpen(_ roster: SubagentRoster) -> Bool {
+    panel?.isOpen(wide: wide, active: roster.active > 0) ?? false
+  }
+
   private func button(_ roster: SubagentRoster) -> some View {
-    let open = panel?.isOpen == true || listShown
+    let open = panelOpen(roster) || listShown
     let total = roster.phases.count
     let waiting = roster.count(.waiting)
     let title = total == 1 ? "1 subagent" : "\(total) subagents"
     let shape = RoundedRectangle(cornerRadius: Theme.radius)
     return Button {
-      if let panel, panel.wide { panel.choice = !panel.isOpen } else { listShown.toggle() }
+      if let panel, wide { panel.choice = !panelOpen(roster) } else { listShown.toggle() }
     } label: {
       ViewThatFits(in: .horizontal) {
         label(title, roster: roster, waiting: waiting)
@@ -266,12 +279,13 @@ struct ChatBesidePanel: Layout {
 struct SubagentSidePanel: View {
   let session: ThreadSession
   let panel: SubagentPanelState
+  let wide: Bool
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     let roster = SubagentRoster(session, model: model)
-    let open = panel.isOpen && !roster.isEmpty
+    let open = panel.isOpen(wide: wide, active: roster.active > 0) && !roster.isEmpty
     // The width changes at once and only the panel's contents slide: animating the width would
     // lay out the whole transcript again on every frame.
     HStack(spacing: 0) {
@@ -290,7 +304,6 @@ struct SubagentSidePanel: View {
     .onChange(of: roster.active > 0, initial: true) { _, active in
       if active { panel.activated = true }
     }
-    .onChange(of: session.thread.id) { panel.reset() }
   }
 }
 
@@ -385,7 +398,8 @@ private struct SubagentProgress: View {
   var body: some View {
     // Finished first, so the bar fills from the left as subagents report back.
     let sorted = phases.sorted { $0.rawValue > $1.rawValue }
-    HStack(spacing: 3) {
+    // The gaps alone would outgrow the panel with very many.
+    HStack(spacing: sorted.count > 24 ? 0 : 3) {
       ForEach(Array(sorted.enumerated()), id: \.offset) { _, phase in
         Capsule().fill(phase.color(Theme.blue).opacity(phase == .running ? 0.55 : 1))
           .frame(height: 4)
@@ -414,22 +428,28 @@ private struct SubagentGroupLabel: View {
       .padding(.leading, TreeMetrics.gutter).padding(.top, 14).padding(.bottom, 2)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(alignment: .leading) {
-        TreeBranch(turns: false, continues: !last, flow: nil).frame(width: TreeMetrics.gutter)
+        TreeBranch(turns: false, continues: !last, flow: nil, line: Theme.borderStrong, animate: false).frame(width: TreeMetrics.gutter)
       }
   }
 }
 
 /// A subagent on its branch, with room below for subagents of its own.
-private struct SubagentNode<Trailing: View, Nested: View>: View {
+private struct SubagentNode<Trailing: View, Accessory: View, RowMenu: View, Nested: View>: View {
   let agent: String
   let name: String
   let caption: String
   let activity: String?
   let phase: SubagentPhase
   let last: Bool
+  let hasNested: Bool
   let help: String
   let open: () -> Void
   @ViewBuilder let trailing: () -> Trailing
+  /// Beside the row's button, for a control of its own.
+  @ViewBuilder let accessory: () -> Accessory
+  /// For this row only: a menu on the whole node would also answer for the nested rows, and
+  /// offer to delete the parent from its child.
+  @ViewBuilder let menu: () -> RowMenu
   @ViewBuilder let nested: () -> Nested
   @State private var hover = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -472,18 +492,28 @@ private struct SubagentNode<Trailing: View, Nested: View>: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel("\(name), \(caption), \(phase.label)")
+        accessory().padding(.top, TreeMetrics.top)
+      }
+      .background(alignment: .topLeading) {
+        // Joins the tile to the branches below it.
+        if hasNested {
+          Rectangle().fill(Theme.borderStrong).frame(width: 1.25)
+            .padding(.top, TreeMetrics.top + TreeMetrics.tile).padding(.leading, TreeMetrics.trunk - 0.625)
+        }
       }
       .background { shape.fill(hover ? Theme.raised : .clear).padding(.leading, -2).padding(.vertical, 2) }
       .onHover { hover = $0 }
-      .help(help)
-      .accessibilityElement(children: .combine)
-      .accessibilityLabel("\(name), \(caption), \(phase.label)")
-      .accessibilityAddTraits(.isButton)
+      .contentShape(Rectangle())
+      .contextMenu { menu() }
       nested()
     }
     .padding(.leading, TreeMetrics.gutter)
     .background(alignment: .leading) {
-      TreeBranch(turns: true, continues: !last, flow: phase.isActive ? phase.color(tint) : nil)
+      TreeBranch(
+        turns: true, continues: !last, flow: phase.isActive ? phase.color(tint) : nil, line: Theme.borderStrong,
+        animate: AppActivity.shared.isForeground && !reduceMotion)
         .frame(width: TreeMetrics.gutter)
     }
   }
@@ -510,9 +540,16 @@ private struct WalrusSubagentNode: View {
       agent: thread.agent, name: crossSubagentName(thread),
       caption: agentName + (tools > 0 ? (tools == 1 ? ", 1 tool" : ", \(tools) tools") : ""),
       activity: crossSubagentActivityLine(live), phase: phase, last: last,
+      hasNested: !children.isEmpty || !running.isEmpty,
       help: "Open this \(agentName) session", open: open
     ) {
-      if let page = model.browsers.page(thread: thread.id) { ShowBrowserButton(page: page, compact: true) }
+      EmptyView()
+    } accessory: {
+      if let page = model.browsers.page(thread: thread.id) {
+        ShowBrowserButton(page: page, compact: true).padding(.trailing, 6)
+      }
+    } menu: {
+      menuItems(live)
     } nested: {
       ForEach(children) { child in
         WalrusSubagentNode(
@@ -525,25 +562,26 @@ private struct WalrusSubagentNode: View {
           last: entry.id == running.last?.id)
       }
     }
-    .contextMenu {
-      Button("Open", action: open)
-      Button("Open in Split Pane") { model.placeThread(thread.id, beside: owner, edge: .trailing) }
-      if live?.isBusy == true { Button("Stop Subagent") { live?.cancel() } }
-      Divider()
-      Button("Copy Subagent ID") { copySubagentID(thread.id) }
-      if thread.isWorktree {
-        Button("Reveal Worktree in Finder") {
-          NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
-        }
+  }
+
+  @ViewBuilder private func menuItems(_ live: ThreadSession?) -> some View {
+    Button("Open", action: open)
+    Button("Open in Split Pane") { model.placeThread(thread.id, beside: owner, edge: .trailing) }
+    if live?.isBusy == true { Button("Stop Subagent") { live?.cancel() } }
+    Divider()
+    Button("Copy Subagent ID") { copySubagentID(thread.id) }
+    if thread.isWorktree {
+      Button("Reveal Worktree in Finder") {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
       }
-      WorktreeMenuItems(thread: thread)
-      Divider()
-      Button("Delete Subagent", role: .destructive) {
-        if SubagentNavigator.shared.path.contains(.session(threadID: thread.id)) {
-          SubagentNavigator.shared.close()
-        }
-        model.deleteThread(thread)
+    }
+    WorktreeMenuItems(thread: thread)
+    Divider()
+    Button("Delete Subagent", role: .destructive) {
+      if SubagentNavigator.shared.path.contains(.session(threadID: thread.id)) {
+        SubagentNavigator.shared.close()
       }
+      model.deleteThread(thread)
     }
   }
 
@@ -567,7 +605,7 @@ private struct NativeSubagentNode: View {
     let info = entry.info
     SubagentNode(
       agent: agent, name: subagentName(info), caption: info.agentType ?? "Subagent",
-      activity: subagentActivityLine(info), phase: SubagentPhase(info.status), last: last,
+      activity: subagentActivityLine(info), phase: SubagentPhase(info.status), last: last, hasNested: false,
       help: info.prompt.map(subagentFirstLine) ?? "Open this subagent's transcript"
     ) {
       SubagentNavigator.shared.select(
@@ -575,6 +613,13 @@ private struct NativeSubagentNode: View {
     } trailing: {
       Spacer(minLength: 4)
       ElapsedText(info: info, size: 10.5, color: Theme.textMuted)
+    } accessory: {
+      EmptyView()
+    } menu: {
+      Button("Open") {
+        SubagentNavigator.shared.select(
+          .native(toolID: entry.id, ownerThreadID: owner), inSheet: inSheet, owner: sheetOwner)
+      }
     } nested: {
       EmptyView()
     }
@@ -691,14 +736,18 @@ struct TreeBranch: NSViewRepresentable {
   let continues: Bool
   /// The pulse's color while the subagent is active.
   let flow: Color?
+  /// Passed in, like the pulse's state, rather than read in `updateNSView`: a theme switch or
+  /// the app leaving the foreground then always reaches the layers (see `StatusHalo`).
+  let line: Color
+  let animate: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   func makeNSView(context: Context) -> BranchView { BranchView() }
 
   func updateNSView(_ view: BranchView, context: Context) {
     view.show(
-      turns: turns, continues: continues, line: NSColor(Theme.borderStrong), flow: flow.map { NSColor($0) },
-      animate: AppActivity.shared.isForeground && !reduceMotion, drawIn: !reduceMotion)
+      turns: turns, continues: continues, line: NSColor(line), flow: flow.map { NSColor($0) },
+      animate: animate, drawIn: !reduceMotion)
   }
 
   final class BranchView: NSView {

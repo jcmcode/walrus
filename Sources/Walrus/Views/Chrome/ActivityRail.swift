@@ -4,8 +4,8 @@ import WalrusCore
 
 /// The rail on the window's right edge: the one place for the open chat's code and git. Every
 /// button has its name under its icon. Panels first (Changes with a changed-file count, Files,
-/// GitHub, the branch graph), then the branch's pull request and checks, then sync. Push and
-/// Pull appear only when there is something to push or pull. Panel buttons toggle the
+/// GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
+/// (Publish on a branch with no upstream) and Pull appear only when they apply. Panel buttons toggle the
 /// InspectorPanel to that tab.
 struct ActivityRail: View {
   @Environment(AppModel.self) private var model
@@ -18,7 +18,7 @@ struct ActivityRail: View {
   var body: some View {
     let s = git.summary
     let inspector = model.showDiff && model.githubProject == nil && model.kanbanProject == nil
-      && model.gitGraphProject == nil && !model.showingNewChat
+      && model.gitGraphProject == nil && model.openRambleID == nil && !model.showingNewChat
     // Nothing writes to a checkout that is missing or on its way out.
     let locked = model.worktreeUnavailable(thread.id)
     VStack(spacing: 2) {
@@ -63,7 +63,6 @@ struct ActivityRail: View {
             badge: GitSyncSummary.badge(s.ahead), busy: git.busy == "push"
           ) { git.push() }
           .disabled(locked || git.busy != nil)
-          .transition(.opacity)
         }
         if s.canPull || git.busy == "pull" {
           RailButton(
@@ -71,15 +70,14 @@ struct ActivityRail: View {
             badgeColor: Theme.blue, busy: git.busy == "pull"
           ) { git.pull() }
           .disabled(locked || git.busy != nil)
-          .transition(.opacity)
         }
-        RailButton(
-          "Fetch", symbol: "arrow.triangle.2.circlepath", help: "Fetch from the remote", busy: git.busy == "fetch"
-        ) { git.fetch() }
-        .disabled(locked || git.busy != nil)
       }
+      // Always there: the summary is briefly nil while another checkout is read.
+      RailButton(
+        "Fetch", symbol: "arrow.triangle.2.circlepath", help: "Fetch from the remote", busy: git.busy == "fetch"
+      ) { git.fetch() }
+      .disabled(locked || s == nil || git.busy != nil)
     }
-    .animation(Theme.snappy, value: s)
     .padding(.vertical, 7)
     .frame(width: Theme.railWidth)
     .frame(maxHeight: .infinity)

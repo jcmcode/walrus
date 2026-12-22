@@ -89,9 +89,11 @@ struct ToolBody: View {
           }
           .buttonStyle(.plain)
         } else {
-          let command = tool.plainCommand
-          SectionLabel(command == nil ? "Input" : "Command")
-          OutputText(text: command ?? raw, maxHeight: 120, disclosure: disclosure, index: nil)
+          let request = CommandRequest(tool)
+          SectionLabel(request == nil ? "Input" : "Command")
+          OutputText(
+            text: request?.command ?? CommandRequest.visible(raw), maxHeight: 120, disclosure: disclosure, index: nil)
+          if let request { CommandFields(fields: request.fields) }
         }
       }
     }
@@ -99,19 +101,6 @@ struct ToolBody: View {
 }
 
 extension ToolInfo {
-  /// The shell command when that is all the input holds, so it can be read as typed instead of
-  /// as escaped JSON. Nil when anything else is set (a working directory, a timeout, a sandbox
-  /// override): hiding those from someone approving the call would misstate it. An agent's own
-  /// description of the command is not part of what runs.
-  fileprivate var plainCommand: String? {
-    guard let raw = rawInput, let data = raw.data(using: .utf8),
-      let input = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let command = input["command"] as? String, !command.isEmpty,
-      input.keys.allSatisfy({ $0 == "command" || $0 == "description" })
-    else { return nil }
-    return command
-  }
-
   fileprivate var hasDiff: Bool {
     content.contains { if case .diff = $0 { return true } else { return false } }
   }
@@ -400,6 +389,58 @@ struct PlanCard: View {
   }
 }
 
+/// The fields sent beside a command, one per line.
+private struct CommandFields: View {
+  let fields: [CommandRequest.Field]
+
+  var body: some View {
+    if !fields.isEmpty {
+      Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
+        ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+          GridRow {
+            Text(field.name).font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
+            Text(field.value).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+        }
+      }
+      .textSelection(.enabled)
+    }
+  }
+}
+
+/// What an approval would run or send, in full: long lines wrap instead of running off the
+/// side, and text too long for the card says how much there is before it scrolls.
+private struct ApprovalText: View {
+  let text: String
+  private static let maxLines = 24
+
+  var body: some View {
+    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+    let long = lines > Self.maxLines || text.count > 2_000
+    VStack(alignment: .leading, spacing: 6) {
+      Group {
+        if long { ScrollView { content }.scrollIndicators(.visible).frame(height: 360) } else { content }
+      }
+      .outlined(Theme.sidebar, radius: Theme.radius)
+      if long {
+        Text(lines > 1 ? "\(lines) lines. Scroll to read them all before you allow it." : "Long text. Scroll to read it all before you allow it.")
+          .font(Theme.ui(11, .medium)).foregroundStyle(Theme.amber)
+      }
+    }
+  }
+
+  private var content: some View {
+    Text(text)
+      .font(Theme.mono(12)).foregroundStyle(Theme.text)
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(10)
+  }
+}
+
 struct PermissionCard: View {
   let prompt: PermissionPrompt
   let respond: (String) -> Void
@@ -412,14 +453,34 @@ struct PermissionCard: View {
     return o?.id == firstAllow?.id ? nil : o
   }
 
+  private var request: CommandRequest? { prompt.tool.flatMap(CommandRequest.init) }
+
+  /// Agents title a request with the command itself, cut to fit. The whole command is right
+  /// below, so the title only says what is being asked.
+  private var title: String {
+    guard let tool = prompt.tool else { return "Permission requested" }
+    return request == nil ? tool.title : "Run this command?"
+  }
+
+  private func content(besides request: CommandRequest) -> ToolInfo? {
+    guard var tool = prompt.tool else { return nil }
+    let shown = Set(request.fields.map(\.value) + [request.command])
+    tool.content.removeAll {
+      if case .text(let t) = $0 { return shown.contains(t.trimmingCharacters(in: .whitespacesAndNewlines)) }
+      return false
+    }
+    return tool.content.isEmpty ? nil : tool
+  }
+
   var body: some View {
+    let request = request
     HStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 8) {
           Image(systemName: toolIcon(prompt.tool?.kind))
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(Theme.amber)
-          Text(prompt.tool?.title ?? "Permission requested")
+          Text(title)
             .font(Theme.ui(12.5, .semibold))
             .foregroundStyle(Theme.text)
             .lineLimit(2)
@@ -430,7 +491,19 @@ struct PermissionCard: View {
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(Theme.amber.opacity(0.14), in: Capsule())
         }
-        if let t = prompt.tool { ToolBody(tool: t, showRaw: t.content.isEmpty) }
+        if let request {
+          ApprovalText(text: request.command)
+          CommandFields(fields: request.fields)
+          // Agents repeat the description as content; anything else they attach still shows.
+          if let extra = content(besides: request) { ToolBody(tool: extra, showRaw: false) }
+        } else if let t = prompt.tool {
+          // A diff already shows what an edit does, with its raw input behind "Show input".
+          ToolBody(tool: t, showRaw: t.hasDiff)
+          if !t.hasDiff, let raw = t.rawInput, !raw.isEmpty {
+            SectionLabel("Input")
+            ApprovalText(text: CommandRequest.visible(raw))
+          }
+        }
         HStack(spacing: 8) {
           ForEach(prompt.options) { o in
             let isAllow = o.kind.hasPrefix("allow")

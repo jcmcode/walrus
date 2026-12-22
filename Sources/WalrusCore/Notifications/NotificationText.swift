@@ -43,7 +43,7 @@ package enum NotificationText {
   /// `dangerouslyDisableSandbox` or `run_in_background`, an environment, an unknown key)
   /// may, and a banner can't show it, so the banner only opens the thread.
   private static let benignKeys: Set<String> = ["description", "timeout"]
-  private static let commandKeys = ["command", "CommandLine", "cmd"]
+  static let commandKeys = ["command", "CommandLine", "cmd"]
 
   /// Every key of `input` is the command, a directory or one of `benignKeys`.
   private static func onlyKnownKeys(_ input: [String: Any]) -> Bool {
@@ -217,7 +217,7 @@ package enum NotificationText {
 
   /// Control and format characters (tabs, escapes, zero-width and direction marks): a
   /// banner draws nothing for them, so the text would not be what runs.
-  private static func isUndisplayed(_ scalar: Unicode.Scalar) -> Bool {
+  static func isUndisplayed(_ scalar: Unicode.Scalar) -> Bool {
     switch scalar.properties.generalCategory {
     case .control, .format, .privateUse, .surrogate, .unassigned, .lineSeparator, .paragraphSeparator:
       return true

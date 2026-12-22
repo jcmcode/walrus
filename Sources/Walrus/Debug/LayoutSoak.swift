@@ -109,9 +109,8 @@ enum LayoutSoakSnapshots {
     session.items = SubagentSnapshots.demoItems()
     session.status = .working
     let panel = SubagentPanelState()
-    panel.wide = true
     let host = NSHostingView(
-      rootView: SubagentSidePanel(session: session, panel: panel).environment(r.model).background(Theme.bg))
+      rootView: SubagentSidePanel(session: session, panel: panel, wide: true).environment(r.model).background(Theme.bg))
     let window = soakWindow(
       size: NSSize(width: SubagentPanelState.panelWidth, height: 600), styleMask: [.borderless])
     window.contentView = host
@@ -122,7 +121,7 @@ enum LayoutSoakSnapshots {
     func flowing(in view: NSView) -> Bool {
       (view as? TreeBranch.BranchView)?.isFlowing == true || view.subviews.contains(where: flowing)
     }
-    guard panel.isOpen, flowing(in: host) else {
+    guard panel.activated, flowing(in: host) else {
       print("layout-soak: the subagent panel isn't open and animating for a running subagent"); exit(1)
     }
     requireVisible(window, else: "layout-soak: the subagent panel's window is occluded; result is meaningless")

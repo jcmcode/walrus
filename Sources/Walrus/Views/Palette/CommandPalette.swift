@@ -638,8 +638,8 @@ private extension CommandPalette {
         out.append(
           PaletteItem(
             id: id + p.id.uuidString,
-            category: "New Thread",
-            title: unified ? "New unified chat in \(p.name)" : "New agent session in \(p.name)",
+            category: "New Chat",
+            title: unified ? "New chat in \(p.name)" : "New agent session in \(p.name)",
             subtitle: unified ? "Pick and switch the agent and model in the chat" : "Pick the agent first",
             symbol: unified ? "square.and.pencil" : "plus.bubble",
             tint: Theme.accent,

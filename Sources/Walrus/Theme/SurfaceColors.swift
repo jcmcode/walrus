@@ -23,7 +23,8 @@ extension ThemePalette {
 
   /// Spreads the three quieter text levels apart so timestamps and paths step back behind
   /// titles. Each goes as quiet as its target on the background allows while staying readable
-  /// (4.6:1) on this theme's least favorable surface, so a see-through window keeps brighter ink.
+  /// (4.6:1) on this theme's least favorable surface. A see-through window needs brighter ink, so
+  /// there the quietest levels can meet. Themes with fixed surfaces keep their hand-picked inks.
   private func quietedText() -> Self {
     let limit = leastFavorableSurface
     func ratio(_ ink: Double, _ surface: Double) -> Double {
@@ -45,11 +46,14 @@ extension ThemePalette {
     return result
   }
 
-  /// Luminance of the surface that leaves text the least contrast: a selected row, or a
-  /// see-through panel over the worst possible desktop.
+  /// Luminance of the surface that leaves text the least contrast: a selected row, a changed
+  /// diff line (`Theme.diffAddBg`), or a see-through panel over the worst possible desktop.
   private var leastFavorableSurface: Double {
     let desktop: Color = isLight ? .black : .white
     var surfaces = [selected, raised, panel, sidebar, bg, bg.mixed(with: desktop, fraction: 1 - windowOpacity)]
+    for changed in [green, red] {
+      surfaces += [bg, sidebar, panel].map { $0.mixed(with: changed, fraction: isLight ? 0.16 : 0.11) }
+    }
     if material == .glass {
       for role in [SurfaceRole.floating, .panel, .controls] {
         surfaces.append(role.chromeFill(in: self).mixed(with: desktop, fraction: 1 - role.chromeOpacity(in: self)))

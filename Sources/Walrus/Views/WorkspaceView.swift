@@ -224,7 +224,9 @@ private struct SessionPane: View {
         if showsHeader {
           PaneHeader(session: session, active: model[selected: id], zoomed: zoomed, paneIDs: paneIDs, closeHelp: closeHelp)
         }
-        ThreadView(session: session, paneHeight: size.height - (showsHeader ? PaneHeader.height : 0))
+        ThreadView(
+          session: session, paneHeight: size.height - (showsHeader ? PaneHeader.height : 0),
+          fitsSubagents: size.width >= SubagentPanelState.minimumPaneWidth)
       } else if model.threadInfo(for: id) != nil {
         ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if ScratchStore.shared.entry(id) != nil {

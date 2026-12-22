@@ -78,8 +78,10 @@ enum DemoData {
   static let permission = PermissionPrompt(
     id: "p1",
     tool: ToolInfo(
-      id: "t6", title: "Run rm -rf .build", kind: "execute", status: "pending",
-      rawInput: "{\n  \"command\": \"rm -rf .build && swift build\"\n}"),
+      // The shape Claude sends: the description comes again as content.
+      id: "t6", title: "rm -rf .build && swift build", kind: "execute", status: "pending",
+      content: [.text("Rebuild from scratch")],
+      rawInput: "{\"command\":\"rm -rf .build && swift build\",\"description\":\"Rebuild from scratch\",\"timeout\":600000}"),
     options: [
       PermissionOption(id: "a", name: "Allow once", kind: "allow_once"),
       PermissionOption(id: "b", name: "Always allow", kind: "allow_always"),

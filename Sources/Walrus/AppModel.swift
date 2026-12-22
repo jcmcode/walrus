@@ -505,6 +505,7 @@ final class AppModel {
 
   func openInspector(_ tab: InspectorTab) {
     kanbanProject = nil
+    openRambleID = nil
     newChatProject = nil  // the inspector sits beside the workspace a new chat covers
     inspectorTab = tab
     showDiff = true
@@ -512,7 +513,7 @@ final class AppModel {
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if kanbanProject == nil && githubProject == nil && gitGraphProject == nil && !showingNewChat
+    if kanbanProject == nil && githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
       && showDiff && inspectorTab == tab
     {
       showDiff = false

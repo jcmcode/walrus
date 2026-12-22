@@ -9,13 +9,13 @@ struct ThreadView: View {
   @Environment(AppModel.self) private var model
   @Bindable var session: ThreadSession
   var paneHeight: CGFloat = .infinity
+  /// The pane has room for the subagent panel (`SubagentPanelState.minimumPaneWidth`).
+  var fitsSubagents = false
   /// The drawer stays mounted (just collapsed) once opened, so ⌘J is instant.
   @State private var terminalMounted = false
   @AppStorage("terminalDrawerHeight") private var drawerHeight: Double = 260
   /// A file/image drag is over the composer's editor (which takes it before SwiftUI does).
   @State private var composerDropTargeted = false
-  /// Never read here (only handed on), so subagents starting don't re-evaluate the chat.
-  @State private var subagents = SubagentPanelState()
 
   var body: some View {
     let thread = session.thread
@@ -26,6 +26,8 @@ struct ThreadView: View {
     /// Composer starts centered under the empty state and drops to the bottom on the first prompt.
     let empty = TranscriptView.showsEmptyState(session)
     let unified = model.isUnified(thread)
+    // Only handed on, never read here, so subagents starting don't re-evaluate the chat.
+    let subagents = SubagentPanelState.of(thread.id)
     VStack(spacing: 0) {
       if showTUI {
         AgentTUIView(session: session)
@@ -35,7 +37,7 @@ struct ThreadView: View {
             // A row of its own, not laid over the transcript: messages never run under it.
             HStack(spacing: 8) {
               Spacer(minLength: 0)
-              SubagentButton(session: session, panel: subagents)
+              SubagentButton(session: session, panel: subagents, wide: fitsSubagents)
               ThreadModeSwitch(session: session).fixedSize()
             }
             .padding(.horizontal, 10).frame(height: 38)
@@ -60,10 +62,7 @@ struct ThreadView: View {
               .disabled(!canCompose)
             EmptyComposerFooter(empty: empty)
           }
-          SubagentSidePanel(session: session, panel: subagents)
-        }
-        .onGeometryChange(for: Bool.self) { $0.size.width >= SubagentPanelState.minimumPaneWidth } action: {
-          subagents.wide = $0
+          SubagentSidePanel(session: session, panel: subagents, wide: fitsSubagents)
         }
         .animation(.smooth(duration: 0.3), value: empty)
         .attachmentDropZone(thread: thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)

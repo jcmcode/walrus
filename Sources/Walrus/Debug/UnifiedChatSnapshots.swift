@@ -83,7 +83,7 @@ enum UnifiedChatSnapshots: SnapshotArea {
     model.session(for: child, cachedItems: []).status = .working
 
     pr.shot("unified-thread", CGSize(width: 1000, height: 720), settle: 0.4) {
-      ThreadView(session: session, paneHeight: 720)
+      ThreadView(session: session, paneHeight: 720, fitsSubagents: true)
     }
 
     for width in [380.0, 520.0] {
@@ -139,7 +139,7 @@ enum UnifiedChatSnapshots: SnapshotArea {
     // The same thread turned back into an agent session: the classic layout, untouched.
     model.setUnified(thread, false)
     pr.shot("unified-off-thread", CGSize(width: 1000, height: 720), settle: 0.4) {
-      ThreadView(session: session, paneHeight: 720)
+      ThreadView(session: session, paneHeight: 720, fitsSubagents: true)
     }
     model.setUnified(thread, true)
 

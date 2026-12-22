@@ -174,6 +174,7 @@ runSuites([
   ("chrome", chromeTests),
   ("chrome.git-sync", chromeGitSyncTests),
   ("chrome.compact-age", compactAgeTests),
+  ("acp.command-request", commandRequestTests),
   ("chrome.full-screen-exit", fullScreenExitRepairTests),
   ("landing.merge-plan", landingMergePlanTests),
   ("landing.merge-repo", landingMergeRepoTests),

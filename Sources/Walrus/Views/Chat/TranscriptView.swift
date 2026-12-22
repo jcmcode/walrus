@@ -657,7 +657,7 @@ enum MessageActions {
   /// A message's Copy row stays faintly visible (and clickable) when the pointer is
   /// elsewhere. At zero opacity SwiftUI also stops hit-testing it, so it could vanish
   /// right as the pointer reached it.
-  static let restingOpacity = 0.35
+  static let restingOpacity = 0.6
 }
 
 private struct UserBubble: View {
