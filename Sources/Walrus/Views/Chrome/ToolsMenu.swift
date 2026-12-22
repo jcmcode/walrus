@@ -36,8 +36,8 @@ struct ToolsList: View {
           model.openStatus()
         }
       }
-      row("All Sessions", "Every project, by what's waiting", symbol: SessionsView.symbol, key: "⇧⌘K",
-          active: model.sessionScope != nil) { model.toggleSessions() }
+      row("All Threads", "Every open thread, newest first", symbol: SidebarModeSwitch.threadsSymbol, key: "⇧⌘K",
+          active: model.showsThreadList) { model.toggleThreadList() }
       SectionLabel("Repository").padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
       row("GitHub", "Issues and pull requests", symbol: "tray.full", key: "⇧⌘G", active: model.githubProject != nil) {
         if model.githubProject != nil {

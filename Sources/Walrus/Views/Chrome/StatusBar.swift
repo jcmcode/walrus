@@ -13,8 +13,7 @@ struct StatusBar: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    // The Sessions view covers the open chat, so its branch and agent would describe nothing on screen.
-    let thread = model.sessionScope == nil ? model.chromeThread : nil
+    let thread = model.chromeThread
     HStack(spacing: 0) {
       HStack(spacing: 10) {
         if let msg = git.message {
@@ -25,8 +24,6 @@ struct StatusBar: View {
           .help(msg.detail ?? msg.text)
         } else if let t = thread {
           location(t)
-        } else if model.sessionScope == .all {
-          item(model.projects.count == 1 ? "1 project" : "\(model.projects.count) projects", symbol: "square.stack", color: Theme.textDim)
         } else if let p = model.newThreadTarget {
           projectItem(p)
         } else {

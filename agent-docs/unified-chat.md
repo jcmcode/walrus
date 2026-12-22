@@ -33,7 +33,7 @@ A second kind of session beside agent sessions. An agent session is the original
 
 `ThreadView` passes `unified` to `ComposerView` (round attach button, quiet pills, the agent-and-model menu at the bottom right, dropping the context ring on the narrowest `.tiny` row). Subagents sit beside the chat in both kinds (see [subagents.md](subagents.md)).
 
-The chat's logo is the app icon as the user has it set (`AppIconMark`: glyph, palette, colors and glow from `config.appIcon`, the same drawing as the Dock icon), because one chat can run on any agent. It heads the new chat and an empty chat, and `ChatLogo` shows it wherever a chat itself is named: the sidebar row, the session rail, the pane header and the menu bar panel. Subagents and helper sessions keep their agent's logo, and the chips that say which agent is running now (the sidebar's second line, the top bar, session board cards, the composer's model menu) keep the agent's too. For an agent session, `ChatLogo` is just `AgentLogo`.
+The chat's logo is the app icon as the user has it set (`AppIconMark`: glyph, palette, colors and glow from `config.appIcon`, the same drawing as the Dock icon), because one chat can run on any agent. It heads the new chat and an empty chat, and `ChatLogo` shows it wherever a chat itself is named: the sidebar row, the session rail, the pane header and the menu bar panel. Subagents and helper sessions keep their agent's logo, and the chips that say which agent is running now (the sidebar's second line, the top bar, the composer's model menu) keep the agent's too. For an agent session, `ChatLogo` is just `AgentLogo`.
 
 ## Checks
 

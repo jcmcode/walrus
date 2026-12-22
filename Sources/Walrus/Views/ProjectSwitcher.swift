@@ -216,7 +216,6 @@ struct ProjectContextMenu: View {
     }
     NewSessionMenuItems(project: current)
     Button("New Group…") { model.threadGroupEditor = ThreadGroupEditRequest(projectID: current.id) }
-    Button("Show Sessions") { model.openSessions(.project(current.id)) }
     Button("GitHub Issues & PRs") { model.openGitHub(current) }
     Button("Refresh GitHub") { model.refreshGitHub(current) }
     Divider()

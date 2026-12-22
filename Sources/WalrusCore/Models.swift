@@ -18,8 +18,6 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   public var lastAgent: String?
   /// This project's Status settings override and last report. Older indexes omit it.
   public var status: ProjectStatus?
-  /// Saved board order and manual columns. Older indexes derive the whole board from session state.
-  public internal(set) var kanban: SessionKanban?
   /// Threads kept in a block at the top of the sidebar, in block order. Stored here because
   /// live sessions overwrite `ThreadInfo`. Older indexes omit it.
   public internal(set) var pinnedThreads: [UUID]?
@@ -56,7 +54,6 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     defaultAgent = field(.defaultAgent, String.self)
     lastAgent = field(.lastAgent, String.self)
     status = field(.status, ProjectStatus.self)
-    kanban = field(.kanban, SessionKanban.self)
     pinnedThreads = field(.pinnedThreads, [UUID].self)
     lastLaunch = field(.lastLaunch, [String: ThreadLaunchOptions].self)
     worktreeSetup = field(.worktreeSetup, WorktreeSetup.self)

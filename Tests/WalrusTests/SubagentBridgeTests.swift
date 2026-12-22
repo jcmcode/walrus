@@ -1223,7 +1223,8 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
     let sockPath = "/tmp/walrus-wt-test-\(UUID().uuidString.prefix(8)).sock"
     let keyFile = rig.dir.appendingPathComponent("bridge-wt.key")
     let bridge = SubagentBridgeServer(socketPath: sockPath, keyFileURL: keyFile)
-    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo")
+    let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: nil)
+    coordinator.stagingBaseDir = rig.dir.appendingPathComponent("bridge-sessions-wt")
     let host = TestSubagentHost(config: config, coordinator: coordinator)
     defer { host.shutdownAll() }
     try coordinator.bridge.start()

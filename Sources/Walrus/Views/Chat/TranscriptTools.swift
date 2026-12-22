@@ -52,7 +52,7 @@ final class TranscriptCommands {
   /// chat owning the focused companion pane (a ⌘T terminal or browser shown beside it),
   /// unless hidden behind a zoomed pane or the markdown panel (`WorkspaceLayout.watchedPane`).
   func activeThread(_ model: AppModel) -> UUID? {
-    guard model.githubProject == nil, model.gitGraphProject == nil, model.sessionScope == nil,
+    guard model.githubProject == nil, model.gitGraphProject == nil,
       model.openRambleID == nil, !model.showingNewChat
     else { return nil }
     return model.workspace.watchedPane(covered: model.markdownCoveredPanes)

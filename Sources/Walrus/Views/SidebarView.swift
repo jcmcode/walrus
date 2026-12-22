@@ -41,6 +41,7 @@ struct SidebarView: View {
     _filter = State(initialValue: initialFilter)  // snapshots only
     _openArchives = State(initialValue: openArchives)  // snapshots only
   }
+  private var threadList: Bool { model.showsThreadList }
   private var allProjects: Bool {
     get { allProjectsOverride ?? allProjectsStored }
     nonmutating set { allProjectsStored = newValue }
@@ -52,11 +53,7 @@ struct SidebarView: View {
   var body: some View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { SidebarModeSwitch() }
-      if let scope = model.sessionScope {
-        SessionProjectList(scope: scope)
-      } else {
-        projectChats
-      }
+      chats
       Hairline()
       // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
       UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
@@ -64,7 +61,7 @@ struct SidebarView: View {
     .themedSurface(.sidebar)
     .onDisappear { drag.clear() }
     .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
-      if requested, model.sessionScope == nil {
+      if requested {
         openFilter()
         model.sidebarFilterRequested = false
       }
@@ -74,15 +71,8 @@ struct SidebarView: View {
       guard let id else { return }
       model.threadRenameRequest = nil
       guard let thread = model.threadInfo(for: id), !thread.archived else { return }
-      let rename = {
-        revealForRename(thread)
-        beginRename(thread)
-      }
-      guard model.sessionScope != nil else { return rename() }
-      // The chat comes back with its composer taking the keyboard, and a title field that loses
-      // it saves and closes: start once that is done.
-      model.sessionScope = nil
-      DispatchQueue.main.async(execute: rename)
+      revealForRename(thread)
+      beginRename(thread)
     }
     .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
       guard let id else { return }
@@ -127,10 +117,11 @@ struct SidebarView: View {
     }
   }
 
-  /// The project view of the sidebar: the open project's chats, terminals and notes.
-  private var projectChats: some View {
+  /// The open project's chats, or every project's open threads (`threadList`), with the
+  /// terminals and notes below.
+  private var chats: some View {
     VStack(spacing: 0) {
-      if !model.projects.isEmpty { ProjectSwitcher() }
+      if !model.projects.isEmpty && !threadList { ProjectSwitcher() }
       newChatButton
       sectionHeader
       if showsFilter { filterBar }
@@ -141,6 +132,8 @@ struct SidebarView: View {
         VStack(alignment: .leading, spacing: 2) {
           if model.projects.isEmpty {
             emptyProjectsView
+          } else if threadList {
+            recentThreads
           } else if allProjects || filtering {
             groupedProjects  // a filter searches every project
           } else if let project = model.activeProject {
@@ -228,6 +221,19 @@ struct SidebarView: View {
       return "Delete \(noun) in “\(name)”?"
     }
     return "Delete \(noun)?"
+  }
+
+  /// The Threads tab: one flat list, so each row names its project.
+  @ViewBuilder private var recentThreads: some View {
+    let threads = ThreadList.recent(model.threads, projects: model.projects, matching: filter)
+    ForEach(threads) { thread in
+      threadRow(thread, project: model.projects.count > 1 ? model.project(for: thread) : nil)
+    }
+    if threads.isEmpty {
+      Text(filtering ? "No threads match “\(filter)”" : "No open threads")
+        .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+        .padding(.horizontal, 6).padding(.vertical, 5)
+    }
   }
 
   /// Default view: only the active project's threads (the switcher above is the header).
@@ -332,16 +338,18 @@ struct SidebarView: View {
     .contextMenu { NewSessionMenuItems(project: project) }
   }
 
-  private func threadRow(_ thread: ThreadInfo, pinned: Bool = false) -> some View {
+  private func threadRow(_ thread: ThreadInfo, pinned: Bool = false, project: Project? = nil) -> some View {
     ThreadRow(
       thread: thread,
       hover: hover,
       press: press,
       selectionNS: selectionNS,
       pinned: pinned,
+      project: project,
       isRenaming: renaming == thread.id,
       text: $renameText,
-      onDragStart: drag.trackDrag,
+      // A row can still be dragged to a pane; there are no groups here to drop it in.
+      onDragStart: threadList ? {} : drag.trackDrag,
       onHoverChanged: rowHover(thread),
       select: { model.selection = thread.id },
       commit: { commitRename(thread) },
@@ -395,7 +403,7 @@ struct SidebarView: View {
     )
     .padding(.horizontal, 8).padding(.bottom, 4)
     // The field takes the keyboard as it appears: it can't be focused before it exists.
-    // Only when just opened: coming back from the Sessions view must not take it from a chat.
+    // Only when just opened: a sidebar shown again must not take it from a chat.
     .onAppear {
       guard focusNewFilter else { return }
       focusNewFilter = false
@@ -420,9 +428,9 @@ struct SidebarView: View {
 
   private var sectionHeader: some View {
     HStack(spacing: 2) {
-      SectionLabel(allProjects ? "All projects" : "Chats")
+      SectionLabel(threadList ? "Open threads" : allProjects ? "All projects" : "Chats")
       Spacer(minLength: 0)
-      if drag.active && !drag.movesGroup {
+      if drag.active && !drag.movesGroup && !threadList {
         // Only a drag needs a target here; the menu makes a group otherwise.
         Text("New Group")
           .fixedSize()
@@ -440,16 +448,18 @@ struct SidebarView: View {
         .accessibilityLabel("Filter chats")
         .disabled(model.projects.isEmpty)
         Menu {
-          Button("New Group…") {
-            if let project = model.newThreadTarget {
-              model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
+          if !threadList {
+            Button("New Group…") {
+              if let project = model.newThreadTarget {
+                model.threadGroupEditor = ThreadGroupEditRequest(projectID: project.id)
+              }
             }
-          }
-          .disabled(model.projects.isEmpty)
-          Toggle("Show All Projects", isOn: Binding(
-            get: { allProjects }, set: { on in withAnimation(Theme.snappy) { allProjects = on } }))
             .disabled(model.projects.isEmpty)
-          Divider()
+            Toggle("Show All Projects", isOn: Binding(
+              get: { allProjects }, set: { on in withAnimation(Theme.snappy) { allProjects = on } }))
+              .disabled(model.projects.isEmpty)
+            Divider()
+          }
           Button("Add Project…") { ProjectPicker.present(model) }
         } label: {
           Image(systemName: "ellipsis")
@@ -461,7 +471,7 @@ struct SidebarView: View {
         .menuStyle(.button).buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("New group, all projects, add project")
+        .help(threadList ? "Add project" : "New group, all projects, add project")
         .accessibilityLabel("Chat list options")
       }
     }
@@ -470,11 +480,11 @@ struct SidebarView: View {
     .contentShape(Rectangle())
     // The whole header takes the drop and is always mounted, so nothing is registered mid-drag.
     .dropDestination(for: SessionDrag.self) { sessions, _ in
-      guard sessions.count == 1, let source = sessions.first else { return false }
+      guard !threadList, sessions.count == 1, let source = sessions.first else { return false }
       drag.clear()
       return model.beginGroup(dragging: source.id)
     } isTargeted: { inside in
-      if inside { drag.show(.newGroup, on: newGroupButtonID) } else { drag.exit(newGroupButtonID) }
+      if inside && !threadList { drag.show(.newGroup, on: newGroupButtonID) } else { drag.exit(newGroupButtonID) }
     }
   }
 
@@ -582,6 +592,7 @@ struct SidebarView: View {
   /// that hides it and open its group.
   private func revealForRename(_ thread: ThreadInfo) {
     filter = ""
+    guard !threadList else { return }
     if let project = model.project(for: thread), model.collapsedProjects.contains(project.id) {
       model.setCollapsed(project, false)
     }
@@ -671,6 +682,59 @@ struct SidebarView: View {
       Button(model.archiveTitle(for: thread)) { model.archiveThread(thread) }
     }
     Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
+  }
+}
+
+/// The sidebar's two lists: the open project's chats, or every project's open threads.
+struct SidebarModeSwitch: View {
+  static let threadsSymbol = "list.bullet"
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    let threads = model.showsThreadList
+    HStack(spacing: 1) {
+      SidebarModeButton(title: "Project", symbol: "folder", active: !threads) { model.showsThreadList = false }
+        .help("One project and its chats")
+      // The project's list can't show what waits in other projects, so the way there does.
+      let waiting = model.sessionsWaitingOnSubagents
+      let needsYou = threads ? 0 : ThreadList.needingYou(model.threads, projects: model.projects) {
+        waiting.contains($0.id) ? .needsInput : model.status(of: $0)
+      }
+      SidebarModeButton(title: "Threads", symbol: Self.threadsSymbol, active: threads, badge: needsYou) {
+        model.showsThreadList = true
+      }
+      .help("Every project's open threads, newest first (⇧⌘K)")
+    }
+    .padding(2)
+    .outlined(Theme.bg.opacity(0.5), radius: Theme.radius)
+    .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 2)
+  }
+}
+
+private struct SidebarModeButton: View {
+  let title: String
+  let symbol: String
+  let active: Bool
+  var badge = 0
+  let action: () -> Void
+  @State private var hover = false
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        Image(systemName: symbol).font(.system(size: 10.5))
+        Text(title).font(Theme.ui(12, .medium)).lineLimit(1)
+        if badge > 0 { ChromeBadge(text: "\(min(badge, 99))", color: Theme.amber) }
+      }
+      .foregroundStyle(active ? Theme.text : (hover ? Theme.textDim : Theme.textMuted))
+      .padding(.horizontal, 9).frame(maxWidth: .infinity).frame(height: 24)
+      .background(active ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .accessibilityLabel(badge > 0 ? "\(title), \(badge) waiting for you" : title)
+    .accessibilityAddTraits(active ? .isSelected : [])
   }
 }
 
@@ -1013,6 +1077,8 @@ struct ThreadRow: View {
   let selectionNS: Namespace.ID
   /// Passed in by the list: the row itself observes nothing about its project.
   var pinned = false
+  /// Named on the row where the list mixes projects.
+  var project: Project?
   var isRenaming = false
   @Binding var text: String
   var onDragStart: () -> Void
@@ -1103,9 +1169,13 @@ struct ThreadRow: View {
         }
         HStack(spacing: 4) {
           if !Theme.finish.agentTile { AgentLogo(agent: thread.agent, size: 9) }
-          Text(model.agentName(thread.agent))
+          if let project {
+            Circle().fill(Theme.projectColor(project)).frame(width: 6, height: 6)
+          }
+          Text(project?.name ?? model.agentName(thread.agent))
             .font(Theme.ui(10.5))
             .foregroundStyle(emphasized ? Theme.textDim : Theme.textMuted)
+            .lineLimit(1)
           // Its own terminals are waiting off screen; opening the chat brings them back.
           if model[hasStashedTerminal: thread.id] {
             Image(systemName: "terminal")

@@ -99,10 +99,11 @@ public final class SubagentCoordinator {
   /// or `acp-smoke`'s headless pages. Nil means no browser tools.
   public var browser: (any BrowserDriver)?
 
-  /// Supply a temporary URL or nil to isolate test, snapshot and smoke sessions.
+  /// `catalogURL` has no default on purpose: a test that left it out saved its fake agent's
+  /// models over the user's real list. Pass a temporary URL or nil to isolate a session.
   public init(
     bridge: SubagentBridgeServer = SubagentBridgeServer(), helperPath: String? = nil,
-    catalogURL: URL? = Paths.agentCatalogURL
+    catalogURL: URL?
   ) {
     self.bridge = bridge
     self.helperPath = helperPath

@@ -17,7 +17,7 @@ struct ActivityRail: View {
 
   var body: some View {
     let s = git.summary
-    let inspector = model.showDiff && model.githubProject == nil && model.sessionScope == nil
+    let inspector = model.showDiff && model.githubProject == nil
       && model.gitGraphProject == nil && model.openRambleID == nil && !model.showingNewChat
     // Nothing writes to a checkout that is missing or on its way out.
     let locked = model.worktreeUnavailable(thread.id)

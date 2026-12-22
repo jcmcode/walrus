@@ -206,7 +206,7 @@ enum Snapshots {
       ShellSnapshots.self, ChromeSnapshots.self, ChatSnapshots.self, DiffSnapshots.self, GitGraphSnapshots.self,
       GitHubSnapshots.self, LogoSnapshots.self, ComposerSnapshots.self, NotificationSnapshots.self,
       IslandSnapshots.self, ViewerSnapshots.self, CSVSnapshots.self, TerminalModeSnapshots.self,
-      WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, SessionKanbanSnapshots.self, SubagentSnapshots.self,
+      WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, ThreadListSnapshots.self, SubagentSnapshots.self,
       ScratchSnapshots.self, ThemeSnapshots.self, RambleSnapshots.self, StatusSnapshots.self, HandoffSnapshots.self,
       UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self,
       LandingSnapshots.self, MarkdownSnapshots.self, UnifiedChatSnapshots.self, SetupSnapshots.self, SettingsSnapshots.self,

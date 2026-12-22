@@ -7,21 +7,26 @@ import WalrusCore
 /// live model. Moving between split panes (⌥⌘←/→) and closing one (⌘W) are
 /// `AppModel.cyclePane` and `performCloseCommand`.
 extension AppModel {
-  /// The panes are what the main window shows: not the Sessions view, a Ramble, GitHub or
+  /// The panes are what the main window shows: not a Ramble, GitHub or
   /// the branch graph, each of which replaces the workspace (see `RootView.detail`).
   var showingWorkspace: Bool {
-    sessionScope == nil && openRambleID == nil && githubProject == nil && gitGraphProject == nil
+    openRambleID == nil && githubProject == nil && gitGraphProject == nil
       && newChatProject == nil
   }
 
   /// Threads in the order the sidebar lists them (groups keep their members together):
-  /// the active project's, or every project's when the sidebar shows all projects. ⌃Tab
+  /// the active project's, every project's when the sidebar shows all projects, or the
+  /// Threads tab's, newest first. ⌃Tab
   /// and ⌘1–9 (`selectThread(number:)`) both read this.
   var navigationThreads: [ThreadInfo] {
+    if showsThreadList { return recentThreads }
     if UserDefaults.standard.bool(forKey: "sidebarAllProjects") { return allSidebarThreads }
     guard let project = activeProject else { return [] }
     return sidebarThreads(in: project)
   }
+
+  /// Every project's open threads, newest first: the sidebar's Threads tab.
+  var recentThreads: [ThreadInfo] { ThreadList.recent(threads, projects: projects) }
 
   /// Every project's sidebar threads. `threads(in:)` already leaves out archived, hidden
   /// (planner, Status) and subagent threads.
@@ -122,14 +127,12 @@ extension AppModel {
     }
   }
 
-  /// The Sessions view, showing every project; again to go back to the project.
-  func toggleSessions() {
-    if sessionScope != nil {
-      sessionScope = nil
-    } else if !projects.isEmpty {
-      showMainWindow()
-      openSessions()
-    }
+  /// The sidebar's Threads tab; again to go back to the project's chats. `RootView` opens a
+  /// collapsed sidebar on the change.
+  func toggleThreadList() {
+    guard !projects.isEmpty else { return }
+    showMainWindow()
+    showsThreadList.toggle()
   }
 
   /// Whether a thread navigation action may run right now: the one rule behind the menu
@@ -237,7 +240,7 @@ enum NavigationKeys {
   }
 }
 
-/// Thread menu: the Sessions view and the thread-stepping commands.
+/// Thread menu: the sidebar's thread list and the thread-stepping commands.
 struct ThreadNavigationCommands: View {
   let model: AppModel
   /// Which threads there are to step through depends on the sidebar's scope, which only
@@ -246,7 +249,7 @@ struct ThreadNavigationCommands: View {
 
   var body: some View {
     let _ = allProjects
-    Button("All Sessions") { model.toggleSessions() }
+    Button(model.showsThreadList ? "Project Chats" : "All Threads") { model.toggleThreadList() }
       .keyboardShortcut("k", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
     Divider()

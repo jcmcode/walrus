@@ -80,9 +80,10 @@ struct RootView: View {
     }
     .background { ChromeGitWatch(git: git) }
     .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
-      // The Sessions view has a filter of its own.
-      if requested && model.sessionScope == nil { sidebarVisible = true }
+      if requested { sidebarVisible = true }
     }
+    // ⇧⌘K changes what the sidebar lists, which says nothing while it is collapsed.
+    .onChange(of: model.showsThreadList) { sidebarVisible = true }
     .onAppear {
       ScratchWindows.openWindowAction = openWindow
       // These runs never probe the Mac, so there is no setup report to wait for.
@@ -144,9 +145,7 @@ struct RootView: View {
   }
 
   @ViewBuilder private var detail: some View {
-    if let scope = model.sessionScope {
-      SessionsView(scope: scope)
-    } else if let ramble = model.openRamble {
+    if let ramble = model.openRamble {
       RambleView(ramble: ramble)
         .id(ramble.id)
     } else if let pid = model.githubProject,
@@ -231,8 +230,7 @@ private struct SelectedActivityRail: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    // The rail is about the open chat, which the Sessions view covers.
-    if model.sessionScope == nil, let thread = model.chromeThread {
+    if let thread = model.chromeThread {
       ActivityRail(git: git, thread: thread)
     } else if !Theme.isGlass {
       Color.clear.frame(width: 8)  // the sheet's margin, where the rail would be

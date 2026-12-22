@@ -360,9 +360,13 @@ final class AppModel {
   private(set) var subagentBridgeRunning = false
   /// Non-nil → the detail area shows this project's GitHub issues & PRs instead of a thread.
   var githubProject: UUID?
-  /// Non-nil → the Sessions view (every project's sessions, or one project's) has the detail
-  /// area, and the sidebar lists projects to narrow it. The workspace stays as it was.
-  var sessionScope: SessionScope?
+  /// The sidebar lists every project's open threads, newest first (its Threads tab), rather
+  /// than the open project's chats. Isolated runs neither read nor save it.
+  var showsThreadList = !Snapshots.isIsolatedRun && UserDefaults.standard.bool(forKey: "sidebarThreadList") {
+    didSet {
+      if !Snapshots.isIsolatedRun { UserDefaults.standard.set(showsThreadList, forKey: "sidebarThreadList") }
+    }
+  }
   /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
   var gitGraphProject: UUID?
   /// Non-nil → the detail area shows a new unified chat's composer for this project. No thread
@@ -509,7 +513,6 @@ final class AppModel {
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   func openInspector(_ tab: InspectorTab) {
-    sessionScope = nil
     openRambleID = nil
     newChatProject = nil  // the inspector sits beside the workspace a new chat covers
     inspectorTab = tab
@@ -518,7 +521,7 @@ final class AppModel {
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if sessionScope == nil && githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
+    if githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
       && showDiff && inspectorTab == tab
     {
       showDiff = false
@@ -1061,7 +1064,6 @@ final class AppModel {
   /// The boards that temporarily replace the workspace give way to it.
   func leaveBoards() {
     githubProject = nil
-    sessionScope = nil
     openRambleID = nil
     newChatProject = nil
     closeGitGraph()
@@ -1274,7 +1276,6 @@ final class AppModel {
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     githubProject = nil
-    sessionScope = nil
     if newChatProject != id { newChatProject = nil }
     closeGitGraph()
     if let d = openRambleID, rambles.first(where: { $0.id == d })?.projectID != id { openRambleID = nil }
@@ -1331,10 +1332,9 @@ final class AppModel {
       globalDefaultIsExplicit: config.hasExplicitDefaultAgent) ?? ""
   }
 
-  /// Project New Thread (⌘N, +) and the other project commands target: the one the Sessions
-  /// view is narrowed to, else the active project.
+  /// Project New Thread (⌘N, +) and the other project commands target.
   var newThreadTarget: Project? {
-    sessionScope?.projectID.flatMap { id in projects.first { $0.id == id } } ?? activeProject ?? projects.first
+    activeProject ?? projects.first
   }
 
   /// A click inside a visible pane makes it active without moving keyboard focus.
@@ -1576,27 +1576,6 @@ final class AppModel {
     let ordered = project.orderedThreads(members)
     sidebarOrderCache[project.id] = (project.threadOrder, project.pinnedThreads, ordered)
     return ordered
-  }
-
-  func kanbanThreads(in project: Project) -> [ThreadInfo] {
-    self[project: project.id] + archivedThreads.filter { $0.projectID == project.id }
-  }
-
-  /// Show the Sessions view. The active project stays the one to go back to.
-  func openSessions(_ scope: SessionScope = .all) {
-    if sessionScope == nil { leaveBoards() }
-    sessionScope = scope
-  }
-
-  @discardableResult
-  func moveKanbanThread(
-    _ id: UUID, in project: Project, from source: SessionKanbanColumn,
-    to column: SessionKanbanColumn, before anchor: UUID? = nil
-  ) -> Bool {
-    let threads = kanbanThreads(in: project)
-    return editSidebar(in: project.id) {
-      $0.moveKanbanThread(id, from: source, to: column, before: anchor, threads: threads, status: status(of:))
-    }
   }
 
   func project(for thread: ThreadInfo) -> Project? {
@@ -1914,7 +1893,6 @@ final class AppModel {
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
     if githubProject == project.id { closeGitHub() }
-    if projects.isEmpty { sessionScope = nil } else if sessionScope?.projectID == project.id { sessionScope = .all }
     if gitGraphProject == project.id { closeGitGraph() }
     if newChatProject == project.id { newChatProject = nil }
     if newThreadProject?.id == project.id { newThreadProject = nil }
@@ -1949,7 +1927,6 @@ final class AppModel {
     lastAgent = agent
     if let i = projects.firstIndex(where: { $0.id == project.id }) { projects[i].lastAgent = agent }
     if select {
-      sessionScope = nil
       newChatProject = nil
       closeGitGraph()
       spaces.open(t.id, in: project.id)
@@ -2068,7 +2045,6 @@ final class AppModel {
         projects[index].removeFromThreadGroups(deleted)
         projects[index].unpin(deleted)
         projects[index].forgetUnified(deleted)
-        projects[index].removeFromKanban(deleted)
       }
     }
     for thread in exclusive { forgetThread(thread) }

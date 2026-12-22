@@ -26,10 +26,10 @@ enum NavigationPalette {
     // App-wide.
     if !model.projects.isEmpty {
       add(
-        "sessions", model.sessionScope != nil ? "Back to Project" : "All Sessions",
-        subtitle: model.sessionScope != nil ? "" : "Every project's sessions, by what they're waiting on",
-        symbol: SessionsView.symbol, tint: Theme.accent, shortcut: "⇧⌘K", search: "kanban session board overview columns"
-      ) { model.toggleSessions() }
+        "threads", model.showsThreadList ? "Project Chats" : "All Threads",
+        subtitle: model.showsThreadList ? "" : "Every project's open threads in the sidebar, newest first",
+        symbol: SidebarModeSwitch.threadsSymbol, tint: Theme.accent, shortcut: "⇧⌘K", search: "sessions threads recent all projects"
+      ) { model.toggleThreadList() }
     }
     if let thread = model.browserThread {
       add(
@@ -98,8 +98,8 @@ enum NavigationPalette {
       add("pane-prev", "Focus Previous Pane", in: "Navigation", symbol: "arrow.left.square", shortcut: "⌥⌘←",
           search: "split move") { model.cyclePane(by: -1) }
     }
-    // Zoom and close only while the panes are what the window shows, not behind the Session
-    // Board, where ⌘W closes the window and the layout would change unseen.
+    // Zoom and close only while the panes are what the window shows, not behind a
+    // board, where ⌘W closes the window and the layout would change unseen.
     if model.showingWorkspace, let active = model.workspace.active, panes > 1 {
       add(
         "zoom", model.workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane", in: "Navigation",

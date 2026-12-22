@@ -33,7 +33,7 @@ struct TopBar: View {
       let contentStart = segmentWidth + 1 + 12  // + divider + leading padding
       // A thread title needs room; plain crumbs ("walrus", New chat, GitHub, Git Graph) need much less.
       let showsThread = model.chromeThread != nil && model.githubProject == nil
-        && model.sessionScope == nil && model.gitGraphProject == nil && !model.showingNewChat
+        && model.gitGraphProject == nil && !model.showingNewChat
       let minLeading: CGFloat = showsThread ? 300 : 170
       let collapsedSearch = Self.layout(
         geo.size.width, contentStart, trailingWidth(search: false), minLeading
@@ -106,11 +106,7 @@ struct TopBar: View {
   // MARK: Leading cluster (what you're looking at)
 
   @ViewBuilder private func leadingCluster(room: CGFloat) -> some View {
-    if let scope = model.sessionScope {
-      crumb(
-        "Sessions", detail: scope.projectID.flatMap { id in model.projects.first { $0.id == id }?.name } ?? "All projects",
-        symbol: SessionsView.symbol)
-    } else if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
+    if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "GitHub issues & pull requests", symbol: "tray.full")
     } else if let pid = model.gitGraphProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "Git branch graph", symbol: "point.topleft.down.to.point.bottomright.curvepath")
