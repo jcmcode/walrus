@@ -64,6 +64,7 @@ scripts/bundle.sh [--install]     # build/Walrus.app
 | Terminals, Terminal UI | [terminals.md](agent-docs/terminals.md) |
 | Subagents, walrus MCP | [subagents.md](agent-docs/subagents.md) |
 | Built-in browser | [browser.md](agent-docs/browser.md) |
+| Code editor, Ask Agent, editor context | [editor.md](agent-docs/editor.md) |
 | File search, external editor | [files.md](agent-docs/files.md) |
 | Rambles | [rambles.md](agent-docs/rambles.md) |
 | Status | [status.md](agent-docs/status.md) |

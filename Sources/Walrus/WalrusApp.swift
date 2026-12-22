@@ -374,6 +374,11 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("t")
       Button("New Note") { model.newNote() }
         .keyboardShortcut("n", modifiers: [.command, .option])
+      Button("Go to File…") {
+        if !model.showPalette { model.showMainWindow() }
+        model.showPalette.toggle()
+      }
+      .keyboardShortcut("p")
       Button("Open File in Editor…") { model.openInEditor() }
         .keyboardShortcut("o", modifiers: [.command, .option])
       Button("Open Note…") { model.openNote() }
@@ -494,7 +499,7 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("d", modifiers: [.command, .shift])
       Button("Toggle Files") { model.toggleInspector(.files) }
         .keyboardShortcut("e", modifiers: [.command, .shift])
-      Button("Toggle Markdown Panel") {
+      Button("Toggle Editor") {
         model.showMainWindow()
         model.toggleMarkdownPanel()
       }

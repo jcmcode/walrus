@@ -372,6 +372,49 @@ final class AppModel {
       if !Snapshots.isIsolatedRun { UserDefaults.standard.set(showsThreadList, forKey: "sidebarThreadList") }
     }
   }
+  /// Send the file and lines open in the editor along with each message, from chats in that
+  /// file's checkout (the switch above the message box, `EditorContextChip`).
+  var sendsEditorContext = !Snapshots.isIsolatedRun && UserDefaults.standard.bool(forKey: "composerEditorContext") {
+    didSet {
+      if !Snapshots.isIsolatedRun { UserDefaults.standard.set(sendsEditorContext, forKey: "composerEditorContext") }
+    }
+  }
+  /// Autocomplete, errors and go to definition in the editor (Settings › General).
+  var usesLanguageServers =
+    Snapshots.isIsolatedRun ? false : UserDefaults.standard.object(forKey: "editorLanguageServers") as? Bool ?? true
+  {
+    didSet {
+      if !Snapshots.isIsolatedRun { UserDefaults.standard.set(usesLanguageServers, forKey: "editorLanguageServers") }
+      if !usesLanguageServers { languageServers.stopAll() }
+    }
+  }
+  /// Projects the user turned it on for. Several servers run what a project's files tell them
+  /// to (build scripts, plugins), so just opening a file never starts one.
+  var intelligentProjects: Set<UUID> =
+    Snapshots.isIsolatedRun ? []
+    : Set((UserDefaults.standard.stringArray(forKey: "editorLanguageServerProjects") ?? []).compactMap(UUID.init))
+  {
+    didSet {
+      if !Snapshots.isIsolatedRun {
+        UserDefaults.standard.set(intelligentProjects.map(\.uuidString).sorted(), forKey: "editorLanguageServerProjects")
+      }
+    }
+  }
+  @ObservationIgnored private(set) lazy var languageServers = LanguageServers()
+  /// Saved tabs of projects this launch couldn't read. Written back, not forgotten.
+  @ObservationIgnored var unrestoredTabs: [UUID: EditorTabs] = [:]
+  /// Places left by "Go to Definition", for Go Back (⌃-).
+  @ObservationIgnored var editorTrail: [EditorPlace] = []
+  /// Questions typed in "Ask Agent" and not sent, by file: closing or renaming a tab, or
+  /// quitting, keeps them for the next time the file is opened.
+  @ObservationIgnored var unsentAsks: [String: String] =
+    Snapshots.isIsolatedRun ? [:] : UserDefaults.standard.dictionary(forKey: "editorUnsentAsks") as? [String: String] ?? [:]
+  {
+    didSet { if !Snapshots.isIsolatedRun { UserDefaults.standard.set(unsentAsks, forKey: "editorUnsentAsks") } }
+  }
+  /// Worktrees of deleted threads while they are being cleaned up. No thread points at them
+  /// any more, and an editor tab must not write there (`writeBlocker`).
+  @ObservationIgnored var checkoutsBeingDeleted: Set<String> = []
   /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
   var gitGraphProject: UUID?
   /// Non-nil → the detail area shows a new unified chat's composer for this project. No thread
@@ -536,33 +579,45 @@ final class AppModel {
     }
   }
 
+  /// Show a file of the checkout at `cwd` in Walrus: pictures in the Files panel, everything
+  /// else in the editor beside the chat.
   func openFile(_ path: String, in cwd: String, line: Int? = nil) {
-    if PromptBuilder.isImage(path: path), !SubagentNavigator.shared.path.isEmpty {
-      SubagentNavigator.shared.close()
+    guard let target = FileReference.resolve(path, cwd: cwd) else { return }
+    // A name that itself ends in ":12" is on disk as written.
+    let asNamed = path.hasPrefix("/") ? path : (cwd as NSString).appendingPathComponent(path)
+    let exact = FileManager.default.fileExists(atPath: asNamed)
+    let file = exact ? asNamed : target.absolutePath
+    if PromptBuilder.isImage(path: file) {
+      if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
+      openFileRequest = FileOpenRequest(cwd: cwd, path: path, line: nil)
+      return openInspector(.files)
     }
-    openFileRequest = FileOpenRequest(cwd: cwd, path: path, line: line)
-    openInspector(.files)
+    // The chat in front when it shares the checkout, so "Ask Agent" goes to it.
+    let here = [chromeThread].compactMap { $0 }.first { $0.cwd == cwd } ?? threads.first { $0.cwd == cwd && !$0.archived }
+    openDocument(file, project: here?.projectID, line: line ?? (exact ? nil : target.line), from: here?.id)
   }
 
-  /// Documents and image previews open beside the chat, including artifacts outside the checkout.
+  /// A file named in a chat, opened beside it, including artifacts outside the checkout.
   func openFile(_ path: String, in threadID: UUID) {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
-    // Keep documents beside the chat that opened them, including artifacts outside the checkout.
-    if FileReference.isMarkdown(target.absolutePath) || CSVTable.isCSV(target.absolutePath) {
-      // A cross-agent detail sheet uses the regular transcript. Its link has to reveal
-      // the document panel in the workspace underneath, just like a native subagent link.
-      if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-      openPanelDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
-      return
+    if PromptBuilder.isImage(path: target.absolutePath) {
+      if selection != threadID { select(threadID) }
+      return openFile(target.relativePath ?? target.absolutePath, in: thread.cwd)
     }
-    if target.relativePath == nil, !PromptBuilder.isImage(path: target.absolutePath) {
-      openInExternalEditor(URL(fileURLWithPath: target.absolutePath), line: target.line)
-      return
+    openDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
+  }
+
+  private func openDocument(_ path: String, project: UUID?, line: Int?, from thread: UUID?) {
+    var isFolder: ObjCBool = false
+    if FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue {
+      return openInExternalEditor(URL(fileURLWithPath: path))
     }
-    if selection != threadID { select(threadID) }
-    openFile(target.relativePath ?? target.absolutePath, in: thread.cwd, line: target.line)
+    // A subagent's detail sheet uses the regular transcript. Its link has to reveal the
+    // editor in the workspace underneath.
+    if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
+    openPanelDocument(path, project: project, line: line, from: thread)
   }
 
   func refreshFileIndex(for cwd: String) {
@@ -636,14 +691,15 @@ final class AppModel {
   /// thread's draft and focus its composer. It goes into `drafts`, not a mounted view, so
   /// it also reaches a thread whose composer isn't on screen (Terminal UI mode, a closed
   /// pane) and two inserts in a row both land. `ComposerInsertion` picks the separator.
-  func insertIntoComposer(_ text: String, thread: UUID) {
+  /// `focus: false` leaves the keyboard where it is (a hand-off sent from the editor).
+  func insertIntoComposer(_ text: String, thread: UUID, focus: Bool = true) {
     let draft = drafts[thread] ?? ""
     let merged = ComposerInsertion.merged(draft: draft, inserting: text)
     guard merged != draft else { return }
     existingSession(thread)?.cancelComposerFileCheck()
     drafts[thread] = merged
     draftRestores[thread, default: 0] += 1
-    focusComposer(thread)
+    if focus { focusComposer(thread) }
   }
 
   /// Unsent composer drafts, keyed by thread. Every change is saved (debounced) so a
@@ -817,6 +873,7 @@ final class AppModel {
       self.watchdog = watchdog
     }
     restoreInspectorState()
+    restoreEditorTabs()
     let projectIDs = state.projects.map(\.id)
     Task { [githubCache] in
       let cached = await Task.detached(priority: .utility) { githubCache.loadAll(projectIDs) }.value
@@ -1881,7 +1938,9 @@ final class AppModel {
   }
 
   func removeProject(_ project: Project) {
-    discardMarkdownDock(for: project.id)
+    guard discardMarkdownDock(for: project.id) else { return }
+    unrestoredTabs[project.id] = nil
+    intelligentProjects.remove(project.id)
     cancelStatus(project.id)
     for d in rambles where d.projectID == project.id { discardRambleReceipts(in: d) }
     rambles.removeAll { $0.projectID == project.id }
@@ -2082,7 +2141,12 @@ final class AppModel {
     }
 
     guard !terminalNames.isEmpty else { return }
+    let leaving = Set(deletion.worktrees(protecting: workingDirectories)
+      .filter { !$0.isHidden && !cleanup.sharedIDs.contains($0.id) }.map(\.effectiveWorktreePath))
+    checkoutsBeingDeleted.formUnion(leaving)
+    for root in leaving { languageServers.stop(in: root) }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
+      defer { Task { @MainActor [weak self] in self?.checkoutsBeingDeleted.subtract(leaving) } }
       // A new worktree's setup still running would start a terminal after this sweep.
       await WorktreeSetupRuns.cancelAndWait(deleted)
       var names = terminalNames
@@ -2090,6 +2154,7 @@ final class AppModel {
       for name in names { Tmux.kill(name) }
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       for stopped in agentsStopped { await stopped.value }
+      for root in leaving { await self?.waitForLanguageServers(in: root) }
       if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
       let directories = await self?.workingDirectories ?? []
       for thread in deletion.worktrees(protecting: directories).reversed()
@@ -2344,6 +2409,8 @@ final class AppModel {
   }
 
   func shutdownAll() {
+    saveEditorTabs()
+    languageServers.stopAll(now: true)
     for session in sessions.values { session.cancelComposerFileCheck() }
     handoffDraft?.stopSummarizing()
     // Memory-only new-chat attachments aren't persisted across launches: clean up their

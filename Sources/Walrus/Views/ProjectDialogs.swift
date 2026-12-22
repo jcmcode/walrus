@@ -101,5 +101,6 @@ struct ProjectDialogs: ViewModifier {
       .onChange(of: InspectorState(open: model.showDiff, tab: model.inspectorTab, wide: model.inspectorWide)) {
         model.saveInspectorState()
       }
+      .onChange(of: model.editorTabsShape) { model.saveEditorTabs() }
   }
 }

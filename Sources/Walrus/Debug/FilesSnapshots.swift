@@ -1,22 +1,12 @@
 import SwiftUI
 import WalrusCore
 
-/// Snapshots of the Files panel's line jumps and Contents search, plus the editor setting.
+/// Snapshots of the Files panel's Contents search and pictures, plus the external editor setting.
 /// Rendered with the Viewer area (`WALRUS_SNAPSHOT_ONLY=Viewer`).
 @MainActor
 enum FilesSnapshots {
   static func render(_ r: Snapshots.Renderer) {
-    let source = (1...90).map { n in
-      n % 9 == 0 ? "" : "  let value\(n) = compute(\(n))  // step \(n) of the pipeline"
-    }.joined(separator: "\n")
     let files = ["Sources/App/Pipeline.swift", "Sources/App/Main.swift", "docs/plan.md", "README.md"]
-
-    // Static: the marked line (the scroll itself is checked by the live shot below).
-    r.shot("files-line-marked", CGSize(width: 520, height: 520), settle: 0.6) {
-      FilesPanel(
-        cwd: "/tmp/walrus-demo", threadID: UUID(), previewFiles: files,
-        previewSelected: "Sources/App/Pipeline.swift", previewContent: source, previewLine: 12)
-    }
 
     let hits = FileContentSearch.Results(
       hits: [
@@ -30,7 +20,6 @@ enum FilesSnapshots {
     r.shot("files-content-search", CGSize(width: 520, height: 520), settle: 0.6) {
       FilesPanel(
         cwd: "/tmp/walrus-demo", threadID: UUID(), previewFiles: files,
-        previewSelected: "Sources/App/Pipeline.swift", previewContent: source, previewLine: 12,
         previewQuery: "compute", previewHits: hits)
     }
     r.shot("files-content-search-narrow", CGSize(width: 320, height: 300), settle: 0.3) {
@@ -39,8 +28,7 @@ enum FilesSnapshots {
         previewQuery: "nothing here", previewHits: FileContentSearch.Results())
     }
 
-    // Live: a real folder, a real search process, and a pending open that has to load the
-    // file, switch the markdown to source and scroll to the line.
+    // Live: a real folder and a real search process.
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-files-\(UUID().uuidString)")
     try? FileManager.default.createDirectory(
       at: dir.appendingPathComponent("docs"), withIntermediateDirectories: true)
@@ -50,12 +38,9 @@ enum FilesSnapshots {
     try? notes.write(to: dir.appendingPathComponent("docs/notes.md"), atomically: true, encoding: .utf8)
     try? "nothing to see\nexcept one marker\n".write(
       to: dir.appendingPathComponent("other.txt"), atomically: true, encoding: .utf8)
-
-    r.model.openFileRequest = FileOpenRequest(cwd: dir.path, path: "docs/notes.md", line: 150)
-    r.shot("files-live-jump-and-search", CGSize(width: 520, height: 560), settle: 2.0) {
+    r.shot("files-live-search", CGSize(width: 520, height: 360), settle: 2.0) {
       FilesPanel(cwd: dir.path, threadID: UUID(), previewQuery: "marker", searchMode: .contents)
     }
-    r.model.openFileRequest = nil
     imagePreviews(in: dir, renderer: r)
 
     func editorSettings(_ name: String) {

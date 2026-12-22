@@ -129,6 +129,7 @@ struct ComposerView: View {
             .font(Theme.ui(11)).foregroundStyle(Theme.amber)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        EditorContextChip(thread: session.thread)
         if !attachments.isEmpty {
           AttachmentTray(attachments: attachments, onOpenImage: { model.openFile($0, in: session.thread.id) }) {
             model.removeAttachments([$0], from: session.thread.id)
@@ -877,7 +878,7 @@ struct ComposerView: View {
       if restoresSeen != current { reloadDraft() }
       return
     }
-    model.submitComposerDraft(text, in: session)
+    model.submitComposerDraft(model.addingEditorContext(to: text, for: session.thread), in: session)
   }
 }
 

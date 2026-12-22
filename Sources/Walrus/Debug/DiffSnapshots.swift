@@ -218,31 +218,10 @@ enum DiffSnapshots: SnapshotArea {
       "Sources/Walrus/Views/Chat/ComposerView.swift",
       "Sources/WalrusCore/Files/FileIndex.swift",
     ]
-    let sampleSwift = """
-      import SwiftUI
-
-      /// Design tokens for walrus: a dark, dense, dev-tool look.
-      enum Theme {
-        static let bg = Color(hex: 0x0D0D0F)
-        static let sidebar = Color(hex: 0x111113)
-        static let panel = Color(hex: 0x161618)
-
-        static func agentColor(_ id: String) -> Color {
-          switch id {
-          case "claude": Color(hex: 0xE58A5C)
-          case "codex": Color(hex: 0x5EC4B6)
-          case "agy": Color(hex: 0xA78BFA)
-          default: textDim
-          }
-        }
-      }
-      """
     r.shot("files", CGSize(width: 460, height: 740)) {
       FilesPanel(
         cwd: "/Users/dev/walrus", threadID: UUID(),
-        previewFiles: sampleFiles,
-        previewSelected: "Sources/Walrus/Theme/Theme.swift",
-        previewContent: sampleSwift
+        previewFiles: sampleFiles, previewSelected: "Sources/Walrus/Theme/Theme.swift"
       )
     }
   }

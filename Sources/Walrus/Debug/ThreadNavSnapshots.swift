@@ -425,7 +425,7 @@ enum ThreadNavSnapshots: SnapshotArea {
     let expected = [
       "Collapse Sidebar", "Next Theme", "Previous Theme", "Open Note…", "Reload Terminal Config",
       "Next Thread", "Previous Thread", "Next Thread Needing Attention", "Focus Next Pane",
-      "Focus Previous Pane", "Zoom Pane", "Close Pane", "Show Markdown Panel",
+      "Focus Previous Pane", "Zoom Pane", "Close Pane", "Show Editor",
       "Rename Thread…", "Archive Thread", "Delete Thread…",
     ]
     let missing = expected.filter { !titles.contains($0) }

@@ -23,7 +23,7 @@ struct MarkdownDockHost<Content: View>: View {
       }
       let placement = MarkdownDockGeometry.placement(
         root: root, viewport: proxy.size, zoomed: zoomed, expanded: dock?.expanded ?? false,
-        widthFraction: liveFraction ?? dock?.widthFraction, minimum: minimum)
+        widthFraction: liveFraction ?? dock?.preferredFraction, minimum: minimum)
       let covered = shown
         ? MarkdownDockGeometry.coveredPanes(root: root, viewport: proxy.size, placement: placement, minimum: minimum)
         : []
@@ -69,7 +69,8 @@ struct MarkdownDockHost<Content: View>: View {
   }
 }
 
-/// Tabs, the Preview / Split / Code switch, Save, and the document.
+/// The editor panel: tabs, the Preview / Split / Code switch (code files have only the
+/// editor), Save, and the document.
 struct MarkdownPanel: View {
   @Environment(AppModel.self) private var model
   let dock: MarkdownDock
@@ -112,12 +113,14 @@ private struct MarkdownTabBar: View {
   static let height: CGFloat = 29
 
   var body: some View {
+    let docs = dock.docs
+    let titles = EditorTabTitle.titles(docs.map { $0.url?.path ?? $0.title })
     VStack(spacing: 0) {
       HStack(spacing: 4) {
         ScrollView(.horizontal) {
           HStack(spacing: 2) {
-            ForEach(dock.docs) { doc in
-              MarkdownTab(doc: doc, dock: dock, selected: doc.id == dock.selected?.id)
+            ForEach(Array(zip(docs, titles)), id: \.0.id) { doc, title in
+              MarkdownTab(doc: doc, dock: dock, title: title, selected: doc.id == dock.selected?.id)
             }
           }
           .padding(.leading, 6)
@@ -161,6 +164,8 @@ private struct MarkdownTab: View {
   @Environment(AppModel.self) private var model
   let doc: MarkdownDocument
   let dock: MarkdownDock
+  /// The file name, with a folder when another tab has the same one.
+  let title: String
   let selected: Bool
   @State private var hovered = false
   @State private var closeHovered = false
@@ -168,14 +173,17 @@ private struct MarkdownTab: View {
   var body: some View {
     HStack(spacing: 5) {
       Group {
-        if doc.isCSV {
+        if doc.isCode, let url = doc.url {
+          Image(systemName: FileIcon.symbol(for: url.path)).font(.system(size: 10.5))
+            .foregroundStyle(FileIcon.color(for: url.path))
+        } else if doc.isCSV {
           Image(systemName: "tablecells").font(.system(size: 11))
         } else {
           MarkdownGlyph().frame(width: 13, height: 8)
         }
       }
       .foregroundStyle(selected ? Theme.accent : Theme.textMuted)
-      Text(doc.title)
+      Text(title)
         .font(Theme.ui(11.5, selected ? .semibold : .medium))
         .foregroundStyle(selected ? Theme.text : Theme.textDim)
         .lineLimit(1).truncationMode(.middle)
@@ -251,6 +259,10 @@ private struct MarkdownDocumentPane: View {
       if let error = doc.saveError { errorBanner(error) }
       content
     }
+    .onAppear { doc.load() }  // a tab restored from the last launch is read when first shown
+    .onChange(of: doc.loadError) { _, error in
+      if error != nil, doc.missing, doc.restored { model.removeMarkdown(doc, from: dock) }
+    }
     .task(id: doc.missing) {
       // The watcher gives up on a file that stays missing: look for it while it's shown.
       while doc.missing, !Task.isCancelled {
@@ -258,8 +270,8 @@ private struct MarkdownDocumentPane: View {
         doc.recheckMissing()
       }
     }
-    .task(id: doc.isCSV ? nil : doc.text) {
-      guard !doc.isCSV, previewText != doc.text else { return }
+    .task(id: doc.isCSV || doc.isCode ? nil : doc.text) {
+      guard !doc.isCSV, !doc.isCode, previewText != doc.text else { return }
       if doc.mode == .split { try? await Task.sleep(for: .milliseconds(150)) }
       if !Task.isCancelled { previewText = doc.text }
     }
@@ -271,7 +283,9 @@ private struct MarkdownDocumentPane: View {
             Button("Save") { save() }.keyboardShortcut("s", modifiers: .command)
             Button("Save As") { saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
           }
-          Button("Cycle View") { doc.mode = doc.mode.next }.keyboardShortcut("p", modifiers: [.command, .shift])
+          if !doc.isCode {
+            Button("Cycle View") { doc.mode = doc.mode.next }.keyboardShortcut("p", modifiers: [.command, .shift])
+          }
         }
         .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
       }
@@ -291,13 +305,20 @@ private struct MarkdownDocumentPane: View {
       VStack(spacing: 8) {
         Image(systemName: "exclamationmark.triangle").font(.system(size: 18)).foregroundStyle(Theme.textMuted)
         Text(error).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted).multilineTextAlignment(.center)
-        Button("Try Again") { doc.reloadFromDisk() }.font(Theme.ui(11.5))
+        HStack(spacing: 8) {
+          Button("Try Again") { doc.reloadFromDisk() }
+          // Binary, too large, or another encoding: something else can show it.
+          if let url = doc.url, !doc.missing { Button("Open Externally") { model.openInExternalEditor(url) } }
+        }
+        .font(Theme.ui(11.5))
       }
       .padding(20)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else if !doc.loaded {
       // Read off the main thread; typing before it arrives would be overwritten.
       ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else if doc.isCode {
+      CodeEditorPane(doc: doc, dock: dock, width: width)
     } else {
       HSplitView {
         if doc.mode != .preview {
@@ -343,12 +364,10 @@ private struct MarkdownDocumentPane: View {
       ) { path in
         let target = FileReference.resolve(path, cwd: doc.baseDirectory)
         let abs = target?.absolutePath ?? path
-        if FileReference.isMarkdown(abs) || CSVTable.isCSV(abs) {
-          model.openPanelDocument(abs, line: target?.line, from: doc.discussionThread)
+        if let thread = doc.discussionThread, model.threadInfo(for: thread) != nil {
+          model.openFile(target?.line.map { "\(abs):\($0)" } ?? abs, in: thread)
         } else {
-          // Like a ⌘-clicked file link in chat: the configured editor, else the default app,
-          // and never something that would run (`ExternalEditor.defaultOpen`).
-          model.openInExternalEditor(URL(fileURLWithPath: abs), line: target?.line)
+          model.openFile(abs, in: doc.baseDirectory, line: target?.line)
         }
       }
     }
@@ -410,7 +429,7 @@ private struct MarkdownToolbar: View {
       // The path truncates; the view switch drops its labels when the panel is narrow.
       HStack(spacing: 8) {
         location
-        modePicker(labels: width >= 600)
+        if !doc.isCode { modePicker(labels: width >= 600) }
         saveButton
         moreMenu
       }
@@ -498,7 +517,9 @@ private struct MarkdownToolbar: View {
       if let url = doc.url {
         Divider()
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        Button("Open in Default App") { NSWorkspace.shared.open(url) }
+        Button("Open in External Editor") {
+          model.openInExternalEditor(url, line: doc.isCode ? doc.caret.lines.lowerBound : nil)
+        }
         Button("Copy Path") { NSPasteboard.copyText(url.path) }
         Divider()
         Button("Reload from Disk", action: reload)

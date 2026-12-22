@@ -8,13 +8,13 @@ struct ToolsButton: View {
   @State private var open = false
 
   var body: some View {
-    // Hidden Markdown documents with unsaved edits still have to show somewhere.
+    // Hidden documents with unsaved edits still have to show somewhere.
     let unsaved = model.markdownDock.map { !$0.isShown && $0.hasUnsaved } ?? false
     ChromeIconButton(
-      symbol: "square.grid.2x2", help: unsaved ? "Tools: unsaved Markdown changes" : "Tools", active: open,
+      symbol: "square.grid.2x2", help: unsaved ? "Tools: unsaved changes in the editor" : "Tools", active: open,
       badge: unsaved ? "•" : "", badgeColor: Theme.amber, size: 28, iconSize: 13.5
     ) { open.toggle() }
-    .accessibilityLabel(unsaved ? "Tools, unsaved Markdown changes" : "Tools")
+    .accessibilityLabel(unsaved ? "Tools, unsaved changes in the editor" : "Tools")
     .disabled(model.projects.isEmpty)
     .popover(isPresented: $open, arrowEdge: .bottom) {
       ToolsList { open = false }.environment(model)
@@ -55,7 +55,7 @@ struct ToolsList: View {
         }
       }
       SectionLabel("Write").padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
-      row("Markdown", "Documents beside the chat", symbol: "doc.richtext", key: "⇧⌘M",
+      row("Editor", "Code and documents beside the chat", symbol: "curlybraces", key: "⇧⌘M",
           active: model.markdownDock?.isShown ?? false) { model.toggleMarkdownPanel() }
     }
     .padding(8)

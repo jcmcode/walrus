@@ -1,6 +1,7 @@
 import Foundation
 
-/// JSON-RPC 2.0 over a child process's stdio, newline-delimited.
+/// JSON-RPC 2.0 over a child process's stdio: newline-delimited for agents, with
+/// `Content-Length` headers for language servers.
 ///
 /// Reading happens on background queues. Everything coming out of the agent
 /// (notifications, requests, and resolution of our own requests) is delivered
@@ -22,6 +23,10 @@ public final class RPCConnection: @unchecked Sendable {
     }
   }
 
+  /// How messages are told apart on the pipe.
+  package enum Framing: Sendable { case lines, headers }
+
+  private let framing: Framing
   public let executable: String
   public let arguments: [String]
   public let environment: [String: String]
@@ -46,15 +51,26 @@ public final class RPCConnection: @unchecked Sendable {
   private var closed = false
   private let writeQueue = DispatchQueue(label: "walrus.rpc.write")
   private var stdoutBuffer = LineBuffer()
+  private var headerBuffer = HeaderBuffer()
   private var stderrBuffer = LineBuffer()
   /// Our read ends, kept so `finish()` can drop their handlers: a grandchild that inherited
   /// the pipe would otherwise keep them installed (and the descriptors open) until it exits.
   private var readHandles: [FileHandle] = []
 
-  public init(
+  public convenience init(
     executable: String, arguments: [String], environment: [String: String], cwd: String?,
     deliveryQueue: DispatchQueue = .main
   ) {
+    self.init(
+      executable: executable, arguments: arguments, environment: environment, cwd: cwd,
+      deliveryQueue: deliveryQueue, framing: .lines)
+  }
+
+  package init(
+    executable: String, arguments: [String], environment: [String: String], cwd: String?,
+    deliveryQueue: DispatchQueue = .main, framing: Framing
+  ) {
+    self.framing = framing
     self.executable = executable
     self.arguments = arguments
     self.environment = environment
@@ -215,7 +231,12 @@ public final class RPCConnection: @unchecked Sendable {
         return
       }
       do {
-        try h.write(contentsOf: line)
+        if self.framing == .headers {
+          let body = line.dropLast()  // the newline that ends a line-framed message
+          try h.write(contentsOf: Data("Content-Length: \(body.count)\r\n\r\n".utf8) + body)
+        } else {
+          try h.write(contentsOf: line)
+        }
         done?(true)
       } catch {
         done?(false)
@@ -226,7 +247,7 @@ public final class RPCConnection: @unchecked Sendable {
   // MARK: Incoming
 
   private func receive(_ data: Data) {
-    let lines = lock.withLock { stdoutBuffer.feed(data) }
+    let lines = lock.withLock { framing == .headers ? headerBuffer.feed(data) : stdoutBuffer.feed(data) }
     for line in lines { handle(line) }
   }
 

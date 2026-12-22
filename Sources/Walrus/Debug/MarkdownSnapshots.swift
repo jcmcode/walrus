@@ -266,9 +266,11 @@ enum MarkdownSnapshots: SnapshotArea {
     m.closeMarkdown(doc, in: dock)
     try expect(dock.docs.isEmpty && !dock.isShown, "panel gone with its last tab")
 
-    // The toggle starts a blank document when nothing is open, and hides a shown panel.
+    // With nothing open the toggle lists the files to pick from; it hides a shown panel.
     m.toggleMarkdownPanel()
-    try expect(dock.isShown && dock.selected?.isUntitled == true, "toggle starts a document")
+    try expect(!dock.isShown && m.showDiff && m.inspectorTab == .files, "toggle offers the files")
+    m.newMarkdown()
+    try expect(dock.isShown && dock.selected?.isUntitled == true, "a new document")
     m.toggleMarkdownPanel()
     try expect(!dock.isShown && dock.docs.count == 1, "toggle hides, keeping the document")
   }

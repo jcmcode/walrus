@@ -13,7 +13,8 @@ struct FileTextBuffer {
   }
 
   static func matches(_ lhs: String, _ rhs: String, csv: Bool) -> Bool {
-    csv ? lhs.utf8.elementsEqual(rhs.utf8) : lhs == rhs
+    // The counts are stored for native strings, so most unequal texts are told apart at once.
+    csv ? lhs.utf8.count == rhs.utf8.count && lhs.utf8.elementsEqual(rhs.utf8) : lhs == rhs
   }
 
   @discardableResult

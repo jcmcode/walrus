@@ -59,7 +59,6 @@ enum ViewerSnapshots: SnapshotArea {
     for f in ["beach.html", "docs/plan.md", "docs/style.md"] {
       try? "x".write(to: dir.appendingPathComponent(f), atomically: true, encoding: .utf8)
     }
-    let files = ["beach.html", "docs/plan.md", "docs/style.md", "README.md"]
 
     // `[open](plan.md:3)` parses with the URL scheme `plan.md`; once the file is verified it
     // must still become a file link carrying its line, not go to the system.
@@ -75,14 +74,7 @@ enum ViewerSnapshots: SnapshotArea {
     }
 
     r.shot("viewer-rendered", CGSize(width: 520, height: 820)) {
-      FilesPanel(
-        cwd: dir.path, threadID: UUID(), previewFiles: files, previewSelected: "docs/plan.md",
-        previewContent: markdown)
-    }
-    r.shot("viewer-source", CGSize(width: 520, height: 820)) {
-      FilesPanel(
-        cwd: dir.path, threadID: UUID(), previewFiles: files, previewSelected: "docs/plan.md",
-        previewContent: markdown, previewSource: true)
+      MarkdownDocumentView(text: markdown, directory: dir.path, acceptsLine: true, linkOwner: "viewer") { _ in }
     }
     FilesSnapshots.render(r)
 

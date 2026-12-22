@@ -37,12 +37,6 @@ enum CSVSnapshots: SnapshotArea {
       r.shot("csv-panel", CGSize(width: 640, height: 360)) {
         MarkdownPanel(dock: dock, mode: .push, width: 640, viewport: 1180, liveFraction: .constant(nil))
       }
-      let file = "inventory.csv"
-      try text.write(to: checkout.appendingPathComponent(file), atomically: true, encoding: .utf8)
-      model.openFile(file, in: checkout.path)
-      r.shot("csv-files", CGSize(width: 420, height: 420), settle: 0.5) {
-        FilesPanel(cwd: checkout.path, threadID: chat.id)
-      }
       r.shot("csv-standalone", CGSize(width: 500, height: 300)) {
         ScratchEditorView(id: UUID(), path: csv.path, context: .pane(active: true, multiple: false, zoomed: false))
       }
@@ -88,13 +82,8 @@ enum CSVSnapshots: SnapshotArea {
     let size = NSSize(width: 720, height: 350)
     let host = NSHostingView(rootView: MarkdownPanel(dock: dock, mode: .push, width: size.width,
       viewport: 1180, liveFraction: .constant(nil)).environment(model).frame(width: size.width, height: size.height))
-    let folder = file.deletingLastPathComponent().path
-    model.openFile(file.lastPathComponent, in: folder)
-    let inspector = NSHostingView(rootView: FilesPanel(cwd: folder, threadID: model.selection).environment(model)
-      .frame(width: 420, height: size.height))
-    let window = LayoutSoakSnapshots.soakWindow(size: NSSize(width: size.width + 420, height: size.height),
-      styleMask: .borderless)
-    window.contentView = NSStackView(views: [host, inspector])
+    let window = LayoutSoakSnapshots.soakWindow(size: size, styleMask: .borderless)
+    window.contentView = host
     window.orderBack(nil)
     defer { window.contentView = nil; window.close() }
     func shows(_ spelling: String) -> Bool {
@@ -106,11 +95,8 @@ enum CSVSnapshots: SnapshotArea {
     }
     for spelling in [composed, decomposed] {
       try Data(spelling.utf8).write(to: file, options: .atomic)
-      wait("reloading the exact CSV spelling in Source, Preview, Files and standalone") {
-        guard let value = inspector.firstDescendant(of: CSVGridView.self)?.csv.rows.last?.cells.first
-        else { return false }
-        return shows(spelling) && standalone.text.utf8.elementsEqual(spelling.utf8)
-          && ("item\n" + value).utf8.elementsEqual(spelling.utf8)
+      wait("reloading the exact CSV spelling in Source, Preview and standalone") {
+        shows(spelling) && standalone.text.utf8.elementsEqual(spelling.utf8)
       }
     }
     guard let editor = host.firstDescendant(of: ScratchTextView.self) else { fail("source editor disappeared") }

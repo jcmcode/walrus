@@ -63,7 +63,7 @@ enum SettingID: String, CaseIterable, Identifiable {
   // General
   case newSessionKind, newChatWorktree, defaultAgent, rememberAgent
   case worktreeLocation, worktreeFolder, archiveRemovesWorktree
-  case editor, updates
+  case editor, languageServers, updates
   // Appearance
   case chatFontSize, codeFont, compactSidebar
   case accentColor, surfaceTint, windowMaterial, componentFinish, theme
@@ -107,6 +107,8 @@ enum SettingID: String, CaseIterable, Identifiable {
     case .worktreeFolder: (.general, "Worktree folder", "location path choose")
     case .archiveRemovesWorktree: (.general, "Remove a thread’s worktree when it is archived", "delete clean up disk")
     case .editor: (.general, "Open files in", "external editor vs code cursor zed xcode app command")
+    case .languageServers:
+      (.general, "Code intelligence", "language server lsp autocomplete completion errors diagnostics definition hover")
     case .updates: (.general, "Updates", "version automatic check download install release")
 
     case .chatFontSize: (.appearance, "Chat text size", "font typography zoom bigger smaller")

@@ -1019,10 +1019,10 @@ private struct FileRow: View {
           appModel.insertIntoComposer("@\(change.path) ", thread: tid)
         }
       }
-      Button("Open in Files Panel") { appModel.openFile(model.fullURL(change).path, in: model.cwd) }
+      Button("Open in Editor") { appModel.openFile(model.fullURL(change).path, in: model.cwd) }
       Button("Copy Relative Path") { NSPasteboard.copyText(change.path) }
       Divider()
-      Button("Open in Editor") { model.openInEditor(change) }
+      Button("Open in External Editor") { model.openInEditor(change) }
       Button("Reveal in Finder") { model.reveal(change) }
     }
   }
@@ -1051,7 +1051,7 @@ private struct FileRow: View {
           model.pendingDiscard = change
         }
       }
-      icon("doc.text", "Open in Files panel", Theme.textMuted) {
+      icon("square.and.pencil", "Open in editor", Theme.textMuted) {
         appModel.openFile(model.fullURL(change).path, in: model.cwd)
       }
     }
@@ -1222,14 +1222,16 @@ private struct DiffViewer: View {
         .buttonStyle(.plain)
       }
       Button {
-        appModel.openFile(model.fullURL(c).path, in: model.cwd)
+        // At its first change, which is what the user was looking at.
+        let first = model.diff?.rows.first { $0.kind == .add || $0.kind == .del }
+        appModel.openFile(model.fullURL(c).path, in: model.cwd, line: first?.newNo ?? first?.oldNo)
       } label: {
-        Image(systemName: "doc.text")
+        Image(systemName: "square.and.pencil")
           .font(.system(size: 11))
           .foregroundStyle(Theme.textMuted)
       }
       .buttonStyle(.plain)
-      .help("Open in Files panel")
+      .help("Open in the editor, at the first change")
     }
     .padding(.horizontal, 10).padding(.vertical, 5)
     .background(Theme.panel)
@@ -1310,6 +1312,12 @@ private struct DiffRowView: View {
             if hover || commenting { commentButton(threadID) }
           }
           .onHover { hover = $0 }
+          .contextMenu {
+            Button("Open in Editor at This Line") {
+              guard let change = model.selected else { return }
+              appModel.openFile(model.fullURL(change).path, in: model.cwd, line: row.newNo ?? row.oldNo)
+            }
+          }
       } else {
         line
       }

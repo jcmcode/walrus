@@ -39,8 +39,8 @@ enum NavigationPalette {
     }
     if !model.projects.isEmpty {
       add(
-        "markdown", model.markdownDock?.isShown == true ? "Hide Markdown Panel" : "Show Markdown Panel",
-        symbol: "doc.richtext", shortcut: "⇧⌘M", search: "toggle md document plan"
+        "markdown", model.markdownDock?.isShown == true ? "Hide Editor" : "Show Editor",
+        symbol: "curlybraces", shortcut: "⇧⌘M", search: "toggle code markdown md document plan file"
       ) { model.toggleMarkdownPanel() }
     }
     add(

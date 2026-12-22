@@ -181,6 +181,7 @@ extension AppModel {
     let ids = Set(release.users.map(\.id))
     guard worktreeWork.isDisjoint(with: ids) else { return }
     worktreeWork.formUnion(ids)
+    languageServers.stop(in: release.owner.effectiveWorktreePath)
     if let sessionHost {
       Task {
         let prep = await sessionHost.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle)
@@ -264,6 +265,7 @@ extension AppModel {
       // The agents were only told to stop, and an older session host may run one this window
       // never opened. Nothing is removed while anything still runs in the folder: a late
       // write would leave files behind where the worktree has to come back.
+      await self?.waitForLanguageServers(in: root)
       let result: Result<String?, GitError>
       if let running = await CheckoutProcesses.waitUntilEmpty(root) {
         result = .failure(GitError("\(running) Stop it, then choose Remove Worktree again."))
@@ -283,6 +285,7 @@ extension AppModel {
   /// `finish_agent_worktree remove`. Refresh the missing-worktree set right away and announce
   /// any recovery branch where uncommitted work was saved.
   func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
+    languageServers.stop(in: notice.thread.effectiveWorktreePath)
     refreshMissingWorktrees()
     guard let saved = notice.savedBranch else { return }
     let owner = threadInfo(for: notice.thread.id) ?? notice.thread

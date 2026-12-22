@@ -67,7 +67,14 @@ struct GeneralSettings: View {
           isOn: $model.config.archiveRemovesWorktree)
       }
 
-      SettingsSection("Files") { EditorSetting() }
+      SettingsSection("Files") {
+        EditorSetting()
+        SettingToggle(
+          .languageServers,
+          "Errors, autocomplete and go to definition in Walrus's editor, from language servers installed on this Mac. "
+            + "You turn it on once for each project, in the editor's status bar.",
+          isOn: $model.usesLanguageServers)
+      }
 
       SettingsSection(SettingID.updates.title) { UpdateSettings().setting(.updates) }
     }

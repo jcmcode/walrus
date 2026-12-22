@@ -1,0 +1,378 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// The code editor's text view: code keys (`CodeEditing`), the current line, and the
+/// "Ask" button beside a selection.
+final class CodeTextView: ScratchTextView {
+  weak var host: CodeEditorHost?
+  /// A text view made on its own container doesn't keep the storage alive.
+  var ownedStorage: NSTextStorage?
+  var language = Language.plain
+  var unit = "  "
+  var ending = "\n"
+  var changes: [LineChange] = []
+  var caretLine: Int? {
+    didSet { if oldValue != caretLine { needsDisplay = true } }
+  }
+  private lazy var askButton = AskButton { [weak self] in self?.host?.askAgent() }
+
+  override var acceptsFirstResponder: Bool { true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  /// One edit as one undo step, through the calls AppKit records.
+  func apply(_ edit: CodeEdit?, name: String? = nil) {
+    guard let edit, shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
+    breakUndoCoalescing()
+    textStorage?.replaceCharacters(
+      in: edit.range, with: NSAttributedString(string: edit.replacement, attributes: typingAttributes))
+    didChangeText()
+    setSelectedRange(edit.selection)
+    scrollRangeToVisible(edit.selection)
+    if let name { undoManager?.setActionName(name) }
+  }
+
+  private var ns: NSString { string as NSString }
+
+  override func insertNewline(_ sender: Any?) {
+    if host?.completion.accept() == true { return }
+    guard !hasMarkedText() else { return super.insertNewline(sender) }
+    apply(CodeEditing.newline(in: ns, selection: selectedRange(), unit: unit, ending: ending, language: language))
+  }
+
+  override func insertTab(_ sender: Any?) {
+    if host?.completion.accept() == true { return }
+    let range = selectedRange()
+    if range.length > 0, ns.substring(with: range).contains(where: \.isNewline) {
+      apply(CodeEditing.indent(in: ns, selection: range, unit: unit))
+    } else {
+      insertText(unit, replacementRange: range)
+    }
+  }
+
+  override func insertBacktab(_ sender: Any?) {
+    apply(CodeEditing.outdent(in: ns, selection: selectedRange(), unit: unit))
+  }
+
+  override func insertText(_ string: Any, replacementRange: NSRange) {
+    if !hasMarkedText(), let typed = string as? String,
+      let edit = CodeEditing.closingBracket(typed, in: ns, selection: selectedRange(), unit: unit)
+    {
+      return apply(edit)
+    }
+    super.insertText(string, replacementRange: replacementRange)
+    if let typed = string as? String, !hasMarkedText() { host?.completion.typed(typed) }
+  }
+
+  override func deleteBackward(_ sender: Any?) {
+    super.deleteBackward(sender)
+    host?.completion.deleted()
+  }
+
+  /// Esc (and F5) ask AppKit's own word list to complete. Esc closes ours, or nothing.
+  override func complete(_ sender: Any?) { host?.completion.dismiss() }
+  override func cancelOperation(_ sender: Any?) {
+    if host?.completion.shown == true { host?.completion.dismiss() } else { super.cancelOperation(sender) }
+  }
+
+  override func resignFirstResponder() -> Bool {
+    host?.completion.dismiss()
+    host?.hover.close()
+    return super.resignFirstResponder()
+  }
+
+  /// ⌘/ and ⌘[ ⌘] come here before the menu bar; ⌥↑ and ⌥↓ arrive as key presses.
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    guard window?.firstResponder === self, event.type == .keyDown else { return super.performKeyEquivalent(with: event) }
+    if event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .control],
+      event.charactersIgnoringModifiers == "j"
+    {
+      host?.goToDefinition()
+      return true
+    }
+    let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+    if flags == [.command, .option], event.charactersIgnoringModifiers == "f" {
+      host?.findAndReplace()
+      return true
+    }
+    // "/" is typed with Shift on many keyboards.
+    guard flags == .command || (flags == [.command, .shift] && event.charactersIgnoringModifiers == "/")
+    else { return super.performKeyEquivalent(with: event) }
+    switch event.charactersIgnoringModifiers {
+    case "/": apply(CodeEditing.toggleComment(in: ns, selection: selectedRange(), language: language))
+    case "]": apply(CodeEditing.indent(in: ns, selection: selectedRange(), unit: unit))
+    case "[": apply(CodeEditing.outdent(in: ns, selection: selectedRange(), unit: unit))
+    default: return super.performKeyEquivalent(with: event)
+    }
+    return true
+  }
+
+  override func keyDown(with event: NSEvent) {
+    host?.hover.close()
+    let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+    if flags.isEmpty, !hasMarkedText(), host?.completion.shown == true {
+      if event.keyCode == 126 { return host!.completion.move(-1) }
+      if event.keyCode == 125 { return host!.completion.move(1) }
+    }
+    if flags == .control, event.keyCode == 49 { return host?.completion.ask(explicit: true) ?? () }  // ⌃Space
+    if flags.isEmpty, event.keyCode == 111 { return host?.goToDefinition() ?? () }  // F12
+    if flags == .control, event.charactersIgnoringModifiers == "g" { return host?.onGoToLine?() ?? () }
+    if flags == [.shift, .option], event.charactersIgnoringModifiers?.lowercased() == "f" { return host?.format() ?? () }
+    if flags == .control, event.charactersIgnoringModifiers == "-" { return host?.goBack() ?? () }
+    if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .option, !hasMarkedText(),
+      event.keyCode == 126 || event.keyCode == 125
+    {
+      return apply(CodeEditing.moveLines(in: ns, selection: selectedRange(), up: event.keyCode == 126))
+    }
+    super.keyDown(with: event)
+  }
+
+  // MARK: Mouse
+
+  private var hoverArea: NSTrackingArea?
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let hoverArea { removeTrackingArea(hoverArea) }
+    let area = NSTrackingArea(
+      rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+    addTrackingArea(area)
+    hoverArea = area
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    super.mouseMoved(with: event)
+    host?.hover.moved(to: hovered(by: event))
+  }
+
+  /// The character under the pointer when this view is what is under it: the completion list
+  /// and the Ask button lie over the text.
+  func hovered(by event: NSEvent) -> Int? {
+    guard let content = window?.contentView else { return nil }
+    // A hit test takes a point in the superview's coordinates.
+    let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+    return content.hitTest(point) === self ? character(at: event) : nil
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    super.mouseExited(with: event)
+    host?.hover.moved(to: nil)
+  }
+
+  /// The character under the pointer, or nil past the end of a line or the text.
+  private func character(at event: NSEvent) -> Int? {
+    guard let layoutManager, let textContainer, !string.isEmpty else { return nil }
+    let point = convert(event.locationInWindow, from: nil)
+    let inside = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+    let glyph = layoutManager.glyphIndex(for: inside, in: textContainer)
+    guard layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer).contains(inside)
+    else { return nil }
+    return layoutManager.characterIndexForGlyph(at: glyph)
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    host?.completion.dismiss()
+    host?.hover.close()
+    if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command, let at = character(at: event) {
+      window?.makeFirstResponder(self)
+      setSelectedRange(NSRange(location: at, length: 0))
+      return host?.goToDefinition() ?? ()
+    }
+    super.mouseDown(with: event)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    let menu = super.menu(for: event) ?? NSMenu()
+    let title = selectedRange().length > 0 ? "Ask Agent About Selection…" : "Ask Agent About This File…"
+    let ask = NSMenuItem(title: title, action: #selector(askAgent), keyEquivalent: "l")
+    ask.target = self
+    menu.insertItem(ask, at: 0)
+    menu.insertItem(.separator(), at: 1)
+    if let host, host.server != nil {
+      let definition = NSMenuItem(title: "Go to Definition", action: #selector(goToDefinition), keyEquivalent: "")
+      let format = NSMenuItem(title: "Format File", action: #selector(formatFile), keyEquivalent: "")
+      for (i, item) in [definition, format].enumerated() {
+        item.target = self
+        menu.insertItem(item, at: 1 + i)
+      }
+    }
+    return menu
+  }
+
+  @objc private func goToDefinition() { host?.goToDefinition() }
+  @objc private func formatFile() { host?.format() }
+
+  @objc private func askAgent() { host?.askAgent() }
+
+  // MARK: Drawing
+
+  /// The lines' rectangle, in this view's coordinates, wrapped rows included.
+  func lineFragments(_ range: NSRange, index: LineIndex) -> NSRect? {
+    guard let layoutManager, index.length == textStorage?.length else { return nil }
+    let origin = textContainerOrigin
+    if range.location >= index.length {
+      // The empty line after a final newline (or an empty file) has no glyph of its own.
+      let extra = layoutManager.extraLineFragmentRect
+      return extra.isEmpty ? nil : extra.offsetBy(dx: origin.x, dy: origin.y)
+    }
+    let glyphs = layoutManager.glyphRange(
+      forCharacterRange: NSRange(location: range.location, length: max(1, range.length)), actualCharacterRange: nil)
+    guard glyphs.length > 0 else { return nil }
+    let top = layoutManager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+    let bottom = layoutManager.lineFragmentRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
+    return top.union(bottom).offsetBy(dx: origin.x, dy: origin.y)
+  }
+
+  override func drawBackground(in rect: NSRect) {
+    super.drawBackground(in: rect)
+    guard let host, let caretLine, highlightedLine != caretLine, caretLine <= host.index.count,
+      let line = lineFragments(host.index.range(ofLines: caretLine...caretLine), index: host.index)
+    else { return }
+    let band = NSRect(x: 0, y: line.minY, width: bounds.width, height: line.height)
+    guard band.intersects(rect) else { return }
+    NSColor(Theme.text).withAlphaComponent(0.045).setFill()
+    band.fill()
+  }
+
+  /// Beside the last selected line, at the right edge of what is showing.
+  func placeAskButton() {
+    let range = selectedRange()
+    guard let host, range.length > 0, host.isSettled,
+      case let last = host.index.lines(in: range).upperBound,
+      let line = lineFragments(host.index.range(ofLines: last...last), index: host.index)
+    else {
+      askButton.removeFromSuperview()
+      return
+    }
+    if askButton.superview !== self { addSubview(askButton) }
+    let size = askButton.fittingSize, shown = visibleBounds
+    // Below the selection, so it covers neither the selected text nor the line being read.
+    var y = line.maxY + 3
+    if y + size.height > shown.maxY { y = line.minY - size.height - 3 }
+    askButton.frame = NSRect(x: max(0, shown.maxX - size.width - 14), y: y, width: size.width, height: size.height)
+  }
+}
+
+private final class AskButton: NSButton {
+  private let run: () -> Void
+
+  init(_ run: @escaping () -> Void) {
+    self.run = run
+    super.init(frame: .zero)
+    image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+    title = "Ask Agent  ⌘L"
+    imagePosition = .imageLeading
+    bezelStyle = .rounded
+    controlSize = .small
+    font = .systemFont(ofSize: 11, weight: .medium)
+    refusesFirstResponder = true
+    toolTip = "Hand these lines to an agent"
+    target = self
+    action = #selector(pressed)
+  }
+
+  required init?(coder: NSCoder) { nil }
+  @objc private func pressed() { run() }
+  // The text view behind would otherwise show its I-beam here.
+  override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+}
+
+/// Line numbers and change marks. Clicking a number selects its line; clicking a mark shows
+/// what the line was.
+final class CodeRuler: NSRulerView {
+  weak var host: CodeEditorHost?
+  var font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+  private static let markWidth: CGFloat = 3
+  private var anchor: Int?
+
+  override var isFlipped: Bool { true }
+
+  func fit(lines: Int) {
+    let digits = max(3, String(lines).count)
+    let width = ("8" as NSString).size(withAttributes: [.font: font]).width * CGFloat(digits) + 22
+    if abs(ruleThickness - width) > 0.5 { ruleThickness = width }
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    NSColor(Theme.bg).setFill()
+    bounds.fill()
+    drawHashMarksAndLabels(in: dirtyRect)
+  }
+
+  override func drawHashMarksAndLabels(in rect: NSRect) {
+    guard let host, let layout = host.text.layoutManager, let container = host.text.textContainer, host.isSettled else { return }
+    let text = host.text, index = host.index
+    let shown = text.visibleBounds
+    let glyphs = layout.glyphRange(
+      forBoundingRectWithoutAdditionalLayout: shown.offsetBy(dx: -text.textContainerOrigin.x, dy: -text.textContainerOrigin.y),
+      in: container)
+    let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+    let first = index.line(at: min(chars.location, index.length)), last = index.line(at: min(NSMaxRange(chars), index.length))
+    let caret = text.selectedRange().length > 0 || text.caretLine != nil ? index.lines(in: text.selectedRange()) : 0...0
+    let changes = text.changes
+    for line in first...max(first, last) {
+      guard let box = text.lineFragments(index.range(ofLines: line...line), index: index) else { continue }
+      let y = convert(NSPoint(x: 0, y: box.minY), from: text).y
+      let current = caret.contains(line)
+      let label = "\(line)" as NSString
+      let worst = host.problemLines[line]
+      let ink = worst == .error ? Theme.red : worst == .warning ? Theme.amber : current ? Theme.textDim : Theme.textFaint
+      let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(ink)]
+      let size = label.size(withAttributes: attributes)
+      // Level with the first row's text when the line wraps.
+      let row = layout.defaultLineHeight(for: text.font ?? font) * 1.2
+      label.draw(at: NSPoint(x: bounds.width - size.width - 12, y: y + (row - size.height) / 2 + 1), withAttributes: attributes)
+      guard let change = changes.first(where: {
+        $0.kind == .deleted ? $0.line(of: index.count) == line : $0.new.contains(line - 1)
+      }) else { continue }
+      let x = bounds.width - Self.markWidth - 2
+      switch change.kind {
+      case .added, .modified:
+        NSColor(change.kind == .added ? Theme.green : Theme.blue).setFill()
+        NSRect(x: x, y: y, width: Self.markWidth, height: box.height).fill()
+      case .deleted:
+        // Between two lines, where the text was.
+        let atEnd = change.new.lowerBound >= line
+        let edge = atEnd ? y + box.height : y
+        let wedge = NSBezierPath()
+        wedge.move(to: NSPoint(x: x - 2, y: edge - 4))
+        wedge.line(to: NSPoint(x: x + 4, y: edge))
+        wedge.line(to: NSPoint(x: x - 2, y: edge + 4))
+        wedge.close()
+        NSColor(Theme.red).setFill()
+        wedge.fill()
+      }
+    }
+  }
+
+  private func line(at event: NSEvent) -> Int? {
+    guard let host, let layout = host.text.layoutManager, let container = host.text.textContainer else { return nil }
+    let point = host.text.convert(event.locationInWindow, from: nil)
+    let y = point.y - host.text.textContainerOrigin.y
+    if y > layout.usedRect(for: container).maxY { return host.index.count }
+    let glyph = layout.glyphIndex(for: NSPoint(x: 0, y: y), in: container)
+    return host.index.line(at: min(layout.characterIndexForGlyph(at: glyph), host.index.length))
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    guard let host, let line = line(at: event) else { return }
+    host.takeKeyboard()
+    let x = convert(event.locationInWindow, from: nil).x
+    if x > bounds.width - 9, host.change(at: line) != nil,
+      let box = host.text.lineFragments(host.index.range(ofLines: line...line), index: host.index)
+    {
+      let y = convert(NSPoint(x: 0, y: box.minY), from: host.text).y
+      return host.showChange(at: line, from: NSRect(x: bounds.width - 6, y: y, width: 6, height: box.height))
+    }
+    anchor = line
+    host.select(lines: line...line)
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard let host, let anchor, let line = line(at: event) else { return }
+    host.select(lines: min(anchor, line)...max(anchor, line))
+  }
+
+  override func mouseUp(with event: NSEvent) { anchor = nil }
+}

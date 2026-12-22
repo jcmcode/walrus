@@ -3,8 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WalrusCore
 
-/// A project's markdown panel: its open documents (tabs) and how it is shown. Not
-/// persisted; documents are files, and unsaved ones are confirmed before quitting.
+/// A project's editor panel: its open files (tabs; markdown, CSV and code) and how it is
+/// shown. "Markdown" in these names is where it started. Not persisted; documents are files, and unsaved ones are confirmed before quitting.
 @MainActor
 @Observable
 final class MarkdownDock {
@@ -23,6 +23,9 @@ final class MarkdownDock {
   var selected: MarkdownDocument? { docs.first { $0.id == selectedID } ?? docs.last }
   var isShown: Bool { visible && !docs.isEmpty }
   var hasUnsaved: Bool { docs.contains(where: \.isDirty) }
+  /// The user's width, else half the workspace once there is code to read: lines of code need
+  /// more room than the prose the default was made for.
+  var preferredFraction: Double? { widthFraction ?? (docs.contains(where: \.isCode) ? 0.5 : nil) }
 }
 
 /// What the markdown panel covers, with the layout it was measured on (`MarkdownDockHost`
@@ -112,22 +115,33 @@ extension AppModel {
     let doc: MarkdownDocument
     if let open = dock.docs.first(where: { $0.url.map { Self.sameFile($0, url) } ?? false }) {
       dock.selectedID = open.id
-      if open.loadError != nil { open.reloadFromDisk() }
+      open.restored = false  // asked for by name: say so if it is gone
+      if !open.loaded { open.load() } else if open.loadError != nil { open.reloadFromDisk() }
       doc = open
     } else {
-      let created = MarkdownDocument(url: url, mode: line != nil ? .edit : .preview)
+      let created = makeDocument(url, mode: line != nil ? .edit : .preview)
       created.load()
       dock.docs.append(created)
       dock.selectedID = created.id
       doc = created
     }
-    doc.discussionThread = thread
+    // Opened again from nowhere in particular (the palette) keeps the chat it came from.
+    if let thread { doc.discussionThread = thread }
     if let line {
       doc.jumpTo(line: line)
     } else {
       doc.lineJump = nil
     }
     present(dock)
+  }
+
+  func makeDocument(_ url: URL, mode: EditorMode) -> MarkdownDocument {
+    let doc = MarkdownDocument(url: url, mode: mode)
+    doc.writeBlocker = { [weak self] in self?.writeBlocker(for: $0) }
+    doc.askText = unsentAsks[url.path] ?? ""
+    doc.onAskText = { [weak self] path, text in self?.unsentAsks[path] = text.isEmpty ? nil : text }
+    wireLanguageServer(doc)
+    return doc
   }
 
   /// A new, unsaved markdown document. Save asks where, starting in the project folder.
@@ -137,6 +151,8 @@ extension AppModel {
     let folder = projects.first { $0.id == pid }.map { URL(fileURLWithPath: $0.path, isDirectory: true) }
     let title = MarkdownNaming.untitledTitle(taken: dock.docs.filter(\.isUntitled).map(\.title))
     let doc = MarkdownDocument(untitled: title, directory: folder)
+    doc.writeBlocker = { [weak self] in self?.writeBlocker(for: $0) }
+    wireLanguageServer(doc)
     dock.docs.append(doc)
     dock.selectedID = doc.id
     present(dock)
@@ -155,13 +171,16 @@ extension AppModel {
     for url in panel.urls { openPanelDocument(url.path) }
   }
 
-  /// The top bar's button and ⇧⌘M: hide the panel, show it again, or start a document
-  /// when there's nothing open.
+  /// The top bar's button and ⇧⌘M: hide the panel, show it again, or, with nothing open,
+  /// list the project's files to pick from (a new document when there is no chat to list for).
   func toggleMarkdownPanel() {
     if let dock = markdownDock, dock.isShown {
       hideMarkdownPanel()
     } else if let dock = markdownDock, !dock.docs.isEmpty {
       present(dock)
+    } else if chromeThread != nil {
+      leaveBoards()
+      openInspector(.files)
     } else {
       newMarkdown()
     }
@@ -215,7 +234,7 @@ extension AppModel {
     next(others[...])
   }
 
-  private func removeMarkdown(_ doc: MarkdownDocument, from dock: MarkdownDock) {
+  func removeMarkdown(_ doc: MarkdownDocument, from dock: MarkdownDock) {
     guard let index = dock.docs.firstIndex(where: { $0.id == doc.id }) else { return }
     doc.close()
     if dock.docs.count == 1 {
@@ -300,9 +319,10 @@ extension AppModel {
   }
 
   /// A project is going away: offer to save its unsaved documents, then drop its panel.
-  /// (Removal was already confirmed, so there's no Cancel here.)
-  func discardMarkdownDock(for project: UUID) {
-    guard let dock = markdownDocks.removeValue(forKey: project) else { return }
+  /// False keeps the project: a save was refused or cancelled, and closing the document
+  /// would lose what the user asked to keep.
+  func discardMarkdownDock(for project: UUID) -> Bool {
+    guard let dock = markdownDocks[project] else { return true }
     let dirty = dock.docs.filter(\.isDirty)
     if !dirty.isEmpty {
       let alert = NSAlert()
@@ -314,9 +334,18 @@ extension AppModel {
       let discard = alert.addButton(withTitle: "Don't Save")
       discard.hasDestructiveAction = true
       if alert.runModal() == .alertFirstButtonReturn {
-        for doc in dirty { MarkdownPanelActions.save(doc, in: nil, blocking: true) }
+        for doc in dirty {
+          var saved = false
+          MarkdownPanelActions.save(doc, in: nil, blocking: true) { saved = $0 }
+          if !saved {
+            reveal(doc)
+            return false
+          }
+        }
       }
     }
+    markdownDocks[project] = nil
     for doc in dock.docs { doc.close() }
+    return true
   }
 }

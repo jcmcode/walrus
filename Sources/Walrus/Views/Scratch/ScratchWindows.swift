@@ -1678,8 +1678,9 @@ struct ScratchEditorView: View {
   }
 }
 
-/// Marks the scratch editor's text view (⌘F goes to its find bar).
-final class ScratchTextView: NSTextView {
+/// Marks the scratch editor's text view (⌘F goes to its find bar). `CodeTextView` adds the
+/// code editor's keys and gutter.
+class ScratchTextView: NSTextView {
   /// The note or file pane it edits, so pane navigation can hand it the keyboard.
   var paneID: UUID?
   /// 1-based line marked by a `file.md:line` jump. Drawn in the background so it never

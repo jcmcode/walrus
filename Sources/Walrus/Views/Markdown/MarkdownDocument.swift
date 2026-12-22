@@ -10,7 +10,8 @@ struct MarkdownLineJump: Equatable {
   let line: Int
 }
 
-/// One markdown file (or an unsaved new one) open in the markdown panel.
+/// One file (or an unsaved new markdown one) open in the editor panel: markdown and CSV with
+/// a preview, any other text file in the code editor (`CodeEditorView`).
 ///
 /// Unlike notes, nothing is written until the user saves: an agent may still be writing its
 /// artifact, and an autosave would race it. A clean document follows the file as the agent
@@ -31,7 +32,7 @@ final class MarkdownDocument: Identifiable {
   var text: String {
     get { buffer.text }
     set {
-      if buffer.edit(newValue, csv: isCSV), !jumpAwaitsLoad { lineJump = nil }
+      if buffer.edit(newValue, csv: isExact), !jumpAwaitsLoad { lineJump = nil }
     }
   }
   private var buffer = FileTextBuffer()
@@ -52,6 +53,9 @@ final class MarkdownDocument: Identifiable {
   /// The disk text the user chose to keep their edits over ("Keep Mine"), so saving over
   /// that version doesn't ask again.
   @ObservationIgnored private var overriddenDisk: String?
+  /// The disk version the "changed on disk" banner is about. "Keep Mine" answers for that one,
+  /// not for whatever has been written since.
+  @ObservationIgnored private var flagged: (text: String, target: URL)?
   /// Bumped by every write, so a Keep Mine read that was started before it is dropped.
   @ObservationIgnored private var saveEpoch = 0
   @ObservationIgnored private var keepMineTask: Task<Void, Never>?
@@ -104,6 +108,7 @@ final class MarkdownDocument: Identifiable {
     untitledTitle = url.lastPathComponent
     defaultDirectory = url.deletingLastPathComponent()
     self.mode = mode
+    if isCode { self.mode = .edit }
   }
 
   init(untitled title: String, directory: URL?) {
@@ -116,6 +121,52 @@ final class MarkdownDocument: Identifiable {
 
   var isUntitled: Bool { url == nil }
   var isCSV: Bool { url.map { CSVTable.isCSV($0.path) } ?? false }
+  /// Shown in the code editor: any saved file without a preview of its own. A document that
+  /// has no file yet is markdown until it is saved under another name.
+  var isCode: Bool { url.map { !CSVTable.isCSV($0.path) && !FileReference.isMarkdown($0.path) } ?? false }
+  /// Compared byte for byte. Two spellings of an accent are the same prose, but in code and
+  /// data they are an edit that has to be saved.
+  private var isExact: Bool { isCSV || isCode }
+  var language: Language { url.map { Language.detect(path: $0.path) } ?? .markdown }
+
+  /// The code editor's view, kept with the document so switching tabs keeps the caret, the
+  /// scroll position and the undo history.
+  @ObservationIgnored private(set) lazy var editor = CodeEditorHost(self)
+  /// The lines the caret or selection is on, for the status bar and agent hand-offs. Set
+  /// only when it changes, so moving along a line redraws nothing.
+  var caret = EditorCaret()
+  /// Marks against the committed version (`CodeEditorHost.refreshMarks`).
+  var changes: [LineChange] = []
+  /// The text revision `changes` was measured on. Typing moves lines before the marks
+  /// follow, and a mark for other text must not be acted on.
+  @ObservationIgnored var changesRevision = -1
+  /// What the language server says is wrong, top to bottom.
+  var problems: [EditorProblem] = []
+  /// Whether a language server is helping with this file, for the status bar.
+  var languageStatus = EditorLanguageStatus.none
+  /// Reopened from the last launch and not shown yet: a file gone since then is closed
+  /// quietly instead of greeting the user with an error.
+  @ObservationIgnored var restored = false
+  /// The line to put the caret on once a restored file is first shown.
+  @ObservationIgnored var restoredLine: Int?
+  /// Go to definition and back, which open other files.
+  @ObservationIgnored var editorActions: EditorActions?
+  @ObservationIgnored var onSaved: ((MarkdownDocument) -> Void)?
+  /// Save As gave it another file.
+  @ObservationIgnored var onMoved: ((MarkdownDocument) -> Void)?
+  @ObservationIgnored var onClose: ((MarkdownDocument) -> Void)?
+  /// "Ask Agent" is open under the editor. On the document, so switching tabs keeps it.
+  var asking = false
+  /// Bumped to open it, or to give it the keyboard when it already is.
+  var askRequests = 0 { didSet { asking = true } }
+  /// What was typed there and not sent yet. On the document, so switching tabs keeps it.
+  var askText = "" {
+    didSet { if askText != oldValue, let url { onAskText?(url.path, askText) } }
+  }
+  @ObservationIgnored var onAskText: ((String, String) -> Void)?
+  /// Says why a file can't be written right now (its worktree is missing or being removed).
+  /// Saving would recreate the folder and leave it in the way of the real one.
+  @ObservationIgnored var writeBlocker: ((URL) -> String?)?
   /// The text on screen is the document's real content, so writing it can't blank a file
   /// that failed to load or hasn't loaded yet.
   var canSave: Bool { isUntitled || (loaded && loadError == nil) }
@@ -129,6 +180,7 @@ final class MarkdownDocument: Identifiable {
   /// Reads the file off the main thread (snapshot runs read inline so the first frame has it).
   func load() {
     guard let url, !loaded, watcher == nil else { return }
+    if let restoredLine, isCode { jumpTo(line: restoredLine) }
     if Snapshots.requested != nil {
       accept(ScratchDocument.read(url))
     } else {
@@ -148,6 +200,8 @@ final class MarkdownDocument: Identifiable {
     watcher?.cancel()
     watcher = nil
     readGeneration += 1
+    onClose?(self)
+    if isCode { editor.close() }
   }
 
   private func watch() {
@@ -166,6 +220,7 @@ final class MarkdownDocument: Identifiable {
       guard self.loaded else { return self.accept(result) }
       guard case .text(let disk, let target) = result else {
         // Keep unsaved work recoverable. A clean CSV grid must stop offering its old cells.
+        self.flagged = nil
         if self.isDirty || (result == .missing && !self.isCSV) {
           self.missing = result == .missing
           self.changedOnDisk = true
@@ -177,8 +232,9 @@ final class MarkdownDocument: Identifiable {
       self.missing = false
       // Our own saves fire the watcher too; they match what was saved.
       guard self.savedTarget != target || self.loadError != nil
-        || !FileTextBuffer.matches(disk, self.buffer.savedText, csv: self.isCSV) else { return }
+        || !FileTextBuffer.matches(disk, self.buffer.savedText, csv: self.isExact) else { return }
       if self.isDirty {
+        self.flagged = (disk, target)
         self.changedOnDisk = true
       } else {
         self.replace(with: disk, target: target)
@@ -202,9 +258,12 @@ final class MarkdownDocument: Identifiable {
   private func replace(with disk: String, target: URL) {
     savedTarget = target
     loadError = nil
+    restored = false
+    restoredLine = nil
     changedOnDisk = false
+    flagged = nil
     overriddenDisk = nil
-    if buffer.load(disk, csv: isCSV) {
+    if buffer.load(disk, csv: isExact) {
       if !jumpAwaitsLoad { lineJump = nil }
       reloads += 1
     }
@@ -215,10 +274,17 @@ final class MarkdownDocument: Identifiable {
   /// Take the file's current contents, dropping unsaved edits.
   func reloadFromDisk() {
     guard let url else { return }
-    let generation = beginRead()
+    let generation = beginRead(), asked = textRevision
     Task { [weak self] in
       let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
       guard let self, self.readGeneration == generation, self.url == url else { return }
+      // Typed while the file was being read: that is newer than the request to drop edits.
+      if self.isDirty, self.textRevision != asked {
+        self.endRead(result)
+        self.flagged = if case .text(let disk, let target) = result { (disk, target) } else { nil }
+        self.changedOnDisk = true
+        return
+      }
       self.accept(result)
       self.endRead(result)
       // The watcher may have given up while the file was missing or being replaced.
@@ -234,6 +300,7 @@ final class MarkdownDocument: Identifiable {
       reloadFromDisk()
     } else {
       missing = false
+      flagged = nil
       changedOnDisk = true
       watch()
     }
@@ -244,6 +311,12 @@ final class MarkdownDocument: Identifiable {
   /// meanwhile waits for it (`diskConflictAsync`) so it can't ask about a version just kept.
   func keepMine() {
     changedOnDisk = false
+    if let flagged {
+      savedTarget = flagged.target
+      overriddenDisk = flagged.text
+      self.flagged = nil
+      return
+    }
     guard let url else { return }
     let epoch = saveEpoch
     let previous = keepMineTask
@@ -287,8 +360,8 @@ final class MarkdownDocument: Identifiable {
   private func conflict(for result: ScratchDocument.DiskRead) -> Bool {
     switch result {
     case .text(let disk, _):
-      return !FileTextBuffer.matches(disk, buffer.savedText, csv: isCSV)
-        && overriddenDisk.map { FileTextBuffer.matches(disk, $0, csv: isCSV) } != true
+      return !FileTextBuffer.matches(disk, buffer.savedText, csv: isExact)
+        && overriddenDisk.map { FileTextBuffer.matches(disk, $0, csv: isExact) } != true
     case .missing: return false  // saving recreates it
     case .tooLarge, .unreadable: return true
     }
@@ -306,12 +379,21 @@ final class MarkdownDocument: Identifiable {
   @discardableResult
   func write(to dest: URL) -> Bool {
     guard canSave else { return false }
+    if let blocked = writeBlocker?(dest) {
+      saveError = blocked
+      return false
+    }
     let snapshot = text
     // A read already in flight is older than this save; don't let it land afterwards.
     readGeneration += 1
     saveEpoch += 1
     do {
-      try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+      // A folder that is gone was removed with its worktree or branch. Making it again would
+      // leave a stray folder where the checkout has to come back.
+      guard FileManager.default.fileExists(atPath: dest.deletingLastPathComponent().path) else {
+        saveError = "Its folder no longer exists. Use Save As to keep your edits."
+        return false
+      }
       let expected = url == dest.standardizedFileURL ? savedTarget : nil
       savedTarget = try ScratchFile.write(snapshot, to: dest, expectedTarget: expected)
     } catch {
@@ -322,12 +404,18 @@ final class MarkdownDocument: Identifiable {
     changedOnDisk = false
     missing = false
     overriddenDisk = nil
-    buffer.saved(snapshot, csv: isCSV)
+    flagged = nil
     let moved = url != dest.standardizedFileURL
+    if moved { onMoved?(self) }
     url = dest.standardizedFileURL
+    buffer.saved(snapshot, csv: isExact)
     loadError = nil
     loaded = true
-    if moved { watch() }
+    onSaved?(self)
+    if moved {
+      watch()
+      if isCode { mode = .edit }
+    }
     return true
   }
 
@@ -393,11 +481,12 @@ enum MarkdownPanelActions {
   static func saveAs(_ doc: MarkdownDocument, in window: NSWindow?, done: @escaping (Bool) -> Void = { _ in }) {
     guard doc.canSave else { return done(false) }
     let panel = NSSavePanel()
-    panel.title = doc.isUntitled ? "Save Markdown File" : "Save As"
+    panel.title = doc.isUntitled ? "Save File" : "Save As"
     panel.nameFieldStringValue = doc.suggestedFileName
     panel.directoryURL = doc.directory
     panel.canCreateDirectories = true
-    panel.allowedContentTypes = doc.isCSV ? [.commaSeparatedText] : contentTypes
+    // A code file keeps whatever extension it is given; there is no one type to hold it to.
+    if !doc.isCode { panel.allowedContentTypes = doc.isCSV ? [.commaSeparatedText] : contentTypes }
     panel.allowsOtherFileTypes = true
     panel.isExtensionHidden = false
     let finish: (NSApplication.ModalResponse) -> Void = { response in
