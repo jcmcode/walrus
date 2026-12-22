@@ -61,7 +61,7 @@ struct MarkdownDockHost<Content: View>: View {
         else { return }
         let geometry = WorkspaceGeometry(root: root, viewport: proxy.size, minimum: minimum)
         let edge = proxy.size.width - placement.width
-        if let pane = geometry.panes.first(where: { $0.id == id }), pane.frame.minX >= edge - 1 {
+        if let pane = geometry.panes.first(where: { $0.id == id }), MarkdownDockGeometry.hides(pane.frame, edge: edge) {
           model.hideMarkdownPanel()
         }
       }
@@ -80,15 +80,18 @@ struct MarkdownPanel: View {
 
   var body: some View {
     HStack(spacing: 0) {
-      MarkdownPanelEdge(width: width, viewport: viewport, liveFraction: $liveFraction) { fraction in
-        dock.widthFraction = fraction
+      PanelResizeHandle(label: "Resize document panel", panelWidth: width) { asked in
+        liveFraction = MarkdownDockGeometry.fraction(width: asked, viewport: viewport)
+      } end: {
+        if let liveFraction { dock.widthFraction = liveFraction }
+        liveFraction = nil
       } reset: {
         dock.widthFraction = nil
       }
       VStack(spacing: 0) {
         MarkdownTabBar(dock: dock)
         if let doc = dock.selected {
-          MarkdownDocumentPane(doc: doc, dock: dock, width: width)
+          MarkdownDocumentPane(doc: doc, dock: dock, width: width - PanelResizeHandle.width)
             .id(doc.id)
         }
       }
@@ -97,61 +100,6 @@ struct MarkdownPanel: View {
     .background(Theme.bg)
     .shadow(color: .black.opacity(mode == .cover ? 0.22 : 0), radius: 14, x: -4)
     .background { MarkdownPanelFocus(dock: dock) }
-  }
-}
-
-/// The panel's leading edge: a hairline with a wide grab area. Drag to resize, double-click
-/// to go back to following the layout.
-private struct MarkdownPanelEdge: View {
-  let width: CGFloat
-  let viewport: CGFloat
-  @Binding var liveFraction: Double?
-  let commit: (Double) -> Void
-  let reset: () -> Void
-  @State private var start: CGFloat?
-  @State private var hovered = false
-
-  var body: some View {
-    let lit = hovered || start != nil
-    Rectangle()
-      .fill(lit ? Theme.accent.opacity(0.85) : Theme.border)
-      .frame(width: lit ? 2 : 1)
-      .frame(maxHeight: .infinity)
-      // The grab area lies inside the panel, so it never sits on a pane or split divider.
-      .overlay(alignment: .leading) {
-        Color.clear
-          .frame(width: 8)
-          .contentShape(Rectangle())
-          .onContinuousHover { phase in
-            switch phase {
-            case .active:
-              if !hovered { hovered = true }
-              NSCursor.resizeLeftRight.set()
-            case .ended:
-              hovered = false
-              if start == nil { NSCursor.arrow.set() }
-            }
-          }
-          .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-              .onChanged { v in
-                let s = start ?? width
-                start = s
-                NSCursor.resizeLeftRight.set()
-                liveFraction = MarkdownDockGeometry.fraction(dragging: s, by: v.translation.width, viewport: viewport)
-              }
-              .onEnded { _ in
-                if let liveFraction { commit(liveFraction) }
-                liveFraction = nil
-                start = nil
-                if !hovered { NSCursor.arrow.set() }
-              }
-          )
-          .onTapGesture(count: 2) { reset() }
-      }
-      .help("Drag to resize. Double-click to line up with the sessions again.")
-      .accessibilityLabel("Resize document panel")
-      .zIndex(1)
   }
 }
 

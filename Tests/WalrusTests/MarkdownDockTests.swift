@@ -27,16 +27,16 @@ private func placementTests(_ t: T) {
                 widthFraction: fraction)
   }
 
-  // One session: the panel sits beside it, half and half.
+  // One session: the panel sits beside it, taking the smaller share.
   let single = place(.pane(A))
   t.eq(single.mode, .push)
-  t.eq(single.width, 600)
-  t.eq(single.workspaceWidth(in: 1200), 600)
+  t.eq(single.width, 456)
+  t.eq(single.workspaceWidth(in: 1200), 744)
 
-  // Left/right pair: covers exactly the right session (after the 5pt divider).
+  // Left/right pair: covers most of the right session.
   let pair = place(split(.horizontal, 0.5, .pane(A), .pane(B)))
   t.eq(pair.mode, .cover)
-  t.eq(pair.width, 1200 - (598 + 5))  // first = round(1195 * 0.5) = 598
+  t.eq(pair.width, 456)
   t.eq(pair.workspaceWidth(in: 1200), 1200)
 
   // What the panel hides (so a chat under it doesn't count as being watched): the right
@@ -50,8 +50,9 @@ private func placementTests(_ t: T) {
   t.eq(covered(pairRoot, place(pairRoot, expanded: true)), [A, B])
   let grid = split(.horizontal, 0.5, split(.vertical, 0.5, .pane(A), .pane(C)), split(.vertical, 0.5, .pane(B), .pane(D)))
   t.eq(covered(grid, place(grid)), [B, D])
-  // Dragged narrower than the column, it no longer hides the pane it only overlaps.
-  t.eq(covered(pairRoot, place(pairRoot, fraction: 0.35)), [])
+  // Dragged to under half of the column, the pane counts as in view again.
+  let wideRight = split(.horizontal, 0.3, .pane(A), .pane(B))
+  t.eq(covered(wideRight, place(wideRight, fraction: 0.3)), [])
   t.eq(G.coveredPanes(root: nil, viewport: viewport, placement: pair), [])
 
   // Quartet (two columns of two rows): covers the right column.
@@ -82,16 +83,26 @@ private func placementTests(_ t: T) {
   t.eq(dragged.width, 840)
   t.eq(place(.pane(A), fraction: 0.95).width, 1200 - G.minimumWorkspace)  // sessions keep room
   t.eq(place(.pane(A), fraction: 0.01).width, G.minimumWidth)
-  t.eq(place(.pane(A), fraction: .nan).width, 600)
+  t.eq(place(.pane(A), fraction: .nan).width, 456)
 
   // Expanded, or a window too narrow for both: the panel covers everything.
   t.eq(place(.pane(A), expanded: true), G.Placement(mode: .cover, width: 1200))
   t.eq(place(.pane(A), width: 600), G.Placement(mode: .cover, width: 600))
 
-  // Dragging the leading edge left widens it.
-  t.eq(G.fraction(dragging: 600, by: -120, viewport: 1200), 0.6)
-  t.eq(G.fraction(dragging: 600, by: 1000, viewport: 1200), Double(G.minimumWidth / 1200))
-  t.eq(G.fraction(dragging: 600, by: 0, viewport: 0), G.defaultFraction)
+  // Dragging the leading edge sets the width.
+  t.eq(G.fraction(width: 720, viewport: 1200), 0.6)
+  t.eq(G.fraction(width: -400, viewport: 1200), Double(G.minimumWidth / 1200))
+  t.eq(G.fraction(width: 600, viewport: 0), G.defaultFraction)
+
+  // The inspector opens narrow, keeps a dragged width and leaves the sessions room.
+  typealias I = InspectorGeometry
+  t.eq(I.width(stored: 0, wide: false, viewport: 1200), I.defaultWidth)
+  t.eq(I.width(stored: .nan, wide: false, viewport: 1200), I.defaultWidth)
+  t.eq(I.width(stored: 500, wide: false, viewport: 1200), 500)
+  t.eq(I.width(stored: 0, wide: true, viewport: 1200), I.wideWidth)
+  t.eq(I.width(stored: 2000, wide: false, viewport: 1200), 1200 - I.minimumWorkspace)
+  t.eq(I.width(stored: 100, wide: false, viewport: 1200), I.minimumWidth)
+  t.eq(I.width(stored: 500, wide: false, viewport: 400), I.minimumWidth)
   _ = viewport
 }
 

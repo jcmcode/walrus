@@ -172,6 +172,10 @@ struct RootView: View {
 /// The workspace with its inspector, the unified new chat, or the empty state.
 private struct WorkspaceDetail: View {
   @Environment(AppModel.self) private var model
+  /// The width the user dragged the inspector to, 0 until they have.
+  @AppStorage("inspectorWidth") private var inspectorWidth: Double = 0
+  /// Held here until the drag ends, so the defaults aren't written on every frame.
+  @State private var liveInspectorWidth: CGFloat?
 
   var body: some View {
     if let root = model.workspace.root {
@@ -181,12 +185,30 @@ private struct WorkspaceDetail: View {
         NewChatView(project: project)
           .id(id)
       } else {
-        HSplitView {
-          MarkdownDockHost(root: root) { WorkspaceView(root: root) }
-          if model.showDiff, let thread = model.chromeThread {
-            InspectorPanel(cwd: thread.cwd, threadID: thread.id)
-              .id(thread.cwd)
-              .frame(minWidth: model.inspectorWide ? 680 : 340, idealWidth: model.inspectorWide ? 760 : 470)
+        GeometryReader { proxy in
+          let width = InspectorGeometry.width(
+            stored: liveInspectorWidth ?? CGFloat(inspectorWidth),
+            wide: liveInspectorWidth == nil && model.inspectorWide, viewport: proxy.size.width)
+          HStack(spacing: 0) {
+            MarkdownDockHost(root: root) { WorkspaceView(root: root) }
+              .frame(maxWidth: .infinity)
+            if model.showDiff, let thread = model.chromeThread {
+              PanelResizeHandle(label: "Resize inspector", panelWidth: width) { asked in
+                liveInspectorWidth = InspectorGeometry.clamp(asked, viewport: proxy.size.width)
+              } end: {
+                guard let live = liveInspectorWidth else { return }
+                inspectorWidth = Double(live)
+                model.inspectorWide = false  // the dragged width is the one to keep
+                liveInspectorWidth = nil
+              } reset: {
+                inspectorWidth = 0
+                model.inspectorWide = false
+              }
+              InspectorPanel(cwd: thread.cwd, threadID: thread.id)
+                .id(thread.cwd)
+                .frame(width: width)
+                .clipped()
+            }
           }
         }
       }

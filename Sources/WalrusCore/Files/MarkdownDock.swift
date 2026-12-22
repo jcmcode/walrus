@@ -30,11 +30,12 @@ public enum MarkdownDockGeometry {
     }
   }
 
-  public static let minimumWidth: CGFloat = 360
+  public static let minimumWidth: CGFloat = 300
   /// Room the sessions keep beside a pushed panel.
   public static let minimumWorkspace: CGFloat = 320
-  /// A pushed panel's default share of the workspace.
-  public static let defaultFraction: Double = 0.5
+  /// The panel's default share of the workspace, in either mode. Small enough to read beside
+  /// the chat; the edge drags wider.
+  public static let defaultFraction: Double = 0.38
 
   /// - Parameters:
   ///   - widthFraction: the user's own width (panel width / viewport width), from dragging
@@ -55,11 +56,19 @@ public enum MarkdownDockGeometry {
     if let widthFraction, widthFraction.isFinite, widthFraction > 0 {
       return Placement(mode: mode, width: clamp(full * CGFloat(widthFraction)))
     }
-    if let column { return Placement(mode: .cover, width: clamp(column)) }
-    return Placement(mode: .push, width: clamp(full * CGFloat(defaultFraction)))
+    let preferred = full * CGFloat(defaultFraction)
+    // Over a split, never wider than the column it lies on.
+    return Placement(mode: mode, width: clamp(min(preferred, column ?? preferred)))
   }
 
-  /// The panes a panel placed as `placement` hides: those lying wholly under it. None when it
+  /// Whether a pane spanning `frame` is mostly under a panel whose edge is at `edge`. The
+  /// default panel is narrower than a half-width column, and a chat showing only a strip
+  /// beside it can't be read.
+  public static func hides(_ frame: CGRect, edge: CGFloat) -> Bool {
+    frame.midX > edge
+  }
+
+  /// The panes a panel placed as `placement` hides (`hides`). None when it
   /// sits beside the workspace (`push`); all of them when it is expanded. The same test that
   /// hides the panel when the user picks a session beneath it.
   public static func coveredPanes(
@@ -69,7 +78,7 @@ public enum MarkdownDockGeometry {
     guard let root, placement.mode == .cover else { return [] }
     let edge = viewport.width - placement.width
     let geometry = WorkspaceGeometry(root: root, viewport: viewport, minimum: minimum)
-    return Set(geometry.panes.filter { $0.frame.minX >= edge - 1 }.map(\.id))
+    return Set(geometry.panes.filter { hides($0.frame, edge: edge) }.map(\.id))
   }
 
   /// Width of the right-hand column of a left/right split, when the layout fits the
@@ -83,10 +92,10 @@ public enum MarkdownDockGeometry {
     return viewport.width - divider.frame.maxX
   }
 
-  /// The width fraction after dragging the panel's leading edge by `dx` (negative widens).
-  public static func fraction(dragging start: CGFloat, by dx: CGFloat, viewport: CGFloat) -> Double {
+  /// The width fraction for a panel dragged to `width` points.
+  public static func fraction(width: CGFloat, viewport: CGFloat) -> Double {
     guard viewport > 0 else { return defaultFraction }
-    let w = min(viewport, max(minimumWidth, start - dx))
+    let w = min(viewport, max(minimumWidth, width))
     return Double(w / viewport)
   }
 }
