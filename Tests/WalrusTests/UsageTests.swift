@@ -259,9 +259,12 @@ func usageLiveTests(_ t: T) throws {
       t.fail("codex reset read failed: \(error)")
     }
   }
+  let confDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("walrus-usage-tmux-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: confDir) }
   for agent in UsageProbe.agents {
     let start = Date()
-    let r = UsageProbe.run(agent: agent)
+    let r = UsageProbe.run(agent: agent, tmuxConfDir: confDir)
     let secs = String(format: "%.1fs", Date().timeIntervalSince(start))
     switch r {
     case .success(let s):

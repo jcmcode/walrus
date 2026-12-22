@@ -4,8 +4,18 @@ import WalrusCore
 /// The attach command must not depend on how the shared tmux server was started: another
 /// tool on the same socket can start it with a status bar and remain-on-exit.
 func tmuxTests(_ t: T) throws {
-  let cmd = Tmux.attachCommand(name: "s-abc", cwd: "/tmp/my dir", command: "claude --resume")
+  let confDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("walrus-tmux-conf-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: confDir) }
+  let cmd = Tmux.attachCommand(name: "s-abc", cwd: "/tmp/my dir", command: "claude --resume", confDir: confDir)
   func index(_ s: String) -> String.Index? { cmd.range(of: s)?.lowerBound }
+
+  let expectedConf = confDir.appendingPathComponent("tmux.conf").path
+  let expectedCopyMode = confDir.appendingPathComponent("tmux-copy-mode.conf").path
+  t.expect(cmd.contains("-f \(Shell.quote(expectedConf))"), "uses confDir tmux.conf")
+  t.expect(cmd.contains("source-file \(Shell.quote(expectedCopyMode))"), "uses confDir tmux-copy-mode.conf")
+  t.expect(FileManager.default.fileExists(atPath: expectedConf), "wrote tmux.conf in confDir")
+  t.expect(FileManager.default.fileExists(atPath: expectedCopyMode), "wrote tmux-copy-mode.conf in confDir")
 
   t.expect(cmd.hasPrefix("cd '/tmp/my dir' && "), "starts in the working directory")
   guard let has = index("has-session -t '=s-abc' "), let create = index("new-session -d -s s-abc "),
@@ -40,7 +50,7 @@ func tmuxTests(_ t: T) throws {
     Shell.run([tmux, "-L", socket, "kill-server"])
     if !socketPath.isEmpty { try? FileManager.default.removeItem(atPath: socketPath) }
   }
-  let run = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(name: "tui-1", cwd: "/tmp", socket: socket)])
+  let run = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(name: "tui-1", cwd: "/tmp", socket: socket, confDir: confDir)])
   t.expect(run.ok, "no launch failure: \(run.stderr)")
   let shown = Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=tui-1:", "#{status} #{remain-on-exit} #{mouse}"])
   t.eq(shown.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "off off 1")
@@ -70,7 +80,9 @@ func tmuxTests(_ t: T) throws {
   t.eq(Tmux.foregroundCommand("missing", socket: socket, timeout: 5), nil)
 
   // A command that dies at once takes its session along; that ends quietly, not as a failure.
-  let gone = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(name: "tui-2", cwd: "/tmp", command: "true", socket: socket)])
+  let gone = Shell.run([
+    "/bin/zsh", "-lc", Tmux.attachCommand(name: "tui-2", cwd: "/tmp", command: "true", socket: socket, confDir: confDir),
+  ])
   t.expect(gone.ok, "an instantly-exiting command doesn't fail the launch")
 
   // Session variables (Terminal UI agents' marker and PATH) reach the command but never the
@@ -79,7 +91,7 @@ func tmuxTests(_ t: T) throws {
   defer { try? FileManager.default.removeItem(atPath: out) }
   _ = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(
     name: "tui-3", cwd: "/tmp", command: "sh -c 'echo \"$WALRUS_AGENT|$WALRUS_T\" > \(out)'",
-    environment: ["WALRUS_AGENT": "1", "WALRUS_T": "a b'c"], socket: socket)])
+    environment: ["WALRUS_AGENT": "1", "WALRUS_T": "a b'c"], socket: socket, confDir: confDir)])
   for _ in 0..<50 where !FileManager.default.fileExists(atPath: out) { usleep(20_000) }
   t.eq((try? String(contentsOfFile: out, encoding: .utf8))?.trimmingCharacters(in: .newlines), "1|a b'c")
   let global = Shell.run([tmux, "-L", socket, "show-environment", "-g"]).stdout

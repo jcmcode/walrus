@@ -28,7 +28,10 @@ public enum UsageProbe {
   }
 
   /// Blocking (up to `timeout` + a little); call off the main thread.
-  public static func run(agent: String, timeout: TimeInterval = 25) -> Result<UsageSnapshot, Failure> {
+  /// `tmuxConfDir` is required (no default) so tests can't write into `Paths.supportDir` by accident.
+  public static func run(
+    agent: String, timeout: TimeInterval = 25, tmuxConfDir: URL
+  ) -> Result<UsageSnapshot, Failure> {
     guard Tmux.available else { return .failure(.noTmux) }
     guard let exe = Shell.which(executable(agent)) else { return .failure(.notInstalled) }
     let session = sessionName(agent)
@@ -42,7 +45,7 @@ public enum UsageProbe {
 
     let dir = probeDir
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    Tmux.ensureConf()
+    Tmux.ensureConf(in: tmuxConfDir)
     var argv = [exe]
     if agent == "claude" {
       // Don't spin up the user's MCP servers just to read a screen.
@@ -58,7 +61,7 @@ public enum UsageProbe {
     let cmd = "cd \(Shell.quote(dir.path)) && exec env " + env.map(Shell.quote).joined(separator: " ") + " "
       + argv.map(Shell.quote).joined(separator: " ")
     let started = Shell.run(
-      ["tmux", "-L", Tmux.socket, "-f", Tmux.confURL.path, "new-session", "-d", "-s", session,
+      ["tmux", "-L", Tmux.socket, "-f", Tmux.confURL(in: tmuxConfDir).path, "new-session", "-d", "-s", session,
        "-x", "160", "-y", "70", cmd], timeout: 5)
     guard started.ok else { return .failure(.startFailed) }
 

@@ -608,6 +608,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let tmux = Shell.which("tmux") ?? "tmux"
   let src = scratchDir("setup-cmd-src")
   let dst = scratchDir("setup-cmd-dst")
+  let confDir = URL(fileURLWithPath: scratchDir("setup-cmd-tmux"))
   defer {
     let socketPath = Shell.run([tmux, "-L", socket, "display", "-p", "#{socket_path}"]).stdout
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -615,6 +616,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
     if !socketPath.isEmpty { try? FileManager.default.removeItem(atPath: socketPath) }
     try? FileManager.default.removeItem(atPath: src)
     try? FileManager.default.removeItem(atPath: dst)
+    try? FileManager.default.removeItem(at: confDir)
   }
   write("SECRET=1\n", src + "/.env")
   guard let dstFolder = FreshWorktrees.Folder(dst) else { return t.fail("the worktree's identity") }
@@ -632,7 +634,11 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let session = Tmux.threadSessionName(UUID())
   // Quotes, a backslash and a trailing semicolon: all of it must reach the shell as typed.
   let setup = WorktreeSetup(copy: [".env"], command: #"pwd > where.txt; echo "it's-setup-\output"; printf '%s' 'a\b' > raw.txt; (exit 3);"#)
-  let run = setup.run(from: src, to: dst, session: session, socket: socket)
+  let run = setup.run(from: src, to: dst, session: session, socket: socket, confDir: confDir)
+  t.expect(
+    FileManager.default.fileExists(atPath: confDir.appendingPathComponent("tmux.conf").path)
+      && FileManager.default.fileExists(atPath: confDir.appendingPathComponent("tmux-copy-mode.conf").path),
+    "tmux config written in confDir")
   t.eq(run.report.copied, [".env"])
   guard case .started(let first) = run.command else {
     t.fail("command started in a new session: \(run.command)")
@@ -678,7 +684,8 @@ func worktreeSetupCommandTests(_ t: T) throws {
     Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=" + session + ":", "#{window_id}"]).stdout
       .trimmingCharacters(in: .whitespacesAndNewlines)
   }
-  let second = WorktreeSetup(command: "pwd > second.txt; touch second-marker").startCommand(session: session, cwd: dst, socket: socket)
+  let second = WorktreeSetup(command: "pwd > second.txt; touch second-marker").startCommand(
+    session: session, cwd: dst, socket: socket, confDir: confDir)
   guard case .started(let secondRun) = second else { return t.fail("second window started: \(second)") }
   let (secondFile, secondWindow) = (secondRun.statusFile, secondRun.window)
   t.expect(secondWindow != userWindow && panes().contains(secondWindow), "its own window: \(panes())")
@@ -712,13 +719,13 @@ func worktreeSetupCommandTests(_ t: T) throws {
   client?.terminate()
   let detaching = Date().addingTimeInterval(10)
   while attached(), Date() < detaching { Thread.sleep(forTimeInterval: 0.1) }
-  let third = WorktreeSetup(command: "true").startCommand(session: session, cwd: dst, socket: socket)
+  let third = WorktreeSetup(command: "true").startCommand(session: session, cwd: dst, socket: socket, confDir: confDir)
   guard case .started(let thirdRun) = third else { return t.fail("third window started: \(third)") }
   t.expect(!thirdRun.inBackground && activeWindow() == thirdRun.window, "in front when unattended: \(activeWindow())")
   t.eq(WorktreeSetup.waitForExit(thirdRun, timeout: 30, socket: socket), .exited(0))
 
   // A window that goes away ends the wait.
-  let gone = WorktreeSetup(command: "sleep 60").startCommand(session: "t-gone", cwd: dst, socket: socket)
+  let gone = WorktreeSetup(command: "sleep 60").startCommand(session: "t-gone", cwd: dst, socket: socket, confDir: confDir)
   guard case .started(let goneRun) = gone else { return t.fail("second session started: \(gone)") }
   let goneFile = goneRun.statusFile
   Shell.run([tmux, "-L", socket, "kill-session", "-t", "=t-gone"])
@@ -727,7 +734,8 @@ func worktreeSetupCommandTests(_ t: T) throws {
 
   // A command that outlives its waiter: the wait says so, and when the command does end it
   // has no status file to leave behind.
-  let slow = WorktreeSetup(command: "sleep 2; touch slow-done").startCommand(session: "t-slow", cwd: dst, socket: socket)
+  let slow = WorktreeSetup(command: "sleep 2; touch slow-done").startCommand(
+    session: "t-slow", cwd: dst, socket: socket, confDir: confDir)
   guard case .started(let slowRun) = slow else { return t.fail("slow session started: \(slow)") }
   t.expect(FileManager.default.fileExists(atPath: slowRun.statusFile), "the status file exists from the start")
   t.eq(WorktreeSetup.waitForExit(slowRun, timeout: 0.5, socket: socket), .timedOut)
@@ -742,7 +750,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   WorktreeSetupRuns.commandTimeout = 0.5
   WorktreeSetupRuns.start(
     thread: late, setup: WorktreeSetup(command: "sleep 3"), from: src, to: dst, folder: dstFolder,
-    session: Tmux.threadSessionName(late), socket: socket
+    session: Tmux.threadSessionName(late), socket: socket, confDir: confDir
   ) { lateReports.add($0) }
   let lateEnd = Date().addingTimeInterval(20)
   while WorktreeSetupRuns.isRunning(late) || lateReports.updates.isEmpty, Date() < lateEnd { Thread.sleep(forTimeInterval: 0.1) }
@@ -757,7 +765,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let reported = Reported()
   WorktreeSetupRuns.start(
     thread: doomed, setup: WorktreeSetup(command: "sleep 60; exit 4"), from: src, to: dst, folder: dstFolder,
-    session: doomedSession, socket: socket
+    session: doomedSession, socket: socket, confDir: confDir
   ) { reported.add($0) }
   let up = Date().addingTimeInterval(10)
   while !Shell.run([tmux, "-L", socket, "has-session", "-t", "=" + doomedSession]).ok, Date() < up { Thread.sleep(forTimeInterval: 0.1) }
@@ -776,7 +784,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let failing = UUID()
   WorktreeSetupRuns.start(
     thread: failing, setup: WorktreeSetup(copy: ["../nope"], command: "exit 5"), from: src, to: dst, folder: dstFolder,
-    session: Tmux.threadSessionName(failing), socket: socket
+    session: Tmux.threadSessionName(failing), socket: socket, confDir: confDir
   ) { reported.add($0) }
   let ended = Date().addingTimeInterval(20)
   while WorktreeSetupRuns.isRunning(failing), Date() < ended { Thread.sleep(forTimeInterval: 0.1) }
@@ -794,7 +802,8 @@ func worktreeSetupCommandTests(_ t: T) throws {
     .trimmingCharacters(in: .whitespacesAndNewlines) != "1", Date() < watching { Thread.sleep(forTimeInterval: 0.1) }
   let notices = Reported()
   WorktreeSetupRuns.start(
-    thread: busy, setup: WorktreeSetup(command: "true"), from: src, to: dst, folder: dstFolder, session: busySession, socket: socket
+    thread: busy, setup: WorktreeSetup(command: "true"), from: src, to: dst, folder: dstFolder, session: busySession,
+    socket: socket, confDir: confDir
   ) { notices.add($0) }
   let noticed = Date().addingTimeInterval(20)
   while WorktreeSetupRuns.isRunning(busy), Date() < noticed { Thread.sleep(forTimeInterval: 0.1) }
@@ -811,12 +820,14 @@ func worktreeSetupCommandTests(_ t: T) throws {
   try fm.moveItem(atPath: claimed, toPath: claimed + "-moved")
   try fm.createSymbolicLink(atPath: claimed, withDestinationPath: other)
   let swapped = WorktreeSetup(copy: [".env"], command: "touch ran.txt").run(
-    from: src, to: claimed, folder: claimedFolder, session: Tmux.threadSessionName(UUID()), socket: socket)
+    from: src, to: claimed, folder: claimedFolder, session: Tmux.threadSessionName(UUID()), socket: socket,
+    confDir: confDir)
   t.expect(swapped.report.folderReplaced && swapped.report.copied.isEmpty, "\(swapped.report)")
   t.eq(swapped.command, .none)
   t.expect(!fm.fileExists(atPath: other + "/.env") && !fm.fileExists(atPath: other + "/ran.txt"))
   let bare = WorktreeSetup(command: "touch ran.txt").run(
-    from: src, to: claimed, folder: claimedFolder, session: Tmux.threadSessionName(UUID()), socket: socket)
+    from: src, to: claimed, folder: claimedFolder, session: Tmux.threadSessionName(UUID()), socket: socket,
+    confDir: confDir)
   t.expect(bare.report.folderReplaced && bare.command == .none, "with nothing to copy too: \(bare)")
   // A link back to the folder that was claimed still leads to the worktree, which is set up.
   try fm.removeItem(atPath: claimed)
@@ -824,7 +835,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   t.eq(WorktreeSetup(copy: [".env"]).apply(from: src, to: claimed, folder: claimedFolder).copied, [".env"])
   // The wrapper checks for itself, after tmux has resolved the path again.
   let wrapped = WorktreeSetup(command: "touch ran.txt").startCommand(
-    session: Tmux.threadSessionName(UUID()), cwd: other, folder: claimedFolder, socket: socket)
+    session: Tmux.threadSessionName(UUID()), cwd: other, folder: claimedFolder, socket: socket, confDir: confDir)
   guard case .started(let wrongRun) = wrapped else { return t.fail("wrapper started: \(wrapped)") }
   t.eq(WorktreeSetup.waitForExit(wrongRun, timeout: 20, socket: socket), .folderReplaced)
   t.expect(!fm.fileExists(atPath: other + "/ran.txt"), "the command didn't run in the other folder")
@@ -833,14 +844,14 @@ func worktreeSetupCommandTests(_ t: T) throws {
   var answers: [WorktreeSetup.Exit] = []
   for step in 0..<24 {
     let quick = WorktreeSetup(command: "true").startCommand(
-      session: Tmux.threadSessionName(UUID()), cwd: other, folder: claimedFolder, socket: socket)
+      session: Tmux.threadSessionName(UUID()), cwd: other, folder: claimedFolder, socket: socket, confDir: confDir)
     guard case .started(let run) = quick else { return t.fail("wrapper started: \(quick)") }
     Thread.sleep(forTimeInterval: Double(step) * 0.0015)
     answers.append(WorktreeSetup.waitForExit(run, timeout: 20, socket: socket))
   }
   t.expect(answers.allSatisfy { $0 == .folderReplaced }, "every answer is read: \(answers)")
   let rightStart = WorktreeSetup(command: "touch ran.txt").startCommand(
-    session: Tmux.threadSessionName(UUID()), cwd: claimed, folder: claimedFolder, socket: socket)
+    session: Tmux.threadSessionName(UUID()), cwd: claimed, folder: claimedFolder, socket: socket, confDir: confDir)
   guard case .started(let rightRun) = rightStart else { return t.fail("wrapper started: \(rightStart)") }
   t.eq(WorktreeSetup.waitForExit(rightRun, timeout: 20, socket: socket), .exited(0))
   t.expect(fm.fileExists(atPath: claimed + "-moved/ran.txt"), "and does in the claimed one")
@@ -848,7 +859,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   let replacedReports = Reported()
   WorktreeSetupRuns.start(
     thread: replacedRun, setup: WorktreeSetup(command: "true"), from: src, to: other, folder: claimedFolder,
-    session: Tmux.threadSessionName(replacedRun), socket: socket
+    session: Tmux.threadSessionName(replacedRun), socket: socket, confDir: confDir
   ) { replacedReports.add($0) }
   let replacedEnd = Date().addingTimeInterval(20)
   while WorktreeSetupRuns.isRunning(replacedRun), Date() < replacedEnd { Thread.sleep(forTimeInterval: 0.1) }

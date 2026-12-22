@@ -83,8 +83,10 @@ final class TerminalCache {
       let launch = await makeCommand?()
       guard !Task.isCancelled else { return }
       if let launch { commandLabels[name] = launch.label }
+      let confDir = Snapshots.isIsolatedRun ? Self.isolatedConfDir : Paths.supportDir
       let options = await Task.detached(priority: .userInitiated) {
-        Self.options(name: name, cwd: cwd, command: launch?.command, environment: launch?.environment ?? [:])
+        Self.options(
+          name: name, cwd: cwd, command: launch?.command, environment: launch?.environment ?? [:], confDir: confDir)
       }.value
       let config = await self.configOffMain()
       guard !Task.isCancelled else { return }  // removed or restarted meanwhile
@@ -121,13 +123,18 @@ final class TerminalCache {
     return currentConfig ?? ""
   }
 
+  /// Throwaway tmux config folder for isolated snapshot/check runs so they never rewrite the
+  /// installed app's `tmux.conf` / `tmux-copy-mode.conf`.
+  private static let isolatedConfDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("walrus-tmux-isolated-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+
   nonisolated private static func options(
-    name: String, cwd: String, command: String?, environment: [String: String] = [:]
+    name: String, cwd: String, command: String?, environment: [String: String] = [:], confDir: URL
   ) -> TerminalSurfaceOptions
   {
     let cmd: String
     if Tmux.available {
-      cmd = Tmux.attachCommand(name: name, cwd: cwd, command: command, environment: environment)
+      cmd = Tmux.attachCommand(name: name, cwd: cwd, command: command, environment: environment, confDir: confDir)
     } else {
       cmd = command ?? (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh") + " -l"
     }

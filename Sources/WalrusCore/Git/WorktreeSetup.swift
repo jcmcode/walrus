@@ -630,7 +630,8 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// (device, inode, creation time) before running anything: `cwd` is a path, read again
   /// when tmux starts the window, and may lead elsewhere by then.
   public func startCommand(
-    session: String, cwd: String, intro: String = "", folder: FreshWorktrees.Folder? = nil, socket: String = Tmux.socket
+    session: String, cwd: String, intro: String = "", folder: FreshWorktrees.Folder? = nil,
+    socket: String = Tmux.socket, confDir: URL? = nil
   ) -> CommandStart {
     guard let command = normalized.command else { return .none }
     guard let tmux = Shell.which("tmux") else {
@@ -673,9 +674,11 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
         [tmux, "-L", socket, "new-window", "-d", "-t", "=" + session + ":", "-n", Self.windowName] + printed + program,
         cwd: cwd)
     } else {
-      Tmux.ensureConf()
+      let dir = Tmux.confDir(for: socket, override: confDir)
+      Tmux.ensureConf(in: dir)
       made = Shell.run(
-        [tmux, "-L", socket, "-f", Tmux.confURL.path, "new-session", "-d", "-s", session] + printed + program, cwd: cwd)
+        [tmux, "-L", socket, "-f", Tmux.confURL(in: dir).path, "new-session", "-d", "-s", session] + printed + program,
+        cwd: cwd)
     }
     let fields = made.stdout.split(whereSeparator: \.isWhitespace)
     guard made.ok, let id = fields.first.map(String.init), id.hasPrefix("@") else {
@@ -746,7 +749,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// `folder` is the claimed worktree's identity; both the copy and the command check it.
   public func run(
     from source: String, to worktree: String, folder: FreshWorktrees.Folder? = nil, session: String,
-    socket: String = Tmux.socket, cancelled: () -> Bool = { false }
+    socket: String = Tmux.socket, confDir: URL? = nil, cancelled: () -> Bool = { false }
   ) -> (report: Report, command: CommandStart) {
     var report = apply(from: source, to: worktree, folder: folder, cancelled: cancelled)
     guard !cancelled(), !report.folderReplaced else { return (report, .none) }
@@ -757,7 +760,9 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
       return (report, .none)
     }
     return (
-      report, startCommand(session: session, cwd: worktree, intro: report.summary(), folder: folder, socket: socket)
+      report,
+      startCommand(
+        session: session, cwd: worktree, intro: report.summary(), folder: folder, socket: socket, confDir: confDir)
     )
   }
 }
@@ -796,7 +801,7 @@ public enum WorktreeSetupRuns {
   /// ever touches that folder, wherever its path leads by the time it runs.
   public static func start(
     thread: UUID, setup: WorktreeSetup, from source: String, to worktree: String, folder: FreshWorktrees.Folder,
-    session: String, socket: String = Tmux.socket,
+    session: String, socket: String = Tmux.socket, confDir: URL? = nil,
     report: @escaping @Sendable (Update) async -> Void
   ) {
     let run = Run()
@@ -807,7 +812,8 @@ public enum WorktreeSetupRuns {
       defer { finished(thread, run) }
       let cancelled = { run.isCancelled }
       let done = setup.run(
-        from: source, to: worktree, folder: folder, session: session, socket: socket, cancelled: cancelled)
+        from: source, to: worktree, folder: folder, session: session, socket: socket, confDir: confDir,
+        cancelled: cancelled)
       var failures = done.report.problems
       switch done.command {
       case .none: break

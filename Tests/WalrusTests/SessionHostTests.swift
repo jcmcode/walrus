@@ -533,14 +533,17 @@ private func worktreeRemovalCoordinatorTests(_ t: T) throws {
     if Tmux.available {
       let socket = "walrus-test-\(UUID().uuidString.prefix(8))"
       let setupDst = scratchDir("removal-setup")
+      let confDir = URL(fileURLWithPath: scratchDir("removal-setup-tmux"))
       defer {
         Shell.run(["tmux", "-L", socket, "kill-server"])
         try? fm.removeItem(atPath: setupDst)
+        try? fm.removeItem(at: confDir)
       }
       if let folder = FreshWorktrees.Folder(setupDst) {
         let setupThread = UUID()
         WorktreeSetupRuns.start(thread: setupThread, setup: WorktreeSetup(command: "sleep 60"), from: repo,
-          to: setupDst, folder: folder, session: Tmux.threadSessionName(setupThread), socket: socket) { _ in }
+          to: setupDst, folder: folder, session: Tmux.threadSessionName(setupThread), socket: socket,
+          confDir: confDir) { _ in }
         t.expect(WorktreeSetupRuns.isRunning(setupThread), "setup is running")
         t.eq(prepare([setupThread], requireIdle: true), .ready)
         t.expect(!WorktreeSetupRuns.isRunning(setupThread), "the setup ended before ready")

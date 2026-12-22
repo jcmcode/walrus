@@ -160,7 +160,9 @@ public final class UsageMonitor {
       probing.insert(agent)
       lastProbe[agent] = now
       Task { [weak self] in
-        let result = await Task.detached(priority: .utility) { UsageProbe.run(agent: agent) }.value
+        let result = await Task.detached(priority: .utility) {
+          UsageProbe.run(agent: agent, tmuxConfDir: Paths.supportDir)
+        }.value
         guard let self else { return }
         self.probing.remove(agent)
         if case .success(let snap) = result {

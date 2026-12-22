@@ -6,7 +6,7 @@ public enum Tmux {
 
   public static var available: Bool { Shell.which("tmux") != nil }
 
-  static var confURL: URL { Paths.supportDir.appendingPathComponent("tmux.conf") }
+  static func confURL(in dir: URL) -> URL { dir.appendingPathComponent("tmux.conf") }
 
   /// Minimal config for our socket: no status bar (the app shows context), mouse on.
   static let conf = """
@@ -23,7 +23,7 @@ public enum Tmux {
     set -g set-titles-string "\(titleFormat)"
     """
 
-  static var copyModeKeysURL: URL { Paths.supportDir.appendingPathComponent("tmux-copy-mode.conf") }
+  static func copyModeKeysURL(in dir: URL) -> URL { dir.appendingPathComponent("tmux-copy-mode.conf") }
 
   /// Copy mode as a terminal's scrollback, not a mode with keys of its own.
   ///
@@ -50,12 +50,23 @@ public enum Tmux {
     """
   }.joined()
 
-  static func ensureConf() {
-    try? FileManager.default.createDirectory(at: Paths.supportDir, withIntermediateDirectories: true)
-    for (url, text) in [(confURL, conf), (copyModeKeysURL, copyModeKeys)]
+  static func ensureConf(in dir: URL) {
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    for (url, text) in [(confURL(in: dir), conf), (copyModeKeysURL(in: dir), copyModeKeys)]
     where (try? String(contentsOf: url, encoding: .utf8)) != text {
       try? text.write(to: url, atomically: true, encoding: .utf8)
     }
+  }
+
+  /// Resolves the tmux config directory for `socket`. An explicit `override` always wins;
+  /// otherwise Walrus's own socket uses `Paths.supportDir`, and any private socket gets a
+  /// folder under temp so a test socket can never overwrite the installed app's config.
+  static func confDir(for socket: String, override: URL?) -> URL {
+    if let override { return override }
+    if socket == Self.socket { return Paths.supportDir }
+    let key = String(socket.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") ? $0 : "_" })
+    return FileManager.default.temporaryDirectory
+      .appendingPathComponent("walrus-tmux-\(key)", isDirectory: true)
   }
 
   /// Shell command that attaches to (creating if needed) session `name` in `cwd`,
@@ -66,20 +77,21 @@ public enum Tmux {
   /// may have started it with its own globals (a status bar, remain-on-exit), so the
   /// session is created detached, given Walrus's options, and only then attached
   /// (commands chained after an attaching `new-session` wait until the client detaches).
+  /// `confDir` is required (no default) so tests can't write into `Paths.supportDir` by accident.
   public static func attachCommand(
     name: String, cwd: String, command: String? = nil, environment: [String: String] = [:],
-    socket: String = Tmux.socket
+    socket: String = Tmux.socket, confDir: URL
   ) -> String {
-    ensureConf()
+    ensureConf(in: confDir)
     let tmux = "\(Shell.quote(Shell.which("tmux") ?? "tmux")) -L \(socket)"
     let target = quotedTarget("=" + name)  // exact match
-    let options = sessionOptions(name).joined(separator: " \\; ")
+    let options = sessionOptions(name, confDir: confDir).joined(separator: " \\; ")
     // tmux expands formats in `-c`, so never pass the path there: cd first and let
     // new-session inherit the working directory. The options ride along in the same call,
     // so they're set before a command that exits at once could take the session down.
     // `-e` sets variables on this session only, never the server's global environment.
     let env = environment.sorted { $0.key < $1.key }.map { " -e " + Shell.quote($0.key + "=" + $0.value) }.joined()
-    let new = "\(tmux) -f \(Shell.quote(confURL.path)) new-session -d -s \(Shell.quote(name))\(env)"
+    let new = "\(tmux) -f \(Shell.quote(confURL(in: confDir).path)) new-session -d -s \(Shell.quote(name))\(env)"
     let run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
     // Start at the terminal's size when it reports one. Ghostty can launch before the pane
     // is laid out (0 columns), which tmux rejects; then use tmux's default size, and the
@@ -96,7 +108,7 @@ public enum Tmux {
 
   /// tmux arguments (shell-quoted, `\;`-joinable) giving session `name` Walrus's look and
   /// behavior whatever the server's global options are. `=name:` is an exact-match target.
-  static func sessionOptions(_ name: String) -> [String] {
+  static func sessionOptions(_ name: String, confDir: URL) -> [String] {
     let target = quotedTarget("=" + name + ":")
     return [
       "set-option -t \(target) status off",
@@ -104,7 +116,7 @@ public enum Tmux {
       "set-option -t \(target) set-titles on",
       "set-option -t \(target) set-titles-string \(Shell.quote(titleFormat))",
       "set-option -w -t \(target) remain-on-exit off",
-      "source-file \(Shell.quote(copyModeKeysURL.path))",
+      "source-file \(Shell.quote(copyModeKeysURL(in: confDir).path))",
     ]
   }
 
