@@ -1,6 +1,6 @@
 # Worktrees and the threads that use them
 
-Full detail behind AGENTS.md's section "Removing and recreating worktrees". Read it before changing what archiving, deleting or "Remove Worktree…" do to a checkout.
+Read this before changing what archiving, deleting or "Remove Worktree…" do to a checkout.
 
 A thread owns its transcript and its branch. Its worktree is only a checkout of that branch: it can be removed to free disk space and recreated later, and the thread stays the whole time. Deleting a thread is the only thing that removes a transcript.
 

@@ -1,6 +1,6 @@
 # Built-in browser
 
-Full detail behind AGENTS.md's section of the same name. Read it before changing the browser tools, `WalrusBrowser`, the URL policy, browser panes or pointer events.
+Read this before changing the browser tools, `WalrusBrowser`, the URL policy, browser panes or pointer events.
 
 Every agent session, subagents included, gets `browser_*` tools on the same `walrus` MCP server: navigate, snapshot (an accessibility-style outline with `[ref=eN]` handles), screenshot, click, hover, type, press_key, wait_for, evaluate, console and close. It is a native WKWebView rather than Playwright: there is nothing to install, it docks as a pane beside the agent's thread, and the tools reach every agent through the existing bridge and auth. The rationale is at the top of `WalrusCore/Browser/BrowserProtocol.swift`.
 

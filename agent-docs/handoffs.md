@@ -1,6 +1,6 @@
 # Agent handoffs
 
-Full detail behind AGENTS.md's section of the same name. Read it before changing the handoff sheet, its summarizer or how the receiving thread's checkout is chosen.
+Read this before changing the handoff sheet, its summarizer or how the receiving thread's checkout is chosen.
 
 Thread → Hand Off to Agent, a sidebar thread’s context menu, and the command palette open the same sheet.
 `HandoffBrief` builds the summarizer input from the live chat or its saved transcript. The disposable

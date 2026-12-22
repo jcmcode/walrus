@@ -1,6 +1,6 @@
 # State and layout
 
-Full detail behind AGENTS.md's section of the same name. Read it before changing persisted state, `Project` fields, workspace layouts or companion panes.
+Read this before changing persisted state, `Project` fields, workspace layouts or companion panes.
 
 - `Store`: `~/Library/Application Support/walrus/state.json` holds projects, the thread index and layouts. `threads/<id>.json` caches each transcript for instant display on reopen.
 - More files sit beside `state.json`: `drafts.json` (see Composer), `notification-state.json` (see Navigation, unread state and notifications) and the session host's `session-returns.json` (returned prompts awaiting a receipt, see Chat pipeline). Isolated runs keep the first two off the user's disk and start no host.

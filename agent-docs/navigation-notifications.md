@@ -1,6 +1,6 @@
 # Navigation, unread state and notifications
 
-Full detail behind AGENTS.md's section of the same name. Read it before changing shortcuts, pane focus, read state, notification banners or mutes.
+Read this before changing shortcuts, pane focus, read state, notification banners or mutes.
 
 - Navigation shortcuts are plain menu items. A focused libghostty terminal claims every chord its config binds before the menu sees it, so the generated config unbinds each one the app uses (`TerminalThemeConfig.appShortcutUnbinds`): add a new shortcut's chord there if Ghostty binds it by default. `WALRUS_SNAPSHOT_ONLY=ThreadNav` loads that config into libghostty and fails if an app chord is still bound (`TerminalShortcutCheck`), and also fails if two menu items share a key. The local key monitor (`NavigationKeys`, `AppModel+Navigation.swift`) does one thing: it hands ⌃Tab / ⌃⇧Tab to an editable text field other than a composer, which the enabled Next Thread menu item would otherwise take first.
 - Panes have two commands, both on `AppModel`: ⌥⌘→ / ⌥⌘← `cyclePane` (screen order, wrapping) and ⌘W `performCloseCommand`. The palette's Focus Next / Previous Pane and Close Pane call the same two. ⌥⌘→ / ⌥⌘← do nothing while the command palette is open. There is no directional focus and no second close command; a thread opens in a split from its palette row (⌘⏎) or the sidebar.

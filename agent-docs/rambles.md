@@ -1,6 +1,6 @@
 # Rambles
 
-Full detail behind AGENTS.md's section of the same name. Read it before changing the Ramble planner, its plan format or how tasks launch.
+Read this before changing the Ramble planner, its plan format or how tasks launch.
 
 A Ramble (⇧⌘B, the megaphone in the top bar) is free-form input that a hidden planner session turns into agent sessions for the user to approve. The model types are `Ramble` and `RambleTask`, with `RamblePlanner` and `RambleScheduler` (prompts, parsing, merging and launch plans) in `WalrusCore/Ramble/`. The app side is in `Sources/Walrus/Ramble/`.
 

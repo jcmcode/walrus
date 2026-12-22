@@ -1,6 +1,6 @@
 # Chat pipeline and the session host
 
-Full detail behind AGENTS.md's Chat pipeline section. Read it before changing `ThreadSession`, the session host protocol (`SessionAction`, `SessionHostFeature`), quit and grace handling, or prompt returns.
+Read this before changing `ThreadSession`, the session host protocol (`SessionAction`, `SessionHostFeature`), quit and grace handling, or prompt returns.
 
 `AgentSpec` (config) → `ACPAgent` (spawns the adapter process, JSON-RPC over stdio via `RPCConnection`, serves the client side of `fs/*` through `ClientFS`) → `ThreadSession` (one per thread: connect/load/resume, prompt queue, permission prompts, mode/model/settings, cancel, crash handling) → `TranscriptReducer` (a value type that folds `session/update` notifications into `[ChatItem]`, with streaming merge and subagent folding) → `TranscriptRow`s, which are identity-stable so a streaming edit invalidates only its own row.
 
