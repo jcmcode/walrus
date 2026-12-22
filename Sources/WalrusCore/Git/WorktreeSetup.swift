@@ -721,17 +721,24 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     var ticks = 0
     while Date() < deadline {
       if cancelled() { return .cancelled }
-      if let text = try? String(contentsOfFile: started.statusFile, encoding: .utf8) {
-        let word = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if word == "replaced" { return .folderReplaced }
-        if let status = Int32(word) { return .exited(status) }
-      }
+      if let answer = answer(in: started.statusFile) { return answer }
       // Once a second is plenty for tmux; a cancel is noticed sooner.
-      if ticks % 5 == 0, !Tmux.hasWindow(started.window, in: started.session, socket: socket) { return .windowClosed }
+      if ticks % 5 == 0, !Tmux.hasWindow(started.window, in: started.session, socket: socket) {
+        // A command that stops at once writes its answer and takes the window with it, which can
+        // all happen since the file was read above. Nothing writes to it after the window is gone.
+        return answer(in: started.statusFile) ?? .windowClosed
+      }
       ticks += 1
       Thread.sleep(forTimeInterval: 0.2)
     }
     return .timedOut
+  }
+
+  /// What the wrapper wrote to its status file; nil while it is still empty.
+  private static func answer(in statusFile: String) -> Exit? {
+    guard let text = try? String(contentsOfFile: statusFile, encoding: .utf8) else { return nil }
+    let word = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return word == "replaced" ? .folderReplaced : Int32(word).map(Exit.exited)
   }
 
   /// The whole setup for one new worktree: copy, then start the command. A cancelled setup

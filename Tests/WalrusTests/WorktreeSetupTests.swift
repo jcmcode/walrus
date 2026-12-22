@@ -828,6 +828,17 @@ func worktreeSetupCommandTests(_ t: T) throws {
   guard case .started(let wrongRun) = wrapped else { return t.fail("wrapper started: \(wrapped)") }
   t.eq(WorktreeSetup.waitForExit(wrongRun, timeout: 20, socket: socket), .folderReplaced)
   t.expect(!fm.fileExists(atPath: other + "/ran.txt"), "the command didn't run in the other folder")
+  // That window closes the moment it has written its answer. Whenever the wait looks, the
+  // answer counts, not the closed window: start waiting at different points around the end.
+  var answers: [WorktreeSetup.Exit] = []
+  for step in 0..<24 {
+    let quick = WorktreeSetup(command: "true").startCommand(
+      session: Tmux.threadSessionName(UUID()), cwd: other, folder: claimedFolder, socket: socket)
+    guard case .started(let run) = quick else { return t.fail("wrapper started: \(quick)") }
+    Thread.sleep(forTimeInterval: Double(step) * 0.0015)
+    answers.append(WorktreeSetup.waitForExit(run, timeout: 20, socket: socket))
+  }
+  t.expect(answers.allSatisfy { $0 == .folderReplaced }, "every answer is read: \(answers)")
   let rightStart = WorktreeSetup(command: "touch ran.txt").startCommand(
     session: Tmux.threadSessionName(UUID()), cwd: claimed, folder: claimedFolder, socket: socket)
   guard case .started(let rightRun) = rightStart else { return t.fail("wrapper started: \(rightStart)") }
