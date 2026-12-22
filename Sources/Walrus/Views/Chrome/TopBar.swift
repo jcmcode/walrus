@@ -20,6 +20,8 @@ struct TopBar: View {
 
   private static let button: CGFloat = 28
   private static let spacing: CGFloat = 2
+  /// Room the title needs before the project is named beside it.
+  private static let projectRoom: CGFloat = 420
   /// Glass themes wrap the trailing actions in a glass capsule with this side padding.
   private static let glassPad: CGFloat = 4
 
@@ -34,7 +36,9 @@ struct TopBar: View {
       // A thread title needs room; plain crumbs ("walrus", New chat, GitHub, Git Graph) need much less.
       let showsThread = model.chromeThread != nil && model.githubProject == nil
         && model.gitGraphProject == nil && !model.showingNewChat
-      let minLeading: CGFloat = showsThread ? 300 : 170
+      // In the Threads tab nothing else near the title names its project, so the search field
+      // gives way until the project fits too.
+      let minLeading: CGFloat = !showsThread ? 170 : model.showsThreadList ? Self.projectRoom : 300
       let collapsedSearch = Self.layout(
         geo.size.width, contentStart, trailingWidth(search: false), minLeading
       ).searchWidth == nil
@@ -115,15 +119,17 @@ struct TopBar: View {
     {
       crumb(p.name, detail: "New chat", symbol: "square.and.pencil")
     } else if let t = model.chromeThread {
+      // Only the sidebar's Project tab names the active project. A dragged sidebar has a
+      // fractional width, which can leave the room a rounding error short.
+      let project = room >= Self.projectRoom - 1 && (!sidebarVisible || model.showsThreadList) ? model.activeProject : nil
       HStack(spacing: 8) {
-        // The sidebar already names the project.
-        if let p = model.activeProject, room >= 420, !sidebarVisible {
+        if let p = project {
           ProjectCrumb(project: p)
           Text("/").font(Theme.ui(12)).foregroundStyle(Theme.textFaint)
         }
         ThreadTitleCluster(
           thread: t, session: model.existingSession(t.id), branch: git.summary?.branch,
-          room: room - (room >= 420 && !sidebarVisible ? 120 : 0))
+          room: room - (project != nil ? 120 : 0))
       }
     } else if let p = model.activeProject {
       HStack(spacing: 8) {
@@ -314,8 +320,8 @@ struct ProjectCrumb: View {
         .foregroundStyle(Theme.textDim)
         .lineLimit(1).truncationMode(.middle)
         .frame(maxWidth: 110, alignment: .leading)
+        .fixedSize()  // a short name takes only its own width
     }
-    .fixedSize(horizontal: false, vertical: true)
     .help("\(project.name) · \((project.path as NSString).abbreviatingWithTildeInPath) — ⇧⌘] next project")
   }
 }

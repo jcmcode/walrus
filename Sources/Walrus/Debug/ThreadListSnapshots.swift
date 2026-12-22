@@ -51,8 +51,10 @@ enum ThreadListSnapshots: SnapshotArea {
     renderer.shot("threadlist-narrow", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) { SidebarView() }
     renderer.shot("threadlist-filter", size) { SidebarView(initialFilter: "toolkit codex") }
     renderer.shot("threadlist-window", CGSize(width: 1280, height: 720), settle: 0.4) { RootView() }
+    renderer.shot("threadlist-window-narrow", CGSize(width: 900, height: 560), settle: 0.4) { RootView() }
     model.selection = threads[1].id
     check("picking a thread opens its project and keeps the list", model.activeProjectID == long.id && model.showsThreadList)
+    renderer.shot("threadlist-window-long-project", CGSize(width: 1280, height: 560), settle: 0.4) { RootView() }
     model.toggleThreadList()
     check("⇧⌘K goes back to the project", !model.showsThreadList)
     model.store.flush()
