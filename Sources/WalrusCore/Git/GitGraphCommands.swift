@@ -208,7 +208,7 @@ public enum GitGraphCommands {
           "Combine `\(b)`'s commits into `\(main)`, preserving branch history if diverged.")
       } else if hasLocalMain {
         add(.integrate, "Merge `\(b)` into `\(main)`", "git switch \(refArg(main)) && git merge \(bArg)",
-          "Switch to `\(main)` and merge `\(b)`'s commits back into the main spine.")
+          "Switch to `\(main)` and merge `\(b)`'s commits into it.")
       }
 
       if hasMainInGraph {
