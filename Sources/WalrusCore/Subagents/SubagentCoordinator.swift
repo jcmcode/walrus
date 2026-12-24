@@ -895,13 +895,14 @@ public final class SubagentCoordinator {
       let parentCWD = parent.cwd
       let ticket = UUID()
       pendingSpawns[parent.id, default: []].insert(ticket)
+      let skills = skillStore
       if let target {
         let support = stagingBaseDir.deletingLastPathComponent()
         let created = await Task.detached {
           Result {
             let anchor = try RemoteAnchor.prepare(target.copy, in: support)
             let wt = try RemoteGit.createWorktree(repo: parentCWD, copy: target.copy, device: target.device,
-              branch: slug, commit: requestedBase ?? "HEAD", changes: changesMode).get()
+              branch: slug, commit: requestedBase ?? "HEAD", changes: changesMode, skills: skills).get()
             return (anchor, wt)
           }
         }.value
@@ -950,7 +951,7 @@ public final class SubagentCoordinator {
       let created: Result<SubagentWorktreeResult, GitError> = await Task.detached {
         Git.createSubagentWorktree(
           parentCWD: parentCWD, branch: slug, root: worktreeRoot,
-          base: requestedBase, changes: changesMode)
+          base: requestedBase, changes: changesMode, skills: skills)
       }.value
       // Creation always returns a Result. Release this ticket on both paths, before
       // publishing the child or waiting for its turn.
@@ -962,7 +963,7 @@ public final class SubagentCoordinator {
           (host, parent, spec, _) = try spawnContext(caller, agent: spec.id)
           guard reserved, !Task.isCancelled else { throw CoordinatorError("Subagent creation was cancelled.") }
         } catch {
-          let handle = wt.newWorktree, skills = skillStore
+          let handle = wt.newWorktree
           if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(handle, skills: skills) }).value {
             throw CoordinatorError("\(errorText(error)) \(cleanup.message)")
           }

@@ -70,7 +70,7 @@ final class SkillRemoval {
       bases.formUnion(recorded())
       for key in Set(bases.map(store.checkoutKey)).sorted() {
         // A refresh can hold it for a few seconds. Unlike a launch, a removal can wait.
-        locks.append(try store.openLock(key, timeout: 15))
+        locks.append(try store.openLock(key, wait: 15))
       }
       load()
       guard recorded().isSubset(of: bases) else { throw SkillProblem("Skills changed. Try again.") }

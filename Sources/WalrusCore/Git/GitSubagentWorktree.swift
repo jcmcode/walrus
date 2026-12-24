@@ -84,10 +84,11 @@ extension Git {
   /// Create a linked git worktree for a subagent starting from `base` (default: parent's HEAD),
   /// mapping the child's `cwd` to the matching repo-relative subdirectory when present, and
   /// optionally carrying the parent's uncommitted work into a clean baseline commit without
-  /// modifying the parent's index or working files.
-  public static func createSubagentWorktree(
+  /// modifying the parent's index or working files. `skills` keeps Walrus's own skill copies out
+  /// of that baseline, so pass the store wherever there is one.
+  package static func createSubagentWorktree(
     parentCWD: String, branch: String, root: String,
-    base: String? = nil, changes: WorktreeChangesMode = .none
+    base: String? = nil, changes: WorktreeChangesMode = .none, skills: SkillStore? = nil
   ) -> Result<SubagentWorktreeResult, GitError> {
     // 1. Validate repo & base ref BEFORE creating any directories on disk.
     guard let parentTopLevel = topLevel(parentCWD) else {
@@ -115,7 +116,7 @@ extension Git {
         return .failure(GitError("Cannot carry uncommitted changes: source repository has no commits yet"))
       }
       switch carryParentChanges(
-        parentTopLevel: parentTopLevel, parentHeadSHA: parentHeadSHA, baseSHA: baseSHA, mode: changes)
+        parentTopLevel: parentTopLevel, parentHeadSHA: parentHeadSHA, baseSHA: baseSHA, mode: changes, skills: skills)
       {
       case .success(let snapshot): baselineSHA = snapshot ?? baseSHA
       case .failure(let error): return .failure(error)
@@ -156,7 +157,7 @@ extension Git {
   /// files) and commit any delta as a baseline commit on the child worktree's branch.
   static func carryParentChanges(
     parentTopLevel: String, parentHeadSHA: String, baseSHA: String,
-    mode: WorktreeChangesMode
+    mode: WorktreeChangesMode, skills: SkillStore?
   ) -> Result<String?, GitError> {
     let tmpIndex = FileManager.default.temporaryDirectory
       .appendingPathComponent("walrus-carry-index-\(UUID().uuidString)").path
@@ -216,8 +217,27 @@ extension Git {
         }
       }
     }
+    func skillFiles() -> Shell.Result {
+      gi(["ls-files", "-z", "--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"])
+    }
+    let carriesNew = mode == .all && skills != nil
+    let before = carriesNew ? skillFiles() : nil
+    if let before, !before.ok { return .failure(fail(before)) }
     let addR = gi(addArgs)
     guard addR.ok else { return .failure(fail(addR)) }
+    if let skills, let before {
+      let after = skillFiles()
+      guard after.ok else { return .failure(fail(after)) }
+      let tracked = before.stdout.split(separator: "\0").map(String.init)
+      let added = Set(after.stdout.split(separator: "\0").map(String.init)).subtracting(tracked)
+      do {
+        let ours = try skills.managed(Array(added), tracked: tracked, in: parentTopLevel)
+        if !ours.isEmpty {
+          let drop = gi(["rm", "-r", "-q", "-f", "--cached", "--"] + ours.map { ":(top,literal)" + $0 })
+          guard drop.ok else { return .failure(fail(drop)) }
+        }
+      } catch { return .failure(GitError(error.localizedDescription)) }
+    }
 
     let treeR = gi(["write-tree"])
     guard let snapshotTree = output(treeR) else { return .failure(fail(treeR)) }

@@ -6,7 +6,7 @@ struct MessageMatch {
   let snippet: AttributedString
   let detail: String
 
-  init(_ hit: MessageSearch.Hit, project: String?) {
+  init(_ hit: MessageSearch.Hit, project: String?, device: String?) {
     var text = AttributedString(hit.snippet)
     text.foregroundColor = Theme.textMuted
     if let range = Range(hit.match, in: text) {
@@ -16,7 +16,9 @@ struct MessageMatch {
     snippet = text
     var parts: [String] = []
     if hit.count > 1 { parts.append("\(hit.count) matches") }
-    if let project { parts.append(project) }
+    // Like the palette's thread rows: a chat here and one on a device can share a title.
+    let place = [project, device.map { "on " + ThreadTitleCluster.middleTruncate($0, 16) }].compactMap { $0 }
+    if !place.isEmpty { parts.append(place.joined(separator: " ")) }
     if hit.chat.id != hit.chat.root { parts.append("Subagent") }
     if hit.chat.archived { parts.append("Archived") }
     parts.append(CompactAge.text(since: hit.date))
@@ -60,7 +62,7 @@ extension AppModel {
       id: "m-" + thread.id.uuidString, category: "Messages", title: thread.title,
       symbol: Theme.agentSymbol(thread.agent), agent: thread.agent,
       dimmed: hit.chat.archived,
-      message: MessageMatch(hit, project: project(for: thread)?.name),
+      message: MessageMatch(hit, project: project(for: thread)?.name, device: deviceLabel(thread)),
       action: { [self] in openMessage(hit, query: query) })
   }
 }

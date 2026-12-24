@@ -205,8 +205,10 @@ public enum RemoteGit {
     }
   }
 
-  public static func createWorktree(repo: String, copy: RemoteCopy, device: RemoteDevice, branch: String,
-    commit: String = "HEAD", changes: WorktreeChangesMode = .none) -> Result<Worktree, RemoteError> {
+  /// `skills` has no default: a baseline with Walrus's own skill copies in it would be pushed
+  /// to the device and come back with the work.
+  package static func createWorktree(repo: String, copy: RemoteCopy, device: RemoteDevice, branch: String,
+    commit: String = "HEAD", changes: WorktreeChangesMode = .none, skills: SkillStore?) -> Result<Worktree, RemoteError> {
     result {
       try check(device, copy)
       try validate(branch)
@@ -222,7 +224,7 @@ public enum RemoteGit {
         }
         guard let head = Git.resolveCommit(top) else { throw RemoteError(message: "The source has no HEAD.") }
         start = try Git.carryParentChanges(parentTopLevel: top, parentHeadSHA: head,
-          baseSHA: base, mode: changes).get() ?? base
+          baseSHA: base, mode: changes, skills: skills).get() ?? base
         guard Git.resolveCommit(top) == head, commit != "HEAD" || head == base else {
           throw RemoteError(message: "HEAD changed while carrying edits. Retry the checkout.")
         }

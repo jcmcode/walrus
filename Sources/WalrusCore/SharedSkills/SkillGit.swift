@@ -1,5 +1,13 @@
 import Foundation
 
+/// Git would add a skill's files on this branch.
+struct SkillShown: LocalizedError {
+  let name: String
+  var errorDescription: String? {
+    "Git doesn’t ignore all files in \(name). Check the repository’s ignore rules."
+  }
+}
+
 /// Git's exclude file belongs to the repository, including all its linked trees.
 /// Change only complete, recognized lines in our block and preserve the user's
 /// bytes on either side (even non-UTF8 text and a missing final newline).
@@ -10,6 +18,8 @@ final class SkillGit {
   let metadata: SkillFolder
 
   private var trackedFiles: [String]?
+  /// Untracked files Git doesn't ignore, read along with the tracked ones. Nil when unknown.
+  private var visibleFiles: [String]?
   required init(path: String, common: String, prefix: String, metadata: SkillFolder) {
     self.path = path
     self.common = common
@@ -53,17 +63,26 @@ final class SkillGit {
   }
 
   /// Check the index (including sparse entries) and HEAD once per checkout.
-  /// An unborn branch has no tree to overlay on the index.
+  /// An unborn branch has no tree to overlay on the index. The same command lists what Git
+  /// would add, so an installed copy's ignore rules are checked without another process.
   func tracked(_ name: String, shared: Bool = false, refresh: Bool = false, removing: Bool = false) throws -> Bool {
     if trackedFiles == nil || refresh {
-      let args = ["ls-files", "-z", "--cached"]
+      let args = ["ls-files", "-z", "-t", "--cached"], others = ["--others", "--exclude-standard"]
       let paths = ["--", ":(icase).agents", ":(icase).claude"]
-      var result = Self.run(path, args + ["--with-tree=HEAD"] + paths)
+      var tree = ["--with-tree=HEAD"]
+      var result = Self.run(path, args + others + tree + paths)
       if !result.ok && Self.run(path, ["rev-parse", "--verify", "--quiet", "HEAD"]).status == 1 {
-        result = Self.run(path, args + paths)
+        tree = []
+        result = Self.run(path, args + others + paths)
       }
+      // An unreadable folder of the user's only matters to the untracked half.
+      let complete = result.ok && result.stderr.isEmpty
+      if !complete { result = Self.run(path, args + tree + paths) }
       guard result.ok, result.stderr.isEmpty else { throw SkillProblem("Couldn’t check tracked skills.") }
-      trackedFiles = result.stdout.split(separator: "\0").map { $0.lowercased() }
+      // Each entry is a status letter, a space and the path. "?" is untracked.
+      let entries = result.stdout.split(separator: "\0")
+      trackedFiles = entries.filter { !$0.hasPrefix("? ") }.map { $0.dropFirst(2).lowercased() }
+      visibleFiles = complete ? entries.filter { $0.hasPrefix("? ") }.map { $0.dropFirst(2).lowercased() } : nil
     }
     let targets = Self.targets(name)
     for file in trackedFiles ?? [] {
@@ -75,6 +94,16 @@ final class SkillGit {
       if targets.contains(where: { $0 == file || file.hasPrefix($0 + "/") }) { return true }
     }
     return false
+  }
+
+  /// Whether Git would add anything at these paths. A branch's own .gitignore beats the shared
+  /// exclude file, so a copy that was hidden can show up after a switch. Nil when unknown.
+  func shows(_ paths: [String]) -> Bool? {
+    guard let visibleFiles else { return nil }
+    return paths.contains { path in
+      let path = path.lowercased()
+      return visibleFiles.contains { $0 == path || $0.hasPrefix(path + "/") }
+    }
   }
 
   func tracksCopy(_ name: String) -> Bool {
@@ -101,9 +130,11 @@ final class SkillGit {
     let result = Shell.runWithInput("/usr/bin/env",
       ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-z", "--stdin"],
       input: input, cwd: path, timeout: 6, env: Shell.gitEnvironment())
-    guard result.ok, result.stdout == input, result.stderr.isEmpty else {
-      throw SkillProblem("Git doesn’t ignore all files in \(name). Check the repository’s ignore rules.")
+    // 1 means none of them are ignored. Anything else is Git failing, not an answer.
+    guard [0, 1].contains(result.status), result.stderr.isEmpty else {
+      throw SkillProblem("Couldn’t check whether Git ignores \(name).")
     }
+    guard result.stdout == input else { throw SkillShown(name: name) }
   }
 
   static func editing(_ original: Data, adding: Set<String>, removing: Set<String>) throws -> Data {

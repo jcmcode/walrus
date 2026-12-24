@@ -93,7 +93,7 @@ func remoteGitLiveTests(_ t: T) throws {
       // An empty server folder becomes a copy, a task gets its own worktree there, and its
       // commit comes back.
       let copy = try RemoteGit.createCopy(of: repo.path, on: device, folder: "~/work/it's a copy").get()
-      let wt = try RemoteGit.createWorktree(repo: repo.path, copy: copy, device: device, branch: "walrus/task").get()
+      let wt = try RemoteGit.createWorktree(repo: repo.path, copy: copy, device: device, branch: "walrus/task", skills: nil).get()
       let there = URL(fileURLWithPath: wt.path)
       try "two\n".write(to: there.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
       let early = RemoteGit.fetch(branch: wt.branch, from: device, copy: copy, into: repo.path, requiringClean: wt)

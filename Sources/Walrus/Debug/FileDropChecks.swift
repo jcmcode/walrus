@@ -10,7 +10,7 @@ import WalrusCore
 /// hidden windows; the user's pointer and focus are never touched.
 @MainActor
 enum FileDropChecks {
-  static func run() {
+  static func run(_ r: Snapshots.Renderer) {
     var failures: [String] = []
     func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
 
@@ -97,6 +97,46 @@ enum FileDropChecks {
       _ = Snapshots.wait(upTo: 3, step: 0.05) { tray().count == 2 && m.newChatDrafts[project.id] != nil }
       expect(tray() == ["a.txt", "b.txt"], "the new chat drop attached \(tray())")
       expect(m.newChatDrafts[project.id] == "@Sources/ ", "the new chat drop wrote \(m.newChatDrafts[project.id] ?? "nothing")")
+    }
+
+    // On a device the folder's path here is private, and could be another folder's there.
+    let device = RemoteDevice(name: "Build box", destination: "dev@build.example.com")
+    let copy = RemoteCopy(location: RemoteLocation(deviceID: device.id, path: "/home/dev/sample"))
+    m.config.devices = [device]
+    m.config.remoteDevicesEnabled = true
+    m.editSidebar(in: project.id) { $0.setCopies([copy]) }
+    let refusal = "Sources can't be sent to Build box. Only images and text files go with a message to another device."
+    if let shared = m.projects.first, let anchor = try? RemoteAnchor.prepare(copy, in: tmp) {
+      var away = ThreadInfo(projectID: project.id, agent: "claude", title: "Away", cwd: anchor, branch: "away")
+      away.remotePath = "/home/dev/sample.worktrees/away"
+      m.threads.append(away)
+      let session = m.session(for: away, cachedItems: [])
+      m.drafts[away.id] = "Look at "
+      mounted(ThreadView(session: session)) { window in
+        drop([files[0], folder], at: 120, in: window, "a file and a folder onto a device chat")
+        _ = Snapshots.wait(upTo: 3, step: 0.05) { session.submissionNotice != nil }
+        expect(m.draftAttachments[away.id]?.map(\.name) == ["a.txt"], "a device chat didn't attach the file")
+        expect(m.drafts[away.id] == "Look at ", "a folder changed a device chat's draft: \(m.drafts[away.id] ?? "nothing")")
+        expect(session.submissionNotice == refusal, "a device chat said \(session.submissionNotice ?? "nothing")")
+      }
+      m.newChatAttachments[project.id] = nil
+      m.newChatDrafts[project.id] = "Look at "
+      mounted(NewChatView(project: shared, previewOffers: [], previewIsRepository: true, previewCopy: copy.id)) { window in
+        drop([files[0], folder], at: 40, in: window, "a file and a folder onto a new device chat")
+        _ = Snapshots.wait(upTo: 3, step: 0.05) { m.newChatAttachments[project.id] != nil }
+        Snapshots.spin(0.3)
+        expect(m.newChatAttachments[project.id]?.map(\.name) == ["a.txt"], "a new device chat didn't attach the file")
+        expect(m.newChatDrafts[project.id] == "Look at ", "a folder changed a new device chat's draft: \(m.newChatDrafts[project.id] ?? "nothing")")
+        // The refusal is the view's own, so it is checked by eye.
+        if let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+          view.cacheDisplay(in: view.bounds, to: rep)
+          try? rep.representation(using: .png, properties: [:])?.write(to: r.dir.appendingPathComponent("device-folder-refused-new-chat.png"))
+        }
+      }
+      let shots = Snapshots.Renderer(dir: r.dir, model: m)
+      shots.shot("device-folder-refused", CGSize(width: 700, height: 200)) { ComposerView(session: session) }
+    } else {
+      failures.append("no copy on a device")
     }
 
     if failures.isEmpty { print("file drop: ok") }

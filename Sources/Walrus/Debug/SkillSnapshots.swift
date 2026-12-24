@@ -63,6 +63,11 @@ import WalrusCore
         SidebarView(allProjectsOverride: false)
       }
       let chosen = row
+      row.issues = [SkillIssue("/tmp/atlas", "Edited copy that Git doesn’t ignore", edit: "b")]
+      model.projectSkills.rows[project.id] = [row]
+      shots.shot("skills-shown", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) {
+        SidebarView(allProjectsOverride: false)
+      }
       row.issues = [SkillIssue("/tmp/atlas", "Saved files from this skill", output: true)]
       model.projectSkills.rows[project.id] = [row]
       shots.shot("skills-output", CGSize(width: Theme.sidebarDefaultWidth, height: 450)) {
@@ -88,6 +93,58 @@ import WalrusCore
         print("PASS Skills snapshot isolation")
       } else { Snapshots.record("FAIL Skills snapshot isolation") }
     } catch { Snapshots.record("FAIL Skills preview: \(error)") }
+    quitWhileScanning(model, in: dir)
     model.store.flush()
+  }
+
+  /// Confirms a removal while Git holds up a scan, then quits. The removal has to be on disk by
+  /// then, and quitting must not have waited for Git.
+  private static func quitWhileScanning(_ model: AppModel, in dir: URL) {
+    let fm = FileManager.default
+    let repo = dir.appendingPathComponent("repo"), pipe = dir.appendingPathComponent("pipe")
+    func git(_ args: String...) { _ = Shell.run(["git", "-C", repo.path] + args) }
+    func wait(_ seconds: TimeInterval, _ done: () -> Bool) -> Bool {
+      let end = Date().addingTimeInterval(seconds)
+      while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+      return done()
+    }
+    do {
+      try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+      git("init", "-q")
+      let skills = ProjectSkills(directory: dir.appendingPathComponent("support"), home: dir.path)
+      guard let store = skills.store else { throw SkillProblem("no store") }
+      try store.prepare()
+      let project = Project(name: "repo", path: repo.path)
+      model.projects = [project]
+      let file = dir.appendingPathComponent("demo.md")
+      try Data("---\nname: demo\ndescription: Test\n---\nTest".utf8).write(to: file)
+      try store.add(SkillImport(url: file), to: project.id)
+      skills.start(model, complete: true)
+      guard wait(10, { !skills.busy && skills.rows[project.id]?.isEmpty == false }),
+        let row = skills.rows[project.id]?.first(where: { $0.source == nil }) else { throw SkillProblem("no row") }
+      // Git blocks reading its settings from a pipe nobody writes to.
+      git("config", "include.path", pipe.path)
+      mkfifo(pipe.path, 0o600)
+      skills.refresh()
+      _ = wait(0.3) { false }
+      let scanning = skills.busy
+      skills.perform { try $0.choose(row, scope: nil) }
+      let start = Date()
+      skills.finishChanges()
+      let took = Date().timeIntervalSince(start)
+      let saved = !fm.fileExists(atPath: store.library.appendingPathComponent("demo").path)
+      let result = "Skills removal kept when quitting during a scan"
+      if scanning && saved && skills.busy && took < 1 { print("PASS " + result) }
+      else { Snapshots.record("FAIL \(result): scanning \(scanning), saved \(saved), \(took)s") }
+      try? fm.removeItem(at: repo.appendingPathComponent(".git/config"))
+      _ = wait(20) {
+        let fd = open(pipe.path, O_WRONLY | O_NONBLOCK)
+        if fd >= 0 { close(fd) }
+        return !skills.busy
+      }
+      if skills.rows[project.id]?.contains(where: { $0.source == nil }) == true || skills.busy {
+        Snapshots.record("FAIL Skills list after the removal")
+      } else { print("PASS Skills list after the removal") }
+    } catch { Snapshots.record("FAIL Skills quit check: \(error.localizedDescription)") }
   }
 }

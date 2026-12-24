@@ -123,11 +123,11 @@ extension AppModel {
   /// branches by the caller; `spare` is tried once if the device already has that one).
   func placeOnDevice(_ target: DeviceCopy, project: Project, branch: String, spare: String, includingEdits: Bool)
     async -> Result<DevicePlacement, RemoteError> {
-    let repo = project.path, support = anchorDir
+    let repo = project.path, support = anchorDir, skills = projectSkills.store
     return await Task.detached(priority: .userInitiated) {
       func make(_ branch: String) -> Result<DevicePlacement, RemoteError> {
         RemoteGit.createWorktree(repo: repo, copy: target.copy, device: target.device, branch: branch,
-          changes: includingEdits ? .all : .none).flatMap { wt in
+          changes: includingEdits ? .all : .none, skills: skills).flatMap { wt in
           do { return .success(DevicePlacement(anchor: try RemoteAnchor.prepare(target.copy, in: support), worktree: wt)) }
           catch {
             _ = RemoteGit.removeWorktree(wt, on: target.device)
