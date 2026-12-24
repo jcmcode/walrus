@@ -111,7 +111,7 @@ struct DocTopic: Identifiable {
       DocEntry("Hand code off as a new task", "Click **Hand Off as New Task…** in that card. Say what to do, pick the agent, and choose this checkout or a new worktree. You see what is sent before it starts."),
       DocEntry("Use your own editor", "Choose one in **Settings › General** under **Open files in**. Then ⌘-click a file link in chat, or right-click a file and choose **Open in External Editor**."),
       DocEntry("Errors and autocomplete", "Click the lightbulb beside the language name at the bottom of the editor, then **Turn On for This Project**. Only do this for code you trust, since it can run the project’s build scripts. A language server must be installed."),
-      DocEntry("Markdown, CSV, pictures and notes", "Pictures and PDFs open like any file. In **Code**, markdown opens with **Preview**, **Split** and **Code** views. In a CSV, select cells and right-click to ask an agent about them. Press ⌥⌘N for a new note."),
+      DocEntry("Markdown, CSV, pictures and notes", "Pictures and PDFs open like any file. In **Code**, markdown opens with **Preview**, **Split** and **Code** views. To start a markdown file, choose **Tools › Markdown File** at the top right. In a CSV, select cells and right-click to ask an agent about them. Press ⌥⌘N for a new note."),
     ]),
     DocTopic("Changes and Git", symbol: "plusminus", entries: [
       DocEntry("Review changes", "Press ⇧⌘D to see changed files and diffs. In a worktree, switch from **Working Tree** to **Branch** to see everything since it branched off."),
