@@ -808,24 +808,41 @@ func codeMapBrokenTests(_ t: T) throws {
   small.start()
   t.expect(done.wait(timeout: .now() + 20) == .success, "a small stack is enough")
 
-  // Deep and long enough to have overflowed the stack or taken minutes.
-  let start = Date()
-  for (name, text) in [
-    ("A.swift", "let x: " + many("[", 30_000)), ("A.swift", many("(", 60_000)), ("A.swift", "let a = b" + many(".c()", 20_000)),
-    ("a.ts", "function f(" + many("{a:", 20_000)), ("a.ts", many("(", 60_000)), ("a.ts", "const a = b" + many(".c()", 20_000)),
-    ("A.swift", many("a.map { $0.b { ", 20_000)), ("A.swift", many("case let a: ", 40_000)), ("A.swift", many("let a = ", 40_000)),
-    ("A.swift", "func f() { let s = 1\n" + many("{ s in s }\n", 15_000) + many("s.a\n", 15_000)), ("A.swift", many("if let a = b, ", 20_000)),
-    ("A.swift", "let a = b" + many(" + b", 20_000)), ("A.swift", many("(a + ", 20_000)), ("A.swift", "f(" + many("a: \\.b, ", 20_000)),
-    ("A.swift", many("a.locked { b in return a.locked { ", 10_000)), ("A.swift", (0..<300).map { "let a\($0) = a\($0 + 1) + a\($0 + 1)" }.joined(separator: "\n")),
-    ("a.ts", many("(a) => ", 20_000)), ("a.ts", many("for (const a of (", 20_000)), ("a.ts", many("interface A { b: { ", 20_000)), ("a.ts", many("a = {b: ", 20_000)),
-    ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000) + many("s.a\n", 15_000)),
-    ("a.tsx", "const a = " + many("<a>", 5_000)), ("a.tsx", many("const a = <b>{", 300)),
-  ] { _ = CodeMap.read(sources: [name: text]) }
+  // Deep and long enough to have overflowed the stack or taken minutes. Twice as much may take about
+  // twice as long, and not four times. The processor's time and not the clock's, and no limit in
+  // seconds: a slow or busy machine is no fault of the map's.
+  func deep(_ part: Int) -> [(name: String, text: String)] {
+    [
+    ("A.swift", "let x: " + many("[", 30_000 / part)), ("A.swift", many("(", 60_000 / part)), ("A.swift", "let a = b" + many(".c()", 20_000 / part)),
+    ("a.ts", "function f(" + many("{a:", 20_000 / part)), ("a.ts", many("(", 60_000 / part)), ("a.ts", "const a = b" + many(".c()", 20_000 / part)),
+    ("A.swift", many("a.map { $0.b { ", 20_000 / part)), ("A.swift", many("case let a: ", 40_000 / part)), ("A.swift", many("let a = ", 40_000 / part)),
+    ("A.swift", "func f() { let s = 1\n" + many("{ s in s }\n", 15_000 / part) + many("s.a\n", 15_000 / part)), ("A.swift", many("if let a = b, ", 20_000 / part)),
+    ("A.swift", "let a = b" + many(" + b", 20_000 / part)), ("A.swift", many("(a + ", 20_000 / part)), ("A.swift", "f(" + many("a: \\.b, ", 20_000 / part)),
+    ("A.swift", many("a.locked { b in return a.locked { ", 10_000 / part)), ("A.swift", (0..<300 / part).map { "let a\($0) = a\($0 + 1) + a\($0 + 1)" }.joined(separator: "\n")),
+    ("a.ts", many("(a) => ", 20_000 / part)), ("a.ts", many("for (const a of (", 20_000 / part)), ("a.ts", many("interface A { b: { ", 20_000 / part)), ("a.ts", many("a = {b: ", 20_000 / part)),
+    ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000 / part) + many("s.a\n", 15_000 / part)),
+    ("a.tsx", "const a = " + many("<a>", 5_000 / part)), ("a.tsx", many("const a = <b>{", 300 / part)),
+    ]
+  }
+  func cost(_ one: (name: String, text: String)) -> Double {
+    let start = clock()
+    _ = CodeMap.read(sources: [one.name: one.text])
+    return Double(clock() - start) / Double(CLOCKS_PER_SEC)
+  }
+  for (half, whole) in zip(deep(2), deep(1)) {
+    var growth = 0.0
+    // Again when it looks slow, because something else can have had the processor's caches.
+    for _ in 0..<3 {
+      let one = cost(half), two = cost(whole)
+      growth = two < 0.05 ? 0 : two / max(one, 0.001)
+      if growth < 3 { break }
+    }
+    t.expect(growth < 3, "\(whole.name) \(whole.text.prefix(40)): twice as much took \(growth) times as long")
+  }
   // Files that pass on everything from each other.
   var ring: [String: String] = ["use.ts": "import { gone, there } from './r0'\nexport const x = () => gone() + there()", "end.ts": "export const there = () => 1"]
   for n in 0..<30 { ring["r\(n).ts"] = (0..<30).map { "export * from './r\($0)'" }.joined(separator: "\n") + "\nexport * from './end'" }
   t.eq(links(CodeMap.read(sources: ring), from: "x"), ["calls there"])
-  t.expect(Date().timeIntervalSince(start) < 30, "took \(Date().timeIntervalSince(start)) s")
 
   // Things that once hid every declaration after them.
   let after = CodeMap.read(sources: [
