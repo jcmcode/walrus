@@ -203,6 +203,7 @@ extension Git {
             + (result.recoveryBranch.map { "on branch \($0)." } ?? "in commit \(result.savedCommit ?? "").")
         } else { message += result.restoredChanges ? "Your uncommitted changes are back." : "It is finished now." }
         if !result.earlierBranches.isEmpty { message += " Earlier saved work is on \(result.earlierBranches.joined(separator: ", "))." }
+        if let lock = result.leftoverLock { message += " " + lockMessage(lock) }
         if let error = result.hookError { message += " The post-checkout hook failed: \(error)" }
         if !kept.isEmpty { message += " " + keptMessage(kept) }
         notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))

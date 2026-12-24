@@ -680,6 +680,7 @@ extension AppModel {
         if info.restoreFailed, info.recoveryBranch == nil, let commit = info.savedCommit {
           notes.append("Files there changed since, so the saved changes were not put back. They are in commit \(commit).")
         }
+        if let lock = info.leftoverLock { notes.append(Git.lockMessage(lock)) }
         if !info.keptFolders.isEmpty { notes.append(Git.keptMessage(info.keptFolders)) }
         if let error = info.hookError { notes.append("The repository’s post-checkout hook failed: \(error)") }
         if !info.earlierBranches.isEmpty {

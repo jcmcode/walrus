@@ -647,3 +647,99 @@ func lostDiskTests(_ t: T) throws {
     t.expect(!notice.diskMissing && notice.canDismiss)
   }
 }
+
+/// A checkout nobody touched leaves nothing behind, whatever kinds of files it has.
+func unfinishedKindsTests(_ t: T) throws {
+  let fm = FileManager.default
+  for kind in ["links", "moved branch", "no notes"] {
+    try withRemoval { repo, path, _ in
+      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      try fm.createSymbolicLink(atPath: path + "/link", withDestinationPath: "readme")
+      try fm.createSymbolicLink(atPath: path + "/broken", withDestinationPath: "../nowhere")
+      try git(path, ["add", "."])
+      try git(path, ["commit", "-qm", "links"])
+      write(path, "readme", "edited")
+      _ = try Git.removeWorktreeKeepingThreads(path: path).get()
+      if kind == "moved branch" {
+        try git(repo, ["worktree", "add", "-q", repo + ".other", "topic"])
+        write(repo + ".other", "later", "later")
+        try git(repo + ".other", ["add", "."])
+        try git(repo + ".other", ["commit", "-qm", "later"])
+        try git(repo, ["worktree", "remove", repo + ".other"])
+      }
+      if kind == "no notes" { Git.forgetRemovedWorktree(repo: repo, path: path) }
+      let nonce = UUID().uuidString
+      write(repo + "/.git", "removal-test", nonce)
+      _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-started"])
+      try git(repo, ["worktree", "add", "-q", path, "topic"])
+      let admin = rev(path, ["rev-parse", "--absolute-git-dir"])
+      write(admin, "locked", "initializing")
+      try fm.moveItem(atPath: admin + "/index", toPath: admin + "/index.lock")
+      let told = Git.recoverWorktreeRemovals().joined()
+      t.expect(!told.contains("unfinished"), "\(kind): \(told)")
+      t.eq(try fm.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"])
+      t.expect(try !fm.contentsOfDirectory(atPath: repo + "/.git").contains { $0.hasPrefix("walrus-unfinished-") }, kind)
+      t.eq(try fm.destinationOfSymbolicLink(atPath: path + "/broken"), "../nowhere")
+      t.eq(text(path + "/readme"), kind == "links" ? "edited" : "original\n")
+    }
+  }
+}
+
+/// Stopped while Walrus put files back: Git's lock stays, and one file is half written.
+func restoreCutOffTests(_ t: T) throws {
+  let fm = FileManager.default
+  for (kind, change) in [
+    ("lock only", { _ in }),
+    ("restored", { path in write(path, "readme", "edited"); write(path, "new.txt", "untracked") }),
+    ("half", { path in write(path, "readme", "edi"); write(path, "new.txt", "untr") }),
+  ] as [(String, (String) -> Void)] {
+    for next in ["recover", "recreate"] {
+      try removed { repo, path in
+        let nonce = UUID().uuidString
+        write(repo + "/.git", "removal-test", nonce)
+        _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-added"])
+        let admin = rev(path, ["rev-parse", "--absolute-git-dir"])
+        change(path)
+        write(admin, "index.lock", "")
+        if next == "recover" { t.expect(Git.recoverWorktreeRemovals().joined().contains("are back"), kind) }
+        else { t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges, kind) }
+        isBack(t, repo, path)
+        t.expect(!fm.fileExists(atPath: rev(path, ["rev-parse", "--absolute-git-dir"]) + "/index.lock"), kind)
+        t.expect(Git.removeWorktreeKeepingThreads(path: path).isOK, kind)
+      }
+    }
+  }
+  // Something runs in the checkout. The lock can be its own, even if it isn't open.
+  try removed { repo, path in
+    let nonce = UUID().uuidString
+    write(repo + "/.git", "removal-test", nonce)
+    _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-added"])
+    let lock = rev(path, ["rev-parse", "--absolute-git-dir"]) + "/index.lock"
+    write((lock as NSString).deletingLastPathComponent, "index.lock", "theirs")
+    let busy = Process()
+    busy.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    busy.arguments = ["60"]
+    busy.currentDirectoryURL = URL(fileURLWithPath: path)
+    try busy.run()
+    let told = Git.recoverWorktreeRemovals().joined()
+    t.expect(told.contains("sleep") && Git.removalPending(path) && text(lock) == "theirs", told)
+    busy.terminate()
+    busy.waitUntilExit()
+    _ = Git.recoverWorktreeRemovals()
+    isBack(t, repo, path)
+  }
+  // Someone's edit beside the lock: nothing is moved, and the lock is named.
+  try removed { repo, path in
+    let nonce = UUID().uuidString
+    write(repo + "/.git", "removal-test", nonce)
+    _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-added"])
+    let lock = rev(path, ["rev-parse", "--absolute-git-dir"]) + "/index.lock"
+    write((lock as NSString).deletingLastPathComponent, "index.lock", "")
+    write(path, "readme", "typed since")
+    let told = Git.recoverWorktreeRemovals().joined()
+    t.expect(told.contains(lock) && told.contains("walrus-wt-delete-1"), told)
+    t.eq(text(path + "/readme"), "typed since")
+    t.expect(fm.fileExists(atPath: lock))
+  }
+}

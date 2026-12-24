@@ -24,6 +24,8 @@ public struct RecreatedWorktree: Equatable, Sendable {
   package var savedCommit: String?
   /// Folders with files from a checkout that was cut off and that someone changed or added.
   package var keptFolders: [String] = []
+  /// Git's lock on the index, left in a checkout Walrus didn't touch because it had changed.
+  package var leftoverLock: String?
 
   public init() {}
 }
@@ -386,11 +388,7 @@ extension Git {
       try PendingRecreate(path: path, main: main, branch: name).record()
       recreateCheckpoint?(.started)
       let caseConfig = volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"]
-      // Git and every hook it starts keep this file open, so a later Walrus can tell whether any
-      // of them is still at work. A process ID wouldn't cover a hook that outlives Git.
-      let added = Shell.run(["/bin/sh", "-c", #"exec 9<"$1" || exit 126; shift; exec "$@""#, "sh", open.path,
-        Shell.which("git") ?? "/usr/bin/git", "-c", "core.quotepath=off", "-C", main] + caseConfig
-        + ["worktree", "add"] + (stale == nil ? [] : ["--force"]) + add, timeout: 120)
+      let added = tracedGit(path, cwd: main, caseConfig + ["worktree", "add"] + (stale == nil ? [] : ["--force"]) + add)
       recreateCheckpoint?(.added)
       if !added.ok {
         guard entryExists(path) else {
@@ -436,6 +434,13 @@ extension Git {
 
   static func recreateGitURL(_ path: String) -> URL { journalURL(path).deletingPathExtension().appendingPathExtension("git") }
 
+  /// Git and every hook it starts keep one file open, so a later Walrus can tell whether any of
+  /// them is still at work. A process ID wouldn't cover a hook that outlives Git.
+  private static func tracedGit(_ path: String, cwd: String, _ args: [String]) -> Shell.Result {
+    Shell.run(["/bin/sh", "-c", #"exec 9<"$1" || exit 126; shift; exec "$@""#, "sh", recreateGitURL(path).path,
+      Shell.which("git") ?? "/usr/bin/git", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: 120)
+  }
+
   private static func recreated(_ path: String, main: String, branch: String?) -> GitWorktree? {
     worktrees(main).dropFirst().first {
       checkoutKey($0.path) == checkoutKey(path) && $0.branch == branch && !$0.isLocked && !$0.isPrunable && entryExists(path + "/.git")
@@ -450,7 +455,7 @@ extension Git {
   }
 
   package static func keptMessage(_ folders: [String]) -> String {
-    "Files that were changed or added there are at " + folders.joined(separator: " and ") + "."
+    "What was there before is at " + folders.joined(separator: " and ") + ". Check it for changes of yours, then delete it."
   }
 
   /// Finish a recreate that was cut off, with the path's removal lock held. A checkout that has
@@ -474,8 +479,19 @@ extension Git {
     let notes = try RemovalNotes(path, main: job.main)
     let unfinished = admin.map { (try? String(contentsOfFile: $0 + "/locked", encoding: .utf8))?
       .trimmingCharacters(in: .whitespacesAndNewlines) == "initializing" } == true
-    let unwritten = !unfinished && job.aside == nil && recreated(path, main: job.main, branch: job.branch) != nil
-      ? progress(path, notes) : nil
+    // Git keeps this lock without holding it open while it runs a commit hook, so also look for
+    // anything that runs in the checkout. With neither, whoever made it is gone.
+    let lock = unfinished ? nil : admin.map { $0 + "/index.lock" }.flatMap { entryExists($0) ? $0 : nil }
+    if lock != nil, entryExists(path) {
+      guard let running = CheckoutProcesses.running(in: path) else { throw GitError("Couldn’t check what is running in \(path).") }
+      if let first = running.first {
+        throw GitError("\(first.command), process \(first.pid), is running in \(path). Walrus will finish when it has stopped.")
+      }
+    }
+    var unwritten = !unfinished && job.aside == nil && recreated(path, main: job.main, branch: job.branch) != nil
+      ? progress(path, admin: admin, notes, main: job.main) : nil
+    // Complete, but Commit and Remove would fail on the lock. A new checkout has none.
+    if unwritten == .complete, lock != nil { unwritten = .unused }
     if unfinished || job.aside != nil || unwritten == .unused {
       let kept = try setAside(&job, admin: admin, notes: notes)
       try clear()
@@ -502,7 +518,9 @@ extension Git {
     result.recoveryBranch = notes.recovery
     result.restoreFailed = notes.work != nil || notes.recovery != nil
     result.savedCommit = notes.work
+    result.leftoverLock = lock
     result.earlierBranches = notes.earlier
+    removalSkills?.settle(path, .recreated)
     try clear()
     return .finished(result)
   }
@@ -517,6 +535,10 @@ extension Git {
       if checkoutKey(file.standardizedFileURL.deletingLastPathComponent().path) == checkoutKey(path) { return admin }
     }
     return nil
+  }
+
+  package static func lockMessage(_ lock: String) -> String {
+    "Git left \(lock). If no Git command is running there, delete that file."
   }
 
   /// The program that has one of these files open, if any. Throws when that can't be told.
@@ -562,11 +584,16 @@ extension Git {
     if let admin, !entryExists(registration), !entryExists(job.path) {
       guard renamex_np(admin, registration, UInt32(RENAME_EXCL)) == 0 else { throw removalError("Cannot move \(admin) aside") }
     }
+    // The branch can have moved, or the notes be gone. Git checked out what HEAD said.
+    let ref = (try? String(contentsOfFile: registration + "/HEAD", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let own = commitID(job.main, ref.hasPrefix("ref: ") ? String(ref.dropFirst(5)) : ref)
+    let versions = [notes.work, notes.head, own].compactMap { $0 }
     var kept = [String]()
     for place in [folder, registration] where entryExists(place) {
       let files = UnchangedFiles(place)
       asideCheckpoint?(.moved, place)
-      let disposable = place == folder ? holdsOnlySaved(place, notes: notes, main: job.main) : isUntouched(place, notes: notes, job: job)
+      let disposable = place == folder ? holdsOnly(versions, in: place, main: job.main)
+        : isUntouched(place, head: ref, versions: versions, index: notes.index, job: job)
       asideCheckpoint?(.checked, place)
       if !disposable || files?.remove() != true { kept.append(place) }
     }
@@ -575,8 +602,7 @@ extension Git {
 
   /// True when every file is the commit's or the saved work's, or the start of one: Git was
   /// stopped mid-write. Git compares them in one go. Only what it can't match is read here.
-  private static func holdsOnlySaved(_ path: String, notes: RemovalNotes, main: String) -> Bool {
-    let versions = [notes.work, notes.head].compactMap { $0 }
+  private static func holdsOnly(_ versions: [String], in path: String, main: String) -> Bool {
     var unmatched: Set<String>?
     var trees = [[String: (mode: Substring, id: Substring)]]()
     for commit in versions {
@@ -620,32 +646,39 @@ extension Git {
   }
 
   /// A registration as `git worktree add` leaves it: nothing staged, and no commit of its own.
-  private static func isUntouched(_ admin: String, notes: RemovalNotes, job: PendingRecreate) -> Bool {
+  private static func isUntouched(_ admin: String, head: String, versions: [String], index: String?, job: PendingRecreate) -> Bool {
     let known: Set<String> = ["HEAD", "ORIG_HEAD", "commondir", "gitdir", "locked", "index", "index.lock", "logs", "refs", "walrus-subagent"]
-    guard let head = notes.head, let names = try? FileManager.default.contentsOfDirectory(atPath: admin), known.isSuperset(of: names),
-      let current = try? String(contentsOfFile: admin + "/HEAD", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-      current == job.branch.map({ "ref: refs/heads/" + $0 }) ?? head else { return false }
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: admin), known.isSuperset(of: names),
+      job.branch.map({ head == "ref: refs/heads/" + $0 }) ?? versions.contains(head) else { return false }
     if let refs = FileManager.default.enumerator(atPath: admin + "/refs") {
       for case _ as String in refs where refs.fileAttributes?[.type] as? FileAttributeType != .typeDirectory { return false }
     }
     if entryExists(admin + "/logs/HEAD") {
       guard let log = try? String(contentsOfFile: admin + "/logs/HEAD", encoding: .utf8) else { return false }
       let commits = log.split(separator: "\n").flatMap { $0.split(separator: " ").prefix(2) }
-      guard commits.allSatisfy({ $0 == head || $0.allSatisfy { $0 == "0" } }) else { return false }
+      guard commits.allSatisfy({ versions.contains(String($0)) || $0.allSatisfy { $0 == "0" } }) else { return false }
     }
     guard entryExists(admin + "/index") else { return true }
-    guard let staged = output(gitWithIndex(admin + "/index", ["-C", job.main] + throwawayIndexConfig + ["write-tree"])) else { return false }
-    return staged == notes.index || staged == output(g(job.main, ["rev-parse", "--verify", "\(head)^{tree}"]))
+    guard let staged = stagedTree(admin, main: job.main) else { return false }
+    return staged == index || versions.contains { output(g(job.main, ["rev-parse", "--verify", $0 + "^{tree}"])) == staged }
+  }
+
+  /// Read from a copy, because Git won't touch an index that has a lock beside it.
+  private static func stagedTree(_ admin: String, main: String) -> String? {
+    let copy = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-index-\(UUID())").path
+    defer { try? FileManager.default.removeItem(atPath: copy) }
+    guard (try? FileManager.default.copyItem(atPath: admin + "/index", toPath: copy)) != nil else { return nil }
+    return output(gitWithIndex(copy, ["-C", main] + throwawayIndexConfig + ["write-tree"]))
   }
 
   private enum RecreateProgress { case complete, unused }
 
   /// How far a cut-off recreate got. Nil when someone has worked in the checkout since.
-  private static func progress(_ path: String, _ notes: RemovalNotes) -> RecreateProgress? {
-    guard let head = notes.head, output(g(path, ["rev-parse", "--verify", "HEAD^{commit}"])) == head else { return nil }
+  private static func progress(_ path: String, admin: String?, _ notes: RemovalNotes, main: String) -> RecreateProgress? {
+    guard let admin, let head = notes.head, output(g(path, ["rev-parse", "--verify", "HEAD^{commit}"])) == head else { return nil }
     do throws(GitError) {
       let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
-      let index = try checked(g(path, ["-c", "core.hooksPath=/dev/null", "write-tree"]))
+      guard let index = stagedTree(admin, main: main) else { return nil }
       let onDisk = try workingTreeForRemoval(path, headTree: headTree)
       func changes(_ tree: String) throws(GitError) -> Set<Substring> {
         Set(try checked(g(path, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", tree, onDisk])).split(separator: "\0"))
@@ -654,7 +687,9 @@ extension Git {
       let missing = try changes(work)
       if missing.isEmpty && index == notes.index { return .complete }
       guard index == headTree || index == notes.index else { return nil }
-      return try changes(headTree).isDisjoint(with: missing) ? .unused : nil
+      if try changes(headTree).isDisjoint(with: missing) { return .unused }
+      // A file can be half written.
+      return holdsOnly([work, head], in: path, main: main) ? .unused : nil
     } catch { return nil }
   }
 
@@ -675,7 +710,8 @@ extension Git {
         // `git restore` runs `post-checkout` too (as a file checkout): a hook there would
         // edit the saved work after it was put back. It ran once already, for `worktree add`.
         func restore(_ source: String, _ which: String) -> Bool {
-          g(path, caseConfig + ["-c", "core.fileMode=true", "-c", "core.hooksPath=/dev/null", "restore", "--source=\(source)", which, "--", "."], timeout: 120).ok
+          tracedGit(path, cwd: path, caseConfig + ["-c", "core.fileMode=true", "-c", "core.hooksPath=/dev/null",
+            "restore", "--source=\(source)", which, "--", "."]).ok
         }
         let files = restore(work, "--worktree")
         let staged = files && (index.map { restore($0, "--staged") } ?? true)
