@@ -249,7 +249,10 @@ func recreateMixTests(_ t: T) throws {
       }
       let want = look(tree.path), label = "round \(round): \(done.joined(separator: ", "))"
       let removed = Git.removeWorktreeKeepingThreads(path: tree.path)
-      guard case .success = removed else { return t.fail("\(label): \(removed)") }
+      guard case .success = removed else {
+        // Files can end up in a submodule's folder, which Walrus rightly won't take away.
+        return t.expect("\(removed)".contains("submodule") && look(tree.path) == want, "\(label): \(removed)")
+      }
       let result = Git.recreateWorktree(repo: repo, path: tree.path, branch: "topic")
       guard case .success(let back) = result else { return t.fail("\(label): \(result)") }
       let now = look(tree.path)
