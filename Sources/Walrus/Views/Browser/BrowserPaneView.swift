@@ -29,12 +29,17 @@ struct BrowserPaneView: View {
       ZStack(alignment: .top) {
         if let preview = preview ?? Self.snapshotPreviews[page.id] {
           // An overlay so the image can never size the pane; an empty web view is white too.
-          Color.white.overlay(alignment: .top) { Image(nsImage: preview).resizable().aspectRatio(contentMode: .fit) }
-            .clipped()
+          PagePlacement(size: page.pageSize) { _ in
+            Color.white.overlay(alignment: .top) { Image(nsImage: preview).resizable().aspectRatio(contentMode: .fit) }
+              .clipped()
+          }
         } else {
           WebViewHost(webView: page.webView, pageSize: page.pageSize)
         }
-        BrowserActionOverlay(highlight: page.actionHighlight)
+        PagePlacement(size: page.pageSize) { scale in
+          BrowserActionOverlay(highlight: page.actionHighlight?.scaled(by: scale))
+        }
+        .allowsHitTesting(false)
         if page.url == nil && !page.isLoading && preview == nil && Self.snapshotPreviews[page.id] == nil {
           VStack(spacing: 6) {
             Image(systemName: "globe").font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
@@ -62,6 +67,21 @@ struct BrowserPaneView: View {
       BrowserStatusLine(page: page)
     }
     .background(Theme.bg)
+  }
+}
+
+/// Puts `content` exactly over the page as the pane shows it, telling it the page's scale.
+private struct PagePlacement<Content: View>: View {
+  let size: BrowserPageSize
+  @ViewBuilder let content: (CGFloat) -> Content
+
+  var body: some View {
+    GeometryReader { pane in
+      let placement = size.placement(in: pane.size)
+      content(placement.scale)
+        .frame(width: placement.frame.width, height: placement.frame.height)
+        .offset(x: placement.frame.minX, y: placement.frame.minY)
+    }
   }
 }
 
@@ -158,6 +178,7 @@ private struct BrowserToolbar: View {
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing ? Theme.accent.opacity(0.7) : Theme.border))
 
+      PageSizeMenu(page: page)
       navButton("camera", help: "Attach a screenshot of this page to the thread's message", enabled: page.url != nil) {
         model.attachScreenshot(of: page)
       }
@@ -194,6 +215,47 @@ private struct BrowserToolbar: View {
     .disabled(!enabled)
     .help(help)
     .accessibilityLabel(help)
+  }
+}
+
+/// The size the page is laid out at. The agent's `browser_resize` sets the same one, so a size
+/// that isn't a preset is listed while it applies.
+private struct PageSizeMenu: View {
+  let page: BrowserPage
+
+  var body: some View {
+    let current = page.pageSize
+    Menu {
+      Picker("Page Size", selection: Binding(get: { page.pageSize }, set: { page.setPageSize($0) })) {
+        ForEach(BrowserPageSize.presets + (BrowserPageSize.presets.contains(current) ? [] : [current]), id: \.self) { size in
+          Text(size.name.capitalized + (size.dimensions.map { "  \($0)" } ?? "")).tag(size)
+        }
+      }
+      .pickerStyle(.inline)
+    } label: {
+      Image(systemName: Self.symbol(current))
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(current == .fit ? Theme.textDim : Theme.accent)
+        .frame(width: 22, height: 22)
+        .contentShape(Rectangle())
+    }
+    .menuStyle(.button)
+    .buttonStyle(.plain)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .disabled(page.takeOverPending)
+    .help("Page size: " + current.name.capitalized + (current.dimensions.map { ", \($0)" } ?? ""))
+    .accessibilityLabel("Page size")
+  }
+
+  private static func symbol(_ size: BrowserPageSize) -> String {
+    switch size {
+    case .fit: return "macbook.and.iphone"
+    case .phone: return "iphone"
+    case .tablet: return "ipad"
+    case .desktop: return "desktopcomputer"
+    case .custom: return "aspectratio"
+    }
   }
 }
 

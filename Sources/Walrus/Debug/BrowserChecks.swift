@@ -1,5 +1,6 @@
 import AppKit
 import Network
+import SwiftUI
 import WalrusBrowser
 import WalrusCore
 import WebKit
@@ -20,6 +21,7 @@ enum BrowserChecks {
     checkRequests(rig, page)
     checkScroll(rig)
     checkResize(rig, page)
+    checkScaledPane(rig, page)
   }
 
   static func check(_ ok: Bool, _ what: String) {
@@ -84,6 +86,75 @@ enum BrowserChecks {
     let size = shot.image.flatMap(NSBitmapImageRep.init(data:)).map { "\($0.pixelsWide)×\($0.pixelsHigh)" }
     check(size == "390×844", "a screenshot has the page's size: \(size ?? "none")")
     check(rig.call(.resize(.fit)).text.hasPrefix("The page is now 1280×800 (following its pane)."), "fit goes back")
+  }
+
+  /// The real pane in an invisible window, with a page bigger than it: what is drawn, where the
+  /// pointer lands and what a screenshot captures all have to agree on the scale.
+  private static func checkScaledPane(_ rig: Rig, _ page: BrowserPage) {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-checks-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let model = Snapshots.scratchModel(in: dir)
+    let window = Snapshots.hiddenWindow(
+      NSHostingView(rootView: BrowserPaneView(page: page, context: .pane(active: true, multiple: false, zoomed: false))
+        .environment(model)),
+      size: CGSize(width: 720, height: 560))
+    defer {
+      window.contentView = nil
+      window.close()
+      page.setPageSize(.fit)
+    }
+    _ = rig.call(.navigate(url: rig.base + "/target"))
+    let fitted = rig.call(.resize(.fit))
+    let pane = page.webView.convert(page.webView.bounds, to: nil)
+    check(pane.width == 720 && fitted.text.hasPrefix("The page is now 720×\(Int(pane.height))"), "fit follows the pane")
+
+    for size in [BrowserPageSize.desktop, .phone] {
+      let name = size.name
+      let reply = rig.call(.resize(size))
+      check(reply.text.hasPrefix("The page is now \(size.dimensions ?? "")."), "\(name): the page is laid out at its size in the pane")
+      let placement = size.placement(in: pane.size)
+      let expected = CGRect(
+        x: placement.frame.minX, y: pane.maxY - placement.frame.maxY, width: placement.frame.width, height: placement.frame.height)
+      let shown = page.webView.convert(page.webView.bounds, to: nil)
+      check(near(shown, expected), "\(name): it is scaled to fit and centered: \(shown)")
+      if let layer = page.webView.layer, let root = window.contentView?.layer {
+        check(abs(layer.convert(layer.bounds, to: root).width - expected.width) < 1, "\(name): what is drawn has that scale too")
+      } else {
+        check(false, "\(name): the web view is layer-backed")
+      }
+
+      // The agent's pointer, and a real mouse event at the place the user sees the button.
+      let clicked = rig.call(.click(target: BrowserTarget(selector: "#target"), double: false))
+      check(!clicked.isError, "\(name): an agent's click lands")
+      rig.expect("log.splice(0).join()", "\"move true,click\"", "\(name): with a real pointer move on the button")
+      rig.expect("document.querySelector('#target').matches(':hover')", "true", "\(name): and CSS :hover")
+      let button = CGPoint(x: 150, y: 220)  // the middle of #target, in page coordinates
+      let point = page.webView.convert(
+        CGPoint(x: button.x, y: page.webView.isFlipped ? button.y : page.webView.bounds.height - button.y), to: nil)
+      let seen = CGPoint(x: expected.minX + button.x * placement.scale, y: expected.maxY - button.y * placement.scale)
+      check(hypot(point.x - seen.x, point.y - seen.y) < 1, "\(name): page and pane agree where the button is")
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        guard let event = NSEvent.mouseEvent(
+          with: type, location: seen, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+        if type == .leftMouseDown { page.webView.mouseDown(with: event) } else { page.webView.mouseUp(with: event) }
+      }
+      Snapshots.spin(0.3)
+      // Within a point of the pane, which is up to two of a page shown at half size.
+      rig.expect("const [x, y] = at.split(','); return log.includes('click') && Math.abs(x - 150) <= 2 && Math.abs(y - 220) <= 2;", "true", "\(name): the user's click lands where it looks")
+      _ = rig.call(.evaluate("log.length = 0"))
+
+      let image = rig.call(.screenshot(target: nil)).image.flatMap(NSBitmapImageRep.init(data:))
+      check(image?.pixelsWide == Int(page.webView.bounds.width), "\(name): a screenshot isn't scaled down")
+      let element = rig.call(.screenshot(target: BrowserTarget(selector: "#target"))).image.flatMap(NSBitmapImageRep.init(data:))
+      let middle = element?.colorAt(x: 5, y: 5)?.usingColorSpace(.sRGB)
+      check(element?.pixelsWide == 200 && element?.pixelsHigh == 40 && (middle?.greenComponent ?? 0) > 0.4 && (middle?.redComponent ?? 1) < 0.2,
+        "\(name): an element's screenshot is that element")
+    }
+  }
+
+  private static func near(_ a: CGRect, _ b: CGRect) -> Bool {
+    abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
   }
 
   // MARK: - Requests
@@ -245,6 +316,7 @@ private final class CheckServer {
     case "/stream": send("200 OK", "first", length: 1_000, close: false)  // the rest never comes
     case "/slow": break
     case "/long": send("200 OK", long, type: "text/html")
+    case "/target": send("200 OK", targetPage, type: "text/html")
     case "/shell": send("200 OK", shell, type: "text/html")
     case "/": send("200 OK", page, type: "text/html")
     default: send("404 Not Found", "missing")
@@ -256,6 +328,17 @@ private final class CheckServer {
     <div style="height: 700px">Top</div>
     <div role="region" aria-label="List" style="height: 100px; overflow: auto"><p id="row" style="height: 900px; margin: 0">Row</p></div>
     <div style="height: 2000px">Middle</div><button id="end">End</button></body></html>
+    """
+
+  private static let targetPage = """
+    <!doctype html><html><head><title>Target</title><style>body { margin: 0; }
+    #target { position: absolute; left: 50px; top: 200px; width: 200px; height: 40px; border: 0; background: rgb(0, 128, 0); }
+    </style></head><body><button id="target"></button><script>
+    const log = []; let at = '';
+    const b = document.querySelector('#target');
+    b.addEventListener('mousemove', (e) => { if (!log.length) log.push('move ' + e.isTrusted); });
+    b.addEventListener('click', (e) => { log.push('click'); at = Math.round(e.clientX) + ',' + Math.round(e.clientY); });
+    </script></body></html>
     """
 
   private static let shell = """

@@ -26,6 +26,15 @@ public struct BrowserActivity: Equatable, Sendable {
 public enum BrowserActionHighlight: Equatable {
   case click(CGPoint)
   case element(CGRect)
+
+  /// In the pane's coordinates, for a page shown at `scale`.
+  public func scaled(by scale: CGFloat) -> BrowserActionHighlight {
+    switch self {
+    case .click(let p): return .click(CGPoint(x: p.x * scale, y: p.y * scale))
+    case .element(let r):
+      return .element(CGRect(x: r.minX * scale, y: r.minY * scale, width: r.width * scale, height: r.height * scale))
+    }
+  }
 }
 
 /// One agent thread's browser: a WKWebView with a private, non-persistent profile. It runs

@@ -81,6 +81,25 @@ enum BrowserSnapshots: SnapshotArea {
       BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
     }
 
+    // A phone-sized page scaled into the pane, with the agent's highlight on the scaled field.
+    page.setPageSize(.phone)
+    let coupon = BrowserCommand.type(
+      target: BrowserTarget(selector: "#coupon", element: "Coupon code"), text: "WELCOME10", clear: true, submit: false)
+    // Typing scrolls the field into view, so the picture is taken after it, and the highlight comes from a second try.
+    if load(page, html: checkoutPage, size: CGSize(width: 390, height: 844)) != nil, perform(coupon, for: thread),
+      let phone = capture(page), perform(coupon, for: thread)
+    {
+      BrowserPaneView.snapshotPreviews[page.id] = phone
+      renderer.shot("browser-pane-phone", CGSize(width: 760, height: 560), settle: 0.05) {
+        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
+      }
+    } else {
+      print("FAIL snapshot browser: the phone page didn't render")
+      Snapshots.record("browser phone page")
+    }
+    page.setPageSize(.fit)
+    BrowserPaneView.snapshotPreviews[page.id] = narrow
+
     // The status line's error count and the toolbar's camera hand the page to the composer.
     m.sendConsoleErrors(of: page)
     if m.drafts[thread.id]?.contains("reading 'percent'") != true {
@@ -204,13 +223,18 @@ enum BrowserSnapshots: SnapshotArea {
     page.webView.loadHTMLString(html, baseURL: URL(string: "http://localhost:5173/checkout"))
     let deadline = Date().addingTimeInterval(5)
     repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } while page.webView.isLoading && Date() < deadline
+    return capture(page)
+  }
+
+  private static func capture(_ page: BrowserPage) -> NSImage? {
+    let deadline = Date().addingTimeInterval(5)
     var image: NSImage?
     var done = false
     page.webView.takeSnapshot(with: WKSnapshotConfiguration()) { img, _ in
       image = img
       done = true
     }
-    while !done && Date() < deadline.addingTimeInterval(5) { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    while !done && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
     return image
   }
 
