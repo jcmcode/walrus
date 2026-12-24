@@ -21,7 +21,8 @@ func unifiedChatTests(_ t: T) throws {
   // A live session's list wins for its own agent, duplicates dropped.
   let live = UnifiedModelCatalog.groups(
     agents: agents, offers: [claude],
-    live: ("codex", [SessionChoice(id: "gpt", name: "GPT"), SessionChoice(id: "gpt", name: "GPT again")]))
+    liveSession: .init(
+      agent: "codex", models: [SessionChoice(id: "gpt", name: "GPT"), SessionChoice(id: "gpt", name: "GPT again")]))
   t.eq(live[1].entries.map(\.model), ["gpt"])
   t.eq(live[0].entries.map(\.model), ["opus", "sonnet"])
 
@@ -73,10 +74,10 @@ func unifiedChatTests(_ t: T) throws {
   // Empty live models: connected sessions are authoritative (never show stale offers),
   // while disconnected sessions fall back to cached offers until setup arrives.
   let liveEmptyConnected = UnifiedModelCatalog.groups(
-    agents: agents, offers: [claude], live: ("claude", []))
+    agents: agents, offers: [claude], liveSession: .init(agent: "claude", models: []))
   t.eq(liveEmptyConnected[0].entries.map(\.model), [nil])
   let liveBlankConnected = UnifiedModelCatalog.groups(
-    agents: agents, offers: [claude], live: ("claude", [SessionChoice(id: "", name: "Blank")]))
+    agents: agents, offers: [claude], liveSession: .init(agent: "claude", models: [SessionChoice(id: "", name: "Blank")]))
   t.eq(liveBlankConnected[0].entries.map(\.model), [nil])
   let liveEmptyConnecting = UnifiedModelCatalog.groups(
     agents: agents, offers: [claude],
@@ -90,7 +91,7 @@ func unifiedChatTests(_ t: T) throws {
   // Live agent missing from `agents` still gets a group (defaulting its display name to the id).
   let missingDefaultName = UnifiedModelCatalog.groups(
     agents: [("codex", "Codex")], offers: [claude],
-    live: ("claude", [SessionChoice(id: "opus", name: "Opus")]))
+    liveSession: .init(agent: "claude", models: [SessionChoice(id: "opus", name: "Opus")]))
   t.eq(missingDefaultName.map(\.agent), ["codex", "claude"])
   t.eq(missingDefaultName[1].name, "claude")
   t.eq(missingDefaultName[1].entries.map(\.agentName), ["claude"])
