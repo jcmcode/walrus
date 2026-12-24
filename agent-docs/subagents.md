@@ -4,6 +4,25 @@ Read this before changing the subagent bridge, its tokens, the agent catalog or 
 
 Agents can spawn other agents as subagents. The flow is: `walrus-mcp`, launched by the agent as an MCP server, connects to `SubagentBridgeServer`, a Unix socket at `/tmp/walrus-<uid>.sock`. The bridge authenticates the caller with a per-thread HMAC token (`WALRUS_BRIDGE_TOKEN`, derived from a `0600` key in `bridge.key`) and hands the call to `SubagentCoordinator`. Each subagent is a full persistent `ThreadSession` and can nest up to `config.subagentMaxDepth`. The coordinator caches agent-advertised options in `Paths.agentCatalogURL`. Every session starts in the agent's own auto mode (Claude/agy `auto`, Codex `agent`, which Walrus labels "Approve for me" like the Codex CLI). User sessions offer every mode the agent has; subagents get only auto or full access (`bypassPermissions` / `agent-full-access`), see `ThreadSession.offeredModes`. The tokens are deterministic, so live TUI sessions reconnect after the app restarts. `SubagentSkill` packages the `walrus-subagents` skill and MCP instructions. It stages them per thread under `Paths.bridgeSessionsDir/<threadID>/` and never modifies the user's global `~/.claude`, `~/.codex` or `~/.gemini` configs.
 
+## Shared MCP servers
+
+The Project sidebar is the only writer. `SharedMCPStore` keeps definitions, per-project switches
+and credentials together in `mcp-servers.json` (0600) beside state.json. Never import repo files.
+After ACP initialize, `SubagentCoordinator.attachMCP` appends eligible entries independently of
+the Walrus bridge and checks `mcpCapabilities.http`. Hidden sessions get none. A host listing
+`sharedMCP` reads the same file on each launch. Older hosts continue without shared entries
+until replaced. Compare revision IDs in the optional `MCPLaunch` presentation or opt-in
+`host/tui` reply to show pending changes. A bad entry leaves valid servers usable and the
+list read-only until repaired and reloaded. Only names visible together must be unique.
+
+Command servers, HTTP servers with headers and all supported Terminal UI launches use
+`walrus-mcp --shared-mcp <id>`. The helper reads the private file, then replaces itself with the
+command or forwards stdio to Streamable HTTP. Only headerless HTTP entries go directly to
+ACP agents advertising HTTP. Distinct revision keys prevent merging with an agent’s own
+server settings. Claude plugins already namespace their keys. Codex's bridge token stays
+in a private per-thread file. `swift run walrus-tests mcp` builds and exercises the helper
+using an explicit debug-only `--test-support-dir`. Render with `WALRUS_SNAPSHOT_ONLY=MCP`.
+
 ## In the chat
 
 `Views/Subagents/SubagentPanel.swift` shows a chat's subagents as one tree growing from the chat: "Walrus agents" (child threads, with their own children nested) and "Inside <agent>" (the agent's native subagents). `SubagentRoster` reads both kinds into one `SubagentPhase`.

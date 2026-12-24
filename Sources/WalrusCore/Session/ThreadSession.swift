@@ -274,6 +274,9 @@ public class ThreadSession {
   @ObservationIgnored public internal(set) var newSessionModel: String?
   /// Fires when `cancel()` is invoked on this session.
   @ObservationIgnored public var onCancel: (() -> Void)?
+  package internal(set) var mcpLaunch: MCPLaunch?
+  var mcpCapabilities: JSON? { agent?.capabilities?["mcpCapabilities"] }
+
   /// Evaluated on each connect to supply ACP `mcpServers` (e.g. Walrus's subagent bridge).
   @ObservationIgnored public var mcpServersProvider: (() -> [JSON])?
   /// Auto-approve permission requests in permissive modes for autonomous subagents.
@@ -1647,7 +1650,6 @@ public class ThreadSession {
       let a = ACPAgent(spec: spec, cwd: thread.cwd)
       a.allowWrites = !preferReadOnlyMode
       a.extraReadRoots = extraReadRoots
-      a.mcpServers = mcpServersProvider?() ?? []
       a.onTrace = onTrace
       a.onUpdate = { [weak self, weak a] sid, update in
         guard let self, let a, self.agent === a else { return }
@@ -1669,6 +1671,10 @@ public class ThreadSession {
       started = a
       try await a.start()
       guard !stale() else { return a.stop() }
+      // HTTP support is known only after initialize. Hidden helpers never
+      // receive user tools, even if a provider was inadvertently attached.
+      mcpLaunch = nil
+      if !thread.isHidden && !isHandoffSummarizer { a.mcpServers = mcpServersProvider?() ?? [] }
       steeringSupported = a.supportsSteering
       agentVersion = [a.agentInfo?["name"]?.string, a.agentInfo?["version"]?.string]
         .compactMap { $0 }.joined(separator: " ")

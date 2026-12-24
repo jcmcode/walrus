@@ -65,11 +65,13 @@ enum OpenInTerminal {
     }.value
     var launch = base
     if !Task.isCancelled {
+      var revision: MCPLaunch?
       if let host = model.sessionHost {
-        launch = (try? await host.tui(base, thread: thread)) ?? base
+        launch = (try? await host.tui(base, thread: thread) { revision = $0 }) ?? base
       } else {
-        launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread)
+        launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread) { revision = $0 }
       }
+      model.sharedMCP.terminalLaunches[thread.id] = revision ?? MCPLaunch(ids: [])
     }
     // Like chat agents (ACPAgent), the TUI gets the `open` shim and is marked as an agent, so
     // nothing it opens or launches takes the user's focus. Codex rebuilds PATH in a login

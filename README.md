@@ -135,6 +135,15 @@ Right-click a project to pick its color or its default agent, rename it, move it
 or edit its **New Worktree Setup…**. **Remove Project…** says what goes with it first and never
 touches a checkout.
 
+Expand **MCP Servers** at the foot of the Project sidebar and choose **Add Server…**.
+Enter a command or Streamable HTTP URL, or use **Paste JSON** to review an `mcpServers` list.
+**Test** runs the command or contacts the URL immediately, so use only servers you trust.
+Keep secrets in environment variables or headers. Click a server to edit or remove it.
+By default all agents in this project get it on their next chat or subagent start. You can
+pick agents, share across projects and switch it off per project. Separate projects can use
+the same server name. Walrus relays URLs for agents that only accept commands. Terminal UI
+supports Claude, Codex and Antigravity. For other agents, use Chat.
+
 Right-click a thread to pin it to the top of its project or mute its notifications. The sidebar
 filter (⇧⌘F) also finds archived threads, and **Delete All Archived…** clears them in one step.
 ⌘N opens a new chat, where you pick the agent and model and can switch them later. ⇧⌘N starts an

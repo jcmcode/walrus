@@ -7,6 +7,10 @@ if CommandLine.arguments.dropFirst().first == "--session-host" {
   exit(0)
 }
 
+if CommandLine.arguments.dropFirst().first == "--mcp-exec-fixture" {
+  try runMCPExecFixture()
+}
+
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("handoff.workspace", handoffWorkspaceTests),
@@ -15,6 +19,12 @@ runSuites([
   ("store", storeTests),
   ("state.tolerant-decode", stateTolerantDecodeTests),
   ("state.lossy-entry", stateLossyEntryPointTests),
+  ("mcp.shared", sharedMCPTests),
+  ("mcp.launch", mcpLaunchTests),
+  ("mcp.probe", mcpProbeTests),
+  ("mcp.http", mcpHTTPTests),
+  ("mcp.helper", mcpHelperTests),
+  ("mcp.host", mcpHostTests),
   ("session.launchOptions", threadLaunchOptionsTests),
   ("session.launch-settings", launchSettingsTests),
   ("session.launch-settings.live", launchSettingsSessionTests),

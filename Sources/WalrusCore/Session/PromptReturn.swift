@@ -114,6 +114,8 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case optionsLookup
   /// Window: runs the browser commands of `BrowserCommand.isPageTool`.
   case browserPageTools
+  /// Host reads mcp-servers.json locally on each Chat and Terminal UI launch.
+  case sharedMCP
 
   package static let all = allCases.map(\.rawValue)
 }

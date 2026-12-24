@@ -341,6 +341,7 @@ final class AppModel {
   /// Isolated runs get no providers so they never start a real agent.
   @ObservationIgnored let bankedResets = BankedResetStore(
     providers: Snapshots.isIsolatedRun ? [] : nil, hub: UsageHub.shared)
+  let sharedMCP: MCPSettings
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   /// Isolated runs get an ephemeral bridge key, private socket path and temp staging dir:
   /// real `bridge.key`, socket and `bridge-sessions` must not be touched by snapshot or E2E runs.
@@ -869,6 +870,7 @@ final class AppModel {
     self.sessionHost = host
     self.store = store
     let stateDir = store.stateURL.deletingLastPathComponent()
+    sharedMCP = MCPSettings(directory: Snapshots.isIsolatedRun ? nil : stateDir)
     if Snapshots.isIsolatedRun {
       usageMonitor = UsageMonitor(cacheDir: stateDir.appendingPathComponent("usage"), isolated: true)
       statusWorkDir = stateDir.appendingPathComponent("status")
@@ -907,6 +909,7 @@ final class AppModel {
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     refreshStashedTerminals()  // `spaces`' didSet doesn't run in init
     subagentCoordinator.host = self
+    subagentCoordinator.sharedMCP = sharedMCP.store
     subagentCoordinator.browser = browsers
     browsers.allowExternal = config.browserAllowExternal
     browsers.onOpen = { [weak self] page in
@@ -1972,11 +1975,7 @@ final class AppModel {
       self[session: thread.id] = s
       return s
     }
-    s.mcpServersProvider = { [weak self] in
-      guard let self else { return [] }
-      let current = self.threads.first(where: { $0.id == thread.id }) ?? thread
-      return self.subagentCoordinator.mcpServers(for: current)
-    }
+    subagentCoordinator.attachMCP(to: s)
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.persistTranscript(in: store) { [weak self] in self?.touch(thread.id) }
@@ -2052,6 +2051,7 @@ final class AppModel {
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
+    sharedMCP.forget(project.id)
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
     if let next = activeProject, workspace.root == nil {

@@ -114,6 +114,9 @@ final class SessionHost: SubagentHost {
     coordinator = SubagentCoordinator(
       bridge: bridge, catalogURL: dir.appendingPathComponent("agent-catalog.json"),
       stagingBaseDir: dir.appendingPathComponent("bridge-sessions"))
+    if features.contains(SessionHostFeature.sharedMCP.rawValue) {
+      coordinator.sharedMCP = SharedMCPStore(directory: dir)
+    }
     control = boot.endpoint.server()
     control.register(threadID: boot.endpoint.id, depth: 0)
     control.register(threadID: SessionHostEndpoint.installer, depth: 0)
@@ -220,10 +223,7 @@ final class SessionHost: SubagentHost {
     sessions[thread.id] = s
     threads[thread.id] = thread
     configure(s)
-    s.mcpServersProvider = { [weak self, weak s] in
-      guard let self, let s else { return [] }
-      return self.coordinator.mcpServers(for: s.thread)
-    }
+    coordinator.attachMCP(to: s)
     s.onOptionsChange = { [weak self] in self?.coordinator.noteOptions(from: $0) }
     s.onThreadChange = { [weak self] in self?.threads[$0.id] = $0 }
     s.onRowEdits = { [weak self] edits in
@@ -625,7 +625,12 @@ final class SessionHost: SubagentHost {
       } else {
         threads[thread.id] = sessions[thread.id]?.thread ?? thread
       }
-      return .string(coordinator.tuiLaunchCommand(baseCommand: base, spec: resolvedSpec(thread.agent), thread: thread))
+      var launch: MCPLaunch?
+      let command = coordinator.tuiLaunchCommand(baseCommand: base, spec: resolvedSpec(thread.agent), thread: thread) {
+        launch = $0
+      }
+      guard p["reportMCP"]?.bool == true, let launch else { return .string(command) }
+      return ["command": .string(command), "mcp": try .packet(launch)]
     case "host/browserNext":
       // The GUI long-polls for browser calls; nil tells it to poll again.
       let wait = min(max(p["wait"]?.double ?? 25, 1), 60)
