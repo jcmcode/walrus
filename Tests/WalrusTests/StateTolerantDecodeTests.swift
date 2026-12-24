@@ -107,6 +107,8 @@ func stateLossyEntryPointTests(_ t: T) throws {
     t.eq(backups(), 0)
 
     try Data("{\"projects\":[\(project(pa, ",\"color\":1")),{\"name\":2}]}".utf8).write(to: url)
+    t.expect(store.loadIfReadable() == nil, "a lossy read is not complete")
+    t.eq(backups(), 0)  // reading for a merge check alone makes no copy
     let loaded = store.loadReportingLoss()
     t.expect(loaded.readable && loaded.lossy && !loaded.isComplete)
     t.eq(loaded.state.projects.count, 1)
@@ -116,5 +118,6 @@ func stateLossyEntryPointTests(_ t: T) throws {
     try Data("{\"projects\":[\(project(pa))]}".utf8).write(to: url)
     let clean = store.loadReportingLoss()
     t.expect(clean.isComplete)
+    t.expect(store.loadIfReadable() != nil)
   }
 }

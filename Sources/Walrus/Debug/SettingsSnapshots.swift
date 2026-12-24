@@ -43,11 +43,12 @@ enum SettingsSnapshots: SnapshotArea {
     tokenUsage(s, m, theme)
     shot("search", .notifications, query: "font")
     shot("search-docs", .docs, query: "worktree")
+    shot("search-mcp", .docs, query: "MCP")
     shot("search-empty", .general, query: "zzz")
     s.shot("settings-agents-open-\(theme)", CGSize(width: 624, height: 720), settle: 0.4) {
       AgentsSettings(expanded: "claude")
     }
-    s.shot("settings-docs-open-\(theme)", CGSize(width: 624, height: 4200), settle: 0.4) {
+    s.shot("settings-docs-open-\(theme)", CGSize(width: 624, height: 8100), settle: 0.4) {
       DocsSettings(expanded: Set(DocTopic.all.map(\.id)))
     }
     let found = SettingsNavigator()
@@ -169,6 +170,15 @@ enum SettingsSnapshots: SnapshotArea {
     check(unreadable.isEmpty, "docs text is one paragraph of valid Markdown")
     for query in ["worktree", "hand off", "shortcut", "quit", "pull request", "subagents"] {
       check(!DocTopic.search(query).isEmpty, "“\(query)” finds docs")
+    }
+    for (query, title) in [
+      ("MCP", "What is an MCP server?"), ("paste json", "Add an MCP server"),
+      ("skill", "What is a skill?"), ("skill zip", "Add a skill"),
+      ("search messages", "Search messages across chats"), ("console requests", "See console errors and network requests"),
+      ("element", "Pick an element or take a screenshot"), ("page size", "Change page size or open in your default browser"),
+      ("recent actions", "See recent actions"), ("local servers", "Open the browser"),
+    ] {
+      check(DocTopic.search(query).first?.title == title, "“\(query)” finds “\(title)” first")
     }
     check(DocTopic.search("zzz").isEmpty && DocTopic.search(" ").isEmpty, "no false docs matches")
   }

@@ -206,7 +206,7 @@ struct TopBar: View {
   private func trailing(searchCollapsed: Bool) -> some View {
     HStack(spacing: Self.spacing) {
       if searchCollapsed {
-        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.showPalette.toggle() }
+        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.togglePalette(.all) }
       }
       // ⌘T (`newTerminal`): a terminal of the chat's own, split beside it, that stays with that
       // chat. One of its terminals on screen but not focused gets focus first; once focused,
@@ -414,7 +414,7 @@ struct ProjectCrumb: View {
   }
 }
 
-/// Faux search field: opens the command palette (threads, files, commands).
+/// Faux search field: opens the command palette (threads, messages, files, commands).
 struct SearchField: View {
   @Environment(AppModel.self) private var model
   @State private var hover = false
@@ -425,10 +425,14 @@ struct SearchField: View {
         Image(systemName: "magnifyingglass")
           .font(.system(size: 11))
           .foregroundStyle(Theme.textMuted)
-        Text("Search chats, files, commands")
-          .font(Theme.ui(11.5))
-          .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
-          .lineLimit(1)
+        ViewThatFits(in: .horizontal) {
+          Text("Search chats, messages, files").fixedSize()
+          Text("Search chats, messages").fixedSize()
+          Text("Search")
+        }
+        .font(Theme.ui(11.5))
+        .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
+        .lineLimit(1)
         Spacer(minLength: 4)
         KeyHint("⌘K")
       }

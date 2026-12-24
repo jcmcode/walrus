@@ -9,6 +9,8 @@
 !/README.md
 !/VERSION
 !/Sources/**/*.swift
+!/Sources/WalrusCore/TerminalDrawer.swift
+!/Sources/Walrus/Views/Chat/ComposerSuggestions.swift
 !/Sources/Walrus/Views/Files/AppModel+Checkouts.swift
 !/Sources/Walrus/Views/Files/CheckoutSwitcher.swift
 !/Sources/WalrusCore/Git/GitCheckout.swift

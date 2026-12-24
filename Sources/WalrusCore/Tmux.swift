@@ -81,7 +81,7 @@ public enum Tmux {
   /// `confDir` is required (no default) so tests can't write into `Paths.supportDir` by accident.
   public static func attachCommand(
     name: String, cwd: String, command: String? = nil, environment: [String: String] = [:],
-    socket: String = Tmux.socket, confDir: URL
+    socket: String = Tmux.socket, confDir: URL, attachOnly: Bool = false, mcp: MCPLaunch? = nil
   ) -> String {
     ensureConf(in: confDir)
     let tmux = "\(Shell.quote(Shell.which("tmux") ?? "tmux")) -L \(socket)"
@@ -93,7 +93,12 @@ public enum Tmux {
     // `-e` sets variables on this session only, never the server's global environment.
     let env = environment.sorted { $0.key < $1.key }.map { " -e " + Shell.quote($0.key + "=" + $0.value) }.joined()
     let new = "\(tmux) -f \(Shell.quote(confURL(in: confDir).path)) new-session -d -s \(Shell.quote(name))\(env)"
-    let run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
+    // Only the successful new-session command can stamp this report. In
+    // particular a later attach must never update an older agent's server IDs.
+    var run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
+    if let mcp, let data = try? JSONEncoder().encode(mcp) {
+      run += " \\; set-option -t \(quotedTarget("=" + name + ":")) @walrus-mcp " + Shell.quote(data.base64EncodedString())
+    }
     // Start at the terminal's size when it reports one. Ghostty can launch before the pane
     // is laid out (0 columns), which tmux rejects; then use tmux's default size, and the
     // attach below resizes the session to the pane.
@@ -101,7 +106,10 @@ public enum Tmux {
       "c=$(tput cols 2>/dev/null); l=$(tput lines 2>/dev/null);"
       + " if [ \"${c:-0}\" -gt 0 ] 2>/dev/null && [ \"${l:-0}\" -gt 0 ] 2>/dev/null;"
       + " then \(new) -x \"$c\" -y \"$l\"\(run); else \(new)\(run); fi"
-    return "cd \(Shell.quote(cwd)) && { \(tmux) has-session -t \(target) 2>/dev/null || { \(create); }; }"
+    // A known session may end between discovery and attach. Do not
+    // accidentally create an interactive shell in place of the agent.
+    let start = attachOnly ? "true" : "{ \(tmux) has-session -t \(target) 2>/dev/null || { \(create); }; }"
+    return "cd \(Shell.quote(cwd)) && \(start)"
       // A command that exited at once already took its session with it; end quietly so the
       // pane shows its "ended" state rather than Ghostty's launch-failure page.
       + " && { \(tmux) \(options) >/dev/null 2>&1; \(tmux) attach-session -t \(target) 2>/dev/null || true; }"
@@ -132,6 +140,32 @@ public enum Tmux {
 
   public static func hasSession(_ name: String, socket: String = Tmux.socket) -> Bool {
     Shell.run(["tmux", "-L", socket, "has-session", "-t", "=\(name)"]).ok
+  }
+
+  package enum TerminalMCP: Equatable, Sendable {
+    case launched(MCPLaunch)
+    case unknown
+
+    package func notice(for thread: ThreadInfo, servers: [SharedMCPServer]) -> String? {
+      switch self {
+      case .launched(let launch): return launch.notice(for: thread, servers: servers)
+      case .unknown: return "MCP Servers · Restart Terminal UI to use the current settings."
+      }
+    }
+  }
+
+  /// The colon matters: without it tmux 3.8 finds no option on an exact name, and says nothing.
+  /// Nil while Ghostty hasn't started tmux yet. A live pre-report session
+  /// is different from an agent launched with an empty server list.
+  package static func terminalMCP(_ name: String, socket: String = Tmux.socket) -> TerminalMCP? {
+    let read = Shell.run(["tmux", "-L", socket, "show-options", "-qv", "-t", "=\(name):", "@walrus-mcp"], timeout: 3)
+    guard read.ok else { return nil }
+    // `-q` also succeeds for a session that doesn't exist.
+    if read.stdout.isEmpty, !hasSession(name, socket: socket) { return nil }
+    guard let data = Data(base64Encoded: read.stdout.trimmingCharacters(in: .newlines)),
+      let report = try? JSONDecoder().decode(MCPLaunch.self, from: data)
+    else { return .unknown }
+    return .launched(report)
   }
 
   /// True when session `name` exists but its process has exited (a pane kept by remain-on-exit).
@@ -229,8 +263,15 @@ public enum Tmux {
   }
 
   public static func sessions() -> [String] {
+    checkedSessions() ?? []
+  }
+
+  /// Cleanup must distinguish an absent server from a failed query.
+  package static func checkedSessions() -> [String]? {
     let r = Shell.run(["tmux", "-L", socket, "list-sessions", "-F", "#{session_name}"])
-    guard r.ok else { return [] }
+    if r.status == 1, r.stderr.hasPrefix("no server running on ")
+      || (r.stderr.hasPrefix("error connecting to ") && r.stderr.contains("No such file or directory")) { return [] }
+    guard r.ok, !r.truncated else { return nil }
     return r.stdout.split(separator: "\n").map(String.init)
   }
 
@@ -254,9 +295,15 @@ public enum Tmux {
   /// tmux, not worked out from the path: they outlive the window that opened them, and the
   /// folder may have been reached by another name.
   public static func folderSessions(in root: String, socket: String = Tmux.socket) -> [String] {
+    checkedFolderSessions(in: root, socket: socket) ?? []
+  }
+
+  package static func checkedFolderSessions(in root: String, socket: String = Tmux.socket) -> [String]? {
     // `-u`: without it tmux prints a path's non-ASCII letters as underscores.
     let r = Shell.run(["tmux", "-u", "-L", socket, "list-sessions", "-F", "#{session_name} #{session_path}"], timeout: 5)
-    guard r.ok else { return [] }
+    if r.status == 1, r.stderr.hasPrefix("no server running on ")
+      || (r.stderr.hasPrefix("error connecting to ") && r.stderr.contains("No such file or directory")) { return [] }
+    guard r.ok, !r.truncated else { return nil }
     return r.stdout.split(separator: "\n").compactMap { line in
       let parts = line.split(separator: " ", maxSplits: 1)
       guard parts.count == 2, parts[0].hasPrefix(folderPrefix), Git.path(String(parts[1]), isInside: root) else { return nil }

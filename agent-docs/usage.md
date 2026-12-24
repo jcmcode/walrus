@@ -1,5 +1,7 @@
 # Token usage
 
+Plan-limit alerts use local file samples even in the background, at most once a minute on the scheduled loop. Scheduled CLI probes still wait for the foreground.
+
 Read this before changing Settings > Usage, the token ledger, log readers or model prices. (Plan-limit gauges are separate: `UsageMonitor`, `UsageReaders`.)
 
 - **Source.** `TokenImporter` reads the agents' own session logs, so it covers sessions outside Walrus and from before the feature. It never writes to them and never uses the network. Claude: `~/.claude/projects/**/*.jsonl`. Codex: `~/.codex/sessions` and `archived_sessions`, including `.jsonl.zst` through the `zstd` command when installed. Antigravity: `~/.gemini/antigravity-cli/conversations/*.db`. Cursor has no token counts in its files or ACP replies.

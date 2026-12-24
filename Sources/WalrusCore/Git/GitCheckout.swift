@@ -59,7 +59,7 @@ extension Git {
     let dir = try checked(checkoutGit(cwd, ["rev-parse", "--absolute-git-dir"]))
     let listed = parseWorktrees(try checked(checkoutGit(cwd, ["worktree", "list", "--porcelain", "-z"])))
     let trees = placingMainFolder(listed, seenFrom: cwd)
-      .filter { !$0.isBare }
+      .filter { !$0.isBare && !$0.removalInProgress }
     guard let current = trees.first(where: { $0.path == root && !$0.isPrunable }) else {
       throw GitError("Git couldn't verify the checkout at \(root).")
     }
@@ -190,8 +190,10 @@ extension Git {
     let first = start ?? head
     // Made on its own, so that a checkout that fails (a filter) leaves no branch behind, and a
     // name someone else took meanwhile is never deleted for it.
-    if existing == nil { _ = try checked(checkoutGit(cwd, ["branch", "--no-track", "--", name, first])) }
-    let added = checkoutGit(cwd, ["worktree", "add", "--", path, name], timeout: 600)
+    let added = try freshCheckout(cwd, path: path) { () throws(GitError) in
+      if existing == nil { _ = try checked(checkoutGit(cwd, ["branch", "--no-track", "--", name, first])) }
+      return checkoutGit(cwd, ["worktree", "add", "--", path, name], timeout: 600)
+    }
     guard added.ok else {
       // After a timeout the checkout may still be going on.
       if existing == nil, added.status != 124, !worktrees(cwd).contains(where: { $0.branch == name }) {

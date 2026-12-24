@@ -71,9 +71,7 @@ extension Git {
 
   /// True when `path` equals `directory` or is nested inside it (symlink-safe).
   public static func path(_ path: String, isInside directory: String) -> Bool {
-    let p = canonicalPath(path)
-    let d = canonicalPath(directory)
-    return p == d || p.hasPrefix(d + "/")
+    containsCheckoutKey(checkoutKey(directory), checkoutKey(path))
   }
 
   /// Resolve `ref` to a full 40-char commit SHA inside `cwd`, or nil if invalid.

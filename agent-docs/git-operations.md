@@ -24,6 +24,7 @@ Every operation goes through one review: `AppModel.reviewGitOperation(_:project:
 ## In the app (`Landing/AppModel+GitOperations.swift`)
 
 - `gitOperationBlocker` is Walrus's own objection: an agent working in the folder, Terminal UI, a commit or push running. A chat's worktree keeps its branch (recreating it depends on `ThreadInfo.branch`), so switching there is refused, but a merge or rebase is fine. The check is repeated after every wait.
+- Graph removal checks the same inventory and ignored files as Worktrees. Unsaved editor tabs block it. The runner holds the checkout lock through journaled removal. The displayed Git command is only a manual equivalent.
 - Hold `switchingCheckout` while HEAD can move. Unsaved editor files are saved first, through the editor's own conflict check.
 - A rebase, or merging the base branch in, moves `worktreeBaseSHA` for the chats in that folder (`ReviewStart.swift`). Otherwise the Branch view would show `main`'s commits as the chat's work. Undo puts it back.
 - Afterwards `gitRevision` changes and an open graph reads again quietly. Set `gitOperationOutcome` in the same turn, or the new commit isn't selected.

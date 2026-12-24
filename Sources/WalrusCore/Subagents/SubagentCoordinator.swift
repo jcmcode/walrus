@@ -9,6 +9,7 @@ public protocol SubagentHost: AnyObject {
   func allThreads() -> [ThreadInfo]
   /// Project folders: like a thread's cwd, a checkout opened as a project must survive.
   func projectPaths() -> [String]
+  func unsavedWorktreeMessage(_ path: String) -> String?
   func subagentProjects() -> [Project]
   /// Publish the anchor and the device path together so a session can never start in the copy.
   func storeRemoteSubagent(_ thread: ThreadInfo) throws
@@ -29,6 +30,7 @@ public protocol SubagentHost: AnyObject {
 }
 
 extension SubagentHost {
+  public func unsavedWorktreeMessage(_ path: String) -> String? { nil }
   public func subagentProjects() -> [Project] { [] }
   public func storeRemoteSubagent(_ thread: ThreadInfo) throws {
     throw RemoteError(message: "This host doesn’t support device subagents.")
@@ -220,12 +222,44 @@ public final class SubagentCoordinator {
     return candidates.first(where: FileManager.default.isExecutableFile(atPath:)) ?? Shell.which("walrus-mcp")
   }
 
-  /// Build ACP `mcpServers` entries for `thread`, or `[]` when it gets no walrus tools or the bridge is stopped.
+  /// Explicitly opt in only the app and a compatible session host. Smoke tests,
+  /// catalog lookups and isolated runs have no access to the user's servers.
+  package var skillStore: SkillStore?
+  package var sharedMCP: SharedMCPStore?
+
+  package func attachMCP(to session: ThreadSession) {
+    session.mcpServersProvider = { [weak self, weak session] in
+      guard let self, let session else { return [] }
+      return self.mcpServers(for: session.thread, capabilities: session.mcpCapabilities) {
+        session.mcpLaunch = $0
+      }
+    }
+  }
+
+  /// Walrus tools are optional, including when the bridge failed to start.
   public func mcpServers(for thread: ThreadInfo) -> [JSON] {
-    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config),
-      let helper = resolvedHelperPath
-    else { return [] }
-    return [bridge.mcpServerConfig(for: thread.id, depth: thread.subagentDepth ?? 0, helperExecutable: helper)]
+    mcpServers(for: thread, capabilities: nil) { _ in }
+  }
+
+  package func mcpServers(for thread: ThreadInfo, capabilities: JSON?, report: (MCPLaunch) -> Void) -> [JSON] {
+    guard !thread.isHidden else { return [] }
+    let list = try? sharedMCP?.read()
+    let helper = resolvedHelperPath
+    var result: [JSON] = []
+    if let host, bridge.isRunning, offersTools(to: thread, config: host.config), let helper {
+      result.append(bridge.mcpServerConfig(for: thread.id, depth: thread.subagentDepth ?? 0, helperExecutable: helper))
+    }
+    var launch = MCPLaunch(ids: [], unavailable: sharedMCP != nil && list == nil)
+    for server in list?.servers ?? [] where server.applies(to: thread) {
+      launch.ids.append(server.id)
+      if let helper {
+        result.append(server.entry(helper: helper, acp: true, http: capabilities?["http"]?.bool == true, store: sharedMCP))
+      } else {
+        launch.unavailable = true
+      }
+    }
+    report(launch)
+    return result
   }
 
   /// The subagent tools: on in Settings, allowed for this agent, and below the nesting limit.
@@ -256,35 +290,56 @@ public final class SubagentCoordinator {
 
   /// Augment a Terminal UI launch command (`claude`, `codex`, `agy`) with per-session
   /// Walrus MCP + `walrus-subagents` skill injection without touching global agent configs.
-  public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo) -> String {
-    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config),
-      let helper = resolvedHelperPath, let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec)
-    else { return baseCommand }
-
-    let token = bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0)
+  public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo,
+    report: (MCPLaunch) -> Void = { _ in }) -> String {
+    guard !thread.isHidden, let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec) else { return baseCommand }
+    let list = try? sharedMCP?.read()
+    let servers = list?.servers.filter { $0.applies(to: thread) } ?? []
+    var launch = MCPLaunch(ids: servers.map(\.id), unavailable: sharedMCP != nil && list == nil)
+    defer { report(launch) }
+    guard let helper = resolvedHelperPath else {
+      launch.unavailable = launch.unavailable || !servers.isEmpty
+      return baseCommand
+    }
+    let tools = bridge.isRunning && host.map { offersTools(to: thread, config: $0.config) } == true
+    guard tools || !servers.isEmpty else { return baseCommand }
+    let token = tools ? bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0) : nil
+    var entries: [String: JSON] = [:]
+    for server in servers {
+      // Claude already namespaces plugin entries as plugin:walrus:<name>.
+      entries[cliKind == .claude ? server.name : server.agentKey] = server.entry(helper: helper, acp: false, store: sharedMCP)
+    }
+    func failed() -> String {
+      if !servers.isEmpty { launch.unavailable = true }
+      return baseCommand
+    }
     switch cliKind {
     case .claude:
       guard
         let pluginDir = try? SubagentSkill.stageClaudePlugin(
           threadID: thread.id, socketPath: bridge.socketPath, token: token,
-          helperExecutable: helper, baseDir: stagingBaseDir)
-      else { return baseCommand }
+          helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
+      else { return failed() }
       return Self.insertAfterFirstToken("--plugin-dir " + Shell.quote(pluginDir.path), in: baseCommand)
 
     case .codex:
-      let flags = SubagentSkill.codexConfigFlags(
-        socketPath: bridge.socketPath, token: token, helperExecutable: helper
-      ).map(Shell.quote).joined(separator: " ")
-      return Self.insertAfterFirstToken(flags, in: baseCommand)
+      guard let flags = try? SubagentSkill.codexConfigFlags(
+        threadID: thread.id, socketPath: bridge.socketPath, token: token, helperExecutable: helper,
+        baseDir: stagingBaseDir, servers: servers, store: sharedMCP) else { return failed() }
+      return Self.insertAfterFirstToken(flags.map(Shell.quote).joined(separator: " "), in: baseCommand)
 
     case .agy:
       guard
         let rootDir = try? SubagentSkill.stageAgyPlugin(
           threadID: thread.id, socketPath: bridge.socketPath, token: token,
-          helperExecutable: helper, baseDir: stagingBaseDir)
-      else { return baseCommand }
+          helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
+      else { return failed() }
       return Self.insertAfterFirstToken("--add-dir " + Shell.quote(rootDir.path), in: baseCommand)
     }
+  }
+
+  package nonisolated static func supportsTerminalMCP(_ spec: AgentSpec) -> Bool {
+    detectCLIKind(baseCommand: spec.tuiCommand ?? spec.id, spec: spec) != nil
   }
 
   private enum CLIKind: String { case claude, codex, agy }
@@ -664,7 +719,7 @@ public final class SubagentCoordinator {
       "maxDepth": .int(host.config.subagentMaxDepth),
       "canSpawn": .bool(subagentTools && (!agents.isEmpty || devices.contains { $0["agents"]?.array?.isEmpty == false })),
       "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
-      "features": .array(BridgeFeatures.all.map { .string($0) }),
+      "features": .array(BridgeFeatures.offered(pageTools: browser?.supportsPageTools ?? true).map { .string($0) }),
       // Which tool families `walrus-mcp` lists for this caller (an unknown thread gets neither).
       "subagentTools": .bool(subagentTools),
       "browser": .bool(thread.map { offersBrowser(to: $0, config: host.config) } ?? false),
@@ -907,8 +962,8 @@ public final class SubagentCoordinator {
           (host, parent, spec, _) = try spawnContext(caller, agent: spec.id)
           guard reserved, !Task.isCancelled else { throw CoordinatorError("Subagent creation was cancelled.") }
         } catch {
-          let handle = wt.newWorktree
-          if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(handle) }).value {
+          let handle = wt.newWorktree, skills = skillStore
+          if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(handle, skills: skills) }).value {
             throw CoordinatorError("\(errorText(error)) \(cleanup.message)")
           }
           throw error
@@ -935,7 +990,8 @@ public final class SubagentCoordinator {
         host.reportWorktreeSetup(WorktreeSetupNotice(thread: child))
       } else {
         // Tracked, so deleting the child stops it; its result is read, so no status file is left.
-        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: name) { [weak self] update in
+        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: name,
+          skillDirectory: skillStore?.directory) { [weak self] update in
           NSLog("walrus: worktree setup for subagent %@: %@", name, update.lines.joined(separator: " | "))
           await self?.host?.reportWorktreeSetup(
             WorktreeSetupNotice(thread: child, lines: update.lines, isFailure: update.isFailure))
@@ -1189,6 +1245,9 @@ public final class SubagentCoordinator {
     }
 
     let wtRoot = child.isRemote ? nil : child.effectiveWorktreePath
+    if let wtRoot, Git.removalPending(wtRoot) {
+      throw CoordinatorError("Worktree removal in progress or interrupted at \(wtRoot).")
+    }
     let parentCWD = parent.cwd
 
     switch action {
@@ -1328,6 +1387,7 @@ public final class SubagentCoordinator {
       // Same owners `ThreadDeletion` protects: archived threads come back with their
       // cwd, and a project opened on this checkout would point at a missing folder.
       @MainActor func refusal(_ child: ThreadInfo) -> String? {
+        if let reason = host.unsavedWorktreeMessage(wtRoot) { return reason }
         guard isSettled(child.id) else {
           return "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before removing its worktree."
         }
@@ -1343,6 +1403,15 @@ public final class SubagentCoordinator {
       if let refused = refusal(child) { throw CoordinatorError(refused) }
       worktreeRemovals[canonicalWT] = [child.id]
       defer { endWorktreeRemoval(canonicalWT) }
+      if FileManager.default.fileExists(atPath: wtRoot) {
+        let preview = await Task.detached(priority: .utility) { Git.previewWorktreeRemoval(wtRoot) }.value
+        if case .failure(let error) = preview { throw CoordinatorError(error.message) }
+        guard let current = host.threadInfo(for: child.id), current.isWorktree,
+          Git.checkoutKey(current.effectiveWorktreePath) == Git.checkoutKey(wtRoot) else {
+          throw CoordinatorError("Worktree '\(wtRoot)' was kept because the subagent was deleted or moved.")
+        }
+        if let refused = refusal(current) { throw CoordinatorError("\(refused) The worktree was kept.") }
+      }
       // Stop any idle agent process sitting inside the worktree before removing the
       // directory, and any spawn of its own that hasn't made a session yet.
       pendingSpawns.removeValue(forKey: child.id)
@@ -1378,6 +1447,7 @@ public final class SubagentCoordinator {
         throw CoordinatorError(
           "Worktree '\(wtRoot)' was kept: subagent '\(childIDStr)' was started again while it was stopping.")
       }
+      guard !Git.removalPending(wtRoot) else { throw CoordinatorError("Worktree removal pending at \(wtRoot).") }
       guard FileManager.default.fileExists(atPath: wtRoot) else {
         out["removed"] = false
         out["already_removed"] = true

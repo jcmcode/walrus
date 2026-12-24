@@ -38,6 +38,7 @@ extension AppModel {
   /// the thread's terminal panel (⌘J). Nothing waits for it: the agent connects and takes its
   /// first prompt meanwhile, and the user can watch the command by opening the panel.
   func runWorktreeSetup(for thread: ThreadInfo, claimedFolder: FreshWorktrees.Folder?) {
+    projectSkills.refresh()
     let path = thread.effectiveWorktreePath
     // A thread that joins a checkout setup was withheld from works on the same code, and
     // so do the worktrees its subagents cut from it.
@@ -56,7 +57,8 @@ extension AppModel {
     let id = thread.id
     // Tracked per thread: deleting the thread stops it (`deleteThreads`).
     WorktreeSetupRuns.start(
-      thread: id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: terminalSessionName(thread)
+      thread: id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: terminalSessionName(thread),
+      skillDirectory: projectSkills.store?.directory
     ) { [weak self] update in
       await self?.worktreeSetupReported(title, update, thread: id)
     }
@@ -219,12 +221,12 @@ extension AppModel {
     let tab = TerminalTabStore.shared.activeTab(for: place)
     let inPanel = showTerminal && terminalPlace == place
     // The chat's own terminal stays the active pane while the user types in the panel.
-    if inPanel, TerminalCache.shared.lastFocused == tab.sessionName { return (tab.sessionName, tab.title) }
+    if inPanel, TerminalCache.shared.lastFocused == tab.sessionName { return (tab.sessionName, tab.displayTitle) }
     if spaces.active == thread.projectID, let active = workspace.active, shown.contains(active) {
       return companion(active)
     }
     if !inPanel, let beside = shown.last { return companion(beside) }
-    return (tab.sessionName, tab.title)
+    return (tab.sessionName, tab.displayTitle)
   }
 
   /// Put the recent output of one of the thread's terminals (`terminalOutputSource`) into its
@@ -259,11 +261,26 @@ extension AppModel {
     }
   }
 
-  /// Put the page's console errors, with its address, into its thread's composer.
-  func sendConsoleErrors(of page: BrowserPage) {
-    let errors = page.console.filter { $0.level == "error" }.map(\.text)
-    guard let text = ComposerSnippet.consoleErrors(errors, url: page.url?.absoluteString) else { return }
+  /// Put the page's console errors and failed requests (or whatever `filter` shows), with its
+  /// address, into its thread's composer.
+  func sendConsole(of page: BrowserPage, filter: BrowserLogFilter = .errors) {
+    page.flushLog()
+    guard let text = ComposerSnippet.browserLog(page.logBook.lines(filter), filter: filter, url: page.url?.absoluteString)
+    else { return }
     insertSnippet(text, thread: page.thread.id)
+  }
+
+  /// Put a reference to the element the user clicked, and a picture of it, into the page's
+  /// thread's composer.
+  func insertElement(of page: BrowserPage, at point: CGPoint) {
+    let thread = page.thread.id
+    Task {
+      guard let picked = await page.pick(at: point) else { return page.pickFailed() }
+      if let file = picked.screenshot {
+        attach(await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: [file]) }.value, to: thread)
+      }
+      insertSnippet(ComposerSnippet.element(picked.element), thread: thread)
+    }
   }
 
   /// Attach a picture of the page as it looks now to its thread's composer.

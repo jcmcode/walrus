@@ -287,6 +287,10 @@ public class ThreadSession {
   @ObservationIgnored public internal(set) var newSessionModel: String?
   /// Fires when `cancel()` is invoked on this session.
   @ObservationIgnored public var onCancel: (() -> Void)?
+  @ObservationIgnored package var projectSkills: (store: SkillStore, project: Project)?
+  package internal(set) var mcpLaunch: MCPLaunch?
+  var mcpCapabilities: JSON? { agent?.capabilities?["mcpCapabilities"] }
+
   /// Evaluated on each connect to supply ACP `mcpServers` (e.g. Walrus's subagent bridge).
   @ObservationIgnored public var mcpServersProvider: (() -> [JSON])?
   /// Auto-approve permission requests in permissive modes for autonomous subagents.
@@ -1726,6 +1730,12 @@ public class ThreadSession {
       // Again: the folder can go while the adapter installs. Starting a process in a folder
       // that is gone fails with "The file doesn't exist".
       if isLocal, let missing = thread.missingFolderMessage { throw OptionsError(missing) }
+      if isLocal, let (store, project) = projectSkills, !thread.isHidden {
+        let info = thread
+        await store.prepareLaunch(info, project: project)
+        guard !stale() else { return }
+        if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
+      }
       let a = ACPAgent(spec: spec, cwd: thread.cwd, route: route)
       a.slot = thread.id.uuidString
       a.onOffline = { [weak self] off in
@@ -1775,8 +1785,6 @@ public class ThreadSession {
       }
       a.allowWrites = !preferReadOnlyMode
       a.extraReadRoots = extraReadRoots
-      // The walrus MCP is a program and a socket on this Mac.
-      a.mcpServers = isLocal ? mcpServersProvider?() ?? [] : []
       a.onTrace = onTrace
       a.onUpdate = { [weak self, weak a] sid, update in
         guard let self, let a, self.agent === a else { return }
@@ -1798,6 +1806,11 @@ public class ThreadSession {
       started = a
       try await a.start()
       guard !stale() else { return a.stop() }
+      // HTTP support is known only after initialize. Hidden helpers never
+      // receive user tools, even if a provider was inadvertently attached.
+      mcpLaunch = nil
+      // The servers are programs and private files on this Mac, so an agent on a device gets none.
+      if isLocal, !thread.isHidden, !isHandoffSummarizer { a.mcpServers = mcpServersProvider?() ?? [] }
       steeringSupported = a.supportsSteering
       agentVersion = [a.agentInfo?["name"]?.string, a.agentInfo?["version"]?.string]
         .compactMap { $0 }.joined(separator: " ")

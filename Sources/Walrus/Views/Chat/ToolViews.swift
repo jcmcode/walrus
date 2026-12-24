@@ -59,7 +59,7 @@ struct ToolBody: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      ForEach(Array(tool.content.enumerated()), id: \.offset) { index, c in
+      ForEach(Array(tool.displayedContent.enumerated()), id: \.offset) { index, c in
         switch c {
         case .text(let t):
           if !t.isEmpty { OutputText(text: t, disclosure: disclosure, index: index) }
@@ -186,7 +186,7 @@ struct ToolRow: View {
   @State var disclosure = RowDisclosure()
 
   private var hasDetail: Bool {
-    !tool.content.isEmpty || !(tool.rawInput ?? "").isEmpty
+    !(tool.rawInput ?? "").isEmpty || !tool.displayedContent.isEmpty
   }
 
   /// A remounted historical edit starts at its expanded height on the first layout.

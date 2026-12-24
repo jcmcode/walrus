@@ -302,7 +302,15 @@ func subagentBridgeTests(_ t: T) throws {
       try SubagentSkill.syncGlobalSkill(config: config, bundledFile: bundledFile, root: root)
     }
 
+    // Upgrade the previous symlinked file in place.
+    try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: file, withDestinationURL: bundledFile)
     try sync(WalrusConfig())
+    let claude = tmp.appendingPathComponent(".claude/skills/walrus-subagents/SKILL.md")
+    for entry in [claude, file] {
+      t.eq(try fm.attributesOfItem(atPath: entry.path)[.type] as? FileAttributeType, .typeRegular)
+      t.eq(try Data(contentsOf: entry), Data("release one".utf8))
+    }
     t.eq(try Data(contentsOf: file), Data("release one".utf8))
     // An update on quit replaces the resource before the next app launch.
     let updated = Data("release two".utf8)
@@ -314,8 +322,11 @@ func subagentBridgeTests(_ t: T) throws {
     try fm.moveItem(at: app, to: movedApp)
     bundledFile = movedApp.appendingPathComponent(resource)
     try sync(legacy)
-    t.eq(try fm.destinationOfSymbolicLink(atPath: file.path), bundledFile.path)
+    t.eq(try fm.destinationOfSymbolicLink(atPath: file.deletingLastPathComponent().path), bundledFile.deletingLastPathComponent().path)
 
+    try SubagentSkill.uninstallGlobalSkill(root: root)
+    t.expect(!fm.fileExists(atPath: claude.path))
+    try SubagentSkill.installGlobalSkill(root: root, bundledFile: nil)
     let sibling = file.deletingLastPathComponent().appendingPathComponent("notes.md")
     try Data("my notes".utf8).write(to: sibling)
     try SubagentSkill.uninstallGlobalSkill(root: root)
@@ -324,11 +335,12 @@ func subagentBridgeTests(_ t: T) throws {
     try sync(legacy)
     t.expect(!SubagentSkill.isGlobalSkillInstalled(root: root), "preserve the legacy opt-out")
 
+    try fm.removeItem(at: sibling)
     // Development builds can install a standalone copy, like those created by older releases.
     try SubagentSkill.installGlobalSkill(root: root, bundledFile: nil)
     t.eq(try Data(contentsOf: file), Data(SubagentSkill.skillMarkdown.utf8))
     try sync(legacy)
-    t.eq(try fm.destinationOfSymbolicLink(atPath: file.path), bundledFile.path)
+    t.eq(try fm.destinationOfSymbolicLink(atPath: file.deletingLastPathComponent().path), bundledFile.deletingLastPathComponent().path)
     t.eq(try Data(contentsOf: file), updated)
     try SubagentSkill.uninstallGlobalSkill(root: root)
 
@@ -402,6 +414,11 @@ func subagentBridgeTests(_ t: T) throws {
     let rootMCP = coordinator.mcpServers(for: rootThread)
     t.eq(rootMCP.count, 1)
     t.eq(rootMCP[0]["name"]?.string, "walrus")
+    let shared = SharedMCPStore(directory: rig.dir)
+    try shared.save(SharedMCPServer.imported(#"{"docs":{"command":"example"}}"#, project: projectID))
+    coordinator.sharedMCP = shared
+    t.eq(coordinator.mcpServers(for: rootThread).compactMap { $0["name"]?.string }, ["walrus", try shared.load()[0].agentKey])
+    coordinator.sharedMCP = nil
 
     // Register token and connect a client
     let token = coordinator.bridge.register(threadID: rootThread.id, depth: 0)
@@ -801,7 +818,7 @@ func subagentBridgeTests(_ t: T) throws {
       let codexCmd = coordinator.tuiLaunchCommand(
         baseCommand: "codex resume 'abc'", spec: codexSpec, thread: rootThread)
       t.expect(codexCmd.hasPrefix("codex -c "))
-      t.expect(codexCmd.contains("mcp_servers.walrus.command="))
+      t.expect(codexCmd.contains("mcp_servers.walrus_\(rootThread.id.uuidString.prefix(8).lowercased()).command="))
       t.expect(codexCmd.hasSuffix(" resume 'abc'"))
 
       let agyCmd = coordinator.tuiLaunchCommand(

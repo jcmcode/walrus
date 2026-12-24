@@ -66,6 +66,21 @@ func chatAttachmentTests(_ t: T) throws {
   t.eq(try JSONDecoder().decode(ChatItem.self, from: Data(old.utf8)).attachments, nil)
 }
 
+func chatMentionTests(_ t: T) throws {
+  let a = Mentions.active(in: "fix @src/ma", cursor: 11)
+  t.eq(a?.query, "src/ma")
+  t.eq(a?.range, NSRange(location: 4, length: 7))
+  t.eq(Mentions.active(in: "@", cursor: 1)?.query, "")
+  t.eq(Mentions.active(in: "mail me@example.com", cursor: 19)?.query, nil)  // not at word start
+  t.expect(Mentions.active(in: "see @a b", cursor: 8) == nil)  // whitespace after the mention
+  t.eq(Mentions.active(in: "a @b c", cursor: 4)?.query, "b")  // cursor mid-text
+  let mid = Mentions.replacing(in: "🧪 @sr then @other", cursor: 6, with: "src/main")
+  t.eq(mid?.text, "🧪 @src/main then @other")
+  t.eq(mid?.cursor, "🧪 @src/main ".utf16.count)
+  t.eq(Mentions.replacing(in: "@a\nkeep", cursor: 2, with: nil)?.text, "\nkeep")
+  t.eq(Mentions.replacing(in: "hi @x", cursor: 5, with: "x")?.text, "hi @x ")
+  t.expect(Mentions.replacing(in: "x@y", cursor: 3, with: "z") == nil)
+}
 extension String {
   fileprivate func write(toPath p: String) throws {
     try write(toFile: p, atomically: true, encoding: .utf8)

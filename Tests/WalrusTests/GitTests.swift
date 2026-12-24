@@ -68,6 +68,10 @@ func gitParserTests(_ t: T) throws {
     st.files.contains(GitFileChange(path: "new.txt", origPath: "old.txt", area: .staged, status: "R")))
   t.expect(st.files.contains(GitFileChange(path: "untracked file.txt", area: .untracked, status: "?")))
 
+  let conflict = Git.parseStatus("u UU N... 100644 100644 100644 100644 aaa bbb ccc unresolved.txt\0")
+  t.eq(conflict.files.first?.canDiscard, false)
+  t.eq(st.files.filter(\.canDiscard).map(\.path).sorted(), ["m.txt", "src/a b.swift", "untracked file.txt"])
+
   let detached = Git.parseStatus("# branch.oid 1234567890\0# branch.head (detached)\0")
   t.eq(detached.branch, nil)
   t.eq(detached.displayBranch, "(1234567)")
@@ -488,6 +492,9 @@ private func nestedRepositoryRemovalTests(_ t: T) throws {
       t.eq(try git(child, ["show", "HEAD:local-only"]), "nested history\n")
       if cleanup == "ephemeral" {
         t.eq(try git(repo, ["rev-parse", "--verify", "refs/heads/\(name)"]), wt.head + "\n")
+        t.expect(!Git.removeWorktreeAndBranch(repo: repo, path: wt.path, branch: name, force: true).isOK)
+        t.eq(try git(child, ["show", "HEAD:local-only"]), "nested history\n")
+        try fm.removeItem(atPath: child + "/.git")
         try Git.removeWorktreeAndBranch(repo: repo, path: wt.path, branch: name, force: true).get()
         t.expect(!fm.fileExists(atPath: wt.path))
         t.eq(try git(repo, ["branch", "--list", name]), "")

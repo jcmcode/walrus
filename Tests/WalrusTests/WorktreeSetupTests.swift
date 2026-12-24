@@ -944,10 +944,10 @@ func composerSnippetTests(_ t: T) throws {
   t.expect(ComposerSnippet.consoleErrors([], url: "http://localhost:3000/") == nil, "no errors, no snippet")
   t.expect(ComposerSnippet.consoleErrors(["  "], url: nil) == nil, "blank errors don't count")
   t.eq(ComposerSnippet.consoleErrors(["TypeError: x is undefined\n  at app.js:3"], url: "http://localhost:3000/a"),
-    "1 browser console error on http://localhost:3000/a:\n```\nTypeError: x is undefined\n  at app.js:3\n```\n\n")
+    "1 browser console error from the page at http://localhost:3000/a:\n```\nTypeError: x is undefined\n  at app.js:3\n```\n\n")
   let flood = (1...30).map { "error \($0)" } + [String(repeating: "y", count: 5_000)]
   let text = ComposerSnippet.consoleErrors(flood, url: nil) ?? ""
-  t.expect(text.hasPrefix("31 browser console errors:\n```\n… (11 earlier errors not shown)\nerror 12\n"), "keeps the newest: \(text.prefix(120))")
+  t.expect(text.hasPrefix("31 browser console errors from the page:\n```\n… (11 earlier errors not shown)\nerror 12\n"), "keeps the newest: \(text.prefix(120))")
   t.expect(text.utf8.count < 2_000 && text.contains("… (cut)"), "long errors are cut")
   let wide = ComposerSnippet.consoleErrors([String(repeating: "🦭", count: 500), String(repeating: "é", count: 500)], url: nil) ?? ""
   let rows = wide.split(separator: "\n")

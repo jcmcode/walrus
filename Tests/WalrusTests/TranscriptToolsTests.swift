@@ -68,8 +68,25 @@ func transcriptSearchTests(_ t: T) throws {
   t.eq(found.map(\.index), [0, 2, 3, 4, 5])
   // Only in the output: the collapsed row has to open. In the title: it is already visible.
   t.eq(found.map(\.inDetail), [false, true, false, false, false])
-  // A tool's title, output and a diff's path and new text count; old text and raw input don't.
-  t.eq(found.map(\.count), [1, 2, 2, 1, 1])
+  // Title, path and deleted line count. Raw input stays out.
+  t.eq(found.map(\.count), [1, 2, 3, 1, 1])
+  func detail(_ content: [ToolContent], raw: String?, query: String) -> Int {
+    let row = ChatItem(kind: .tool, tool: ToolInfo(id: "test", title: "Run", content: content, rawOutput: raw))
+    return TranscriptSearch.matches(items: [row], query: query).first?.count ?? 0
+  }
+  let diff: [ToolContent] = [.diff(path: "a", oldText: "same\nsame\nold key\ntail", newText: "same\nnew key\ntail\nmore")]
+  t.eq(detail(diff, raw: nil, query: "same"), 2)
+  t.eq(detail(diff, raw: nil, query: "key"), 2)
+  t.eq(detail(diff, raw: nil, query: "tail"), 1)
+  t.eq(detail(diff, raw: "success", query: "success"), 0)
+  t.eq(detail([.text("result")], raw: "result", query: "result"), 1)
+  t.eq(detail([.text("  ")], raw: "result", query: "result"), 1)
+  t.eq(detail([], raw: "exit code 0\n", query: "exit"), 0)
+  t.eq(detail([], raw: "exit code 1", query: "exit"), 1)
+  let commands = try replayFixture("codex", "b_tools").items.filter { $0.kind == .tool }
+  let output = TranscriptSearch.matches(items: commands, query: "def hello():")
+  t.eq(output.map(\.inDetail), [true])
+  t.eq(output.map(\.count), [1])
   t.eq(found[3].fraction, 0.75)
   t.eq(found[0].fraction, 8.0 / 20.0)
   t.eq(TranscriptSearch.matches(items: [ChatItem(id: "d", kind: .user, text: "Vérbose")], query: "verbose").count, 1)

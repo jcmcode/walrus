@@ -171,6 +171,7 @@ func worktreeRecreateTests(_ t: T) throws {
   t.eq(rev(lost, ["branch", "--show-current"]), "feat/lost")
   // With nothing noted (removed by an older build), a missing branch is refused.
   t.expect(Git.removeWorktreeKeepingBranch(path: lost).isOK)
+  t.eq(refs("refs/walrus/removed/"), [])
   sh(dir, ["branch", "-D", "feat/lost"])
   t.expect(!Git.recreateWorktree(repo: dir, path: lost, branch: "feat/lost").isOK)
   t.expect(!fm.fileExists(atPath: lost))

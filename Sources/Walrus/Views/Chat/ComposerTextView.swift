@@ -14,6 +14,17 @@ enum ComposerKey { case enter, tab, backtab, escape, up, down, deleteBackward }
 final class ComposerEditorSync {
   /// The draft revision whose text the view last installed (or already showed).
   var installed = 0
+  let suggestions = SuggestionState()
+  weak var textView: NSTextView?
+  var selection = NSRange(location: 0, length: 0)
+  var completion: (text: String, cursor: Int)?
+
+  func cursor(in text: String) -> Int {
+    if completion?.text == text, let completion { return completion.cursor }
+    guard text == buffer else { return text.utf16.count }
+    return selection.length == 0 ? selection.location : -1
+  }
+
   /// The view's contents as of the last install or edit.
   var buffer = ""
   /// The view's contents just before the edit being reported to the binding.
@@ -83,6 +94,9 @@ struct ComposerTextView: NSViewRepresentable {
     scroll.documentView = tv
     context.coordinator.applyStyleIfNeeded(tv)
     tv.string = text
+    tv.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+    sync?.textView = tv
+    sync?.selection = tv.selectedRange()
     sync?.installed = revision
     sync?.buffer = text
     context.coordinator.recomputeHeight(tv)
@@ -104,13 +118,16 @@ struct ComposerTextView: NSViewRepresentable {
       // Sent, cleared, or replaced (history, completion): earlier undo steps no longer apply.
       tv.breakUndoCoalescing()
       coordinator.undo.removeAllActions()
+      let cursor = sync?.completion.flatMap { $0.text == text ? $0.cursor : nil } ?? text.utf16.count
       tv.string = text
       needsLayout = true
-      tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+      tv.setSelectedRange(NSRange(location: cursor, length: 0))
       tv.scrollRangeToVisible(tv.selectedRange())
     }
     if tv.string == text, let sync {
       sync.installed = revision
+      sync.selection = tv.selectedRange()
+      sync.completion = nil
       sync.buffer = text
     }
     if needsLayout { coordinator.recomputeHeight(tv) }
@@ -178,9 +195,28 @@ struct ComposerTextView: NSViewRepresentable {
       return true
     }
 
+    func textViewDidChangeSelection(_ notification: Notification) {
+      // During an edit textDidChange records the new selection with the text.
+      // An install from SwiftUI also sets the selection before updating buffer.
+      guard let tv = notification.object as? NSTextView, let sync = parent.sync,
+        tv.string == sync.buffer, sync.selection != tv.selectedRange() else { return }
+      let previous = sync.cursor(in: sync.buffer)
+      sync.selection = tv.selectedRange()
+      sync.suggestions.pending = nil
+      if Mentions.active(in: sync.buffer, cursor: previous) != nil
+        || Mentions.active(in: sync.buffer, cursor: sync.cursor(in: sync.buffer)) != nil
+      {
+        sync.suggestions.index = 0
+        sync.suggestions.selectionRevision += 1
+      }
+    }
+
     func textDidChange(_ notification: Notification) {
       guard let tv = notification.object as? NSTextView else { return }
       if let sync = parent.sync {
+        sync.selection = tv.selectedRange()
+        sync.completion = nil
+        sync.suggestions.pending = nil
         sync.editedFrom = sync.buffer
         sync.buffer = tv.string
       }
@@ -328,6 +364,11 @@ final class ComposerNSTextView: NSTextView {
   /// A click that brings the window forward also puts the caret here, like a click on a
   /// terminal (`WalrusTerminalView`): otherwise the keyboard stayed wherever it was before.
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isEditable }
+
+  override func mouseDown(with event: NSEvent) {
+    TranscriptCommands.shared.userActed()
+    super.mouseDown(with: event)
+  }
 
   override func becomeFirstResponder() -> Bool {
     let ok = super.becomeFirstResponder()

@@ -152,6 +152,13 @@ public final class Store: @unchecked Sendable {
     }
   }
 
+  /// The index only if it exists and decodes in full: what a lossy read dropped must not look
+  /// deleted to a caller that acts on what is missing.
+  package func loadIfReadable() -> AppState? {
+    guard let (state, losses) = decodeState(), losses == 0 else { return nil }
+    return state
+  }
+
   /// The index to merge into and save back, nil if it can't be read (`load()` would hand back
   /// an empty one). A lossy read is returned too, after keeping a backup of the file, for a
   /// merge that must still go ahead.

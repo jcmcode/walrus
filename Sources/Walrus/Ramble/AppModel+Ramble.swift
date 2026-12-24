@@ -370,12 +370,12 @@ extension AppModel {
       else {
         // The card could have disappeared before git wrote its receipt.
         recovery.discard()
-        if case .success(let wt) = created, !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
+        if case .success(let wt) = created, !reused { _ = await Task.detached { [skills = projectSkills.store] in Git.discardUnusedWorktree(wt, skills: skills) }.value }
         return
       }
       // Disabled while git ran: don't start it on an inert agent; hand the card back.
       if case .success(let wt) = created, config.agent(task.agent)?.enabled != true {
-        if !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
+        if !reused { _ = await Task.detached { [skills = projectSkills.store] in Git.discardUnusedWorktree(wt, skills: skills) }.value }
         updateTask(key, in: id) {
           $0.status = .proposed
           $0.branch = nil

@@ -373,7 +373,9 @@ extension AppModel {
     ) { [weak self] _ in
       MainActor.assumeIsolated {
         self?.notificationPrefs.reload()
+        self?.retryWorktreeRecovery()
         self?.refreshMissingWorktrees()
+        self?.projectSkills.refresh()
       }
     }
     mainWindowKeyChanged()
@@ -415,12 +417,25 @@ extension AppModel {
     }
   }
 
+  /// A saved notification can outlive its source session. Only show the child
+  /// if it still belongs to the chat this entry was filed under.
+  func openNotification(thread: UUID, session: UUID?) {
+    guard isAvailable(thread) else { showMainWindow(); return }
+    SubagentNavigator.shared.close()
+    select(thread)
+    if let session, session != thread, let child = threadInfo(for: session),
+      IslandActivity.owner(of: child, in: threads) == thread
+    {
+      SubagentNavigator.shared.open(.session(threadID: session), owner: thread)
+    }
+  }
+
   /// A click on a banner or one of its buttons. `completion` runs once the click has been
   /// dealt with: for an answer, when the session has taken it or handed it back.
   func handleBanner(action: String?, userInfo: [AnyHashable: Any], completion: @escaping @MainActor () -> Void = {}) {
     switch BannerPayload.response(action: action, userInfo: userInfo) {
-    case .open(let id):
-      select(id)
+    case .open(let id, let session):
+      openNotification(thread: id, session: session)
     case .openURL(let url):
       if let url = URL(string: url) { NSWorkspace.shared.open(url) }
     case .showApp:

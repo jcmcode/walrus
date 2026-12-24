@@ -126,3 +126,39 @@ public enum PromptBuilder {
       : Attachment(kind: .file, path: path, name: name)
   }
 }
+
+/// `@path` mentions in composer text.
+public enum Mentions {
+  /// The mention being typed at `cursor` (UTF-16 offset): `@` at a word start with no
+  /// whitespace between it and the cursor. `range` covers `@query`.
+  public static func active(in text: String, cursor: Int) -> (range: NSRange, query: String)? {
+    let ns = text as NSString
+    guard cursor >= 0, cursor <= ns.length else { return nil }
+    var i = cursor
+    while i > 0 {
+      let c = ns.character(at: i - 1)
+      if c == 0x40 {  // @
+        if i - 1 == 0 || isSpace(ns.character(at: i - 2)) {
+          let r = NSRange(location: i - 1, length: cursor - (i - 1))
+          return (r, ns.substring(with: NSRange(location: i, length: cursor - i)))
+        }
+        return nil
+      }
+      if isSpace(c) { return nil }
+      i -= 1
+    }
+    return nil
+  }
+
+  /// Keep the rest of a mid-message draft intact. Reuse an existing space
+  /// after the token so typing can continue immediately after the completion.
+  package static func replacing(in text: String, cursor: Int, with path: String?) -> (text: String, cursor: Int)? {
+    guard let token = active(in: text, cursor: cursor), let range = Range(token.range, in: text) else { return nil }
+    let hasSpace = text[range.upperBound...].first == " "
+    let replacement = path.map { "@" + $0 + (hasSpace ? "" : " ") } ?? ""
+    let caret = token.range.location + replacement.utf16.count + (hasSpace && path != nil ? 1 : 0)
+    return (text.replacingCharacters(in: range, with: replacement), caret)
+  }
+
+  private static func isSpace(_ c: unichar) -> Bool { c == 0x20 || c == 0x0A || c == 0x09 }
+}

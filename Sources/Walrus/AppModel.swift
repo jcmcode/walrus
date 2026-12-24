@@ -157,6 +157,7 @@ final class AppModel {
     didSet {
       let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
       for id in threadsByID.keys where indexed[id] == nil {
+        worktreeChanges.note(old: threadsByID[id], new: nil)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = nil }
       }
       // The id map already holds the previous records, so finding what changed compares one
@@ -164,6 +165,7 @@ final class AppModel {
       var changed: Set<UUID> = []
       for (id, thread) in indexed where threadsByID[id] != thread {
         changed.insert(id)
+        worktreeChanges.note(old: threadsByID[id], new: thread)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = thread }
       }
       updateSidebarThreads()
@@ -305,6 +307,7 @@ final class AppModel {
   func bringForward(_ id: UUID, focus: Bool = true) {
     if focus {
       quietPane = nil
+      TranscriptCommands.shared.userActed(goingTo: id)
       leaveBoards()  // Picking a session returns to the workspace.
     }
     guard let projectID = paneProject(id), projects.contains(where: { $0.id == projectID }) else { return }
@@ -348,6 +351,9 @@ final class AppModel {
     guard !codeHidesPanes else { return }  // see `revealPanes`
     if quietPane == id { quietPane = nil }
     releaseMarkdownFocus()
+    TranscriptCommands.shared.userActed(goingTo: id)
+    // Still claimed: this is a message being opened, which leaves the keyboard to its find bar.
+    guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
     composerFocus = ComposerFocusRequest(thread: id)
   }
   var lastAgent: String?
@@ -359,12 +365,17 @@ final class AppModel {
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor: UsageMonitor
+  /// Finds messages for the command palette (`AppModel+MessageSearch`).
+  @ObservationIgnored let messageSearch: MessageSearchStore
+  var savedTranscript: ThreadInfo?
   /// Tokens and API-price cost per agent, model and project (Settings > Usage).
   @ObservationIgnored let tokenUsage = TokenUsageStore(url: Snapshots.isIsolatedRun ? nil : TokenUsageStore.defaultURL)
   /// Banked usage resets per agent, read on demand by the expanded usage panel.
   /// Isolated runs get no providers so they never start a real agent.
   @ObservationIgnored let bankedResets = BankedResetStore(
     providers: Snapshots.isIsolatedRun ? [] : nil, hub: UsageHub.shared)
+  let projectSkills: ProjectSkills
+  let sharedMCP: MCPSettings
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   /// Isolated runs get an ephemeral bridge key, private socket path and temp staging dir:
   /// real `bridge.key`, socket and `bridge-sessions` must not be touched by snapshot or E2E runs.
@@ -406,7 +417,17 @@ final class AppModel {
   var inspectorTab: InspectorTab = .diff
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
   var inspectorWide = false
-  var showPalette = false
+  enum PaletteScope { case all, files }
+  var paletteScope: PaletteScope?
+  var showPalette: Bool {
+    get { paletteScope != nil }
+    set { paletteScope = newValue ? .all : nil }
+  }
+
+  func togglePalette(_ scope: PaletteScope) {
+    if !showPalette { showMainWindow() }
+    paletteScope = paletteScope == scope ? nil : scope
+  }
   var showCheckouts = false
   var switchingCheckout: String? {
     didSet {
@@ -617,6 +638,7 @@ final class AppModel {
   @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
   @ObservationIgnored var worktreeEpoch = 0
+  let worktreeChanges = WorktreeChanges()
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
@@ -916,7 +938,10 @@ final class AppModel {
   init(store: Store = Store(), sessionHost host: SessionHostClient? = nil, savedTabs: [UUID: EditorTabs]? = nil) {
     self.sessionHost = host
     self.store = store
+    messageSearch = MessageSearchStore(url: MessageIndex.url(beside: store.stateURL, isolated: Snapshots.isIsolatedRun))
     let stateDir = store.stateURL.deletingLastPathComponent()
+    projectSkills = ProjectSkills(directory: Snapshots.isIsolatedRun ? nil : stateDir)
+    sharedMCP = MCPSettings(directory: Snapshots.isIsolatedRun ? nil : stateDir)
     if Snapshots.isIsolatedRun {
       usageMonitor = UsageMonitor(cacheDir: stateDir.appendingPathComponent("usage"), isolated: true)
       statusWorkDir = stateDir.appendingPathComponent("status")
@@ -965,6 +990,8 @@ final class AppModel {
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     refreshStashedTerminals()  // `spaces`' didSet doesn't run in init
     subagentCoordinator.host = self
+    subagentCoordinator.skillStore = projectSkills.store
+    subagentCoordinator.sharedMCP = sharedMCP.store
     subagentCoordinator.browser = browsers
     browsers.allowExternal = config.browserAllowExternal
     browsers.onOpen = { [weak self] page in
@@ -980,6 +1007,7 @@ final class AppModel {
       return await self.browserAdmission(thread)
     }
     if !Snapshots.isIsolatedRun {
+      retryWorktreeRecovery()
       configureIsland()
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
@@ -988,6 +1016,8 @@ final class AppModel {
           NSLog("walrus: could not install the global subagent skill: %@", error.localizedDescription)
         }
       }
+      sharedMCP.completeProjectList = loaded.isComplete
+      projectSkills.start(self, complete: loaded.isComplete)
       startSessionHost()
       resolveSubmissions()
       syncSubagentBridge()
@@ -1009,6 +1039,7 @@ final class AppModel {
       MainActor.assumeIsolated {
         self?.reapIdleSessions()
         self?.refreshMissingWorktrees()
+        self?.refreshMessageIndex()
       }
     }
     reapTimer?.tolerance = 5
@@ -1566,6 +1597,7 @@ final class AppModel {
 
   /// A click inside a visible pane makes it active without moving keyboard focus.
   func activatePane(_ id: UUID) {
+    TranscriptCommands.shared.userActed(goingTo: id)
     guard workspace.active != id, workspace.threadIDs.contains(id) else { return }
     githubProject = nil
     newChatProject = nil
@@ -1608,7 +1640,9 @@ final class AppModel {
     guard !codeHidesPanes else { return }  // see `revealPanes`
     // The keyboard leaves the markdown panel, so its ⌘S / ⇧⌘P / Esc must stop winning.
     releaseMarkdownFocus()
+    TranscriptCommands.shared.userActed(goingTo: id)
     if let thread = threadInfo(for: id) {
+      guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
       if let session = existingSession(id), OpenInTerminal.isTerminalUI(session) {
         TerminalCache.shared.states[OpenInTerminal.sessionName(thread)]?.requestFocus()
       } else {
@@ -1724,6 +1758,12 @@ final class AppModel {
   }
 
   func unarchiveThread(_ thread: ThreadInfo) {
+    restoreThread(thread)
+    selection = thread.id
+  }
+
+  /// Unarchive without opening it: a subagent is shown over its chat, not in a pane.
+  func restoreThread(_ thread: ThreadInfo) {
     for member in ThreadInfo.subtree(rootedAt: thread.id, in: threads) { browsers.reinstate(thread: member.id) }
     if let s = sessions[thread.id] {
       s.updateThread { $0.archived = false }
@@ -1746,7 +1786,6 @@ final class AppModel {
         spaces.attach(entry.id, to: thread.id, in: thread.projectID, focus: false)
       }
     }
-    selection = thread.id
   }
 
   private func updateSidebarThreads() {
@@ -1919,6 +1958,11 @@ final class AppModel {
     config.availableAgents { installedAgentIDs?.contains($0.id) ?? true }
   }
 
+  func previewFiles(_ files: [String], in cwd: String) {
+    guard Snapshots.isIsolatedRun else { return }
+    fileIndex[cwd] = files
+  }
+
   /// Snapshot-only: pretend these agents are installed.
   func previewInstalledAgents(_ ids: Set<String>?) { installedAgentIDs = ids }
 
@@ -2050,11 +2094,8 @@ final class AppModel {
       self[session: thread.id] = s
       return s
     }
-    s.mcpServersProvider = { [weak self] in
-      guard let self else { return [] }
-      let current = self.threads.first(where: { $0.id == thread.id }) ?? thread
-      return self.subagentCoordinator.mcpServers(for: current)
-    }
+    if let store = projectSkills.store, let project = project(for: thread) { s.projectSkills = (store, project) }
+    subagentCoordinator.attachMCP(to: s)
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.persistTranscript(in: store) { [weak self] in self?.touch(thread.id) }
@@ -2124,13 +2165,25 @@ final class AppModel {
     var p = Project(name: url.lastPathComponent, path: url.path)
     p.color = ProjectColors.next(for: projects)
     projects.append(p)
+    projectSkills.refresh()
     switchProject(p.id)
     persist()
     if githubPollingEnabled { refreshGitHub(p) }
   }
 
   func removeProject(_ project: Project) {
-    guard discardMarkdownDock(for: project.id) else { return }
+    guard projects.contains(where: { $0.id == project.id }) else { return }
+    // Let the user finish saving documents first. Keep the dock, chats and
+    // project intact if we can't remove its private settings.
+    guard discardMarkdownDock(for: project.id, beforeClose: {
+      do {
+        try sharedMCP.forget([project.id])
+        return true
+      } catch {
+        projectPrompts.removalError = error.localizedDescription
+        return false
+      }
+    }) else { return }
     unrestoredTabs[project.id] = nil
     intelligentProjects.remove(project.id)
     cancelStatus(project.id)
@@ -2140,6 +2193,7 @@ final class AppModel {
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads), forgetting: true)
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
+    projectSkills.forget(project.id)
     RemoteAnchor.remove(project)
     if let next = activeProject, workspace.root == nil {
       spaces.activate(next.id, fallback: mostRecentThread(in: next)?.id)
@@ -2168,6 +2222,7 @@ final class AppModel {
       Task.detached { for name in Tmux.sessions() where name == base || name.hasPrefix(base + "-") { Tmux.kill(name) } }
     }
     persist()
+    refreshMessageIndex()
   }
 
   @discardableResult
@@ -2225,6 +2280,7 @@ final class AppModel {
       deleteThreads(deletion)
     }
     persist()
+    refreshMessageIndex()
   }
 
   /// Delete All Archived: one batch, so a worktree two of the threads share is cleaned up once.
@@ -2235,6 +2291,7 @@ final class AppModel {
     guard worktreeIdle(for: deletion.threads) else { return }
     deleteThreads(deletion)
     persist()
+    refreshMessageIndex()
   }
 
   /// The index, sessions and transcript files share an ID namespace. A damaged index gives
@@ -2314,9 +2371,11 @@ final class AppModel {
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }
       browsers.retire(thread: thread.id)
-      guard !thread.isHidden, !Snapshots.isIsolatedRun else { continue }
+      guard !thread.isHidden else { continue }
+      let tabs = TerminalTabStore.shared.removeAll(for: .thread(thread.id))
+      guard !Snapshots.isIsolatedRun else { continue }
       let base = terminalSessionName(thread)
-      let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: .thread(thread.id))
+      let names = [base, OpenInTerminal.sessionName(thread)] + tabs
       for name in names { TerminalCache.shared.remove(name) }
       terminalNames.formUnion(names)
       tabPrefixes.append(base + "-")
@@ -2373,7 +2432,16 @@ final class AppModel {
       for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true { dock.checkout = nil }
     }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
-      defer { Task { @MainActor [weak self] in self?.checkoutsBeingDeleted.subtract(leaving) } }
+      defer {
+        Task { @MainActor [weak self] in
+          self?.checkoutsBeingDeleted.subtract(leaving)
+          if !leaving.isEmpty {
+            self?.worktreeEpoch += 1
+            self?.retryWorktreeRecovery()
+            for id in Set(deletion.threads.map(\.projectID)) { self?.worktreeChanges.refresh(id) }
+          }
+        }
+      }
       // A new worktree's setup still running would start a terminal after this sweep.
       await WorktreeSetupRuns.cancelAndWait(deleted)
       var names = terminalNames
@@ -2393,6 +2461,14 @@ final class AppModel {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
         let exists = FileManager.default.fileExists(atPath: path)
+        let unsaved = await self?.unsavedWorktreeMessage(path)
+        if Git.removalPending(path) || unsaved != nil {
+          await self?.postNotification(AppNotification(
+            kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+            body: unsaved ?? "Worktree removal is unfinished at \(path). Check Worktrees for recovery options.",
+            agent: thread.agent))
+          continue
+        }
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
           if exists {
@@ -2402,6 +2478,8 @@ final class AppModel {
             let result: Result<String?, GitError>
             if let running = await CheckoutProcesses.waitUntilEmpty(path) {
               result = .failure(GitError(running))
+            } else if let reason = await self?.unsavedWorktreeMessage(path) {
+              result = .failure(GitError(reason))
             } else if !Git.isSubagentCheckout(repo: repo, thread: thread) {
               result = .failure(GitError("This isn’t the worktree Walrus made for the subagent any more."))
             } else {
@@ -2420,7 +2498,10 @@ final class AppModel {
         }
         // Removed earlier while the thread stayed: its notes were dropped above.
         guard exists else { continue }
-        await self?.noteWorktreeDeleted(thread, Git.removeWorktreeKeepingBranch(path: path), failed: "Kept worktree")
+        let running = await CheckoutProcesses.waitUntilEmpty(path)
+        let unsavedNow = await self?.unsavedWorktreeMessage(path)
+        let result = (running ?? unsavedNow).map { .failure(GitError($0)) } ?? Git.removeWorktreeKeepingBranch(path: path)
+        await self?.noteWorktreeDeleted(thread, result, failed: "Worktree cleanup needs attention")
       }
       // One notice for the lot: nothing in Walrus names these branches any more.
       if !keptBranches.isEmpty {
@@ -2557,6 +2638,7 @@ final class AppModel {
         if threadInfo(for: info.id) == nil {
           guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
           threads.append(info)
+          if info.isWorktree { projectSkills.refresh() }
           persist()
         }
         // The host supplies every row on a first delivery.
@@ -2571,6 +2653,7 @@ final class AppModel {
       host.onFailure = { [weak self] message in
         guard let self else { return }
         sessionHostError = message
+        retryWorktreeRecovery()
         postNotification(AppNotification(kind: .error, title: "Session host disconnected", body: message))
         for s in sessions.values where s.thread.isStatusAgent != true && (s.isBusy || s.isConnected) {
           s.status = .error
@@ -2585,6 +2668,7 @@ final class AppModel {
         sessionHostError = nil
         for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
         host.reconnect(Array(sessions.values))
+        retryWorktreeRecovery()
       }
       sessionHostUpdatePending = host.isStale
     } catch {
@@ -2678,13 +2762,13 @@ final class AppModel {
     githubIssueDrafts.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
+    TerminalTabStore.shared.flush()
   }
 
   // MARK: - Terminals
 
-  func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int = 0) -> String {
-    let base = Tmux.threadSessionName(thread.id)
-    return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
+  func terminalSessionName(_ thread: ThreadInfo) -> String {
+    Tmux.threadSessionName(thread.id)
   }
 
   // MARK: In-app notification feed
@@ -2714,7 +2798,7 @@ final class AppModel {
   func open(_ n: AppNotification) {
     markNotificationRead(n.id)
     if let t = n.threadID, isAvailable(t) {
-      select(t)
+      openNotification(thread: t, session: n.sessionID)
     } else if let t = n.threadID, threadInfo(for: t)?.archived == true {
       selection = t  // shown on its own, as from the sidebar's archive
       showMainWindow()

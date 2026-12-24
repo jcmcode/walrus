@@ -38,10 +38,10 @@ package final class SQLiteFile {
 
   package struct Row {
     fileprivate let s: OpaquePointer
-    func int(_ i: Int32) -> Int { Int(sqlite3_column_int64(s, i)) }
+    package func int(_ i: Int32) -> Int { Int(sqlite3_column_int64(s, i)) }
     func double(_ i: Int32) -> Double { sqlite3_column_double(s, i) }
     func text(_ i: Int32) -> String { sqlite3_column_text(s, i).map { String(cString: $0) } ?? "" }
-    func data(_ i: Int32) -> Data {
+    package func data(_ i: Int32) -> Data {
       sqlite3_column_blob(s, i).map { Data(bytes: $0, count: Int(sqlite3_column_bytes(s, i))) } ?? Data()
     }
   }

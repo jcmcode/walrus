@@ -45,6 +45,7 @@ struct ChromeIconButton: View {
     .buttonStyle(.plain)
     .onHover { hover = $0 }
     .help(help)
+    .accessibilityLabel(help)
   }
 
   private var foreground: Color {

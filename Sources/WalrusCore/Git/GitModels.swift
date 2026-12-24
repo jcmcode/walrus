@@ -12,6 +12,8 @@ public struct GitFileChange: Equatable, Hashable, Sendable, Identifiable {
   public var area: Area
   /// Status letter: M A D R C T U ? (untracked is "?").
   public var status: Character
+  /// An unmerged path has no single index version to restore.
+  package var canDiscard: Bool { area != .staged && status != "U" }
   public var id: String { "\(area.rawValue):\(path)" }
   public init(path: String, origPath: String? = nil, area: Area, status: Character) {
     self.path = path
@@ -41,6 +43,10 @@ public struct GitWorktree: Equatable, Sendable {
   public var isBare = false
   public var isDetached = false
   public var isLocked = false
+  /// A lost journal must never turn Walrus's own lock into an invitation
+  /// to unlock and prune. The reason is a warning only, never proof of identity.
+  var removalID: UUID?
+  package var removalInProgress: Bool { removalID != nil || Git.removalPending(path) }
   public var isPrunable = false
   public init(path: String) { self.path = path }
 }
@@ -203,6 +209,10 @@ extension Git {
         cur?.isDetached = true
       } else if l.hasPrefix("locked") {
         cur?.isLocked = true
+        let prefix = "locked Walrus removal "
+        if l.hasPrefix(prefix) {
+          cur?.removalID = UUID(uuidString: String(l.dropFirst(prefix.count)).trimmingCharacters(in: .newlines))
+        }
       } else if l.hasPrefix("prunable") {
         cur?.isPrunable = true
       }
@@ -442,7 +452,7 @@ extension Git {
   }
 
   public static func worktrees(_ cwd: String) -> [GitWorktree] {
-    let r = git(cwd, ["worktree", "list", "--porcelain", "-z"])
+    let r = git(cwd, ["--no-optional-locks", "worktree", "list", "--porcelain", "-z"])
     return r.ok ? placingMainFolder(parseWorktrees(r.stdout), seenFrom: cwd) : []
   }
 
@@ -461,7 +471,11 @@ extension Git {
   public static func removeWorktree(repo: String, path: String, force: Bool = false)
     -> Result<Void, GitError>
   {
-    result(git(repo, ["worktree", "remove"] + (force ? ["--force"] : []) + ["--", path]))
+    guard let checkout = worktrees(repo).dropFirst().first(where: { $0.path == realPath(path) }) else {
+      return .failure(GitError("This is not a linked worktree of the project."))
+    }
+    // Force permits saving edits. It never bypasses inventory or journal checks.
+    return removeWorktreeSaving(path: path, cleanCheckout: force ? nil : checkout).map { _ in () }
   }
 }
 

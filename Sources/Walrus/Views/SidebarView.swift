@@ -33,6 +33,7 @@ struct SidebarView: View {
   @AppStorage("sidebarAllProjects") private var allProjectsStored = false
   /// Snapshots force a mode without touching user defaults.
   var allProjectsOverride: Bool?
+  var worktreePreview: (rows: [WorktreeSummary], open: Bool)?
 
   init(allProjectsOverride: Bool? = nil, initialFilter: String = "", openArchives: Set<UUID> = []) {
     self.allProjectsOverride = allProjectsOverride
@@ -298,9 +299,12 @@ struct SidebarView: View {
 
   /// The archive at the foot of a project's list. A filter opens it on its matches.
   @ViewBuilder private func projectArchive(_ project: Project, archived: [ThreadInfo]) -> some View {
+    if !filtering, !project.isRemote { WorktreeSection(project: project, preview: worktreePreview).id(project.id) }
     if !archived.isEmpty {
       archivedSection(archived, in: project).padding(.top, 10)
     }
+    if !filtering, !project.isRemote { MCPServerSection(project: project).id("mcp-\(project.id)") }
+    if !filtering, !project.isRemote { SkillSection(project: project).id("skills-\(project.id)") }
   }
 
   /// "All projects": every project with its threads, grouped (the pre-spaces sidebar).
@@ -1344,7 +1348,9 @@ struct StatusDot: View {
         .opacity(status == .idle ? 0.35 : 1)
     }
     .frame(width: 12 * scale, height: 12 * scale)
-    .help(status.rawValue)
+    .help(threadStatusLabel(status))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(threadStatusLabel(status))
   }
 
   static func color(for status: ThreadStatus) -> Color {
@@ -1363,6 +1369,7 @@ struct StatusDot: View {
 /// dots pulse a few times and then hold the wide halo, since a row can wait on the user for
 /// hours. In the background (and in snapshots) the halo holds still.
 private struct StatusHalo: NSViewRepresentable {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   /// Passed in rather than read in `updateNSView`, so a theme switch changes this value and
   /// SwiftUI updates the view, without relying on Observation tracking the update.
   let color: Color
@@ -1372,7 +1379,7 @@ private struct StatusHalo: NSViewRepresentable {
   func makeNSView(context: Context) -> HaloView { HaloView() }
 
   func updateNSView(_ view: HaloView, context: Context) {
-    view.show(color: NSColor(color), repeats: repeats, animate: foreground)
+    view.show(color: NSColor(color), repeats: repeats, animate: foreground && !reduceMotion)
   }
 
   final class HaloView: NSView {

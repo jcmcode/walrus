@@ -8,17 +8,20 @@ struct FileSearch: Equatable, Sendable {
   let paths: [String]
   let query: String
   let limit: Int
+  /// Leave out files that merely have the query's letters somewhere (`PaletteFilter`).
+  let named: Bool
 
-  init?(cwd: String, paths: [String], query: String?, limit: Int) {
+  init?(cwd: String, paths: [String], query: String?, limit: Int, named: Bool = false) {
     guard let query, !query.isEmpty, !paths.isEmpty else { return nil }
     self.cwd = cwd
     self.paths = paths
     self.query = query
     self.limit = limit
+    self.named = named
   }
 
   @concurrent func run() async -> [FileIndex.Match] {
-    FileIndex.matches(paths, query: query, limit: limit)
+    named ? PaletteFilter.files(in: paths, query: query, limit: limit) : FileIndex.matches(paths, query: query, limit: limit)
   }
 
   struct Results {

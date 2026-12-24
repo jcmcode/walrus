@@ -8,6 +8,26 @@ public struct GitError: Error, Sendable {
 
 /// Git operations (shelling out to `git`). Synchronous: call off the main thread.
 public enum Git {
+  /// A new checkout must never inherit another chat's recreation notes.
+  /// Hold the same lock as removal and recreate through the post-checkout hook.
+  static func freshCheckout(_ repo: String, path: String, create: () throws(GitError) -> Shell.Result)
+    throws(GitError) -> Shell.Result
+  {
+    let lock = try removalLock(path)
+    defer { close(lock) }
+    guard !removalPending(path) else { throw GitError("Removal pending at \(path).") }
+    let existed = entryExists(path + "/.git")
+    let result = try create()
+    if result.ok || (!existed && entryExists(path + "/.git")) {
+      let bases = removedWorktreeRefBases(path)
+      try markReplacement(path, repo: repo, bases: bases)
+      if !forgetRemovedWorktree(repo: repo, refBases: bases) {
+        throw GitError("Checkout created at \(path), but old recreation notes remain. Check permissions on the Git refs.")
+      }
+    }
+    return result
+  }
+
   /// Create `<root>/<branch>` worktree on a new branch (or existing branch).
   /// root "sibling" → `<repo>.worktrees/<branch>` next to the repo.
   public static func addWorktree(repo: String, branch: String, root: String)
@@ -16,7 +36,8 @@ public enum Git {
     let path = worktreePath(repo: repo, branch: branch, root: root)
     let exists = g(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).ok
     let args = exists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path]
-    let r = g(repo, args)
+    let r: Shell.Result
+    do { r = try freshCheckout(repo, path: path) { g(repo, args) } } catch { return .failure(error) }
     return r.ok ? .success(path) : .failure(fail(r))
   }
 
@@ -54,15 +75,20 @@ public enum Git {
     guard rev.ok else { return .failure(fail(rev)) }
     let head = rev.stdout.trimmingCharacters(in: .newlines)
     let path = worktreePath(repo: repo, branch: branch, root: root)
+    guard !removalPending(path) else { return .failure(GitError("Removal pending at \(path).")) }
     guard !FileManager.default.fileExists(atPath: path) else {
       return .failure(GitError("The worktree destination already exists at \(path)."))
     }
     // Acquire a new branch before checkout. A name collision belongs to someone else,
     // and even a failed checkout hook can leave a registered worktree behind.
-    let create = g(repo, ["branch", "--no-track", "--", branch, head])
-    guard create.ok else { return .failure(fail(create)) }
     var created = NewWorktree(repo: repo, path: path, branch: branch, head: head)
-    let checkout = g(repo, ["worktree", "add", "--", path, branch])
+    let checkout: Shell.Result
+    do {
+      checkout = try freshCheckout(repo, path: path) { () throws(GitError) in
+        _ = try checked(g(repo, ["branch", "--no-track", "--", branch, head]))
+        return g(repo, ["worktree", "add", "--", path, branch])
+      }
+    } catch { return .failure(error) }
     guard checkout.ok else {
       if checkout.status == 124 {
         // A checkout hook can outlive the timed-out Git process and still be writing here.
@@ -88,8 +114,10 @@ public enum Git {
   ) -> Result<(worktree: NewWorktree, reused: Bool), GitError> {
     if let repo = mainWorktreePath(cwd) {
       let path = worktreePath(repo: repo, branch: branch, root: root)
+      guard !removalPending(path) else { return .failure(GitError("Removal pending at \(path).")) }
       let expected = ClientFS.canonical(path)
       if let w = worktrees(cwd).first(where: { $0.branch == branch && ClientFS.canonical($0.path) == expected }) {
+        guard !w.removalInProgress else { return .failure(GitError("Removal pending at \(path). Check Worktrees for recovery options.")) }
         let token = recovery?.recover(at: path, branch: branch)
         return .success((NewWorktree(repo: repo, path: w.path, branch: branch, head: w.head ?? "", freshToken: token), true))
       }

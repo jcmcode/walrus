@@ -6,6 +6,7 @@ import WalrusCore
 struct ProjectPrompts {
   /// Asks the user to confirm before `removeProject` forgets the project's threads.
   var removal: Project?
+  var removalError: String?
   var rename: Project?
   var renameText = ""
 }

@@ -162,7 +162,7 @@ extension GitGraphSnapshots {
     ]
   }
 
-  private static func mergePlan() -> GitOperationPlan {
+  static func mergePlan() -> GitOperationPlan {
     var plan = GitOperationPlan(
       operation: .merge(.init("fix-login"), into: "main", fastForward: false), checkout: "/Users/dev/walrus",
       branch: "main", title: "Merge fix-login into main", headline: "Add fix-login's 3 commits to main.",

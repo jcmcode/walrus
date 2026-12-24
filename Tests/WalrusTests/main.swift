@@ -1,10 +1,26 @@
 import Foundation
 import WalrusCore
 
+if CommandLine.arguments.dropFirst().first == "--removal-worker" {
+  removalTestWorker(Array(CommandLine.arguments.dropFirst(2)))
+}
+
 // Exercise the production host entry point even when SwiftPM built only walrus-tests.
 if CommandLine.arguments.dropFirst().first == "--session-host" {
   try MainActor.assumeIsolated { try SessionHostClient.runHelper() }
   exit(0)
+}
+
+if CommandLine.arguments.dropFirst().first == "--mcp-exec-fixture" {
+  try runMCPExecFixture()
+}
+
+if CommandLine.arguments.dropFirst().first == "--refresh-skills" {
+  try skillRefreshChild()
+}
+
+if CommandLine.arguments.dropFirst().first == "--skills-race" {
+  try skillRaceChild()
 }
 
 // Or as the link that keeps a device's agent connected.
@@ -12,9 +28,43 @@ if CommandLine.arguments.dropFirst().first == "--device-link" { RemoteLink.run()
 
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
+  ("removal-recovery", interruptedRemovalTests),
+  ("removal-interference", worktreeInterferenceTests),
+  ("removal-layout.copied", worktreeCopiedPackagesTests),
+  ("removal-layout.mirrors", worktreeMirrorTests),
+  ("removal-layout.installed", worktreeInstalledPackageTests),
+  ("removal-layout.generated", worktreeGeneratedFilesTests),
+  ("removal-extra.packages", worktreeManyPackagesTests),
+  ("removal-crash", worktreeCrashTests),
+  ("removal-extra.volumes", worktreeVolumeTests),
+  ("removal-extra.stress", worktreeStressTests),
+  ("removal-extra.late", worktreeLateRemovalTests),
+  ("removal-protection.loss", worktreeLossTests),
+  ("removal-protection.dependencies", worktreeDependencyTests),
   ("handoff.workspace", handoffWorkspaceTests),
   ("launch.activation", launchActivationTests),
   ("setup.check", setupCheckTests),
+  ("skills.import", skillImportTests),
+  ("skills.sync", skillSyncTests),
+  ("skills.scope", skillScopeTests),
+  ("skills.safety", skillSafetyTests),
+  ("skills.recovery", skillRecoveryTests),
+  ("skills.host", skillHostTests),
+  ("skills.review.speed", skillSpeedTests),
+  ("skills.review.download", skillDownloadTests),
+  ("skills.review.damage", skillDamageTests),
+  ("skills.review.output", skillOutputTests),
+  ("skills.review.layout", skillLayoutTests),
+  ("skills.review.gitreview", skillGitReviewTests),
+  ("skills.review.volume", skillVolumeTests),
+  ("skills.regression.race", skillRaceTests),
+  ("skills.regression.record", skillRecordTests),
+  ("skills.regression.sibling", skillSiblingTests),
+  ("skills.regression.saved", skillSavedTests),
+  ("skills.regression.collection", skillCollectionTests),
+  ("skills.regression.deadline", skillDeadlineTests),
+  ("skills.regression.timeout", skillTimeoutTests),
+  ("skills.live", skillLiveTests),
   ("remote.live", remoteLiveTests),
   ("remote.node.live", remoteNodeLiveTests),
   ("remote.git.live", remoteGitLiveTests),
@@ -25,6 +75,12 @@ runSuites([
   ("store", storeTests),
   ("state.tolerant-decode", stateTolerantDecodeTests),
   ("state.lossy-entry", stateLossyEntryPointTests),
+  ("mcp.shared", sharedMCPTests),
+  ("mcp.launch", mcpLaunchTests),
+  ("mcp.probe", mcpProbeTests),
+  ("mcp.http", mcpHTTPTests),
+  ("mcp.helper", mcpHelperTests),
+  ("mcp.host", mcpHostTests),
   ("session.launchOptions", threadLaunchOptionsTests),
   ("session.launch-settings", launchSettingsTests),
   ("session.launch-settings.live", launchSettingsSessionTests),
@@ -79,6 +135,7 @@ runSuites([
   ("sessions.host-channel", hostControlChannelTests),
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
+  ("tmux.drawer", terminalDrawerTests),
   ("tmux.type", tmuxTypeTests),
   ("tmux.dead", tmuxDeadParsingTests),
   ("acp.rpc-lingering", rpcLingeringStdoutTests),
@@ -96,6 +153,18 @@ runSuites([
   ("transcript-tools.navigation", transcriptNavigationTests),
   ("transcript-tools.search", transcriptSearchTests),
   ("transcript-tools.markdown", transcriptMarkdownTests),
+  ("messages.match", messageSearchMatchTests),
+  ("messages.rank", messageSearchRankTests),
+  ("messages.snippet", messageSearchSnippetTests),
+  ("messages.chats", messageSearchChatTests),
+  ("messages.update", messageSearchUpdateTests),
+  ("messages.damage", messageSearchDamageTests),
+  ("messages.cancel", messageSearchCancelTests),
+  ("messages.scrub", messageSearchScrubTests),
+  ("messages.store", messageSearchStoreTests),
+  ("messages.palette", messageSearchPaletteTests),
+  ("messages.bench", messageSearchBench),
+  ("messages.measure", messageSearchMeasure),
   ("busy-streak", busyStreakTests),
   ("sidebar-groups", threadGroupTests),
   ("sidebar-group-drag", sidebarGroupDragTests),
@@ -143,6 +212,7 @@ runSuites([
   ("acp.streaming.subagents", acpStreamingSubagentTests),
   ("acp.fixtures", acpFixtureTests),
   ("chat.attachments", chatAttachmentTests),
+  ("chat.mentions", chatMentionTests),
   ("chat.staging", attachmentStagingTests),
   ("composer.drafts", draftStoreTests),
   ("composer.history", promptHistoryTests),
@@ -192,6 +262,13 @@ runSuites([
   ("browser.protocol", browserProtocolTests),
   ("browser.policy", browserURLPolicyTests),
   ("browser.reply", browserReplyTests),
+  ("browser.network", browserNetworkTests),
+  ("browser.page-size", browserPageSizeTests),
+  ("browser.picked-element", browserPickedElementTests),
+  ("browser.log", browserLogTests),
+  ("browser.local-servers", localServerTests),
+  ("browser.activity", browserActivityTests),
+  ("browser.older-builds", browserOlderBuildTests),
   ("browser.config", browserConfigTests),
   ("browser.relay", browserRelayTests),
   ("browser.bridge", browserBridgeTests),
@@ -236,6 +313,11 @@ runSuites([
   ("landing.log-fetch", landingLogFetchTests),
   ("landing.checks", landingChecksTests),
   ("cleanup.gitcore", cleanupGitCoreTests),
+  ("worktree-sidebar.preflight", worktreePreflightTests),
+  ("worktree-sidebar.identity", worktreeIdentityTests),
+  ("worktree-sidebar.rebase", worktreeRebaseTests),
+  ("worktree-sidebar.summary", worktreeSummaryTests),
+  ("worktree-sidebar.size", worktreeSizeTests),
   ("worktree-recreate", worktreeRecreateTests),
   ("terminal.project-commands", projectCommandsTests),
   ("terminal.saved-commands", terminalCommandsTests),

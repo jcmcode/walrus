@@ -788,8 +788,8 @@ extension AppModel {
   /// A project is going away: offer to save its unsaved documents, then drop its panel.
   /// False keeps the project: a save was refused or cancelled, and closing the document
   /// would lose what the user asked to keep.
-  func discardMarkdownDock(for project: UUID) -> Bool {
-    guard let dock = markdownDocks[project] else { return true }
+  func discardMarkdownDock(for project: UUID, beforeClose: () -> Bool) -> Bool {
+    guard let dock = markdownDocks[project] else { return beforeClose() }
     let dirty = dock.docs.filter(\.isDirty)
     if !dirty.isEmpty {
       let alert = NSAlert(
@@ -800,6 +800,7 @@ extension AppModel {
         buttons: ["Save", "Don't Save"], destructive: 1)
       if alert.runModal() == .alertFirstButtonReturn, !saveDirty(dirty) { return false }
     }
+    guard beforeClose() else { return false }
     markdownDocks[project] = nil
     for doc in dock.docs { doc.close() }
     return true

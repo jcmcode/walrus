@@ -1,0 +1,172 @@
+import CryptoKit
+import Foundation
+
+extension SkillFiles.Entry {
+  var digest: String {
+    guard let data else { return "-" }
+    return "\(mode):" + Data(SHA256.hash(data: data)).base64EncodedString()
+  }
+}
+
+extension SkillFiles {
+  var manifest: [String: String] { entries.mapValues(\.digest) }
+
+  /// Only read files we placed. A script can create arbitrary amounts of output
+  /// beside them, so neither a review limit nor its output should freeze a copy.
+  static func placed(in folder: SkillFolder, stamp: SkillStamp) throws -> Self {
+    guard let manifest = stamp.files else { return try scan(folder) }
+    var files = Self()
+    func visit(_ dir: SkillFolder, _ prefix: String) throws {
+      for name in try dir.names() {
+        let path = prefix + name
+        guard manifest[path] != nil, let info = try dir.info(name) else { continue }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+          try files.add(path, data: nil, mode: 0, importing: false)
+          try visit(SkillFolder(name, in: dir.fd), path + "/")
+        case S_IFREG:
+          try files.add(path, data: dir.read(name), mode: Int(info.st_mode & 0o111), importing: false)
+        default: throw SkillProblem("Check the changed file at \(path).")
+        }
+      }
+    }
+    try visit(folder, "")
+    return files
+  }
+
+  /// Hard links on the same disk let a running script finish writing to an
+  /// already-open output file. Never follow a link or overwrite new skill files.
+  static func carry(from source: SkillFolder, to target: SkillFolder, placed: [String: String],
+    prefix: String = "") throws
+  {
+    for name in try source.names() {
+      let path = prefix + name
+      guard let info = try source.info(name) else { continue }
+      if info.st_mode & S_IFMT == S_IFDIR {
+        if let existing = try target.info(name), existing.st_mode & S_IFMT != S_IFDIR { continue }
+        if placed[path] != nil, try target.info(name) == nil {
+          // Skip an obsolete directory if it has no generated content.
+          let child = try SkillFolder(name, in: source.fd)
+          if try !hasExtras(child, placed: placed, prefix: path + "/") { continue }
+        }
+        let destination = try SkillFolder(name, in: target.fd, create: true)
+        try carry(from: SkillFolder(name, in: source.fd), to: destination, placed: placed, prefix: path + "/")
+      } else if placed[path] == nil {
+        guard linkat(source.fd, name, target.fd, name, 0) == 0 else {
+          // A new library file wins at this path. Its predecessor remains
+          // available in the retired copy, outside agent discovery.
+          if errno == EEXIST { continue }
+          throw skillIO(path)
+        }
+      }
+    }
+  }
+
+  private static func hasExtras(_ folder: SkillFolder, placed: [String: String], prefix: String) throws -> Bool {
+    for name in try folder.names() {
+      let path = prefix + name
+      guard let digest = placed[path] else { return true }
+      if digest == "-", try hasExtras(SkillFolder(name, in: folder.fd), placed: placed, prefix: path + "/") { return true }
+    }
+    return false
+  }
+}
+
+struct RetiredSkill: Codable, Equatable {
+  var parent: String
+  var id: UUID
+  var stamp: SkillStamp
+  var date: Date? = Date()
+  var name: String { "walrus-skill-" + id.uuidString }
+  var path: String { parent + "/" + name }
+
+  /// A second pass after interruption sees just a subset. Only unlink a
+  /// matching placed file or a redundant hard link to a carried output.
+  func clean(live: SkillFolder?) throws -> Bool {
+    if access(parent, F_OK) != 0 && errno == ENOENT { return true }
+    let base = try SkillFolder(parent)
+    guard let info = try base.info(name) else { return true }
+    guard stamp.owns(info) else { return false }
+    let folder = try SkillFolder(name, in: base.fd)
+    var manifest = stamp.files
+    if manifest == nil {
+      let old = try SkillFiles.scan(folder)
+      guard old.hash == stamp.hash || old.entries.isEmpty else { return false }
+      manifest = old.manifest
+    }
+    func visit(_ dir: SkillFolder, _ current: SkillFolder?, _ prefix: String) throws {
+      let entries = try dir.names()
+      for leaf in entries {
+        let path = prefix + leaf
+        guard let info = try dir.info(leaf) else { continue }
+        let digest = manifest?[path]
+        if info.st_mode & S_IFMT == S_IFDIR {
+          let child = try SkillFolder(leaf, in: dir.fd)
+          let active = current.flatMap { try? SkillFolder(leaf, in: $0.fd) }
+          try visit(child, active, path + "/")
+          if digest == "-" || active != nil { _ = unlinkat(dir.fd, leaf, AT_REMOVEDIR) }
+        } else {
+          if let digest {
+            guard info.st_mode & S_IFMT == S_IFREG,
+              try SkillFiles.Entry(data: dir.read(leaf), mode: Int(info.st_mode & 0o111)).digest == digest else { continue }
+          } else {
+            guard let active = try current?.info(leaf), active.st_dev == info.st_dev,
+              active.st_ino == info.st_ino, info.st_nlink > 1 else { continue }
+          }
+          guard try dir.info(leaf)?.st_ino == info.st_ino else { continue }
+          if unlinkat(dir.fd, leaf, 0) != 0 { throw skillIO(path) }
+        }
+      }
+    }
+    try visit(folder, live, "")
+    if unlinkat(base.fd, name, AT_REMOVEDIR) == 0 { return true }
+    if errno == ENOTEMPTY { return false }
+    throw skillIO(name)
+  }
+}
+
+
+struct SavedSkill: Codable, Equatable {
+  let name: String
+  let project: UUID
+  let checkout: String
+  let location: String
+  let edited: Bool
+  let stamp: SkillStamp
+
+  func folder() throws -> SkillFolder {
+    let folder = try SkillFolder(location)
+    var info = stat()
+    guard fstat(folder.fd, &info) == 0, stamp.owns(info) else { throw SkillProblem("The saved folder changed.") }
+    return folder
+  }
+
+  /// A carried file now has the very same inode in the live copy.
+  /// Remove only those duplicate links. Collisions stay in Saved Files.
+  func restored(to live: SkillFolder?) throws -> Bool {
+    let id = String((location as NSString).lastPathComponent.dropFirst("walrus-skill-".count))
+    guard !edited, let uuid = UUID(uuidString: id) else { return false }
+    return try RetiredSkill(parent: (location as NSString).deletingLastPathComponent,
+      id: uuid, stamp: stamp).clean(live: live)
+  }
+}
+
+extension SkillFiles {
+  /// Keep additions such as references and helper scripts, but don't turn
+  /// generated output into instructions for every selected project.
+  static func edited(_ folder: SkillFolder, placed: [String: String]?) throws -> Self {
+    try scan(folder, importing: true, excluding: { path in
+      placed?[path] == nil && ["__pycache__", "output", ".DS_Store"].contains((path as NSString).lastPathComponent)
+    })
+  }
+
+  static func meaningful(_ folder: SkillFolder, depth: Int = 0) throws -> Bool {
+    guard depth <= 32 else { return true }
+    for name in try folder.names() where !["__pycache__", ".DS_Store"].contains(name) {
+      if let child = try? SkillFolder(name, in: folder.fd) {
+        if try meaningful(child, depth: depth + 1) { return true }
+      } else { return true }
+    }
+    return false
+  }
+}

@@ -1,5 +1,142 @@
 import Foundation
 
+/// What a "Merge into <base>" click would do, worked out before anything changes so the
+/// confirmation can say exactly what will land where, or why it can't.
+public struct MergePlan: Equatable, Sendable {
+  /// Everything the plan is derived from. Kept separate from the Git calls so the wording
+  /// and the order of refusals can be tested without a repository.
+  public struct Facts: Equatable, Sendable {
+    public var worktree: String
+    /// Main checkout, nil when `worktree` isn't in a Git repository.
+    public var mainRepo: String?
+    /// True when `worktree` is the main checkout itself, not a linked worktree.
+    public var isMainCheckout = false
+    /// The worktree's branch, nil on a detached HEAD.
+    public var branch: String?
+    public var base: String?
+    /// The main checkout's branch, nil on a detached HEAD.
+    public var mainBranch: String?
+    /// Uncommitted changes to tracked files in the main checkout.
+    public var mainDirty = false
+    /// A merge, rebase, cherry-pick, revert or bisect is unfinished in the main checkout.
+    public var mainBusy = false
+    /// Commit the worktree's branch points at, nil when it can't be read.
+    public var tip: String?
+    /// Commit the base branch points at, nil when it can't be read.
+    public var baseTip: String?
+    public var ahead = 0
+    /// Uncommitted or untracked files in the worktree. They are not part of the branch.
+    public var worktreeDirty = false
+    public var conflicts: [String] = []
+    public var checkFailure: String?
+
+    public init(worktree: String, mainRepo: String? = nil) {
+      self.worktree = worktree
+      self.mainRepo = mainRepo
+    }
+  }
+
+  public var branch: String
+  public var base: String
+  public var mainRepo: String
+  /// The commit `branch` pointed at when the plan was read. This, not whatever the branch
+  /// points at later, is what the confirmed merge brings in.
+  public var tip: String
+  /// The commit `base` pointed at when the plan was read: what the confirmed merge lands on.
+  /// A base that has moved since is a different merge, and is asked about again.
+  public var baseTip: String
+  /// Commits on `branch` that `base` doesn't have.
+  public var ahead: Int
+  public var worktreeDirty: Bool
+  public var conflicts: [String]
+  /// Why the merge can't run. Nil means it can.
+  public var refusal: String?
+
+  public var canMerge: Bool { refusal == nil }
+
+  /// True when `other` describes the merge the user was shown: same branch and commit, same
+  /// target and the commit it is at, same verdict. Uncommitted work in the worktree comes and goes while an agent runs and
+  /// is never merged, so it doesn't count.
+  public func sameConfirmation(as other: MergePlan) -> Bool {
+    branch == other.branch && base == other.base && mainRepo == other.mainRepo && tip == other.tip
+      && baseTip == other.baseTip && ahead == other.ahead && refusal == other.refusal
+  }
+
+  public init(_ f: Facts) {
+    branch = f.branch ?? ""
+    base = f.base ?? ""
+    mainRepo = f.mainRepo ?? ""
+    tip = f.tip ?? ""
+    baseTip = f.baseTip ?? ""
+    ahead = f.ahead
+    worktreeDirty = f.worktreeDirty
+    conflicts = f.conflicts
+    refusal = Self.refusal(f)
+  }
+
+  public func action(hasChat: Bool) -> String? {
+    if canMerge { return "Merge" }
+    return hasChat && !conflicts.isEmpty ? "Ask Agent to Resolve…" : nil
+  }
+
+  public var resolutionRequest: String? {
+    guard !conflicts.isEmpty else { return nil }
+    return "In this worktree, merge '\(base)' into '\(branch)'. Preserve local changes and resolve the conflicts in:\n"
+      + conflicts.map { "- " + $0.debugDescription }.joined(separator: "\n")
+      + "\nRun the project's checks and commit the resolution. Do not push."
+  }
+
+  /// First reason that applies, most fundamental first.
+  static func refusal(_ f: Facts) -> String? {
+    guard f.mainRepo != nil else { return "This thread's folder isn't a Git worktree." }
+    if f.isMainCheckout {
+      return "This thread works in the main checkout, so it has no separate branch to merge."
+    }
+    guard let branch = f.branch else {
+      return "The worktree is on a detached HEAD. Check out a branch there first."
+    }
+    guard let base = f.base else {
+      return "Couldn't find a base branch (origin's default branch, main or master)."
+    }
+    if branch == base { return "The worktree is already on '\(base)'." }
+    if !f.conflicts.isEmpty {
+      return "'\(branch)' conflicts with '\(base)' in these files:\n\n" + f.conflicts.joined(separator: "\n")
+    }
+    if let e = Git.baseCheckoutRefusal(
+      base: base, current: f.mainBranch, dirty: f.mainDirty, busy: f.mainBusy)
+    {
+      return e.message
+    }
+    if f.tip == nil { return "Couldn't read the commit '\(branch)' points at." }
+    if f.baseTip == nil { return "Couldn't read the commit '\(base)' points at." }
+    if f.ahead == 0 { return "'\(branch)' has no commits that aren't already on '\(base)'." }
+    return f.checkFailure
+  }
+
+  public var title: String {
+    if branch.isEmpty || base.isEmpty { return "Can't merge this thread's branch" }
+    return canMerge ? "Merge '\(branch)' into '\(base)'?" : "Can't merge '\(branch)' into '\(base)'"
+  }
+
+  /// Body of the confirmation: the count, the target and the uncommitted-work warning, or
+  /// the refusal.
+  public var message: String {
+    if let refusal { return refusal }
+    let path = (mainRepo as NSString).abbreviatingWithTildeInPath
+    var s = "\(commits) from '\(branch)' will be merged into '\(base)' in \(path) with a merge commit. "
+      + "Nothing is pushed, and a conflict cancels the merge."
+    if worktreeDirty {
+      s += "\n\nThe worktree has uncommitted changes. They will NOT be merged: commit them first to include them."
+    }
+    return s
+  }
+
+  /// One line for the notification feed after a successful merge.
+  public var successSummary: String { "Merged '\(branch)' into '\(base)' (\(commits)). Not pushed." }
+
+  private var commits: String { ahead == 1 ? "1 commit" : "\(ahead) commits" }
+}
+
 /// The repository a pull request is opened in, as `gh repo view` names it for this checkout.
 /// With a fork this is the upstream repository, not the remote the branch is pushed to.
 public struct PullRequestRepository: Equatable, Sendable {
@@ -352,7 +489,37 @@ extension Git {
 
   /// Full commit id of `rev`, nil when it doesn't name a commit.
   static func commitID(_ cwd: String, _ rev: String) -> String? {
-    output(g(cwd, ["rev-parse", "--verify", "--quiet", rev + "^{commit}"]))
+    output(g(cwd, ["--no-optional-locks", "rev-parse", "--verify", "--quiet", rev + "^{commit}"]))
+  }
+
+  /// Reads everything `MergePlan` needs. Changes nothing. Synchronous: call off the main thread.
+  public static func mergePlan(worktree cwd: String) -> MergePlan {
+    var f = MergePlan.Facts(worktree: cwd)
+    guard let top = topLevel(cwd), let main = mainWorktreePath(cwd) else { return MergePlan(f) }
+    f.mainRepo = main
+    let real = { (p: String) in URL(fileURLWithPath: p).resolvingSymlinksInPath().path }
+    f.isMainCheckout = real(top) == real(main)
+    f.branch = currentBranch(cwd)
+    f.base = baseBranch(main)
+    f.mainBranch = currentBranch(main)
+    f.mainDirty = hasTrackedChanges(main)
+    f.mainBusy = operationInProgress(main)
+    if let branch = f.branch, let base = f.base {
+      f.tip = commitID(main, "refs/heads/\(branch)")
+      f.baseTip = commitID(main, "refs/heads/\(base)")
+      // Counted from the commit, so the number shown belongs to what will be merged.
+      if let tip = f.tip, let onto = f.baseTip, !f.isMainCheckout {
+        f.ahead = commitsAhead(main, base: onto, branch: tip)
+        if f.ahead > 0 {
+          switch prospectiveMerge(main, onto: onto, incoming: tip) {
+          case .success(let preview): f.conflicts = preview.conflicts
+          case .failure(let error): f.checkFailure = error.message
+          }
+        }
+      }
+    }
+    f.worktreeDirty = isDirty(cwd)
+    return MergePlan(f)
   }
 
   /// Subject line of HEAD's commit, nil in an empty repository. `log.showSignature` would

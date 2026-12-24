@@ -24,6 +24,7 @@ struct ThreadView: View {
     // Only handed on, never read here, so subagents starting don't re-evaluate the chat.
     let subagents = SubagentPanelState.of(thread.id)
     VStack(spacing: 0) {
+      MCPNotice(session: session, terminal: showTUI)
       if showTUI {
         AgentTUIView(session: session)
       } else {

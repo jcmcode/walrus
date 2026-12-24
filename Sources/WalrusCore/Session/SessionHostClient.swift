@@ -288,6 +288,9 @@ public final class SessionHostClient {
           }
           return
         }
+        if envelope == nil, let params = Self.unreadableReply(to: packet) {
+          _ = try? await rpc.request("host/browserReply", params: params)
+        }
         guard let envelope, let browser = self.browser else { continue }
         Task { @MainActor in
           let reply = await browser.perform(envelope.request)
@@ -300,6 +303,14 @@ public final class SessionHostClient {
 
   /// The same words the host uses when it detaches the relay for an update.
   static let restartingReply = BrowserReply.error("Walrus is restarting. Try again in a moment.")
+
+  /// The answer to a request this build can't decode (a command from a newer host): dropping it
+  /// would leave the agent waiting for the timeout. Nil for a poll that simply ended.
+  package nonisolated static func unreadableReply(to packet: JSON) -> [String: JSON]? {
+    struct Header: Decodable { let id: UUID }
+    guard !packet.isNull, let header = try? packet.unpack(Header.self) else { return nil }
+    return try? browserReplyParams(header.id, .error("This Walrus window is from before this browser tool. Ask the user to restart Walrus."))
+  }
 
   private nonisolated static func browserReplyParams(_ id: UUID, _ reply: BrowserReply) throws -> [String: JSON] {
     ["id": try JSON.packet(id), "reply": try JSON.packet(reply)]
@@ -414,14 +425,16 @@ public final class SessionHostClient {
   }
 
   /// Queued like a control, so it sees the index and deletions issued before it.
-  public func tui(_ command: String, thread: ThreadInfo) async throws -> String {
+  public func tui(_ command: String, thread: ThreadInfo, report: (MCPLaunch) -> Void = { _ in }) async throws -> String {
     let params: [String: JSON] = ["command": .string(command), "thread": try .packet(thread),
-      "requireExisting": true]
-    return try await withCheckedThrowingContinuation { done in
+      "requireExisting": true, "reportMCP": true]
+    let reply: JSON = try await withCheckedThrowingContinuation { done in
       channel.submit("host/tui", params: params, timeout: Self.controlTimeout, decode: { $0 }) { result in
-        done.resume(with: result.map { $0.string ?? command })
+        done.resume(with: result)
       }
     }
+    if let launch = try? reply["mcp"]?.unpack(MCPLaunch.self) { report(launch) }
+    return reply["command"]?.string ?? reply.string ?? command
   }
 
   /// Give the sheet a bounded wait on its own connection so timing out can't interrupt session controls.
@@ -663,6 +676,7 @@ public final class SessionHostClient {
     let parent = getppid()
     guard parent > 1 else { return }
     let boot = try JSONDecoder().decode(SessionHostBootstrap.self, from: FileHandle.standardInput.readDataToEndOfFile())
+    Git.configureRemovalRecovery(beside: boot.stateURL)
     let host = try SessionHost(boot, owner: boot.owner ?? parent)
     while !host.finished {
       _ = RunLoop.main.run(mode: .default, before: .distantFuture)

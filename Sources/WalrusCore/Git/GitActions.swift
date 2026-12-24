@@ -98,12 +98,12 @@ extension Git {
 
   /// Base branch for merges/PRs: origin/HEAD target, else main, else master (local).
   public static func baseBranch(_ cwd: String) -> String? {
-    if let s = output(g(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])),
+    if let s = output(g(cwd, ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])),
       s.hasPrefix("origin/"), s.count > 7
     {
       return String(s.dropFirst(7))
     }
-    for b in ["main", "master"] where g(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/\(b)"]).ok {
+    for b in ["main", "master"] where g(cwd, ["--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/heads/\(b)"]).ok {
       return b
     }
     return nil
@@ -941,7 +941,7 @@ extension Git {
   ) -> Result<ProspectiveMerge, GitError> {
     let r = g(
       cwd,
-      ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"] + (mergeBase.map { ["--merge-base=" + $0] } ?? [])
+      ["--no-optional-locks", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"] + (mergeBase.map { ["--merge-base=" + $0] } ?? [])
         + [onto, incoming], timeout: 120)
     // 0 is a clean merge and 1 a conflicted one; both print the tree first.
     let fields = r.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
@@ -1089,65 +1089,152 @@ extension Git {
     var recoveryBranch: String?
     /// The commit holding the files as they were on disk, when anything was uncommitted.
     var workingCommit: String?
+    var extras: String?
     /// The index's tree, whenever `workingCommit` is set (it equals HEAD's when nothing was staged).
     var indexTree: String?
   }
 
   /// `removeWorktreeKeepingBranch`, saying exactly what was saved, so a caller that brings
   /// the checkout back doesn't have to infer it from the shape of the recovery commits.
-  static func removeWorktreeSaving(path: String) -> Result<WorktreeSave, GitError> {
-    let wts = worktrees(path)
-    guard let main = wts.first else { return .failure(GitError("not a git worktree")) }
-    let target = realPath(path)
-    guard realPath(main.path) != target,
-      let wt = wts.dropFirst().first(where: { !$0.isBare && realPath($0.path) == target })
-    else { return .failure(GitError("not a linked worktree")) }
-    guard !wt.isLocked else { return .failure(GitError("Unlock the worktree before removing it.")) }
-    guard let head = wt.head, wt.isDetached || wt.branch != nil else {
-      return .failure(GitError("Check out a commit before removing the worktree."))
-    }
-
-    var save = WorktreeSave(main: main.path, head: head)
+  static func removeWorktreeSaving(
+    path: String, listed: ListedWorktreeRemoval? = nil, cleanCheckout: GitWorktree? = nil,
+    requireNoIgnored: Bool = false, keepNotes: Bool = false, checkoutLocked: Bool = false, skills: SkillStore? = nil
+  ) -> Result<WorktreeSave, GitError> {
     do throws(GitError) {
-      let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
-      let writeStagedTree = ["-c", "core.hooksPath=/dev/null", "write-tree"]
-      let staged = try checked(g(path, writeStagedTree))
-      let working = try workingTreeForRemoval(path, headTree: headTree)
-      let dirty = staged != headTree || working != staged
-      if dirty || wt.isDetached {
-        var commit = head
-        if staged != headTree && staged != working {
-          let msg = "WIP: staged changes from a deleted Walrus thread"
-          commit = try checked(g(path, ["commit-tree", staged, "-p", head, "-m", msg]))
-        }
-        if dirty {
-          let from = wt.branch.map { " on \($0)" } ?? ""
-          let msg = "WIP: uncommitted changes\(from) from a deleted Walrus thread"
-          commit = try checked(g(path, ["commit-tree", working, "-p", commit, "-m", msg]))
-          save.workingCommit = commit
-          save.indexTree = staged
-        }
-        let name = try createDeleteBranch(path, commit: commit)
-        save.recoveryBranch = name
-
-        // Ref creation can run hooks, and an editor or another Git process can change the
-        // checkout during the save. Compare contents, even if the porcelain status is identical.
-        guard try workingTreeForRemoval(path, headTree: headTree) == working,
-          try checked(g(path, writeStagedTree)) == staged,
-          try checked(g(path, ["rev-parse", "--verify", "refs/heads/\(name)"])) == commit
-        else { throw GitError("Changes were made during the save. Review the worktree and retry.") }
+      let lock = try removalLock(path)
+      defer { close(lock) }
+      guard !removalPending(path) else { throw GitError("Interrupted worktree removal at \(path). Recover it before retrying.") }
+      let key = checkoutKey(path)
+      let wts = worktrees(path)
+      guard let main = wts.first, checkoutKey(main.path) != key,
+        let wt = wts.dropFirst().first(where: { !$0.isBare && checkoutKey($0.path) == key }),
+        let head = wt.head, wt.isDetached || wt.branch != nil else { throw GitError("Not a linked worktree with a commit.") }
+      guard !wt.isLocked else { throw GitError("Unlock the worktree before removing it.") }
+      guard (listed?.row.checkout ?? wt) == wt, (cleanCheckout ?? wt) == wt else {
+        throw GitError("The confirmed checkout changed.")
       }
-      guard worktrees(main.path).contains(where: {
-        $0.path == wt.path && $0.head == head && $0.branch == wt.branch && !$0.isLocked
-      }) else { throw GitError("The worktree or its HEAD changed. Review it before retrying.") }
-      // Git has no atomic compare-and-remove. Keep the final identity check next to removal.
-      let remove = ["-c", "status.showUntrackedFiles=all", "worktree", "remove"]
-      _ = try checked(g(main.path, remove + (dirty ? ["--force"] : []) + ["--", target]))
-      return .success(save)
-    } catch {
-      let saved = save.recoveryBranch.map { " The recovery branch is \($0)." } ?? ""
-      return .failure(GitError("Worktree kept. \(error.message)\(saved)"))
-    }
+      try listed?.checkActivity()
+      let inventory = try inspectRemoval(wt.path)
+      try listed?.checkRegistration()
+      var job = try RemovalJournal(wt, main: main.path)
+      // The graph already owns this lock while it rechecks the review.
+      let operation = checkoutLocked ? nil : try lockCheckout(job.admin, wait: false)
+      defer { if let operation { close(operation) } }
+      var registration = RemovalInventory()
+      try registration.walk(job.admin, administrative: true)
+      let bulk = listed?.managedRoot != nil
+      let cleanOnly = bulk || cleanCheckout != nil
+      let before = try WorktreeContents(wt.path, main: main.path, head: head, cleanOnly: cleanOnly,
+                                        bulk: bulk, inventory: inventory)
+      if requireNoIgnored {
+        // Skill files Walrus placed and nobody changed can be placed again. Anything beside them counts.
+        let placed = (skills?.verifiedPlacedFiles(in: wt.path) ?? []).map { ":(exclude,literal)" + $0 }
+        let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--"] + placed))
+        guard ignored.isEmpty else { throw GitError("Unexpected ignored files in the new checkout.") }
+      }
+      let bases = removedWorktreeRefBases(wt.path)
+      job.discardNotes = !keepNotes
+      job.savedIndex = before.index
+      var save = WorktreeSave(main: main.path, head: head)
+      let tree = try checked(g(wt.path, ["rev-parse", "--verify", "\(head)^{tree}"]))
+      let dirty = before.index != tree || before.working != tree || !before.extra.restricted.isEmpty
+      var commit = head
+      if !before.commits.isEmpty {
+        let parents = before.commits.flatMap { ["-p", $0] }
+        commit = try checked(g(wt.path, ["commit-tree", tree, "-p", head] + parents + ["-m", "Preserve worktree-only history"]))
+      }
+      if dirty {
+        if before.index != tree && before.index != before.working {
+          commit = try checked(g(wt.path, ["commit-tree", before.index, "-p", commit, "-m",
+                                           "WIP: staged changes from a deleted Walrus thread"]))
+        }
+        let from = wt.branch.map { " on \($0)" } ?? ""
+        commit = try checked(g(wt.path, ["commit-tree", before.working, "-p", commit, "-m",
+                                        "WIP: uncommitted changes\(from) from a deleted Walrus thread"]))
+        save.workingCommit = commit
+        save.indexTree = before.index
+      }
+      save.extras = try before.extra.save(in: wt.path)
+      try job.record()
+      removalCheckpoint?(.prepared)
+      do throws(GitError) {
+        if dirty || wt.isDetached || !before.commits.isEmpty {
+          if let previous = job.retry(before, head: head) {
+            job.branch = previous.branch
+            save.recoveryBranch = previous.branch
+            commit = previous.tip
+            if dirty { save.workingCommit = commit }
+          } else {
+            let name = try createDeleteBranch(wt.path, commit: commit, job: &job)
+            save.recoveryBranch = name
+            let receipt = RemovalJournal.Receipt(branch: name, tip: commit, head: head, index: before.index,
+                                                  working: before.working, extras: before.extra, root: job.rootID)
+            try? JSONEncoder().encode(receipt).write(to: job.receipt, options: .atomic)
+          }
+        }
+        removalCheckpoint?(.branch)
+        job.wroteNotes = true
+        try job.record()
+        try saveRemovalNotes(save, bases: bases)
+        removalCheckpoint?(.notes)
+        guard worktrees(main.path).contains(wt) else { throw GitError("Worktree changed during the save.") }
+        try job.lockRegistration()
+        removalCheckpoint?(.locked)
+        var locked = RemovalInventory()
+        try locked.walk(job.admin, administrative: true, expected: job.adminID)
+        try job.move()
+        removalCheckpoint?(.moved)
+        guard job.rootID.matches(job.parked), absoluteGitDir(job.parked).map(checkoutKey) == checkoutKey(job.admin),
+          topLevel(job.parked).map(checkoutKey) == checkoutKey(job.parked) else { throw GitError("Worktree identity changed.") }
+        let moved = try inspectRemoval(job.parked, movedFrom: wt.path)
+        let after = try WorktreeContents(job.parked, main: main.path, head: head, cleanOnly: cleanOnly,
+          bulk: bulk, inventory: moved, lockedIndex: job.admin + "/index")
+        guard before.working == after.working, before.index == after.index, after.commits.isEmpty,
+          before.extra.raw == after.extra.raw, before.extra.restricted == after.extra.restricted,
+          before.ignored == after.ignored, before.fingerprint == after.fingerprint else {
+          throw GitError("Changes were made during the save. Review the worktree and retry.")
+        }
+        removalCheckpoint?(.verified)
+        if let listed, bulk, let base = listed.row.base {
+          guard baseBranch(main.path) == base, commitID(main.path, "refs/heads/" + base) == listed.row.baseTip else {
+            throw GitError("The base changed during removal.")
+          }
+        }
+        if let branch = save.recoveryBranch, commitID(main.path, "refs/heads/" + branch) != commit {
+          throw GitError("The recovery branch changed during removal.")
+        }
+        guard worktrees(main.path).contains(where: {
+          $0.path == wt.path && $0.branch == wt.branch && $0.head == head && $0.isLocked
+        }) else { throw GitError("Git registration or HEAD changed during removal.") }
+        try verifyRemovalNotes(save, base: bases[0])
+        // Git has no atomic compare-and-remove. The old name cannot target these
+        // files after rename. Open descriptors and external ref writers can still race.
+        try job.unregister()
+        removalCheckpoint?(.unregistered)
+        // Both renames are still reversible. Catch changes from writers already
+        // inside either directory during the slower Git checks.
+        var final = RemovalInventory(), admin = RemovalInventory()
+        try final.walk(job.parked, expected: job.rootID)
+        try admin.walk(job.registration, administrative: true, expected: job.adminID)
+        guard final.fingerprint == before.fingerprint, admin.fingerprint == locked.fingerprint else {
+          throw GitError("Checkout or registration changed during verification.")
+        }
+        var decision = job
+        decision.committed = true
+        try decision.record()
+        job = decision
+        removalCheckpoint?(.committed)
+        try job.finish()
+        return .success(save)
+      } catch {
+        if job.committed { job.noteCleanupFailure(); throw GitError(job.remaining(error)) }
+        do throws(GitError) {
+          if try !job.rollback() { return .failure(GitError("Checkout moved or replaced at \(wt.path).\(job.recovery)")) }
+        }
+        catch { throw GitError(job.remaining(error)) }
+        throw GitError("Worktree restored at \(wt.path). \(error.message)\(job.recovery)")
+      }
+    } catch { return .failure(error) }
   }
 
   static let deleteBranchPrefix = "walrus-wt-delete-"
@@ -1169,7 +1256,7 @@ extension Git {
   /// system monitor's cached answers, and `core.ignoreStat`.
   static let throwawayIndexConfig = [
     "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false",
-    "-c", "core.ignoreStat=false",
+    "-c", "core.ignoreStat=false", "-c", "core.fileMode=true",
   ]
 
   /// Git reading and writing `index` instead of the checkout's own index. It runs in
@@ -1188,6 +1275,13 @@ extension Git {
   /// A fresh index hashes files tracked by either HEAD or the live index, plus nonignored
   /// untracked files. Neither cached stat information nor status settings can hide edits.
   static func workingTreeForRemoval(_ path: String, headTree: String) throws(GitError) -> String {
+    let inventory = try inspectRemoval(path)
+    var extra = WorktreeExtras()
+    return try workingTreeForRemoval(path, headTree: headTree, inventory: inventory, extra: &extra)
+  }
+
+  static func workingTreeForRemoval(_ path: String, headTree: String, inventory: RemovalInventory,
+                                    extra: inout WorktreeExtras) throws(GitError) -> String {
     let sparse = try checked(g(path, ["config", "--type=bool", "--default=false", "--get", "core.sparseCheckout"]))
     guard sparse == "false" else {
       throw GitError("Save your work and disable sparse checkout before retrying removal.")
@@ -1203,8 +1297,9 @@ extension Git {
     let index = FileManager.default.temporaryDirectory
       .appendingPathComponent("walrus-wt-index-\(UUID().uuidString)").path
     defer { try? FileManager.default.removeItem(atPath: index) }
+    let config = throwawayIndexConfig + (volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"])
     func gi(_ args: [String], input: String? = nil) throws(GitError) -> String {
-      try checked(gitWithIndex(index, ["-C", path] + throwawayIndexConfig + args, input: input))
+      try checked(gitWithIndex(index, ["-C", path] + config + args, input: input))
     }
     _ = try gi(["read-tree", headTree])
     // Overlay live entries, including intent-to-add. A staged deletion leaves its HEAD path
@@ -1225,39 +1320,41 @@ extension Git {
         throw GitError("Back up the submodule or embedded repository at '\(child)' and remove it manually.")
       }
     }
-    try checkForNestedRepositories(in: path)
+    // git add runs clean filters, including EOL conversion. Hash the actual regular
+    // files in one batch. Feed C-quoted paths back to Git to preserve tabs and newlines.
+    let regular = entries.split(separator: "\0").filter { $0.hasPrefix("100") }
+    let quoted = try gi(["-c", "core.quotePath=true", "ls-files", "--stage"])
+      .split(separator: "\n").filter { $0.hasPrefix("100") }
+    guard regular.count == quoted.count, !entries.contains("\u{fffd}") else {
+      throw GitError("Can't identify all files to save.")
+    }
+    if !regular.isEmpty {
+      let paths = quoted.map { String($0.drop(while: { $0 != "\t" }).dropFirst()) + "\n" }.joined()
+      let hashes = try gi(["hash-object", "-w", "--no-filters", "--stdin-paths"], input: paths).split(separator: "\n")
+      guard hashes.count == regular.count else { throw GitError("Incomplete raw file comparison.") }
+      var changes = ""
+      for (i, raw) in hashes.enumerated() {
+        let entry = regular[i]
+        guard let tab = entry.firstIndex(of: "\t") else { throw GitError("Unreadable index path.") }
+        let name = String(entry[entry.index(after: tab)...])
+        if inventory.privateFiles.contains(name) { extra.restricted.append(name) }
+        if entry.dropFirst(7).prefix(raw.count) != raw {
+          extra.raw[name] = String(raw)
+          changes += "\(entry.prefix(6)) \(raw)\t\(name)\0"
+        }
+      }
+      if !changes.isEmpty { _ = try gi(["update-index", "-z", "--index-info"], input: changes) }
+    }
     return try gi(["write-tree"])
-  }
-
-  /// Git can index a nested repository's files as ordinary blobs and omit its .git entirely.
-  /// Check the checkout itself, including ignored directories, on each snapshot and recheck.
-  private static func checkForNestedRepositories(in path: String) throws(GitError) {
-    // A physical walk never follows directory symlinks. Prune only the root's own .git.
-    let scan = Shell.run(
-      ["/usr/bin/find", "-P", ".", "-path", "./.git", "-prune", "-o", "-iname", ".git", "-print0", "-quit"],
-      cwd: path, timeout: 60)
-    if let marker = scan.stdout.split(separator: "\0").first {
-      throw GitError("Found nested Git metadata at '\(marker)'. Move the nested repository before retrying, "
-        + "or back it up and remove the worktree manually.")
-    }
-    guard scan.ok else {
-      let detail = scan.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-      throw GitError("Couldn't finish checking for nested repositories. Check directory access and retry."
-        + (detail.isEmpty ? "" : "\n\(detail)"))
-    }
-  }
-
-  /// Both the index and the files on disk must match the commit before unattended cleanup.
-  private static func worktreeMatchesHead(_ path: String, head: String) throws(GitError) -> Bool {
-    let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
-    let index = try checked(g(path, ["-c", "core.hooksPath=/dev/null", "write-tree"]))
-    guard index == headTree else { return false }
-    return try workingTreeForRemoval(path, headTree: headTree) == headTree
   }
 
   /// Undo a checkout acquired for an abandoned spawn. Even a checkout hook can leave
   /// local work, so only discard a pristine checkout and compare-and-delete its original ref.
   package static func discardUnusedWorktree(_ wt: NewWorktree) -> Result<Void, GitError> {
+    discardUnusedWorktree(wt, skills: nil)
+  }
+
+  package static func discardUnusedWorktree(_ wt: NewWorktree, skills: SkillStore?) -> Result<Void, GitError> {
     // Whatever happens next, no thread will start in this checkout as a new one.
     FreshWorktrees.forget(wt.path, token: wt.freshToken)
     let target = realPath(wt.path)
@@ -1269,11 +1366,7 @@ extension Git {
       }
       if let checkout = trees.first(where: { $0.path == target }) {
         guard checkout.branch == wt.branch, checkout.head == wt.head, !checkout.isLocked else { throw kept }
-        let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]))
-        guard ignored.isEmpty, try worktreeMatchesHead(wt.path, head: wt.head),
-          worktrees(wt.repo).contains(checkout)
-        else { throw kept }
-        _ = try checked(g(wt.repo, ["-c", "status.showUntrackedFiles=all", "worktree", "remove", "--", wt.path]))
+        _ = try removeWorktreeSaving(path: wt.path, cleanCheckout: checkout, requireNoIgnored: true, skills: skills).get()
       }
       let remaining = worktrees(wt.repo)
       guard !remaining.isEmpty, !remaining.contains(where: { $0.branch == wt.branch }) else { throw kept }
@@ -1284,11 +1377,14 @@ extension Git {
     }
   }
 
-  private static func createDeleteBranch(_ path: String, commit: String) throws(GitError) -> String {
+  private static func createDeleteBranch(_ path: String, commit: String, job: inout RemovalJournal) throws(GitError) -> String {
     // An empty expected old value ensures a concurrent cleanup cannot overwrite a branch.
     for _ in 0..<5 {
       let name = deleteBranchPrefix + String(try nextDeleteBranchNumber(path))
+      job.branch = name
+      try job.record()
       if g(path, ["update-ref", "refs/heads/\(name)", commit, ""]).ok { return name }
+      job.branch = nil
     }
     throw GitError("Couldn't create a \(deleteBranchPrefix)<n> branch. Check the repository's refs before retrying.")
   }
@@ -1323,16 +1419,10 @@ extension Git {
       do throws(GitError) {
         let target = realPath(path)
         guard let checkout = worktrees(repo).dropFirst().first(where: { $0.path == target }),
-          let head = checkout.head, let current = checkout.branch, !checkout.isLocked,
+          checkout.head != nil, let current = checkout.branch, !checkout.isLocked,
           branch == nil || branch == "" || branch == current
         else { throw GitError("Worktree kept. Check its branch, HEAD and lock status before removing it.") }
-        guard try worktreeMatchesHead(path, head: head) else {
-          throw GitError("The worktree has uncommitted changes. Commit them or force removal.")
-        }
-        guard worktrees(repo).contains(checkout) else {
-          throw GitError("The worktree or its HEAD changed during cleanup. Review it before retrying.")
-        }
-        _ = try checked(g(repo, ["-c", "status.showUntrackedFiles=all", "worktree", "remove", "--", path]))
+        _ = try removeWorktreeSaving(path: path, cleanCheckout: checkout).get()
       } catch {
         return .failure(error)
       }
