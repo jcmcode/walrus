@@ -437,6 +437,7 @@ extension AppModel {
   func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
     worktreeEpoch += 1
     worktreeChanges.refresh(notice.thread.projectID)
+    projectSkills.refresh()  // shows skill files the removal saved
     languageServers.stop(in: notice.thread.effectiveWorktreePath)
     refreshMissingWorktrees()
     forgetCheckouts(removed: notice.thread.effectiveWorktreePath)
@@ -554,6 +555,7 @@ extension AppModel {
     let owner = release.owner
     switch result {
     case .success(let saved):
+      projectSkills.refresh()  // shows skill files the removal saved
       missingWorktrees.formUnion(ids.filter { threadInfo(for: $0) != nil })
       forgetTerminals(of: release)
       forgetCheckouts(removed: owner.effectiveWorktreePath)

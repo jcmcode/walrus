@@ -374,6 +374,7 @@ extension AppModel {
   }
 
   private func folderRemoved(_ path: String) {
+    projectSkills.refresh()  // shows skill files the removal saved
     TerminalTabStore.shared.forgetFolders(in: path)
     for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: path) }) == true {
       dock.checkout = nil

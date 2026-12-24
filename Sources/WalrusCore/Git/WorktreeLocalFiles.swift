@@ -4,9 +4,13 @@ import Foundation
 extension Git {
   /// Ignored files aren't saved by recovery commits. Only compare local files during
   /// removal, never during sidebar scans. Any uncertainty keeps a bulk candidate out.
-  package static func localFileWarning(_ path: String, main: String? = nil) -> String? {
-    do { return localFileWarning(path, main: main, inventory: try inspectRemoval(path)) }
-    catch { return error.message }
+  package static func localFileWarning(_ path: String, main: String? = nil, skills: SkillStore? = nil) -> String? {
+    do throws(GitError) {
+      let common = try checked(g(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+      let hold = try holdSkills(path, common: common, skills)
+      hold?.release()
+      return localFileWarning(path, main: main, inventory: try inspectRemoval(path, exempt: hold?.placed ?? []))
+    } catch { return error.message }
   }
 
   static func localFileWarning(_ path: String, main: String?, inventory: RemovalInventory) -> String? {
@@ -18,7 +22,7 @@ extension Git {
     let listing = Shell.runBounded(["git"] + config + ["--no-optional-locks", "-c", "core.fsmonitor=false",
       "-c", "core.untrackedCache=false", "ls-files",
       "-z", "--others", "--ignored", "--exclude-standard", "--"] + excluded,
-      cwd: path, timeout: 5, maxStdoutBytes: 128 * 1024)
+      cwd: path, timeout: 5, maxStdoutBytes: 128 * 1024 + inventory.exempt.reduce(0) { $0 + $1.utf8.count + 1 })
     guard listing.ok, listing.stderr.isEmpty, !listing.truncated, !listing.stdout.contains("\u{fffd}") else {
       return unknown
     }
@@ -27,7 +31,7 @@ extension Git {
     // Git can still print a nested repository as "Dep/" under an excluded
     // directory. The physical inventory verifies those repositories separately.
     let names = sensitive + listing.stdout.split(separator: "\0").map(String.init).filter { name in
-      !(name.hasSuffix("/") && ignored.contains { name.hasPrefix($0 + "/") })
+      !inventory.exempt.contains(name) && !(name.hasSuffix("/") && ignored.contains { name.hasPrefix($0 + "/") })
     }
     let source = canonicalPath(path), destination = canonicalPath(main)
     var budget = 8 * 1024 * 1024

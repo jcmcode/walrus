@@ -195,6 +195,12 @@ package struct SkillStore: Sendable {
   /// Only hold the settings lock for short read/merge/write operations. Concurrent
   /// launches and the window can prepare different worktrees independently.
   func withLock<T>(_ name: String, _ body: () throws -> T) throws -> T {
+    let lock = try openLock(name)
+    defer { close(lock) }
+    return try body()
+  }
+
+  func openLock(_ name: String, timeout: TimeInterval = 1.8) throws -> Int32 {
     let root = try SkillFolder(directory.path)
     // Darwin can return ENOENT when two processes first create the same lock.
     var lock: Int32 = -1
@@ -204,15 +210,15 @@ package struct SkillStore: Sendable {
       usleep(1000)
     }
     guard lock >= 0 else { throw skillIO("Skills") }
-    defer { close(lock) }
-    let until = ProcessInfo.processInfo.systemUptime + 1.8
+    let until = ProcessInfo.processInfo.systemUptime + timeout
     while flock(lock, LOCK_EX | LOCK_NB) != 0 {
       guard errno == EWOULDBLOCK, ProcessInfo.processInfo.systemUptime < until else {
+        close(lock)
         throw SkillProblem("Skills are busy. Walrus will try again on the next refresh.")
       }
       usleep(10000)
     }
-    return try body()
+    return lock
   }
 
   func locked<T>(_ body: (inout SkillState) throws -> T) throws -> T {
@@ -383,9 +389,12 @@ package struct SkillStore: Sendable {
     }
   }
 
+  func checkoutKey(_ path: String) -> String {
+    "skills-" + SHA256.hash(data: Data(path.utf8)).prefix(2).map { String(format: "%02x", $0) }.joined() + ".lock"
+  }
+
   func checkoutLock<T>(_ path: String, _ body: () throws -> T) throws -> T {
-    let key = SHA256.hash(data: Data(path.utf8)).prefix(2).map { String(format: "%02x", $0) }.joined()
-    return try withLock("skills-\(key).lock", body)
+    try withLock(checkoutKey(path), body)
   }
 
   /// Only live skills and links. Setup also skips private generation folders.
@@ -401,29 +410,40 @@ package struct SkillStore: Sendable {
 
   package func checkedPaths(in path: String, filesOnly: Bool = false) throws -> [String] {
     let path = Git.canonicalPath(path)
+    guard try hasState() else { return [] }
+    return try checkoutLock(path) { try placedPaths(in: path, filesOnly: filesOnly) }
+  }
+
+  /// False when no skill was ever set up. Settings that were moved aside aren't the same.
+  private func hasState() throws -> Bool {
     if access(directory.path, F_OK) != 0 {
-      if errno == ENOENT { return [] }
+      if errno == ENOENT { return false }
       throw skillIO("Skills")
     }
     let root = try SkillFolder(directory.path)
-    guard try root.info(stateURL.lastPathComponent) != nil else {
-      if try root.names().contains(where: { $0.hasPrefix("unreadable-skills-") }) { throw skillIO("Skills") }
-      return []
+    if try root.info(stateURL.lastPathComponent) != nil { return true }
+    if try root.names().contains(where: { $0.hasPrefix("unreadable-skills-") }) {
+      throw SkillProblem("Some skill settings could not be read.")
     }
-    return try checkoutLock(path) {
-      let (copies, layout) = try locked { state in
-        guard !state.uncertain(path) else { throw SkillProblem("Some skill settings could not be read.") }
-        return (state.copies.filter { $0.path == path }, state.layouts[path])
-      }
-      guard !copies.isEmpty || layout != nil else { return [] }
-      let checkout = try SkillCheckout(path)
-      var links = try layout?.verified(in: checkout) ?? []
-      if !filesOnly, let id = layout?.history {
-        let dir = ".agents/.walrus-" + id.uuidString
-        if let (parent, leaf) = try? checkout.root.parent(of: dir), let info = try parent.info(leaf),
-          layout?.folders[dir]?.owns(info) == true { links.append(dir) }
-      }
-      return try links + copies.flatMap { try checkout.verified($0, filesOnly: filesOnly) }
+    return false
+  }
+
+  func currentState() throws -> SkillState { try hasState() ? locked { $0 } : SkillState() }
+
+  /// The caller holds the checkout lock.
+  func placedPaths(in path: String, filesOnly: Bool) throws -> [String] {
+    let (copies, layout) = try locked { state in
+      guard !state.uncertain(path) else { throw SkillProblem("Some skill settings could not be read.") }
+      return (state.copies.filter { $0.path == path }, state.layouts[path])
     }
+    guard !copies.isEmpty || layout != nil else { return [] }
+    let checkout = try SkillCheckout(path)
+    var links = try layout?.verified(in: checkout) ?? []
+    if !filesOnly, let id = layout?.history {
+      let dir = ".agents/.walrus-" + id.uuidString
+      if let (parent, leaf) = try? checkout.root.parent(of: dir), let info = try parent.info(leaf),
+        layout?.folders[dir]?.owns(info) == true { links.append(dir) }
+    }
+    return try links + copies.flatMap { try checkout.verified($0, filesOnly: filesOnly) }
   }
 }

@@ -56,6 +56,8 @@ extension SkillFiles {
           // A new library file wins at this path. Its predecessor remains
           // available in the retired copy, outside agent discovery.
           if errno == EEXIST { continue }
+          // Saved files can be on another disk than the checkout they return to.
+          if errno == EXDEV { try source.copy(name, to: target); continue }
           throw skillIO(path)
         }
       }
@@ -160,11 +162,11 @@ extension SkillFiles {
     })
   }
 
-  static func meaningful(_ folder: SkillFolder, depth: Int = 0) throws -> Bool {
+  static func meaningful(_ folder: SkillFolder, prefix: String = "", depth: Int = 0) throws -> Bool {
     guard depth <= 32 else { return true }
-    for name in try folder.names() where !["__pycache__", ".DS_Store"].contains(name) {
+    for name in try folder.names() where !disposable(prefix + name) {
       if let child = try? SkillFolder(name, in: folder.fd) {
-        if try meaningful(child, depth: depth + 1) { return true }
+        if try meaningful(child, prefix: prefix + name + "/", depth: depth + 1) { return true }
       } else { return true }
     }
     return false

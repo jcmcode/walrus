@@ -494,5 +494,16 @@ func skillVolumeTests(_ t: T) throws {
     t.expect(try run()[project.id]?.first?.issues.isEmpty == true)
     t.expect(!(try f.fm.contentsOfDirectory(atPath: plain.path)).contains { $0.hasPrefix("walrus-") })
     t.eq(f.store.verifiedPaths(in: wt.path).count, 2)
+    // Saved files cross to the support folder's disk and back again.
+    Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
+    defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    let output = wt.appendingPathComponent(".agents/skills/demo/output/result.txt")
+    try skillWrite(output, "result")
+    _ = try Git.removeWorktreeKeepingThreads(path: Git.canonicalPath(wt.path)).get()
+    let saved = try run()[f.project.id]?.first?.issues.first(where: \.output)
+    t.eq(saved.flatMap { try? String(contentsOfFile: $0.path + "/output/result.txt", encoding: .utf8) }, "result")
+    _ = try Git.recreateWorktree(repo: f.repo.path, path: Git.canonicalPath(wt.path), branch: "elsewhere").get()
+    _ = try run()
+    t.eq(try String(contentsOf: output, encoding: .utf8), "result")
   }
 }

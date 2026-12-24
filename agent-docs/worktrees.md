@@ -2,7 +2,18 @@
 
 Read this before changing what archiving, deleting or "Remove Worktree…" do to a checkout.
 
-For cleanup, subtract only the exact checkout-relative files and links in `SkillStore.verifiedPlacedFiles(in:)` from ignored files. Recheck before removal. A script’s output or an uncertain receipt must keep the checkout. Setup’s `checkedPaths(in:)` skips entire folders and is unsafe for cleanup.
+## Skill copies
+
+Git ignores the skill copies Walrus places, so a recovery branch never has them. Every removal goes through `Git.removeWorktreeSaving`, which asks `SkillRemoval` first. The store comes from `Git.removalSkills`, set beside the journal in the app and the session host.
+
+- `placed` holds unchanged files and links (`SkillStore.placedPaths`). They are the only skill files exempt from the ignored-file check. `leftovers` holds edited copies, script output, output in replaced copies under `.agents/.walrus-*`, and anything else hidden by Walrus’s block in `info/exclude`.
+- A single removal copies leftovers to `skill-copies` and records them for the Skills row. Output returns to the copy when the worktree is recreated. An edited copy waits for review. Bulk removal and discarding a fresh checkout refuse instead.
+- Unreadable files or records, or a failed save, keep the worktree. Unreadable records don’t matter in a checkout with no skill folders.
+- Saving happens after the journal is written and before anything moves. The copy’s name comes from its contents, so a retry after a crash reuses it. A rollback deletes a copy it made if the files are still in the checkout.
+- The skill lock for the checkout is held until the folder is gone, and the fingerprint proves nothing changed after the save. Lock order: removal, Git operation, skill checkout, settings. Never wait for the first two while holding a skill lock.
+- Setup’s `checkedPaths(in:)` skips entire folders and is unsafe for cleanup.
+
+Run `walrus-tests removal-skills`.
 
 A thread owns its transcript and its branch. Its worktree is only a checkout of that branch: it can be removed to free disk space and recreated later, and the thread stays the whole time. Deleting a thread is the only thing that removes a transcript.
 

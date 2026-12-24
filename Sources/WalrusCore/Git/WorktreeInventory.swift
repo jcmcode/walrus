@@ -11,6 +11,9 @@ extension Git {
     var sensitive = [String]()
     var repositories = [String]()
     var tooManyCandidates = false
+    /// Skill files Walrus can place again, or saves before removing. The walk still covers
+    /// them. They only stay out of the search for the user's own ignored files.
+    var exempt = Set<String>()
 
     private static let outputNames: Set<String> = [
       "node_modules", ".build", "build", "dist", "target", "DerivedData", ".next", "__pycache__", "SourcePackages", ".venv",
@@ -91,7 +94,7 @@ extension Git {
               && !prefix.split(separator: "/").contains(where: { $0 == "node_modules" || $0 == ".venv" }) {
               if outputs.count < 512 { outputs.append(path) } else { tooManyCandidates = true }
             }
-            if !folder {
+            if !folder && !exempt.contains(path) {
               if type == S_IFREG && st.st_mode & 0o777 == 0o600 { privateFiles.insert(path) }
               if lower.hasPrefix(".env") || lower.contains(".sqlite") || lower.hasPrefix("id_rsa")
                 || lower.hasPrefix("id_ed25519") || Self.suffixes.contains(where: lower.hasSuffix) {
@@ -121,8 +124,9 @@ extension Git {
     }
   }
 
-  static func inspectRemoval(_ path: String, movedFrom: String? = nil) throws(GitError) -> RemovalInventory {
+  static func inspectRemoval(_ path: String, movedFrom: String? = nil, exempt: Set<String> = []) throws(GitError) -> RemovalInventory {
     var inventory = RemovalInventory()
+    inventory.exempt = exempt
     try inventory.walk(path)
     let tracked = try checkPackages(path, inventory, movedFrom: movedFrom)
     inventory.sensitive.removeAll { tracked.contains($0) }

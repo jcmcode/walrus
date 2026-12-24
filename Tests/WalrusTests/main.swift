@@ -29,6 +29,12 @@ if CommandLine.arguments.dropFirst().first == "--device-link" { RemoteLink.run()
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("removal-recovery", interruptedRemovalTests),
+  ("removal-skills.paths", skillRemovalPathTests),
+  ("removal-skills.cases", skillRemovalCaseTests),
+  ("removal-skills.bulk", skillRemovalBulkTests),
+  ("removal-skills.unsafe", skillRemovalUnsafeTests),
+  ("removal-skills.crash", skillRemovalCrashTests),
+  ("removal-skills.race", skillRemovalRaceTests),
   ("removal-interference", worktreeInterferenceTests),
   ("removal-layout.copied", worktreeCopiedPackagesTests),
   ("removal-layout.mirrors", worktreeMirrorTests),

@@ -185,11 +185,15 @@ package struct ListedWorktreeRemoval {
   }
 
   package func check() throws(GitError) {
-    let inventory = try Git.inspectRemoval(row.id)
-    try checkRegistration()
+    let bulk = managedRoot != nil
     guard let head = row.checkout.head, let main = Git.mainWorktreePath(repo) else { throw GitError("Missing HEAD.") }
-    _ = try Git.WorktreeContents(row.id, main: main, head: head, cleanOnly: managedRoot != nil,
-                                 bulk: managedRoot != nil, inventory: inventory)
+    let skills = try Git.holdSkills(row.id, common: Git.checked(Git.g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])))
+    skills?.release()  // `remove` checks again and holds on to it
+    if bulk { try skills?.refuseLeftovers() }
+    let inventory = try Git.inspectRemoval(row.id, exempt: skills?.exempt(bulk: bulk) ?? [])
+    try checkRegistration()
+    _ = try Git.WorktreeContents(row.id, main: main, head: head, cleanOnly: bulk,
+                                 bulk: bulk, inventory: inventory)
   }
 
   func checkRegistration() throws(GitError) {

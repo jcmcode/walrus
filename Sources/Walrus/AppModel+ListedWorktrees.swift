@@ -192,6 +192,7 @@ extension AppModel {
       } else {
         worktreeEpoch += 1
         worktreeChanges.refresh(project.id)
+        projectSkills.refresh()
         TerminalTabStore.shared.forgetFolders(in: row.id)
         forgetCheckouts(removed: row.id)
         if item.managedRoot == nil {

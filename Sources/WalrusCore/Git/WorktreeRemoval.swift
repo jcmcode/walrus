@@ -6,11 +6,27 @@ extension Git {
   static var removalDirectory = FileManager.default.temporaryDirectory
     .appendingPathComponent("walrus-removals-\(UUID())")
   public static func configureRemovalRecovery(beside state: URL) {
-    removalDirectory = state.deletingLastPathComponent().appendingPathComponent("worktree-removals")
+    let support = state.deletingLastPathComponent()
+    removalDirectory = support.appendingPathComponent("worktree-removals")
+    removalSkills = SkillStore(directory: support)
+  }
+
+  /// Set with the journal's folder, so no removal in the app or the session host can skip
+  /// the skill check by forgetting to pass a store.
+  static var removalSkills: SkillStore?
+
+  static func holdSkills(_ path: String, common: String, _ store: SkillStore? = nil) throws(GitError) -> SkillRemoval? {
+    guard let store = store ?? removalSkills else { return nil }
+    do { return try SkillRemoval(path, common: common, store: store) }
+    catch { throw keptForSkills(error) }
+  }
+
+  static func keptForSkills(_ error: Error) -> GitError {
+    GitError("Couldn’t check or save the worktree’s skill files. \(error.localizedDescription)")
   }
 
   package enum RemovalStep: String, CaseIterable {
-    case prepared, branch, notes, locked, moved, verified, unregistered, committed, deleting, deleted, finished
+    case prepared, skills, branch, notes, locked, moved, verified, unregistered, committed, deleting, deleted, finished
   }
   /// Tests kill an isolated helper exactly between durable steps.
   package static var removalCheckpoint: ((RemovalStep) -> Void)?

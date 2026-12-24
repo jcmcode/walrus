@@ -1459,11 +1459,28 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
 
     // Once nothing else uses it, remove succeeds and keeps the branch.
     host.projects = []
+    // Git ignores a skill copy, so an edit in one must reach Skills instead of a branch.
+    let skillSupport = URL(fileURLWithPath: Git.canonicalPath(mainRepo) + "-skills")
+    defer { try? fm.removeItem(at: skillSupport) }
+    let skills = SkillStore(directory: skillSupport)
+    var skillProject = Project(name: "Main", path: mainRepo)
+    skillProject.id = projectID
+    try skills.prepare()
+    let skillFile = skillSupport.appendingPathComponent("name.md")
+    try skillWrite(skillFile, skillMarkdown("demo"))
+    try skills.add(SkillImport(url: skillFile), to: projectID)
+    _ = try skills.refresh(projects: [skillProject], threads: [child1Thread])
+    try skillWrite(URL(fileURLWithPath: child1WT + "/.agents/skills/demo/SKILL.md"), skillMarkdown("demo", "Child edit"))
+    Git.configureRemovalRecovery(beside: skillSupport.appendingPathComponent("state.json"))
+    defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
     let removedClean = try callOK(parentClient, "finish_agent_worktree", [
       "subagent_id": .string(child1ID), "action": "remove",
     ])
     t.eq(removedClean["removed"]?.bool, true)
     t.eq(removedClean["branch_kept"]?.bool, true)
+    let savedSkill = try skills.refresh(projects: [skillProject], threads: [child1Thread])[projectID]?
+      .first { $0.name == "demo" }?.issues.first { $0.output }
+    t.eq(savedSkill.flatMap { try? String(contentsOfFile: $0.path + "/SKILL.md", encoding: .utf8) }, skillMarkdown("demo", "Child edit"))
     t.expect(!fm.fileExists(atPath: child1WT))
     t.expect(
       Shell.run(["git", "-C", mainRepo, "rev-parse", "--verify", "--quiet", "refs/heads/\(child1Branch)"])

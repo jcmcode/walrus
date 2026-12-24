@@ -1114,24 +1114,30 @@ extension Git {
         throw GitError("The confirmed checkout changed.")
       }
       try listed?.checkActivity()
-      let inventory = try inspectRemoval(wt.path)
-      try listed?.checkRegistration()
       var job = try RemovalJournal(wt, main: main.path)
       // The graph already owns this lock while it rechecks the review.
       let operation = checkoutLocked ? nil : try lockCheckout(job.admin, wait: false)
       defer { if let operation { close(operation) } }
+      let bulk = listed?.managedRoot != nil
+      // Git can't see skill copies. Held until the folder is gone, so what is saved below is
+      // what the fingerprints then prove unchanged.
+      let held = try holdSkills(wt.path, common: job.common, skills)
+      defer { held?.release() }
+      if bulk || requireNoIgnored { try held?.refuseLeftovers() }
+      let exempt = held?.exempt(bulk: bulk || requireNoIgnored) ?? []
+      let inventory = try inspectRemoval(wt.path, exempt: exempt)
+      try listed?.checkRegistration()
       var registration = RemovalInventory()
       try registration.walk(job.admin, administrative: true)
-      let bulk = listed?.managedRoot != nil
       let cleanOnly = bulk || cleanCheckout != nil
       let before = try WorktreeContents(wt.path, main: main.path, head: head, cleanOnly: cleanOnly,
                                         bulk: bulk, inventory: inventory)
       if requireNoIgnored {
         // Skill files Walrus placed and nobody changed can be placed again. Anything beside them counts.
-        let placed = (skills?.verifiedPlacedFiles(in: wt.path) ?? []).map { ":(exclude,literal)" + $0 }
-        let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--"] + placed))
-        guard ignored.isEmpty else { throw GitError("Unexpected ignored files in the new checkout.") }
+        let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]))
+        guard ignored.split(separator: "\0").allSatisfy({ exempt.contains(String($0)) }) else { throw GitError("Unexpected ignored files in the new checkout.") }
       }
+      do { try held?.confirm() } catch { throw keptForSkills(error) }
       let bases = removedWorktreeRefBases(wt.path)
       job.discardNotes = !keepNotes
       job.savedIndex = before.index
@@ -1158,6 +1164,8 @@ extension Git {
       try job.record()
       removalCheckpoint?(.prepared)
       do throws(GitError) {
+        do { try held?.save() } catch { throw keptForSkills(error) }
+        removalCheckpoint?(.skills)
         if dirty || wt.isDetached || !before.commits.isEmpty {
           if let previous = job.retry(before, head: head) {
             job.branch = previous.branch
@@ -1186,7 +1194,7 @@ extension Git {
         removalCheckpoint?(.moved)
         guard job.rootID.matches(job.parked), absoluteGitDir(job.parked).map(checkoutKey) == checkoutKey(job.admin),
           topLevel(job.parked).map(checkoutKey) == checkoutKey(job.parked) else { throw GitError("Worktree identity changed.") }
-        let moved = try inspectRemoval(job.parked, movedFrom: wt.path)
+        let moved = try inspectRemoval(job.parked, movedFrom: wt.path, exempt: exempt)
         let after = try WorktreeContents(job.parked, main: main.path, head: head, cleanOnly: cleanOnly,
           bulk: bulk, inventory: moved, lockedIndex: job.admin + "/index")
         guard before.working == after.working, before.index == after.index, after.commits.isEmpty,
@@ -1232,6 +1240,7 @@ extension Git {
           if try !job.rollback() { return .failure(GitError("Checkout moved or replaced at \(wt.path).\(job.recovery)")) }
         }
         catch { throw GitError(job.remaining(error)) }
+        held?.undo()
         throw GitError("Worktree restored at \(wt.path). \(error.message)\(job.recovery)")
       }
     } catch { return .failure(error) }

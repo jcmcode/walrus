@@ -2451,6 +2451,7 @@ final class AppModel {
             self?.worktreeEpoch += 1
             self?.retryWorktreeRecovery()
             for id in Set(deletion.threads.map(\.projectID)) { self?.worktreeChanges.refresh(id) }
+            self?.projectSkills.refresh()
           }
         }
       }

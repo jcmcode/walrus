@@ -83,9 +83,12 @@ extension Git {
       guard !removalPending(path), let main = mainWorktreePath(path),
         let wt = linkedWorktrees(main).first(where: { checkoutKey($0.path) == checkoutKey(path) }),
         !wt.isLocked, let head = wt.head else { throw GitError("Checkout is unavailable or locked.") }
-      let inventory = try inspectRemoval(wt.path)
+      let skills = try holdSkills(wt.path, common: checked(g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])))
+      skills?.release()  // only the removal itself needs to keep refreshes out
+      let inventory = try inspectRemoval(wt.path, exempt: skills?.exempt(bulk: false) ?? [])
       let contents = try WorktreeContents(wt.path, main: main, head: head, cleanOnly: false, bulk: false, inventory: inventory)
       var warnings = [String]()
+      if let skills, !skills.leftovers.isEmpty { warnings.append("Changed files in \(skills.summary) will be saved in Skills.") }
       if !contents.commits.isEmpty { warnings.append("Worktree-only commits will stay on a recovery branch.") }
       if let ignored = contents.ignored { warnings.append(ignored) }
       return .success(warnings.isEmpty ? nil : warnings.joined(separator: "\n\n"))
