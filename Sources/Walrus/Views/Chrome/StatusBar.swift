@@ -4,7 +4,7 @@ import WalrusCore
 /// Full-width 24pt bar at the bottom of the window.
 ///   left:  project · branch ↑↓ · changes   (or the last git action result)
 ///   mid:   agent connection status
-///   right: what is waiting or running, a View menu (notifications, text size, default
+///   right: what is waiting or running, the terminal panel's switch, a View menu (notifications, text size, default
 ///          agent, density, accent) and the Settings gear.
 /// The View menu writes straight to `model.config` and save, like the Settings window.
 struct StatusBar: View {
@@ -17,7 +17,10 @@ struct StatusBar: View {
     let thread = model.chromeThread
     HStack(spacing: 0) {
       HStack(spacing: 10) {
-        if let msg = git.message, git.cwd == model.workPlace?.cwd {
+        if let root = model.switchingCheckout {
+          ProgressView().controlSize(.mini)
+          Text("Changing checkout…").help(root)
+        } else if let msg = git.message, git.cwd == model.workPlace?.cwd {
           item(
             msg.text, symbol: msg.isError ? "exclamationmark.triangle.fill" : "checkmark",
             color: msg.isError ? Theme.red : Theme.green
@@ -180,6 +183,19 @@ struct StatusBar: View {
   private var toggles: some View {
     let cfg = model.config
     return HStack(spacing: 1) {
+      Button { model.showTerminal.toggle() } label: {
+        Image(systemName: "rectangle.bottomthird.inset.filled")
+          .font(.system(size: 11))
+          .foregroundStyle(model.showTerminal ? Theme.accent : Theme.textDim)
+          .frame(width: 24, height: 20)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(model.terminalPlace == nil)
+      .help(model.showTerminal ? "Hide the terminal panel (⌘J)" : "Show the terminal panel (⌘J)")
+      .accessibilityLabel("Terminal panel")
+      .accessibilityValue(model.showTerminal ? "Open" : "Hidden")
+
       Menu {
         Toggle("Notifications", isOn: Binding(get: { cfg.notifications }, set: { on in update { $0.notifications = on } }))
         Toggle("Compact Sidebar", isOn: Binding(get: { cfg.compact }, set: { on in update { $0.compact = on } }))

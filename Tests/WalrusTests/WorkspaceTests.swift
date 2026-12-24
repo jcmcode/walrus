@@ -121,13 +121,11 @@ func workspaceNavigationTests(_ t: T) {
   // Typical 2-4 pane layouts fit a 1590x890 window (sidebar + toolbar removed)
   // without the outer scroll view.
   let viewport = CGSize(width: 1590 - 265, height: 890 - 52)
-  func fits(_ build: (inout WorkspaceLayout) -> Void, terminal: Set<UUID> = []) -> Bool {
+  func fits(_ build: (inout WorkspaceLayout) -> Void) -> Bool {
     var l = WorkspaceLayout()
     l.open(a)
     build(&l)
-    let g = WorkspaceGeometry(root: l.root!, viewport: viewport) {
-      terminal.contains($0) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-    }
+    let g = WorkspaceGeometry(root: l.root!, viewport: viewport) { _ in WorkspaceGeometry.minimumPane }
     return g.size == viewport
   }
   t.expect(fits { $0.place(b, beside: a, edge: .trailing) })
@@ -138,7 +136,7 @@ func workspaceNavigationTests(_ t: T) {
   t.expect(fits {
     $0.place(b, beside: a, edge: .bottom); $0.place(c, beside: b, edge: .bottom); $0.place(d, beside: c, edge: .bottom)
   })
-  t.expect(fits({
+  t.expect(fits {
     $0.place(b, beside: a, edge: .trailing); $0.place(c, beside: a, edge: .bottom); $0.place(d, beside: b, edge: .bottom)
-  }, terminal: [a, b]))
+  })
 }

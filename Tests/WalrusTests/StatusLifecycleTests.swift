@@ -36,6 +36,10 @@ func statusLifecycleTests(_ t: T) throws {
   spaces.open(other.id, in: project.id)
   spaces.remove(thread: other) { user.id }
   t.eq(spaces.current.active, user.id)
+  // Closed on purpose: archiving a chat that isn't on screen doesn't open another.
+  var closed = ProjectSpaces(active: project.id)
+  closed.remove(thread: other) { user.id }
+  t.eq(closed.current.root, nil)
 
   MainActor.assumeIsolated {
     let spec = AgentSpec(id: helper.agent, name: "Test agent", command: [])

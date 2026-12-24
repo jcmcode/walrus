@@ -21,6 +21,10 @@ struct ActivityRail: View {
     // Nothing writes to a checkout that is missing or on its way out.
     let locked = place.map { model.checkoutLocked($0.cwd, thread: $0.thread) } ?? true
     VStack(spacing: 2) {
+      if model.codeHidesPanes {
+        ChatRailButton()
+        divider
+      }
       // In Code view they are the editor's first tab.
       if !model.showingCode {
         RailButton(
@@ -53,7 +57,7 @@ struct ActivityRail: View {
       }
       RailButton(
         "Map", symbol: "map", help: "Code map: how files, functions and types connect (⌥⌘Y)", active: model.codeMapShown
-      ) { model.toggleCodeMap(model.project(for: thread), cwd: thread.cwd) }
+      ) { model.toggleCodeMap(model.project(for: thread), cwd: place?.cwd ?? thread.cwd) }
 
       divider
 
@@ -86,12 +90,7 @@ struct ActivityRail: View {
     .padding(.vertical, 7)
     .frame(width: Theme.railWidth)
     .frame(maxHeight: .infinity)
-    // Flat: a full-height chrome strip. Glass: a floating inset glass card, like the sidebar.
-    .themedSurface(
-      Theme.isGlass ? .floating : .bar,
-      in: RoundedRectangle(cornerRadius: Theme.isGlass ? Theme.floatingRadius : 0, style: .continuous)
-    )
-    .padding(Theme.isGlass ? Theme.floatingInset : 0)
+    .modifier(RailSurface())
     // On the rail, not the branch button: that button goes away once the PR exists.
     .sheet(item: $pullRequestSheet) { CreatePullRequestSheet(git: git, request: $0) }
   }
@@ -198,8 +197,20 @@ struct ActivityRail: View {
   }
 }
 
+/// Flat: a full-height chrome strip. Glass: a floating inset glass card, like the sidebar.
+struct RailSurface: ViewModifier {
+  func body(content: Content) -> some View {
+    content
+      .themedSurface(
+        Theme.isGlass ? .floating : .bar,
+        in: RoundedRectangle(cornerRadius: Theme.isGlass ? Theme.floatingRadius : 0, style: .continuous)
+      )
+      .padding(Theme.isGlass ? Theme.floatingInset : 0)
+  }
+}
+
 /// A rail button: an icon with its name under it, so nothing in the rail has to be guessed.
-private struct RailButton: View {
+struct RailButton: View {
   let title: String
   let symbol: String
   let help: String
@@ -208,13 +219,16 @@ private struct RailButton: View {
   var badgeColor: Color
   var tint: Color?
   var busy: Bool
+  /// A chat's own mark and status, in place of the symbol.
+  var chat: (thread: ThreadInfo, status: ThreadStatus)?
   let action: () -> Void
   @State private var hover = false
   @Environment(\.isEnabled) private var enabled
 
   @MainActor init(
     _ title: String, symbol: String, help: String, active: Bool = false, badge: String = "",
-    badgeColor: Color? = nil, tint: Color? = nil, busy: Bool = false, action: @escaping () -> Void
+    badgeColor: Color? = nil, tint: Color? = nil, busy: Bool = false,
+    chat: (thread: ThreadInfo, status: ThreadStatus)? = nil, action: @escaping () -> Void
   ) {
     self.title = title
     self.symbol = symbol
@@ -224,6 +238,7 @@ private struct RailButton: View {
     self.badgeColor = badgeColor ?? Theme.accent
     self.tint = tint
     self.busy = busy
+    self.chat = chat
     self.action = action
   }
 
@@ -234,6 +249,11 @@ private struct RailButton: View {
         ZStack {
           if busy {
             ProgressView().controlSize(.mini)
+          } else if let chat {
+            ChatLogo(thread: chat.thread, size: 15)
+              .overlay(alignment: .bottomTrailing) {
+                if chat.status != .idle { StatusDot(status: chat.status, scale: 0.9).offset(x: 6, y: 4) }
+              }
           } else {
             Image(systemName: symbol).font(.system(size: 14)).foregroundStyle(enabled ? tint ?? ink : ink)
           }

@@ -161,12 +161,13 @@ package enum CodeEditing {
     mapLines(in: text, selection: selection) { $0.isEmpty ? $0 : unit + $0 }
   }
 
-  /// ⇧Tab: every touched line moves out one level, or by what little indentation it has.
-  package static func outdent(in text: NSString, selection: NSRange, unit: String) -> CodeEdit? {
+  /// ⇧Tab: every touched line moves out one level, or by what little indentation it has. A line
+  /// of spaces in a file of tabs loses as many as a tab is wide.
+  package static func outdent(in text: NSString, selection: NSRange, unit: String, tabWidth: Int = 4) -> CodeEdit? {
     mapLines(in: text, selection: selection) { line in
       if line.hasPrefix(unit) { return String(line.dropFirst(unit.count)) }
       if line.hasPrefix("\t") { return String(line.dropFirst()) }
-      let width = unit == "\t" ? 4 : unit.count
+      let width = unit == "\t" ? tabWidth : unit.count
       return String(line.dropFirst(min(width, line.prefix { $0 == " " }.count)))
     }
   }

@@ -203,12 +203,15 @@ final class HostedThreadSession: ThreadSession {
     client.supports(.steering) && !thread.isSubagent ? remote.steerableIDs : []
   }
   override func steerQueued(_ id: String) {
-    guard steerableIDs.contains(id) else { return }
+    guard !checkoutChanging(thread.cwd), steerableIDs.contains(id) else { return }
     // Once per click: the host's next presentation lists what is still steerable.
     remote.steerableIDs = []
     perform(.steer(id))
   }
-  override var hasPendingPrompts: Bool { !remote.queued.isEmpty || remote.pendingRetry }
+  /// Until the delivery arrives, an empty mirror queue can hide a turn already
+  /// submitted to the host. Don't let a checkout switch through that gap.
+  private var pendingSends = 0
+  override var hasPendingPrompts: Bool { pendingSends > 0 || !remote.queued.isEmpty || remote.pendingRetry }
   override var hasUniquePromptIDs: Bool { client.supports(.uniquePromptIDs) }
   override func hostLists(_ feature: SessionHostFeature) -> Bool { client.supports(feature) }
   override func returnsSaved(_ ids: [String], confirmed: @escaping @MainActor () -> Void) {
@@ -288,7 +291,16 @@ final class HostedThreadSession: ThreadSession {
     applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
     failed: @escaping @MainActor (Error) -> String? = { _ in nil }) {
     let shown = hostHasSession ? nil : items
-    client.perform(action, thread: thread, shown: shown, params: params, prepare: prepare, applied: applied) { [weak self] error in
+    let sending: Bool
+    switch action {
+    case .send, .retry, .steer: sending = true
+    default: sending = false
+    }
+    if sending { pendingSends += 1 }
+    client.perform(action, thread: thread, shown: shown, params: params, prepare: { [weak self] in
+      if sending { self?.pendingSends -= 1 }
+      prepare()
+    }, applied: applied) { [weak self] error in
       let message = failed(error) ?? error.localizedDescription
       guard let self else { return }
       status = .error
@@ -308,6 +320,7 @@ final class HostedThreadSession: ThreadSession {
   /// too, but saying so: it may also be in the transcript once the host is back, and
   /// whether to send it again is the user's call. Nothing here resends it.
   override func send(_ text: String, attachments: [Attachment]) {
+    if returnIfChangingCheckout(text, attachments) { return }
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
     submissionNotice = nil
     perform(.send(text, attachments), params: attachmentCheck(attachments), applied: { [weak self] batch in
@@ -338,6 +351,7 @@ final class HostedThreadSession: ThreadSession {
   /// hands it back. Whichever comes second is skipped (`DraftStore.hasTakenReturn`), so the
   /// draft holds it once. A reply that lists it is the host's word that it is queued.
   override func send(_ text: String, attachments: [Attachment], submission: String) {
+    if returnIfChangingCheckout(text, attachments, id: submission) { return }
     guard namesSubmissions else { return send(text, attachments: attachments) }
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
       onSubmissionAccepted?(thread, submission)  // nothing to keep
@@ -384,7 +398,7 @@ final class HostedThreadSession: ThreadSession {
   private var editsReturning = 0
   override var returningEdit: Bool { editsReturning > 0 }
   override func retry() {
-    guard client.supports(.retry), spec.enabled, !thread.isSubagent, let shown = retryItemID else { return }
+    guard !checkoutChanging(thread.cwd), client.supports(.retry), spec.enabled, !thread.isSubagent, let shown = retryItemID else { return }
     retryItemID = nil  // a second click must not resend it twice
     perform(.retry(shown))
   }

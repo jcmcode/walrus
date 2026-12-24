@@ -704,8 +704,10 @@ private struct ThreadRowMenu: View {
       Button("New Terminal Beside Chat") { model.openTerminal(beside: owner) }
         .disabled(model.worktreeUnavailable(owner.id))
     }
-    Button("Open Terminal Drawer") {
+    Button("Open Terminal Panel") {
       model.selection = thread.id
+      // Already in front, it leaves a picked checkout as it was; its own terminal was asked for.
+      if model.terminalPlace?.thread != thread.id { model.markdownDock?.checkout = nil }
       model.showTerminal = true
     }
     .disabled(model.worktreeUnavailable(thread.id))

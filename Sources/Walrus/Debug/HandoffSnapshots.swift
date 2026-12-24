@@ -18,7 +18,7 @@ import WalrusCore
     setup.sourceBranch = source.branch
     setup.canCreateWorktree = true
     setup.newWorktree = true
-    r.shot("handoff-setup", CGSize(width: 480, height: 400)) {
+    r.shot("handoff-setup", CGSize(width: 480, height: 470)) {
       HandoffSheet(draft: setup)
     }
 
@@ -33,7 +33,7 @@ import WalrusCore
       - Session restore returns nil and routes back to /login
       - Add a regression test for the missing-cookie case
       """
-    r.shot("handoff-review", CGSize(width: 480, height: 560)) {
+    r.shot("handoff-review", CGSize(width: 480, height: 590)) {
       HandoffSheet(draft: review)
     }
 

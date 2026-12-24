@@ -229,6 +229,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   /// Editor for "Open in Editor": an app name or bundle id, or a command template such as
   /// `zed {path}:{line}` (see `ExternalEditor`). Empty opens files in their default app.
   public var externalEditor: String = ""
+  /// The built-in code editor (`externalEditor` is the app files open in from its menu).
+  public var editor: EditorSettings = EditorSettings()
   /// Which kind of session New Thread (⌘N) makes: a unified chat (pick agent and model in the
   /// chat, the default) or, when false, an agent session (pick the agent first). The other
   /// kind is always one step away (⇧⌘N), and each thread keeps its own kind
@@ -351,6 +353,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     browserAllowExternal = try value(.browserAllowExternal, d.browserAllowExternal)
     // Tolerant: a non-string here must not fail the whole config.
     externalEditor = (try? c.decodeIfPresent(String.self, forKey: .externalEditor)) ?? d.externalEditor
+    editor = (try? c.decodeIfPresent(EditorSettings.self, forKey: .editor)) ?? d.editor
     // Tolerant like the other switches: a garbled value reads as the default.
     unifiedByDefault = (try? c.decodeIfPresent(Bool.self, forKey: .unifiedByDefault)) ?? d.unifiedByDefault
     unifiedWorktreeByDefault =

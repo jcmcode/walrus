@@ -77,6 +77,10 @@ extension Git {
           name.remote ? "This repository already has a local branch for \(name.name). Switch to that one." : "\(name.name) no longer exists.")
       }
       return try moveHead(state, to: tip, branch: branch.localName, message: "Switched to \(branch.localName).") {
+        // The project may be a subfolder of the checkout, which the other branch might not have.
+        if inCheckout(repo, root: state.top) {
+          try requireProjectFolder(repo, root: state.top, on: branch)
+        }
         try switchBranch(state.top, to: branch, reviewed: state.shown)
       }
     case .checkoutCommit(let id):

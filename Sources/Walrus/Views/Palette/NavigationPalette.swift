@@ -50,6 +50,23 @@ enum NavigationPalette {
         symbol: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
         shortcut: "⇧⌘↩", search: "toggle expand code"
       ) { model.toggleMaximizedEditor() }
+      if let panes = model.markdownDock?.panes {
+        if panes.canSplit {
+          add("editor-split", "Split Editor Right", symbol: "rectangle.split.2x1", shortcut: "⌘\\", search: "pane two files side by side") {
+            model.splitEditor(.trailing)
+          }
+          add("editor-split-down", "Split Editor Down", symbol: "rectangle.split.1x2", search: "pane two files stacked") {
+            model.splitEditor(.bottom)
+          }
+        }
+        if panes.count > 1 {
+          add("editor-pane-next", "Next Editor Pane", symbol: "arrow.right.square", shortcut: "⌃⌘→", search: "focus split") {
+            model.stepEditorPane(by: 1)
+          }
+          add("editor-pane-close", "Close Editor Pane", subtitle: "Its files move to the pane beside it", symbol: "xmark.square",
+              search: "split join merge") { model.markdownDock.map { $0.dissolvePane($0.panes.focused) } }
+        }
+      }
     }
     add(
       "sidebar", sidebarVisible ? "Collapse Sidebar" : "Expand Sidebar", symbol: "sidebar.left",
@@ -100,11 +117,18 @@ enum NavigationPalette {
     }
     // Panes, through the same commands as their keys (`cyclePane`, `performCloseCommand`).
     let panes = model.workspace.threadIDs.count
-    if panes > 1 {
+    if model.canStepPanes {
       add("pane-next", "Focus Next Pane", in: "Navigation", symbol: "arrow.right.square", shortcut: "⌥⌘→",
           search: "split move") { model.cyclePane(by: 1) }
       add("pane-prev", "Focus Previous Pane", in: "Navigation", symbol: "arrow.left.square", shortcut: "⌥⌘←",
           search: "split move") { model.cyclePane(by: -1) }
+    }
+    if model.showingCode, !model.codeHidesPanes, let active = model.workspace.active {
+      add("chat-hide", "Hide Chat", in: "Navigation", symbol: "sidebar.right", search: "collapse beside code") {
+        model.toggleChatBesideEditor()
+      }
+      add("chat-close", ChatSwitcher.closeTitle(active, in: model), in: "Navigation", symbol: "xmark.square",
+          search: "end session pane beside code") { model.closeAnyPane(active) }
     }
     // Zoom and close only while the panes are what the window shows, not behind a
     // board, where ⌘W closes the window and the layout would change unseen.

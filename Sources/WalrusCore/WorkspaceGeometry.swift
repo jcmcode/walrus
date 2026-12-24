@@ -13,8 +13,8 @@ public struct WorkspaceGeometry {
     public let id: UUID
     public let axis: SplitAxis
     public let frame: CGRect
-    let available: CGFloat
-    let first: CGFloat
+    package let available: CGFloat
+    package let first: CGFloat
     let range: ClosedRange<CGFloat>
 
     public func fraction(after translation: CGSize) -> Double {
@@ -31,8 +31,6 @@ public struct WorkspaceGeometry {
   /// Smallest usable pane: a compact header, a few transcript lines and the composer.
   /// Sized so four columns or four rows fit a typical 1440pt-wide window.
   public static let minimumPane = CGSize(width: 300, height: 200)
-  /// With the terminal drawer open the pane also needs room for a short terminal.
-  public static let minimumTerminalPane = CGSize(width: 300, height: 380)
 
   public init(root: WorkspaceNode, viewport: CGSize, minimum: (UUID) -> CGSize) {
     var minima: [UUID: CGSize] = [:]

@@ -339,7 +339,7 @@ extension AppModel {
 
   /// Someone else's code gets no setup in a folder made from it either.
   private func withholdsSetup(branch: String, source: String) -> Bool {
-    threads.contains {
+    shouldWithholdSetup(from: source, currentBranch: nil, targetBranch: branch) || threads.contains {
       isWorktreeSetupWithheld($0)
         && ($0.branch == branch || Git.path($0.cwd, isInside: source) || Git.path(source, isInside: $0.cwd))
     }

@@ -30,6 +30,8 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   /// sessions. Stored here, like `pinnedThreads`, because live sessions overwrite
   /// `ThreadInfo`. Older indexes omit it.
   public internal(set) var unifiedThreads: [UUID]?
+  /// Commands the user saved or last ran from the terminal panel's Run menu. Older indexes omit it.
+  public var terminalCommands: TerminalCommands?
 
   public init(id: UUID = UUID(), name: String, path: String) {
     self.id = id
@@ -58,6 +60,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     lastLaunch = field(.lastLaunch, [String: ThreadLaunchOptions].self)
     worktreeSetup = field(.worktreeSetup, WorktreeSetup.self)
     unifiedThreads = field(.unifiedThreads, [UUID].self)
+    terminalCommands = field(.terminalCommands, TerminalCommands.self)
   }
 }
 

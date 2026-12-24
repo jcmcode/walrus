@@ -11,6 +11,7 @@ public enum Shell {
     /// Set by `runBounded` when the program was stopped for printing more than the cap; the
     /// status is then the signal's, not the program's own.
     public var truncated = false
+    package var interrupted = false
 
     package init(status: Int32, stdout: String, stderr: String) {
       self.status = status
@@ -292,6 +293,7 @@ public enum Shell {
       stdout: String(decoding: outData, as: UTF8.self),
       stderr: String(decoding: errData, as: UTF8.self))
     result.truncated = truncated
+    result.interrupted = timedOut || p.terminationReason == .uncaughtSignal
     return (result, outData)
   }
 

@@ -27,7 +27,7 @@ struct DiffPanel: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .background(Theme.sidebar)
       } else {
-        DiffHeader(model: model)
+        DiffHeader(model: model, explain: threadID.map { id in { appModel.explainChanges(model, in: id) } })
         if let base = model.branchBase { DiffModeBar(model: model, base: base) }
         Hairline()
         if model.mode == .branch {
@@ -248,9 +248,12 @@ final class DiffModel {
     .seconds(min(3 + max(0, unchanged - 20), 8))
   }
 
+  /// The files of the list that is showing.
+  var listed: [GitFileChange] { mode == .branch ? branchFiles : status.files }
+
   var selected: GitFileChange? {
     guard let selection else { return nil }
-    return (mode == .branch ? branchFiles : status.files).first { $0.id == selection }
+    return listed.first { $0.id == selection }
   }
 
   /// +/- counts for a row in the list that is showing.
@@ -618,6 +621,8 @@ final class DiffModel {
 
 private struct DiffHeader: View {
   let model: DiffModel
+  /// Ask the chat's agent about the whole set. Nil without a chat.
+  let explain: (() -> Void)?
 
   var body: some View {
     HStack(spacing: 7) {
@@ -655,6 +660,20 @@ private struct DiffHeader: View {
           .foregroundStyle(Theme.textDim)
           .padding(.horizontal, 5).padding(.vertical, 1.5)
           .background(Theme.raised, in: Capsule())
+      }
+      if let explain, !model.listed.isEmpty {
+        Button(action: explain) {
+          Text("Explain")
+            .font(Theme.ui(10.5, .medium))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 7).padding(.vertical, 2.5)
+            .outlined(Theme.raised, radius: Theme.radius)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Ask the agent to explain these changes")
+        .accessibilityLabel("Explain These Changes")
       }
       Button {
         Task { await model.refresh(force: true) }
@@ -1455,6 +1474,10 @@ private struct DiffRowView: View {
       EmptyView()
     }
     if let threadID {
+      Button("Explain") {
+        guard let h = model.diff?.hunk(at: index) else { return }
+        appModel.sendToChat(EditorHandoff.explain(hunk: DiffComment.hunk(path: path, header: h.header, lines: h.lines)), threadID)
+      }
       Button("Ask Agent About This Hunk") {
         guard let h = model.diff?.hunk(at: index) else { return }
         appModel.insertIntoComposer(DiffComment.hunk(path: path, header: h.header, lines: h.lines), thread: threadID)

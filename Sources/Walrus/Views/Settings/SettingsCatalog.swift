@@ -6,7 +6,7 @@ import WalrusCore
 enum SettingsTab: String, CaseIterable, Identifiable {
   case general, appearance, appIcon, notifications, island
   case agents, subagents, ramble, status
-  case terminal, browser, usage, github
+  case editor, terminal, browser, usage, github
   case docs
 
   static let selectionKey = "selectedSettingsTab"
@@ -17,7 +17,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
   static let groups: [[SettingsTab]] = [
     [.general, .appearance, .appIcon, .notifications, .island],
     [.agents, .subagents, .ramble, .status],
-    [.terminal, .browser, .github, .usage],
+    [.editor, .terminal, .browser, .github, .usage],
     [.docs],
   ]
 
@@ -32,6 +32,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case .subagents: "Subagents"
     case .ramble: "Ramble"
     case .status: StatusFeature.name
+    case .editor: "Editor"
     case .terminal: "Terminal"
     case .browser: "Browser"
     case .usage: "Usage"
@@ -51,6 +52,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case .subagents: "point.3.connected.trianglepath.dotted"
     case .ramble: "waveform"
     case .status: StatusFeature.symbol
+    case .editor: "curlybraces"
     case .terminal: "terminal"
     case .browser: "globe"
     case .usage: "gauge.with.dots.needle.50percent"
@@ -67,6 +69,7 @@ enum SettingID: String, CaseIterable, Identifiable {
   // General
   case newSessionKind, newChatWorktree, defaultAgent, rememberAgent
   case worktreeLocation, worktreeFolder, archiveRemovesWorktree
+  /// `editor` is the app files open in from Walrus. The built-in one has its own page.
   case editor, languageServers, updates
   // Appearance
   case chatFontSize, codeFont, compactSidebar
@@ -87,6 +90,10 @@ enum SettingID: String, CaseIterable, Identifiable {
   case status, statusButton, statusBadge
   case statusSchedule, statusOnlyActive, statusAgent, statusModel, statusEffort, statusThreads, statusTimeLimit
   case statusProjects
+  // Editor
+  case editorFont, editorFontSize, editorLineHeight
+  case editorWraps, editorLineNumbers, editorCurrentLine
+  case editorIndent, editorTabWidth, editorTrims, editorFinalNewline
   // Terminal
   case terminalStyle, terminalFontSize, terminalConfig
   // Browser
@@ -167,6 +174,17 @@ enum SettingID: String, CaseIterable, Identifiable {
     case .statusThreads: (.status, "Threads per run", "maximum limit")
     case .statusTimeLimit: (.status, "Time limit", "timeout minutes")
     case .statusProjects: (.status, "Projects", "separate settings run now clear result per project")
+
+    case .editorFont: (.editor, "Editor font", "code font family monospace typography")
+    case .editorFontSize: (.editor, "Editor text size", "code font zoom bigger smaller")
+    case .editorLineHeight: (.editor, "Line height", "code spacing leading")
+    case .editorWraps: (.editor, "Wrap long lines", "code word wrap soft")
+    case .editorLineNumbers: (.editor, "Line numbers", "code gutter")
+    case .editorCurrentLine: (.editor, "Highlight the current line", "code caret cursor")
+    case .editorIndent: (.editor, "Indent with", "code tabs spaces indentation detect")
+    case .editorTabWidth: (.editor, "Tab width", "code tabs spaces indentation size")
+    case .editorTrims: (.editor, "Remove spaces at the ends of lines", "code save trim trailing whitespace")
+    case .editorFinalNewline: (.editor, "End files with a new line", "code save final newline insert")
 
     case .terminalStyle: (.terminal, "Colors and font", "ghostty style theme config")
     case .terminalFontSize: (.terminal, "Terminal text size", "font")

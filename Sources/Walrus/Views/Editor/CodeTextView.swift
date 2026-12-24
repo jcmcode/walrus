@@ -10,25 +10,27 @@ final class CodeTextView: ScratchTextView {
   var ownedStorage: NSTextStorage?
   var language = Language.plain
   var unit = "  "
+  var tabWidth = 4
   var ending = "\n"
   var changes: [LineChange] = []
   var caretLine: Int? {
     didSet { if oldValue != caretLine { needsDisplay = true } }
   }
+  var marksCaretLine = true
   private lazy var askButton = AskButton { [weak self] in self?.host?.askAgent() }
 
   override var acceptsFirstResponder: Bool { true }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
   /// One edit as one undo step, through the calls AppKit records.
-  func apply(_ edit: CodeEdit?, name: String? = nil) {
+  func apply(_ edit: CodeEdit?, name: String? = nil, scrolls: Bool = true) {
     guard let edit, shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
     breakUndoCoalescing()
     textStorage?.replaceCharacters(
       in: edit.range, with: NSAttributedString(string: edit.replacement, attributes: typingAttributes))
     didChangeText()
     setSelectedRange(edit.selection)
-    scrollRangeToVisible(edit.selection)
+    if scrolls { scrollRangeToVisible(edit.selection) }
     if let name { undoManager?.setActionName(name) }
   }
 
@@ -51,7 +53,7 @@ final class CodeTextView: ScratchTextView {
   }
 
   override func insertBacktab(_ sender: Any?) {
-    apply(CodeEditing.outdent(in: ns, selection: selectedRange(), unit: unit))
+    apply(CodeEditing.outdent(in: ns, selection: selectedRange(), unit: unit, tabWidth: tabWidth))
   }
 
   override func insertText(_ string: Any, replacementRange: NSRange) {
@@ -74,8 +76,14 @@ final class CodeTextView: ScratchTextView {
   override func cancelOperation(_ sender: Any?) {
     if host?.completion.shown == true { return host?.completion.dismiss() ?? () }
     // Picking other lines for a question leaves the keyboard here with the card open.
-    if host?.doc?.asking == true { return host?.ask.dismiss() ?? () }
+    if host?.ask.isOpen == true { return host?.ask.dismiss() ?? () }
     super.cancelOperation(sender)
+  }
+
+  override func becomeFirstResponder() -> Bool {
+    guard super.becomeFirstResponder() else { return false }
+    host?.onKeyboard?()
+    return true
   }
 
   override func resignFirstResponder() -> Bool {
@@ -104,7 +112,7 @@ final class CodeTextView: ScratchTextView {
     switch event.charactersIgnoringModifiers {
     case "/": apply(CodeEditing.toggleComment(in: ns, selection: selectedRange(), language: language))
     case "]": apply(CodeEditing.indent(in: ns, selection: selectedRange(), unit: unit))
-    case "[": apply(CodeEditing.outdent(in: ns, selection: selectedRange(), unit: unit))
+    case "[": apply(CodeEditing.outdent(in: ns, selection: selectedRange(), unit: unit, tabWidth: tabWidth))
     default: return super.performKeyEquivalent(with: event)
     }
     return true
@@ -187,21 +195,26 @@ final class CodeTextView: ScratchTextView {
     super.mouseDown(with: event)
   }
 
+  /// What can be done with the code comes before AppKit's own items.
   override func menu(for event: NSEvent) -> NSMenu? {
     let menu = super.menu(for: event) ?? NSMenu()
-    let title = selectedRange().length > 0 ? "Ask Agent About Selection…" : "Ask Agent About This File…"
-    let ask = NSMenuItem(title: title, action: #selector(askAgent), keyEquivalent: "l")
-    ask.target = self
-    menu.insertItem(ask, at: 0)
-    menu.insertItem(.separator(), at: 1)
-    if let host, host.server != nil {
-      let definition = NSMenuItem(title: "Go to Definition", action: #selector(goToDefinition), keyEquivalent: "")
-      let format = NSMenuItem(title: "Format File", action: #selector(formatFile), keyEquivalent: "")
-      for (i, item) in [definition, format].enumerated() {
-        item.target = self
-        menu.insertItem(item, at: 1 + i)
-      }
+    func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+      let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+      item.target = self
+      return item
     }
+    let about = selectedRange().length > 0 ? "Ask Agent About Selection…" : "Ask Agent About This File…"
+    var mine = [item(about, #selector(askAgent), key: "l")]
+    mine += EditorQuickAsk.allCases.map { ask in
+      let quick = item(ask.title, #selector(quickAsk))
+      quick.representedObject = ask.rawValue
+      return quick
+    }
+    mine += [item("Hand Off as New Task…", #selector(handOff)), .separator()]
+    if host?.server != nil {
+      mine += [item("Go to Definition", #selector(goToDefinition)), item("Format File", #selector(formatFile)), .separator()]
+    }
+    for item in mine.reversed() { menu.insertItem(item, at: 0) }
     return menu
   }
 
@@ -209,6 +222,10 @@ final class CodeTextView: ScratchTextView {
   @objc private func formatFile() { host?.format() }
 
   @objc private func askAgent() { host?.askAgent() }
+  @objc private func handOff() { host?.handOff() }
+  @objc private func quickAsk(_ item: NSMenuItem) {
+    if let ask = (item.representedObject as? String).flatMap(EditorQuickAsk.init) { host?.quickAsk(ask) }
+  }
 
   // MARK: Drawing
 
@@ -231,7 +248,7 @@ final class CodeTextView: ScratchTextView {
 
   override func drawBackground(in rect: NSRect) {
     super.drawBackground(in: rect)
-    guard let host, let caretLine, highlightedLine != caretLine, caretLine <= host.index.count,
+    guard marksCaretLine, let host, let caretLine, highlightedLine != caretLine, caretLine <= host.index.count,
       let line = lineFragments(host.index.range(ofLines: caretLine...caretLine), index: host.index)
     else { return }
     let band = NSRect(x: 0, y: line.minY, width: bounds.width, height: line.height)
@@ -243,7 +260,7 @@ final class CodeTextView: ScratchTextView {
   /// Just under the selection, after whatever code is on that line.
   func placeAskButton() {
     let range = selectedRange()
-    guard let host, range.length > 0, host.isSettled, host.doc?.asking != true,
+    guard let host, range.length > 0, host.isSettled, !host.ask.isOpen,
       case let last = host.index.lines(in: range).upperBound,
       let line = lineFragments(host.index.range(ofLines: last...last), index: host.index)
     else {
@@ -303,6 +320,12 @@ private final class AskButton: NSButton {
 final class CodeRuler: NSRulerView {
   weak var host: CodeEditorHost?
   var font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+  /// Off leaves a narrow strip for the change marks.
+  var showsNumbers = true
+  /// The editor's, so a number sits level with its line's text.
+  var lineHeight: CGFloat = 1.2
+  /// The code's own font.
+  var textFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
   private static let markWidth: CGFloat = 3
   private var anchor: Int?
 
@@ -310,7 +333,7 @@ final class CodeRuler: NSRulerView {
 
   func fit(lines: Int) {
     let digits = max(3, String(lines).count)
-    let width = ("8" as NSString).size(withAttributes: [.font: font]).width * CGFloat(digits) + 22
+    let width = showsNumbers ? ("8" as NSString).size(withAttributes: [.font: font]).width * CGFloat(digits) + 22 : 12
     if abs(ruleThickness - width) > 0.5 { ruleThickness = width }
     needsDisplay = true
   }
@@ -332,18 +355,20 @@ final class CodeRuler: NSRulerView {
     let first = index.line(at: min(chars.location, index.length)), last = index.line(at: min(NSMaxRange(chars), index.length))
     let caret = text.selectedRange().length > 0 || text.caretLine != nil ? index.lines(in: text.selectedRange()) : 0...0
     let changes = text.changes
+    let row = layout.defaultLineHeight(for: textFont) * lineHeight
     for line in first...max(first, last) {
       guard let box = text.lineFragments(index.range(ofLines: line...line), index: index) else { continue }
       let y = convert(NSPoint(x: 0, y: box.minY), from: text).y
       let current = caret.contains(line)
-      let label = "\(line)" as NSString
-      let worst = host.problemLines[line]
-      let ink = worst == .error ? Theme.red : worst == .warning ? Theme.amber : current ? Theme.textDim : Theme.textFaint
-      let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(ink)]
-      let size = label.size(withAttributes: attributes)
-      // Level with the first row's text when the line wraps.
-      let row = layout.defaultLineHeight(for: text.font ?? font) * 1.2
-      label.draw(at: NSPoint(x: bounds.width - size.width - 12, y: y + (row - size.height) / 2 + 1), withAttributes: attributes)
+      if showsNumbers {
+        let label = "\(line)" as NSString
+        let worst = host.problemLines[line]
+        let ink = worst == .error ? Theme.red : worst == .warning ? Theme.amber : current ? Theme.textDim : Theme.textFaint
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(ink)]
+        let size = label.size(withAttributes: attributes)
+        // Level with the first row's text when the line wraps.
+        label.draw(at: NSPoint(x: bounds.width - size.width - 12, y: y + (row - size.height) / 2 + 1), withAttributes: attributes)
+      }
       guard let change = changes.first(where: {
         $0.kind == .deleted ? $0.line(of: index.count) == line : $0.new.contains(line - 1)
       }) else { continue }

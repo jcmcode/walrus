@@ -16,6 +16,8 @@ both launch paths using fixture ACP agents. Set `WALRUS_HANDOFF_SUMMARIZER=claud
 test to exercise an installed summarizer with the synthetic transcript. Set
 `WALRUS_HANDOFF_RECIPIENT=codex` to have a real receiving agent read back a checkout-specific marker.
 
+A task handed off from the editor uses the same sheet (`HandoffDraft.subject`). It has no summary step: the code reference and the instruction are what is sent, both editable. It opens at review, saves the file first, and says when a new worktree would lack uncommitted changes. The new worktree must hold the file the task is about, else it is rolled back. A task from a checkout whose setup is withheld (a fork) stays withheld. For a chat, "Skip Summary" goes on with the instruction alone.
+
 ## Switching agents mid-thread
 
 Switch Agent continues the same thread with another agent instead of starting a new one. It

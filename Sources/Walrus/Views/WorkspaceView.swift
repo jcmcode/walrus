@@ -35,10 +35,7 @@ struct WorkspaceView: View {
       let solo = model.codeViewPane.flatMap { root.threadIDs.contains($0) ? $0 : nil }
       let zoomed = solo ?? model.workspace.zoomed.flatMap { root.threadIDs.contains($0) ? $0 : nil }
       let shown = liveResize.map { root.resizing($0.divider, fraction: $0.fraction) } ?? root
-      let layout = WorkspaceGeometry(root: shown, viewport: proxy.size) { id in
-        model.terminalThreads.contains(id)
-          ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-      }
+      let layout = WorkspaceGeometry(root: shown, viewport: proxy.size) { _ in WorkspaceGeometry.minimumPane }
       let multiple = layout.panes.count > 1 && solo == nil
       let paneIDs = Set(layout.panes.map(\.id))
       let current = model.workspace
@@ -218,8 +215,7 @@ private struct SessionPane: View {
           PaneHeader(session: session, active: model[selected: id], zoomed: zoomed, paneIDs: paneIDs, closeHelp: closeHelp)
         }
         ThreadView(
-          session: session, paneHeight: size.height - (showsHeader ? PaneHeader.height : 0),
-          fitsSubagents: size.width >= SubagentPanelState.minimumPaneWidth)
+          session: session, fitsSubagents: size.width >= SubagentPanelState.minimumPaneWidth)
       } else if model.threadInfo(for: id) != nil {
         ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if ScratchStore.shared.entry(id) != nil {
@@ -407,44 +403,9 @@ private struct MissingPane: View {
   }
 }
 
-/// An invisible view behind a chat's ⌘J drawer, so ⌘W can tell the keyboard focus is in the
-/// drawer: there it hides the drawer rather than closing the chat's pane. SwiftUI doesn't nest
-/// the focused AppKit view under the marker, so containment is checked by frame in the window.
-/// A closed drawer stays mounted at zero height (clipped), so it is marked only while `open`.
-struct DrawerFocusMarker: NSViewRepresentable {
-  let thread: UUID
-  let open: Bool
-
-  final class MarkerView: NSView {
-    var thread: UUID?
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-  }
-
-  @MainActor private static let markers = NSHashTable<MarkerView>.weakObjects()
-
-  func makeNSView(context: Context) -> MarkerView {
-    let view = MarkerView()
-    Self.markers.add(view)
-    return view
-  }
-
-  func updateNSView(_ view: MarkerView, context: Context) {
-    view.thread = open ? thread : nil
-  }
-
-  /// The thread whose open ⌘J drawer has the keyboard focus in `window`, if any.
-  @MainActor static func focusedDrawer(in window: NSWindow) -> UUID? {
-    guard let focused = FocusedRect.of(window) else { return nil }
-    return markers.allObjects.first { marker in
-      marker.thread != nil && marker.window === window && !marker.isHiddenOrHasHiddenAncestor
-        && marker.bounds.height > 1 && FocusedRect.contains(marker, focused)
-    }?.thread
-  }
-}
-
 /// An invisible view behind a pane's bar (title, drag area and buttons), so a click there can
 /// move the keyboard into the pane (`PaneMouseFocus`) while clicks in its content don't. Like
-/// `DrawerFocusMarker`, it is found by frame: SwiftUI doesn't nest the pane under it.
+/// `TerminalPanelMarker`, it is found by frame: SwiftUI doesn't nest the pane under it.
 struct PaneBarMarker: NSViewRepresentable {
   final class MarkerView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -694,7 +655,8 @@ private struct PaneMouseFocus: NSViewRepresentable {
       monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
         guard let self, event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
           self.visibleBounds.contains(self.convert(event.locationInWindow, from: nil)),
-          !MarkdownPanelHitArea.contains(event)  // the markdown panel lies over this pane
+          !MarkdownPanelHitArea.contains(event),  // the markdown panel lies over this pane
+          !TerminalPanelMarker.contains(event)  // or the terminal panel, filling the window
         else { return event }
         self.action?()
         // The monitor runs before AppKit delivers the click, so look once it has landed.

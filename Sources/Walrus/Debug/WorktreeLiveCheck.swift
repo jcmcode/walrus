@@ -88,10 +88,10 @@ enum WorktreeLiveCheck {
       fail("the release didn't list both threads")
     }
     // Something still running in the checkout: the removal is refused, and nothing it only
-    // stopped is forgotten (the drawer's tabs stay registered).
-    TerminalTabStore.shared.addTab(for: thread, model: model)
-    let tabs = TerminalTabStore.shared.sessionNames(for: thread.id)
-    if tabs.count != 2 { fail("the drawer didn't register its tabs") }
+    // stopped is forgotten (the panel's tabs stay registered).
+    TerminalTabStore.shared.addTab(for: TerminalPlace(thread))
+    let tabs = TerminalTabStore.shared.sessionNames(for: .thread(thread.id))
+    if tabs.count != 2 { fail("the panel didn't register its tabs") }
     func sleeper() -> Process {
       let p = Process()
       p.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -100,6 +100,9 @@ enum WorktreeLiveCheck {
       do { try p.run() } catch { fail("couldn't start a process in the worktree: \(error)") }
       return p
     }
+    // The folder's own, from before a chat worked there.
+    let folderPlace = TerminalPlace(owner: .folder(wt), cwd: wt)
+    TerminalTabStore.shared.addTab(for: folderPlace)
     let busy = sleeper()
     model.removeWorktree(for: thread)
     if !model.worktreeWork.contains(thread.id) { fail("the refused removal never started") }
@@ -107,15 +110,25 @@ enum WorktreeLiveCheck {
     busy.terminate()
     busy.waitUntilExit()
     if !fm.fileExists(atPath: wt) || !model.missingWorktrees.isEmpty { fail("a worktree with a process in it was removed") }
-    if TerminalTabStore.shared.sessionNames(for: thread.id) != tabs { fail("a refused removal forgot the drawer's tabs") }
+    if TerminalTabStore.shared.sessionNames(for: folderPlace.owner).count != 2 { fail("a refused removal forgot the folder's tabs") }
+    if TerminalTabStore.shared.sessionNames(for: .thread(thread.id)) != tabs { fail("a refused removal forgot the panel's tabs") }
 
+    // A shell of the folder's own, from when no chat was in front there. It holds the checkout,
+    // and nothing in this window knows of it, as after a relaunch.
+    let folder = Tmux.folderSessionName(wt)
+    if Tmux.available {
+      Shell.run(["tmux", "-L", Tmux.socket, "new-session", "-d", "-s", folder], cwd: wt)
+      if !Tmux.hasSession(folder) { fail("couldn't start a folder terminal") }
+    }
     model.removeWorktree(for: thread)
     wait("removal never finished") { model.missingWorktrees == [thread.id, child.id] && model.worktreeWork.isEmpty }
     if fm.fileExists(atPath: wt) { fail("the folder is still there") }
+    if !TerminalTabStore.shared.sessionNames(for: folderPlace.owner).isEmpty { fail("a removed worktree's folder tabs are still stored") }
+    if Tmux.hasSession(folder) { fail("a removed worktree's folder terminal still runs") }
     if model.threads.count != 2 { fail("a thread went with its worktree") }
     if model.unavailableAgentMessage(for: thread) == nil { fail("a thread without a folder still offers to connect") }
     if model.worktreeRelease(for: thread) != nil { fail("a removed worktree offers removal again") }
-    if !TerminalTabStore.shared.sessionNames(for: thread.id).isEmpty { fail("a removed worktree's drawer tabs are still registered") }
+    if !TerminalTabStore.shared.sessionNames(for: .thread(thread.id)).isEmpty { fail("a removed worktree's panel tabs are still registered") }
 
     model.recreateWorktree(for: child)
     wait("recreation never finished") { model.missingWorktrees.isEmpty && model.worktreeWork.isEmpty }

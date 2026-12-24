@@ -6,6 +6,7 @@ import WalrusCore
 ///
 ///   ┌ TopBar ─────────────────────────────────────────────────────────┐
 ///   │ Sidebar │ detail (workspace ⟷ inspector | GitHub | empty)  │ Rail │
+///   │         │ terminal panel (⌘J)                                 │      │
 ///   └ StatusBar ──────────────────────────────────────────────────────┘
 ///
 /// The left column is the one place to find things: chats or files. In Code view the detail is
@@ -58,7 +59,7 @@ struct RootView: View {
             .modifier(SessionRailHoverOverlay())
             .zIndex(1)
         }
-        detail
+        TerminalPanelHost { detail }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .modifier(ContentSheet(enabled: !glass))
         if !maximized { SelectedActivityRail(git: git) }
@@ -145,6 +146,9 @@ struct RootView: View {
     }
     .sheet(item: $model.worktreeSetupEditor) { project in
       WorktreeSetupSheet(project: project)
+    }
+    .sheet(item: $model.savedCommandsEditor) { request in
+      SavedCommandsSheet(request: request)
     }
     .sheet(item: $model.githubAssign) { req in
       AssignGitHubItemSheet(request: req)
@@ -342,6 +346,13 @@ private struct SelectedActivityRail: View {
   var body: some View {
     if let thread = model.chromeThread {
       ActivityRail(git: git, thread: thread)
+    } else if model.codeHidesPanes {
+      // No checkout to say anything about, but still the way back to a chat.
+      ChatRailButton()
+        .padding(.vertical, 7)
+        .frame(width: Theme.railWidth)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .modifier(RailSurface())
     } else if !Theme.isGlass {
       Color.clear.frame(width: 8)  // the sheet's margin, where the rail would be
     }

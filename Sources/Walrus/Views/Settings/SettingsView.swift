@@ -82,6 +82,7 @@ struct SettingsView: View {
     case .subagents: SubagentsSettings()
     case .ramble: RambleSettings()
     case .status: StatusSettingsTab()
+    case .editor: EditorSettingsPage()
     case .terminal: TerminalSettings()
     case .browser: BrowserSettings()
     case .usage: UsageSettings()

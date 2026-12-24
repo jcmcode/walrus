@@ -12,11 +12,11 @@ struct EditorFilePlace {
   /// `chat` works in another checkout, so it doesn't see this file. By checkout rather than
   /// folder: a chat may run in a subfolder of the one the file is in.
   func isOutside(_ chat: ThreadInfo) -> Bool {
-    guard chat.isWorktree else { return branch != nil }
+    // A chat can work in a worktree that isn't recorded as its own (`editorSource`).
+    guard chat.isWorktree else { return !Git.path(chat.cwd, isInside: root) }
     let theirs = chat.effectiveWorktreePath
     // /tmp and /private/tmp are one place.
-    func real(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().path }
-    return theirs != root && real(theirs) != real(root)
+    return theirs != root && Git.canonicalPath(theirs) != Git.canonicalPath(root)
   }
 }
 
@@ -30,10 +30,9 @@ extension AppModel {
       ?? FileReference.relativePath(of: file.resolvingSymlinksInPath(), inside: folder.resolvingSymlinksInPath())
   }
 
-  /// `url`'s folder as the editor's header shows it. Nil outside the project (the active one
-  /// unless given).
-  func editorPlace(_ url: URL, in project: Project? = nil) -> EditorFilePlace? {
-    guard let project = project ?? activeProject else { return nil }
+  /// `url`'s folder as the editor's header shows it. Nil outside the project.
+  func editorPlace(_ url: URL) -> EditorFilePlace? {
+    guard let project = activeProject else { return nil }
     let trees = threads.filter { $0.projectID == project.id && $0.isWorktree }
     func folder(_ root: String) -> String? {
       editorPath(url, in: root).map { ($0 as NSString).deletingLastPathComponent }
@@ -44,27 +43,36 @@ extension AppModel {
         return EditorFilePlace(path: path.isEmpty ? name : path, branch: tree.branch ?? "worktree", root: tree.effectiveWorktreePath)
       }
     }
+    // A worktree looked at from the switcher needn't have a chat.
+    for root in markdownDock?.visitedCheckouts ?? [] where root != project.path && !trees.contains(where: { $0.effectiveWorktreePath == root }) {
+      if let path = folder(root) {
+        let name = (root as NSString).lastPathComponent
+        return EditorFilePlace(path: path.isEmpty ? name : path, branch: name, root: root)
+      }
+    }
     return folder(project.path).map { EditorFilePlace(path: $0.isEmpty ? name : $0, branch: nil, root: project.path) }
   }
 
   /// What is selected in `doc`, named for a chat in `cwd` (absolute from another checkout).
-  func editorSelection(_ doc: MarkdownDocument, for cwd: String) -> EditorSelection? {
+  /// `host` is the pane it is selected in, the one in use unless given.
+  func editorSelection(_ doc: MarkdownDocument, for cwd: String, in host: CodeEditorHost? = nil) -> EditorSelection? {
     guard let url = doc.url, doc.loaded, doc.loadError == nil else { return nil }
     let path = editorPath(url, in: cwd) ?? url.path
     guard doc.showsCodeEditor else {
       return EditorSelection(path: path, lines: nil, text: nil, language: doc.language, unsaved: doc.isDirty)
     }
-    let caret = doc.caret
+    let host = host ?? doc.editor, caret = host.shown.caret
     return EditorSelection(
-      path: path, lines: caret.lines, text: caret.selected ? doc.editor.selectedLines(caret.lines) : nil,
-      exact: caret.selected && caret.lines.count == 1 ? doc.editor.selectedText : nil,
+      path: path, lines: caret.lines, text: caret.selected ? host.selectedLines(caret.lines) : nil,
+      exact: caret.selected && caret.lines.count == 1 ? host.selectedText : nil,
       language: doc.language, unsaved: doc.isDirty)
   }
 
   /// The file on screen in the editor, when it belongs to `thread`'s checkout.
   func editorDocument(for thread: ThreadInfo) -> MarkdownDocument? {
     guard showingWorkspace, let dock = markdownDocks[thread.projectID], dock.isShown, changesThread(in: dock) == nil,
-      let doc = dock.selected, let url = doc.url, doc.loaded, doc.loadError == nil, editorPath(url, in: thread.cwd) != nil
+      let doc = dock.selected, let url = doc.url, doc.loaded, doc.loadError == nil, editorPath(url, in: thread.cwd) != nil,
+      let project = project(for: thread), sharesCheckout(url, thread.cwd, checkoutFinder(project, around: thread.cwd))
     else { return nil }
     return doc
   }
@@ -80,31 +88,85 @@ extension AppModel {
 
   /// The project whose editor has `doc` open.
   private func editorProject(_ doc: MarkdownDocument) -> Project? {
-    let id = markdownDocks.first { $0.value.docs.contains { $0 === doc } }?.key
-    return projects.first { $0.id == id }
+    projects.first { markdownDocks[$0.id]?.docs.contains { $0 === doc } == true }
   }
 
-  /// `thread` is a chat with a message box that can take something now.
-  private func takesHandoff(_ thread: ThreadInfo) -> Bool {
-    !thread.archived && !thread.isHidden && !thread.isSubagent && thread.terminalHandoff != true
-      && !worktreeUnavailable(thread.id) && unavailableAgentMessage(for: thread) == nil
+  /// `thread` has a message box that can take something now.
+  private func takesMessage(_ thread: ThreadInfo) -> Bool {
+    !thread.archived && thread.terminalHandoff != true && !worktreeUnavailable(thread.id)
+      && unavailableAgentMessage(for: thread) == nil
+  }
+
+  /// Tells which checkout of `project` a path is in, as Git has it or as a chat's own worktree.
+  /// Resolves every worktree once, so keep it for a pass over many chats. For one chat `folder` is
+  /// enough: only worktrees in or around it matter, and a view asks this with every caret move.
+  private func checkoutFinder(_ project: Project, around folder: String? = nil) -> (String) -> String? {
+    let recorded = Set(threads.filter { $0.projectID == project.id && $0.isWorktree }.map(\.effectiveWorktreePath))
+    let trees = recorded.filter { tree in
+      folder.map { tree == $0 || tree.hasPrefix($0 + "/") || $0.hasPrefix(tree + "/") } ?? true
+    }.map(Git.canonicalPath)
+    return { path in
+      let path = Git.canonicalPath(path)
+      let holding = trees.filter { path == $0 || path.hasPrefix($0 + "/") }
+      // The innermost: a worktree can lie inside another checkout.
+      return ([Git.checkoutRoot(of: path, in: project.path)] + holding).compactMap { $0 }.max { $0.count < $1.count }
+    }
+  }
+
+  /// `cwd` is in the checkout `url` is in. The folder containing the file is not enough: an agent
+  /// in a checkout around its worktree would work on another branch.
+  private func sharesCheckout(_ url: URL, _ cwd: String, _ root: (String) -> String?) -> Bool {
+    editorPath(url, in: cwd) != nil && root(url.path) == root(cwd)
+  }
+
+  /// The checkout to start a new chat about `url` in, as a chat working there: a real one when
+  /// there is any, archived too, because it knows who takes the checkout away. Otherwise one made
+  /// up for the checkout the file itself is in. That is not marked as a worktree, so the new
+  /// chat works there without the checkout ever being removed along with it.
+  func editorSource(_ doc: MarkdownDocument, _ url: URL, in project: Project) -> ThreadInfo {
+    if let chat = editorTargets(doc).first { return chat }
+    let mine = threads.filter { $0.projectID == project.id }, root = checkoutFinder(project)
+    if let chat = mine.first(where: { !$0.isHidden && $0.isWorktree && sharesCheckout(url, $0.effectiveWorktreePath, root) }) {
+      return chat
+    }
+    func new(_ cwd: String) -> ThreadInfo { ThreadInfo(projectID: project.id, agent: "", title: "", cwd: cwd) }
+    guard let root = Git.checkoutRoot(of: url.path, in: project.path),
+      let home = Git.checkoutRoot(of: project.path, in: project.path), root != home
+    else { return new(project.path) }
+    // A project on a subfolder of its repository is that subfolder here too, when it has the file.
+    let folder = String(Git.canonicalPath(project.path).dropFirst(home.count))
+    if !folder.isEmpty, editorPath(url, in: root + folder) != nil { return new(root + folder) }
+    // Spelled as the switcher has it, so it is one place everywhere.
+    return new(markdownDocks[project.id]?.visitedCheckouts.first { Git.canonicalPath($0) == root } ?? root)
   }
 
   /// Chats that can work on `doc`: those whose checkout holds it, the one in front first,
   /// then the one it was opened from, then the most recent.
   func editorTargets(_ doc: MarkdownDocument) -> [ThreadInfo] {
     guard let url = doc.url else { return [] }
+    let finders = Dictionary(projects.map { ($0.id, checkoutFinder($0)) }, uniquingKeysWith: { a, _ in a })
     let front = companionOwner?.id
     func rank(_ t: ThreadInfo) -> Int { t.id == front ? 0 : t.id == doc.discussionThread ? 1 : 2 }
-    // Worktrees can be kept inside the project's folder, whose own chats don't work on them.
-    let place = editorPlace(url, in: editorProject(doc))
     var holds: [String: Bool] = [:]  // many chats share a folder; look at each once
     return threads.filter { t in
-      guard takesHandoff(t) else { return false }
-      let inside = holds[t.cwd] ?? (editorPath(url, in: t.cwd) != nil)
+      guard !t.isHidden, !t.isSubagent, takesMessage(t) else { return false }
+      if let known = holds[t.cwd] { return known }
+      let inside = finders[t.projectID].map { sharesCheckout(url, t.cwd, $0) } ?? false
       holds[t.cwd] = inside
-      return inside && place?.isOutside(t) != true
+      return inside
     }.sorted { (rank($0), $1.updated) < (rank($1), $0.updated) }
+  }
+
+  /// Who a question about a CSV's cells goes to: the chat it was opened from or last asked, a
+  /// subagent's too, while that chat works in the file's checkout. Else as for code.
+  func discussionTarget(_ doc: MarkdownDocument, in project: Project?) -> ThreadInfo? {
+    guard let url = doc.url, let project else { return nil }
+    if let chat = doc.discussionThread.flatMap(threadInfo(for:)), chat.projectID == project.id, !chat.isHidden,
+      takesMessage(chat), sharesCheckout(url, chat.cwd, checkoutFinder(project, around: chat.cwd))
+    {
+      return chat
+    }
+    return editorTargets(doc).first { $0.projectID == project.id }
   }
 
   enum EditorAskOutcome: Equatable {
@@ -119,38 +181,142 @@ extension AppModel {
     case newChat(agent: String)
   }
 
+  /// Who gets a question about `doc`: the user's pick, or when they haven't said a chat in its
+  /// checkout, the one in front first, else a new one. A pick that can't take it any more is not
+  /// replaced: nil, and they pick again (`noAskTarget`).
+  func askTarget(_ doc: MarkdownDocument, chats: [ThreadInfo]? = nil) -> EditorAskTarget? {
+    let chats = chats ?? editorTargets(doc)
+    switch doc.askTarget {
+    case .chat(let id)?: return chats.contains { $0.id == id } ? .chat(id) : nil
+    case .newChat(let agent)?: return availableAgents.contains { $0.id == agent } ? .newChat(agent: agent) : nil
+    case nil: break
+    }
+    if let chat = chats.first { return .chat(chat.id) }
+    return newAskTarget(doc)
+  }
+
+  /// A new chat with the project's usual agent.
+  func newAskTarget(_ doc: MarkdownDocument) -> EditorAskTarget? {
+    let agents = availableAgents.map(\.id)
+    let preferred = editorProject(doc).map { preferredAgent(for: $0) }.flatMap { agents.contains($0) ? $0 : nil }
+    return (preferred ?? agents.first).map { .newChat(agent: $0) }
+  }
+
+  /// Why `askTarget` has nobody.
+  func noAskTarget(_ doc: MarkdownDocument) -> String {
+    switch doc.askTarget {
+    case .chat(let id)?: "“\(threadInfo(for: id)?.title ?? "The chat you picked")” can't take this now. Pick another in Ask Agent."
+    case .newChat(let agent)?: "\(agentName(agent)) isn't available now. Pick another in Ask Agent."
+    case nil: "No agent is available. Turn one on in Settings."
+    }
+  }
+
+  /// One click's question, sent at once to that agent, without the card.
+  func quickAsk(_ doc: MarkdownDocument, _ instruction: String, in host: CodeEditorHost? = nil) {
+    guard !doc.askWorking else { return }
+    guard let target = askTarget(doc) else { return askFailed(noAskTarget(doc)) }
+    doc.askWorking = true
+    askAgent(doc, instruction: instruction, target: target, send: true, in: host) { [weak self, doc] outcome in
+      doc.askWorking = false
+      if case .failed(let why) = outcome { self?.askFailed(why) }
+    }
+  }
+
+  func askFailed(_ why: String) {
+    if Snapshots.isIsolatedRun { return print("ask failed: \(why)") }
+    let alert = NSAlert()
+    alert.messageText = "Nothing was sent"
+    alert.informativeText = why
+    alert.run(on: mainWindow) { _ in }
+  }
+
+  /// Bring the chat something was just sent to into view, unless it is: from a maximized editor
+  /// too, because the answer arrives there. The keyboard stays in the code.
+  private func showAnswer(in id: UUID) {
+    let visible = showingCode
+      ? workspace.active == id && !codeHidesPanes
+      : showingWorkspace && workspace.threadIDs.contains(id) && (workspace.zoomed ?? id) == id
+    guard !visible else { return }
+    // The chat it replaces may have the keyboard, which can't stay in one that is out of sight.
+    bringForward(id, focus: MarkdownPanelHitArea.paneHoldsKeyboard)
+  }
+
+  /// Send `text` to a chat as typed there, or add it to what is half written there.
+  func sendToChat(_ text: String, _ id: UUID) {
+    Task { if case .failed(let why) = await deliver(text, to: id, send: true) { askFailed(why) } }
+  }
+
+  func explainChanges(_ changes: DiffModel, in id: UUID) {
+    let files = changes.listed
+    guard !files.isEmpty else { return }
+    sendToChat(EditorHandoff.explain(changes: files, base: changes.mode == .branch ? changes.branchBase : nil), id)
+  }
+
+  /// The file on screen in the editor, when there is something of it to hand over. A picture or
+  /// PDF is mentioned in a message instead.
+  var askableDocument: MarkdownDocument? {
+    guard showingCode, let dock = markdownDock, changesThread(in: dock) == nil, let doc = dock.selected,
+      doc.url != nil, !doc.isMedia, doc.loaded, doc.loadError == nil
+    else { return nil }
+    return doc
+  }
+
+  func editorPaletteItems() -> [PaletteItem] {
+    var out: [PaletteItem] = []
+    if let doc = askableDocument {
+      let selected = doc.showsCodeEditor && doc.caret.selected
+      let what = selected ? EditorSelection.reference(doc.title, doc.caret.lines) : doc.title
+      for ask in EditorQuickAsk.allCases {
+        out.append(PaletteItem(
+          id: "ask-" + ask.rawValue, category: "Actions", title: "\(ask.title): \(what)", subtitle: "Ask an agent about the code on screen",
+          symbol: "sparkles", tint: Theme.accent, searchText: "ask agent code file selection", needsQuery: true,
+          action: { [self] in quickAsk(doc, ask.instruction(selection: selected)) }))
+      }
+      out.append(PaletteItem(
+        id: "ask-task", category: "Actions", title: "Hand Off as New Task…", subtitle: what,
+        symbol: "arrowshape.turn.up.right", tint: Theme.accent, searchText: "new chat agent worktree code file selection",
+        action: { [self] in openEditorTask(doc) }))
+    }
+    if changesShown, let thread = chromeThread, !changes(in: thread.cwd).listed.isEmpty {
+      out.append(PaletteItem(
+        id: "ask-changes", category: "Actions", title: "Explain These Changes", subtitle: thread.title,
+        symbol: "sparkles", tint: Theme.accent, searchText: "ask agent diff review",
+        action: { [self] in explainChanges(changes(in: thread.cwd), in: thread.id) }))
+    }
+    return out
+  }
+
   /// Hand `doc`'s selection and `instruction` to an agent. The file is saved first: agents read
   /// the disk, and one asked about text it can't see would work on the wrong version.
   ///
   /// `send` goes through the composer's own path, and only from an empty one: a message the
   /// user left half written there is added to, never sent for them.
   func askAgent(
-    _ doc: MarkdownDocument, instruction: String, target: EditorAskTarget, send: Bool,
+    _ doc: MarkdownDocument, instruction: String, target: EditorAskTarget, send: Bool, in host: CodeEditorHost? = nil,
     done: @escaping (EditorAskOutcome) -> Void
   ) {
     guard let url = doc.url else { return done(.failed("Save this file first.")) }
     let project = editorProject(doc)?.id
     let cwd: String
     // Kept with `cwd`: the new chat has to be made in the checkout the path is written for.
-    // A worktree whose chats are all archived is still the place to work on its files.
-    let targets = editorTargets(doc)
-    let source = targets.first { $0.projectID == project } ?? threads.first {
-      $0.projectID == project && $0.isWorktree && editorPath(url, in: $0.effectiveWorktreePath) != nil
-    }
+    let source: ThreadInfo?
     switch target {
     case .chat(let id):
       guard let thread = threadInfo(for: id) else { return done(.failed("That chat is gone.")) }
-      // Since it was picked, the chat can have been archived, or Save As moved the file to
-      // another checkout.
-      guard targets.contains(where: { $0.id == id }) else {
-        return done(.failed("“\(thread.title)” can't take this file now. Pick another chat."))
-      }
+      // Looked at now: it may have been archived, its worktree be on its way out, or Save As
+      // have moved the file to another checkout since the chat was picked.
+      guard editorTargets(doc).contains(where: { $0.id == id }) else { return done(.failed("“\(thread.title)” can't take this now. Pick another chat.")) }
       cwd = thread.cwd
+      source = nil
     case .newChat:
-      cwd = source?.cwd ?? projects.first { $0.id == project }?.path ?? ""
+      guard let home = projects.first(where: { $0.id == project }) else { return done(.failed("That project is gone.")) }
+      if let blocked = writeBlocker(for: url) { return done(.failed(blocked)) }
+      let found = editorSource(doc, url, in: home)
+      cwd = found.cwd
+      source = found
     }
     // Taken now: the save may ask a question, and the caret can move meanwhile.
-    guard var selection = editorSelection(doc, for: cwd) else { return done(.failed("This file isn't open.")) }
+    guard var selection = editorSelection(doc, for: cwd, in: host) else { return done(.failed("This file isn't open.")) }
     selection.unsaved = false
     let block = EditorHandoff.block(selection, instruction: instruction)
     let question = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -159,16 +325,19 @@ extension AppModel {
       guard saved, doc.url == url else { return done(.failed(doc.saveError ?? "Not handed over: the file wasn't saved.")) }
       switch target {
       case .chat(let id):
+        guard self.editorTargets(doc).contains(where: { $0.id == id }) else {
+          return done(.failed("That chat can't take this any more. Pick another."))
+        }
         Task { done(await self.deliver(block, to: id, send: send)) }
       case .newChat(let agent):
         guard let home = self.projects.first(where: { $0.id == project }) else { return done(.failed("That project is gone.")) }
-        guard source.map({ self.threadInfo(for: $0.id)?.cwd == $0.cwd }) ?? true else {
-          return done(.failed("The chat this file belongs to changed. Try again."))
+        guard let source, self.editorSource(doc, url, in: home).cwd == source.cwd else {
+          return done(.failed("The checkout this file belongs to changed. Try again."))
         }
         Task {
           do {
             // Shares the checkout the file is in, with that checkout's setup and cleanup rules.
-            let chat = try await self.startCSVChat(block, path: url.path, in: home, agent: agent, from: source?.id ?? doc.discussionThread,
+            let chat = try await self.startCSVChat(block, path: url.path, in: home, agent: agent, source: source,
               title: question.isEmpty ? nil : ThreadSession.title(from: question), focus: !send)
             doc.discussionThread = chat.id
             done(send ? self.submitHandoff(in: chat, self.session(for: chat)) : .added(chat.id))
@@ -182,7 +351,7 @@ extension AppModel {
     // Loaded off the main thread: a long chat not opened since launch takes a while to read.
     let session = if let thread = threadInfo(for: id) { await loadSession(for: thread) } else { nil as ThreadSession? }
     guard let thread = threadInfo(for: id) else { return .failed("That chat is gone.") }
-    guard takesHandoff(thread) else { return .failed("“\(thread.title)” can't take a message now. Pick another chat.") }
+    guard takesMessage(thread) else { return .failed("“\(thread.title)” can't take a message now. Pick another chat.") }
     let empty = (drafts[id] ?? "").isEmpty && (draftAttachments[id] ?? []).isEmpty
     guard send, empty, let session else {
       insertCSVSelection(block, in: id)
@@ -192,7 +361,7 @@ extension AppModel {
     let outcome = submitHandoff(in: thread, session)
     // The answer is what the user wants to see next, so its chat is put beside the code. What
     // couldn't be sent is in its message box, to be finished there.
-    if case .sent = outcome { showQuietly(id) } else { selection = id }
+    if case .sent = outcome { showAnswer(in: id) } else { selection = id }
     return outcome
   }
 
@@ -266,17 +435,17 @@ extension AppModel {
       do { try CheckoutFiles.rename(from, to: url) } catch { return error.message }
       // Each tab stays where it was, on the new name.
       for (dock, old) in open {
-        guard let at = dock.docs.firstIndex(where: { $0 === old }) else { continue }
         if let path = old.url?.path { unsentAsks[path] = nil }
         let doc = makeDocument(url, mode: old.mode)
         doc.discussionThread = old.discussionThread
+        doc.askPane = old.askPane
         doc.asking = old.asking
+        doc.askTarget = old.askTarget
         // An empty one says nothing: another project's tab on this file may hold the question.
         if !old.askText.isEmpty { doc.askText = old.askText }
         doc.load()
         if old.isCode, old.mode == .edit { doc.jumpTo(line: old.restoredLine ?? old.caret.lines.lowerBound) }
-        dock.docs[at] = doc
-        if dock.selectedID == old.id { dock.selectedID = doc.id }
+        dock.replace(old, with: doc)
         old.close()
       }
       return nil

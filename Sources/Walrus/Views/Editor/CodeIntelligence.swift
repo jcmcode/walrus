@@ -32,9 +32,9 @@ extension CodeEditorHost {
   func format() {
     guard let (server, url) = place, server.can("documentFormattingProvider"), let doc else { return NSSound.beep() }
     let revision = doc.textRevision, before = doc.text
-    let tabs = text.unit == "\t"
+    let tabs = text.unit == "\t", width = shared.look?.settings.tabWidth ?? 4
     Task { [weak self] in
-      let edits = await server.format(url, tabSize: tabs ? 4 : self?.text.unit.count ?? 2, spaces: !tabs)
+      let edits = await server.format(url, tabSize: tabs ? width : self?.text.unit.count ?? 2, spaces: !tabs)
       guard let self, doc.textRevision == revision else { return }
       guard let edits, let after = LSPTextEdit.apply(edits, to: before) else { return NSSound.beep() }
       self.replaceAll(with: after, name: "Format File")
@@ -81,12 +81,22 @@ extension CodeEditorHost {
     hover.show(at: range.location, asking: false)
   }
 
-  /// Hand a problem to an agent: its lines selected, the question filled in, not sent.
-  func fixWithAgent(_ problem: EditorProblem) {
-    guard let doc else { return }
+  private func select(_ problem: EditorProblem) {
     hover.close()
     let last = min(max(problem.range.end.line, problem.range.start.line), index.count - 1)
     select(lines: min(problem.range.start.line, last) + 1...last + 1)
+  }
+
+  /// Sent at once, unlike a fix: it only reads.
+  func explainWithAgent(_ problem: EditorProblem) {
+    select(problem)
+    doc?.editorActions?.ask(EditorHandoff.explain(problem: problem.message, isError: problem.severity == .error), self)
+  }
+
+  /// Hand a problem to an agent: its lines selected, the question filled in, not sent.
+  func fixWithAgent(_ problem: EditorProblem) {
+    guard let doc else { return }
+    select(problem)
     let ask = "Fix this \(problem.severity == .error ? "error" : "warning"): \(problem.message)"
     // Something typed there before is kept.
     doc.askText = doc.askText.isEmpty ? ask : doc.askText + "\n" + ask
@@ -427,7 +437,8 @@ final class HoverController {
     popover.behavior = .semitransient
     popover.animates = false
     popover.contentViewController = NSHostingController(rootView: HoverCard(
-      problems: problems, text: text, fix: { [weak host] in host?.fixWithAgent($0) }))
+      problems: problems, text: text, fix: { [weak host] in host?.fixWithAgent($0) },
+      explain: { [weak host] in host?.explainWithAgent($0) }))
     popover.show(relativeTo: rect, of: host.text, preferredEdge: .minY)
     self.popover = popover
   }
@@ -437,6 +448,7 @@ struct HoverCard: View {
   let problems: [EditorProblem]
   let text: String?
   let fix: (EditorProblem) -> Void
+  var explain: (EditorProblem) -> Void = { _ in }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -450,6 +462,7 @@ struct HoverCard: View {
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
           Spacer(minLength: 6)
+          Button("Explain") { explain(problem) }.controlSize(.small)
           Button("Fix with Agent…") { fix(problem) }.controlSize(.small)
         }
       }
