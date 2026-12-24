@@ -204,15 +204,19 @@ final class ChromeGitMonitor {
   }
 
   func push() { run("push") { cwd in Git.push(cwd).map { _ in "Pushed" } } }
-  func pull() { run("pull") { cwd in Git.pull(cwd).map { _ in "Pulled" } } }
+  /// Moves HEAD: go through `AppModel.pull`, which holds messages to agents meanwhile.
+  func pull(done: @escaping (String) -> Void) { run("pull", { cwd in Git.pull(cwd).map { _ in "Pulled" } }, done: done) }
   func fetch() { run("fetch") { cwd in Git.fetch(cwd).map { "Fetched" } } }
 
-  private func run(_ name: String, _ op: @escaping @Sendable (String) -> Result<String, GitError>) {
+  private func run(
+    _ name: String, _ op: @escaping @Sendable (String) -> Result<String, GitError>, done: ((String) -> Void)? = nil
+  ) {
     guard busy == nil, let cwd else { return }
     busy = name
     Task {
       let r = await Task.detached(priority: .userInitiated) { op(cwd) }.value
       busy = nil
+      done?(cwd)
       guard self.cwd == cwd else { return }
       switch r {
       case .success(let text): message = Message(text: text, isError: false)

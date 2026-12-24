@@ -144,6 +144,18 @@ extension AppModel {
     }
   }
 
+  /// The rail's Pull. It moves this checkout to another commit, like a switch.
+  func pull(_ git: ChromeGitMonitor) {
+    guard git.busy == nil, let cwd = git.cwd else { return }
+    let root = Git.checkoutRoot(containing: cwd) ?? cwd
+    guard switchingCheckout == nil else { return checkoutNotice("Wait for the current Git operation to finish.") }
+    switchingCheckout = root
+    git.pull { [weak self] cwd in
+      self?.switchingCheckout = nil
+      self?.refreshAfterSwitch(cwd, root: root)
+    }
+  }
+
   func refreshAfterSwitch(_ cwd: String, root: String) {
     let visible = workPlace.flatMap { Git.inCheckout($0.cwd, root: root) ? $0.cwd : nil }
     switchedCheckout = (visible ?? cwd, UUID())

@@ -77,7 +77,7 @@ struct ActivityRail: View {
           RailButton(
             "Pull", symbol: "arrow.down", help: pullHelp(s), badge: GitSyncSummary.badge(s.behind),
             badgeColor: Theme.blue, busy: git.busy == "pull"
-          ) { git.pull() }
+          ) { model.pull(git) }
           .disabled(locked || git.busy != nil)
         }
       }
