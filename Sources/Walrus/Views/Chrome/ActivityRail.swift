@@ -39,14 +39,17 @@ struct ActivityRail: View {
       }
       RailButton(
         "Graph", symbol: "point.topleft.down.to.point.bottomright.curvepath",
-        help: "Branch graph: branches, commits and merges (⇧⌘Y)", active: model.gitGraphProject != nil
+        help: "Branch graph: branches, commits and merges (⇧⌘Y)", active: model.branchGraphShown
       ) {
-        if model.gitGraphProject != nil {
+        if model.branchGraphShown {
           model.closeGitGraph()
         } else if let p = model.project(for: thread) {
           model.openGitGraph(p, cwd: thread.cwd)
         }
       }
+      RailButton(
+        "Map", symbol: "map", help: "Code map: how files, functions and types connect (⌥⌘Y)", active: model.codeMapShown
+      ) { model.toggleCodeMap(model.project(for: thread), cwd: thread.cwd) }
 
       divider
 

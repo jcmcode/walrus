@@ -44,12 +44,15 @@ struct ToolsList: View {
         }
       }
       row("Branch Graph", "Branches, commits and merges", symbol: "point.topleft.down.to.point.bottomright.curvepath",
-          key: "⇧⌘Y", active: model.gitGraphProject != nil) {
-        if model.gitGraphProject != nil {
+          key: "⇧⌘Y", active: model.branchGraphShown) {
+        if model.branchGraphShown {
           model.closeGitGraph()
         } else if let p = model.gitGraphTargetProject {
           model.openGitGraph(p)
         }
+      }
+      row("Code Map", "How files, functions and types connect", symbol: "map", key: "⌥⌘Y", active: model.codeMapShown) {
+        model.toggleCodeMap(model.gitGraphTargetProject)
       }
     }
     .padding(8)

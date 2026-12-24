@@ -447,6 +447,10 @@ final class AppModel {
   @ObservationIgnored var checkoutsBeingDeleted: Set<String> = []
   /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
   var gitGraphProject: UUID?
+  /// That screen shows the code map instead of the branches.
+  var graphShowsCode = false
+  /// The last code map, kept so coming back from the editor finds it as it was left.
+  @ObservationIgnored var codeMap: CodeMapModel?
   /// Non-nil → the detail area shows a new unified chat's composer for this project. No thread
   /// exists until its first message is sent.
   var newChatProject: UUID?
@@ -2697,9 +2701,12 @@ final class AppModel {
 
   /// Show a project's educational Git Branch Graph in the detail area.
   func openGitGraph(_ project: Project, cwd: String? = nil) {
+    // From one of its two views to the other: the same checkout.
+    let open = gitGraphProject == project.id ? gitGraphCWD : nil
     leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
-    gitGraphCWD = cwd ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil) ?? project.path
+    graphShowsCode = false
+    gitGraphCWD = cwd ?? open ?? (chromeThread?.projectID == project.id ? chromeThread?.cwd : nil) ?? project.path
     gitGraphProject = project.id
     showMainWindow()
   }
@@ -2707,6 +2714,8 @@ final class AppModel {
   func closeGitGraph() {
     gitGraphProject = nil
     gitGraphCWD = nil
+    graphShowsCode = false
+    codeMap?.cancel()
   }
 
   /// Project whose Git Branch Graph should open: the open graph's, the active one, or the first.

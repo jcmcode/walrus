@@ -129,7 +129,9 @@ struct TopBar: View {
     if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "GitHub issues & pull requests", symbol: "tray.full")
     } else if let pid = model.gitGraphProject, let p = model.projects.first(where: { $0.id == pid }) {
-      crumb(p.name, detail: "Git branch graph", symbol: "point.topleft.down.to.point.bottomright.curvepath")
+      crumb(
+        p.name, detail: model.graphShowsCode ? "Code map" : "Git branch graph",
+        symbol: model.graphShowsCode ? "map" : "point.topleft.down.to.point.bottomright.curvepath")
     } else if let p = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
       ?? (model.config.unifiedByDefault && model.workspace.root == nil ? model.newThreadTarget : nil)
     {

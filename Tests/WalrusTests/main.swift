@@ -213,4 +213,11 @@ runSuites([
   ("landing.checks", landingChecksTests),
   ("cleanup.gitcore", cleanupGitCoreTests),
   ("worktree-recreate", worktreeRecreateTests),
+  ("codemap.lexer", codeMapLexerTests),
+  ("codemap.swift", codeMapSwiftTests),
+  ("codemap.script", codeMapScriptTests),
+  ("codemap.scope", codeMapScopeTests),
+  ("codemap.broken", codeMapBrokenTests),
+  ("codemap.files", codeMapFilesTests),
+  ("codemap.live", codeMapLiveTests),
 ])

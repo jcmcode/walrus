@@ -178,8 +178,13 @@ struct RootView: View {
       let project = model.projects.first(where: { $0.id == pid })
     {
       let cwd = model.gitGraphCWD ?? project.path
-      GitGraphView(project: project, cwd: cwd)
-        .id("\(pid.uuidString)-\(cwd)")
+      if model.graphShowsCode, let map = model.codeMap {
+        CodeMapView(project: project, model: map)
+          .id("code-\(pid.uuidString)-\(cwd)")
+      } else {
+        GitGraphView(project: project, cwd: cwd)
+          .id("\(pid.uuidString)-\(cwd)")
+      }
     } else {
       WorkspaceDetail()
     }

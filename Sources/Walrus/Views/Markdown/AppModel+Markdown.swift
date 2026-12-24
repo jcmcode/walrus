@@ -358,6 +358,11 @@ extension AppModel {
     }
     changeModels = changeModels.filter { cwd, model in !gone(cwd) || model.isOnScreen }
     filePanelStates = filePanelStates.filter { cwd, _ in !gone(cwd) }
+    if let cwd = gitGraphCWD, gone(cwd) { closeGitGraph() }
+    if let map = codeMap, gone(map.cwd) {
+      map.cancel()
+      codeMap = nil
+    }
   }
 
   /// The checkout the column lists: that of the chat in front, else the project's folder.
