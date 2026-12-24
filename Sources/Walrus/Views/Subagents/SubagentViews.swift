@@ -217,7 +217,7 @@ func subagentTag(_ text: String, color: Color) -> some View {
     .background(color.opacity(0.14), in: Capsule())
 }
 
-/// "Open ›" / "Inspect ›" at the trailing end of a transcript card.
+/// A transcript card's second line: latest activity, tool count, and the "Open ›" / "Inspect ›" hint.
 @MainActor
 private func cardActivity(_ line: String?, running: Bool, tools: Int?, hint: String, hover: Bool) -> some View {
   HStack(spacing: 6) {
