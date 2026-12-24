@@ -47,7 +47,8 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
-  session logs).
+  session logs, checked at most once a minute in the background). Scheduled CLI probes wait
+  until a Walrus window is visible.
 - Notifications that say what happened, with **Allow Once** / **Deny** on the banner when it shows
   the whole shell command on one line (with its folder when that isn't the thread's checkout), plus a dock badge, unread dots in the sidebar, a menu bar extra and the ⌘K
   command palette. Click a subagent’s notification to open its conversation.
