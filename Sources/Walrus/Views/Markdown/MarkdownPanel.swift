@@ -123,7 +123,7 @@ struct EditorEmptyState: View {
     if model.workPlace != nil {
       Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
       Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
-      Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D")
+      if model.offersInspector { Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D") }
     } else {
       Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }
       Button("New Markdown File") { model.newMarkdown() }
@@ -160,7 +160,7 @@ struct MarkdownTabBar: View {
     VStack(spacing: 0) {
       HStack(spacing: 4) {
         if alone, dock.panes.count > 1 { EditorPaneNumbers(dock: dock).padding(.leading, 6) }
-        if hasChanges, let thread = model.workPlace {
+        if hasChanges, model.offersInspector, let thread = model.workPlace {
           // Outside the scrolling tabs, so it is always in the same place. The count is the
           // window's own git poll; before that has an answer there is none.
           ChangesTab(count: git?.cwd == thread.cwd ? git?.summary?.changed ?? 0 : 0, selected: showsChanges) {
@@ -184,7 +184,7 @@ struct MarkdownTabBar: View {
                 .onTapGesture(count: 2) { model.toggleMaximizedEditor() }
                 .accessibilityHidden(true)
             }
-            .padding(.horizontal, hasChanges && model.workPlace != nil ? 0 : 6)
+            .padding(.horizontal, hasChanges && model.workPlace != nil && model.offersInspector ? 0 : 6)
             .frame(minWidth: tabsWidth)
           }
           .scrollIndicators(.never)
@@ -652,10 +652,11 @@ private struct MarkdownToolbar: View {
         Text(doc.isDirty ? "Not saved" : "New file").font(Theme.ui(11)).foregroundStyle(doc.isDirty ? Theme.amber : Theme.textMuted)
       } else {
         if let place, let chat = model.chromeThread, place.isOutside(chat) {
-          ChromeChip(text: "Other checkout", symbol: "square.stack.3d.up", color: Theme.amber)
+          ChromeChip(text: model.isRemote(chat) ? "On this Mac" : "Other checkout", symbol: "square.stack.3d.up", color: Theme.amber)
             .fixedSize()
             .help(
-              "“\(chat.title)” works in another checkout than this file, which is in \(place.branch ?? "the project folder"): "
+              model.deviceLabel(chat).map { "“\(chat.title)” runs on \($0). This file is on this Mac." }
+                ?? "“\(chat.title)” works in another checkout than this file, which is in \(place.branch ?? "the project folder"): "
                 + (place.root as NSString).abbreviatingWithTildeInPath)
         } else if let branch = place?.branch {
           ChromeChip(text: ThreadTitleCluster.middleTruncate(branch, 22), symbol: "square.stack.3d.up", mono: true, color: Theme.textDim)

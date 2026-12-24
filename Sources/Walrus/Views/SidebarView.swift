@@ -58,9 +58,22 @@ struct SidebarView: View {
   var body: some View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { SidebarModeSwitch() }
-      if model.showsFiles, let place = model.workPlace {
-        FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
-          .id(place.cwd)
+      if model.showsFiles, model.workPlace != nil || model.filesElsewhere != nil {
+        if let note = model.filesElsewhere {
+          Label(note, systemImage: "server.rack")
+            .font(Theme.ui(11.5))
+            .foregroundStyle(Theme.textDim)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        if let place = model.workPlace {
+          FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
+            .id(place.cwd)
+        } else {
+          Spacer(minLength: 0)
+        }
       } else {
         chats
       }
@@ -107,7 +120,10 @@ struct SidebarView: View {
         let archived = ArchivedThreads.stillDeletable(ids, in: model.threads)
         Text(
           ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
-            .bulkMessage(count: archived.count, missingWorktrees: model.missingWorktrees) + unmergedWarning)
+            .bulkMessage(count: archived.count, missingWorktrees: model.missingWorktrees)
+            + model.deviceDeletionNote(for: ThreadDeletion(
+              deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects).threads)
+            + unmergedWarning)
       case nil: EmptyView()
       }
     }
@@ -217,11 +233,13 @@ struct SidebarView: View {
   private func threadDeleteMessage(_ t: ThreadInfo) -> String {
     // Same selection the deletion uses: the thread's own worktree plus its subagents'.
     // A worktree already removed (the thread stayed) has nothing left to remove.
-    let all = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects).worktrees()
+    let deletion = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects)
+    let all = deletion.worktrees().filter { !model.isRemote($0) }
     let targets = all.filter { !model.missingWorktrees.contains($0.id) }
+    let there = model.deviceDeletionNote(for: deletion.threads)
     guard !targets.isEmpty else {
       return "This removes the transcript and its terminal sessions."
-        + (all.contains(where: \.isSubagent) ? " " + ThreadDeletion.subagentBranchNote : "")
+        + (all.contains(where: \.isSubagent) ? " " + ThreadDeletion.subagentBranchNote : "") + there
     }
     // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
     // kept; a subagent's branch goes too unless it holds commits found nowhere else.
@@ -240,7 +258,7 @@ struct SidebarView: View {
         : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
           + "removed too: uncommitted work is saved to a walrus-wt-delete branch, and a subagent’s branch is deleted unless it has unmerged work. "
     return "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
-      + ownText + childText + "Ignored untracked files are deleted with a removed worktree."
+      + ownText + childText + "Ignored untracked files are deleted with a removed worktree." + there
   }
 
   /// Names the project when the list holds only one, so the scope of "all" is never a guess.
@@ -287,12 +305,12 @@ struct SidebarView: View {
 
   /// The archive at the foot of a project's list. A filter opens it on its matches.
   @ViewBuilder private func projectArchive(_ project: Project, archived: [ThreadInfo]) -> some View {
-    if !filtering { WorktreeSection(project: project, preview: worktreePreview).id(project.id) }
+    if !filtering, !project.isRemote { WorktreeSection(project: project, preview: worktreePreview).id(project.id) }
     if !archived.isEmpty {
       archivedSection(archived, in: project).padding(.top, 10)
     }
-    if !filtering { MCPServerSection(project: project).id("mcp-\(project.id)") }
-    if !filtering { SkillSection(project: project).id("skills-\(project.id)") }
+    if !filtering, !project.isRemote { MCPServerSection(project: project).id("mcp-\(project.id)") }
+    if !filtering, !project.isRemote { SkillSection(project: project).id("skills-\(project.id)") }
   }
 
   /// "All projects": every project with its threads, grouped (the pre-spaces sidebar).
@@ -496,6 +514,9 @@ struct SidebarView: View {
             Divider()
           }
           Button("Add Project…") { ProjectPicker.present(model) }
+          if model.config.remoteDevicesEnabled {
+            Button("Add Remote Project…") { model.showAddRemoteProject = true }
+          }
         } label: {
           Image(systemName: "ellipsis")
             .font(.system(size: 11, weight: .medium))
@@ -542,6 +563,14 @@ struct SidebarView: View {
           .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
       }
       .buttonStyle(.plain)
+      if model.config.remoteDevicesEnabled {
+        Button { model.showAddRemoteProject = true } label: {
+          Text("Add Remote Project…")
+            .font(Theme.ui(11.5, .medium))
+            .foregroundStyle(Theme.textDim)
+        }
+        .buttonStyle(.plain)
+      }
     }
     .frame(maxWidth: .infinity)
     .padding(.top, 48)
@@ -688,10 +717,11 @@ private struct ThreadRowMenu: View {
       }
       if model.canHandOff(thread) {
         Button("Hand Off to Agent…") { model.openHandoff(thread) }
-        if model.offersAgentSwitching(thread) {
-          Button("Switch Agent…") { model.openAgentSwitch(thread) }
-            .disabled(!model.canSwitchAgent(thread))
-        }
+      }
+      // A chat on a device can't be handed off, but can still change agents.
+      if model.offersAgentSwitching(thread), model.canHandOff(thread) || model.isRemote(thread) {
+        Button("Switch Agent…") { model.openAgentSwitch(thread) }
+          .disabled(!model.canSwitchAgent(thread))
       }
       if !thread.isSubagent && !thread.isHidden {
         Toggle("Unified Chat", isOn: Binding(get: { model.isUnified(thread) }, set: { model.setUnified(thread, $0) }))
@@ -700,24 +730,32 @@ private struct ThreadRowMenu: View {
         Button("Merge Branch into Base…") { model.reviewMerge(of: thread) }
           .disabled(!model.canMergeBranch(thread))
       }
+      if model.config.remoteDevicesEnabled, !thread.isSubagent, model.deviceWorktree(of: thread) != nil {
+        Button("Bring Branch to This Mac…") { model.bringBranchHere(thread) }
+          .disabled(!model.canBringBranchHere(thread))
+      }
       WorktreeMenuItems(thread: thread)
       Button("New Thread in Same Folder") { model.newThreadInSameFolder(as: thread, in: project) }
         .disabled(model.worktreeUnavailable(thread.id))
     }
-    if let owner = model.companionOwner(for: thread) {
+    if !model.isRemote(thread), let owner = model.companionOwner(for: thread) {
       Button("New Terminal Beside Chat") { model.openTerminal(beside: owner) }
-        .disabled(model.worktreeUnavailable(owner.id))
+        .disabled(!model.canOpenTerminal(in: owner))
     }
-    Button("Open Terminal Panel") {
-      model.selection = thread.id
-      // Already in front, it leaves a picked checkout as it was; its own terminal was asked for.
-      if model.terminalPlace?.thread != thread.id { model.markdownDock?.checkout = nil }
-      model.showTerminal = true
+    if !model.isRemote(thread) {
+      Button("Open Terminal Panel") {
+        model.selection = thread.id
+        // Already in front, it leaves a picked checkout as it was; its own terminal was asked for.
+        if model.terminalPlace?.thread != thread.id { model.markdownDock?.checkout = nil }
+        model.showTerminal = true
+      }
+      .disabled(!model.canOpenTerminal(in: thread))
     }
-    .disabled(model.worktreeUnavailable(thread.id))
-    Button("Copy Directory Path") { NSPasteboard.copyText(thread.cwd) }
-    Button("Reveal in Finder") {
-      NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
+    Button("Copy Directory Path") { NSPasteboard.copyText(model.folder(of: thread)) }
+    if !model.isRemote(thread) {
+      Button("Reveal in Finder") {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
+      }
     }
     ThreadMuteMenuItem(thread: thread)
     TranscriptExportMenuItems(thread: thread)
@@ -839,8 +877,9 @@ struct ProjectHeader: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .help(project.name)
+      .help(project.isRemote ? "\(project.name) · \(model.displayPlace(project))" : project.name)
 
+      DeviceBadge(project: project, limit: 12)
       GitHubSidebarBadge(project: project)
         .fixedSize()
 
@@ -1117,7 +1156,7 @@ private struct ArchivedThreadRow: View {
   /// Agent, model and when it was last active, on one line. The branch is too long to share the
   /// line with the buttons, so it is in the tooltip.
   private var details: String {
-    var parts = [model.agentName(thread.agent)]
+    var parts = [model.agentName(thread.agent) + (model.deviceLabel(thread).map { " on \($0)" } ?? "")]
     if let m = thread.model, !m.isEmpty, m != "default" { parts.append(m) }
     parts.append(thread.updated.formatted(.relative(presentation: .named, unitsStyle: .narrow)))
     return parts.joined(separator: " · ")
@@ -1236,10 +1275,14 @@ struct ThreadRow: View {
           if let project {
             Circle().fill(Theme.projectColor(project)).frame(width: 6, height: 6)
           }
-          Text(project?.name ?? model.agentName(thread.agent))
+          Text(project.map(model.menuName) ?? model.agentName(thread.agent))
             .font(Theme.ui(10.5))
             .foregroundStyle(emphasized ? Theme.textDim : Theme.textMuted)
             .lineLimit(1)
+          // Not where a remote project's name or header, just above, already says it.
+          if project?.isRemote != true, model.showsThreadList || model.project(for: thread)?.isRemote == false {
+            DeviceMark(thread: thread, size: 10.5, color: emphasized ? Theme.textDim : Theme.textMuted, limit: 12)
+          }
           // Its own terminals are waiting off screen; opening the chat brings them back.
           if model[hasStashedTerminal: thread.id] {
             Image(systemName: "terminal")

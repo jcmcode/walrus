@@ -208,6 +208,10 @@ private struct TerminalPlaceLabel: View {
         .lineLimit(1).truncationMode(.tail)
         .frame(maxWidth: 150, alignment: .leading)
         .fixedSize()
+      // The chat above runs elsewhere, and a shell looks the same on any machine.
+      if model.chromeThread.map(model.isRemote) == true {
+        Text("on this Mac").font(Theme.ui(11.5)).foregroundStyle(Theme.amber).fixedSize()
+      }
     }
     .help("Terminals of “\(title)” in \((place.cwd as NSString).abbreviatingWithTildeInPath)")
     .accessibilityElement(children: .ignore)

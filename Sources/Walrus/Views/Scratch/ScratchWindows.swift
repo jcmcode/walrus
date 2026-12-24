@@ -282,6 +282,8 @@ extension AppModel {
   func openTerminal(beside thread: ThreadInfo) {
     // No shell in a folder that isn't there (tmux would start it in the home folder), or in
     // one on its way out: like the terminal panel (`openTerminalPanel`).
+    // Nor in a remote thread's: `companionOwner` offers none, this holds for any caller.
+    if refusesRemote(isRemote(thread)) { return }
     guard !worktreeUnavailable(thread.id) else { return NSSound.beep() }
     openTerminal(beside: thread, cwd: thread.cwd)
   }

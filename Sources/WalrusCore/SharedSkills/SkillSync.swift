@@ -70,7 +70,7 @@ extension SkillStore {
   }
 
   package func beforeLaunch(_ thread: ThreadInfo, project: Project) throws {
-    guard !thread.isHidden, thread.projectID == project.id,
+    guard !thread.isHidden, !thread.isRemote, thread.projectID == project.id,
       FileManager.default.fileExists(atPath: stateURL.path) else { return }
     let rows = try refresh(projects: [project], threads: [thread], launch: thread)
     if let problem = rows[project.id]?.flatMap(\.issues).first(where: { !$0.output }) {
@@ -81,6 +81,8 @@ extension SkillStore {
   package func refresh(projects: [Project], threads: [ThreadInfo], home: String? = nil,
     complete: Bool = true, removed: Set<UUID> = [], worktreeRoot: String = "sibling", launch: ThreadInfo? = nil) throws -> [UUID: [SkillRow]]
   {
+    // A project or chat on a device only has an empty stand-in folder here.
+    let projects = projects.filter { !$0.isRemote }, threads = threads.filter { !$0.isRemote }
     try prepare()
     let libraryFolder = try SkillFolder(library.path)
     let names = Set(try libraryFolder.names().filter { !SkillFiles.skip($0) })

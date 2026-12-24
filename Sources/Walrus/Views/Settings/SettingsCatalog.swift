@@ -5,7 +5,7 @@ import WalrusCore
 /// views set it to open Settings on a page, so existing values must keep their meaning.
 enum SettingsTab: String, CaseIterable, Identifiable {
   case general, appearance, appIcon, notifications, island
-  case agents, subagents, ramble, status
+  case agents, devices, subagents, ramble, status
   case editor, terminal, browser, usage, github
   case docs
 
@@ -16,7 +16,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
   /// The sidebar's groups, in order: the app, working with agents, the tools around them, and help.
   static let groups: [[SettingsTab]] = [
     [.general, .appearance, .appIcon, .notifications, .island],
-    [.agents, .subagents, .ramble, .status],
+    [.agents, .devices, .subagents, .ramble, .status],
     [.editor, .terminal, .browser, .github, .usage],
     [.docs],
   ]
@@ -29,6 +29,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case .notifications: "Notifications"
     case .island: "Island"
     case .agents: "Agents"
+    case .devices: "Devices"
     case .subagents: "Subagents"
     case .ramble: "Ramble"
     case .status: StatusFeature.name
@@ -49,6 +50,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case .notifications: "bell"
     case .island: "capsule"
     case .agents: "person.2"
+    case .devices: "server.rack"
     case .subagents: "point.3.connected.trianglepath.dotted"
     case .ramble: "waveform"
     case .status: StatusFeature.symbol
@@ -82,6 +84,8 @@ enum SettingID: String, CaseIterable, Identifiable {
   case island, islandDisplay, islandPermissions, islandFinished, islandIdle
   // Agents
   case agentList
+  // Devices
+  case remoteDevices, deviceList
   // Subagents
   case subagents, subagentBridge, subagentRoles, subagentApprove, subagentDepth, subagentWorktrees, subagentSkill
   // Ramble
@@ -151,6 +155,11 @@ enum SettingID: String, CaseIterable, Identifiable {
       "enable turn off add custom command environment variables env acp resume tui test reset "
         + AgentSpec.defaults.map(\.name).joined(separator: " "))
 
+    case .remoteDevices: (.devices, "Remote devices",
+      "ssh server remote host machine enable turn on off new")
+    case .deviceList: (.devices, "Add a device",
+      "ssh server remote host machine key identity port fingerprint connect add")
+
     case .subagents: (.subagents, "Let agents start and message each other", "enable cross-agent mcp bridge")
     case .subagentBridge: (.subagents, "Bridge", "setup flow apply sessions mcp health connection")
     case .subagentRoles: (.subagents, "Which agents take part", "invoke spawn launch allow participating")
@@ -210,6 +219,7 @@ enum SettingID: String, CaseIterable, Identifiable {
     switch self {
     case .worktreeFolder: c.usesWorktreeFolder
     case .surfaceTint, .windowMaterial: ThemePalette.resolve(c.appearance).adjustableSurfaces
+    case .deviceList: c.remoteDevicesEnabled
     case .statusButton, .statusBadge, .statusSchedule, .statusOnlyActive, .statusAgent, .statusModel,
       .statusEffort, .statusThreads, .statusTimeLimit, .statusProjects:
       c.status.enabled

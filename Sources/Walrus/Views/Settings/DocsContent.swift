@@ -147,6 +147,13 @@ struct DocTopic: Identifiable {
       DocEntry("Turn loose ideas into sessions with Ramble", "Press ⇧⌘B, type everything on your mind and click **Organize**. Nothing starts until you click **Approve** or **Approve All**. Each session gets its own worktree and runs in the agent’s auto mode."),
       DocEntry("See what is left to do with Status", "Press ⇧⌘U and click **Run now** for a report on a project’s open threads. It only reads them. Set a schedule or turn it off in **Settings › Status**."),
     ]),
+    DocTopic("Remote devices", symbol: "server.rack", entries: [
+      DocEntry("Run agents on another machine", "Turn on **Remote devices** in **Settings › Devices**, then click **Add Device** and enter an address you can already reach with SSH. The agent must be installed and signed in there. This is off by default."),
+      DocEntry("Work on the same project from two machines", "Right-click a project and choose **Copies on Devices…** to put a copy on a device. In a new chat, pick where it runs. Each chat there gets its own branch and worktree. It starts from your last commit, so commit first."),
+      DocEntry("Open a project that is only on a server", "Choose **Add Remote Project…** from the project switcher, pick the device and choose a folder. Its chats all run on that device."),
+      DocEntry("Bring the work back to this Mac", "Right-click the thread and choose **Bring Branch to This Mac…**. It fetches what the agent has committed, then shows a review sheet before merging anything."),
+      DocEntry("Can I close my laptop?", "Yes. Agents on a device keep working while your Mac sleeps, is offline or Walrus is closed. Open Walrus again to catch up and carry on. The device itself has to stay on."),
+    ]),
     DocTopic("Notifications and usage", symbol: "bell", entries: [
       DocEntry("Choose what notifies you", "Open **Settings › Notifications** to pick needs input, finished and error alerts, sound, pull request updates and usage warnings. Click a subagent’s notification to open its conversation. To silence one thread, right-click it and choose **Mute Notifications**."),
       DocEntry("Answer from a banner", "Some permission banners offer **Allow Once** and **Deny**. These appear only when the whole command can be shown. Otherwise, click the banner to open the thread and review it."),

@@ -71,5 +71,6 @@ scripts/bundle.sh [--install]     # build/Walrus.app
 | Code map | [code-map.md](agent-docs/code-map.md) |
 | File search, external editor | [files.md](agent-docs/files.md) |
 | Rambles | [rambles.md](agent-docs/rambles.md) |
+| Remote devices (SSH) | [remote-devices.md](agent-docs/remote-devices.md) |
 | Status | [status.md](agent-docs/status.md) |
 | Token and cost history, model prices | [usage.md](agent-docs/usage.md) |

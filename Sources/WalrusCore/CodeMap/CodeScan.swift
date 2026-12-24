@@ -24,6 +24,8 @@ struct ScannedFile: Sendable {
   var imports: [ScriptImport] = []
   var exports: [ScriptExport] = []
   var lines = 0
+  /// How many locals its symbols have between them.
+  var locals = 0
   /// Has `#Preview { … }`: code outside any declaration that doesn't make the file a program.
   var previews = false
 }
@@ -37,38 +39,130 @@ struct ScannedSymbol: Sendable {
   var line: Int
   var endLine: Int
   var signature = ""
-  /// A value's type, or what a function returns.
+  /// A value's type, or what a function returns. For another name of a type, that type; for an
+  /// interface, its fields.
   var type: TypeName?
-  /// What a value is set to, when its type isn't written.
-  var origin: [ChainPart]?
-  /// Its parameters' labels, which tell Swift overloads apart. Nil when not known.
-  var labels: [String]?
-  /// Names a function has of its own, which hide the ones outside it.
-  var locals: [String: ScannedLocal] = [:]
+  /// What a value is set to, or a function returns, when its type isn't written.
+  var origin: ScannedValue?
+  /// Its parameters, whose labels tell Swift overloads apart. Nil when not known.
+  var parameters: [ScannedParameter]?
+  /// What an enum's cases carry.
+  var cases: [String: TypeName] = [:]
+  /// Names a function has of its own, which hide the ones outside it. One name can be many
+  /// things in one function, each where it is visible, in the order they start.
+  var locals: [String: [ScannedLocal]] = [:]
   /// Not visible in other files.
   var hidden = false
   var isStatic = false
+  /// Has an `init` where it is declared, so none is made from its properties.
+  var hasInit = false
+}
+
+struct ScannedParameter: Sendable {
+  var label: String
+  var name: String
+  var type: TypeName?
+  /// `String...`
+  var repeats = false
+}
+
+/// A chain, and where in the file it is read: the same name is something else further on.
+struct ScannedValue: Sendable {
+  var chain: [ChainPart]
+  var at: Int
 }
 
 struct ScannedLocal: Sendable {
-  var type: TypeName?
-  var origin: [ChainPart]?
+  /// Numbers a file's locals.
+  var id: Int
+  /// The tokens it is visible in.
+  var visible: Range<Int>
+  var value: ScannedValue?
+  /// A type declared inside a function.
+  var symbol: Int?
+  /// `guard let name else`: what had the name before, so using it is using that.
+  var same = false
+  /// The one of the same name around it, by its place in the list. Looking outward hops along
+  /// these, past any number of blocks that are over.
+  var outer: Int?
 }
 
-/// The part of a written type that can be followed: `Foo?` is `Foo`, `[Foo]` holds `Foo`.
-struct TypeName: Sendable, Equatable {
-  var name: String?
-  var element: String?
+/// The part of a written type that can be followed. `Foo?` is `Foo`.
+indirect enum TypeName: Sendable, Equatable {
+  struct Part: Sendable, Equatable {
+    var name: String
+    var type: TypeName?
+  }
+  /// `Outer.Inner` has both.
+  case named(String, outer: String?)
+  case list(TypeName?)
+  case map(TypeName?, TypeName?)
+  /// A tuple, or an object type's fields.
+  case parts([Part])
+  case function([TypeName?], TypeName?)
+  case result(TypeName?, TypeName?)
+  /// `typeof config`, `ReturnType<typeof make>`.
+  case value(String)
 }
 
 /// One step of `model.store.save()`.
-struct ChainPart: Sendable, Equatable {
+struct ChainPart: Sendable {
   /// Empty when it isn't a name: a literal, `(a + b)`.
   var name: String
   var call = false
-  /// Followed by `[…]`, or bound by a `for` loop: one of what it holds.
-  var element = false
+  var value: ChainValue?
+  /// The labels it is called with, where overloads can return different things.
+  var labels: [String]?
   static let unknown = ChainPart(name: "")
+  /// `[…]`: one of what it holds.
+  static let item = ChainPart(name: "[]")
+  /// `[…]` with labels, which tell subscripts apart.
+  static func item(_ labels: [String]) -> ChainPart {
+    ChainPart(name: labels.contains { $0 != "_" } ? "[" + labels.joined(separator: ":") + "]" : "[]")
+  }
+  /// One of them, by a `for` loop. A dictionary's are pairs.
+  static let each = ChainPart(name: "[for]")
+  static func typed(_ type: TypeName) -> ChainPart { ChainPart(name: "", value: .type(type)) }
+}
+
+/// What is known of a step besides its name.
+indirect enum ChainValue: Sendable {
+  /// A chain starting with something of this type.
+  case type(TypeName)
+  /// Something in brackets.
+  case of(ScannedValue)
+  /// A list written out, by its first.
+  case items(ScannedValue)
+  /// An object written out: `{ store, save: disk.save }`.
+  case object([(name: String, value: ScannedValue)])
+  /// What the closure given to this call returns.
+  case returns(ScannedValue)
+  /// `import("./x")`, whose parts are what the file exports.
+  case module(String)
+  /// `\.name`: what this call is given, of each.
+  case path([ChainPart])
+  /// What a closure is given by the function it is handed to.
+  case parameter(ClosureParameter)
+  /// What `.name` is a member of, where the code around it decides: what a function takes there.
+  case argument(ClosureParameter)
+  /// The same for what it is set to or compared with, and for what the function returns.
+  case like(ScannedValue)
+  case returned
+}
+
+struct ClosureParameter: Sendable {
+  var callee: ScannedValue
+  /// The label the closure is given with. Nil for a trailing one.
+  var label: String?
+  /// Which of the arguments the closure is, where they have no labels.
+  var argument: Int?
+  var index: Int
+  /// How many the closure takes: `{ i, x in }` takes a pair apart.
+  var count: Int
+  /// `onPick = { row in`: the callee isn't called with it, but is it.
+  var assigned = false
+  /// The call's own first argument: `ForEach(rows) { row in`.
+  var first: ScannedValue?
 }
 
 struct ScannedReference: Sendable {
@@ -78,8 +172,14 @@ struct ScannedReference: Sendable {
   var name: String
   var role: CodeLinkRole
   var line: Int
+  /// Where it is, among the file's tokens.
+  var at: Int
   /// The labels it is called with.
   var labels: [String]?
+  /// What it is called with first, which tells overloads with the same labels apart.
+  var first: ScannedValue?
+  /// A label in `Foo(name: …)`: the property it sets, when `Foo` has no `init` of its own.
+  var sets = false
 }
 
 struct ScriptImport: Sendable {
@@ -104,14 +204,36 @@ infix operator ..<| : RangeFormationPrecedence
 /// close, so where something ends can be before where it should have started.
 func ..<| (low: Int, high: Int) -> Range<Int> { low..<max(low, high) }
 
+extension String {
+  /// Written like a type. Asked of every word, and `Character` looks up its properties each time.
+  var isCapitalized: Bool {
+    guard let first = utf8.first else { return false }
+    return first < 128 ? first >= 65 && first <= 90 : self.first!.isUppercase
+  }
+}
+
 /// Shared by both readers: a cursor over tokens that knows which declaration it is in.
 struct ScanState {
+  /// Who is told what a function returns, when it doesn't say.
+  enum Result {
+    case symbol(Int)
+    case local(symbol: Int, name: String, index: Int)
+    case nobody
+  }
   struct Scope {
     var symbol: Int
     /// Declarations here are members (or the file's own), not a function's locals.
     var declares: Bool
     /// The chain the braces interrupted: `list.map { … }.first`.
     var chain: [ChainPart]?
+    /// Where its `{` is.
+    var open = -1
+    /// What a `switch` is on.
+    var subject: ScannedValue?
+    /// A closure that hasn't named what it is given: what `$0` is, but for its number.
+    var given: ClosureParameter?
+    /// Set for a function's body.
+    var result: Result?
   }
 
   let tokens: [CodeToken]
@@ -121,8 +243,11 @@ struct ScanState {
   var file: ScannedFile
   var scopes: [Scope]
   /// Saved at `(` and `[`, restored at the matching close.
-  var chains: [[ChainPart]?] = []
+  var chains: [(chain: [ChainPart]?, open: Int, labels: [String]?)] = []
   var chain: [ChainPart]?
+  /// Where the bodies of the `if`s, `for`s and `switch`es being read open, the innermost last.
+  var bodies: [Int] = []
+  private var locals = 0
   /// A value whose initializer is being read, and how many brackets were open at its start.
   var initializing: (symbol: Int, scopes: Int, chains: Int)?
 
@@ -151,8 +276,6 @@ struct ScanState {
   var owner: Int { initializing?.symbol ?? scopes.last?.symbol ?? 0 }
   /// Declarations read now belong to a type or the file.
   var declares: Bool { initializing == nil && chains.isEmpty && (scopes.last?.declares ?? true) }
-  /// The function whose names are local here, if any.
-  var function: Int { owner }
 
   static let end = CodeToken(kind: .end, text: "", line: 0, startsLine: true, spaced: true)
 
@@ -163,9 +286,25 @@ struct ScanState {
 
   /// `chain` and one more step. A chain nobody would follow that far is given up on, or a long
   /// builder would keep a copy of itself for every call in it.
-  static func extend(_ chain: [ChainPart], _ name: String) -> [ChainPart] {
-    chain.count < 12 ? chain + [ChainPart(name: name)] : [.unknown]
+  static func extend(_ chain: [ChainPart], _ part: ChainPart) -> [ChainPart] {
+    chain.count < 12 ? chain + [part] : [.unknown]
   }
+
+  /// The chain as a call.
+  static func called(_ chain: [ChainPart], _ value: ChainValue? = nil, labels: [String]? = nil) -> [ChainPart] {
+    var chain = chain
+    guard let last = chain.indices.last else { return chain }
+    chain[last].call = true
+    if let value { chain[last].value = value }
+    if let labels { chain[last].labels = labels }
+    return chain
+  }
+
+  /// Calls whose result is what their closure returns, so it is worth reading.
+  static let mapping: Set<String> = ["map", "flatMap", "compactMap", "mapValues", "withLock", "sync", "assumeIsolated", "Task", "detached"]
+
+  /// The end of the innermost block, where what is declared in it stops being visible.
+  var blockEnd: Int { scopes.last.map { $0.open < 0 ? Int.max : closing($0.open) } ?? .max }
 
   /// The index after `<…>` at `i`, or `i` when it isn't a list of types.
   func closingAngle(_ i: Int) -> Int {
@@ -199,18 +338,64 @@ struct ScanState {
   }
 
   mutating func refer(
-    _ name: String, _ receiver: [ChainPart] = [], _ role: CodeLinkRole, line: Int, labels: [String]? = nil, from: Int? = nil
+    _ name: String, _ receiver: [ChainPart] = [], _ role: CodeLinkRole, at: Int, labels: [String]? = nil, first: ScannedValue? = nil,
+    from: Int? = nil, sets: Bool = false
   ) {
     file.references.append(
-      ScannedReference(from: from ?? owner, receiver: receiver, name: name, role: role, line: line, labels: labels))
+      ScannedReference(
+        from: from ?? owner, receiver: receiver, name: name, role: role, line: token(at).line, at: at, labels: labels, first: first,
+        sets: sets))
   }
 
-  mutating func local(_ name: String, _ type: TypeName? = nil, _ origin: [ChainPart]? = nil) {
-    guard name != "_", !name.isEmpty else { return }
-    let f = function
-    // Two locals with one name in different blocks: keep the one something is known about.
-    if type == nil, origin == nil, file.symbols[f].locals[name] != nil { return }
-    file.symbols[f].locals[name] = ScannedLocal(type: type, origin: origin)
+  /// Declares a name for the tokens it is visible in.
+  @discardableResult
+  mutating func local(
+    _ name: String, _ visible: Range<Int>, _ value: ScannedValue? = nil, of symbol: Int? = nil, declares: Int? = nil,
+    same: Bool = false
+  ) -> Result {
+    guard name != "_", !name.isEmpty, !visible.isEmpty else { return .nobody }
+    let owner = symbol ?? self.owner
+    file.symbols[owner].locals[name, default: []].append(
+      ScannedLocal(id: locals, visible: visible, value: value, symbol: declares, same: same))
+    locals += 1
+    return .local(symbol: owner, name: name, index: file.symbols[owner].locals[name]!.count - 1)
+  }
+
+  /// Whether the function being read would like to know what it returns.
+  var wantsResult: Bool {
+    guard let n = scopes.indices.suffix(200).last(where: { scopes[$0].result != nil }) else { return false }
+    switch scopes[n].result {
+    case .symbol(let symbol): return file.symbols[symbol].type == nil && file.symbols[symbol].origin == nil
+    case .local(let symbol, let name, let index): return file.symbols[symbol].locals[name]?[index].value == nil
+    default: return false
+    }
+  }
+
+  /// `return x` in a function that doesn't say what it returns. The first one that says is kept.
+  mutating func returned(_ value: ScannedValue?) {
+    guard let value, let n = scopes.indices.suffix(200).last(where: { scopes[$0].result != nil }) else { return }
+    switch scopes[n].result {
+    case .symbol(let symbol): file.symbols[symbol].origin = value
+    case .local(let symbol, let name, let index): file.symbols[symbol].locals[name]?[index].value = value
+    default: break
+    }
+  }
+
+  /// Puts every name's declarations in the order they start, for the builder to search.
+  mutating func finish() {
+    file.locals = locals
+    for n in file.symbols.indices {
+      for (name, list) in file.symbols[n].locals where list.count > 1 {
+        var list = list.sorted { ($0.visible.lowerBound, $0.id) < ($1.visible.lowerBound, $1.id) }
+        var open: [Int] = []
+        for k in list.indices {
+          while let last = open.last, list[last].visible.upperBound <= list[k].visible.lowerBound { open.removeLast() }
+          list[k].outer = open.last
+          open.append(k)
+        }
+        file.symbols[n].locals[name] = list
+      }
+    }
   }
 
   /// The source of a declaration's first lines, put back together from its tokens.

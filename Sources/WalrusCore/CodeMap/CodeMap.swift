@@ -135,7 +135,11 @@ package struct CodeMap: Sendable {
     }
     if cancelled() { return nil }
     let scanned = zip(paths, results.all).compactMap { path, file in file.map { (path: path, file: $0) } }
-    map.skipped = code.count - scanned.count
+    // Git lists a file until its deletion is committed: gone isn't left out.
+    let gone = zip(paths, results.all).filter { path, file in
+      file == nil && (try? FileManager.default.attributesOfItem(atPath: (cwd as NSString).appendingPathComponent(path))) == nil
+    }.count
+    map.skipped = code.count - scanned.count - gone
     let modules = ScriptModules(paths: Set(own)) { contents($0, in: cwd) }
     var builder = CodeMapBuilder(scanned, modules: modules)
     builder.build(into: &map)

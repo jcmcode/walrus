@@ -410,8 +410,9 @@ struct CrossSubagentCard: View {
               .foregroundStyle(Theme.text)
               .lineLimit(1).truncationMode(.tail)
             subagentTag(agentName, color: Theme.agentColor(thread.agent))
+            DeviceMark(thread: thread)
             if nested > 0 { subagentTag("+\(nested)", color: Theme.purple) }
-            if thread.isWorktree, let b = thread.branch {
+            if thread.isWorktree || thread.isRemote, let b = thread.branch {
               Text(b)
                 .font(Theme.mono(9.5))
                 .foregroundStyle(Theme.textMuted)
@@ -736,7 +737,9 @@ private struct CrossSubagentDetailView: View {
           } else if model.worktreeWork.contains(session.thread.id) {
             WorktreeRemovingBanner()
           } else if let unavailable, !session.thread.archived {
-            AgentUnavailableBanner(message: unavailable)
+            AgentUnavailableBanner(message: unavailable, devices: model.isRemote(session.thread))
+          } else if session.isOffline {
+            OfflineLine(device: model.deviceName(session.thread))
           }
           ComposerView(session: session, dropTargeted: $composerDropTargeted)
             .disabled(!canCompose)
@@ -780,6 +783,7 @@ private struct CrossSubagentDetailView: View {
           .foregroundStyle(Theme.agentColor(childThread.agent))
           .padding(.horizontal, 6).padding(.vertical, 1.5)
           .background(Theme.agentColor(childThread.agent).opacity(0.14), in: Capsule())
+        if model.isRemote(childThread) { DeviceBadge(thread: childThread) }
         Spacer(minLength: 8)
         if let session { SubagentButton(session: session, presentsSheet: false) }
         HStack(spacing: 5) {
@@ -810,7 +814,7 @@ private struct CrossSubagentDetailView: View {
         }
         .help("Copy subagent ID (\(childThread.id.uuidString.lowercased().prefix(8)))")
 
-        if childThread.isWorktree {
+        if childThread.isWorktree, !model.isRemote(childThread) {
           headerButton("arrow.triangle.branch", size: 10.5) {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: childThread.cwd)
           }
@@ -829,7 +833,7 @@ private struct CrossSubagentDetailView: View {
       subagentMetaLine([
         session?.currentModel ?? childThread.model,
         session?.currentMode ?? childThread.mode,
-        childThread.branch.map { childThread.isWorktree ? "worktree: \($0)" : $0 },
+        childThread.branch.map { childThread.isWorktree || childThread.isRemote ? "worktree: \($0)" : $0 },
         turns > 0 ? (turns == 1 ? "1 turn" : "\(turns) turns") : nil,
         toolCount > 0 ? (toolCount == 1 ? "1 tool call" : "\(toolCount) tool calls") : nil,
         nested > 0 ? "\(nested) nested" : nil,

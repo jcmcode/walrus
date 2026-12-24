@@ -34,7 +34,18 @@ public final class SessionHostClient {
   /// The host was reported disconnected; `onFailure` is called only once.
   private var reportedFailure = false
   private var lastConfig: WalrusConfig?
-  private var projectPaths: [UUID: String] = [:]
+  private var projectPaths: [UUID: ProjectPlace] = [:]
+  /// What the host needs a project for: its folder, and the device that is on.
+  private struct ProjectPlace: Equatable {
+    var path: String
+    var remote: RemoteLocation?
+    var copies: [RemoteCopy]?
+    init(_ project: Project) {
+      path = project.path
+      remote = project.remote
+      copies = project.copies
+    }
+  }
   /// Sent with the paths: the host runs a project's worktree setup for subagent worktrees.
   private var projectSetups: [UUID: WorktreeSetup] = [:]
   public private(set) var bridgePath = ""
@@ -309,7 +320,7 @@ public final class SessionHostClient {
 
   /// Launch needs the bridge path before it continues, so this one waits (bounded).
   public func configure(_ config: WalrusConfig, projects: [Project]) throws {
-    let paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
+    let paths = Dictionary(projects.map { ($0.id, ProjectPlace($0)) }, uniquingKeysWith: { first, _ in first })
     let setups = Self.setups(projects)
     guard lastConfig != config || projectPaths != paths || projectSetups != setups else { return }
     bridgePath = try channel.call("host/config", params: ["config": try .packet(config),
@@ -327,7 +338,7 @@ public final class SessionHostClient {
   /// host has applied the change (at once, with no error, when nothing changed).
   public func configureAsync(_ config: WalrusConfig, projects: [Project],
     completion: @escaping @MainActor (Error?) -> Void) {
-    let paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
+    let paths = Dictionary(projects.map { ($0.id, ProjectPlace($0)) }, uniquingKeysWith: { first, _ in first })
     let setups = Self.setups(projects)
     guard lastConfig != config || projectPaths != paths || projectSetups != setups else { return completion(nil) }
     let params: [String: JSON]
@@ -488,6 +499,15 @@ public final class SessionHostClient {
     guard !closed else {
       prepare()
       return failed(HostControlChannel.NotSent(SubagentBridgeServer.BridgeError.closed))
+    }
+    if thread.isRemote, !supports(.remoteDevices) {
+      switch action {
+      case .connect, .send, .retry, .switchAgent:
+        prepare()
+        return failed(HostControlChannel.NotSent(RemoteError(message:
+          "Walrus was updated while agents were running. Quit and reopen it once they finish to use other devices.")))
+      default: break
+      }
     }
     var params: [String: JSON]
     do {

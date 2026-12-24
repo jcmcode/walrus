@@ -106,7 +106,7 @@ final class SessionHost: SubagentHost {
     store = Store(stateURL: boot.stateURL, threadsDir: boot.threadsDir)
     let index = store.load()
     threads = Dictionary(index.threads.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-    projects = Dictionary(index.projects.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    projects = Dictionary(index.projects.map { ($0.id, RemoteAnchor.recover($0)) }, uniquingKeysWith: { a, _ in a })
     config = WalrusConfig.load()
     let dir = boot.stateURL.deletingLastPathComponent()
     returnsURL = dir.appendingPathComponent("session-returns.json")
@@ -177,6 +177,11 @@ final class SessionHost: SubagentHost {
   func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
   func childThreads(of parentID: UUID) -> [ThreadInfo] {
     threads.values.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }
+  }
+
+  func subagentProjects() -> [Project] { Array(projects.values) }
+  func storeRemoteSubagent(_ thread: ThreadInfo) {
+    threads[thread.id] = thread
   }
 
   func createSubagentThread(parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
@@ -277,8 +282,8 @@ final class SessionHost: SubagentHost {
   private func configure(_ s: ThreadSession) {
     let t = s.thread
     s.updateSpec(resolvedSpec(t.agent))
-    s.projectSkills = coordinator.skillStore.flatMap { store in projects[t.projectID].map { (store, $0) } }
-    s.configurePermissions(config: config, projectPath: projects[t.projectID]?.path)
+    s.projectSkills = t.isRemote ? nil : coordinator.skillStore.flatMap { store in projects[t.projectID].map { (store, $0) } }
+    s.configurePermissions(config: config, project: projects[t.projectID])
   }
 
   private func watch(_ s: ThreadSession) {
@@ -622,6 +627,7 @@ final class SessionHost: SubagentHost {
     case "host/tui":
       var thread = try p["thread"].required(ThreadInfo.self)
       let base = p["command"]?.string ?? ""
+      guard !thread.isRemote else { return .string(base) }
       if p["requireExisting"]?.bool == true {
         // An asynchronous launch can arrive after its thread was deleted or archived.
         guard let current = threads[thread.id], !current.archived else { return .string(base) }

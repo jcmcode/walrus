@@ -118,6 +118,9 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case sharedMCP
   /// Reconciles project skills before launching an adapter, including host-created subagents.
   case projectSkills
+  /// Host: runs a remote project's agents on its device (`SessionRoute`). A host without it
+  /// would start them on this Mac, in the project's empty anchor folder.
+  case remoteDevices
 
   package static let all = allCases.map(\.rawValue)
 }

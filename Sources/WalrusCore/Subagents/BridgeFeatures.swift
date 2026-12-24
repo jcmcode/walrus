@@ -10,6 +10,8 @@ import Foundation
 public enum BridgeFeatures {
   /// `spawn_agent` honours worktree `base` and `changes`.
   public static let worktreeBaseChanges = "worktree_base_changes"
+  /// An older host ignores the device argument and would silently spawn on this Mac.
+  public static let deviceSpawn = "device_spawn"
   /// The `finish_agent_worktree` tool exists.
   public static let finishAgentWorktree = "finish_agent_worktree"
   /// The `browser_*` tools exist.
@@ -21,7 +23,7 @@ public enum BridgeFeatures {
   public static let browserPageTools = "browser_page_tools"
 
   /// Everything this build's coordinator supports (advertised in `bridge/meta`).
-  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser, browserPageTools, cancelDescendants]
+  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser, browserPageTools, cancelDescendants, deviceSpawn]
 
   /// What a host advertises: `all`, less the browser tools the window in front of it can't run.
   public static func offered(pageTools: Bool) -> [String] {
@@ -79,12 +81,15 @@ public enum BridgeFeatures {
       if name == "finish_agent_worktree", !supported.contains(finishAgentWorktree) { return nil }
       if let name, BrowserTools.isBrowserTool(name), !supported.contains(browser) { return nil }
       if let name, BrowserTools.pageTools.contains(name), !supported.contains(browserPageTools) { return nil }
-      guard name == "spawn_agent", !supported.contains(worktreeBaseChanges),
+      guard name == "spawn_agent",
         case .object(var t) = tool, case .object(var schema)? = t["inputSchema"],
         case .object(var props)? = schema["properties"]
       else { return tool }
-      props.removeValue(forKey: "base")
-      props.removeValue(forKey: "changes")
+      if !supported.contains(worktreeBaseChanges) {
+        props.removeValue(forKey: "base")
+        props.removeValue(forKey: "changes")
+      }
+      if !supported.contains(deviceSpawn) { props.removeValue(forKey: "device") }
       schema["properties"] = .object(props)
       t["inputSchema"] = .object(schema)
       return .object(t)
@@ -102,6 +107,9 @@ public enum BridgeFeatures {
     }
     if BrowserTools.pageTools.contains(tool), !supported.contains(browserPageTools) {
       return "\(tool) isn't available yet. \(updating)"
+    }
+    if tool == "spawn_agent", arguments["device"] != nil, arguments["device"] != .null, !supported.contains(deviceSpawn) {
+      return "The session host hasn’t confirmed device support. \(updating)"
     }
     if tool == "spawn_agent", !supported.contains(worktreeBaseChanges) {
       for key in ["base", "changes"] where arguments[key] != nil && arguments[key] != .null {

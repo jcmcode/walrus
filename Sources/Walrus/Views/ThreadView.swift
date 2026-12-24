@@ -34,7 +34,7 @@ struct ThreadView: View {
             HStack(spacing: 8) {
               Spacer(minLength: 0)
               SubagentButton(session: session, panel: subagents, wide: fitsSubagents)
-              ThreadModeSwitch(session: session).fixedSize()
+              if !model.isRemote(thread) { ThreadModeSwitch(session: session).fixedSize() }
             }
             .padding(.horizontal, 10).frame(height: 38)
             TranscriptView(session: session)
@@ -52,11 +52,16 @@ struct ThreadView: View {
             } else if model.worktreeWork.contains(thread.id) {
               WorktreeRemovingBanner()
             } else if let msg = unavailable {
-              AgentUnavailableBanner(message: msg)
+              AgentUnavailableBanner(message: msg, devices: model.isRemote(thread))
+            } else if session.isOffline {
+              OfflineLine(device: model.deviceName(thread))
+            }
+            if model.bringingBranch.contains(thread.id) {
+              BringingBranchLine(branch: thread.branch ?? "the branch", device: model.deviceName(thread))
             }
             ComposerView(session: session, dropTargeted: $composerDropTargeted, unified: unified)
               .disabled(!canCompose)
-            EmptyComposerFooter(empty: empty)
+            EmptyComposerFooter(empty: empty, remote: thread.isRemote)
           }
           SubagentSidePanel(session: session, panel: subagents, wide: fitsSubagents)
         }
@@ -248,19 +253,61 @@ struct WorktreeMenuItems: View {
   }
 }
 
+/// The connection to a chat's device dropped. Nothing to do: it is made again by itself, and
+/// what was said meanwhile arrives.
+struct OfflineLine: View {
+  let device: String
+  var body: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "wifi.slash").font(.system(size: 10.5))
+      Text("Reconnecting to \(device)… The agent keeps working there.").lineLimit(1).truncationMode(.middle)
+    }
+    .font(Theme.ui(11.5))
+    .foregroundStyle(Theme.textMuted)
+    .padding(.horizontal, 26).padding(.vertical, 5)
+    .frame(maxWidth: 832, alignment: .leading)
+    .frame(maxWidth: .infinity)
+    .accessibilityElement(children: .combine)
+  }
+}
+
+/// While "Bring Branch to This Mac…" fetches. What it found comes in the merge question after.
+struct BringingBranchLine: View {
+  let branch: String
+  let device: String
+  var body: some View {
+    HStack(spacing: 6) {
+      ProgressView().controlSize(.mini)
+      Text("Bringing “\(branch)” from \(device)…").lineLimit(1).truncationMode(.middle)
+    }
+    .font(Theme.ui(11.5))
+    .foregroundStyle(Theme.textMuted)
+    .padding(.horizontal, 26).padding(.vertical, 5)
+    .frame(maxWidth: 832, alignment: .leading)
+    .frame(maxWidth: .infinity)
+    .accessibilityElement(children: .combine)
+  }
+}
+
 struct AgentUnavailableBanner: View {
   let message: String
+  /// What is wrong is put right on the Devices page.
+  var devices = false
   var body: some View {
     HStack(spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber)
       Text(message).font(Theme.ui(12)).foregroundStyle(Theme.text)
       Spacer()
-      SettingsLink {
-        Text("Settings…")
-          .font(Theme.ui(11.5, .medium))
-          .foregroundStyle(Theme.accent)
+      if devices {
+        DevicesSettingsButton()
+      } else {
+        SettingsLink {
+          Text("Settings…")
+            .font(Theme.ui(11.5, .medium))
+            .foregroundStyle(Theme.accent)
+        }
+        .buttonStyle(.plain)
       }
-      .buttonStyle(.plain)
     }
     .slimBanner(border: Theme.amber.opacity(0.35))
   }

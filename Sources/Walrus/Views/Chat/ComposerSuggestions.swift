@@ -39,7 +39,8 @@ struct ComposerSuggestions: View {
   }
 
   private var mentionQuery: (range: NSRange, query: String)? {
-    Mentions.active(in: text, cursor: cursor)
+    // The files of a chat on a device are there, and none here are its project's.
+    RemoteAnchor.isAnchor(cwd) ? nil : Mentions.active(in: text, cursor: cursor)
   }
 
   private var fileSearch: FileSearch? {

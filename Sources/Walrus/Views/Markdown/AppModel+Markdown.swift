@@ -329,7 +329,8 @@ extension AppModel {
   /// tab already open on it. When `line` is given, scroll to and mark that 1-based line
   /// (switching out of Preview to Code view when needed; re-clicking scrolls again).
   func openPanelDocument(_ path: String, project: UUID? = nil, line: Int? = nil, from thread: UUID? = nil) {
-    guard let pid = project ?? markdownProjectID else {
+    // A file of this Mac picked while a remote project is active gets a pane or app of its own.
+    guard let pid = project ?? markdownProjectID, projects.first(where: { $0.id == pid })?.isRemote != true else {
       let url = URL(fileURLWithPath: path)
       if CSVTable.isCSV(path) { openInEditor(url) } else { NSWorkspace.shared.open(url) }
       return
@@ -370,7 +371,7 @@ extension AppModel {
 
   /// A new, unsaved markdown document. Save asks where, starting in the project folder.
   func newMarkdown() {
-    guard let pid = markdownProjectID else { return }
+    guard let pid = markdownProjectID, !refusesRemote(!offersCode) else { return }
     let dock = dock(for: pid)
     let folder = projects.first { $0.id == pid }.map { URL(fileURLWithPath: $0.path, isDirectory: true) }
     let title = MarkdownNaming.untitledTitle(taken: dock.docs.filter(\.isUntitled).map(\.title))
@@ -384,7 +385,7 @@ extension AppModel {
   /// A user-picked document may live outside the checkout.
   func choosePanelDocuments(contentTypes: [UTType] = MarkdownPanelActions.contentTypes) {
     let panel = NSOpenPanel()
-    panel.directoryURL = (activeProject ?? newThreadTarget).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+    panel.directoryURL = (offersCode ? newThreadTarget : nil).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = true
@@ -401,7 +402,7 @@ extension AppModel {
 
   /// Code view, with the project's files listed when there is nothing open to show.
   func showCode() {
-    guard let pid = markdownProjectID else { return }
+    guard let pid = markdownProjectID, !refusesRemote(!offersCode) else { return }
     let dock = dock(for: pid)
     present(dock)
     if dock.docs.isEmpty, chromeThread != nil { showFiles() }
@@ -510,9 +511,10 @@ extension AppModel {
 
   // MARK: The Changes tab
 
-  /// A checkout can have changes without a chat to receive comments.
+  /// A checkout can have changes without a chat to receive comments. None beside a chat on a
+  /// device: its changes are there.
   func changesThread(in dock: MarkdownDock) -> (cwd: String, thread: UUID?)? {
-    dock.showsChanges ? workPlace : nil
+    dock.showsChanges && offersInspector ? workPlace : nil
   }
 
   /// ⌘W in Code view, unless the chat beside the code has the keyboard (false): from the
@@ -615,6 +617,9 @@ extension AppModel {
   /// The checkout being worked in: the one picked in Code view, else that of the chat in front,
   /// else the project's folder. Files, Changes, Go to File and the terminal panel all read this,
   /// so they can't disagree. `thread` is a chat working there, the one in front if it does.
+  ///
+  /// Always a folder on this Mac. Beside a chat on a device it is the project's checkout here,
+  /// which Files then says (`filesElsewhere`), and nil for a project that has none.
   var workPlace: (cwd: String, thread: UUID?)? {
     let front = chromeThread
     _ = markdownDock?.settled
@@ -622,8 +627,20 @@ extension AppModel {
       let there = threads.filter { $0.projectID == activeProjectID && $0.cwd == picked && !$0.archived && !$0.isHidden && !$0.isSubagent }
       return (picked, there.max { $0.updated < $1.updated }?.id)
     }
-    if let front { return (front.cwd, front.id) }
-    return newThreadTarget.map { ($0.path, nil) }
+    if let front, !isRemote(front) { return (front.cwd, front.id) }
+    return newThreadTarget.flatMap { $0.isRemote ? nil : ($0.path, nil) }
+  }
+
+  /// Said above the Files column when the chat in front, or the project, is on another machine:
+  /// what is listed (or missing) isn't what the agent is working on.
+  var filesElsewhere: String? {
+    let device: String
+    if let thread = chromeThread, isRemote(thread) { device = deviceName(thread) }
+    else if chromeThread == nil, let project = newThreadTarget, project.isRemote { device = deviceName(project) }
+    else { return nil }
+    return workPlace == nil
+      ? "The files are on \(device). Walrus can’t list them yet; ask the agent about them."
+      : "This chat works on \(device). These are the files on this Mac."
   }
 
   /// Picking another checkout opens Code. Keep the original tab and its undo history,
@@ -661,7 +678,7 @@ extension AppModel {
   /// ⇧⌘E: the files, and again for the chats (or, over the code, to put them away).
   func toggleFiles() {
     // Closing the Files inspector remembers its side until another tab is chosen.
-    if !showingCode, workspace.root != nil, inspectorTab == .files, !agentsShowFiles {
+    if !showingCode, offersInspector, workspace.root != nil, inspectorTab == .files, !agentsShowFiles {
       return toggleInspector(.files)
     }
     guard columnShown, showsFiles else { return showFiles() }

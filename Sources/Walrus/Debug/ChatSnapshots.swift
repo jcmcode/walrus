@@ -69,6 +69,17 @@ enum ChatSnapshots: SnapshotArea {
     }
     checkProseCopy(r)
 
+    let notice = [
+      ChatItem(kind: .user, text: "Pick up where the work left off"),
+      ChatItem(kind: .info, text: longNotice),
+      ChatItem(kind: .assistant, text: "I'll read the recent changes to see where the work left off."),
+      ChatItem(kind: .info, text: "Cancelled."),
+    ]
+    r.shot("chat-long-notice", CGSize(width: 820, height: 420)) {
+      TranscriptView(session: session, overrideItems: notice).background(Theme.bg)
+    }
+    checkNoticeWidth(r)
+
     // Find in transcript: the bar, the current match (inside a tool row it had to open)
     // and the other matching rows.
     TranscriptController.previewQuery = "force"
@@ -107,6 +118,23 @@ enum ChatSnapshots: SnapshotArea {
       }
       .background(Theme.bg)
     }
+  }
+
+  static let longNotice =
+    "Couldn't restore the previous Codex session (Invalid request: This Codex session is in use by another "
+    + "Codex client (the Codex app, the CLI or an IDE extension). Close the session there or quit that client, "
+    + "then try again.: thread 00000000-0000-0000-0000-000000000000 already has a writer). Started a new one."
+
+  /// A notice wider than its column widens the whole transcript, which then sits off-center
+  /// with the start of every message cut off.
+  static func checkNoticeWidth(_ r: Snapshots.Renderer) {
+    for width in [320.0, 728.0] {
+      let host = NSHostingController(
+        rootView: ChatItemView(item: ChatItem(kind: .info, text: longNotice)).environment(r.model))
+      let size = host.sizeThatFits(in: CGSize(width: width, height: 10_000))
+      if size.width > width + 1 { Snapshots.fail("chat notice: \(size.width) wide in a \(width) column") }
+    }
+    print("chat notice width: ok")
   }
 
   static let proseSample = """

@@ -44,7 +44,7 @@ func statusLifecycleTests(_ t: T) throws {
   MainActor.assumeIsolated {
     let spec = AgentSpec(id: helper.agent, name: "Test agent", command: [])
     let session = ThreadSession(thread: helper, spec: spec)
-    session.configurePermissions(config: WalrusConfig(agents: [spec]), projectPath: project.path)
+    session.configurePermissions(config: WalrusConfig(agents: [spec]), project: project)
     t.expect(session.preferReadOnlyMode)
     t.expect(!session.preferAutoMode && !session.autoApprovePermissions && !session.autoApproveWalrusTools)
     t.eq(session.extraReadRoots, [project.path])
@@ -112,7 +112,7 @@ func statusAdapterSessionTests(_ t: T) throws {
         $0.isStatusAgent = status
         $0.isRamblePlanner = planner
       }
-      s.configurePermissions(config: WalrusConfig(agents: [spec]), projectPath: nil)
+      s.configurePermissions(config: WalrusConfig(agents: [spec]), project: nil)
       return s
     }
     @MainActor func expectMissing() {

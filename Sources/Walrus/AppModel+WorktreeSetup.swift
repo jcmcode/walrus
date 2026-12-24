@@ -27,7 +27,7 @@ extension AppModel {
 
   /// `SubagentHost`: what a subagent's new worktree in this project gets.
   func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? {
-    guard !Snapshots.isIsolatedRun, let project = projects.first(where: { $0.id == id }),
+    guard !Snapshots.isIsolatedRun, let project = projects.first(where: { $0.id == id }), !project.isRemote,
       let setup = project.worktreeSetup, !setup.isEmpty
     else { return nil }
     return (setup, project.path)
@@ -195,7 +195,8 @@ extension AppModel {
 
   /// The chat "Insert Terminal Output" writes to from the palette: the selected thread, or the
   /// chat the selected terminal belongs to (a terminal opened beside it with ⌘T).
-  var terminalOutputTarget: ThreadInfo? { chromeThread }
+  /// A chat on a device has no terminals here.
+  var terminalOutputTarget: ThreadInfo? { chromeThread.flatMap { isRemote($0) ? nil : $0 } }
 
   /// Which of `thread`'s terminals "Insert Terminal Output" reads. A chat has two kinds: the
   /// terminals opened beside it (⌘T, companion panes) and its tabs in the terminal panel (⌘J).
@@ -231,6 +232,7 @@ extension AppModel {
   /// Put the recent output of one of the thread's terminals (`terminalOutputSource`) into its
   /// composer.
   func sendTerminalOutput(of thread: ThreadInfo) {
+    if refusesRemote(isRemote(thread)) { return }
     let source = terminalOutputSource(for: thread)
     insertTerminalOutput(session: source.session, title: source.title, into: thread.id)
   }

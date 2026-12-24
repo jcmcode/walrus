@@ -30,7 +30,7 @@ package struct SharedMCPServer: Codable, Equatable, Identifiable, Sendable {
   package var isHTTP: Bool { !url.isEmpty }
   package func visible(in id: UUID) -> Bool { project == nil || project == id }
   package func applies(to thread: ThreadInfo) -> Bool {
-    !thread.isHidden && visible(in: thread.projectID) && !disabled.contains(thread.projectID)
+    !thread.isHidden && !thread.isRemote && visible(in: thread.projectID) && !disabled.contains(thread.projectID)
       && (agents?.contains(thread.agent) ?? true)
   }
 

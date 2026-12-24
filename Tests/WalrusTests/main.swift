@@ -23,6 +23,9 @@ if CommandLine.arguments.dropFirst().first == "--skills-race" {
   try skillRaceChild()
 }
 
+// Or as the link that keeps a device's agent connected.
+if CommandLine.arguments.dropFirst().first == "--device-link" { RemoteLink.run() }
+
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("removal-recovery", interruptedRemovalTests),
@@ -62,6 +65,13 @@ runSuites([
   ("skills.regression.deadline", skillDeadlineTests),
   ("skills.regression.timeout", skillTimeoutTests),
   ("skills.live", skillLiveTests),
+  ("remote.live", remoteLiveTests),
+  ("remote.node.live", remoteNodeLiveTests),
+  ("remote.git.live", remoteGitLiveTests),
+  ("remote.model", remoteModelTests),
+  ("remote.git", remoteGitTests),
+  ("remote.command", remoteCommandTests),
+  ("remote.session", remoteSessionTests),
   ("store", storeTests),
   ("state.tolerant-decode", stateTolerantDecodeTests),
   ("state.lossy-entry", stateLossyEntryPointTests),
@@ -248,6 +258,7 @@ runSuites([
   ("subagents.bridge.transport", subagentBridgeTransportTests),
   ("subagents.bridge.connections", subagentBridgeManyConnectionsTests),
   ("subagents.worktree", subagentWorktreeBridgeTests),
+  ("subagents.device", subagentDeviceTests),
   ("subagents.features", bridgeFeatureTests),
   ("subagents.isolated", subagentIsolatedBridgeTests),
   ("browser.protocol", browserProtocolTests),
@@ -281,6 +292,7 @@ runSuites([
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),
   ("notifications.text", notificationTextTests),
+  ("notifications.device", deviceNotificationTextTests),
   ("notifications.banner", bannerPayloadTests),
   ("notifications.state", notificationStateTests),
   ("chrome", chromeTests),
@@ -318,6 +330,8 @@ runSuites([
   ("codemap.swift", codeMapSwiftTests),
   ("codemap.script", codeMapScriptTests),
   ("codemap.scope", codeMapScopeTests),
+  ("codemap.outline", codeMapOutlineTests),
+  ("codemap.widths", codeMapWidthsTests),
   ("codemap.broken", codeMapBrokenTests),
   ("codemap.files", codeMapFilesTests),
   ("codemap.live", codeMapLiveTests),

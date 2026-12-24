@@ -135,7 +135,7 @@ struct ProjectDialogs: ViewModifier {
         }
         Button("Cancel", role: .cancel) { model.projectPrompts.rename = nil }
       } message: { project in
-        Text("Only the name shown in Walrus changes. The folder stays at \((project.path as NSString).abbreviatingWithTildeInPath).")
+        Text("Only the name shown in Walrus changes. The folder stays at \(model.displayPlace(project)).")
       }
       .onChange(of: InspectorState(open: model.showDiff, tab: model.inspectorTab, wide: model.inspectorWide)) {
         model.saveInspectorState()

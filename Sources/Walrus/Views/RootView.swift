@@ -123,7 +123,8 @@ struct RootView: View {
     .onChange(of: model.setupReport == nil, initial: true) { _, pending in
       guard !pending, !firstRunSheetOffered, Snapshots.requested == nil else { return }
       firstRunSheetOffered = true
-      if model.setupReport?.isBlocked == true {
+      // Someone who works on their servers needs no agent on this Mac.
+      if model.setupReport?.isBlocked == true, !model.worksOnlyOnDevices {
         model.showSetup = true
       } else if !model.config.subagentsSetupComplete {
         model.showSubagentSetup = true
@@ -147,6 +148,9 @@ struct RootView: View {
     .sheet(item: $model.threadGroupEditor) { request in
       ThreadGroupEditor(request: request)
     }
+    .sheet(item: $model.copiesEditor) { project in
+      CopiesSheet(project: project)
+    }
     .sheet(item: $model.worktreeSetupEditor) { project in
       WorktreeSetupSheet(project: project)
     }
@@ -168,6 +172,9 @@ struct RootView: View {
     }
     .sheet(isPresented: $model.showSetup) {
       SetupSheet().environment(model)
+    }
+    .sheet(isPresented: $model.showAddRemoteProject) {
+      AddRemoteProjectSheet().environment(model)
     }
     .overlay {
       if model.showPalette {
@@ -233,7 +240,7 @@ private struct WorkspaceDetail: View {
             MarkdownDockHost(root: root) { WorkspaceView(root: root) }
               .frame(maxWidth: .infinity)
             // In Code view the changes are a tab of the editor instead.
-            if model.showDiff, !model.showingCode, let place = model.workPlace {
+            if !model.showingCode, let place = model.inspectorPlace {
               PanelResizeHandle(label: "Resize inspector", panelWidth: width) { asked in
                 liveInspectorWidth = InspectorGeometry.clamp(asked, viewport: proxy.size.width)
               } end: {
@@ -347,7 +354,9 @@ private struct SelectedActivityRail: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    if let thread = model.chromeThread {
+    // Everything on the rail is about a repository on this Mac. A device chat of a project
+    // that is here keeps the project's part of it.
+    if let thread = model.chromeThread, model.project(for: thread)?.isRemote != true {
       ActivityRail(git: git, thread: thread)
     } else if model.codeHidesPanes {
       // No checkout to say anything about, but still the way back to a chat.
@@ -368,7 +377,7 @@ private struct ChromeGitWatch: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    let cwd = model.workPlace?.cwd
+    let cwd = model.offersInspector ? model.workPlace?.cwd : nil
     Color.clear
       .frame(width: 0, height: 0)
       .accessibilityHidden(true)
@@ -460,6 +469,11 @@ struct EmptyStateView: View {
         primaryButton("Add Project…", icon: Image(systemName: "folder.badge.plus").font(.system(size: 12))) {
           ProjectPicker.present(model)
         }
+        if model.config.remoteDevicesEnabled {
+          secondaryButton("Add Remote Project…", symbol: "server.rack") {
+            model.showAddRemoteProject = true
+          }
+        }
         secondaryButton("Set Up Cross-Agent Subagents…", symbol: "point.3.connected.trianglepath.dotted") {
           model.showSubagentSetup = true
         }
@@ -471,7 +485,7 @@ struct EmptyStateView: View {
               Circle().fill(Theme.projectColor(project)).frame(width: 8, height: 8)
               Text(project.name).font(Theme.ui(16, .semibold)).foregroundStyle(Theme.text)
             }
-            Text((project.path as NSString).abbreviatingWithTildeInPath)
+            Text(model.displayPlace(project))
               .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
             Text("No threads in this project yet. Start one with any agent.")
               .font(Theme.ui(12.5))
@@ -492,8 +506,10 @@ struct EmptyStateView: View {
           secondaryButton("New chat: pick and switch agents as you go", symbol: "square.and.pencil", spacing: 6) {
             model.openNewChat(in: project)
           }
-          secondaryButton("Ramble: think out loud, get tasks to approve", symbol: "waveform", spacing: 6) {
-            model.newRamble(in: project)
+          if !project.isRemote {
+            secondaryButton("Ramble: think out loud, get tasks to approve", symbol: "waveform", spacing: 6) {
+              model.newRamble(in: project)
+            }
           }
         }
 

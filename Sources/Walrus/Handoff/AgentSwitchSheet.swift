@@ -12,7 +12,7 @@ struct AgentSwitchSheet: View {
 
   var body: some View {
     @Bindable var request = request
-    let agents = model.availableAgents.filter { $0.id != request.from }
+    let agents = (model.threadInfo(for: request.threadID).map(model.switchChoices) ?? []).filter { $0.id != request.from }
     VStack(spacing: 0) {
       Form {
         Section {
@@ -31,7 +31,7 @@ struct AgentSwitchSheet: View {
           .onChange(of: request.to) { _, _ in model.refreshAgentSwitchPreview(request) }
         }
         Section("What \(model.agentName(request.to)) gets") {
-          Text("The thread and its history stay here. \(model.agentName(request.to)) starts a new session, and your next message is sent with a text handoff of this chat.")
+          Text("The thread and its history stay here. \(model.agentName(request.to)) starts a new session\(model.threadInfo(for: request.threadID).flatMap(model.deviceLabel).map { " on \($0)" } ?? ""), and your next message is sent with a text handoff of this chat.")
             .font(.callout)
             .fixedSize(horizontal: false, vertical: true)
           previewSummary

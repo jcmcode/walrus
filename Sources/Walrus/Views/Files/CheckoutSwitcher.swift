@@ -270,7 +270,9 @@ struct CheckoutSwitcher: View {
   }
 
   private func load() async {
-    let project = model.newThreadTarget?.path, front = model.chromeThread?.cwd
+    let project = model.newThreadTarget?.path
+    // Beside a chat on a device, what follows it here is the project's own checkout.
+    let front = model.chromeThread.flatMap { model.isRemote($0) ? project : $0.cwd }
     let threads = model.threads
     let folder = cwd
     do {

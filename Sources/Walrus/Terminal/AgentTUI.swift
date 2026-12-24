@@ -138,11 +138,11 @@ enum OpenInTerminal {
 
   /// True when the pane should show the TUI (not while it's handing back to chat).
   static func isTerminalUI(_ session: ThreadSession) -> Bool {
-    session.handedOff && !AgentTUIState.shared.returning.contains(session.thread.id)
+    session.handedOff && !session.thread.isRemote && !AgentTUIState.shared.returning.contains(session.thread.id)
   }
 
   static func canSwitch(_ session: ThreadSession, model: AppModel) -> Bool {
-    !session.thread.archived && model.unavailableAgentMessage(for: session.thread) == nil
+    !session.thread.archived && !model.isRemote(session.thread) && model.unavailableAgentMessage(for: session.thread) == nil
       && !AgentTUIState.shared.returning.contains(session.thread.id)
   }
 

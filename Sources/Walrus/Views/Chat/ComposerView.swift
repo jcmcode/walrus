@@ -66,7 +66,7 @@ struct ComposerView: View {
         }
         EditorContextChip(thread: session.thread)
         if !attachments.isEmpty {
-          AttachmentTray(attachments: attachments, onOpenImage: { model.openFile($0, in: session.thread.id) }) {
+          AttachmentTray(attachments: attachments, onOpenImage: openAttachment) {
             model.removeAttachments([$0], from: session.thread.id)
           }
           let missingFiles = session.missingComposerFiles
@@ -164,9 +164,16 @@ struct ComposerView: View {
       if turnRunning { return "Queue a follow-up…" }
       return session.rows.isEmpty ? "Describe a task or ask a question" : "Ask for follow-up changes"
     }
+    let hint = session.thread.isRemote ? "(/ commands)" : "(@ files, / commands)"
     return turnRunning
-      ? "Queue a follow-up for \(session.spec.name)…  (@ files, / commands)"
-      : "Message \(session.spec.name)…  (@ files, / commands)"
+      ? "Queue a follow-up for \(session.spec.name)…  \(hint)"
+      : "Message \(session.spec.name)…  \(hint)"
+  }
+
+  /// An attachment is a file of this Mac wherever the agent runs; only the Files panel that
+  /// shows pictures isn't there for a remote chat.
+  private func openAttachment(_ path: String) {
+    if session.thread.isRemote { FileActions.openAttachment(path) } else { model.openFile(path, in: session.thread.id) }
   }
 
   /// Show the model's draft as it is now, and count its revision as seen.
@@ -402,7 +409,8 @@ struct ComposerView: View {
     let otherAgents = blocker == nil && groups.contains { $0.agent != thread.agent }
     return UnifiedModelPicker(
       groups: groups, agent: thread.agent, agentName: session.spec.name,
-      model: session.currentModel, otherAgentsBlocked: blocker, showsAgentName: showsAgentName
+      model: session.currentModel, otherAgentsBlocked: blocker, showsAgentName: showsAgentName,
+      device: model.deviceLabel(thread)
     ) { model.applyUnifiedPick($0, in: session) }
     .disabled(!ownModels && !otherAgents)
   }

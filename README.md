@@ -206,6 +206,26 @@ It saves edits and private commits on a recovery branch and resumes interrupted 
 at launch and when Walrus becomes active. If cleanup stalls, use **Show in Finder**
 and **Try Again** under Worktrees. “Merged” describes branch history, so a later revert still counts as merged.
 
+## Remote devices
+
+Agents can run on another machine you reach over SSH, such as a VPS, and they **keep working when
+you close your laptop** or quit Walrus. Open it again and the chat is there, still running or done.
+This is new and off until you turn it on in **Settings › Devices**.
+
+- **Set up:** add a device with `user@host`, an alias from `~/.ssh/config`, or a pasted `ssh …`
+  command, and confirm its key. The server needs an agent's CLI, signed in there. Walrus puts the
+  rest in `~/.walrus` on the server, including Node.js if it has none. It signs in with your SSH keys
+  and stores no passwords.
+- **A project that is only there:** **Add Remote Project…** and pick its folder.
+- **A project you also have here:** right-click it and choose **Copies on Devices…**. An empty folder
+  on the server is filled from this Mac, with no GitHub sign-in needed. Then choose the device when
+  you start a chat. Each task gets its own branch and worktree there, so agents on both machines
+  never edit the same files, and **Bring Branch to This Mac** fetches the commits for you to merge.
+- **Subagents:** agents here can send tasks to a device too, and merge what comes back.
+
+Ignored files such as `.env` aren't copied. Files, changes, terminals and the built-in browser don't
+reach devices yet. A message queued behind a running turn is sent when your Mac is back.
+
 ## Handing a chat to another agent
 
 Choose **Thread → Hand Off to Agent…**, right-click the thread in the sidebar, or search for “hand off” in ⌘K.

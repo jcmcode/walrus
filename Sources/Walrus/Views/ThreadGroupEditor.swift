@@ -158,7 +158,7 @@ private struct ThreadGroupChecklist: View {
               }
             }
             .toggleStyle(.checkbox)
-            .help(thread.cwd)
+            .help(model.folder(of: thread))
           }
         }
         .padding(6)
