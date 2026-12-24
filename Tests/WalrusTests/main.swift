@@ -14,6 +14,10 @@ if CommandLine.arguments.dropFirst().first == "--session-host" {
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("removal-interference", worktreeInterferenceTests),
+  ("removal-layout.copied", worktreeCopiedPackagesTests),
+  ("removal-layout.mirrors", worktreeMirrorTests),
+  ("removal-layout.installed", worktreeInstalledPackageTests),
+  ("removal-layout.generated", worktreeGeneratedFilesTests),
   ("removal-extra.packages", worktreeManyPackagesTests),
   ("removal-crash", worktreeCrashTests),
   ("removal-extra.volumes", worktreeVolumeTests),

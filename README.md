@@ -157,6 +157,9 @@ with ignored local files it can’t match to the main checkout, such as a change
 Unsaved editor tabs block removal. Chats and branches stay. Removal deletes ignored files,
 including build output. Check the local files named in a single worktree’s confirmation.
 Walrus checks for private package changes and worktree-only commits before removal.
+It recognizes SwiftPM mirrors, clean dependency clones and ignored Python virtual
+environments. Keep personal commits outside package-manager mirrors, where Walrus
+treats every ref as a remote copy.
 It saves edits and private commits on a recovery branch and resumes interrupted cleanup
 at launch. “Merged” describes branch history, so a later revert still counts as merged.
 

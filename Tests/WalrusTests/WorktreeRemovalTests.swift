@@ -3,10 +3,20 @@ import Foundation
 import WalrusCore
 
 /// Every destructive scenario owns its repository and all linked checkouts.
-private func withRemoval(_ body: (String, String, ListedWorktreeRemoval) throws -> Void) throws {
-  let repo = Git.canonicalPath(makeRepo())
-  defer { removeCheckout(repo) }
+private func withRemoval(underTmp: Bool = false, _ body: (String, String, ListedWorktreeRemoval) throws -> Void) throws {
   let fm = FileManager.default
+  let repo: String
+  if underTmp {
+    repo = "/private/tmp/walrus-packages-\(UUID())"
+    try fm.createDirectory(atPath: repo, withIntermediateDirectories: false)
+  } else { repo = Git.canonicalPath(makeRepo()) }
+  defer { removeCheckout(repo) }
+  if underTmp {
+    try git(repo, ["init", "-qb", "main"])
+    try git(repo, ["config", "user.email", "t@example.invalid"])
+    try git(repo, ["config", "user.name", "T"])
+    try git(repo, ["config", "commit.gpgsign", "false"])
+  }
   try fm.createDirectory(atPath: repo + "/dist", withIntermediateDirectories: true)
   write(repo, "dist/index.html", "source")
   write(repo, "readme", "original\n")
@@ -170,6 +180,8 @@ func worktreeDependencyTests(_ t: T) throws {
       t.expect(refusal(bulk)?.contains("Dep-abcd") == true, "bare stash")
       try git(bare, ["update-ref", "-d", "refs/stash"])
       let local = rev(bare, ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "only here"])
+      // Without mirror configuration even bare local branches need coverage.
+      try git(bare, ["config", "--unset", "remote.origin.mirror"])
       try git(bare, ["update-ref", "refs/heads/private", local])
       t.expect(refusal(bulk)?.contains("Dep-abcd") == true, "bare local commit")
       try git(bare, ["tag", "private-backup", local])
@@ -436,5 +448,228 @@ func worktreeManyPackagesTests(_ t: T) throws {
     let checked = Date()
     t.expect(try bulk.remove().get() == nil)
     print("32 package repositories, confirmation \(checked.timeIntervalSince(start)) s, removal \(Date().timeIntervalSince(checked)) s")
+  }
+}
+
+/// Only accepts prepared temporary SwiftPM fixtures. Copy again for each run
+/// and repoint both absolute paths before invoking Git inside a copied package.
+func worktreeCopiedPackagesTests(_ t: T) throws {
+  guard let source = ProcessInfo.processInfo.environment["WALRUS_REMOVAL_FIXTURE"] else { return }
+  let fm = FileManager.default
+  guard Git.canonicalPath(source).hasPrefix("/private/tmp/") else { throw GitError("Expected a temporary fixture.") }
+  for mode in ["bulk", "single", "edit", "commit", "stash"] {
+    try withRemoval(underTmp: true) { repo, path, _ in
+      print("Disposable repo \(repo)")
+      let build = path + "/.build"
+      let copy = Shell.run(["/bin/cp", "-cR", source, build], timeout: 90)
+      guard copy.ok else { throw GitError(copy.stderr) }
+      for name in try fm.contentsOfDirectory(atPath: build + "/checkouts") {
+        let admin = build + "/checkouts/" + name + "/.git"
+        let alternate = admin + "/objects/info/alternates"
+        let old = try String(contentsOfFile: alternate).trimmingCharacters(in: .newlines)
+        let mirror = (old as NSString).deletingLastPathComponent
+        let new = build + "/repositories/" + (mirror as NSString).lastPathComponent
+        guard Git.canonicalPath(alternate) == alternate, Git.canonicalPath(admin + "/config") == admin + "/config",
+          Git.canonicalPath(new) == new, fm.fileExists(atPath: new + "/objects")
+        else { throw GitError("Unexpected package layout.") }
+        for file in [alternate, admin + "/config"] {
+          let text = try String(contentsOfFile: file)
+          guard text.contains(mirror) else { throw GitError("Missing package mirror path.") }
+          try text.replacingOccurrences(of: mirror, with: new).write(toFile: file, atomically: true, encoding: .utf8)
+        }
+      }
+      let child = build + "/checkouts/Sparkle"
+      let local = ["-c", "core.hooksPath=/dev/null", "-c", "user.name=T", "-c", "user.email=t@example.invalid",
+                   "-c", "commit.gpgsign=false"]
+      switch mode {
+      case "edit":
+        try "edited\n".write(toFile: child + "/Package.swift", atomically: true, encoding: .utf8)
+      case "commit":
+        // SwiftPM makes this file read-only. Change only the disposable copy.
+        let log = child + "/.git/logs/HEAD"
+        guard Git.canonicalPath(log) == log, chmod(log, 0o600) == 0 else { throw GitError("Cannot prepare copied log.") }
+        try git(child, local + ["commit", "--allow-empty", "-qm", "local-only"])
+      case "stash":
+        // Construct the two-parent commit and reflog directly in the copy.
+        let index = try git(child, local + ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "index"])
+          .trimmingCharacters(in: .newlines)
+        try "saved only\n".write(toFile: child + "/Package.swift", atomically: true, encoding: .utf8)
+        try git(child, local + ["add", "Package.swift"])
+        let tree = try git(child, local + ["write-tree"]).trimmingCharacters(in: .newlines)
+        let stash = try git(child, local + ["commit-tree", tree, "-p", "HEAD", "-p", index, "-m", "local work"])
+          .trimmingCharacters(in: .newlines)
+        try git(child, local + ["update-ref", "--create-reflog", "refs/stash", stash])
+        try git(child, local + ["restore", "--source=HEAD", "--staged", "--worktree", "Package.swift"])
+        t.eq(rev(child, ["status", "--porcelain"]), "")
+        t.eq(rev(child, ["show", "refs/stash:Package.swift"]), "saved only")
+      default: break
+      }
+      let start = Date()
+      var scan = WorktreeScan()
+      let rows = scan.rows(repo: repo, root: "sibling", checkouts: Git.linkedWorktrees(repo), threads: [])
+      guard let row = rows.first, row.merged, !row.dirty, row.id == path else { throw GitError("Expected a clean merged checkout.") }
+      let bulk = ListedWorktreeRemoval(row, repo: repo, managedRoot: "sibling")
+      let single = ListedWorktreeRemoval(row, repo: repo, managedRoot: nil)
+      defer { print("SwiftPM \(mode) \(Date().timeIntervalSince(start)) s") }
+      if mode == "bulk" || mode == "single" {
+        let item = mode == "bulk" ? bulk : single
+        do {
+          if mode == "bulk" { try bulk.check() }
+          else { t.eq(try Git.previewWorktreeRemoval(path).get(), nil) }
+          let checked = Date()
+          try item.preflight()
+          let prepared = Date()
+          let branch = try item.remove().get()
+          print("check \(checked.timeIntervalSince(start)), preflight \(prepared.timeIntervalSince(checked)), remove \(Date().timeIntervalSince(prepared))")
+          t.eq(branch, nil)
+          t.expect(!fm.fileExists(atPath: path) && Git.linkedWorktrees(repo).isEmpty)
+          t.expect(!rev(repo, ["branch", "--list", "topic"]).isEmpty)
+        } catch { t.fail("\(mode) \(error)") }
+      } else {
+        let reason = refusal(bulk) ?? ""
+        print("\(mode) \(reason)")
+        t.expect(reason.contains("Sparkle") && reason.contains("checkouts"), reason)
+        if mode == "stash" { t.expect(reason.contains("stash"), reason) }
+        t.expect(!Git.previewWorktreeRemoval(path).isOK)
+        t.expect(!bulk.remove().isOK && !single.remove().isOK)
+        t.expect(fm.fileExists(atPath: child + "/Package.swift"))
+      }
+    }
+  }
+}
+
+/// A SwiftPM mirror copies all remote namespaces, including untagged branch
+/// heads. A different refspec, a stash or history only in a log is unsafe.
+func worktreeMirrorTests(_ t: T) throws {
+  try withRemoval { repo, path, bulk in
+    try git(repo, ["branch", "untagged"])
+    let bare = path + "/.build/repositories/Dep-abcd"
+    try git(path, ["clone", "-q", "--mirror", repo, bare])
+    t.expect(refusal(bulk) == nil, refusal(bulk) ?? "")
+    try git(bare, ["config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"])
+    t.expect(refusal(bulk)?.contains("Dep-abcd") == true)
+    try git(bare, ["config", "--replace-all", "remote.origin.fetch", "+refs/*:refs/*"])
+    try git(bare, ["config", "remote.origin.mirror", "false"])
+    t.expect(refusal(bulk)?.contains("Dep-abcd") == true)
+    try git(bare, ["config", "remote.origin.mirror", "true"])
+    try git(bare, ["update-ref", "refs/stash", "HEAD"])
+    t.expect(refusal(bulk)?.contains("stash") == true)
+    try git(bare, ["update-ref", "-d", "refs/stash"])
+    write(bare, "index", "unexpected")
+    t.expect(refusal(bulk)?.contains("Dep-abcd") == true)
+    try FileManager.default.removeItem(atPath: bare + "/index")
+    try FileManager.default.createDirectory(atPath: bare + "/worktrees", withIntermediateDirectories: false)
+    t.expect(refusal(bulk)?.contains("Dep-abcd") == true)
+    try FileManager.default.removeItem(atPath: bare + "/worktrees")
+    t.expect(refusal(bulk) == nil, refusal(bulk) ?? "")
+    let local = rev(repo, ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "reflog only"])
+    try git(bare, ["-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", repo, local])
+    let ref = "refs/heads/untagged"
+    try git(bare, ["update-ref", "--create-reflog", ref, local])
+    try git(bare, ["update-ref", ref, "HEAD"])
+    t.expect(refusal(bulk)?.contains("Dep-abcd") == true)
+    t.expect(!Git.removeWorktreeKeepingThreads(path: path).isOK)
+    try git(bare, ["tag", "covered", local])
+    t.eq(try bulk.remove().get(), nil)
+  }
+}
+
+func worktreeInstalledPackageTests(_ t: T) throws {
+  let fm = FileManager.default
+  try withRemoval { repo, path, bulk in
+    let child = path + "/.build/checkouts/PublicKeys"
+    write(repo, "fixture.pem", "public fixture")
+    try git(repo, ["add", "-f", "fixture.pem"])
+    try git(repo, ["update-index", "--add", "--cacheinfo", "160000", rev(repo, ["rev-parse", "HEAD"]), "vendor"])
+    try git(repo, ["commit", "-qm", "test fixtures"])
+    try git(path, ["clone", "-q", repo, child])
+    let single = ListedWorktreeRemoval(bulk.row, repo: repo, managedRoot: nil)
+    t.expect(refusal(single) == nil, refusal(single) ?? "")
+    try fm.createDirectory(atPath: child + "/vendor", withIntermediateDirectories: true)
+    write(child, "vendor/data", "not a clone")
+    t.expect(refusal(single)?.contains("PublicKeys") == true)
+    try fm.removeItem(atPath: child + "/vendor/data")
+    t.eq(try Git.previewWorktreeRemoval(path).get(), nil)
+    write(child, "fixture.pem", "changed")
+    t.expect(refusal(single)?.contains("PublicKeys") == true)
+  }
+
+  for node in [false, true] {
+    try withRemoval { repo, path, bulk in
+      write(repo + "/.git/info", "exclude", "node_modules/\n.venv/\n")
+      write(repo, ".env", "same")
+      write(path, ".env", "same")
+      let outside = repo + "/external"
+      try fm.createDirectory(atPath: outside, withIntermediateDirectories: true)
+      write(outside, "python", "interpreter")
+      if node {
+        let child = path + "/node_modules/@scope/dep"
+        try git(path, ["clone", "-q", repo, child])
+        try fm.createSymbolicLink(atPath: path + "/node_modules/link", withDestinationPath: outside)
+        write(child, "readme", "local edit")
+        t.expect(refusal(bulk)?.contains("@scope/dep") == true)
+        try git(child, ["restore", "readme"])
+        try git(child, ["update-ref", "refs/stash", "HEAD"])
+        t.expect(refusal(bulk)?.contains("stash") == true)
+        try git(child, ["update-ref", "-d", "refs/stash"])
+        for i in 0..<520 {
+          try fm.createDirectory(atPath: path + "/node_modules/pkg\(i)/dist", withIntermediateDirectories: true)
+        }
+      } else {
+        if let venv = ProcessInfo.processInfo.environment["WALRUS_REMOVAL_VENV"] {
+          guard Git.canonicalPath(venv).hasPrefix("/private/tmp/"),
+            Shell.run(["/bin/cp", "-cR", venv, path + "/.venv"]).ok else { throw GitError("Expected a temporary venv.") }
+        } else {
+          try fm.createDirectory(atPath: path + "/.venv/bin", withIntermediateDirectories: true)
+          write(path, ".venv/pyvenv.cfg", "home = \(outside)")
+        }
+        try fm.createSymbolicLink(atPath: path + "/.venv/bin/fixture", withDestinationPath: outside + "/python")
+        write(path, ".venv/local.key", "not installed")
+        t.expect(refusal(bulk)?.contains("local.key") == true)
+        try fm.removeItem(atPath: path + "/.venv/local.key")
+      }
+      do { try bulk.preflight() } catch { t.fail("\(error)") }
+      t.eq(try bulk.remove().get(), nil)
+      t.eq(try String(contentsOfFile: outside + "/python"), "interpreter")
+    }
+  }
+}
+
+/// Build databases and certificates are exceptions only with independent
+/// evidence from the package manager. A matching pathname isn't enough.
+func worktreeGeneratedFilesTests(_ t: T) throws {
+  try withRemoval { _, path, bulk in
+    let fm = FileManager.default
+    let build = path + "/.build"
+    try fm.createDirectory(atPath: build, withIntermediateDirectories: true)
+    write(build, "workspace-state.json", "{}")
+    write(build, "build.db", "personal data")
+    t.expect(refusal(bulk)?.contains("build.db") == true)
+    try fm.removeItem(atPath: build + "/build.db")
+    let schema = """
+      CREATE TABLE info (client_version INTEGER, iteration INTEGER);
+      CREATE TABLE key_names (id INTEGER PRIMARY KEY, key STRING UNIQUE);
+      CREATE TABLE rule_results (signature INTEGER, built_at INTEGER, computed_at INTEGER, dependencies BLOB);
+      """
+    t.expect(Shell.run(["/usr/bin/sqlite3", "build.db", schema], cwd: build).ok)
+    t.expect(refusal(bulk) == nil, refusal(bulk) ?? "")
+    t.expect(Shell.run(["/usr/bin/sqlite3", "build.db", "CREATE TABLE personal (name TEXT)"], cwd: build).ok)
+    t.expect(refusal(bulk)?.contains("build.db") == true)
+  }
+  try withRemoval { repo, path, bulk in
+    write(repo + "/.git/info", "exclude", ".venv/\n")
+    let site = path + "/.venv/lib/python3/site-packages"
+    let bundle = "pip/_vendor/certifi/cacert.pem"
+    let record = "pip-1.dist-info/RECORD"
+    for file in [bundle, record] {
+      try FileManager.default.createDirectory(atPath: site + "/" + (file as NSString).deletingLastPathComponent,
+                                             withIntermediateDirectories: true)
+    }
+    write(site, bundle, "public-test")
+    t.expect(refusal(bulk)?.contains("cacert.pem") == true)
+    write(site, record, "\(bundle),sha256=psK6fJcB_kVVzgAdk6W9iL5ggBvVjdii4J175X-vQY8,11\r\n")
+    t.expect(refusal(bulk) == nil, refusal(bulk) ?? "")
+    write(site, bundle, "edited-test")
+    t.expect(refusal(bulk)?.contains("cacert.pem") == true)
   }
 }

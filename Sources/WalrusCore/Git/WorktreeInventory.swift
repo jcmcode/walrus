@@ -13,7 +13,7 @@ extension Git {
     var tooManyCandidates = false
 
     private static let outputNames: Set<String> = [
-      "node_modules", ".build", "build", "dist", "target", "DerivedData", ".next", "__pycache__", "SourcePackages",
+      "node_modules", ".build", "build", "dist", "target", "DerivedData", ".next", "__pycache__", "SourcePackages", ".venv",
     ]
     private static let suffixes = [".key", ".pem", ".crt", ".cer", ".der", ".p12", ".pfx", ".jks", ".keystore",
       ".db", ".db-wal", ".db-shm", ".db-journal", ".mdb", ".kdbx", ".keychain", ".keychain-db", ".p8", ".p10", ".p7b"]
@@ -80,7 +80,10 @@ extension Git {
             if name == "HEAD", !folder { bare |= 1 }
             if name == "objects", folder { bare |= 2 }
             if name == "refs", folder { bare |= 4 }
-            if folder && Self.outputNames.contains(name) {
+            // Hundreds of dependencies can each ship dist or build. Only an
+            // ignored enclosing folder can exclude the whole installation.
+            if folder && Self.outputNames.contains(name)
+              && !prefix.split(separator: "/").contains(where: { $0 == "node_modules" || $0 == ".venv" }) {
               if outputs.count < 512 { outputs.append(path) } else { tooManyCandidates = true }
             }
             if !folder {
@@ -116,7 +119,8 @@ extension Git {
   static func inspectRemoval(_ path: String, movedFrom: String? = nil) throws(GitError) -> RemovalInventory {
     var inventory = RemovalInventory()
     try inventory.walk(path)
-    try checkPackages(path, inventory, movedFrom: movedFrom)
+    let tracked = try checkPackages(path, inventory, movedFrom: movedFrom)
+    inventory.sensitive.removeAll { tracked.contains($0) }
     return inventory
   }
 
@@ -133,40 +137,60 @@ extension Git {
     return Set(r.stdout.split(separator: "\0").map(String.init))
   }
 
-  /// A SwiftPM working copy and its mirror are separate repositories. Neither
-  /// a directory name nor a mirror's local heads prove its commits can be replaced.
-  private static func checkPackages(_ path: String, _ inventory: RemovalInventory, movedFrom: String?) throws(GitError) {
-    guard !inventory.repositories.isEmpty else { return }
+  /// Verify the actual repository before excluding tracked fixtures (e.g.
+  /// Sparkle's public test keys) from the outer checkout's ignored-file check.
+  private static func checkPackages(_ path: String, _ inventory: RemovalInventory, movedFrom: String?)
+    throws(GitError) -> Set<String>
+  {
+    guard !inventory.repositories.isEmpty else { return [] }
     let ignored = try ignoredOutputs(path, inventory)
-    var clones = [(String, Bool)]()
+    var clones = [(name: String, working: Bool, mirror: Bool)]()
     for marker in inventory.repositories {
       let working = (marker as NSString).lastPathComponent.lowercased() == ".git"
       let dir = working ? (marker as NSString).deletingLastPathComponent : marker
       let parts = dir.split(separator: "/")
-      guard parts.count >= 3, [".build", "SourcePackages"].contains(parts[parts.count - 3]),
-        ["checkouts", "repositories"].contains(parts[parts.count - 2]),
-        ignored.contains(parts.dropLast(2).joined(separator: "/")) else {
+      let swift = parts.count >= 3 && [".build", "SourcePackages"].contains(parts[parts.count - 3])
+        && ["checkouts", "repositories"].contains(parts[parts.count - 2])
+        && ignored.contains(parts.dropLast(2).joined(separator: "/"))
+      let modules = parts.dropLast().lastIndex(of: "node_modules")
+      let node = working && modules.map { i in
+        let depth = parts.count - i - 1
+        return (depth == 1 || (depth == 2 && parts[i + 1].hasPrefix("@")))
+          && ignored.contains { $0.hasSuffix("node_modules") && dir.hasPrefix($0 + "/") }
+      } == true
+      guard swift || node else {
         throw GitError("Found nested Git repository or submodule at '\(marker)'. Move or back it up before removal.")
       }
-      clones.append((dir, working))
+      clones.append((dir, working, swift && !working && parts[parts.count - 2] == "repositories"))
     }
+    let sensitive = Set(inventory.sensitive)
+    var tracked = Set<String>()
     let lock = NSLock()
     var problem: String?
     let count = min(3, clones.count)
     DispatchQueue.concurrentPerform(iterations: count) { lane in
       for i in stride(from: lane, to: clones.count, by: count) {
         guard lock.withLock({ problem == nil }) else { return }
-        let (name, working) = clones[i]
-        if let reason = packageProblem(path + "/" + name, working: working, root: path, movedFrom: movedFrom) {
+        let (name, working, mirror) = clones[i]
+        var files = Set<String>()
+        let reason = packageProblem(path + "/" + name, working: working, allowMirror: mirror,
+                                    root: path, movedFrom: movedFrom) { file in
+          let relative = name + "/" + file
+          if sensitive.contains(relative) { files.insert(relative) }
+        }
+        if let reason {
           lock.withLock { problem = "\(name) — \(reason)" }
           return
         }
+        lock.withLock { tracked.formUnion(files) }
       }
     }
     if let problem { throw GitError(problem) }
+    return tracked
   }
 
-  private static func packageProblem(_ dir: String, working: Bool, root: String, movedFrom: String?) -> String? {
+  private static func packageProblem(_ dir: String, working: Bool, allowMirror: Bool, root: String,
+                                     movedFrom: String?, verified: (String) -> Void) -> String? {
     let admin = working ? dir + "/.git" : dir
     var info = stat()
     guard lstat(admin, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
@@ -205,6 +229,20 @@ extension Git {
     guard let refs = read(["for-each-ref", "--format=%(refname)"]) else { return "Cannot read package refs." }
     let names = refs.split(separator: "\n")
     guard !names.contains("refs/stash") else { return "Package has a stash." }
+    if !working && entryExists(admin + "/index") { return "Bare package contains an index." }
+    // SwiftPM mirror fetches put remote heads and PR refs directly in refs/*.
+    // Only this exact mapping vouches for them. HEAD alone (e.g. detached)
+    // and historical reflog entries are not evidence of remote coverage.
+    func mirrorConfig(_ options: [String]) -> Bool {
+      let args = ["config"] + options + ["-z", "--get-regexp", #"^remote\..*\.(mirror|fetch)$"#]
+      return read(args)?.split(separator: "\0").sorted()
+        == ["remote.origin.fetch\n+refs/*:refs/*", "remote.origin.mirror\ntrue"]
+    }
+    if allowMirror, !names.isEmpty, mirrorConfig(["--local", "--no-includes"]), mirrorConfig([]) {
+      guard read(["rev-list", "--max-count=1", "--reflog", "HEAD", "--not", "--glob=refs/*"]) == ""
+      else { return "Mirror has private HEAD or reflog history." }
+      return nil
+    }
     guard names.contains(where: { $0.hasPrefix("refs/remotes/") || $0.hasPrefix("refs/tags/") }),
       read(["rev-list", "--max-count=1", "--all", "--reflog", "--not", "--remotes", "--tags"]) == ""
     else { return "Cannot verify every package commit against remote-tracking refs or tags." }
@@ -213,8 +251,21 @@ extension Git {
         let files = read(["-c", "core.quotePath=true", "ls-files", "--stage", "-v"])
       else { return "Package has local files or edits." }
       let entries = files.split(separator: "\n")
-      guard entries.allSatisfy({ $0.hasPrefix("H 100") || $0.hasPrefix("H 120000 ") }) else {
-        return "Package has hidden index entries or submodules."
+      guard entries.allSatisfy({ $0.hasPrefix("H 100") || $0.hasPrefix("H 120000 ") || $0.hasPrefix("H 160000 ") }) else {
+        return "Package has hidden index entries."
+      }
+      // A gitlink alone has no local content. An initialized submodule or
+      // files placed under an uninitialized one must still block removal.
+      if entries.contains(where: { $0.hasPrefix("H 160000 ") }) {
+        guard let listing = read(["ls-files", "--stage", "-z"]) else { return "Cannot verify package submodules." }
+        for entry in listing.split(separator: "\0") where entry.hasPrefix("160000 ") {
+          let child = dir + "/" + String(entry.drop(while: { $0 != "\t" }).dropFirst())
+          if !entryExists(child) { continue }
+          guard lstat(child, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+            (try? FileManager.default.contentsOfDirectory(atPath: child))?.isEmpty == true else {
+            return "Package has a populated submodule."
+          }
+        }
       }
       // As in the outer checkout, clean filters can hide real local changes.
       let regular = entries.filter { $0.hasPrefix("H 100") }
@@ -224,8 +275,9 @@ extension Git {
         guard hashes.count == regular.count,
           read(["hash-object", "--no-filters", "--stdin-paths"], input: paths) == hashes.joined(separator: "\n") + "\n"
         else { return "Package contains changed raw file content." }
+        for entry in regular { verified(String(entry.drop(while: { $0 != "\t" }).dropFirst())) }
       }
-    } else if entryExists(admin + "/index") { return "Bare package contains an index." }
+    }
     return nil
   }
 }
