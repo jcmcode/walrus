@@ -1014,3 +1014,36 @@ func acpStreamingSubagentTests(_ t: T) {
     }
   }
 }
+
+/// Cursor won't open a session in a folder it doesn't trust, which every new worktree is.
+func cursorTrustTests(_ t: T) throws {
+  func launched(_ command: [String]) -> [String] {
+    ACPAgent.trustingWorkspace(
+      AgentSpec(id: "x", name: "X", command: command), arguments: Array(command.dropFirst()))
+  }
+  t.eq(launched(["cursor-agent", "acp"]), ["--trust", "acp"])
+  t.eq(launched(["/opt/bin/cursor-agent", "acp"]), ["--trust", "acp"])
+  t.eq(launched(["env", "A=1", "cursor-agent", "acp"]), ["A=1", "cursor-agent", "--trust", "acp"])
+  for flag in ["--trust", "--yolo", "--force", "-f"] {
+    t.eq(launched(["cursor-agent", flag, "acp"]), [flag, "acp"])
+  }
+  // A wrapper's own option, or a word after `--`, doesn't make Cursor trust anything.
+  t.eq(
+    launched(["sandbox-exec", "-f", "a.sb", "cursor-agent", "acp"]), ["-f", "a.sb", "cursor-agent", "--trust", "acp"])
+  t.eq(launched(["cursor-agent", "acp", "--", "-f"]), ["--trust", "acp", "--", "-f"])
+  t.eq(launched(["agy", "acp"]), ["acp"])
+  t.eq(launched([]), [])
+
+  func tui(_ command: String) -> String { ACPAgent.trustingWorkspace(tuiCommand: command) }
+  t.eq(tui("cursor-agent"), "cursor-agent --trust")
+  t.eq(tui("cursor-agent -- 'fix it'"), "cursor-agent --trust -- 'fix it'")
+  t.eq(tui("cursor-agent -- --trust"), "cursor-agent --trust -- --trust")
+  t.eq(tui("'/opt/my bin/cursor-agent' --model x"), "'/opt/my bin/cursor-agent' --trust --model x")
+  t.eq(tui("'/opt/cursor-agent/my bin/cursor-agent' -m x"), "'/opt/cursor-agent/my bin/cursor-agent' --trust -m x")
+  t.eq(tui(#""/a/cursor-agent \" b/cursor-agent" -m x"#), #""/a/cursor-agent \" b/cursor-agent" --trust -m x"#)
+  t.eq(tui(#"/a/cursor-agent\ b/cursor-agent -m x"#), #"/a/cursor-agent\ b/cursor-agent --trust -m x"#)
+  t.eq(tui("cursor-agent\t-- 'fix it'"), "cursor-agent --trust\t-- 'fix it'")
+  t.eq(tui(" cursor-agent -m x"), " cursor-agent --trust -m x")
+  t.eq(tui("cursor-agent --yolo"), "cursor-agent --yolo")
+  t.eq(tui("claude --resume cursor-agent"), "claude --resume cursor-agent")
+}

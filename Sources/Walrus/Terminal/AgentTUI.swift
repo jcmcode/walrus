@@ -73,6 +73,7 @@ enum OpenInTerminal {
       }
       model.sharedMCP.terminalLaunches[thread.id] = revision ?? MCPLaunch(ids: [])
     }
+    launch = ACPAgent.trustingWorkspace(tuiCommand: launch)
     // Like chat agents (ACPAgent), the TUI gets the `open` shim and is marked as an agent, so
     // nothing it opens or launches takes the user's focus. Codex rebuilds PATH in a login
     // shell for each command, so its copy is pinned through its own config as well.

@@ -424,27 +424,36 @@ public struct PullRequestDefaults: Equatable, Sendable {
 
 extension Git {
   /// The checks `mergeIntoBase` makes on the main checkout, as one rule shared with
-  /// `MergePlan` so the confirmation and the merge can't disagree.
-  static func baseCheckoutRefusal(base: String, current: String?, dirty: Bool, busy: Bool = false) -> GitError? {
+  /// `MergePlan` so the confirmation and the merge can't disagree. `linkedFolder` names the
+  /// checkout when it isn't the main one.
+  static func baseCheckoutRefusal(
+    base: String, current: String?, dirty: Bool, busy: Bool = false, linkedFolder: String? = nil
+  ) -> GitError? {
+    let folder = linkedFolder ?? "The main checkout"
     // First: a rebase also detaches HEAD, and the reason to give is the rebase.
     if busy {
       return GitError(
-        "The main checkout has a merge, rebase or cherry-pick in progress. Finish or abort it there first.")
+        "\(folder) has a merge, rebase or cherry-pick in progress. Finish or abort it there first.")
     }
-    guard let current else { return GitError("The main checkout is on a detached HEAD.") }
+    guard let current else { return GitError("\(folder) is on a detached HEAD.") }
     guard current == base else {
+      if linkedFolder != nil { return GitError("\(folder) is on '\(current)', not '\(base)'.") }
       return GitError(
-        "The main checkout is on '\(current)', not '\(base)'. Switch it to '\(base)' (or merge via a pull request); walrus never changes your main checkout's branch."
+        "\(folder) is on '\(current)', not '\(base)'. Switch it to '\(base)' (or merge via a pull request); walrus never changes your main checkout's branch."
       )
     }
-    if dirty { return GitError("The main checkout has uncommitted changes; commit or stash them first.") }
+    if dirty { return GitError("\(folder) has uncommitted changes; commit or stash them first.") }
     return nil
   }
 
   /// Uncommitted changes to tracked files. Untracked files don't block a merge. Reads
   /// without taking `index.lock` (`isDirty`); the answer is the same.
-  static func hasTrackedChanges(_ cwd: String) -> Bool {
-    let r = g(cwd, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"])
+  ///
+  /// Moving a branch leaves its submodules on the commit they had, as Git does, so whoever
+  /// checks a finished move passes `submodules: false`.
+  static func hasTrackedChanges(_ cwd: String, submodules: Bool = true) -> Bool {
+    let r = g(
+      cwd, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"] + (submodules ? [] : ["--ignore-submodules=all"]))
     return !r.ok || !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 

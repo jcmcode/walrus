@@ -442,7 +442,19 @@ extension Git {
 
   public static func worktrees(_ cwd: String) -> [GitWorktree] {
     let r = git(cwd, ["worktree", "list", "--porcelain", "-z"])
-    return r.ok ? parseWorktrees(r.stdout) : []
+    return r.ok ? placingMainFolder(parseWorktrees(r.stdout), seenFrom: cwd) : []
+  }
+
+  /// Git lists the main checkout by its git dir's place. That is another folder for a
+  /// submodule, or a repository made with `--separate-git-dir`, and only the checkout itself
+  /// knows where it is: seen from a linked worktree the entry stays as Git gave it.
+  static func placingMainFolder(_ trees: [GitWorktree], seenFrom cwd: String) -> [GitWorktree] {
+    guard let main = trees.first, !main.isBare, !FileManager.default.fileExists(atPath: main.path + "/.git") else { return trees }
+    let dirs = git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).stdout.split(separator: "\n")
+    guard dirs.count == 2, dirs[0] == dirs[1], let top = topLevel(cwd) else { return trees }
+    var trees = trees
+    trees[0].path = top
+    return trees
   }
 
   public static func removeWorktree(repo: String, path: String, force: Bool = false)

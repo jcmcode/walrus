@@ -7,6 +7,23 @@ extension ThreadInfo {
     return [cwd]
   }
 
+  /// The branch that is certain to outlive the worktree. A subagent's may be cleaned up with
+  /// it (`Git.cleanUpSubagentBranch`); recreating the worktree makes it again.
+  public var keptBranch: String? { isSubagent && isWorktree ? nil : branch }
+
+  /// The branches of the threads above this one, nearest first: where a subagent's work lands.
+  public func ancestorBranches(in threads: [ThreadInfo]) -> [String] {
+    let byID = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var visited: Set<UUID> = [id]
+    var branches: [String] = []
+    var next = parentThreadID
+    while let id = next, visited.insert(id).inserted, let ancestor = byID[id] {
+      if let branch = ancestor.branch { branches.append(branch) }
+      next = ancestor.parentThreadID
+    }
+    return branches
+  }
+
   /// Why an agent can't start here, when the thread's folder is gone. The worktree wording
   /// only when the whole checkout is missing: a subagent can start in a subdirectory of one
   /// that is still there, and recreating would not bring that back.
@@ -16,7 +33,7 @@ extension ThreadInfo {
       return "The folder \(cwd) no longer exists."
     }
     return "This thread's worktree is not on disk. Recreate it to continue"
-      + (branch.map { " (branch “\($0)” is kept)." } ?? ".")
+      + (keptBranch.map { " (branch “\($0)” is kept)." } ?? ".")
   }
 
   /// Lifecycle operations follow persisted parent links, including children hidden in the sidebar.
@@ -109,9 +126,18 @@ public struct WorktreeRelease: Equatable, Sendable {
   /// Whether `other` works in the checkout at `root`: its folder is in it, or its own
   /// worktree is it or sits inside it. The second covers a thread whose `cwd` has moved
   /// elsewhere (a handoff, a nested worktree): removing `root` would still take its checkout.
-  package static func uses(_ other: ThreadInfo, root: String) -> Bool {
-    let root = Git.canonicalPath(root)
-    return uses(other) { path(Git.canonicalPath($0), isInside: root) }
+  package static func uses(
+    _ other: ThreadInfo, root: String, resolve: (String) -> String = Git.canonicalPath
+  ) -> Bool {
+    let root = resolve(root)
+    return uses(other) { path(resolve($0), isInside: root) }
+  }
+
+  /// Any chat, archived ones too, that would lose its folder with `root`.
+  package static func firstUser(
+    of root: String, in all: [ThreadInfo], resolve: (String) -> String = Git.canonicalPath
+  ) -> ThreadInfo? {
+    all.first { uses($0, root: root, resolve: resolve) }
   }
 
   private static func uses(_ other: ThreadInfo, inside: (String) -> Bool) -> Bool {

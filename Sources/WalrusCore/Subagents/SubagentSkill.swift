@@ -52,7 +52,7 @@ public enum SubagentSkill {
          1. `action: "inspect"` — view commits and changed files since baseline plus any uncommitted edits.
          2. If uncommitted edits remain, ask the subagent to commit them via `send_to_agent`.
          3. `action: "merge"` — merge the child's branch into your own checkout (requires the child to be idle and clean, and your checkout to be clean; conflicts are reported and aborted cleanly).
-         4. `action: "remove"` — remove the worktree directory once idle (the branch is kept by default).
+         4. `action: "remove"` — remove the worktree directory once idle (the branch is kept; Walrus deletes it when your thread is archived or deleted, unless it has unmerged work).
     4. **Write self-contained prompts:**
        Give each subagent explicit file paths, concrete goals, and whether it should edit files or
        only report findings. The user can click any subagent in Walrus's strip above the chatbar to

@@ -121,19 +121,19 @@ struct ThreadView: View {
   }
 }
 
-/// In Agents view changes sit beside the workspace.
 struct InspectorPanel: View {
   let cwd: String
-  let threadID: UUID
+  let threadID: UUID?
   @Environment(AppModel.self) private var model
 
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 0) {
-        Label("Changes", systemImage: "plusminus")
-          .font(Theme.ui(11.5, .medium))
-          .foregroundStyle(Theme.text)
-          .padding(.leading, 12)
+        ForEach(AppModel.InspectorTab.allCases, id: \.self) { tab in
+          InspectorTabButton(tab: tab, active: model.inspectorTab == tab) {
+            model.openInspector(tab)
+          }
+        }
         Spacer()
         ChromeIconButton(symbol: "xmark", help: "Close inspector", size: 22, iconSize: 10) {
           model.showDiff = false
@@ -145,9 +145,42 @@ struct InspectorPanel: View {
 
       Hairline()
 
-      DiffPanel(model: model.changes(in: cwd), threadID: threadID)
+      switch model.inspectorTab {
+      case .diff:
+        DiffPanel(model: model.changes(in: cwd), threadID: threadID)
+      case .files:
+        FilesPanel(cwd: cwd, threadID: threadID, state: model.filePanelState(for: cwd))
+      }
     }
     .background(Theme.sidebar)
+  }
+}
+
+private struct InspectorTabButton: View {
+  let tab: AppModel.InspectorTab
+  let active: Bool
+  let action: () -> Void
+  @State private var hover = false
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        Image(systemName: tab.symbol)
+          .font(.system(size: 10.5))
+          .foregroundStyle(active ? Theme.accent : Theme.textMuted)
+        Text(tab.title)
+          .font(Theme.ui(11.5, .medium))
+          .foregroundStyle(active ? Theme.text : (hover ? Theme.textDim : Theme.textMuted))
+      }
+      .padding(.horizontal, 12)
+      .frame(maxHeight: .infinity)
+      .overlay(alignment: .bottom) {
+        Rectangle().fill(active ? Theme.accent : .clear).frame(height: 1.5)
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
   }
 }
 
@@ -235,7 +268,7 @@ struct ArchivedBanner: View {
         : "This thread is archived. Its worktree is being removed…"
     }
     guard missing else { return "This thread is archived" }
-    let branch = model.worktreeOwner(of: thread)?.branch.map { "branch “\($0)” is kept" } ?? "the thread stays"
+    let branch = model.worktreeOwner(of: thread)?.keptBranch.map { "branch “\($0)” is kept" } ?? "the thread stays"
     return "This thread is archived and its worktree is not on disk; \(branch). "
       + "Changes Walrus saved when removing it are put back when you recreate it."
   }
@@ -249,7 +282,7 @@ struct WorktreeRemovedBanner: View {
 
   var body: some View {
     let working = model.worktreeWork.contains(thread.id)
-    let branch = model.worktreeOwner(of: thread)?.branch
+    let branch = model.worktreeOwner(of: thread)?.keptBranch
     HStack(spacing: 8) {
       Image(systemName: "folder.badge.minus").foregroundStyle(Theme.textMuted)
       VStack(alignment: .leading, spacing: 1) {

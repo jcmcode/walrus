@@ -205,6 +205,7 @@ enum Snapshots {
     let areas: [any SnapshotArea.Type] = [
       WindowGuardSnapshots.self,
       ShellSnapshots.self, ChromeSnapshots.self, ChatSnapshots.self, DiffSnapshots.self, GitGraphSnapshots.self,
+      CodeMapSnapshots.self,
       GitHubSnapshots.self, LogoSnapshots.self, ComposerSnapshots.self, NotificationSnapshots.self,
       IslandSnapshots.self, ViewerSnapshots.self, CSVSnapshots.self, TerminalModeSnapshots.self,
       WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, ThreadListSnapshots.self, SubagentSnapshots.self,

@@ -172,7 +172,7 @@ struct SubagentButton: View {
         onOpenFile: { path, thread in
           if let target = FileReference.resolve(path, cwd: thread.cwd),
             FileReference.isMarkdown(target.absolutePath) || CSVTable.isCSV(target.absolutePath)
-              || PromptBuilder.isImage(path: target.absolutePath)
+              || FileViewer.of(target.absolutePath) != nil
           {
             model.openFile(path, in: thread.id)
           } else {
@@ -587,10 +587,17 @@ private struct WalrusSubagentNode: View {
     WorktreeMenuItems(thread: thread)
     Divider()
     Button("Delete Subagent", role: .destructive) {
-      if SubagentNavigator.shared.path.contains(.session(threadID: thread.id)) {
-        SubagentNavigator.shared.close()
+      Task {
+        // No question asked, unless there is something to lose track of.
+        guard await model.unmergedSubagentWork(deleting: [thread.id])?.isEmpty == true else {
+          model.threadDeleteRequest = thread.id
+          return
+        }
+        if SubagentNavigator.shared.path.contains(.session(threadID: thread.id)) {
+          SubagentNavigator.shared.close()
+        }
+        model.deleteThread(thread)
       }
-      model.deleteThread(thread)
     }
   }
 

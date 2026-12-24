@@ -1,0 +1,119 @@
+import AppKit
+import SwiftUI
+import WalrusCore
+
+/// Clicks and types on the code map in an invisible window (part of
+/// `WALRUS_SNAPSHOT_ONLY=CodeMap`). Prints `code map input: ok` or a `FAIL` line per problem.
+@MainActor
+enum CodeMapInputChecks {
+  static func run(_ app: AppModel, project: Project, map: CodeMap, function: CodeMapPlace) {
+    var failures: [String] = []
+    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    let size = CGSize(width: 1000, height: 380)
+    let characters: [UInt16: String] = [
+      36: "\r", 53: "\u{1b}", 124: String(UnicodeScalar(NSRightArrowFunctionKey)!), 125: String(UnicodeScalar(NSDownArrowFunctionKey)!),
+    ]
+    let enter: UInt16 = 36, esc: UInt16 = 53, right: UInt16 = 124, down: UInt16 = 125
+    func press(_ code: UInt16, in window: NSWindow) {
+      guard let e = Snapshots.keyDown(characters[code] ?? "", code: code, [], in: window) else { return }
+      window.sendEvent(e)
+      Snapshots.spin(0.1)
+    }
+    func click(_ p: CGPoint, times: Int, in window: NSWindow) {
+      for n in 1...times {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+          guard let e = NSEvent.mouseEvent(
+            with: type, location: CGPoint(x: p.x, y: size.height - p.y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)
+          else { continue }
+          window.sendEvent(e)
+          Snapshots.spin(0.03)
+        }
+      }
+      Snapshots.spin(0.2)
+    }
+    func mounted(_ model: CodeMapModel, _ body: (NSWindow) -> Void) {
+      app.gitGraphProject = project.id
+      app.graphShowsCode = true
+      let window = Snapshots.hiddenWindow(NSHostingView(rootView: CodeMapView(project: project, model: model).environment(app)), size: size)
+      Snapshots.spin(0.3)
+      body(window)
+      window.contentView = nil
+      window.close()
+      app.closeGitGraph()
+    }
+
+    // Keys work from the start, and at every level.
+    let keys = CodeMapModel(cwd: project.path, map: map)
+    mounted(keys) { w in
+      press(right, in: w)
+      expect(keys.selected != nil, "an arrow didn't select a box")
+      press(right, in: w)
+      press(enter, in: w)
+      expect(keys.place != .root, "Return didn't go in")
+      press(esc, in: w)
+      expect(keys.place == .root && keys.selected != nil, "Esc didn't come out to the box it went in by")
+      keys.go(to: function)
+      Snapshots.spin(0.2)
+      press(esc, in: w)
+      expect(keys.shown.focus == nil && keys.trail.count == 3, "Esc didn't leave a function for its file")
+
+      // Typing, picking the second match, and the keyboard back on the map.
+      if let field = field(in: w.contentView) {
+        w.makeFirstResponder(field)
+        field.currentEditor()?.insertText("GitGraph")
+        Snapshots.spin(0.2)
+        expect(keys.matches.count > 1, "the search found nothing")
+        let second = keys.matches.dropFirst().first?.place
+        press(down, in: w)
+        press(enter, in: w)
+        expect(keys.place == second, "Return didn't open the chosen match")
+        press(esc, in: w)
+        expect(keys.place != second, "Esc after a search didn't go out")
+      } else {
+        expect(false, "no search field")
+      }
+      for _ in 0..<12 where app.gitGraphProject != nil { press(esc, in: w) }
+      expect(app.gitGraphProject == nil, "Esc didn't close the map")
+    }
+
+    // A click selects. A double click goes in, and leaves nothing of the old screen selected.
+    let mouse = CodeMapModel(cwd: project.path, map: map)
+    mouse.zoom = 1
+    mounted(mouse) { w in
+      let spots = mouse.layout.spots
+      guard let first = spots.filter({ $0.value.column == 0 }).min(by: { $0.value.row < $1.value.row }), first.value.row < 5 else {
+        return expect(false, "no box to click")
+      }
+      let place = mouse.scope.nodes[first.key].place
+      let p = CGPoint(x: 26 + 94, y: 43 + 50 + first.value.row * 58 + 23)
+      click(p, times: 1, in: w)
+      expect(mouse.selected == first.key, "a click didn't select the box")
+      Snapshots.spin(NSEvent.doubleClickInterval + 0.2)  // or this would be clicks two and three
+      click(p, times: 2, in: w)
+      expect(mouse.place == place, "a double click didn't go in")
+      expect(mouse.selected == nil, "a double click left something selected inside")
+      press(enter, in: w)
+      expect(mouse.place == place, "Return with nothing selected went somewhere")
+    }
+
+    // Switching to the branches and back stays in the same checkout.
+    app.gitGraphProject = project.id
+    app.gitGraphCWD = "/tmp/worktree"
+    app.openGitGraph(project)
+    expect(app.gitGraphCWD == "/tmp/worktree", "switching views left the worktree")
+    app.closeGitGraph()
+
+    if failures.isEmpty { return print("code map input: ok") }
+    for f in failures {
+      print("FAIL code map input: \(f)")
+      Snapshots.record("code map input: \(f)")
+    }
+  }
+
+  private static func field(in view: NSView?) -> NSTextField? {
+    guard let view else { return nil }
+    if let f = view as? NSTextField, f.isEditable { return f }
+    return view.subviews.lazy.compactMap { field(in: $0) }.first
+  }
+}

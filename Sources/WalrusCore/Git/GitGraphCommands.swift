@@ -1,6 +1,6 @@
 import Foundation
 
-/// A contextual, copy-only git command suggestion paired with a plain-English explanation.
+/// A contextual git command suggestion paired with a plain-English explanation.
 public struct GitCommandSuggestion: Equatable, Sendable, Identifiable {
   public enum Category: String, Equatable, Sendable, CaseIterable {
     case inspect = "Diff & Log"
@@ -30,7 +30,7 @@ public struct GitCommandSuggestion: Equatable, Sendable, Identifiable {
   }
 }
 
-/// Generates plain-English explanations and safe copy-only git commands tailored to a selected
+/// Generates plain-English explanations and safe git commands tailored to a selected
 /// commit node and the repository's current state.
 public enum GitGraphCommands {
   /// Plain-English explanation of where `node` sits in the graph.
@@ -104,7 +104,7 @@ public enum GitGraphCommands {
     }
   }
 
-  /// Contextual, copy-only command suggestions for the selected node.
+  /// Contextual command suggestions for the selected node.
   public static func suggestions(
     for node: GitGraphNode,
     in graph: GitGraphData,
@@ -255,5 +255,193 @@ public enum GitGraphCommands {
       return value
     }
     return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+}
+
+/// Something the graph offers to do with a branch or a commit. Every change goes to the
+/// review sheet first, so a title ending in "…" never runs anything by itself.
+package struct GitGraphAction: Equatable, Sendable, Identifiable {
+  package enum Kind: Equatable, Sendable {
+    case review(GitOperation)
+    /// The branch is open in another folder: show that one instead of switching this one.
+    case goTo(path: String)
+    /// A linked folder. Whoever handles this knows whether a chat owns it.
+    case removeWorktree(path: String)
+  }
+  package var title: String
+  package var symbol: String
+  package var kind: Kind
+  /// The one most people want here.
+  package var primary = false
+  package var id: String { title }
+}
+
+package enum GitGraphActions {
+  /// What can be done with a branch while looking at `graph`'s folder. `branch` is the name as
+  /// the graph shows it (`origin/x` for a remote one). Merges and rebases already known to have
+  /// nothing to do are left out.
+  package static func branch(
+    _ branch: GitBranchSummary, in graph: GitGraphData, worktrees: [GitWorktree]
+  ) -> [GitGraphAction] {
+    allowed(all(branch, in: graph, worktrees: worktrees), in: graph)
+  }
+
+  /// Without what would take a chat's own folder off its branch, which is always refused.
+  private static func allowed(_ actions: [GitGraphAction], in graph: GitGraphData) -> [GitGraphAction] {
+    guard graph.keepsBranch else { return actions }
+    return actions.filter {
+      switch $0.kind {
+      case .review(.switchBranch), .review(.newBranch), .review(.checkoutCommit): false
+      default: true
+      }
+    }
+  }
+
+  private static func all(
+    _ branch: GitBranchSummary, in graph: GitGraphData, worktrees: [GitWorktree]
+  ) -> [GitGraphAction] {
+    let name = branch.name
+    let here = graph.currentBranch
+    let main = localMain(graph)
+    var out: [GitGraphAction] = []
+
+    if branch.isRemote {
+      let local = GitGraph.stripRemotePrefix(name)
+      // With a local branch of that name there is nothing to create: it is offered on its own.
+      if !graph.branches.contains(where: { !$0.isRemote && $0.name == local }),
+        !graph.allBranches.contains(where: { !$0.isRemote && $0.name == local })
+      {
+        out.append(review("Check Out \(short(local))…", "arrow.down.to.line", .switchBranch(.init(name, remote: true))))
+      }
+      if let here {
+        out.append(merge(.init(name, remote: true), into: here, main: main))
+      }
+      return out + new(from: branch, worktrees: worktrees)
+    }
+
+    let folder = worktrees.first { $0.branch == name && !$0.isPrunable }
+    let isHere = name == here
+    let toFolder: GitGraphAction? = isHere ? nil : folder.map {
+      GitGraphAction(title: "Go to Folder", symbol: "folder", kind: .goTo(path: $0.path))
+    } ?? review("Switch to \(short(name))…", "arrow.left.arrow.right", .switchBranch(.init(name)))
+    let isMain = name == main
+    let ahead = branch.aheadOfMain != 0
+    let behind = branch.behindMain != 0
+
+    if isMain {
+      if let here, !isHere {
+        // This folder's branch is the one that changes, so its own counts decide.
+        // Narrowed to another branch, the graph doesn't have them, so it can't say.
+        let mine = graph.branches.first { !$0.isRemote && $0.name == here }
+        if let mine, mine.behindMain != 0 {
+          out.append(GitGraphAction(
+            title: "Update \(short(here)) from \(short(name))…", symbol: "arrow.triangle.merge",
+            kind: .review(.merge(.init(name), into: here, fastForward: true)), primary: true))
+          out.append(rebase(here, onto: name))
+        }
+      }
+      if let toFolder { out.append(toFolder) }
+    } else if isHere {
+      if let main {
+        if ahead { out.append(merge(.init(name), into: main, main: main, primary: true)) }
+        if behind { out.append(rebase(name, onto: main)) }
+      }
+    } else if let here, here != main {
+      out.append(merge(.init(name), into: here, main: main, primary: true))
+      if let toFolder { out.append(toFolder) }
+      out.append(rebase(here, onto: name))
+      if let main, ahead { out.append(merge(.init(name), into: main, main: main)) }
+      if let main, behind { out.append(rebase(name, onto: main)) }
+    } else {
+      if let main, ahead { out.append(merge(.init(name), into: main, main: main, primary: true)) }
+      if let toFolder { out.append(toFolder) }
+      if let main, behind { out.append(rebase(name, onto: main)) }
+    }
+    out += new(from: branch, worktrees: worktrees)
+    // The first one listed is the repository's own folder, which can't be removed.
+    if let folder, folder.path != worktrees.first?.path {
+      out.append(GitGraphAction(title: "Remove Worktree…", symbol: "trash", kind: .removeWorktree(path: folder.path)))
+    }
+    return out
+  }
+
+  /// Fills in how far each branch is from main when the loaded commits are too few to count it.
+  /// Reads git, so call it off the main thread. A git older than 2.41 leaves the counts out.
+  package static func countingBranches(_ graph: GitGraphData, cwd: String) -> GitGraphData {
+    guard graph.wasTruncated, let main = graph.mainBranch else { return graph }
+    let ref = localMain(graph) != nil || !main.contains("/") ? "refs/heads/" + main : "refs/remotes/" + main
+    let result = Shell.run([
+      "git", "--no-optional-locks", "-C", cwd, "for-each-ref", "--format=%(refname)%00%(ahead-behind:\(ref))",
+      "refs/heads/", "refs/remotes/",
+    ])
+    guard result.ok else { return graph }
+    var counts: [String: (Int, Int)] = [:]
+    for line in result.stdout.split(separator: "\n") {
+      let columns = line.split(separator: "\0")
+      let pair = columns.last?.split(separator: " ").compactMap { Int($0) } ?? []
+      if columns.count == 2, pair.count == 2 { counts[String(columns[0])] = (pair[0], pair[1]) }
+    }
+    var graph = graph
+    for i in graph.branches.indices where !graph.branches[i].isMain {
+      let branch = graph.branches[i]
+      if let found = counts[(branch.isRemote ? "refs/remotes/" : "refs/heads/") + branch.name] {
+        (graph.branches[i].aheadOfMain, graph.branches[i].behindMain) = found
+      }
+    }
+    return graph
+  }
+
+  package static func commit(_ commit: GitGraphCommit, in graph: GitGraphData) -> [GitGraphAction] {
+    var out = [
+      review("New Branch Here…", "arrow.triangle.branch", .newBranch(name: "", start: commit.hash)),
+      review("New Worktree Here…", "square.stack.3d.up", .newWorktree(branch: "", start: commit.hash)),
+    ]
+    if !(commit.isHead && graph.isDetachedHead) {
+      out.append(review("Check Out This Commit…", "eye", .checkoutCommit(commit.hash)))
+    }
+    return allowed(out, in: graph)
+  }
+
+  /// Merging and rebasing need a branch that can move; a main branch only on the remote can't.
+  private static func localMain(_ graph: GitGraphData) -> String? {
+    graph.mainBranch.flatMap { main in
+      graph.branches.contains { !$0.isRemote && $0.name == main } ? main : nil
+    }
+  }
+
+  private static func review(_ title: String, _ symbol: String, _ operation: GitOperation) -> GitGraphAction {
+    GitGraphAction(title: title, symbol: symbol, kind: .review(operation))
+  }
+
+  /// Merging into main keeps a merge commit unless asked otherwise; elsewhere the label just moves
+  /// when it can.
+  private static func merge(
+    _ source: GitBranchName, into target: String, main: String?, primary: Bool = false
+  ) -> GitGraphAction {
+    return GitGraphAction(
+      title: "Merge \(short(source.name)) into \(short(target))…", symbol: "arrow.triangle.merge",
+      kind: .review(.merge(source, into: target, fastForward: target != main)), primary: primary)
+  }
+
+  private static func rebase(_ branch: String, onto target: String) -> GitGraphAction {
+    review("Rebase \(short(branch)) onto \(short(target))…", "arrow.up.and.line.horizontal.and.arrow.down",
+           .rebase(branch, onto: .init(target)))
+  }
+
+  /// A branch that isn't open anywhere can go in its own folder as it is. Git allows a branch in
+  /// one folder only, so from any other the worktree starts a new one.
+  private static func new(from branch: GitBranchSummary, worktrees: [GitWorktree]) -> [GitGraphAction] {
+    let free = !branch.isRemote && !worktrees.contains { $0.branch == branch.name }
+    return [
+      review("New Branch…", "arrow.triangle.branch", .newBranch(name: "", start: branch.tipHash)),
+      review("New Worktree…", "square.stack.3d.up",
+             free ? .newWorktree(branch: branch.name, start: nil) : .newWorktree(branch: "", start: branch.tipHash)),
+    ]
+  }
+
+  /// Menus and buttons are one line. Both ends of a branch name matter, so the middle goes.
+  private static func short(_ name: String) -> String {
+    guard name.count > 30 else { return name }
+    return name.prefix(15) + "…" + name.suffix(14)
   }
 }

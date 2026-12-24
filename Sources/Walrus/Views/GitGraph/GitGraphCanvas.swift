@@ -4,6 +4,8 @@ import WalrusCore
 /// Shared visual palette and geometry constants for the Git Branch Graph.
 enum GitGraphStyle {
   static let rowHeight: CGFloat = 46
+  /// One line per commit, for the pictures in the review sheet.
+  static let compactRowHeight: CGFloat = 28
   static let leftPadding: CGFloat = 18
   static let rightPadding: CGFloat = 14
 
@@ -29,12 +31,13 @@ enum GitGraphStyle {
   }
 }
 
-/// Geometry and drawing shared by the two layers of `GitGraphCanvas`.
+/// Geometry and drawing shared by the two layers of `GitGraphCanvas` and the review sheet's
+/// before and after pictures.
 struct GitGraphPainter {
   let graph: GitGraphData
   let spacing: CGFloat
   let height: CGFloat
-  let rowH = GitGraphStyle.rowHeight
+  let rowH: CGFloat
   let leftPad = GitGraphStyle.leftPadding
   let bgColor: Color
   let selectedBgColor: Color
@@ -42,12 +45,20 @@ struct GitGraphPainter {
   let headRingColor: Color
   /// `laneColor` cycles six offshoot colors after the spine, so indices 0...6 cover every lane.
   let palette: [Color]
+  /// Rows of commits a rebase leaves behind, drawn as dashed grey outlines.
+  let ghosts: Set<Int>
+  let ghostColor: Color
 
-  @MainActor init(graph: GitGraphData) {
+  @MainActor init(
+    graph: GitGraphData, rowHeight: CGFloat = GitGraphStyle.rowHeight, ghosts: Set<Int> = [], background: Color? = nil
+  ) {
     self.graph = graph
+    self.ghosts = ghosts
+    rowH = rowHeight
+    ghostColor = Theme.textMuted
     spacing = GitGraphStyle.laneSpacing(for: graph.laneCount)
-    height = CGFloat(graph.nodes.count) * GitGraphStyle.rowHeight
-    bgColor = Theme.bg
+    height = CGFloat(graph.nodes.count) * rowHeight
+    bgColor = background ?? Theme.bg
     selectedBgColor = Theme.selected
     selectedRingColor = Theme.accent
     palette = (0...6).map { GitGraphStyle.laneColor($0) }
@@ -88,7 +99,8 @@ struct GitGraphPainter {
     let height = self.height
     for edge in edges {
       let p1 = CGPoint(x: x(edge.fromLane), y: y(edge.fromRow))
-      let color = colorFor(edge.colorIndex)
+      let ghost = ghosts.contains(edge.fromRow)
+      let color = ghost ? ghostColor : colorFor(edge.colorIndex)
       let isMainSpineEdge = edge.fromLane == 0 && edge.toLane == 0
       let strokeWidth: CGFloat = isMainSpineEdge ? 2.5 : 2.0
 
@@ -148,8 +160,9 @@ struct GitGraphPainter {
 
       ctx.stroke(
         path,
-        with: .color(color.opacity(isMainSpineEdge ? 0.92 : 0.82)),
-        style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round, lineJoin: .round)
+        with: .color(color.opacity(ghost ? 0.6 : isMainSpineEdge ? 0.92 : 0.82)),
+        style: StrokeStyle(
+          lineWidth: ghost ? 1.5 : strokeWidth, lineCap: .round, lineJoin: .round, dash: ghost ? [2, 4] : [])
       )
     }
   }
@@ -162,6 +175,13 @@ struct GitGraphPainter {
     let isHead = node.commit.isHead
     let isMerge = node.commit.isMerge
     let rowBg = isSelected ? selectedBgColor : bgColor
+
+    if ghosts.contains(node.row) {
+      let ring = circle(center, 4.5)
+      ctx.fill(circle(center, 6.5), with: .color(rowBg))
+      ctx.stroke(ring, with: .color(ghostColor), style: StrokeStyle(lineWidth: 1.3, dash: [2.4, 2]))
+      return
+    }
 
     // Subtle selection halo
     if isSelected {

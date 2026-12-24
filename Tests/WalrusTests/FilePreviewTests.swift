@@ -17,7 +17,10 @@ func filePreviewTests(_ t: T) throws {
     let dest = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil)!
     CGImageDestinationAddImage(dest, input, [kCGImagePropertyOrientation: 6] as CFDictionary)
     t.expect(CGImageDestinationFinalize(dest))
-    if case .image(let image) = FilePreview.read(url, displayPath: url.path).content {
+    if case .image(let image, let pixels) = FilePreview.read(url, displayPath: url.path).content {
+      // Its own size, not the one it was scaled to, and turned the same way.
+      t.eq(max(pixels.width, pixels.height), 8192)
+      t.eq(pixels.width > pixels.height, image.width > image.height)
       t.eq(max(image.width, image.height), 4096)
       if type == "public.jpeg" { t.eq(image.height, 4096) }
     } else { t.fail("Could not preview \(type)") }
@@ -31,6 +34,19 @@ func filePreviewTests(_ t: T) throws {
   if case .text(let text) = FilePreview.read(path, displayPath: "source.txt").content {
     t.eq(text, "incomplete")
   } else { t.fail("Text preview failed") }
+
+  let pdf = dir.appendingPathComponent("report.PDF")
+  let pdfBytes = Data("%PDF-1.4\n".utf8) + Data([0, 0xff, 0xfe])
+  try pdfBytes.write(to: pdf)
+  if case .pdf(let data) = FilePreview.read(pdf, displayPath: pdf.path).content {
+    t.eq(data, pdfBytes)
+  } else { t.fail("PDF read as text") }
+
+  t.eq(FileViewer.of("a/Shot.PNG"), .image)
+  t.eq(FileViewer.of("icon.icns"), .image)
+  t.eq(FileViewer.of("a.b/report.pdf"), .pdf)
+  for text in ["logo.svg", "main.swift", "png", "shot.png.txt", "Makefile"] { t.expect(FileViewer.of(text) == nil, text) }
+  t.expect(FileViewer.isSVG("art/Logo.SVG") && !FileViewer.isSVG("svg"))
 
   // The inspector must preserve CSV source bytes and accept files above the text preview cap.
   let csv = dir.appendingPathComponent("large.csv")

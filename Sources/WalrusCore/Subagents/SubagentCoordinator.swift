@@ -1260,7 +1260,13 @@ public final class SubagentCoordinator {
         return .object(out)
       }
       // The subagent stays, so note what recreating its worktree needs (`Git.recreateWorktree`).
-      switch await Task.detached(operation: { Git.removeWorktreeKeepingThreads(path: wtRoot) }).value {
+      switch await Task.detached(operation: { () -> Result<String?, GitError> in
+        // A worktree the user has put at the same path since isn't the subagent's to remove.
+        guard current.branch?.hasPrefix(Git.subagentBranchPrefix) != true
+          || Git.isSubagentCheckout(repo: parentCWD, thread: current)
+        else { return .failure(GitError("It isn't the worktree Walrus made for this subagent any more.")) }
+        return Git.removeWorktreeKeepingThreads(path: wtRoot)
+      }).value {
       case .failure(let err):
         throw CoordinatorError("Failed to remove worktree '\(wtRoot)': \(err.message)")
       case .success(let savedBranch):
@@ -1632,6 +1638,6 @@ public final class SubagentCoordinator {
     let collapsed = String(cleaned).split(separator: "-").prefix(4).joined(separator: "-")
     let suffix = String(UUID().uuidString.prefix(6)).lowercased()
     let base = collapsed.isEmpty ? "task" : collapsed
-    return "subagent/\(agent)-\(base)-\(suffix)"
+    return "\(Git.subagentBranchPrefix)\(agent)-\(base)-\(suffix)"
   }
 }

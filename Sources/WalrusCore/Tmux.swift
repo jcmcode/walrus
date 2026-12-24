@@ -181,6 +181,44 @@ public enum Tmux {
     return r.ok && !command.isEmpty ? command : nil
   }
 
+  /// Only one plain line can be typed for the user to look over: a line break would run it, and
+  /// other control or invisible characters would do something it doesn't show.
+  package static func canType(_ text: String) -> Bool {
+    !text.isEmpty && !text.unicodeScalars.contains {
+      CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+    }
+  }
+
+  /// Types `text` at the prompt of session `name`, without Enter. A session just made for a new
+  /// terminal is waited for, up to `timeout`: keys sent before the shell has read its startup
+  /// files can be swallowed by them. False when nothing was typed. Blocks: call off the main thread.
+  package static func type(
+    _ text: String, into name: String, socket: String = socket, timeout: TimeInterval = 8
+  ) -> Bool {
+    guard canType(text) else { return false }
+    let deadline = Date().addingTimeInterval(timeout)
+    var last: String?
+    while true {
+      let r = Shell.run(
+        ["tmux", "-L", socket, "display-message", "-p", "-t", "=\(name):",
+         "#{cursor_x} #{cursor_y} #{pane_current_command}"], timeout: 2)
+      let state = r.ok ? r.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+      let fields = state.split(separator: " ", maxSplits: 2)
+      let atShell = fields.count == 3 && isShell(String(fields[2]))
+      // A prompt has been drawn and nothing moved since the last look.
+      if atShell, fields[0] != "0", state == last { break }
+      if Date() >= deadline {
+        // A shell with an empty prompt never moves the cursor.
+        if atShell { break }
+        return false
+      }
+      last = state
+      Thread.sleep(forTimeInterval: 0.15)
+    }
+    return Shell.run(
+      ["tmux", "-L", socket, "send-keys", "-t", "=\(name):", "-l", "--", argument(text)], timeout: 5).ok
+  }
+
   /// `command` is an interactive shell sitting at its prompt, so closing its terminal loses
   /// nothing running. Login shells show up as `-zsh`; a path is compared by its last component.
   public static func isShell(_ command: String) -> Bool {

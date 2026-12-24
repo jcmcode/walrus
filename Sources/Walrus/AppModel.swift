@@ -167,6 +167,11 @@ final class AppModel {
     didSet {
       if activeProjectID != spaces.active { activeProjectID = spaces.active }
       let next = spaces.current.active
+      // A different chat takes its checkout with it. A companion terminal or a
+      // project switch leaves the project's pin alone.
+      if oldValue.active == spaces.active, oldValue.current.active != next,
+        let next, threadInfo(for: next) != nil, markdownDock?.checkout != nil
+      { markdownDock?.checkout = nil }
       if let next, recentPanes.first != next {
         recentPanes.removeAll { $0 == next }
         recentPanes.insert(next, at: 0)
@@ -371,9 +376,9 @@ final class AppModel {
 
   // Panels
   enum InspectorTab: String, CaseIterable {
-    case diff
-    var title: String { "Changes" }
-    var symbol: String { "plusminus" }
+    case diff, files
+    var title: String { self == .diff ? "Changes" : "Files" }
+    var symbol: String { self == .diff ? "plusminus" : "folder" }
   }
   private(set) var terminalThreads = Set<UUID>()
   func closeTerminalDrawer(_ thread: UUID) {
@@ -409,6 +414,14 @@ final class AppModel {
     if !showPalette { showMainWindow() }
     paletteScope = paletteScope == scope ? nil : scope
   }
+  var showCheckouts = false
+  var switchingCheckout: String?
+  var switchedCheckout: (cwd: String, revision: UUID)?
+  /// The Git operation being reviewed (see `GitOperationSheet`).
+  var gitOperationRequest: GitOperationRequest?
+  var gitOperationOutcome: GitOperationOutcome?
+  /// Changes after every Git operation Walrus ran, so an open branch graph reads again.
+  var gitRevision = UUID()
   /// Presents the Cross-Agent Subagents setup flow (first-run or reopened from Settings / ⌘K).
   var showSubagentSetup = false
   /// The "Set Up Walrus" checklist of tools the app needs on this Mac (`SetupSheet`).
@@ -471,6 +484,10 @@ final class AppModel {
   @ObservationIgnored var checkoutsBeingDeleted: Set<String> = []
   /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
   var gitGraphProject: UUID?
+  /// That screen shows the code map instead of the branches.
+  var graphShowsCode = false
+  /// The last code map, kept so coming back from the editor finds it as it was left.
+  @ObservationIgnored var codeMap: CodeMapModel?
   /// Non-nil → the detail area shows a new unified chat's composer for this project. No thread
   /// exists until its first message is sent.
   var newChatProject: UUID?
@@ -520,6 +537,8 @@ final class AppModel {
   var githubFocusItem: String?
   /// Non-nil → the assign-to-agent sheet is open.
   var githubAssign: GitHubAssignRequest?
+  /// Non-nil → the issue editor sheet, for a new issue or an existing one.
+  var githubIssueEditor: GitHubIssueRequest?
   /// Rambles (all projects), persisted in state.json.
   var rambles: [Ramble] = []
   /// Non-nil → the detail area shows this Ramble's board instead of the workspace.
@@ -561,6 +580,9 @@ final class AppModel {
   // GitHub feed (per project id), refreshed by the poller.
   var githubFeeds: [UUID: GitHubFeed] = [:]
   var githubLoading: Set<UUID> = []
+  /// Issues saved from here, by project. A fetch that began before a save would bring the old
+  /// copy back (or drop a new issue), so its result gets these on top.
+  @ObservationIgnored var githubWrites: [UUID: [(item: GitHubItem, at: Date)]] = [:]
   var handoffDraft: HandoffDraft?
   /// The confirmation sheet for switching a thread's agent mid-conversation.
   var agentSwitchRequest: AgentSwitchRequest?
@@ -599,13 +621,15 @@ final class AppModel {
   var missingWorktrees: Set<UUID> = []
   /// Threads whose worktree is being removed or recreated right now.
   var worktreeWork: Set<UUID> = []
+  /// Archives still removing worktrees, by the archived thread: how much is left to do, and
+  /// the subagent branches kept for their unmerged work, announced once at the end.
+  @ObservationIgnored var archivesUnderWay: [UUID: (steps: Int, kept: [String])] = [:]
   /// Resolved folders for menu wording only (see `resolvedForWording`).
   @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
   @ObservationIgnored var worktreeEpoch = 0
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
-  var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
   /// The left column is open. Where the window has no room for it, it shows on request only.
@@ -645,46 +669,39 @@ final class AppModel {
       && showDiff && inspectorTab == .diff
   }
 
+  var rightFilesShown: Bool {
+    showingWorkspace && !showingCode && workspace.root != nil && showDiff && inspectorTab == .files
+  }
+
   func openInspector(_ tab: InspectorTab) {
-    // Without a chat in front there is no checkout, and no tab: it would turn up later, unasked.
-    if showingCode, chromeThread == nil { return }
-    openRambleID = nil
-    newChatProject = nil  // the inspector sits beside the workspace a new chat covers
-    closeGitGraph()
-    inspectorTab = tab
-    // Beside the code it would be a fifth column: there the changes get the editor's width.
+    leaveBoards()
     if showingCode, let dock = markdownDock {
-      dock.showsChanges = true
-      columnPeek = false
+      if tab == .files { showFiles() } else if workPlace != nil { dock.showsChanges = true }
     } else {
+      if tab == .files { agentsShowFiles = false }
+      inspectorTab = tab
       showDiff = true
     }
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if changesShown {
+    if tab == .files ? rightFilesShown : changesShown {
       if showingCode { markdownDock?.showsChanges = false } else { showDiff = false }
     } else {
-      githubProject = nil  // first: a board over Code view hides which of the two is showing
       openInspector(tab)
     }
   }
 
-  /// Show a file of the checkout at `cwd` in Walrus: pictures in the Files panel, everything
-  /// else in the editor beside the chat.
+  /// Show a file of the checkout at `cwd` in the editor beside the chat.
   func openFile(_ path: String, in cwd: String, line: Int? = nil) {
     guard let target = FileReference.resolve(path, cwd: cwd) else { return }
     // A name that itself ends in ":12" is on disk as written.
     let asNamed = path.hasPrefix("/") ? path : (cwd as NSString).appendingPathComponent(path)
     let exact = FileManager.default.fileExists(atPath: asNamed)
     let file = exact ? asNamed : target.absolutePath
-    if PromptBuilder.isImage(path: file) {
-      if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-      openFileRequest = FileOpenRequest(cwd: cwd, path: path, line: nil)
-      return showFiles()
-    }
     // The chat in front when it shares the checkout, so "Ask Agent" goes to it.
-    let here = [chromeThread].compactMap { $0 }.first { $0.cwd == cwd } ?? threads.first { $0.cwd == cwd && !$0.archived }
+    let here = workPlace?.cwd == cwd ? workPlace?.thread.flatMap(threadInfo(for:))
+      : threads.first { $0.cwd == cwd && !$0.archived && !$0.isHidden && !$0.isSubagent }
     openDocument(file, project: here?.projectID, line: line ?? (exact ? nil : target.line), from: here?.id)
   }
 
@@ -693,10 +710,6 @@ final class AppModel {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
-    if PromptBuilder.isImage(path: target.absolutePath) {
-      if selection != threadID { select(threadID) }
-      return openFile(target.relativePath ?? target.absolutePath, in: thread.cwd)
-    }
     openDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
   }
 
@@ -722,7 +735,11 @@ final class AppModel {
     if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
       return fileIndex[cwd] ?? []
     }
-    if let pending = indexingDirectories[cwd] { return await pending.value }
+    if let pending = indexingDirectories[cwd] {
+      let files = await pending.value
+      guard force else { return files }
+      if let newer = indexingDirectories[cwd] { return await newer.value }
+    }
     let pending = Task {
       let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
       let files = listing.files.sorted()
@@ -863,6 +880,8 @@ final class AppModel {
   @ObservationIgnored let store: Store
   /// Last successful GitHub poll per project, so the feed shows immediately after relaunch.
   @ObservationIgnored let githubCache: GitHubFeedCache
+  /// Issue text that hasn't been sent to GitHub yet.
+  @ObservationIgnored let githubIssueDrafts: GitHubIssueDraftStore
   /// Projects fetched live this session (cached feeds have `fetchedAt` but may be stale).
   @ObservationIgnored private var githubFetchedLive: Set<UUID> = []
   @ObservationIgnored private var sessions: [UUID: ThreadSession] = [:]
@@ -900,6 +919,8 @@ final class AppModel {
       statusWorkDir = Paths.statusDir
     }
     githubCache = GitHubFeedCache(dir: stateDir.appendingPathComponent("github"))
+    githubIssueDrafts = GitHubIssueDraftStore(
+      url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent("github-issue-drafts.json"))
     draftStore = DraftStore(
       url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent(Paths.draftsFile.lastPathComponent))
     let config = WalrusConfig.load()
@@ -1814,6 +1835,7 @@ final class AppModel {
   /// Non-nil when the thread's agent can't be started.
   func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
     if let sessionHostError { return sessionHostError }
+    if let switchingCheckout, Git.path(thread.cwd, isInside: switchingCheckout) { return "Changing checkout…" }
     if missingWorktrees.contains(thread.id) { return "This thread’s worktree is not on disk. Recreate it to continue." }
     if worktreeWork.contains(thread.id) { return "This thread’s worktree is being removed." }
     if let a = config.agent(thread.agent), a.enabled { return nil }
@@ -2092,6 +2114,9 @@ final class AppModel {
     githubFeeds[project.id] = nil
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
+    githubWrites[project.id] = nil
+    if githubIssueEditor?.project.id == project.id { githubIssueEditor = nil }
+    githubIssueDrafts.removeAll(project.id)
     if githubProject == project.id { closeGitHub() }
     if gitGraphProject == project.id { closeGitGraph() }
     if newChatProject == project.id { newChatProject = nil }
@@ -2211,6 +2236,10 @@ final class AppModel {
       if !removeStatusThread(thread, cleanup: cleanup) { ordinary.append(thread) }
     }
     let exclusive = ordinary.filter { !cleanup.sharedIDs.contains($0.id) }
+    // Read now: the parents are about to leave the list.
+    let landedIn = Dictionary(
+      exclusive.filter { $0.isSubagent && $0.isWorktree }.map { ($0.id, $0.ancestorBranches(in: threads)) },
+      uniquingKeysWith: { first, _ in first })
     // The host replies to each delete once its agent has exited; Git waits for those replies.
     var agentsStopped: [Task<Void, Never>] = []
     // One locked read-modify-write of notification-state.json for the whole batch, not one
@@ -2299,46 +2328,53 @@ final class AppModel {
       for root in leaving { await self?.waitForLanguageServers(in: root) }
       if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
       let directories = await self?.workingDirectories ?? []
+      var keptBranches: [String] = []
+      // Children before parents: a branch a subagent's own subagent merged into still stands
+      // when the child's is checked.
       for thread in deletion.worktrees(protecting: directories).reversed()
       where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
-        // Removed earlier while the thread stayed: its notes were dropped above.
-        guard FileManager.default.fileExists(atPath: path) else { continue }
+        let exists = FileManager.default.fileExists(atPath: path)
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
-          if case .failure(let error) = Git.removeWorktreeAndBranch(repo: repo, path: path, branch: thread.branch, force: false) {
-            // Refused (uncommitted work, usually) and the thread is gone: save the work to a
-            // recovery branch rather than leave a checkout no thread points at.
-            var problem: String? = error.message
-            // Only while the folder is still this repository's checkout of the subagent's
-            // branch: one switched to another branch, or replaced, is not this thread's to remove.
-            let target = Git.canonicalPath(path)
-            let stillOurs = Git.worktrees(repo).dropFirst().contains {
-              Git.canonicalPath($0.path) == target && $0.branch != nil && $0.branch == thread.branch
+          if exists {
+            // Whatever it holds is saved, never a reason to leave a checkout no thread points
+            // at. But a worktree that took its place isn't this thread's to remove, and a
+            // process still writing there would lose what it writes after the save.
+            let result: Result<String?, GitError>
+            if let running = await CheckoutProcesses.waitUntilEmpty(path) {
+              result = .failure(GitError(running))
+            } else if !Git.isSubagentCheckout(repo: repo, thread: thread) {
+              result = .failure(GitError("This isn’t the worktree Walrus made for the subagent any more."))
+            } else {
+              result = Git.removeWorktreeKeepingBranch(path: path)
             }
-            if stillOurs, FileManager.default.fileExists(atPath: path) {
-              switch Git.removeWorktreeKeepingBranch(path: path) {
-              case .success(let saved):
-                problem = nil
-                await self?.postNotification(
-                  AppNotification(
-                    kind: .finished, title: "Saved work from “\(thread.title)”",
-                    body: saved.map { "Recovery branch \($0) contains the worktree’s last saved state." }
-                      ?? "Its branch\(thread.branch.map { " \($0)" } ?? "") is kept.",
-                    agent: thread.agent))
-              case .failure(let e): problem = e.message
-              }
-            }
-            if let problem {
+            switch result {
+            case .success(nil): break
+            case .success(let saved?):
+              await self?.postNotification(
+                AppNotification(
+                  kind: .finished, title: "Saved work from “\(thread.title)”",
+                  body: "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent))
+            case .failure(let error):
               await self?.postNotification(
                 AppNotification(
                   kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
-                  body: "\(path)\n\(problem)", agent: thread.agent))
+                  body: "\(path)\n\(error.message)", agent: thread.agent))
+              continue
             }
+          }
+          // Also when the worktree went earlier: this thread was the last to know the branch.
+          if case .kept = Git.cleanUpSubagentBranch(
+            repo: repo, thread: thread, landedIn: landedIn[thread.id] ?? [], requireNote: false), let branch = thread.branch
+          {
+            keptBranches.append(branch)
           }
           continue
         }
+        // Removed earlier while the thread stayed: its notes were dropped above.
+        guard exists else { continue }
         switch Git.removeWorktreeKeepingBranch(path: path) {
         case .success(nil): break
         case .success(let saved?):
@@ -2352,6 +2388,13 @@ final class AppModel {
               kind: .error, title: "Kept worktree for “\(thread.title)”",
               body: "\(path)\n\(e.message)", agent: thread.agent))
         }
+      }
+      // One notice for the lot: nothing in Walrus names these branches any more.
+      if !keptBranches.isEmpty {
+        await self?.postNotification(
+          AppNotification(
+            kind: .finished, title: "Kept \(keptBranches.count == 1 ? "a subagent branch" : "\(keptBranches.count) subagent branches") with unmerged work",
+            body: UnmergedSubagentWork.branchList(keptBranches)))
       }
     }
   }
@@ -2585,6 +2628,7 @@ final class AppModel {
     draftStore.flush()
     notificationPrefs.flush()
     githubCache.flush()
+    githubIssueDrafts.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
     TerminalTabStore.shared.flush()
@@ -2624,6 +2668,9 @@ final class AppModel {
     markNotificationRead(n.id)
     if let t = n.threadID, isAvailable(t) {
       openNotification(thread: t, session: n.sessionID)
+    } else if let t = n.threadID, threadInfo(for: t)?.archived == true {
+      selection = t  // shown on its own, as from the sidebar's archive
+      showMainWindow()
     } else if let u = n.url, let url = URL(string: u) {
       NSWorkspace.shared.open(url)
     } else {
@@ -2704,6 +2751,7 @@ final class AppModel {
     guard !Snapshots.isIsolatedRun, !githubLoading.contains(id) else { return }
     githubLoading.insert(id)
     let path = project.path
+    let started = Date()
     Task {
       let result = await Task.detached(priority: .utility) {
         GitHubFeedFetcher.fetch(repo: path)
@@ -2719,7 +2767,9 @@ final class AppModel {
             notifyGitHub(c, project: name)
           }
         }
-        feed.items = items
+        let merged = GitHubIssues.merging(githubWrites[id] ?? [], into: items, fetchStarted: started)
+        githubWrites[id] = merged.late.isEmpty ? nil : merged.late
+        feed.items = merged.items
         feed.fetchedAt = Date()
         feed.error = nil
         feed.errorKind = nil
@@ -2749,9 +2799,16 @@ final class AppModel {
 
   /// Show a project's educational Git Branch Graph in the detail area.
   func openGitGraph(_ project: Project, cwd: String? = nil) {
+    // From one of its two views to the other: the same checkout.
+    let open = gitGraphProject == project.id ? gitGraphCWD : nil
     leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
-    gitGraphCWD = cwd ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil) ?? project.path
+    // The checkout being worked in, picked in Code or the chat's, as Files and Changes show it.
+    let here = workPlace.flatMap { place in
+      (place.thread.flatMap(threadInfo(for:))?.projectID ?? activeProjectID) == project.id ? place.cwd : nil
+    }
+    graphShowsCode = false
+    gitGraphCWD = cwd ?? open ?? here ?? project.path
     gitGraphProject = project.id
     showMainWindow()
   }
@@ -2759,6 +2816,8 @@ final class AppModel {
   func closeGitGraph() {
     gitGraphProject = nil
     gitGraphCWD = nil
+    graphShowsCode = false
+    codeMap?.cancel()
   }
 
   /// Project whose Git Branch Graph should open: the open graph's, the active one, or the first.
@@ -2879,12 +2938,4 @@ struct GitHubAssignRequest: Identifiable {
   let project: Project
   let item: GitHubItem
   var agent: String?
-}
-
-struct FileOpenRequest: Equatable {
-  let id = UUID()
-  let cwd: String
-  let path: String
-  /// 1-based line to scroll to and mark, when the reference named one.
-  var line: Int? = nil
 }

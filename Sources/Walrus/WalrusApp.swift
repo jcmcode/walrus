@@ -525,7 +525,7 @@ struct WalrusCommands: Commands {
       // still reaches `stepBackIfFinding` for the note's find bar.
       .disabled(model.projects.isEmpty && ScratchStore.shared.entries.allSatisfy(\.item.isTerminal))
       Button("Git Branch Graph") {
-        if model.gitGraphProject != nil {
+        if model.branchGraphShown {
           model.closeGitGraph()
         } else if let p = model.gitGraphTargetProject {
           model.openGitGraph(p)
@@ -533,6 +533,9 @@ struct WalrusCommands: Commands {
       }
       .keyboardShortcut("y", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
+      Button("Code Map") { model.toggleCodeMap(model.gitGraphTargetProject) }
+        .keyboardShortcut("y", modifiers: [.command, .option])
+        .disabled(model.projects.isEmpty)
       ThreadNavigationCommands(model: model)
       if model.statusFeatureOn {
         Button(StatusFeature.name) {

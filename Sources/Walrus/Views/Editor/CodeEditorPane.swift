@@ -164,7 +164,7 @@ struct EditorContextChip: View {
   var body: some View {
     if let doc = model.editorDocument(for: thread) {
       let on = model.sendsEditorContext
-      let name = doc.caret.selected ? EditorSelection.reference(doc.title, doc.caret.lines) : doc.title
+      let name = doc.showsCodeEditor && doc.caret.selected ? EditorSelection.reference(doc.title, doc.caret.lines) : doc.title
       Button { model.sendsEditorContext.toggle() } label: {
         HStack(spacing: 5) {
           Image(systemName: on ? "eye" : "eye.slash").font(.system(size: 9.5, weight: .medium))

@@ -11,6 +11,9 @@
 !/Sources/**/*.swift
 !/Sources/WalrusCore/TerminalDrawer.swift
 !/Sources/Walrus/Views/Chat/ComposerSuggestions.swift
+!/Sources/Walrus/Views/Files/AppModel+Checkouts.swift
+!/Sources/Walrus/Views/Files/CheckoutSwitcher.swift
+!/Sources/WalrusCore/Git/GitCheckout.swift
 !/Tests/WalrusTests/**/*.swift
 !/scripts/*.sh
 !/scripts/*.swift
@@ -21,10 +24,13 @@
 
 # Allow the public subsystem guides individually so agent notes and plans stay private.
 !/agent-docs/browser.md
+!/agent-docs/code-map.md
 !/agent-docs/composer.md
 !/agent-docs/diff-landing.md
 !/agent-docs/editor.md
 !/agent-docs/files.md
+!/agent-docs/git-operations.md
+!/agent-docs/github.md
 !/agent-docs/handoffs.md
 !/agent-docs/terminals.md
 !/agent-docs/testing.md

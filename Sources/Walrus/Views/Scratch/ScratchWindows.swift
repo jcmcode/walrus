@@ -283,11 +283,29 @@ extension AppModel {
     // No shell in a folder that isn't there (tmux would start it in the home folder), or in
     // one on its way out: like the ⌘J drawer (`showTerminal`).
     guard !worktreeUnavailable(thread.id) else { return NSSound.beep() }
-    let item = ScratchItem.terminal(id: UUID(), cwd: thread.cwd)
+    openTerminal(beside: thread, cwd: thread.cwd)
+  }
+
+  @discardableResult
+  private func openTerminal(beside thread: ThreadInfo, cwd: String) -> UUID {
+    let item = ScratchItem.terminal(id: UUID(), cwd: cwd)
     ScratchStore.shared.add(ScratchEntry(
-      item: item, projectID: thread.projectID, title: (thread.cwd as NSString).lastPathComponent,
+      item: item, projectID: thread.projectID, title: (cwd as NSString).lastPathComponent,
       windowed: false, ownerThread: thread.id))
     attachCompanion(item.id, to: thread)
+    return item.id
+  }
+
+  /// A new terminal in `cwd`: beside the chat in front when it works in that folder, else a
+  /// terminal of the project (a window when there is none).
+  func openTerminal(in cwd: String) -> UUID {
+    if let thread = companionOwner, !worktreeUnavailable(thread.id), Git.path(thread.cwd, isInside: cwd) {
+      return openTerminal(beside: thread, cwd: cwd)
+    }
+    revealPanes()
+    let item = ScratchItem.terminal(id: UUID(), cwd: cwd)
+    openScratch(item, title: (cwd as NSString).lastPathComponent)
+    return item.id
   }
 
   /// A terminal of the project rather than of a chat (sidebar's Terminals & Notes section): it
