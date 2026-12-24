@@ -354,6 +354,16 @@ private struct PalettePanel: View {
       .padding(.bottom, 64)
     }
     .onAppear { focused = true }
+    .task {
+      // SwiftUI can drop the first request, and what is typed then goes into the chat behind the
+      // palette. Ask until it has stayed for a moment, or for two seconds, as the find bar does.
+      var held = 0
+      for _ in 0..<40 where held < 4 {
+        held = focused ? held + 1 : 0
+        if !focused { focused = true }
+        do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+      }
+    }
     .onChange(of: query) { _, _ in selectedID = nil }
     .onChange(of: model.paletteScope) { selectedID = nil }
     .onKeyPress(.downArrow) {
