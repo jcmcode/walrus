@@ -57,7 +57,10 @@ final class SkillEvents {
     queue.async { [weak self] in
       try? store.prepare()
       DispatchQueue.main.async { [weak self] in
-        self?.notices = SkillEvents(store.notices) { [weak self] in self?.readWarnings() }
+        self?.notices = SkillEvents(store.notices) { [weak self] in
+          self?.readWarnings()
+          self?.refresh()
+        }
         self?.readWarnings()
         self?.events = SkillEvents(store.library) { [weak self] in self?.refresh() }
         self?.refresh()

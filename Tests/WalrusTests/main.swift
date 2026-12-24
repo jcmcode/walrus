@@ -15,6 +15,10 @@ if CommandLine.arguments.dropFirst().first == "--refresh-skills" {
   try skillRefreshChild()
 }
 
+if CommandLine.arguments.dropFirst().first == "--skills-race" {
+  try skillRaceChild()
+}
+
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("handoff.workspace", handoffWorkspaceTests),
@@ -33,6 +37,13 @@ runSuites([
   ("skills.review.layout", skillLayoutTests),
   ("skills.review.gitreview", skillGitReviewTests),
   ("skills.review.volume", skillVolumeTests),
+  ("skills.regression.race", skillRaceTests),
+  ("skills.regression.record", skillRecordTests),
+  ("skills.regression.sibling", skillSiblingTests),
+  ("skills.regression.saved", skillSavedTests),
+  ("skills.regression.collection", skillCollectionTests),
+  ("skills.regression.deadline", skillDeadlineTests),
+  ("skills.regression.timeout", skillTimeoutTests),
   ("skills.live", skillLiveTests),
   ("store", storeTests),
   ("state.tolerant-decode", stateTolerantDecodeTests),

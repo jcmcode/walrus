@@ -69,6 +69,21 @@ import WalrusCore
         SidebarView(allProjectsOverride: false)
       }
       shots.shot("skills-projects", CGSize(width: 400, height: 254)) { SkillChooser(row: chosen).fixedSize() }
+      model.projectSkills.previewOpen = false
+      model.projectSkills.warnings[project.id] = "Start a new chat to use updated skills."
+      shots.shot("skills-warning", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 390)) {
+        SidebarView(allProjectsOverride: false)
+      }
+      model.projects = [project, Project(name: "docs", path: project.path + "/docs")]
+      shots.shot("skills-nested", CGSize(width: 400, height: 350)) { SkillChooser(row: chosen).fixedSize() }
+      model.projectSkills.previewOpen = true
+      model.projectSkills.warnings = [:]
+      row = SkillRow(item.name, url: url, summary: info, hash: "a", scope: SkillScope())
+      row.issues = [SkillIssue(url.path, "Saved edited copy", edit: "a", output: true)]
+      model.projectSkills.rows[project.id] = [row]
+      shots.shot("skills-saved-edit", CGSize(width: Theme.sidebarDefaultWidth, height: 560)) {
+        SidebarView(allProjectsOverride: false)
+      }
       if model.projectSkills.store == nil && model.subagentCoordinator.skillStore == nil {
         print("PASS Skills snapshot isolation")
       } else { Snapshots.record("FAIL Skills snapshot isolation") }

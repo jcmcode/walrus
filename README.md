@@ -143,7 +143,7 @@ other projects' agents, terminals or TUIs. Opening a thread from another project
 notifications, menu bar) switches to that project first; dragging one onto a pane is refused.
 Right-click a project to pick its color or its default agent, rename it, move it up or down,
 or edit its **New Worktree Setup…**. **Remove Project…** keeps the checkouts and removes
-unchanged skill copies that Walrus installed there.
+Walrus skill copies, saving edits and script output separately.
 
 Expand **MCP Servers** at the foot of the Project sidebar and choose **Add Server…**.
 Enter a command or Streamable HTTP URL, or use **Paste JSON** to review an `mcpServers` list.
@@ -160,8 +160,10 @@ Right-click it to choose projects, including **All Projects** for future project
 the original in Finder. Folders added directly to the library start off everywhere.
 Walrus puts a Git-ignored copy in the project and its worktrees. Existing skills win.
 If you change a file Walrus placed, **Keep As Original** saves your edits to the library.
-**Discard** restores the library version or removes a disabled copy. Extra files created
-by scripts survive updates. After switching off, use **Show Saved Files** to find them.
+**Discard** restores the library version. Switching off takes the copy out of the agent’s
+skill folders. **Show Saved Files** opens edited copies and script output. Output returns
+when you switch the skill back on. Agents in a nested project can also read skills from
+a parent project. **Choose Projects…** points out where this can happen.
 If another worktree has its own skill with the same name, Walrus pauses placement across
 that repository so Git can see your files. Open chats pick up changes in their next session.
 

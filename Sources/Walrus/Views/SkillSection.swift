@@ -33,7 +33,10 @@ struct SkillSection: View {
       saved.issues = row.issues
       return saved
     }
-    ProjectDisclosure(title: "Skills", symbol: "book.closed", count: rows.count, open: settings.previewOpen) {
+    let warning = settings.error != nil || settings.warnings[project.id] != nil
+      || rows.contains { $0.issues.contains { !$0.output || $0.edit != nil } }
+      || (model.needsSkillHostUpdate && rows.contains { $0.source == nil })
+    ProjectDisclosure(title: "Skills", symbol: "book.closed", count: rows.count, warning: warning, open: settings.previewOpen) {
       ForEach(rows) { row in
         skill(row)
           .contextMenu {
@@ -51,19 +54,23 @@ struct SkillSection: View {
           }
         ForEach(row.issues) { issue in
           VStack(alignment: .leading, spacing: 3) {
-            Text(issue.output ? issue.message : issue.message + " · " + URL(fileURLWithPath: issue.path).lastPathComponent)
+            Text(issue.output || issue.message.contains("visible") ? issue.message : issue.message + " · " + URL(fileURLWithPath: issue.path).lastPathComponent)
               .foregroundStyle(Theme.amber).help(issue.path)
             if issue.output {
               Button("Show Saved Files") { show(URL(fileURLWithPath: issue.path)) }
             }
             if issue.edit != nil {
-              Text("Keep updates the library for all selected projects. Discard restores the library version or removes a disabled copy.")
+              Text("Keep shares edits and new files with selected projects. It skips output and Python cache folders.")
                 .foregroundStyle(Theme.textMuted)
-              Button("Show Edited Files") {
-                show(URL(fileURLWithPath: issue.path).appendingPathComponent(".agents/skills/" + row.name))
+              if !issue.output {
+                Button("Show Edited Files") {
+                  show(URL(fileURLWithPath: issue.path).appendingPathComponent(".agents/skills/" + row.name))
+                }
               }
               Button("Keep As Original") { resolve(issue, row: row, keep: true) }
-              Button("Discard", role: .destructive) { resolve(issue, row: row, keep: false) }
+              if !issue.output {
+                Button("Discard", role: .destructive) { resolve(issue, row: row, keep: false) }
+              }
             }
           }.buttonStyle(.link).padding(.leading, 20).padding(.bottom, 5)
         }
@@ -100,7 +107,11 @@ struct SkillSection: View {
       get: { !options.isEmpty }, set: { if !$0 { options = [] } }), titleVisibility: .visible) {
         ForEach(options.indices, id: \.self) { index in
           let item = options[index]
-          Button(item.name) { review = Review(item: item) }
+          Button(item.choice) { review = Review(item: item) }
+        }
+      } message: {
+        if let skipped = options.first?.skipped, !skipped.isEmpty {
+          Text("Couldn’t add these folders\n" + skipped.joined(separator: "\n"))
         }
       }
     .sheet(item: $review) { SkillReview(project: project, item: $0.item) }
@@ -110,7 +121,7 @@ struct SkillSection: View {
     ) { row in
       Button("Remove", role: .destructive) { settings.perform { try $0.choose(row, scope: nil) } }
       Button("Cancel", role: .cancel) {}
-    } message: { _ in Text("Edited copies stay in their projects.") }
+    } message: { _ in Text("Walrus saves edited copies and files created by scripts outside the skill folders.") }
   }
 
   private func show(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
@@ -169,7 +180,7 @@ struct SkillSection: View {
     Task {
       do {
         let items = try await Task.detached { try SkillImport.options(url) }.value
-        if items.count == 1, let item = items.first { review = Review(item: item) }
+        if items.count == 1, let item = items.first, item.skipped.isEmpty { review = Review(item: item) }
         else { options = items }
       } catch { problem = error.localizedDescription }
     }
@@ -207,9 +218,13 @@ struct SkillChooser: View {
             Toggle(project.name, isOn: Binding(
               get: { scope.enabled(project.id) }, set: { scope.set(project.id, $0) }))
               .help(project.path)
+            if let message = scope.visibility(project, projects: model.projects) {
+              Text(message).font(Theme.ui(11)).foregroundStyle(Theme.amber)
+                .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+            }
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
-      }.frame(height: min(224, CGFloat(model.projects.count) * 27))
+      }.frame(height: min(224, CGFloat(model.projects.count) * 27 + CGFloat(model.projects.filter { scope.visibility($0, projects: model.projects) != nil }.count) * 44))
       HStack {
         Spacer()
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)

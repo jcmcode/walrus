@@ -48,8 +48,25 @@ func skillLiveTests(_ t: T) throws {
     try git(f.other, "commit", "-qm", "Add submodule")
     let module = Project(name: "Module", path: sub.path)
     let projects = [f.project, f.second, separate, module]
+    let mine = "personal-" + suffix
+    try skillWrite(f.exclude, "/.claude/skills/" + mine + "\n")
+    try skillWrite(f.repo.appendingPathComponent(".claude/skills/" + mine + "/SKILL.md"),
+      skillMarkdown(mine, "Reply OK. No tools."))
+    func claudeCatalog(_ phase: String, _ folder: URL, enabled: Bool) {
+      let result = Shell.run(["claude", "--model", "haiku", "--verbose", "--no-session-persistence",
+        "--output-format", "stream-json", "-p", "Reply OK without using tools or delegating."], cwd: folder.path, timeout: 65)
+      let catalog = result.stdout.split(separator: "\n").compactMap { line -> [String]? in
+        let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+        return json?["skills"] as? [String]
+      }.first ?? []
+      let counts = ([mine] + names).map { name in catalog.filter { $0 == name }.count }
+      print("skills Claude catalog \(phase) personal and shared \(counts)")
+      t.expect(result.ok)
+      t.eq(counts, enabled ? [1, 1, 1, 1] : [1, 0, 0, 0])
+    }
+    claudeCatalog("before", sibling, enabled: false)
     let rows = try f.store.refresh(projects: projects, threads: [])
-    t.eq(rows[f.project.id]?.count, 3)
+    t.eq(rows[f.project.id]?.filter { $0.source == nil }.count, 3)
     for row in rows[f.project.id] ?? [] { t.expect(row.issues.isEmpty, row.issues.map(\.message).joined()) }
     let wt = base.appendingPathComponent("fresh")
     var checkouts = [f.repo, f.other, sibling, sub]
@@ -77,7 +94,8 @@ func skillLiveTests(_ t: T) throws {
     check("off-project", f.other, [])
     t.expect(f.fm.fileExists(atPath: sibling.path + "/.claude/skills"))
     check("same-repository-off", sibling, [])
-    for row in rows[f.project.id] ?? [] {
+    claudeCatalog("sibling-off", sibling, enabled: false)
+    for row in rows[f.project.id] ?? [] where row.source == nil {
       try f.store.choose(row, scope: SkillScope(projects: [f.project.id, module.id]))
     }
     _ = try f.store.refresh(projects: projects, threads: [])
@@ -87,6 +105,7 @@ func skillLiveTests(_ t: T) throws {
     let thread = ThreadInfo(projectID: f.project.id, agent: "codex", title: "Test", cwd: wt.path, isWorktree: true)
     try f.store.beforeLaunch(thread, project: f.project)
     check("fresh", wt, [a, b, c])
+    claudeCatalog("worktree-on", wt, enabled: true)
     let relative = ".agents/skills/" + names[0] + "/scripts/"
     let written = Shell.run(["sh", relative + "run.sh"], cwd: wt.path)
     t.expect(written.ok)
@@ -110,6 +129,7 @@ func skillLiveTests(_ t: T) throws {
       }
     }
     check("disabled", wt, [])
+    claudeCatalog("after-off", wt, enabled: false)
     // Use an in-project bundle with the actual installer. A unique description
     // distinguishes its listing from any similarly named personal installation.
     let marker = "proof-" + word()

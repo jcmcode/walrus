@@ -54,7 +54,7 @@ final class SkillGit {
 
   /// Check the index (including sparse entries) and HEAD once per checkout.
   /// An unborn branch has no tree to overlay on the index.
-  func tracked(_ name: String, shared: Bool = false, refresh: Bool = false) throws -> Bool {
+  func tracked(_ name: String, shared: Bool = false, refresh: Bool = false, removing: Bool = false) throws -> Bool {
     if trackedFiles == nil || refresh {
       let args = ["ls-files", "-z", "--cached"]
       let paths = ["--", ":(icase).agents", ":(icase).claude"]
@@ -69,11 +69,17 @@ final class SkillGit {
     for file in trackedFiles ?? [] {
       if shared && file == ".claude/skills" { continue }
       if targets.contains(where: { $0.hasPrefix(file + "/") }) {
+        if removing { continue }
         throw SkillProblem("Git tracks a file or link at \(file) where a folder is needed.")
       }
       if targets.contains(where: { $0 == file || file.hasPrefix($0 + "/") }) { return true }
     }
     return false
+  }
+
+  func tracksCopy(_ name: String) -> Bool {
+    let target = ".agents/skills/" + name
+    return trackedFiles?.contains { $0 == target || $0.hasPrefix(target + "/") } == true
   }
 
   func tracksLink(_ name: String) -> Bool { trackedFiles?.contains(".claude/skills/" + name) == true }
@@ -118,8 +124,8 @@ final class SkillGit {
       after = original.subdata(in: b.upperBound..<original.count)
       guard after.range(of: start) == nil, after.range(of: end) == nil else { throw malformed }
       for line in block {
-        guard line.hasPrefix("/"), line.contains("/.agents/skills/") || line.contains("/.claude/skills/"),
-          SkillImport.valid(String(line.split(separator: "/").last ?? "")) else { throw malformed }
+        guard line.hasPrefix("/"), line.contains("/.agents/skills/") || line.contains("/.claude/skills/") || Self.historyLine(line),
+          Self.historyLine(line) || SkillImport.valid(String(line.split(separator: "/").last ?? "")) else { throw malformed }
         lines.insert(line)
       }
     } else if original.range(of: end) != nil { throw malformed }
@@ -131,12 +137,21 @@ final class SkillGit {
     return before + (joined ? Data([10]) : Data()) + start + Data(body.utf8) + end + after
   }
 
-  @discardableResult func exclude(_ name: String, enabled: Bool) throws -> Bool {
+  private static func historyLine(_ line: String) -> Bool {
+    guard let range = line.range(of: "/.agents/.walrus-", options: .backwards) else { return false }
+    return UUID(uuidString: String(line[range.upperBound...])) != nil
+  }
+
+  func ignores(_ relative: String) -> Bool {
+    Self.run(path, ["check-ignore", "-q", "--", relative]).ok
+  }
+
+  @discardableResult func exclude(_ name: String, enabled: Bool, history: Bool = false) throws -> Bool {
     let info = try SkillFolder("info", in: metadata.fd, create: true)
     let entry = try info.info("exclude")
     let read = { try info.read("exclude", limit: 4 * 1024 * 1024) }
     let original = try entry == nil ? Data() : read()
-    let lines = Set(Self.targets(name).map { "/" + prefix + $0 })
+    let lines = Set((history ? [name] : Self.targets(name)).map { "/" + prefix + $0 })
     let updated = try Self.editing(original, adding: enabled ? lines : [], removing: enabled ? [] : lines)
     guard updated != original else { return false }
     let temp = "exclude.walrus-\(UUID())"

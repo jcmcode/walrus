@@ -151,6 +151,13 @@ func skillOutputTests(_ t: T) throws {
     }
     try f.store.beforeLaunch(ThreadInfo(projectID: f.project.id, agent: "test", cwd: f.repo.path), project: f.project)
     t.eq(try f.fm.contentsOfDirectory(atPath: stage.path), [])
+    let agents = f.copy.deletingLastPathComponent().deletingLastPathComponent()
+    let history = try f.fm.contentsOfDirectory(at: agents, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix(".walrus-") }
+    t.eq(history.count, 1)
+    if let folder = history.first {
+      t.eq(try f.fm.contentsOfDirectory(atPath: folder.path).count, 2)
+      t.expect(try f.store.checkedPaths(in: f.repo.path).contains(".agents/" + folder.lastPathComponent))
+    }
   }
   for path in ["__pycache__/helper.pyc", "output/result.json", ".DS_Store", ""] {
     try withDirectory("outputs") { base in
@@ -173,7 +180,11 @@ func skillOutputTests(_ t: T) throws {
       let off = try f.refresh()
       t.expect(!f.fm.fileExists(atPath: f.copy.path))
       t.expect((try? f.fm.destinationOfSymbolicLink(atPath: f.link.path)) == nil)
-      if !path.isEmpty {
+      if path == ".DS_Store" || path.hasPrefix("__pycache__") {
+        t.expect(!off.issues.contains(where: \.output))
+        let stage = f.store.directory.appendingPathComponent("skill-copies")
+        t.expect(try f.fm.contentsOfDirectory(atPath: stage.path).contains { f.fm.fileExists(atPath: stage.path + "/" + $0 + "/" + path) })
+      } else if !path.isEmpty {
         t.expect(off.issues.contains { f.fm.fileExists(atPath: $0.path + "/" + path) && $0.edit == nil })
       }
       t.expect(!(try String(contentsOf: f.exclude, encoding: .utf8)).contains("Walrus"))
@@ -208,7 +219,11 @@ func skillLayoutTests(_ t: T) throws {
     t.expect(!f.fm.fileExists(atPath: f.copy.path))
     t.expect((try? f.fm.destinationOfSymbolicLink(atPath: f.link.path)) == nil)
     let outputs = rows[f.second.id]?.flatMap(\.issues).filter(\.output) ?? []
-    t.expect(outputs.contains { (try? String(contentsOfFile: $0.path + "/output/result.json", encoding: .utf8)) == "mine" })
+    t.expect(outputs.isEmpty)
+    let stage = f.store.directory.appendingPathComponent("skill-copies")
+    t.expect(try f.fm.contentsOfDirectory(at: stage, includingPropertiesForKeys: nil).contains {
+      (try? String(contentsOfFile: $0.path + "/output/result.json", encoding: .utf8)) == "mine"
+    })
     t.expect(!(try String(contentsOf: f.exclude, encoding: .utf8)).contains("Walrus"))
   }
   try withDirectory("bad-original") { base in

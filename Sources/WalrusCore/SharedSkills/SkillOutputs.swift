@@ -43,6 +43,7 @@ extension SkillFiles {
       let path = prefix + name
       guard let info = try source.info(name) else { continue }
       if info.st_mode & S_IFMT == S_IFDIR {
+        if let existing = try target.info(name), existing.st_mode & S_IFMT != S_IFDIR { continue }
         if placed[path] != nil, try target.info(name) == nil {
           // Skip an obsolete directory if it has no generated content.
           let child = try SkillFolder(name, in: source.fd)
@@ -75,12 +76,14 @@ struct RetiredSkill: Codable, Equatable {
   var parent: String
   var id: UUID
   var stamp: SkillStamp
+  var date: Date? = Date()
   var name: String { "walrus-skill-" + id.uuidString }
   var path: String { parent + "/" + name }
 
   /// A second pass after interruption sees just a subset. Only unlink a
   /// matching placed file or a redundant hard link to a carried output.
   func clean(live: SkillFolder?) throws -> Bool {
+    if access(parent, F_OK) != 0 && errno == ENOENT { return true }
     let base = try SkillFolder(parent)
     guard let info = try base.info(name) else { return true }
     guard stamp.owns(info) else { return false }
@@ -119,5 +122,51 @@ struct RetiredSkill: Codable, Equatable {
     if unlinkat(base.fd, name, AT_REMOVEDIR) == 0 { return true }
     if errno == ENOTEMPTY { return false }
     throw skillIO(name)
+  }
+}
+
+
+struct SavedSkill: Codable, Equatable {
+  let name: String
+  let project: UUID
+  let checkout: String
+  let location: String
+  let edited: Bool
+  let stamp: SkillStamp
+
+  func folder() throws -> SkillFolder {
+    let folder = try SkillFolder(location)
+    var info = stat()
+    guard fstat(folder.fd, &info) == 0, stamp.owns(info) else { throw SkillProblem("The saved folder changed.") }
+    return folder
+  }
+
+  /// A carried file now has the very same inode in the live copy.
+  /// Remove only those duplicate links. Collisions stay in Saved Files.
+  func restored(to live: SkillFolder?) throws -> Bool {
+    let id = String((location as NSString).lastPathComponent.dropFirst("walrus-skill-".count))
+    guard !edited, let uuid = UUID(uuidString: id) else { return false }
+    return try RetiredSkill(parent: (location as NSString).deletingLastPathComponent,
+      id: uuid, stamp: stamp).clean(live: live)
+  }
+}
+
+extension SkillFiles {
+  /// Keep additions such as references and helper scripts, but don't turn
+  /// generated output into instructions for every selected project.
+  static func edited(_ folder: SkillFolder, placed: [String: String]?) throws -> Self {
+    try scan(folder, importing: true, excluding: { path in
+      placed?[path] == nil && ["__pycache__", "output", ".DS_Store"].contains((path as NSString).lastPathComponent)
+    })
+  }
+
+  static func meaningful(_ folder: SkillFolder, depth: Int = 0) throws -> Bool {
+    guard depth <= 32 else { return true }
+    for name in try folder.names() where !["__pycache__", ".DS_Store"].contains(name) {
+      if let child = try? SkillFolder(name, in: folder.fd) {
+        if try meaningful(child, depth: depth + 1) { return true }
+      } else { return true }
+    }
+    return false
   }
 }

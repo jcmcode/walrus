@@ -53,6 +53,7 @@ struct ProjectDisclosure<Content: View>: View {
   let title: String
   let symbol: String
   let count: Int
+  var warning = false
   @State var open: Bool = false
   @ViewBuilder var content: () -> Content
 
@@ -79,6 +80,9 @@ struct ProjectDisclosure<Content: View>: View {
       if !compact { Image(systemName: symbol).font(.system(size: 10)) }
       Text(title).font(Theme.ui(11, .medium)).fixedSize()
       Text("\(count)").font(Theme.mono(10)).foregroundStyle(Theme.textFaint).fixedSize()
+      if warning && !open {
+        Circle().fill(Theme.amber).frame(width: 6, height: 6).accessibilityLabel("Needs attention")
+      }
       Spacer(minLength: 0)
     }
   }
