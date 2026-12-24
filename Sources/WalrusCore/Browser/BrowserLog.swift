@@ -58,12 +58,29 @@ public struct BrowserLogBook: Equatable, Sendable {
   public private(set) var errorCount = 0
   /// What `lines(.all)` lists.
   public private(set) var lineCount = 0
-  /// The page sent more at once than was let through.
-  public var isIncomplete = false
+  /// The page sent more at once than was let through. Kept for each list, until that list is
+  /// cleared or another page opens, so one noisy second isn't held against everything after it.
+  public private(set) var missedMessages = false
+  public private(set) var missedRequests = false
 
   public init() {}
 
   public var isEmpty: Bool { messages.isEmpty && requests.isEmpty }
+
+  public mutating func missed(requests: Bool) {
+    if requests { missedRequests = true } else { missedMessages = true }
+  }
+
+  /// Whether something `lines(filter)` would list is missing.
+  public func isIncomplete(_ filter: BrowserLogFilter) -> Bool {
+    missedRequests || (filter != .network && missedMessages)
+  }
+
+  /// Another page opened: what is missing was the last one's.
+  public mutating func startPage() {
+    missedMessages = false
+    missedRequests = false
+  }
 
   public mutating func append(_ items: [Item]) {
     for item in items {
@@ -109,7 +126,6 @@ public struct BrowserLogBook: Equatable, Sendable {
       requests.removeAll(where: \.isFailure)
     case .network: requests.removeAll()
     }
-    if isEmpty { isIncomplete = false }
     count()
   }
 
@@ -121,6 +137,8 @@ public struct BrowserLogBook: Equatable, Sendable {
 
   private mutating func count() {
     let failed = requests.reduce(0) { $0 + ($1.isFailure ? 1 : 0) }
+    if messages.isEmpty { missedMessages = false }
+    if requests.isEmpty { missedRequests = false }
     errorCount = failed + messages.reduce(0) { $0 + ($1.isError ? 1 : 0) }
     lineCount = failed + messages.count
   }

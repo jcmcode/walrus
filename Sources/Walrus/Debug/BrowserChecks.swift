@@ -26,6 +26,7 @@ enum BrowserChecks {
     checkPickerPrivacy(rig, page)
     checkRequestDetails(rig, page)
     checkFlood(rig, page)
+    checkBurst(rig, page)
     checkServerList(rig)
     checkAccessibility(rig, page)
   }
@@ -346,9 +347,9 @@ enum BrowserChecks {
     }
     for (path, what) in [
       ("/leak-frame", "a frame's form"), ("/leak-closed", "a closed shadow root with a slot"),
-      ("/leak-declared", "a closed shadow root written in the HTML"), ("/leak-mirror", "a value the page repeats"),
+      ("/leak-declared", "a component's closed shadow root written in the HTML"), ("/leak-mirror", "a value the page repeats"),
     ] {
-      _ = rig.call(.navigate(url: rig.base + path + "?q=typedsecret%20in%20url"))
+      _ = rig.call(.navigate(url: rig.base + path + "?q=typedsecret%20%20one"))
       Snapshots.spin(0.3)
       guard let picked = pane.pick(page, at: CGPoint(x: 395, y: 8)) else { check(false, "\(what): the box can be picked"); continue }
       check(reds(picked.picture) == 0, "\(what) isn't in the picture (\(reds(picked.picture)) red points)")
@@ -359,6 +360,47 @@ enum BrowserChecks {
           "and what wasn't typed still is")
       }
     }
+    func open(_ path: String) -> (text: String, picture: NSBitmapImageRep?)? {
+      _ = rig.call(.navigate(url: rig.base + path))
+      Snapshots.spin(0.3)
+      return pane.pick(page, at: CGPoint(x: 395, y: 8))
+    }
+    // Ordinary empty boxes: an avatar, a spacer and a scrim over everything but the corner we click.
+    let empties = open("/empties?tab=settings")
+    let avatar = empties?.picture?.colorAt(x: 30, y: 40)?.usingColorSpace(.sRGB)
+    check((avatar?.greenComponent ?? 0) > 0.4 && (avatar?.redComponent ?? 1) < 0.2, "an empty box is still in the picture")
+    check(empties?.text.contains("data-testid=\"avatar\"") == true && empties?.text.contains("aria-label=\"Ada\"") == true,
+      "an empty box keeps its markup")
+    check(empties?.text.contains("?tab=settings") == true, "an empty box doesn't cost the address its query")
+
+    for (path, what) in [("/leak-lines", "3,000 lines"), ("/leak-vast", "a million characters")] {
+      let started = Date()
+      let picked = open(path)
+      let took = Date().timeIntervalSince(started)
+      check(picked != nil && took < 6, "a page with \(what) typed in can be picked (\(String(format: "%.1f", took))s)")
+      check(picked?.picture == nil && picked?.text.contains("- Picture: left out, because") == true, "\(what): no picture, and the message says why")
+      check(picked?.text.contains("typedsecret") == false, "\(what): nothing typed is in the text")
+    }
+    let busy = open("/leak-work")
+    check(busy != nil && busy?.picture == nil && busy?.text.contains("typedsecret") == false, "too much to compare on one page leaves the picture out")
+    let tip = open("/leak-tip")
+    check(tip != nil && reds(tip?.picture) == 0, "a typed value in a tooltip outside its element isn't in the picture (\(reds(tip?.picture)))")
+    let option = open("/leak-option")
+    check(option != nil && reds(option?.picture) == 0 && option?.text.contains("987654") == false, "an option's own text counts too when it has a label")
+    // A form's fields hide its own properties behind their names; `id` is an everyday one.
+    let named = open("/named")
+    check(named?.text.contains("- Selector: `#box`") == true && named?.text.contains("name=\"id\"") == true && named?.picture != nil,
+      "a form with fields called id, attributes and childNodes can be picked")
+    let hostile = open("/named-worse")
+    check(hostile?.text.contains("- Picture: left out, because") == true && hostile?.text.contains("typedsecret") == false,
+      "a page that breaks the lookup still gets a reference, without a picture")
+
+    pane.model.drafts[page.thread.id] = nil
+    page.setPicking(true)
+    pane.model.insertElement(of: page, at: CGPoint(x: -50, y: -50))
+    Snapshots.wait(upTo: 3, step: 0.02) { page.notice != nil }
+    check(page.notice?.contains("Couldn't read an element") == true && pane.model.drafts[page.thread.id] == nil, "a pick that finds nothing says so in the pane")
+
     _ = rig.call(.navigate(url: rig.base + "/leak-frame"))
     Snapshots.spin(0.3)
     let frame = pane.pick(page, at: CGPoint(x: 100, y: 60))
@@ -409,6 +451,19 @@ enum BrowserChecks {
       """, "\"done\"", "a request to an odd address runs")
     Snapshots.spin(0.3)
     check(page.requests.isEmpty, "neither is recorded as a request to a made-up address: \(page.requests.map(\.line))")
+
+    rig.expect(
+      """
+      const { map } = Array.prototype, iterate = Array.prototype[Symbol.iterator], { get, set } = WeakMap.prototype;
+      const x = new XMLHttpRequest();
+      let sent = 'sent';
+      const ended = new Promise((r) => { x.onloadend = () => r(x.status); });
+      const broken = () => { throw new Error('broken'); };
+      Array.prototype.map = Array.prototype[Symbol.iterator] = WeakMap.prototype.get = WeakMap.prototype.set = broken;
+      try { x.open('GET', '/ok'); x.send(); } catch (e) { sent = e.message; }
+      Array.prototype.map = map; Array.prototype[Symbol.iterator] = iterate; WeakMap.prototype.get = get; WeakMap.prototype.set = set;
+      return sent === 'sent' ? await ended : sent;
+      """, "200", "a page that replaces array methods can still send")
 
     // The hook in a frame whose listener calls are counted: a reused object must end with none.
     rig.expect(
@@ -477,6 +532,25 @@ enum BrowserChecks {
       "the failures from before the flood are still there")
     let reply = rig.call(.console(clear: false)).text
     check(reply.contains("From the page:") && reply.contains("some are missing"), "the agent is told whose text it is, and that some is missing")
+  }
+
+  /// Noise in one second mustn't hide the exception in the same second, nor be held against later pages.
+  private static func checkBurst(_ rig: Rig, _ page: BrowserPage) {
+    _ = rig.call(.navigate(url: rig.base + "/"))
+    page.clearLog(.all); page.clearLog(.network)
+    _ = rig.call(.evaluate(
+      """
+      for (let i = 0; i < 200; i++) console.error('noise ' + i);
+      Promise.reject(new Error('the rejection'));
+      setTimeout(() => { throw new Error('the exception'); });
+      await new Promise(r => setTimeout(r, 200));
+      """))
+    let reply = rig.call(.console(clear: false)).text
+    check(reply.contains("the exception") && reply.contains("the rejection"), "an uncaught error isn't lost among logged ones")
+    check(reply.contains("some are missing"), "and the reply says messages are missing")
+    check(!rig.call(.requests(failedOnly: false)).text.contains("some are missing"), "but not that requests are")
+    _ = rig.call(.navigate(url: rig.base + "/target"))
+    check(!rig.call(.console(clear: false)).text.contains("some are missing"), "the next page starts without that note")
   }
 
   /// The local server list with a real focus and real clicks and keys.
@@ -746,11 +820,28 @@ private final class CheckServer {
         '<slot></slot><input value="typedsecret" style="background:red;color:red;border:0;width:200px;height:30px">';</script>
       """), type: "text/html")
     case "/leak-declared": send("200 OK", leak("""
-      <div style="position:absolute;left:10px;top:20px;width:300px"><template shadowrootmode="closed"><input value="typedsecret"
-        style="background:red;color:red;border:0;width:200px;height:30px"></template></div>
       <x-field style="position:absolute;left:10px;top:80px;width:300px;display:block"><template shadowrootmode="closed"><input value="typedsecret"
         style="background:red;color:red;border:0;width:200px;height:30px"></template></x-field>
       """), type: "text/html")
+    case "/empties": send("200 OK", leak("""
+      <div data-testid="avatar" aria-label="Ada" style="position:absolute;left:10px;top:20px;width:40px;height:40px;background:green"></div>
+      <div style="height:30px"></div><div style="position:absolute;left:0;top:14px;width:400px;height:286px"></div>
+      """), type: "text/html")
+    case "/leak-lines": send("200 OK", leak(typed("Array.from({ length: 3000 }, (_, i) => 'typedsecret line number ' + i).join('\\n')", "typedsecret line number 2999")), type: "text/html")
+    case "/leak-vast": send("200 OK", leak(typed("('typedsecret ' + 'x'.repeat(20) + '\\n').repeat(100) + Array.from({ length: 40000 }, (_, i) => 'typedsecret row ' + i + ' of many').join('\\n')", "typedsecret row 39999 of many")), type: "text/html")
+    case "/leak-work": send("200 OK", leak(typed("Array.from({ length: 150 }, (_, i) => 'typedsecret item ' + i).join('\\n')", "typedsecret item 149")
+      + "<script>for (let i = 0; i < 40; i++) document.body.append(Object.assign(document.createElement('p'), { textContent: 'lorem ipsum dolor '.repeat(3000) }));</script>"), type: "text/html")
+    case "/leak-tip": send("200 OK", leak("""
+      <style>.tip { position: absolute; top: 150px; left: 20px; width: 60px; } .tip::after { content: attr(data-draft); position: absolute; top: -60px; left: 0;
+      width: 120px; background: red; color: red; }</style><input id="t"><b class="tip">x</b>
+      <script>document.querySelector('#t').value = document.querySelector('.tip').dataset.draft = 'typedsecret';</script>
+      """), type: "text/html")
+    case "/leak-option": send("200 OK", leak("""
+      <select><option value="1" label="Checking" selected>Account 987654</option></select>
+      <span style="background:red;color:red">Account 987654</span>
+      """), type: "text/html")
+    case "/named": send("200 OK", named(["id", "attributes", "childNodes", "children", "parentNode"]), type: "text/html")
+    case "/named-worse": send("200 OK", named(["tagName", "localName", "getAttribute", "getBoundingClientRect", "closest", "querySelectorAll"]), type: "text/html")
     case "/leak-mirror": send("200 OK", leak("""
       <style>.twin::after { content: attr(data-draft); color: red; background: red; } [data-red] { color: red; background: red; }</style>
       <p class="plain">Nothing typed here</p>
@@ -790,6 +881,17 @@ private final class CheckServer {
     "<!doctype html><html><head><title>Leak</title></head><body style=\"margin:0;font:14px sans-serif\">"
       + "<div id=\"box\" style=\"position:relative;width:400px;min-height:300px;padding-top:12px;box-sizing:border-box;background:white\">"
       + body + "</div></body></html>"
+  }
+
+  /// A textarea holding what `script` makes, and the page repeating `echo` in text and an attribute.
+  private static func typed(_ script: String, _ echo: String) -> String {
+    "<textarea id='t'></textarea><p title='\(echo)' style='background:red;color:red'>\(echo)</p><script>document.querySelector('#t').value = \(script);</script>"
+  }
+
+  /// The leak box as a form whose fields have `names`.
+  private static func named(_ names: [String]) -> String {
+    leak(names.map { "<input name=\"\($0)\" value=\"typedsecret\">" }.joined())
+      .replacingOccurrences(of: "<div id", with: "<form id").replacingOccurrences(of: "</div></body>", with: "</form></body>")
   }
 
   private static let form = """

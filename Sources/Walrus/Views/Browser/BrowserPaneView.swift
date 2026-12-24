@@ -645,7 +645,7 @@ private struct BrowserConsoleList: View {
         }
         .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
       } actions: {
-        if page.logBook.isIncomplete {
+        if page.logBook.isIncomplete(filter) {
           Image(systemName: "ellipsis.circle").foregroundStyle(Theme.amber)
             .help("The page sent too many messages at once, so some are missing")
             .accessibilityLabel("Some messages are missing")

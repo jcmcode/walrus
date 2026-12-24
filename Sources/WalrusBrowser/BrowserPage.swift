@@ -311,6 +311,12 @@ public final class BrowserPage {
     }
   }
 
+  /// Nothing could be picked: say so in the pane, since a sound alone explains nothing.
+  public func pickFailed() {
+    guard !closed else { return }
+    notice = "Couldn't read an element there. The page may have changed; try again."
+  }
+
   /// Describe and photograph the element at `point`, and stop picking. Nil if nothing is there
   /// or the page went away meanwhile. It only reads, so it works whoever is driving.
   public func pick(at point: CGPoint) async -> (element: BrowserPickedElement, screenshot: URL?)? {
@@ -324,8 +330,14 @@ public final class BrowserPage {
       guard let details = try? await helper("return window.__walrus.pickDetails(x, y, query);", args) as? [String: Any],
         var element = BrowserPickedElement(message: details), commitCount == document, !closed
       else { return nil }
+      /// The element without a picture, saying why.
+      func bare(_ reason: String) -> (element: BrowserPickedElement, screenshot: URL?) {
+        element.noPicture = reason
+        return (element, nil)
+      }
       let visible = element.frame.intersection(CGRect(origin: .zero, size: webView.bounds.size))
-      guard element.noPicture == nil, !visible.isNull, visible.width >= 1, visible.height >= 1 else { return (element, nil) }
+      if element.noPicture != nil { return (element, nil) }
+      guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { return bare("it isn't on screen") }
       let covered = (details["covered"] as? [[String: Any]] ?? []).compactMap(Self.viewportRect)
         .map { $0.offsetBy(dx: -visible.minX, dy: -visible.minY) }
       let rect = webView.isFlipped ? visible : CGRect(
@@ -334,11 +346,11 @@ public final class BrowserPage {
       let same = try? await helper(
         "return window.__walrus.pickUnchanged(print);", ["print": details["print"] as? String ?? ""]) as? Bool
       guard commitCount == document, !closed else { return nil }
-      if same == true { return (element, png.flatMap { try? saveScreenshot($0) }) }
-      if attempt == 1 {
-        element.noPicture = "the page kept changing"
-        return (element, nil)
+      if same == true {
+        guard let file = png.flatMap({ try? saveScreenshot($0) }) else { return bare("it couldn't be taken") }
+        return (element, file)
       }
+      if attempt == 1 { return bare("the page kept changing") }
     }
     return nil
   }
@@ -535,7 +547,7 @@ public final class BrowserPage {
     case .console(let clear):
       flushLog()
       let (reply, shown) = BrowserReply.console(
-        console.map { (Self.format($0), $0.isError) }, clearing: clear, incomplete: logBook.isIncomplete)
+        console.map { (Self.format($0), $0.isError) }, clearing: clear, incomplete: logBook.missedMessages)
       if clear { logBook.removeNewestMessages(shown) }
       return reply
 
@@ -566,7 +578,7 @@ public final class BrowserPage {
 
     case .requests(let failedOnly):
       flushLog()
-      return BrowserReply.requests(requests, failedOnly: failedOnly, incomplete: logBook.isIncomplete)
+      return BrowserReply.requests(requests, failedOnly: failedOnly, incomplete: logBook.missedRequests)
 
     case .close:
       return BrowserReply(text: "Closed.")
@@ -697,6 +709,8 @@ public final class BrowserPage {
     notice = noticeAfterCommit
     noticeAfterCommit = nil
     documentMark = consoleMark
+    flushLog()
+    logBook.startPage()
     commitCount += 1
     httpStatus = responseStatus
     responseStatus = nil
@@ -749,7 +763,7 @@ public final class BrowserPage {
   func hooked(_ message: [String: Any], network: Bool) {
     guard message["key"] as? String == hookKey else { return }  // the page posting to the handler itself
     if message["excess"] as? Bool == true {
-      if !logBook.isIncomplete { logBook.isIncomplete = true }
+      logBook.missed(requests: network)
     } else if network {
       // It shares the console's numbering, so an action's reply can tell which requests it caused.
       guard let record = BrowserRequestRecord(id: nextConsoleID + 1, message: message) else { return }
