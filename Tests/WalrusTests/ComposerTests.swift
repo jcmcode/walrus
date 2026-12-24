@@ -28,8 +28,7 @@ func draftStoreTests(_ t: T) throws {
 
   // The debounced write lands by itself, without a flush.
   store.save([a: "later"])
-  let deadline = Date().addingTimeInterval(3)
-  while Date() < deadline, DraftStore(url: url).load(keeping: [a]) != [a: "later"] { usleep(10_000) }
+  spin(3) { DraftStore(url: url).load(keeping: [a]) == [a: "later"] }
   t.eq(DraftStore(url: url).load(keeping: [a]), [a: "later"])
 
   // Clearing the last draft empties the file too.
