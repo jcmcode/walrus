@@ -23,8 +23,7 @@ func promptQueueTests(_ t: T) throws {
     @MainActor func consistent(_ s: ThreadSession) -> Bool { s.rows.map(\.id) == s.items.map(\.id) }
     /// The agent has the prompt: the turn task ran and wrote it.
     @MainActor func busy(_ s: ThreadSession) {
-      t.expect(rig.wait { s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { s.status == .working && s.promptWritten })
     }
 
     // Stop mid-turn: the waiting follow-ups go back, in order, and their bubbles leave.
@@ -974,6 +973,11 @@ func sessionHostQueueTests(_ t: T) throws {
       try client.configure(config, projects: [project])
       return (client, client.sessionForDelivery!(thread)!, state)
     }
+    /// The mirror shows the running turn's prompt as written to the agent. `.working` alone
+    /// can arrive before that, when a Stop would still take the prompt back.
+    @MainActor func running(_ s: ThreadSession) -> Bool {
+      s.status == .working && s.items.last { $0.kind == .user }.map { $0.awaitingSend != true } == true
+    }
     @MainActor func users(_ s: ThreadSession) -> [String] { s.items.filter { $0.kind == .user }.map(\.text) }
 
     // The parent's mirror orders Stop before these sends. The host sees the child's
@@ -1049,8 +1053,7 @@ func sessionHostQueueTests(_ t: T) throws {
       t.eq(client.hostFeatures, Set(SessionHostFeature.all))
       t.expect(s.hasUniquePromptIDs)
       s.send("sleep")
-      t.expect(rig.wait { s.status == .working && s.turnStarted != nil }, "the mirror sees the turn's start")
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) && s.turnStarted != nil }, "the mirror sees the turn's start")
       s.send("a")
       s.send("b")
       t.expect(rig.wait { s.queued == ["a", "b"] && s.queuedIDs?.count == 2 })
@@ -1094,8 +1097,7 @@ func sessionHostQueueTests(_ t: T) throws {
 
       // Stop Agents and Quit with a queue: it comes back in the quit reply.
       s.send("sleep")
-      t.expect(rig.wait { s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("at quit")
       t.expect(rig.wait { s.queued == ["at quit"] })
       try client.quit()
@@ -1130,8 +1132,7 @@ func sessionHostQueueTests(_ t: T) throws {
       s.send("sleep", attachments: [], submission: "sub-1")
       t.expect(rig.wait { accepted == ["sub-1"] }, "the reply lists it")
       t.eq(s.items.first { $0.kind == .user }?.id, "sub-1")
-      t.expect(rig.wait { s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("waiting", attachments: [], submission: "sub-2")
       s.send("again", attachments: [], submission: "sub-2")  // the same submission twice
       t.expect(rig.wait { accepted == ["sub-1", "sub-2", "sub-2"] })
@@ -1338,8 +1339,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let journal = dir.appendingPathComponent("session-returns.json")
       try FileManager.default.createDirectory(at: journal.appendingPathComponent("in the way"), withIntermediateDirectories: true)
       s.send("sleep")
-      t.expect(rig.wait { s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("kept")
       t.expect(rig.wait { s.queued == ["kept"] })
       s.cancel()
@@ -1351,8 +1351,7 @@ func sessionHostQueueTests(_ t: T) throws {
       var back: [ReturnedPrompt] = []
       s.onPromptsReturned = { _, prompts in back += prompts }
       s.send("sleep")
-      t.expect(rig.wait { s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("journaled")
       t.expect(rig.wait { s.queued == ["journaled"] })
       s.cancel()
@@ -1424,8 +1423,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let (first, one, firstOwner) = try attach()
       let s = first.sessionForDelivery!(thread)!
       s.send("sleep")
-      t.expect(rig.wait { s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("a")
       s.send("b")
       t.expect(rig.wait { s.queuedIDs?.count == 2 })
@@ -1472,8 +1470,7 @@ func sessionHostQueueTests(_ t: T) throws {
         t.expect(rig.wait { two.mirror?.status == .idle })
         let s2 = two.mirror!
         s2.send("sleep")
-        t.expect(rig.wait { s2.status == .working })
-        _ = rig.wait(0.3) { false }
+        t.expect(rig.wait { running(s2) })
         s2.send("at quit")
         t.expect(rig.wait { s2.queued == ["at quit"] })
         two.returned = []
@@ -1493,8 +1490,7 @@ func sessionHostQueueTests(_ t: T) throws {
         // file for the next window's composer.
         let s3 = next.sessionForDelivery!(thread)!
         s3.send("sleep")
-        t.expect(rig.wait { s3.status == .working && s3.agentPID != nil })
-        _ = rig.wait(0.3) { false }
+        t.expect(rig.wait { running(s3) && s3.agentPID != nil })
         s3.send("late")
         t.expect(rig.wait { s3.queued == ["late"] })
         let pid = s3.agentPID
@@ -1549,7 +1545,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let (client, s, _) = try open(host: SessionHostFeature.all.filter { $0 != SessionHostFeature.steering.rawValue })
       defer { try? client.quit() }
       s.send("hold")
-      t.expect(rig.wait { s.status == .working })
+      t.expect(rig.wait { running(s) })
       s.send("x")
       t.expect(rig.wait { s.queued == ["x"] && s.queuedIDs?.count == 1 })
       t.eq(s.steerableIDs, [])
@@ -1571,8 +1567,7 @@ func sessionHostQueueTests(_ t: T) throws {
       t.eq(client.hostFeatures, [])
       t.expect(!s.hasUniquePromptIDs, "no deferred answers on an older host")
       s.send("sleep")
-      t.expect(rig.wait { s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("a")
       t.expect(rig.wait { s.queued == ["a"] })
       t.eq(s.queuedIDs, nil)  // shown, not editable
@@ -1599,8 +1594,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let (client, s, window) = try open(window: [])
       defer { try? client.quit() }
       s.send("sleep")
-      t.expect(rig.wait { s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("a")
       t.expect(rig.wait { s.queued == ["a"] })
       s.cancel()

@@ -14,6 +14,9 @@ func steeringTests(_ t: T) throws {
       let hidden = s.hiddenQueuedIDs
       return s.items.filter { hidden.contains($0.id) }.map(\.text)
     }
+    /// The agent has the running turn's prompt, so a queued one can be steered. `.working`
+    /// alone comes a moment earlier, and `steerQueued` does nothing until then.
+    @MainActor func running(_ s: ThreadSession) -> Bool { s.isConnected && s.status == .working && s.promptWritten }
     @MainActor func consistent(_ s: ThreadSession) -> Bool { s.rows.map(\.id) == s.items.map(\.id) }
     @MainActor func id(_ s: ThreadSession, _ text: String) -> String? {
       s.queuedIDs.flatMap { ids in s.queued.firstIndex(of: text).map { ids[$0] } }
@@ -23,7 +26,7 @@ func steeringTests(_ t: T) throws {
     do {
       let (s, _) = rig.session(flags: ["--steer"])
       s.send("hold")
-      t.expect(rig.wait { s.isConnected && s.status == .working })
+      t.expect(rig.wait { running(s) })
       t.expect(s.steeringSupported)
       s.send("go left")
       s.send("later")
@@ -53,7 +56,7 @@ func steeringTests(_ t: T) throws {
     do {
       let (s, _) = rig.session(flags: ["--steer"])
       s.send("hold")
-      t.expect(rig.wait { s.isConnected && s.status == .working })
+      t.expect(rig.wait { running(s) })
       s.send("refuse")
       s.send("after")
       guard let steer = id(s, "refuse") else { return t.fail("no queued id") }
@@ -71,8 +74,7 @@ func steeringTests(_ t: T) throws {
     do {
       let (s, _) = rig.session(flags: ["--steer"])
       s.send("sleep")
-      t.expect(rig.wait { s.isConnected && s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("first")
       s.send("second")
       guard let steer = id(s, "first") else { return t.fail("no queued id") }
@@ -91,8 +93,7 @@ func steeringTests(_ t: T) throws {
       var back: [String] = []
       s.onPromptsReturned = { _, prompts in back += prompts.map(\.text) }
       s.send("sleep")
-      t.expect(rig.wait { s.isConnected && s.status == .working })
-      _ = rig.wait(0.3) { false }
+      t.expect(rig.wait { running(s) })
       s.send("mine")
       s.send("queued")
       guard let steer = id(s, "mine") else { return t.fail("no queued id") }
@@ -114,7 +115,7 @@ func steeringTests(_ t: T) throws {
       var back: [String] = []
       s.onPromptsReturned = { _, prompts in back += prompts.map(\.text) }
       s.send("sleep")
-      t.expect(rig.wait { s.isConnected && s.status == .working && s.promptWritten })
+      t.expect(rig.wait { running(s) })
       s.send("steered")
       guard let steer = id(s, "steered") else { return t.fail("no queued id") }
       s.steerQueued(steer)
@@ -159,7 +160,7 @@ func steeringTests(_ t: T) throws {
     do {
       let (s, _) = rig.session()
       s.send("sleep")
-      t.expect(rig.wait { s.isConnected && s.status == .working })
+      t.expect(rig.wait { running(s) })
       s.send("x")
       t.expect(!s.steeringSupported)
       t.eq(s.steerableIDs, [])
