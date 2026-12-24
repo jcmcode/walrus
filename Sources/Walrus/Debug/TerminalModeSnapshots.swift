@@ -20,6 +20,14 @@ enum TerminalModeSnapshots: SnapshotArea {
       ThreadView(session: chat)
     }
 
+    let store = TerminalTabStore.shared
+    let tab = store.addTab(for: thread, model: r.model)
+    store.rename(tab.id, to: "Tests", for: thread, model: r.model)
+    r.shot("terminal-drawer", CGSize(width: 760, height: 140)) {
+      TerminalTabs(thread: thread)
+    }
+    _ = store.removeAll(for: thread.id)
+
     // Its worktree was removed: the transcript stays, and a banner offers to recreate it.
     var removed = thread
     removed.id = UUID()

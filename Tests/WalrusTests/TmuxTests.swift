@@ -1,6 +1,30 @@
 import Foundation
 import WalrusCore
 
+func terminalDrawerTests(_ t: T) throws {
+  let thread = UUID()
+  let base = Tmux.threadSessionName(thread)
+  var drawer = TerminalDrawer(thread: thread)
+  let second = drawer.add(thread: thread)
+  drawer.tabs[1].title = "Tests"
+  let data = try JSONEncoder().encode(drawer)
+  let live = [base, second.sessionName, base + "-1", base + "-other", Tmux.threadSessionName(UUID())]
+  var restored = TerminalDrawer.restore(thread: thread, data: data, sessions: live)
+  t.eq(restored.tabs.map(\.sessionName), Array(live.prefix(3)))
+  t.eq(restored.tabs[1].title, "Tests")
+  t.eq(restored.active, second.id)
+  t.expect(!live.contains(restored.add(thread: thread).sessionName))
+  let gone = TerminalDrawer.restore(thread: thread, data: data, sessions: [base])
+  t.eq(gone.tabs.count, 1)
+  t.eq(gone.active, thread)
+  t.eq(TerminalDrawer.restore(thread: thread, data: data, sessions: [second.sessionName]).tabs.map(\.title), ["Tests"])
+  t.eq(TerminalDrawer.restore(thread: thread, data: Data(), sessions: []).active, thread)
+  let old = TerminalDrawer.restore(thread: thread, data: nil, sessions: [base + "-1", base])
+  t.eq(old.tabs.map(\.title), ["Terminal 1", "Terminal 2"])
+  let mixed = Data(#"{"tabs":[false,{"id":"\#(second.id)","title":"Kept","sessionName":"\#(second.sessionName)"}]}"#.utf8)
+  t.eq(TerminalDrawer.restore(thread: thread, data: mixed, sessions: live).tabs.first?.title, "Kept")
+}
+
 /// The attach command must not depend on how the shared tmux server was started: another
 /// tool on the same socket can start it with a status bar and remain-on-exit.
 func tmuxTests(_ t: T) throws {

@@ -9,6 +9,7 @@
 !/README.md
 !/VERSION
 !/Sources/**/*.swift
+!/Sources/WalrusCore/TerminalDrawer.swift
 !/Tests/WalrusTests/**/*.swift
 !/scripts/*.sh
 !/scripts/*.swift

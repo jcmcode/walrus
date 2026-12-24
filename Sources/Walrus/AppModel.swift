@@ -2514,13 +2514,13 @@ final class AppModel {
     githubCache.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
+    TerminalTabStore.shared.flush()
   }
 
   // MARK: - Terminals
 
-  func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int = 0) -> String {
-    let base = Tmux.threadSessionName(thread.id)
-    return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
+  func terminalSessionName(_ thread: ThreadInfo) -> String {
+    Tmux.threadSessionName(thread.id)
   }
 
   // MARK: In-app notification feed

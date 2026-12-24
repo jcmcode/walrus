@@ -551,8 +551,12 @@ private extension CommandPalette {
           subtitle: t.title,
           symbol: "plus.rectangle", tint: Theme.accent,
           action: { [model] in
-            TerminalTabStore.shared.addTab(for: t, model: model)
-            model.showTerminal = true
+            Task {
+              await TerminalTabStore.shared.prepare(t, model: model)
+              guard model.selectedThread?.id == t.id, TerminalTabStore.shared.ready(t.id) else { return }
+              TerminalTabStore.shared.addTab(for: t, model: model)
+              model.showTerminal = true
+            }
           }))
     }
     // From the chat or from one of its own terminals: the terminal in focus, else the open
