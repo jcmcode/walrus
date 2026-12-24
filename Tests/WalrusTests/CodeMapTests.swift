@@ -357,6 +357,135 @@ func codeMapSystemTests(_ t: T) throws {
   hasNot("Bench.text", in: own, "halt", "quoted")
 }
 
+/// Values that come through another name of `Result`, out of a holder of the system's, and out of
+/// a list that can be none.
+func codeMapWrappedTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "Kit.swift": """
+    struct Row { var name = "", size = 0; func open() -> Bool { true } }
+    struct Decoy { var name = "", size = 0; func open() -> Bool { true } }
+    struct Disk {
+      func read() throws -> Row { Row() }
+      func read(_ a: Int) throws -> Decoy { Decoy() }
+      var rows: [Row]?, all: [Row] = [], groups: [String: [Row]] = [:], lists: [[Row]] = []
+      func found(_ a: Int) -> [Row]? { nil }
+      func found() -> [Row] { [] }
+      func loaded() -> Opened<Row> { fatalError() }
+    }
+    typealias Opened<T> = Swift.Result<T, Error>
+    extension Array { func tail() -> Int { 0 } }
+    """,
+    "Store.swift": """
+    struct Store {
+      struct Result { var name = ""; init(_ a: () -> Row) {} }
+      let disk: Disk
+      func named() async { let a = await Task.detached(priority: .utility) { Loaded(catching: disk.read) }.value
+        switch a { case .success(let row): _ = row.name
+        case .failure: break } }
+      func trailing() async { let a = await Task.detached { Loaded { try disk.read() } }.value
+        if case .success(let row) = a { row.open() } }
+      func written() { if case .success(let row) = disk.loaded() { row.open() } }
+      func own() { let a = Result { Row() }; _ = a.name }
+      func mine() { if case .success(let row) = Mine { Row() } { row.open() } }
+      func job() { if case .success(let row) = Fixed { Row() } { row.open() } }
+    }
+    private typealias Loaded<T> = Swift.Result<T, any Error>
+    extension Store { typealias Mine<T> = Result<T, Error>
+      typealias Fixed<T> = Swift.Result<Decoy, Error> }
+    """,
+    "Holders.swift": """
+    final class Events { func change() {}
+      static let marks = NSHashTable<Mark>.weakObjects()
+      static func fired(_ p: UnsafeRawPointer) { Unmanaged<Events>.fromOpaque(p).takeUnretainedValue().change() }
+      func kept(_ p: UnsafeRawPointer) { let one = Unmanaged<Events>.fromOpaque(p).takeRetainedValue(); one.change() }
+      func opaque(_ p: UnsafeRawPointer) { Unmanaged<Events>.fromOpaque(p).change() }
+      func seen() -> Bool { Events.marks.allObjects.contains { mark in mark.shown } }
+      func table() { Events.marks.shown; Events.marks.allObjects.shown }
+      func compared(a: Int, b: Int) -> Bool { a < b }
+    }
+    final class Mark: NSView { var shown = true }
+    """,
+    "Lists.swift": """
+    func whole(_ disk: Disk) { _ = disk.rows.map { rows in rows.last?.open() } }
+    func numbered(_ disk: Disk) { _ = disk.rows.map { $0.tail() } }
+    func after(_ disk: Disk) { disk.rows.map { rows in rows[0] }?.open() }
+    func given(_ rows: [Row]?) { _ = rows.map { all in all.first?.open() } }
+    func local() { let rows: [Row]? = nil; _ = rows.flatMap { all in all.first?.open() } }
+    func returned(_ disk: Disk) { _ = disk.found(1).map { all in all.first?.open() } }
+    func keyed(_ disk: Disk) { _ = disk.groups["a"].map { all in all.first?.open() } }
+    func first(_ disk: Disk) { _ = disk.lists.first.map { all in all.first?.open() } }
+    func each(_ disk: Disk) { _ = disk.rows?.map { row in row.open() } }
+    func forced(_ disk: Disk) { _ = disk.rows!.map { row in row.open() } }
+    func plain(_ disk: Disk) { _ = disk.all.map { row in row.open() } }
+    func overload(_ disk: Disk) { _ = disk.found().map { row in row.open() } }
+    func bound(_ rows: [Row]?) { guard let rows else { return }; _ = rows.map { row in row.open() } }
+    func chained(_ disk: Disk?) { _ = disk?.all.map { row in row.open() } }
+    func compact(_ disk: Disk) { _ = disk.all.map { $0 }.map { row in row.open() } }
+    func notOne(_ disk: Disk) { _ = disk.rows.map { row in row.name } }
+    func notAll(_ disk: Disk) { _ = disk.all.map { rows in rows.tail() } }
+    """,
+  ])
+  let own = CodeMap.read(sources: [
+    "Own.swift": """
+    // The same names, but the repository's own.
+    struct Row { func open() {} }
+    enum Result<T, E> { case success(Int)
+      init(_ a: () -> T) { self = .success(1) } }
+    typealias Loaded<T> = Result<T, Error>
+    func alias() { if case .success(let row) = Loaded { Row() } { row.open() } }
+    struct Unmanaged<T> { static func fromOpaque(_ a: Int) -> Unmanaged { fatalError() }
+      func takeUnretainedValue() -> Int { 0 } }
+    func taken() { Unmanaged<Row>.fromOpaque(1).takeUnretainedValue().open() }
+    """
+  ])
+  func has(_ from: String, _ wanted: String) {
+    t.expect(links(map, from: from).contains(wanted), "\(from): \(wanted) not in \(links(map, from: from))")
+  }
+  func hasNot(_ from: String, in other: CodeMap? = nil, _ unwanted: String...) {
+    let found = links(other ?? map, from: from)
+    for one in unwanted { t.expect(!found.contains { $0.contains(one) }, "\(from): \(one) in \(found)") }
+  }
+  // Called with nothing, so it is the `read` that takes nothing.
+  has("Store.named", "uses Row.name")
+  hasNot("Store.named", "Decoy")
+  for name in ["Store.trailing", "Store.written"] { has(name, "calls Row.open") }
+  // The store's own `Result`, by its name and by another.
+  has("Store.own", "uses Result.name")
+  hasNot("Store.own", "Row.name")
+  for name in ["Store.mine", "Store.job"] { hasNot(name, "Row.open") }
+  hasNot("alias", in: own, "open")
+  hasNot("taken", in: own, "open")
+
+  has("Events.fired", "calls Events.change")
+  has("Events.kept", "calls Events.change")
+  has("Events.seen", "uses Mark.shown")
+  hasNot("Events.opaque", "change")
+  hasNot("Events.table", "shown")
+
+  // A condition for the compiler doesn't make a file a program, whose names nobody else sees.
+  let conditions = CodeMap.read(sources: [
+    "Gate.swift": "#if canImport(UIKit) && !os(watchOS)\nimport UIKit\n#elseif canImport(AppKit)\nimport AppKit\n#endif\nstruct Gate { func claim() {} }",
+    "Use.swift": "func use(gate: Gate) { gate.claim() }\nfunc given(_ p: UnsafeRawPointer) {\n#if DEBUG\nUnmanaged<Gate>.fromOpaque(p)\n.takeUnretainedValue().claim()\n#endif\n}",
+  ])
+  for name in ["use", "given"] { t.expect(links(conditions, from: name).contains("calls Gate.claim"), "\(name): \(links(conditions, from: name))") }
+
+  // What a generic function of the repository's returns, by a generic type given to it.
+  let decoded = CodeMap.read(sources: ["Read.swift": """
+    struct Box<T> { var item: T }
+    struct Root { var name = "" }
+    struct Reader { func decode<T>(_ type: T.Type, from text: String) -> T { fatalError() } }
+    func read() { let box = Reader().decode(Box<Root>.self, from: "a"); _ = box.item.name }
+    """])
+  for one in ["uses Box.item", "uses Root.name"] { t.expect(links(decoded, from: "read").contains(one), "\(one): \(links(decoded, from: "read"))") }
+
+  // The closure gets the whole list, and what it returns isn't in one.
+  for name in ["whole", "after", "given", "local", "returned", "keyed", "first"] { has(name, "calls Row.open") }
+  has("numbered", "calls Array.tail")
+  for name in ["each", "forced", "plain", "overload", "bound", "chained", "compact"] { has(name, "calls Row.open") }
+  hasNot("notOne", "Row.name", "Decoy")
+  hasNot("notAll", "tail")
+}
+
 /// What a `catch` is given, and which of several of one name a call is of.
 func codeMapCallsTests(_ t: T) throws {
   let map = CodeMap.read(sources: [
@@ -1098,8 +1227,13 @@ func codeMapBrokenTests(_ t: T) throws {
       switch a { case .b: let c = d; default: let e = [f: g, h: i] ?? []; final.j = open } ; Task.detached(k: 1, operation: { if l { .m } else { nil } }).value
       Binding(get: { a.b }, set: { $0.c }); d.map(E.f); let g = Array(h)[i], j = k ? [] : l ?? .m; func n<O, P: Q>(_ o: O) -> P {}; n(n(n(o))) } }
     """
+  let wrapped = """
+    private typealias A<T> = Swift.Result<T, any E>; typealias B<T> = Result<[T], F>; typealias C<T> = C<C<T>>
+    func f(a: [G]? = nil) -> A<G>? { let b: [G]? = a.map { $0.h }, c = Task.detached { A(catching: d.e) }.value; if case .success(let i) = A { try j() } { i.k }
+      Unmanaged<L>.fromOpaque(m).takeUnretainedValue().n(); NSHashTable<O>.weakObjects().allObjects.map { p in p.q }; r?.s!.map(\\.t); u[v].flatMap { [w: $0] } }
+    """
   // Cut off anywhere, and with any piece of it missing.
-  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift), ("A.swift", paths), ("A.swift", settled), ("A.swift", inferred)] {
+  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift), ("A.swift", paths), ("A.swift", settled), ("A.swift", inferred), ("A.swift", wrapped)] {
     let bytes = Array(text.utf8)
     for n in 0...bytes.count {
       let cut = String(decoding: bytes[..<n], as: UTF8.self)
@@ -1149,6 +1283,9 @@ func codeMapBrokenTests(_ t: T) throws {
     ("A.swift", "func f<T>(_ a: T, _ b: T) -> T { a }\nfunc g() { " + many("f(1, ", 8_000 / part)), ("A.swift", "func f<T>(_ a: () -> T) -> T { a() }\nfunc g() { " + many("f { ", 8_000 / part)),
     ("A.swift", "struct A { func f(_ a: A) -> A { a }\nfunc f(_ a: Int) -> Int { a } }\nfunc g(a: A) { " + many("a.f(", 8_000 / part) + "a"), ("A.swift", "let a: " + many("A<", 10_000 / part)),
     ("A.swift", "func f<T>(_ a: T) -> T { a }\n" + (0..<4_000 / part).map { "let a\($0) = f(a\($0 + 1))" }.joined(separator: "\n")),
+    ("A.swift", "struct A { let b: [A]? }\nfunc g(a: A) { " + many("a.b.map { a in a.b.map { ", 8_000 / part)), ("A.swift", "let a: [A]?\nfunc g() { a" + many(".map { $0 }", 10_000 / part)),
+    ("A.swift", many("typealias A<T> = Swift.Result<T, E>\n", 4_000 / part) + many("A { ", 8_000 / part)), ("A.swift", "typealias A<T> = [A<T>: A<T>]\nlet a: " + many("A<", 10_000 / part)),
+    ("A.swift", many("Unmanaged<A>.b(", 10_000 / part)), ("A.swift", many("NSHashTable<", 10_000 / part) + many(">.a", 10_000 / part)),
     ("a.ts", many("(a) => ", 20_000 / part)), ("a.ts", many("for (const a of (", 20_000 / part)), ("a.ts", many("interface A { b: { ", 20_000 / part)), ("a.ts", many("a = {b: ", 20_000 / part)),
     ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000 / part) + many("s.a\n", 15_000 / part)),
     ("a.tsx", "const a = " + many("<a>", 5_000 / part)), ("a.tsx", many("const a = <b>{", 300 / part)),
