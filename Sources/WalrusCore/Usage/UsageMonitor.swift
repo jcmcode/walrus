@@ -60,15 +60,9 @@ public final class UsageMonitor {
   @ObservationIgnored private var cacheLoaded = false
 
   /// Cheap: no disk IO here. The cache loads in a background task.
-  public convenience init(hub: UsageHub? = nil, cacheDir: URL = UsageCache.dir, isolated: Bool = false) {
-    self.init(hub: hub, cacheDir: cacheDir, isolated: isolated) {
-      [UsageReaders.codex(), UsageReaders.claude()].compactMap { $0 }
-    }
-  }
-
   package init(
-    hub: UsageHub?, cacheDir: URL, isolated: Bool = false,
-    fileReader: @escaping @Sendable () -> [UsageSnapshot]
+    hub: UsageHub? = nil, cacheDir: URL = UsageCache.dir, isolated: Bool = false,
+    fileReader: @escaping @Sendable () -> [UsageSnapshot] = { [UsageReaders.codex(), UsageReaders.claude()].compactMap { $0 } }
   ) {
     self.hub = hub ?? UsageHub.shared
     self.cacheDir = cacheDir

@@ -280,7 +280,7 @@ func adapterRuntimeTests(_ t: T) throws {
   let codex = dir.appendingPathComponent("codex")
   codexSpec.env["PATH"] = dir.path
   func codexPath(_ executable: String, base: [String: String] = [:]) -> String? {
-    ACPAgent.launchEnvironment(for: codexSpec, executable: executable, base: base)["CODEX_PATH"]
+    ACPAgent.launchSetup(for: codexSpec, executable: executable, base: base).env["CODEX_PATH"]
   }
   t.eq(codexPath(adapter), nil)
   try writeExecutable(codex, "exit 0")

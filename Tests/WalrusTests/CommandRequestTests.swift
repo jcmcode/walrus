@@ -20,17 +20,6 @@ func commandRequestTests(_ t: T) throws {
   t.eq(fields(agy), ["WaitMsBeforeAsync=500"])
   t.eq(fields(request(#"{"command":"ls","env":{"A":"/b"},"x":null}"#)), [#"env={"A":"/b"}"#, "x=null"])
 
-  // The one-line preview is the command as sent: nothing stripped, nothing left out unsaid.
-  func preview(_ command: String) -> String? {
-    let input = String(decoding: (try? JSONEncoder().encode(["command": command])) ?? Data(), as: UTF8.self)
-    return CommandRequest.preview(of: ToolInfo(id: "1", title: "Tool", kind: "execute", status: "pending", rawInput: input))
-  }
-  t.eq(preview("rm -rf **/build"), "Asks to run rm -rf **/build")
-  t.eq(preview("python __main__.py"), "Asks to run python __main__.py")
-  t.eq(preview("# list files\nrm -rf dist"), "Asks to run a 2-line command")
-  t.eq(preview("ls\u{200B}"), #"Asks to run ls\u{200B}"#)
-  t.expect(preview("") == nil, "nothing to run")
-
   // Anything not plainly one shell command is left to be shown whole.
   t.expect(request(#"{"command":"drop","description":"sent"}"#, kind: "other") == nil, "only shell requests")
   t.expect(request(#"{"command":"drop"}"#, kind: nil) == nil, "an unknown kind is not a shell request")

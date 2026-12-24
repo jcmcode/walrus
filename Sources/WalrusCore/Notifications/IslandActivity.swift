@@ -174,44 +174,25 @@ package struct IslandActivity: Equatable {
     _ options: [PermissionOption],
     maxInline: Int = 3
   ) -> (inline: [(option: PermissionOption, label: String)], overflow: [PermissionOption]) {
-    guard !options.isEmpty else { return ([], []) }
-
     // When more than `maxInline` options exist, prioritize the primary allow and primary
     // reject so neither decision is silently hidden off-card.
-    let chosen: [PermissionOption]
-    let remaining: [PermissionOption]
-    if options.count <= maxInline {
-      chosen = options
-      remaining = []
-    } else {
-      var picked: [PermissionOption] = []
-      var pickedIDs: Set<String> = []
-      if let primaryAllow = options.first(where: { $0.kind == "allow_once" })
-        ?? options.first(where: { $0.kind.hasPrefix("allow") })
-      {
-        picked.append(primaryAllow)
-        pickedIDs.insert(primaryAllow.id)
+    var chosen = options
+    if options.count > maxInline {
+      func primary(_ kind: String) -> PermissionOption? {
+        options.first { $0.kind == kind + "_once" } ?? options.first { $0.kind.hasPrefix(kind) }
       }
-      if picked.count < maxInline,
-        let primaryReject = options.first(where: { $0.kind == "reject_once" })
-          ?? options.first(where: { $0.kind.hasPrefix("reject") })
-      {
-        picked.append(primaryReject)
-        pickedIDs.insert(primaryReject.id)
+      chosen = Array([primary("allow"), primary("reject")].compactMap { $0 }.prefix(maxInline))
+      for opt in options where chosen.count < maxInline && !chosen.contains(where: { $0.id == opt.id }) {
+        chosen.append(opt)
       }
-      for opt in options where picked.count < maxInline && !pickedIDs.contains(opt.id) {
-        picked.append(opt)
-        pickedIDs.insert(opt.id)
-      }
-      chosen = picked
-      remaining = options.filter { !pickedIDs.contains($0.id) }
     }
+    let chosenIDs = Set(chosen.map(\.id))
 
     // Only shorten labels if they stay unambiguous across the inline buttons.
     let rawShort = chosen.map { shortLabel(for: $0) }
     let hasCollision = Set(rawShort.map { $0.lowercased() }).count != rawShort.count
     var inline: [(PermissionOption, String)] = []
-    var overflow = remaining
+    var overflow = options.filter { !chosenIDs.contains($0.id) }
     if hasCollision {
       for opt in chosen {
         if opt.name.count <= 22 && !inline.contains(where: { $0.1.lowercased() == opt.name.lowercased() }) {
@@ -281,15 +262,8 @@ package struct IslandActivity: Equatable {
   }
 
   private static func currentTurnTail(_ items: [ChatItem], limit: Int) -> ArraySlice<ChatItem> {
-    guard !items.isEmpty else { return items[...] }
-    let floor = max(items.startIndex, items.endIndex - limit)
-    var start = items.endIndex
-    while start > floor {
-      let prev = items.index(before: start)
-      if items[prev].kind == .user { break }
-      start = prev
-    }
-    return items[start..<items.endIndex]
+    let tail = items.suffix(limit)
+    return tail.lastIndex { $0.kind == .user }.map { tail[($0 + 1)...] } ?? tail
   }
 
   /// Single-pass bounded preview extractor: stops reading as soon as `maxLength` display
@@ -309,14 +283,7 @@ package struct IslandActivity: Equatable {
     }
 
     // Skip blank leading lines and leading whitespace within the scan budget.
-    while i < end && scanned < maxScan {
-      let ch = text[i]
-      if ch.isWhitespace || ch.isNewline {
-        _ = advance()
-      } else {
-        break
-      }
-    }
+    while i < end && scanned < maxScan && text[i].isWhitespace { _ = advance() }
     guard i < end && scanned < maxScan else { return "" }
 
     // Skip leading markdown heading/quote/bullet markers in one forward pass (no copies).

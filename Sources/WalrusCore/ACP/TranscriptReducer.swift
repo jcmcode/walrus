@@ -314,7 +314,7 @@ public struct TranscriptReducer: Sendable {
     func gauge(_ name: String, _ w: JSON) -> UsageGauge? {
       guard let u = w["utilization"]?.double else { return nil }
       return UsageGauge(
-        label: windowLabel(name), percent: u * 100,
+        label: UsageMerge.normalizeLabel(name), percent: u * 100,
         resetsAt: w["resetsAt"]?.double.map { Date(timeIntervalSince1970: $0) })
     }
     if let windows = j["unifiedWindows"]?.object {
@@ -322,42 +322,6 @@ public struct TranscriptReducer: Sendable {
     }
     if let type = j["rateLimitType"]?.string, let g = gauge(type, j) { return [g] }
     return []
-  }
-
-  public static func windowLabel(_ name: String) -> String {
-    switch name {
-    case "five_hour": return "5h"
-    case "seven_day": return "7d"
-    case "seven_day_opus": return "7d opus"
-    case "seven_day_sonnet": return "7d sonnet"
-    default:
-      return name.replacingOccurrences(of: "seven_day", with: "7d")
-        .replacingOccurrences(of: "five_hour", with: "5h")
-        .replacingOccurrences(of: "_", with: " ")
-    }
-  }
-}
-
-extension TranscriptReducer {
-  /// Combine our cached transcript with a `session/load` replay.
-  ///
-  /// The cache is authoritative (it has tool calls/diffs agents don't replay).
-  /// But if the replay has more user turns than the cache (the conversation
-  /// continued elsewhere, e.g. in the agent's own TUI), the extra turns are
-  /// appended after the cache. Turns are aligned by user-message text order.
-  public static func mergeReplay(cache: [ChatItem], replay: [ChatItem]) -> [ChatItem] {
-    if cache.isEmpty { return replay }
-    func norm(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
-    let cachedUsers = cache.filter { $0.kind == .user }.map { norm($0.text) }
-    let replayUserIdx = replay.indices.filter { replay[$0].kind == .user }
-    let replayUsers = replayUserIdx.map { norm(replay[$0].text) }
-    guard replayUsers.count > cachedUsers.count else { return cache }
-    if cachedUsers.isEmpty { return cache + replay }  // cache held only notices
-    // Index (into replayUsers) of the last cached user turn found in the replay.
-    let matched = replayUsers.prefix(cachedUsers.count).elementsEqual(cachedUsers)
-      ? cachedUsers.count - 1 : replayUsers.lastIndex(of: cachedUsers[cachedUsers.count - 1])
-    guard let m = matched, m + 1 < replayUserIdx.count else { return cache }
-    return cache + replay[replayUserIdx[m + 1]...]
   }
 }
 

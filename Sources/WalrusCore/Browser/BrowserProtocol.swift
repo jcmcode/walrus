@@ -91,12 +91,6 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
   case console(clear: Bool)
   case close
 
-  /// Only `browser_navigate` with a URL starts a browser; the rest need one open.
-  public var opensBrowser: Bool {
-    if case .navigate = self { return true }
-    return false
-  }
-
   /// Calls that only look at the page. They keep working while the user has taken over.
   /// Clearing the console changes what the user sees, and an element screenshot scrolls the
   /// element into view, so those don't count.

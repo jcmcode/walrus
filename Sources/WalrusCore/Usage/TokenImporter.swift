@@ -30,9 +30,8 @@ package struct TokenImporter: Sendable {
   }
 
   package static func findZstd() -> String? {
-    let path = (Shell.environment["PATH"] ?? "").split(separator: ":").map(String.init)
-    return (path + ["/opt/homebrew/bin", "/usr/local/bin"]).map { $0 + "/zstd" }
-      .first { FileManager.default.isExecutableFile(atPath: $0) }
+    Shell.which("zstd")
+      ?? ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"].first { FileManager.default.isExecutableFile(atPath: $0) }
   }
 
   package func run(_ ledger: TokenLedger, progress: @escaping @Sendable (Int, Int) -> Void = { _, _ in }) throws -> Result {

@@ -697,7 +697,7 @@ func subagentBridgeTests(_ t: T) throws {
     childSession.send("count")
     let followupWait = try callTool("wait_agents", ["subagent_ids": [.string(subID)], "timeout_seconds": 3])
     t.eq(followupWait["timed_out"]?.bool, false)
-    let result = followupWait["subagents"]?[0]
+    let result = followupWait["subagents"]?.array?.first
     t.eq(result?["status"]?.string, "idle")
     t.eq(result?["output"]?.string, "prompts=4")
     t.eq(result?["error"], nil)
@@ -734,7 +734,7 @@ func subagentBridgeTests(_ t: T) throws {
     childSession.send("count")
     let disconnected = try callTool("wait_agents", ["subagent_ids": [.string(subID)], "timeout_seconds": 3])
     t.eq(disconnected["timed_out"]?.bool, false)
-    t.eq(disconnected["subagents"]?[0]?["status"]?.string, "error")
+    t.eq(disconnected["subagents"]?.array?.first?["status"]?.string, "error")
 
     // 3e. Parallel async spawn + wait_agents
     let bg1 = try callTool("spawn_agent", ["agent": "agy", "prompt": "hi 1", "wait": false])

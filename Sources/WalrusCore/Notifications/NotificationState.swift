@@ -119,15 +119,6 @@ package struct NotificationState: Codable, Equatable, Sendable {
     on ? muted.insert(thread).inserted : muted.remove(thread) != nil
   }
 
-  /// Forget threads that no longer exist.
-  @discardableResult
-  package mutating func prune(keeping threads: Set<UUID>) -> Bool {
-    let kept = muted.intersection(threads)
-    guard kept != muted else { return false }
-    muted = kept
-    return true
-  }
-
   package static func load(from url: URL) -> NotificationState {
     guard let data = try? Data(contentsOf: url) else { return NotificationState() }
     return (try? JSONDecoder().decode(NotificationState.self, from: data)) ?? NotificationState()

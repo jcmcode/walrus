@@ -313,10 +313,6 @@ MainActor.assumeIsolated {
       smokeHost = host
     } catch {
       print("!!! failed to start the walrus MCP bridge: \(error)")
-      bridge.stop()
-      iso.cleanup()
-      smokeBridgeToStop = nil
-      smokeTempDirToRemove = nil
       exit(1)
     }
   }
@@ -345,10 +341,6 @@ MainActor.assumeIsolated {
   @MainActor func finish(_ code: Int32) -> Never {
     smokeHost?.shutdownAll()
     session.shutdown()
-    smokeBridgeToStop?.stop()
-    smokeTempDirToRemove?.cleanup()
-    smokeBridgeToStop = nil
-    smokeTempDirToRemove = nil
     exit(code)
   }
   session.onTurnEnd = { _, reason in
@@ -383,10 +375,12 @@ MainActor.assumeIsolated {
     }
   }
   var prompt = prompt
-  if rambleMode {
+  if isHelper {
     session.preferReadOnlyMode = true
     session.extraReadRoots = [cwd]
     session.autoApproveWalrusTools = false  // like the app: never approve planner tools by title
+  }
+  if rambleMode {
     let brief = RambleProjectBrief(
       name: (cwd as NSString).lastPathComponent, path: cwd, files: FileIndex.list(cwd: cwd),
       instructionFiles: ["AGENTS.md", "CLAUDE.md"].filter {
@@ -398,9 +392,6 @@ MainActor.assumeIsolated {
       defaultAgent: config.defaultAgent)
   }
   if statusMode {
-    session.preferReadOnlyMode = true
-    session.extraReadRoots = [cwd]
-    session.autoApproveWalrusTools = false
     let digest: StatusDigest.Result
     // The built-in demo is a made-up "demo-app"; anything else is named after the --cwd folder.
     let projectName = prompt == "demo" ? "demo-app" : (cwd as NSString).lastPathComponent

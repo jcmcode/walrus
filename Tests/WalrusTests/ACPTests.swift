@@ -9,9 +9,9 @@ func acpJSONTests(_ t: T) throws {
   t.eq(j["a"], .int(1))
   t.eq(j["a"]?.int, 1)
   t.eq(j["b"]?.string, "x")
-  t.eq(j["c"]?[0]?.bool, true)
-  t.expect(j["c"]?[1]?.isNull == true)
-  t.eq(j["c"]?[2]?.double, 1.5)
+  t.eq(j["c"]?.array?[0].bool, true)
+  t.expect(j["c"]?.array?[1].isNull == true)
+  t.eq(j["c"]?.array?[2].double, 1.5)
   t.eq(j["d"]?["e"]?.int, -2)
   t.expect(j["missing"] == nil)
   // Round trip keeps ints as ints and stays on one line.
@@ -290,28 +290,6 @@ func acpIDTests(_ t: T) throws {
   t.expect(RPCConnection.pendingKey(.string("01")) == nil)
 }
 
-func acpMergeReplayTests(_ t: T) throws {
-  func u(_ s: String) -> ChatItem { ChatItem(kind: .user, text: s) }
-  func a(_ s: String) -> ChatItem { ChatItem(kind: .assistant, text: s) }
-  let tool = ChatItem(kind: .tool, tool: ToolInfo(id: "t", title: "Edit"))
-  let cache = [u("one"), tool, a("r1")]
-  // Same turns: keep the cache (it has the tool call).
-  t.eq(TranscriptReducer.mergeReplay(cache: cache, replay: [u("one"), a("r1")]), cache)
-  // Continued in the TUI: append only the new turns, keeping cached tools.
-  let merged = TranscriptReducer.mergeReplay(
-    cache: cache, replay: [u("one "), a("r1"), u("two"), a("r2"), u("three"), a("r3")])
-  t.eq(merged.map(\.text), ["one", "", "r1", "two", "r2", "three", "r3"])
-  t.eq(merged[1].kind, .tool)
-  // Prefix mismatch: align on the last cached user text.
-  let m2 = TranscriptReducer.mergeReplay(
-    cache: [u("x"), a("1"), u("two"), a("2")], replay: [u("y"), u("two"), a("2"), u("next"), a("3")])
-  t.eq(m2.map(\.text), ["x", "1", "two", "2", "next", "3"])
-  // No alignment possible: keep the cache.
-  t.eq(TranscriptReducer.mergeReplay(cache: [u("a")], replay: [u("b"), u("c")]).map(\.text), ["a"])
-  // Empty cache: the replay.
-  t.eq(TranscriptReducer.mergeReplay(cache: [], replay: [u("q")]).map(\.text), ["q"])
-}
-
 /// Re-arm on willSet so multiple mutations in one run loop count separately.
 @MainActor
 private final class ObservationCount {
@@ -486,7 +464,7 @@ func replayFixture(_ agent: String, _ scenario: String) throws -> FixtureReplay 
     switch (dir, m) {
     case ("out", .request(let id, let method, let params)):
       methodsByID[id] = method
-      if method == "session/prompt", let t = params["prompt"]?[0]?["text"]?.string {
+      if method == "session/prompt", let t = params["prompt"]?.array?.first?["text"]?.string {
         r.reducer.append(ChatItem(kind: .user, text: t))
       }
     case ("in", .notification("session/update", let params)):

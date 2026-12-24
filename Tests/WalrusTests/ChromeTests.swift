@@ -45,14 +45,14 @@ func chromeTests(_ t: T) throws {
   t.eq(g.unstaged, 2)
   t.eq(g.untracked, 1)
   t.eq(g.syncLabel, "↑2 ↓1")
-  t.expect(g.canPush && g.canPull && g.canCommit)
+  t.expect(g.canPush && g.canPull)
 
   var clean = GitStatus()
   clean.branch = "main"
   clean.upstream = "origin/main"
   let c = GitSyncSummary(clean)
   t.eq(c.syncLabel, "")
-  t.expect(!c.canPush && !c.canPull && !c.canCommit)
+  t.expect(!c.canPush && !c.canPull)
 
   var unpublished = GitStatus()
   unpublished.branch = "new"

@@ -64,9 +64,6 @@ package struct LineIndex: Equatable, Sendable {
     return lo + 1
   }
 
-  /// The 1-based column of `offset`, in UTF-16 units.
-  package func column(at offset: Int) -> Int { offset - starts[line(at: offset) - 1] + 1 }
-
   /// 1-based lines `range` touches. A selection ending at the start of a line doesn't
   /// include that line: dragging over three whole lines selects three, not four.
   package func lines(in range: NSRange) -> ClosedRange<Int> {

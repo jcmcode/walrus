@@ -82,8 +82,7 @@ package enum EditorHandoff {
     guard !typed.hasPrefix("/"), !typed.isEmpty,
       !prompt.components(separatedBy: .newlines).contains(where: { $0.hasPrefix(contextLabel) })
     else { return prompt }
-    var line = contextLabel
-    line += s.reference
+    var line = contextLabel + s.reference
     if s.text != nil { line += s.exact.map { " (selected `\($0)`)" } ?? " (selected)" } else if let at = s.lines { line += ", cursor on line \(at.lowerBound)" }
     // The agent reads the disk. Lines it can't see there have to come with the prompt.
     if s.unsaved {

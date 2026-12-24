@@ -97,18 +97,6 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
     for i in items.indices where items[i].threadID == thread { items[i].read = true }
   }
 
-  /// Mark what one subagent raised under its owning thread read (that subagent was seen).
-  /// Returns whether anything changed.
-  @discardableResult
-  public mutating func markRead(thread: UUID, session: UUID) -> Bool {
-    var changed = false
-    for i in items.indices where items[i].threadID == thread && items[i].sessionID == session && !items[i].read {
-      items[i].read = true
-      changed = true
-    }
-    return changed
-  }
-
   public mutating func markAllRead() {
     for i in items.indices { items[i].read = true }
   }
