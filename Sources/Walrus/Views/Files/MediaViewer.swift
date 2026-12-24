@@ -140,12 +140,7 @@ final class MediaViewer {
 
   func copyPicture() { picture?.copy(nil) }
 
-  func move(into container: NSView) {
-    view.removeFromSuperview()
-    view.frame = container.bounds
-    view.autoresizingMask = [.width, .height]
-    container.addSubview(view)
-  }
+  func move(into container: NSView) { container.fill(with: view) }
 
   /// ⌘+, ⌘− and ⌘0, only while the keyboard is in `view`: elsewhere they size the text.
   fileprivate static func zoom(for event: NSEvent, in view: NSView) -> Zoom? {
@@ -208,12 +203,9 @@ struct SVGPreview: View {
       MediaViewerView(viewer: viewer, wantsKeyboard: { !doc.drawingFailed && wantsKeyboard() })
         .opacity(broken ? 0 : 1).allowsHitTesting(!broken).accessibilityHidden(broken)
       if broken {
-        VStack(spacing: 8) {
-          Image(systemName: "photo").font(.system(size: 18))
-          Text("This SVG can't be drawn").font(Theme.ui(12.5))
-          Button("Show Code") { doc.mode = .edit }.font(Theme.ui(11.5))
+        DocumentNotice("This SVG can't be drawn", symbol: "photo") {
+          Button("Show Code") { doc.mode = .edit }
         }
-        .foregroundStyle(Theme.textMuted)
       }
     }
     .background(Theme.bg)
@@ -480,9 +472,7 @@ struct MediaControls: View {
 
   private func button(_ symbol: String, _ help: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
-      Image(systemName: symbol).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon(symbol, size: 9.5)
     }
     .buttonStyle(.plain)
     .help(help)

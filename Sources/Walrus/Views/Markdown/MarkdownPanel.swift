@@ -250,7 +250,7 @@ struct MarkdownTabBar: View {
         EditorPaneCommands(dock: dock, pane: pane.id)
       }
     } label: {
-      markdownBarIcon("plus")
+      paneBarIcon("plus")
     }
     .menuStyle(.button).buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -261,7 +261,7 @@ struct MarkdownTabBar: View {
 
   private var splitMenu: some View {
     Menu { EditorPaneCommands(dock: dock, pane: pane.id) } label: {
-      markdownBarIcon("rectangle.split.2x1")
+      paneBarIcon("rectangle.split.2x1")
     }
     .menuStyle(.button).buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -274,7 +274,7 @@ struct MarkdownTabBar: View {
     _ symbol: String, help: String, keys: String? = nil, action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
-      markdownBarIcon(symbol)
+      paneBarIcon(symbol)
     }
     .buttonStyle(.plain)
     .help(keys.map { "\(help) (\($0))" } ?? help)
@@ -329,7 +329,6 @@ private struct MarkdownTab: View {
   let inUse: Bool
   let drop: DragPreview<PaneDropZone>
   @State private var hovered = false
-  @State private var closeHovered = false
 
   var body: some View {
     HStack(spacing: 5) {
@@ -355,19 +354,8 @@ private struct MarkdownTab: View {
         if doc.isDirty && !hovered {
           Circle().fill(Theme.textDim).frame(width: 6, height: 6)
         } else {
-          Button { model.closeMarkdown(doc, in: dock, pane: pane) } label: {
-            Image(systemName: "xmark")
-              .font(.system(size: 8, weight: .bold))
-              .foregroundStyle(closeHovered ? Theme.text : Theme.textMuted)
-              .frame(width: 15, height: 15)
-              .background(closeHovered ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .onHover { closeHovered = $0 }
-          .opacity(hovered || selected ? 1 : 0)
-          .help("Close")
-          .accessibilityLabel("Close \(doc.title)")
+          TabCloseButton(label: "Close \(doc.title)") { model.closeMarkdown(doc, in: dock, pane: pane) }
+            .opacity(hovered || selected ? 1 : 0)
         }
       }
       .frame(width: 15, height: 15)
@@ -477,18 +465,11 @@ struct MarkdownDocumentPane: View {
 
   @ViewBuilder private var content: some View {
     if let error = doc.loadError {
-      VStack(spacing: 8) {
-        Image(systemName: "exclamationmark.triangle").font(.system(size: 18)).foregroundStyle(Theme.textMuted)
-        Text(error).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted).multilineTextAlignment(.center)
-        HStack(spacing: 8) {
-          Button("Try Again") { doc.reloadFromDisk() }
-          // Binary, too large, or another encoding: something else can show it.
-          if let url = doc.url, !doc.missing { Button("Open Externally") { model.openInExternalEditor(url) } }
-        }
-        .font(Theme.ui(11.5))
+      DocumentNotice(error) {
+        Button("Try Again") { doc.reloadFromDisk() }
+        // Binary, too large, or another encoding: something else can show it.
+        if let url = doc.url, !doc.missing { Button("Open Externally") { model.openInExternalEditor(url) } }
       }
-      .padding(20)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else if !doc.loaded {
       // Read off the main thread; typing before it arrives would be overwritten.
       ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -572,14 +553,11 @@ struct MarkdownDocumentPane: View {
   /// Reload drops unsaved edits, so ask first when there are any.
   private func confirmReload() {
     guard doc.isDirty else { return doc.reloadFromDisk() }
-    let alert = NSAlert()
-    alert.messageText = "Reload \(doc.title) from disk?"
-    alert.informativeText = "Your unsaved changes will be lost."
-    alert.addButton(withTitle: "Cancel")
-    let reload = alert.addButton(withTitle: "Reload")
-    reload.hasDestructiveAction = true
     let doc = doc
-    alert.run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
+    NSAlert(
+      "Reload \(doc.title) from disk?", "Your unsaved changes will be lost.",
+      buttons: ["Cancel", "Reload"], destructive: 1
+    ).run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
   }
 
   private func errorBanner(_ error: String) -> some View {
@@ -661,40 +639,20 @@ private struct MarkdownToolbar: View {
   }
 
   private func modePicker(labels: Bool) -> some View {
-    HStack(spacing: 2) {
-      ForEach(doc.modes, id: \.self) { m in
-        Button {
-          doc.mode = m
-          if m == .preview { doc.lineJump = nil }
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: m.markdownSymbol).font(.system(size: 10, weight: .medium))
-            if labels { Text(m.markdownLabel).font(Theme.ui(11, doc.mode == m ? .semibold : .medium)) }
-          }
-          .foregroundStyle(doc.mode == m ? Theme.text : Theme.textMuted)
-          .padding(.horizontal, labels ? 8 : 6)
-          .frame(height: 20)
-          .background(doc.mode == m ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("\(m.markdownLabel) (⇧⌘P cycles)")
-        .accessibilityLabel(m.markdownLabel)
-        .accessibilityAddTraits(doc.mode == m ? .isSelected : [])
-      }
+    EditorModePicker(
+      modes: doc.modes, selection: doc.mode, labels: labels,
+      symbol: \.markdownSymbol, label: \.markdownLabel, help: { "\($0.markdownLabel) (⇧⌘P cycles)" }
+    ) { m in
+      doc.mode = m
+      if m == .preview { doc.lineJump = nil }
     }
-    .padding(2)
-    .outlined(Theme.bg, radius: Theme.corner(5))
-    .fixedSize()
   }
 
   /// Name the file in the message box of the chat beside it.
   @ViewBuilder private var mentionButton: some View {
     if let chat = model.chromeThread, let url = doc.url {
       Button { model.insertIntoComposer("@\(model.editorPath(url, in: chat.cwd) ?? url.path) ", thread: chat.id) } label: {
-        Image(systemName: "at").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent)
-          .frame(width: 22, height: 20)
-          .contentShape(Rectangle())
+        paneBarIcon("at", size: 11, color: Theme.accent)
       }
       .buttonStyle(.plain)
       .help("Mention in “\(chat.title)”")
@@ -740,7 +698,7 @@ private struct MarkdownToolbar: View {
         Button("Reload from Disk", action: reload)
       }
     } label: {
-      markdownBarIcon("ellipsis")
+      paneBarIcon("ellipsis")
     }
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
@@ -749,12 +707,84 @@ private struct MarkdownToolbar: View {
   }
 }
 
-private func markdownBarIcon(_ symbol: String) -> some View {
+func paneBarIcon(_ symbol: String, size: CGFloat = 10.5, color: Color = Theme.textMuted) -> some View {
   Image(systemName: symbol)
-    .font(.system(size: 10.5, weight: .semibold))
-    .foregroundStyle(Theme.textMuted)
+    .font(.system(size: size, weight: .semibold))
+    .foregroundStyle(color)
     .frame(width: 22, height: 20)
     .contentShape(Rectangle())
+}
+
+struct EditorModePicker: View {
+  let modes: [EditorMode]
+  let selection: EditorMode
+  var labels = false
+  var height: CGFloat = 20
+  var iconWidth: CGFloat? = nil
+  var symbol: (EditorMode) -> String
+  var label: ((EditorMode) -> String)? = nil
+  var help: (EditorMode) -> String
+  let onSelect: (EditorMode) -> Void
+
+  var body: some View {
+    HStack(spacing: 2) {
+      ForEach(modes, id: \.self) { m in
+        let active = selection == m
+        Button { onSelect(m) } label: {
+          HStack(spacing: 4) {
+            Image(systemName: symbol(m)).font(.system(size: 10, weight: .medium))
+            if labels, let label { Text(label(m)).font(Theme.ui(11, active ? .semibold : .medium)) }
+          }
+          .foregroundStyle(active ? Theme.text : Theme.textMuted)
+          .padding(.horizontal, iconWidth == nil ? (labels ? 8 : 6) : 0)
+          .frame(width: iconWidth, height: height)
+          .background(active ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help(m))
+        .accessibilityLabel(label?(m) ?? help(m))
+        .accessibilityAddTraits(active ? .isSelected : [])
+      }
+    }
+    .padding(2)
+    .outlined(Theme.bg, radius: Theme.corner(5))
+    .fixedSize()
+  }
+}
+
+struct DocumentNotice<Actions: View>: View {
+  let message: String
+  var symbol = "exclamationmark.triangle"
+  @ViewBuilder var actions: Actions
+
+  init(_ message: String, symbol: String = "exclamationmark.triangle", @ViewBuilder actions: () -> Actions = { EmptyView() }) {
+    self.message = message
+    self.symbol = symbol
+    self.actions = actions()
+  }
+
+  var body: some View {
+    VStack(spacing: 8) {
+      Image(systemName: symbol).font(.system(size: 18)).foregroundStyle(Theme.textMuted)
+      Text(message).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted).multilineTextAlignment(.center)
+      if Actions.self != EmptyView.self {
+        HStack(spacing: 8) { actions }.font(Theme.ui(11.5))
+      }
+    }
+    .padding(20)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+}
+
+extension NSView {
+  /// Reparents `child` to fill this view's bounds and resize with it.
+  func fill(with child: NSView) {
+    child.removeFromSuperview()
+    child.frame = bounds
+    child.autoresizingMask = [.width, .height]
+    addSubview(child)
+  }
 }
 
 extension MarkdownDocument {

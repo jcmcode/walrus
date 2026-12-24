@@ -378,15 +378,8 @@ extension AppModel {
 
   /// A user-picked document may live outside the checkout.
   func choosePanelDocuments(contentTypes: [UTType] = MarkdownPanelActions.contentTypes) {
-    let panel = NSOpenPanel()
-    panel.directoryURL = (activeProject ?? newThreadTarget).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
-    panel.canChooseFiles = true
-    panel.canChooseDirectories = false
-    panel.allowsMultipleSelection = true
-    panel.allowedContentTypes = contentTypes
-    panel.prompt = "Open"
-    guard panel.runModal() == .OK else { return }
-    for url in panel.urls { openPanelDocument(url.path) }
+    let folder = (activeProject ?? newThreadTarget).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+    for url in ScratchWindows.chooseFiles(in: folder, contentTypes: contentTypes) { openPanelDocument(url.path) }
   }
 
   /// ⇧⌘M: from the agents to the code and back.
@@ -715,13 +708,10 @@ extension AppModel {
 
   /// "Save changes?" as a sheet on the main window. `done(true)` once saved or discarded.
   private func confirmDiscard(_ doc: MarkdownDocument, done: @escaping (Bool) -> Void) {
-    let alert = NSAlert()
-    alert.messageText = "Save changes to \(doc.title)?"
-    alert.informativeText = "Your changes will be lost if you don't save them."
-    alert.addButton(withTitle: doc.isUntitled ? "Save…" : "Save")
-    alert.addButton(withTitle: "Cancel")
-    let discard = alert.addButton(withTitle: "Don't Save")
-    discard.hasDestructiveAction = true
+    let alert = NSAlert(
+      "Save changes to \(doc.title)?",
+      "Your changes will be lost if you don't save them.",
+      buttons: [doc.isUntitled ? "Save…" : "Save", "Cancel", "Don't Save"], destructive: 2)
     let window = mainWindow
     alert.run(on: window) { response in
       switch response {
@@ -738,15 +728,12 @@ extension AppModel {
   func confirmUnsavedMarkdownBeforeQuit() -> Bool {
     let dirty = markdownDocks.values.flatMap { $0.docs.filter(\.isDirty) }
     guard !dirty.isEmpty else { return true }
-    let alert = NSAlert()
-    alert.messageText = dirty.count == 1
-      ? "Save changes to \(dirty[0].title) before quitting?"
-      : "\(dirty.count) documents have unsaved changes"
-    alert.informativeText = "Your changes will be lost if you don't save them."
-    alert.addButton(withTitle: "Save")
-    alert.addButton(withTitle: "Cancel")
-    let discard = alert.addButton(withTitle: "Don't Save")
-    discard.hasDestructiveAction = true
+    let alert = NSAlert(
+      dirty.count == 1
+        ? "Save changes to \(dirty[0].title) before quitting?"
+        : "\(dirty.count) documents have unsaved changes",
+      "Your changes will be lost if you don't save them.",
+      buttons: ["Save", "Cancel", "Don't Save"], destructive: 2)
     switch alert.runModal() {
     case .alertFirstButtonReturn:
       return saveDirty(dirty)
@@ -788,14 +775,12 @@ extension AppModel {
     guard let dock = markdownDocks[project] else { return true }
     let dirty = dock.docs.filter(\.isDirty)
     if !dirty.isEmpty {
-      let alert = NSAlert()
-      alert.messageText = dirty.count == 1
-        ? "Save changes to \(dirty[0].title)?"
-        : "Save changes to \(dirty.count) documents?"
-      alert.informativeText = "They were open in the document panel of the project you're removing."
-      alert.addButton(withTitle: "Save")
-      let discard = alert.addButton(withTitle: "Don't Save")
-      discard.hasDestructiveAction = true
+      let alert = NSAlert(
+        dirty.count == 1
+          ? "Save changes to \(dirty[0].title)?"
+          : "Save changes to \(dirty.count) documents?",
+        "They were open in the document panel of the project you're removing.",
+        buttons: ["Save", "Don't Save"], destructive: 1)
       if alert.runModal() == .alertFirstButtonReturn, !saveDirty(dirty) { return false }
     }
     markdownDocks[project] = nil

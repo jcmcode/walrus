@@ -313,10 +313,5 @@ private struct WebViewHost: NSViewRepresentable {
     for view in container.subviews { view.removeFromSuperview() }
   }
 
-  private func attach(to container: NSView) {
-    webView.removeFromSuperview()
-    webView.frame = container.bounds
-    webView.autoresizingMask = [.width, .height]
-    container.addSubview(webView)
-  }
+  private func attach(to container: NSView) { container.fill(with: webView) }
 }

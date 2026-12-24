@@ -29,14 +29,14 @@ struct ChatSwitcher: View {
         Menu {
           ChatPaneMenu(id: model.workspace.active)
         } label: {
-          icon("ellipsis")
+          paneBarIcon("ellipsis")
         }
         .menuStyle(.button).buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Hand off, stop, close or archive this chat")
         .accessibilityLabel("Chat actions")
-        Button { model.toggleChatBesideEditor() } label: { icon("sidebar.right") }
+        Button { model.toggleChatBesideEditor() } label: { paneBarIcon("sidebar.right") }
           .buttonStyle(.plain)
           .help("Hide the chat. Its button on the right brings it back.")
           .accessibilityLabel("Hide Chat")
@@ -58,14 +58,6 @@ struct ChatSwitcher: View {
     .frame(height: 22)
     .background(Theme.bg, in: RoundedRectangle(cornerRadius: Theme.radius))
     .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
-  }
-
-  private func icon(_ symbol: String) -> some View {
-    Image(systemName: symbol)
-      .font(.system(size: 10.5, weight: .semibold))
-      .foregroundStyle(Theme.textMuted)
-      .frame(width: 22, height: 20)
-      .contentShape(Rectangle())
   }
 
   /// What closing does to a pane, in one or two words.
@@ -154,7 +146,7 @@ private struct ChatSwitcherTab: View {
   }
 }
 
-private struct TabCloseButton: View {
+struct TabCloseButton: View {
   let label: String
   var help = "Close"
   let action: () -> Void

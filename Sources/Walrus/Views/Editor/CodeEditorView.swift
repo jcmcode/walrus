@@ -228,28 +228,10 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   }
 
   private func configure() {
-    scroll.hasVerticalScroller = true
-    scroll.scrollerStyle = .overlay
-    scroll.autohidesScrollers = true
-    scroll.drawsBackground = true
-    scroll.documentView = text
+    text.configurePlainText(in: scroll)
     scroll.onTile = { [weak self] in self?.ask.placeSoon() }
-    text.minSize = .zero
-    text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
-    text.isVerticallyResizable = true
     text.textContainerInset = NSSize(width: 4, height: 8)
     text.onZoom = { [weak self] in self?.doc?.editorActions?.zoom($0) }
-    text.isRichText = false
-    text.importsGraphics = false
-    text.allowsUndo = true
-    text.usesFindBar = true
-    text.isIncrementalSearchingEnabled = true
-    text.isAutomaticQuoteSubstitutionEnabled = false
-    text.isAutomaticDashSubstitutionEnabled = false
-    text.isAutomaticTextReplacementEnabled = false
-    text.isAutomaticSpellingCorrectionEnabled = false
-    text.isContinuousSpellCheckingEnabled = false
-    text.isAutomaticLinkDetectionEnabled = false
     text.isAutomaticTextCompletionEnabled = false
     text.smartInsertDeleteEnabled = false
     ruler.host = self
@@ -283,10 +265,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   func move(into container: NSView) {
     completion.dismiss()
     let left = scroll.isAtLeft
-    scroll.removeFromSuperview()
-    scroll.frame = container.bounds
-    scroll.autoresizingMask = [.width, .height]
-    container.addSubview(scroll)
+    container.fill(with: scroll)
     ask.move(into: container)
     if left { scroll.scrollToLeft() }
   }
@@ -546,10 +525,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     text.marksCaretLine = settings.highlightsLine
     text.unit = settings.unit(detected: shared.detectedUnit)
     text.tabWidth = settings.tabWidth
-    scroll.backgroundColor = NSColor(Theme.bg)
-    text.backgroundColor = NSColor(Theme.bg)
-    text.insertionPointColor = NSColor(Theme.accent)
-    text.selectedTextAttributes = [.backgroundColor: NSColor(Theme.accent).withAlphaComponent(0.28)]
+    text.applyPlainTheme(in: scroll)
     // A little smaller than the code, as it always was beside the default size.
     ruler.font = NSFont.monospacedDigitSystemFont(ofSize: max(8, settings.fontSize - 2), weight: .regular)
     ruler.showsNumbers = settings.lineNumbers

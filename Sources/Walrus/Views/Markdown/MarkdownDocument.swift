@@ -635,12 +635,10 @@ enum MarkdownPanelActions {
       guard doc.canSave else { return finish(false) }
       guard doc.isDirty else { return finish(true) }
       guard conflict else { return finish(write()) }
-      let alert = NSAlert()
-      alert.messageText = "\(doc.title) changed on disk"
-      alert.informativeText = "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours."
-      alert.addButton(withTitle: "Cancel")
-      let overwrite = alert.addButton(withTitle: "Overwrite")
-      overwrite.hasDestructiveAction = true
+      let alert = NSAlert(
+        "\(doc.title) changed on disk",
+        "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours.",
+        buttons: ["Cancel", "Overwrite"], destructive: 1)
       alert.run(on: window) { response in
         finish(response == .alertSecondButtonReturn ? write() : false)
       }
@@ -676,8 +674,23 @@ enum MarkdownPanelActions {
 }
 
 extension NSAlert {
+  /// Builds an alert with an optional destructive button index in `buttons`.
+  convenience init(
+    _ title: String, _ message: String, style: NSAlert.Style = .warning,
+    buttons: [String] = [], destructive: Int? = nil
+  ) {
+    self.init()
+    alertStyle = style
+    messageText = title
+    informativeText = message
+    for (i, label) in buttons.enumerated() {
+      let button = addButton(withTitle: label)
+      if i == destructive { button.hasDestructiveAction = true }
+    }
+  }
+
   /// A sheet on `window` when it can take one, else modal. `handle` gets the answer either way.
-  @MainActor func run(on window: NSWindow?, _ handle: @escaping (NSApplication.ModalResponse) -> Void) {
+  @MainActor func run(on window: NSWindow?, _ handle: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
     if let window, window.attachedSheet == nil {
       beginSheetModal(for: window, completionHandler: handle)
     } else {

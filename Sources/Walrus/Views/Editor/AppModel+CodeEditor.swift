@@ -224,10 +224,7 @@ extension AppModel {
 
   func askFailed(_ why: String) {
     if Snapshots.isIsolatedRun { return print("ask failed: \(why)") }
-    let alert = NSAlert()
-    alert.messageText = "Nothing was sent"
-    alert.informativeText = why
-    alert.run(on: mainWindow) { _ in }
+    NSAlert("Nothing was sent", why).run(on: mainWindow)
   }
 
   /// Bring the chat something was just sent to into view, unless it is: from a maximized editor
