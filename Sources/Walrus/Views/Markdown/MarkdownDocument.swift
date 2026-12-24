@@ -370,12 +370,14 @@ final class MarkdownDocument: Identifiable {
 
   private func accept(_ result: MediaRead) {
     loaded = true
-    let viewer = media ?? MediaViewer(pdf: url.map { FileViewer.of($0.path) == .pdf } ?? false)
-    switch result.content {
-    case .failed(let error, let gone):
+    if case .failed(let error, let gone) = result.content {
       missing = gone
       loadError = error
       return
+    }
+    let viewer = media ?? MediaViewer(pdf: url.map { FileViewer.of($0.path) == .pdf } ?? false)
+    switch result.content {
+    case .failed: return
     case .picture(let image): viewer.show(image, bytes: result.bytes)
     case .pdf(let pdf): viewer.show(pdf, bytes: result.bytes)
     }

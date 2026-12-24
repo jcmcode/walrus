@@ -329,6 +329,7 @@ private struct MarkdownTab: View {
   let inUse: Bool
   let drop: DragPreview<PaneDropZone>
   @State private var hovered = false
+  @State private var closeHovered = false
 
   var body: some View {
     HStack(spacing: 5) {
@@ -354,8 +355,19 @@ private struct MarkdownTab: View {
         if doc.isDirty && !hovered {
           Circle().fill(Theme.textDim).frame(width: 6, height: 6)
         } else {
-          TabCloseButton(label: "Close \(doc.title)") { model.closeMarkdown(doc, in: dock, pane: pane) }
-            .opacity(hovered || selected ? 1 : 0)
+          Button { model.closeMarkdown(doc, in: dock, pane: pane) } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 8, weight: .bold))
+              .foregroundStyle(closeHovered ? Theme.text : Theme.textMuted)
+              .frame(width: 15, height: 15)
+              .background(closeHovered ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(3)))
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .onHover { closeHovered = $0 }
+          .opacity(hovered || selected ? 1 : 0)
+          .help("Close")
+          .accessibilityLabel("Close \(doc.title)")
         }
       }
       .frame(width: 15, height: 15)
@@ -465,11 +477,18 @@ struct MarkdownDocumentPane: View {
 
   @ViewBuilder private var content: some View {
     if let error = doc.loadError {
-      DocumentNotice(error) {
-        Button("Try Again") { doc.reloadFromDisk() }
-        // Binary, too large, or another encoding: something else can show it.
-        if let url = doc.url, !doc.missing { Button("Open Externally") { model.openInExternalEditor(url) } }
+      VStack(spacing: 8) {
+        Image(systemName: "exclamationmark.triangle").font(.system(size: 18)).foregroundStyle(Theme.textMuted)
+        Text(error).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted).multilineTextAlignment(.center)
+        HStack(spacing: 8) {
+          Button("Try Again") { doc.reloadFromDisk() }
+          // Binary, too large, or another encoding: something else can show it.
+          if let url = doc.url, !doc.missing { Button("Open Externally") { model.openInExternalEditor(url) } }
+        }
+        .font(Theme.ui(11.5))
       }
+      .padding(20)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else if !doc.loaded {
       // Read off the main thread; typing before it arrives would be overwritten.
       ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -639,13 +658,31 @@ private struct MarkdownToolbar: View {
   }
 
   private func modePicker(labels: Bool) -> some View {
-    EditorModePicker(
-      modes: doc.modes, selection: doc.mode, labels: labels,
-      symbol: \.markdownSymbol, label: \.markdownLabel, help: { "\($0.markdownLabel) (⇧⌘P cycles)" }
-    ) { m in
-      doc.mode = m
-      if m == .preview { doc.lineJump = nil }
+    HStack(spacing: 2) {
+      ForEach(doc.modes, id: \.self) { m in
+        Button {
+          doc.mode = m
+          if m == .preview { doc.lineJump = nil }
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: m.markdownSymbol).font(.system(size: 10, weight: .medium))
+            if labels { Text(m.markdownLabel).font(Theme.ui(11, doc.mode == m ? .semibold : .medium)) }
+          }
+          .foregroundStyle(doc.mode == m ? Theme.text : Theme.textMuted)
+          .padding(.horizontal, labels ? 8 : 6)
+          .frame(height: 20)
+          .background(doc.mode == m ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(m.markdownLabel) (⇧⌘P cycles)")
+        .accessibilityLabel(m.markdownLabel)
+        .accessibilityAddTraits(doc.mode == m ? .isSelected : [])
+      }
     }
+    .padding(2)
+    .outlined(Theme.bg, radius: Theme.corner(5))
+    .fixedSize()
   }
 
   /// Name the file in the message box of the chat beside it.
@@ -713,68 +750,6 @@ func paneBarIcon(_ symbol: String, size: CGFloat = 10.5, color: Color = Theme.te
     .foregroundStyle(color)
     .frame(width: 22, height: 20)
     .contentShape(Rectangle())
-}
-
-struct EditorModePicker: View {
-  let modes: [EditorMode]
-  let selection: EditorMode
-  var labels = false
-  var height: CGFloat = 20
-  var iconWidth: CGFloat? = nil
-  var symbol: (EditorMode) -> String
-  var label: ((EditorMode) -> String)? = nil
-  var help: (EditorMode) -> String
-  let onSelect: (EditorMode) -> Void
-
-  var body: some View {
-    HStack(spacing: 2) {
-      ForEach(modes, id: \.self) { m in
-        let active = selection == m
-        Button { onSelect(m) } label: {
-          HStack(spacing: 4) {
-            Image(systemName: symbol(m)).font(.system(size: 10, weight: .medium))
-            if labels, let label { Text(label(m)).font(Theme.ui(11, active ? .semibold : .medium)) }
-          }
-          .foregroundStyle(active ? Theme.text : Theme.textMuted)
-          .padding(.horizontal, iconWidth == nil ? (labels ? 8 : 6) : 0)
-          .frame(width: iconWidth, height: height)
-          .background(active ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(help(m))
-        .accessibilityLabel(label?(m) ?? help(m))
-        .accessibilityAddTraits(active ? .isSelected : [])
-      }
-    }
-    .padding(2)
-    .outlined(Theme.bg, radius: Theme.corner(5))
-    .fixedSize()
-  }
-}
-
-struct DocumentNotice<Actions: View>: View {
-  let message: String
-  var symbol = "exclamationmark.triangle"
-  @ViewBuilder var actions: Actions
-
-  init(_ message: String, symbol: String = "exclamationmark.triangle", @ViewBuilder actions: () -> Actions = { EmptyView() }) {
-    self.message = message
-    self.symbol = symbol
-    self.actions = actions()
-  }
-
-  var body: some View {
-    VStack(spacing: 8) {
-      Image(systemName: symbol).font(.system(size: 18)).foregroundStyle(Theme.textMuted)
-      Text(message).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted).multilineTextAlignment(.center)
-      if Actions.self != EmptyView.self {
-        HStack(spacing: 8) { actions }.font(Theme.ui(11.5))
-      }
-    }
-    .padding(20)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-  }
 }
 
 extension NSView {

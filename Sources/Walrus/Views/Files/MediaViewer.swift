@@ -203,9 +203,12 @@ struct SVGPreview: View {
       MediaViewerView(viewer: viewer, wantsKeyboard: { !doc.drawingFailed && wantsKeyboard() })
         .opacity(broken ? 0 : 1).allowsHitTesting(!broken).accessibilityHidden(broken)
       if broken {
-        DocumentNotice("This SVG can't be drawn", symbol: "photo") {
-          Button("Show Code") { doc.mode = .edit }
+        VStack(spacing: 8) {
+          Image(systemName: "photo").font(.system(size: 18))
+          Text("This SVG can't be drawn").font(Theme.ui(12.5))
+          Button("Show Code") { doc.mode = .edit }.font(Theme.ui(11.5))
         }
+        .foregroundStyle(Theme.textMuted)
       }
     }
     .background(Theme.bg)
