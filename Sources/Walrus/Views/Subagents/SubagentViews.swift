@@ -54,22 +54,18 @@ final class SubagentNavigator {
 /// Extracts a Walrus cross-agent `subagent_id` from a `walrus` MCP tool call
 /// (`spawn_agent` / `send_to_agent`) so its transcript row links straight to the live session.
 enum WalrusSubagentLink {
-  static func isWalrusSubagentTool(_ tool: ToolInfo) -> Bool {
-    let t = tool.title.lowercased()
-    guard t.contains("walrus") else { return false }
-    return t.contains("spawn_agent") || t.contains("send_to_agent")
-  }
-
   static func extractThreadID(from tool: ToolInfo) -> UUID? {
-    guard isWalrusSubagentTool(tool) else { return nil }
-    let texts = tool.content.compactMap { if case .text(let s) = $0 { s } else { nil } }
-    return (texts + [tool.rawOutput, tool.rawInput].compactMap { $0 }).lazy
-      .compactMap { extractUUID(named: "subagent_id", in: $0) }.first
+    let t = tool.title.lowercased()
+    guard t.contains("walrus"), t.contains("spawn_agent") || t.contains("send_to_agent") else { return nil }
+    for case .text(let text) in tool.content {
+      if let id = extractUUID(in: text) { return id }
+    }
+    return tool.rawOutput.flatMap(extractUUID) ?? tool.rawInput.flatMap(extractUUID)
   }
 
-  private static func extractUUID(named key: String, in text: String) -> UUID? {
+  private static func extractUUID(in text: String) -> UUID? {
     let cleaned = text.replacingOccurrences(of: "\\\"", with: "\"")
-    guard let range = cleaned.range(of: "\"\(key)\"") else { return nil }
+    guard let range = cleaned.range(of: "\"subagent_id\"") else { return nil }
     let tail = cleaned[range.upperBound...]
     guard let colon = tail.firstIndex(of: ":") else { return nil }
     let afterColon = tail[tail.index(after: colon)...]
@@ -82,33 +78,6 @@ enum WalrusSubagentLink {
 
 // MARK: - Shared bits
 
-func subagentTint(_ s: SubagentInfo.Status) -> Color {
-  switch s {
-  case .running: Theme.purple
-  case .done: Theme.green
-  case .failed: Theme.red
-  case .stopped: Theme.textMuted
-  }
-}
-
-func subagentStatusLabel(_ s: SubagentInfo.Status) -> String {
-  switch s {
-  case .running: "Running"
-  case .done: "Done"
-  case .failed: "Failed"
-  case .stopped: "Stopped"
-  }
-}
-
-func threadStatusTint(_ s: ThreadStatus, agent: String) -> Color {
-  switch s {
-  case .starting, .working: Theme.agentColor(agent)
-  case .needsInput: Theme.amber
-  case .idle: Theme.green
-  case .error: Theme.red
-  }
-}
-
 func threadStatusLabel(_ s: ThreadStatus) -> String {
   switch s {
   case .starting: "Starting"
@@ -119,46 +88,27 @@ func threadStatusLabel(_ s: ThreadStatus) -> String {
   }
 }
 
-struct SubagentStatusIcon: View {
-  let status: SubagentInfo.Status
-  var size: CGFloat = 10
+private struct SubagentStatusIcon: View {
+  let phase: SubagentPhase
+  var agent: String?
 
   var body: some View {
     Group {
-      switch status {
+      switch phase {
       case .running:
-        ProgressView().controlSize(.mini).scaleEffect(0.7).tint(Theme.purple)
-      case .done:
-        Image(systemName: "checkmark").font(.system(size: size - 0.5, weight: .bold)).foregroundStyle(Theme.green)
-      case .failed:
-        Image(systemName: "xmark").font(.system(size: size - 0.5, weight: .bold)).foregroundStyle(Theme.red)
-      case .stopped:
-        Image(systemName: "stop.fill").font(.system(size: size - 2.5)).foregroundStyle(Theme.textMuted)
-      }
-    }
-    .frame(width: size + 4, height: size + 4)
-  }
-}
-
-struct CrossSubagentStatusIcon: View {
-  let status: ThreadStatus
-  let agent: String
-  var size: CGFloat = 9
-
-  var body: some View {
-    Group {
-      switch status {
-      case .starting, .working:
-        ProgressView().controlSize(.mini).scaleEffect(0.65).tint(Theme.agentColor(agent))
-      case .needsInput:
+        ProgressView().controlSize(.mini).scaleEffect(agent == nil ? 0.7 : 0.65)
+          .tint(agent.map { Theme.agentColor($0) } ?? Theme.purple)
+      case .waiting:
         Circle().fill(Theme.amber).frame(width: 6.5, height: 6.5)
-      case .idle:
-        Image(systemName: "checkmark").font(.system(size: size - 0.5, weight: .bold)).foregroundStyle(Theme.green)
-      case .error:
-        Image(systemName: "xmark").font(.system(size: size - 0.5, weight: .bold)).foregroundStyle(Theme.red)
+      case .done:
+        Image(systemName: "checkmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.green)
+      case .failed:
+        Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.red)
+      case .stopped:
+        Image(systemName: "stop.fill").font(.system(size: 7.5)).foregroundStyle(Theme.textMuted)
       }
     }
-    .frame(width: size + 4, height: size + 4)
+    .frame(width: 14, height: 14)
   }
 }
 
@@ -172,7 +122,7 @@ struct ElapsedText: View {
   /// Bumped when the label gets wider, so SwiftUI asks for its size again (see `LiveElapsedLabel`).
   @State private var widthRevision = 0
   var size: CGFloat = 10.5
-  var color: Color = Theme.textMuted
+  private var color: Color { Theme.textMuted }
 
   var body: some View {
     if info.isRunning {
@@ -269,12 +219,26 @@ func subagentTag(_ text: String, color: Color) -> some View {
 
 /// "Open ›" / "Inspect ›" at the trailing end of a transcript card.
 @MainActor
-private func cardOpenHint(_ title: String, hover: Bool) -> some View {
-  HStack(spacing: 2) {
-    Text(title).font(Theme.ui(10.5, .medium))
-    Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+private func cardActivity(_ line: String?, running: Bool, tools: Int?, hint: String, hover: Bool) -> some View {
+  HStack(spacing: 6) {
+    if let line {
+      Text(line)
+        .font(Theme.ui(11.5))
+        .foregroundStyle(running ? Theme.textDim : Theme.textMuted)
+        .lineLimit(1).truncationMode(.tail)
+    }
+    Spacer(minLength: 6)
+    if let tools {
+      Text(tools == 1 ? "1 tool" : "\(tools) tools")
+        .font(Theme.mono(10))
+        .foregroundStyle(Theme.textFaint)
+    }
+    HStack(spacing: 2) {
+      Text(hint).font(Theme.ui(10.5, .medium))
+      Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+    }
+    .foregroundStyle(hover ? Theme.text : Theme.textMuted)
   }
-  .foregroundStyle(hover ? Theme.text : Theme.textMuted)
 }
 
 /// Trail button back to the previous subagent (⌘[).
@@ -324,13 +288,13 @@ extension View {
 /// The launching Agent/Task tool call, rendered as a subagent card. Click to open
 /// its own transcript.
 struct SubagentCard: View {
-  let tool: ToolInfo
+  let toolID: String
+  let info: SubagentInfo
   @State private var hover = false
 
   var body: some View {
-    let info = tool.subagent!
     Button {
-      SubagentNavigator.shared.show(.native(toolID: tool.id, ownerThreadID: nil))
+      SubagentNavigator.shared.show(.native(toolID: toolID, ownerThreadID: nil))
     } label: {
       HStack(spacing: 0) {
         VStack(alignment: .leading, spacing: 6) {
@@ -352,23 +316,10 @@ struct SubagentCard: View {
                 .help("Runs in the background")
             }
             Spacer(minLength: 6)
-            SubagentStatusIcon(status: info.status)
+            SubagentStatusIcon(phase: SubagentPhase(info.status))
             ElapsedText(info: info)
           }
-          HStack(spacing: 6) {
-            if let line = subagentActivityLine(info) {
-              Text(line)
-                .font(Theme.ui(11.5))
-                .foregroundStyle(info.isRunning ? Theme.textDim : Theme.textMuted)
-                .lineLimit(1).truncationMode(.tail)
-            }
-            Spacer(minLength: 6)
-            let n = info.toolCount
-            Text(n == 1 ? "1 tool" : "\(n) tools")
-              .font(Theme.mono(10))
-              .foregroundStyle(Theme.textFaint)
-            cardOpenHint("Open", hover: hover)
-          }
+          cardActivity(subagentActivityLine(info), running: info.isRunning, tools: info.toolCount, hint: "Open", hover: hover)
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
       }
@@ -385,15 +336,15 @@ struct SubagentCard: View {
 struct CrossSubagentCard: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
-  let tool: ToolInfo
   @State private var hover = false
 
   var body: some View {
     let liveSession = model.existingSession(thread.id)
     let status = liveSession?.status ?? .idle
     let running = liveSession?.isBusy == true
-    let tint = threadStatusTint(status, agent: thread.agent)
-    let agentName = model.config.agent(thread.agent)?.name ?? thread.agent
+    let phase = SubagentPhase(status)
+    let tint = phase.color(Theme.agentColor(thread.agent))
+    let agentName = model.agentName(thread.agent)
     let toolCount = liveSession?.summary.toolCount ?? 0
     let nested = model.childThreads(of: thread.id).count + (liveSession?.subagents.count ?? 0)
 
@@ -417,26 +368,14 @@ struct CrossSubagentCard: View {
                 .lineLimit(1)
             }
             Spacer(minLength: 6)
-            CrossSubagentStatusIcon(status: status, agent: thread.agent, size: 10)
+            SubagentStatusIcon(phase: phase, agent: thread.agent)
             Text(threadStatusLabel(status))
               .font(Theme.mono(10))
               .foregroundStyle(running ? tint : Theme.textMuted)
           }
-          HStack(spacing: 6) {
-            if let line = crossSubagentActivityLine(liveSession) {
-              Text(line)
-                .font(Theme.ui(11.5))
-                .foregroundStyle(running ? Theme.textDim : Theme.textMuted)
-                .lineLimit(1).truncationMode(.tail)
-            }
-            Spacer(minLength: 6)
-            if toolCount > 0 {
-              Text(toolCount == 1 ? "1 tool" : "\(toolCount) tools")
-                .font(Theme.mono(10))
-                .foregroundStyle(Theme.textFaint)
-            }
-            cardOpenHint("Inspect", hover: hover)
-          }
+          cardActivity(
+            crossSubagentActivityLine(liveSession), running: running,
+            tools: toolCount > 0 ? toolCount : nil, hint: "Inspect", hover: hover)
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
       }
@@ -499,7 +438,6 @@ struct SubagentDetailView: View {
             childThread: childThread,
             rootSession: session,
             backLabel: previousTrailLabel,
-            canGoBack: fixedID == nil && nav.path.count > 1,
             onBack: { nav.back() },
             onClose: { close() }
           )
@@ -530,8 +468,8 @@ struct SubagentDetailView: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
-  private var previousTrailLabel: String {
-    guard nav.path.count > 1 else { return "Back" }
+  private var previousTrailLabel: String? {
+    guard fixedID == nil, nav.path.count > 1 else { return nil }
     let prev = nav.path[nav.path.count - 2]
     switch prev {
     case .session(let id):
@@ -550,7 +488,7 @@ struct SubagentDetailView: View {
   private func header(_ info: SubagentInfo) -> some View {
     VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 8) {
-        if fixedID == nil && nav.path.count > 1 {
+        if let previousTrailLabel {
           subagentBackButton(previousTrailLabel) { nav.back() }
         }
         Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -561,15 +499,17 @@ struct SubagentDetailView: View {
           .foregroundStyle(Theme.text)
           .lineLimit(1).truncationMode(.tail)
         Spacer(minLength: 8)
+        let phase = SubagentPhase(info.status)
+        let tint = phase == .stopped ? Theme.textMuted : phase.color(Theme.purple)
         HStack(spacing: 5) {
-          SubagentStatusIcon(status: info.status)
-          Text(subagentStatusLabel(info.status))
+          SubagentStatusIcon(phase: phase)
+          Text(phase.label)
             .font(Theme.ui(11.5, .medium))
-            .foregroundStyle(subagentTint(info.status))
+            .foregroundStyle(tint)
           ElapsedText(info: info, size: 11)
         }
         .padding(.horizontal, 8).padding(.vertical, 3)
-        .background(subagentTint(info.status).opacity(0.1), in: Capsule())
+        .background(tint.opacity(0.1), in: Capsule())
         subagentCloseButton { close() }
       }
       subagentMetaLine([
@@ -613,7 +553,7 @@ struct SubagentDetailView: View {
           }
           ForEach(Array(kids.enumerated()), id: \.element.id) { i, item in
             ChatItemView(
-              item: item, agentID: ownerSession.spec.id, cwd: ownerSession.thread.cwd,
+              item: item, cwd: ownerSession.thread.cwd,
               live: info.isRunning && i == kids.count - 1, onOpenFile: links.open
             )
             .padding(.top, i == 0 ? 0 : (item.kind == .tool && kids[i - 1].kind == .tool ? 3 : 12))
@@ -667,7 +607,7 @@ struct SubagentDetailView: View {
   }
 
   private func promptBox(_ prompt: String) -> some View {
-    let long = prompt.count > 320 || prompt.filter(\.isNewline).count > 5
+    let long = prompt.prefix(321).count > 320 || prompt.count(where: \.isNewline) > 5
     return VStack(alignment: .leading, spacing: 6) {
       Text(prompt)
         .font(Theme.ui(12.5))
@@ -710,8 +650,7 @@ private struct CrossSubagentDetailView: View {
   @Environment(AppModel.self) private var model
   let childThread: ThreadInfo
   let rootSession: ThreadSession
-  let backLabel: String
-  let canGoBack: Bool
+  let backLabel: String?
   let onBack: () -> Void
   let onClose: () -> Void
   @State private var childSession: ThreadSession?
@@ -760,15 +699,16 @@ private struct CrossSubagentDetailView: View {
   private func header(session: ThreadSession?) -> some View {
     let status = session?.status ?? .idle
     let running = session?.isBusy == true
-    let tint = threadStatusTint(status, agent: childThread.agent)
-    let agentName = model.config.agent(childThread.agent)?.name ?? childThread.agent
+    let phase = SubagentPhase(status)
+    let tint = phase.color(Theme.agentColor(childThread.agent))
+    let agentName = model.agentName(childThread.agent)
     let toolCount = session?.summary.toolCount ?? 0
     let turns = session?.summary.userTurnCount ?? 0
     let nested = model.childThreads(of: childThread.id).count + (session?.subagents.count ?? 0)
 
     return VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 8) {
-        if canGoBack { subagentBackButton(backLabel, action: onBack) }
+        if let backLabel { subagentBackButton(backLabel, action: onBack) }
         AgentLogo(agent: childThread.agent, size: 14)
         Text(crossSubagentName(childThread))
           .font(Theme.ui(14, .semibold))
@@ -782,7 +722,7 @@ private struct CrossSubagentDetailView: View {
         Spacer(minLength: 8)
         if let session { SubagentButton(session: session, presentsSheet: false) }
         HStack(spacing: 5) {
-          CrossSubagentStatusIcon(status: status, agent: childThread.agent, size: 10)
+          SubagentStatusIcon(phase: phase, agent: childThread.agent)
           Text(threadStatusLabel(status))
             .font(Theme.ui(11.5, .medium))
             .foregroundStyle(tint)

@@ -115,22 +115,23 @@ struct QueuedRowControls: View {
   var body: some View {
     HStack(spacing: 2) {
       if let steer {
-        button("arrow.up.forward", help: "Send now: the agent reads it at its next step instead of after this turn", action: steer)
+        transcriptButton("arrow.up.forward", height: 16, help: "Send now: the agent reads it at its next step instead of after this turn", action: steer)
       }
-      button("pencil", help: "Edit: move this message back into the composer", action: edit)
-      button("xmark", help: "Remove this message from the queue", action: remove)
+      transcriptButton("pencil", height: 16, help: "Edit: move this message back into the composer", action: edit)
+      transcriptButton("xmark", height: 16, help: "Remove this message from the queue", action: remove)
     }
   }
+}
 
-  private func button(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 9.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 18, height: 16)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .help(help)
+@MainActor
+func transcriptButton(_ symbol: String, height: CGFloat = 18, help: String, action: @escaping () -> Void) -> some View {
+  Button(action: action) {
+    Image(systemName: symbol)
+      .font(.system(size: 9.5, weight: .semibold))
+      .foregroundStyle(Theme.textMuted)
+      .frame(width: 18, height: height)
+      .contentShape(Rectangle())
   }
+  .buttonStyle(.plain)
+  .help(help)
 }
