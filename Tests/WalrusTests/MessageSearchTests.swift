@@ -32,6 +32,14 @@ private struct Library {
   }
 }
 
+private extension JSONEncoder {
+  static var iso: JSONEncoder {
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    return encoder
+  }
+}
+
 private func chat(_ title: String, in project: UUID = UUID()) -> ThreadInfo {
   ThreadInfo(projectID: project, agent: "claude", title: title, cwd: "/tmp/example")
 }
@@ -245,9 +253,36 @@ func messageSearchUpdateTests(_ t: T) throws {
     // A transcript that can't be read is passed over once, not on every pass, and the rest go on.
     library.save(a, [said("1", "still here")])
     try Data("[{\"kind\":".utf8).write(to: library.store.threadsDir.appendingPathComponent("\(b.id.uuidString).json"))
-    t.eq(try library.sync([a, b]), 2)
-    t.eq(try library.sync([a, b]), 0)
+    t.eq(try library.sync([a, b]), 1)
     t.eq(library.hits("still here", [a, b]).count, 1)
+    try Data("[{\"kind\":".utf8).write(to: library.store.threadsDir.appendingPathComponent("\(a.id.uuidString).json"))
+    t.eq(try library.sync([a, b]), 0)
+    t.eq(library.hits("still here", [a, b]).count, 1)  // what it said before still stands
+    library.save(a, [said("1", "whole again")])
+    t.eq(try library.sync([a, b]), 1)
+    t.eq(library.index.matchCount("still here"), 0)
+
+    // One bad row is only itself.
+    let rows = try JSONEncoder.iso.encode([said("1", "good before"), said("2", "good after")])
+    var json = try JSONSerialization.jsonObject(with: rows) as! [Any]
+    json.insert(["id": "x", "kind": "assistant", "date": "2024-01-01T00:00:00Z"], at: 1)  // no text
+    json.insert(["id": "y", "kind": "assistant", "text": "good undated", "date": "yesterday"], at: 1)
+    json.insert("not a row", at: 1)
+    try JSONSerialization.data(withJSONObject: json)
+      .write(to: library.store.threadsDir.appendingPathComponent("\(a.id.uuidString).json"))
+    t.eq(try library.sync([a, b]), 1)
+    t.eq(library.index.matchCount("good "), 2)
+
+    // Two saves of one size within what a `Double` can tell apart.
+    let file = library.store.threadsDir.appendingPathComponent("\(a.id.uuidString).json").path
+    func touch(_ nanoseconds: Int) {
+      let time = timespec(tv_sec: 1_800_000_000, tv_nsec: nanoseconds)
+      utimensat(AT_FDCWD, file, [time, time], 0)
+    }
+    touch(500_000_000)
+    t.eq(try library.sync([a, b]), 1)
+    touch(500_000_050)
+    t.eq(try library.sync([a, b]), 1)
   }
 }
 
@@ -272,6 +307,20 @@ func messageSearchDamageTests(_ t: T) throws {
     holes.replaceSubrange(4096..<(holes.count - 4096), with: Data(repeating: 0xA5, count: holes.count - 8192))
     try holes.write(to: library.url)
     try rebuilt("overwritten")
+    // Damage only the search table has: every page is well formed.
+    var blocks: [Data] = []
+    do { try SQLiteFile(library.url.path).run("SELECT block FROM folded_data WHERE id > 10") { blocks.append($0.data(0)) } }
+    var bytes = try Data(contentsOf: library.url)
+    for block in blocks {
+      // A stretch near the start, which is in one page whatever the rest is in.
+      guard let at = bytes.range(of: block.prefix(400).suffix(390)) else { continue }
+      bytes.replaceSubrange(at, with: Data(repeating: 0xFF, count: at.count))
+    }
+    try bytes.write(to: library.url)
+    let hurt = MessageIndex(library.url)
+    _ = hurt.matchCount("turnips")
+    try library.sync(chats, index: hurt)
+    t.eq(hurt.matchCount("turnips"), 800)
     try Data().write(to: library.url)
     try rebuilt("empty")
     try FileManager.default.removeItem(at: library.url)
@@ -286,9 +335,35 @@ func messageSearchDamageTests(_ t: T) throws {
     t.eq(index.matchCount("turnips"), 0)
     t.eq(try library.sync(chats, index: index), 40)
 
-    // Nowhere to put an index: a search still answers, from the open chats.
-    let nowhere = MessageIndex(library.url.appendingPathComponent("inside-a-file.sqlite"))
-    t.eq(nowhere.matchCount("turnips"), 0)
+    // Deleted under a running app, or made again by another copy of it.
+    try FileManager.default.removeItem(at: library.url)
+    t.eq(try library.sync(chats, index: index), 40)
+    t.eq(index.matchCount("turnips"), 800)
+
+    // Nowhere to put an index, and a SQLite without the search module: said once, tried again
+    // only after a while, and nothing half made is left behind. Open chats are still found.
+    for (label, url, module) in [
+      ("nowhere", library.url.appendingPathComponent("inside-a-file.sqlite"), "fts5"),
+      ("no FTS5", dir.appendingPathComponent("no-fts5.sqlite"), "fts5missing"),
+    ] {
+      nonisolated(unsafe) var log: [String] = []
+      nonisolated(unsafe) var clock = Date()
+      let index = MessageIndex(url, module: module, now: { clock }, log: { log.append($0) })
+      for _ in 0..<5 { t.eq(index.matchCount("turnips"), 0) }
+      for _ in 0..<3 { do { try library.sync(chats, index: index) } catch { index.report("could not search messages", error) } }
+      t.eq(log.count, 1)
+      let live = [chats[0].id: [said("m", "turnips")]]
+      t.eq(MessageSearch.hits("turnips", chats: MessageSearch.chats(in: chats, project: nil), index: index, live: live).count, 1)
+      if label == "no FTS5" {
+        try FileManager.default.removeItem(at: url)
+        t.eq(index.matchCount("turnips"), 0)
+        t.expect(!FileManager.default.fileExists(atPath: url.path), "tried again at once")
+        clock += 601
+        t.eq(index.matchCount("turnips"), 0)
+        t.expect(FileManager.default.fileExists(atPath: url.path), "never tried again")
+        t.eq(log.count, 1)
+      }
+    }
     // The user's own index is never an isolated run's.
     t.eq(MessageIndex.url(beside: Paths.stateFile, isolated: true), nil)
     t.expect(MessageIndex.url(beside: Paths.stateFile, isolated: false) != nil)
@@ -334,12 +409,233 @@ func messageSearchCancelTests(_ t: T) throws {
   }
 }
 
-/// Timing on made-up data the size of a real library. Not part of a normal run:
-/// `WALRUS_MESSAGE_BENCH=/tmp/some-new-folder walrus-tests messages.bench`, once to write the
-/// transcripts and again to measure, so writing them doesn't count towards the memory.
+/// A deleted chat leaves nothing in the index: not in the search tables, whose own deletes only
+/// hide rows, and not in the bytes of any of the files.
+func messageSearchScrubTests(_ t: T) throws {
+  try withDirectory("message-scrub") { dir in
+    let library = Library(dir)
+    // Characters no other chat has, so any trigram or stray copy of the text shows.
+    let marks = ["龘", "靐"].map { Data($0.utf8) }
+    let secret = chat("secret"), second = chat("second")
+    let others = (0..<60).map { chat("other \($0)") }
+    for (n, thread) in others.enumerated() {
+      library.save(thread, (0..<30).map { said("\($0)", "ordinary words \(n) \($0) about nothing much at all") })
+    }
+    library.save(secret, (0..<80).map { said("\($0)", "the 龘 password is zebra\($0)靐 for now") })
+    library.save(second, [said("1", String(repeating: "long 龘靐 text ", count: 4000))])
+    let everyone = others + [secret, second]
+
+    func files() throws -> [URL] {
+      try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("message-index") }
+    }
+    func inFiles(_ data: Data) throws -> Bool {
+      try files().contains { try Data(contentsOf: $0).range(of: data) != nil }
+    }
+    func inTables() throws -> Int {
+      let db = try SQLiteFile(library.url.path)
+      var found = 0
+      for query in ["SELECT block FROM folded_data", "SELECT CAST(c0 AS BLOB) FROM folded_content", "SELECT CAST(text AS BLOB) FROM message"] {
+        try db.run(query) { row in
+          let data = row.data(0)
+          if marks.contains(where: { data.range(of: $0) != nil }) { found += 1 }
+        }
+      }
+      return found
+    }
+    try library.sync(others)
+    try library.sync(everyone)
+    t.expect(try inTables() > 80 && marks.allSatisfy { try inFiles($0) })
+
+    // What this looks for is really there after an ordinary delete, `secure_delete` or not.
+    let plain = dir.appendingPathComponent("plain.sqlite")
+    try FileManager.default.copyItem(at: library.url, to: plain)
+    let db = try SQLiteFile(plain.path)
+    try db.run("PRAGMA secure_delete=ON")
+    try db.run("DELETE FROM folded WHERE rowid IN (SELECT id FROM message WHERE chat=?)", [.text(secret.id.uuidString)])
+    var left = 0
+    try db.run("SELECT block FROM folded_data") { if $0.data(0).range(of: marks[0]) != nil { left += 1 } }
+    t.expect(left > 0, "the check can't see what FTS5 leaves")
+
+    // Another copy of the app is reading: nothing is half done, and the next pass finishes it.
+    let reader = try SQLiteFile(library.url.path)
+    try reader.run("BEGIN")
+    try reader.run("SELECT count(*) FROM message")
+    do {
+      try library.sync(others)
+      t.fail("deleted under a reader")
+    } catch {}
+    try reader.run("COMMIT")
+    // One edited before it is deleted, so older versions of its rows are about too.
+    library.save(second, [said("1", "shorter 龘")])
+    try library.sync(everyone)
+
+    t.eq(try library.sync(others), 2)
+    t.eq(try inTables(), 0)
+    for mark in marks { t.expect(try !inFiles(mark), "text left behind") }
+    for thread in [secret, second] { t.expect(try !inFiles(Data(thread.id.uuidString.utf8)), "its id is left") }
+    t.eq(try files().map(\.lastPathComponent), ["message-index.sqlite"])
+    // The rest is as it was, without reading any of it again.
+    t.eq(library.index.matchCount("ordinary words"), 1800)
+    t.eq(try library.sync(others), 0)
+  }
+}
+
+func messageSearchStoreTests(_ t: T) throws {
+  try withDirectory("message-store") { dir in
+    let library = Library(dir)
+    let chats = (0..<60).map { chat("chat \($0)") }
+    for thread in chats { library.save(thread, (0..<40).map { said("\($0)", "turnips \($0) \(thread.id)") }) }
+    let gone = chats[0]
+    let store = MainActor.assumeIsolated { MessageSearchStore(url: library.url) }
+    // Deleted while the first pass is still reading.
+    MainActor.assumeIsolated {
+      store.refresh(library.store.threadsDir, chats: Set(chats.map(\.id)))
+      store.refresh(library.store.threadsDir, chats: Set(chats.dropFirst().map(\.id)))
+    }
+    let reader = MessageIndex(library.url)
+    let settled = spin(20) { MainActor.assumeIsolated { store.revision > 0 } && reader.matchCount("turnips") == 59 * 40 }
+    t.expect(settled, "\(reader.matchCount("turnips"))")
+    MainActor.assumeIsolated {
+      // The same from a settled index, twice: the last request is the one that counts.
+      store.refresh(library.store.threadsDir, chats: Set(chats.map(\.id)))
+      store.refresh(library.store.threadsDir, chats: Set(chats.map(\.id)))
+      store.refresh(library.store.threadsDir, chats: Set(chats.dropFirst(2).map(\.id)))
+    }
+    t.expect(spin(20) { reader.matchCount("turnips") == 58 * 40 }, "\(reader.matchCount("turnips"))")
+    t.eq(reader.matchCount(gone.id.uuidString.lowercased()), 0)
+  }
+  // Two copies of the app starting with no index: neither empties the other's.
+  for round in 0..<12 {
+    try withDirectory("message-race") { dir in
+      let library = Library(dir)
+      let chats = (0..<6).map { chat("chat \($0)") }
+      for thread in chats { library.save(thread, [said("m", "turnips")]) }
+      nonisolated(unsafe) var log: [String] = []
+      let lock = NSLock()
+      let ids = Set(chats.map(\.id))
+      DispatchQueue.concurrentPerform(iterations: 4) { _ in
+        let index = MessageIndex(library.url, log: { line in lock.withLock { log.append(line) } })
+        do { try index.sync(library.store.threadsDir, chats: ids) } catch { lock.withLock { log.append("\(error)") } }
+      }
+      t.eq(log, [])
+      t.eq(MessageIndex(library.url).matchCount("turnips"), 6)
+      _ = round
+    }
+  }
+}
+
+func messageSearchPaletteTests(_ t: T) throws {
+  func names(_ query: String, _ title: String, _ details: String = "") -> Bool {
+    PaletteFilter.names(query, title: title, details: details)
+  }
+  // Abbreviations people type.
+  for (query, title) in [
+    ("nt", "New Terminal"), ("newch", "New chat in walrus"), ("newchat", "New chat in walrus"), ("new ch", "New chat in walrus"),
+    ("ntd", "New Terminal Drawer Tab"), ("opset", "Open Settings"), ("gitgr", "Git Branch Graph — walrus"),
+    ("swag", "Switch Agent…"), ("set", "Open Settings"), ("ettin", "Open Settings"), ("compal", "CommandPalette.swift"),
+    ("palette.sw", "CommandPalette.swift"), ("RESUME", "Résumé import"), ("nac", "Node ACP client"), ("fix log", "Log the fix"),
+  ] { t.expect(names(query, title), "\(query) → \(title)") }
+  // A word from the item's details: a label, an author, a folder, a keyword.
+  t.expect(names("bug", "Crash on wake", "walrus · Issue octocat bug"))
+  t.expect(names("spreadsheet", "Open CSV File…", " spreadsheet table"))
+  // The letters are all there, in order, and that is all.
+  for (query, title) in [
+    ("log", "Allow big files"), ("err", "Tweak the header for retina"), ("set", "Use the right theme"),
+    ("fix", "Forward index"), ("retry", "Restart the tray"), ("newch", "Never watch"),
+  ] { t.expect(!names(query, title), "\(query) → \(title)") }
+  t.expect(names("lg", "Allow big files"))  // two letters match as they always have
+
+  // Rows stay put while the same search is repeated, and while the next one runs.
+  let ids = (0..<4).map { _ in UUID() }
+  func hits(_ texts: [(Int, String)], _ query: String) -> [MessageSearch.Hit] {
+    texts.flatMap { n, text in
+      MessageSearch.hits(
+        query, chats: [.init(id: ids[n], root: ids[n], current: true, archived: false)], index: nil,
+        live: [ids[n]: [said("m", text)]])
+    }
+  }
+  var results = MessageResults()
+  results.take(hits([(0, "one lantern"), (1, "two lanterns")], "lantern"), for: "lantern")
+  results.take(hits([(2, "new lantern"), (1, "two lanterns, lit")], "lantern"), for: "lantern")
+  t.eq(results.shown(for: "lantern").map(\.chat.id), [ids[0], ids[1], ids[2]])
+  t.eq(results.shown(for: "lantern")[1].snippet, "two lanterns, lit")
+  t.eq(results.shown(for: "lanterns").map(\.chat.id), [ids[1]])
+  t.eq(results.shown(for: nil), [])
+  results.take(hits([(3, "a lamp")], "lamp"), for: "lamp")
+  t.eq(results.hits.map(\.chat.id), [ids[3]])
+
+  // The match is marked in the snippet whatever whitespace or Markdown is around it.
+  func marked(_ text: String, _ query: String) -> String {
+    guard let hit = hits([(0, text)], query).first else { return "(none)" }
+    let snippet = hit.snippet as NSString
+    return snippet.replacingCharacters(in: hit.match, with: "[" + snippet.substring(with: hit.match) + "]")
+  }
+  t.eq(marked("a foo  bar b", "foo  bar"), "a [foo bar] b")
+  results.take(hits([(0, "a foo  bar b")], "foo  ba"), for: "foo  ba")
+  t.eq(results.shown(for: "foo  bar").count, 1)
+  t.eq(marked("we should **retry with backoff** and `cap` it", "backoff"), "we should retry with [backoff] and cap it")
+  t.eq(marked("**needle**", "needle"), "[needle]")
+  t.eq(marked("## Plan\n\n- first\n- the needle\n> quoted", "needle"), "Plan first the [needle] quoted")
+  t.eq(marked("glob src/**/*.swift needle 2**3 - 1 and __init__", "needle"), "glob src/**/*.swift [needle] 2**3 - 1 and __init__")
+  t.eq(marked("use `--flag` here", "`--flag`"), "use [`--flag`] here")
+  t.eq(marked("a **bold needle", "**bold"), "a [**bold] needle")
+
+  // Letters outside the basic plane are letters: only the second is a word of its own.
+  let word = MessageSearch.hits(
+    "lantern", chats: [.init(id: ids[0], root: ids[0], current: true, archived: false)], index: nil,
+    live: [ids[0]: [said("whole", "a lantern"), said("part", "𝐚lantern𝐛")]])
+  t.eq(word.map(\.item), ["whole"])
+}
+
+/// Transcripts the size of a real library, made up, for `messages.measure`. Not part of a
+/// normal run: `WALRUS_MESSAGE_BENCH=<new folder> walrus-tests messages.bench` writes them.
 func messageSearchBench(_ t: T) throws {
   guard let path = ProcessInfo.processInfo.environment["WALRUS_MESSAGE_BENCH"] else { return }
-  let dir = URL(fileURLWithPath: path)
+  let library = Library(URL(fileURLWithPath: path))
+  var random = SystemRandomNumberGenerator()
+  let words = (0..<6000).map { _ in String((0..<Int.random(in: 2...10, using: &random)).map { _ in "etaoinshrdlucmfw".randomElement()! }) }
+  func prose(_ bytes: Int) -> String {
+    var out = ""
+    while out.utf8.count < bytes { out += words.randomElement()! + " " }
+    return out
+  }
+  let output = prose(20_000) + "\n\"quoted\" \\ and\ttabs"
+  // 155 files: one of 42 MB, a few large ones, most between one and four.
+  let sizes = [42.0, 30, 26, 22, 20, 18, 16, 14, 12, 10] + (0..<145).map { _ in Double.random(in: 0.5...4.2) }
+  for size in sizes {
+    autoreleasepool {
+      var items = (0..<max(1, Int(size * 1_048_576 / 20_200))).map { n in
+        ChatItem(
+          id: "t\(n)", kind: .tool,
+          tool: ToolInfo(id: "t\(n)", title: "Read", status: "completed", content: [.text(output)]))
+      }
+      for n in 0..<34 { items.insert(said("m\(n)", prose(500), n % 4 == 0 ? .user : .assistant), at: n * items.count / 34) }
+      library.save(chat("chat"), items)
+    }
+  }
+}
+
+/// How the index does on a folder of real transcripts (`threads`, or the folder it is in). Not
+/// part of a normal run: `WALRUS_MESSAGE_SOURCE=<folder> walrus-tests messages.measure`.
+///
+/// Only reads that folder. The index is made in a temporary one and deleted at the end, also
+/// after ⌃C, and only counts, sizes and times are printed.
+func messageSearchMeasure(_ t: T) throws {
+  guard let path = ProcessInfo.processInfo.environment["WALRUS_MESSAGE_SOURCE"], !path.isEmpty else { return }
+  let files = FileManager.default
+  var source = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+  let inner = source.appendingPathComponent("threads")
+  if files.fileExists(atPath: inner.path) { source = inner }
+  var ids: [UUID] = []
+  var sizes: [Int] = []
+  for file in (try? files.contentsOfDirectory(at: source, includingPropertiesForKeys: [.fileSizeKey])) ?? [] {
+    guard file.pathExtension == "json", let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) else { continue }
+    ids.append(id)
+    sizes.append(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+  }
+  guard !ids.isEmpty else { return t.fail("no transcripts in the folder given") }
+
   func footprint() -> Double {
     var info = task_vm_info_data_t()
     var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -355,74 +651,75 @@ func messageSearchBench(_ t: T) throws {
     try body()
     return (ProcessInfo.processInfo.systemUptime - start) * 1000
   }
-  let library = Library(dir)
-  guard FileManager.default.fileExists(atPath: library.store.threadsDir.path) else {
-    var random = SystemRandomNumberGenerator()
-    let words = (0..<6000).map { _ in String((0..<Int.random(in: 2...10, using: &random)).map { _ in "etaoinshrdlucmfw".randomElement()! }) }
-    func prose(_ bytes: Int) -> String {
-      var out = ""
-      while out.utf8.count < bytes { out += words.randomElement()! + " " }
-      return out
-    }
-    let output = prose(20_000) + "\n\"quoted\" \\ and\ttabs"
-    // 155 files: one of 42 MB, a few large ones, most between one and two.
-    let sizes = [42.0, 30, 26, 22, 20, 18, 16, 14, 12, 10] + (0..<145).map { _ in Double.random(in: 0.5...4.2) }
-    try FileManager.default.createDirectory(at: library.store.threadsDir, withIntermediateDirectories: true)
-    for (i, size) in sizes.enumerated() {
-      autoreleasepool {
-        let thread = chat("chat \(i)")
-        var items: [ChatItem] = []
-        for n in 0..<max(1, Int(size * 1_048_576 / 20_200)) {
-          items.append(ChatItem(
-            id: "t\(n)", kind: .tool,
-            tool: ToolInfo(id: "t\(n)", title: "Read", status: "completed", content: [.text(output)])))
-        }
-        for n in 0..<34 { items.insert(said("m\(n)", prose(500), n % 4 == 0 ? .user : .assistant), at: n * items.count / 34) }
-        library.save(thread, items)
-      }
-    }
-    return
+  /// Says more than the clock when other work keeps the Mac busy.
+  func cpu() -> Double {
+    var use = rusage()
+    getrusage(RUSAGE_SELF, &use)
+    func ms(_ time: timeval) -> Double { Double(time.tv_sec) * 1000 + Double(time.tv_usec) / 1000 }
+    return ms(use.ru_utime) + ms(use.ru_stime)
   }
-  do {
-    try? FileManager.default.removeItem(at: library.url)
-    var chats: [ThreadInfo] = []
-    var total = 0
-    for file in try FileManager.default.contentsOfDirectory(at: library.store.threadsDir, includingPropertiesForKeys: [.fileSizeKey]) {
-      guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) else { continue }
-      var thread = chat("chat")
-      thread.id = id
-      chats.append(thread)
-      total += try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+  func mb(_ bytes: Int) -> Double { Double(bytes) / 1e6 }
+
+  try withDirectory("message-measure") { dir in
+    let interrupts = [SIGINT, SIGTERM].map { number in
+      signal(number, SIG_IGN)
+      let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+      source.setEventHandler {
+        try? FileManager.default.removeItem(at: dir)
+        exit(1)
+      }
+      source.resume()
+      return source
     }
-    print(String(format: "bench: %d transcripts, %.0f MB", chats.count, Double(total) / 1e6))
+    defer { interrupts.forEach { $0.cancel() } }
+    sizes.sort()
+    print(String(
+      format: "measure: %d transcripts, %.1f MB, median %.2f MB, largest %.1f MB", ids.count,
+      mb(sizes.reduce(0, +)), mb(sizes[sizes.count / 2]), mb(sizes.last!)))
+    let url = dir.appendingPathComponent("message-index.sqlite")
+    // Its messages name the problem, not the text, but aren't needed here either.
+    let index = MessageIndex(url, log: { _ in })
     let before = footprint()
+    let cpuBefore = cpu()
     nonisolated(unsafe) var peak = before
     let sampler = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
     sampler.schedule(deadline: .now(), repeating: 0.005)
     sampler.setEventHandler { peak = max(peak, footprint()) }
     sampler.resume()
     nonisolated(unsafe) var first = 0.0
+    nonisolated(unsafe) var read = 0
     let done = DispatchSemaphore(value: 0)
     DispatchQueue.global(qos: .utility).async {
-      first = ms { _ = try? library.sync(chats) }
+      first = ms { read = (try? index.sync(source, chats: Set(ids))) ?? -1 }
       done.signal()
     }
     done.wait()
+    let cpuUsed = cpu() - cpuBefore
     sampler.cancel()
-    let size = try FileManager.default.attributesOfItem(atPath: library.url.path)[.size] as? Int ?? 0
-    print(String(
-      format: "bench: first index %.0f ms, footprint %.0f MB before, %.0f MB peak, %.0f MB after; index file %.1f MB",
-      first, before, peak, footprint(), Double(size) / 1e6))
-    print(String(format: "bench: pass with nothing changed %.1f ms", try ms { try library.sync(chats) }))
-    print(String(format: "bench: reopen and check %.1f ms", ms { _ = MessageIndex(library.url).matchCount("zzzz") }))
-    for query in ["eta", "the", "e", "e t", "no such words here", "\"*-:"] {
-      let times = (0..<20).map { _ in ms { _ = library.hits(query, chats) } }.sorted()
-      print(String(
-        format: "bench: %@ in %d messages, median %.1f ms, worst %.1f ms", query.debugDescription,
-        library.index.matchCount(query), times[10], times[19]))
+    var messages = 0
+    var bytes = 0
+    let db = try SQLiteFile(url.path)
+    try db.run("SELECT count(*), coalesce(sum(length(CAST(text AS BLOB))), 0) FROM message") {
+      messages = $0.int(0)
+      bytes = $0.int(1)
     }
-    let live = Dictionary(uniqueKeysWithValues: chats.prefix(20).map { ($0.id, library.store.loadTranscript($0.id)) })
-    let times = (0..<20).map { _ in ms { _ = library.hits("the", chats, live: live) } }.sorted()
-    print(String(format: "bench: \"the\" with 20 open chats, median %.1f ms", times[10]))
+    let size = try files.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0
+    print(String(
+      format: "measure: read %d of them, %d messages, %.2f MB of text; index file %.1f MB", read, messages, mb(bytes), mb(size)))
+    print(String(
+      format: "measure: first index %.0f ms (%.0f ms of CPU); memory %.0f MB before, %.0f MB at most, %.0f MB after", first, cpuUsed, before, peak, footprint()))
+    print(String(format: "measure: pass with little or nothing changed %.1f ms", try ms { try index.sync(source, chats: Set(ids)) }))
+    print(String(format: "measure: open and check an existing index %.1f ms", ms { _ = MessageIndex(url).matchCount("zzzz") }))
+    let chats = ids.map { MessageSearch.Chat(id: $0, root: $0, current: true, archived: false) }
+    for query in ["the", "error", "tion", "e t", "no such words here"] {
+      let times = (0..<20).map { _ in ms { _ = MessageSearch.hits(query, chats: chats, index: index) } }.sorted()
+      print(String(
+        format: "measure: a %d-letter query in %d messages, median %.1f ms, worst %.1f ms", query.count,
+        index.matchCount(query), times[10], times[19]))
+    }
+    let one = ids[0]
+    print(String(format: "measure: delete one chat and clean the file %.0f ms", try ms {
+      try index.sync(source, chats: Set(ids).subtracting([one]))
+    }))
   }
 }

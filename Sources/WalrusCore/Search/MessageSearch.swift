@@ -29,8 +29,16 @@ package enum MessageSearch {
     package let item: String
     package let date: Date
     package let snippet: String
+    /// Where the match is in `snippet`.
+    package let match: NSRange
     /// Messages in the chat that match.
     package let count: Int
+
+    /// The same message for a query typed on to, if its snippet still shows it.
+    func matching(_ query: String) -> Hit? {
+      guard let match = range(of: line(query), in: snippet) else { return nil }
+      return Hit(chat: chat, item: item, date: date, snippet: snippet, match: match, count: count)
+    }
   }
 
   /// One searchable message.
@@ -124,9 +132,10 @@ package enum MessageSearch {
       let messages = candidate.messages.isEmpty
         ? index?.messages(Array(candidate.saved.prefix(40))) ?? [] : candidate.messages
       guard let (message, range) = best(query, in: messages) else { continue }
+      let (snippet, match) = snippet(message.text, around: range)
       hits.append(Hit(
-        chat: candidate.chat, item: message.item, date: message.date,
-        snippet: snippet(message.text, around: range), count: candidate.count))
+        chat: candidate.chat, item: message.item, date: message.date, snippet: snippet, match: match,
+        count: candidate.count))
     }
     return hits
   }
@@ -148,9 +157,11 @@ package enum MessageSearch {
   }
 
   private static func isWord(_ range: NSRange, in text: NSString) -> Bool {
+    // Whole characters: a letter can take two UTF-16 units, or carry its accent separately.
     func letter(_ i: Int) -> Bool {
-      guard i >= 0, i < text.length, let scalar = Unicode.Scalar(text.character(at: i)) else { return false }
-      return CharacterSet.alphanumerics.contains(scalar)
+      guard i >= 0, i < text.length else { return false }
+      let character = text.substring(with: text.rangeOfComposedCharacterSequence(at: i))
+      return character.unicodeScalars.first.map(CharacterSet.alphanumerics.contains) ?? false
     }
     return !letter(range.location - 1) && !letter(range.location + range.length)
   }
@@ -168,8 +179,18 @@ package enum MessageSearch {
     return found.location == NSNotFound ? nil : found
   }
 
+  /// Whitespace as a snippet has it.
+  static func line(_ text: String) -> String {
+    text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+  }
+
+  /// Markdown that only styles the text: code ticks, `**` around words (not in a glob or a
+  /// power), and what opens a heading, quote or list item.
+  private static let marks = try! NSRegularExpression(
+    pattern: #"`+|(?<![/*])\*\*(?![/*])(?<!\w\*\*(?=\w))|^[ \t]*(?:#{1,6}|[-*+>])[ \t]+"#, options: .anchorsMatchLines)
+
   /// One line around the match, which starts near the front so a narrow row still shows it.
-  static func snippet(_ text: String, around match: NSRange, lead: Int = 32, length: Int = 160) -> String {
+  static func snippet(_ text: String, around match: NSRange, lead: Int = 32, length: Int = 160) -> (String, NSRange) {
     let text = text as NSString
     var start = max(0, match.location - lead)
     // Start at a word, if one starts before the match.
@@ -183,7 +204,34 @@ package enum MessageSearch {
     let whole = start < end
       ? text.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start))
       : NSRange(location: start, length: 0)
-    let line = text.substring(with: whole).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-    return (whole.location > 0 ? "…" : "") + line + (whole.location + whole.length < text.length ? "…" : "")
+    func plain(_ from: Int, _ to: Int) -> String {
+      let part = NSRange(location: from, length: max(0, to - from))
+      var out = ""
+      var next = from
+      // Transparent bounds: what is a mark depends on the characters around it.
+      for mark in marks.matches(
+        in: text as String, options: [.withTransparentBounds, .withoutAnchoringBounds], range: part
+      ) {
+        out += text.substring(with: NSRange(location: next, length: mark.range.location - next))
+        next = mark.range.location + mark.range.length
+      }
+      return out + text.substring(with: NSRange(location: next, length: to - next))
+    }
+    // The match itself keeps its marks: they were typed.
+    let matchEnd = match.location + match.length
+    let before = plain(whole.location, match.location)
+    let after = plain(matchEnd, whole.location + whole.length)
+    let found = line(text.substring(with: match))
+    var head = line(before)
+    if before.last?.isWhitespace == true || text.substring(with: match).first?.isWhitespace == true, !head.isEmpty {
+      head += " "
+    }
+    if whole.location > 0 { head = "…" + head }
+    var tail = line(after)
+    if after.first?.isWhitespace == true || text.substring(with: match).last?.isWhitespace == true, !tail.isEmpty {
+      tail = " " + tail
+    }
+    if whole.location + whole.length < text.length { tail += "…" }
+    return (head + found + tail, NSRange(location: (head as NSString).length, length: (found as NSString).length))
   }
 }

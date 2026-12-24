@@ -7,16 +7,36 @@ import SQLite3
 package final class MessageIndex: @unchecked Sendable {
   /// Raise it when the tables or `MessageSearch.fold` change; an index of any other version
   /// is made again.
-  private static let version = 1
+  private static let version = 2
 
   private let url: URL
   /// Held for one query or one transcript's rows at a time, never while a transcript is read,
   /// so a search doesn't wait for a pass.
   private let lock = NSLock()
-  private var open: SQLiteFile?
+  private var open: (db: SQLiteFile, file: FileID)?
+  /// The last use met damage, so the next opening looks closer.
+  private var suspect = false
+  /// An index that couldn't be opened (a full disk, no FTS5) isn't tried again on every key.
+  private var retryAt = Date.distantPast
+  private static let retryAfter: TimeInterval = 600
+  /// Transcripts that didn't decode, as they were. Read again once they change.
+  private var unreadable: [UUID: Source] = [:]
+  private var reported: Set<String> = []
 
-  /// Opens nothing yet: the first use does, off the main thread.
-  package init(_ url: URL) { self.url = url }
+  private let module: String
+  private let now: () -> Date
+  private let log: (String) -> Void
+
+  /// Opens nothing yet: the first use does, off the main thread. Tests replace the rest.
+  package init(
+    _ url: URL, module: String = "fts5", now: @escaping () -> Date = { Date() },
+    log: @escaping (String) -> Void = { NSLog("walrus: %@", $0) }
+  ) {
+    self.url = url
+    self.module = module
+    self.now = now
+    self.log = log
+  }
 
   /// The app's index sits beside its state. An isolated run never gets the user's.
   package static func url(beside state: URL, isolated: Bool) -> URL? {
@@ -28,8 +48,20 @@ package final class MessageIndex: @unchecked Sendable {
   // MARK: Keeping up with the transcripts
 
   private struct Source: Equatable {
-    let modified: Double
+    /// Kept apart: a `Double` of both can't tell writes a few hundred nanoseconds apart.
+    let seconds: Int
+    let nanoseconds: Int
     let size: Int
+
+    init(seconds: Int, nanoseconds: Int, size: Int) {
+      self.seconds = seconds
+      self.nanoseconds = nanoseconds
+      self.size = size
+    }
+
+    init(_ info: stat) {
+      self.init(seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec, size: Int(info.st_size))
+    }
   }
 
   /// Read the transcripts of `chats` that changed since the last pass, one at a time, and drop
@@ -42,7 +74,7 @@ package final class MessageIndex: @unchecked Sendable {
     do {
       return try pass(dir, chats, skipping, shouldStop)
     } catch let error as SQLiteFile.Failure where Self.isDamage(error) {
-      discard()
+      // Opening it again finds the damage and starts a new one.
       return try pass(dir, chats, skipping, shouldStop)
     }
   }
@@ -50,8 +82,9 @@ package final class MessageIndex: @unchecked Sendable {
   private func pass(_ dir: URL, _ chats: Set<UUID>, _ skipping: Set<UUID>, _ shouldStop: () -> Bool) throws -> Int {
     var saved: [UUID: Source] = [:]
     try use { db in
-      try db.run("SELECT chat, modified, size FROM source") { row in
-        if let id = UUID(uuidString: row.text(0)) { saved[id] = Source(modified: row.double(1), size: row.int(2)) }
+      try db.run("SELECT chat, seconds, nanoseconds, size FROM source") { row in
+        guard let id = UUID(uuidString: row.text(0)) else { return }
+        saved[id] = Source(seconds: row.int(1), nanoseconds: row.int(2), size: row.int(3))
       }
     }
     var changed: [(id: UUID, file: URL, source: Source)] = []
@@ -63,20 +96,24 @@ package final class MessageIndex: @unchecked Sendable {
         if errno == ENOENT, saved[id] != nil { gone.insert(id) }
         continue
       }
-      let modified = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
-      let source = Source(modified: modified, size: Int(info.st_size))
-      if source != saved[id], !skipping.contains(id) { changed.append((id, file, source)) }
+      let source = Source(info)
+      if source != saved[id], source != unreadable[id], !skipping.contains(id) { changed.append((id, file, source)) }
     }
     if !gone.isEmpty { try remove(gone) }
     var count = gone.count
     // The latest chats are the likeliest to be looked for, so a first pass starts with them.
-    for (id, file, source) in changed.sorted(by: { $0.source.modified > $1.source.modified }) {
+    changed.sort { ($0.source.seconds, $0.source.nanoseconds) > ($1.source.seconds, $1.source.nanoseconds) }
+    for (id, file, source) in changed {
       if shouldStop() { break }
       try autoreleasepool {
         // Replaced since, or unreadable for now: the next pass tries again.
         guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return }
-        // One that doesn't decode opens as an empty chat too. Noted, so it isn't read every pass.
-        let rows = (try? Store.decoder.decode([SavedRow].self, from: data)) ?? []
+        // Not a transcript as it is now (cut short, say). What it said before still stands.
+        guard let rows = try? Store.decoder.decode([SavedRow].self, from: data) else {
+          unreadable[id] = source
+          return
+        }
+        unreadable[id] = nil
         try replace(id, with: rows.compactMap(\.message), source: source)
         count += 1
       }
@@ -84,19 +121,21 @@ package final class MessageIndex: @unchecked Sendable {
     return count
   }
 
-  /// A transcript row without its tool output, which is what makes transcripts large.
+  /// A transcript row without its tool output, which is what makes transcripts large. One that
+  /// can't be read is only missing itself.
   private struct SavedRow: Decodable {
     let message: MessageSearch.Message?
     private enum CodingKeys: String, CodingKey { case id, kind, text, date }
 
-    init(from decoder: Decoder) throws {
+    init(from decoder: Decoder) {
+      message = try? Self.read(decoder)
+    }
+
+    private static func read(_ decoder: Decoder) throws -> MessageSearch.Message? {
       let c = try decoder.container(keyedBy: CodingKeys.self)
       guard let kind = ChatItem.Kind(rawValue: try c.decode(String.self, forKey: .kind)), MessageSearch.searches(kind)
-      else {
-        message = nil
-        return
-      }
-      message = MessageSearch.Message(
+      else { return nil }
+      return MessageSearch.Message(
         item: try c.decode(String.self, forKey: .id), date: try c.decode(Date.self, forKey: .date),
         text: try c.decode(String.self, forKey: .text))
     }
@@ -111,6 +150,7 @@ package final class MessageIndex: @unchecked Sendable {
     try use { db in
       try db.transaction {
         try Self.erase(chat, in: db)
+        try db.run("DELETE FROM source WHERE chat=?", [.text(chat.uuidString)])
         let insert = try db.prepare("INSERT INTO message(chat, item, date, text) VALUES(?,?,?,?)")
         let index = try db.prepare("INSERT INTO folded(rowid, text) VALUES(last_insert_rowid(), ?)")
         for (message, text, folded) in rows {
@@ -120,15 +160,39 @@ package final class MessageIndex: @unchecked Sendable {
           try db.run(index, [.text(folded)])
         }
         try db.run(
-          "INSERT INTO source(chat, modified, size) VALUES(?,?,?)",
-          [.text(chat.uuidString), .double(source.modified), .int(source.size)])
+          "INSERT INTO source(chat, seconds, nanoseconds, size) VALUES(?,?,?,?)",
+          [.text(chat.uuidString), .int(source.seconds), .int(source.nanoseconds), .int(source.size)])
       }
     }
   }
 
+  /// Leaves nothing of `chats` in the file. Deleting rows doesn't do that by itself: FTS5 only
+  /// notes that they are gone and keeps their trigrams until it merges, and SQLite can leave
+  /// old copies in the unused parts of pages. So merge everything into one segment, which drops
+  /// them, then write the file again without its unused parts. FTS5's own `secure-delete` option
+  /// would cover the first half, but needs SQLite 3.42 and makes the table unreadable to older ones.
   private func remove(_ chats: Set<UUID>) throws {
     try use { db in
-      try db.transaction { for id in chats { try Self.erase(id, in: db) } }
+      do {
+        try db.transaction {
+          for id in chats {
+            try Self.erase(id, in: db)
+            // Stays until the file is clean: a pass cut short here has it to do again, and a
+            // chat that comes back meanwhile is read again.
+            try db.run("UPDATE source SET size=-1 WHERE chat=?", [.text(id.uuidString)])
+          }
+          try db.run("INSERT INTO folded(folded) VALUES('optimize')")
+        }
+        try db.run("VACUUM")
+        try db.transaction {
+          for id in chats { try db.run("DELETE FROM source WHERE chat=?", [.text(id.uuidString)]) }
+        }
+      } catch let error as SQLiteFile.Failure where error.code != SQLITE_BUSY && error.code != SQLITE_LOCKED {
+        // No room to clean it (a full disk). The rest can be read again; the words must go.
+        open = nil
+        deleteFile()
+        throw error
+      }
     }
   }
 
@@ -136,7 +200,6 @@ package final class MessageIndex: @unchecked Sendable {
     let id = [SQLiteFile.Value.text(chat.uuidString)]
     try db.run("DELETE FROM folded WHERE rowid IN (SELECT id FROM message WHERE chat=?)", id)
     try db.run("DELETE FROM message WHERE chat=?", id)
-    try db.run("DELETE FROM source WHERE chat=?", id)
   }
 
   // MARK: Searching
@@ -185,32 +248,63 @@ package final class MessageIndex: @unchecked Sendable {
 
   /// A search never fails: without a usable index there is nothing to find yet.
   private func reading(_ body: (SQLiteFile) throws -> Void) {
-    do { try use(body) } catch {
-      if let failure = error as? SQLiteFile.Failure, Self.isDamage(failure) { discard() }
-      NSLog("walrus: could not search messages: %@", String(describing: error))
-    }
+    do { try use(body) } catch { report("could not search messages", error) }
+  }
+
+  /// Logs each problem once, not on every key or pass.
+  package func report(_ what: String, _ error: Error) {
+    guard !(error is Unavailable) else { return }
+    let line = "\(what): \(error)"
+    if lock.withLock({ reported.insert(line).inserted }) { log(line) }
   }
 
   // MARK: The file
 
+  private struct Unavailable: Error {}
+
+  private struct FileID: Equatable {
+    let device: dev_t
+    let inode: ino_t
+
+    init?(_ url: URL) {
+      var info = stat()
+      guard stat(url.path, &info) == 0 else { return nil }
+      device = info.st_dev
+      inode = info.st_ino
+    }
+  }
+
   private func use(_ body: (SQLiteFile) throws -> Void) throws {
     try lock.withLock {
-      let db = try open ?? connect()
-      open = db
-      try body(db)
+      // Deleted, or made again by another copy of the app: that one is the index now.
+      if let open, FileID(url) != open.file { self.open = nil }
+      do {
+        try body(try open?.db ?? reopen())
+      } catch let error as SQLiteFile.Failure where Self.isDamage(error) {
+        open = nil
+        suspect = true
+        throw error
+      }
+    }
+  }
+
+  private func reopen() throws -> SQLiteFile {
+    guard now() >= retryAt else { throw Unavailable() }
+    do {
+      let db = try connect()
+      guard let file = FileID(url) else { throw CocoaError(.fileNoSuchFile) }
+      open = (db, file)
+      suspect = false
+      return db
+    } catch {
+      // Busy passes: another copy of the app is writing.
+      if (error as? SQLiteFile.Failure)?.code != SQLITE_BUSY { retryAt = now().addingTimeInterval(Self.retryAfter) }
+      throw error
     }
   }
 
   private static func isDamage(_ error: SQLiteFile.Failure) -> Bool {
     error.code == SQLITE_NOTADB || error.code == SQLITE_CORRUPT
-  }
-
-  /// Called with the lock not held.
-  private func discard() {
-    lock.withLock {
-      open = nil
-      deleteFile()
-    }
   }
 
   private func deleteFile() {
@@ -219,48 +313,77 @@ package final class MessageIndex: @unchecked Sendable {
 
   private func connect() throws -> SQLiteFile {
     do {
-      if let db = try existing() { return db }
+      let db = try openFile()
+      // Both answers from one moment: another copy of the app may be making the tables, and
+      // "no version yet" then "not empty" would throw its new index away.
+      try db.run("BEGIN")
+      let usable = try isUsable(db)
+      let empty = try isEmpty(db)
+      try db.run("COMMIT")
+      if usable { return try checked(db) }
+      if empty { return try create(db) }
     } catch let error as SQLiteFile.Failure where Self.isDamage(error) {
-      NSLog("walrus: message index damaged (%@); making it again", error.description)
+      log("message index damaged (\(error)); making it again")
     }
     deleteFile()
-    let db = try openFile()
-    try db.run(
-      """
-      CREATE TABLE message(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, item TEXT NOT NULL, date REAL NOT NULL,
-        text TEXT NOT NULL)
-      """)
-    try db.run("CREATE INDEX message_chat ON message(chat)")
-    try db.run("CREATE TABLE source(chat TEXT PRIMARY KEY, modified REAL NOT NULL, size INTEGER NOT NULL)")
-    // Folded before it goes in, because the tokenizer on macOS 14 can't ignore accents.
-    try db.run("CREATE VIRTUAL TABLE folded USING fts5(text, tokenize='trigram case_sensitive 1')")
-    try db.run("PRAGMA user_version=\(Self.version)")
+    return try create(try openFile())
+  }
+
+  private func create(_ db: SQLiteFile) throws -> SQLiteFile {
+    try db.transaction {
+      // Another copy of the app may have got here first.
+      guard try isEmpty(db) else { return }
+      try db.run(
+        """
+        CREATE TABLE message(id INTEGER PRIMARY KEY, chat TEXT NOT NULL, item TEXT NOT NULL, date REAL NOT NULL,
+          text TEXT NOT NULL)
+        """)
+      try db.run("CREATE INDEX message_chat ON message(chat)")
+      try db.run(
+        """
+        CREATE TABLE source(chat TEXT PRIMARY KEY, seconds INTEGER NOT NULL, nanoseconds INTEGER NOT NULL,
+          size INTEGER NOT NULL)
+        """)
+      // Folded before it goes in, because the tokenizer on macOS 14 can't ignore accents.
+      try db.run("CREATE VIRTUAL TABLE folded USING \(module)(text, tokenize='trigram case_sensitive 1')")
+      try db.run("PRAGMA user_version=\(Self.version)")
+    }
     return db
   }
 
-  /// The index on disk, unless there is none this build can use.
-  private func existing() throws -> SQLiteFile? {
-    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-    let db = try openFile()
+  private func isEmpty(_ db: SQLiteFile) throws -> Bool {
+    var tables = 0
+    try db.run("SELECT count(*) FROM sqlite_master") { tables = $0.int(0) }
+    return tables == 0
+  }
+
+  private func isUsable(_ db: SQLiteFile) throws -> Bool {
     var version = 0
-    var health = ""
     try db.run("PRAGMA user_version") { version = $0.int(0) }
-    guard version == Self.version else { return nil }
+    return version == Self.version
+  }
+
+  private func checked(_ db: SQLiteFile) throws -> SQLiteFile {
+    var health = ""
     try db.run("PRAGMA quick_check(1)") { health = $0.text(0) }
-    return health == "ok" ? db : nil
+    guard health == "ok" else { throw SQLiteFile.Failure(description: health, code: SQLITE_CORRUPT) }
+    // Sees inside the search table, which the check above may not.
+    if suspect { try db.run("INSERT INTO folded(folded) VALUES('integrity-check')") }
+    return db
   }
 
   private func openFile() throws -> SQLiteFile {
     // Conversations are private. SQLite gives its journal the permissions of the database.
-    let files = FileManager.default
-    try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    if !files.fileExists(atPath: url.path) {
-      files.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-    }
-    try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // Never empties a file another copy of the app has made meanwhile.
+    let file = Darwin.open(url.path, O_RDWR | O_CREAT, 0o600)
+    guard file >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    fchmod(file, 0o600)
+    close(file)
     let db = try SQLiteFile(url.path)
-    // The text of a deleted chat is overwritten, not left in the file's free space.
+    // Deleted text is overwritten, and never written to a temporary file on the way.
     try db.run("PRAGMA secure_delete=ON")
+    try db.run("PRAGMA temp_store=MEMORY")
     return db
   }
 }
