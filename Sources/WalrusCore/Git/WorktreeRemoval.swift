@@ -311,6 +311,13 @@ extension Git {
       }
     }
 
+    /// The path has another checkout. Mark it before its notes go: without them it could
+    /// pass for an old subagent's, and be deleted with that chat.
+    private mutating func yieldPath() throws(GitError) {
+      try markReplacement(path, repo: main, bases: removedWorktreeRefBases(path))
+      try dropNotes()
+    }
+
     /// Before commit both renames are reversible. Never replace something which
     /// appeared at either original name while the checkout was out of the way.
     @discardableResult mutating func rollback() throws(GitError) -> Bool {
@@ -318,14 +325,14 @@ extension Git {
       let displaced = !rootID.matches(path) || !adminID.matches(admin)
       if displaced && !entryExists(parked) && !entryExists(registration) {
         try unlock()
-        try dropNotes()
+        if entryExists(path) { try yieldPath() } else { try dropNotes() }
         try clear()
         return false
       }
       if !rootID.matches(path), entryExists(path), let replacement = absoluteGitDir(path),
         !adminID.matches(replacement), topLevel(path).map(checkoutKey) == checkoutKey(path),
         worktrees(main).contains(where: { checkoutKey($0.path) == checkoutKey(path) && !$0.isPrunable }) {
-        try dropNotes()
+        try yieldPath()
         try separateRecord()
         throw GitError("A different checkout now occupies \(path). Move it with Git before restoring the old one.")
       }

@@ -201,6 +201,8 @@ extension Git {
       checkoutKey((own as NSString).deletingLastPathComponent) == checkoutKey(common + "/worktrees") else {
       throw GitError("Cannot identify the replacement checkout at \(path).")
     }
+    // Any mark already settles whose it is. Recovery can get here twice.
+    if entryExists(own + "/" + subagentMark) { return }
     do { try Data().write(to: URL(fileURLWithPath: own + "/" + subagentMark), options: .withoutOverwriting) }
     catch { throw GitError("Cannot protect the new checkout at \(path) from an older chat. \(error.localizedDescription)") }
   }

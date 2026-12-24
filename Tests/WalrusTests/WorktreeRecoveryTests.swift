@@ -230,3 +230,31 @@ func interruptedRemovalTests(_ t: T) throws {
     }
   }
 }
+
+/// Rollback drops the notes that say a subagent's checkout was removed. The one the user
+/// put in its place must not pass for the subagent's afterwards.
+func rollbackReplacementTests(_ t: T) throws {
+  let fm = FileManager.default
+  for step in [Git.RemovalStep.notes, .unregistered] {
+    try withRemoval { repo, path, _ in
+      try git(path, ["switch", "-qc", "subagent/x"])
+      write(path, "readme", "from the subagent")
+      try interruptRemoval(repo, step)
+      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      var thread = ThreadInfo(projectID: UUID(), agent: "test", cwd: path, branch: "subagent/x", isWorktree: true,
+        parentThreadID: UUID(), subagentDepth: 1)
+      thread.worktreePath = path
+      if step == .notes { try git(repo, ["worktree", "remove", "--force", path]) }
+      try git(repo, ["worktree", "add", "-q", path, "subagent/x"])
+      write(path, ".env", "the user's")
+      t.expect(!Git.isSubagentCheckout(repo: repo, thread: thread))
+      for _ in 0..<2 {
+        _ = Git.recoverWorktreeRemovals()
+        t.expect(!Git.isSubagentCheckout(repo: repo, thread: thread), "\(step)")
+      }
+      t.eq(rev(repo, ["for-each-ref", "refs/walrus/removed"]), "")
+      t.eq(try String(contentsOfFile: path + "/.env", encoding: .utf8), "the user's")
+    }
+  }
+}
