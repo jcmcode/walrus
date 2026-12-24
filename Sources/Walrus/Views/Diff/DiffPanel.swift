@@ -500,6 +500,7 @@ final class DiffModel {
   func unstageAll() { mutate { Git.unstageAll($0) } }
 
   func discard(_ c: GitFileChange) {
+    guard c.canDiscard else { return }
     mutate { Git.discard($0, path: c.path, untracked: c.area == .untracked, renamedFrom: c.renamedFrom) }
   }
 
@@ -1064,8 +1065,10 @@ private struct FileRow: View {
           Button("Unstage") { model.unstage(change) }
         } else {
           Button("Stage") { model.stage(change) }
-          Button(change.area == .untracked ? "Delete File…" : "Discard Changes…", role: .destructive) {
-            model.pendingDiscard = change
+          if change.canDiscard {
+            Button(change.area == .untracked ? "Delete File…" : "Discard Changes…", role: .destructive) {
+              model.pendingDiscard = change
+            }
           }
         }
         Divider()
@@ -1100,11 +1103,13 @@ private struct FileRow: View {
         icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }
       } else {
         icon("plus.circle", "Stage", Theme.green) { model.stage(change) }
-        icon(
-          "arrow.uturn.backward.circle",
-          change.area == .untracked ? "Delete file…" : "Discard…", Theme.red
-        ) {
-          model.pendingDiscard = change
+        if change.canDiscard {
+          icon(
+            "arrow.uturn.backward.circle",
+            change.area == .untracked ? "Delete file…" : "Discard…", Theme.red
+          ) {
+            model.pendingDiscard = change
+          }
         }
       }
       icon("square.and.pencil", "Open in editor", Theme.textMuted) {
