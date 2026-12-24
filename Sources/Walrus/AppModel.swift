@@ -188,6 +188,7 @@ final class AppModel {
       if activeProjectID != spaces.active {
         activeProjectID = spaces.active
         terminalFilled = false  // filled over the project left, not over this one's work
+        readerExpanded = false
       }
       let next = spaces.current.active
       if next != nil, let dock = spaces.active.flatMap({ markdownDocks[$0] }) { dock.chatOpened() }
@@ -741,8 +742,9 @@ final class AppModel {
     // A subagent's detail sheet uses the regular transcript. Its link has to reveal the
     // file in the workspace underneath.
     if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-    if let target = project ?? markdownProjectID, markdownDocks[target]?.isShown != true {
-      openReader(path, project: target, line: line, from: thread)
+    // (A remote project has neither: a file of this Mac opens outside it.)
+    if let here = markdownProjectID, markdownDock?.isShown != true, projects.first(where: { $0.id == here })?.isRemote != true {
+      openReader(path, line: line, from: thread)
     } else {
       openPanelDocument(path, project: project, line: line, from: thread)
     }
@@ -1266,6 +1268,7 @@ final class AppModel {
     githubProject = nil
     newChatProject = nil
     closeGitGraph()
+    readerExpanded = false  // it would cover what was just placed
     focusComposer(id)
     persist()
   }
@@ -1540,7 +1543,6 @@ final class AppModel {
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     peek = nil
-    if id != activeProjectID { readerExpanded = false }
     githubProject = nil
     if newChatProject != id { newChatProject = nil }
     closeGitGraph()
@@ -1685,7 +1687,8 @@ final class AppModel {
   /// terminal through the same confirmation as its ✕, a browser is hidden, a chat closes with
   /// its companions, and a chat whose companions are all that's left beeps, as it has no ✕).
   /// In Code view it is the editor's (`closeInEditor`) unless the chat has the keyboard: then
-  /// that chat closes, the only one included, and the window stays. In Agents a single pane, or a board over the workspace, closes the window
+  /// that chat closes, the only one included, and the window stays. In Agents a file being read closes first when it has the keyboard, is over the chats or is beside only one;
+  /// then a single pane, or a board over the workspace, closes the window
   /// as usual; the palette just closes itself. A popped-out terminal asks before ending a running process, like its pane's
   /// ✕. A popover or other window without a close button (a settings popover's field has the
   /// keyboard) is left alone: `performClose` would only beep, and nothing behind it may close.
@@ -2433,6 +2436,7 @@ final class AppModel {
     for root in leaving {
       languageServers.stop(in: root)
       TerminalTabStore.shared.forgetFolders(in: root)
+      forgetReaders { _, path in Git.path(path, isInside: root) }
       // Picked, it would keep the files and the terminal panel on a folder that is going.
       for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true { dock.checkout = nil }
     }

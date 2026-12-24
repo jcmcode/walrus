@@ -446,6 +446,7 @@ extension AppModel {
         dock.replace(old, with: doc)
         old.close()
       }
+      moveReaders(from: from, to: url)
       return nil
     }
   }
@@ -469,6 +470,7 @@ extension AppModel {
     guard !open.contains(where: \.1.isDirty) else { return "\(url.lastPathComponent) has unsaved changes. Save or close it first." }
     do { try FileManager.default.trashItem(at: url, resultingItemURL: nil) } catch { return error.localizedDescription }
     for (dock, doc) in open { removeMarkdown(doc, from: dock) }
+    moveReaders(from: url, to: nil)
     return nil
   }
 }

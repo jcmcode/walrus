@@ -564,6 +564,7 @@ extension AppModel {
 
   /// Bring the column into view: beside the content where it fits, else over it.
   func showColumn() {
+    if peek == .files { peek = nil }  // it would stay over the column
     guard !columnShown else { return }
     if columnFits, !editorMaximized { sidebarVisible = true } else { peek = .column }
   }
@@ -592,7 +593,7 @@ extension AppModel {
   /// Drop what is remembered for checkouts no thread or project has any more, and for `removed`,
   /// a worktree that was just taken off disk. One still on screen goes with its next cleanup.
   func forgetCheckouts(removed: String? = nil) {
-    if let removed { forgetReaders { _, path in path.hasPrefix(removed + "/") } }
+    if let removed { forgetReaders { _, path in Git.path(path, isInside: removed) } }
     let known = Set(threads.map(\.cwd) + projects.map(\.path) + markdownDocks.values.flatMap(\.visitedCheckouts))
     func gone(_ cwd: String) -> Bool {
       !known.contains(cwd) || removed.map { cwd == $0 || cwd.hasPrefix($0 + "/") } == true

@@ -108,7 +108,9 @@ extension AppModel {
       else { return }
       // `focused`: a file was asked for since (a terminal taking the keyboard ends that), and its
       // editor may not be on screen yet to answer for itself.
-      if self.showingCode, let dock = self.markdownDock, editor || dock.alone || dock.focused {
+      if self.readerFillsContent {
+        FileReaderMarker.takeKeyboard()
+      } else if self.showingCode, let dock = self.markdownDock, editor || dock.alone || dock.focused {
         dock.takeKeyboard()
       } else if self.showingWorkspace, let id = self.workspace.active {
         self.focusPaneContent(id)

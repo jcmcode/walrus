@@ -1525,6 +1525,33 @@ enum EditorSnapshots: SnapshotArea {
     try expect(m.reader === doc, "and so is Agents")
     m.openFile("package.json", in: chat.id)
     try expect(m.reader?.title == "package.json" && m.readers.count == 1, "another file takes its place")
+    // What has the keyboard in a preview doesn't answer Esc itself.
+    try "a,b\n1,2\n".write(to: checkout.appendingPathComponent("cells.csv"), atomically: true, encoding: .utf8)
+    try "# Notes\n\nSome words.\n".write(to: checkout.appendingPathComponent("Read.md"), atomically: true, encoding: .utf8)
+    defer { for name in ["cells.csv", "Read.md", "Moved.md"] { try? FileManager.default.removeItem(at: checkout.appendingPathComponent(name)) } }
+    let marker = { host.descendants(of: FileReaderMarker.MarkerView.self).first { $0.window != nil } }
+    guard let esc = Snapshots.keyDown("\u{1b}", code: 53, [], in: window) else { return }
+    m.openFile("cells.csv", in: chat.id)
+    try expect(settles { host.descendants(of: CSVGridView.self).first?.window != nil }, "a table")
+    if let grid = host.descendants(of: CSVGridView.self).first { window.makeFirstResponder(grid) }
+    try expect(FileReaderMarker.hasKeyboard && marker()?.handlesEscape(esc) == true && m.reader == nil, "Esc closes it from the table")
+    try expect(settles { chatHasKeyboard }, "and the chat has the keyboard again")
+
+    m.openFile("Read.md", in: chat.id)
+    Snapshots.spin(0.4)
+    m.toggleReaderExpanded()
+    m.openFile("package.json", in: chat.id)
+    try expect(m.readerExpanded && settles { FileReaderMarker.hasKeyboard }, "another file opened over the chats has the keyboard")
+    m.showPalette = true
+    window.makeFirstResponder(nil)
+    FileReaderMarker.takeKeyboard()
+    try expect(marker()?.handlesEscape(esc) == false && !FileReaderMarker.hasKeyboard, "not from under the palette")
+    m.showPalette = false
+    m.openFile("Read.md", in: chat.id)
+    try expect(m.renameFile("Read.md", to: "Moved.md", cwd: checkout.path, thread: chat.id) == nil && m.reader?.title == "Moved.md", "renamed, it follows")
+    m.forgetCheckouts(removed: checkout.path)
+    try expect(m.reader == nil && !m.readerExpanded, "gone with its checkout")
+    m.openFile("package.json", in: chat.id)
     m.closeReader()
     try expect(m.reader == nil && m.changesShown, "closing it shows the changes again")
     m.openFile("package.json", in: chat.id)

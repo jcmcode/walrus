@@ -121,7 +121,8 @@ struct EditorEmptyState: View {
     // The palette and the side panel list a chat's checkout; without a chat there is none.
     if model.workPlace != nil {
       Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
-      Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
+      // The rail has the button for them, except when the editor covers it.
+      if model.editorMaximized { Button("Browse Files") { model.showFiles() }.help("⇧⌘E") }
       if model.offersInspector { Button("Review Changes") { model.openChanges() }.help("⇧⌘D") }
     } else {
       Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }

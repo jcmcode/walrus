@@ -54,7 +54,7 @@ A lightweight native macOS app for working with all your coding agents in one pl
   the right worktree go with it.
 - **Files.** ⇧⌘E lists the checkout, in the sidebar in Agents and on the right in Code, and searches file names or contents. In Agents a file
   opens in a panel beside the chat, to read only, that expands over it; in Code it opens in the editor. Pictures, PDFs
-  and SVGs open at full size in the editor, with zoom. File links in chat open at the line they name, ⌘-click opens a
+  and SVGs open too, with zoom. File links in chat open at the line they name, ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, attach a screenshot of the page, or pick an element on it. Nothing is sent until you send it.

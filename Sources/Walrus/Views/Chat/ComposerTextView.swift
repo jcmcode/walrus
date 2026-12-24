@@ -460,6 +460,8 @@ final class ComposerNSTextView: NSTextView {
   // (text), decided once on entry so the AppKit callbacks stay paired.
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    // Under a file being read, AppKit still offers it the drag.
+    guard coordinator?.covered != true else { return [] }
     interceptingDrag = isEditable && AttachmentPayload.canAttach(from: sender.draggingPasteboard)
     guard interceptingDrag else { return isEditable ? super.draggingEntered(sender) : [] }
     coordinator?.setDropTargeted(true)
@@ -467,7 +469,7 @@ final class ComposerNSTextView: NSTextView {
   }
 
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard isEditable else { return [] }
+    guard isEditable, coordinator?.covered != true else { return [] }
     return interceptingDrag ? .copy : super.draggingUpdated(sender)
   }
 

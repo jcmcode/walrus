@@ -122,6 +122,7 @@ struct WorkspaceView: View {
   private func unzoomOnEscape() -> Bool {
     guard let zoomed = model.workspace.zoomed, !model.showPalette, model.newThreadProject == nil,
       !model.markdownPanelFocused,  // Esc there is the panel's (its find bar, say)
+      !model.readerFillsContent, !FileReaderMarker.hasKeyboard,  // or the file's being read
       model.existingSession(zoomed)?.permission == nil
     else { return false }
     let responder = NSApp.keyWindow?.firstResponder

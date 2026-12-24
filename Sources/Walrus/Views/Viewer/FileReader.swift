@@ -16,13 +16,15 @@ extension AppModel {
   /// sight, like under a maximized editor: `codeHidesPanes`, `markdownCoveredPanes`.
   var readerFillsContent: Bool { readerExpanded && reader != nil }
 
-  func openReader(_ path: String, project: UUID, line: Int?, from thread: UUID?) {
-    if project != activeProjectID, projects.contains(where: { $0.id == project }) { switchProject(project) }
+  /// Always in the project on screen, wherever the file is: going to the file's own could mean Code.
+  func openReader(_ path: String, line: Int?, from thread: UUID?) {
+    guard let project = markdownProjectID else { return }
     if coveredByBoard { leaveBoards() }
     peek = nil
     terminalFilled = false
     let url = URL(fileURLWithPath: path).standardizedFileURL
     if let open = readers[project], open.url.map({ Self.sameFile($0, url) }) == true {
+      if let thread { open.discussionThread = thread }
       if let line { open.jumpTo(line: line) } else { open.lineJump = nil }
       if open.loadError != nil { open.reloadFromDisk() }
       return
@@ -40,22 +42,57 @@ extension AppModel {
     old?.close()
   }
 
-  func closeReader() {
+  /// - Parameter refocus: give the chats the keyboard back if the reader had it.
+  func closeReader(refocus: Bool = true) {
     guard let project = markdownProjectID, let doc = readers[project] else { return }
-    let inside = readerFillsContent || FileReaderMarker.hasKeyboard
+    let inside = refocus && (readerFillsContent || FileReaderMarker.hasKeyboard)
     withAnimation(Self.markdownAnimation) {
       readers[project] = nil
       readerExpanded = false
     }
     doc.close()
-    if inside, let id = selection { focusComposer(id) }
+    if inside { returnKeyboardFromReader() }
   }
 
   /// Over the chats, and back beside them.
   func toggleReaderExpanded() {
-    guard reader != nil else { return }
+    guard let doc = reader else { return }
     withAnimation(Self.markdownAnimation) { readerExpanded.toggle() }
-    if readerExpanded { FileReaderMarker.takeKeyboard() } else if let id = selection { focusComposer(id) }
+    if !readerExpanded {
+      returnKeyboardFromReader()
+    } else if doc.showsSource {
+      doc.editor.takeKeyboard()
+    } else {
+      // Even from selected prose, which hands what is typed back to the chat it came from.
+      FileReaderMarker.takeKeyboard(force: true)
+    }
+  }
+
+  private func returnKeyboardFromReader() {
+    if let project = newChatProject {
+      focusComposer(project)  // a new chat answers to its project
+    } else if let id = workspace.active {
+      focusPaneContent(id)
+    } else if let project = newThreadTarget?.id {
+      focusComposer(project)
+    }
+  }
+
+  /// ⌘F while reading: in the text itself, which has a find bar.
+  func findInReader() -> Bool {
+    guard let doc = reader, readerExpanded || FileReaderMarker.hasKeyboard else { return false }
+    guard !doc.isMedia, doc.loaded, doc.loadError == nil else {
+      NSSound.beep()
+      return true
+    }
+    doc.mode = .edit
+    DispatchQueue.main.async {
+      doc.editor.takeKeyboard()
+      let item = NSMenuItem()
+      item.tag = NSTextFinder.Action.showFindInterface.rawValue
+      doc.editor.text.performTextFinderAction(item)
+    }
+    return true
   }
 
   /// Esc: one step back.
@@ -66,13 +103,14 @@ extension AppModel {
     guard let doc = reader, let url = doc.url else { return }
     let line = doc.showsSource && doc.caret.lines.lowerBound > 1 ? doc.caret.lines.lowerBound : doc.lineJump?.line
     let thread = doc.discussionThread
-    closeReader()
+    closeReader(refocus: false)
     openPanelDocument(url.path, line: line, from: thread)
   }
 
   /// Readers of files in a folder that was just removed, or of a project that is going.
   func forgetReaders(where gone: (_ project: UUID, _ path: String) -> Bool) {
     for (project, doc) in readers where gone(project, doc.url?.path ?? "") {
+      if project == markdownProjectID { readerExpanded = false }
       readers[project] = nil
       doc.close()
     }
@@ -83,11 +121,24 @@ extension AppModel {
     markdownDock?.docs.contains { $0.isDirty && $0.url.map { Self.sameFile($0, url) } == true } == true
   }
 
+  /// Follow a file being read to its new name, or close it when that is nil: it went to the Trash.
+  func moveReaders(from old: URL, to new: URL?) {
+    for (project, doc) in readers where doc.url.map({ Self.sameFile($0, old) || $0.path == old.standardizedFileURL.path }) == true {
+      if project == markdownProjectID, let new {
+        openReader(new.path, line: doc.showsSource ? doc.caret.lines.lowerBound : nil, from: doc.discussionThread)
+      } else {
+        forgetReaders { id, _ in id == project }
+      }
+    }
+  }
+
   /// A link to a local file, clicked in `doc`'s preview.
   func openLink(_ path: String, in doc: MarkdownDocument) {
     let target = FileReference.resolve(path, cwd: doc.baseDirectory)
     let file = target?.absolutePath ?? path
-    if let thread = doc.discussionThread, threadInfo(for: thread) != nil {
+    if doc.readOnly {
+      openDocument(file, project: nil, line: target?.line, from: doc.discussionThread)
+    } else if let thread = doc.discussionThread, threadInfo(for: thread) != nil {
       openFile(target?.line.map { "\(file):\($0)" } ?? file, in: thread)
     } else {
       openFile(file, in: doc.baseDirectory, line: target?.line)
@@ -158,7 +209,7 @@ private struct FileReaderPanel: View {
       content.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .background(Theme.bg)
-    .background { FileReaderMarker(escape: { model.escapeReader() }) }
+    .background { FileReaderMarker(expanded: expanded) }
     .task(id: doc.missing) {
       // The watcher gives up on a file that stays missing.
       while doc.missing, !Task.isCancelled {
@@ -177,7 +228,7 @@ private struct FileReaderPanel: View {
         .lineLimit(1).truncationMode(.middle)
         .help(doc.url.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "")
       Spacer(minLength: 4)
-      if let viewer = doc.shownViewer { MediaControls(viewer: viewer, width: width - 220) }
+      if let viewer = doc.shownViewer { MediaControls(viewer: viewer, width: width - 220).fixedSize() }
       if !doc.modes.isEmpty {
         let source = doc.showsSource
         ChromeIconButton(
@@ -188,7 +239,10 @@ private struct FileReaderPanel: View {
         }
       }
       Button { model.openReaderInCode() } label: {
-        Text("Open in Code").font(Theme.ui(11, .medium)).foregroundStyle(Theme.textDim)
+        Group {
+          if width >= 360 { Text("Open in Code") } else { Image(systemName: "curlybraces") }
+        }
+          .font(Theme.ui(11, .medium)).foregroundStyle(Theme.textDim)
           .padding(.horizontal, 7).frame(height: 21)
           .outlined(Theme.raised, radius: Theme.radius)
           .contentShape(Rectangle())
@@ -196,6 +250,7 @@ private struct FileReaderPanel: View {
       .buttonStyle(.plain)
       .fixedSize()
       .help("Edit this file in Code")
+      .accessibilityLabel("Open in Code")
       ChromeIconButton(
         symbol: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
         help: expanded ? "Back beside the chat" : "Expand over the chat", size: 22, iconSize: 10.5
@@ -256,11 +311,15 @@ private struct FileReaderPanel: View {
 /// Behind the reader: tells by place whether the keyboard or a click is in it, and holds the
 /// keyboard where nothing in it does, so that Esc and ⌘W are the reader's after a click there.
 struct FileReaderMarker: NSViewRepresentable {
-  let escape: () -> Void
+  @Environment(AppModel.self) private var model
+  let expanded: Bool
   @MainActor private static weak var current: MarkerView?
 
   func makeNSView(context: Context) -> MarkerView { MarkerView() }
-  func updateNSView(_ view: MarkerView, context: Context) { view.escape = escape }
+  func updateNSView(_ view: MarkerView, context: Context) {
+    view.model = model
+    view.expanded = expanded
+  }
 
   @MainActor static var hasKeyboard: Bool {
     guard let current, let window = current.window, let focused = FocusedRect.of(window) else { return false }
@@ -269,45 +328,57 @@ struct FileReaderMarker: NSViewRepresentable {
     return FocusedRect.contains(current, focused)
   }
 
-  @MainActor static func contains(_ event: NSEvent) -> Bool { current?.contains(event) ?? false }
-  @MainActor static func pressEscape() { current?.escape?() }
+  @MainActor static func contains(_ event: NSEvent) -> Bool { current?.isUnder(event) ?? false }
+  @MainActor static func pressEscape() { current?.model?.escapeReader() }
 
-  @MainActor static func takeKeyboard() {
-    guard let current, !hasKeyboard else { return }
+  @MainActor static func takeKeyboard(force: Bool = false) {
+    guard let current, !current.covered, force || !hasKeyboard else { return }
     current.window?.makeFirstResponder(current)
   }
 
-  final class MarkerView: NSView {
-    var escape: (() -> Void)?
-    private var monitor: Any?
+  final class MarkerView: EventMonitorView {
+    weak var model: AppModel?
+    var expanded = false
+    /// The terminal panel or the palette lies over it and has the clicks and the keyboard.
+    var covered: Bool { model.map { $0.terminalFillsContent || $0.showPalette } ?? true }
 
+    override var observed: NSEvent.EventTypeMask { [.leftMouseDown, .keyDown] }
     override var acceptsFirstResponder: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func cancelOperation(_ sender: Any?) { escape?() }
+    override func cancelOperation(_ sender: Any?) { model?.escapeReader() }
     override func keyDown(with event: NSEvent) {
-      if event.keyCode == 53 { escape?() } else { super.keyDown(with: event) }
-    }
-
-    func contains(_ event: NSEvent) -> Bool {
-      event.window === window && !isHiddenOrHasHiddenAncestor && visibleBounds.contains(convert(event.locationInWindow, from: nil))
+      if event.keyCode == 53 { model?.escapeReader() } else { super.keyDown(with: event) }
     }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
       guard window != nil else { return }
       FileReaderMarker.current = self
-      monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-        guard let self, self.contains(event) else { return event }
-        // Once the click has landed: code and pictures take the keyboard themselves.
-        DispatchQueue.main.async { [weak self] in
-          guard let self, self.window != nil, FileReaderMarker.current === self else { return }
-          FileReaderMarker.takeKeyboard()
-        }
-        return event
+      // Mounted over the chats (another file, or back from Code): nothing else holds the keyboard.
+      DispatchQueue.main.async { [weak self] in
+        if self?.window != nil, self?.expanded == true { FileReaderMarker.takeKeyboard() }
       }
     }
 
-    deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      guard event.window === window, !covered else { return event }
+      if event.type == .keyDown { return handlesEscape(event) ? nil : event }
+      if isUnder(event) {
+        // Once the click has landed: code and pictures take the keyboard themselves.
+        DispatchQueue.main.async { [weak self] in
+          if let self, self.window != nil, FileReaderMarker.current === self { FileReaderMarker.takeKeyboard() }
+        }
+      }
+      return event
+    }
+
+    /// Pictures, tables and selected prose have no use for Esc of their own. A find field does.
+    func handlesEscape(_ event: NSEvent) -> Bool {
+      guard event.keyCode == 53, event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+        window?.attachedSheet == nil, FileReaderMarker.hasKeyboard,
+        (window?.firstResponder as? NSTextView)?.isFieldEditor != true
+      else { return false }
+      model?.escapeReader()
+      return true
+    }
   }
 }
