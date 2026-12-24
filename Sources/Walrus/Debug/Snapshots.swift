@@ -222,6 +222,8 @@ enum Snapshots {
     // Opt-in only: it idles for several seconds to measure CPU (see LayoutSoak.swift).
     if only?.contains(where: { "LayoutSoakSnapshots".hasPrefix($0) }) == true { LayoutSoakSnapshots.render(r) }
     if only?.contains("ThemeSoak") == true { LayoutSoakSnapshots.checkThemeSwitching() }
+    if only?.contains("IslandSoak") == true { LayoutSoakSnapshots.checkIsland() }
+    if only?.contains("TypingSoak") == true { LayoutSoakSnapshots.checkTyping() }
     if only == ["NavigationSoak"] { LayoutSoakSnapshots.checkNavigation(r) }
     if only?.contains("ThemeContrast") == true { ThemeSnapshots.checkContrast() }
     strays += closeStrayWindows(after: "the run")

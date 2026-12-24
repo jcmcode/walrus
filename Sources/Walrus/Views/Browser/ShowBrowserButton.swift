@@ -4,7 +4,6 @@ import WalrusBrowser
 /// A page can outlive its pane, so its owner always has a way back to the live browser.
 struct ShowBrowserButton: View {
   @Environment(AppModel.self) private var model
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let page: BrowserPage
   var compact = false
 
@@ -18,10 +17,7 @@ struct ShowBrowserButton: View {
 
   var body: some View {
     Button { model.showBrowser(page) } label: {
-      Image(systemName: "globe")
-        .font(.system(size: compact ? 11 : 13, weight: .medium))
-        .foregroundStyle(page.busy ? Theme.accent : Theme.textMuted)
-        .symbolEffect(.pulse, options: .repeating, isActive: page.busy && !reduceMotion)
+      BrowserGlobe(busy: page.busy, size: compact ? 11 : 13)
         .frame(width: compact ? 18 : 22, height: compact ? 18 : 22)
         .background(page.busy ? Theme.accent.opacity(0.14) : .clear, in: Circle())
         .contentShape(Rectangle())
@@ -30,5 +26,18 @@ struct ShowBrowserButton: View {
     .accessibilityLabel("Show browser for \(page.thread.title)")
     .accessibilityValue(details)
     .help(["Show browser", details].filter { !$0.isEmpty }.joined(separator: "\n"))
+  }
+}
+
+/// The button's globe, which pulses while an agent works in the page.
+struct BrowserGlobe: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  let busy: Bool
+  let size: CGFloat
+
+  var body: some View {
+    AnimatedSymbol(
+      name: "globe", size: size, weight: .medium, color: busy ? Theme.accent : Theme.textMuted,
+      effect: busy && !reduceMotion ? .pulse : nil)
   }
 }

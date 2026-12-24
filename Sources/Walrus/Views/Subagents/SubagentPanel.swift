@@ -272,6 +272,15 @@ struct ChatBesidePanel: Layout {
       at: CGPoint(x: bounds.minX + chat, y: bounds.minY),
       proposal: ProposedViewSize(width: panel, height: bounds.height))
   }
+
+  // No guides of its own. The default asks every child for theirs, which lays the whole
+  // transcript out again whenever a container around the chat aligns it.
+  func explicitAlignment(
+    of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) -> CGFloat? { nil }
+  func explicitAlignment(
+    of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) -> CGFloat? { nil }
 }
 
 /// The trailing edge of a chat: nothing, or the open panel. Its own view so subagents coming,

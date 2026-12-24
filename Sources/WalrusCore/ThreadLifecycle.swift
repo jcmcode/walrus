@@ -90,31 +90,50 @@ public struct WorktreeRelease: Equatable, Sendable {
 
   /// Nil when `thread` has no worktree of its own to remove, or when a project is opened on
   /// a folder inside it (the project would point at a missing folder).
-  public init?(thread: ThreadInfo, in all: [ThreadInfo], projects: [Project]) {
+  ///
+  /// `resolve` follows symlinks, which reads the disk for every thread. Only wording may pass
+  /// one that remembers its answers; whatever removes a checkout resolves afresh.
+  public init?(
+    thread: ThreadInfo, in all: [ThreadInfo], projects: [Project],
+    resolve: (String) -> String = Git.canonicalPath
+  ) {
     guard thread.isWorktree, !thread.isHidden else { return nil }
     let root = thread.effectiveWorktreePath
-    guard !projects.contains(where: { Git.path($0.path, isInside: root) }) else { return nil }
+    let resolvedRoot = resolve(root)
+    func inside(_ path: String) -> Bool { Self.path(resolve(path), isInside: resolvedRoot) }
+    guard !projects.contains(where: { inside($0.path) }) else { return nil }
     self.root = root
-    users = [thread] + all.filter { other in other.id != thread.id && Self.uses(other, root: root) }
+    users = [thread] + all.filter { other in other.id != thread.id && Self.uses(other, inside: inside) }
   }
 
   /// Whether `other` works in the checkout at `root`: its folder is in it, or its own
   /// worktree is it or sits inside it. The second covers a thread whose `cwd` has moved
   /// elsewhere (a handoff, a nested worktree): removing `root` would still take its checkout.
   package static func uses(_ other: ThreadInfo, root: String) -> Bool {
-    Git.path(other.cwd, isInside: root)
-      || (other.isWorktree && Git.path(other.effectiveWorktreePath, isInside: root))
+    let root = Git.canonicalPath(root)
+    return uses(other) { path(Git.canonicalPath($0), isInside: root) }
+  }
+
+  private static func uses(_ other: ThreadInfo, inside: (String) -> Bool) -> Bool {
+    inside(other.cwd) || (other.isWorktree && inside(other.effectiveWorktreePath))
+  }
+
+  /// Both already resolved.
+  private static func path(_ path: String, isInside root: String) -> Bool {
+    path == root || path.hasPrefix(root + "/")
   }
 
   /// The checkouts archiving `root`'s subtree frees: each worktree in it that no thread
   /// still in the list uses. An archived thread elsewhere doesn't hold a checkout.
-  public static func onArchive(of root: UUID, in all: [ThreadInfo], projects: [Project]) -> [WorktreeRelease] {
+  public static func onArchive(
+    of root: UUID, in all: [ThreadInfo], projects: [Project], resolve: (String) -> String = Git.canonicalPath
+  ) -> [WorktreeRelease] {
     let subtree = ThreadInfo.subtree(rootedAt: root, in: all)
     let leaving = Set(subtree.map(\.id))
     var seen: Set<String> = []
     return subtree.compactMap { thread in
-      guard let release = WorktreeRelease(thread: thread, in: all, projects: projects),
-        seen.insert(Git.canonicalPath(release.root)).inserted,
+      guard let release = WorktreeRelease(thread: thread, in: all, projects: projects, resolve: resolve),
+        seen.insert(resolve(release.root)).inserted,
         release.users.allSatisfy({ leaving.contains($0.id) || $0.archived })
       else { return nil }
       return release

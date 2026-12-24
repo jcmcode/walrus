@@ -356,7 +356,9 @@ struct SidebarView: View {
       cancel: { renaming = nil },
       beginRename: { beginRename(thread) }
     )
-    .contextMenu { threadMenu(thread) }
+    .contextMenu {
+      ThreadRowMenu(thread: thread, rename: { beginRename(thread) }, delete: { pendingDelete = .thread(thread) })
+    }
   }
 
   /// Starting work is what the sidebar is for, so it gets a button with a name.
@@ -611,11 +613,20 @@ struct SidebarView: View {
     if !t.isEmpty, t != thread.title { model.renameThread(thread, to: t) }
     renaming = nil
   }
+}
 
-  @ViewBuilder
-  private func threadMenu(_ thread: ThreadInfo) -> some View {
+/// A thread row's context menu. Its own view, so only an open menu evaluates it: built inline,
+/// the sidebar ran all of it for every row on every pass, and wording the Archive button alone
+/// resolves every thread's folder on disk (300 ms of main thread per pass with 512 threads).
+private struct ThreadRowMenu: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+  let rename: () -> Void
+  let delete: () -> Void
+
+  var body: some View {
     SessionSplitMenu(thread: thread)
-    Button("Rename…") { beginRename(thread) }
+    Button("Rename…", action: rename)
     if let project = model.project(for: thread) {
       let pinned = project.isPinned(thread.id)
       // An archived thread keeps its pin for a restore, but has no place in the block to change.
@@ -681,7 +692,7 @@ struct SidebarView: View {
     } else {
       Button(model.archiveTitle(for: thread)) { model.archiveThread(thread) }
     }
-    Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
+    Button("Delete Thread…", role: .destructive, action: delete)
   }
 }
 

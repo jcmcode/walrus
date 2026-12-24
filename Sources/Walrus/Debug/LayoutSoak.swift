@@ -432,6 +432,103 @@ enum LayoutSoakSnapshots {
     }
   }
 
+  /// `WALRUS_SNAPSHOT_ONLY=IslandSoak`: the things that move for as long as agents run, with no
+  /// window of Walrus's own in front: the island with several sessions running, and the globe
+  /// of a busy browser page. Neither may need the main thread. A repeating SwiftUI symbol
+  /// effect redraws every display frame, and each redraw makes the main thread wait for the
+  /// render server, which CPU time alone doesn't show.
+  static func checkIsland() {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-island-soak-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let model = Snapshots.scratchModel(in: root)
+    let project = Project(name: "Studio", path: root.path)
+    model.projects = [project]
+    model.threads = (0..<3).map {
+      ThreadInfo(projectID: project.id, agent: "claude", title: "Session \($0)", cwd: root.path)
+    }
+    for thread in model.threads { model.session(for: thread, cachedItems: []).status = .working }
+    let island = ActivityIslandController(model: model, screen: { nil })
+    island.refresh()
+    guard island.activity.running == 3 else { print("island-soak: sessions aren't running"); exit(1) }
+    let window = soakWindow(size: NSSize(width: 340, height: 60), styleMask: [.borderless])
+    defer { window.close() }
+    /// The view as its animations show it right now.
+    func drawn(_ view: NSView) -> Data {
+      guard let layer = view.layer, let context = CGContext(data: nil, width: 40, height: 40, bitsPerComponent: 8,
+        bytesPerRow: 160, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+        let pixels = context.data else { return Data() }
+      (layer.presentation() ?? layer).render(in: context)
+      return Data(bytes: pixels, count: 160 * 40)
+    }
+    func check(_ label: String, _ view: some View) {
+      let host = NSHostingView(rootView: view.environment(model))
+      window.contentView = host
+      window.orderFrontRegardless()
+      host.layoutSubtreeIfNeeded()
+      spin(1)
+      requireVisible(window, else: "island-soak: window occluded")
+      requireDisplayFrames(host)
+      // Costing nothing only counts if it moves.
+      guard let symbol = host.firstDescendant(of: AnimatedSymbol.SymbolView.self),
+        Set((0..<10).map { _ in spin(0.1); return drawn(symbol) }).count > 2
+      else { print("island-soak: \(label): the symbol isn't animating"); exit(1) }
+      let busy = mainThreadBusy(during: 2)
+      print(String(format: "island-soak: %@, main thread busy %.1f%%", label, busy * 100))
+      if busy > idleBudget { Snapshots.record("island-soak: \(label) keeps the main thread busy") }
+    }
+    check("3 sessions running", IslandView(island: island))
+    check("browser page busy", BrowserGlobe(busy: true, size: 13))
+  }
+
+  /// `WALRUS_SNAPSHOT_ONLY=TypingSoak`: main-thread work per keystroke in the composer, and
+  /// while a reply streams, in a full window beside a long sidebar and transcript.
+  static func checkTyping() {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-typing-soak-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let model = Snapshots.scratchModel(in: root)
+    let project = Project(name: "Studio", path: root.path)
+    model.projects = [project]
+    model.threads = (0..<32).map {
+      ThreadInfo(projectID: project.id, agent: "claude", title: "Session \($0)", cwd: root.path)
+    }
+    let session = model.session(for: model.threads[0], cachedItems: transcript(copies: 6))
+    model.selection = model.threads[0].id
+    let host = NSHostingView(rootView: RootView().environment(model))
+    let window = soakWindow(size: NSSize(width: 1100, height: 700), styleMask: [.titled])
+    window.contentView = host
+    window.orderFrontRegardless()
+    defer { window.close() }
+    spin(1.5)
+    guard let editor = host.descendants(of: NSTextView.self).first(where: \.isEditable) else {
+      print("typing-soak: no composer"); exit(1)
+    }
+    window.makeFirstResponder(editor)
+    func measure(_ label: String, count: Int, every: TimeInterval, _ step: (Int) -> Void) {
+      var work: [Double] = []
+      for i in 0..<count {
+        let start = threadCPUTime()
+        step(i)
+        spin(every)
+        work.append((threadCPUTime() - start) * 1000)
+      }
+      work.sort()
+      print(String(format: "typing-soak: %@ median %.1f ms, p95 %.1f ms", label, work[count / 2], work[count * 95 / 100]))
+    }
+    let words = Array("Please look at the parser and fix the failing case, then run the tests again. ")
+    measure("main-thread work per keystroke", count: 120, every: 0.03) { i in
+      editor.insertText(String(words[i % words.count]), replacementRange: editor.selectedRange())
+    }
+    guard editor.string.count == 120 else { print("typing-soak: the composer lost text"); exit(1) }
+    session.status = .working
+    session.items.append(ChatItem(id: "stream", kind: .assistant, text: "Here is"))
+    spin(0.5)
+    measure("main-thread work per streamed update", count: 200, every: 0.032) { i in
+      let end = i % 40 == 39 ? ".\n\n" : i % 60 == 20 ? " `code` and **bold**" : ""
+      session.items[session.rows.count - 1].text += " another few words" + end
+    }
+  }
+
   /// Drive real thread and project selections in a mounted workspace with a large
   /// saved index. Record the synchronous layout cost and check that the window settles.
   static func checkNavigation(_ r: Snapshots.Renderer) {
@@ -439,8 +536,18 @@ enum LayoutSoakSnapshots {
     defer { try? FileManager.default.removeItem(at: root) }
     let store = Store(stateURL: root.appendingPathComponent("state.json"), threadsDir: root.appendingPathComponent("threads"))
     let projects = (0..<16).map { Project(name: "Project \($0)", path: r.dir.path) }
-    let groups = projects.map { project in
-      (0..<32).map { ThreadInfo(projectID: project.id, agent: "codex", title: "Session \($0)", cwd: project.path) }
+    // Half the threads have a worktree on disk, as in daily use: a row whose menu or badge
+    // resolves paths while the sidebar draws shows up here.
+    let groups = projects.enumerated().map { p, project in
+      (0..<32).map { i in
+        guard !i.isMultiple(of: 2) else {
+          return ThreadInfo(projectID: project.id, agent: "codex", title: "Session \(i)", cwd: project.path)
+        }
+        let checkout = root.appendingPathComponent("worktrees/\(p)-\(i)")
+        try? FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: true)
+        return ThreadInfo(projectID: project.id, agent: "codex", title: "Session \(i)", cwd: checkout.path,
+          branch: "branch-\(i)", isWorktree: true)
+      }
     }
     var state = AppState()
     state.projects = projects
@@ -498,6 +605,47 @@ enum LayoutSoakSnapshots {
     print(String(format: "navigation-soak: main-thread work until settled median %.1f ms, p95 %.1f ms",
       settled[settled.count / 2], settled[Int(ceil(Double(settled.count) * 0.95)) - 1]))
     if cpu > idleBudget { exit(1) }
+
+    // Agents working in the background keep changing the thread index: a new activity time,
+    // then the sidebar's pass for it.
+    func measureUpdates(_ label: String) {
+      var updates: [Double] = []
+      for i in 0..<40 {
+        let start = threadCPUTime()
+        if let index = model.threads.firstIndex(where: { $0.id == groups[3][i % 32].id }) {
+          model.threads[index].updated = Date()
+        }
+        host.layoutSubtreeIfNeeded()
+        spin(0.03)
+        updates.append((threadCPUTime() - start) * 1000)
+      }
+      updates.sort()
+      print(String(format: "navigation-soak: main-thread work per background thread update%@ median %.1f ms, p95 %.1f ms",
+        label, updates[updates.count / 2], updates[Int(ceil(Double(updates.count) * 0.95)) - 1]))
+    }
+    measureUpdates("")
+
+    // Rows build their menus only when one opens; it still has to offer everything.
+    let menu = stride(from: 20.0, to: 660, by: 12).lazy.compactMap { y -> [String]? in
+      guard let click = NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 110, y: y), modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 1, pressure: 1) else { return nil }
+      var view = host.hitTest(host.superview?.convert(click.locationInWindow, from: nil) ?? .zero)
+      while let v = view {
+        if let menu = v.menu(for: click) {
+          menu.update()
+          let titles = menu.items.map(\.title)
+          if titles.contains(where: { $0.hasPrefix("Rename") }) { return titles }
+        }
+        view = v.superview
+      }
+      return nil
+    }.first ?? []
+    guard menu.contains(where: { $0.hasPrefix("Archive") }), menu.contains("Delete Thread…") else {
+      print("navigation-soak: a sidebar row's menu is missing its actions: \(menu)"); exit(1)
+    }
+    // SwiftUI keeps an opened menu's view and evaluates it again on each update.
+    measureUpdates(" after opening a menu")
 
     // Exercise the normal pane task too: an unopened session has to replace its
     // loading indicator with the transcript saved for that particular thread.
@@ -560,6 +708,27 @@ enum LayoutSoakSnapshots {
     var ts = timespec()
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)
     return Double(ts.tv_sec) + Double(ts.tv_nsec) / 1e9
+  }
+
+  /// Share of `seconds` the main run loop was awake, on CPU or blocked: what an event would
+  /// have had to wait behind.
+  private static func mainThreadBusy(during seconds: TimeInterval) -> Double {
+    var asleep = 0.0
+    var since: CFTimeInterval?
+    let activities = CFRunLoopActivity.beforeWaiting.rawValue | CFRunLoopActivity.afterWaiting.rawValue
+    let observer = CFRunLoopObserverCreateWithHandler(nil, activities, true, .max) { _, activity in
+      if activity == .beforeWaiting {
+        since = CACurrentMediaTime()
+      } else if let start = since {
+        asleep += CACurrentMediaTime() - start
+        since = nil
+      }
+    }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    defer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
+    let start = CACurrentMediaTime()
+    spin(seconds)
+    return 1 - asleep / (CACurrentMediaTime() - start)
   }
 
   /// Share of `seconds` the main thread spent on-CPU while the run loop ran.

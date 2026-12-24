@@ -546,6 +546,8 @@ final class AppModel {
   var missingWorktrees: Set<UUID> = []
   /// Threads whose worktree is being removed or recreated right now.
   var worktreeWork: Set<UUID> = []
+  /// Resolved folders for menu wording only (see `resolvedForWording`).
+  @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
   @ObservationIgnored var worktreeEpoch = 0
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).

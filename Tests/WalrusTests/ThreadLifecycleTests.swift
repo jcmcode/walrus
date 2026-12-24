@@ -146,6 +146,33 @@ private func worktreeReleaseEdgeTests(_ t: T) throws {
   helper.isRamblePlanner = true
   t.expect(WorktreeRelease(thread: helper, in: [helper], projects: projects) == nil)
 
+  // Real symlinks: a thread that reaches the checkout by another path holds it, with and
+  // without the caller's own resolver, which menu wording uses to remember the answers.
+  try withDirectory("release-links") { dir in
+    let real = dir.appendingPathComponent("wt"), link = dir.appendingPathComponent("link")
+    try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+    let holder = thread(cwd: real.path, worktree: true), viaLink = thread(cwd: link.path)
+    let all = [holder, viaLink]
+    var reads: [String: Int] = [:], known: [String: String] = [:]
+    func remembering(_ path: String) -> String {
+      if let hit = known[path] { return hit }
+      reads[path, default: 0] += 1
+      known[path] = Git.canonicalPath(path)
+      return known[path]!
+    }
+    for _ in 0..<3 {
+      t.eq(WorktreeRelease(thread: holder, in: all, projects: projects, resolve: remembering)?.users, all)
+      t.expect(WorktreeRelease.onArchive(of: holder.id, in: all, projects: projects, resolve: remembering).isEmpty)
+    }
+    t.eq(WorktreeRelease(thread: holder, in: all, projects: projects)?.users, all)
+    t.expect(WorktreeRelease.onArchive(of: holder.id, in: all, projects: projects).isEmpty)
+    t.expect(!reads.isEmpty && reads.values.allSatisfy { $0 == 1 }, "each folder is resolved once")
+    // A project opened through the link is inside the checkout too.
+    let opened = Project(name: "linked", path: link.path)
+    t.expect(WorktreeRelease(thread: holder, in: all, projects: projects + [opened]) == nil)
+  }
+
   // A thread in another project working in the checkout still uses it.
   let foreign = thread(cwd: "/trees/user/lib", in: other.id)
   t.eq(WorktreeRelease(thread: owner, in: [owner, foreign], projects: projects).map { Set($0.users) }, Set([owner, foreign]))

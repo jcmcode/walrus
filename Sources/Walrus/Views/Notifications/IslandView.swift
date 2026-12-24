@@ -166,15 +166,10 @@ struct IslandView: View {
       if isActivelyWorking, activity.running == 1, let single = primaryWorkingRow {
         IslandAgentLogo(agent: single.thread.agent, size: 14)
       } else {
-        Image(systemName: signal.symbol)
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(signal.tint)
-          .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-          .symbolEffect(
-            .variableColor.iterative,
-            options: .repeating,
-            isActive: isActivelyWorking && !reduceMotion && previewLayout == nil
-          )
+        AnimatedSymbol(
+          name: signal.symbol, size: 13, weight: .semibold, color: signal.tint,
+          effect: isActivelyWorking && !reduceMotion && previewLayout == nil ? .variableColor : nil,
+          animatesReplacement: !reduceMotion)
       }
     }
     .frame(width: 18, height: 18)

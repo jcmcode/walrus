@@ -26,6 +26,10 @@ The user keeps working in other apps and Spaces while agents build and check Wal
 
 Set `WALRUS_SNAPSHOT_ONLY=NavigationSoak` with `WALRUS_SNAPSHOT` to exercise thread and project switching in a mounted workspace with 512 saved threads. It reports selection and synchronous layout times, main-thread work until the pane settles, and idle main-thread CPU. `WALRUS_NAV_KIND`, `WALRUS_NAV_ID` and `WALRUS_NAV_COPIES` narrow its transcript to find which rows are expensive to mount. In that soak, `.textSelection(.enabled)` on many small `Text`s was the largest single cost (see `DiffView.block`).
 
+Half of that index has a worktree on disk, and the soak also reports the main-thread work for one background thread update, which is what running agents cause all day.
+
+Two more soaks run by name: `IslandSoak` fails if the island (with several sessions running) or a busy browser's globe keeps the main thread awake, counting time it is blocked as well as time on the CPU, and `TypingSoak` reports main-thread work per keystroke in the composer and per streamed update. Compare release builds (`swift build -c release`), and interleave the old and new binaries: on a busy machine the same binary varies by 20%.
+
 Logic that lives in the app target can't be reached by `walrus-tests`, so some snapshot areas also run headless checks against a real `AppModel` and print a result line. Read the output, not only the PNGs.
 
 - `ThreadNav`: unread markers, plus keyboard navigation and the read rules (`PASS` / `FAIL` lines).

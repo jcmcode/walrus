@@ -54,10 +54,10 @@ extension AppModel {
   /// worktree) is only removed when they ask for that by name, never by archiving. Both
   /// paths are resolved through symlinks (`/tmp` is `/private/tmp`), without running git:
   /// menus ask this.
-  func isManagedWorktree(_ thread: ThreadInfo) -> Bool {
+  func isManagedWorktree(_ thread: ThreadInfo, resolve: (String) -> String = Git.canonicalPath) -> Bool {
     guard thread.isWorktree, let project = project(for: thread) else { return false }
-    let folder = Git.canonicalPath(Git.worktreeFolder(repo: project.path, root: config.worktreeRoot))
-    let path = Git.canonicalPath(thread.effectiveWorktreePath)
+    let folder = resolve(Git.worktreeFolder(repo: project.path, root: config.worktreeRoot))
+    let path = resolve(thread.effectiveWorktreePath)
     return path != folder && path.hasPrefix(folder + "/")
   }
 
@@ -68,9 +68,21 @@ extension AppModel {
     // Menus ask this for every row: resolve paths only when the subtree has a candidate.
     let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
     guard subtree.contains(where: { $0.isWorktree && !$0.isHidden && !worktreeUnavailable($0.id) }) else { return [] }
-    return WorktreeRelease.onArchive(of: thread.id, in: threads, projects: projects).filter {
-      !missingWorktrees.contains($0.owner.id) && !worktreeWork.contains($0.owner.id) && isManagedWorktree($0.owner)
-    }
+    return WorktreeRelease.onArchive(of: thread.id, in: threads, projects: projects, resolve: resolvedForWording)
+      .filter {
+        !missingWorktrees.contains($0.owner.id) && !worktreeWork.contains($0.owner.id)
+          && isManagedWorktree($0.owner, resolve: resolvedForWording)
+      }
+  }
+
+  /// `Git.canonicalPath`, remembered until the next `refreshMissingWorktrees`. SwiftUI keeps a
+  /// menu's view after the menu closes and evaluates it whenever any thread changes, so wording
+  /// it must not resolve every thread's folder each time. Archiving itself never uses this.
+  private func resolvedForWording(_ path: String) -> String {
+    if let known = wordingPaths[path] { return known }
+    let resolved = Git.canonicalPath(path)
+    wordingPaths[path] = resolved
+    return resolved
   }
 
   /// What archiving `thread` does to worktrees, for the wording of every Archive button.
@@ -125,6 +137,7 @@ extension AppModel {
   /// Look at the disk again: an agent (`finish_agent_worktree remove`), another Walrus or
   /// the user in a terminal can remove or restore a worktree. Off the main thread.
   func refreshMissingWorktrees() {
+    wordingPaths = [:]
     // Sample threads point at folders that were never there.
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
     let candidates = threads.filter { !$0.isHidden && ($0.isWorktree || $0.isSubagent) }
