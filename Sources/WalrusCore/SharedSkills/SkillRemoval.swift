@@ -201,13 +201,10 @@ final class SkillRemoval {
             keep(name, live, owned + "/", try SkillFiles.leftovers(live, placed: [:]).all, edited: false)
           } else {
             // The user's own can hold the same files. Nothing would be saved or reported if it
-            // passed for a copy that can be placed again.
-            let others = state.copies.filter { $0.name == name }
-            let ours = receipt?.placed != nil || receipt?.pending?.owns(info) == true || SkillMark.matches(live, base, name)
-              || others.contains { $0.moved(info, name: name) { common } }
-            let stamps = [receipt?.copy, receipt?.pending].compactMap { $0 }
-              + others.compactMap(\.copy) + [state.removed[name]].compactMap { $0 }
-            let known = ours ? manifest(live, info, stamps) : nil
+            // passed for a copy that can be placed again, so this takes proof.
+            let record = receipt?.owns(info) == true ? receipt
+              : try folder(prefix).flatMap { root in state.copies.first { $0.moved(info, name: name, to: root) } }
+            let known = record.flatMap { manifest(live, info, [$0.copy, $0.pending].compactMap { $0 }) }
             let found = try SkillFiles.leftovers(live, placed: known ?? [:])
             let edited = known == nil || found.changed
             keep(name, live, owned + "/", edited ? found.all : found.extra, edited: edited)

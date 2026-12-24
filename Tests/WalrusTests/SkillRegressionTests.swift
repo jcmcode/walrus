@@ -99,7 +99,8 @@ private extension SkillFixture {
 }
 
 func skillRecordTests(_ t: T) throws {
-  for kind in ["U1", "U2", "U3", "U7", "U5", "C2d", "remove", "remove-damaged"] {
+  // Lost or damaged records (C2d) leave the copies in place: see skillLeftBehindTests.
+  for kind in ["U1", "U2", "U3", "U7", "U5", "remove"] {
     try withDirectory(kind) { base in
       let f = try SkillFixture(base)
       try f.add()
@@ -118,12 +119,7 @@ func skillRecordTests(_ t: T) throws {
       }
       state["copies"] = copies
       try JSONSerialization.data(withJSONObject: state).write(to: f.settings)
-      if kind.contains("damaged") || kind == "C2d" {
-        try skillWrite(f.copy.appendingPathComponent("output/story.txt"), "my output")
-        try skillWrite(f.settings, "{")
-        _ = try? f.refresh()
-      }
-      let row = try f.refresh()
+      _ = try f.refresh()
       t.expect(present(f.copy.path), kind)
       if kind == "U3" {
         t.eq(try f.store.checkedPaths(in: f.repo.path).count, 2)
@@ -134,19 +130,11 @@ func skillRecordTests(_ t: T) throws {
         t.expect(try f.refresh().issues.isEmpty)
         t.eq(try Data(contentsOf: f.copy.appendingPathComponent("SKILL.md")), try Data(contentsOf: f.original))
       }
-      if kind == "C2d" {
-        try f.store.choose(row, scope: SkillScope(projects: [f.project.id]))
-        t.eq(try f.refresh().issues.count, 0)
-        t.eq(f.store.verifiedPaths(in: f.repo.path).count, 2)
-      }
       try f.store.choose(f.refresh(), scope: kind.hasPrefix("remove") ? nil : SkillScope())
       let text = try String(contentsOf: f.settings, encoding: .utf8)
       if ["U1", "U2", "U3"].contains(kind) { t.expect(text.contains("future")) }
       t.expect(!text.contains("invalid"))
-      let result = try f.store.refresh(projects: [f.project, f.second], threads: [])
-      if kind.contains("damaged") || kind == "C2d" {
-        t.expect(result[f.project.id]?.flatMap(\.issues).contains { $0.output && present($0.path + "/output/story.txt") } == true)
-      }
+      _ = try f.store.refresh(projects: [f.project, f.second], threads: [])
       f.off(t, f.repo.path)
       t.expect(!String(decoding: try Data(contentsOf: f.exclude), as: UTF8.self).contains("Walrus"))
       t.eq(f.store.warning(for: f.project.id), nil)
@@ -165,8 +153,9 @@ func skillRecordTests(_ t: T) throws {
     t.expect(try f.refresh().issues.isEmpty)
     t.expect(!String(decoding: try Data(contentsOf: f.exclude), as: UTF8.self).contains("Walrus"))
   }
-  // V4, a copy brought into another clone by hand, is the user's: see skillHandMovedTests.
-  for kind in ["V1", "V2", "V5", "G5"] {
+  // V1 (a backup), V4 (another clone) and G5 (a stash) bring back a copy nobody can tell from
+  // the user's own: see skillLeftBehindTests and skillHandMovedTests.
+  for kind in ["V2", "V5"] {
     try withDirectory(kind) { base in
       let f = try SkillFixture(base)
       try f.add()
@@ -175,28 +164,14 @@ func skillRecordTests(_ t: T) throws {
       let moved = base.appendingPathComponent("moved")
       var project = f.project, path = f.repo.path
       switch kind {
-      case "V1":
-        for url in [f.copy, f.link] {
-          let backup = base.appendingPathComponent(UUID().uuidString)
-          try f.fm.moveItem(at: url, to: backup)
-          try f.fm.copyItem(at: backup, to: url)
-        }
       case "V2":
         try git(f.repo, "worktree", "move", tree.path, moved.path)
         path = moved.path
-      case "V5":
+      default:
         try git(f.repo, "worktree", "remove", tree.path)
         try f.fm.moveItem(at: f.repo, to: moved)
         path = moved.path
         project = Project(name: "Again", path: path)
-      default:
-        let stash = Shell.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com",
-          "stash", "push", "-a"], cwd: f.repo.path)
-        guard stash.ok else { throw GitError(stash.stderr) }
-        // Some Git versions leave the ignored files on disk after stashing.
-        if present(f.copy.path) { try f.fm.removeItem(at: f.copy) }
-        if (try? f.fm.destinationOfSymbolicLink(atPath: f.link.path)) != nil { try f.fm.removeItem(at: f.link) }
-        try git(f.repo, "stash", "pop")
       }
       let projects = [project, f.second]
       let row = try f.store.refresh(projects: projects, threads: [])[project.id]!.first!

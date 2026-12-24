@@ -7,9 +7,25 @@ extension SkillStore {
   /// has. Walrus's copies are meant to be ignored, but a branch's own rules can show them, and
   /// a snapshot of "all changes" would then commit them for good. This doesn't rely on those
   /// rules or on a refresh having run. An edited copy still counts as Walrus's. A skill with
-  /// tracked files, or that no record says Walrus put here, is the user's, whatever is in it.
+  /// tracked files, or that no record proves is Walrus's, is the user's, whatever is in it.
   /// Throws when it can't tell.
   package func managed(_ added: [String], tracked: [String], in top: String) throws -> [String] {
+    let found = try claims(added, tracked: tracked, in: top)
+    if let first = found.unclear.first { throw Self.unsure(first, lost: found.lost) }
+    return found.ours
+  }
+
+  struct Claims {
+    var ours = [String]()
+    /// Something says a folder is Walrus's, but nothing proves it.
+    var unclear = [String]()
+    /// No more than the same files as a library skill. The user's, unless a record was lost.
+    var alike = [String]()
+    var lost = false
+  }
+
+  func claims(_ added: [String], tracked: [String], in top: String) throws -> Claims {
+    var result = Claims()
     struct Root { let base, provider, name: String; let info: stat; let path: String }
     let top = Git.canonicalPath(top)
     var paths = [String: Int]()
@@ -29,7 +45,7 @@ extension SkillStore {
       let path = path.lowercased()
       return !known.contains { $0 == path || $0.hasPrefix(path + "/") }
     }
-    guard !paths.isEmpty else { return [] }
+    guard !paths.isEmpty else { return result }
 
     // Look at the folders before the records: a copy is recorded before it is put in place.
     let roots = try paths.sorted { $0.key < $1.key }.map { path, depth in
@@ -42,49 +58,66 @@ extension SkillStore {
       return Root(base: base, provider: parts[depth].lowercased(), name: parts[parts.count - 1], info: info, path: path)
     }
     if access(directory.path, F_OK) != 0 {
-      if errno == ENOENT { return [] }
+      if errno == ENOENT { return result }
       throw skillIO("Skills")
     }
     let support = try SkillFolder(directory.path)
-    if try support.info(stateURL.lastPathComponent) == nil {
-      guard try !support.names().contains(where: { $0.hasPrefix("unreadable-skills-") }) else { throw Self.unsure(roots[0].path, lost: true) }
-      return []
+    let library = try? SkillFolder(self.library.path)
+    func missing() throws -> Bool { try support.info(stateURL.lastPathComponent) == nil }
+    var state = SkillState()
+    // Reading settings that are damaged sets them aside.
+    if try !missing() { do { state = try locked { $0 } } catch { guard try missing() else { throw error } } }
+    if try missing() {
+      // Without any records only the names can tell: a skill Walrus never had isn't its copy.
+      result.lost = try support.names().contains { $0.hasPrefix("unreadable-skills-") }
+      let earlier = (try? SkillFolder("previous-skills", in: support.fd).names()) ?? []
+      let known = roots.filter { root in
+        (try? library?.info(root.name)) != nil || root.name.hasPrefix(".walrus-")
+          || earlier.contains { $0.count > 37 && $0.dropLast(37) == root.name.prefix(48) }
+      }.map(\.path)
+      if result.lost { result.unclear = known } else { result.alike = known }
+      return result
     }
-    let state = try locked { $0 }
 
-    var common: String??
-    func repository() -> String? {
-      if let common { return common }
-      let found = (try? SkillGit.inspect(top))?.common
-      common = found
-      return found
-    }
-    /// By identity at the recorded place or in a checkout that moved. By contents only at the
-    /// recorded place, for a copy that a stash or a backup brought back.
-    func ownsCopy(_ base: String, _ name: String, _ info: stat) -> Bool {
-      let here = state.copies.filter { $0.path == base && $0.name == name }
-      if here.contains(where: { $0.copy?.owns(info) == true || $0.pending?.owns(info) == true })
-        || state.copies.contains(where: { $0.moved(info, name: name, common: repository) }) { return true }
+    enum Owner { case walrus, user, unclear, alike }
+    /// Proof only (`SkillOwnership`). What looks like a copy that a stash or a backup brought
+    /// back is said, not guessed. The next refresh gives it to the user.
+    func owner(_ base: String, _ name: String, _ info: stat) -> Owner {
+      let records = state.copies.filter { $0.name == name }, here = records.filter { $0.path == base }
+      if here.contains(where: { $0.owns(info) }) { return .walrus }
+      if let checkout = try? SkillFolder(base), records.contains(where: { $0.moved(info, name: name, to: checkout) }) { return .walrus }
       guard info.st_mode & S_IFMT == S_IFDIR,
-        let folder = try? SkillFolder(base + "/.agents/skills/" + name) else { return false }
-      return here.compactMap(\.placed).contains { (try? SkillFiles.placed(in: folder, stamp: $0).hash) == $0.hash }
+        let folder = try? SkillFolder(base + "/.agents/skills/" + name) else { return .user }
+      func matches(_ stamp: SkillStamp) -> Bool { (try? SkillFiles.placed(in: folder, stamp: stamp).hash) == stamp.hash }
+      if here.compactMap(\.copy).contains(where: matches) { return .unclear }
+      let original = library.flatMap { try? SkillFiles.scan(SkillFolder(name, in: $0.fd), importing: true) }
+        .map { SkillStamp(info, hash: $0.hash, files: $0.manifest) }
+      return ([original].compactMap { $0 } + records.compactMap(\.copy)).contains(where: matches) ? .alike : .user
     }
-    return try roots.filter { root in
-      guard !state.uncertain(root.base, name: root.name) else { throw Self.unsure(root.path) }
+    func owner(of root: Root) -> Owner {
+      if state.uncertain(root.base, name: root.name) { return .unclear }
       if root.name.hasPrefix(".walrus-") {
         let relative = ".agents/" + root.name
-        if state.layouts.values.contains(where: { $0.folders[relative]?.owns(root.info) == true })
-          || state.layouts[root.base]?.history.map({ ".walrus-" + $0.uuidString }) == root.name { return true }
-        throw Self.unsure(root.path)
+        return state.layouts.values.contains { $0.folders[relative]?.owns(root.info) == true }
+          || state.layouts[root.base]?.history.map({ ".walrus-" + $0.uuidString }) == root.name ? .walrus : .unclear
       }
-      if root.provider == ".agents" { return ownsCopy(root.base, root.name, root.info) }
+      if root.provider == ".agents" { return owner(root.base, root.name, root.info) }
       if state.copies.contains(where: { $0.link?.owns(root.info) == true })
-        || state.layouts.values.contains(where: { $0.links.values.contains { $0.owns(root.info) } }) { return true }
+        || state.layouts.values.contains(where: { $0.links.values.contains { $0.owns(root.info) } }) { return .walrus }
       guard root.info.st_mode & S_IFMT == S_IFLNK,
         (try? FileManager.default.destinationOfSymbolicLink(atPath: top + "/" + root.path)) == "../../.agents/skills/" + root.name,
-        let agents = try? SkillFolder(root.base + "/.agents/skills"), let copy = try? agents.info(root.name) else { return false }
-      return ownsCopy(root.base, root.name, copy)
-    }.map(\.path)
+        let agents = try? SkillFolder(root.base + "/.agents/skills"), let copy = try? agents.info(root.name) else { return .user }
+      return owner(root.base, root.name, copy)
+    }
+    for root in roots {
+      switch owner(of: root) {
+      case .walrus: result.ours.append(root.path)
+      case .unclear: result.unclear.append(root.path)
+      case .alike: result.alike.append(root.path)
+      case .user: break
+      }
+    }
+    return result
   }
 
   /// A staged skill counts as the user's, so that always works. Lost settings start again with

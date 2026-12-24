@@ -147,6 +147,7 @@ extension SkillStore {
       let owner = state.owners[path] ?? launch.projectID
       ids.insert(owner)
       locations[path] = owner
+      state = try relocate(to: [path])
     } else {
       for (path, projects) in claims { locations[path] = state.owners[path] ?? projects[0] }
       for project in projects {
@@ -160,6 +161,9 @@ extension SkillStore {
         }
         locations[path] = project.id
       }
+      // Git reports the new path after `git worktree move`. That brings in a worktree outside
+      // Walrus's own folder too, but only one that already holds a copy.
+      state = try relocate(to: Set(locations.keys).union(trees.values.joined().filter { !$0.isBare }.map(\.path)))
       for copy in state.copies where locations[copy.path] == nil && (complete || ids.contains(copy.project) || removed.contains(copy.project)) {
         locations[copy.path] = copy.project
       }
@@ -169,28 +173,11 @@ extension SkillStore {
       for (path, layout) in state.layouts where locations[path] == nil && (complete || removed.contains(layout.project)) {
         locations[path] = layout.project
       }
-      // Git reports the new path after worktree move. Only adopt a sibling
-      // that already holds a copy, never populate an unrelated worktree.
-      for (common, list) in trees {
-        let receipts = state.copies.filter { $0.common == common && $0.prefix == "" }
-        for tree in list where !tree.isBare && locations[tree.path] == nil {
-          guard let target = try? SkillCheckout(tree.path, inspect: false),
-            let agents = try? target.parent(".agents", create: false) else { continue }
-          for receipt in receipts {
-            if let info = try? agents.info(receipt.name), receipt.copy?.owns(info) == true {
-              locations[tree.path] = receipt.project
-              break
-            }
-          }
-        }
-      }
     }
     var rows = [UUID: [SkillRow]]()
     let all = names.union(state.copies.map(\.name)).union(state.outputs.keys)
       .union(state.saved.map(\.name)).union(state.removed.keys)
-    // Missing folders last: the record of one that moved proves whose copy is at the new place.
-    let sorted = locations.sorted { $0.key < $1.key }
-    let ordered = sorted.filter { access($0.key, F_OK) == 0 } + sorted.filter { access($0.key, F_OK) != 0 }
+    let ordered = locations.sorted { $0.key < $1.key }
     for name in all.sorted() {
       let url = library.appendingPathComponent(name)
       var item: SkillImport?
@@ -216,6 +203,10 @@ extension SkillStore {
       func receipt(_ state: SkillState, _ path: String) -> SkillCopy? {
         state.copies.first { $0.name == name && $0.path == path }
       }
+      func precedence(_ checkout: SkillCheckout) -> String {
+        "An existing skill takes precedence." + (checkout.resembles(name, original: item?.contents, previous: previous)
+          ? " Its files match, but Walrus can’t tell whether it put them there. Delete that folder to use Walrus’s copy." : "")
+      }
       func note(_ issue: SkillIssue, _ id: UUID) {
         if !issues[id, default: []].contains(where: { $0.id == issue.id }) {
           issues[id, default: []].append(issue)
@@ -238,15 +229,17 @@ extension SkillStore {
             let tracked = try other.git?.tracked(name, shared: other.shared()) == true
             var current = receipt(state, path) ?? SkillCopy(project: UUID(), path: path, name: name)
             var foreign = false
-            if !tracked, try !other.recognize(&current, original: item?.contents, removed: state.removed[name], previous: previous) {
+            if !tracked, try !other.recognize(&current, previous: previous) {
               foreign = try checkoutLock(path) {
                 let latest = try locked { $0 }
                 var fresh = receipt(latest, path) ?? SkillCopy(project: current.project, path: path, name: name)
-                return try !other.recognize(&fresh, original: item?.contents, removed: latest.removed[name], previous: previous)
+                return try !other.recognize(&fresh, previous: previous)
               }
             }
             if tracked || foreign {
-              let message = tracked ? "Git already tracks this skill." : "An existing skill takes precedence."
+              // The rules must not hide it, also when the record that asked for them is lost.
+              if foreign { withdraw[group] = git }
+              let message = tracked ? "Git already tracks this skill." : precedence(other)
               conflicts[group] = SkillIssue(path, message + " Walrus pauses this name across the repository.")
               break
             }
@@ -311,10 +304,10 @@ extension SkillStore {
               if enabled { current.project = id }
               let tracked = try target.git?.tracked(name, shared: target.shared(), removing: desired == nil) == true
               if !tracked {
-                let ours = try target.recognize(&current, original: item?.contents, removed: state.removed[name], previous: previous)
+                let ours = try target.recognize(&current, previous: previous)
                 if !ours && existing == nil {
                   // Git checkouts were told by `collision`. A plain folder has no siblings to check.
-                  if desired != nil { throw SkillProblem("An existing skill takes precedence.") }
+                  if desired != nil { throw SkillProblem(precedence(target)) }
                   return
                 }
               }
@@ -390,7 +383,7 @@ extension SkillStore {
             guard let other = try? checkout(path), other.git?.common == git.common,
               (try? other.git?.tracked(name, shared: other.shared())) != true else { return false }
             var match = SkillCopy(project: UUID(), path: path, name: name)
-            _ = try? other.recognize(&match, original: item?.contents, removed: state.removed[name], previous: previous)
+            _ = try? other.recognize(&match, previous: previous)
             return match.copy != nil
           }
           func belongs(_ copy: SkillCopy) -> Bool {
@@ -399,7 +392,10 @@ extension SkillStore {
           do {
             try withLock("skills-exclude.lock") {
               let needed = try locked { latest in
-                latest.copies.contains { belongs($0) && $0.withdrawn != true }
+                // A checkout that is away can't keep the user's own skill hidden here. Its copy
+                // is withdrawn once it is back.
+                latest.copies.contains { belongs($0) && $0.withdrawn != true
+                  && (conflicts[key(git)] == nil || access($0.path, F_OK) == 0) }
               }
               if !unrecorded && !needed { try git.exclude(name, enabled: false) }
               state = try locked { latest in

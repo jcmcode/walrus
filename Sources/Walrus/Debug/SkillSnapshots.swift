@@ -68,6 +68,11 @@ import WalrusCore
       shots.shot("skills-shown", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) {
         SidebarView(allProjectsOverride: false)
       }
+      row.issues = [SkillIssue("/tmp/atlas", "An existing skill takes precedence. Its files match, but Walrus can’t tell whether it put them there. Delete that folder to use Walrus’s copy. Walrus pauses this name across the repository.")]
+      model.projectSkills.rows[project.id] = [row]
+      shots.shot("skills-left", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) {
+        SidebarView(allProjectsOverride: false)
+      }
       row.issues = [SkillIssue("/tmp/atlas", "Saved files from this skill", output: true)]
       model.projectSkills.rows[project.id] = [row]
       shots.shot("skills-output", CGSize(width: Theme.sidebarDefaultWidth, height: 450)) {

@@ -173,91 +173,174 @@ func skillOwnRemovalTests(_ t: T) throws {
   }
 }
 
-/// A Walrus folder the user moved or renamed by hand isn't at a place Walrus put it.
+/// A Walrus folder the user moved or renamed by hand isn't at a place Walrus put it, whatever
+/// became of the place it came from.
 func skillHandMovedTests(_ t: T) throws {
-  for kind in ["moved", "renamed", "copied"] {
-    try withDirectory("hand") { base in
-      let f = try SkillFixture(base)
-      try f.add()
-      _ = try f.row([f.project], f.project.id)
-      let there = kind == "renamed" ? f.repo : f.other, name = kind == "renamed" ? "mine" : "demo"
-      let target = there.appendingPathComponent(".agents/skills/" + name)
-      try f.fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-      if kind == "copied" { try f.fm.copyItem(at: f.copy, to: target) } else { try f.fm.moveItem(at: f.copy, to: target) }
-      if kind == "renamed" {
-        try skillWrite(target.appendingPathComponent("SKILL.md"), skillMarkdown("mine", "Rewritten"))
-        try skillWrite(target.appendingPathComponent("more.md"), "more")
+  for kind in ["renamed", "copied", "project", "project-deleted", "project-renamed", "worktree", "worktree-deleted"] {
+    for edited in [false, true] {
+      try withDirectory("hand") { base in
+        let f = try SkillFixture(base)
+        try f.add()
+        let tree = base.appendingPathComponent("tree")
+        if kind.hasPrefix("worktree") { try git(f.repo, "worktree", "add", "-qb", "tree", tree.path) }
+        let from = Project(name: "From", path: kind.hasPrefix("worktree") ? tree.path : f.repo.path)
+        let into = kind.hasPrefix("worktree") ? f.project : kind == "renamed" ? from : f.second
+        try f.store.choose(f.refresh(), scope: SkillScope(projects: [from.id]))
+        _ = try f.store.refresh(projects: [from, into], threads: [])
+        let label = kind + (edited ? " edited" : ""), name = kind == "renamed" ? "mine" : "demo"
+        let there = URL(fileURLWithPath: into.path), folder = ".agents/skills/" + name
+        let source = URL(fileURLWithPath: from.path).appendingPathComponent(copyPath), target = there.appendingPathComponent(folder)
+        t.expect(f.fm.fileExists(atPath: source.path), label)
+        try f.fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if kind == "copied" { try f.fm.copyItem(at: source, to: target) } else { try f.fm.moveItem(at: source, to: target) }
+        if edited {
+          try skillWrite(target.appendingPathComponent("SKILL.md"), skillMarkdown(name, "Rewritten"))
+          try skillWrite(target.appendingPathComponent("more.md"), "more")
+        }
+        if kind.hasSuffix("-deleted") { try f.fm.removeItem(atPath: from.path) }
+        if kind.hasSuffix("-renamed") { try f.fm.moveItem(atPath: from.path, toPath: base.path + "/elsewhere") }
+        let before = contents(there).filter { $0.key.hasPrefix(folder) }
+
+        Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
+        defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+        // The shared rule still hides one moved between worktrees.
+        if !kind.hasPrefix("worktree") {
+          let made = try Git.createSubagentWorktree(parentCWD: there.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
+          let carried = made.cwd + "/" + folder
+          t.eq((try? f.fm.contentsOfDirectory(atPath: carried))?.sorted(), edited ? ["SKILL.md", "more.md"] : ["SKILL.md"])
+          // Unchanged files could be a copy whose record was lost, so those it asks about.
+          if case .failure(let error) = Git.stageAll(there.path) {
+            t.expect(!edited && kind != "renamed" && error.message.contains(folder), label + ": " + error.message)
+            t.expect((try? Git.stage(there.path, path: folder + "/SKILL.md").get()) != nil, label)
+          }
+          t.expect(Shell.run(["git", "diff", "--cached", "--name-only"], cwd: there.path).stdout.contains(folder + "/SKILL.md"), label)
+          try git(there, "rm", "-rq", "--cached", ".agents")
+        }
+        let projects = [from, into].filter { f.fm.fileExists(atPath: $0.path) }
+        for _ in 0..<2 {
+          try f.store.beforeLaunch(chat(into, into.path), project: into)
+          t.eq(contents(there).filter { $0.key.hasPrefix(folder) }, before)
+          _ = try f.store.refresh(projects: projects, threads: [])
+          t.eq(contents(there).filter { $0.key.hasPrefix(folder) }, before)
+        }
+        try f.store.choose(f.row([into], into.id), scope: nil)
+        _ = try f.store.refresh(projects: projects, threads: [])
+        t.eq(contents(there).filter { $0.key.hasPrefix(folder) }, before)
+        t.expect(Shell.run(["git", "status", "--porcelain", "-uall"], cwd: there.path).stdout.contains(folder), label + " is hidden")
       }
-      let made = try Git.createSubagentWorktree(parentCWD: there.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
-      let carried = URL(fileURLWithPath: made.cwd).appendingPathComponent(".agents/skills/" + name)
-      t.eq(try? f.fm.contentsOfDirectory(atPath: carried.path).sorted(), kind == "renamed" ? ["SKILL.md", "more.md"] : ["SKILL.md"])
-      _ = try f.refresh()
-      t.expect(f.has(there, ".agents/skills/" + name + "/SKILL.md"), kind)
-      try f.store.choose(f.refresh(), scope: SkillScope())
-      _ = try f.refresh()
-      t.expect(f.has(there, ".agents/skills/" + name + "/SKILL.md"), kind)
     }
   }
 }
 
-/// What Walrus did place comes back under its control when the records are lost.
-func skillReclaimTests(_ t: T) throws {
-  for kind in ["missing", "damaged", "older", "restored"] {
-    try withDirectory("reclaim") { base in
+/// The user takes the folder out and puts it back, with the tools that keep every attribute.
+func skillPutBackTests(_ t: T) throws {
+  for tool in ["mv", "cp", "ditto", "tar"] {
+    for kind in ["on", "on-replaced", "off", "removed", "project-gone"] {
+      try withDirectory("put-back") { base in
+        let f = try SkillFixture(base)
+        let label = tool + " " + kind
+        try f.add()
+        let row = try f.refresh()
+        let aside = base.appendingPathComponent("aside"), skills = f.copy.deletingLastPathComponent()
+        try f.fm.createDirectory(at: aside, withIntermediateDirectories: false)
+        func transfer(_ from: URL, _ to: URL) throws {
+          let result = switch tool {
+          case "mv": Shell.run(["mv", from.path + "/demo", to.path + "/demo"])
+          case "cp": Shell.run(["cp", "-Rp", from.path + "/demo", to.path + "/demo"])
+          case "ditto": Shell.run(["ditto", from.path + "/demo", to.path + "/demo"])
+          default: Shell.run(["sh", "-c", "tar -C '\(from.path)' -cf - demo | tar -C '\(to.path)' -xpf -"])
+          }
+          guard result.ok else { throw GitError(result.stderr) }
+        }
+        try transfer(skills, aside)
+        switch kind {
+        case "on": break
+        case "on-replaced": _ = try f.refresh()
+        case "off": try f.store.choose(row, scope: SkillScope())
+        case "removed": try f.store.choose(row, scope: nil)
+        default: break
+        }
+        let projects = kind == "project-gone" ? [f.second] : [f.project, f.second]
+        if kind != "on" { _ = try f.store.refresh(projects: projects, threads: []) }
+        if f.fm.fileExists(atPath: f.copy.path) { try f.fm.removeItem(at: f.copy) }
+        try f.fm.createDirectory(at: skills, withIntermediateDirectories: true)
+        try transfer(aside, skills)
+        let before = contents(f.repo).filter { $0.key.hasPrefix(copyPath) }
+        for _ in 0..<2 {
+          try f.store.beforeLaunch(chat(f.project, f.repo.path), project: f.project)
+          t.eq(contents(f.repo).filter { $0.key.hasPrefix(copyPath) }, before)
+          _ = try f.store.refresh(projects: projects, threads: [])
+          t.eq(contents(f.repo).filter { $0.key.hasPrefix(copyPath) }, before)
+        }
+        // The very folder, moved back before Walrus noticed: nothing was withdrawn.
+        let same = tool == "mv" && kind == "on"
+        t.eq(f.store.verifiedPaths(in: f.repo.path).count, same ? 2 : 0)
+        t.eq(Shell.run(["git", "status", "--porcelain", "-uall"], cwd: f.repo.path).stdout.contains(copyPath), !same)
+        guard kind.hasPrefix("on") else { return }
+        t.eq(try f.refresh().issues.contains { $0.message.contains("can’t tell") }, !same)
+        try f.store.choose(f.refresh(), scope: SkillScope())
+        _ = try f.refresh()
+        t.eq(f.has(f.repo, copyPath), !same)
+      }
+    }
+  }
+}
+
+/// Nothing proves a copy is Walrus's once its record is lost, or when a stash or a backup made it
+/// anew. It stays, Git shows it, the row says what to do, and doing that puts things right.
+func skillLeftBehindTests(_ t: T) throws {
+  for kind in ["missing", "damaged", "older", "backup", "stash"] {
+    try withDirectory("left-behind") { base in
       let f = try SkillFixture(base)
       try f.add()
-      let plain = base.appendingPathComponent("plain")
-      try f.fm.createDirectory(at: plain, withIntermediateDirectories: false)
-      let projects = [f.project, Project(name: "Plain", path: plain.path)]
-      let on = SkillScope(projects: Set(projects.map(\.id)))
       let old = try Data(contentsOf: f.settings)
-      try f.store.choose(f.row(projects, f.project.id), scope: on)
-      let tree = URL(fileURLWithPath: try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get().path)
-      _ = try f.row(projects, f.project.id)
-      let dirs = [f.repo, tree, plain]
-      for dir in dirs { t.eq(f.store.verifiedPaths(in: dir.path).count, 2) }
-      try skillWrite(f.copy.appendingPathComponent("output/story.txt"), "my output")
+      _ = try f.refresh()
+      let story = f.copy.appendingPathComponent("output/story.txt")
+      try skillWrite(story, "my output")
       switch kind {
       case "missing": try f.fm.removeItem(at: f.settings)
       case "damaged":
         try skillWrite(f.settings, "{")
-        _ = try? f.row(projects, f.project.id)
+        _ = try? f.refresh()
       case "older": try old.write(to: f.settings)
-      default:
-        // Time Machine brings back the same files under new identities.
-        for dir in dirs {
+      case "backup":
+        for url in [f.copy, f.link] {
           let backup = base.appendingPathComponent(UUID().uuidString)
-          try f.fm.moveItem(at: dir.appendingPathComponent(".agents"), to: backup)
-          try f.fm.copyItem(at: backup, to: dir.appendingPathComponent(".agents"))
+          try f.fm.moveItem(at: url, to: backup)
+          try f.fm.copyItem(at: backup, to: url)
         }
+      default:
+        let stash = Shell.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "stash", "push", "-a"], cwd: f.repo.path)
+        guard stash.ok else { throw GitError(stash.stderr) }
+        // Some Git versions leave the ignored files on disk after stashing.
+        if f.has(f.repo, copyPath) { try f.fm.removeItem(at: f.copy) }
+        if f.has(f.repo, linkPath) { try f.fm.removeItem(at: f.link) }
+        try git(f.repo, "stash", "pop")
       }
-      try f.store.choose(f.row(projects, f.project.id), scope: on)
-      let row = try f.row(projects, f.project.id)
-      t.eq(row.issues.map(\.message), [], line: #line)
-      for dir in dirs { t.eq(f.store.verifiedPaths(in: dir.path).count, 2) }
+      let before = contents(f.repo).filter { $0.key.hasPrefix(copyPath) || $0.key == linkPath }
+      func same(_ line: UInt = #line) {
+        t.eq(contents(f.repo).filter { $0.key.hasPrefix(copyPath) || $0.key == linkPath }, before, line: line)
+      }
+      if kind == "missing" || kind == "damaged" { try f.store.choose(f.refresh(), scope: SkillScope(projects: [f.project.id])) }
+      for _ in 0..<2 {
+        let issues = try f.refresh().issues
+        t.expect(issues.contains { $0.message.contains("Delete that folder") }, "\(kind): \(issues.map(\.message))")
+        same()
+      }
+      t.expect(Shell.run(["git", "status", "--porcelain", "-uall"], cwd: f.repo.path).stdout.contains(copyPath), kind)
+      try f.store.choose(f.refresh(), scope: SkillScope())
+      for _ in 0..<2 {
+        let rows = try f.store.refresh(projects: [f.project], threads: [])
+        t.expect(rows[f.project.id]?.contains { $0.source == "Project · .agents" } == true, kind)
+        same()
+      }
+      try f.fm.removeItem(at: f.copy)
+      try f.fm.removeItem(at: f.link)
+      try f.store.choose(f.refresh(), scope: SkillScope(projects: [f.project.id]))
+      t.eq(try f.refresh().issues.map(\.message), [])
+      t.eq(f.store.verifiedPaths(in: f.repo.path).count, 2)
       f.clean(t, f.repo)
-      f.clean(t, tree)
-      try f.store.choose(row, scope: SkillScope())
-      let off = try f.row(projects, f.project.id)
-      t.eq(off.issues.filter(\.output).count, 1)
-      for dir in dirs { t.expect(!f.has(dir, copyPath) && !f.has(dir, linkPath), kind + " " + dir.lastPathComponent) }
-      t.expect(!f.rules(f.repo).contains("Walrus"))
     }
-  }
-  // The same loss beside a skill made by hand.
-  try withDirectory("reclaim-own") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
-    try f.handmade(f.other)
-    let before = contents(f.other)
-    try f.fm.removeItem(at: f.settings)
-    try f.store.choose(f.refresh(), scope: SkillScope(projects: [f.project.id]))
-    t.expect(try f.refresh().issues.isEmpty)
-    try f.store.choose(f.refresh(), scope: nil)
-    _ = try f.store.refresh(projects: [f.project, f.second], threads: [])
-    t.expect(!f.has(f.repo, copyPath))
-    t.eq(contents(f.other), before)
   }
   // A folder the user committed is theirs, also once they stop tracking it.
   try withDirectory("adopted") { base in
@@ -273,6 +356,22 @@ func skillReclaimTests(_ t: T) throws {
     try f.store.choose(f.refresh(), scope: SkillScope())
     _ = try f.refresh()
     t.expect(f.has(f.repo, copyPath + "/SKILL.md"))
+  }
+  // A record from before the checkout's identity was kept: the next refresh adds it.
+  try withDirectory("no-root") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    try f.editState { state in
+      state["copies"] = (state["copies"] as! [JSON]).map { $0.filter { $0.key != "root" } }
+    }
+    t.expect(try f.refresh().issues.isEmpty)
+    let moved = base.appendingPathComponent("moved")
+    try f.fm.moveItem(at: f.repo, to: moved)
+    let project = Project(name: "Again", path: moved.path)
+    try f.store.choose(f.row([project], project.id), scope: SkillScope(projects: [project.id]))
+    t.expect(try f.row([project], project.id).issues.isEmpty)
+    t.eq(f.store.verifiedPaths(in: moved.path).count, 2)
   }
 }
 
@@ -316,25 +415,91 @@ func skillInterruptedTests(_ t: T) throws {
   }
 }
 
-/// Settings that couldn't be read were set aside. The refusal has to name a way out that works.
+/// Settings that couldn't be read were set aside. A skill Walrus never had is carried, and the
+/// refusal for one it had names ways out that work.
 func skillSetAsideTests(_ t: T) throws {
   try withDirectory("set-aside") { base in
     let f = try SkillFixture(base)
     try f.add()
     _ = try f.refresh()
     try skillWrite(f.settings, "{")
-    for _ in 0..<3 { _ = try? f.refresh() }
-    try skillWrite(f.other.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
     func spawn(_ branch: String) -> Result<SubagentWorktreeResult, GitError> {
       Git.createSubagentWorktree(parentCWD: f.other.path, branch: branch, root: "sibling", changes: .all, skills: f.store)
     }
-    guard case .failure(let error) = spawn("a") else { return t.fail("carried a skill it couldn't identify") }
-    t.expect(error.message.contains(".agents/skills/mine") && error.message.contains("stage it") && error.message.contains("hoose projects"), error.message)
-    try git(f.other, "add", ".agents/skills/mine")
-    t.expect(f.has(URL(fileURLWithPath: try spawn("b").get().cwd), ".agents/skills/mine/SKILL.md"))
+    try skillWrite(f.other.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
+    t.expect(f.has(URL(fileURLWithPath: try spawn("a").get().cwd), ".agents/skills/mine/SKILL.md"))
+    for _ in 0..<3 { _ = try? f.refresh() }
+    try skillWrite(f.other.appendingPathComponent(copyPath + "/SKILL.md"), "also mine")
+    guard case .failure(let error) = spawn("b") else { return t.fail("carried a skill it couldn't identify") }
+    t.expect(error.message.contains(copyPath) && error.message.contains("stage it") && error.message.contains("hoose projects"), error.message)
+    try git(f.other, "add", copyPath)
+    t.expect(f.has(URL(fileURLWithPath: try spawn("c").get().cwd), copyPath + "/SKILL.md"))
     try git(f.other, "rm", "-rq", "--cached", ".agents")
     try f.store.choose(f.refresh(), scope: SkillScope(projects: [f.project.id]))
-    t.expect(f.has(URL(fileURLWithPath: try spawn("c").get().cwd), ".agents/skills/mine/SKILL.md"))
+    t.expect(f.has(URL(fileURLWithPath: try spawn("d").get().cwd), copyPath + "/SKILL.md"))
+  }
+}
+
+/// The checkout moved, and something answers at its old path again.
+func skillRelocatedTests(_ t: T) throws {
+  for git in [true, false] {
+    for kind in ["link", "capitals", "parent-capitals", "clone"] {
+      for launches in [false, true] {
+        try withDirectory("relocated") { base in
+          let f = try SkillFixture(base)
+          try f.add()
+          let parent = base.appendingPathComponent("folder"), old = parent.appendingPathComponent("app")
+          try f.fm.createDirectory(at: old, withIntermediateDirectories: true)
+          func sh(_ args: String...) throws {
+            let r = Shell.run(args)
+            guard r.ok else { throw GitError(r.stderr) }
+          }
+          if git {
+            try sh("git", "init", "-q", old.path)
+            try sh("git", "-C", old.path, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "first")
+          }
+          var project = Project(name: "App", path: old.path)
+          try f.store.choose(f.refresh(), scope: SkillScope(projects: [project.id]))
+          t.expect(try f.row([project], project.id).issues.isEmpty)
+          let now = kind == "capitals" ? parent.appendingPathComponent("APP")
+            : kind == "parent-capitals" ? base.appendingPathComponent("FOLDER/app") : base.appendingPathComponent("moved")
+          switch kind {
+          case "capitals": try sh("mv", old.path, now.path)
+          case "parent-capitals": try sh("mv", parent.path, base.path + "/FOLDER")
+          default:
+            try sh("mv", old.path, now.path)
+            if kind == "link" { try f.fm.createSymbolicLink(at: old, withDestinationURL: now) }
+            else if git { try sh("git", "clone", "-q", now.path, old.path) }
+            else { try f.fm.createDirectory(at: old, withIntermediateDirectories: false) }
+          }
+          guard f.has(now, copyPath) else { return t.fail("bad fixture") }
+          if kind == "clone" {
+            project.path = now.path
+          }
+          let label = "\(kind) git \(git) launch \(launches)"
+          if launches {
+            try f.store.beforeLaunch(chat(project, project.path), project: project)
+            t.eq(f.store.warning(for: project.id), nil)
+          }
+          for _ in 0..<2 {
+            let issues = try f.row([project], project.id).issues
+            t.expect(issues.isEmpty, "\(label): \(issues.map(\.message))")
+          }
+          t.eq(f.store.verifiedPaths(in: now.path).count, 2)
+          if git {
+            f.clean(t, now)
+            try skillWrite(now.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
+            Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
+            defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+            t.expect((try? Git.stageAll(now.path).get()) != nil, label)
+            t.eq(Shell.run(["git", "diff", "--cached", "--name-only"], cwd: now.path).stdout, ".gitignore\n")
+          }
+          try f.store.choose(f.row([project], project.id), scope: SkillScope())
+          _ = try f.store.refresh(projects: [project], threads: [])
+          t.expect(!f.has(now, copyPath) && !f.has(now, linkPath), label)
+        }
+      }
+    }
   }
 }
 

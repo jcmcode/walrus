@@ -167,14 +167,16 @@ func skillBaselineTests(_ t: T) throws {
     try skillWrite(f.copy.appendingPathComponent("output/result"), "generated")
     t.eq(try spawn(f), mine)
     t.expect(f.has(f.repo, copyPath + "/output/result"))
-    // Brought back by a stash or a backup: new identity, same contents.
+    // Brought back by a stash or a backup: new identity, same contents. It asks, until a
+    // refresh gives the folder to the user.
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo", "two"))
     let aside = base.appendingPathComponent("aside")
     try f.fm.moveItem(at: f.copy, to: aside)
     try f.fm.copyItem(at: aside, to: f.copy)
     try f.fm.removeItem(at: f.link)
     try f.fm.createSymbolicLink(atPath: f.link.path, withDestinationPath: "../../.agents/skills/demo")
-    t.eq(try spawn(f), mine)
+    do { _ = try spawn(f); t.fail("guessed whose a restored copy is") }
+    catch { t.expect((error as? GitError)?.message.contains(copyPath) == true) }
     // The user's own skill in its place, under the same name, comes along.
     try f.fm.removeItem(at: f.copy)
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "personal")
@@ -249,23 +251,33 @@ func skillStageAllTests(_ t: T) throws {
     if case .failure(let error) = result { return error.message }
     return nil
   }
-  for commits in [false, true] {
+  for (commits, worked) in [(false, false), (true, false), (false, true), (true, true)] {
     try shown { f in
       try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
       try skillWrite(f.repo.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
       try f.fm.createSymbolicLink(atPath: f.repo.path + "/.claude/skills/mine", withDestinationPath: "../../.agents/skills/mine")
-      // An edited copy is still Walrus's, and what a script left in it is no work of this project.
-      try skillWrite(f.copy.appendingPathComponent("output/result.txt"), "generated")
+      // Still Walrus's copy, but leaving out something made in it is never silent.
+      if worked { try skillWrite(f.copy.appendingPathComponent("output/result.txt"), "generated") }
       let mine: Set = ["notes.txt", ".agents/skills/mine/SKILL.md", ".claude/skills/mine"]
       if commits {
         guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
-        t.eq(message(Git.commit(f.repo.path, message: "work", reviewed: seen, stageAllIfNone: true)), nil)
+        let head = try output(f.repo, "rev-parse", "HEAD")
+        var stopped = message(Git.commit(f.repo.path, message: "work", reviewed: seen, stageAllIfNone: true))
+        if worked {
+          t.expect(stopped?.contains(copyPath) == true, stopped ?? "silent")
+          t.eq(try output(f.repo, "rev-parse", "HEAD"), head)
+          t.eq(try staged(f), mine)
+          guard let now = Git.status(f.repo.path) else { return t.fail("no status") }
+          stopped = message(Git.commit(f.repo.path, message: "work", reviewed: now, stageAllIfNone: true))
+        }
+        t.eq(stopped, nil)
         t.eq(Set(try output(f.repo, "show", "--name-only", "--format=", "HEAD").split(separator: "\n").map(String.init)), mine)
       } else {
-        t.eq(message(Git.stageAll(f.repo.path)), nil)
+        let said = message(Git.stageAll(f.repo.path))
+        t.expect(worked ? said?.contains(copyPath) == true : said == nil, said ?? "silent")
         t.eq(try staged(f), mine)
       }
-      t.expect(f.has(f.repo, copyPath + "/output/result.txt") && f.has(f.repo, linkPath))
+      t.expect(f.has(f.repo, copyPath) && f.has(f.repo, linkPath))
     }
   }
   // The user's own skill of that name, with the very same files.
@@ -275,6 +287,11 @@ func skillStageAllTests(_ t: T) throws {
     try f.store.choose(f.refresh(), scope: SkillScope())
     _ = try f.refresh()
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo"))
+    // Nothing proves that, so it asks. Staging it once settles it.
+    let said = message(Git.stageAll(f.repo.path))
+    t.expect(said?.contains(copyPath) == true && said?.contains("If it’s yours") == true, said ?? "silent")
+    t.eq(try staged(f), [])
+    t.eq(message(Git.stage(f.repo.path, path: copyPath + "/SKILL.md")), nil)
     t.eq(message(Git.stageAll(f.repo.path)), nil)
     t.eq(try staged(f), [copyPath + "/SKILL.md"])
   }
@@ -288,16 +305,59 @@ func skillStageAllTests(_ t: T) throws {
     t.eq(try output(f.repo, "rev-parse", "HEAD"), head)
     t.eq(try staged(f), [])
   }
-  // It can't tell: nothing is staged, and the message names the folder.
-  try shown { f in
-    try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
-    try skillWrite(f.store.directory.appendingPathComponent("project-skills.json"), "{")
-    guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
-    _ = Git.stageAll(f.repo.path)
-    for error in [message(Git.stageAll(f.repo.path)), message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true))] {
-      t.expect(error?.contains(copyPath) == true, error ?? "staged")
+  // Lost records prove nothing. Everything else is staged, and the skill's name is said. One
+  // Walrus never had is no question.
+  for kind in ["missing", "damaged", "older"] {
+    for refreshed in [false, true] {
+      try shown { f in
+        try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
+        try skillWrite(f.repo.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
+        let settings = f.store.directory.appendingPathComponent("project-skills.json")
+        switch kind {
+        case "missing": try f.fm.removeItem(at: settings)
+        case "damaged": try skillWrite(settings, "{")
+        default: try skillWrite(settings, "{}")
+        }
+        if refreshed { for _ in 0..<3 { _ = try? f.refresh() } }
+        guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
+        let head = try output(f.repo, "rev-parse", "HEAD")
+        for error in [message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true)), message(Git.stageAll(f.repo.path))] {
+          t.expect(error?.contains(copyPath) == true && error?.contains("Everything else is staged") == true, "\(kind): \(error ?? "silent")")
+        }
+        t.eq(try staged(f), ["notes.txt", ".agents/skills/mine/SKILL.md"])
+        t.eq(try output(f.repo, "rev-parse", "HEAD"), head)
+        guard let now = Git.status(f.repo.path) else { return t.fail("no status") }
+        t.eq(message(Git.commit(f.repo.path, message: "x", reviewed: now, stageAllIfNone: true)), nil)
+        t.expect(f.has(f.repo, copyPath + "/SKILL.md"))
+      }
     }
-    t.eq(try staged(f), [])
+  }
+  // Another project that never used Walrus's skills, with only its own.
+  try shown { f in
+    try skillWrite(f.store.directory.appendingPathComponent("project-skills.json"), "{")
+    try skillWrite(f.other.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
+    t.eq(message(Git.stageAll(f.other.path)), nil)
+    t.eq(try output(f.other, "diff", "--cached", "--name-only"), ".agents/skills/mine/SKILL.md\n")
+  }
+  // A merge resolved to what was there has nothing to stage and still gets its commit.
+  try shown { f in
+    let file = f.repo.appendingPathComponent("a.txt")
+    func save(_ text: String) throws {
+      try skillWrite(file, text)
+      try git(f.repo, "add", "a.txt")
+      try git(f.repo, "commit", "-qm", text)
+    }
+    try save("base")
+    try git(f.repo, "checkout", "-qb", "side")
+    try save("side")
+    try git(f.repo, "checkout", "-q", "reveal")
+    try save("ours")
+    _ = Shell.run(["git", "merge", "side"], cwd: f.repo.path)
+    try skillWrite(file, "ours")
+    try git(f.repo, "add", "a.txt")
+    guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
+    t.eq(message(Git.commit(f.repo.path, message: "merge", reviewed: seen, stageAllIfNone: true)), nil)
+    t.eq(try output(f.repo, "rev-list", "--parents", "-n1", "HEAD").split(separator: " ").count, 3)
   }
 }
 

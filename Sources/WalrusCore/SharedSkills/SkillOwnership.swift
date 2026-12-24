@@ -1,51 +1,93 @@
-import CryptoKit
 import Foundation
 
-/// What shows that Walrus put a skill folder where it is. The user can have written, downloaded
-/// or copied the very same files, so matching contents only count together with one of these.
-/// Without one the folder and its links are the user's: never moved, replaced, hidden from Git,
-/// left out of a snapshot or treated as saved.
+/// The only proof that a skill folder is Walrus's: the record has the identity (disk, file number
+/// and creation time) of this very folder, either at this path or in a checkout that moved here
+/// as a whole. A withdrawn copy leaves the record, so putting one back proves nothing.
+///
+/// Matching files, a record for the path, a rule in info/exclude or a missing old path are not
+/// proof. The user can write, download, copy, back up or move the same files. Such a folder and
+/// its links are the user's: never moved, replaced, hidden from Git, left out of a snapshot or
+/// treated as saved elsewhere. At worst a copy of Walrus's stays behind, where Git and the
+/// Skills list show it.
 extension SkillCopy {
-  /// The copy this record says is at its path. A stash or a backup brings it back with a new
-  /// identity. Nil while the copy itself waits in staging: what is at the path then is new.
-  var placed: SkillStamp? {
-    guard let copy else { return nil }
-    if let id = staging, let parent = stageParent ?? common,
-      let info = try? SkillFolder(parent).info("walrus-skill-" + id.uuidString), copy.owns(info) { return nil }
-    return copy
+  func relocated(to path: String) -> SkillCopy {
+    func follow(_ parent: String) -> String {
+      parent.hasPrefix(self.path + "/") ? path + parent.dropFirst(self.path.count) : parent
+    }
+    var next = self
+    next.path = path
+    next.stageParent = stageParent.map(follow)
+    next.linkStage = linkStage.map { LinkStage(parent: follow($0.parent), id: $0.id) }
+    next.retired = retired?.map { old in
+      var old = old
+      old.parent = follow(old.parent)
+      return old
+    }
+    // Git's folder can have moved along. The next update writes it again.
+    next.common = common.map(follow)
+    return next
   }
 
-  /// The folder Walrus made, in a checkout that was moved or renamed since. One the user moved
-  /// out of a checkout that is still there is theirs, unless it stayed in the repository.
-  func moved(_ info: stat, name: String, common: () -> String?) -> Bool {
-    guard name == self.name, copy?.owns(info) == true || pending?.owns(info) == true else { return false }
-    if access(path, F_OK) != 0 && errno == ENOENT { return true }
-    guard let recorded = self.common else { return false }
-    return recorded == common()
+  func owns(_ info: stat) -> Bool { copy?.owns(info) == true || pending?.owns(info) == true }
+
+  /// `info` is the folder this record placed, and `checkout`, now somewhere else, is the one it
+  /// was placed in. A folder the user moved into another checkout is theirs.
+  func moved(_ info: stat, name: String, to checkout: SkillFolder) -> Bool {
+    var current = stat()
+    return name == self.name && owns(info) && fstat(checkout.fd, &current) == 0 && root?.owns(current) == true
   }
 }
 
-/// An attribute on the folder itself, naming the place it was made for. It outlives the records
-/// and comes back with a backup, but a copy somewhere else doesn't match it.
-enum SkillMark {
-  private static let key = "com.walrus.skill-copy"
-
-  private static func value(_ checkout: String, _ name: String) -> [UInt8] {
-    Array(SHA256.hash(data: Data((checkout + "/.agents/skills/" + name).utf8)))
+extension SkillStore {
+  /// Lets records follow a checkout that moved or was renamed, also when a link or another folder
+  /// answers at its old path. The folder's identity is the proof, and nothing on disk changes.
+  func relocate(to paths: Set<String>) throws -> SkillState {
+    struct Key: Hashable { let device: Int32, inode: UInt64 }
+    var folders: [Key: (path: String, info: Darwin.stat)] = [:]
+    for path in paths {
+      var info = stat()
+      if lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { folders[Key(device: info.st_dev, inode: info.st_ino)] = (path, info) }
+    }
+    return try locked { state in
+      var moves = [String: String]()
+      for copy in state.copies {
+        guard let root = copy.root, let now = folders[Key(device: root.device, inode: root.inode)],
+          now.path != copy.path, root.owns(now.info),
+          !state.copies.contains(where: { $0.path == now.path && $0.name == copy.name && $0.copy != nil }) else { continue }
+        state.copies.removeAll { $0 == copy || ($0.path == now.path && $0.name == copy.name) }
+        state.copies.append(copy.relocated(to: now.path))
+        moves[copy.path] = now.path
+      }
+      guard !moves.isEmpty else { return state }
+      for (old, new) in moves where state.layouts[new] == nil { state.layouts[new] = state.layouts.removeValue(forKey: old) }
+      try save(state)
+      return state
+    }
   }
 
-  /// Only a lost record needs it, so failing to write it is no reason to stop.
-  static func set(_ folder: SkillFolder, _ checkout: String, _ name: String) {
-    guard !matches(folder, checkout, name) else { return }
-    let value = value(checkout, name)
-    _ = fsetxattr(folder.fd, key, value, value.count, 0, 0)
+  /// Which of Walrus's own `paths` (from `managed`) hold something Walrus didn't place, such as
+  /// an edit or a script's output. Leaving those out has to be said.
+  func changed(_ paths: [String], in top: String) throws -> [String] {
+    let state = try locked { $0 }
+    return try paths.filter { path in
+      let (parent, name) = try SkillFolder(Git.canonicalPath(top)).parent(of: path)
+      guard let info = try parent.info(name), info.st_mode & S_IFMT == S_IFDIR else { return false }
+      func differs(_ folder: SkillFolder, _ stamp: SkillStamp?, live: SkillFolder? = nil) throws -> Bool {
+        guard let files = stamp?.files else { return true }
+        let found = try SkillFiles.leftovers(folder, placed: files, live: live)
+        return found.changed || !found.extra.isEmpty
+      }
+      let folder = try SkillFolder(name, in: parent.fd)
+      guard name.hasPrefix(".walrus-") else {
+        let record = state.copies.first { $0.owns(info) }
+        return try differs(folder, record?.pending?.owns(info) == true ? record?.pending : record?.copy)
+      }
+      return try folder.names().contains { leaf in
+        guard let old = try folder.info(leaf), old.st_mode & S_IFMT == S_IFDIR else { return !leaf.hasPrefix("walrus-link-") }
+        let record = state.copies.first { $0.retired?.contains { $0.stamp.owns(old) } == true }
+        let live = record.flatMap { try? SkillFolder("skills/" + $0.name, in: parent.fd) }
+        return try differs(SkillFolder(leaf, in: folder.fd), record?.retired?.first { $0.stamp.owns(old) }?.stamp, live: live)
+      }
+    }
   }
-
-  static func matches(_ folder: SkillFolder, _ checkout: String, _ name: String) -> Bool {
-    let value = value(checkout, name)
-    var found = [UInt8](repeating: 0, count: value.count + 1)
-    return fgetxattr(folder.fd, key, &found, found.count, 0, 0) == value.count && found.prefix(value.count).elementsEqual(value)
-  }
-
-  static func clear(_ folder: SkillFolder) { _ = fremovexattr(folder.fd, key, 0) }
 }

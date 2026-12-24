@@ -22,10 +22,12 @@ struct SkillStamp: Codable, Equatable {
 
 struct SkillCopy: Codable, Equatable {
   var project: UUID
-  let path: String
+  var path: String
   let name: String
   var common: String?
   var prefix: String?
+  /// The checkout folder itself. When it moves, this is how its copies are known again.
+  var root: SkillStamp?
   var copy: SkillStamp?
   var link: SkillStamp?
   var pending: SkillStamp?
@@ -135,40 +137,36 @@ struct SkillCheckout {
     return paths
   }
 
-  /// Whether Walrus placed what is at this path. Without its recorded identity that takes both
-  /// evidence (`SkillOwnership`) and contents Walrus knows. A tracked path is never ours.
-  func recognize(_ item: inout SkillCopy, original: SkillFiles?, removed: SkillStamp? = nil,
-    previous: [SkillCopy] = []) throws -> Bool {
+  /// Whether Walrus placed what is at this path (`SkillOwnership`). Nothing there counts too.
+  /// `previous` has the records of this skill elsewhere, in case the whole checkout moved.
+  func recognize(_ item: inout SkillCopy, previous: [SkillCopy] = []) throws -> Bool {
     let name = item.name
     var known = false
     if let agents = try parent(".agents", create: false), let current = try agents.info(name) {
-      known = item.copy?.owns(current) == true || item.pending?.owns(current) == true
-      if !known {
-        guard current.st_mode & S_IFMT == S_IFDIR else { return false }
-        let folder = try SkillFolder(name, in: agents.fd)
-        guard item.placed != nil || SkillMark.matches(folder, path, name)
-          || previous.contains(where: { $0.moved(current, name: name) { git?.common } }) else { return false }
-        var stamps = [item.copy, item.pending].compactMap { $0 } + previous.compactMap(\.copy)
-        if let original { stamps.append(SkillStamp(current, hash: original.hash, files: original.manifest)) }
-        if let removed { stamps.append(removed) }
-        for stamp in stamps {
-          if let files = try? SkillFiles.placed(in: folder, stamp: stamp), files.hash == stamp.hash {
-            item.copy = SkillStamp(current, hash: stamp.hash, files: files.manifest)
-            known = true
-            break
-          }
-        }
-        if !known { return false }
+      if !item.owns(current) {
+        guard let old = previous.first(where: { $0.moved(current, name: name, to: root) }) else { return false }
+        item.copy = old.pending?.owns(current) == true ? old.pending : old.copy
       }
+      known = true
     }
     if try !shared(), let claude = try? parent(".claude", create: false), let link = try claude.info(name) {
-      if !known && item.link == nil && item.copy == nil { return false }
+      // A link to a copy that is Walrus's goes with it, whoever made it: it would lead nowhere.
+      guard known || item.link?.owns(link) == true else { return false }
       var candidate = item
       candidate.link = SkillStamp(link, hash: item.target)
       guard try matchesLink(candidate, claude) else { return false }
       item.link = candidate.link
     }
     return true
+  }
+
+  /// Said on top of "An existing skill takes precedence", because the folder may be a copy of
+  /// Walrus's that a stash or a backup brought back, or whose record was lost.
+  func resembles(_ name: String, original: SkillFiles?, previous: [SkillCopy]) -> Bool {
+    guard let agents = try? parent(".agents", create: false), let folder = try? SkillFolder(name, in: agents.fd) else { return false }
+    var stamps = previous.compactMap(\.copy)
+    if let original { stamps.append(SkillStamp(stat(), hash: original.hash, files: original.manifest)) }
+    return stamps.contains { (try? SkillFiles.placed(in: folder, stamp: $0).hash) == $0.hash }
   }
 
   private func staging(_ support: URL) throws -> String {
@@ -253,8 +251,6 @@ struct SkillCheckout {
     var displaced = false
     if tracked && git?.tracksCopy(name) == true {
       item.copy = nil
-      // The user committed it, so it stays theirs if they stop tracking it.
-      if let agents, let folder = try? SkillFolder(name, in: agents.fd) { SkillMark.clear(folder) }
     } else if let current, let stamp = item.copy, stamp.owns(current), let agents {
       // Old receipts only had a whole-directory digest. When the original
       // still matches, it supplies the placed paths even after a script ran.
@@ -281,8 +277,6 @@ struct SkillCheckout {
         let folder = try SkillFolder(name, in: agents.fd)
         guard fchmod(folder.fd, current.st_mode & 0o777 | 0o700) == 0 else { throw skillIO(name) }
       }
-      // Copies from before the mark, or that lost it in a stash or a moved checkout.
-      if desired != nil { SkillMark.set(folder, path, name) }
     } else {
       if current != nil && desired != nil { throw conflict }
       if current == nil, item.copy != nil, desired != nil, git?.stashed(name) == true {
@@ -303,6 +297,8 @@ struct SkillCheckout {
       item.withdrawn = nil
       item.common = git?.common
       item.prefix = git?.prefix
+      var folder = stat()
+      if fstat(root.fd, &folder) == 0 { item.root = SkillStamp(folder, hash: "") }
     }
     try save(item)
     if let desired, let git {
@@ -343,7 +339,6 @@ struct SkillCheckout {
           let built = try SkillFolder(temp, in: stage.fd)
           guard let stamp = try stage.info(temp), try SkillFiles.scan(built).hash == desired.hash
           else { throw SkillProblem("Couldn’t verify the staged copy.") }
-          SkillMark.set(built, path, name)
           if let files = item.copy?.files {
             try SkillFiles.carry(from: SkillFolder(name, in: agents.fd), to: built, placed: files)
           }
