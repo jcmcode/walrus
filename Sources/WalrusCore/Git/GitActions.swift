@@ -98,12 +98,12 @@ extension Git {
 
   /// Base branch for merges/PRs: origin/HEAD target, else main, else master (local).
   public static func baseBranch(_ cwd: String) -> String? {
-    if let s = output(g(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])),
+    if let s = output(g(cwd, ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])),
       s.hasPrefix("origin/"), s.count > 7
     {
       return String(s.dropFirst(7))
     }
-    for b in ["main", "master"] where g(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/\(b)"]).ok {
+    for b in ["main", "master"] where g(cwd, ["--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/heads/\(b)"]).ok {
       return b
     }
     return nil
@@ -966,7 +966,7 @@ extension Git {
 
   /// `removeWorktreeKeepingBranch`, saying exactly what was saved, so a caller that brings
   /// the checkout back doesn't have to infer it from the shape of the recovery commits.
-  static func removeWorktreeSaving(path: String) -> Result<WorktreeSave, GitError> {
+  static func removeWorktreeSaving(path: String, listed: ListedWorktreeRemoval? = nil) -> Result<WorktreeSave, GitError> {
     let wts = worktrees(path)
     guard let main = wts.first else { return .failure(GitError("not a git worktree")) }
     let target = realPath(path)
@@ -974,6 +974,9 @@ extension Git {
       let wt = wts.dropFirst().first(where: { !$0.isBare && realPath($0.path) == target })
     else { return .failure(GitError("not a linked worktree")) }
     guard !wt.isLocked else { return .failure(GitError("Unlock the worktree before removing it.")) }
+    if let listed, wt != listed.row.checkout {
+      return .failure(GitError("The confirmed checkout changed."))
+    }
     guard let head = wt.head, wt.isDetached || wt.branch != nil else {
       return .failure(GitError("Check out a commit before removing the worktree."))
     }
@@ -986,6 +989,11 @@ extension Git {
       let staged = try checked(g(path, writeStagedTree))
       let working = try workingTreeForRemoval(path, headTree: headTree)
       let dirty = staged != headTree || working != staged
+      if listed?.managedRoot != nil, dirty || wt.isDetached {
+        throw GitError("The checkout has unsaved changes or a detached HEAD.")
+      }
+      // Keep the recovery path's last byte-for-byte comparison next to forced removal.
+      try listed?.checkBeforeRemoval()
       if dirty || wt.isDetached {
         var commit = head
         if staged != headTree && staged != working {

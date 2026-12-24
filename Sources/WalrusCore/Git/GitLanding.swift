@@ -482,7 +482,7 @@ extension Git {
 
   /// Full commit id of `rev`, nil when it doesn't name a commit.
   static func commitID(_ cwd: String, _ rev: String) -> String? {
-    output(g(cwd, ["rev-parse", "--verify", "--quiet", rev + "^{commit}"]))
+    output(g(cwd, ["--no-optional-locks", "rev-parse", "--verify", "--quiet", rev + "^{commit}"]))
   }
 
   /// Reads everything `MergePlan` needs. Changes nothing. Synchronous: call off the main thread.

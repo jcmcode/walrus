@@ -101,9 +101,13 @@ extension Git {
   /// stays, uncommitted work is saved to a recovery branch (returned), and enough is noted
   /// for `recreateWorktree` to put all of it back.
   public static func removeWorktreeKeepingThreads(path: String) -> Result<String?, GitError> {
+    removeWorktreeKeepingThreads(path: path, listed: nil)
+  }
+
+  static func removeWorktreeKeepingThreads(path: String, listed: ListedWorktreeRemoval?) -> Result<String?, GitError> {
     let bases = removedWorktreeRefBases(path)  // read while the folder still exists
     let save: WorktreeSave
-    switch removeWorktreeSaving(path: path) {
+    switch removeWorktreeSaving(path: path, listed: listed) {
     case .success(let saved): save = saved
     case .failure(let error): return .failure(error)
     }

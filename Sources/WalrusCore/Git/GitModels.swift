@@ -439,7 +439,7 @@ extension Git {
   }
 
   public static func worktrees(_ cwd: String) -> [GitWorktree] {
-    let r = git(cwd, ["worktree", "list", "--porcelain", "-z"])
+    let r = git(cwd, ["--no-optional-locks", "worktree", "list", "--porcelain", "-z"])
     return r.ok ? parseWorktrees(r.stdout) : []
   }
 

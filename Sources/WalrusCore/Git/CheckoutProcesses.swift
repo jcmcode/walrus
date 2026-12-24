@@ -13,9 +13,13 @@ public enum CheckoutProcesses {
   /// The user's processes whose working directory is `root` or inside it, other than this
   /// one. Nil when that couldn't be read: "couldn't tell" must never pass for "nothing runs".
   public static func running(in root: String, timeout: TimeInterval = 5) -> [Running]? {
+    listing(snapshot(timeout: timeout), root: root, own: ProcessInfo.processInfo.processIdentifier)
+  }
+
+  /// One listing for the bulk confirmation. The actual removal asks again per checkout.
+  package static func snapshot(timeout: TimeInterval = 5) -> Shell.Result {
     // `-F pcn`: one field per line, a process's `p` and `c` lines before its files' `n` lines.
-    let r = Shell.run(["/usr/sbin/lsof", "-a", "-u", NSUserName(), "-d", "cwd", "-F", "pcn"], timeout: timeout)
-    return listing(r, root: root, own: ProcessInfo.processInfo.processIdentifier)
+    return Shell.run(["/usr/sbin/lsof", "-a", "-u", NSUserName(), "-d", "cwd", "-F", "pcn"], timeout: timeout)
   }
 
   /// What one lsof run says runs in `root`, or nil when it says nothing reliable.
