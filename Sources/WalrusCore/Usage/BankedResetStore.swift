@@ -66,7 +66,7 @@ public final class BankedResetStore {
   /// Read `agent`'s resets unless a read or a spend is in flight, or the last read is
   /// recent enough.
   public func refresh(_ agent: String, force: Bool = false) async {
-    guard providers[agent]?.support.canRead == true, inFlight[agent] == nil, !applying.contains(agent)
+    guard providers[agent]?.support.canApply == true, inFlight[agent] == nil, !applying.contains(agent)
     else { return }
     if !force, let last = lastRead[agent], Date().timeIntervalSince(last) < maxAge { return }
     await read(agent)

@@ -1716,7 +1716,7 @@ final class AppModel {
       if let sessionHost { sessionHost.cancelSubagentSpawns(member.id) }
       else { subagentCoordinator.noteSessionCancelled(member.id) }
     }
-    updateThread(root.id) { $0.archived = true }
+    updateThread(root.id, save: false) { $0.archived = true }
     forgetThread(root)
     persist()
     refreshActivity()
@@ -1817,7 +1817,10 @@ final class AppModel {
     project(thread.projectID)
   }
 
-  func project(_ id: UUID?) -> Project? { projects.first { $0.id == id } }
+  func project(_ id: UUID?) -> Project? {
+    guard let id else { return nil }  // before reading the list, so a view isn't tied to it
+    return projects.first { $0.id == id }
+  }
 
   /// Resolve sidebar edits against the latest project, including drops from a filtered list.
   @discardableResult
@@ -2445,13 +2448,13 @@ final class AppModel {
   }
 
   /// Edit a thread through its session, whose copy (here or in the session host) is the one that
-  /// lasts, or in the index when it has none.
-  func updateThread(_ id: UUID, _ change: (inout ThreadInfo) -> Void) {
+  /// lasts, or in the index when it has none. A caller that persists anyway passes `save: false`.
+  func updateThread(_ id: UUID, save: Bool = true, _ change: (inout ThreadInfo) -> Void) {
     if let s = sessions[id] {
       s.updateThread(change)
     } else if let i = threads.firstIndex(where: { $0.id == id }) {
       change(&threads[i])
-      persist()
+      if save { persist() }
     }
   }
 

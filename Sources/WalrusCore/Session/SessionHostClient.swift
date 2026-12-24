@@ -424,14 +424,6 @@ public final class SessionHostClient {
     }
   }
 
-  /// Synchronous for computed properties. It reads nothing a control could change, so it uses
-  /// its own short-lived connection and a short wait rather than queueing behind controls.
-  public func offers() throws -> [AgentOffer] {
-    let client = Self.connection(endpoint)
-    defer { client.close() }
-    return try client.requestSync("host/offers", timeout: 1).unpack([AgentOffer].self)
-  }
-
   /// Give the sheet a bounded wait on its own connection so timing out can't interrupt session controls.
   public func fetchOffers() async throws -> [AgentOffer] {
     let client = Self.connection(endpoint)

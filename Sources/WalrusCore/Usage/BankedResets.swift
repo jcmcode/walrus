@@ -196,11 +196,6 @@ public enum BankedResetSupport: Equatable, Sendable {
   /// Not readable; `reason` explains (shown as a tooltip).
   case unsupported(reason: String)
 
-  public var canRead: Bool {
-    if case .unsupported = self { return false }
-    return true
-  }
-
   public var canApply: Bool { self == .apply }
 
   public var reason: String? {

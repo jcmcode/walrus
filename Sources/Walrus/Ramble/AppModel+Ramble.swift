@@ -8,7 +8,10 @@ import WalrusCore
 extension AppModel {
   // MARK: - Queries
 
-  func ramble(_ id: UUID?) -> Ramble? { rambles.first { $0.id == id } }
+  func ramble(_ id: UUID?) -> Ramble? {
+    guard let id else { return nil }
+    return rambles.first { $0.id == id }
+  }
 
   /// A project's rambles, newest first.
   func rambles(in projectID: UUID) -> [Ramble] {
@@ -138,9 +141,11 @@ extension AppModel {
     guard let d = ramble(id) else { return }
     if let pid = d.plannerThreadID, let t = threadInfo(for: pid) { deleteThread(t) }
     for t in threads where t.rambleID == id {
-      updateThread(t.id) {
-        $0.rambleID = nil
-        $0.rambleTaskKey = nil
+      existingSession(t.id)?.updateThread { $0.rambleID = nil; $0.rambleTaskKey = nil }
+      // In the index too: a session whose host is gone rolls its own edit back.
+      if let i = threads.firstIndex(where: { $0.id == t.id }) {
+        threads[i].rambleID = nil
+        threads[i].rambleTaskKey = nil
       }
     }
     discardRambleReceipts(in: d)

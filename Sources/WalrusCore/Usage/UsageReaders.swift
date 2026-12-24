@@ -114,7 +114,8 @@ public enum UsageReaders {
       let label: String
       switch k {
       case "spend_limit": label = "spend"
-      case "five_hour", "seven_day", _ where k.hasPrefix("seven_day_"): label = UsageMerge.normalizeLabel(k)
+      case "five_hour", "seven_day": label = UsageMerge.normalizeLabel(k)
+      case _ where k.hasPrefix("seven_day_"): label = UsageMerge.normalizeLabel(k)
       default: continue
       }
       guard let pct = ["used_percentage", "used_percent", "utilization", "percent"].lazy.compactMap({ percent(w[$0]) }).first

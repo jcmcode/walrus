@@ -199,11 +199,12 @@ struct CreatePullRequestSheet: View {
     guard let confirmed = defaults else { return }
     let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
     let b = base.trimmingCharacters(in: .whitespaces)
+    let (text, asDraft) = (prBody, draft)  // as shown when Create was pressed
     working = true
     error = nil
     Task {
       let result = await git.createPullRequest(
-        cwd: request.cwd, confirmed: confirmed, title: t, body: prBody, base: b, draft: draft)
+        cwd: request.cwd, confirmed: confirmed, title: t, body: text, base: b, draft: asDraft)
       working = false
       switch result {
       case .created: dismiss()

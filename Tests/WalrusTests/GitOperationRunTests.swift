@@ -299,13 +299,13 @@ func gitOperationRunTests(_ t: T) throws {
     blocked = merge
     blocked.conflicts = .init(paths: ["a.txt"])
     refuses(blocked, "a.txt")
-    refuses(merge, nil) { try? git(dir, ["commit", "-q", "--allow-empty", "-m", "agent"]) }
-    refuses(mergePlan("topic", into: "main", dir), nil) { try? git(dir, ["branch", "-f", "topic", "topic~1"]) }
-    refuses(mergePlan("topic", into: "main", dir), nil) { try? git(dir, ["switch", "-q", "topic"]) }
+    refuses(merge, nil) { _ = try? git(dir, ["commit", "-q", "--allow-empty", "-m", "agent"]) }
+    refuses(mergePlan("topic", into: "main", dir), nil) { _ = try? git(dir, ["branch", "-f", "topic", "topic~1"]) }
+    refuses(mergePlan("topic", into: "main", dir), nil) { _ = try? git(dir, ["switch", "-q", "topic"]) }
     try git(dir, ["switch", "-q", "main"])
     refuses(mergePlan("topic", into: "main", dir), "uncommitted edits") { write(dir, "a.txt", "agent\n") }
     try git(dir, ["restore", "a.txt"])
-    refuses(mergePlan("topic", into: "main", dir), "unfinished") { try? git(dir, ["bisect", "start"]) }
+    refuses(mergePlan("topic", into: "main", dir), "unfinished") { _ = try? git(dir, ["bisect", "start"]) }
     try git(dir, ["bisect", "reset"])
     var bare = merge
     bare.tips = [:]
