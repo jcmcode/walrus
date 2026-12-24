@@ -40,7 +40,9 @@ extension AppModel {
   /// menus and rows ask this, and only the action reads the disk.
   func offersWorktreeRemoval(_ thread: ThreadInfo) -> Bool {
     thread.isWorktree && !thread.isHidden && !missingWorktrees.contains(thread.id) && !worktreeWork.contains(thread.id)
-      && !projects.contains(where: { Git.path($0.path, isInside: thread.effectiveWorktreePath) })
+      && !projects.contains(where: {
+        Git.containsCheckoutKey(resolvedForWording(thread.effectiveWorktreePath), resolvedForWording($0.path))
+      })
   }
 
   /// What "Remove Worktree…" would remove for `thread`, with everyone working in it.
@@ -54,7 +56,7 @@ extension AppModel {
   /// worktree) is only removed when they ask for that by name, never by archiving. Both
   /// paths are resolved through symlinks (`/tmp` is `/private/tmp`), without running git:
   /// menus ask this.
-  func isManagedWorktree(_ thread: ThreadInfo, resolve: (String) -> String = Git.canonicalPath) -> Bool {
+  func isManagedWorktree(_ thread: ThreadInfo, resolve: (String) -> String = Git.checkoutKey) -> Bool {
     guard thread.isWorktree, let project = project(for: thread) else { return false }
     let folder = resolve(Git.worktreeFolder(repo: project.path, root: config.worktreeRoot))
     let path = resolve(thread.effectiveWorktreePath)
@@ -75,12 +77,12 @@ extension AppModel {
       }
   }
 
-  /// `Git.canonicalPath`, remembered until the next `refreshMissingWorktrees`. SwiftUI keeps a
+  /// `Git.checkoutKey`, remembered until the next `refreshMissingWorktrees`. SwiftUI keeps a
   /// menu's view after the menu closes and evaluates it whenever any thread changes, so wording
   /// it must not resolve every thread's folder each time. Archiving itself never uses this.
   private func resolvedForWording(_ path: String) -> String {
     if let known = wordingPaths[path] { return known }
-    let resolved = Git.canonicalPath(path)
+    let resolved = Git.checkoutKey(path)
     wordingPaths[path] = resolved
     return resolved
   }

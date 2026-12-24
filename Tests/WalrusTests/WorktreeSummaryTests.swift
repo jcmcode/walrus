@@ -149,3 +149,80 @@ func worktreeSizeTests(_ t: T) throws {
   let size = WorktreeSizes.allocated(dir) ?? -1
   t.expect(size >= 1_048_576 && size < 2_097_152)
 }
+
+func worktreeIdentityTests(_ t: T) throws {
+  let repo = Git.canonicalPath(makeRepo())
+  defer { removeCheckout(repo) }
+  try git(repo, ["commit", "--allow-empty", "-qm", "initial"])
+  let linked = try Git.addWorktree(repo: repo, branch: "Project", root: "sibling").get()
+  let wt = try Git.addWorktree(repo: repo, branch: "Café", root: "sibling").get()
+  try git(wt, ["commit", "--allow-empty", "-qm", "topic"])
+  try git(repo, ["merge", "--ff-only", "Café"])
+  let sensitive = try URL(fileURLWithPath: wt).resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+    .volumeSupportsCaseSensitiveNames == true
+  let nfd = wt.decomposedStringWithCanonicalMapping
+  let alternate = nfd.replacingOccurrences(of: "Caf", with: "caf")
+  let alias = sensitive ? nfd : alternate
+  for folds in [false, true] {
+    let key = Git.checkoutKey(wt, ignoringCase: folds)
+    t.eq(Git.containsCheckoutKey(key, Git.checkoutKey(alternate + "/src", ignoringCase: folds)), folds)
+    t.expect(Git.containsCheckoutKey(key, Git.checkoutKey(nfd + "/src", ignoringCase: folds)))
+    t.expect(!Git.containsCheckoutKey(key, key + "-other"))
+  }
+  t.eq(Git.path(alternate + "/sub", isInside: wt), !sensitive)
+  t.expect(Git.path(nfd, isInside: wt))
+  t.eq(CheckoutProcesses.parse("p100\ncsh\nn" + alternate + "/src\n", root: wt).count, sensitive ? 0 : 1)
+  t.expect(!Git.path(nfd + "-other", isInside: wt))
+  let thread = ThreadInfo(projectID: UUID(), agent: "fixture", cwd: alias, isWorktree: true)
+  let child = ThreadInfo(projectID: UUID(), agent: "fixture", cwd: wt + "/sub")
+  t.expect(WorktreeRelease.uses(child, root: alias))
+  t.expect(WorktreeRelease(thread: thread, in: [thread], projects: [Project(name: "inside", path: wt)]) == nil)
+  t.eq(WorktreeRelease(thread: thread, in: [thread, child], projects: [])?.users.count, 2)
+  t.expect(ThreadDeletion(deletingThread: thread.id, from: [thread, child], projects: []).worktrees().isEmpty)
+  var scan = WorktreeScan()
+  let list = Git.linkedWorktrees(linked)
+  t.eq(list.map(\.path), [wt])
+  let rows = scan.rows(repo: linked, root: "sibling", checkouts: list, threads: [thread, child])
+  guard let row = rows.first(where: { $0.id == wt }) else { return t.fail("no sibling row") }
+  t.eq(row.chat, thread.id)
+  t.eq(row.users, [thread.id, child.id])
+  t.expect(row.managed)
+  t.expect(try { try ListedWorktreeRemoval(row, repo: linked, managedRoot: "sibling").check(); return true }())
+  let aliasRepo = sensitive ? repo : repo.replacingOccurrences(of: "walrus-git-", with: "WALRUS-GIT-")
+  let mainRows = scan.rows(repo: aliasRepo, root: "sibling", checkouts: Git.linkedWorktrees(aliasRepo), threads: [])
+  t.expect(mainRows.count == 2 && mainRows.allSatisfy(\.managed))
+}
+
+func worktreeRebaseTests(_ t: T) throws {
+  let repo = Git.canonicalPath(makeRepo())
+  defer { removeCheckout(repo) }
+  try git(repo, ["commit", "--allow-empty", "-qm", "initial"])
+  func add(_ branch: String) throws -> String { try Git.addWorktree(repo: repo, branch: branch, root: "sibling").get() }
+  func commit(_ path: String, _ name: String) throws {
+    write(path, name, name)
+    try git(path, ["add", name])
+    try git(path, ["commit", "-qm", name])
+  }
+  let topic = try add("topic")
+  let vanished = try add("vanished")
+  let fresh = try add("fresh")
+  let fast = try add("fast")
+  try commit(topic, "own")
+  try commit(vanished, "same")
+  try commit(repo, "same")
+  try commit(repo, "base")
+  for path in [topic, vanished, fresh] { try git(path, ["rebase", "main"]) }
+  try git(fast, ["merge", "--ff-only", "main"])
+  t.expect(rev(topic, ["reflog", "-1", "--format=%gs"]).hasPrefix("rebase (finish):"))
+  t.eq(rev(vanished, ["rev-parse", "HEAD"]), rev(repo, ["rev-parse", "HEAD"]))
+  var scan = WorktreeScan()
+  func merged() -> [String] {
+    scan.rows(repo: repo, root: "sibling", checkouts: Git.linkedWorktrees(repo), threads: [])
+      .filter(\.merged).map(\.name)
+  }
+  t.eq(merged(), [])
+  try git(repo, ["merge", "--ff-only", "topic"])
+  t.eq(merged(), ["topic"])
+  try git(topic, ["reflog", "expire", "--expire=now", "refs/heads/topic"])
+  t.eq(merged(), [])
+}

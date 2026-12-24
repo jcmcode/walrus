@@ -35,21 +35,28 @@ public struct RecreatedWorktree: Equatable, Sendable {
 extension Git {
   static let removedWorktreeNotes = ["head", "work", "index", "recovery"]
 
-  /// The form of a checkout's path its notes are keyed by and git's registrations are matched
-  /// on. APFS keeps a name as it was created (its casing, NFC or NFD) and finds it under either
-  /// normalization, and under any casing on a volume that ignores case. `realpath` returns the
-  /// name as stored only while the folder exists; once it is gone, `canonicalPath` keeps the
-  /// caller's spelling of the missing part. So the key is NFC, case-folded where the volume
-  /// ignores case, and the removal (folder present) and the recreate (folder gone) agree.
-  static func checkoutKey(_ path: String) -> String {
-    let canonical = canonicalPath(path).precomposedStringWithCanonicalMapping
-    return volumeIgnoresCase(canonical) ? canonical.folding(options: .caseInsensitive, locale: nil) : canonical
+  /// realpath can preserve the caller's spelling. Match notes, registrations and shared
+  /// checkouts using NFC and the actual volume's case rules, including for missing paths.
+  public static func checkoutKey(_ path: String) -> String {
+    let canonical = canonicalPath(path)
+    return checkoutKey(canonical, ignoringCase: volumeIgnoresCase(canonical))
+  }
+
+  package static func checkoutKey(_ canonical: String, ignoringCase: Bool) -> String {
+    let normalized = canonical.precomposedStringWithCanonicalMapping
+    return ignoringCase ? normalized.folding(options: .caseInsensitive, locale: nil) : normalized
+  }
+
+  /// Compare precomputed checkout keys so a scan need only look up the volume once per path.
+  package static func containsCheckoutKey(_ root: String, _ path: String, includingRoot: Bool = true) -> Bool {
+    if root == path { return includingRoot }
+    return path.hasPrefix(root == "/" ? root : root + "/")
   }
 
   /// Whether the volume holding `path` (or its nearest existing ancestor: a removed checkout's
   /// parent is on the same volume it was) treats names differing only in case as one. Unknown
   /// counts as case-sensitive, which never makes two folders one.
-  private static func volumeIgnoresCase(_ path: String) -> Bool {
+  static func volumeIgnoresCase(_ path: String) -> Bool {
     var url = URL(fileURLWithPath: path)
     while !entryExists(url.path), url.path != "/" { url.deleteLastPathComponent() }
     let sensitive = try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames

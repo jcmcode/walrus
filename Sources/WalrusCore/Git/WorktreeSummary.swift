@@ -77,8 +77,13 @@ package struct WorktreeScan: Sendable {
   ) -> [WorktreeSummary] {
     let base = Git.baseBranch(repo)
     let tip = base.flatMap { Git.commitID(repo, "refs/heads/" + $0) }
-    let folder = Git.canonicalPath(Git.worktreeFolder(repo: repo, root: root))
-    let paths = threads.map { ($0, Git.canonicalPath($0.cwd), Git.canonicalPath($0.effectiveWorktreePath)) }
+    guard let main = Git.mainWorktreePath(repo) else { return [] }
+    let folder = Git.checkoutKey(Git.worktreeFolder(repo: main, root: root))
+    let paths = threads.map { thread in
+      let cwd = Git.checkoutKey(thread.cwd)
+      let root = thread.worktreePath.map(Git.checkoutKey) ?? cwd
+      return (thread, cwd, root)
+    }
     var rows: [WorktreeSummary] = []
     var used = Set<Tips>()
     for wt in checkouts {
@@ -86,11 +91,12 @@ package struct WorktreeScan: Sendable {
       var row = WorktreeSummary(wt)
       row.base = base
       row.baseTip = tip
-      row.managed = Git.isManagedWorktree(path: Git.canonicalPath(wt.path), folder: folder)
-      func inside(_ path: String) -> Bool { path == wt.path || path.hasPrefix(wt.path + "/") }
+      let key = Git.checkoutKey(wt.path)
+      row.managed = Git.isManagedWorktree(path: key, folder: folder)
+      func inside(_ path: String) -> Bool { Git.containsCheckoutKey(key, path) }
       let users = paths.filter { inside($0.1) || ($0.0.isWorktree && inside($0.2)) }
       row.users = users.map { $0.0.id }
-      let chats = users.filter { !$0.0.isHidden && $0.2 == wt.path }.map { $0.0 }.sorted { $0.created > $1.created }
+      let chats = users.filter { !$0.0.isHidden && $0.2 == key }.map { $0.0 }.sorted { $0.created > $1.created }
       row.owner = chats.first(where: \.isWorktree)?.id
       row.chat = chats.first?.id
       do {
@@ -112,13 +118,14 @@ package struct WorktreeScan: Sendable {
 }
 
 extension Git {
-  /// Both paths are resolved before comparison, including for checkouts without a chat.
+  /// Both arguments are checkout keys, including for checkouts without a chat.
   package static func isManagedWorktree(path: String, folder: String) -> Bool {
-    path != folder && path.hasPrefix(folder + "/")
+    containsCheckoutKey(folder, path, includingRoot: false)
   }
 
   package static func linkedWorktrees(_ repo: String) -> [GitWorktree] {
-    Array(worktrees(repo).dropFirst().filter { !$0.isBare })
+    let project = checkoutKey(repo)
+    return worktrees(repo).dropFirst().filter { !$0.isBare && !containsCheckoutKey(checkoutKey($0.path), project) }
   }
 
   fileprivate static func inspectWorktree(_ row: inout WorktreeSummary, repo: String) throws(GitError) {
@@ -143,6 +150,14 @@ extension Git {
     // of a commit on this branch. Expired or disabled reflogs and squash merges stay out.
     let log = try checked(g(repo, ["--no-optional-locks", "reflog", "show", "-1", "--format=%H%x00%gs", "refs/heads/" + branch]))
     row.merged = log.hasPrefix(head + "\0commit: ") || log.hasPrefix(head + "\0commit (")
+    // A rebase can drop every patch. Require both a prior commit made on this branch
+    // and a surviving tip beyond the exact onto commit Git recorded.
+    guard !row.merged, log.hasPrefix(head + "\0rebase (finish): "),
+      let onto = log.components(separatedBy: " onto ").last, onto.count == head.count,
+      onto.allSatisfy(\.isHexDigit), onto != head else { return }
+    let previous = try checked(g(repo, ["--no-optional-locks", "reflog", "show", "-1", "--format=%H",
+      "--extended-regexp", "--grep-reflog=^commit(: | \\()", "refs/heads/" + branch]))
+    row.merged = !previous.isEmpty
   }
 }
 
@@ -166,13 +181,15 @@ package struct ListedWorktreeRemoval {
     let path = row.id
     guard Git.existingRealPath(path) == path, !row.checkout.isLocked, !row.checkout.isPrunable,
       Git.linkedWorktrees(repo).contains(row.checkout),
-      Git.topLevel(path) == path, let main = Git.mainWorktreePath(repo), Git.mainWorktreePath(path) == main,
+      let top = Git.topLevel(path), Git.checkoutKey(top) == Git.checkoutKey(path),
+      let main = Git.mainWorktreePath(repo), let registered = Git.mainWorktreePath(path),
+      Git.checkoutKey(registered) == Git.checkoutKey(main),
       let dir = Git.absoluteGitDir(path), let files = try? FileManager.default.contentsOfDirectory(atPath: dir),
       Set(files).isDisjoint(with: Git.inProgressOperations + ["index.lock"])
     else { throw GitError("Checkout changed, locked, unreadable or in the middle of a Git operation.") }
     guard let managedRoot else { return }
-    let folder = Git.worktreeFolder(repo: repo, root: managedRoot)
-    guard let resolved = Git.existingRealPath(folder), Git.isManagedWorktree(path: path, folder: resolved),
+    let folder = Git.worktreeFolder(repo: main, root: managedRoot)
+    guard let resolved = Git.existingRealPath(folder), Git.isManagedWorktree(path: Git.checkoutKey(path), folder: Git.checkoutKey(resolved)),
       let base = row.base, let tip = row.baseTip, Git.baseBranch(repo) == base,
       Git.commitID(repo, "refs/heads/" + base) == tip else {
       throw GitError("The worktree folder or base branch changed or couldn't be read.")

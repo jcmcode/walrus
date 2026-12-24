@@ -970,8 +970,9 @@ extension Git {
     let wts = worktrees(path)
     guard let main = wts.first else { return .failure(GitError("not a git worktree")) }
     let target = realPath(path)
-    guard realPath(main.path) != target,
-      let wt = wts.dropFirst().first(where: { !$0.isBare && realPath($0.path) == target })
+    let key = checkoutKey(target)
+    guard checkoutKey(main.path) != key,
+      let wt = wts.dropFirst().first(where: { !$0.isBare && checkoutKey($0.path) == key })
     else { return .failure(GitError("not a linked worktree")) }
     guard !wt.isLocked else { return .failure(GitError("Unlock the worktree before removing it.")) }
     if let listed, wt != listed.row.checkout {
@@ -1023,7 +1024,7 @@ extension Git {
       }) else { throw GitError("The worktree or its HEAD changed. Review it before retrying.") }
       // Git has no atomic compare-and-remove. Keep the final identity check next to removal.
       let remove = ["-c", "status.showUntrackedFiles=all", "worktree", "remove"]
-      _ = try checked(g(main.path, remove + (dirty ? ["--force"] : []) + ["--", target]))
+      _ = try checked(g(main.path, remove + (dirty ? ["--force"] : []) + ["--", wt.path]))
       return .success(save)
     } catch {
       let saved = savedBranch.map { " The recovery branch is \($0)." } ?? ""

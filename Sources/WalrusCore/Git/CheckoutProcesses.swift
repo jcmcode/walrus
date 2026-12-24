@@ -34,11 +34,17 @@ public enum CheckoutProcesses {
   }
 
   package static func parse(_ output: String, root: String) -> [Running] {
-    // lsof names the directory as stored on disk (its casing, NFC or NFD), and so does
-    // `realpath` while it exists, so the bytes compare as they are. Where `canonicalPath`
-    // couldn't ask the disk (a part that is missing) the name may be in the other form, so
-    // both are tried. Trailing slashes go: `/` itself holds everything.
+    // lsof may use a different spelling from the caller. Keep the byte matcher for
+    // ambiguous escapes, with a volume-aware comparison for differently cased names.
     let path = Git.canonicalPath(root)
+    let folds = Git.volumeIgnoresCase(path)
+    let key = Git.checkoutKey(path, ignoringCase: folds)
+    func matchesAlias(_ value: Substring) -> Bool {
+      guard folds else { return false }
+      let name = value.contains("\\") || value.contains("^")
+        ? String(decoding: lsofReadings(value).map { $0[0] }.joined(), as: UTF8.self) : String(value)
+      return Git.containsCheckoutKey(key, Git.checkoutKey(name, ignoringCase: true))
+    }
     let bases = Set([path, path.precomposedStringWithCanonicalMapping, path.decomposedStringWithCanonicalMapping].map {
       var bytes = Array($0.utf8)
       while bytes.last == UInt8(ascii: "/") { bytes.removeLast() }
@@ -56,7 +62,9 @@ public enum CheckoutProcesses {
         command = ""
       case "c": command = String(decoding: lsofReadings(value).map { $0[0] }.joined(), as: UTF8.self)
       case "n":
-        if let pid, bases.contains(where: { lsofName(value, isAt: $0) }) { found.append(Running(pid: pid, command: command)) }
+        if let pid, bases.contains(where: { lsofName(value, isAt: $0) }) || matchesAlias(value) {
+          found.append(Running(pid: pid, command: command))
+        }
       default: break
       }
     }

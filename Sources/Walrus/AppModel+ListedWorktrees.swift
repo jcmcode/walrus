@@ -118,7 +118,7 @@ extension AppModel {
 
   private func listedRefusal(_ item: ListedWorktreeRemoval, project: Project, reserved: Bool = false) -> String? {
     let row = item.row
-    guard projects.contains(where: { $0.id == project.id && $0.path == item.repo }),
+    guard projects.contains(where: { $0.id == project.id && Git.checkoutKey($0.path) == Git.checkoutKey(item.repo) }),
       item.managedRoot == nil || item.managedRoot == config.worktreeRoot,
       !projects.contains(where: { Git.path($0.path, isInside: row.id) }),
       !checkoutsBeingDeleted.contains(where: { Git.path(row.id, isInside: $0) }),
@@ -130,8 +130,8 @@ extension AppModel {
     if let id = row.owner {
       guard let thread = threadInfo(for: id), !missingWorktrees.contains(id),
         let release = WorktreeRelease(thread: thread, in: threads, projects: projects),
-        Git.canonicalPath(release.root) == row.id, Set(release.users.map(\.id)) == Set(row.users),
-        isManagedWorktree(thread), terminalNames(in: row) == item.terminalNames
+        Git.checkoutKey(release.root) == Git.checkoutKey(row.id), Set(release.users.map(\.id)) == Set(row.users),
+        row.managed, terminalNames(in: row) == item.terminalNames
       else { return "The checkout, its chats or its terminals changed." }
     } else if threads.contains(where: { WorktreeRelease.uses($0, root: row.id) }) {
       return "A chat is using this folder."
