@@ -471,11 +471,16 @@ extension Git {
     case .success(let note): left = note
     }
     // A merge that changes nothing still has to be committed.
-    if git(cwd, ["diff", "--cached", "--quiet"]).ok, !git(cwd, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok,
-      let status = status(cwd), !status.files.isEmpty {
-      return .failure(GitError(left ?? "There is nothing to commit except Walrus’s skill copies."))
+    if git(cwd, ["diff", "--cached", "--quiet"]).ok, !git(cwd, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok {
+      if let left { return .failure(GitError(left)) }
+      // Git explains anything else that can't be staged, such as changes inside a submodule.
+      if now.files.allSatisfy({ $0.area == .untracked }), let root = topLevel(cwd), (try? skillClaims(root).ours.isEmpty) == false {
+        return .failure(GitError("There is nothing to commit except Walrus’s skill copies."))
+      }
     }
+    // The rest is staged now, so the next try wouldn't say it. First, as a hook can print a lot.
     return commit(cwd, message: message).map { _ in left }
+      .mapError { error in left.map { GitError($0 + "\n\n" + error.message) } ?? error }
   }
 
   public static func branches(_ cwd: String) -> [String] {

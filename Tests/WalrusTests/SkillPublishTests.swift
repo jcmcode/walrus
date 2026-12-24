@@ -371,6 +371,36 @@ func skillStageAllTests(_ t: T) throws {
     t.eq(message(Git.commit(f.repo.path, message: "merge", reviewed: seen, stageAllIfNone: true))?.contains(copyPath), edited ? true : nil)
     t.eq(try output(f.repo, "rev-list", "--parents", "-n1", "HEAD").split(separator: " ").count, 3)
   } }
+  // Everything is staged by the time a hook fails, so the next commit has nothing to say.
+  for alike in [false, true] { try shown { f in
+    if alike {
+      let aside = f.base.appendingPathComponent("aside")
+      try f.fm.moveItem(at: f.copy, to: aside)
+      try f.fm.copyItem(at: aside, to: f.copy)
+    } else { try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "edited") }
+    try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
+    try skillWrite(f.repo.appendingPathComponent(".git/hooks/pre-commit"), "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n", mode: 0o755)
+    guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
+    guard case .failure(let error) = Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true) else { return t.fail("the hook passed") }
+    t.expect(error.message.contains("lint failed") && error.message.contains((alike ? "Included " : "Left out ") + copyPath), error.message)
+  } }
+  // Nothing can be staged for a change inside a submodule. That has nothing to do with skills.
+  for placed in [false, true] { try shown { f in
+    let repo = placed ? f.repo : f.other
+    for (key, value) in [("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgSign", "false")] { try git(repo, "config", key, value) }
+    let source = f.base.appendingPathComponent("source")
+    try f.fm.createDirectory(at: source, withIntermediateDirectories: false)
+    try git(source, "init", "-q")
+    try skillWrite(source.appendingPathComponent("file"), "one")
+    try git(source, "add", "file")
+    try git(source, "commit", "-qm", "one")
+    try git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source.path, "sub")
+    try git(repo, "commit", "-qm", "submodule")
+    try skillWrite(repo.appendingPathComponent("sub/file"), "two")
+    guard let seen = Git.status(repo.path) else { return t.fail("no status") }
+    let said = message(Git.commit(repo.path, message: "x", reviewed: seen, stageAllIfNone: true))
+    t.expect(said?.contains("sub") == true && said?.contains("skill copies") == false, said ?? "committed")
+  } }
   // Every skill is named, not a count.
   try shown { f in
     let other = f.base.appendingPathComponent("other.md")
