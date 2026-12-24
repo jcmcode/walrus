@@ -48,6 +48,10 @@ import WalrusCore
     renderer.shot("worktrees-collapsed", CGSize(width: Theme.sidebarDefaultWidth, height: 440)) { sidebar(false) }
     renderer.shot("worktrees-expanded", CGSize(width: Theme.sidebarDefaultWidth, height: 600)) { sidebar(true) }
     renderer.shot("worktrees-narrow", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 600)) { sidebar(true) }
+    model.worktreeChanges.pending = [Git.RemovalNotice(project: project.path, path: project.path + ".worktrees/topic",
+      message: "Move the other folder aside, then choose Try Again.", reveal: project.path + ".worktrees")]
+    renderer.shot("worktrees-recovery", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 440)) { sidebar(false) }
+    model.worktreeChanges.pending = []
     var facts = MergePlan.Facts(worktree: rows[2].id, mainRepo: project.path)
     facts.branch = rows[2].name
     facts.base = "trunk"

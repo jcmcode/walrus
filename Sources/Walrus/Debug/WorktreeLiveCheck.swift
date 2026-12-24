@@ -7,6 +7,8 @@ import WalrusCore
 /// app-side and the test executable can't reach them. Prints `ok worktree live` or fails.
 @MainActor
 enum WorktreeLiveCheck {
+  private(set) static weak var recovering: AppModel?
+
   static func run() {
     let fm = FileManager.default
     let base = fm.temporaryDirectory
@@ -206,6 +208,29 @@ enum WorktreeLiveCheck {
     if fm.fileExists(atPath: wt) { fail("the archived thread's folder is still there") }
     if !fm.fileExists(atPath: external) { fail("archiving removed a worktree Walrus didn't make") }
     if model.threads.count != 3 { fail("archiving lost a thread") }
+    // Exercise the same retry as activation and host reconnection, without
+    // activating an app or starting a session host in a snapshot.
+    recovering = model
+    Git.removalCheckpoint = { step in
+      if step == .moved { try? fm.createDirectory(atPath: external, withIntermediateDirectories: false) }
+    }
+    let interrupted = Git.removeWorktreeKeepingThreads(path: external)
+    Git.removalCheckpoint = nil
+    guard case .failure = interrupted, Git.removalPending(external) else { fail("expected a parked checkout") }
+    model.retryWorktreeRecovery()
+    wait("missing recovery controls") { !model.worktreeChanges.recovering }
+    guard model.worktreeChanges.pending.contains(where: { $0.path == external && $0.reveal != nil }) else {
+      fail("no explanation of the blocked checkout")
+    }
+    guard rmdir(external) == 0 else { fail("couldn't clear test collision") }
+    model.retryWorktreeRecovery()
+    model.retryWorktreeRecovery()
+    wait("retry never finished") { !model.worktreeChanges.recovering }
+    guard model.worktreeChanges.pending.isEmpty, Git.currentBranch(external) == "feat/external" else {
+      fail("retry did not restore the blocked checkout")
+    }
+    recovering = nil
+    print("PASS worktrees retry after clearing a collision")
     try? fm.removeItem(atPath: base)
     print("ok worktree live")
   }

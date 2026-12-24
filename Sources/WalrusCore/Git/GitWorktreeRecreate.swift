@@ -113,7 +113,7 @@ extension Git {
   }
 
   static func removeWorktreeKeepingThreads(path: String, listed: ListedWorktreeRemoval?) -> Result<String?, GitError> {
-    removeWorktreeSaving(path: path, listed: listed).map(\.recoveryBranch)
+    removeWorktreeSaving(path: path, listed: listed, keepNotes: true).map(\.recoveryBranch)
   }
 
   /// These refs must be complete before the checkout can leave its original path.
@@ -166,11 +166,10 @@ extension Git {
     forgetRemovedWorktree(repo: repo, refBases: removedWorktreeRefBases(checkout))
   }
 
-  static func forgetRemovedWorktree(repo: String, refBases: [String]) {
+  @discardableResult static func forgetRemovedWorktree(repo: String, refBases: [String]) -> Bool {
     let refs = refBases.flatMap { base in removedWorktreeNotes.map { "\(base)/\($0)" } }
-    guard !refTransaction(repo, refs.map { "delete \($0)" }) else { return }
-    // `--no-deref`: deleting through `recovery` would delete the branch.
-    for ref in refs { _ = g(repo, ["update-ref", "--no-deref", "-d", ref]) }
+    if refTransaction(repo, refs.map { "delete \($0)" }) { return true }
+    return refs.allSatisfy { g(repo, ["update-ref", "--no-deref", "-d", $0]).ok }
   }
 
   /// True when the registration git keeps for the missing worktree whose `checkoutKey` is
@@ -214,6 +213,7 @@ extension Git {
     do throws(GitError) {
       let lock = try removalLock(path)
       defer { close(lock) }
+      try releaseCommittedPath(path)
       guard !removalPending(path) else { throw GitError("Finish the interrupted removal before recreating this worktree.") }
       guard !entryExists(path) else {
         throw GitError("Something already exists at \(path). Move it away before recreating the worktree.")

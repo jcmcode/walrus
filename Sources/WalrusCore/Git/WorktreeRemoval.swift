@@ -3,7 +3,7 @@ import Foundation
 extension Git {
   /// Both the app and its host set this once, before accepting work. Standalone
   /// tools and isolated renders must never discover the user's pending removals.
-  private static var removalDirectory = FileManager.default.temporaryDirectory
+  static var removalDirectory = FileManager.default.temporaryDirectory
     .appendingPathComponent("walrus-removals-\(UUID())")
   public static func configureRemovalRecovery(beside state: URL) {
     removalDirectory = state.deletingLastPathComponent().appendingPathComponent("worktree-removals")
@@ -15,7 +15,7 @@ extension Git {
   /// Tests kill an isolated helper exactly between durable steps.
   package static var removalCheckpoint: ((RemovalStep) -> Void)?
 
-  private static func journalURL(_ path: String) -> URL {
+  static func journalURL(_ path: String) -> URL {
     removalDirectory.appendingPathComponent((removedWorktreeRefBases(path)[0] as NSString).lastPathComponent + ".json")
   }
 
@@ -26,29 +26,60 @@ extension Git {
   /// O_EXLOCK is released by the kernel on a crash. Never unlink a lock file
   /// another process might already have opened. Recreate takes this same lock.
   static func removalLock(_ path: String) throws(GitError) -> Int32 {
-    do {
-      try FileManager.default.createDirectory(at: removalDirectory, withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
-    } catch { throw GitError("Cannot create the worktree recovery directory.") }
-    let fd = open(journalURL(path).path + ".lock", O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
-    guard fd >= 0 else { throw GitError("Another process is handling \(path), or the recovery lock is unavailable.") }
+    guard !Git.path(removalDirectory.path, isInside: path) else {
+      throw GitError("Move Walrus’s state folder outside \(path) before removing this worktree.")
+    }
+    if !entryExists(removalDirectory.path) {
+      do {
+        try FileManager.default.createDirectory(at: removalDirectory, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+      } catch { throw GitError("Cannot create \(removalDirectory.path). \(error.localizedDescription)") }
+    }
+    guard let fd = try openRemovalLock(path) else { throw GitError("Another process is handling \(path).") }
     return fd
   }
 
+  static func openRemovalLock(_ path: String) throws(GitError) -> Int32? {
+    let file = journalURL(path).path + ".lock"
+    let fd = open(file, O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    if fd < 0 && errno == EWOULDBLOCK { return nil }
+    guard fd >= 0 else { throw removalError("Cannot open \(file)") }
+    return fd
+  }
+
+  static func removalError(_ message: String, code: Int32 = errno) -> GitError {
+    GitError("\(message). \(String(cString: strerror(code))).")
+  }
+
+  /// Device numbers are local to a mount. A reopened folder also has to match
+  /// the saved volume, file number and creation timestamp, including nanoseconds.
   struct DirectoryID: Codable, Equatable {
     let device: dev_t
     let inode: ino_t
     let birth: Int
+    let nanos: Int?
+    let volume: String?
 
     init(_ path: String) throws(GitError) {
       var s = stat()
-      guard lstat(path, &s) == 0, s.st_mode & S_IFMT == S_IFDIR else { throw GitError("Cannot identify \(path).") }
+      guard lstat(path, &s) == 0 else { throw removalError("Cannot identify \(path)") }
+      guard s.st_mode & S_IFMT == S_IFDIR,
+        let uuid = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString,
+        !uuid.isEmpty else { throw GitError("Cannot identify the disk or folder at \(path).") }
+      volume = uuid
       device = s.st_dev
       inode = s.st_ino
       birth = s.st_birthtimespec.tv_sec
+      nanos = s.st_birthtimespec.tv_nsec
     }
 
-    func matches(_ path: String) -> Bool { (try? DirectoryID(path)) == self }
+    func matches(_ path: String, opened: stat? = nil) -> Bool {
+      guard let live = try? DirectoryID(path), live.volume == volume, live.inode == inode,
+        live.birth == birth, live.nanos == nanos else { return false }
+      guard let opened else { return true }
+      return live.device == opened.st_dev && inode == opened.st_ino &&
+        birth == opened.st_birthtimespec.tv_sec && nanos == opened.st_birthtimespec.tv_nsec
+    }
   }
 
   /// Only a record in Walrus's private state can authorize recovery. Never infer a
@@ -56,8 +87,41 @@ extension Git {
   struct RemovalJournal: Codable {
     let id: UUID
     let path, admin, main, recordName: String
-    private var recordURL: URL { removalDirectory.appendingPathComponent(recordName) }
-    let rootID, adminID, parentID, commonID: DirectoryID
+    var separate: Bool?
+    var recordURL: URL {
+      removalDirectory.appendingPathComponent(separate == true ? recordName + ".\(id).json" : recordName)
+    }
+    var discardNotes: Bool?
+    var cleanupFailed: Bool?
+
+    /// After a rollback only an identical save from this same checkout can
+    /// reuse a branch. Never reset one a user has advanced.
+    struct Receipt: Codable {
+      let branch, tip, head, index, working: String
+      let extras: WorktreeExtras
+      let root: DirectoryID
+    }
+
+    var receipt: URL { recordURL.appendingPathExtension("retry") }
+
+    func retry(_ before: WorktreeContents, head: String) -> Receipt? {
+      guard let data = try? Data(contentsOf: receipt), let prior = try? JSONDecoder().decode(Receipt.self, from: data),
+        prior.root.matches(path), prior.head == head, prior.index == before.index, prior.working == before.working,
+        prior.extras == before.extra, before.commits.isEmpty, !prior.extras.retainsHistory,
+        recoveryBranch(fromNote: "refs/heads/" + prior.branch) == prior.branch,
+        commitID(main, "refs/heads/" + prior.branch) == prior.tip else { return nil }
+      return prior
+    }
+
+    var savedIndex: String?
+    var savedHead: String?
+    var savedBranch: String?
+    var backlink: String?
+    var settings: Data?
+    var parent: String { (path as NSString).deletingLastPathComponent }
+    var common: String { (registration as NSString).deletingLastPathComponent }
+    let rootID, parentID, commonID: DirectoryID
+    var adminID: DirectoryID
     var branch: String?
     var wroteNotes = false
     var committed = false
@@ -85,6 +149,15 @@ extension Git {
         !Git.path(common, isInside: path), existingRealPath(path) == path
       else { throw GitError("Cannot verify this worktree's registration.") }
       self.admin = admin
+      self.backlink = backlink
+      savedHead = wt.head
+      savedBranch = wt.branch
+      if entryExists(admin + "/config.worktree") {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: admin + "/config.worktree")) else {
+          throw GitError("Cannot read worktree configuration at \(admin).")
+        }
+        settings = data
+      }
       rootID = try DirectoryID(path)
       adminID = try DirectoryID(admin)
       parentID = try DirectoryID((path as NSString).deletingLastPathComponent)
@@ -94,7 +167,7 @@ extension Git {
 
     func record() throws(GitError) {
       do { try JSONEncoder().encode(self).write(to: recordURL, options: .atomic) }
-      catch { throw GitError("Cannot record worktree recovery state for \(path).") }
+      catch { throw GitError("Cannot record worktree recovery state for \(path). \(error.localizedDescription)") }
     }
 
     /// Keep Git from pruning a temporarily absent directory or changing its index
@@ -103,7 +176,11 @@ extension Git {
       guard adminID.matches(admin) else { throw GitError("Registration changed.") }
       do { try Data("Walrus removal \(id)\n".utf8).write(to: URL(fileURLWithPath: token), options: .withoutOverwriting) }
       catch { throw GitError("Cannot protect the registration at \(admin).") }
-      for lock in locks where link(token, lock) != 0 { throw GitError("Git is using \(lock).") }
+      for lock in locks where link(token, lock) != 0 {
+        let code = errno
+        if code == EEXIST { throw GitError("Git is using \(lock).") }
+        throw removalError("Cannot protect \(lock). This disk must allow hard links", code: code)
+      }
     }
 
     func owns(_ lock: String) -> Bool {
@@ -112,40 +189,153 @@ extension Git {
     }
 
     func move() throws(GitError) {
-      guard rootID.matches(path), adminID.matches(admin), locks.allSatisfy(owns),
-        renamex_np(path, parked, UInt32(RENAME_EXCL)) == 0 else { throw GitError("Cannot move \(path) aside safely.") }
+      guard rootID.matches(path), adminID.matches(admin), locks.allSatisfy(owns) else {
+        throw GitError("The checkout or its Git registration changed during removal.")
+      }
+      guard renamex_np(path, parked, UInt32(RENAME_EXCL)) == 0 else { throw removalError("Cannot move \(path) aside") }
     }
 
     func unregister() throws(GitError) {
-      guard rootID.matches(parked), !entryExists(path), adminID.matches(admin), locks.allSatisfy(owns),
-        renamex_np(admin, registration, UInt32(RENAME_EXCL)) == 0 else {
+      guard rootID.matches(parked), !entryExists(path), adminID.matches(admin), locks.allSatisfy(owns) else {
         throw GitError("The checkout or its Git registration changed during removal.")
+      }
+      guard renamex_np(admin, registration, UInt32(RENAME_EXCL)) == 0 else {
+        throw removalError("Cannot move the registration at \(admin)")
+      }
+    }
+
+    func checkParents() throws(GitError) {
+      guard parentID.matches(parent), commonID.matches(common) else {
+        throw GitError("Cannot identify the original folders at \(parent) and \(common). Check that the right disk is connected.")
+      }
+    }
+
+    mutating func dropNotes() throws(GitError) {
+      guard wroteNotes else { return }
+      guard let dir = output(g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+        commonID.matches(dir), forgetRemovedWorktree(repo: main, refBases: removedWorktreeRefBases(path))
+      else { throw GitError("Cannot clear the saved checkout notes in \(main). Check Git permissions and free space.") }
+      wroteNotes = false
+      try record()
+    }
+
+    /// A replacement must not inherit this job's notes or its reservation of
+    /// the path. Retain the original lock key even after separating the record.
+    mutating func separateRecord() throws(GitError) {
+      if separate == true { return }
+      let old = recordURL
+      separate = true
+      if renamex_np(old.path, recordURL.path, UInt32(RENAME_EXCL)) != 0 {
+        throw removalError("Cannot release \(path) for reuse")
+      }
+    }
+
+    private func unlock() throws(GitError) {
+      guard adminID.matches(admin), let data = try? Data(contentsOf: URL(fileURLWithPath: token)),
+        data == Data("Walrus removal \(id)\n".utf8) else { return }
+      for lock in locks where owns(lock) {
+        guard unlink(lock) == 0 else { throw removalError("Cannot release \(lock)") }
+      }
+      guard unlink(token) == 0 else { throw removalError("Cannot release \(token)") }
+    }
+
+    /// An explicit unlock followed by prune can destroy Git's entire registration.
+    /// Rebuild only from the saved branch and staged tree, never from the on-disk edits.
+    private mutating func rebuildRegistration() throws(GitError) {
+      guard rootID.matches(parked), let savedHead, let savedIndex, let backlink, !entryExists(admin),
+        !entryExists(registration), !entryExists(path) else { throw GitError("Cannot verify the missing Git registration.") }
+      var head = savedHead
+      if let savedBranch {
+        guard commitID(main, "refs/heads/" + savedBranch) == savedHead,
+          !worktrees(main).contains(where: { $0.branch == savedBranch }) else {
+          throw GitError("The branch \(savedBranch) changed or is checked out elsewhere.")
+        }
+        head = "ref: refs/heads/" + savedBranch
+      }
+      let temp = common + "/walrus-removing-" + UUID().uuidString
+      guard mkdir(temp, 0o700) == 0 else { throw removalError("Cannot prepare a registration at \(temp)") }
+      do {
+        for (file, text) in [("HEAD", head + "\n"), ("gitdir", backlink), ("commondir", "../..\n")] {
+          try Data(text.utf8).write(to: URL(fileURLWithPath: temp + "/" + file), options: .withoutOverwriting)
+        }
+        try settings?.write(to: URL(fileURLWithPath: temp + "/config.worktree"), options: .withoutOverwriting)
+        let marker = temp + "/walrus-removal-" + id.uuidString
+        try Data("Walrus removal \(id)\n".utf8).write(to: URL(fileURLWithPath: marker), options: .withoutOverwriting)
+        guard link(marker, temp + "/locked") == 0 else { throw removalError("Cannot protect \(temp)") }
+      } catch { throw GitError("Cannot rebuild the registration at \(temp). \(error.localizedDescription)") }
+      _ = try checked(gitWithIndex(temp + "/index", ["-C", main] + throwawayIndexConfig + ["read-tree", savedIndex]))
+      adminID = try DirectoryID(temp)
+      try record()
+      guard renamex_np(temp, registration, UInt32(RENAME_EXCL)) == 0 else { throw removalError("Cannot move \(temp)") }
+    }
+
+    private func verifyBacklink() throws(GitError) {
+      let file = admin + "/gitdir"
+      guard absoluteGitDir(path).map(checkoutKey) == checkoutKey(admin),
+        let current = try? String(contentsOfFile: file, encoding: .utf8) else {
+        throw GitError("Cannot verify the Git registration at \(admin).")
+      }
+      let target = URL(fileURLWithPath: current.trimmingCharacters(in: .newlines),
+                       relativeTo: URL(fileURLWithPath: admin, isDirectory: true)).standardizedFileURL.path
+      if checkoutKey(target) != checkoutKey(path + "/.git") {
+        guard checkoutKey(target) == checkoutKey(parked + "/.git"), owns(admin + "/locked") else {
+          throw GitError("Git now points to \(target). Check the registration at \(admin).")
+        }
+        do { try (backlink ?? path + "/.git\n").write(toFile: file, atomically: true, encoding: .utf8) }
+        catch { throw GitError("Cannot correct \(file). \(error.localizedDescription)") }
+      }
+      guard worktrees(main).contains(where: { checkoutKey($0.path) == checkoutKey(path) && !$0.isPrunable }) else {
+        throw GitError("Git still cannot find the checkout at \(path).")
       }
     }
 
     /// Before commit both renames are reversible. Never replace something which
     /// appeared at either original name while the checkout was out of the way.
-    func rollback() throws(GitError) {
+    @discardableResult mutating func rollback() throws(GitError) -> Bool {
+      try checkParents()
+      let displaced = !rootID.matches(path) || !adminID.matches(admin)
+      if displaced && !entryExists(parked) && !entryExists(registration) {
+        try unlock()
+        try dropNotes()
+        try clear()
+        return false
+      }
+      if !rootID.matches(path), entryExists(path), let replacement = absoluteGitDir(path),
+        !adminID.matches(replacement), topLevel(path).map(checkoutKey) == checkoutKey(path),
+        worktrees(main).contains(where: { checkoutKey($0.path) == checkoutKey(path) && !$0.isPrunable }) {
+        try dropNotes()
+        try separateRecord()
+        throw GitError("A different checkout now occupies \(path). Move it with Git before restoring the old one.")
+      }
+      let container = (admin as NSString).deletingLastPathComponent
+      if !entryExists(container) && mkdir(container, 0o755) != 0 && errno != EEXIST {
+        throw removalError("Cannot create \(container)")
+      }
+      guard existingRealPath(container) == container else { throw GitError("Check the Git folder at \(container).") }
+      if !entryExists(admin) && !entryExists(registration) { try rebuildRegistration() }
       for (original, sibling, identity) in [(admin, registration, adminID), (path, parked, rootID)] {
         if identity.matches(original) { continue }
-        guard identity.matches(sibling), renamex_np(sibling, original, UInt32(RENAME_EXCL)) == 0,
-          identity.matches(original) else { throw GitError("Could not restore \(original) without overwriting another folder.") }
+        guard identity.matches(sibling) else { throw GitError("Cannot identify the original folder at \(sibling).") }
+        guard renamex_np(sibling, original, UInt32(RENAME_EXCL)) == 0 else {
+          let code = errno
+          let hint = code == EEXIST || code == ENOTEMPTY ? " Move the other folder aside first." : ""
+          throw GitError(removalError("Cannot restore \(original)", code: code).message + hint)
+        }
+        guard identity.matches(original) else { throw GitError("Folder changed at \(original).") }
       }
-      for lock in locks where owns(lock) {
-        guard unlink(lock) == 0 else { throw GitError("Cannot release \(lock).") }
-      }
-      if entryExists(token) && unlink(token) != 0 { throw GitError("Cannot release \(token).") }
-      if wroteNotes { forgetRemovedWorktree(repo: main, refBases: removedWorktreeRefBases(path)) }
+      try verifyBacklink()
+      try unlock()
+      try dropNotes()
       try clear()
+      return true
     }
 
     /// No git worktree remove here. It would recursively delete whatever appeared
     /// at the old name, or time out part-way. Only dispose of these two identities.
-    func finish() throws(GitError) {
+    mutating func finish() throws(GitError) {
       guard committed else { throw GitError("Removal was not committed.") }
-      guard parentID.matches((path as NSString).deletingLastPathComponent),
-        commonID.matches((registration as NSString).deletingLastPathComponent)
-      else { throw GitError("The checkout or repository volume is unavailable or has changed.") }
+      try checkParents()
+      if discardNotes == true { try dropNotes() }
       var first = true
       for (dir, identity) in [(parked, rootID), (registration, adminID)] where entryExists(dir) {
         guard identity.matches(dir) else { throw GitError("Identity changed at \(dir).") }
@@ -155,6 +345,7 @@ extension Git {
         }
         if dir == parked { removalCheckpoint?(.deleted) }
       }
+      _ = unlink(receipt.path)
       removalCheckpoint?(.finished)
       try clear()
     }
@@ -163,37 +354,19 @@ extension Git {
       guard unlink(recordURL.path) == 0 else { throw GitError("Cannot clear the recovery record for \(path).") }
     }
 
+    mutating func noteCleanupFailure() {
+      if committed && cleanupFailed != true {
+        cleanupFailed = true
+        try? record()
+      }
+    }
+
     func remaining(_ error: GitError) -> String {
       let state = [path, parked, admin, registration].filter(entryExists)
-      let message = state.isEmpty ? "No checkout or registration remains." : "Still present: " + state.joined(separator: ", ") + "."
-      let detail = committed ? "Cleanup started. Remaining folders may be incomplete." : "Rollback needs attention."
-      return "Removal incomplete for \(path). \(detail) \(error.message) \(message)\(recovery)"
+      let message = state.isEmpty ? "The checkout and registration are not visible." : "Still present: " + state.joined(separator: ", ") + "."
+      let detail = committed ? "Cleanup started. Remaining folders may be incomplete." : "Walrus could not put the worktree back."
+      return "Removal incomplete for \(path). \(detail) \(error.message) \(message)\(recovery) Check the folders, then choose Try Again in Worktrees."
     }
   }
 
-  /// Recovery is idempotent even when the app exits during rollback or disposal.
-  /// A live host or second copy still owning the lock has priority.
-  public static func recoverWorktreeRemovals() -> [String] {
-    let files = (try? FileManager.default.contentsOfDirectory(at: removalDirectory, includingPropertiesForKeys: nil)) ?? []
-    var messages = [String]()
-    func read(_ file: URL) -> RemovalJournal? {
-      guard let data = try? Data(contentsOf: file) else { return nil }
-      return try? JSONDecoder().decode(RemovalJournal.self, from: data)
-    }
-    for file in files where file.pathExtension == "json" {
-      guard let initial = read(file), file.lastPathComponent == initial.recordName,
-        initial.recordName == journalURL(initial.path).lastPathComponent else {
-        if entryExists(file.path) { messages.append("Cannot verify worktree recovery record at \(file.path).") }
-        continue
-      }
-      guard let fd = try? removalLock(initial.path) else { continue }
-      defer { close(fd) }
-      guard let job = read(file), initial.id == job.id, job.recordName == initial.recordName else { continue }
-      do {
-        if job.committed { try job.finish() } else { try job.rollback() }
-        messages.append((job.committed ? "Finished removing " : "Restored ") + job.path + "." + job.recovery)
-      } catch { messages.append(job.remaining(error)) }
-    }
-    return messages
-  }
 }

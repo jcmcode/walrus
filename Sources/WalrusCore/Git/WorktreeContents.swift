@@ -21,11 +21,23 @@ extension Git {
     func restore(at path: String, work: String) -> Bool {
       let base = canonicalPath(path)
       let restricted = Set(restricted)
-      for file in restricted.union(raw.keys) {
+      let files = restricted.union(raw.keys)
+      guard !files.isEmpty else { return true }
+      // Process arguments can decompose accented names. Match Git's tree directly.
+      guard !work.isEmpty, work.allSatisfy(\.isHexDigit) else { return false }
+      let tree = g(path, ["ls-tree", "-rz", work])
+      guard tree.ok else { return false }
+      var blobs = [String: String]()
+      for entry in tree.stdout.split(separator: "\0") where entry.hasPrefix("100") {
+        let parts = entry.split(separator: "\t", maxSplits: 1)
+        guard parts.count == 2, let oid = parts[0].split(separator: " ").last else { return false }
+        let name = String(parts[1])
+        if files.contains(name), blobs.updateValue(String(oid), forKey: name) != nil { return false }
+      }
+      for file in files {
         let parts = file.split(separator: "/", omittingEmptySubsequences: false)
         guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.lowercased() == ".git" }),
-          !file.contains("\0"), work.allSatisfy(\.isHexDigit),
-          let oid = output(g(path, ["rev-parse", "--verify", "\(work):\(file)"])),
+          !file.contains("\0"), let oid = blobs[file],
           raw[file] == nil || raw[file] == oid else { return false }
         let fd = open(base + "/" + file, O_WRONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return false }

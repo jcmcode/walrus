@@ -3,7 +3,7 @@ import Foundation
 import WalrusCore
 
 /// Every destructive scenario owns its repository and all linked checkouts.
-private func withRemoval(underTmp: Bool = false, _ body: (String, String, ListedWorktreeRemoval) throws -> Void) throws {
+func withRemoval(underTmp: Bool = false, _ body: (String, String, ListedWorktreeRemoval) throws -> Void) throws {
   let fm = FileManager.default
   let repo: String
   if underTmp {
@@ -195,8 +195,8 @@ func worktreeDependencyTests(_ t: T) throws {
 func worktreeVolumeTests(_ t: T) throws {
   guard ProcessInfo.processInfo.environment["WALRUS_REMOVAL_VOLUMES"] == "1" else { return }
   let fm = FileManager.default
-  try withDirectory("volume") { temp in
-    let image = temp.path + "/Test.dmg"
+  try withDirectory("git-volume") { temp in
+    var image = temp.path + "/Test.dmg"
     func disk(_ args: [String]) throws {
       let result = Shell.run(["/usr/bin/hdiutil"] + args, timeout: 90)
       if !result.ok { throw GitError(result.stderr) }
@@ -222,7 +222,35 @@ func worktreeVolumeTests(_ t: T) throws {
         }
       }
     }
-    let volume = temp.path + "/case"
+    let volume = Git.canonicalPath(temp.path) + "/case"
+    // The journal lives on a different disk. A missing case-sensitive
+    // volume must be reported before calculating the case-folded record key.
+    for step in [Git.RemovalStep.moved, .committed] {
+      let repo = volume + "/Upper-\(UUID())"
+      let path = repo + ".worktrees/topic"
+      let state = temp.appendingPathComponent("state-\(step)")
+      try fm.createDirectory(at: state, withIntermediateDirectories: true)
+      try mounted(volume) {
+        try git(volume, ["init", "-qb", "main", repo])
+        for (key, value) in [("user.name","T"), ("user.email","t@example.invalid"), ("commit.gpgsign","false")] {
+          try git(repo, ["config", key, value])
+        }
+        try git(repo, ["commit", "--allow-empty", "-qm", "base"])
+        _ = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
+        write(path, "pending", "edited")
+        try interruptRemoval(Git.canonicalPath(repo), step)
+        try fm.moveItem(atPath: repo + "/.git/worktree-removals", toPath: state.path + "/worktree-removals")
+      }
+      Git.configureRemovalRecovery(beside: state.appendingPathComponent("test-state"))
+      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      t.expect(Git.recoverWorktreeRemovals().joined().contains("disk"))
+      try mounted(volume) {
+        let recovered = Git.recoverWorktreeRemovals()
+        t.expect(!Git.removalPending(path), "\(recovered)")
+        if step == .committed { _ = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get() }
+        t.eq(try String(contentsOfFile: path + "/pending"), "edited")
+      }
+    }
     try mounted(volume) {
       for single in [false, true] {
         let repo = volume + "/" + UUID().uuidString
@@ -247,6 +275,23 @@ func worktreeVolumeTests(_ t: T) throws {
           t.expect(!ListedWorktreeRemoval(row, repo: repo, managedRoot: "sibling").remove().isOK, "case collision")
         }
       }
+    }
+    image = temp.path + "/Portable.dmg"
+    try disk(["create", "-quiet", "-size", "128m", "-fs", "ExFAT", "-volname", "WalrusTest", image])
+    try mounted(volume) {
+      let repo = volume + "/portable"
+      try git(volume, ["init", "-qb", "main", repo])
+      for (key, value) in [("user.name","T"), ("user.email","t@example.invalid"), ("commit.gpgsign","false")] {
+        try git(repo, ["config", key, value])
+      }
+      try git(repo, ["commit", "--allow-empty", "-qm", "base"])
+      let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
+      guard case .failure(let error) = Git.removeWorktreeKeepingThreads(path: path) else {
+        t.fail("ExFAT has no hard links")
+        return
+      }
+      t.expect(error.message.contains("hard links") && !error.message.contains("Git is using"), error.message)
+      t.eq(Git.currentBranch(path), "topic")
     }
   }
 }

@@ -24,7 +24,11 @@ extension Git {
       var info = stat()
       guard fd >= 0 else { throw GitError("Cannot open \(root).") }
       guard fstat(fd, &info) == 0 else { close(fd); throw GitError("Cannot inspect \(root).") }
-      if let expected, info.st_dev != expected.device || info.st_ino != expected.inode {
+      if !deleting && faccessat(AT_FDCWD, root, _DELETE_OK, AT_SYMLINK_NOFOLLOW) != 0 {
+        close(fd)
+        throw GitError("No permission to delete \(root).")
+      }
+      if let expected, !expected.matches(root, opened: info) {
         close(fd)
         throw GitError("Folder changed at \(root).")
       }
@@ -59,7 +63,8 @@ extension Git {
         let folder = type == S_IFDIR
         if !deleting {
           guard type == S_IFREG || type == S_IFLNK || folder else { throw GitError("Move special file \(path) first.") }
-          guard st.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0,
+          guard faccessat(fd, name, _DELETE_OK, AT_SYMLINK_NOFOLLOW) == 0,
+            st.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0,
             !folder || (st.st_mode & 0o222 != 0 && faccessat(fd, name, R_OK | W_OK | X_OK, 0) == 0)
           else { throw GitError("Cannot safely remove \(path) or check it for nested repositories. Check permissions and flags.") }
           digest.combine(path)

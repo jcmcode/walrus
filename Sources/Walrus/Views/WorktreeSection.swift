@@ -77,13 +77,30 @@ struct WorktreeSection: View {
   }
 
   var body: some View {
+    let pending = model.worktreeChanges.pending.filter { notice in
+      notice.project == project.path || !model.projects.contains { $0.path == notice.project }
+    }
     let working = busy
     let key = refresh
     VStack(alignment: .leading, spacing: 2) {
-      if count > 0 {
+      if count > 0 || !pending.isEmpty {
         header
+        ForEach(pending) { notice in
+          VStack(alignment: .leading, spacing: 3) {
+            Label("Removal paused · " + (notice.path as NSString).lastPathComponent, systemImage: "exclamationmark.triangle")
+              .foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
+            HStack(spacing: 10) {
+              Button("Try Again") { model.retryWorktreeRecovery() }.disabled(model.worktreeChanges.recovering)
+              if let item = notice.reveal {
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item)]) }
+              }
+            }.buttonStyle(.link)
+          }
+          .font(Theme.ui(10)).padding(.leading, 7).frame(height: 37).help(notice.message)
+          .accessibilityHint(notice.message)
+        }
         if open {
-          if rows.isEmpty {
+          if rows.isEmpty && count > 0 {
             Text("Checking worktrees…").font(Theme.ui(10)).foregroundStyle(Theme.textMuted)
               .padding(.leading, 7).frame(height: 37)
           }
@@ -94,7 +111,7 @@ struct WorktreeSection: View {
         }
       }
     }
-    .padding(.top, count > 0 ? 10 : 0)
+    .padding(.top, count > 0 || !pending.isEmpty ? 10 : 0)
     .onChange(of: working) { before, after in
       let ended = before.subtracting(after)
       if open && !ended.isEmpty {
@@ -163,7 +180,7 @@ struct WorktreeSection: View {
       Text("Worktrees").font(Theme.ui(11, .medium)).fixedSize()
       Text("\(count)").font(Theme.mono(10)).foregroundStyle(Theme.textFaint).fixedSize()
       Spacer(minLength: 0)
-      if rows.count == count, measurements.isEmpty {
+      if count > 0, rows.count == count, measurements.isEmpty {
         Text(WorktreeSummary.totalBytes(rows).map(WorktreeSummary.space) ?? "Unknown")
           .font(Theme.ui(10)).foregroundStyle(Theme.textFaint).minimumScaleFactor(0.8)
       }

@@ -161,7 +161,8 @@ It recognizes SwiftPM mirrors, clean dependency clones and ignored Python virtua
 environments. Keep personal commits outside package-manager mirrors, where Walrus
 treats every ref as a remote copy.
 It saves edits and private commits on a recovery branch and resumes interrupted cleanup
-at launch. “Merged” describes branch history, so a later revert still counts as merged.
+at launch and when Walrus becomes active. If cleanup stalls, use **Show in Finder**
+and **Try Again** under Worktrees. “Merged” describes branch history, so a later revert still counts as merged.
 
 ## Handing a chat to another agent
 

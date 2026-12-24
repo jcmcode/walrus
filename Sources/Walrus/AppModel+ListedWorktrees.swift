@@ -182,6 +182,7 @@ extension AppModel {
     let result = await Task.detached(priority: .utility) { item.remove() }.value
     switch result {
     case .failure(let error):
+      retryWorktreeRecovery()
       refreshMissingWorktrees()
       return error.message
     case .success(let saved):

@@ -15,6 +15,9 @@ import WalrusCore
   @ObservationIgnored private var counts: [UUID: Int] = [:]
   @ObservationIgnored var repositories: [UUID: String] = [:]
   private(set) var membership = 0
+  var pending = [Git.RemovalNotice]()
+  var recovering = false
+  @ObservationIgnored var retryRequested = false
 
   subscript(project id: UUID) -> Int {
     access(keyPath: \Self.[project: id])
@@ -41,6 +44,41 @@ import WalrusCore
 }
 
 extension AppModel {
+  /// A host can die while the app stays open. Coalesce overlapping activation
+  /// and reconnect events, but never lose a retry just as the old lock is released.
+  func retryWorktreeRecovery() {
+    guard !Snapshots.isIsolatedRun && !DemoData.isEnabled || WorktreeLiveCheck.recovering === self else { return }
+    if worktreeChanges.recovering {
+      worktreeChanges.retryRequested = true
+      return
+    }
+    worktreeChanges.recovering = true
+    let paths = projects.map(\.path)
+    let root = config.worktreeRoot
+    let checkouts = threads.filter(\.isWorktree).map(\.effectiveWorktreePath)
+    Task {
+      let notices = await Task.detached(priority: .utility) {
+        Git.recoverWorktreeRemovals(projects: paths, root: root, checkouts: checkouts)
+      }.value
+      let previous = worktreeChanges.pending
+      worktreeChanges.pending = notices.filter { $0.reveal != nil }
+      if !notices.isEmpty || !previous.isEmpty {
+        worktreeEpoch += 1
+        refreshMissingWorktrees()
+        for project in projects { worktreeChanges.refresh(project.id) }
+        for notice in notices where !previous.contains(notice) {
+          postNotification(AppNotification(kind: notice.reveal == nil ? .finished : .error,
+            title: "Interrupted worktree removal", body: notice.message))
+        }
+      }
+      worktreeChanges.recovering = false
+      if worktreeChanges.retryRequested {
+        worktreeChanges.retryRequested = false
+        retryWorktreeRecovery()
+      }
+    }
+  }
+
   /// Hidden tabs in another project can hold the only copy of an edit.
   func unsavedWorktreeMessage(_ path: String) -> String? {
     for dock in markdownDocks.values {
@@ -406,6 +444,7 @@ extension AppModel {
         body: kept + work + "The thread and its transcript stay; use Recreate Worktree to continue it.",
         threadID: owner.id, agent: owner.agent))
     case .failure(let error):
+      retryWorktreeRecovery()
       refreshMissingWorktrees()
       postNotification(AppNotification(
         kind: .error, title: "Removal needs attention for “\(owner.title)”",

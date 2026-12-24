@@ -890,15 +890,7 @@ final class AppModel {
       return await self.browserAdmission(thread)
     }
     if !Snapshots.isIsolatedRun {
-      Task {
-        let messages = await Task.detached(priority: .utility) { Git.recoverWorktreeRemovals() }.value
-        guard !messages.isEmpty else { return }
-        refreshMissingWorktrees()
-        for project in projects { worktreeChanges.refresh(project.id) }
-        for message in messages {
-          postNotification(AppNotification(kind: .error, title: "Interrupted worktree removal", body: message))
-        }
-      }
+      retryWorktreeRecovery()
       configureIsland()
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
@@ -2232,6 +2224,7 @@ final class AppModel {
           self?.checkoutsBeingDeleted.subtract(leaving)
           if !leaving.isEmpty {
             self?.worktreeEpoch += 1
+            self?.retryWorktreeRecovery()
             for id in Set(deletion.threads.map(\.projectID)) { self?.worktreeChanges.refresh(id) }
           }
         }
@@ -2425,6 +2418,7 @@ final class AppModel {
       host.onFailure = { [weak self] message in
         guard let self else { return }
         sessionHostError = message
+        retryWorktreeRecovery()
         postNotification(AppNotification(kind: .error, title: "Session host disconnected", body: message))
         for s in sessions.values where s.thread.isStatusAgent != true && (s.isBusy || s.isConnected) {
           s.status = .error
@@ -2439,6 +2433,7 @@ final class AppModel {
         sessionHostError = nil
         for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
         host.reconnect(Array(sessions.values))
+        retryWorktreeRecovery()
       }
       sessionHostUpdatePending = host.isStale
     } catch {

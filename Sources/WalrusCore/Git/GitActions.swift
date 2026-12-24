@@ -969,7 +969,7 @@ extension Git {
   /// the checkout back doesn't have to infer it from the shape of the recovery commits.
   static func removeWorktreeSaving(
     path: String, listed: ListedWorktreeRemoval? = nil, cleanCheckout: GitWorktree? = nil,
-    requireNoIgnored: Bool = false
+    requireNoIgnored: Bool = false, keepNotes: Bool = false
   ) -> Result<WorktreeSave, GitError> {
     do throws(GitError) {
       let lock = try removalLock(path)
@@ -999,6 +999,8 @@ extension Git {
         guard ignored.isEmpty else { throw GitError("Unexpected ignored files in the new checkout.") }
       }
       let bases = removedWorktreeRefBases(wt.path)
+      job.discardNotes = !keepNotes
+      job.savedIndex = before.index
       var save = WorktreeSave(main: main.path, head: head)
       let tree = try checked(g(wt.path, ["rev-parse", "--verify", "\(head)^{tree}"]))
       let dirty = before.index != tree || before.working != tree || !before.extra.restricted.isEmpty
@@ -1023,7 +1025,18 @@ extension Git {
       removalCheckpoint?(.prepared)
       do throws(GitError) {
         if dirty || wt.isDetached || !before.commits.isEmpty {
-          save.recoveryBranch = try createDeleteBranch(wt.path, commit: commit, job: &job)
+          if let previous = job.retry(before, head: head) {
+            job.branch = previous.branch
+            save.recoveryBranch = previous.branch
+            commit = previous.tip
+            if dirty { save.workingCommit = commit }
+          } else {
+            let name = try createDeleteBranch(wt.path, commit: commit, job: &job)
+            save.recoveryBranch = name
+            let receipt = RemovalJournal.Receipt(branch: name, tip: commit, head: head, index: before.index,
+                                                  working: before.working, extras: before.extra, root: job.rootID)
+            try? JSONEncoder().encode(receipt).write(to: job.receipt, options: .atomic)
+          }
         }
         removalCheckpoint?(.branch)
         job.wroteNotes = true
@@ -1080,8 +1093,10 @@ extension Git {
         try job.finish()
         return .success(save)
       } catch {
-        if job.committed { throw GitError(job.remaining(error)) }
-        do throws(GitError) { try job.rollback() }
+        if job.committed { job.noteCleanupFailure(); throw GitError(job.remaining(error)) }
+        do throws(GitError) {
+          if try !job.rollback() { return .failure(GitError("Checkout moved or replaced at \(wt.path).\(job.recovery)")) }
+        }
         catch { throw GitError(job.remaining(error)) }
         throw GitError("Worktree restored at \(wt.path). \(error.message)\(job.recovery)")
       }
