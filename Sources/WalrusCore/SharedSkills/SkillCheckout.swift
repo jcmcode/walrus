@@ -123,7 +123,6 @@ struct SkillCheckout {
   /// Throws when the disk can't be confirmed. That is no user's folder to make way for either.
   func recognize(_ item: inout SkillCopy, previous: [SkillCopy] = []) throws -> Bool {
     let name = item.name
-    var known = false
     if let agents = try parent(".agents", create: false), let current = try agents.info(name) {
       if !item.owns(current) {
         guard let old = previous.first(where: { $0.moved(current, name: name, to: root) == .same }) else {
@@ -132,7 +131,6 @@ struct SkillCheckout {
         }
         item.copy = old.pending?.owns(current) == true ? old.pending : old.copy
       }
-      known = true
     }
     if try !shared(), let claude = try? parent(".claude", create: false), let link = try claude.info(name) {
       // A link with Walrus's exact target belongs to the copy, whoever made it. Without a folder

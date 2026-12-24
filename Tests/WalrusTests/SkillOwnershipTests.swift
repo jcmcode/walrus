@@ -244,7 +244,6 @@ func skillPutBackTests(_ t: T) throws {
     for kind in ["on", "on-replaced", "off", "removed", "project-gone"] {
       try withDirectory("put-back") { base in
         let f = try SkillFixture(base)
-        let label = tool + " " + kind
         try f.add()
         let row = try f.refresh()
         let aside = base.appendingPathComponent("aside"), skills = f.copy.deletingLastPathComponent()
