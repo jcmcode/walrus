@@ -677,9 +677,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
     Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=" + session + ":", "#{session_attached}"]).stdout
       .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
   }
-  let attaching = Date().addingTimeInterval(10)
-  while !attached(), Date() < attaching { Thread.sleep(forTimeInterval: 0.1) }
-  t.expect(attached(), "a client attached to the thread's terminal")
+  t.expect(spin(10, until: attached), "a client attached to the thread's terminal")
   func activeWindow() -> String {
     Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=" + session + ":", "#{window_id}"]).stdout
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -717,8 +715,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   // With the terminal open in tmux but nobody attached, there is no one to interrupt: the
   // setup window comes to the front for whoever opens the terminal next.
   client?.terminate()
-  let detaching = Date().addingTimeInterval(10)
-  while attached(), Date() < detaching { Thread.sleep(forTimeInterval: 0.1) }
+  spin(10) { !attached() }
   let third = WorktreeSetup(command: "true").startCommand(session: session, cwd: dst, socket: socket, confDir: confDir)
   guard case .started(let thirdRun) = third else { return t.fail("third window started: \(third)") }
   t.expect(!thirdRun.inBackground && activeWindow() == thirdRun.window, "in front when unattended: \(activeWindow())")
@@ -739,8 +736,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   guard case .started(let slowRun) = slow else { return t.fail("slow session started: \(slow)") }
   t.expect(FileManager.default.fileExists(atPath: slowRun.statusFile), "the status file exists from the start")
   t.eq(WorktreeSetup.waitForExit(slowRun, timeout: 0.5, socket: socket), .timedOut)
-  let slowEnd = Date().addingTimeInterval(20)
-  while !FileManager.default.fileExists(atPath: dst + "/slow-done"), Date() < slowEnd { Thread.sleep(forTimeInterval: 0.1) }
+  spin(20) { FileManager.default.fileExists(atPath: dst + "/slow-done") }
   Thread.sleep(forTimeInterval: 0.5)
   t.expect(FileManager.default.fileExists(atPath: dst + "/slow-done") && !FileManager.default.fileExists(atPath: slowRun.statusFile),
     "a late finish writes no status file")
@@ -752,8 +748,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
     thread: late, setup: WorktreeSetup(command: "sleep 3"), from: src, to: dst, folder: dstFolder,
     session: Tmux.threadSessionName(late), socket: socket, confDir: confDir
   ) { lateReports.add($0) }
-  let lateEnd = Date().addingTimeInterval(20)
-  while WorktreeSetupRuns.isRunning(late) || lateReports.updates.isEmpty, Date() < lateEnd { Thread.sleep(forTimeInterval: 0.1) }
+  spin(20) { !WorktreeSetupRuns.isRunning(late) && !lateReports.updates.isEmpty }
   WorktreeSetupRuns.commandTimeout = 3600
   t.expect(lateReports.updates.count == 1 && lateReports.updates.first?.isFailure == true
     && lateReports.lines.first?.contains("still running") == true, "a timeout is reported: \(lateReports.lines)")
@@ -767,8 +762,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
     thread: doomed, setup: WorktreeSetup(command: "sleep 60; exit 4"), from: src, to: dst, folder: dstFolder,
     session: doomedSession, socket: socket, confDir: confDir
   ) { reported.add($0) }
-  let up = Date().addingTimeInterval(10)
-  while !Shell.run([tmux, "-L", socket, "has-session", "-t", "=" + doomedSession]).ok, Date() < up { Thread.sleep(forTimeInterval: 0.1) }
+  spin(10) { Shell.run([tmux, "-L", socket, "has-session", "-t", "=" + doomedSession]).ok }
   t.expect(WorktreeSetupRuns.isRunning(doomed), "tracked while it runs")
   let waited = DispatchSemaphore(value: 0)
   Task.detached {
@@ -786,8 +780,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
     thread: failing, setup: WorktreeSetup(copy: ["../nope"], command: "exit 5"), from: src, to: dst, folder: dstFolder,
     session: Tmux.threadSessionName(failing), socket: socket, confDir: confDir
   ) { reported.add($0) }
-  let ended = Date().addingTimeInterval(20)
-  while WorktreeSetupRuns.isRunning(failing), Date() < ended { Thread.sleep(forTimeInterval: 0.1) }
+  spin(20) { !WorktreeSetupRuns.isRunning(failing) }
   t.expect(!WorktreeSetupRuns.isRunning(failing), "finished")
   t.expect(reported.lines.count == 2 && reported.lines.first?.hasPrefix("../nope:") == true
     && reported.lines.last?.contains("status 5") == true, "copy problems, then the command's: \(reported.lines)")
@@ -797,16 +790,16 @@ func worktreeSetupCommandTests(_ t: T) throws {
   Shell.run([tmux, "-L", socket, "new-session", "-d", "-s", busySession, "sleep", "600"])
   let watcher = attach(tmux: tmux, socket: socket, session: busySession)
   defer { watcher?.terminate() }
-  let watching = Date().addingTimeInterval(10)
-  while Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=" + busySession + ":", "#{session_attached}"]).stdout
-    .trimmingCharacters(in: .whitespacesAndNewlines) != "1", Date() < watching { Thread.sleep(forTimeInterval: 0.1) }
+  spin(10) {
+    Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=" + busySession + ":", "#{session_attached}"]).stdout
+      .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+  }
   let notices = Reported()
   WorktreeSetupRuns.start(
     thread: busy, setup: WorktreeSetup(command: "true"), from: src, to: dst, folder: dstFolder, session: busySession,
     socket: socket, confDir: confDir
   ) { notices.add($0) }
-  let noticed = Date().addingTimeInterval(20)
-  while WorktreeSetupRuns.isRunning(busy), Date() < noticed { Thread.sleep(forTimeInterval: 0.1) }
+  spin(20) { !WorktreeSetupRuns.isRunning(busy) }
   t.expect(notices.updates.count == 1 && notices.updates.first?.isFailure == false
     && notices.lines.first?.contains("second tmux window") == true, "a notice says where it runs: \(notices.lines)")
 
@@ -861,8 +854,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
     thread: replacedRun, setup: WorktreeSetup(command: "true"), from: src, to: other, folder: claimedFolder,
     session: Tmux.threadSessionName(replacedRun), socket: socket, confDir: confDir
   ) { replacedReports.add($0) }
-  let replacedEnd = Date().addingTimeInterval(20)
-  while WorktreeSetupRuns.isRunning(replacedRun), Date() < replacedEnd { Thread.sleep(forTimeInterval: 0.1) }
+  spin(20) { !WorktreeSetupRuns.isRunning(replacedRun) }
   t.expect(replacedReports.lines.first?.contains("moved or replaced") == true, "reported: \(replacedReports.lines)")
 
   let left = (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)) ?? []
@@ -952,62 +944,16 @@ func composerSnippetTests(_ t: T) throws {
   t.expect(ComposerSnippet.consoleErrors([], url: "http://localhost:3000/") == nil, "no errors, no snippet")
   t.expect(ComposerSnippet.consoleErrors(["  "], url: nil) == nil, "blank errors don't count")
   t.eq(ComposerSnippet.consoleErrors(["TypeError: x is undefined\n  at app.js:3"], url: "http://localhost:3000/a"),
-    "1 browser console error on http://localhost:3000/a:\n```\nTypeError: x is undefined\n  at app.js:3\n```\n\n")
+    "1 browser console error from the page at http://localhost:3000/a:\n```\nTypeError: x is undefined\n  at app.js:3\n```\n\n")
   let flood = (1...30).map { "error \($0)" } + [String(repeating: "y", count: 5_000)]
   let text = ComposerSnippet.consoleErrors(flood, url: nil) ?? ""
-  t.expect(text.hasPrefix("31 browser console errors:\n```\n… (11 earlier errors not shown)\nerror 12\n"), "keeps the newest: \(text.prefix(120))")
+  t.expect(text.hasPrefix("31 browser console errors from the page:\n```\n… (11 earlier errors not shown)\nerror 12\n"), "keeps the newest: \(text.prefix(120))")
   t.expect(text.utf8.count < 2_000 && text.contains("… (cut)"), "long errors are cut")
   let wide = ComposerSnippet.consoleErrors([String(repeating: "🦭", count: 500), String(repeating: "é", count: 500)], url: nil) ?? ""
   let rows = wide.split(separator: "\n")
   t.expect(rows.count == 5 && rows[2].utf8.count <= ComposerSnippet.consoleErrorBytes && rows[2].hasSuffix("🦭 … (cut)"),
     "500 emoji are 2,000 bytes and are cut to the cap: \(rows.count > 2 ? rows[2].utf8.count : -1)")
   t.eq(String(rows[3]), String(repeating: "é", count: 500))
-}
-
-@MainActor
-private final class SetupNoticeHost: SubagentHost {
-  var config: WalrusConfig
-  var threads: [UUID: ThreadInfo] = [:]
-  var sessions: [UUID: ThreadSession] = [:]
-  var projectPath: String
-  var setup: WorktreeSetup
-  var notices: [WorktreeSetupNotice] = []
-
-  init(config: WalrusConfig, projectPath: String, setup: WorktreeSetup) {
-    self.config = config
-    self.projectPath = projectPath
-    self.setup = setup
-  }
-
-  func threadInfo(for id: UUID) -> ThreadInfo? { threads[id] }
-  func childThreads(of parentID: UUID) -> [ThreadInfo] { threads.values.filter { $0.parentThreadID == parentID } }
-  func allThreads() -> [ThreadInfo] { Array(threads.values) }
-  func projectPaths() -> [String] { [projectPath] }
-  func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { (setup, projectPath) }
-  func reportWorktreeSetup(_ notice: WorktreeSetupNotice) { notices.append(notice) }
-
-  func createSubagentThread(
-    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
-    worktreeBaselineSHA: String?, model: String?, mode: String?, settings: [String: String]?
-  ) -> ThreadInfo {
-    let child = ThreadInfo(
-      projectID: parent.projectID, agent: agent, title: title, cwd: cwd, branch: branch,
-      isWorktree: isWorktree, worktreePath: worktreePath, worktreeBaseSHA: worktreeBaseSHA,
-      worktreeBaselineSHA: worktreeBaselineSHA, parentThreadID: parent.id,
-      subagentDepth: (parent.subagentDepth ?? 0) + 1, subagentRole: role)
-    threads[child.id] = child
-    return child
-  }
-
-  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
-    if let s = sessions[thread.id] { return s }
-    let s = ThreadSession(thread: thread, spec: config.agent(thread.agent)!)
-    sessions[thread.id] = s
-    return s
-  }
-
-  func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
 }
 
 /// Subagent worktree setup failures and fork-PR skips surface through `SubagentHost`
@@ -1040,9 +986,8 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
     var setup = WorktreeSetup(copy: ["../nope"])
     setup.withhold(forkParent.id)
 
-    let host = SetupNoticeHost(config: config, projectPath: repo, setup: setup)
-    host.threads[parent.id] = parent
-    host.threads[forkParent.id] = forkParent
+    let host = FakeSubagentHost(config: config, projects: [repo], setup: (setup, repo))
+    host.threads = [parent, forkParent]
     let directSock = "/tmp/walrus-setup-direct-\(UUID()).sock"
     let directBridge = SubagentBridgeServer(
       socketPath: directSock, keyFileURL: rig.dir.appendingPathComponent("direct.key"))
@@ -1089,9 +1034,7 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
 
     // 2. Hosted SessionHost + SessionHostClient path, with new and legacy window features.
     let helper = Bundle.main.executableURL!
-    let store = Store(
-      stateURL: rig.dir.appendingPathComponent("state.json"),
-      threadsDir: rig.dir.appendingPathComponent("threads"))
+    let store = makeStore(in: rig.dir)
     let handoffs = rig.dir.appendingPathComponent("handoffs")
     let hostBridge = "/tmp/walrus-setup-host-\(UUID()).sock"
     var project = Project(id: projectID, name: "SetupRepo", path: repo)

@@ -47,7 +47,7 @@ struct GitCommitInspector: View {
           .font(Theme.ui(12))
           .foregroundStyle(Theme.textMuted)
           .fixedSize(horizontal: false, vertical: true)
-        links(c)
+        copyHashButton(c)
         if !actions.isEmpty {
           ChipFlowLayout(spacing: 6, lineSpacing: 6) {
             ForEach(actions) { action in
@@ -67,21 +67,19 @@ struct GitCommitInspector: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  private func links(_ c: GitGraphCommit) -> some View {
-    ChipFlowLayout(spacing: 14, lineSpacing: 6) {
-      Button(action: onCopyHash) {
-        HStack(spacing: 5) {
-          Text(c.shortHash).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
-          Image(systemName: copiedHash ? "checkmark" : "doc.on.doc")
-            .font(.system(size: 10))
-            .foregroundStyle(copiedHash ? Theme.green : Theme.textMuted)
-        }
-        .contentShape(Rectangle())
+  private func copyHashButton(_ c: GitGraphCommit) -> some View {
+    Button(action: onCopyHash) {
+      HStack(spacing: 5) {
+        Text(c.shortHash).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
+        Image(systemName: copiedHash ? "checkmark" : "doc.on.doc")
+          .font(.system(size: 10))
+          .foregroundStyle(copiedHash ? Theme.green : Theme.textMuted)
       }
-      .buttonStyle(.plain)
-      .help("Copy commit hash \(c.hash)")
-      .accessibilityLabel(copiedHash ? "Copied" : "Copy commit hash \(c.shortHash)")
+      .contentShape(Rectangle())
     }
+    .buttonStyle(.plain)
+    .help("Copy commit hash \(c.hash)")
+    .accessibilityLabel(copiedHash ? "Copied" : "Copy commit hash \(c.shortHash)")
   }
 
   /// Where the commit sits: its branch, what that grew from and went into, and the commits
@@ -257,7 +255,7 @@ private struct CommitFileRow: View {
     HStack(spacing: 7) {
       Text(file.status)
         .font(Theme.mono(11, .medium))
-        .foregroundStyle(statusColor)
+        .foregroundStyle(gitStatusColor(file.status.first ?? "M"))
         .frame(width: 12, alignment: .leading)
       Text((file.path as NSString).lastPathComponent)
         .font(Theme.ui(12))
@@ -286,15 +284,6 @@ private struct CommitFileRow: View {
     .frame(height: 24)
     .help(file.origPath.map { "\($0) → \(file.path)" } ?? file.path)
     .accessibilityElement(children: .combine)
-  }
-
-  private var statusColor: Color {
-    switch file.status {
-    case "A": Theme.green
-    case "D": Theme.red
-    case "R", "C": Theme.purple
-    default: Theme.blue
-    }
   }
 }
 

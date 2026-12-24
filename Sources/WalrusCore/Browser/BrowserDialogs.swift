@@ -77,33 +77,30 @@ public struct BrowserDialogOutcome: Equatable, Sendable {
     switch kind {
     case .alert:
       return BrowserDialogOutcome(accepted: true, text: nil, note: "\(call) was closed")
-    case .confirm:
-      if accept { return BrowserDialogOutcome(accepted: true, text: nil, note: "\(call) was accepted") }
+    case .confirm where accept:
+      return BrowserDialogOutcome(accepted: true, text: nil, note: "\(call) was accepted")
+    case .prompt where accept:
+      let answer = policy?.promptText ?? defaultText ?? ""
       return BrowserDialogOutcome(
-        accepted: false, text: nil,
-        note: "\(call) was dismissed" + (policy == nil ? " (the default; repeat the action with dialog: \"accept\" to accept it)" : ""))
-    case .prompt:
-      if accept {
-        let answer = policy?.promptText ?? defaultText ?? ""
-        return BrowserDialogOutcome(
-          accepted: true, text: answer, note: "\(call) was answered with \"\(BrowserEvents.clip(answer, 200))\"")
-      }
+        accepted: true, text: answer, note: "\(call) was answered with \"\(BrowserEvents.clip(answer, 200))\"")
+    case .confirm, .prompt:
+      let retry = kind == .confirm ? "to accept it" : "and prompt_text to answer it"
       return BrowserDialogOutcome(
         accepted: false, text: nil,
         note: "\(call) was dismissed"
-          + (policy == nil ? " (the default; repeat the action with dialog: \"accept\" and prompt_text to answer it)" : ""))
+          + (policy == nil ? " (the default; repeat the action with dialog: \"accept\" \(retry))" : ""))
     }
   }
 }
 
 /// What an action's reply adds after the page summary: what happened that the agent didn't
 /// ask for and couldn't otherwise see (dialogs, a popup loaded into this page, an ignored
-/// download), then console errors. Only entries logged since the action started count.
+/// download), then console errors and failed requests. Only entries logged since the action started count.
 public enum BrowserEvents {
   public static let maxEvents = 5
   public static let maxErrors = 3
 
-  public static func summary(events: [String], errors: [String]) -> String {
+  public static func summary(events: [String], errors: [String], requests: [String] = []) -> String {
     var out = ""
     if !events.isEmpty {
       let shown = events.suffix(maxEvents).map { "  " + clip($0, 300) }
@@ -112,7 +109,11 @@ public enum BrowserEvents {
     }
     if !errors.isEmpty {
       let latest = errors.suffix(maxErrors).map { "  " + clip($0, 300) }.joined(separator: "\n")
-      out += "\n\n\(errors.count) console error\(errors.count == 1 ? "" : "s") (browser_console shows all):\n" + latest
+      out += "\n\n\(errors.count) console error\(errors.count == 1 ? "" : "s") from the page (browser_console shows all):\n" + latest
+    }
+    if !requests.isEmpty {
+      let latest = requests.suffix(maxErrors).map { "  " + clip($0, 400) }.joined(separator: "\n")
+      out += "\n\n\(requests.count) failed request\(requests.count == 1 ? "" : "s") from the page (browser_network shows all):\n" + latest
     }
     return out
   }

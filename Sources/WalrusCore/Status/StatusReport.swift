@@ -5,14 +5,6 @@ public enum StatusCategory: String, Codable, CaseIterable, Sendable {
   case needsWork = "needs_work"
   case blocked
 
-  public var title: String {
-    switch self {
-    case .needsDecision: "Needs a decision"
-    case .needsWork: "Needs work"
-    case .blocked: "Blocked or waiting"
-    }
-  }
-
   /// Explicit labels meaning "nothing left". Matched whole, never as substrings, so
   /// "incomplete", "unfinished" or "not_done" are kept as outstanding work.
   static let finishedLabels: Set<String> = ["done", "complete", "completed", "finished", "probably_done", "resolved"]
@@ -96,11 +88,6 @@ public struct StatusItem: Codable, Hashable, Identifiable, Sendable {
   }
 }
 
-/// Decodes any JSON value and discards it, to step over an unreadable array element.
-private struct SkippedValue: Decodable {
-  init(from decoder: Decoder) throws {}
-}
-
 /// The result of one run: structured items, or just text when the reply couldn't be parsed.
 public struct StatusReport: Codable, Hashable, Sendable {
   public var generated: Date
@@ -170,7 +157,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
           items.append(item)
         } else {
           skipped = min(Self.maxSavedCount, skipped + 1)
-          guard (try? list.decode(SkippedValue.self)) != nil else { break }
+          guard (try? list.decode(SkippedElement.self)) != nil else { break }
         }
       }
     } else {
@@ -203,8 +190,6 @@ public struct StatusReport: Codable, Hashable, Sendable {
     if let e = eligibleCount, e > threadCount { return "\(threadCount) of \(e) open threads" }
     return threadCount > 0 ? "\(threadCount) thread\(threadCount == 1 ? "" : "s")" : nil
   }
-
-  public func items(in category: StatusCategory) -> [StatusItem] { items.filter { $0.category == category } }
 
   /// Threads with something outstanding (an item the agent didn't tie to a thread counts alone).
   public var openCount: Int { threads.count }

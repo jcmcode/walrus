@@ -112,10 +112,7 @@ enum TerminalFocusChecks {
       if drag { steps.append((.leftMouseDragged, NSPoint(x: p.x + 40, y: p.y))) }
       steps.append((.leftMouseUp, drag ? NSPoint(x: p.x + 40, y: p.y) : p))
       for (type, at) in steps {
-        if let e = NSEvent.mouseEvent(
-          with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
-        {
+        if let e = Snapshots.mouse(type, at: at, in: window, pressure: 1) {
           NSApp.postEvent(e, atStart: false)
         }
       }
@@ -270,6 +267,13 @@ enum TerminalFocusChecks {
         }
         return false
       }
+      // A new tab gets a unique session even if earlier tabs were closed.
+      func added(after count: Int) -> String {
+        let end = Date().addingTimeInterval(10)
+        while store.tabs(for: place).count <= count, Date() < end { pump(0.1) }
+        guard store.tabs(for: place).count == count + 1 else { fail("expected a new command tab") }
+        return store.tabs(for: place)[count].sessionName
+      }
       let before = store.tabs(for: place).count
       model.runInTerminal("echo walrus-run-'1'")
       expect(ran("walrus-run-1", in: panelName) && store.tabs(for: place).count == before, "a command runs in the free tab",
@@ -286,7 +290,7 @@ enum TerminalFocusChecks {
       for ch in "half" { if let e = Snapshots.keyDown(String(ch), code: 0, in: window) { NSApp.postEvent(e, atStart: false) } }
       pump(0.5)
       model.runInTerminal("echo walrus-run-'2'")
-      let second = "\(panelName)-\(before)"
+      let second = added(after: before)
       names.append(second)
       expect(ran("walrus-run-2", in: second), "not behind something half typed",
         "\(store.tabs(for: place).map(\.title)): \(screen(second).suffix(300))")
@@ -299,7 +303,7 @@ enum TerminalFocusChecks {
       while Tmux.foregroundCommand(second) != "sleep", Date() < slept { pump(0.1) }
       expect(Tmux.foregroundCommand(second) == "sleep", "another command reuses the tab in front")
       model.runInTerminal("echo walrus-run-'3'", execute: false)
-      let third = "\(panelName)-\(before + 1)"
+      let third = added(after: before + 1)
       names.append(third)
       let typed = Date().addingTimeInterval(15)
       while !screen(third).contains("walrus-run-'3'"), Date() < typed { pump(0.1) }
@@ -360,7 +364,7 @@ enum TerminalFocusChecks {
       type("echo 'open")
       let count = store.tabs(for: place).count
       model.runInTerminal("echo walrus-run-'5'")
-      let fresh = "\(panelName)-\(count)"
+      let fresh = added(after: count)
       names.append(fresh)
       expect(ran("walrus-run-5", in: fresh) && !screen(quoted).contains("walrus-run"), "not into an open quote",
         "\(store.tabs(for: place).map(\.title)): \(screen(quoted).suffix(300))")

@@ -522,6 +522,12 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   t.eq(Git.reversedHunk(file, hunk: moved, mapping: .crlf).map { String(decoding: $0, as: UTF8.self) }, "a\r\nb\nc\r\nd\n")
   let wrongLine = ["@@ -1,3 +1,3 @@", " b", "-c", "+X", " d"].map { Array($0.utf8) }
   t.eq(Git.reversedHunk(file, hunk: wrongLine, mapping: .crlf), nil)
+  let block = ["@@ -1,4 +1,3 @@", " a", "-b", "-c", "-d", "+x", "+y"].map { Array($0.utf8) }
+  let restoredBlock = Git.reversedHunk(Array("a\r\nx\ny\r\n".utf8), hunk: block, mapping: .crlf)
+  t.eq(restoredBlock, Array("a\r\nb\nc\r\nd\r\n".utf8))
+  let overflow = ["@@ -1 +2,\(Int.max) @@", " a"].map { Array($0.utf8) }
+  t.eq(Git.reversedHunk(file, hunk: overflow, mapping: .exact), nil)
+  t.eq(Git.standaloneHeader("@@ -\(Int.max),0 +1 @@", for: .stage), nil)
   let noEOL = ["@@ -1,2 +1,2 @@", " a", "-b", "\\ No newline at end of file", "+b"].map { Array($0.utf8) }
   t.eq(Git.reversedHunk(Array("a\nb\n".utf8), hunk: noEOL, mapping: .exact).map { String(decoding: $0, as: UTF8.self) }, "a\nb")
 

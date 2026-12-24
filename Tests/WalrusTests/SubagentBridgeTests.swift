@@ -2,93 +2,25 @@ import Foundation
 import WalrusCore
 
 @MainActor
-private final class TestSubagentHost: SubagentHost {
-  var config: WalrusConfig
-  var threads: [ThreadInfo] = []
-  var sessions: [UUID: ThreadSession] = [:]
-  var onExistingSessionLookup: ((ThreadSession) -> Void)?
-  let coordinator: SubagentCoordinator
-
-  init(config: WalrusConfig, coordinator: SubagentCoordinator) {
-    self.config = config
-    self.coordinator = coordinator
-    coordinator.host = self
-  }
-
-  func threadInfo(for id: UUID) -> ThreadInfo? {
-    threads.first { $0.id == id }
-  }
-
-  func childThreads(of parentID: UUID) -> [ThreadInfo] {
-    threads.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }
-  }
-
-  func allThreads() -> [ThreadInfo] { threads }
-  var projectList: [String] = []
-  func projectPaths() -> [String] { projectList }
-
-  var projects: [Project] = []
-  func subagentProjects() -> [Project] { projects }
-  func storeRemoteSubagent(_ thread: ThreadInfo) {
-    threads.append(thread)
-  }
-
-  func createSubagentThread(
-    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
-    worktreeBaselineSHA: String?, model: String?, mode: String?,
-    settings: [String: String]?
-  ) -> ThreadInfo {
-    var t = ThreadInfo(
-      projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
-      branch: branch, isWorktree: isWorktree,
-      worktreePath: worktreePath, worktreeBaseSHA: worktreeBaseSHA,
-      worktreeBaselineSHA: worktreeBaselineSHA,
-      parentThreadID: parent.id, subagentDepth: (parent.subagentDepth ?? 0) + 1,
-      subagentRole: role)
-    t.model = model
-    t.mode = mode
-    t.settings = settings
-    threads.append(t)
-    return t
-  }
-
-  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
-    if let s = sessions[thread.id] {
-      onExistingSessionLookup?(s)
-      return s
+private func makeBridgeHost(config: WalrusConfig, coordinator: SubagentCoordinator) -> FakeSubagentHost {
+  let host = FakeSubagentHost(config: config, coordinator: coordinator)
+  host.onNewSession = { [weak host] s, thread in
+    s.mcpServersProvider = { [weak host] in
+      guard let host else { return [] }
+      return coordinator.mcpServers(for: host.threadInfo(for: thread.id) ?? thread)
     }
-    let spec = config.agent(thread.agent)!
-    let s = ThreadSession(thread: thread, spec: spec)
-    s.mcpServersProvider = { [weak self] in
-      guard let self else { return [] }
-      return self.coordinator.mcpServers(for: self.threadInfo(for: thread.id) ?? thread)
+    if let host, thread.isRemote {
+      s.configurePermissions(config: host.config, project: host.projectRecords.first { $0.id == thread.projectID })
     }
-    if thread.isRemote { s.configurePermissions(config: config, project: projects.first { $0.id == thread.projectID }) }
     s.preferAutoMode = true
-    s.autoApprovePermissions = config.subagentAutoApprove
-    s.onOptionsChange = { [weak self] s in self?.coordinator.noteOptions(from: s) }
-    s.onTurnEnd = { [weak self] info, reason in
-      self?.coordinator.noteTurnFinished(info.id, stopReason: reason)
-    }
-    s.onError = { [weak self] info, msg in
-      self?.coordinator.noteTurnError(info.id, message: msg)
-    }
-    s.onNeedsInput = { [weak self] info in self?.coordinator.noteNeedsInput(info.id) }
-    s.onCancel = { [weak self] in self?.coordinator.noteSessionCancelled(thread.id) }
-    sessions[thread.id] = s
-    return s
+    s.autoApprovePermissions = host?.config.subagentAutoApprove ?? false
+    s.onOptionsChange = { coordinator.noteOptions(from: $0) }
+    s.onTurnEnd = { info, reason in coordinator.noteTurnFinished(info.id, stopReason: reason) }
+    s.onError = { info, msg in coordinator.noteTurnError(info.id, message: msg) }
+    s.onNeedsInput = { info in coordinator.noteNeedsInput(info.id) }
+    s.onCancel = { coordinator.noteSessionCancelled(thread.id) }
   }
-
-  func existingSession(_ id: UUID) -> ThreadSession? {
-    sessions[id]
-  }
-
-  func shutdownAll() {
-    for s in sessions.values { s.terminateNow(grace: 0.5) }
-    coordinator.bridge.stop()
-    coordinator.flushCatalog()
-  }
+  return host
 }
 
 /// One `bridge/call` made off the main thread while the main run loop serves the bridge.
@@ -370,7 +302,15 @@ func subagentBridgeTests(_ t: T) throws {
       try SubagentSkill.syncGlobalSkill(config: config, bundledFile: bundledFile, root: root)
     }
 
+    // Upgrade the previous symlinked file in place.
+    try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: file, withDestinationURL: bundledFile)
     try sync(WalrusConfig())
+    let claude = tmp.appendingPathComponent(".claude/skills/walrus-subagents/SKILL.md")
+    for entry in [claude, file] {
+      t.eq(try fm.attributesOfItem(atPath: entry.path)[.type] as? FileAttributeType, .typeRegular)
+      t.eq(try Data(contentsOf: entry), Data("release one".utf8))
+    }
     t.eq(try Data(contentsOf: file), Data("release one".utf8))
     // An update on quit replaces the resource before the next app launch.
     let updated = Data("release two".utf8)
@@ -382,8 +322,11 @@ func subagentBridgeTests(_ t: T) throws {
     try fm.moveItem(at: app, to: movedApp)
     bundledFile = movedApp.appendingPathComponent(resource)
     try sync(legacy)
-    t.eq(try fm.destinationOfSymbolicLink(atPath: file.path), bundledFile.path)
+    t.eq(try fm.destinationOfSymbolicLink(atPath: file.deletingLastPathComponent().path), bundledFile.deletingLastPathComponent().path)
 
+    try SubagentSkill.uninstallGlobalSkill(root: root)
+    t.expect(!fm.fileExists(atPath: claude.path))
+    try SubagentSkill.installGlobalSkill(root: root, bundledFile: nil)
     let sibling = file.deletingLastPathComponent().appendingPathComponent("notes.md")
     try Data("my notes".utf8).write(to: sibling)
     try SubagentSkill.uninstallGlobalSkill(root: root)
@@ -392,11 +335,12 @@ func subagentBridgeTests(_ t: T) throws {
     try sync(legacy)
     t.expect(!SubagentSkill.isGlobalSkillInstalled(root: root), "preserve the legacy opt-out")
 
+    try fm.removeItem(at: sibling)
     // Development builds can install a standalone copy, like those created by older releases.
     try SubagentSkill.installGlobalSkill(root: root, bundledFile: nil)
     t.eq(try Data(contentsOf: file), Data(SubagentSkill.skillMarkdown.utf8))
     try sync(legacy)
-    t.eq(try fm.destinationOfSymbolicLink(atPath: file.path), bundledFile.path)
+    t.eq(try fm.destinationOfSymbolicLink(atPath: file.deletingLastPathComponent().path), bundledFile.deletingLastPathComponent().path)
     t.eq(try Data(contentsOf: file), updated)
     try SubagentSkill.uninstallGlobalSkill(root: root)
 
@@ -455,7 +399,7 @@ func subagentBridgeTests(_ t: T) throws {
       bridge: bridge, helperPath: "/bin/echo", catalogURL: catalogURL, stagingBaseDir: stagingDir)
     // Test specs use made-up CLIs; only "ghost" stands for an agent this Mac lacks.
     coordinator.installedCheck = { $0.id != "ghost" }
-    let host = TestSubagentHost(config: config, coordinator: coordinator)
+    let host = makeBridgeHost(config: config, coordinator: coordinator)
     defer { host.shutdownAll() }
 
     try coordinator.bridge.start()
@@ -470,6 +414,11 @@ func subagentBridgeTests(_ t: T) throws {
     let rootMCP = coordinator.mcpServers(for: rootThread)
     t.eq(rootMCP.count, 1)
     t.eq(rootMCP[0]["name"]?.string, "walrus")
+    let shared = SharedMCPStore(directory: rig.dir)
+    try shared.save(SharedMCPServer.imported(#"{"docs":{"command":"example"}}"#, project: projectID))
+    coordinator.sharedMCP = shared
+    t.eq(coordinator.mcpServers(for: rootThread).compactMap { $0["name"]?.string }, ["walrus", try shared.load()[0].agentKey])
+    coordinator.sharedMCP = nil
 
     // Register token and connect a client
     let token = coordinator.bridge.register(threadID: rootThread.id, depth: 0)
@@ -704,7 +653,7 @@ func subagentBridgeTests(_ t: T) throws {
     childSession.send("count")
     let followupWait = try callTool("wait_agents", ["subagent_ids": [.string(subID)], "timeout_seconds": 3])
     t.eq(followupWait["timed_out"]?.bool, false)
-    let result = followupWait["subagents"]?[0]
+    let result = followupWait["subagents"]?.array?.first
     t.eq(result?["status"]?.string, "idle")
     t.eq(result?["output"]?.string, "prompts=4")
     t.eq(result?["error"], nil)
@@ -741,7 +690,7 @@ func subagentBridgeTests(_ t: T) throws {
     childSession.send("count")
     let disconnected = try callTool("wait_agents", ["subagent_ids": [.string(subID)], "timeout_seconds": 3])
     t.eq(disconnected["timed_out"]?.bool, false)
-    t.eq(disconnected["subagents"]?[0]?["status"]?.string, "error")
+    t.eq(disconnected["subagents"]?.array?.first?["status"]?.string, "error")
 
     // 3e. Parallel async spawn + wait_agents
     let bg1 = try callTool("spawn_agent", ["agent": "agy", "prompt": "hi 1", "wait": false])
@@ -855,6 +804,10 @@ func subagentBridgeTests(_ t: T) throws {
         baseCommand: "claude --session-id 'abc' 'fix bug'", spec: claudeSpec, thread: rootThread)
       t.expect(claudeCmd.hasPrefix("claude --plugin-dir "))
       t.expect(claudeCmd.hasSuffix(" --session-id 'abc' 'fix bug'"))
+      // An executable whose quoted path has a space keeps its options outside the quotes.
+      let spaced = coordinator.tuiLaunchCommand(
+        baseCommand: "'/Apps/My Tools/claude' --resume", spec: claudeSpec, thread: rootThread)
+      t.expect(spaced.hasPrefix("'/Apps/My Tools/claude' --plugin-dir ") && spaced.hasSuffix(" --resume"), spaced)
       let claudePlugin = stagingDir
         .appendingPathComponent(rootThread.id.uuidString.lowercased())
         .appendingPathComponent("claude-plugin")
@@ -865,7 +818,7 @@ func subagentBridgeTests(_ t: T) throws {
       let codexCmd = coordinator.tuiLaunchCommand(
         baseCommand: "codex resume 'abc'", spec: codexSpec, thread: rootThread)
       t.expect(codexCmd.hasPrefix("codex -c "))
-      t.expect(codexCmd.contains("mcp_servers.walrus.command="))
+      t.expect(codexCmd.contains("mcp_servers.walrus_\(rootThread.id.uuidString.prefix(8).lowercased()).command="))
       t.expect(codexCmd.hasSuffix(" resume 'abc'"))
 
       let agyCmd = coordinator.tuiLaunchCommand(
@@ -1035,7 +988,7 @@ func subagentBridgeTests(_ t: T) throws {
 }
 
 @MainActor
-private func worktreeSpawnTests(_ t: T, host: TestSubagentHost, rig: FakeAgentRig) throws {
+private func worktreeSpawnTests(_ t: T, host: FakeSubagentHost, rig: FakeAgentRig) throws {
   let dir = makeRepo()
   let root = try git(dir, ["rev-parse", "--show-toplevel"]).trimmingCharacters(in: .newlines) + "-configured"
   let fm = FileManager.default
@@ -1048,7 +1001,7 @@ private func worktreeSpawnTests(_ t: T, host: TestSubagentHost, rig: FakeAgentRi
   let parent = ThreadInfo(projectID: UUID(), agent: "claude", cwd: caller, branch: "stale-metadata")
   host.threads.append(parent)
   host.config.worktreeRoot = root
-  let coordinator = host.coordinator
+  let coordinator = host.coordinator!
   coordinator.maxConcurrentPerParent = 1
   let handle = coordinator.bridge.handler!
 
@@ -1242,7 +1195,7 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
     let coordinator = SubagentCoordinator(
       bridge: bridge, helperPath: "/bin/echo", catalogURL: nil,
       stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions-wt"))
-    let host = TestSubagentHost(config: config, coordinator: coordinator)
+    let host = makeBridgeHost(config: config, coordinator: coordinator)
     defer { host.shutdownAll() }
     try coordinator.bridge.start()
 
@@ -1496,7 +1449,7 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
 
     // Nor does a project opened on (a folder inside) the checkout.
     host.threads.removeAll { $0.id == grandchildInChild1.id }
-    host.projectList = [child1CWD]
+    host.projects = [child1CWD]
     let projectRemove = try callRaw(parentClient, "finish_agent_worktree", [
       "subagent_id": .string(child1ID), "action": "remove",
     ])
@@ -1505,7 +1458,7 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
     t.expect(fm.fileExists(atPath: child1WT))
 
     // Once nothing else uses it, remove succeeds and keeps the branch.
-    host.projectList = []
+    host.projects = []
     let removedClean = try callOK(parentClient, "finish_agent_worktree", [
       "subagent_id": .string(child1ID), "action": "remove",
     ])
@@ -1714,7 +1667,7 @@ func subagentOrchestratorTests(_ t: T) throws {
     let coordinator = SubagentCoordinator(
       bridge: bridge, helperPath: "/bin/echo", catalogURL: nil, stagingBaseDir: iso.stagingDir)
     coordinator.installedCheck = { _ in true }
-    let host = TestSubagentHost(config: WalrusConfig(agents: [spec, worker], subagentMaxDepth: 3), coordinator: coordinator)
+    let host = makeBridgeHost(config: WalrusConfig(agents: [spec, worker], subagentMaxDepth: 3), coordinator: coordinator)
     defer { host.shutdownAll() }
     try bridge.start()
 
@@ -1761,6 +1714,18 @@ func subagentOrchestratorTests(_ t: T) throws {
       t.expect(!busy(orchestrator) && !busy(lead) && busy(leaf))
       guard case .object(var args) = stop else { continue }
       args["subagent_id"] = id
+      // A blank id names nobody, not the only subagent there is.
+      let client = SubagentBridgeClient(socketPath: iso.socketPath, token: bridge.register(threadID: root.id, depth: 0))
+      defer { client.close() }
+      for (tool, args) in [
+        ("cancel_agent", ["subagent_id": " "]), ("agent_status", ["subagent_id": " "]),
+        ("wait_agents", ["subagent_ids": [""]]),
+      ] as [(String, JSON)] {
+        t.expect(try bridgeCall(t, rig, client, tool, args)["isError"]?.bool == true, tool)
+      }
+      let unknown = try bridgeCall(t, rig, client, "cancel_agent", ["subagent_id": " bogus "])
+      t.expect(unknown["text"]?.string?.contains("matching ' bogus '") == true, "quoted as it was given")
+      t.expect(busy(leaf))
       t.eq(try call(root, "cancel_agent", .object(args))["note"], nil)
       t.expect(rig.wait { !busy(leaf) }, "leaf stops with its orchestrator")
       let after = try call(root, "agent_status", ["subagent_id": id])
@@ -1839,11 +1804,11 @@ func subagentDeviceTests(_ t: T) throws {
       let coordinator = SubagentCoordinator(bridge: bridge, helperPath: "/bin/echo", catalogURL: nil,
         stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions"))
       coordinator.installedCheck = { $0.id == "mac" }
-      let host = TestSubagentHost(config: config, coordinator: coordinator)
+      let host = makeBridgeHost(config: config, coordinator: coordinator)
       defer { host.shutdownAll() }
       let parent = ThreadInfo(projectID: project.id, agent: mac.id, cwd: local.path)
       host.threads = [parent]
-      host.projects = [project]
+      host.projectRecords = [project]
       try bridge.start()
       let token = bridge.register(threadID: parent.id, depth: 0)
       let client = SubagentBridgeClient(socketPath: bridge.socketPath, token: token)
@@ -1859,9 +1824,9 @@ func subagentDeviceTests(_ t: T) throws {
       t.expect(try call("list_agents")["devices"] == nil)
       t.eq(try bridgeCall(t, rig, client, "spawn_agent", spawn)["isError"], true)
       host.config.remoteDevicesEnabled = true
-      host.projects = []
+      host.projectRecords = []
       t.expect(try call("list_agents")["devices"] == nil)
-      host.projects = [project]
+      host.projectRecords = [project]
       // The shim's enum must include a device-only agent, otherwise a schema-validating
       // client can never send the request that the bridge accepts.
       if let bin = SubagentCoordinator.resolveHelperExecutable() {

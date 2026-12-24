@@ -24,6 +24,7 @@ struct ThreadView: View {
     // Only handed on, never read here, so subagents starting don't re-evaluate the chat.
     let subagents = SubagentPanelState.of(thread.id)
     VStack(spacing: 0) {
+      MCPNotice(session: session, terminal: showTUI)
       if showTUI {
         AgentTUIView(session: session)
       } else {
@@ -74,24 +75,21 @@ struct ThreadView: View {
     .task(id: thread.id) {
       // Connect so the pickers populate (idle sessions are reaped by AppModel). A brief
       // settle avoids spawning agent processes for threads the user only clicks past.
-      guard Snapshots.requested == nil, !thread.archived, unavailable == nil, !session.handedOff,
-        !session.isConnected
-      else { return }
+      guard connectsOnShow, !session.isConnected else { return }
       try? await Task.sleep(for: .milliseconds(120))
-      guard !Task.isCancelled, !session.thread.archived,
-        model.unavailableAgentMessage(for: session.thread) == nil, !session.handedOff
-      else { return }
-      session.connect()
+      if !Task.isCancelled, connectsOnShow { session.connect() }
     }
-    .onChange(of: thread.archived) { _, isArchived in
-      if Snapshots.requested == nil && !isArchived && unavailable == nil && !session.handedOff { session.connect() }
-    }
-    .onChange(of: unavailable == nil) { _, available in
-      if Snapshots.requested == nil && available && !thread.archived && !session.handedOff { session.connect() }  // agent enabled in Settings
-    }
+    // Restored, or its agent enabled in Settings.
+    .onChange(of: [thread.archived, unavailable == nil]) { if connectsOnShow { session.connect() } }
+  }
+
+  private var connectsOnShow: Bool {
+    Snapshots.requested == nil && !session.thread.archived && !session.handedOff
+      && model.unavailableAgentMessage(for: session.thread) == nil
   }
 }
 
+/// The Changes panel on the right in Agents.
 struct InspectorPanel: View {
   let cwd: String
   let threadID: UUID?
@@ -100,13 +98,11 @@ struct InspectorPanel: View {
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 0) {
-        ForEach(AppModel.InspectorTab.allCases, id: \.self) { tab in
-          InspectorTabButton(tab: tab, active: model.inspectorTab == tab) {
-            model.openInspector(tab)
-          }
-        }
+        Image(systemName: "plusminus").font(.system(size: 10.5)).foregroundStyle(Theme.accent)
+          .padding(.leading, 12).padding(.trailing, 5)
+        Text("Changes").font(Theme.ui(11.5, .medium)).foregroundStyle(Theme.text)
         Spacer()
-        ChromeIconButton(symbol: "xmark", help: "Close inspector", size: 22, iconSize: 10) {
+        ChromeIconButton(symbol: "xmark", help: "Close changes (⇧⌘D)", size: 22, iconSize: 10) {
           model.showDiff = false
         }
         .padding(.trailing, 6)
@@ -116,42 +112,9 @@ struct InspectorPanel: View {
 
       Hairline()
 
-      switch model.inspectorTab {
-      case .diff:
-        DiffPanel(model: model.changes(in: cwd), threadID: threadID)
-      case .files:
-        FilesPanel(cwd: cwd, threadID: threadID, state: model.filePanelState(for: cwd))
-      }
+      DiffPanel(model: model.changes(in: cwd), threadID: threadID)
     }
     .background(Theme.sidebar)
-  }
-}
-
-private struct InspectorTabButton: View {
-  let tab: AppModel.InspectorTab
-  let active: Bool
-  let action: () -> Void
-  @State private var hover = false
-
-  var body: some View {
-    Button(action: action) {
-      HStack(spacing: 5) {
-        Image(systemName: tab.symbol)
-          .font(.system(size: 10.5))
-          .foregroundStyle(active ? Theme.accent : Theme.textMuted)
-        Text(tab.title)
-          .font(Theme.ui(11.5, .medium))
-          .foregroundStyle(active ? Theme.text : (hover ? Theme.textDim : Theme.textMuted))
-      }
-      .padding(.horizontal, 12)
-      .frame(maxHeight: .infinity)
-      .overlay(alignment: .bottom) {
-        Rectangle().fill(active ? Theme.accent : .clear).frame(height: 1.5)
-      }
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .onHover { hover = $0 }
   }
 }
 

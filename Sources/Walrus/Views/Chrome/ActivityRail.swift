@@ -3,10 +3,9 @@ import SwiftUI
 import WalrusCore
 
 /// The rail on the window's right edge: the one place for the open chat's code and git. Every
-/// button has its name under its icon. Panels first (Changes with a changed-file count, except in
-/// Code view, GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
-/// (Publish on a branch with no upstream) and Pull appear only when they apply. Panel buttons toggle the
-/// InspectorPanel to that tab.
+/// button has its name under its icon. Panels first (Changes with a changed-file count, or in
+/// Code view Files, then GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
+/// (Publish on a branch with no upstream) and Pull appear only when they apply.
 struct ActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
@@ -27,15 +26,14 @@ struct ActivityRail: View {
         ChatRailButton()
         divider
       }
-      // In Code view they are the editor's first tab.
-      if !model.showingCode, !elsewhere {
+      // In Code view the changes are the editor's first tab, and Files comes over from the left.
+      if model.showingCode {
+        FilesRailButton()
+      } else if !elsewhere {
         RailButton(
           "Changes", symbol: "plusminus", help: changesHelp(s), active: model.changesShown,
           badge: GitSyncSummary.badge(s?.changed ?? 0), badgeColor: Theme.amber
-        ) { model.toggleInspector(.diff) }
-        RailButton("Files", symbol: "folder", help: "Files on the right", active: model.rightFilesShown) {
-          model.toggleInspector(.files)
-        }
+        ) { model.toggleChanges() }
       }
       RailButton(
         "GitHub", symbol: "tray.full", help: githubHelp, active: model.githubProject != nil,
@@ -63,7 +61,7 @@ struct ActivityRail: View {
 
       if !elsewhere {
         divider
-        prStatus(s)
+        prStatus(s, place: place, locked: locked)
       }
 
       Spacer(minLength: 8)
@@ -105,8 +103,7 @@ struct ActivityRail: View {
   }
 
   @ViewBuilder
-  private func prStatus(_ s: GitSyncSummary?) -> some View {
-    let place = model.workPlace
+  private func prStatus(_ s: GitSyncSummary?, place: (cwd: String, thread: UUID?)?, locked: Bool) -> some View {
     if let pr = git.pr, git.cwd == place?.cwd {
       RailButton("#\(pr.number)", symbol: "arrow.triangle.pull", help: prHelp(pr), tint: prColor(pr)) {
         if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) }
@@ -130,10 +127,10 @@ struct ActivityRail: View {
         active: branchMenu
       ) {
         // A detached HEAD has no branch to open a pull request from.
-        if s?.detached == false { branchMenu.toggle() } else { model.toggleInspector(.diff) }
+        if s?.detached == false { branchMenu.toggle() } else { model.toggleChanges() }
       }
       // Everything in the branch menu works from the checkout.
-      .disabled(s == nil || (place.map { model.checkoutLocked($0.cwd, thread: $0.thread) } ?? true))
+      .disabled(s == nil || locked)
       .popover(isPresented: $branchMenu, arrowEdge: .leading) {
         BranchLandingMenu(
           branch: s?.branch ?? "", actions: git.branchActions(in: place?.cwd).filter { $0.id != "git-rebase" },
@@ -151,7 +148,7 @@ struct ActivityRail: View {
           }
         } showChanges: {
           branchMenu = false
-          model.toggleInspector(.diff)
+          model.toggleChanges()
         }
       }
     }
@@ -174,15 +171,14 @@ struct ActivityRail: View {
     return "Changes · \(s.changed) files (\(s.staged) staged, \(s.unstaged) modified, \(s.untracked) new) (⇧⌘D)"
   }
 
-  private func pushHelp(_ s: GitSyncSummary?) -> String {
-    guard let s else { return "Push" }
+  private func pushHelp(_ s: GitSyncSummary) -> String {
     if s.detached { return "Push · detached HEAD" }
     if !s.hasUpstream { return "Publish \(s.branch)" }
     return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
   }
 
-  private func pullHelp(_ s: GitSyncSummary?) -> String {
-    guard let s, s.hasUpstream else { return "Pull · no upstream" }
+  private func pullHelp(_ s: GitSyncSummary) -> String {
+    guard s.hasUpstream else { return "Pull · no upstream" }
     return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
   }
 
@@ -198,6 +194,17 @@ struct ActivityRail: View {
     case .failing: return Theme.red
     case .pending: return Theme.amber
     case .none: return Theme.textDim
+    }
+  }
+}
+
+/// Shows and hides Files on the right in Code view.
+struct FilesRailButton: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    RailButton("Files", symbol: "folder", help: "Files in this checkout (⇧⌘E)", active: model.filesShown) {
+      withAnimation(Theme.snappy) { model.toggleFiles() }
     }
   }
 }

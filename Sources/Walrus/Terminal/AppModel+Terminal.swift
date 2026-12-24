@@ -55,11 +55,14 @@ extension AppModel {
 
   /// Show the panel, with the keyboard in its terminal. A maximized editor stays as it is: the
   /// panel opens under it.
-  func openTerminalPanel() {
+  func openTerminalPanel(addingTab: Bool = false) {
     guard let place = terminalPlace, terminalUnavailable(place) == nil else { return NSSound.beep() }
     if !TerminalPanelMarker.hasKeyboard { terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
-    columnPeek = false
+    peek = nil
     terminalOpen = true
+    let store = TerminalTabStore.shared
+    if store.restores.failed.contains(place.owner) { store.cancelRestore(place.owner) }
+    store.prepare(place, model: self, addingTab: addingTab)
     focusTerminal(TerminalTabStore.shared.activeTab(for: place).sessionName)
   }
 
@@ -71,6 +74,7 @@ extension AppModel {
   func closeTerminalPanel() {
     guard terminalOpen else { return }
     let hadKeyboard = TerminalPanelMarker.hasKeyboard || terminalFillsContent
+    if let place = terminalPlace { TerminalTabStore.shared.cancelRestore(place.owner) }
     terminalOpen = false
     terminalFilled = false
     TerminalCache.shared.forgetFocus()
@@ -104,7 +108,9 @@ extension AppModel {
       else { return }
       // `focused`: a file was asked for since (a terminal taking the keyboard ends that), and its
       // editor may not be on screen yet to answer for itself.
-      if self.showingCode, let dock = self.markdownDock, editor || dock.alone || dock.focused {
+      if self.readerFillsContent {
+        FileReaderMarker.takeKeyboard()
+      } else if self.showingCode, let dock = self.markdownDock, editor || dock.alone || dock.focused {
         dock.takeKeyboard()
       } else if self.showingWorkspace, let id = self.workspace.active {
         self.focusPaneContent(id)
@@ -118,8 +124,7 @@ extension AppModel {
 
   func newTerminalTab() {
     guard let place = terminalPlace, terminalUnavailable(place) == nil else { return NSSound.beep() }
-    TerminalTabStore.shared.addTab(for: place)
-    openTerminalPanel()
+    openTerminalPanel(addingTab: true)
   }
 
   func selectTerminalTab(_ tab: TerminalTabItem, in place: TerminalPlace) {
@@ -149,15 +154,17 @@ extension AppModel {
     guard TerminalCache.startsShells else { return }
     // One at a time: a second command must see what the first one did to the tab.
     let before = terminalRun
+    let lookup = TerminalTabStore.shared.lookups[place.owner]
     terminalRun = Task { [weak self] in
       await before?.value
+      if let lookup, !(await lookup.value) { return }
       await self?.run(line, at: place, execute: execute)
     }
   }
 
   private func run(_ line: String, at place: TerminalPlace, execute: Bool) async {
     let store = TerminalTabStore.shared, cache = TerminalCache.shared
-    await store.adopt(place)
+    guard store.ready(place.owner), terminalUnavailable(place) == nil else { return }
     let active = store.activeTab(for: place)
     var target: TerminalTabItem?
     for tab in store.tabs(for: place).filter({ $0.command == line && $0 != active }) + [active] {
@@ -174,7 +181,9 @@ extension AppModel {
         break
       }
     }
-    let tab = target ?? store.addTab(for: place)
+    guard terminalUnavailable(place) == nil, store.ready(place.owner),
+      let tab = target ?? store.addTab(for: place),
+      store.tabs(for: place).contains(where: { $0.id == tab.id }) else { return }
     let name = tab.sessionName
     store.select(tab.id, for: place)
     // Unless the user has gone somewhere else meanwhile.
@@ -243,7 +252,7 @@ extension AppModel {
   func sendPanelOutput(question: String? = nil) {
     guard let place = terminalPlace, let chat = terminalOutputChat else { return NSSound.beep() }
     let tab = TerminalTabStore.shared.activeTab(for: place)
-    insertTerminalOutput(session: tab.sessionName, title: tab.title, into: chat.id, question: question)
+    insertTerminalOutput(session: tab.sessionName, title: tab.displayTitle, into: chat.id, question: question)
   }
 
   static let explainOutput = "Explain this output. If something failed, say why and how to fix it."

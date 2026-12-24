@@ -86,6 +86,12 @@ enum ChatSnapshots: SnapshotArea {
     r.shot("chat-find", CGSize(width: 860, height: 920), settle: 0.8) {
       chat(session, items: Array(items.prefix(8)))
     }
+    TranscriptController.previewQuery = "hello.py"
+    r.shot("chat-find-command", CGSize(width: 720, height: 440), settle: 0.8) {
+      chat(session, items: [ChatItem(kind: .tool, tool: ToolInfo(
+        id: "list", title: "ls", kind: "execute", status: "completed",
+        content: [.terminal(id: "build")], rawOutput: "NOTES.md\nREADME.md\nhello.py\n"))])
+    }
     TranscriptController.previewQuery = nil
 
     // A failed turn offers Retry under its error; a running one shows elapsed time, the
@@ -242,9 +248,7 @@ enum ChatSnapshots: SnapshotArea {
     window.makeFirstResponder(composer)
     let point = prose.convert(NSPoint(x: 20, y: 6), to: nil)
     func mouse(_ type: NSEvent.EventType) -> NSEvent {
-      NSEvent.mouseEvent(
-        with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+      Snapshots.mouse(type, at: point, in: window, pressure: 1)!
     }
     let returns = ProseStats.focusReturns
     NSApp.postEvent(mouse(.leftMouseUp), atStart: false)

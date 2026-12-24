@@ -22,10 +22,6 @@ public struct AgentSwitchNote: Codable, Hashable, Sendable {
     self.to = to
     self.toName = toName
   }
-
-  public var delivered: Bool { sentRows != nil || empty == true }
-  /// Nothing more will happen to this row's handoff.
-  public var settled: Bool { delivered || superseded == true }
 }
 
 /// Mid-thread agent switching: the conversation stays in one thread, the new agent starts a

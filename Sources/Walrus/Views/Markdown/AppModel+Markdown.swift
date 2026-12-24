@@ -236,7 +236,7 @@ extension AppModel {
   /// Worked out, not reported by the views: a report that came late, or not at all, had
   /// notifications count a hidden chat as seen.
   var markdownCoveredPanes: Set<UUID> {
-    if terminalFillsContent { return Set(workspace.threadIDs) }
+    if terminalFillsContent || readerFillsContent { return Set(workspace.threadIDs) }
     guard let dock = markdownDock, dock.isShown else { return [] }
     let all = Set(workspace.threadIDs)
     guard !dock.alone, let beside = workspace.active else { return all }
@@ -257,10 +257,10 @@ extension AppModel {
 
   var coveredByBoard: Bool { openRambleID != nil || githubProject != nil || gitGraphProject != nil }
 
-  /// The editor, or the terminal panel, fills the window: no pane can be seen, so none may be
+  /// The editor, the terminal panel or a file being read fills the window: no pane can be seen, so none may be
   /// typed into or closed.
   var codeHidesPanes: Bool {
-    if terminalFillsContent { return true }
+    if terminalFillsContent || readerFillsContent { return true }
     guard let dock = markdownDock, showingCode else { return false }
     return dock.alone
   }
@@ -276,15 +276,16 @@ extension AppModel {
   /// ending, a project switch) must not move the user out of the code; it goes through
   /// `focusComposer` and `focusPaneContent`, which do nothing while the panes are hidden.
   func revealPanes() {
-    columnPeek = false
+    peek = nil
     terminalFilled = false
+    readerExpanded = false
     guard let dock = markdownDock, dock.isShown else { return }
     if dock.expanded { dock.expanded = false }
     if dock.maximized { dock.maximized = false }
   }
 
   private func leaveCode(_ dock: MarkdownDock) {
-    columnPeek = false
+    peek = nil
     dock.focused = false
     dock.maximized = false
     let active = workspace.active
@@ -303,7 +304,7 @@ extension AppModel {
   var markdownPanelFocused: Bool { markdownDock.map { $0.isShown && $0.focused } ?? false }
 
   /// The project whose panel the window shows: the active one (the first, before any is).
-  private var markdownProjectID: UUID? { activeProjectID ?? newThreadTarget?.id }
+  var markdownProjectID: UUID? { activeProjectID ?? newThreadTarget?.id }
 
   private func dock(for project: UUID) -> MarkdownDock {
     if let dock = markdownDocks[project] { return dock }
@@ -312,15 +313,12 @@ extension AppModel {
     return dock
   }
 
-  /// The workspace (not GitHub, a graph or a board) shows the panel.
-  private func revealWorkspace() {
-    leaveBoards()
-  }
-
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
-    columnPeek = false
+    // Coming from Agents with the list open on the left: it comes along to the right.
+    if showsFiles, columnShown { codeShowsFiles = true }
+    peek = nil
     terminalFilled = false
-    revealWorkspace()
+    leaveBoards()
     if focus { dock.takeKeyboard() }
     guard !dock.visible else { return }
     withAnimation(Self.markdownAnimation) { dock.visible = true }
@@ -409,15 +407,10 @@ extension AppModel {
 
   /// A user-picked document may live outside the checkout.
   func choosePanelDocuments(contentTypes: [UTType] = MarkdownPanelActions.contentTypes) {
-    let panel = NSOpenPanel()
-    panel.directoryURL = (offersCode ? newThreadTarget : nil).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
-    panel.canChooseFiles = true
-    panel.canChooseDirectories = false
-    panel.allowsMultipleSelection = true
-    panel.allowedContentTypes = contentTypes
-    panel.prompt = "Open"
-    guard panel.runModal() == .OK else { return }
-    for url in panel.urls { openPanelDocument(url.path) }
+    let folder = (offersCode ? newThreadTarget : nil).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+    for url in ScratchWindows.chooseFiles(in: folder, contentTypes: contentTypes, multiple: showingCode) {  // Agents shows one at a time
+      openDocument(url.path, project: nil)
+    }
   }
 
   /// ⇧⌘M: from the agents to the code and back.
@@ -441,7 +434,7 @@ extension AppModel {
     guard showingCode, let dock = markdownDock else { return }
     coverChat(dock) {
       dock.maximized.toggle()
-      columnPeek = false
+      peek = nil
     }
   }
 
@@ -465,6 +458,10 @@ extension AppModel {
 
   /// Back beside the code, keyboard included; with nothing to bring back, a new chat.
   func bringBackChat() {
+    if readerFillsContent {
+      terminalFilled = false
+      return toggleReaderExpanded()
+    }
     if let id = hiddenChat {
       bringForward(id)
     } else if let project = newThreadTarget {
@@ -494,6 +491,8 @@ extension AppModel {
   var enlargeTitle: String? {
     if terminalFillsContent { return "Restore Terminal Panel" }
     if showingCode { return editorMaximized ? "Restore Editor" : "Maximize Editor" }
+    if readerFillsContent { return "Restore Chats" }
+    if reader != nil, FileReaderMarker.hasKeyboard || workspace.threadIDs.count < 2 { return "Expand File" }
     guard showingWorkspace, selection != nil, workspace.threadIDs.count > 1 else { return nil }
     return workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane"
   }
@@ -508,6 +507,7 @@ extension AppModel {
   func toggleEnlarged() {
     if terminalFillsContent { return toggleTerminalFill() }
     if showingCode { return toggleMaximizedEditor() }
+    if reader != nil, readerExpanded || FileReaderMarker.hasKeyboard || workspace.threadIDs.count < 2 { return toggleReaderExpanded() }
     if enlargeTitle != nil, let id = selection { toggleZoom(id) }
   }
 
@@ -522,14 +522,14 @@ extension AppModel {
 
   func splitEditor(_ edge: PaneEdge) {
     guard showingCode, let dock = markdownDock, dock.panes.canSplit else { return }
-    columnPeek = false
+    peek = nil
     terminalFilled = false
     dock.split(edge)
   }
 
   func stepEditorPane(by offset: Int) {
     guard showingCode, let dock = markdownDock else { return }
-    columnPeek = false
+    peek = nil
     terminalFilled = false
     dock.stepPane(offset)
   }
@@ -548,8 +548,8 @@ extension AppModel {
   /// Never the window, and nothing the editor covers.
   func closeInEditor() -> Bool {
     guard showingCode, let dock = markdownDock else { return false }
-    if columnPeek {  // lying over the file, which must not close behind it
-      columnPeek = false
+    if peek != nil {  // lying over the file, which must not close behind it
+      peek = nil
       return true
     }
     if !codeHidesPanes, MarkdownPanelHitArea.chatHoldsKeyboard { return false }
@@ -567,10 +567,11 @@ extension AppModel {
 
   // MARK: The left column
 
-  /// The column lists files. Agents and Code each remember their own.
+  /// The column lists files, which it only does outside Code view. Asking there for the chats
+  /// leaves what Agents goes back to alone.
   var showsFiles: Bool {
-    get { showingCode ? codeShowsFiles : agentsShowFiles }
-    set { if showingCode { codeShowsFiles = newValue } else { agentsShowFiles = newValue } }
+    get { !showingCode && agentsShowFiles }
+    set { if !showingCode { agentsShowFiles = newValue } }
   }
 
   /// The window has room for the column beside the content. Worked out from the two widths
@@ -580,22 +581,26 @@ extension AppModel {
   /// The widest the column can be dragged before it would have to give way.
   var widestColumn: CGFloat {
     LeftColumnGeometry.widest(
-      window: windowWidth, rail: Theme.railWidth, code: showingCode, chat: markdownDock?.expanded != true)
+      window: windowWidth, rail: Theme.railWidth, code: showingCode, chat: markdownDock?.expanded != true,
+      files: filesDocked ? filesWidth : 0)
   }
 
+  var columnDocked: Bool { sidebarVisible && columnFits && !editorMaximized }
+
   /// The column is on screen, beside the content or over it.
-  var columnShown: Bool { columnPeek || (sidebarVisible && columnFits && !editorMaximized) }
+  var columnShown: Bool { peek == .column || columnDocked }
 
   /// Bring the column into view: beside the content where it fits, else over it.
   func showColumn() {
+    if peek == .files { peek = nil }  // it would stay over the column
     guard !columnShown else { return }
-    if columnFits, !editorMaximized { sidebarVisible = true } else { columnPeek = true }
+    if columnFits, !editorMaximized { sidebarVisible = true } else { peek = .column }
   }
 
   /// ⌃⌘S.
   func toggleColumn() {
-    if columnPeek {
-      columnPeek = false
+    if peek == .column {
+      peek = nil
     } else if columnShown {
       sidebarVisible = false
     } else {
@@ -616,9 +621,7 @@ extension AppModel {
   /// Drop what is remembered for checkouts no thread or project has any more, and for `removed`,
   /// a worktree that was just taken off disk. One still on screen goes with its next cleanup.
   func forgetCheckouts(removed: String? = nil) {
-    if let removed {
-      for dock in markdownDocks.values where dock.checkout == removed { dock.checkout = nil }
-    }
+    if let removed { forgetReaders { _, path in Git.path(path, isInside: removed) } }
     let known = Set(threads.map(\.cwd) + projects.map(\.path) + markdownDocks.values.flatMap(\.visitedCheckouts))
     func gone(_ cwd: String) -> Bool {
       !known.contains(cwd) || removed.map { cwd == $0 || cwd.hasPrefix($0 + "/") } == true
@@ -692,23 +695,48 @@ extension AppModel {
 
   func showFiles() {
     guard !projects.isEmpty else { return }
-    if !showingCode, inspectorTab == .files {
-      showDiff = false
-      inspectorTab = .diff
+    guard showingCode else {
+      showsFiles = true
+      return showColumn()
     }
-    showsFiles = true
-    showColumn()
+    if filesFit, !editorMaximized {
+      peek = nil
+      codeShowsFiles = true
+    } else {
+      peek = .files
+    }
   }
 
-  /// ⇧⌘E: the files, and again for the chats (or, over the code, to put them away).
+  /// ⇧⌘E: the files, and again to put them away (in Agents, for the chats).
   func toggleFiles() {
-    // Closing the Files inspector remembers its side until another tab is chosen.
-    if !showingCode, offersInspector, workspace.root != nil, inspectorTab == .files, !agentsShowFiles {
-      return toggleInspector(.files)
+    guard filesShown else { return showFiles() }
+    if !showingCode {
+      showsFiles = false
+    } else if peek == .files {
+      peek = nil
+    } else {
+      codeShowsFiles = false
     }
-    guard columnShown, showsFiles else { return showFiles() }
-    if columnPeek { columnPeek = false } else { showsFiles = false }
   }
+
+  // MARK: Files on the right, in Code view
+
+  /// There is room for them beside the code and its chat. The column gives way first, so it
+  /// counts as the strip.
+  private var filesFit: Bool {
+    windowWidth == 0 || filesWidth <= LeftColumnGeometry.widestFiles(
+      window: windowWidth, rail: Theme.railWidth, chat: markdownDock?.expanded != true, column: SessionRail.width)
+  }
+  /// The widest they can be dragged without the column having to give way.
+  var widestFiles: CGFloat {
+    LeftColumnGeometry.widestFiles(
+      window: windowWidth, rail: Theme.railWidth, chat: markdownDock?.expanded != true,
+      column: columnDocked ? columnWidth : SessionRail.width)
+  }
+  /// They stand beside the code.
+  var filesDocked: Bool { showingCode && codeShowsFiles && filesFit && !editorMaximized }
+  /// The files are on screen, on whichever side this view has them.
+  var filesShown: Bool { showingCode ? filesDocked || peek == .files : showsFiles && columnShown }
 
   /// The keyboard is being moved into a pane (navigation, a composer focus request): the panel
   /// stays on screen but stops claiming ⌘S, ⇧⌘P, Esc and ⌘W, which `focused` decides and which
@@ -765,13 +793,10 @@ extension AppModel {
 
   /// "Save changes?" as a sheet on the main window. `done(true)` once saved or discarded.
   private func confirmDiscard(_ doc: MarkdownDocument, done: @escaping (Bool) -> Void) {
-    let alert = NSAlert()
-    alert.messageText = "Save changes to \(doc.title)?"
-    alert.informativeText = "Your changes will be lost if you don't save them."
-    alert.addButton(withTitle: doc.isUntitled ? "Save…" : "Save")
-    alert.addButton(withTitle: "Cancel")
-    let discard = alert.addButton(withTitle: "Don't Save")
-    discard.hasDestructiveAction = true
+    let alert = NSAlert(
+      "Save changes to \(doc.title)?",
+      "Your changes will be lost if you don't save them.",
+      buttons: [doc.isUntitled ? "Save…" : "Save", "Cancel", "Don't Save"], destructive: 2)
     let window = mainWindow
     alert.run(on: window) { response in
       switch response {
@@ -788,33 +813,35 @@ extension AppModel {
   func confirmUnsavedMarkdownBeforeQuit() -> Bool {
     let dirty = markdownDocks.values.flatMap { $0.docs.filter(\.isDirty) }
     guard !dirty.isEmpty else { return true }
-    let alert = NSAlert()
-    alert.messageText = dirty.count == 1
-      ? "Save changes to \(dirty[0].title) before quitting?"
-      : "\(dirty.count) documents have unsaved changes"
-    alert.informativeText = "Your changes will be lost if you don't save them."
-    alert.addButton(withTitle: "Save")
-    alert.addButton(withTitle: "Cancel")
-    let discard = alert.addButton(withTitle: "Don't Save")
-    discard.hasDestructiveAction = true
+    let alert = NSAlert(
+      dirty.count == 1
+        ? "Save changes to \(dirty[0].title) before quitting?"
+        : "\(dirty.count) documents have unsaved changes",
+      "Your changes will be lost if you don't save them.",
+      buttons: ["Save", "Cancel", "Don't Save"], destructive: 2)
     switch alert.runModal() {
     case .alertFirstButtonReturn:
-      for doc in dirty {
-        var saved = false
-        // No window: the panel runs modally, so `done` is called before this returns.
-        MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
-        if !saved {
-          reveal(doc)
-          return false
-        }
-      }
-      return true
+      return saveDirty(dirty)
     case .alertThirdButtonReturn:
       return true
     default:
       if let first = dirty.first { reveal(first) }
       return false
     }
+  }
+
+  /// Saves `dirty` synchronously with no window (the panel runs modally). Reveals the first
+  /// document that fails or is cancelled and returns false.
+  private func saveDirty(_ dirty: [MarkdownDocument]) -> Bool {
+    for doc in dirty {
+      var saved = false
+      MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
+      if !saved {
+        reveal(doc)
+        return false
+      }
+    }
+    return true
   }
 
   /// Show the panel (and project) holding `doc`.
@@ -829,29 +856,24 @@ extension AppModel {
   /// A project is going away: offer to save its unsaved documents, then drop its panel.
   /// False keeps the project: a save was refused or cancelled, and closing the document
   /// would lose what the user asked to keep.
-  func discardMarkdownDock(for project: UUID) -> Bool {
-    guard let dock = markdownDocks[project] else { return true }
+  func discardMarkdownDock(for project: UUID, beforeClose: () -> Bool) -> Bool {
+    guard let dock = markdownDocks[project] else {
+      guard beforeClose() else { return false }
+      forgetReaders { id, _ in id == project }
+      return true
+    }
     let dirty = dock.docs.filter(\.isDirty)
     if !dirty.isEmpty {
-      let alert = NSAlert()
-      alert.messageText = dirty.count == 1
-        ? "Save changes to \(dirty[0].title)?"
-        : "Save changes to \(dirty.count) documents?"
-      alert.informativeText = "They were open in the document panel of the project you're removing."
-      alert.addButton(withTitle: "Save")
-      let discard = alert.addButton(withTitle: "Don't Save")
-      discard.hasDestructiveAction = true
-      if alert.runModal() == .alertFirstButtonReturn {
-        for doc in dirty {
-          var saved = false
-          MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
-          if !saved {
-            reveal(doc)
-            return false
-          }
-        }
-      }
+      let alert = NSAlert(
+        dirty.count == 1
+          ? "Save changes to \(dirty[0].title)?"
+          : "Save changes to \(dirty.count) documents?",
+        "They were open in the document panel of the project you're removing.",
+        buttons: ["Save", "Don't Save"], destructive: 1)
+      if alert.runModal() == .alertFirstButtonReturn, !saveDirty(dirty) { return false }
     }
+    guard beforeClose() else { return false }
+    forgetReaders { id, _ in id == project }
     markdownDocks[project] = nil
     for doc in dock.docs { doc.close() }
     return true

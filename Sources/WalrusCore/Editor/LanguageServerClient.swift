@@ -199,8 +199,6 @@ package final class LanguageServerClient {
     }
   }
 
-  package var openFiles: Int { files.count }
-
   private func flush() {
     flushTask?.cancel()
     guard state == .ready else { return }

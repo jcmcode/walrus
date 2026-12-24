@@ -2,12 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Subtle per-agent identity: glyph + tint (delegates to Theme tokens).
-enum AgentStyle {
-  static func color(_ agent: String) -> Color { Theme.agentColor(agent) }
-  static func symbol(_ agent: String) -> String { Theme.agentSymbol(agent) }
-}
-
 struct SidebarView: View {
   @Environment(AppModel.self) private var model
   @State private var filter = ""
@@ -39,6 +33,7 @@ struct SidebarView: View {
   @AppStorage("sidebarAllProjects") private var allProjectsStored = false
   /// Snapshots force a mode without touching user defaults.
   var allProjectsOverride: Bool?
+  var worktreePreview: (rows: [WorktreeSummary], open: Bool)?
 
   init(allProjectsOverride: Bool? = nil, initialFilter: String = "", openArchives: Set<UUID> = []) {
     self.allProjectsOverride = allProjectsOverride
@@ -58,21 +53,7 @@ struct SidebarView: View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { SidebarModeSwitch() }
       if model.showsFiles, model.workPlace != nil || model.filesElsewhere != nil {
-        if let note = model.filesElsewhere {
-          Label(note, systemImage: "server.rack")
-            .font(Theme.ui(11.5))
-            .foregroundStyle(Theme.textDim)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-        }
-        if let place = model.workPlace {
-          FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
-            .id(place.cwd)
-        } else {
-          Spacer(minLength: 0)
-        }
+        CheckoutFilesList()
       } else {
         chats
       }
@@ -304,9 +285,12 @@ struct SidebarView: View {
 
   /// The archive at the foot of a project's list. A filter opens it on its matches.
   @ViewBuilder private func projectArchive(_ project: Project, archived: [ThreadInfo]) -> some View {
+    if !filtering, !project.isRemote { WorktreeSection(project: project, preview: worktreePreview).id(project.id) }
     if !archived.isEmpty {
       archivedSection(archived, in: project).padding(.top, 10)
     }
+    if !filtering, !project.isRemote { MCPServerSection(project: project).id("mcp-\(project.id)") }
+    if !filtering, !project.isRemote { SkillSection(project: project).id("skills-\(project.id)") }
   }
 
   /// "All projects": every project with its threads, grouped (the pre-spaces sidebar).
@@ -668,7 +652,7 @@ struct SidebarView: View {
 
   private func commitRename(_ thread: ThreadInfo) {
     let t = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !t.isEmpty, t != thread.title { model.renameThread(thread, to: t) }
+    if !t.isEmpty, t != thread.title { model.updateThread(thread.id) { $0.title = t } }
     renaming = nil
   }
 }
@@ -765,6 +749,29 @@ private struct ThreadRowMenu: View {
   }
 }
 
+/// The files of the checkout being worked in, on whichever side the view has them.
+struct CheckoutFilesList: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    if let note = model.filesElsewhere {
+      Label(note, systemImage: "server.rack")
+        .font(Theme.ui(11.5))
+        .foregroundStyle(Theme.textDim)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+    if let place = model.workPlace {
+      FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
+        .id(place.cwd)
+    } else {
+      Spacer(minLength: 0)
+    }
+  }
+}
+
 /// Keep the waiting count in the switch so changes to a session don't redraw the file tree.
 struct SidebarModeSwitch: View {
   static let threadsSymbol = "list.bullet"
@@ -802,8 +809,11 @@ struct SidebarModeSwitch: View {
         model.showsThreadList = true
       }
       .help("Every project's open threads, newest first (⇧⌘K)")
-      SidebarModeButton(title: "Files", symbol: icons ? "folder" : nil, active: files) { model.showFiles() }
-        .help("Files in this checkout (⇧⌘E)")
+      // In Code view they are on the right.
+      if !model.showingCode {
+        SidebarModeButton(title: "Files", symbol: icons ? "folder" : nil, active: files) { model.showFiles() }
+          .help("Files in this checkout (⇧⌘E)")
+      }
     }
   }
 }
@@ -961,60 +971,31 @@ struct SidebarPointerObserver: NSViewRepresentable {
     view.onPressEnd = onPressEnd
   }
 
-  final class ObserverView: NSView {
+  final class ObserverView: EventMonitorView {
     var onPressStart: (() -> Void)?
     var onPressEnd: (() -> Void)?
-    private var monitor: Any?
     private var downPoint: NSPoint?
+    override var observed: NSEvent.EventTypeMask { [.leftMouseDown, .leftMouseUp, .leftMouseDragged] }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      removeMonitor()
-      guard window != nil else { return }
-      monitor = NSEvent.addLocalMonitorForEvents(
-        matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged]
-      ) { [weak self] event in
-        guard let self else { return event }
-        switch event.type {
-        case .leftMouseDown:
-          guard event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
-            self.visibleBounds.contains(self.convert(event.locationInWindow, from: nil))
-          else { return event }
-          self.downPoint = event.locationInWindow
-          self.onPressStart?()
-        case .leftMouseDragged:
-          guard let start = self.downPoint else { return event }
-          let dx = event.locationInWindow.x - start.x
-          let dy = event.locationInWindow.y - start.y
-          if dx * dx + dy * dy > 36 {
-            self.downPoint = nil
-            self.onPressEnd?()
-          }
-        case .leftMouseUp:
-          if self.downPoint != nil {
-            self.downPoint = nil
-            self.onPressEnd?()
-          }
-        default:
-          break
-        }
-        return event
-      }
-    }
-
-    private func removeMonitor() {
-      if let monitor {
-        NSEvent.removeMonitor(monitor)
-        self.monitor = nil
-      }
       downPoint = nil
     }
 
-    deinit {
-      if let monitor { NSEvent.removeMonitor(monitor) }
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      if event.type == .leftMouseDown {
+        guard isUnder(event) else { return event }
+        downPoint = event.locationInWindow
+        onPressStart?()
+      } else if let start = downPoint {
+        let dx = event.locationInWindow.x - start.x, dy = event.locationInWindow.y - start.y
+        if event.type == .leftMouseUp || dx * dx + dy * dy > 36 {
+          downPoint = nil
+          onPressEnd?()
+        }
+      }
+      return event
     }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
   }
 }
 
@@ -1379,7 +1360,9 @@ struct StatusDot: View {
         .opacity(status == .idle ? 0.35 : 1)
     }
     .frame(width: 12 * scale, height: 12 * scale)
-    .help(status.rawValue)
+    .help(threadStatusLabel(status))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(threadStatusLabel(status))
   }
 
   static func color(for status: ThreadStatus) -> Color {
@@ -1398,6 +1381,7 @@ struct StatusDot: View {
 /// dots pulse a few times and then hold the wide halo, since a row can wait on the user for
 /// hours. In the background (and in snapshots) the halo holds still.
 private struct StatusHalo: NSViewRepresentable {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   /// Passed in rather than read in `updateNSView`, so a theme switch changes this value and
   /// SwiftUI updates the view, without relying on Observation tracking the update.
   let color: Color
@@ -1407,7 +1391,7 @@ private struct StatusHalo: NSViewRepresentable {
   func makeNSView(context: Context) -> HaloView { HaloView() }
 
   func updateNSView(_ view: HaloView, context: Context) {
-    view.show(color: NSColor(color), repeats: repeats, animate: foreground)
+    view.show(color: NSColor(color), repeats: repeats, animate: foreground && !reduceMotion)
   }
 
   final class HaloView: NSView {

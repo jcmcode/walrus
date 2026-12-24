@@ -11,8 +11,7 @@ struct SessionHostEndpoint: Codable {
 
   init() {
     id = UUID()
-    var rng = SystemRandomNumberGenerator()
-    key = Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &rng) })
+    key = SubagentBridgeServer.randomKey()
   }
 
   var socket: String { "/tmp/walrus-session-\(id.uuidString).sock" }
@@ -114,6 +113,12 @@ final class SessionHost: SubagentHost {
     coordinator = SubagentCoordinator(
       bridge: bridge, catalogURL: dir.appendingPathComponent("agent-catalog.json"),
       stagingBaseDir: dir.appendingPathComponent("bridge-sessions"))
+    if features.contains(SessionHostFeature.sharedMCP.rawValue) {
+      coordinator.sharedMCP = SharedMCPStore(directory: dir)
+    }
+    if features.contains(SessionHostFeature.projectSkills.rawValue) {
+      coordinator.skillStore = SkillStore(directory: dir)
+    }
     control = boot.endpoint.server()
     control.register(threadID: boot.endpoint.id, depth: 0)
     control.register(threadID: SessionHostEndpoint.installer, depth: 0)
@@ -137,9 +142,9 @@ final class SessionHost: SubagentHost {
     var journaled: [UUID: Set<String>] = [:]
     for entry in returned { if let id = entry.prompt.id { journaled[entry.thread.id, default: []].insert(id) } }
     for (thread, ids) in journaled {
-      let items = store.loadTranscript(thread)
-      let kept = items.filter { !($0.kind == .user && ids.contains($0.id)) }
-      if kept.count != items.count { store.saveTranscript(thread, kept) }
+      if let kept = ReturnedPrompt.withoutReturned(store.loadTranscript(thread), receipts: ids) {
+        store.saveTranscript(thread, kept)
+      }
     }
     store.flush()
     coordinator.host = self
@@ -225,10 +230,7 @@ final class SessionHost: SubagentHost {
     sessions[thread.id] = s
     threads[thread.id] = thread
     configure(s)
-    s.mcpServersProvider = { [weak self, weak s] in
-      guard let self, let s else { return [] }
-      return self.coordinator.mcpServers(for: s.thread)
-    }
+    coordinator.attachMCP(to: s)
     s.onOptionsChange = { [weak self] in self?.coordinator.noteOptions(from: $0) }
     s.onThreadChange = { [weak self] in self?.threads[$0.id] = $0 }
     s.onRowEdits = { [weak self] edits in
@@ -279,6 +281,7 @@ final class SessionHost: SubagentHost {
   private func configure(_ s: ThreadSession) {
     let t = s.thread
     s.updateSpec(resolvedSpec(t.agent))
+    s.projectSkills = t.isRemote ? nil : coordinator.skillStore.flatMap { store in projects[t.projectID].map { (store, $0) } }
     s.configurePermissions(config: config, project: projects[t.projectID])
   }
 
@@ -299,14 +302,16 @@ final class SessionHost: SubagentHost {
   /// new ones, or on attach (`all`) every one still without a receipt. The window skips
   /// those it had already saved.
   private func returnsToSend(all: Bool) -> [PromptReturn] {
+    let out = Self.grouped(returned.filter { all || !$0.sent })
+    for i in returned.indices { returned[i].sent = true }
+    return out
+  }
+
+  private static func grouped(_ entries: [(thread: ThreadInfo, prompt: ReturnedPrompt, sent: Bool)]) -> [PromptReturn] {
     var out: [PromptReturn] = []
-    for i in returned.indices where all || !returned[i].sent {
-      returned[i].sent = true
-      if let last = out.indices.last, out[last].thread.id == returned[i].thread.id {
-        out[last].prompts.append(returned[i].prompt)
-      } else {
-        out.append(PromptReturn(thread: returned[i].thread, prompts: [returned[i].prompt]))
-      }
+    for entry in entries {
+      if let last = out.indices.last, out[last].thread.id == entry.thread.id { out[last].prompts.append(entry.prompt) }
+      else { out.append(PromptReturn(thread: entry.thread, prompts: [entry.prompt])) }
     }
     return out
   }
@@ -334,11 +339,7 @@ final class SessionHost: SubagentHost {
   /// could not be written or removed: it then still holds what it held before.
   @discardableResult
   private func saveReturns() -> Bool {
-    var out: [PromptReturn] = []
-    for entry in returned {
-      if let last = out.indices.last, out[last].thread.id == entry.thread.id { out[last].prompts.append(entry.prompt) }
-      else { out.append(PromptReturn(thread: entry.thread, prompts: [entry.prompt])) }
-    }
+    let out = Self.grouped(returned)
     do {
       if out.isEmpty {
         if FileManager.default.fileExists(atPath: returnsURL.path) { try FileManager.default.removeItem(at: returnsURL) }
@@ -415,6 +416,7 @@ final class SessionHost: SubagentHost {
       }
       // Each window says what it reads. One from before the list gets the old behaviour.
       windowFeatures = Set(p["features"]?.array?.compactMap(\.string) ?? [])
+      browser.supportsPageTools = windowFeatures.contains(SessionHostFeature.browserPageTools.rawValue)
       for s in sessions.values { s.returnsUnsentPrompts = takesPrompts }
       // Prompts handed back while no window was attached, or to one that died before it
       // saved them, wait for this one. A window that can't take them gets the bubbles back.
@@ -630,7 +632,12 @@ final class SessionHost: SubagentHost {
       } else {
         threads[thread.id] = sessions[thread.id]?.thread ?? thread
       }
-      return .string(coordinator.tuiLaunchCommand(baseCommand: base, spec: resolvedSpec(thread.agent), thread: thread))
+      var launch: MCPLaunch?
+      let command = coordinator.tuiLaunchCommand(baseCommand: base, spec: resolvedSpec(thread.agent), thread: thread) {
+        launch = $0
+      }
+      guard p["reportMCP"]?.bool == true, let launch else { return .string(command) }
+      return ["command": .string(command), "mcp": try .packet(launch)]
     case "host/browserNext":
       // The GUI long-polls for browser calls; nil tells it to poll again.
       let wait = min(max(p["wait"]?.double ?? 25, 1), 60)
@@ -638,12 +645,10 @@ final class SessionHost: SubagentHost {
     case "host/browserReply":
       browser.reply(try p["id"].required(UUID.self), try p["reply"].required(BrowserReply.self))
       return .null
-    case "host/offers":
-      return try .packet(config.availableAgents().map { coordinator.offer(for: $0) })
-    case "host/lookUpOptions":
+    case "host/offers", "host/lookUpOptions":
       // Only an enabled agent of the host's own config; the window sends no command to run.
-      let id = p["agent"]?.string
-      if let spec = config.availableAgents().first(where: { $0.id == id }) { await coordinator.lookUpOptions(for: spec) }
+      if method == "host/lookUpOptions", let id = p["agent"]?.string,
+        let spec = config.availableAgents().first(where: { $0.id == id }) { await coordinator.lookUpOptions(for: spec) }
       return try .packet(config.availableAgents().map { coordinator.offer(for: $0) })
     case "host/retireIfIdle":
       guard canRetire(after: ack) else { return false }

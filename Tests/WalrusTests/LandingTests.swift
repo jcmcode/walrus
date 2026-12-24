@@ -7,7 +7,7 @@ private func commit(_ dir: String, _ name: String, _ message: String) {
   sh(dir, ["commit", "-q", "-m", message])
 }
 
-/// Wording and refusal order of the merge confirmation, with no repository involved.
+/// The merge guard names unfinished work first because a rebase also detaches HEAD.
 func landingMergePlanTests(_ t: T) throws {
   var f = MergePlan.Facts(worktree: "/tmp/wt")
   t.eq(MergePlan(f).refusal, "This thread's folder isn't a Git worktree.")
@@ -62,6 +62,20 @@ func landingMergePlanTests(_ t: T) throws {
   t.expect(plan.message.contains("Nothing is pushed"))
   t.expect(!plan.message.contains("uncommitted"))
   t.eq(plan.successSummary, "Merged 'feat/x' into 'main' (1 commit). Not pushed.")
+  t.eq(plan.action(hasChat: false), "Merge")
+  f.conflicts = ["a.txt", "dir/b.txt"]
+  let conflict = MergePlan(f)
+  t.expect(!conflict.canMerge && !conflict.sameConfirmation(as: plan))
+  t.eq(conflict.action(hasChat: true), "Ask Agent to Resolve…")
+  t.expect(conflict.action(hasChat: false) == nil)
+  t.expect(conflict.message.contains("a.txt\ndir/b.txt"))
+  for part in ["this worktree", "'main' into 'feat/x'", "resolve", "a.txt", "dir/b.txt", "checks", "commit", "Do not push"] {
+    t.expect(conflict.resolutionRequest?.contains(part) == true, part)
+  }
+  f.conflicts = []
+  f.checkFailure = "Can't check merge"
+  t.expect(!MergePlan(f).canMerge && MergePlan(f).resolutionRequest == nil)
+  f.checkFailure = nil
   f.ahead = 3
   f.worktreeDirty = true
   plan = MergePlan(f)
@@ -142,7 +156,8 @@ func landingMergeRepoTests(_ t: T) throws {
   commit(dir, "one.txt", "main: conflicting one")
   let before = try git(dir, ["rev-parse", "HEAD"])
   plan = Git.mergePlan(worktree: wt)
-  t.expect(plan.canMerge, "the plan doesn't try the merge")
+  t.expect(!plan.canMerge, "conflict stops the merge before confirmation")
+  t.expect(plan.message.contains("one.txt") && plan.message.contains("conflict"), plan.message)
   t.eq(plan.baseTip, before.trimmingCharacters(in: .whitespacesAndNewlines))
   if case .failure(let e) = Git.mergeIntoBase(
     mainRepo: dir, branch: "feat/land", base: "main", tip: plan.tip, baseTip: plan.baseTip)
@@ -300,7 +315,8 @@ func landingMergeSafetyTests(_ t: T) throws {
   defer { try? fm.removeItem(atPath: wtRoot) }
   if case .success(let wt) = Git.addWorktree(repo: dir, branch: "feat/plan", root: wtRoot) {
     commit(wt, "p.txt", "feat: p")
-    t.expect(Git.mergePlan(worktree: wt).refusal?.contains("in progress") == true, "the plan says so up front")
+    let plan = Git.planOperation(.merge(.init("feat/plan"), into: "main", fastForward: false), cwd: wt)
+    t.expect(plan.blocker?.message.contains("isn't finished") == true, "the plan says so up front")
   } else {
     t.fail("addWorktree")
   }
@@ -850,7 +866,7 @@ func landingMergeSwitchTests(_ t: T) throws {
 
   for when in [Git.MergeStage.checkoutLocked, .checkoutUpdated] {
     var switchIndex: String?
-    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before, stage: { stage in
       guard stage == when else { return }
       do { try write("notes", "editor's unstaged text\n") } catch { t.fail("editor save: \(error)") }
       let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
@@ -858,7 +874,7 @@ func landingMergeSwitchTests(_ t: T) throws {
       t.eq(rev(dir, ["symbolic-ref", "HEAD"]), "refs/heads/main")
       t.eq(rev(dir, ["show", ":side"]), "from sibling")
       switchIndex = rev(dir, ["write-tree"])
-    }
+    })
     if case .failure(let e) = result {
       t.expect(!e.landed && !e.nothingChanged && !e.baseMoved && e.message.contains("staged"), e.message)
       if when == .checkoutUpdated, let switchIndex {
@@ -878,14 +894,14 @@ func landingMergeSwitchTests(_ t: T) throws {
   // An intent-to-add entry for a tracked empty file can look identical in a diff.
   // Git would commit a different tree, so the locked comparison must refuse it.
   var intentTree: String?
-  let intent = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+  let intent = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before, stage: { stage in
     guard stage == .checkoutUpdated else { return }
     do {
       try git(dir, ["rm", "-q", "--cached", "--", "empty"])
       try git(dir, ["add", "-N", "--", "empty"])
       intentTree = try git(dir, ["write-tree"])
     } catch { t.fail("stage intent to add: \(error)") }
-  }
+  })
   if case .failure(let e) = intent {
     t.expect(!e.landed && !e.nothingChanged && e.message.contains("staged tree"), e.message)
   } else { t.fail("published despite a different staged tree") }
@@ -897,13 +913,13 @@ func landingMergeSwitchTests(_ t: T) throws {
   // While another writer still holds index.lock, neither undo nor publication may
   // touch its working file or remove its lock. The old index may still be readable.
   for when in [Git.MergeStage.startingCheckout, .checkoutUpdated] {
-    let busy = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+    let busy = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before, stage: { stage in
       guard stage == when else { return }
       do {
         try Data("writer".utf8).write(to: URL(fileURLWithPath: dir + "/.git/index.lock"), options: .withoutOverwriting)
         try fm.removeItem(atPath: dir + "/feature")
       } catch { t.fail("stage concurrent checkout: \(error)") }
-    }
+    })
     if case .failure(let e) = busy {
       t.expect(!e.landed && !e.nothingChanged, e.message)
     } else { t.fail("merged over a busy index") }
@@ -982,13 +998,13 @@ func landingMergeSwitchSmudgeTests(_ t: T) throws {
   try git(dir, ["config", "sparse.expectFilesOutsideOfPatterns", "true"])
   for (flag, tag) in [("", "H"), ("--assume-unchanged", "h"), ("--skip-worktree", "S")] {
     if !flag.isEmpty { try git(dir, ["update-index", flag, "--", "side"]) }
-    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before) { stage in
+    let result = Git.mergeIntoBase(mainRepo: dir, branch: "incoming", base: "main", tip: tip, baseTip: before, stage: { stage in
       guard stage == .checkoutUpdated else { return }
       let switched = Shell.run(["git", "-C", dir, "switch", "-q", "sibling"])
       t.eq(switched.status, 128)
       t.expect(switched.stderr.contains("zz-filtered"), switched.stderr)
       t.eq(rev(dir, ["write-tree"]), tree)
-    }
+    })
     if case .failure(let e) = result {
       t.expect(!e.landed && !e.nothingChanged && e.message.contains("tracked files"), e.message)
     } else { t.fail("published with a partial sibling checkout") }
@@ -1058,7 +1074,7 @@ func landingPullRequestTests(_ t: T) throws {
   sh(FileManager.default.temporaryDirectory.path, ["init", "-q", "--bare", remote])
   sh(dir, ["remote", "add", "origin", remote])
   t.expect(Git.push(dir).isOK)
-  t.expect(!Git.needsPush(dir))
+  t.expect(!Git.pullRequestDefaults(dir, threadTitle: "").needsPush)
   sh(dir, ["checkout", "-q", "-b", "feat/pr"])
   d = Git.pullRequestDefaults(dir, threadTitle: "Thread title")
   t.eq(d.branch, "feat/pr")
@@ -1071,7 +1087,6 @@ func landingPullRequestTests(_ t: T) throws {
   t.expect(Git.push(dir).isOK)
   t.expect(!Git.pullRequestDefaults(dir, threadTitle: "").needsPush)
   commit(dir, "c.txt", "feat: add c")
-  t.expect(Git.needsPush(dir), "a local commit the upstream lacks")
   d = Git.pullRequestDefaults(dir, threadTitle: "")
   t.expect(d.needsPush)
   t.eq(d.remote, "origin")
@@ -1359,8 +1374,7 @@ func landingRemoteAccessTests(_ t: T) throws {
   t.expect(Date().timeIntervalSince(started) < 6, "\(Date().timeIntervalSince(started))")
   t.eq(try String(contentsOfFile: scripts + "/prompt", encoding: .utf8), "0\n")
   let helper = Int32((try String(contentsOfFile: scripts + "/pid", encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-  Thread.sleep(forTimeInterval: 0.3)
-  t.expect(helper > 0 && kill(helper, 0) != 0, "the transport git started was ended too")
+  t.expect(helper > 0 && spin(0.3) { kill(helper, 0) != 0 }, "the transport git started was ended too")
   // One that would ask on the terminal finds none and fails at once.
   let ask = try script("ask.sh", "if ( exec < /dev/tty ) 2>/dev/null; then sleep 30; fi\nexit 1")
   started = Date()
@@ -1902,6 +1916,12 @@ func landingLogFetchTests(_ t: T) throws {
     ["/bin/sh", "-c", "i=0; while [ $i -lt 2000 ]; do printf '\\342\\202\\254'; i=$((i+1)); done"], cwd: nil,
     timeout: 30, keep: 1_000, fetch: nil)
   t.eq(wide.stdout, String(repeating: "\u{20AC}", count: 333))
+  let fourBytes = CIFailures.runKeepingTail(
+    ["/bin/sh", "-c", "printf '🦭end'"], cwd: nil, timeout: 30, keep: 6, fetch: nil)
+  t.eq(fourBytes.stdout, "end")
+  let unlimited = CIFailures.runKeepingTail(
+    ["/bin/sh", "-c", "printf '🦭end'"], cwd: nil, timeout: 30, keep: .max, fetch: nil)
+  t.eq(unlimited.stdout, "🦭end")
   // Error output is bounded too.
   let noisy = CIFailures.runKeepingTail(
     ["/bin/sh", "-c", "seq 1 300000 >&2"], cwd: nil, timeout: 30, keep: 4_000, fetch: nil)

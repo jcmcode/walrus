@@ -16,8 +16,67 @@ final class TranscriptCommands {
   /// the viewer sheet, and closing one must leave the other reachable.
   private var controllers: [UUID: [Weak]] = [:]
 
+  /// A message to show in a chat that isn't on screen yet; its transcript picks it up.
+  private var request: (thread: UUID, item: String, query: String, made: TimeInterval)?
+  /// Long enough to read the largest transcript from disk, short enough that a chat which
+  /// never came up doesn't open its find bar much later.
+  private static let requestLife: TimeInterval = 15
+
+  /// The chats that must leave the keyboard alone while a message is being opened: its own, and
+  /// the one a subagent's sheet comes up over. Until the find field has it, Return would
+  /// otherwise go to a composer and send what was left there.
+  ///
+  /// It is only against what opening the message itself sets off (the pane it selects, the
+  /// composers that appear). Whatever the user does next ends it.
+  private var claim: (chats: Set<UUID>, made: TimeInterval)?
+  private var opening = false
+
+  /// Runs `body`, whose selections and focus requests are the message's and not the user's.
+  func opening(_ body: () -> Void) {
+    opening = true
+    body()
+    opening = false
+  }
+
+  /// The user selected a chat, clicked a composer or a pane, closed the sheet or left the
+  /// Terminal UI. `thread` is the chat they went to, if they did: a message still waiting to
+  /// be shown in another one is forgotten.
+  func userActed(goingTo thread: UUID? = nil) {
+    guard !opening else { return }
+    guard let claim else { return }
+    if let thread, !claim.chats.contains(thread) { request = nil }
+    self.claim = nil
+    // A bar on its way up shows the match, but no longer takes the keyboard.
+    for chat in claim.chats {
+      for entry in controllers[chat] ?? [] { entry.controller?.find.takesKeyboard = false }
+    }
+  }
+
+  func claimsKeyboard(_ thread: UUID) -> Bool {
+    guard let claim, claim.chats.contains(thread) else { return false }
+    return ProcessInfo.processInfo.systemUptime - claim.made < Self.requestLife
+  }
+
+  /// The find field of `thread` has the keyboard, or has closed.
+  func releaseKeyboard(_ thread: UUID) {
+    if claim?.chats.contains(thread) == true { claim = nil }
+  }
+
   func register(_ controller: TranscriptController) {
     controllers[controller.thread] = others(than: controller) + [Weak(controller: controller)]
+    guard let request, request.thread == controller.thread else { return }
+    self.request = nil
+    guard ProcessInfo.processInfo.systemUptime - request.made < Self.requestLife else { return }
+    controller.show(request.item, query: request.query, focused: claimsKeyboard(request.thread))
+  }
+
+  /// Open the find bar on `query` at the message `item`: now if the chat is `mounted`, else
+  /// when its transcript appears. `root` is the chat whose pane it is in or comes up over.
+  func show(_ item: String, query: String, in thread: UUID, over root: UUID, mounted: Bool) {
+    request = nil
+    claim = ([thread, root], ProcessInfo.processInfo.systemUptime)
+    if mounted, let controller = controller(for: thread) { return controller.show(item, query: query, focused: true) }
+    request = (thread, item, query, ProcessInfo.processInfo.systemUptime)
   }
 
   func unregister(_ controller: TranscriptController) {
@@ -66,6 +125,7 @@ final class TranscriptCommands {
   func find(_ model: AppModel) {
     if model.showPalette, NSApp.keyWindow === model.mainWindow { return }
     if Self.noteFinder(.showFindInterface) { return }
+    if NSApp.keyWindow === model.mainWindow, model.findInReader() { return }
     if let controller = active(model) { return controller.openFind() }
     guard !model.showPalette, NSApp.keyWindow?.sheetParent == nil, model.mainWindow?.attachedSheet == nil
     else { return }
@@ -90,7 +150,7 @@ final class TranscriptCommands {
   /// with Return while it is highlighted, always means GitHub.
   func stepBackIfFinding(_ model: AppModel) -> Bool {
     guard let event = NSApp.currentEvent, Self.isFindPreviousKey(event) else { return false }
-    if Self.noteEditor(findBarOnly: true) != nil { return Self.noteFinder(.previousMatch) }
+    if Self.noteFinder(.previousMatch, findBarOnly: true) { return true }
     guard let controller = active(model), controller.find.open else { return false }
     controller.step(-1)
     return true
@@ -111,7 +171,7 @@ final class TranscriptCommands {
 
   /// A note or scratch editor in the key window has the keyboard, in its text or in the
   /// find bar AppKit put above it (whose field is then the first responder).
-  private static func noteEditor(findBarOnly: Bool = false) -> ScratchTextView? {
+  private static func noteEditor(findBarOnly: Bool) -> ScratchTextView? {
     let responder = NSApp.keyWindow?.firstResponder
     if let editor = responder as? ScratchTextView {
       return !findBarOnly || editor.enclosingScrollView?.isFindBarVisible == true ? editor : nil
@@ -126,8 +186,8 @@ final class TranscriptCommands {
     return nil
   }
 
-  private static func noteFinder(_ action: NSTextFinder.Action) -> Bool {
-    guard let editor = noteEditor() else { return false }
+  private static func noteFinder(_ action: NSTextFinder.Action, findBarOnly: Bool = false) -> Bool {
+    guard let editor = noteEditor(findBarOnly: findBarOnly) else { return false }
     let item = NSMenuItem()
     item.tag = action.rawValue
     editor.performTextFinderAction(item)
@@ -154,6 +214,8 @@ final class TranscriptController {
   /// A new query's search hasn't shown its match yet. A re-run before it does (output
   /// arrived meanwhile) still has to pick a match and go to it.
   private var pendingMove = false
+  /// The message the search for `query` should stop at, instead of the one nearest the reader.
+  private var target: (item: String, query: String)?
   private var watch = 0
 
   /// Room for the find bar, so a row jumped to isn't hidden under it.
@@ -174,7 +236,7 @@ final class TranscriptController {
   /// The row the reader is on. Under an open find bar that is the row below the bar,
   /// which is where `reveal` puts one.
   func topRow() -> (index: Int, aligned: Bool)? {
-    scrolling?.topRow(in: rows.map(\.id), margin: find.open ? Self.findBarHeight : 0)
+    scrolling?.topRow(in: rows, margin: find.open ? Self.findBarHeight : 0)
   }
 
   func jumpToPrompt(_ direction: TranscriptNavigation.Direction) {
@@ -198,13 +260,28 @@ final class TranscriptController {
 
   // MARK: Find
 
-  func openFind() {
+  func openFind(focused: Bool = true) {
+    find.takesKeyboard = focused
     if !find.open { find.open = true }
-    find.focusRequests += 1
+    if focused { find.focusRequests += 1 }
+  }
+
+  /// Open the bar on `query` with the message `item` as its current match. Not `focused` when
+  /// the user has put the keyboard elsewhere since they picked it.
+  func show(_ item: String, query: String, focused: Bool) {
+    // The bar searches when it opens and when its query changes. A second search would have
+    // no target left and could settle on another match.
+    let searches = !find.open || find.query != query
+    target = (item, query)
+    find.query = query
+    openFind(focused: focused)
+    if !searches { runSearch(moving: true) }
   }
 
   func closeFind() {
+    target = nil
     guard find.open else { return }
+    TranscriptCommands.shared.releaseKeyboard(thread)
     stopSearch()
     find.open = false
     find.searching = false
@@ -256,7 +333,11 @@ final class TranscriptController {
       self.find.searching = false
       self.pendingMove = false
       if moving {
-        self.find.show(found, current: TranscriptSearch.initial(in: found, from: self.topRow()?.index))
+        let aim = self.target.flatMap { target in
+          target.query == query ? found.firstIndex { $0.id == target.item } : nil
+        }
+        self.target = nil
+        self.find.show(found, current: aim ?? TranscriptSearch.initial(in: found, from: self.topRow()?.index))
         self.showCurrent()
       } else {
         let kept = self.find.currentMatch.flatMap { current in found.firstIndex { $0.id == current.id } }
@@ -319,6 +400,8 @@ final class TranscriptFind {
   var searching = false
   /// Bumped by ⌘F so an already open bar takes the keyboard again.
   var focusRequests = 0
+  /// Whether the bar takes the keyboard as it opens.
+  @ObservationIgnored var takesKeyboard = true
   private(set) var matches: [TranscriptSearch.Match] = []
   private(set) var current: Int?
 
@@ -398,7 +481,7 @@ extension View {
   /// Tints a transcript row that matches the find query and opens a collapsed tool row
   /// when the current match is inside it. A background, so the row's own body and its
   /// text views are left alone.
-  func transcriptFindMark(_ find: TranscriptFind?, row id: String, disclosures: TranscriptDisclosures?) -> some View {
+  func transcriptFindMark(_ find: TranscriptFind?, row id: String, disclosures: TranscriptDisclosures) -> some View {
     background { if let find { RowFindTint(find: find, mark: find.mark(for: id), id: id, disclosures: disclosures) } }
   }
 }
@@ -407,7 +490,7 @@ private struct RowFindTint: View {
   let find: TranscriptFind
   let mark: RowFindMark
   let id: String
-  let disclosures: TranscriptDisclosures?
+  let disclosures: TranscriptDisclosures
 
   var body: some View {
     let state = mark.state
@@ -424,7 +507,7 @@ private struct RowFindTint: View {
     .padding(.horizontal, -10).padding(.vertical, -4)
     .allowsHitTesting(false)
     .onChange(of: state == .current(expand: true), initial: true) { _, expand in
-      if let disclosures { find.disclose(id, disclosures[id], expand: expand) }
+      find.disclose(id, disclosures[id], expand: expand)
     }
   }
 }
@@ -514,11 +597,11 @@ struct TranscriptFindBar: View {
         .foregroundStyle(Theme.textMuted)
         .monospacedDigit()
         .fixedSize()
-      button("chevron.up", help: "Previous match (⇧⏎)") { controller.step(-1) }
+      transcriptButton("chevron.up", help: "Previous match (⇧⏎)") { controller.step(-1) }
         .disabled(find.matches.isEmpty)
-      button("chevron.down", help: "Next match (⏎)") { controller.step(1) }
+      transcriptButton("chevron.down", help: "Next match (⏎)") { controller.step(1) }
         .disabled(find.matches.isEmpty)
-      button("xmark", help: "Close (⎋)", action: close)
+      transcriptButton("xmark", help: "Close (⎋)", action: close)
     }
     .padding(.horizontal, 9)
     .frame(width: 330, height: 30)
@@ -529,11 +612,25 @@ struct TranscriptFindBar: View {
     )
     .shadow(color: Theme.shadow(0.3), radius: 8, y: 3)
     .onAppear {
-      focused = true
+      focused = find.takesKeyboard
       // Reopened with the last query still in the field.
       if !find.query.isEmpty { controller.runSearch(moving: true) }
     }
-    .onChange(of: find.focusRequests) { focused = true }
+    .onChange(of: find.focusRequests) { if find.takesKeyboard { focused = true } }
+    .task(id: find.focusRequests) {
+      // The palette and the pane this one replaced are still leaving, and SwiftUI drops the
+      // focus with them. Hold on to it until it has stayed for a moment, or for two seconds
+      // at most: a window the user has left may not give it at all.
+      let commands = TranscriptCommands.shared
+      var held = 0
+      for _ in 0..<40 where held < 4 {
+        guard commands.claimsKeyboard(controller.thread) else { return }
+        held = focused ? held + 1 : 0
+        if !focused { focused = true }
+        do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+      }
+      commands.releaseKeyboard(controller.thread)
+    }
     .onChange(of: find.query) { controller.runSearch(moving: true) }
     .onChange(of: rowCount) { controller.refresh() }
   }
@@ -543,18 +640,6 @@ struct TranscriptFindBar: View {
     if find.matches.isEmpty { return find.searching ? "…" : "No matches" }
     guard let current = find.current else { return "\(find.matches.count) found" }
     return "\(current + 1) of \(find.matches.count)"
-  }
-
-  private func button(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 9.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 18, height: 18)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .help(help)
   }
 }
 

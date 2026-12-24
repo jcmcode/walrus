@@ -31,15 +31,14 @@ package struct CodeMapLayout: Sendable {
     // A type's own members only guide the layout, less than any real use.
     let edges = scope.edges.filter { isInside.contains($0.from) && isInside.contains($0.to) }
       .map { (from: $0.from, to: $0.to, weight: Double($0.weight) + ($0.links.isEmpty ? 0.5 : 0)) }
-    var layers = Self.layers(placed, edges, most: 5 - (before.isEmpty ? 0 : 1) - (after.isEmpty ? 0 : 1) + (placed.count > 24 ? 1 : 0))
+    let layers = Self.layers(placed, edges, most: 5 - (before.isEmpty ? 0 : 1) - (after.isEmpty ? 0 : 1) + (placed.count > 24 ? 1 : 0))
     let order = Self.untangle(layers, scope.edges.map { ($0.from, $0.to, Double(max(1, $0.weight))) }, before: before, after: after)
-    layers = order.layers
 
     var columns: [[Int]] = []
     if !order.before.isEmpty { columns.append(order.before) }
     let first = columns.count
     let rowsWanted = max(mostRows, Int((Double(placed.count) / 6).rounded(.up)))
-    for layer in layers {
+    for layer in order.layers {
       // A long column is folded into several, still in order.
       let parts = max(1, (layer.count + rowsWanted - 1) / rowsWanted)
       let size = (layer.count + parts - 1) / parts
@@ -136,19 +135,54 @@ package struct CodeMapLayout: Sendable {
     var y: [Int: Double] = [:]
     func settle(_ column: [Int]) { for (n, node) in column.enumerated() { y[node] = Double(n) + 0.5 - Double(column.count) / 2 } }
     columns.forEach(settle)
+    let members = columns.map { Set($0) }
     for round in 0..<12 {
       let sweep = round % 2 == 0 ? Array(columns.indices) : columns.indices.reversed()
       for c in sweep {
-        let own = Set(columns[c])
+        let own = members[c]
         let wanted = columns[c].map { node -> (Int, Double) in
           let others = (near[node] ?? []).filter { !own.contains($0.0) && y[$0.0] != nil }
-          let total = others.map(\.1).reduce(0, +)
-          return (node, total > 0 ? others.map { y[$0.0]! * $0.1 }.reduce(0, +) / total : y[node]!)
+          let total = others.reduce(0) { $0 + $1.1 }
+          return (node, total > 0 ? others.reduce(0) { $0 + y[$1.0]! * $1.1 } / total : y[node]!)
         }
-        columns[c] = wanted.enumerated().sorted { ($0.element.1, $0.offset) < ($1.element.1, $1.offset) }.map(\.element.0)
+        columns[c] = wanted.sorted { $0.1 < $1.1 }.map(\.0)
         settle(columns[c])
       }
     }
     return (Array(columns.dropFirst().dropLast()), columns[0], columns[columns.count - 1])
+  }
+}
+
+/// How wide the boxes and the gaps between them are drawn, and how far out the map is zoomed to
+/// fit. With little room the columns give way before the text does.
+package struct CodeMapWidths: Sendable, Equatable {
+  package var box: Double
+  package var gap: Double
+  package var margin: Double
+  /// The whole map's, before zooming.
+  package var content: Double
+  package var fit: Double
+  package var isNarrow: Bool { box < Self.wide.box }
+
+  private static let wide = (box: 200.0, gap: 50.0, margin: 26.0)
+  /// A name still reads: about sixteen letters, and the tooltip has the rest.
+  private static let narrow = (box: 144.0, gap: 28.0, margin: 14.0)
+  /// Smaller than this the text can't be read, so what doesn't fit is scrolled to.
+  package static let smallest = 0.65
+
+  package init(columns: Int, viewport: Double) {
+    let n = Double(max(1, columns)), room = viewport - 2
+    func total(_ w: (box: Double, gap: Double, margin: Double)) -> Double { n * w.box + (n - 1) * w.gap + 2 * w.margin }
+    // From 1080 points on nothing is squeezed, and at 680 as much as is needed. Between, in
+    // proportion, so nothing jumps while the window is resized.
+    let least = min(1, max(0, (viewport - 680) / 400))
+    let fits = (room - total(Self.narrow)) / (total(Self.wide) - total(Self.narrow))
+    let s = min(1, max(least, fits))
+    func between(_ a: Double, _ b: Double) -> Double { a + (b - a) * s }
+    box = between(Self.narrow.box, Self.wide.box)
+    gap = between(Self.narrow.gap, Self.wide.gap)
+    margin = between(Self.narrow.margin, Self.wide.margin)
+    content = n * box + (n - 1) * gap + 2 * margin
+    fit = min(1, max(Self.smallest, room / content))
   }
 }

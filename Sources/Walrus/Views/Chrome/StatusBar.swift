@@ -100,7 +100,7 @@ struct StatusBar: View {
     }
     if let s = summary {
       if s.changed > 0 {
-        Button { model.toggleInspector(.diff) } label: {
+        Button { model.toggleChanges() } label: {
           HStack(spacing: 4) {
             Circle().fill(Theme.amber).frame(width: 5, height: 5)
             Text("\(s.changed) changed").foregroundStyle(Theme.textMuted)
@@ -116,23 +116,24 @@ struct StatusBar: View {
 
   private func agentStatus(_ t: ThreadInfo) -> some View {
     let session = model.existingSession(t.id)
-    let name = model.config.agent(t.agent)?.name ?? t.agent
-    let (label, color) = connection(session, thread: t)
+    let name = model.agentName(t.agent)
+    let unavailable = model.unavailableAgentMessage(for: t)
+    let (label, color) = connection(session, thread: t, unavailable: unavailable != nil)
     return HStack(spacing: 5) {
       Circle().fill(color).frame(width: 6, height: 6)
       Text(name).foregroundStyle(Theme.textDim)
       Text(label).foregroundStyle(Theme.textMuted)
     }
-    .help(session?.lastError ?? model.unavailableAgentMessage(for: t) ?? "Agent connection")
+    .help(session?.lastError ?? unavailable ?? "Agent connection")
   }
 
-  private func connection(_ s: ThreadSession?, thread: ThreadInfo) -> (String, Color) {
+  private func connection(_ s: ThreadSession?, thread: ThreadInfo, unavailable: Bool) -> (String, Color) {
     // Work on the checkout first: a recreation runs while the worktree is still missing.
     if model.worktreeWork.contains(thread.id) {
       return (model.missingWorktrees.contains(thread.id) ? "recreating" : "removing", Theme.textMuted)
     }
     if model.missingWorktrees.contains(thread.id) { return ("no worktree", Theme.textMuted) }
-    if model.unavailableAgentMessage(for: thread) != nil { return ("unavailable", Theme.red) }
+    if unavailable { return ("unavailable", Theme.red) }
     guard let s else { return ("offline", Theme.textFaint) }
     if s.handedOff { return ("in terminal", Theme.accent) }
     switch s.status {

@@ -244,8 +244,8 @@ enum RemoteProjectSnapshots: SnapshotArea {
     }
     pr.shot("remote-subagent-cards", CGSize(width: 640, height: 190)) {
       VStack(spacing: 8) {
-        CrossSubagentCard(thread: child, tool: ToolInfo(id: "s", title: "spawn_agent"))
-        CrossSubagentCard(thread: near, tool: ToolInfo(id: "s2", title: "spawn_agent"))
+        CrossSubagentCard(thread: child)
+        CrossSubagentCard(thread: near)
       }
       .padding(12).background(Theme.bg)
     }
@@ -356,9 +356,9 @@ enum RemoteProjectSnapshots: SnapshotArea {
     m.selection = chat.id
     m.showDiff = true
     check(m.inspectorPlace == nil, "a restored inspector stays closed")
-    m.toggleInspector(.diff)
-    m.openInspector(.diff)
-    check(m.showDiff && m.inspectorTab == .diff, "the shortcuts don't change the inspector")
+    m.toggleChanges()
+    m.openChanges()
+    check(m.showDiff, "the shortcuts don't change the inspector")
     m.selection = localChat.id
     check(m.inspectorPlace?.thread == localChat.id, "it is still open on a local chat")
     m.showDiff = false
@@ -415,7 +415,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
       m.openFile(path, in: chat.id)
       m.openFile(path, in: chat.cwd)
     }
-    check(m.markdownDocks.isEmpty, "a server path never opens the file of that name here")
+    check(m.markdownDocks.isEmpty && m.readers.isEmpty, "a server path never opens the file of that name here")
 
     let text = "See `\(file.path)`."
     func resolved(_ base: String) -> [String: String]? {
@@ -504,7 +504,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
       worktreePath: folder.path)
     m.threads.append(damaged)
     check(!m.offersWorktreeRemoval(damaged) && m.worktreeRelease(for: damaged) == nil && !m.isManagedWorktree(damaged)
-      && !m.archiveRemovesWorktree(of: damaged) && !m.canMergeBranch(damaged), "no worktree to remove or merge")
+      && m.archiveWorktreeEffect(of: damaged) == .none && !m.canMergeBranch(damaged), "no worktree to remove or merge")
     m.archiveThread(damaged)
     m.deleteThread(damaged)
     Snapshots.spin(0.3)

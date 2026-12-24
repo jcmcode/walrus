@@ -64,7 +64,7 @@ struct UsagePanel: View {
   private var monitor: UsageMonitor { model.usageMonitor }
 
   private func displayName(_ id: String) -> String {
-    model.config.agents.first { $0.id == id }?.name ?? id.capitalized
+    model.config.agent(id)?.name ?? id.capitalized
   }
 
   /// The always-visible row: logo + headline % per agent, and the expand chevron.

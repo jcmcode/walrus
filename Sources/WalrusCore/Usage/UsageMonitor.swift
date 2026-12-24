@@ -12,6 +12,7 @@ public final class UsageMonitor {
 
   @ObservationIgnored private var interval: Double = 60
   @ObservationIgnored private var loop: Task<Void, Never>?
+  @ObservationIgnored private var nextBackgroundRead = ContinuousClock.now
   @ObservationIgnored private var fileSnaps: [String: UsageSnapshot] = [:]
   /// Latest successful `/usage` probe per agent (claude, agy).
   @ObservationIgnored private var probeSnaps: [String: UsageSnapshot] = [:]
@@ -60,15 +61,9 @@ public final class UsageMonitor {
   @ObservationIgnored private var cacheLoaded = false
 
   /// Cheap: no disk IO here. The cache loads in a background task.
-  public convenience init(hub: UsageHub? = nil, cacheDir: URL = UsageCache.dir, isolated: Bool = false) {
-    self.init(hub: hub, cacheDir: cacheDir, isolated: isolated) {
-      [UsageReaders.codex(), UsageReaders.claude()].compactMap { $0 }
-    }
-  }
-
   package init(
-    hub: UsageHub?, cacheDir: URL, isolated: Bool = false,
-    fileReader: @escaping @Sendable () -> [UsageSnapshot]
+    hub: UsageHub? = nil, cacheDir: URL = UsageCache.dir, isolated: Bool = false,
+    fileReader: @escaping @Sendable () -> [UsageSnapshot] = { [UsageReaders.codex(), UsageReaders.claude()].compactMap { $0 } }
   ) {
     self.hub = hub ?? UsageHub.shared
     self.cacheDir = cacheDir
@@ -102,8 +97,11 @@ public final class UsageMonitor {
     loop = Task { [weak self] in
       while !Task.isCancelled {
         guard let self else { return }
-        // Codex rollouts are reread on return; see `probesPaused`.
-        if !self.probesPaused { await self.readFiles() }
+        // Local limits can trigger an alert even with no visible window. A short
+        // foreground refresh setting mustn't scan rollout tails every few seconds.
+        if !self.probesPaused || .now >= self.nextBackgroundRead {
+          await self.readFiles()
+        }
         self.maybeProbe()
         let secs = self.interval
         try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
@@ -127,6 +125,7 @@ public final class UsageMonitor {
   }
 
   private func readFiles() async {
+    nextBackgroundRead = .now + .seconds(60)
     let samples = await Task.detached(priority: .utility, operation: fileReader).value
     fileSnaps = [:]
     for sample in samples { fileSnaps[sample.agent] = sample }

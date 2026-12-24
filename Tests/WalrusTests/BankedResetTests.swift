@@ -114,12 +114,10 @@ func bankedResetTests(_ t: T) throws {
   // MARK: support matrix
   let defaults = Dictionary(uniqueKeysWithValues: BankedResetProviders.default().map { ($0.agent, $0.support) })
   t.eq(defaults["codex"], .apply)
-  t.eq(defaults["claude"]?.canRead, false)
-  t.eq(defaults["agy"]?.canRead, false)
+  t.eq(defaults["claude"]?.canApply, false)
+  t.eq(defaults["agy"]?.canApply, false)
   t.expect(defaults["claude"]?.reason?.contains("/limit-reset") == true)
   t.expect(defaults["agy"]?.reason?.contains("/usage") == true)
-  t.eq(BankedResetSupport.readOnly(reason: "x").canRead, true)
-  t.eq(BankedResetSupport.readOnly(reason: "x").canApply, false)
 }
 
 /// The store: reads never spend, and apply only accepts the confirmation it issued.
@@ -163,7 +161,7 @@ func bankedResetStoreTests(_ t: T) throws {
     run { await store.refresh("claude") }
     t.eq(store.state(for: "claude"), .idle)
     t.eq(store.support(for: "claude"), .unsupported(reason: "nope"))
-    t.eq(store.support(for: "other").canRead, false)
+    t.eq(store.support(for: "other").canApply, false)
 
     // Confirm, cancel: nothing spent.
     t.expect(store.requestConfirmation("codex", agentName: "Codex") != nil)

@@ -65,10 +65,10 @@ struct CodeLexer {
     return p >= 0 && p < source.count ? source[p] : 0
   }
 
-  private func has(_ s: StaticString, _ offset: Int = 0) -> Bool {
+  private func has(_ s: StaticString) -> Bool {
     let n = s.utf8CodeUnitCount
-    guard i + offset >= 0, i + offset + n <= source.count else { return false }
-    for k in 0..<n where source[i + offset + k] != s.utf8Start[k] { return false }
+    guard i + n <= source.count else { return false }
+    for k in 0..<n where source[i + k] != s.utf8Start[k] { return false }
     return true
   }
 
@@ -82,8 +82,8 @@ struct CodeLexer {
 
   private mutating func skip(_ n: Int) { for _ in 0..<n where i < source.count { step() } }
 
-  private mutating func emit(_ kind: CodeToken.Kind, _ text: String, line at: Int? = nil) {
-    out.append(CodeToken(kind: kind, text: text, line: at ?? line, startsLine: fresh, spaced: spaced || fresh))
+  private mutating func emit(_ kind: CodeToken.Kind, _ text: String) {
+    out.append(CodeToken(kind: kind, text: text, line: line, startsLine: fresh, spaced: spaced || fresh))
     fresh = false
     spaced = false
   }
@@ -172,7 +172,10 @@ struct CodeLexer {
   ]
 
   private mutating func mark() {
-    for m in Self.marks where has(m) {
+    // The second character of any of them, so most are told by one look.
+    let next = at(1)
+    let long = next == 61 || next == 46 || next == 60 || next == 62 || next == 38 || next == 124 || next == 63 || next == 58 || next == 42
+    for m in Self.marks where long && has(m) {
       emit(.mark, m.description)
       i += m.utf8CodeUnitCount
       return
@@ -403,7 +406,7 @@ struct CodeLexer {
   private mutating func tagName() {
     guard Self.isStart(at()) else { return }
     let name = word()
-    if name.first?.isUppercase == true || at() == 46 { emit(.tag, name) }
+    if name.isCapitalized || at() == 46 { emit(.tag, name) }
     while at() == 46 {
       emit(.mark, ".")
       i += 1
@@ -411,9 +414,13 @@ struct CodeLexer {
     }
   }
 
-  private mutating func braces() {
+  private mutating func braces(markup: Bool = false) {
     emit(.mark, "{")
     i += 1
+    if markup, [35, 58, 47, 64].contains(at()) {  // {#if …}, {:else}, {/if}, {@html …}
+      i += 1
+      _ = word()
+    }
     run(until: 125)
     emit(.mark, "}")
     skip(1)
@@ -449,15 +456,7 @@ struct CodeLexer {
         i += 1
         tagName()
       } else if at() == 123 {
-        emit(.mark, "{")
-        i += 1
-        if [35, 58, 47, 64].contains(at()) {  // {#if …}, {:else}, {/if}, {@html …}
-          i += 1
-          _ = word()
-        }
-        run(until: 125)
-        emit(.mark, "}")
-        skip(1)
+        braces(markup: true)
       } else {
         step()
       }

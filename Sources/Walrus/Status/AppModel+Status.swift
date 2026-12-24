@@ -4,18 +4,11 @@ import WalrusCore
 /// One Status run in flight for a project.
 struct StatusRun {
   let id = UUID()
-  let started: Date
   let agentName: String
   let requestedModel: String?
   /// From the run's settings, fixed when it starts.
   let timeout: TimeInterval
-
-  init(agentName: String, requestedModel: String?, timeout: TimeInterval, started: Date = Date()) {
-    self.agentName = agentName
-    self.requestedModel = requestedModel
-    self.timeout = timeout
-    self.started = started
-  }
+  var started = Date()
   var digestTask: Task<StatusDigest.CacheRead?, Never>?
   var coverageKnown = false
   var corruptCaches: [UUID: StatusDigest.CacheVersion] = [:]
@@ -47,17 +40,11 @@ extension AppModel {
   /// Master switch and the project's own switch.
   func isStatusOn(for project: Project) -> Bool { config.status.enabled && project.status?.isOn != false }
 
-  func statusReport(for projectID: UUID) -> ProjectStatus? { projects.first { $0.id == projectID }?.status }
+  func statusReport(for projectID: UUID) -> ProjectStatus? { project(projectID)?.status }
 
   /// Newest activity across a project's open threads, judged without reading transcripts:
   /// the index entry or the transcript cache, whichever changed last. Compare at the
   /// same Unix timestamp precision as the persisted watermark.
-  func statusLatestActivity(in projectID: UUID, onlyWhenActive: Bool) throws -> Date? {
-    try Self.latestActivity(
-      StatusDigest.openThreads(threads, in: projectID),
-      ignoring: statusIgnoredCaches(projectID, onlyWhenActive: onlyWhenActive), store: store)
-  }
-
   private nonisolated static func latestActivity(
     _ open: [ThreadInfo], ignoring: [UUID: StatusDigest.CacheVersion], store: Store
   ) throws -> Date? {

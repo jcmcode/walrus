@@ -29,7 +29,7 @@ enum CSVSnapshots: SnapshotArea {
       model.projects = [project]
       model.threads = [chat, other]
       model.selection = other.id
-      model.openFile(csv.path, in: chat.id)
+      model.openInCode(csv.path, in: chat.id)
       guard let dock = model.markdownDock, let doc = dock.selected, doc.isCSV, doc.text == text,
         doc.discussionThread == chat.id, doc.mode == .preview, dock.isShown else { fail("opening from chat") }
       defer { doc.close() }
@@ -41,7 +41,7 @@ enum CSVSnapshots: SnapshotArea {
         ScratchEditorView(id: UUID(), path: csv.path, context: .pane(active: true, multiple: false, zoomed: false))
       }
 
-      model.openFile(csv.path + ":4", in: chat.id)
+      model.openInCode(csv.path + ":4", in: chat.id)
       guard dock.docs.count == 1, doc.lineJump?.line == 4, doc.mode == .edit else { fail("source line link") }
       model.drafts[chat.id] = "Review this delivery."
       let table = CSVTable.parse(doc.text)

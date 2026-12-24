@@ -152,7 +152,7 @@ func notificationTextTests(_ t: T) throws {
   t.eq(summary(edit), .init(body: "Codex needs approval: File NOTES.md", complete: false))
   t.expect(!summary(run("curl example.com", kind: "fetch")).complete)
   t.expect(!summary(run("swift test", kind: nil)).complete)
-  t.eq(NotificationText.needsInput(agent: "Claude", permission: titled("Edit Sources/App.swift", kind: "edit")),
+  t.eq(NotificationText.permission(agent: "Claude", permission: titled("Edit Sources/App.swift", kind: "edit")).body,
     "Claude needs approval: Edit Sources/App.swift")
 
   // Several lines are never shown as one command, and never get one-click answers.
@@ -276,11 +276,9 @@ func notificationTextTests(_ t: T) throws {
   kids.add(AppNotification(kind: .needsInput, title: "t", body: "B 1", threadID: th, threadEvent: true, sessionID: childB))
   kids.add(AppNotification(kind: .needsInput, title: "t", body: "A 2", threadID: th, threadEvent: true, sessionID: childA))
   t.eq(kids.items.map(\.body), ["A 2", "B 1", "own"])
-  t.expect(kids.markRead(thread: th, session: childA))
-  t.expect(!kids.markRead(thread: th, session: childA))
+  for n in kids.items where n.sessionID == childA { kids.markRead(n.id) }
   t.eq(kids.items.filter { !$0.read }.map(\.body), ["B 1", "own"])
   t.eq(kids.unreadThreadIDs, [th])
-  t.expect(!kids.markRead(thread: childB, session: childB))  // filed under the owner, not the child
   kids.markRead(thread: th)
   t.eq(kids.unread, 0)
 
@@ -341,7 +339,10 @@ func bannerPayloadTests(_ t: T) throws {
 
   let asked = PermissionPrompt(id: "42", tool: tool, options: [once, always, reject])
   // No ticket, no buttons: the prompt's own id is not enough to answer with.
-  t.expect(!BannerPayload.thread(thread, session: sub, prompt: asked).actionable)
+  let bodyOnly = BannerPayload.thread(thread, session: sub, prompt: asked)
+  t.expect(!bodyOnly.actionable)
+  t.eq(BannerPayload.response(action: nil, userInfo: bodyOnly.userInfo), .open(thread, session: sub))
+  t.eq(BannerPayload.response(action: BannerPayload.allowAction, userInfo: bodyOnly.userInfo), .ignore)
   t.expect(!BannerPayload.thread(thread, session: sub, prompt: asked, ticket: "").actionable)
   let p = BannerPayload.thread(thread, session: sub, prompt: asked, ticket: "T1")
   t.expect(p.actionable)
@@ -351,7 +352,7 @@ func bannerPayloadTests(_ t: T) throws {
     .answer(session: sub, thread: thread, ticket: "T1", optionID: "a1"))
   t.eq(BannerPayload.response(action: BannerPayload.denyAction, userInfo: p.userInfo),
     .answer(session: sub, thread: thread, ticket: "T1", optionID: "r1"))
-  t.eq(BannerPayload.response(action: nil, userInfo: p.userInfo), .open(thread))
+  t.eq(BannerPayload.response(action: nil, userInfo: p.userInfo), .open(thread, session: sub))
   t.eq(BannerPayload.response(action: "something.else", userInfo: p.userInfo), .ignore)
   // Without a separate session the thread answers for itself, and says so in the payload.
   let own = BannerPayload.thread(thread, prompt: asked, ticket: "T2")
@@ -460,7 +461,7 @@ func bannerPayloadTests(_ t: T) throws {
   t.expect(tickets.redeem(session: sub, ticket: gone, optionID: "a1", current: nil) == nil)
   // A new prompt for the session kills the old ticket even if no banner replaces it.
   let revoked = tickets.issue(session: sub, prompt: asked)
-  tickets.revoke(session: sub)
+  tickets.sync(session: sub, current: escalated)
   t.expect(tickets.redeem(session: sub, ticket: revoked, optionID: "a1", current: asked) == nil)
   // A ticket is only ever issued for a prompt with quick answers, but check redeem alone too.
   let ambiguous = tickets.issue(session: sub, prompt: twoAllows)
@@ -572,9 +573,6 @@ func notificationStateTests(_ t: T) throws {
   t.eq(loaded.usage.check(snap(96, reset: now.addingTimeInterval(9 * 3600)), now: now.addingTimeInterval(2 * 3600)).count, 1)
 
   t.expect(loaded.isMuted(a) && loaded.isMuted(b))
-  t.expect(loaded.prune(keeping: [a]))
-  t.expect(!loaded.prune(keeping: [a]))
-  t.expect(loaded.isMuted(a) && !loaded.isMuted(b))
   t.expect(loaded.setMuted(false, thread: a))
   t.expect(!loaded.setMuted(false, thread: a))
 

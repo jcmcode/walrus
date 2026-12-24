@@ -102,7 +102,6 @@ func agentSwitchContextTests(_ t: T) throws {
     note.sentRows = 3
     note.totalRows = 9
     t.expect(AgentHandoff.deliverySummary(note).contains("3 of 9"))
-    t.expect(note.settled)
     // An old transcript and an old index decode without the new fields.
     let old = #"{"id":"a","kind":"info","text":"x","date":0}"#
     t.eq(try JSONDecoder().decode(ChatItem.self, from: Data(old.utf8)).agentSwitch, nil)

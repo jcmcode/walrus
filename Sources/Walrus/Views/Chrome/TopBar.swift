@@ -69,7 +69,7 @@ struct TopBar: View {
         }
         .frame(height: Theme.topBarHeight)
 
-        if !collapsedSearch, let w = layout.searchWidth {
+        if let w = layout.searchWidth {
           SearchField()
             .frame(width: w)
             .position(x: layout.searchCenterX, y: Theme.topBarHeight / 2)
@@ -206,7 +206,7 @@ struct TopBar: View {
   private func trailing(searchCollapsed: Bool) -> some View {
     HStack(spacing: Self.spacing) {
       if searchCollapsed {
-        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.showPalette.toggle() }
+        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.togglePalette(.all) }
       }
       // ⌘T (`newTerminal`): a terminal of the chat's own, split beside it, that stays with that
       // chat. One of its terminals on screen but not focused gets focus first; once focused,
@@ -326,7 +326,7 @@ struct ThreadTitleCluster: View {
   let session: ThreadSession?
   var branch: String?
   @State private var switching = false
-  var room: CGFloat = .infinity
+  let room: CGFloat
 
   var body: some View {
     let showModel = room >= 470
@@ -379,7 +379,7 @@ struct ThreadTitleCluster: View {
   }
 
   private func agentBadge(showModel: Bool) -> some View {
-    let name = model.config.agent(thread.agent)?.name ?? thread.agent
+    let name = model.agentName(thread.agent)
     let modelName = session.flatMap { s in
       s.currentModel.map { m in s.models.first { $0.id == m }?.name ?? m }
     }
@@ -414,7 +414,7 @@ struct ProjectCrumb: View {
   }
 }
 
-/// Faux search field: opens the command palette (threads, files, commands).
+/// Faux search field: opens the command palette (threads, messages, files, commands).
 struct SearchField: View {
   @Environment(AppModel.self) private var model
   @State private var hover = false
@@ -425,10 +425,14 @@ struct SearchField: View {
         Image(systemName: "magnifyingglass")
           .font(.system(size: 11))
           .foregroundStyle(Theme.textMuted)
-        Text("Search chats, files, commands")
-          .font(Theme.ui(11.5))
-          .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
-          .lineLimit(1)
+        ViewThatFits(in: .horizontal) {
+          Text("Search chats, messages, files").fixedSize()
+          Text("Search chats, messages").fixedSize()
+          Text("Search")
+        }
+        .font(Theme.ui(11.5))
+        .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
+        .lineLimit(1)
         Spacer(minLength: 4)
         KeyHint("⌘K")
       }

@@ -64,7 +64,7 @@ struct ToolsList: View {
   }
 
   private func row(
-    _ title: String, _ detail: String, symbol: String, key: String? = nil, active: Bool = false,
+    _ title: String, _ detail: String, symbol: String, key: String, active: Bool = false,
     action: @escaping () -> Void
   ) -> some View {
     ToolsRow(title: title, detail: detail, symbol: symbol, key: key, active: active) {
@@ -79,7 +79,7 @@ private struct ToolsRow: View {
   let title: String
   let detail: String
   let symbol: String
-  let key: String?
+  let key: String
   let active: Bool
   let action: () -> Void
   @State private var hover = false
@@ -98,7 +98,7 @@ private struct ToolsRow: View {
           Text(detail).font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
         }
         Spacer(minLength: 6)
-        if let key { KeyHint(key) }
+        KeyHint(key)
       }
       .padding(.horizontal, 8).padding(.vertical, 5)
       .background(hover && enabled ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))

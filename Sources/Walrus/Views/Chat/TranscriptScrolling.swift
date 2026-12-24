@@ -294,7 +294,7 @@ extension TranscriptScrolling {
   ///
   /// It stops following first: the follow loop detector only counts scrolls made while
   /// following, so a jump can never look like a layout loop to it.
-  func reveal(row id: String, page: Int, estimate: CGFloat, fraction: CGFloat = 0, margin: CGFloat = 0) {
+  func reveal(row id: String, page: Int, estimate: CGFloat, fraction: CGFloat, margin: CGFloat) {
     guard let scroll, let doc = scroll.documentView, let frame = pages[page] else { return }
     let position = Position(scroll, doc)
     // Everything fits, so there is nowhere to scroll and nothing to stop following.
@@ -309,15 +309,15 @@ extension TranscriptScrolling {
         started: ProcessInfo.processInfo.systemUptime, token: reveals))
     anchorMoved = true
     schedule()
-    finishReveal(reveals, after: Self.revealSettle)
+    finishReveal(reveals)
   }
 
-  private func finishReveal(_ token: Int, after delay: TimeInterval) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+  private func finishReveal(_ token: Int) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.revealSettle) { [weak self] in
       guard let self, let reveal = self.anchor?.reveal, reveal.token == token else { return }
       let waited = ProcessInfo.processInfo.systemUptime - reveal.started
       if !reveal.seen, waited < Self.revealLimit {
-        self.finishReveal(token, after: Self.revealSettle)
+        self.finishReveal(token)
         return
       }
       self.anchor?.reveal = nil
@@ -330,12 +330,12 @@ extension TranscriptScrolling {
     }
   }
 
-  /// The row under the top edge of the viewport as an index into `ids` (the transcript's
+  /// The row under the top edge of the viewport as an index into `transcript` (the transcript's
   /// rows in order), and whether it starts at that edge. Nil before the first layout.
   /// `margin` is the room `reveal` kept above a row (the find bar): the edge is taken
   /// that far down, or the row a jump just landed on would read as the one after the top.
-  func topRow(in ids: [String], margin: CGFloat = 0) -> (index: Int, aligned: Bool)? {
-    guard let scroll, let doc = scroll.documentView, !pages.isEmpty, !ids.isEmpty else { return nil }
+  func topRow(in transcript: [TranscriptRow], margin: CGFloat = 0) -> (index: Int, aligned: Bool)? {
+    guard let scroll, let doc = scroll.documentView, !pages.isEmpty, !transcript.isEmpty else { return nil }
     let edge = Position(scroll, doc).top + scroll.contentInsets.top + margin
     // Just inside the row, so a row pinned exactly at the edge is the one found.
     let line = edge + 3
@@ -347,8 +347,8 @@ extension TranscriptScrolling {
     let mounted = rows[page] ?? [:]
     let under = mounted.first { $0.value.minY <= offset && offset < $0.value.maxY }
       ?? mounted.filter { $0.value.minY <= offset }.max { $0.value.minY < $1.value.minY }
-    let slice = ids[min(page, ids.count)..<min(page + TranscriptLayout.pageSize, ids.count)]
-    guard let under, let index = slice.firstIndex(of: under.key) else { return (min(page, ids.count - 1), false) }
+    let slice = transcript[min(page, transcript.count)..<min(page + TranscriptLayout.pageSize, transcript.count)]
+    guard let under, let index = slice.firstIndex(where: { $0.id == under.key }) else { return (min(page, transcript.count - 1), false) }
     return (index, abs(frame.minY + under.value.minY - edge) <= 4)
   }
 

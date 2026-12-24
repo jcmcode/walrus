@@ -79,7 +79,7 @@ struct ProjectSwitcherList: View {
         .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
       VStack(spacing: 1) {
         ForEach(Array(model.projects.enumerated()), id: \.element.id) { i, p in
-          ProjectSwitcherRow(project: p, index: i, active: p.id == model.activeProjectID, dismiss: dismiss) {
+          ProjectSwitcherRow(project: p, index: i, active: p.id == model.activeProjectID) {
             model.jumpToProject(p.id)
             dismiss()
           }
@@ -130,7 +130,6 @@ private struct ProjectSwitcherRow: View {
   let project: Project
   let index: Int
   let active: Bool
-  let dismiss: () -> Void
   let action: () -> Void
 
   var body: some View {
@@ -230,7 +229,7 @@ struct ProjectContextMenu: View {
     Menu("Color") {
       ForEach(ProjectColors.keys, id: \.self) { key in
         Button {
-          model.setProjectColor(current, key)
+          model.editSidebar(in: current.id) { $0.color = key }
         } label: {
           checkLabel(key.capitalized, checked: ProjectColors.key(for: current) == key)
         }
@@ -238,7 +237,7 @@ struct ProjectContextMenu: View {
     }
     Menu("Default Agent") {
       Button {
-        model.setProjectDefaultAgent(current, nil)
+        model.editSidebar(in: current.id) { $0.defaultAgent = nil }
       } label: {
         let fallback = model.preferredAgent(for: current, includeProjectDefault: false)
         let label = "Use App Preference (\(model.config.agent(fallback)?.name ?? "none"))"
@@ -247,7 +246,7 @@ struct ProjectContextMenu: View {
       Divider()
       ForEach(model.availableAgents(in: current)) { a in
         Button {
-          model.setProjectDefaultAgent(current, a.id)
+          model.editSidebar(in: current.id) { $0.defaultAgent = a.id }
         } label: {
           checkLabel(a.name, checked: current.defaultAgent == a.id)
         }
@@ -273,7 +272,7 @@ struct ProjectContextMenu: View {
       }
     }
     Divider()
-    Button("Remove Project…", role: .destructive) { model.pendingProjectRemoval = current }
+    Button("Remove Project…", role: .destructive) { model.projectPrompts.removal = current }
   }
 
   @ViewBuilder private func checkLabel(_ title: String, checked: Bool) -> some View {

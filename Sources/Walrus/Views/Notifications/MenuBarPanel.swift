@@ -44,11 +44,7 @@ struct MenuBarPanelView: View {
 
   private var live: [ThreadInfo] {
     model.threads.filter {
-      guard !$0.archived, !$0.isHidden else { return false }
-      switch model.status(of: $0) {
-      case .working, .starting, .needsInput: return true
-      default: return false
-      }
+      !$0.archived && !$0.isHidden && model.existingSession($0.id)?.isBusy == true
     }
     .sorted { a, b in
       let an = model.status(of: a) == .needsInput, bn = model.status(of: b) == .needsInput
@@ -79,7 +75,7 @@ struct MenuBarPanelView: View {
             .buttonStyle(NotificationLinkStyle()).padding(.trailing, 12)
         }
       }
-      NotificationList(onOpen: {}, limit: 4, showHeader: false, width: 320)
+      NotificationList(limit: 4, showHeader: false, width: 320)
       divider
       sectionTitle("Usage")
       UsagePanel()
@@ -122,7 +118,7 @@ private struct MenuThreadRow: View {
         VStack(alignment: .leading, spacing: 1) {
           Text(thread.title).font(Theme.ui(12, .medium)).foregroundStyle(Theme.text).lineLimit(1)
           HStack(spacing: 6) {
-            Text(model.config.agent(thread.agent)?.name ?? thread.agent)
+            Text(model.agentName(thread.agent))
               .font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
             DeviceMark(thread: thread)
           }

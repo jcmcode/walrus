@@ -31,12 +31,13 @@ enum LineDiff {
     var dels = 0
   }
 
-  /// Unified-style diff with `context` lines around changes.
-  @concurrent static func compute(_ source: Source, context: Int = 3) async throws -> Result {
-    try render(source, context: context)
+  /// Unified-style diff with three lines around changes.
+  @concurrent static func compute(_ source: Source) async throws -> Result {
+    try render(source)
   }
 
-  static func render(_ source: Source, context: Int = 3) throws -> Result {
+  static func render(_ source: Source) throws -> Result {
+    let context = 3
     try Task.checkCancellation()
     let a = source.old.map { $0.isEmpty ? [] : $0.components(separatedBy: "\n") } ?? []
     let b = source.new.isEmpty ? [] : source.new.components(separatedBy: "\n")
@@ -127,7 +128,7 @@ struct DiffView: View {
   let oldText: String?
   let newText: String
   var cwd: String? = nil
-  var maxHeight: CGFloat = 320
+  private let maxHeight: CGFloat = 320
   var onOpenFile: ((String) -> Void)? = nil
   @State private var result: LineDiff.Result?
 
@@ -266,12 +267,10 @@ struct DiffView: View {
   /// copied at once, and still without the line numbers.
   private func block(_ diff: LineDiff.Result?, _ lines: [EditDiffLine], minWidth: CGFloat) -> some View {
     let text = blockText(diff, lines)
-    let gutter = text.gutter
-    let code = text.code
     let kinds = lines.map(\.kind)
     return HStack(alignment: .top, spacing: 0) {
-      Text(gutter)
-      Text(code)
+      Text(text.gutter)
+      Text(text.code)
         .textSelection(.enabled)
         .fixedSize()
         .padding(.trailing, 12)
@@ -304,10 +303,10 @@ struct DiffView: View {
   /// colors are resolved when built).
   private final class BlockText {
     let source: LineDiff.Source?
-    let themeKey: Int
+    let themeKey: String
     let gutter: AttributedString
     let code: AttributedString
-    init(source: LineDiff.Source?, themeKey: Int, gutter: AttributedString, code: AttributedString) {
+    init(source: LineDiff.Source?, themeKey: String, gutter: AttributedString, code: AttributedString) {
       self.source = source
       self.themeKey = themeKey
       self.gutter = gutter
@@ -322,28 +321,19 @@ struct DiffView: View {
   }()
 
   private func blockText(_ diff: LineDiff.Result?, _ lines: [EditDiffLine]) -> BlockText {
-    var hasher = Hasher()
-    hasher.combine(Theme.palette.colorCacheKey)
-    let themeKey = hasher.finalize()
+    let themeKey = Theme.palette.colorCacheKey
     if let source = diff?.source,
       let hit = Self.blockTextCache.object(forKey: cacheKey as NSString),
       hit.source == source, hit.themeKey == themeKey
     {
       return hit
     }
-    let digits = max(3, String(lines.compactMap { max($0.oldNo ?? 0, $0.newNo ?? 0) }.max() ?? 0).count)
+    let digits = max(3, String(lines.lazy.map { max($0.oldNo ?? 0, $0.newNo ?? 0) }.max() ?? 0).count)
     var gutter = AttributedString()
     var code = AttributedString()
     for (i, l) in lines.enumerated() {
       let end = i == lines.count - 1 ? "" : "\n"
-      var numbers = AttributedString(
-        l.kind == .gap
-          ? String(repeating: " ", count: 2 * (digits + 1))
-          : Self.number(l.oldNo, digits: digits) + Self.number(l.newNo, digits: digits))
-      numbers.foregroundColor = Theme.textFaint
-      var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
-      sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
-      gutter += numbers + sign
+      gutter += Self.gutter(l, digits: digits, end: end)
       var text = AttributedString((l.kind == .gap ? "⋯" : Self.singleLine(l.text)) + end)
       text.foregroundColor = l.kind == .gap ? Theme.textFaint : l.kind == .del ? Theme.textDim : Theme.text
       code += text
@@ -364,7 +354,7 @@ struct DiffView: View {
     var scalars = Substring(text).unicodeScalars
     if scalars.last == "\r" { scalars.removeLast() }
     guard scalars.contains(where: lineBreaks.contains) else {
-      return scalars.count == text.unicodeScalars.count ? text : String(scalars)
+      return scalars.endIndex == text.endIndex ? text : String(scalars)
     }
     var out = String.UnicodeScalarView()
     for u in scalars {
@@ -386,7 +376,7 @@ struct DiffView: View {
         .background(Theme.sidebar)
     } else {
       HStack(spacing: 0) {
-        gutter(l)
+        Text(Self.gutter(l, digits: 5))
         Text(l.text.isEmpty ? " " : Self.singleLine(l.text))
           .foregroundStyle(l.kind == .del ? Theme.textDim : Theme.text)
           .fixedSize()
@@ -403,12 +393,12 @@ struct DiffView: View {
   /// Both line numbers and the +/− sign as one monospaced `Text`. Edit cards are the
   /// costliest rows to mount when switching threads, and three separately framed
   /// columns per line tripled the views each card built.
-  private func gutter(_ l: EditDiffLine) -> Text {
-    var numbers = AttributedString(Self.number(l.oldNo, digits: 5) + Self.number(l.newNo, digits: 5))
+  private static func gutter(_ l: EditDiffLine, digits: Int, end: String = "") -> AttributedString {
+    var numbers = AttributedString(number(l.oldNo, digits: digits) + number(l.newNo, digits: digits))
     numbers.foregroundColor = Theme.textFaint
-    var sign = AttributedString(l.kind == .add ? " + " : l.kind == .del ? " − " : "   ")
+    var sign = AttributedString((l.kind == .add ? " + " : l.kind == .del ? " − " : "   ") + end)
     sign.foregroundColor = l.kind == .add ? Theme.green : l.kind == .del ? Theme.red : .clear
-    return Text(numbers + sign)
+    return numbers + sign
   }
 
   /// A line number right-aligned in `digits` columns (blank for none), with a trailing space.

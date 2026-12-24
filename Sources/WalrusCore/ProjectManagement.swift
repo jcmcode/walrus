@@ -104,9 +104,9 @@ public enum NewThreadBranch {
   /// so the sheet can still create the worktree. An empty message has no branch.
   public static func derived(from message: String, existing: [String], fallbackID: String = "") -> String? {
     let line = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-    var base = GitHubAssignImpl.slug(line)
+    var base = GitHubAssign.slug(line)
     if base.isEmpty, !line.trimmingCharacters(in: .whitespaces).isEmpty {
-      let id = GitHubAssignImpl.slug(fallbackID)
+      let id = GitHubAssign.slug(fallbackID)
       if !id.isEmpty { base = "thread-\(id)" }
     }
     guard !base.isEmpty else { return nil }

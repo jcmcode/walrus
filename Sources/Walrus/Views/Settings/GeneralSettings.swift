@@ -10,33 +10,30 @@ struct GeneralSettings: View {
     @Bindable var model = model
     SettingsPage {
       SettingsSection("New sessions") {
-        Picker(selection: $model.config.unifiedByDefault) {
+        SettingPicker(
+          .newSessionKind,
+          model.config.unifiedByDefault
+            ? "⌘N opens a chat where you pick the agent and model, and can switch later. ⇧⌘N starts an agent session."
+            : "⌘N asks for the agent first. ⇧⌘N opens a unified chat, where you pick and switch agents in the chat.",
+          selection: $model.config.unifiedByDefault
+        ) {
           Text("Unified chat").tag(true)
           Text("Agent session").tag(false)
-        } label: {
-          SettingLabel(
-            .newSessionKind,
-            model.config.unifiedByDefault
-              ? "⌘N opens a chat where you pick the agent and model, and can switch later. ⇧⌘N starts an agent session."
-              : "⌘N asks for the agent first. ⇧⌘N opens a unified chat, where you pick and switch agents in the chat.")
         }
-        .setting(.newSessionKind)
         SettingToggle(
           .newChatWorktree,
           "On a new branch named from your first message. You can still pick Local in the chat; projects without git always start Local.",
           isOn: $model.config.unifiedWorktreeByDefault)
-        Picker(selection: $model.config.configuredDefaultAgent) {
+        SettingPicker(.defaultAgent, selection: $model.config.configuredDefaultAgent) {
           Text("Automatic").tag(nil as String?)
           ForEach(model.agentChoices(keeping: model.config.configuredDefaultAgent)) { Text($0.name).tag(Optional($0.id)) }
-        } label: {
-          SettingLabel(.defaultAgent)
         }
-        .setting(.defaultAgent)
         SettingToggle(.rememberAgent, isOn: $model.config.rememberLastAgent)
       }
 
       SettingsSection("Worktrees") {
-        Picker(
+        SettingPicker(
+          .worktreeLocation, model.config.usesWorktreeFolder ? nil : "In <repo>.worktrees, beside the project.",
           selection: Binding(
             get: { model.config.usesWorktreeFolder ? "folder" : "sibling" },
             set: { v in
@@ -45,10 +42,7 @@ struct GeneralSettings: View {
         ) {
           Text("Next to the repo").tag("sibling")
           Text("In a folder…").tag("folder")
-        } label: {
-          SettingLabel(.worktreeLocation, model.config.usesWorktreeFolder ? nil : "In <repo>.worktrees, beside the project.")
         }
-        .setting(.worktreeLocation)
         if model.config.usesWorktreeFolder {
           LabeledContent {
             HStack {

@@ -13,9 +13,13 @@ public enum CheckoutProcesses {
   /// The user's processes whose working directory is `root` or inside it, other than this
   /// one. Nil when that couldn't be read: "couldn't tell" must never pass for "nothing runs".
   public static func running(in root: String, timeout: TimeInterval = 5) -> [Running]? {
+    listing(snapshot(timeout: timeout), root: root, own: ProcessInfo.processInfo.processIdentifier)
+  }
+
+  /// One listing for the bulk confirmation. The actual removal asks again per checkout.
+  package static func snapshot(timeout: TimeInterval = 5) -> Shell.Result {
     // `-F pcn`: one field per line, a process's `p` and `c` lines before its files' `n` lines.
-    let r = Shell.run(["/usr/sbin/lsof", "-a", "-u", NSUserName(), "-d", "cwd", "-F", "pcn"], timeout: timeout)
-    return listing(r, root: root, own: ProcessInfo.processInfo.processIdentifier)
+    return Shell.run(["/usr/sbin/lsof", "-a", "-u", NSUserName(), "-d", "cwd", "-F", "pcn"], timeout: timeout)
   }
 
   /// What one lsof run says runs in `root`, or nil when it says nothing reliable.
@@ -30,11 +34,17 @@ public enum CheckoutProcesses {
   }
 
   package static func parse(_ output: String, root: String) -> [Running] {
-    // lsof names the directory as stored on disk (its casing, NFC or NFD), and so does
-    // `realpath` while it exists, so the bytes compare as they are. Where `canonicalPath`
-    // couldn't ask the disk (a part that is missing) the name may be in the other form, so
-    // both are tried. Trailing slashes go: `/` itself holds everything.
+    // lsof may use a different spelling from the caller. Keep the byte matcher for
+    // ambiguous escapes, with a volume-aware comparison for differently cased names.
     let path = Git.canonicalPath(root)
+    let folds = Git.volumeIgnoresCase(path)
+    let key = Git.checkoutKey(path, ignoringCase: folds)
+    func matchesAlias(_ value: Substring) -> Bool {
+      guard folds else { return false }
+      let name = value.contains("\\") || value.contains("^")
+        ? String(decoding: lsofReadings(value).map { $0[0] }.joined(), as: UTF8.self) : String(value)
+      return Git.containsCheckoutKey(key, Git.checkoutKey(name, ignoringCase: true))
+    }
     let bases = Set([path, path.precomposedStringWithCanonicalMapping, path.decomposedStringWithCanonicalMapping].map {
       var bytes = Array($0.utf8)
       while bytes.last == UInt8(ascii: "/") { bytes.removeLast() }
@@ -52,7 +62,9 @@ public enum CheckoutProcesses {
         command = ""
       case "c": command = String(decoding: lsofReadings(value).map { $0[0] }.joined(), as: UTF8.self)
       case "n":
-        if let pid, bases.contains(where: { lsofName(value, isAt: $0) }) { found.append(Running(pid: pid, command: command)) }
+        if let pid, bases.contains(where: { lsofName(value, isAt: $0) }) || matchesAlias(value) {
+          found.append(Running(pid: pid, command: command))
+        }
       default: break
       }
     }

@@ -1,6 +1,93 @@
 import Foundation
 import WalrusCore
 
+func terminalDrawerTests(_ t: T) throws {
+  let thread = UUID()
+  let owner = TerminalOwner.thread(thread)
+  let base = owner.sessionName
+  var drawer = TerminalDrawer(owner: owner)
+  let second = drawer.add(owner: owner)
+  drawer.tabs[1].title = "Tests"
+  let data = try JSONEncoder().encode(drawer)
+  let live = [base, second.sessionName, base + "-1", base + "-other", Tmux.threadSessionName(UUID())]
+  var restores = TerminalDrawer.Restores()
+  func finish(_ request: TerminalDrawer.Restores.Request, data: Data?, sessions: [String]?) -> TerminalDrawer? {
+    restores.finish(request, drawer: request.restore(data: data, sessions: sessions))
+  }
+  let lookup = restores.begin(owner, addingTab: true)
+  t.expect(finish(lookup, data: data, sessions: nil) == nil, "a failed query must not mount or save even from the palette")
+  t.expect(restores.failed.contains(owner), "offer a retry instead of a blank drawer")
+  let retry = restores.begin(owner)
+  let recovered = finish(retry, data: data, sessions: live)
+  t.eq(recovered?.tabs.map(\.title), ["Terminal 1", "Tests", "Terminal 2"])
+  t.eq(recovered?.active, second.id)
+  t.expect(!restores.failed.contains(owner))
+  let empty = restores.begin(owner)
+  t.eq(finish(empty, data: data, sessions: [])?.tabs, [drawer.tabs[0]])
+
+  let removed = restores.begin(owner)
+  restores.cancel(owner)
+  t.expect(finish(removed, data: data, sessions: live) == nil, "removal invalidates even an unloaded drawer")
+  let oldCheckout = restores.begin(owner)
+  restores.cancel(owner)
+  let recreated = restores.begin(owner)
+  t.expect(finish(oldCheckout, data: data, sessions: live) == nil, "recreation reuses the thread ID, never the old lookup")
+  t.eq(finish(recreated, data: nil, sessions: [])?.tabs, [drawer.tabs[0]])
+  let closing = restores.begin(owner, addingTab: true)
+  restores.cancel(owner)
+  let reopened = restores.begin(owner)
+  t.expect(finish(closing, data: data, sessions: live) == nil, "a late palette action cannot add a tab after reopening")
+  t.eq(finish(reopened, data: data, sessions: [base, second.sessionName])?.tabs, drawer.tabs)
+  let superseded = restores.begin(owner)
+  let latest = restores.begin(owner, addingTab: true)
+  t.expect(finish(superseded, data: nil, sessions: nil) == nil && !restores.failed.contains(owner))
+  t.eq(finish(latest, data: data, sessions: [base, second.sessionName])?.tabs.count, 3)
+
+  // Both a chat and a checkout with no chat may have shells from both app versions.
+  let folder = TerminalOwner.folder("/tmp/example-checkout")
+  t.eq(owner.fileName, thread.uuidString + ".json")
+  t.expect(folder.fileName.hasPrefix("f-") && !folder.fileName.contains("/"))
+  for target in [owner, folder] {
+    let numbered = target.sessionName + "-2"
+    let uuid = target.sessionName + "-" + UUID().uuidString.lowercased()
+    let running = [numbered, uuid, Tmux.threadSessionName(UUID()), target.sessionName + "-0"]
+    var first = TerminalDrawer.restore(owner: target, data: nil, sessions: running)
+    t.eq(Set(first.tabs.map(\.sessionName)), [numbered, uuid])
+    first.tabs.sort { $0.sessionName == uuid && $1.sessionName != uuid }
+    first.tabs[0].title = "Server"
+    first.tabs[1].title = "Build"
+    for tab in first.tabs {
+      first.active = tab.id
+      let file = try JSONEncoder().encode(first)
+      let next = TerminalDrawer.restore(owner: target, data: file, sessions: running.reversed())
+      t.eq(next.tabs.map(\.sessionName), [uuid, numbered])
+      t.eq(next.tabs.map(\.title), ["Server", "Build"])
+      t.eq(next.tabs.first { $0.id == next.active }?.sessionName, tab.sessionName)
+      t.expect(!next.tabs.contains { $0.sessionName == target.sessionName }, "the closed first tab stays closed")
+    }
+  }
+  let chatRequest = restores.begin(owner)
+  let folderRequest = restores.begin(folder)
+  restores.cancel(owner)
+  t.expect(finish(chatRequest, data: data, sessions: live) == nil)
+  t.eq(finish(folderRequest, data: nil, sessions: [folder.sessionName])?.tabs.first?.sessionName, folder.sessionName)
+
+  var restored = TerminalDrawer.restore(owner: owner, data: data, sessions: live)
+  t.eq(restored.tabs.map(\.sessionName), Array(live.prefix(3)))
+  t.eq(restored.tabs[1].title, "Tests")
+  t.eq(restored.active, second.id)
+  t.expect(!live.contains(restored.add(owner: owner).sessionName))
+  let gone = TerminalDrawer.restore(owner: owner, data: data, sessions: [base])
+  t.eq(gone.tabs.count, 1)
+  t.eq(gone.active, thread)
+  t.eq(TerminalDrawer.restore(owner: owner, data: data, sessions: [second.sessionName]).tabs.map(\.title), ["Tests"])
+  t.eq(TerminalDrawer.restore(owner: owner, data: Data(), sessions: []).active, thread)
+  let old = TerminalDrawer.restore(owner: owner, data: nil, sessions: [base + "-1", base])
+  t.eq(old.tabs.map(\.title), ["Terminal 1", "Terminal 2"])
+  let mixed = Data(#"{"tabs":[false,{"id":"\#(second.id)","title":"Kept","sessionName":"\#(second.sessionName)"}]}"#.utf8)
+  t.eq(TerminalDrawer.restore(owner: owner, data: mixed, sessions: live).tabs.first?.title, "Kept")
+}
+
 /// The attach command must not depend on how the shared tmux server was started: another
 /// tool on the same socket can start it with a status bar and remain-on-exit.
 func tmuxTests(_ t: T) throws {
@@ -57,6 +144,32 @@ func tmuxTests(_ t: T) throws {
   let other = Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=other:", "#{status} #{remain-on-exit}"])
   t.eq(other.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "on on")
 
+  // Use the real shell command on this private socket. Staging a new launch
+  // must not overwrite the report of a process that was already running.
+  let thread = ThreadInfo(projectID: UUID(), agent: "codex", cwd: "/tmp")
+  let server = SharedMCPServer(project: thread.projectID)
+  let empty = MCPLaunch(ids: []), enabled = MCPLaunch(ids: [server.id])
+  func mount(_ name: String, report: MCPLaunch, attachOnly: Bool = false) {
+    let command = Tmux.attachCommand(name: name, cwd: "/tmp", command: "sleep 90",
+      socket: socket, confDir: confDir, attachOnly: attachOnly, mcp: report)
+    t.expect(Shell.run(["/bin/zsh", "-lc", command]).ok)
+  }
+  t.eq(Tmux.terminalMCP("missing", socket: socket), nil)
+  mount("vanished", report: enabled, attachOnly: true)
+  t.expect(!Tmux.hasSession("vanished", socket: socket))
+  mount("tui-1", report: enabled, attachOnly: true)
+  t.eq(Tmux.terminalMCP("tui-1", socket: socket), .unknown)
+  t.expect(Tmux.TerminalMCP.unknown.notice(for: thread, servers: [])?.contains("Restart") == true)
+  for (name, first, next) in [("off", empty, enabled), ("on", enabled, empty)] {
+    mount(name, report: first)
+    t.eq(Tmux.terminalMCP(name, socket: socket), .launched(first))
+    mount(name, report: next)
+    let restored = Tmux.terminalMCP(name, socket: socket)
+    t.eq(restored, .launched(first))
+    t.eq(restored?.notice(for: thread, servers: first == empty ? [server] : []), MCPLaunch.pending)
+    t.eq(restored?.notice(for: thread, servers: first == empty ? [] : [server]), nil)
+  }
+
   // Copy mode (a scroll up or a drag) must not swallow typing: every key leaves it and
   // reaches the program, and only the mouse keeps tmux's scroll and selection bindings.
   for table in ["copy-mode", "copy-mode-vi"] {
@@ -71,10 +184,9 @@ func tmuxTests(_ t: T) throws {
   // The foreground command of a live session; nil for one that doesn't exist.
   Shell.run([tmux, "-L", socket, "new-session", "-d", "-s", "busy", "sleep 30"])
   var busy: String?
-  for _ in 0..<40 {  // the session's shell needs a moment to exec the command
+  spin(2) {  // the session's shell needs a moment to exec the command
     busy = Tmux.foregroundCommand("busy", socket: socket, timeout: 5)
-    if busy == "sleep" { break }
-    Thread.sleep(forTimeInterval: 0.05)
+    return busy == "sleep"
   }
   t.eq(busy, "sleep")
   t.eq(Tmux.foregroundCommand("missing", socket: socket, timeout: 5), nil)
@@ -92,7 +204,7 @@ func tmuxTests(_ t: T) throws {
   _ = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(
     name: "tui-3", cwd: "/tmp", command: "sh -c 'echo \"$WALRUS_AGENT|$WALRUS_T\" > \(out)'",
     environment: ["WALRUS_AGENT": "1", "WALRUS_T": "a b'c"], socket: socket, confDir: confDir)])
-  for _ in 0..<50 where !FileManager.default.fileExists(atPath: out) { usleep(20_000) }
+  spin(1) { FileManager.default.fileExists(atPath: out) }
   t.eq((try? String(contentsOfFile: out, encoding: .utf8))?.trimmingCharacters(in: .newlines), "1|a b'c")
   let global = Shell.run([tmux, "-L", socket, "show-environment", "-g"]).stdout
   t.expect(!global.contains("WALRUS_AGENT") && !global.contains("WALRUS_T="), "session-scoped only")

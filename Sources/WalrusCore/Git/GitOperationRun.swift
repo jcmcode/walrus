@@ -185,7 +185,7 @@ extension Git {
       throw GitOperationFailure.changed
     }
     if operationInProgress(target) { throw GitError(unfinishedMessage(target)) }
-    let recovery = try removeWorktreeKeepingThreads(path: target).get()
+    let recovery = try removeWorktreeSaving(path: target, keepNotes: true, checkoutLocked: true).get().recoveryBranch
     var message = "Removed \(shownPath(target))."
     if let branch = tree.branch { message += " \(branch) is kept." }
     if let recovery {

@@ -236,6 +236,8 @@ final class MarkdownDocument: Identifiable {
   @ObservationIgnored var restored = false
   /// The line to put the caret on once a restored file is first shown.
   @ObservationIgnored var restoredLine: Int?
+  /// Only read, in Agents (`FileReader`): its text can be selected and copied.
+  @ObservationIgnored var readOnly = false
   /// Go to definition and back, which open other files.
   @ObservationIgnored var editorActions: EditorActions?
   @ObservationIgnored var onSaved: ((MarkdownDocument) -> Void)?
@@ -528,6 +530,7 @@ final class MarkdownDocument: Identifiable {
   @discardableResult
   func write(to dest: URL) -> Bool {
     guard canSave else { return false }
+    let dest = dest.standardizedFileURL
     if let blocked = writeBlocker?(dest) {
       saveError = blocked
       return false
@@ -543,7 +546,7 @@ final class MarkdownDocument: Identifiable {
         saveError = "Its folder no longer exists. Use Save As to keep your edits."
         return false
       }
-      let expected = url == dest.standardizedFileURL ? savedTarget : nil
+      let expected = url == dest ? savedTarget : nil
       savedTarget = try ScratchFile.write(snapshot, to: dest, expectedTarget: expected)
     } catch {
       saveError = "Couldn't save: \(error.localizedDescription)"
@@ -554,10 +557,10 @@ final class MarkdownDocument: Identifiable {
     missing = false
     overriddenDisk = nil
     flagged = nil
-    let moved = url != dest.standardizedFileURL
+    let moved = url != dest
     if moved { onMoved?(self) }
     let wasCode = isCode
-    url = dest.standardizedFileURL
+    url = dest
     if wasCode, !isCode {
       // Its editor goes off screen for good, and `close()` won't know it had one. What it shows
       // holds the document, which holds it.
@@ -622,7 +625,8 @@ enum MarkdownPanelActions {
     if doc.saveWaiters != nil {
       // A blocking caller (quit) can't wait for the pending save; it reveals the document.
       if blocking { return done(false) }
-      return doc.saveWaiters?.append(done) ?? ()
+      doc.saveWaiters?.append(done)
+      return
     }
     doc.saveWaiters = [done]
     func finish(_ saved: Bool) {
@@ -635,12 +639,10 @@ enum MarkdownPanelActions {
       guard doc.canSave else { return finish(false) }
       guard doc.isDirty else { return finish(true) }
       guard conflict else { return finish(write()) }
-      let alert = NSAlert()
-      alert.messageText = "\(doc.title) changed on disk"
-      alert.informativeText = "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours."
-      alert.addButton(withTitle: "Cancel")
-      let overwrite = alert.addButton(withTitle: "Overwrite")
-      overwrite.hasDestructiveAction = true
+      let alert = NSAlert(
+        "\(doc.title) changed on disk",
+        "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours.",
+        buttons: ["Cancel", "Overwrite"], destructive: 1)
       alert.run(on: window) { response in
         finish(response == .alertSecondButtonReturn ? write() : false)
       }
@@ -676,8 +678,23 @@ enum MarkdownPanelActions {
 }
 
 extension NSAlert {
+  /// Builds an alert with an optional destructive button index in `buttons`.
+  convenience init(
+    _ title: String, _ message: String, style: NSAlert.Style = .warning,
+    buttons: [String] = [], destructive: Int? = nil
+  ) {
+    self.init()
+    alertStyle = style
+    messageText = title
+    informativeText = message
+    for (i, label) in buttons.enumerated() {
+      let button = addButton(withTitle: label)
+      if i == destructive { button.hasDestructiveAction = true }
+    }
+  }
+
   /// A sheet on `window` when it can take one, else modal. `handle` gets the answer either way.
-  @MainActor func run(on window: NSWindow?, _ handle: @escaping (NSApplication.ModalResponse) -> Void) {
+  @MainActor func run(on window: NSWindow?, _ handle: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
     if let window, window.attachedSheet == nil {
       beginSheetModal(for: window, completionHandler: handle)
     } else {

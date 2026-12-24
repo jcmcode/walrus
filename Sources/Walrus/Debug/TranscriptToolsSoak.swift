@@ -18,7 +18,7 @@ enum TranscriptToolsSoak {
       print("layout-soak: \(message)")
       exit(1)
     }
-    func spin(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    func spin(_ seconds: TimeInterval) { Snapshots.spin(seconds) }
     guard let controller = TranscriptCommands.shared.controller(for: session.thread.id) else {
       fail("the transcript never registered for commands")
     }
@@ -29,7 +29,7 @@ enum TranscriptToolsSoak {
       scrolling.visibleOffset(
         ofRow: rows[index].id, in: TranscriptNavigation.location(of: index, rowCount: rows.count).page)
     }
-    func top() -> Int? { scrolling.topRow(in: rows.map(\.id))?.index }
+    func top() -> Int? { scrolling.topRow(in: rows)?.index }
 
     // Previous prompt, from the latest output back across several pages.
     scrolling.jumpToLatest()

@@ -59,16 +59,24 @@ enum OpenInTerminal {
   /// Resolve the displayed command and its private bridge flags once, when a terminal launches.
   static func launchCommand(for session: ThreadSession, model: AppModel) async -> TerminalLaunch {
     let thread = session.thread, spec = session.spec
+    let name = sessionName(thread)
+    if await Task.detached(priority: .userInitiated, operation: { Tmux.available && Tmux.hasSession(name) }).value {
+      return TerminalLaunch(label: spec.tuiCommand ?? spec.id, command: "", attachOnly: true)
+    }
+    if let store = model.projectSkills.store, let project = model.project(for: thread) {
+      await store.prepareLaunch(thread, project: project)
+    }
     let prompt = AgentTUIState.shared.initialPrompt[thread.id]
     let base = await Task.detached(priority: .userInitiated) {
       command(for: thread, spec: spec, initialPrompt: prompt) { ClaudeSessions.exists(id: $0, cwd: $1) }
     }.value
     var launch = base
+    var revision: MCPLaunch?
     if !Task.isCancelled {
       if let host = model.sessionHost {
-        launch = (try? await host.tui(base, thread: thread)) ?? base
+        launch = (try? await host.tui(base, thread: thread) { revision = $0 }) ?? base
       } else {
-        launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread)
+        launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread) { revision = $0 }
       }
     }
     launch = ACPAgent.trustingWorkspace(tuiCommand: launch)
@@ -79,12 +87,11 @@ enum OpenInTerminal {
     if let path = await Task.detached(operation: { AgentShims.prepending(to: Shell.environment["PATH"]) }).value {
       environment["PATH"] = path
       if tuiExecutable(spec) == "codex" {
-        let space = launch.firstIndex(of: " ") ?? launch.endIndex
         let flags = AgentShims.codexFlags(path: path).map(Shell.quote).joined(separator: " ")
-        launch = String(launch[..<space]) + " " + flags + String(launch[space...])
+        launch = CommandLine.inserting(flags, afterFirstWordOf: launch)
       }
     }
-    return TerminalLaunch(label: base, command: launch, environment: environment)
+    return TerminalLaunch(label: base, command: launch, environment: environment, mcp: revision ?? MCPLaunch(ids: []))
   }
 
   /// Agents whose TUI takes a first prompt as a positional argument.
@@ -98,7 +105,7 @@ enum OpenInTerminal {
   }
 
   private nonisolated static func tuiExecutable(_ spec: AgentSpec) -> String {
-    let cmd = (spec.tuiCommand ?? spec.id).split(separator: " ").first.map(String.init) ?? ""
+    let cmd = CommandLine.split(spec.tuiCommand ?? spec.id).first ?? ""
     return (cmd as NSString).lastPathComponent
   }
 
@@ -191,6 +198,7 @@ enum OpenInTerminal {
   }
 
   static func setTerminalUI(_ on: Bool, session: ThreadSession, model: AppModel) {
+    TranscriptCommands.shared.userActed(goingTo: session.thread.id)
     if on { open(session: session, model: model) } else { resumeHere(session: session, model: model) }
   }
 

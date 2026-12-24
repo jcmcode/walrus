@@ -33,6 +33,17 @@ func usageMonitorTests(_ t: T) throws {
       try JSONEncoder().encode([complete]).write(to: input, options: .atomic)
     }
 
+    let background = UsageMonitor(hub: UsageHub(), cacheDir: dir.appendingPathComponent("background")) {
+      [UsageSnapshot(agent: "codex", gauges: [UsageGauge(label: "5h", percent: 93)], updated: time)]
+    }
+    background.probeAgents = []
+    background.probesPaused = true
+    background.start(interval: 5)
+    eventually("local limit reaches the UI while scheduled probes are paused") {
+      background.snapshots.first?.gauges.first?.percent == 93
+    }
+    background.stop()
+
     let firstHub = UsageHub()
     let first = launch(firstHub)
     firstHub.report(agent: agent, gauge: gauge("5h", 10), at: time)

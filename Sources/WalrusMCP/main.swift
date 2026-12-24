@@ -194,10 +194,40 @@ private let idempotentTools: Set<String> = ["list_agents", "agent_status", "wait
 // MARK: - Main loop
 
 signal(SIGPIPE, SIG_IGN)
+private var bridgeEnvironment = ProcessInfo.processInfo.environment
 
 // Bundle creation and installation run before an agent session or its bridge exists.
 do {
   let args = Array(CommandLine.arguments.dropFirst())
+  if args.first == "--shared-mcp" {
+    let directory: URL
+    if args.count == 2 {
+      // A helper inherits the agent's environment. Never let a redirected
+      // HOME or CFFIXED_USER_HOME select a different set of commands.
+      guard let home = getpwuid(getuid())?.pointee.pw_dir else { exit(1) }
+      directory = Paths.supportDir
+      let trusted = URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Library/Application Support/walrus")
+      guard directory.standardizedFileURL.path == trusted.standardizedFileURL.path else { exit(1) }
+    } else {
+      #if DEBUG
+      guard args.count == 4, args[2] == "--test-support-dir", args[3].hasPrefix("/") else { exit(1) }
+      directory = URL(fileURLWithPath: args[3], isDirectory: true)
+      #else
+      exit(1)
+      #endif
+    }
+    guard let id = UUID(uuidString: args[1]),
+      let servers = try? SharedMCPStore(directory: directory).read().servers,
+      let server = servers.first(where: { $0.id == id }) else { exit(1) }
+    if !server.isHTTP { try server.execute() }
+    runHTTPServer(server)
+  }
+  if args.first == "--codex-bridge" {
+    guard args.count == 2, args[1].hasPrefix("/"), let data = try? PrivateMCPFile.read(URL(fileURLWithPath: args[1])),
+      let env = try? JSON.parse(data), let socket = env["WALRUS_BRIDGE_SOCK"]?.string,
+      let token = env["WALRUS_BRIDGE_TOKEN"]?.string else { exit(1) }
+    bridgeEnvironment = ["WALRUS_BRIDGE_SOCK": socket, "WALRUS_BRIDGE_TOKEN": token]
+  }
   if args.count == 2, args[0] == "--prepare-update" {
     try prepareInstalledAppForUpdate(at: args[1])
     exit(0)
@@ -231,9 +261,8 @@ do {
   exit(1)
 }
 
-let env = ProcessInfo.processInfo.environment
-guard let sockPath = env["WALRUS_BRIDGE_SOCK"], !sockPath.isEmpty,
-  let token = env["WALRUS_BRIDGE_TOKEN"], !token.isEmpty
+guard let sockPath = bridgeEnvironment["WALRUS_BRIDGE_SOCK"], !sockPath.isEmpty,
+  let token = bridgeEnvironment["WALRUS_BRIDGE_TOKEN"], !token.isEmpty
 else {
   writeLog("missing WALRUS_BRIDGE_SOCK or WALRUS_BRIDGE_TOKEN")
   exit(2)
@@ -324,14 +353,17 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
     reply(["tools": .array(tools)])
 
   case "prompts/list":
-    reply(["prompts": [["name": .string(SubagentSkill.skillName), "description": .string(SubagentSkill.skillDescription)]]])
+    let prompt = SubagentSkill.prompt(fetchMeta())
+    reply(["prompts": .array(prompt.map {
+      [["name": .string(SubagentSkill.skillName), "description": .string($0.description)]]
+    } ?? [])])
 
   case "prompts/get":
     let name = params["name"]?.string ?? ""
-    guard name == SubagentSkill.skillName else { return fail(RPCError.invalidParams, "Unknown prompt: \(name)") }
+    guard name == SubagentSkill.skillName, let prompt = SubagentSkill.prompt(fetchMeta()) else { return fail(RPCError.invalidParams, "Unknown prompt: \(name)") }
     reply([
-      "description": .string(SubagentSkill.skillDescription),
-      "messages": [["role": "user", "content": ["type": "text", "text": .string(SubagentSkill.skillMarkdown)]]],
+      "description": .string(prompt.description),
+      "messages": [["role": "user", "content": ["type": "text", "text": .string(prompt.text)]]],
     ])
 
   case "tools/call":
@@ -389,3 +421,43 @@ while true {
 
 _ = inFlight.wait(timeout: .now() + 2)
 client.close()
+
+/// Keep private headers inside this process even for adapters that put their
+/// entire MCP configuration in argv. EOF from the agent ends outstanding calls.
+private func runHTTPServer(_ server: SharedMCPServer) -> Never {
+  let http = MCPHTTP(server)
+  DispatchQueue.global().async {
+    // Allow pipelined stdin without letting later requests overtake either
+    // handshake step. Afterwards a cancellation must be able to pass a slow call.
+    var ready: Task<Void, Never>?
+    let active = DispatchGroup()
+    while let line = readLine() {
+      guard let message = try? JSON.parse(line) else { continue }
+      active.enter()
+      let work = Task { [ready] in
+        defer { active.leave() }
+        await ready?.value
+        do {
+          let response = try await http.post(message) { event in
+            if let parsed = RPCMessage.parse(event) { writeMessage(parsed) }
+          }
+          if let response, let parsed = RPCMessage.parse(response) { writeMessage(parsed) }
+        } catch {
+          if message["method"] != nil, let id = RPCID(message["id"]) {
+            writeMessage(.response(id: id, result: nil, error: RPCError(code: -32603, message: "MCP HTTP request failed.")))
+          }
+        }
+      }
+      if message["method"] == "initialize" || message["method"] == "notifications/initialized" { ready = work }
+    }
+    // Drain replies already on the wire and best-effort DELETE the session.
+    // A server that never finishes a tool call cannot keep the helper alive.
+    _ = active.wait(timeout: .now() + 2)
+    let ended = DispatchSemaphore(value: 0)
+    Task { await http.endSession(); ended.signal() }
+    _ = ended.wait(timeout: .now() + 1)
+    http.close()
+    exit(0)
+  }
+  dispatchMain()
+}

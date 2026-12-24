@@ -53,11 +53,6 @@ public enum JSON: Codable, Hashable, Sendable {
     return nil
   }
 
-  public subscript(index: Int) -> JSON? {
-    if case .array(let a) = self, a.indices.contains(index) { return a[index] }
-    return nil
-  }
-
   public var string: String? {
     if case .string(let s) = self { return s }
     return nil

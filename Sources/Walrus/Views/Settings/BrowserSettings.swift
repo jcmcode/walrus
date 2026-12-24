@@ -2,7 +2,7 @@ import SwiftUI
 import WalrusBrowser
 import WalrusCore
 
-/// Settings → Browser: the built-in browser agents drive through the walrus MCP's `browser_*` tools.
+/// Settings › Browser: the built-in browser agents drive through the walrus MCP's `browser_*` tools.
 struct BrowserSettings: View {
   @Environment(AppModel.self) private var model
   @State private var applyStatus: String?
@@ -41,6 +41,16 @@ struct BrowserSettings: View {
           "When off, agents can only open \(BrowserURLPolicy.localNames). Turning it off also leaves any page that's on another site.",
           isOn: $model.config.browserAllowExternal)
           .disabled(!model.config.browserEnabled)
+      }
+
+      SettingsSection(
+        SettingID.browserTools.title,
+        note: "Click the status line in the browser’s pane to see what the agent did."
+      ) {
+        VStack(alignment: .leading, spacing: 5) {
+          ForEach(BrowserTools.all) { Text($0.summary) }
+        }
+        .setting(.browserTools)
       }
 
       SettingsSection(SettingID.openBrowsers.title) {

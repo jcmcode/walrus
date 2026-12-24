@@ -14,10 +14,7 @@ enum CSVChatChecks {
       let linked = dir.appendingPathComponent("worktree")
       let external = dir.appendingPathComponent("external")
       try fm.createDirectory(at: repo, withIntermediateDirectories: true)
-      func git(_ arguments: [String]) throws {
-        let result = Shell.run(["git", "-c", "core.hooksPath=/dev/null"] + arguments, cwd: repo.path)
-        if !result.ok { throw GitError(result.stderr) }
-      }
+      func git(_ arguments: [String]) throws { try Snapshots.git(repo.path, arguments) }
       try git(["init", "-q", "-b", "main"])
       try git(["worktree", "add", "--orphan", "-b", "inventory", linked.path])
       try git(["worktree", "add", "--orphan", "-b", "unmanaged", external.path])
@@ -40,7 +37,7 @@ enum CSVChatChecks {
       let navigator = SubagentNavigator.shared
       navigator.open(.session(threadID: child.id), owner: owner.id)
       defer { navigator.close() }
-      model.openFile("counts.csv", in: child.id)
+      model.openInCode("counts.csv", in: child.id)
       guard navigator.path.isEmpty, navigator.ownerThreadID == nil,
         let dock = model.markdownDock, dock.isShown, let doc = dock.selected,
         doc.discussionThread == child.id, doc.text.contains("Pin,4")

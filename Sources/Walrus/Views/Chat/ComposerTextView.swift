@@ -14,6 +14,17 @@ enum ComposerKey { case enter, tab, backtab, escape, up, down, deleteBackward }
 final class ComposerEditorSync {
   /// The draft revision whose text the view last installed (or already showed).
   var installed = 0
+  let suggestions = SuggestionState()
+  weak var textView: NSTextView?
+  var selection = NSRange(location: 0, length: 0)
+  var completion: (text: String, cursor: Int)?
+
+  func cursor(in text: String) -> Int {
+    if completion?.text == text, let completion { return completion.cursor }
+    guard text == buffer else { return text.utf16.count }
+    return selection.length == 0 ? selection.location : -1
+  }
+
   /// The view's contents as of the last install or edit.
   var buffer = ""
   /// The view's contents just before the edit being reported to the binding.
@@ -41,7 +52,7 @@ struct ComposerTextView: NSViewRepresentable {
   /// The draft revision `text` belongs to, and where the view reports what it installed.
   var revision = 0
   var sync: ComposerEditorSync?
-  var maxLines = 12
+  private static let maxLines: CGFloat = 12
   /// Gets the key and its modifiers (only ⇧⌃⌥⌘); returns true if it consumed the key.
   var onKey: (ComposerKey, NSEvent.ModifierFlags) -> Bool
   var onAttach: (DroppedContent) -> Void
@@ -83,6 +94,9 @@ struct ComposerTextView: NSViewRepresentable {
     scroll.documentView = tv
     context.coordinator.applyStyleIfNeeded(tv)
     tv.string = text
+    tv.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+    sync?.textView = tv
+    sync?.selection = tv.selectedRange()
     sync?.installed = revision
     sync?.buffer = text
     context.coordinator.recomputeHeight(tv)
@@ -91,11 +105,10 @@ struct ComposerTextView: NSViewRepresentable {
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     let coordinator = context.coordinator
-    var needsLayout = coordinator.parent.maxLines != maxLines
     coordinator.parent = self
     coordinator.covered = context.environment.workspaceCovered
     guard let tv = scroll.documentView as? ComposerNSTextView else { return }
-    if coordinator.applyStyleIfNeeded(tv) { needsLayout = true }
+    var needsLayout = coordinator.applyStyleIfNeeded(tv)
     if tv.isEditable != isEnabled {
       tv.isEditable = isEnabled
       tv.isSelectable = isEnabled
@@ -105,13 +118,16 @@ struct ComposerTextView: NSViewRepresentable {
       // Sent, cleared, or replaced (history, completion): earlier undo steps no longer apply.
       tv.breakUndoCoalescing()
       coordinator.undo.removeAllActions()
+      let cursor = sync?.completion.flatMap { $0.text == text ? $0.cursor : nil } ?? text.utf16.count
       tv.string = text
       needsLayout = true
-      tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+      tv.setSelectedRange(NSRange(location: cursor, length: 0))
       tv.scrollRangeToVisible(tv.selectedRange())
     }
     if tv.string == text, let sync {
       sync.installed = revision
+      sync.selection = tv.selectedRange()
+      sync.completion = nil
       sync.buffer = text
     }
     if needsLayout { coordinator.recomputeHeight(tv) }
@@ -179,9 +195,28 @@ struct ComposerTextView: NSViewRepresentable {
       return true
     }
 
+    func textViewDidChangeSelection(_ notification: Notification) {
+      // During an edit textDidChange records the new selection with the text.
+      // An install from SwiftUI also sets the selection before updating buffer.
+      guard let tv = notification.object as? NSTextView, let sync = parent.sync,
+        tv.string == sync.buffer, sync.selection != tv.selectedRange() else { return }
+      let previous = sync.cursor(in: sync.buffer)
+      sync.selection = tv.selectedRange()
+      sync.suggestions.pending = nil
+      if Mentions.active(in: sync.buffer, cursor: previous) != nil
+        || Mentions.active(in: sync.buffer, cursor: sync.cursor(in: sync.buffer)) != nil
+      {
+        sync.suggestions.index = 0
+        sync.suggestions.selectionRevision += 1
+      }
+    }
+
     func textDidChange(_ notification: Notification) {
       guard let tv = notification.object as? NSTextView else { return }
       if let sync = parent.sync {
+        sync.selection = tv.selectedRange()
+        sync.completion = nil
+        sync.suggestions.pending = nil
         sync.editedFrom = sync.buffer
         sync.buffer = tv.string
       }
@@ -196,7 +231,7 @@ struct ComposerTextView: NSViewRepresentable {
       lm.ensureLayout(for: tc)
       let line = lm.defaultLineHeight(for: tv.font ?? ComposerTextView.nsFont()) + 2
       let used = max(lm.usedRect(for: tc).height, line)
-      let h = ceil(min(used, line * CGFloat(parent.maxLines)))
+      let h = ceil(min(used, line * ComposerTextView.maxLines))
       if pendingHeight != nil {
         pendingHeight = h
         return
@@ -330,6 +365,11 @@ final class ComposerNSTextView: NSTextView {
   /// terminal (`WalrusTerminalView`): otherwise the keyboard stayed wherever it was before.
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isEditable }
 
+  override func mouseDown(with event: NSEvent) {
+    TranscriptCommands.shared.userActed()
+    super.mouseDown(with: event)
+  }
+
   override func becomeFirstResponder() -> Bool {
     let ok = super.becomeFirstResponder()
     if ok { coordinator?.syncFocus(self) }
@@ -420,6 +460,8 @@ final class ComposerNSTextView: NSTextView {
   // (text), decided once on entry so the AppKit callbacks stay paired.
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    // Under a file being read, AppKit still offers it the drag.
+    guard coordinator?.covered != true else { return [] }
     interceptingDrag = isEditable && AttachmentPayload.canAttach(from: sender.draggingPasteboard)
     guard interceptingDrag else { return isEditable ? super.draggingEntered(sender) : [] }
     coordinator?.setDropTargeted(true)
@@ -427,7 +469,7 @@ final class ComposerNSTextView: NSTextView {
   }
 
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard isEditable else { return [] }
+    guard isEditable, coordinator?.covered != true else { return [] }
     return interceptingDrag ? .copy : super.draggingUpdated(sender)
   }
 
@@ -450,7 +492,7 @@ final class ComposerNSTextView: NSTextView {
 
   override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
     guard isEditable else { return false }
-    return interceptingDrag ? true : super.prepareForDragOperation(sender)
+    return interceptingDrag || super.prepareForDragOperation(sender)
   }
 
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {

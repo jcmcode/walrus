@@ -524,7 +524,7 @@ struct GitHubItemDetailContent: View {
         Button("Assign to \(a.name)") { model.assign(item, in: project, agent: a.id) }
       }
     } label: {
-      GitScreenButton.face(prominent: prominent, corners: .trailing) {
+      GitButtonFace(prominent: prominent, corners: .trailing) {
         Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
       }
     }

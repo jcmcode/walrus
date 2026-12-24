@@ -225,10 +225,7 @@ extension AppModel {
 
   func askFailed(_ why: String) {
     if Snapshots.isIsolatedRun { return print("ask failed: \(why)") }
-    let alert = NSAlert()
-    alert.messageText = "Nothing was sent"
-    alert.informativeText = why
-    alert.run(on: mainWindow) { _ in }
+    NSAlert("Nothing was sent", why).run(on: mainWindow)
   }
 
   /// Bring the chat something was just sent to into view, unless it is: from a maximized editor
@@ -449,6 +446,7 @@ extension AppModel {
         dock.replace(old, with: doc)
         old.close()
       }
+      moveReaders(from: from, to: url)
       return nil
     }
   }
@@ -472,6 +470,7 @@ extension AppModel {
     guard !open.contains(where: \.1.isDirty) else { return "\(url.lastPathComponent) has unsaved changes. Save or close it first." }
     do { try FileManager.default.trashItem(at: url, resultingItemURL: nil) } catch { return error.localizedDescription }
     for (dock, doc) in open { removeMarkdown(doc, from: dock) }
+    moveReaders(from: url, to: nil)
     return nil
   }
 }

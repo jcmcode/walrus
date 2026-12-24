@@ -190,7 +190,16 @@ func gitOperationRunTests(_ t: T) throws {
       t.expect(message.contains("another Git operation"), message)
     } else { t.fail("removed a folder in use") }
     close(lock)
+    let nested = path + "/nested"
+    try git(path, ["init", "-q", nested])
+    t.expect(!Git.planOperation(.removeWorktree(path: path), cwd: dir).canRun)
+    if case .success = run(plan(.removeWorktree(path: path), dir)) { t.fail("removed a nested repository") }
+    try FileManager.default.removeItem(atPath: nested)
+    var steps = [Git.RemovalStep]()
+    Git.removalCheckpoint = { steps.append($0) }
+    defer { Git.removalCheckpoint = nil }
     let gone = try run(plan(.removeWorktree(path: path), dir)).get()
+    t.eq(steps, Git.RemovalStep.allCases)
     t.expect(!FileManager.default.fileExists(atPath: path))
     t.expect(gone.message.contains("side is kept.") && gone.message.contains("walrus-wt-delete-1"), gone.message)
     t.eq(rev(dir, ["rev-parse", "side"]), start)
@@ -299,13 +308,13 @@ func gitOperationRunTests(_ t: T) throws {
     blocked = merge
     blocked.conflicts = .init(paths: ["a.txt"])
     refuses(blocked, "a.txt")
-    refuses(merge, nil) { try? git(dir, ["commit", "-q", "--allow-empty", "-m", "agent"]) }
-    refuses(mergePlan("topic", into: "main", dir), nil) { try? git(dir, ["branch", "-f", "topic", "topic~1"]) }
-    refuses(mergePlan("topic", into: "main", dir), nil) { try? git(dir, ["switch", "-q", "topic"]) }
+    refuses(merge, nil) { _ = try? git(dir, ["commit", "-q", "--allow-empty", "-m", "agent"]) }
+    refuses(mergePlan("topic", into: "main", dir), nil) { _ = try? git(dir, ["branch", "-f", "topic", "topic~1"]) }
+    refuses(mergePlan("topic", into: "main", dir), nil) { _ = try? git(dir, ["switch", "-q", "topic"]) }
     try git(dir, ["switch", "-q", "main"])
     refuses(mergePlan("topic", into: "main", dir), "uncommitted edits") { write(dir, "a.txt", "agent\n") }
     try git(dir, ["restore", "a.txt"])
-    refuses(mergePlan("topic", into: "main", dir), "unfinished") { try? git(dir, ["bisect", "start"]) }
+    refuses(mergePlan("topic", into: "main", dir), "unfinished") { _ = try? git(dir, ["bisect", "start"]) }
     try git(dir, ["bisect", "reset"])
     var bare = merge
     bare.tips = [:]

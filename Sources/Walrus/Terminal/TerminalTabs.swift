@@ -2,20 +2,7 @@ import Observation
 import SwiftUI
 import WalrusCore
 
-/// Whose terminals these are. A chat has its own, so two chats in one checkout don't share a
-/// shell; a checkout no chat works in has them by its path.
-enum TerminalOwner: Hashable {
-  case thread(UUID)
-  case folder(String)
-
-  /// The tmux session of the first tab. The others add `-1`, `-2`, …
-  var sessionName: String {
-    switch self {
-    case .thread(let id): Tmux.threadSessionName(id)
-    case .folder(let path): Tmux.folderSessionName(path)
-    }
-  }
-}
+typealias TerminalTabItem = TerminalDrawer.Tab
 
 /// What the terminal panel shows: an owner's tabs, and the folder their shells start in.
 struct TerminalPlace: Hashable, Identifiable {
@@ -33,105 +20,140 @@ struct TerminalPlace: Hashable, Identifiable {
   var thread: UUID? { if case .thread(let id) = owner { id } else { nil } }
 }
 
-struct TerminalTabItem: Identifiable, Equatable {
-  let sessionName: String
-  let number: Int
-  /// The user's own name for it.
-  var name: String?
-  /// The last command Walrus ran in it, so running it again comes back here.
-  var command: String?
-  var id: String { sessionName }
-  var title: String { name ?? command ?? "Terminal \(number)" }
-}
-
-/// The terminal panel's tabs, per chat or checkout. The shells are tmux sessions and outlive
-/// the app; `adopt` finds the ones left by an earlier launch.
+/// A panel can follow a different chat while tmux is answering. Only the
+/// current lookup for that owner may mount panes or replace its saved tabs.
 @MainActor
 @Observable
 final class TerminalTabStore {
-  static let shared = TerminalTabStore()
-  private var tabsByOwner: [TerminalOwner: [TerminalTabItem]] = [:]
-  private var activeByOwner: [TerminalOwner: String] = [:]
-  /// The places whose terminals stay mounted, newest first, so going back and forth between
-  /// chats doesn't attach to their shells again each time.
+  static let shared = TerminalTabStore(directory: Snapshots.isIsolatedRun ? nil : Paths.supportDir.appendingPathComponent("terminal-tabs"))
+  private let directory: URL?
+  private let writes = DispatchQueue(label: "walrus.terminal-tabs", qos: .utility)
+  private var drawers: [TerminalOwner: TerminalDrawer] = [:]
+  private(set) var restores = TerminalDrawer.Restores()
+  @ObservationIgnored private(set) var lookups: [TerminalOwner: Task<Bool, Never>] = [:]
   private(set) var mounted: [TerminalPlace] = []
-  /// Highest number given out. Never reused: a closed tab's session may still be on its way out.
-  @ObservationIgnored private var counters: [TerminalOwner: Int] = [:]
-  @ObservationIgnored private var adopted: Set<TerminalOwner> = []
   static let mountedLimit = 6
 
-  /// Read-only, so safe to call from a view's body: the first tab is there before it is stored.
-  func tabs(for place: TerminalPlace) -> [TerminalTabItem] {
-    if let list = tabsByOwner[place.owner], !list.isEmpty { return list }
-    return [TerminalTabItem(sessionName: place.owner.sessionName, number: 1)]
+  init(directory: URL?) { self.directory = directory }
+
+  func ready(_ owner: TerminalOwner) -> Bool { drawers[owner] != nil }
+
+  /// Open, the panel following a chat, and Run all share one lookup.
+  func prepare(_ place: TerminalPlace, model: AppModel, addingTab: Bool = false) {
+    let owner = place.owner
+    guard model.terminalUnavailable(place) == nil else { return }
+    if ready(owner) {
+      if addingTab { addTab(for: place) }
+      return
+    }
+    guard addingTab || restores.pending[owner] == nil && !restores.failed.contains(owner) else { return }
+    let request = begin(owner, addingTab: addingTab)
+    guard TerminalCache.startsShells else {
+      finish(request, drawer: request.restore(data: nil, sessions: []))
+      return
+    }
+    let file = directory?.appendingPathComponent(owner.fileName)
+    lookups[owner] = Task { [weak model, writes] in
+      let result = await Task.detached {
+        let data = writes.sync { file.flatMap { try? Data(contentsOf: $0) } }
+        return request.restore(data: data, sessions: Tmux.checkedSessions())
+      }.value
+      guard !Task.isCancelled, restores.pending[owner] == request else { return false }
+      guard let model, model.showTerminal, model.terminalPlace == place, model.terminalUnavailable(place) == nil,
+        place.thread.map(model.isAvailable) ?? true else {
+        cancelRestore(owner)
+        return false
+      }
+      finish(request, drawer: result)
+      if ready(owner) { TerminalCache.shared.restored(owner, active: activeTab(for: place).sessionName) }
+      return ready(owner)
+    }
   }
 
+  func begin(_ owner: TerminalOwner, addingTab: Bool = false) -> TerminalDrawer.Restores.Request {
+    lookups.removeValue(forKey: owner)?.cancel()
+    return restores.begin(owner, addingTab: addingTab)
+  }
+
+  func finish(_ request: TerminalDrawer.Restores.Request, drawer: TerminalDrawer?) {
+    guard restores.pending[request.owner] == request else { return }
+    lookups[request.owner] = nil
+    guard let drawer = restores.finish(request, drawer: drawer) else { return }
+    drawers[request.owner] = drawer
+    save(request.owner)
+  }
+
+  func cancelRestore(_ owner: TerminalOwner) {
+    lookups.removeValue(forKey: owner)?.cancel()
+    restores.cancel(owner)
+  }
+
+  func cancelRestores(in root: String, threads: Set<UUID>) {
+    for owner in restores.pending.keys {
+      switch owner {
+      case .thread(let id) where threads.contains(id): cancelRestore(owner)
+      case .folder(let path) where Git.path(path, isInside: root): cancelRestore(owner)
+      default: break
+      }
+    }
+  }
+
+  private func save(_ owner: TerminalOwner) {
+    guard let directory, let drawer = drawers[owner] else { return }
+    writes.async {
+      try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      try? JSONEncoder().encode(drawer).write(to: directory.appendingPathComponent(owner.fileName), options: .atomic)
+    }
+  }
+
+  func flush() { writes.sync {} }
+
+  func tabs(for place: TerminalPlace) -> [TerminalTabItem] { drawers[place.owner]?.tabs ?? [] }
+
+  /// Output requests can address the setup shell before the panel has ever opened.
+  /// The panel itself only attaches to restored tabs.
   func activeTab(for place: TerminalPlace) -> TerminalTabItem {
-    let list = tabs(for: place)
-    return list.first { $0.id == activeByOwner[place.owner] } ?? list[0]
+    let drawer = drawers[place.owner] ?? TerminalDrawer(owner: place.owner)
+    return drawer.tabs.first { $0.id == drawer.active } ?? drawer.tabs[0]
   }
 
-  func select(_ tab: String, for place: TerminalPlace) { activeByOwner[place.owner] = tab }
+  func select(_ tab: UUID, for place: TerminalPlace) {
+    guard tabs(for: place).contains(where: { $0.id == tab }) else { return }
+    drawers[place.owner]?.active = tab
+    save(place.owner)
+  }
 
   @discardableResult
-  func addTab(for place: TerminalPlace) -> TerminalTabItem {
-    var list = tabs(for: place)
-    let number = max(counters[place.owner] ?? 0, list.map(\.number).max() ?? 0) + 1
-    counters[place.owner] = number
-    let tab = TerminalTabItem(sessionName: "\(place.owner.sessionName)-\(number - 1)", number: number)
-    list.append(tab)
-    tabsByOwner[place.owner] = list
-    activeByOwner[place.owner] = tab.id
+  func addTab(for place: TerminalPlace) -> TerminalTabItem? {
+    guard let tab = drawers[place.owner]?.add(owner: place.owner) else { return nil }
+    save(place.owner)
     return tab
   }
 
-  /// End a tab's shell and forget it. The last one stays (closing it hides the panel instead).
+  /// The last tab stays. Closing it hides the panel instead.
   func closeTab(_ tab: TerminalTabItem, for place: TerminalPlace) {
-    var list = tabs(for: place)
-    guard list.count > 1, let index = list.firstIndex(where: { $0.id == tab.id }) else { return }
-    list.remove(at: index)
-    counters[place.owner] = max(counters[place.owner] ?? 0, tab.number, list.map(\.number).max() ?? 0)
-    if activeTab(for: place).id == tab.id { activeByOwner[place.owner] = list[min(index, list.count - 1)].id }
-    tabsByOwner[place.owner] = list
-    let name = tab.sessionName
+    guard var drawer = drawers[place.owner], drawer.tabs.count > 1,
+      let index = drawer.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+    let name = drawer.tabs.remove(at: index).sessionName
+    if drawer.active == tab.id { drawer.active = drawer.tabs[min(index, drawer.tabs.count - 1)].id }
+    drawers[place.owner] = drawer
+    save(place.owner)
+    guard TerminalCache.startsShells else { return }
     TerminalCache.shared.remove(name)
     Task.detached { Tmux.kill(name) }
   }
 
-  func rename(_ tab: String, to title: String, for place: TerminalPlace) {
+  func rename(_ tab: UUID, to title: String, for place: TerminalPlace) {
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
-    edit(tab, for: place) { if $0.title != trimmed { $0.name = trimmed } }
+    guard !trimmed.isEmpty, let i = tabs(for: place).firstIndex(where: { $0.id == tab }),
+      tabs(for: place)[i].displayTitle != trimmed else { return }
+    drawers[place.owner]?.tabs[i].title = trimmed
+    save(place.owner)
   }
 
-  func note(command: String, in tab: String, for place: TerminalPlace) {
-    edit(tab, for: place) { $0.command = command }
-  }
-
-  private func edit(_ tab: String, for place: TerminalPlace, _ change: (inout TerminalTabItem) -> Void) {
-    var list = tabs(for: place)
-    guard let i = list.firstIndex(where: { $0.id == tab }) else { return }
-    change(&list[i])
-    tabsByOwner[place.owner] = list
-  }
-
-  /// Bring back the tabs an earlier launch left running: without this a dev server would go on
-  /// with no way to reach it, and a new tab could land in its session.
-  func adopt(_ place: TerminalPlace) async {
-    guard TerminalCache.startsShells, !adopted.contains(place.owner) else { return }
-    let sessions = await Task.detached { Tmux.sessions() }.value
-    guard adopted.insert(place.owner).inserted else { return }
-    var list = tabs(for: place)
-    let prefix = place.owner.sessionName + "-"
-    let found = sessions.filter { $0.hasPrefix(prefix) }.compactMap { Int($0.dropFirst(prefix.count)) }
-      .filter { n in n > 0 && !list.contains { $0.number == n + 1 } }
-    guard !found.isEmpty else { return }
-    list += found.map { TerminalTabItem(sessionName: prefix + String($0), number: $0 + 1) }
-    list.sort { $0.number < $1.number }
-    // The tab on show stays the one on show.
-    let active = activeTab(for: place).id
-    tabsByOwner[place.owner] = list
-    activeByOwner[place.owner] = active
+  func note(command: String, in tab: UUID, for place: TerminalPlace) {
+    guard let i = tabs(for: place).firstIndex(where: { $0.id == tab }) else { return }
+    drawers[place.owner]?.tabs[i].command = command
   }
 
   /// Keep `place` mounted (`mounted`).
@@ -145,16 +167,17 @@ final class TerminalTabStore {
   /// The tmux sessions of an owner's stored tabs, leaving them stored (a worktree's removal
   /// stops them first and forgets the tabs only once it has succeeded).
   func sessionNames(for owner: TerminalOwner) -> [String] {
-    (tabsByOwner[owner] ?? []).map(\.sessionName)
+    drawers[owner]?.tabs.map(\.sessionName) ?? []
   }
 
   /// Forget an owner's tabs. Returns their sessions, which the caller ends.
   @discardableResult
   func removeAll(for owner: TerminalOwner) -> [String] {
-    let names = (tabsByOwner.removeValue(forKey: owner) ?? []).map(\.sessionName)
-    activeByOwner[owner] = nil
-    counters[owner] = nil
-    adopted.remove(owner)
+    cancelRestore(owner)
+    let names = drawers.removeValue(forKey: owner)?.tabs.map(\.sessionName) ?? []
+    if let file = directory?.appendingPathComponent(owner.fileName) {
+      writes.async { try? FileManager.default.removeItem(at: file) }
+    }
     mounted.removeAll { $0.owner == owner }
     return names
   }
@@ -162,7 +185,8 @@ final class TerminalTabStore {
   /// Forget the tabs of folders at or under `root`, a checkout that is gone. Their sessions
   /// were ended before it was removed (`Tmux.folderSessions`).
   func forgetFolders(in root: String) {
-    let owners = Set(tabsByOwner.keys).union(mounted.map(\.owner))
+    let owners = Set(drawers.keys).union(mounted.map(\.owner)).union(restores.pending.keys)
+      .union(restores.failed).union([.folder(root)])
     for case .folder(let path) in owners where Git.path(path, isInside: root) {
       let owner = TerminalOwner.folder(path)
       for name in removeAll(for: owner) + [owner.sessionName] { TerminalCache.shared.remove(name) }
@@ -182,12 +206,9 @@ struct TerminalTabPanes: View {
       ForEach(store.tabs(for: place)) { tab in
         let shown = visible && tab.id == active
         TerminalPane(sessionName: tab.sessionName, cwd: place.cwd, visible: shown)
-          .opacity(shown ? 1 : 0)
-          .allowsHitTesting(shown)
-          .accessibilityHidden(!shown)
+          .shown(shown)
       }
     }
-    .task(id: place.owner) { await store.adopt(place) }
   }
 }
 
@@ -227,7 +248,7 @@ struct TerminalTabButton: View {
           }
           .onAppear { focused = true }
       } else {
-        Text(tab.title)
+        Text(tab.displayTitle)
           .font(Theme.ui(11.5, active ? .medium : .regular))
           .foregroundStyle(active ? Theme.text : Theme.textDim)
           .lineLimit(1).truncationMode(.tail)
@@ -242,24 +263,19 @@ struct TerminalTabButton: View {
         }
         .buttonStyle(.plain)
         .help("Close this terminal and end what runs in it")
-        .accessibilityLabel("Close \(tab.title)")
+        .accessibilityLabel("Close \(tab.displayTitle)")
       }
     }
     .padding(.horizontal, 8)
     .frame(height: 22)
-    .background(
-      active ? Theme.panel : (hover ? Theme.raised.opacity(0.6) : .clear),
-      in: RoundedRectangle(cornerRadius: Theme.radius)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.radius)
-        .stroke(active ? Theme.border : .clear, lineWidth: 1)
-    )
+    .outlined(
+      active ? Theme.panel : (hover ? Theme.raised.opacity(0.6) : .clear), stroke: active ? Theme.border : .clear,
+      radius: Theme.radius)
     .contentShape(Rectangle())
     .onHover { hover = $0 }
     .onTapGesture(count: 2, perform: onStartRename)
     .onTapGesture(perform: onSelect)
-    .help(tab.title)
+    .help(tab.displayTitle)
     .accessibilityElement(children: .contain)
     .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
     .accessibilityAction { onSelect() }

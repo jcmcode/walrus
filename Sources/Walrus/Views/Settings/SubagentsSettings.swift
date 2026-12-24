@@ -87,7 +87,7 @@ struct SubagentsSettings: View {
 
       SettingsSection("How subagents run") {
         SettingToggle(.subagentApprove, isOn: $model.config.subagentAutoApprove)
-        Picker(selection: $model.config.subagentMaxDepth) {
+        SettingPicker(.subagentDepth, selection: $model.config.subagentMaxDepth) {
           Text("1 level (no subagents of subagents)").tag(1)
           Text("2 levels").tag(2)
           Text("3 levels").tag(3)
@@ -95,26 +95,20 @@ struct SubagentsSettings: View {
           if ![1, 2, 3, 4].contains(model.config.subagentMaxDepth) {
             Text("\(model.config.subagentMaxDepth) levels").tag(model.config.subagentMaxDepth)
           }
-        } label: {
-          SettingLabel(.subagentDepth)
         }
-        .setting(.subagentDepth)
-        Picker(selection: $model.config.subagentWorktreePolicy) {
+        SettingPicker(.subagentWorktrees, selection: $model.config.subagentWorktreePolicy) {
           Text("Same folder unless asked (default)").tag(SubagentWorktreePolicy.preferInherit)
           Text("New worktree unless asked").tag(SubagentWorktreePolicy.preferWorktree)
           Text("Always a new worktree").tag(SubagentWorktreePolicy.require)
           Text("Never a new worktree").tag(SubagentWorktreePolicy.forbid)
-        } label: {
-          SettingLabel(.subagentWorktrees)
         }
-        .setting(.subagentWorktrees)
       }
       .disabled(!on)
 
       SettingsSection {
         SettingToggle(
           .subagentSkill,
-          "In ~/.agents/skills, kept current by app updates. Subagent tools work in Chat and Terminal UI without it.",
+          "In ~/.agents/skills and ~/.claude/skills, kept current by app updates. Subagent tools work in Chat and Terminal UI without it.",
           isOn: Binding(
             get: { model.globalSubagentSkillEnabled },
             set: { setGlobalSkill($0) }
@@ -124,7 +118,9 @@ struct SubagentsSettings: View {
         }
       }
     }
-    .task(id: model.config.agents) { await refreshDiagnostics() }
+    .task(id: model.config.agents) {
+      if let probed = await probeReadiness(model.config.agents) { readiness = probed }
+    }
     .sheet(isPresented: $showSetupSheet) {
       SubagentSetupSheet(isFirstRun: false)
         .environment(model)
@@ -154,19 +150,11 @@ struct SubagentsSettings: View {
     return model.sessionHost?.bridgePath ?? model.subagentCoordinator.bridge.socketPath
   }
 
-  private func refreshDiagnostics() async {
-    guard let probed = await probeReadiness(model.config.agents) else { return }
-    readiness = probed
-  }
-
   private func applyNow() {
     let result = model.applySubagentConfigToSessions()
-    if result.reconnected > 0 && result.deferred > 0 {
-      applyStatus =
-        "Applied to \(result.reconnected) open session\(result.reconnected == 1 ? "" : "s") (\(result.deferred) active/TUI will update on next restart)."
-    } else if result.reconnected > 0 {
-      applyStatus =
-        "Applied to \(result.reconnected) open session\(result.reconnected == 1 ? "" : "s")."
+    if result.reconnected > 0 {
+      applyStatus = "Applied to \(result.reconnected) open session\(result.reconnected == 1 ? "" : "s")"
+        + (result.deferred > 0 ? " (\(result.deferred) active/TUI will update on next restart)." : ".")
     } else if result.deferred > 0 {
       applyStatus =
         "Saved. \(result.deferred) active/TUI session\(result.deferred == 1 ? "" : "s") will apply on next reconnect or restart."
@@ -307,18 +295,9 @@ struct SubagentSetupSheet: View {
                     }
                   }
                   Spacer()
-                  Toggle("", isOn: $draftAgents[idx].canInvokeSubagents)
-                    .labelsHidden()
-                    .toggleStyle(.checkbox)
-                    .disabled(!enabled || !spec.enabled)
-                    .frame(width: 58, alignment: .center)
-                    .help("Attach Walrus MCP bridge to \(spec.name)")
-                  Toggle("", isOn: $draftAgents[idx].allowAsSubagent)
-                    .labelsHidden()
-                    .toggleStyle(.checkbox)
-                    .disabled(!enabled || !spec.enabled)
-                    .frame(width: 58, alignment: .center)
-                    .help("Allow other agents to spawn \(spec.name) as a subagent")
+                  checkbox($draftAgents[idx].canInvokeSubagents, spec, help: "Attach Walrus MCP bridge to \(spec.name)")
+                  checkbox(
+                    $draftAgents[idx].allowAsSubagent, spec, help: "Allow other agents to spawn \(spec.name) as a subagent")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 9)
               }
@@ -353,7 +332,7 @@ struct SubagentSetupSheet: View {
               Hairline()
               defaultRow(
                 "Install walrus-subagents skill globally",
-                "App updates keep the skill in ~/.agents/skills/walrus-subagents current."
+                "App updates keep the skill in ~/.agents/skills and ~/.claude/skills current."
               ) {
                 smallSwitch($installGlobalSkill)
               }
@@ -414,7 +393,9 @@ struct SubagentSetupSheet: View {
     .frame(width: 560, height: 540)
     .background(Theme.bg)
     .onAppear { loadDraft() }
-    .task { await probeAgents() }
+    .task {
+      if let probed = await probeReadiness(model.config.agents) { readiness = probed }
+    }
   }
 
   private func defaultRow<Control: View>(
@@ -442,6 +423,15 @@ struct SubagentSetupSheet: View {
       .controlSize(.small)
   }
 
+  private func checkbox(_ isOn: Binding<Bool>, _ spec: AgentSpec, help: String) -> some View {
+    Toggle("", isOn: isOn)
+      .labelsHidden()
+      .toggleStyle(.checkbox)
+      .disabled(!enabled || !spec.enabled)
+      .frame(width: 58, alignment: .center)
+      .help(help)
+  }
+
   @ViewBuilder
   private func statusBadge(spec: AgentSpec, info: SubagentCoordinator.AgentReadiness?) -> some View {
     if !spec.enabled {
@@ -461,11 +451,6 @@ struct SubagentSetupSheet: View {
     installGlobalSkill = model.globalSubagentSkillEnabled
     loaded = SubagentSheetSnapshot(
       agents: draftAgents, enabled: enabled, autoApprove: autoApprove, maxDepth: maxDepth)
-  }
-
-  private func probeAgents() async {
-    guard let probed = await probeReadiness(model.config.agents) else { return }
-    readiness = probed
   }
 
   private func applyAndClose() {

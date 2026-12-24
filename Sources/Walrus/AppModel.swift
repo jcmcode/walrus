@@ -34,6 +34,9 @@ final class AppModel {
     return model
   }()
 
+  /// Where view state is kept. Nil in isolated runs, which neither read nor save the user's.
+  static let viewDefaults: UserDefaults? = Snapshots.isIsolatedRun ? nil : .standard
+
   @ObservationIgnored private(set) var sessionHost: SessionHostClient?
   private(set) var sessionHostError: String?
   var sessionHostUpdatePending = false
@@ -154,6 +157,7 @@ final class AppModel {
     didSet {
       let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
       for id in threadsByID.keys where indexed[id] == nil {
+        worktreeChanges.note(old: threadsByID[id], new: nil)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = nil }
       }
       // The id map already holds the previous records, so finding what changed compares one
@@ -161,6 +165,7 @@ final class AppModel {
       var changed: Set<UUID> = []
       for (id, thread) in indexed where threadsByID[id] != thread {
         changed.insert(id)
+        worktreeChanges.note(old: threadsByID[id], new: thread)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = thread }
       }
       updateSidebarThreads()
@@ -183,6 +188,7 @@ final class AppModel {
       if activeProjectID != spaces.active {
         activeProjectID = spaces.active
         terminalFilled = false  // filled over the project left, not over this one's work
+        readerExpanded = false
       }
       let next = spaces.current.active
       if next != nil, let dock = spaces.active.flatMap({ markdownDocks[$0] }) { dock.chatOpened() }
@@ -283,7 +289,7 @@ final class AppModel {
   }
   /// Project lists and headers only need updates when navigation crosses a project boundary.
   private(set) var activeProjectID: UUID?
-  var activeProject: Project? { activeProjectID.flatMap { id in projects.first { $0.id == id } } }
+  var activeProject: Project? { project(activeProjectID) }
   /// The active pane's thread. Selecting a thread of another project switches to that
   /// project first, then opens the thread in its own workspace.
   var selection: UUID? {
@@ -302,6 +308,7 @@ final class AppModel {
   func bringForward(_ id: UUID, focus: Bool = true) {
     if focus {
       quietPane = nil
+      TranscriptCommands.shared.userActed(goingTo: id)
       leaveBoards()  // Picking a session returns to the workspace.
     }
     guard let projectID = paneProject(id), projects.contains(where: { $0.id == projectID }) else { return }
@@ -345,6 +352,9 @@ final class AppModel {
     guard !codeHidesPanes else { return }  // see `revealPanes`
     if quietPane == id { quietPane = nil }
     releaseMarkdownFocus()
+    TranscriptCommands.shared.userActed(goingTo: id)
+    // Still claimed: this is a message being opened, which leaves the keyboard to its find bar.
+    guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
     composerFocus = ComposerFocusRequest(thread: id)
   }
   var lastAgent: String?
@@ -356,12 +366,17 @@ final class AppModel {
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor: UsageMonitor
+  /// Finds messages for the command palette (`AppModel+MessageSearch`).
+  @ObservationIgnored let messageSearch: MessageSearchStore
+  var savedTranscript: ThreadInfo?
   /// Tokens and API-price cost per agent, model and project (Settings > Usage).
   @ObservationIgnored let tokenUsage = TokenUsageStore(url: Snapshots.isIsolatedRun ? nil : TokenUsageStore.defaultURL)
   /// Banked usage resets per agent, read on demand by the expanded usage panel.
   /// Isolated runs get no providers so they never start a real agent.
   @ObservationIgnored let bankedResets = BankedResetStore(
     providers: Snapshots.isIsolatedRun ? [] : nil, hub: UsageHub.shared)
+  let projectSkills: ProjectSkills
+  let sharedMCP: MCPSettings
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   /// Isolated runs get an ephemeral bridge key, private socket path and temp staging dir:
   /// real `bridge.key`, socket and `bridge-sessions` must not be touched by snapshot or E2E runs.
@@ -384,11 +399,6 @@ final class AppModel {
   let browsers = BrowserManager()
 
   // Panels
-  enum InspectorTab: String, CaseIterable {
-    case diff, files
-    var title: String { self == .diff ? "Changes" : "Files" }
-    var symbol: String { self == .diff ? "plusminus" : "folder" }
-  }
   /// The terminal panel (`showTerminal`, `terminalFillsContent`). Not saved: a launch starts on the work.
   var terminalOpen = false
   var terminalFilled = false
@@ -399,11 +409,21 @@ final class AppModel {
   /// What each checkout can run, as last read (`refreshProjectCommands`).
   var projectCommands: [String: [ProjectCommand]] = [:]
   var savedCommandsEditor: SavedCommandsRequest?
+  /// The Changes panel on the right in Agents is open.
   var showDiff = false
-  var inspectorTab: InspectorTab = .diff
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
   var inspectorWide = false
-  var showPalette = false
+  enum PaletteScope { case all, files }
+  var paletteScope: PaletteScope?
+  var showPalette: Bool {
+    get { paletteScope != nil }
+    set { paletteScope = newValue ? .all : nil }
+  }
+
+  func togglePalette(_ scope: PaletteScope) {
+    if !showPalette { showMainWindow() }
+    paletteScope = paletteScope == scope ? nil : scope
+  }
   var showCheckouts = false
   var switchingCheckout: String? {
     didSet {
@@ -430,38 +450,29 @@ final class AppModel {
   /// Non-nil → the detail area shows this project's GitHub issues & PRs instead of a thread.
   var githubProject: UUID?
   /// The sidebar lists every project's open threads, newest first (its Threads tab), rather
-  /// than the open project's chats. Isolated runs neither read nor save it.
-  var showsThreadList = !Snapshots.isIsolatedRun && UserDefaults.standard.bool(forKey: "sidebarThreadList") {
-    didSet {
-      if !Snapshots.isIsolatedRun { UserDefaults.standard.set(showsThreadList, forKey: "sidebarThreadList") }
-    }
+  /// than the open project's chats.
+  var showsThreadList = AppModel.viewDefaults?.bool(forKey: "sidebarThreadList") ?? false {
+    didSet { Self.viewDefaults?.set(showsThreadList, forKey: "sidebarThreadList") }
   }
   /// Send the file and lines open in the editor along with each message, from chats in that
   /// file's checkout (the switch above the message box, `EditorContextChip`).
-  var sendsEditorContext = !Snapshots.isIsolatedRun && UserDefaults.standard.bool(forKey: "composerEditorContext") {
-    didSet {
-      if !Snapshots.isIsolatedRun { UserDefaults.standard.set(sendsEditorContext, forKey: "composerEditorContext") }
-    }
+  var sendsEditorContext = AppModel.viewDefaults?.bool(forKey: "composerEditorContext") ?? false {
+    didSet { Self.viewDefaults?.set(sendsEditorContext, forKey: "composerEditorContext") }
   }
   /// Autocomplete, errors and go to definition in the editor (Settings › General).
-  var usesLanguageServers =
-    Snapshots.isIsolatedRun ? false : UserDefaults.standard.object(forKey: "editorLanguageServers") as? Bool ?? true
-  {
+  var usesLanguageServers = AppModel.viewDefaults.map { $0.object(forKey: "editorLanguageServers") as? Bool ?? true } ?? false {
     didSet {
-      if !Snapshots.isIsolatedRun { UserDefaults.standard.set(usesLanguageServers, forKey: "editorLanguageServers") }
+      Self.viewDefaults?.set(usesLanguageServers, forKey: "editorLanguageServers")
       if !usesLanguageServers { languageServers.stopAll() }
     }
   }
   /// Projects the user turned it on for. Several servers run what a project's files tell them
   /// to (build scripts, plugins), so just opening a file never starts one.
-  var intelligentProjects: Set<UUID> =
-    Snapshots.isIsolatedRun ? []
-    : Set((UserDefaults.standard.stringArray(forKey: "editorLanguageServerProjects") ?? []).compactMap(UUID.init))
+  var intelligentProjects = Set(
+    (AppModel.viewDefaults?.stringArray(forKey: "editorLanguageServerProjects") ?? []).compactMap(UUID.init(uuidString:)))
   {
     didSet {
-      if !Snapshots.isIsolatedRun {
-        UserDefaults.standard.set(intelligentProjects.map(\.uuidString).sorted(), forKey: "editorLanguageServerProjects")
-      }
+      Self.viewDefaults?.set(intelligentProjects.map(\.uuidString).sorted(), forKey: "editorLanguageServerProjects")
     }
   }
   @ObservationIgnored private(set) lazy var languageServers = LanguageServers()
@@ -472,9 +483,9 @@ final class AppModel {
   /// Questions typed in "Ask Agent" and not sent, by file: closing or renaming a tab, or
   /// quitting, keeps them for the next time the file is opened.
   @ObservationIgnored var unsentAsks: [String: String] =
-    Snapshots.isIsolatedRun ? [:] : UserDefaults.standard.dictionary(forKey: "editorUnsentAsks") as? [String: String] ?? [:]
+    AppModel.viewDefaults?.dictionary(forKey: "editorUnsentAsks") as? [String: String] ?? [:]
   {
-    didSet { if !Snapshots.isIsolatedRun { UserDefaults.standard.set(unsentAsks, forKey: "editorUnsentAsks") } }
+    didSet { Self.viewDefaults?.set(unsentAsks, forKey: "editorUnsentAsks") }
   }
   /// Worktrees of deleted threads while they are being cleaned up. No thread points at them
   /// any more, and an editor tab must not write there (`writeBlocker`).
@@ -504,17 +515,8 @@ final class AppModel {
   @ObservationIgnored var newChatAttachments: [UUID: [Attachment]] = [:] {
     didSet {
       guard !takingNewChatAttachments else { return }
-      let referenced = Set(
-        newChatAttachments.values.flatMap { $0.map(\.path) }
-          + draftAttachments.values.flatMap { $0.map(\.path) })
-      var removed: [Attachment] = []
-      var seen = Set<String>()
-      for list in oldValue.values {
-        for attachment in list
-        where !referenced.contains(attachment.path) && seen.insert(attachment.path).inserted {
-          removed.append(attachment)
-        }
-      }
+      var seen = Set((Array(newChatAttachments.values) + draftAttachments.values).joined().map(\.path))
+      let removed = oldValue.values.joined().filter { seen.insert($0.path).inserted }
       guard !removed.isEmpty else { return }
       Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
     }
@@ -632,27 +634,36 @@ final class AppModel {
   @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
   @ObservationIgnored var worktreeEpoch = 0
+  let worktreeChanges = WorktreeChanges()
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
   /// The left column is open. Where the window has no room for it, it shows on request only.
-  var sidebarVisible = Snapshots.isIsolatedRun || UserDefaults.standard.object(forKey: "sidebarVisible") as? Bool ?? true {
-    didSet { if !Snapshots.isIsolatedRun { UserDefaults.standard.set(sidebarVisible, forKey: "sidebarVisible") } }
+  var sidebarVisible = AppModel.viewDefaults?.object(forKey: "sidebarVisible") as? Bool ?? true {
+    didSet { Self.viewDefaults?.set(sidebarVisible, forKey: "sidebarVisible") }
   }
   /// The window's width and the column's own, kept by `RootView` (0 before the first layout).
   /// What fits follows from them (`columnFits`).
   var windowWidth: CGFloat = 0
   var columnWidth: CGFloat = Theme.sidebarDefaultWidth
-  /// The column is open over the content, until a file is picked or it is dismissed.
-  var columnPeek = false
-  /// What the column lists in each view: files, or the chats (`showsThreadList` says which).
-  var agentsShowFiles = !Snapshots.isIsolatedRun && UserDefaults.standard.bool(forKey: "agentsShowFiles") {
-    didSet { if !Snapshots.isIsolatedRun { UserDefaults.standard.set(agentsShowFiles, forKey: "agentsShowFiles") } }
+  /// The same for Files, on the right in Code view.
+  var filesWidth: CGFloat = Theme.sidebarDefaultWidth
+  /// A side with no room beside the content, open over it until something is picked or it is
+  /// dismissed. One at a time.
+  enum Peek { case column, files }
+  var peek: Peek?
+  /// Files has one place in each view: in Agents a list of the left column, in place of the chats…
+  var agentsShowFiles = AppModel.viewDefaults?.bool(forKey: "agentsShowFiles") ?? false {
+    didSet { Self.viewDefaults?.set(agentsShowFiles, forKey: "agentsShowFiles") }
   }
-  var codeShowsFiles = Snapshots.isIsolatedRun || UserDefaults.standard.object(forKey: "codeShowsFiles") as? Bool ?? true {
-    didSet { if !Snapshots.isIsolatedRun { UserDefaults.standard.set(codeShowsFiles, forKey: "codeShowsFiles") } }
+  /// …and in Code a panel on the right, beside whatever the column lists.
+  var codeShowsFiles = AppModel.viewDefaults?.object(forKey: "codeShowsFiles") as? Bool ?? true {
+    didSet { Self.viewDefaults?.set(codeShowsFiles, forKey: "codeShowsFiles") }
   }
+  /// Files being read in Agents, one per project (`FileReader`), and whether it is over the chats.
+  var readers: [UUID: MarkdownDocument] = [:]
+  var readerExpanded = false
   /// Only the mounted tree observes its checkout's searches and expanded folders.
   @ObservationIgnored var filePanelStates: [String: FilePanelState] = [:]
   /// Each checkout's changes (`changes(in:)`).
@@ -670,45 +681,37 @@ final class AppModel {
   var changesShown: Bool {
     if showingCode { return markdownDock?.panes.changesPane != nil && workPlace != nil }
     return githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
-      && showDiff && inspectorTab == .diff
+      && showDiff && reader == nil
   }
 
-  var rightFilesShown: Bool {
-    showingWorkspace && !showingCode && offersInspector && workspace.root != nil && showDiff && inspectorTab == .files
-  }
-
-  func openInspector(_ tab: InspectorTab) {
+  func openChanges() {
     if refusesRemote(!offersInspector) { return }
     leaveBoards()
     terminalFilled = false
     if showingCode, let dock = markdownDock {
-      if tab == .files {
-        showFiles()
-      } else if let pane = dock.panes.changesPane {
+      if let pane = dock.panes.changesPane {
         dock.goToPane(pane)  // already on show there
       } else if workPlace != nil {
         dock.showsChanges = true
       }
     } else {
-      if tab == .files { agentsShowFiles = false }
-      inspectorTab = tab
+      closeReader()  // in the same place
       showDiff = true
     }
   }
 
-  func toggleInspector(_ tab: InspectorTab) {
+  func toggleChanges() {
     if refusesRemote(!offersInspector) { return }
     // In a pane other than the one in use, asking for the changes goes there: with little room
     // that pane isn't even on screen.
-    let shown = tab == .files ? rightFilesShown : changesShown
-    if shown, !showingCode || markdownDock?.showsChanges == true {
+    if changesShown, !showingCode || markdownDock?.showsChanges == true {
       if showingCode { markdownDock?.showsChanges = false } else { showDiff = false }
     } else {
-      openInspector(tab)
+      openChanges()
     }
   }
 
-  /// Show a file of the checkout at `cwd` in the editor beside the chat.
+  /// Show a file of the checkout at `cwd`: in the editor in Code, beside the chats in Agents.
   func openFile(_ path: String, in cwd: String, line: Int? = nil) {
     // A device's path can name an unrelated file here.
     guard !RemoteAnchor.isAnchor(cwd), let target = FileReference.resolve(path, cwd: cwd) else { return }
@@ -730,15 +733,24 @@ final class AppModel {
     openDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
   }
 
-  private func openDocument(_ path: String, project: UUID?, line: Int?, from thread: UUID?) {
+  /// Where the user is decides where a file opens; only they change the view.
+  func openDocument(_ path: String, project: UUID?, line: Int? = nil, from thread: UUID? = nil) {
     var isFolder: ObjCBool = false
     if FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue {
       return openInExternalEditor(URL(fileURLWithPath: path))
     }
     // A subagent's detail sheet uses the regular transcript. Its link has to reveal the
-    // editor in the workspace underneath.
+    // file in the workspace underneath.
     if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-    openPanelDocument(path, project: project, line: line, from: thread)
+    if let here = markdownProjectID, markdownDock?.isShown != true {
+      if projects.first(where: { $0.id == here })?.isRemote == true {
+        openPanelDocument(path, project: here)  // it has neither: a file of this Mac opens outside it
+      } else {
+        openReader(path, line: line, from: thread)
+      }
+    } else {
+      openPanelDocument(path, project: project, line: line, from: thread)
+    }
   }
 
   func refreshFileIndex(for cwd: String) {
@@ -931,7 +943,10 @@ final class AppModel {
   init(store: Store = Store(), sessionHost host: SessionHostClient? = nil, savedTabs: [UUID: EditorTabs]? = nil) {
     self.sessionHost = host
     self.store = store
+    messageSearch = MessageSearchStore(url: MessageIndex.url(beside: store.stateURL, isolated: Snapshots.isIsolatedRun))
     let stateDir = store.stateURL.deletingLastPathComponent()
+    projectSkills = ProjectSkills(directory: Snapshots.isIsolatedRun ? nil : stateDir)
+    sharedMCP = MCPSettings(directory: Snapshots.isIsolatedRun ? nil : stateDir)
     if Snapshots.isIsolatedRun {
       usageMonitor = UsageMonitor(cacheDir: stateDir.appendingPathComponent("usage"), isolated: true)
       statusWorkDir = stateDir.appendingPathComponent("status")
@@ -980,6 +995,8 @@ final class AppModel {
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     refreshStashedTerminals()  // `spaces`' didSet doesn't run in init
     subagentCoordinator.host = self
+    subagentCoordinator.skillStore = projectSkills.store
+    subagentCoordinator.sharedMCP = sharedMCP.store
     subagentCoordinator.browser = browsers
     browsers.allowExternal = config.browserAllowExternal
     browsers.onOpen = { [weak self] page in
@@ -995,6 +1012,7 @@ final class AppModel {
       return await self.browserAdmission(thread)
     }
     if !Snapshots.isIsolatedRun {
+      retryWorktreeRecovery()
       configureIsland()
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
@@ -1003,6 +1021,8 @@ final class AppModel {
           NSLog("walrus: could not install the global subagent skill: %@", error.localizedDescription)
         }
       }
+      sharedMCP.completeProjectList = loaded.isComplete
+      projectSkills.start(self, complete: loaded.isComplete)
       startSessionHost()
       resolveSubmissions()
       syncSubagentBridge()
@@ -1024,6 +1044,7 @@ final class AppModel {
       MainActor.assumeIsolated {
         self?.reapIdleSessions()
         self?.refreshMissingWorktrees()
+        self?.refreshMessageIndex()
       }
     }
     reapTimer?.tolerance = 5
@@ -1049,12 +1070,13 @@ final class AppModel {
 
   func setCollapsed(_ project: Project, _ collapsed: Bool) {
     if collapsed { collapsedProjects.insert(project.id) } else { collapsedProjects.remove(project.id) }
-    guard !Snapshots.isIsolatedRun else { return }
-    UserDefaults.standard.set(collapsedProjects.map(\.uuidString), forKey: "collapsedProjects")
+    Self.viewDefaults?.set(collapsedProjects.map(\.uuidString), forKey: "collapsedProjects")
   }
 
   func refreshActivity() {
-    if !rambles.isEmpty && !Snapshots.isIsolatedRun { reconcileRambles() }
+    if !rambles.isEmpty && !Snapshots.isIsolatedRun {
+      for ramble in rambles { reconcileRamble(ramble.id) }
+    }
     if !Snapshots.isIsolatedRun && !DemoData.isEnabled { tickStatus() }
     if activitySummaryDirty {
       activitySummaryDirty = false
@@ -1249,6 +1271,7 @@ final class AppModel {
     githubProject = nil
     newChatProject = nil
     closeGitGraph()
+    readerExpanded = false  // it would cover what was just placed
     focusComposer(id)
     persist()
   }
@@ -1307,7 +1330,7 @@ final class AppModel {
 
   /// The boards that temporarily replace the workspace give way to it.
   func leaveBoards() {
-    columnPeek = false  // it was open to find something, and this is it
+    peek = nil  // it was open to find something, and this is it
     githubProject = nil
     openRambleID = nil
     newChatProject = nil
@@ -1383,18 +1406,13 @@ final class AppModel {
   /// A standalone terminal or note that isn't on screen splits beside the active pane rather
   /// than replacing the chat there.
   func showPane(_ id: UUID) {
-    let onScreen = spaces.active == paneProject(id) && workspace.threadIDs.contains(id)
-    if onScreen {
-      focusPane(id)
-      return
-    }
+    if spaces.active == paneProject(id), workspace.threadIDs.contains(id) { return focusPane(id) }
     if let owner = spaces.owner(of: id).flatMap({ threadInfo(for: $0) }), !owner.archived {
       selection = owner.id
     } else if threadInfo(for: id) == nil, spaces.owner(of: id) == nil,
       let project = ScratchStore.shared.dockedProject(id)
     {
-      dockBesideActive(id, in: project)
-      return
+      return dockBesideActive(id, in: project)
     }
     selection = id
   }
@@ -1527,7 +1545,7 @@ final class AppModel {
   /// closed to leave the code alone.
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
-    columnPeek = false
+    peek = nil
     githubProject = nil
     if newChatProject != id { newChatProject = nil }
     closeGitGraph()
@@ -1552,7 +1570,7 @@ final class AppModel {
   /// project in the switcher returns to its workspace.
   func jumpToProject(_ id: UUID) {
     guard projects.contains(where: { $0.id == id }) else { return }
-    if newChatProject != nil { newChatProject = nil }
+    newChatProject = nil
     switchProject(id)
     if let waiting = workspace.threadIDs.first(where: { existingSession($0)?.status == .needsInput }) {
       activatePane(waiting)
@@ -1562,14 +1580,6 @@ final class AppModel {
 
   private func mostRecentThread(in project: Project) -> ThreadInfo? {
     threads(in: project).max { $0.updated < $1.updated }
-  }
-
-  func setProjectColor(_ project: Project, _ key: String?) {
-    editSidebar(in: project.id) { $0.color = key }
-  }
-
-  func setProjectDefaultAgent(_ project: Project, _ agent: String?) {
-    editSidebar(in: project.id) { $0.defaultAgent = agent }
   }
 
   /// Agent preselected for a new thread in `project` (per-project default, last used when
@@ -1593,6 +1603,7 @@ final class AppModel {
 
   /// A click inside a visible pane makes it active without moving keyboard focus.
   func activatePane(_ id: UUID) {
+    TranscriptCommands.shared.userActed(goingTo: id)
     guard workspace.active != id, workspace.threadIDs.contains(id) else { return }
     githubProject = nil
     newChatProject = nil
@@ -1635,7 +1646,9 @@ final class AppModel {
     guard !codeHidesPanes else { return }  // see `revealPanes`
     // The keyboard leaves the markdown panel, so its ⌘S / ⇧⌘P / Esc must stop winning.
     releaseMarkdownFocus()
+    TranscriptCommands.shared.userActed(goingTo: id)
     if let thread = threadInfo(for: id) {
+      guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
       if let session = existingSession(id), OpenInTerminal.isTerminalUI(session) {
         TerminalCache.shared.states[OpenInTerminal.sessionName(thread)]?.requestFocus()
       } else {
@@ -1677,7 +1690,8 @@ final class AppModel {
   /// terminal through the same confirmation as its ✕, a browser is hidden, a chat closes with
   /// its companions, and a chat whose companions are all that's left beeps, as it has no ✕).
   /// In Code view it is the editor's (`closeInEditor`) unless the chat has the keyboard: then
-  /// that chat closes, the only one included, and the window stays. In Agents a single pane, or a board over the workspace, closes the window
+  /// that chat closes, the only one included, and the window stays. In Agents a file being read closes first when it has the keyboard, is over the chats or is beside only one;
+  /// then a single pane, or a board over the workspace, closes the window
   /// as usual; the palette just closes itself. A popped-out terminal asks before ending a running process, like its pane's
   /// ✕. A popover or other window without a close button (a settings popover's field has the
   /// keyboard) is left alone: `performClose` would only beep, and nothing behind it may close.
@@ -1696,11 +1710,15 @@ final class AppModel {
       showPalette = false
       return
     }
-    if !columnPeek, showTerminal, terminalFilled || TerminalPanelMarker.hasKeyboard {
+    if peek == nil, showTerminal, terminalFilled || TerminalPanelMarker.hasKeyboard {
       closeTerminalPanel()
       return
     }
     if closeInEditor() { return }
+    // Being read, a file goes before the window does, and before the chats when it has the keyboard.
+    if reader != nil, readerExpanded || FileReaderMarker.hasKeyboard || !showingWorkspace || workspace.threadIDs.count < 2 {
+      return closeReader()
+    }
     if showingCode, workspace.root == nil { return closeNewChatBesideCode() }
     guard showingCode || (showingWorkspace && workspace.threadIDs.count > 1) else {
       main.performClose(nil)
@@ -1743,11 +1761,7 @@ final class AppModel {
       if let sessionHost { sessionHost.cancelSubagentSpawns(member.id) }
       else { subagentCoordinator.noteSessionCancelled(member.id) }
     }
-    if let s = sessions[root.id] {
-      s.updateThread { $0.archived = true }
-    } else if let i = threads.firstIndex(where: { $0.id == root.id }) {
-      threads[i].archived = true
-    }
+    updateThread(root.id, save: false) { $0.archived = true }
     forgetThread(root)
     persist()
     refreshActivity()
@@ -1755,6 +1769,12 @@ final class AppModel {
   }
 
   func unarchiveThread(_ thread: ThreadInfo) {
+    restoreThread(thread)
+    selection = thread.id
+  }
+
+  /// Unarchive without opening it: a subagent is shown over its chat, not in a pane.
+  func restoreThread(_ thread: ThreadInfo) {
     for member in ThreadInfo.subtree(rootedAt: thread.id, in: threads) { browsers.reinstate(thread: member.id) }
     if let s = sessions[thread.id] {
       s.updateThread { $0.archived = false }
@@ -1777,7 +1797,6 @@ final class AppModel {
         spaces.attach(entry.id, to: thread.id, in: thread.projectID, focus: false)
       }
     }
-    selection = thread.id
   }
 
   private func updateSidebarThreads() {
@@ -1845,7 +1864,12 @@ final class AppModel {
   }
 
   func project(for thread: ThreadInfo) -> Project? {
-    projects.first { $0.id == thread.projectID }
+    project(thread.projectID)
+  }
+
+  func project(_ id: UUID?) -> Project? {
+    guard let id else { return nil }  // before reading the list, so a view isn't tied to it
+    return projects.first { $0.id == id }
   }
 
   /// Resolve sidebar edits against the latest project, including drops from a filtered list.
@@ -1943,6 +1967,11 @@ final class AppModel {
   /// first probe finishes, every enabled agent counts so pickers never start empty.
   var availableAgents: [AgentSpec] {
     config.availableAgents { installedAgentIDs?.contains($0.id) ?? true }
+  }
+
+  func previewFiles(_ files: [String], in cwd: String) {
+    guard Snapshots.isIsolatedRun else { return }
+    fileIndex[cwd] = files
   }
 
   /// Snapshot-only: pretend these agents are installed.
@@ -2076,11 +2105,8 @@ final class AppModel {
       self[session: thread.id] = s
       return s
     }
-    s.mcpServersProvider = { [weak self] in
-      guard let self else { return [] }
-      let current = self.threads.first(where: { $0.id == thread.id }) ?? thread
-      return self.subagentCoordinator.mcpServers(for: current)
-    }
+    if let store = projectSkills.store, let project = project(for: thread) { s.projectSkills = (store, project) }
+    subagentCoordinator.attachMCP(to: s)
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.persistTranscript(in: store) { [weak self] in self?.touch(thread.id) }
@@ -2150,13 +2176,25 @@ final class AppModel {
     var p = Project(name: url.lastPathComponent, path: url.path)
     p.color = ProjectColors.next(for: projects)
     projects.append(p)
+    projectSkills.refresh()
     switchProject(p.id)
     persist()
     if githubPollingEnabled { refreshGitHub(p) }
   }
 
   func removeProject(_ project: Project) {
-    guard discardMarkdownDock(for: project.id) else { return }
+    guard projects.contains(where: { $0.id == project.id }) else { return }
+    // Let the user finish saving documents first. Keep the dock, chats and
+    // project intact if we can't remove its private settings.
+    guard discardMarkdownDock(for: project.id, beforeClose: {
+      do {
+        try sharedMCP.forget([project.id])
+        return true
+      } catch {
+        projectPrompts.removalError = error.localizedDescription
+        return false
+      }
+    }) else { return }
     unrestoredTabs[project.id] = nil
     intelligentProjects.remove(project.id)
     cancelStatus(project.id)
@@ -2166,6 +2204,7 @@ final class AppModel {
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads), forgetting: true)
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
+    projectSkills.forget(project.id)
     RemoteAnchor.remove(project)
     if let next = activeProject, workspace.root == nil {
       spaces.activate(next.id, fallback: mostRecentThread(in: next)?.id)
@@ -2194,6 +2233,7 @@ final class AppModel {
       Task.detached { for name in Tmux.sessions() where name == base || name.hasPrefix(base + "-") { Tmux.kill(name) } }
     }
     persist()
+    refreshMessageIndex()
   }
 
   @discardableResult
@@ -2251,6 +2291,7 @@ final class AppModel {
       deleteThreads(deletion)
     }
     persist()
+    refreshMessageIndex()
   }
 
   /// Delete All Archived: one batch, so a worktree two of the threads share is cleaned up once.
@@ -2261,6 +2302,7 @@ final class AppModel {
     guard worktreeIdle(for: deletion.threads) else { return }
     deleteThreads(deletion)
     persist()
+    refreshMessageIndex()
   }
 
   /// The index, sessions and transcript files share an ID namespace. A damaged index gives
@@ -2340,9 +2382,11 @@ final class AppModel {
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }
       browsers.retire(thread: thread.id)
-      guard !thread.isHidden, !Snapshots.isIsolatedRun else { continue }
+      guard !thread.isHidden else { continue }
+      let tabs = TerminalTabStore.shared.removeAll(for: .thread(thread.id))
+      guard !Snapshots.isIsolatedRun else { continue }
       let base = terminalSessionName(thread)
-      let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: .thread(thread.id))
+      let names = [base, OpenInTerminal.sessionName(thread)] + tabs
       for name in names { TerminalCache.shared.remove(name) }
       terminalNames.formUnion(names)
       tabPrefixes.append(base + "-")
@@ -2395,11 +2439,21 @@ final class AppModel {
     for root in leaving {
       languageServers.stop(in: root)
       TerminalTabStore.shared.forgetFolders(in: root)
+      forgetReaders { _, path in Git.path(path, isInside: root) }
       // Picked, it would keep the files and the terminal panel on a folder that is going.
       for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true { dock.checkout = nil }
     }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
-      defer { Task { @MainActor [weak self] in self?.checkoutsBeingDeleted.subtract(leaving) } }
+      defer {
+        Task { @MainActor [weak self] in
+          self?.checkoutsBeingDeleted.subtract(leaving)
+          if !leaving.isEmpty {
+            self?.worktreeEpoch += 1
+            self?.retryWorktreeRecovery()
+            for id in Set(deletion.threads.map(\.projectID)) { self?.worktreeChanges.refresh(id) }
+          }
+        }
+      }
       // A new worktree's setup still running would start a terminal after this sweep.
       await WorktreeSetupRuns.cancelAndWait(deleted)
       var names = terminalNames
@@ -2419,6 +2473,14 @@ final class AppModel {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
         let exists = FileManager.default.fileExists(atPath: path)
+        let unsaved = await self?.unsavedWorktreeMessage(path)
+        if Git.removalPending(path) || unsaved != nil {
+          await self?.postNotification(AppNotification(
+            kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+            body: unsaved ?? "Worktree removal is unfinished at \(path). Check Worktrees for recovery options.",
+            agent: thread.agent))
+          continue
+        }
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
           if exists {
@@ -2428,25 +2490,15 @@ final class AppModel {
             let result: Result<String?, GitError>
             if let running = await CheckoutProcesses.waitUntilEmpty(path) {
               result = .failure(GitError(running))
+            } else if let reason = await self?.unsavedWorktreeMessage(path) {
+              result = .failure(GitError(reason))
             } else if !Git.isSubagentCheckout(repo: repo, thread: thread) {
               result = .failure(GitError("This isn’t the worktree Walrus made for the subagent any more."))
             } else {
               result = Git.removeWorktreeKeepingBranch(path: path)
             }
-            switch result {
-            case .success(nil): break
-            case .success(let saved?):
-              await self?.postNotification(
-                AppNotification(
-                  kind: .finished, title: "Saved work from “\(thread.title)”",
-                  body: "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent))
-            case .failure(let error):
-              await self?.postNotification(
-                AppNotification(
-                  kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
-                  body: "\(path)\n\(error.message)", agent: thread.agent))
-              continue
-            }
+            await self?.noteWorktreeDeleted(thread, result, failed: "Worktree cleanup needs attention")
+            guard case .success = result else { continue }
           }
           // Also when the worktree went earlier: this thread was the last to know the branch.
           if case .kept = Git.cleanUpSubagentBranch(
@@ -2458,19 +2510,10 @@ final class AppModel {
         }
         // Removed earlier while the thread stayed: its notes were dropped above.
         guard exists else { continue }
-        switch Git.removeWorktreeKeepingBranch(path: path) {
-        case .success(nil): break
-        case .success(let saved?):
-          await self?.postNotification(
-            AppNotification(
-              kind: .finished, title: "Saved work from “\(thread.title)”",
-              body: "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent))
-        case .failure(let e):
-          await self?.postNotification(
-            AppNotification(
-              kind: .error, title: "Kept worktree for “\(thread.title)”",
-              body: "\(path)\n\(e.message)", agent: thread.agent))
-        }
+        let running = await CheckoutProcesses.waitUntilEmpty(path)
+        let unsavedNow = await self?.unsavedWorktreeMessage(path)
+        let result = (running ?? unsavedNow).map { .failure(GitError($0)) } ?? Git.removeWorktreeKeepingBranch(path: path)
+        await self?.noteWorktreeDeleted(thread, result, failed: "Worktree cleanup needs attention")
       }
       // One notice for the lot: nothing in Walrus names these branches any more.
       if !keptBranches.isEmpty {
@@ -2482,12 +2525,29 @@ final class AppModel {
     }
   }
 
-  func renameThread(_ thread: ThreadInfo, to title: String) {
-    if let s = sessions[thread.id] {
-      s.updateThread { $0.title = title }
-    } else if let i = threads.firstIndex(where: { $0.id == thread.id }) {
-      threads[i].title = title
-      persist()
+  /// What became of a deleted thread's checkout: silent unless work was saved or it is still there.
+  private func noteWorktreeDeleted(_ thread: ThreadInfo, _ result: Result<String?, GitError>, failed: String) {
+    switch result {
+    case .success(nil): break
+    case .success(let saved?):
+      postNotification(AppNotification(
+        kind: .finished, title: "Saved work from “\(thread.title)”",
+        body: "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent))
+    case .failure(let error):
+      postNotification(AppNotification(
+        kind: .error, title: "\(failed) for “\(thread.title)”",
+        body: "\(thread.effectiveWorktreePath)\n\(error.message)", agent: thread.agent))
+    }
+  }
+
+  /// Edit a thread through its session, whose copy (here or in the session host) is the one that
+  /// lasts, or in the index when it has none. A caller that persists anyway passes `save: false`.
+  func updateThread(_ id: UUID, save: Bool = true, _ change: (inout ThreadInfo) -> Void) {
+    if let s = sessions[id] {
+      s.updateThread(change)
+    } else if let i = threads.firstIndex(where: { $0.id == id }) {
+      change(&threads[i])
+      if save { persist() }
     }
   }
 
@@ -2590,6 +2650,7 @@ final class AppModel {
         if threadInfo(for: info.id) == nil {
           guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
           threads.append(info)
+          if info.isWorktree { projectSkills.refresh() }
           persist()
         }
         // The host supplies every row on a first delivery.
@@ -2604,6 +2665,7 @@ final class AppModel {
       host.onFailure = { [weak self] message in
         guard let self else { return }
         sessionHostError = message
+        retryWorktreeRecovery()
         postNotification(AppNotification(kind: .error, title: "Session host disconnected", body: message))
         for s in sessions.values where s.thread.isStatusAgent != true && (s.isBusy || s.isConnected) {
           s.status = .error
@@ -2618,6 +2680,7 @@ final class AppModel {
         sessionHostError = nil
         for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
         host.reconnect(Array(sessions.values))
+        retryWorktreeRecovery()
       }
       sessionHostUpdatePending = host.isStale
     } catch {
@@ -2684,10 +2747,7 @@ final class AppModel {
     // Memory-only new-chat attachments aren't persisted across launches: clean up their
     // staged copies synchronously before the process exits.
     let savedTrayPaths = Set(draftAttachments.values.flatMap { $0.map(\.path) })
-    let unsentNewChat = newChatAttachments.values.flatMap { $0 }
-    takingNewChatAttachments = true
-    newChatAttachments.removeAll()
-    takingNewChatAttachments = false
+    let unsentNewChat = newChatAttachments.keys.flatMap { takeNewChatAttachments(for: $0) }
     for a in unsentNewChat where !savedTrayPaths.contains(a.path) { AttachmentStaging.discard(a) }
     // Pages are ephemeral: don't save their panes into the layouts.
     browsers.closeAll()
@@ -2714,13 +2774,13 @@ final class AppModel {
     githubIssueDrafts.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
+    TerminalTabStore.shared.flush()
   }
 
   // MARK: - Terminals
 
-  func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int = 0) -> String {
-    let base = Tmux.threadSessionName(thread.id)
-    return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
+  func terminalSessionName(_ thread: ThreadInfo) -> String {
+    Tmux.threadSessionName(thread.id)
   }
 
   // MARK: In-app notification feed
@@ -2750,7 +2810,7 @@ final class AppModel {
   func open(_ n: AppNotification) {
     markNotificationRead(n.id)
     if let t = n.threadID, isAvailable(t) {
-      select(t)
+      openNotification(thread: t, session: n.sessionID)
     } else if let t = n.threadID, threadInfo(for: t)?.archived == true {
       selection = t  // shown on its own, as from the sidebar's archive
       showMainWindow()
@@ -2920,15 +2980,13 @@ final class AppModel {
   var githubTargetProject: Project? { boardTarget(githubProject) }
 
   private func boardTarget(_ open: UUID?) -> Project? {
-    let project = projects.first { $0.id == open } ?? newThreadTarget
+    let project = project(open) ?? newThreadTarget
     return project?.isRemote == true ? nil : project
   }
 
   /// Non-archived thread already working on `item` in `project`.
   func thread(linkedTo item: GitHubItem, in project: Project) -> ThreadInfo? {
-    threads.filter {
-      $0.projectID == project.id && !$0.archived && $0.linkedItem?.itemID == item.id
-    }
+    threads.filter { $0.projectID == project.id && !$0.archived && $0.linkedItem?.itemID == item.id }
     .max { $0.updated < $1.updated }
   }
 

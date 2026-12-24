@@ -24,14 +24,8 @@ package struct BranchChanges: Equatable, Sendable {
 }
 
 extension Git {
-  /// Paths here come from Git's own output, so they are passed literally (a file named
-  /// `*.txt` or `:(top)` must not be read as a pathspec pattern).
-  private static func lg(_ cwd: String, _ args: [String]) -> Shell.Result {
-    Shell.run(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd] + args)
-  }
-
   private static func isAncestor(_ cwd: String, _ a: String, of b: String) -> Bool {
-    lg(cwd, ["merge-base", "--is-ancestor", a, b]).ok
+    git(cwd, ["merge-base", "--is-ancestor", a, b]).ok
   }
 
   /// The commit a branch Walrus is about to cut from `repo`'s HEAD will start at, to record as
@@ -39,7 +33,7 @@ extension Git {
   /// reviewed against the base branch, and the parent's commits show up as its own. Nil when
   /// `branch` already exists: that checkout carries on older work, and all of it is the review.
   package static func newBranchStart(repo: String, branch: String) -> String? {
-    guard !lg(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).ok else { return nil }
+    guard !git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).ok else { return nil }
     return resolveCommit(repo)
   }
 
@@ -56,7 +50,10 @@ extension Git {
       return addWorktreeWithReceipt(repo: repo, branch: branch, root: root).map { ($0.path, nil, $0.freshToken) }
     }
     let path = worktreePath(repo: repo, branch: branch, root: root)
-    let r = g(repo, ["worktree", "add", "-b", branch, "--", path, start])
+    let r: Shell.Result
+    do {
+      r = try freshCheckout(repo, path: path) { g(repo, ["worktree", "add", "-b", branch, "--", path, start]) }
+    } catch { return .failure(error) }
     guard r.ok else { return .failure(fail(r)) }
     return .success((path, start, FreshWorktrees.note(path)))
   }
@@ -80,12 +77,9 @@ extension Git {
     guard let name = baseBranch(cwd), currentBranch(cwd) != name else { return nil }
     var best: String?
     for ref in ["refs/heads/\(name)", "refs/remotes/origin/\(name)"] {
-      guard let mb = output(lg(cwd, ["merge-base", ref, head])) else { continue }
-      if let b = best {
-        if isAncestor(cwd, b, of: mb) { best = mb }
-      } else {
-        best = mb
-      }
+      guard let mb = output(git(cwd, ["merge-base", ref, head])) else { continue }
+      if let best, !isAncestor(cwd, best, of: mb) { continue }
+      best = mb
     }
     guard let best, best != head else { return nil }
     return BranchBase(sha: best, label: name)
@@ -97,7 +91,7 @@ extension Git {
   package static func branchChanges(cwd: String, base: String) -> BranchChanges? {
     guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return nil }
     // One diff gives both lists: `--raw` entries first, then `--numstat` rows (with `-z`).
-    let diff = lg(root, ["diff", "--raw", "--numstat", "-z", "-M", base, "--"])
+    let diff = git(root, ["diff", "--raw", "--numstat", "-z", "-M", base, "--"])
     guard diff.ok else { return nil }
     var out = BranchChanges()
     let parsed = parseRawNumstatZ(diff.stdout)
@@ -107,7 +101,7 @@ extension Git {
     for (path, c) in parsed.stats {
       out.stats[GitFileChange.Area.unstaged.rawValue + ":" + path] = c
     }
-    let others = lg(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    let others = git(root, ["ls-files", "--others", "--exclude-standard", "-z"])
     if others.ok {
       for path in others.stdout.split(separator: "\0") {
         out.files.append(GitFileChange(path: String(path), area: .untracked, status: "?"))
@@ -120,49 +114,29 @@ extension Git {
   package static func fileDiff(_ cwd: String, change: GitFileChange, base: String) -> String {
     guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return "" }
     if change.area == .untracked { return untrackedDiff(root, path: change.path) }
-    let paths = (change.renamedFrom.map { [$0] } ?? []) + [change.path]
-    return lg(root, ["diff", "--no-color", "--no-ext-diff", "-M", base, "--"] + paths).stdout
+    let paths = changePaths(change.path, renamedFrom: change.renamedFrom)
+    return git(root, ["diff", "--no-color", "--no-ext-diff", "-M", base, "--"] + paths).stdout
   }
 
   /// Parse `git diff --raw --numstat -z -M`: `:mode mode sha sha STATUS\0path\0` entries (a
   /// rename or copy has `old\0new`), then `added\t removed\t path\0` rows (a rename's path is
   /// empty and followed by `old\0new\0`). Tokens are consumed by position, so a file whose name
-  /// starts with `:` is not mistaken for an entry. Statuses keep git's score ("R080"); callers
-  /// that want the letter take its first character. Same results as `parseNameStatusZ` plus
+  /// starts with `:` is not mistaken for an entry. Renames and copies keep just the
+  /// status letter, dropping the similarity score. Same results as `parseNameStatusZ` plus
   /// `parseNumstat` on the two separate diffs.
-  package static func parseRawNumstatZ(_ raw: String)
+  package static func parseRawNumstatZ(_ raw: String, includesRaw: Bool = true)
     -> (files: [WorktreeChangedFile], stats: [String: [Int]])
   {
-    let tokens = raw.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+    var tokens = raw.split(separator: "\0", omittingEmptySubsequences: false)[...]
     var files: [WorktreeChangedFile] = []
     var stats: [String: [Int]] = [:]
-    var i = 0
-    while i < tokens.count {
-      let token = tokens[i]
-      i += 1
-      if token.hasPrefix(":") {
-        guard let status = token.split(separator: " ").last.map(String.init), let code = status.first else {
-          continue
-        }
-        if code == "R" || code == "C" {
-          guard i + 1 < tokens.count else { break }
-          files.append(WorktreeChangedFile(status: String(code), path: tokens[i + 1], origPath: tokens[i]))
-          i += 2
-        } else {
-          guard i < tokens.count else { break }
-          files.append(WorktreeChangedFile(status: status, path: tokens[i]))
-          i += 1
-        }
-        continue
-      }
-      let f = token.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
-      guard f.count == 3 else { continue }
-      let counts = [Int(f[0]) ?? 0, Int(f[1]) ?? 0]
-      if f[2].isEmpty {
-        if i + 1 < tokens.count { stats[tokens[i + 1]] = counts }
-        i += 2
-      } else {
-        stats[String(f[2])] = counts
+    while let token = tokens.popFirst() {
+      if includesRaw, token.hasPrefix(":") {
+        guard let status = token.split(separator: " ").last else { continue }
+        guard let file = changedFile(status: status, rest: &tokens) else { break }
+        files.append(file)
+      } else if let row = numstatRow(token, rest: &tokens) {
+        stats[row.path] = [Int(row.added) ?? 0, Int(row.removed) ?? 0]
       }
     }
     return (files, stats)

@@ -74,11 +74,10 @@ public enum Shell {
   package static func gitEnvironment(_ base: [String: String] = environment) -> [String: String] {
     let names: Set<String> = [
       "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL",
-      "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-      "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+      "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
     ]
-    return base.filter { key, _ in
-      !names.contains(key) && !repositoryVariables.contains(key) && !key.hasPrefix("GIT_CONFIG_KEY_") && !key.hasPrefix("GIT_CONFIG_VALUE_")
+    return repositoryNeutral(base).filter { key, _ in
+      !names.contains(key) && !key.hasPrefix("GIT_CONFIG_KEY_") && !key.hasPrefix("GIT_CONFIG_VALUE_")
     }
   }
 
@@ -124,16 +123,12 @@ public enum Shell {
 
   /// Run a program synchronously and capture output. Don't call on the main thread
   /// for anything slow.
+  ///
+  /// `path` replaces the PATH it is looked up in and given. `base` is the environment before
+  /// `repositoryNeutral`; tests pass one that carries `GIT_DIR`.
   @discardableResult
-  public static func run(_ args: [String], cwd: String? = nil, timeout: TimeInterval = 30)
-    -> Result
-  {
-    run(args, cwd: cwd, timeout: timeout, path: nil)
-  }
-
-  /// `base` is the environment before `repositoryNeutral`; tests pass one that carries `GIT_DIR`.
-  package static func run(
-    _ args: [String], cwd: String? = nil, timeout: TimeInterval, path: String?,
+  public static func run(
+    _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, path: String? = nil,
     base: [String: String] = environment
   ) -> Result {
     guard let first = args.first, let exe = which(Paths.expand(first), path: path) else {
@@ -145,29 +140,25 @@ public enum Shell {
   }
 
   /// Feed a CLI its prompt or Git its index entries without blocking the caller on stdin.
+  /// `env` is an environment of the caller's choosing (`gitEnvironment`).
   public static func runWithInput(
-    _ exe: String, _ args: [String], input: String, cwd: String?, timeout: TimeInterval
+    _ exe: String, _ args: [String], input: String, cwd: String?, timeout: TimeInterval, env: [String: String]? = nil
   ) -> Result {
-    capture(exe, args, env: repositoryNeutral(), cwd: cwd, timeout: timeout, input: input)
-  }
-
-  /// `runWithInput` with an environment of the caller's choosing (`gitEnvironment`).
-  package static func runWithInput(
-    _ exe: String, _ args: [String], input: String, cwd: String?, timeout: TimeInterval, env: [String: String]
-  ) -> Result {
-    capture(exe, args, env: env, cwd: cwd, timeout: timeout, input: input)
+    capture(exe, args, env: env ?? repositoryNeutral(), cwd: cwd, timeout: timeout, input: input)
   }
 
   /// `run`, with stdout as the bytes the program wrote. `Result.stdout` is decoded with
   /// replacement characters, so it can't tell a file that isn't UTF-8 from one that really
   /// contains U+FFFD.
   package static func runBytes(
-    _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, env: [String: String]? = nil
+    _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, env: [String: String]? = nil,
+    maxStdout: Int? = nil
   ) -> (result: Result, stdout: Data) {
     guard let first = args.first, let exe = which(Paths.expand(first)) else {
       return (Result(status: 127, stdout: "", stderr: "not found: \(args.first ?? "")"), Data())
     }
-    return captureBytes(exe, Array(args.dropFirst()), env: env ?? repositoryNeutral(), cwd: cwd, timeout: timeout)
+    return captureBytes(
+      exe, Array(args.dropFirst()), env: env ?? repositoryNeutral(), cwd: cwd, timeout: timeout, maxStdout: maxStdout)
   }
 
   /// `run` that keeps at most `maxStdoutBytes` of stdout: past that the program is terminated,
@@ -176,14 +167,7 @@ public enum Shell {
   package static func runBounded(
     _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, maxStdoutBytes: Int
   ) -> Result {
-    guard let first = args.first, let exe = which(Paths.expand(first)) else {
-      return Result(status: 127, stdout: "", stderr: "not found: \(args.first ?? "")")
-    }
-    return autoreleasepool {
-      captureProcess(
-        exe, Array(args.dropFirst()), env: repositoryNeutral(), cwd: cwd, timeout: timeout, input: nil,
-        maxStdout: max(0, maxStdoutBytes)).result
-    }
+    runBytes(args, cwd: cwd, timeout: timeout, maxStdout: max(0, maxStdoutBytes)).result
   }
 
   /// On timeout the child is terminated (then killed) and whatever output arrived is returned.
@@ -196,18 +180,18 @@ public enum Shell {
 
   private static func captureBytes(
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
-    timeout: TimeInterval, input: String? = nil
+    timeout: TimeInterval, input: String? = nil, maxStdout: Int? = nil
   ) -> (result: Result, stdout: Data) {
     // A merge can run many Git commands in a single task. Drain Foundation's pipes
     // after each capture so later commands can still open their own descriptors.
     autoreleasepool {
-      captureProcess(exe, args, env: env, cwd: cwd, timeout: timeout, input: input)
+      captureProcess(exe, args, env: env, cwd: cwd, timeout: timeout, input: input, maxStdout: maxStdout)
     }
   }
 
   private static func captureProcess(
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
-    timeout: TimeInterval, input: String?, maxStdout: Int? = nil
+    timeout: TimeInterval, input: String?, maxStdout: Int?
   ) -> (result: Result, stdout: Data) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)

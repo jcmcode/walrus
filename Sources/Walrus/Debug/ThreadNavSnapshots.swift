@@ -184,6 +184,17 @@ enum ThreadNavSnapshots: SnapshotArea {
     check("no notice for a subagent on screen", !model[unread: quiet.id])
     model.notificationPrefs.assumesViewerSheet = false
     SubagentNavigator.shared.close()
+    if let filed {
+      model.selection = unread2.id
+      model.open(filed)
+      check("feed opens the source subagent", model.selection == quiet.id
+        && SubagentNavigator.shared.path == [.session(threadID: child.id)])
+      model.handleBanner(action: nil, userInfo: BannerPayload.thread(unread.id, session: child.id).userInfo)
+      check("unrelated session falls back to banner owner", model.selection == unread.id && SubagentNavigator.shared.path.isEmpty)
+      model.handleBanner(action: nil, userInfo: BannerPayload.thread(quiet.id, session: child.id).userInfo)
+      check("banner opens the source subagent", SubagentNavigator.shared.path == [.session(threadID: child.id)])
+      SubagentNavigator.shared.close()
+    }
     // Docked as a split pane and made active, it is watched the same way; its owner's own
     // entry is not touched by that.
     model.threadBecameVisible()
@@ -298,6 +309,15 @@ enum ThreadNavSnapshots: SnapshotArea {
           && model.terminalOutputTarget?.id == chat.id)
       model.notifyFinished(chat)
       check("no notice for a chat watched from its terminal", !model[unread: chat.id])
+      model.togglePalette(.files)
+      check("Go to File uses the focused terminal’s chat", model.paletteScope == .files
+        && model.chromeThread?.id == chat.id && model.selectedThread == nil)
+      model.togglePalette(.all)
+      check("⌘K switches an open file palette", model.paletteScope == .all)
+      model.togglePalette(.files)
+      check("⌘P switches an open command palette", model.paletteScope == .files)
+      model.togglePalette(.files)
+      check("same palette shortcut closes", !model.showPalette)
       // ⇧⌘J walks on from the chat's own terminal exactly as from the chat itself.
       if let terminal {
         var same = true
@@ -394,16 +414,11 @@ enum ThreadNavSnapshots: SnapshotArea {
     }
 
     // ⇧⌘G steps back in an open find bar only for that key press itself.
-    func key(_ characters: String, code: UInt16, _ flags: NSEvent.ModifierFlags) -> NSEvent? {
-      NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
-        characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
-    }
     check("find previous key",
-      key("G", code: 5, [.command, .shift]).map(TranscriptCommands.isFindPreviousKey) == true
-        && key("\r", code: 36, []).map(TranscriptCommands.isFindPreviousKey) == false
-        && key("g", code: 5, [.command]).map(TranscriptCommands.isFindPreviousKey) == false
-        && key("G", code: 5, [.command, .shift, .option]).map(TranscriptCommands.isFindPreviousKey) == false)
+      Snapshots.keyDown("G", code: 5, [.command, .shift]).map(TranscriptCommands.isFindPreviousKey) == true
+        && Snapshots.keyDown("\r", code: 36).map(TranscriptCommands.isFindPreviousKey) == false
+        && Snapshots.keyDown("g", code: 5, [.command]).map(TranscriptCommands.isFindPreviousKey) == false
+        && Snapshots.keyDown("G", code: 5, [.command, .shift, .option]).map(TranscriptCommands.isFindPreviousKey) == false)
 
     // The one chord the event monitor still reads (⌃Tab for a text field); the rest are menu keys.
     typealias Keys = NavigationKeys
@@ -448,9 +463,9 @@ enum ThreadNavSnapshots: SnapshotArea {
     model.threadRenameRequest = model.selection
     shots.shot("threadnav-rename-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
     check("rename leaves Files and opens the column over the editor",
-      model.threadRenameRequest == nil && model.columnPeek && !model.showsFiles && model.editorMaximized)
+      model.threadRenameRequest == nil && model.peek == .column && !model.showsFiles && model.editorMaximized)
     maximizeItem()?.action()
-    check("restore closes the overlay", !model.columnPeek && !model.editorMaximized)
+    check("restore closes the overlay", model.peek == nil && !model.editorMaximized)
     model.hideMarkdownPanel()
     model.showFiles()
     model.sidebarVisible = false

@@ -299,30 +299,19 @@ struct StatusView: View {
     let knownTitle = [info?.title, entry.title]
       .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
       .first { !$0.isEmpty }
-    let displayTitle: String =
-      if let knownTitle {
-        knownTitle
-      } else if target != nil {
-        "Untitled thread"
+    let unavailable: (tag: String, title: String, help: String)? =
+      if target != nil {
+        nil
       } else if entry.threadID == nil {
-        "Other"
+        ("Unlinked", "Other", "Couldn't match this item to one thread")
       } else if info?.archived == true {
-        "Archived thread"
+        ("Archived", "Archived thread", "This thread was archived and can't be opened here")
       } else {
-        "Deleted thread"
+        ("Deleted", "Deleted thread", "This thread was deleted and can't be opened")
       }
-    let unavailableTag: String? =
-      target != nil
-      ? nil
-      : entry.threadID == nil ? "Unlinked" : (info?.archived == true ? "Archived" : "Deleted")
+    let displayTitle = knownTitle ?? unavailable?.title ?? "Untitled thread"
     // Activity after the report means the item may already be dealt with (or have changed).
     let changedSince = target.flatMap { t in report.map { model.statusThreadChanged(t, since: $0, changedTranscripts: changedTranscripts) } } ?? false
-    let unavailableHelp: String =
-      entry.threadID == nil
-      ? "Couldn't match this item to one thread"
-      : info?.archived == true
-        ? "This thread was archived and can't be opened here"
-        : "This thread was deleted and can't be opened"
     let row = HStack(alignment: .top, spacing: 0) {
       Rectangle().fill(color).frame(width: 3)
       VStack(alignment: .leading, spacing: 5) {
@@ -336,7 +325,7 @@ struct StatusView: View {
             .foregroundStyle(target == nil ? Theme.textMuted : Theme.text)
             .lineLimit(1)
           if let info, !current.isRemote { DeviceMark(thread: info) }
-          if let tag = unavailableTag, knownTitle != nil {
+          if let tag = unavailable?.tag, knownTitle != nil {
             Text(tag)
               .font(Theme.ui(10))
               .foregroundStyle(Theme.textFaint)
@@ -391,7 +380,7 @@ struct StatusView: View {
       .buttonStyle(.plain)
       .help("Open “\(displayTitle)”")
     } else {
-      row.help(unavailableHelp)
+      row.help(unavailable?.help ?? "")
     }
   }
 

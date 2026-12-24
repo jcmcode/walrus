@@ -32,7 +32,7 @@ struct MarkdownDockHost<Content: View>: View {
         // Behind an editor that fills the window it would still take clicks and VoiceOver.
         .allowsHitTesting(!(shown && placement.mode == .cover))
         .accessibilityHidden(shown && placement.mode == .cover)
-        .environment(\.workspaceCovered, shown && placement.mode == .cover || model.terminalFillsContent)
+        .environment(\.workspaceCovered, shown && placement.mode == .cover || model.terminalFillsContent || model.readerFillsContent)
         if shown, let dock {
           MarkdownPanel(
             dock: dock, mode: placement.mode, width: placement.width, viewport: proxy.size.width,
@@ -73,7 +73,6 @@ private struct WorkspaceCoveredKey: EnvironmentKey {
 /// The editor panel: its panes, or in too small an area the one in use, and the edge it shares
 /// with the chat.
 struct MarkdownPanel: View {
-  @Environment(AppModel.self) private var model
   let dock: MarkdownDock
   let mode: MarkdownDockGeometry.Mode
   let width: CGFloat
@@ -121,9 +120,10 @@ struct EditorEmptyState: View {
   @ViewBuilder private var actions: some View {
     // The palette and the side panel list a chat's checkout; without a chat there is none.
     if model.workPlace != nil {
-      Button("Go to File…") { model.showPalette = true }.help("⌘P")
-      Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
-      if model.offersInspector { Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D") }
+      Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
+      // The rail has the button for them, except when the editor covers it.
+      if model.editorMaximized { Button("Browse Files") { model.showFiles() }.help("⇧⌘E") }
+      if model.offersInspector { Button("Review Changes") { model.openChanges() }.help("⇧⌘D") }
     } else {
       Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }
       Button("New Markdown File") { model.newMarkdown() }
@@ -239,7 +239,7 @@ struct MarkdownTabBar: View {
     Menu {
       Button("Go to File… (⌘P)") {
         dock.focusPane(pane.id)
-        model.showPalette = true
+        model.paletteScope = .files
       }.disabled(model.workPlace == nil)
       Button("New Markdown File") {
         dock.focusPane(pane.id)
@@ -250,11 +250,7 @@ struct MarkdownTabBar: View {
         EditorPaneCommands(dock: dock, pane: pane.id)
       }
     } label: {
-      Image(systemName: "plus")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon("plus")
     }
     .menuStyle(.button).buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -265,11 +261,7 @@ struct MarkdownTabBar: View {
 
   private var splitMenu: some View {
     Menu { EditorPaneCommands(dock: dock, pane: pane.id) } label: {
-      Image(systemName: "rectangle.split.2x1")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon("rectangle.split.2x1")
     }
     .menuStyle(.button).buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -282,11 +274,7 @@ struct MarkdownTabBar: View {
     _ symbol: String, help: String, keys: String? = nil, action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon(symbol)
     }
     .buttonStyle(.plain)
     .help(keys.map { "\(help) (\($0))" } ?? help)
@@ -475,7 +463,7 @@ struct MarkdownDocumentPane: View {
 
   /// The user is in the panel, with nothing over it that has the keyboard.
   private func takesKeyboard() -> Bool {
-    inUse && !model.columnPeek && !model.terminalFillsContent && !model.showPalette && model.mainWindow?.attachedSheet == nil
+    inUse && model.peek == nil && !model.terminalFillsContent && !model.showPalette && model.mainWindow?.attachedSheet == nil
   }
 
   private func save() {
@@ -560,13 +548,7 @@ struct MarkdownDocumentPane: View {
         text: previewText, directory: doc.baseDirectory, acceptsLine: true,
         linkOwner: "markdown-panel-\(ObjectIdentifier(doc).hashValue)"
       ) { path in
-        let target = FileReference.resolve(path, cwd: doc.baseDirectory)
-        let abs = target?.absolutePath ?? path
-        if let thread = doc.discussionThread, model.threadInfo(for: thread) != nil {
-          model.openFile(target?.line.map { "\(abs):\($0)" } ?? abs, in: thread)
-        } else {
-          model.openFile(abs, in: doc.baseDirectory, line: target?.line)
-        }
+        model.openLink(path, in: doc)
       }
     }
   }
@@ -583,14 +565,11 @@ struct MarkdownDocumentPane: View {
   /// Reload drops unsaved edits, so ask first when there are any.
   private func confirmReload() {
     guard doc.isDirty else { return doc.reloadFromDisk() }
-    let alert = NSAlert()
-    alert.messageText = "Reload \(doc.title) from disk?"
-    alert.informativeText = "Your unsaved changes will be lost."
-    alert.addButton(withTitle: "Cancel")
-    let reload = alert.addButton(withTitle: "Reload")
-    reload.hasDestructiveAction = true
     let doc = doc
-    alert.run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
+    NSAlert(
+      "Reload \(doc.title) from disk?", "Your unsaved changes will be lost.",
+      buttons: ["Cancel", "Reload"], destructive: 1
+    ).run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
   }
 
   private func errorBanner(_ error: String) -> some View {
@@ -704,9 +683,7 @@ private struct MarkdownToolbar: View {
   @ViewBuilder private var mentionButton: some View {
     if let chat = model.chromeThread, let url = doc.url {
       Button { model.insertIntoComposer("@\(model.editorPath(url, in: chat.cwd) ?? url.path) ", thread: chat.id) } label: {
-        Image(systemName: "at").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent)
-          .frame(width: 22, height: 20)
-          .contentShape(Rectangle())
+        paneBarIcon("at", size: 11, color: Theme.accent)
       }
       .buttonStyle(.plain)
       .help("Mention in “\(chat.title)”")
@@ -752,16 +729,30 @@ private struct MarkdownToolbar: View {
         Button("Reload from Disk", action: reload)
       }
     } label: {
-      Image(systemName: "ellipsis")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon("ellipsis")
     }
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
     .fixedSize()
     .help("More")
+  }
+}
+
+func paneBarIcon(_ symbol: String, size: CGFloat = 10.5, color: Color = Theme.textMuted) -> some View {
+  Image(systemName: symbol)
+    .font(.system(size: size, weight: .semibold))
+    .foregroundStyle(color)
+    .frame(width: 22, height: 20)
+    .contentShape(Rectangle())
+}
+
+extension NSView {
+  /// Reparents `child` to fill this view's bounds and resize with it.
+  func fill(with child: NSView) {
+    child.removeFromSuperview()
+    child.frame = bounds
+    child.autoresizingMask = [.width, .height]
+    addSubview(child)
   }
 }
 
@@ -812,7 +803,7 @@ struct MarkdownPanelFocus: NSViewRepresentable {
 
   let dock: MarkdownDock
   let areas: [Area]
-  /// The left column lies over the panel (`columnPeek`) and gets the clicks.
+  /// The left column or Files lies over the panel (`peek`) and gets the clicks.
   let covered: Bool
 
   func makeNSView(context: Context) -> FocusView { FocusView() }
@@ -956,6 +947,7 @@ enum MarkdownPanelHitArea {
   /// meaningful while that chat is on screen; one the editor covers lies under it.
   static var chatHoldsKeyboard: Bool {
     if paneHoldsKeyboard { return true }
+    if CodeFilesMarker.hasKeyboard { return false }
     guard let view, let window = view.window, let focused = FocusedRect.of(window) else { return false }
     let panel = view.convert(view.bounds, to: nil)
     return focused.midX > panel.maxX && focused.midY > panel.minY && focused.midY < panel.maxY

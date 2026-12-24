@@ -30,14 +30,11 @@ struct EditorSettingsPage: View {
         SettingToggle(.editorCurrentLine, isOn: $model.config.editor.highlightsLine)
       }
       SettingsSection("Indentation") {
-        Picker(selection: $model.config.editor.indent) {
+        SettingPicker(.editorIndent, selection: $model.config.editor.indent) {
           Text("What the file uses").tag(EditorSettings.Indent.automatic)
           Text("Spaces").tag(EditorSettings.Indent.spaces)
           Text("Tabs").tag(EditorSettings.Indent.tabs)
-        } label: {
-          SettingLabel(.editorIndent)
         }
-        .setting(.editorIndent)
         Stepper(value: $model.config.editor.tabWidth, in: EditorSettings.tabWidths) {
           HStack {
             SettingLabel(.editorTabWidth, "How wide a tab is drawn, and how many spaces Tab types when indenting with spaces.")

@@ -60,9 +60,9 @@ extension AppModel {
 
   // MARK: - Panels
 
-  /// The thread the Changes / Files inspector is open on. Whether it is open is one saved
+  /// The thread the Changes inspector is open on. A file being read takes its place. Whether it is open is one saved
   /// setting for every thread, so a remote one leaves it alone and just doesn't show it.
-  var inspectorPlace: (cwd: String, thread: UUID?)? { showDiff && offersInspector ? workPlace : nil }
+  var inspectorPlace: (cwd: String, thread: UUID?)? { showDiff && reader == nil && offersInspector ? workPlace : nil }
 
   var offersInspector: Bool { chromeThread.map(isRemote) != true }
 

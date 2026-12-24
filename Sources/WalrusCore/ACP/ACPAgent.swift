@@ -131,6 +131,12 @@ public final class ACPAgent {
     capabilities?["loadSession"]?.bool == true || capabilities?["load_session"]?.bool == true
   }
 
+  /// Whether the agent can copy a session, history included, into a new one.
+  public var supportsFork: Bool {
+    guard let fork = capabilities?["sessionCapabilities"]?["fork"] else { return false }
+    return !fork.isNull && fork.bool != false
+  }
+
   public var stderrTail: [String] { connection?.stderrTail ?? [] }
   public var isRunning: Bool { connection?.isRunning ?? false }
 
@@ -183,14 +189,6 @@ public final class ACPAgent {
       if o.agent == "claude" { installedClaude = true }
     }
     return (env, installedClaude)
-  }
-
-  /// `launchSetup`'s environment alone.
-  nonisolated package static func launchEnvironment(
-    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment,
-    accepts: (_ agent: String, _ cli: String, _ adapter: String, _ path: String?) -> Bool = InstalledCLI.accepts
-  ) -> [String: String] {
-    launchSetup(for: spec, executable: executable, base: base, accepts: accepts).env
   }
 
   /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and
@@ -407,6 +405,26 @@ public final class ACPAgent {
       "session/load",
       sessionParams(["sessionId": .string(id), "cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
     return ACPSessionSetup(sessionID: id, result: r)
+  }
+
+  /// Copy a session into a new one with the same history. It only reads the original, so it
+  /// works while another client has that open.
+  public func forkSession(_ id: String) async throws -> ACPSessionSetup {
+    let r = try await call(
+      "session/fork",
+      sessionParams(["sessionId": .string(id), "cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
+    guard let copy = r["sessionId"]?.string, copy != id else {
+      throw RPCError(code: RPCError.internalError, message: "session/fork returned no new sessionId")
+    }
+    return ACPSessionSetup(sessionID: copy, result: r)
+  }
+
+  /// Codex lets one process at a time write to a session. The refusal means the session is
+  /// intact but open somewhere else, unlike one that is gone.
+  nonisolated static func isSessionInUse(_ error: Error) -> Bool {
+    guard let e = error as? RPCError else { return false }
+    return e.data?["reason"]?.string == "thread_active_writer"
+      || e.description.contains("already has an active writer")
   }
 
   private func sessionParams(_ params: [String: JSON]) -> JSON {
@@ -691,9 +709,7 @@ public enum ClientFS {
 
   public static func read(_ params: JSON, root: String) throws -> String {
     guard let path = params["path"]?.string else { throw FSError.badParams }
-    let (dir, name) = try resolveParent(path, root: root)
-    let full = (dir as NSString).appendingPathComponent(name)
-    let h = try openRegularFile(full, followLinks: false)
+    let h = try openRegularFile(try confine(path, root: root), followLinks: false)
     let data: Data
     do { data = try h.readToEnd() ?? Data() } catch {
       throw FSError.io("cannot read \(path): \(error.localizedDescription)")

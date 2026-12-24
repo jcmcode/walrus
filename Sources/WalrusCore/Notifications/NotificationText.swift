@@ -176,11 +176,7 @@ package enum NotificationText {
           extraDir = dir
         }
       case .none:
-        if let sessionCWD, !sameDirectory(sessionCWD, as: threadCWD) {
-          extraDir = sessionCWD
-        } else {
-          extraDir = nil
-        }
+        extraDir = sessionCWD.flatMap { sameDirectory($0, as: threadCWD) ? nil : $0 }
       }
       var statesDirectory = false
       if case .named = directory(in: input) { statesDirectory = true }
@@ -219,16 +215,6 @@ package enum NotificationText {
     let room = max(20, bodyLimit - lead.count)
     let shown = title.count <= room ? title : title.prefix(room - 1) + "…"
     return PermissionSummary(body: lead + shown, complete: false)
-  }
-
-  package static func needsInput(
-    agent: String, permission: PermissionPrompt?, subagent: Bool = false, device: String? = nil,
-    threadCWD: String? = nil, sessionCWD: String? = nil
-  ) -> String {
-    self.permission(
-      agent: agent, permission: permission, subagent: subagent, device: device,
-      threadCWD: threadCWD, sessionCWD: sessionCWD
-    ).body
   }
 
   /// Control and format characters (tabs, escapes, zero-width and direction marks): a

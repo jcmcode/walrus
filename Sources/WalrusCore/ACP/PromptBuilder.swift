@@ -150,27 +150,14 @@ public enum Mentions {
     return nil
   }
 
-  /// All `@token`s in the text (without the @), in order, de-duplicated.
-  public static func extract(_ text: String) -> [String] {
-    var out: [String] = []
-    for raw in text.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }) {
-      guard raw.hasPrefix("@"), raw.count > 1 else { continue }
-      var t = String(raw.dropFirst())
-      while let l = t.last, ",;:!?)]}\"'".contains(l) { t.removeLast() }
-      if !t.isEmpty, !out.contains(t) { out.append(t) }
-    }
-    return out
-  }
-
-  /// Mentions that resolve to existing regular files under `cwd`.
-  public static func resolve(_ text: String, cwd: String) -> [Attachment] {
-    extract(text).compactMap { rel in
-      let path = rel.hasPrefix("/") ? rel : (cwd as NSString).appendingPathComponent(rel)
-      var isDir: ObjCBool = false
-      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue
-      else { return nil }
-      return PromptBuilder.attachment(path: path, name: rel)
-    }
+  /// Keep the rest of a mid-message draft intact. Reuse an existing space
+  /// after the token so typing can continue immediately after the completion.
+  package static func replacing(in text: String, cursor: Int, with path: String?) -> (text: String, cursor: Int)? {
+    guard let token = active(in: text, cursor: cursor), let range = Range(token.range, in: text) else { return nil }
+    let hasSpace = text[range.upperBound...].first == " "
+    let replacement = path.map { "@" + $0 + (hasSpace ? "" : " ") } ?? ""
+    let caret = token.range.location + replacement.utf16.count + (hasSpace && path != nil ? 1 : 0)
+    return (text.replacingCharacters(in: range, with: replacement), caret)
   }
 
   private static func isSpace(_ c: unichar) -> Bool { c == 0x20 || c == 0x0A || c == 0x09 }

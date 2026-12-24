@@ -22,8 +22,8 @@ extension AppModel {
   }
 }
 
-/// The file tree and search of a thread's working directory. Files open in the editor beside
-/// the chat (`MarkdownPanel`), the one place a file is shown, pictures and PDFs included.
+/// The file tree and search of a thread's working directory. Files open in the editor
+/// in Code (`MarkdownPanel`) and in `FileReader` in Agents, pictures and PDFs included.
 struct FilesPanel: View {
   let cwd: String
   var threadID: UUID? = nil
@@ -37,7 +37,7 @@ struct FilesPanel: View {
   @State private var searchResults = FileSearch.Results()
   @State private var contentResults: ContentSearch.Results
   /// The content match last opened, marked in the list.
-  @State private var opened: LineJump?
+  @State private var opened: (path: String, line: Int)?
   @FocusState private var searchFocused: Bool
   @State private var prompt: FilePrompt?
   @State private var promptText = ""
@@ -83,9 +83,10 @@ struct FilesPanel: View {
     state.searchMode == .contents ? ContentSearch(cwd: cwd, query: state.query) : nil
   }
 
-  /// The file the editor shows, when it is in this checkout: the tree marks it.
+  /// The file on screen, when it is in this checkout: the tree marks it.
   private var editorPath: String? {
-    guard let dock = model.markdownDock, dock.isShown, let url = dock.selected?.url else { return nil }
+    let dock = model.markdownDock
+    guard let url = (dock?.isShown == true ? dock?.selected : model.reader)?.url else { return nil }
     return model.editorPath(url, in: cwd)
   }
 
@@ -147,8 +148,8 @@ struct FilesPanel: View {
         .font(Theme.ui(12))
         .foregroundStyle(Theme.text)
         .focused($searchFocused)
-        // Opened over the code, the column has the keyboard (`ColumnPeek`): typing finds a file.
-        .onAppear { if model.columnPeek { DispatchQueue.main.async { searchFocused = true } } }
+        // Opened over the code, it has the keyboard (`SidePeek`): typing finds a file.
+        .onAppear { if model.peek == .files { DispatchQueue.main.async { searchFocused = true } } }
       if !state.query.isEmpty {
         Button { state.query = "" } label: {
           Image(systemName: "xmark.circle.fill")
@@ -184,7 +185,7 @@ struct FilesPanel: View {
             results: contentResults.results(for: request),
             isSelected: { selected == $0.path && opened?.path == $0.path && opened?.line == $0.line },
             onSelect: {
-              opened = LineJump(path: $0.path, line: $0.line)
+              opened = ($0.path, $0.line)
               open($0.path, line: $0.line)
             },
             url: { safeFileURL($0.path) }, opens: { dragged($0.path, line: $0.line) }
@@ -302,11 +303,14 @@ struct FilesPanel: View {
   }
 
   @ViewBuilder private func fileMenu(_ path: String) -> some View {
-    Menu("Open in Split") {
-      Button("Split Right") { open(path, beside: .trailing) }
-      Button("Split Below") { open(path, beside: .bottom) }
+    // In Agents a file is read beside the chats, and opening one never changes the view.
+    if model.showingCode {
+      Menu("Open in Split") {
+        Button("Split Right") { open(path, beside: .trailing) }
+        Button("Split Below") { open(path, beside: .bottom) }
+      }
+      .disabled(model.markdownDock?.panes.canSplit == false)
     }
-    .disabled(model.markdownDock?.panes.canSplit == false)
     if threadID != nil {
       Button("Mention @\((path as NSString).lastPathComponent) in Chat") { mention(path) }
       Divider()
@@ -389,9 +393,12 @@ struct FilesPanel: View {
       return
     }
     guard !isStaticPreview, !url.hasDirectoryPath else { return }
-    model.openPanelDocument(
-      named(path).path, project: threadID.flatMap(model.threadInfo(for:))?.projectID, line: line, from: threadID,
-      at: edge.map { (.edge($0), nil) })
+    let path = named(path).path, project = threadID.flatMap(model.threadInfo(for:))?.projectID
+    if let edge {
+      model.openPanelDocument(path, project: project, line: line, from: threadID, at: (.edge(edge), nil))
+    } else {
+      model.openDocument(path, project: project, line: line, from: threadID)
+    }
   }
 
   /// The thread's checkout is missing, or being removed or recreated: nothing is written there.

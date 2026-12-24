@@ -61,17 +61,14 @@ extension Git {
   /// group (git, ssh, a credential helper) is ended, SIGTERM then SIGKILL, and the status is 124.
   package static func remote(_ cwd: String, _ args: [String], timeout: TimeInterval) -> Shell.Result {
     guard let git = Shell.which("git") else { return Shell.Result(status: 127, stdout: "", stderr: "not found: git") }
-    let r = runInOwnSession(
+    var r = runInOwnSession(
       [git, "-c", "core.quotepath=off", "-C", cwd] + args, env: nonInteractiveEnvironment(cwd), timeout: timeout)
-    guard r.status == 124 else {
-      guard !r.ok, GitRemoteFailure.refusedPrompt(r.stderr) else { return r }
-      var refused = r
-      refused.stderr = GitRemoteFailure.annotated(r.stderr)
-      return refused
+    if r.status == 124 {
+      r.stderr += (r.stderr.isEmpty ? "" : "\n") + "walrus: timed out after \(Int(timeout)) seconds waiting for the remote"
+    } else if !r.ok {
+      r.stderr = GitRemoteFailure.annotated(r.stderr)
     }
-    var timedOut = r
-    timedOut.stderr += (r.stderr.isEmpty ? "" : "\n") + "walrus: timed out after \(Int(timeout)) seconds waiting for the remote"
-    return timedOut
+    return r
   }
 
   /// Runs `argv` (an absolute executable first) as described in `remote`. Blocks for at most

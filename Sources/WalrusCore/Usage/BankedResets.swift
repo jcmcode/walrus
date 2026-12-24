@@ -193,23 +193,14 @@ public enum BankedResetOutcome: Equatable, Sendable {
 public enum BankedResetSupport: Equatable, Sendable {
   /// List and spend resets.
   case apply
-  /// List only; `reason` says why they can't be spent from Walrus.
-  case readOnly(reason: String)
   /// Not readable; `reason` explains (shown as a tooltip).
   case unsupported(reason: String)
-
-  public var canRead: Bool {
-    if case .unsupported = self { return false }
-    return true
-  }
 
   public var canApply: Bool { self == .apply }
 
   public var reason: String? {
-    switch self {
-    case .apply: return nil
-    case .readOnly(let r), .unsupported(let r): return r
-    }
+    if case .unsupported(let reason) = self { return reason }
+    return nil
   }
 }
 

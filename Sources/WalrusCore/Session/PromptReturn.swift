@@ -112,6 +112,12 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case worktreeControl
   /// Host: understands `host/lookUpOptions`.
   case optionsLookup
+  /// Window: runs the browser commands of `BrowserCommand.isPageTool`.
+  case browserPageTools
+  /// Host reads mcp-servers.json locally on each Chat and Terminal UI launch.
+  case sharedMCP
+  /// Reconciles project skills before launching an adapter, including host-created subagents.
+  case projectSkills
   /// Host: runs a remote project's agents on its device (`SessionRoute`). A host without it
   /// would start them on this Mac, in the project's empty anchor folder.
   case remoteDevices

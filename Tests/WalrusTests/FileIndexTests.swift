@@ -2,6 +2,9 @@ import Foundation
 import WalrusCore
 
 func fileIndexTests(_ t: T) throws {
+  let initialPaths = ["a.swift", "foo/b.swift", "c.swift"]
+  t.eq(FileIndex.matches(initialPaths, query: "", limit: 2, showInitial: true).map(\.path), ["a.swift", "foo/b.swift"])
+  t.eq(FileIndex.matches(initialPaths, query: "fb", limit: 8).map(\.path), ["foo/b.swift"])
   try withDirectory("paths") { dir in
     let tracked = "雪\t\"quoted\"\\name\nend.txt"
     let untracked = "sub/\u{301}new\r\nfile.txt"

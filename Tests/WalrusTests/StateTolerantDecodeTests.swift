@@ -14,14 +14,14 @@ private func pane(_ id: String) -> String { "{\"root\":{\"pane\":{\"_0\":\"\(id)
 /// Loads `json` through a real `Store` in a throwaway directory. Returns the state, and how
 /// many `.bad-` backups appeared beside the file.
 private func load(_ json: String) throws -> (AppState, backups: Int) {
-  let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tolerant-\(UUID().uuidString)")
-  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-  defer { try? FileManager.default.removeItem(at: dir) }
-  let url = dir.appendingPathComponent("state.json")
-  try Data(json.utf8).write(to: url)
-  let state = Store(stateURL: url, threadsDir: dir.appendingPathComponent("threads")).load()
-  let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-  return (state, files.filter { $0.contains(".bad-") }.count)
+  var result = (AppState(), 0)
+  try withDirectory("tolerant") { dir in
+    try Data(json.utf8).write(to: dir.appendingPathComponent("state.json"))
+    let state = makeStore(in: dir).load()
+    let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+    result = (state, files.filter { $0.contains(".bad-") }.count)
+  }
+  return result
 }
 
 func stateTolerantDecodeTests(_ t: T) throws {
@@ -96,29 +96,28 @@ func stateTolerantDecodeTests(_ t: T) throws {
 /// The launch path (`loadReportingLoss`) is what keeps the backup and tells the caller not to
 /// prune; the merge paths must not treat a lossy read as complete.
 func stateLossyEntryPointTests(_ t: T) throws {
-  let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-lossy-\(UUID().uuidString)")
-  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-  defer { try? FileManager.default.removeItem(at: dir) }
-  let url = dir.appendingPathComponent("state.json")
-  let store = Store(stateURL: url, threadsDir: dir.appendingPathComponent("threads"))
-  func backups() -> Int {
-    ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.contains(".bad-") }.count
+  try withDirectory("lossy") { dir in
+    let url = dir.appendingPathComponent("state.json")
+    let store = makeStore(in: dir)
+    func backups() -> Int {
+      ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.contains(".bad-") }.count
+    }
+
+    t.expect(!store.loadReportingLoss().readable, "missing file")
+    t.eq(backups(), 0)
+
+    try Data("{\"projects\":[\(project(pa, ",\"color\":1")),{\"name\":2}]}".utf8).write(to: url)
+    t.expect(store.loadIfReadable() == nil, "a lossy read is not complete")
+    t.eq(backups(), 0)  // reading for a merge check alone makes no copy
+    let loaded = store.loadReportingLoss()
+    t.expect(loaded.readable && loaded.lossy && !loaded.isComplete)
+    t.eq(loaded.state.projects.count, 1)
+    t.eq(backups(), 1)
+    t.eq(store.loadMergeable()?.projects.count, 1)
+
+    try Data("{\"projects\":[\(project(pa))]}".utf8).write(to: url)
+    let clean = store.loadReportingLoss()
+    t.expect(clean.isComplete)
+    t.expect(store.loadIfReadable() != nil)
   }
-
-  t.expect(!store.loadReportingLoss().readable, "missing file")
-  t.eq(backups(), 0)
-
-  try Data("{\"projects\":[\(project(pa, ",\"color\":1")),{\"name\":2}]}".utf8).write(to: url)
-  t.expect(store.loadIfReadable() == nil, "a lossy read is not complete")
-  t.eq(backups(), 0)  // reading for a merge check alone makes no copy
-  let loaded = store.loadReportingLoss()
-  t.expect(loaded.readable && loaded.lossy && !loaded.isComplete)
-  t.eq(loaded.state.projects.count, 1)
-  t.eq(backups(), 1)
-  t.eq(store.loadMergeable()?.projects.count, 1)
-
-  try Data("{\"projects\":[\(project(pa))]}".utf8).write(to: url)
-  let clean = store.loadReportingLoss()
-  t.expect(clean.isComplete)
-  t.expect(store.loadIfReadable() != nil)
 }

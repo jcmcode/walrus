@@ -59,7 +59,7 @@ public final class GitHubFeedCache: @unchecked Sendable {
     let e = JSONEncoder()
     e.dateEncodingStrategy = .custom { date, enc in
       var c = enc.singleValueContainer()
-      try c.encode(GitHubFetchImpl.fractionalDate.string(from: date))
+      try c.encode(GitHubFeedFetcher.fractionalDate.string(from: date))
     }
     return e
   }()
@@ -68,7 +68,7 @@ public final class GitHubFeedCache: @unchecked Sendable {
     d.dateDecodingStrategy = .custom { dec in
       let c = try dec.singleValueContainer()
       let s = try c.decode(String.self)
-      if let date = GitHubFetchImpl.date(s) { return date }
+      if let date = GitHubFeedFetcher.date(s) { return date }
       throw DecodingError.dataCorruptedError(in: c, debugDescription: "bad date \(s)")
     }
     return d

@@ -63,18 +63,9 @@ public final class RPCConnection: @unchecked Sendable {
   /// the pipe would otherwise keep them installed (and the descriptors open) until it exits.
   private var readHandles: [FileHandle] = []
 
-  public convenience init(
-    executable: String, arguments: [String], environment: [String: String], cwd: String?,
-    deliveryQueue: DispatchQueue = .main
-  ) {
-    self.init(
-      executable: executable, arguments: arguments, environment: environment, cwd: cwd,
-      deliveryQueue: deliveryQueue, framing: .lines)
-  }
-
   package init(
     executable: String, arguments: [String], environment: [String: String], cwd: String?,
-    deliveryQueue: DispatchQueue = .main, framing: Framing
+    deliveryQueue: DispatchQueue = .main, framing: Framing = .lines
   ) {
     self.framing = framing
     self.executable = executable

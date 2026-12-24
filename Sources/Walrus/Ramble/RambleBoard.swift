@@ -239,10 +239,7 @@ struct RambleTaskCard: View {
     }
     .padding(12)
     .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(9)))
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.corner(9))
-        .stroke(borderColor, lineWidth: 1))
+    .outlined(Theme.panel, stroke: borderColor, radius: Theme.corner(9))
     .contentShape(Rectangle())
     .onHover { hover = $0 }
     .onTapGesture(count: 2) { primaryOpen() }
@@ -347,80 +344,63 @@ struct RambleTaskCard: View {
   }
 
   private var agentMenu: some View {
-    let name = model.agentName(task.agent)
-    return Menu {
+    optionMenu("Agent", model.agentName(task.agent)) {
+      AgentLogo(agent: task.agent, size: 9)
+    } choices: {
       ForEach(model.availableAgents) { a in
         Button(a.name) {
-          model.updateTask(task.key, in: ramble.id) {
-            guard $0.agent != a.id else { return }
+          guard a.id != task.agent else { return }
+          change {
             $0.agent = a.id
             $0.model = nil  // models and efforts differ per agent
             $0.effort = nil
-            $0.userEdited = true
           }
         }
       }
-    } label: {
-      chip {
-        AgentLogo(agent: task.agent, size: 9)
-        Text(name)
-      }
     }
-    .accessibilityLabel("Agent, \(name)")
-    .help(name)
   }
 
   private var modelMenu: some View {
-    let name = task.model ?? "default"
-    return Menu {
-      Button("Agent default") { setModel(nil) }
-      ForEach(offer?.models ?? []) { m in Button(m.name) { setModel(m.id) } }
-    } label: {
-      chip {
-        Image(systemName: "cpu").font(.system(size: 8.5))
-        Text(name)
-      }
+    optionMenu("Model", task.model ?? "default") {
+      Image(systemName: "cpu").font(.system(size: 8.5))
+    } choices: {
+      Button("Agent default") { change { $0.model = nil } }
+      ForEach(offer?.models ?? []) { m in Button(m.name) { change { $0.model = m.id } } }
     }
-    .accessibilityLabel("Model, \(name)")
-    .help(name)
   }
 
   private var effortMenu: some View {
-    let name = task.effort ?? "default"
-    return Menu {
-      Button("Agent default") { setEffort(nil) }
+    optionMenu("Effort", task.effort ?? "default") {
+      Image(systemName: "gauge.with.dots.needle.50percent").font(.system(size: 8.5))
+    } choices: {
+      Button("Agent default") { change { $0.effort = nil } }
       ForEach(offer?.efforts(for: task.model) ?? ["low", "medium", "high"], id: \.self) { e in
-        Button(e) { setEffort(e) }
-      }
-    } label: {
-      chip {
-        Image(systemName: "gauge.with.dots.needle.50percent").font(.system(size: 8.5))
-        Text(name)
+        Button(e) { change { $0.effort = e } }
       }
     }
-    .accessibilityLabel("Effort, \(name)")
-    .help(name)
   }
 
-  private func chip<C: View>(@ViewBuilder _ content: () -> C) -> some View {
-    HStack(spacing: 4, content: content)
+  private func optionMenu(
+    _ title: String, _ value: String, @ViewBuilder icon: () -> some View, @ViewBuilder choices: () -> some View
+  ) -> some View {
+    Menu(content: choices) {
+      HStack(spacing: 4) {
+        icon()
+        Text(value)
+      }
       .font(Theme.ui(10.5))
       .foregroundStyle(Theme.textDim)
       .padding(.horizontal, 6).padding(.vertical, 2.5)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
       .lineLimit(1)
-  }
-
-  private func setModel(_ m: String?) {
-    model.updateTask(task.key, in: ramble.id) {
-      $0.model = m
-      $0.userEdited = true
     }
+    .accessibilityLabel("\(title), \(value)")
+    .help(value)
   }
 
-  private func setEffort(_ e: String?) {
+  private func change(_ edit: (inout RambleTask) -> Void) {
     model.updateTask(task.key, in: ramble.id) {
-      $0.effort = e
+      edit(&$0)
       $0.userEdited = true
     }
   }
@@ -492,8 +472,7 @@ struct RambleTaskCard: View {
     }
     if let t = thread { Button("Open Session") { model.selection = t.id } }
     Button("Copy Prompt") {
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(task.prompt, forType: .string)
+      NSPasteboard.copyText(task.prompt)
     }
   }
 }

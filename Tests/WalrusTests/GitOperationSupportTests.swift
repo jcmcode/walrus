@@ -146,10 +146,9 @@ func tmuxTypeTests(_ t: T) throws {
   let text = "touch \(made) Enter -l 'x y';"
   t.expect(Tmux.type(text, into: "new", socket: socket), "typed")
   var screen = ""
-  for _ in 0..<40 {
+  spin(2) {
     screen = Tmux.capture("new", socket: socket) ?? ""
-    if screen.contains(text) { break }
-    Thread.sleep(forTimeInterval: 0.05)
+    return screen.contains(text)
   }
   t.expect(screen.contains(text), "shown as given: \(screen)")
   t.expect(!FileManager.default.fileExists(atPath: made), "not run")

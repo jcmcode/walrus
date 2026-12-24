@@ -31,7 +31,7 @@ public enum StatusDigest {
 
   public struct Limits: Sendable {
     /// Most threads one digest lists (`StatusSettings.maxThreads`).
-    public var maxThreads = StatusSettings.defaultMaxThreads
+    public var maxThreads: Int
     /// Threads (most recent first) that get their messages; the rest get one line each.
     public var detailedThreads = 12
     /// Stop adding detailed sections once the digest is this long.
@@ -45,8 +45,7 @@ public enum StatusDigest {
     /// Sections that don't fit are shortened to their compact form, then left out with a note
     /// (and their refs dropped).
     public var maxBytes = 48_000
-    public init() {}
-    public init(maxThreads: Int) { self.maxThreads = max(1, maxThreads) }
+    public init(maxThreads: Int = StatusSettings.defaultMaxThreads) { self.maxThreads = max(1, maxThreads) }
   }
 
   public struct Result: Sendable {

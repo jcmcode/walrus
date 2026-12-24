@@ -64,7 +64,7 @@ struct AppearanceSettings: View {
         if palette.adjustableSurfaces {
           ThemeSurfaceControls(themeID: model.config.appearance).id(model.config.appearance)
         }
-        Picker(selection: Binding(
+        SettingPicker(.componentFinish, selection: Binding(
           get: { ComponentFinish(rawValue: model.config.componentFinish)?.rawValue ?? "automatic" },
           set: { model.config.componentFinish = $0 }
         )) {
@@ -72,10 +72,7 @@ struct AppearanceSettings: View {
           ForEach(ComponentFinish.allCases, id: \.self) { finish in
             Text(finish.rawValue.capitalized).tag(finish.rawValue)
           }
-        } label: {
-          SettingLabel(.componentFinish)
         }
-        .setting(.componentFinish)
       }
 
       SettingsSection(

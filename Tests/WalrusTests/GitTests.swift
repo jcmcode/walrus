@@ -68,6 +68,10 @@ func gitParserTests(_ t: T) throws {
     st.files.contains(GitFileChange(path: "new.txt", origPath: "old.txt", area: .staged, status: "R")))
   t.expect(st.files.contains(GitFileChange(path: "untracked file.txt", area: .untracked, status: "?")))
 
+  let conflict = Git.parseStatus("u UU N... 100644 100644 100644 100644 aaa bbb ccc unresolved.txt\0")
+  t.eq(conflict.files.first?.canDiscard, false)
+  t.eq(st.files.filter(\.canDiscard).map(\.path).sorted(), ["m.txt", "src/a b.swift", "untracked file.txt"])
+
   let detached = Git.parseStatus("# branch.oid 1234567890\0# branch.head (detached)\0")
   t.eq(detached.branch, nil)
   t.eq(detached.displayBranch, "(1234567)")
@@ -104,7 +108,8 @@ func gitParserTests(_ t: T) throws {
   t.eq(d.hunks[1].lines[0].oldNo, 10)
   t.eq(d.hunks[1].lines[1].newNo, 11)
   t.expect(Git.parseDiff("Binary files a/x and b/x differ\n").isBinary)
-  t.expect(Git.parseDiff("").isEmpty)
+  t.eq(Git.parseDiff(""), ParsedDiff())
+  t.eq(Git.parseDiff("@@ -1 +\(Int.max) @@\n+line\n").rows.last?.newNo, 1)
   let crlf = Git.parseDiff("@@ -1 +1 @@\n-before\r\n+\u{301}after\r\n")
   t.eq(crlf.hunks.first?.lines, [
     DiffLine(kind: .del, text: "before", oldNo: 1, newNo: nil),
@@ -487,6 +492,9 @@ private func nestedRepositoryRemovalTests(_ t: T) throws {
       t.eq(try git(child, ["show", "HEAD:local-only"]), "nested history\n")
       if cleanup == "ephemeral" {
         t.eq(try git(repo, ["rev-parse", "--verify", "refs/heads/\(name)"]), wt.head + "\n")
+        t.expect(!Git.removeWorktreeAndBranch(repo: repo, path: wt.path, branch: name, force: true).isOK)
+        t.eq(try git(child, ["show", "HEAD:local-only"]), "nested history\n")
+        try fm.removeItem(atPath: child + "/.git")
         try Git.removeWorktreeAndBranch(repo: repo, path: wt.path, branch: name, force: true).get()
         t.expect(!fm.fileExists(atPath: wt.path))
         t.eq(try git(repo, ["branch", "--list", name]), "")

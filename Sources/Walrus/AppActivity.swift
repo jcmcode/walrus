@@ -15,7 +15,6 @@ final class AppActivity {
   private(set) var isForeground: Bool
   @ObservationIgnored private var handlers: [(Bool) -> Void] = []
   @ObservationIgnored private var waiters: [UUID: Waiter] = [:]
-  @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
   private struct Waiter {
     var continuation: CheckedContinuation<Void, Never>
@@ -35,10 +34,9 @@ final class AppActivity {
       NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification,
     ]
     for name in names {
-      observers.append(
-        center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-          MainActor.assumeIsolated { self?.update() }
-        })
+      center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        MainActor.assumeIsolated { self?.update() }
+      }
     }
   }
 

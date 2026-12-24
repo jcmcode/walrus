@@ -85,7 +85,7 @@ final class GitGraphModel {
 
   var selectedNode: GitGraphNode? {
     guard let graph else { return nil }
-    if let h = selectedHash, let found = graph.nodes.first(where: { $0.commit.hash == h }) {
+    if let h = selectedHash, let found = graph.node(h) {
       return found
     }
     return visibleNodes.first ?? graph.nodes.first
@@ -152,7 +152,7 @@ final class GitGraphModel {
           return (graph, [GitWorktree](), GitUnfinishedOperation?.none, !FileManager.default.fileExists(atPath: dir))
         }
         return (
-          GitGraphActions.countingBranches(graph, cwd: dir), Git.worktrees(dir), Git.unfinishedOperation(dir), false)
+          GitGraphActions.countingBranches(graph, cwd: dir), Git.worktrees(dir).filter { !$0.removalInProgress }, Git.unfinishedOperation(dir), false)
       }.value
       guard !Task.isCancelled else { return }
       // A failed load keeps the asked-for branch for Try Again.
@@ -283,7 +283,7 @@ struct GitGraphView: View {
   let project: Project
   let cwd: String
   @State private var model: GitGraphModel
-  @State private var tab: GitGraphInspectorTab
+  @State private var tab = GitGraphInspectorTab.commit
   /// Kept here so the chosen group survives moving to another commit.
   @State private var commandCategory: GitCommandSuggestion.Category?
   @State private var keyShown = false
@@ -302,7 +302,6 @@ struct GitGraphView: View {
     self.project = project
     self.cwd = cwd
     _model = State(initialValue: GitGraphModel(cwd: cwd))
-    _tab = State(initialValue: .commit)
   }
 
   /// Snapshot / preview initializer with pre-populated graph state. A nil graph is still loading.
@@ -458,7 +457,7 @@ struct GitGraphView: View {
         if g.workingTreeDirty > 0 {
           // The chat in front can be on another machine; this is the checkout here.
           let opens = appModel.offersInspector
-          Button { appModel.openInspector(.diff) } label: {
+          Button { appModel.openChanges() } label: {
             notice("\(g.workingTreeDirty) uncommitted",
               help: "Not in the graph until you commit." + (opens ? " Click to see the changes." : ""))
               .contentShape(Rectangle())

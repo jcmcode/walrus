@@ -40,14 +40,8 @@ extension AppModel {
   }
 
   /// Agents that can run tasks, with whatever models/efforts their sessions advertised.
-  /// Asks the session host synchronously (up to a second): never read it from a view's
-  /// `body`, which re-runs on every redraw. Views read `cachedAgentOffers`.
-  var rambleAgentOffers: [AgentOffer] {
-    if let host = sessionHost, let offers = try? host.offers() { return offers }
-    return localAgentOffers
-  }
-
-  private var localAgentOffers: [AgentOffer] {
+  /// The session host, when there is one, knows more (`fetchOffers`).
+  var localAgentOffers: [AgentOffer] {
     availableAgents.map { subagentCoordinator.offer(for: $0) }
   }
 
@@ -87,10 +81,9 @@ extension AppModel {
   /// Retargets in place (same id, so an unsent draft survives). The ramble lives in its project's
   /// workspace, so the view follows it there, keeping each layout to its own project's panes.
   func retargetRamble(_ id: UUID, to projectID: UUID) {
-    guard var d = ramble(id), d.projectID != projectID,
-      localProjects.contains(where: { $0.id == projectID })
+    guard var d = ramble(id), d.projectID != projectID, localProjects.contains(where: { $0.id == projectID }),
+      d.retarget(to: projectID)
     else { return }
-    guard d.retarget(to: projectID) else { return }
     updateRamble(id) { $0 = d }
     switchProject(projectID)  // closes a ramble that isn't the new project's...
     openRambleID = id  // ...so reopen it
@@ -149,6 +142,7 @@ extension AppModel {
     if let pid = d.plannerThreadID, let t = threadInfo(for: pid) { deleteThread(t) }
     for t in threads where t.rambleID == id {
       existingSession(t.id)?.updateThread { $0.rambleID = nil; $0.rambleTaskKey = nil }
+      // In the index too: a session whose host is gone rolls its own edit back.
       if let i = threads.firstIndex(where: { $0.id == t.id }) {
         threads[i].rambleID = nil
         threads[i].rambleTaskKey = nil
@@ -215,7 +209,7 @@ extension AppModel {
       let plannerID = t.id
       ramblePreparing.insert(id)
       Task {
-        // Asked in the background (as `rambleAgentOffers` would, without blocking the submit).
+        // Asked in the background, without blocking the submit.
         let agents = (try? await host?.fetchOffers()) ?? localAgents
         let brief = await Task.detached(priority: .userInitiated) {
           let files = FileIndex.list(cwd: path, limit: 20000)
@@ -285,7 +279,7 @@ extension AppModel {
     }
     rambleNotices[id] = nil
     let agents = availableAgents.map(\.id)
-    let defaultAgent = projects.first { $0.id == d.projectID }.map { preferredAgent(for: $0) }
+    let defaultAgent = project(d.projectID).map { preferredAgent(for: $0) }
       ?? config.defaultAgent
     updateRamble(id) {
       RamblePlanner.apply(proposal, to: &$0, agents: agents, defaultAgent: defaultAgent)
@@ -376,12 +370,12 @@ extension AppModel {
       else {
         // The card could have disappeared before git wrote its receipt.
         recovery.discard()
-        if case .success(let wt) = created, !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
+        if case .success(let wt) = created, !reused { _ = await Task.detached { [skills = projectSkills.store] in Git.discardUnusedWorktree(wt, skills: skills) }.value }
         return
       }
       // Disabled while git ran: don't start it on an inert agent; hand the card back.
       if case .success(let wt) = created, config.agent(task.agent)?.enabled != true {
-        if !reused { _ = await Task.detached { Git.discardUnusedWorktree(wt) }.value }
+        if !reused { _ = await Task.detached { [skills = projectSkills.store] in Git.discardUnusedWorktree(wt, skills: skills) }.value }
         updateTask(key, in: id) {
           $0.status = .proposed
           $0.branch = nil
@@ -453,10 +447,6 @@ extension AppModel {
     let s = session(for: info)
     guard !s.isBusy, s.queued.isEmpty else { return }
     s.send(RambleScheduler.launchPlan(for: t).prompt)
-  }
-
-  func reconcileRambles() {
-    for r in rambles { reconcileRamble(r.id) }
   }
 
   /// Status of a started task's thread, for the board.

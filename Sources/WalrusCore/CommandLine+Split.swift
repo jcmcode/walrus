@@ -72,6 +72,12 @@ extension CommandLine {
     return s.endIndex
   }
 
+  /// `command` with `options` right after its executable.
+  package static func inserting(_ options: String, afterFirstWordOf command: String) -> String {
+    let end = firstWordEnd(command)
+    return "\(command[..<end]) \(options)\(command[end...])"
+  }
+
   /// Join args into a command line, single-quoting any that need it.
   public static func join(_ args: [String]) -> String {
     args.map(quoteArg).joined(separator: " ")

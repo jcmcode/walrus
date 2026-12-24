@@ -40,8 +40,7 @@ struct WorktreeSetupSheet: View {
         .scrollContentBackground(.hidden)
         .padding(4)
         .frame(height: 92)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
+        .outlined(Theme.raised, radius: Theme.radius)
       Text("One path or pattern per line, relative to the project folder, for example .env* or config/local.json. "
         + "Files the worktree already has are never replaced.")
         .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
@@ -57,8 +56,7 @@ struct WorktreeSetupSheet: View {
         .textFieldStyle(.plain)
         .font(Theme.mono(11.5))
         .padding(.horizontal, 8).frame(height: 26)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
+        .outlined(Theme.raised, radius: Theme.radius)
       Text("Runs in your shell in the new thread's terminal panel (⌘J) while the agent starts; the first prompt doesn't wait for it. "
         + "This setup is kept in Walrus on this Mac, never in the repository. It also applies to subagent worktrees, "
         + "except while an older session host is still running after an update. "

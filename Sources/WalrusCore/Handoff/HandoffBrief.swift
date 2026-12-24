@@ -603,19 +603,11 @@ public enum HandoffBrief {
   /// A tool that hasn't reported a status yet is still pending.
   private static func statusLabel(_ status: String) -> String { blank(status) ? "pending" : status }
 
-  private static func blank(_ s: String) -> Bool {
-    s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-  }
+  private static func blank(_ s: String) -> Bool { !hasSubstance(s) }
 
   /// True when `s` is longer than `limit` bytes. Stops at the limit so a huge log is not walked.
   private static func exceeds(_ s: String, _ limit: Int) -> Bool {
-    guard limit >= 0 else { return true }
-    var count = 0
-    for _ in s.utf8 {
-      count += 1
-      if count > limit { return true }
-    }
-    return false
+    limit < 0 || s.utf8.prefix(limit + 1).count > limit
   }
 
   private static func hasSubstance(_ s: String) -> Bool {

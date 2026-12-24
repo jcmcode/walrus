@@ -568,6 +568,336 @@ enum BrowserScripts {
       return { description, point: { x, y } };
     };
 
+    // Bring `target` into view, or with an amount scroll the area it is in (the page without a target).
+    W.scroll = (target, dx, dy) => {
+      const el = target ? W.find(target) : null;
+      if (el && W.hidden(el)) throw notVisible(el, target);
+      if (dx === null && dy === null) {
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        return { description: W.describe(el), rect: viewportRect(el) };
+      }
+      const page = document.scrollingElement || document.documentElement;
+      // Whether a user could scroll it along an axis we were asked to move.
+      const scrolls = (n) => {
+        const s = getComputedStyle(n);
+        const can = (overflow, room) => room > 1 && (n === page ? overflow !== 'hidden' && overflow !== 'clip' : overflow === 'auto' || overflow === 'scroll');
+        return (!!dy && can(s.overflowY, n.scrollHeight - n.clientHeight)) || (!!dx && can(s.overflowX, n.scrollWidth - n.clientWidth));
+      };
+      let area = el;
+      while (area && !scrolls(area)) area = parentOf(area);
+      // App shells often keep the page still and scroll a panel: with no target, take the
+      // biggest one, which is where a user's wheel would be.
+      if (!el && scrolls(page)) area = page;
+      if (!el && !area) {
+        let most = 0;
+        for (const n of document.querySelectorAll('body *')) {
+          if (n.scrollHeight <= n.clientHeight && n.scrollWidth <= n.clientWidth) continue;
+          const size = n.clientWidth * n.clientHeight;
+          if (size > most && scrolls(n) && !W.hidden(n)) { most = size; area = n; }
+        }
+      }
+      area = area || page;
+      const x = area.scrollLeft, y = area.scrollTop;
+      area.scrollBy({ left: dx || 0, top: dy || 0, behavior: 'instant' });
+      return {
+        description: area === page ? 'the page' : W.describe(area),
+        moved: { x: area.scrollLeft - x, y: area.scrollTop - y }, at: { x: area.scrollLeft, y: area.scrollTop },
+        end: { x: Math.max(0, area.scrollWidth - area.clientWidth), y: Math.max(0, area.scrollHeight - area.clientHeight) },
+      };
+    };
+
+    // The user's element picker. The pane takes the mouse itself and asks what is under it, so
+    // the page gets no click and nothing is installed in it.
+    W.pickAt = (x, y) => {
+      const el = hitAt(x, y);
+      return el ? { rect: viewportRect(el), description: W.describe(el) } : null;
+    };
+
+    const inputType = (el) => el.tagName === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
+    // A button's `value` is its label; every other field's is what someone entered.
+    const labelled = (el) => ['button', 'submit', 'reset', 'image'].includes(inputType(el));
+    const ENTRY_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
+    const isEntry = (el) => el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || (el.tagName === 'INPUT' && !labelled(el))
+      || (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable))
+      || ENTRY_ROLES.has(el.getAttribute('role'));
+    // Every element the page lets us see, open shadow roots included.
+    const everything = (root, out = []) => {
+      for (const el of root.querySelectorAll('*')) {
+        out.push(el);
+        if (el.shadowRoot) everything(el.shadowRoot, out);
+      }
+      return out;
+    };
+    const entered = (el) => {
+      const type = inputType(el);
+      if (type === 'checkbox' || type === 'radio') return [];  // chosen, not typed: the value is the page's
+      if (el.tagName === 'SELECT') return Array.from(el.selectedOptions).flatMap(o => [o.value, o.label, o.textContent]);
+      if (type === 'file') return Array.from(el.files || []).map(f => f.name);
+      return [el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.value : el.innerText || ''];
+    };
+
+    // Takes entered values out of any text the page repeats them in: whole or line by line, with any
+    // whitespace, any case, as a slug, or URL-encoded. One under 4 characters is only taken out
+    // where it is the whole text, or it would eat half the markup.
+    //
+    // One pattern with every value in it is precise, but its cost is its size times the page's
+    // text, so it has a limit. Past it (`heavy`: a pasted log or document) there is no picture, and
+    // the few strings of the message are each compared the plain way and dropped whole. Past a
+    // second limit (`blind`) nothing is compared and no text of the page is kept.
+    const MAX_FORMS = 400, MAX_PATTERN = 20000, MAX_LINES = 20000, MAX_ENTERED = 500000, MAX_WORK = 5e7;
+    const scrubber = (all) => {
+      const none = Object.assign(() => '…', { heavy: true, blind: true, reach: 0, cost: 0 });
+      let size = 0;
+      for (const value of all) if ((size += value.length) > MAX_ENTERED) return none;
+      const long = new Set(), short = new Set();
+      for (const value of all) {
+        for (const part of [value, ...value.split(/\r?\n/)]) {
+          const v = clean(part);
+          if (v) (v.length >= 4 ? long : short).add(v.toLowerCase());
+        }
+        if (long.size > MAX_LINES) return none;
+      }
+      const isShort = (s) => short.has(clean(s).toLowerCase());
+      let reach = 0;
+      for (const v of long) reach = Math.max(reach, v.length * 3);
+      const literal = (s) => s.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+      const encoded = (s) => { try { return encodeURIComponent(s); } catch (e) { return s; } };
+      const forms = new Set();
+      let length = 0;
+      for (const v of long) {
+        const words = v.split(' ');
+        for (const form of [words.map(literal).join('[\\s_-]+'), words.map(w => literal(encoded(w))).join('(?:%20|%0D|%0A|%09|\\+)+')]) {
+          if (!forms.has(form)) { forms.add(form); length += form.length; }
+        }
+        if (forms.size > MAX_FORMS || length > MAX_PATTERN) {
+          const flat = (s) => { try { s = decodeURIComponent(s); } catch (e) {} return s.toLowerCase().replace(/[\s_+-]+/g, ' ').trim(); };
+          const values = Array.from(long, flat).filter(Boolean);
+          return Object.assign((s) => {
+            const text = flat(s);
+            return isShort(s) || values.some(v => text.includes(v)) ? '…' : s;
+          }, { heavy: true, blind: false, reach, cost: 0 });
+        }
+      }
+      const pattern = forms.size ? new RegExp(Array.from(forms).sort((a, b) => b.length - a.length).join('|'), 'gi') : null;
+      return Object.assign((s) => {
+        const text = pattern ? s.replace(pattern, '…') : s;
+        return isShort(text) ? '…' : text;
+      }, { heavy: false, blind: false, reach, cost: forms.size });
+    };
+    // As much of `s` as can matter once it is cut to `n`: a value reaching past the cut still matches.
+    const head = (s, n, scrub) => s.slice(0, n * 4 + scrub.reach);
+    // Every query value on its own, so a short one is caught too.
+    const scrubURL = (url, scrub, blind) => scrub(url.replace(/([?&#;][^=&#;]*=)([^&#;]*)/g, (all, key, value) => {
+      let plain = value;
+      try { plain = decodeURIComponent(value.replace(/\+/g, ' ')); } catch (e) {}
+      return value && (blind || scrub(plain) !== plain) ? key + '…' : all;
+    }));
+
+    // Places whose contents can't be read, so nobody can tell whether something was entered there.
+    const FRAMES = new Set(['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'FENCEDFRAME']);
+    const component = (el) => el.localName.includes('-');
+    const HOSTS = new Set(['ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DIV', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER',
+      'MAIN', 'NAV', 'P', 'SECTION', 'SPAN']);
+    // `closedHook` answers this event for a host whose closed root it saw being attached.
+    const closed = (el) => !el.dispatchEvent(new Event(W.closedQuery, { cancelable: true, composed: true }));
+    // A closed root written in the HTML is seen by nobody, and from outside it looks like an empty
+    // box with a size. A component that looks like that may well have one. A plain empty box is
+    // nearly always just that (an avatar, a spacer, a scrim), so it is left alone.
+    const blank = (el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width < 12 || r.height < 12) return false;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return !Array.from(range.getClientRects()).some(b => b.width > 0 && b.height > 0);
+    };
+    // The visible ones among `nodes`, worked out once for each measurement.
+    const unreadable = (nodes) => new Set(nodes.filter(el => (FRAMES.has(el.tagName)
+      || (!el.shadowRoot && (component(el) || HOSTS.has(el.tagName)) && (closed(el) || (component(el) && blank(el))))) && !W.hidden(el)));
+
+    // A form's fields stand in for its own properties of the same name (`<input name="id">`), so
+    // these are read the way no field can get in front of.
+    const reader = (proto, name) => { const get = Object.getOwnPropertyDescriptor(proto, name).get; return (n) => get.call(n); };
+    const attributesOf = reader(Element.prototype, 'attributes'), childNodesOf = reader(Node.prototype, 'childNodes');
+    const parentNodeOf = reader(Node.prototype, 'parentNode'), idOf = (n) => n.getAttribute('id') || '';
+
+    const selectorOf = (el, scrub) => {
+      const root = el.getRootNode();
+      const unique = (s) => { try { const m = root.querySelectorAll(s); return m.length === 1 && m[0] === el; } catch (e) { return false; } };
+      const plain = (v) => scrub(v) === v;  // pages build ids and labels from what was entered
+      const only = (n) => {
+        const s = idOf(n) && plain(idOf(n)) ? '#' + CSS.escape(idOf(n)) : '';
+        return s && root.querySelectorAll(s).length === 1 ? s : '';
+      };
+      if (only(el)) return only(el);
+      const tag = (n) => CSS.escape(n.localName);
+      for (const a of ['data-testid', 'data-test', 'data-cy', 'name', 'aria-label']) {
+        const v = el.getAttribute(a);
+        const s = v && v.length <= 80 && plain(v) ? tag(el) + '[' + a + '="' + CSS.escape(v) + '"]' : '';
+        if (s && unique(s)) return s;
+      }
+      const path = [];
+      for (let n = el; n && n.nodeType === Node.ELEMENT_NODE; n = parentNodeOf(n)) {
+        if (n !== el && only(n)) { path.unshift(only(n)); break; }
+        const parent = parentNodeOf(n);
+        const twins = parent ? Array.from(childNodesOf(parent)).filter(c => c.nodeType === Node.ELEMENT_NODE && c.localName === n.localName) : [n];
+        path.unshift(tag(n) + (twins.length > 1 ? ':nth-of-type(' + (twins.indexOf(n) + 1) + ')' : ''));
+        if (unique(path.join(' > '))) break;
+      }
+      return path.join(' > ');
+    };
+
+    const VOID = new Set(['AREA', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'SOURCE', 'TRACK', 'WBR']);
+    const PRIVATE = new Set(['checked', 'selected', 'nonce', 'srcdoc', 'aria-valuenow', 'aria-valuetext', 'aria-checked', 'aria-selected']);
+    const escapeHTML = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    // Written from the live tree rather than cloned: a clone would run custom elements' code and
+    // load images again, and would carry the values that `scrub` and this leave out.
+    const trimmedHTML = (root, limit, scrub, hiddenNodes) => {
+      let out = '', full = false;
+      const add = (s) => { if (out.length + s.length > limit) full = true; else out += s; return !full; };
+      const write = (n) => {
+        if (full) return;
+        if (n.nodeType === Node.TEXT_NODE) {
+          const text = head(n.data, 200, scrub).replace(/\s+/g, ' ');
+          if (text.trim()) add(escapeHTML(clip(scrub(text), 200)));
+          return;
+        }
+        if (n.nodeType !== Node.ELEMENT_NODE || SKIP.has(n.tagName)) return;
+        const tag = n.localName, hidden = hiddenNodes.has(n);
+        let open = '<' + tag;
+        for (const a of attributesOf(n)) {
+          if (a.name === 'value' && !labelled(n) && !['BUTTON', 'LI', 'PARAM'].includes(n.tagName)) continue;
+          if (PRIVATE.has(a.name)) continue;
+          // What a component holds can't be compared with its attributes, so only naming ones stay.
+          if (hidden && !['id', 'class', 'style', 'name', 'type', 'role', 'slot', 'title'].includes(a.name)) continue;
+          const raw = head(a.value, 120, scrub);
+          const value = /^(href|src|action|formaction|poster|cite|data)$/.test(a.name) ? scrubURL(raw, scrub, false) : scrub(raw);
+          open += ' ' + a.name + (value === '' ? '' : '="' + escapeHTML(clip(value, 120)).replace(/"/g, '&quot;') + '"');
+        }
+        if (!add(open + '>')) return;
+        if (VOID.has(n.tagName)) return;
+        if (n.tagName === 'TEXTAREA') { /* its content is the value */ }
+        else if (hidden) add('<!-- contents not readable -->');
+        else if (n.tagName === 'SELECT' || n.isContentEditable || ENTRY_ROLES.has(n.getAttribute('role')) || tag === 'svg') {
+          if (childNodesOf(n).length) add('…');
+        } else for (const child of childNodesOf(n)) write(child);
+        out += '</' + tag + '>';
+      };
+      write(root);
+      return out + (full ? '\n<!-- cut -->' : '');
+    };
+
+    // What the picture of `area` must not show, as rectangles to paint over, or why there can be no
+    // picture. Passwords are dots already, but their length is still theirs.
+    const covers = (area, nodes, fields, scrub, hiddenNodes) => {
+      const tooMuch = { rects: [], reason: 'too much is typed into the page to check it all' };
+      if (scrub.heavy) return tooMuch;
+      let work = 0;
+      const out = [];
+      const meets = (b) => b.width > 0 && b.height > 0 && b.left < area.right && b.right > area.left && b.top < area.bottom && b.bottom > area.top;
+      const cover = (b) => { if (meets(b)) out.push([Math.floor(b.left) - 1, Math.floor(b.top) - 1, Math.ceil(b.right) + 1, Math.ceil(b.bottom) + 1]); };
+      // Content that spills out of its box is drawn there all the same.
+      const coverAll = (el) => {
+        const r = el.getBoundingClientRect();
+        cover({ left: r.left, top: r.top, right: Math.max(r.right, r.left + el.scrollWidth), bottom: Math.max(r.bottom, r.top + el.scrollHeight),
+          width: Math.max(r.width, el.scrollWidth), height: Math.max(r.height, el.scrollHeight) });
+      };
+      for (const f of fields) if (f.values.some(v => v) && !['checkbox', 'radio', 'range', 'color', 'hidden'].includes(inputType(f.el))) coverAll(f.el);
+      let reason = '';
+      const show = (n) => { const range = document.createRange(); range.selectNodeContents(n); for (const b of range.getClientRects()) cover(b); };
+      for (const el of nodes) {
+        if (hiddenNodes.has(el)) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) { if (!FRAMES.has(el.tagName)) reason = 'part of the page can\'t be checked for typed values'; }
+          coverAll(el);
+          continue;
+        }
+        if (W.hidden(el) || isEntry(el)) continue;
+        for (const n of childNodesOf(el)) {
+          if (n.nodeType !== Node.TEXT_NODE || !n.data.trim()) continue;
+          if ((work += scrub.cost * n.data.length) > MAX_WORK) return tooMuch;
+          if (scrub(n.data) !== n.data) show(n);
+        }
+        for (const pseudo of ['::before', '::after']) {
+          const { content, position, display, visibility } = getComputedStyle(el, pseudo);
+          if (!content || content === 'none' || content === 'normal' || !/attr\(|["']/.test(content)) continue;
+          if (display === 'none' || visibility === 'hidden') continue;
+          const texts = [content, ...Array.from(attributesOf(el), a => a.value)];
+          for (const text of texts) if ((work += scrub.cost * text.length) > MAX_WORK) return tooMuch;
+          if (!texts.some(text => scrub(text) !== text)) continue;
+          // Placed on its own, it can be drawn anywhere, and nothing says where.
+          if (position === 'absolute' || position === 'fixed') reason = 'a typed value is repeated where it can\'t be painted over';
+          coverAll(el);
+        }
+      }
+      if (out.some(([l, t, r, b]) => l <= area.left && t <= area.top && r >= area.right && b >= area.bottom)) {
+        reason = 'its contents can\'t be checked for typed values';
+      }
+      return { rects: out.map(([l, t, r, b]) => ({ x: l, y: t, width: r - l, height: b - t })), reason };
+    };
+
+    // The picked element, what to paint over in its picture, and the scrubber for its text.
+    const examine = (el) => {
+      const nodes = everything(document), hiddenNodes = unreadable(nodes);
+      const fields = nodes.filter(isEntry).map(f => ({ el: f, values: entered(f) }));
+      const scrub = scrubber(fields.flatMap(f => f.values.map(v => String(v || ''))));
+      const b = el.getBoundingClientRect();
+      const area = { left: Math.max(0, b.left), top: Math.max(0, b.top), right: Math.min(innerWidth, b.right), bottom: Math.min(innerHeight, b.bottom) };
+      const covered = covers(area, nodes, fields, scrub, hiddenNodes);
+      return { hiddenNodes, scrub, covered, print: JSON.stringify([b.x, b.y, b.width, b.height, scrollX, scrollY, covered]) };
+    };
+
+    // A reference with nothing in it that the page could have filled in: for a page the full
+    // description fails on, so that a click always gives the user something.
+    const bareDetails = (el) => {
+      const r = Element.prototype.getBoundingClientRect.call(el), tagOf = reader(Element.prototype, 'localName'), path = [];
+      for (let n = el; n && n.nodeType === Node.ELEMENT_NODE; n = parentNodeOf(n)) {
+        const parent = parentNodeOf(n);
+        const at = parent ? Array.from(childNodesOf(parent)).filter(c => c.nodeType === Node.ELEMENT_NODE).indexOf(n) + 1 : 1;
+        path.unshift(CSS.escape(tagOf(n)) + (parent && parent !== document ? ':nth-child(' + at + ')' : ''));
+      }
+      return {
+        x: r.x, y: r.y, width: r.width, height: r.height, viewWidth: innerWidth, viewHeight: innerHeight,
+        url: location.origin + '/…', selector: path.join(' > '), hosts: [], role: '', name: '', styles: [],
+        html: '<' + tagOf(el) + '>…</' + tagOf(el) + '>', covered: [], print: '',
+        noPicture: 'the page couldn\'t be checked for typed values',
+      };
+    };
+
+    W.pickDetails = (x, y, closedQuery) => {
+      W.closedQuery = closedQuery;
+      const el = hitAt(x, y);
+      if (!el) return null;
+      try { return describePick(el); } catch (e) { return bareDetails(el); }
+    };
+
+    const describePick = (el) => {
+      W.picked = el;
+      const r = viewportRect(el);
+      const { hiddenNodes, scrub, covered, print } = examine(el);
+      const role = W.role(el) || '';
+      const style = getComputedStyle(el);
+      const wanted = ['display', 'position', 'z-index', 'overflow', 'margin', 'padding', 'font-size', 'font-weight', 'line-height'];
+      if (/flex|grid/.test(style.display)) wanted.splice(1, 0, 'flex-direction', 'align-items', 'justify-content', 'gap', 'grid-template-columns');
+      const dull = new Set(['', 'normal', 'none', 'auto', 'static', 'visible', '0px', 'row']);
+      // Every shadow host from the document down, since a selector only works inside its own root.
+      const hosts = [];
+      for (let root = el.getRootNode(); root.host; root = root.host.getRootNode()) hosts.unshift(selectorOf(root.host, scrub));
+      const entry = el.isContentEditable || ENTRY_ROLES.has(el.getAttribute('role'));
+      const name = !role || hiddenNodes.has(el) ? clean(el.getAttribute('aria-label')) : entry ? labelledBy(el) || clean(el.getAttribute('aria-label')) : W.name(el, role);
+      return {
+        x: r.x, y: r.y, width: r.width, height: r.height, viewWidth: innerWidth, viewHeight: innerHeight,
+        // Something typed where we can't look may be in the address, so then no query value is kept.
+        url: scrub.blind ? location.origin + '/…' : scrubURL(location.href, scrub, hiddenNodes.size > 0),
+        selector: selectorOf(el, scrub), hosts, role: /^[a-z]+$/.test(role) ? role : '', name: scrub(head(name, 160, scrub)),
+        styles: wanted.map(p => [p, style.getPropertyValue(p)]).filter(([, v]) => !dull.has(v)).map(([p, v]) => p + ': ' + v),
+        html: trimmedHTML(el, 1500, scrub, hiddenNodes), covered: covered.rects, noPicture: covered.reason, print,
+      };
+    };
+
+    // Whether what was measured still holds once the picture is taken: the page may have moved, or
+    // someone may have typed, in between.
+    W.pickUnchanged = (print) => !!W.picked && W.picked.isConnected && examine(W.picked).print === print;
+
     const setNative = (el, value) => {
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
         : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
@@ -795,12 +1125,36 @@ enum BrowserScripts {
 
   /// Installed in the page world at document start of every main-frame document: forwards
   /// console output, uncaught errors and failed resource loads to the `walrusConsole` handler.
-  static let consoleHook = #"""
-    (() => {
+  ///
+  /// `key` is a secret of this page's hooks: the page can reach the message handler too, and
+  /// without it could write whatever it liked into Walrus's own records. What it logs through
+  /// `console` is still its own word.
+  static func consoleHook(key: String) -> String { "(() => {\n'use strict';\nconst key = \"\(key)\";\n" + limiter + consoleBody }
+
+  /// `allow(kind)` is false once more than `perSecond[kind]` were let through in the current
+  /// second, and reports the first one it turns away. Counted in the page, so a loop that logs
+  /// a hundred thousand lines doesn't send each one to the app's main thread. Errors have an
+  /// allowance of their own, so noise can't use it up, and so do the ones nobody caught.
+  private static let limiter = #"""
+      const clock = performance.now.bind(performance);
+      const limiter = (perSecond, excess) => {
+        const used = {}; let since = -Infinity;
+        return (kind) => {
+          if (clock() - since >= 1000) { since = clock(); for (const k in perSecond) used[k] = 0; }
+          if (++used[kind] === perSecond[kind] + 1) excess();
+          return used[kind] <= perSecond[kind];
+        };
+      };
+
+    """#
+
+  private static let consoleBody = #"""
       if (window.__walrusConsoleHooked) return;
       window.__walrusConsoleHooked = true;
       const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.walrusConsole;
       if (!handler) return;
+      const send = handler.postMessage, { apply } = Reflect;
+      const allow = limiter({ error: 50, load: 50, uncaught: 50, other: 300 }, () => apply(send, handler, [{ key, excess: true }]));
       // An error thrown by a page handler that one of our actions triggered (browser_click
       // dispatching a click) carries the helper's frames at the bottom of its stack: location-less
       // `name@` lines right under the native `dispatchEvent`. They are Walrus's, not the page's, so
@@ -822,21 +1176,189 @@ enum BrowserScripts {
         }
         try { return String(a); } catch (e) { return '[value]'; }
       };
-      const post = (level, text) => { try { handler.postMessage({ level, text: String(text).slice(0, 4000) }); } catch (e) {} };
+      const post = (level, text) => { try { apply(send, handler, [{ key, level, text: String(text).slice(0, 4000) }]); } catch (e) {} };
+      const kind = (level) => level === 'error' ? 'error' : 'other';
       for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
         const original = console[level];
         console[level] = function (...args) {
           // Formatting must never break the page's own logging.
-          try { post(level, args.map(fmt).join(' ')); } catch (e) {}
+          try { if (allow(kind(level))) post(level, args.map(fmt).join(' ')); } catch (e) {}
           return original.apply(this, args);
         };
       }
       addEventListener('error', (e) => {
         const t = e.target;
-        if (t && t !== window && (t.src || t.href)) { post('error', 'Failed to load ' + (t.src || t.href)); return; }
+        if (t && t !== window && (t.src || t.href)) {
+          if (!allow('load')) return;
+          post('error', 'Failed to load ' + (t.src || t.href));
+          return;
+        }
+        if (!allow('uncaught')) return;
         post('error', 'Uncaught ' + (e.error ? fmt(e.error) : e.message) + (e.filename ? ' (' + e.filename + ':' + e.lineno + ')' : ''));
       }, true);
-      addEventListener('unhandledrejection', (e) => post('error', 'Unhandled promise rejection: ' + fmt(e.reason)));
+      addEventListener('unhandledrejection', (e) => allow('uncaught') && post('error', 'Unhandled promise rejection: ' + fmt(e.reason)));
+    })();
+    """#
+
+  /// Installed at document start: remembers which elements were given a closed shadow root, whose
+  /// contents nothing outside can read, so the element picker can cover them. It answers one
+  /// event, whose name the page doesn't know, and changes nothing else about `attachShadow`.
+  static func closedHook(query: String) -> String {
+    #"""
+      (() => {
+        'use strict';
+        const { apply, getOwnPropertyDescriptor } = Reflect;
+        const attach = Element.prototype.attachShadow;
+        if (typeof attach !== 'function') return;
+        const mode = getOwnPropertyDescriptor(ShadowRoot.prototype, 'mode').get;
+        const { composedPath, preventDefault } = Event.prototype;
+        const { add, has } = WeakSet.prototype;
+        const closed = new WeakSet();
+        Element.prototype.attachShadow = new Proxy(attach, {
+          apply(target, self, args) {
+            const root = apply(target, self, args);
+            try { if (apply(mode, root, []) === 'closed') apply(add, closed, [self]); } catch (e) {}
+            return root;
+          },
+        });
+        addEventListener("\#(query)", (e) => {
+          if (apply(has, closed, [apply(composedPath, e, [])[0]])) apply(preventDefault, e, []);
+        }, true);
+      })();
+      """#
+  }
+
+  /// Installed beside `consoleHook`: reports each finished `fetch` and `XMLHttpRequest` (method,
+  /// origin and path, outcome, duration) to the `walrusNetwork` handler. Workers and frames
+  /// aren't covered.
+  ///
+  /// The page must not be able to tell. Each function is replaced by a `Proxy` with only an
+  /// `apply` trap, so its name, length, properties, receiver checks and `[native code]` text
+  /// are the original's. Arguments go through untouched, and are only looked at without running
+  /// page code (no getters, no `toString`). `fetch` returns a promise derived from the native
+  /// one with the same response or error, rather than a side branch: a branch would mark a
+  /// rejection as handled and hide it from `unhandledrejection`. The response is never read or
+  /// cloned, so it still streams.
+  static func networkHook(key: String) -> String { "(() => {\n'use strict';\nconst key = \"\(key)\";\n" + limiter + networkBody }
+
+  private static let networkBody = #"""
+      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.walrusNetwork;
+      if (!handler) return;
+      const { apply, getOwnPropertyDescriptor, getPrototypeOf } = Reflect;
+      const now = clock, send = handler.postMessage;
+      const allow = limiter({ failed: 50, other: 100 }, () => apply(send, handler, [{ key, excess: true }]));
+      const NativeURL = URL, NativeRequest = Request, then = Promise.prototype.then;
+      const getter = (proto, name) => getOwnPropertyDescriptor(proto, name).get;
+      const requestURL = getter(Request.prototype, 'url'), requestMethod = getter(Request.prototype, 'method');
+      const requestSignal = getter(Request.prototype, 'signal'), aborted = getter(AbortSignal.prototype, 'aborted');
+      const status = getter(Response.prototype, 'status'), type = getter(Response.prototype, 'type');
+      const responseURL = getter(Response.prototype, 'url');
+      const report = (seen, outcome, code, finalURL) => {
+        try {
+          // An address we could only learn by running the page's own `toString` is left unknown.
+          if (!(seen.url || finalURL)) return;
+          if (!allow(outcome === 'error' || outcome === 'timeout' || code >= 400 ? 'failed' : 'other')) return;
+          const u = new NativeURL(seen.url || finalURL, document.baseURI);
+          const web = u.protocol === 'http:' || u.protocol === 'https:';
+          apply(send, handler, [{
+            key, method: seen.method, url: web ? u.origin + u.pathname : u.protocol, outcome, status: code || 0,
+            ms: Math.round(now() - seen.start),
+          }]);
+        } catch (e) {}
+      };
+      // An option's value if it is plain data: reading a getter would run page code a second time.
+      const option = (init, name) => {
+        for (let o = init, i = 0; o && typeof o === 'object' && i < 8; o = getPrototypeOf(o), i++) {
+          const d = getOwnPropertyDescriptor(o, name);
+          if (d) return d.value;
+        }
+      };
+      const address = (input) => typeof input === 'string' ? input : input instanceof NativeURL ? input.href : '';
+
+      if (typeof window.fetch === 'function') {
+        window.fetch = new Proxy(window.fetch, {
+          apply(target, self, args) {
+            const seen = { start: now(), method: 'GET', url: '' };
+            let signal;
+            try {
+              const [input, init] = args;
+              if (input instanceof NativeRequest) {
+                seen.url = apply(requestURL, input, []);
+                seen.method = apply(requestMethod, input, []);
+                signal = apply(requestSignal, input, []);
+              } else seen.url = address(input);
+              const method = option(init, 'method');
+              if (typeof method === 'string') seen.method = method;
+              signal = option(init, 'signal') || signal;
+            } catch (e) {}
+            return apply(then, apply(target, self, args), [
+              (response) => {
+                try {
+                  const code = apply(status, response, []);
+                  report(seen, code ? 'status' : 'opaque', code, apply(responseURL, response, []));
+                } catch (e) {}
+                return response;
+              },
+              (error) => {
+                let kind = 'error';
+                try {
+                  if (signal && apply(aborted, signal, [])) kind = error && error.name === 'TimeoutError' ? 'timeout' : 'abort';
+                } catch (e) {}
+                report(seen, kind);
+                throw error;
+              },
+            ]);
+          },
+        });
+      }
+
+      const xhr = XMLHttpRequest.prototype;
+      const listen = EventTarget.prototype.addEventListener, unlisten = EventTarget.prototype.removeEventListener;
+      const xhrStatus = getter(xhr, 'status'), xhrURL = getter(xhr, 'responseURL');
+      // Reached without the page's versions of anything, and never in the way of the call itself:
+      // whatever goes wrong here, the page's request is made as it asked.
+      const requests = new WeakMap(), { get, set } = WeakMap.prototype;
+      xhr.open = new Proxy(xhr.open, {
+        apply(target, self, args) {
+          const result = apply(target, self, args);  // throws for a bad method or URL: nothing was opened
+          try {
+            const before = apply(get, requests, [self]);
+            if (before && before.stop) before.stop();  // opening it again drops that request without an event
+            apply(set, requests, [self, {
+              method: typeof args[0] === 'string' ? args[0] : '?', url: address(args[1]),
+              sync: args.length > 2 && args[2] !== undefined && !args[2], sent: false, start: 0,
+            }]);
+          } catch (e) {}
+          return result;
+        },
+      });
+      xhr.send = new Proxy(xhr.send, {
+        apply(target, self, args) {
+          let seen;
+          try { seen = apply(get, requests, [self]); } catch (e) {}
+          if (!seen || seen.sent) return apply(target, self, args);
+          seen.sent = true;
+          seen.start = now();
+          const done = (kind) => {
+            if (!seen.stop) return;
+            seen.stop();
+            const code = kind === 'load' ? apply(xhrStatus, self, []) : 0;
+            report(seen, kind === 'load' ? (code ? 'status' : 'opaque') : kind, code, apply(xhrURL, self, []));
+          };
+          const end = (kind) => [kind, () => { try { done(kind); } catch (e) {} }];
+          const ends = [end('load'), end('error'), end('timeout'), end('abort')];
+          seen.stop = () => { seen.stop = null; for (let i = 0; i < 4; i++) apply(unlisten, self, ends[i]); };
+          try { for (let i = 0; i < 4; i++) apply(listen, self, ends[i]); } catch (e) {}
+          try {
+            return apply(target, self, args);
+          } catch (error) {
+            // A synchronous request reports its network error by throwing, with no event.
+            if (seen.sync) try { done('error'); } catch (e) {}
+            else if (seen.stop) seen.stop();  // nothing was sent
+            throw error;
+          }
+        },
+      });
     })();
     """#
 

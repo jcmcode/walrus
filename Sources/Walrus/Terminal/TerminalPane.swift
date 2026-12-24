@@ -9,6 +9,8 @@ struct TerminalLaunch {
   let command: String
   /// Variables for this terminal's tmux session only.
   var environment: [String: String] = [:]
+  var attachOnly = false
+  var mcp: MCPLaunch?
 }
 
 private struct TerminalPaneVisibleKey: EnvironmentKey { static let defaultValue = true }
@@ -32,6 +34,7 @@ final class TerminalCache {
   private(set) var states: [String: TerminalViewState] = [:]
   /// Sessions whose shell/attach process exited; the view offers a restart.
   private(set) var ended: Set<String> = []
+  private(set) var terminalMCP: [String: Tmux.TerminalMCP] = [:]
   private(set) var commandLabels: [String: String] = [:]
   @ObservationIgnored private var pending: [String: Task<Void, Never>] = [:]
   /// The terminal the user asked to type in, while its surface is still being built.
@@ -46,7 +49,7 @@ final class TerminalCache {
   @ObservationIgnored private(set) var emptyPrompts: [String: Tmux.InputLine] = [:]
   /// The terminal that last had the keyboard. Asking for its output from the palette or a menu
   /// means that one, though the keyboard has just moved on.
-  @ObservationIgnored private(set) var lastFocused: String?
+  @ObservationIgnored var lastFocused: String?
 
   /// A snapshot run draws the panel's terminals blank: it must not start real shells.
   static var startsShells: Bool { Snapshots.requested == nil || TerminalModeSnapshots.liveTerminals }
@@ -59,6 +62,12 @@ final class TerminalCache {
     } else {
       focusWhenReady = name
     }
+  }
+
+  /// Redirect a still-pending request for the panel to the tab that survived.
+  /// A click elsewhere while tmux answered already cleared the request.
+  func restored(_ owner: TerminalOwner, active: String) {
+    if focusWhenReady == owner.sessionName { focus(active) }
   }
 
   /// The user went elsewhere before the terminal they asked for was up.
@@ -153,10 +162,9 @@ final class TerminalCache {
       guard !Task.isCancelled else { return }
       if let launch { commandLabels[name] = launch.label }
       let confDir = Snapshots.isIsolatedRun ? Self.isolatedConfDir : Paths.supportDir
-      let (options, exists) = await Task.detached(priority: .userInitiated) {
-        (Self.options(
-          name: name, cwd: cwd, command: launch?.command, environment: launch?.environment ?? [:], confDir: confDir),
-          Tmux.hasSession(name))
+      let (options, exists, tmux) = await Task.detached(priority: .userInitiated) {
+        let tmux = Tmux.available
+        return (Self.options(name: name, cwd: cwd, launch: launch, tmux: tmux, confDir: confDir), Tmux.hasSession(name), tmux)
       }.value
       let config = await self.configOffMain()
       guard !Task.isCancelled else { return }  // removed or restarted meanwhile
@@ -188,6 +196,21 @@ final class TerminalCache {
       if let latest = self.currentConfig, latest != config {
         s.controller.updateConfigSource(.generated(latest))
       }
+      guard let launch, launch.attachOnly || launch.mcp != nil else { return }
+      if !tmux {
+        terminalMCP[name] = launch.mcp.map(Tmux.TerminalMCP.launched)
+        return
+      }
+      // The surface starts its command asynchronously. Only publish the
+      // report actually found on tmux, even if another window won creation.
+      for delay in [0, 100, 200, 400, 800, 1600, 3200] {
+        try? await Task.sleep(for: .milliseconds(delay))
+        guard states[name] === s else { return }
+        let report = await Task.detached { Tmux.terminalMCP(name) }.value
+        guard states[name] === s else { return }
+        if let report { terminalMCP[name] = report; return }
+      }
+      terminalMCP[name] = .unknown
     }
   }
 
@@ -195,13 +218,11 @@ final class TerminalCache {
   func remove(_ name: String) {
     pending.removeValue(forKey: name)?.cancel()
     states[name] = nil
+    terminalMCP[name] = nil
     commandLabels.removeValue(forKey: name)
     ended.remove(name)
     forgetPrompt(of: name)
   }
-
-  /// The terminal view of session `name` took the keyboard.
-  func noteFocused(_ name: String) { lastFocused = name }
 
   private func configOffMain() async -> String {
     if currentConfig == nil { refresh(AppModel.shared.config) }
@@ -215,14 +236,14 @@ final class TerminalCache {
     .appendingPathComponent("walrus-tmux-isolated-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
 
   nonisolated private static func options(
-    name: String, cwd: String, command: String?, environment: [String: String] = [:], confDir: URL
-  ) -> TerminalSurfaceOptions
-  {
+    name: String, cwd: String, launch: TerminalLaunch?, tmux: Bool, confDir: URL
+  ) -> TerminalSurfaceOptions {
     let cmd: String
-    if Tmux.available {
-      cmd = Tmux.attachCommand(name: name, cwd: cwd, command: command, environment: environment, confDir: confDir)
+    if tmux {
+      cmd = Tmux.attachCommand(name: name, cwd: cwd, command: launch?.command, environment: launch?.environment ?? [:],
+        confDir: confDir, attachOnly: launch?.attachOnly == true, mcp: launch?.mcp)
     } else {
-      cmd = command ?? (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh") + " -l"
+      cmd = launch?.command ?? (ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh") + " -l"
     }
     return TerminalSurfaceOptions(
       backend: .exec, workingDirectory: cwd,

@@ -6,11 +6,8 @@ import WalrusCore
 struct ComposerView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.workspaceCovered) private var covered
-  @Bindable var session: ThreadSession
+  let session: ThreadSession
   @State private var text = ""
-  @State private var popupIndex = 0
-  @State private var searchResults = FileSearch.Results()
-  @State private var pendingMentionKey: (key: ComposerKey, text: String)?
   @State private var history = PromptHistory()
   @State private var focused = false
   @State private var editorHeight: CGFloat = 18
@@ -49,82 +46,16 @@ struct ComposerView: View {
   /// A turn is in progress (stop button visible). Messages can still be queued!
   private var turnRunning: Bool { session.status == .working || session.status == .needsInput }
 
-  /// Commands matching the "/query" being typed.
-  private var slashMatches: [SessionChoice] {
-    guard text.hasPrefix("/"), !text.contains(" "), !text.contains("\n") else { return [] }
-    let q = text.dropFirst().lowercased()
-    return session.commands.filter {
-      q.isEmpty || $0.name.lowercased().trimmingPrefix("/").contains(q)
-    }
+  private var suggestions: ComposerSuggestions {
+    ComposerSuggestions(model: model, cwd: session.thread.cwd, text: text, commands: session.commands,
+      editor: editor, focused: focused, apply: setText, resumeKey: { handleKey($0, []) })
   }
-
-  /// Active `@query` token at the end of `text` (preceded by start or whitespace).
-  ///
-  /// Read several times in every pass, so it walks back only over the last word: the
-  /// token can't hold whitespace, and a search for the last "@" scanned the whole draft.
-  ///
-  /// None in a remote chat: the files are on the device, and none here are the project's.
-  private var mentionQuery: (range: Range<String.Index>, query: String)? {
-    guard !session.thread.isRemote else { return nil }
-    var atIdx = text.endIndex
-    while true {
-      guard atIdx > text.startIndex else { return nil }
-      atIdx = text.index(before: atIdx)
-      let c = text[atIdx]
-      if c == "@" { break }
-      if c.isWhitespace { return nil }
-    }
-    if atIdx > text.startIndex {
-      let prev = text[text.index(before: atIdx)]
-      guard prev.isWhitespace else { return nil }
-    }
-    guard slashMatches.isEmpty else { return nil }
-    return (atIdx..<text.endIndex, String(text[text.index(after: atIdx)...]))
-  }
-
-  private var fileSearch: FileSearch? {
-    guard let query = mentionQuery?.query, !query.isEmpty else { return nil }
-    let cwd = session.thread.cwd
-    return FileSearch(cwd: cwd, paths: model.fileIndex[cwd] ?? [], query: query, limit: 8)
-  }
-
-  private var fileMatches: [String] {
-    if mentionQuery?.query == "" { return Array((model.fileIndex[session.thread.cwd] ?? []).prefix(8)) }
-    return searchResults.matches(for: fileSearch).map(\.path)
-  }
-
-  private var hasPopup: Bool { !slashMatches.isEmpty || !fileMatches.isEmpty }
-
-  private var awaitingMention: Bool {
-    guard mentionQuery != nil else { return false }
-    // A failed listing leaves the index nil for good; waiting on it would swallow Enter and Tab.
-    if mentionError != nil { return false }
-    return model.fileIndex[session.thread.cwd] == nil || fileSearch != searchResults.request
-  }
-
-  /// Why `@` has nothing to offer: `git ls-files` failed, so the list is missing, not empty.
-  private var mentionError: String? {
-    guard mentionQuery != nil, model.fileIndex[session.thread.cwd] == nil else { return nil }
-    return model.fileIndexErrors[session.thread.cwd]
-  }
-  private var popupCount: Int { !slashMatches.isEmpty ? min(slashMatches.count, 8) : fileMatches.count }
 
   var body: some View {
     let unifiedGroups = unified ? model.unifiedModelGroups(live: session) : []
     VStack(spacing: 0) {
       if !session.queued.isEmpty { queuedBar }
-      if !slashMatches.isEmpty {
-        slashPopup
-      } else if !fileMatches.isEmpty {
-        mentionPopup
-      } else if let failure = mentionError {
-        popup("Files") {
-          Text(failure)
-            .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-      }
+      suggestions
 
       VStack(spacing: 10) {
         if Theme.finish == .racing { controlsRow(unifiedGroups: unifiedGroups) }
@@ -184,18 +115,6 @@ struct ComposerView: View {
     .frame(maxWidth: 832)
     .frame(maxWidth: .infinity)
     .themedSurface(.content)
-    .fileSearch(fileSearch, results: $searchResults)
-    .task(id: mentionQuery != nil) {
-      guard mentionQuery != nil, model.fileIndex[session.thread.cwd] == nil else { return }
-      _ = await model.loadFileIndex(for: session.thread.cwd)
-    }
-    .onChange(of: awaitingMention) { _, waiting in
-      guard !waiting, let pending = pendingMentionKey, pending.text == text else { return }
-      pendingMentionKey = nil
-      if focused, !handleKey(pending.key, []), pending.key == .tab {
-        NSApp.keyWindow?.selectNextKeyView(nil)
-      }
-    }
     .task(id: unified) {
       // The model menu lists every agent's models; fetch what they advertised when unified
       // chat is on, including if it is turned on mid-session.
@@ -209,12 +128,13 @@ struct ComposerView: View {
       // Another composer of this thread edited the draft: show it. Not this one's own edits.
       editor.adopt = { [self] in reloadDraft() }
       model.composerPeers.join(session.thread.id, editor)
+      // A message being opened here: Return belongs to the find bar, not to the draft.
+      if TranscriptCommands.shared.claimsKeyboard(session.thread.id) { focused = false }
     }
     .onDisappear {
       model.composerPeers.leave(session.thread.id, editor)
     }
     .onChange(of: focused) { _, isFocused in
-      if !isFocused { pendingMentionKey = nil }
       if isFocused { model.warmPromptRecall(for: session.thread) }
       // Only a chat that isn't in front yet: selecting the one that is brings it out from behind
       // the editor, and a focus landing just after the user maximized it must not.
@@ -231,10 +151,6 @@ struct ComposerView: View {
     }
     .onChange(of: model.composerFocus) { _, request in
       if request?.thread == session.thread.id, !covered { focused = true }
-    }
-    .onChange(of: text) {
-      if pendingMentionKey?.text != text { pendingMentionKey = nil }
-      if popupIndex != 0 { popupIndex = 0 }
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
       // A send, return or insertion supersedes any recalled prompt this editor was showing.
@@ -407,81 +323,6 @@ struct ComposerView: View {
     }
   }
 
-  private var slashPopup: some View {
-    popup("Commands") {
-      ForEach(Array(slashMatches.prefix(8).enumerated()), id: \.element.id) { i, c in
-        popupRow(i, onTap: { completeSlash(c) }) {
-          HStack(spacing: 8) {
-            Text("/" + c.name.trimmingPrefix("/"))
-              .font(Theme.mono(12, .medium))
-              .foregroundStyle(i == popupIndex ? Theme.accent : Theme.text)
-            if let d = c.detail {
-              Text(d).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
-            }
-            Spacer()
-          }
-        }
-      }
-    }
-  }
-
-  private var mentionPopup: some View {
-    popup("Files") {
-      ForEach(Array(fileMatches.enumerated()), id: \.element) { i, path in
-        let name = (path as NSString).lastPathComponent
-        let dir = (path as NSString).deletingLastPathComponent
-        popupRow(i, onTap: { completeMention(path) }) {
-          HStack(spacing: 7) {
-            Image(systemName: FileIcon.symbol(for: path))
-              .font(.system(size: 11))
-              .foregroundStyle(FileIcon.color(for: path))
-              .frame(width: 14)
-            Text(name)
-              .font(Theme.ui(12, .medium))
-              .foregroundStyle(Theme.text)
-              .lineLimit(1)
-            if !dir.isEmpty {
-              Text(dir)
-                .font(Theme.mono(10.5))
-                .foregroundStyle(Theme.textMuted)
-                .lineLimit(1).truncationMode(.head)
-            }
-            Spacer()
-          }
-        }
-      }
-    }
-  }
-
-  /// The floating completion list above the editor, shared by `/` commands and `@` files.
-  private func popup(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
-    VStack(alignment: .leading, spacing: 1) {
-      HStack {
-        SectionLabel(title)
-        Spacer()
-        KeyHint("⇥")
-      }
-      .padding(.horizontal, 10).padding(.top, 5).padding(.bottom, 3)
-      rows()
-    }
-    .padding(4)
-    .themedSurface(.popover, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.borderStrong, lineWidth: 1))
-    .shadow(color: Theme.floatShadow(0.35), radius: 12, y: 4)
-    .padding(.bottom, 6)
-  }
-
-  private func popupRow(_ i: Int, onTap: @escaping () -> Void, @ViewBuilder content: () -> some View) -> some View {
-    content()
-      .padding(.horizontal, 10).padding(.vertical, 5)
-      .background(
-        i == popupIndex ? Theme.selected : .clear,
-        in: RoundedRectangle(cornerRadius: Theme.corner(5))
-      )
-      .contentShape(Rectangle())
-      .onTapGesture(perform: onTap)
-  }
-
   // MARK: Option pills
 
   /// How much of the option bar is collapsed into the "more" menu.
@@ -494,23 +335,14 @@ struct ComposerView: View {
     case tiny  // model inline; mode + the rest in overflow
   }
 
-  private func isPrimary(_ s: SessionSetting) -> Bool { s.category == "thought_level" }
-
-  private func inlineSettings(_ d: Density) -> [SessionSetting] {
+  private func settings(_ d: Density) -> (inline: [SessionSetting], overflow: [SessionSetting]) {
+    let items = session.settings
     switch d {
-    case .full: return session.settings
-    case .toggles: return session.settings.filter { isPrimary($0) || $0.isToggle }
-    case .compact: return session.settings.filter(isPrimary)
-    case .minimal, .iconMode, .tiny: return []
-    }
-  }
-
-  private func overflowSettings(_ d: Density) -> [SessionSetting] {
-    switch d {
-    case .full: return []
-    case .toggles: return session.settings.filter { !isPrimary($0) && !$0.isToggle }
-    case .compact: return session.settings.filter { !isPrimary($0) }
-    case .minimal, .iconMode, .tiny: return session.settings
+    case .full: return (items, [])
+    case .minimal, .iconMode, .tiny: return ([], items)
+    case .toggles, .compact:
+      func inline(_ s: SessionSetting) -> Bool { s.category == "thought_level" || (d == .toggles && s.isToggle) }
+      return (items.filter(inline), items.filter { !inline($0) })
     }
   }
 
@@ -532,8 +364,8 @@ struct ComposerView: View {
       if !session.modes.isEmpty && d != .tiny {
         modePill(iconOnly: d == .iconMode)
       }
-      ForEach(inlineSettings(d)) { s in settingControl(s) }
-      let extra = overflowSettings(d)
+      let (inline, extra) = settings(d)
+      ForEach(inline) { s in settingControl(s) }
       let modeInOverflow = d == .tiny && !session.modes.isEmpty
       if !extra.isEmpty || modeInOverflow {
         overflowMenu(extra, includeMode: modeInOverflow)
@@ -621,7 +453,7 @@ struct ComposerView: View {
             choiceButtons(s.choices, s.current) { session.setSetting(s.id, value: $0) }
           } label: {
             Label(
-              "\(Self.settingPrefix(s) ?? s.name): \(s.choices.first { $0.id == s.current }?.name ?? "—")",
+              "\(Self.settingPrefix(s)): \(s.choices.first { $0.id == s.current }?.name ?? "—")",
               systemImage: Self.categoryIcon(s))
           }
         }
@@ -705,8 +537,8 @@ struct ComposerView: View {
     .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
   }
 
-  /// "Effort" for thought-level options, else nil (the value alone is clear, e.g. model).
-  static func settingPrefix(_ s: SessionSetting) -> String? {
+  /// Use the short effort label for thought-level options, and the setting name for the rest.
+  private static func settingPrefix(_ s: SessionSetting) -> String {
     if s.category == "thought_level" {
       let n = s.name.lowercased()
       return n.contains("effort") ? "Effort" : (n.contains("thought") ? "Thinking" : s.name)
@@ -747,8 +579,6 @@ struct ComposerView: View {
   /// Modifiers are matched exactly: ⇧⌘↑ must stay "select to start" rather than load
   /// history over the draft, and ⇧-/⌥-/⌃-Return insert a line break.
   private func handleKey(_ key: ComposerKey, _ modifiers: NSEvent.ModifierFlags) -> Bool {
-    let slashes = slashMatches
-    let files = fileMatches
     let plain = modifiers.isEmpty
     // ⇧Tab steps the permission mode, like the agents' own CLIs. With nowhere to step,
     // it moves focus as before.
@@ -758,26 +588,9 @@ struct ComposerView: View {
     // the diff panel shows for Commit: a slip there must not grant a standing permission.
     if key == .enter, modifiers == [.command, .option] { return allowAlways() }
     if key != .up && key != .down && !plain { return false }
-    // Enter may arrive before the last keystroke's search finishes. Resolve the
-    // completion first so it can't send a half-typed mention as a prompt.
-    if (key == .enter || key == .tab), awaitingMention {
-      pendingMentionKey = (key, text)
-      return true
-    }
-    /// Enter and Tab accept the highlighted completion when a popup is open.
-    func completeHighlighted() -> Bool {
-      if !slashes.isEmpty {
-        completeSlash(slashes[min(popupIndex, slashes.count - 1)])
-      } else if !files.isEmpty {
-        completeMention(files[min(popupIndex, files.count - 1)])
-      } else {
-        return false
-      }
-      return true
-    }
+    if plain, suggestions.handle(key) { return true }
     switch key {
     case .enter:
-      if completeHighlighted() { return true }
       if draftInFlight {
         // Show what is arriving; never answer a prompt (or send) on a draft not yet seen.
         if restoresSeen != currentRevision { reloadDraft() }
@@ -792,19 +605,8 @@ struct ComposerView: View {
       submit()
       return true
     case .tab:
-      return completeHighlighted()
+      return false
     case .escape:
-      pendingMentionKey = nil
-      if !slashes.isEmpty {
-        setText("")
-        return true
-      }
-      if !files.isEmpty || awaitingMention, let mq = mentionQuery {
-        var rest = text
-        rest.removeSubrange(mq.range)
-        setText(rest)
-        return true
-      }
       if !canSend, session.permission != nil, draftInFlight { return true }
       if !canSend, let p = session.permission,
         let o = p.options.first(where: { $0.kind.hasPrefix("reject") })
@@ -813,23 +615,9 @@ struct ComposerView: View {
         return true
       }
       return false
-    case .up:
+    case .up, .down:
       if modifiers == .command {
-        stepHistory(older: true)
-        return true
-      }
-      if plain, hasPopup {
-        popupIndex = max(0, popupIndex - 1)
-        return true
-      }
-      return false
-    case .down:
-      if modifiers == .command {
-        stepHistory(older: false)
-        return true
-      }
-      if plain, hasPopup {
-        popupIndex = min(max(0, popupCount - 1), popupIndex + 1)
+        stepHistory(older: key == .up)
         return true
       }
       return false
@@ -868,17 +656,6 @@ struct ComposerView: View {
     return true
   }
 
-  private func completeSlash(_ c: SessionChoice) {
-    setText("/" + c.name.trimmingPrefix("/") + " ")
-  }
-
-  private func completeMention(_ path: String) {
-    guard let mq = mentionQuery else { return }
-    var completed = text
-    completed.replaceSubrange(mq.range, with: "@\(path) ")
-    setText(completed)
-  }
-
   private func submit() {
     guard canSend else { return }
     // Text and tray are sent as one revision. Prompts that just came back put their files
@@ -901,16 +678,10 @@ private struct PillChrome: ViewModifier {
   }
 }
 
-extension String {
-  fileprivate func trimmingPrefix(_ p: String) -> String {
-    hasPrefix(p) ? String(dropFirst(p.count)) : self
-  }
-}
-
 struct ContextRing: View {
   let percent: Double
-  var used: Int? = nil
-  var size: Int? = nil
+  let used: Int?
+  let size: Int?
 
   private var ringColor: Color {
     if percent >= 90 { return Theme.red }

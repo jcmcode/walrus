@@ -61,9 +61,7 @@ struct WorkspaceView: View {
               .frame(width: frame.width, height: frame.height)
               .offset(x: frame.minX, y: frame.minY)
               .environment(\.terminalPaneVisible, !hidden && !covered)
-              .opacity(hidden ? 0 : 1)
-              .allowsHitTesting(!hidden)
-              .accessibilityHidden(hidden)
+              .shown(!hidden)
               .zIndex(zoomed == pane.id ? 1 : 0)
               .id(pane.id)
             }
@@ -124,6 +122,7 @@ struct WorkspaceView: View {
   private func unzoomOnEscape() -> Bool {
     guard let zoomed = model.workspace.zoomed, !model.showPalette, model.newThreadProject == nil,
       !model.markdownPanelFocused,  // Esc there is the panel's (its find bar, say)
+      !model.readerFillsContent, !FileReaderMarker.hasKeyboard,  // or the file's being read
       model.existingSession(zoomed)?.permission == nil
     else { return false }
     let responder = NSApp.keyWindow?.firstResponder
@@ -645,27 +644,22 @@ private struct PaneMouseFocus: NSViewRepresentable {
     view.focusElsewhere = focusElsewhere
   }
 
-  final class FocusView: NSView {
+  final class FocusView: EventMonitorView {
     var action: (() -> Void)?
     var focusElsewhere: (() -> Void)?
-    private var monitor: Any?
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-      guard window != nil else { return }
-      monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-        guard let self, event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
-          self.visibleBounds.contains(self.convert(event.locationInWindow, from: nil)),
-          !MarkdownPanelHitArea.contains(event),  // the markdown panel lies over this pane
-          !TerminalPanelMarker.contains(event)  // or the terminal panel, filling the window
-        else { return event }
-        self.action?()
-        // The monitor runs before AppKit delivers the click, so look once it has landed.
-        if event.type == .leftMouseDown, PaneBarMarker.contains(event, within: self) {
-          DispatchQueue.main.async { [weak self] in self?.checkFocus() }
-        }
-        return event
+
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      guard isUnder(event),
+        !MarkdownPanelHitArea.contains(event),  // the markdown panel lies over this pane
+        !FileReaderMarker.contains(event),  // or a file being read, over the chats
+        !TerminalPanelMarker.contains(event)  // or the terminal panel, filling the window
+      else { return event }
+      action?()
+      // The monitor runs before AppKit delivers the click, so look once it has landed.
+      if event.type == .leftMouseDown, PaneBarMarker.contains(event, within: self) {
+        DispatchQueue.main.async { [weak self] in self?.checkFocus() }
       }
+      return event
     }
 
     private func checkFocus() {
@@ -676,9 +670,6 @@ private struct PaneMouseFocus: NSViewRepresentable {
       if let focused = FocusedRect.of(window), FocusedRect.contains(self, focused) { return }
       focusElsewhere?()
     }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
   }
 }
 
@@ -691,21 +682,15 @@ private struct ZoomEscape: NSViewRepresentable {
     view.handle = handle
   }
 
-  final class KeyView: NSView {
+  final class KeyView: EventMonitorView {
     var handle: (() -> Bool)?
-    private var monitor: Any?
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-      guard window != nil else { return }
-      monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-        guard let self, let handle = self.handle, event.window === self.window, event.keyCode == 53,
-          event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function]).isEmpty
-        else { return event }
-        return handle() ? nil : event
-      }
+    override var observed: NSEvent.EventTypeMask { .keyDown }
+
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      guard let handle, event.window === window, event.keyCode == 53,
+        event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function]).isEmpty
+      else { return event }
+      return handle() ? nil : event
     }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
   }
 }

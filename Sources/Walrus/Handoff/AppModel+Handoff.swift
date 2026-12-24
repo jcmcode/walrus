@@ -241,7 +241,7 @@ extension AppModel {
           failure = "The source thread or its project was removed."
         }
         if let failure {
-          try await Task.detached { try space.rollback() }.value
+          try await Task.detached { [skills = projectSkills.store] in try space.rollback(skills: skills) }.value
           throw HandoffSummary.Failure(failure)
         }
         let title = draft.subject.map { EditorHandoff.taskTitle(instruction: draft.instruction, file: $0) }

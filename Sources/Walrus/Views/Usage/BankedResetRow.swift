@@ -31,8 +31,8 @@ struct BankedResetRow: View {
   var body: some View {
     let support = store.support(for: agent)
     VStack(alignment: .leading, spacing: 5) {
-      if support.canRead {
-        summaryLine(support)
+      if support.canApply {
+        summaryLine
         if let pending = store.pending[agent] {
           confirmBox(pending)
         }
@@ -52,7 +52,7 @@ struct BankedResetRow: View {
   // MARK: lines
 
   @ViewBuilder
-  private func summaryLine(_ support: BankedResetSupport) -> some View {
+  private var summaryLine: some View {
     switch store.state(for: agent) {
     case .idle, .loading:
       caption("Checking banked resets…", color: Theme.textFaint)
@@ -75,17 +75,17 @@ struct BankedResetRow: View {
         }
         .buttonStyle(.plain)
         .disabled(store.applying.contains(agent) || store.isReading(agent))
-        .help(tooltip(resets, support: support))
+        .help(tooltip(resets))
         Spacer(minLength: 4)
         if resets.available > 0 {
-          applyButton(support)
+          applyButton
         }
       }
     }
   }
 
   @ViewBuilder
-  private func applyButton(_ support: BankedResetSupport) -> some View {
+  private var applyButton: some View {
     let busy = store.applying.contains(agent)
     if busy {
       ProgressView().controlSize(.mini).help("Applying the reset…")
@@ -95,11 +95,10 @@ struct BankedResetRow: View {
           _ = store.requestConfirmation(agent, agentName: name, usage: usage)
         }
       } label: {
-        pill("Apply", fg: support.canApply ? Theme.text : Theme.textFaint, bg: Theme.raised)
+        pill("Apply", fg: Theme.text, bg: Theme.raised)
       }
       .buttonStyle(.plain)
-      .disabled(!support.canApply)
-      .help(support.canApply ? "Spend one banked reset to refill \(name)'s limits (asks first)" : support.reason ?? "")
+      .help("Spend one banked reset to refill \(name)'s limits (asks first)")
     }
   }
 
@@ -179,7 +178,7 @@ struct BankedResetRow: View {
       .contentShape(Capsule())
   }
 
-  private func tooltip(_ r: BankedResets, support: BankedResetSupport) -> String {
+  private func tooltip(_ r: BankedResets) -> String {
     var lines: [String] = []
     for c in r.credits {
       var s = "• " + (c.title ?? "Reset")
@@ -190,7 +189,6 @@ struct BankedResetRow: View {
       let more = r.available - r.credits.count
       lines.append(r.credits.isEmpty ? "\(name) reported \(r.available) without details" : "+ \(more) more without details")
     }
-    if let reason = support.reason { lines.append(reason) }
     lines.append("Checked \(UsageMerge.ago(r.updated, now: now)). Click to check again.")
     return lines.joined(separator: "\n")
   }

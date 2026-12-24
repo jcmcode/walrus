@@ -43,20 +43,14 @@ extension CodeEditorHost {
 
   /// One undoable edit covering only what differs, so the view stays where it is.
   private func replaceAll(with new: String, name: String) {
-    let old = text.string as NSString, next = new as NSString
+    let old = text.string as NSString
     guard !old.isEqual(to: new) else { return }
-    let shared = min(old.length, next.length)
-    var start = 0, tail = 0
-    while start < shared, old.character(at: start) == next.character(at: start) { start += 1 }
-    if start > 0, UTF16.isLeadSurrogate(old.character(at: start - 1)) { start -= 1 }
-    while tail < shared - start, old.character(at: old.length - 1 - tail) == next.character(at: next.length - 1 - tail) { tail += 1 }
-    if tail > 0, UTF16.isTrailSurrogate(next.character(at: next.length - tail)) { tail -= 1 }
+    let (range, replacement) = Self.changedRange(from: old, to: new as NSString)
     // The caret keeps its line and column, which formatting mostly leaves meaningful.
     let caret = index.position(at: text.selectedRange().location)
     text.apply(
       CodeEdit(
-        range: NSRange(location: start, length: old.length - start - tail),
-        replacement: next.substring(with: NSRange(location: start, length: next.length - start - tail)),
+        range: range, replacement: replacement,
         selection: NSRange(location: LineIndex(new).offset(of: caret), length: 0)), name: name)
   }
 
@@ -209,7 +203,8 @@ final class CompletionController {
 
   /// In a comment or a string, where Return must stay Return.
   private func inProse(_ host: CodeEditorHost, at offset: Int) -> Bool {
-    let line = host.index.range(ofLines: host.index.line(at: max(0, offset))...host.index.line(at: max(0, offset)))
+    let number = host.index.line(at: max(0, offset))
+    let line = host.index.range(ofLines: number...number)
     // The colors when they are up to date, else just this line.
     let tokens = host.tokens.isEmpty
       ? Syntax.tokenize(host.text.string, language: host.text.language, range: line) : host.tokens

@@ -21,9 +21,7 @@ struct TerminalPanelHost<Content: View>: View {
         content
           .frame(width: proxy.size.width, height: open ? max(0, proxy.size.height - height) : proxy.size.height)
           .frame(maxHeight: .infinity, alignment: .top)
-          .opacity(filled ? 0 : 1)
-          .allowsHitTesting(!filled)
-          .accessibilityHidden(filled)
+          .shown(!filled)
         if mounted || open {
           TerminalPanel(open: open, filled: filled, height: height) { asked in
             live = TerminalPanelGeometry.height(asked, viewport: proxy.size.height)
@@ -37,9 +35,7 @@ struct TerminalPanelHost<Content: View>: View {
           // Hidden, it keeps its size and is clipped away, so its shells aren't resized.
           .frame(height: open ? nil : 0, alignment: .top)
           .clipped()
-          .opacity(open ? 1 : 0)
-          .allowsHitTesting(open)
-          .accessibilityHidden(!open)
+          .shown(open)
         }
       }
     }
@@ -71,7 +67,7 @@ private struct TerminalPanel: View {
       if !filled {
         PanelResizeHandle(label: "Resize terminal panel", panelWidth: height, axis: .vertical, drag: drag, end: end, reset: reset)
       }
-      if let place { TerminalPanelBar(place: place, filled: filled, usable: unavailable == nil) }
+      if let place { TerminalPanelBar(place: place, filled: filled, usable: unavailable == nil && store.ready(place.owner)) }
       Hairline()
       ZStack {
         Theme.bg
@@ -81,22 +77,34 @@ private struct TerminalPanel: View {
           let places = (current.map { [$0] } ?? []) + store.mounted.filter { $0.owner != current?.owner }
           ForEach(places) { item in
             // Nothing is attached to a folder that is going away.
-            if model.terminalUnavailable(item) == nil {
+            if store.ready(item.owner), model.terminalUnavailable(item) == nil {
               TerminalTabPanes(place: item, visible: open && item.owner == place?.owner)
             }
           }
         }
         if let unavailable {
           Text(unavailable).font(Theme.ui(12)).foregroundStyle(Theme.textMuted).padding()
+        } else if let place, !store.ready(place.owner) {
+          HStack(spacing: 10) {
+            if store.restores.failed.contains(place.owner) {
+              Text("Couldn’t check terminal sessions.")
+              Button("Retry") { model.openTerminalPanel() }.controlSize(.small)
+            } else {
+              Text("Checking terminal sessions…")
+            }
+          }
+          .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .themedSurface(.content)
     .background(TerminalPanelMarker(open: open))
-    .onChange(of: open && unavailable == nil ? place : nil, initial: true) { _, place in
+    .onChange(of: open && unavailable == nil ? place : nil, initial: true) { previous, place in
+      if let previous, previous != place { store.cancelRestore(previous.owner) }
       guard let place else { return }
       store.mount(place)
+      store.prepare(place, model: model)
       model.refreshProjectCommands()
     }
     // The chat in front changed under a terminal that had the keyboard. The new one doesn't
@@ -114,7 +122,7 @@ private struct TerminalPanelBar: View {
   let place: TerminalPlace
   let filled: Bool
   let usable: Bool
-  @State private var renamingID: String?
+  @State private var renamingID: UUID?
   @State private var renameText = ""
 
   var body: some View {
@@ -134,7 +142,7 @@ private struct TerminalPanelBar: View {
                 onSelect: { model.selectTerminalTab(tab, in: place) },
                 onClose: { model.closeTerminalTab(tab, in: place) },
                 onStartRename: {
-                  renameText = tab.title
+                  renameText = tab.displayTitle
                   renamingID = tab.id
                 },
                 onCommitRename: {
@@ -148,16 +156,17 @@ private struct TerminalPanelBar: View {
           }
         }
         .scrollIndicators(.never)
+        .disabled(!usable)
         .onChange(of: active.id, initial: true) { _, id in scroller.scrollTo(id) }
       }
       button("plus", "New terminal tab") { model.newTerminalTab() }.disabled(!usable)
       TerminalRunMenu(place: place).disabled(!usable)
       button("text.insert", "Insert this terminal’s recent output into the chat’s message") { model.sendPanelOutput() }
-        .disabled(model.terminalOutputChat == nil)
+        .disabled(!usable || model.terminalOutputChat == nil)
       button("questionmark.bubble", "Explain output: put it in the chat’s message with a question, not sent") {
         model.sendPanelOutput(question: AppModel.explainOutput)
       }
-      .disabled(model.terminalOutputChat == nil)
+      .disabled(!usable || model.terminalOutputChat == nil)
       button(filled ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
              filled ? "Restore the terminal panel’s height" : "Fill the window with the terminal panel") {
         model.toggleTerminalFill()
@@ -286,37 +295,33 @@ struct TerminalPanelMarker: NSViewRepresentable {
     view.model = model
   }
 
-  final class MarkerView: NSView {
+  final class MarkerView: EventMonitorView {
     var open = false
     weak var model: AppModel?
-    private var monitor: Any?
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-      if TerminalPanelMarker.current === self, window == nil { TerminalPanelMarker.current = nil }
-      guard window != nil else { return }
-      TerminalPanelMarker.current = self
-      monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-        guard let self, event.window === self.window else { return event }
-        if self.contains(event) {
-          // The monitor runs first, so this is where the keyboard was before the click.
-          if !TerminalPanelMarker.hasKeyboard { self.model?.terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
-        } else {
-          TerminalCache.shared.forgetFocus()  // a shell still starting doesn't call them back
-        }
-        return event
+      if window != nil {
+        TerminalPanelMarker.current = self
+      } else if TerminalPanelMarker.current === self {
+        TerminalPanelMarker.current = nil
       }
     }
 
-    func contains(_ event: NSEvent) -> Bool {
-      open && event.window === window && !isHiddenOrHasHiddenAncestor
-        && visibleBounds.contains(convert(event.locationInWindow, from: nil))
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      guard event.window === window else { return event }
+      if contains(event) {
+        // The monitor runs first, so this is where the keyboard was before the click.
+        if !TerminalPanelMarker.hasKeyboard { model?.terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
+      } else {
+        TerminalCache.shared.forgetFocus()  // a shell still starting doesn't call them back
+      }
+      return event
     }
 
-    deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+    func contains(_ event: NSEvent) -> Bool {
+      open && isUnder(event)
+    }
   }
 
   @MainActor fileprivate static weak var current: MarkerView?

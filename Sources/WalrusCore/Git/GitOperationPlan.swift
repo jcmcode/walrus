@@ -113,7 +113,8 @@ private struct GitOperationPlanner {
   private mutating func read() -> String? {
     guard let top = Git.topLevel(cwd) else { return "This folder isn't in a Git repository." }
     let listed = Git.worktrees(cwd)
-    trees = listed.filter { !$0.isBare }
+    if Git.removalPending(top) { return "This checkout has an unfinished removal. Check Worktrees for recovery options." }
+    trees = listed.filter { !$0.isBare && !$0.removalInProgress }
     mainFolder = listed.first.flatMap { $0.isBare ? nil : $0 }
     root = trees.first { Git.realPath($0.path) == Git.realPath(top) }?.path ?? top
     plan.checkout = root
@@ -648,6 +649,12 @@ private struct GitOperationPlanner {
     includeMain()
     if !isGone(tree) {
       blockIfUnfinished()
+      if plan.blocker == nil {
+        switch Git.previewWorktreeRemoval(tree.path) {
+        case .failure(let error): block(error.message)
+        case .success(let warning): if let warning { plan.warnings.append(warning) }
+        }
+      }
       if let (status, ignored) = status(tree.path, ignored: true) {
         if status.dirtyCount > 0 {
           let one = status.dirtyCount == 1

@@ -27,6 +27,8 @@ public struct MergePlan: Equatable, Sendable {
     public var ahead = 0
     /// Uncommitted or untracked files in the worktree. They are not part of the branch.
     public var worktreeDirty = false
+    public var conflicts: [String] = []
+    public var checkFailure: String?
 
     public init(worktree: String, mainRepo: String? = nil) {
       self.worktree = worktree
@@ -46,6 +48,7 @@ public struct MergePlan: Equatable, Sendable {
   /// Commits on `branch` that `base` doesn't have.
   public var ahead: Int
   public var worktreeDirty: Bool
+  public var conflicts: [String]
   /// Why the merge can't run. Nil means it can.
   public var refusal: String?
 
@@ -67,7 +70,20 @@ public struct MergePlan: Equatable, Sendable {
     baseTip = f.baseTip ?? ""
     ahead = f.ahead
     worktreeDirty = f.worktreeDirty
+    conflicts = f.conflicts
     refusal = Self.refusal(f)
+  }
+
+  public func action(hasChat: Bool) -> String? {
+    if canMerge { return "Merge" }
+    return hasChat && !conflicts.isEmpty ? "Ask Agent to Resolve…" : nil
+  }
+
+  public var resolutionRequest: String? {
+    guard !conflicts.isEmpty else { return nil }
+    return "In this worktree, merge '\(base)' into '\(branch)'. Preserve local changes and resolve the conflicts in:\n"
+      + conflicts.map { "- " + $0.debugDescription }.joined(separator: "\n")
+      + "\nRun the project's checks and commit the resolution. Do not push."
   }
 
   /// First reason that applies, most fundamental first.
@@ -83,6 +99,9 @@ public struct MergePlan: Equatable, Sendable {
       return "Couldn't find a base branch (origin's default branch, main or master)."
     }
     if branch == base { return "The worktree is already on '\(base)'." }
+    if !f.conflicts.isEmpty {
+      return "'\(branch)' conflicts with '\(base)' in these files:\n\n" + f.conflicts.joined(separator: "\n")
+    }
     if let e = Git.baseCheckoutRefusal(
       base: base, current: f.mainBranch, dirty: f.mainDirty, busy: f.mainBusy)
     {
@@ -91,7 +110,7 @@ public struct MergePlan: Equatable, Sendable {
     if f.tip == nil { return "Couldn't read the commit '\(branch)' points at." }
     if f.baseTip == nil { return "Couldn't read the commit '\(base)' points at." }
     if f.ahead == 0 { return "'\(branch)' has no commits that aren't already on '\(base)'." }
-    return nil
+    return f.checkFailure
   }
 
   public var title: String {
@@ -423,11 +442,9 @@ public struct PullRequestDefaults: Equatable, Sendable {
 }
 
 extension Git {
-  /// The checks `mergeIntoBase` makes on the main checkout, as one rule shared with
-  /// `MergePlan` so the confirmation and the merge can't disagree. `linkedFolder` names the
-  /// checkout when it isn't the main one.
-  static func baseCheckoutRefusal(
-    base: String, current: String?, dirty: Bool, busy: Bool = false, linkedFolder: String? = nil
+  /// `linkedFolder` names the checkout when it isn't the main one.
+  package static func baseCheckoutRefusal(
+    base: String, current: String?, dirty: Bool, busy: Bool, linkedFolder: String? = nil
   ) -> GitError? {
     let folder = linkedFolder ?? "The main checkout"
     // First: a rebase also detaches HEAD, and the reason to give is the rebase.
@@ -472,7 +489,7 @@ extension Git {
 
   /// Full commit id of `rev`, nil when it doesn't name a commit.
   static func commitID(_ cwd: String, _ rev: String) -> String? {
-    output(g(cwd, ["rev-parse", "--verify", "--quiet", rev + "^{commit}"]))
+    output(g(cwd, ["--no-optional-locks", "rev-parse", "--verify", "--quiet", rev + "^{commit}"]))
   }
 
   /// Reads everything `MergePlan` needs. Changes nothing. Synchronous: call off the main thread.
@@ -491,7 +508,15 @@ extension Git {
       f.tip = commitID(main, "refs/heads/\(branch)")
       f.baseTip = commitID(main, "refs/heads/\(base)")
       // Counted from the commit, so the number shown belongs to what will be merged.
-      f.ahead = f.tip.map { commitsAhead(main, base: "refs/heads/\(base)", branch: $0) } ?? 0
+      if let tip = f.tip, let onto = f.baseTip, !f.isMainCheckout {
+        f.ahead = commitsAhead(main, base: onto, branch: tip)
+        if f.ahead > 0 {
+          switch prospectiveMerge(main, onto: onto, incoming: tip) {
+          case .success(let preview): f.conflicts = preview.conflicts
+          case .failure(let error): f.checkFailure = error.message
+          }
+        }
+      }
     }
     f.worktreeDirty = isDirty(cwd)
     return MergePlan(f)
@@ -501,14 +526,6 @@ extension Git {
   /// put GPG's verification lines into the output, and so into the pull request's title.
   public static func lastCommitSubject(_ cwd: String) -> String? {
     output(g(cwd, ["log", "-1", "--no-show-signature", "--format=%s"]))
-  }
-
-  /// True when a pull request for the current branch needs a push first: nothing published
-  /// yet, or local commits the upstream doesn't have.
-  public static func needsPush(_ cwd: String) -> Bool {
-    guard currentUpstream(cwd) != nil else { return true }
-    let r = g(cwd, ["rev-list", "--count", "@{upstream}..HEAD"])
-    return (Int(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1) > 0
   }
 
   /// Prefills for the Create Pull Request sheet. Reads only. Synchronous.

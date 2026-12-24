@@ -28,6 +28,7 @@ func draftStoreTests(_ t: T) throws {
 
   // The debounced write lands by itself, without a flush.
   store.save([a: "later"])
+  // Block the main thread while waiting so a write wrongly scheduled on the main queue still fails.
   let deadline = Date().addingTimeInterval(3)
   while Date() < deadline, DraftStore(url: url).load(keeping: [a]) != [a: "later"] { usleep(10_000) }
   t.eq(DraftStore(url: url).load(keeping: [a]), [a: "later"])
@@ -91,11 +92,11 @@ func draftStoreTests(_ t: T) throws {
   let dir = url.deletingLastPathComponent()
   let index = makeStore(in: dir)
   try Data("{ not an index".utf8).write(to: index.stateURL)
-  let readable = index.loadIfReadable()
-  t.expect(readable == nil)
+  let read = index.loadReportingLoss()
+  t.expect(!read.isComplete)
   t.eq(index.load().threads.count, 0)
   let launched = DraftStore(url: url, delay: 0.01)
-  let drafts = launched.load(keeping: readable.map { Set($0.threads.map(\.id)) })
+  let drafts = launched.load(keeping: read.isComplete ? Set(read.state.threads.map(\.id)) : nil)
   launched.save(drafts.merging([b: "typed after launch"]) { $1 })
   launched.flush()
   t.eq(DraftStore(url: url).load(keeping: nil), [a: "kept", gone: "also kept", b: "typed after launch"])

@@ -306,14 +306,6 @@ private struct AgentEditor: View {
 private final class StderrCapture: @unchecked Sendable {
   private let lock = NSLock()
   private var buffer = Data()
-  func append(_ d: Data) {
-    lock.lock()
-    if buffer.count < 64 * 1024 { buffer.append(d) }
-    lock.unlock()
-  }
-  var data: Data {
-    lock.lock()
-    defer { lock.unlock() }
-    return buffer
-  }
+  func append(_ d: Data) { lock.withLock { if buffer.count < 64 * 1024 { buffer.append(d) } } }
+  var data: Data { lock.withLock { buffer } }
 }
