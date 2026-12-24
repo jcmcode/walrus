@@ -57,6 +57,7 @@ struct DocTopic: Identifiable {
       DocEntry("Send while the agent is working", "Press ⏎ to queue a follow-up. You can edit or remove queued messages, and some agents let you send one right away."),
       DocEntry("Attach files and reuse prompts", "Drop or paste files and images into a chat. Press ⌘↑ or ⌘↓ to bring back earlier prompts. Unsent drafts are saved, even if you quit."),
       DocEntry("Stop, retry, search or export", "Press ⌘. to stop. After a failed turn, click **Retry last message**, which may repeat work already done. ⌘F searches the chat; **Thread › Export Transcript…** saves it."),
+      DocEntry("Chat also open in the Codex app?", "Keep going in Walrus. It continues in a copy with the full history, and the original stays in the Codex app. Later messages in one don't show up in the other."),
       DocEntry("Hand work to another agent", "Choose **Thread › Hand Off to Agent…**. Pick the agents and click **Prepare handoff**. Edit the summary, then click **Start thread**."),
     ]),
     DocTopic("Projects and threads", symbol: "folder", entries: [
