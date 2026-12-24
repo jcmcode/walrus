@@ -12,6 +12,10 @@ import WalrusCore
 /// --steer advertises `_session/steering`: "hold" then waits for one steer and answers
 /// "steered=<text>" (a steer "refuse" is refused and the turn answers "held"), and a steer
 /// that arrives between turns gets `promptRequired` (a `<pidfile>.steer` file does the same as --steer);
+/// a `<pidfile>.busy` file makes loading "s1" fail as open in another client (--busy-once: only
+/// the first time), --fork advertises `session/fork`, which a `<pidfile>.nofork` file refuses,
+/// --no-load-copy refuses to load a copy and closes it, as codex-acp does, a `<pidfile>.slowfork`
+/// file makes copying take a second, and `<pidfile>.gone` makes every load fail;
 /// "drip" streams one reply in two chunks a second apart;
 /// anything else replies "pong mode=<mode>". set_mode "bad" fails (and
 /// "full-access" with --refuse-full), "slow" answers; --no-modes advertises no modes (Grok)
@@ -26,7 +30,7 @@ mode = "manual" if "--manual" in sys.argv else "auto"
 offered_modes = ["manual", "safe"] if mode == "manual" else ["auto", "safe", "bad", "slow", "full-access"]
 if "--refuse-auto" in sys.argv: offered_modes.append("auto")
 if "--plan" in sys.argv: offered_modes.append("plan")
-prompts = 0; model = "small"; effort = "low"
+closed = set(); forks = 0; prompts = 0; model = "small"; effort = "low"
 legacy_models = "--legacy-models" in sys.argv
 def config():
     levels = ["low", "high"] + (["max"] if model == "big" else [])
@@ -54,10 +58,30 @@ while True:
         caps = {"loadSession": True}
         caps["promptCapabilities"] = {"image": "--image" in sys.argv, "embeddedContext": "--embedded" in sys.argv}
         res = {"protocolVersion": 1, "agentCapabilities": caps}
+        if "--fork" in sys.argv: caps["sessionCapabilities"] = {"fork": {}}
         if "--steer" in sys.argv or os.path.exists(pidfile + ".steer"): res["_meta"] = {"steering": {"supported": True}}
         if "--claude" in sys.argv: res["agentInfo"] = {"name": "@agentclientprotocol/claude-agent-acp", "version": "0.113.0"}
         if "--codex" in sys.argv: res["agentInfo"] = {"name": "@agentclientprotocol/codex-acp", "version": "2.12.1"}
         reply(m["id"], res)
+    elif meth == "session/load" and p["sessionId"] == "s1" and os.path.exists(pidfile + ".busy"):
+        if "--busy-once" in sys.argv: os.remove(pidfile + ".busy")
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32600, "message": "in use", "data": {
+            "reason": "thread_active_writer", "details": "thread s1 already has an active writer"}}})
+    elif meth == "session/load" and "--no-load-copy" in sys.argv and p["sessionId"].startswith("s1-copy"):
+        closed.add(p["sessionId"])
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "load refused"}})
+    elif meth == "session/load" and os.path.exists(pidfile + ".gone"):
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32002, "message": "Session not found"}})
+    elif meth == "session/fork":
+        if os.path.exists(pidfile + ".nofork"):
+            send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "fork refused"}})
+        else:
+            forks += 1
+            if os.path.exists(pidfile + ".slowfork"): time.sleep(1)
+            reply(m["id"], {"sessionId": p["sessionId"] + "-copy" + ("" if forks == 1 else str(forks)),
+                            "configOptions": config(), "modes": dict(MODES, currentModeId=mode)})
+    elif meth == "session/prompt" and p["sessionId"] in closed:
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32002, "message": "Session not found"}})
     elif meth in ("session/new", "session/load"):
         if "--gate-session" in sys.argv:
             while not os.path.exists(pidfile + ".ready"): time.sleep(0.01)
