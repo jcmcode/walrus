@@ -64,6 +64,8 @@ struct ScannedParameter: Sendable {
   var type: TypeName?
   /// `String...`
   var repeats = false
+  /// Can be left out of a call.
+  var hasDefault = false
 }
 
 /// A chain, and where in the file it is read: the same name is something else further on.
@@ -296,6 +298,9 @@ struct ScanState {
   static func extend(_ chain: [ChainPart], _ part: ChainPart) -> [ChainPart] {
     chain.count < 12 ? chain + [part] : [.unknown]
   }
+
+  /// Stands among a call's labels for each closure that comes after its brackets.
+  static let trailing = "{"
 
   /// The chain as a call.
   static func called(_ chain: [ChainPart], _ value: ChainValue? = nil, labels: [String]? = nil) -> [ChainPart] {

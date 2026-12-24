@@ -351,6 +351,89 @@ func codeMapSystemTests(_ t: T) throws {
   hasNot("Bench.text", in: own, "halt", "quoted")
 }
 
+/// What a `catch` is given, and which of several of one name a call is of.
+func codeMapCallsTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "Kit.swift": """
+    struct Fail: Error { var why = ""; func tell() {} }
+    struct Other: Error { var why = ""; func tell() {} }
+    struct Place { var path = "" }
+    struct Disk { var path = "" }
+    struct Home {
+      var remote: Disk?
+      static func remote(on device: Int, folder: String = "") -> Place { Place() }
+      var types: Set<Int> = []
+      func types(_ all: Int) {}
+      var result: Result<Int, Error>?
+      func result() -> Place { Place() }
+      var act: (Int) -> Void
+      func act(_ n: Int, twice: Bool) {}
+      func find(_ name: String) -> Disk { Disk() }
+      func find(_ name: String, path: String) -> Place { Place() }
+      func ask(_ name: String, wait: Int = 1, all: [Int] = []) -> Disk { Disk() }
+      func ask(_ name: String, wait: Int = 1, all: [Int] = [], then: (Int) -> Int) -> Place { Place() }
+      func open(_ name: String, from: Int) -> Disk { Disk() }
+      func open(_ name: String, sized: Int = 1, tall: Int = 2) -> Place { Place() }
+      func same(_ name: String, in cwd: String) {}
+      func same(_ name: String, in id: Int) {}
+    }
+    """,
+    "Use.swift": """
+    func caught() { do { try a() } catch let e as Fail where e.why == "" { e.tell() } }
+    func nested() { do { try a() } catch let error as Outer.Fail { error.tell() } }
+    func after() { do { try a() } catch let e as Fail { print(1) }
+      e.tell() }
+    func both() { do { try a() } catch let e as Fail { print(1) } catch let e as Other { e.tell() } }
+    func bare() { do { try a() } catch let e { e.tell() } }
+    func untyped() { do { try a() } catch { error.tell() } }
+    func typed() { do throws(Fail) { try a() } catch { error.tell() } }
+    func named() { do throws(Fail) { try a() } catch let e { e.tell() } }
+    func beside() { do throws(Fail) { try a() } catch { print(1) }
+      do { try a() } catch { error.tell() } }
+    func inside() { do throws(Fail) { do { try a() } catch { error.tell() } } catch { print(1) } }
+    func labels() { _ = Home.remote(on: 1).path }
+    func property(home: Home) { _ = home.remote?.path }
+    func bracketed(home: Home) { home.types(1) }
+    func empty(home: Home) { _ = home.result().path }
+    func closure(home: Home) { home.act(1) }
+    func told(home: Home) { home.act(1, twice: true) }
+    func full(home: Home) { let f = home.find(_:path:) }
+    func trailing(home: Home) { _ = home.ask("a", wait: 2) { $0 }.path }
+    func without(home: Home) { _ = home.ask("a", wait: 2).path }
+    func condition(home: Home) { if home.ask("a").path == "" { print(1) } }
+    func needed(home: Home) { _ = home.open("a").path }
+    """,
+  ])
+  func to(_ from: String, _ name: String) -> [Int] {
+    let from = map.symbols.firstIndex { $0.name == from }!
+    return map.outgoing[from].map { map.links[$0] }.filter { map.symbols[$0.to].name == name }.map { map.symbols[$0.to].line }
+  }
+  func has(_ from: String, _ wanted: String) { t.expect(links(map, from: from).contains(wanted), "\(from): \(links(map, from: from))") }
+  for name in ["caught", "typed", "named"] { has(name, "calls Fail.tell") }
+  has("caught", "uses Fail.why")
+  has("both", "calls Other.tell")
+  // Only in its own body, and only where the type is said.
+  for name in ["after", "bare", "untyped", "beside", "inside", "nested"] { t.expect(to(name, "tell").isEmpty, name) }
+  t.expect(!links(map, from: "both").contains("calls Fail.tell"))
+  has("labels", "uses Place.path")
+  t.eq(to("labels", "remote"), [7])
+  t.eq(to("property", "remote"), [6])
+  has("property", "uses Disk.path")
+  t.eq(to("bracketed", "types"), [9])
+  t.eq(to("empty", "result"), [11])
+  // A property that holds a closure can be called, but without labels.
+  t.eq(to("closure", "act"), [12])
+  t.eq(to("told", "act"), [13])
+  t.eq(to("full", "find"), [15])
+  t.eq(to("trailing", "ask"), [17])
+  has("trailing", "uses Place.path")
+  for name in ["without", "condition"] {
+    t.expect(to(name, "ask") == [16], "\(name): \(to(name, "ask"))")
+    has(name, "uses Disk.path")
+  }
+  t.eq(to("needed", "open"), [19])
+}
+
 func codeMapScopeTests(_ t: T) throws {
   let map = CodeMap.read(sources: [
     "Sources/App/main.swift": "let shared = Page()\nshared.show()\nfunc usage() {}",
@@ -562,6 +645,7 @@ func codeMapBrokenTests(_ t: T) throws {
       func u(context: Context) { context.coordinator.a(); for (a, b) in zip(c, [.d, .e: [.f]]) { a.b() } }
       let t = NSCache<A, [B]>().object(forKey: Dictionary(uniqueKeysWithValues: zip(a, b)) { a, _ in a }), r = Result { try a() }
       var body: some W { a.sheet(item: $z1) { b in b.c }.alert("", presenting: d) { e in e.f } message: { g in g.h }.onPreferenceChange(A.self) { $0.b } } }
+    func w1() { do throws(A) { try b { c } d: { e } } catch let e as F.G where e.h { e.i(_:j:) } catch let k { k.l } catch { error.m(n:) { o } } }
     extension A.B: C { case d(E), f; static func == (a: Self, b: Self) -> Bool { for (a, b) in c { a.d { $0 } } } }
     """
   // Cut off anywhere, and with any piece of it missing.

@@ -526,6 +526,7 @@ struct CodeMapBuilder {
     guard let declared = symbols[n].parameters else { return 0 }
     var rest = declared[...]
     var repeats = false
+    let given = given.filter { $0 != ScanState.trailing }
     for label in given {
       if repeats, label == "_" { continue }
       guard let at = rest.firstIndex(where: { $0.label == label }) else { return nil }
@@ -538,6 +539,12 @@ struct CodeMapBuilder {
   private func pick(_ candidates: [Int], call: Call?, near file: Int) -> Int? {
     guard candidates.count > 1 else { return candidates.first }
     var fitting = call.map { call in candidates.compactMap { n in spare(n, call.labels).map { (symbol: n, spare: $0) } } } ?? []
+    if fitting.count > 1, let call, isSwift(file) {
+      // What the labels and the number of arguments decide by themselves.
+      if fitting.contains(where: { symbols[$0.symbol].parameters != nil }) { fitting = fitting.filter { !isNeverCalled($0.symbol, with: call.labels) } }
+      let whole = fitting.filter { isWhole($0.symbol, call.labels) }
+      if !whole.isEmpty { fitting = whole }
+    }
     if fitting.count > 1, let call, let first = call.first {
       let given = value(first, from: call.from)
       let same = fitting.filter { takes($0.symbol, given, label: call.labels.first) == true }
@@ -547,6 +554,38 @@ struct CodeMapBuilder {
     let fewest = fitting.map(\.spare).min()
     let from = fitting.isEmpty ? candidates : fitting.filter { $0.spare == fewest }.map(\.symbol)
     return from.first { fileOf[$0] == file } ?? from.first
+  }
+
+  /// Whether a call like this can't be of a property: one that holds a closure is called without
+  /// labels, and most hold something else.
+  private func isNeverCalled(_ n: Int, with labels: [String]) -> Bool {
+    guard ["var", "let"].contains(symbols[n].word) else { return false }
+    let labeled = labels.contains { $0 != "_" && $0 != ScanState.trailing }
+    switch symbols[n].type.map({ step($0, from: n, at: 0, depth: 1) }) {
+    case .type(let type): return member("callAsFunction", of: type) == nil
+    case .list, .map, .parts, .result: return true
+    default: return labeled
+    }
+  }
+
+  /// Whether a call gives a function everything it has to have, and nowhere more closures after
+  /// its brackets than it can take. Only what is certain counts against it.
+  private func isWhole(_ n: Int, _ given: [String]) -> Bool {
+    guard let declared = symbols[n].parameters else { return true }
+    var left = declared
+    for label in given where label != ScanState.trailing {
+      guard let at = left.firstIndex(where: { $0.label == label }) else { continue }
+      left.remove(at: at)
+    }
+    let closures = given.filter { $0 == ScanState.trailing }.count
+    guard left.filter({ !$0.hasDefault && !$0.repeats }).count <= closures else { return false }
+    let able = left.filter { one in
+      switch one.type.map({ step($0, from: n, at: 0, depth: 1) }) {
+      case .list, .map, .parts, .result, .type: return false
+      default: return true
+      }
+    }
+    return able.count >= closures
   }
 
   /// Whether a function takes this as its first argument. Nil when it can't be told.
