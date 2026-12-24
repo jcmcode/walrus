@@ -433,7 +433,10 @@ extension AppModel {
 
   /// Back beside the code, keyboard included; with nothing to bring back, a new chat.
   func bringBackChat() {
-    if readerFillsContent { return toggleReaderExpanded() }
+    if readerFillsContent {
+      terminalFilled = false
+      return toggleReaderExpanded()
+    }
     if let id = hiddenChat {
       bringForward(id)
     } else if let project = newThreadTarget {

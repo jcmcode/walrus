@@ -742,9 +742,12 @@ final class AppModel {
     // A subagent's detail sheet uses the regular transcript. Its link has to reveal the
     // file in the workspace underneath.
     if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-    // (A remote project has neither: a file of this Mac opens outside it.)
-    if let here = markdownProjectID, markdownDock?.isShown != true, projects.first(where: { $0.id == here })?.isRemote != true {
-      openReader(path, line: line, from: thread)
+    if let here = markdownProjectID, markdownDock?.isShown != true {
+      if projects.first(where: { $0.id == here })?.isRemote == true {
+        openPanelDocument(path, project: here)  // it has neither: a file of this Mac opens outside it
+      } else {
+        openReader(path, line: line, from: thread)
+      }
     } else {
       openPanelDocument(path, project: project, line: line, from: thread)
     }

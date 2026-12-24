@@ -29,6 +29,13 @@ extension AppModel {
       if open.loadError != nil { open.reloadFromDisk() }
       return
     }
+    let doc = makeReader(url, line: line, from: thread)
+    let old = readers[project]
+    withAnimation(Self.markdownAnimation) { readers[project] = doc }
+    old?.close()
+  }
+
+  private func makeReader(_ url: URL, line: Int?, from thread: UUID?) -> MarkdownDocument {
     let doc = MarkdownDocument(url: url, mode: line == nil ? .preview : .edit)
     doc.readOnly = true
     doc.discussionThread = thread
@@ -37,9 +44,7 @@ extension AppModel {
       settings: { [weak self] in self?.config.editor ?? EditorSettings() }, ask: { _, _ in }, handOff: { _ in })
     doc.load()
     if let line { doc.jumpTo(line: line) }
-    let old = readers[project]
-    withAnimation(Self.markdownAnimation) { readers[project] = doc }
-    old?.close()
+    return doc
   }
 
   /// - Parameter refocus: give the chats the keyboard back if the reader had it.
@@ -80,13 +85,16 @@ extension AppModel {
 
   /// ⌘F while reading: in the text itself, which has a find bar.
   func findInReader() -> Bool {
-    guard let doc = reader, readerExpanded || FileReaderMarker.hasKeyboard else { return false }
+    guard let doc = reader, !terminalFillsContent, readerExpanded || FileReaderMarker.hasKeyboard else { return false }
     guard !doc.isMedia, doc.loaded, doc.loadError == nil else {
       NSSound.beep()
       return true
     }
     doc.mode = .edit
-    DispatchQueue.main.async {
+    Task { @MainActor in
+      // Coming from a preview, the text is yet to be mounted.
+      for _ in 0..<25 where doc.editor.text.window == nil { try? await Task.sleep(for: .milliseconds(20)) }
+      guard doc.editor.text.window != nil else { return }
       doc.editor.takeKeyboard()
       let item = NSMenuItem()
       item.tag = NSTextFinder.Action.showFindInterface.rawValue
@@ -101,7 +109,7 @@ extension AppModel {
   /// The same file in the editor, at the line being read.
   func openReaderInCode() {
     guard let doc = reader, let url = doc.url else { return }
-    let line = doc.showsSource && doc.caret.lines.lowerBound > 1 ? doc.caret.lines.lowerBound : doc.lineJump?.line
+    let line = doc.lineBeingRead
     let thread = doc.discussionThread
     closeReader(refocus: false)
     openPanelDocument(url.path, line: line, from: thread)
@@ -124,11 +132,13 @@ extension AppModel {
   /// Follow a file being read to its new name, or close it when that is nil: it went to the Trash.
   func moveReaders(from old: URL, to new: URL?) {
     for (project, doc) in readers where doc.url.map({ Self.sameFile($0, old) || $0.path == old.standardizedFileURL.path }) == true {
-      if project == markdownProjectID, let new {
-        openReader(new.path, line: doc.showsSource ? doc.caret.lines.lowerBound : nil, from: doc.discussionThread)
-      } else {
+      guard let new else {
         forgetReaders { id, _ in id == project }
+        continue
       }
+      // In place: it may not be on screen, and what is stays.
+      readers[project] = makeReader(new, line: doc.lineBeingRead, from: doc.discussionThread)
+      doc.close()
     }
   }
 
@@ -149,6 +159,8 @@ extension AppModel {
 extension MarkdownDocument {
   /// The text itself is on screen, not a rendering of it.
   var showsSource: Bool { !isMedia && mode != .preview }
+  /// Nil at the top, where it opens anyway.
+  var lineBeingRead: Int? { showsSource && caret.lines.lowerBound > 1 ? caret.lines.lowerBound : lineJump?.line }
 }
 
 /// Puts the reader beside `content`, or over it when expanded. Either way `content` keeps the
@@ -374,7 +386,7 @@ struct FileReaderMarker: NSViewRepresentable {
     /// Pictures, tables and selected prose have no use for Esc of their own. A find field does.
     func handlesEscape(_ event: NSEvent) -> Bool {
       guard event.keyCode == 53, event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
-        window?.attachedSheet == nil, FileReaderMarker.hasKeyboard,
+        window?.attachedSheet == nil, expanded || FileReaderMarker.hasKeyboard,
         (window?.firstResponder as? NSTextView)?.isFieldEditor != true
       else { return false }
       model?.escapeReader()
