@@ -485,6 +485,11 @@ func codeMapFilesTests(_ t: T) throws {
   try write("src/big.ts", "// " + String(repeating: "x", count: 2_000_000))
   try fm.createSymbolicLink(at: folder.appendingPathComponent("src/link.ts"), withDestinationURL: outside)
   try fm.createSymbolicLink(at: folder.appendingPathComponent("src/same.ts"), withDestinationURL: folder.appendingPathComponent("src/a.ts"))
+  // Tracked, then deleted: still listed by git, and not something the map left out.
+  try write("src/gone.ts", "export const gone = 1")
+  _ = Shell.run(["git", "-C", folder.path, "init", "-q"])
+  _ = Shell.run(["git", "-C", folder.path, "add", "src/gone.ts"])
+  try fm.removeItem(at: folder.appendingPathComponent("src/gone.ts"))
   let map = CodeMap.read(cwd: folder.path)
   t.eq(map?.files.map(\.path), ["src/a.ts", "src/same.ts"])
   t.eq(map?.skipped, 2)

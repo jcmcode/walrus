@@ -128,7 +128,7 @@ enum CodeMapInputChecks {
     let large = CodeMapModel(cwd: project.path, map: map, at: file)
     size = CGSize(width: 560, height: 380)
     mounted(large) { w in
-      func scroll() -> NSScrollView? {
+      @MainActor func scroll() -> NSScrollView? {
         w.contentView?.descendants(of: NSScrollView.self).max { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }
       }
       func visible() -> CGRect { scroll()?.documentVisibleRect ?? .zero }
