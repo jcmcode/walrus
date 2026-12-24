@@ -26,6 +26,7 @@ struct CodeEditorView: NSViewRepresentable {
   /// Closes it and gives the code the keyboard again.
   let closeAsk: () -> Void
   @Environment(AppModel.self) private var model
+  @Environment(\.editorDropTarget) private var dropTarget
 
   private func take(in container: Container) {
     DispatchQueue.main.async { [weak container] in
@@ -65,6 +66,7 @@ struct CodeEditorView: NSViewRepresentable {
     host.mounts.add(container)
     host.move(into: container)
     host.focusRequests = focusRequests
+    host.text.fileDrop = dropTarget
     if focus { take(in: container) }
     return container
   }
@@ -76,6 +78,7 @@ struct CodeEditorView: NSViewRepresentable {
     }
     // Runs under Observation tracking, so a theme switch, a reload or a new jump lands here.
     host.update(settings, leads: leads)
+    host.text.fileDrop = dropTarget
     host.ask.update(open: asking, model: model, close: closeAsk)
     if host.focusRequests != focusRequests {
       host.focusRequests = focusRequests

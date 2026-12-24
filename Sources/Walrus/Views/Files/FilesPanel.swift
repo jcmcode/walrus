@@ -186,7 +186,8 @@ struct FilesPanel: View {
             onSelect: {
               opened = LineJump(path: $0.path, line: $0.line)
               open($0.path, line: $0.line)
-            }
+            },
+            url: { safeFileURL($0.path) }, opens: { dragged($0.path, line: $0.line) }
           )
         } else if !state.query.trimmingCharacters(in: .whitespaces).isEmpty {
           let request = fileSearch
@@ -214,7 +215,7 @@ struct FilesPanel: View {
                   onMention: threadID != nil ? { mention(node.path) } : nil,
                   menu: { fileMenu(node.path) }
                 )
-                .fileDragSource(name: node.name, symbol: FileIcon.symbol(for: node.path)) { safeFileURL(node.path) }
+                .fileDragSource(name: node.name, symbol: FileIcon.symbol(for: node.path), opens: dragged(node.path)) { safeFileURL(node.path) }
               }
             }
             .frame(height: 22)
@@ -296,11 +297,16 @@ struct FilesPanel: View {
     .padding(.horizontal, 4)
     .contentShape(Rectangle())
     .onTapGesture { open(path) }
-    .fileDragSource(name: name, symbol: FileIcon.symbol(for: path)) { safeFileURL(path) }
+    .fileDragSource(name: name, symbol: FileIcon.symbol(for: path), opens: dragged(path)) { safeFileURL(path) }
     .contextMenu { fileMenu(path) }
   }
 
   @ViewBuilder private func fileMenu(_ path: String) -> some View {
+    Menu("Open in Split") {
+      Button("Split Right") { open(path, beside: .trailing) }
+      Button("Split Below") { open(path, beside: .bottom) }
+    }
+    .disabled(model.markdownDock?.panes.canSplit == false)
     if threadID != nil {
       Button("Mention @\((path as NSString).lastPathComponent) in Chat") { mention(path) }
       Divider()
@@ -370,16 +376,22 @@ struct FilesPanel: View {
     }
   }
 
-  private func open(_ path: String, line: Int? = nil) {
+  /// The name in the tree, not what a link in the checkout points at: Save keeps the link.
+  private func named(_ path: String) -> URL { URL(fileURLWithPath: cwd).appendingPathComponent(path) }
+
+  private func dragged(_ path: String, line: Int? = nil) -> EditorFileDrag {
+    EditorFileDrag(url: named(path), line: line, thread: threadID)
+  }
+
+  private func open(_ path: String, line: Int? = nil, beside edge: PaneEdge? = nil) {
     guard let url = resolvedFile(path)?.url else {
       problem = "\(path) leads outside this checkout."
       return
     }
-    // The name in the tree, not what a link in the checkout points at: Save keeps the link.
-    let named = URL(fileURLWithPath: cwd).appendingPathComponent(path)
     guard !isStaticPreview, !url.hasDirectoryPath else { return }
     model.openPanelDocument(
-      named.path, project: threadID.flatMap(model.threadInfo(for:))?.projectID, line: line, from: threadID)
+      named(path).path, project: threadID.flatMap(model.threadInfo(for:))?.projectID, line: line, from: threadID,
+      at: edge.map { (.edge($0), nil) })
   }
 
   /// The thread's checkout is missing, or being removed or recreated: nothing is written there.

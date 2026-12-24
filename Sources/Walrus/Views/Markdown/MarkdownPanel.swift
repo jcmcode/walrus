@@ -143,7 +143,6 @@ struct MarkdownTabBar: View {
   let width: CGFloat
   /// The one pane there is room for: the others are a click away at the start of the bar.
   let alone: Bool
-  let drop: DragPreview<PaneDropZone>
   @State private var tabsWidth: CGFloat = 0
 
   static let height: CGFloat = 29
@@ -176,7 +175,7 @@ struct MarkdownTabBar: View {
               ForEach(docs) { doc in
                 MarkdownTab(
                   doc: doc, dock: dock, pane: pane.id, title: names[doc.id] ?? doc.title,
-                  selected: !showsChanges && doc.id == pane.selected, inUse: inUse, drop: drop).id(doc.id)
+                  selected: !showsChanges && doc.id == pane.selected, inUse: inUse).id(doc.id)
               }
               // What the tabs leave free, as wide as the bar has room for.
               Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -340,7 +339,6 @@ private struct MarkdownTab: View {
   let selected: Bool
   /// In the pane that has the user's attention; the colors of the others are quieter.
   let inUse: Bool
-  let drop: DragPreview<PaneDropZone>
   @State private var hovered = false
   @State private var closeHovered = false
 
@@ -395,7 +393,7 @@ private struct MarkdownTab: View {
         .stroke(selected ? Theme.border : .clear, lineWidth: 1))
     .contentShape(Rectangle())
     .onTapGesture { dock.select(doc.id, in: pane) }
-    .modifier(EditorTabDragSource(tab: doc.id, pane: pane, title: title, drop: drop))
+    .modifier(EditorTabDragSource(tab: doc.id, pane: pane, title: title))
     .onHover { hovered = $0 }
     .help(doc.url.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "Not saved yet")
     .contextMenu {

@@ -36,9 +36,11 @@ final class DragPreview<Zone: Equatable> {
       movesGroup = ThreadGroupDrag.source != nil
       active = true
     }
+    // A file dragged in from another app leaves that app in front the whole time.
+    let wasActive = NSApp.isActive
     let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
-        if NSEvent.pressedMouseButtons & 1 == 0 || !NSApp.isActive { self?.clear() }
+        if NSEvent.pressedMouseButtons & 1 == 0 || (wasActive && !NSApp.isActive) { self?.clear() }
       }
     }
     RunLoop.main.add(timer, forMode: .common)  // keeps firing inside the drag loop
@@ -140,12 +142,25 @@ struct PaneDropPreview: View {
   var showsLabel = true
 
   var body: some View {
-    let rect = zone.highlight(in: size, share: share).insetBy(dx: 4, dy: 4)
+    DropHighlight(
+      frame: zone.highlight(in: size, share: share),
+      title: showsLabel ? title ?? zone.title(moving: moving) : nil, symbol: zone.symbol(moving: moving))
+  }
+}
+
+/// The area a drop will take, in the coordinates of the view it is laid over.
+struct DropHighlight: View {
+  let frame: CGRect
+  let title: String?
+  let symbol: String
+
+  var body: some View {
+    let rect = frame.insetBy(dx: 4, dy: 4)
     RoundedRectangle(cornerRadius: Theme.radiusLarge).fill(Theme.accent.opacity(0.14))
       .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).strokeBorder(Theme.accent.opacity(0.9), lineWidth: 1.5))
       .overlay {
-        if showsLabel, rect.width > 90, rect.height > 40 {
-          Label(title ?? zone.title(moving: moving), systemImage: zone.symbol(moving: moving))
+        if let title, rect.width > 90, rect.height > 40 {
+          Label(title, systemImage: symbol)
             .font(Theme.ui(12, .semibold))
             .foregroundStyle(Theme.text)
             .padding(.horizontal, 12).padding(.vertical, 6)

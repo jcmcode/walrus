@@ -307,11 +307,21 @@ extension View {
     modifier(AttachmentDropZone(enabled: enabled, composerTargeted: composerTargeted, onAttach: onAttach))
   }
 
-  /// Lets a file row be dragged into a chat, a terminal or another app. `url` is asked only
-  /// when a drag starts; nil (a file outside the checkout) carries nothing.
-  func fileDragSource(name: String, symbol: String, url: @escaping () -> URL?) -> some View {
+  /// Lets a file row be dragged into the editor, a chat, a terminal or another app. `url` is
+  /// asked only when a drag starts; nil (a file outside the checkout) carries nothing. `opens`
+  /// is what the editor shows, nil for a folder.
+  func fileDragSource(
+    name: String, symbol: String, opens: EditorFileDrag? = nil, url: @escaping () -> URL?
+  ) -> some View {
     onDrag {
-      url().map { NSItemProvider(object: $0 as NSURL) } ?? NSItemProvider()
+      EditorFileDrag.source = opens
+      guard let url = url() else { return NSItemProvider() }
+      let provider = NSItemProvider(object: url as NSURL)
+      provider.registerDataRepresentation(forTypeIdentifier: UTType.walrusFile.identifier, visibility: .ownProcess) { done in
+        done(Data(), nil)
+        return nil
+      }
+      return provider
     } preview: {
       Label(name, systemImage: symbol)
         .font(Theme.ui(12)).foregroundStyle(Theme.text).lineLimit(1)

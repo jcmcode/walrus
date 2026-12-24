@@ -172,9 +172,17 @@ final class MarkdownDock {
     takeKeyboard()
   }
 
-  func move(_ tab: UUID, from: UUID, to: UUID, edge: PaneEdge? = nil) {
-    arrange { $0.move(tab, from: from, to: to, edge: edge) }
+  func move(_ tab: UUID, from: UUID, to: UUID, at zone: PaneDropZone = .center) {
+    arrange { if let next = $0.dropping(tab, from: from, at: zone, of: to) { $0 = next } }
     takeKeyboard()
+  }
+
+  /// Show `doc` at `zone` of `pane`; other tabs it has stay. With no room for a split it opens
+  /// like any other file.
+  func open(_ doc: MarkdownDocument, at zone: PaneDropZone, of pane: UUID) {
+    guard panes.dropping(doc.id, at: zone, of: pane) != nil else { return open(doc) }
+    if self.doc(doc.id) == nil { docs.append(doc) }
+    arrange { if let next = $0.dropping(doc.id, at: zone, of: pane) { $0 = next } }
   }
 
   /// Close a pane and keep its files, in the pane beside it.
@@ -328,7 +336,11 @@ extension AppModel {
   /// Open a document beside the project's chats, or show the
   /// tab already open on it. When `line` is given, scroll to and mark that 1-based line
   /// (switching out of Preview to Code view when needed; re-clicking scrolls again).
-  func openPanelDocument(_ path: String, project: UUID? = nil, line: Int? = nil, from thread: UUID? = nil) {
+  /// `place` puts it at a pane's edge, or in that pane (the one in use when nil).
+  func openPanelDocument(
+    _ path: String, project: UUID? = nil, line: Int? = nil, from thread: UUID? = nil,
+    at place: (zone: PaneDropZone, pane: UUID?)? = nil
+  ) {
     // A file of this Mac picked while a remote project is active gets a pane or app of its own.
     guard let pid = project ?? markdownProjectID, projects.first(where: { $0.id == pid })?.isRemote != true else {
       let url = URL(fileURLWithPath: path)
@@ -338,16 +350,19 @@ extension AppModel {
     if pid != activeProjectID, projects.contains(where: { $0.id == pid }) { switchProject(pid) }
     let dock = dock(for: pid)
     let url = URL(fileURLWithPath: path).standardizedFileURL
+    let show = { (doc: MarkdownDocument) in
+      if let place { dock.open(doc, at: place.zone, of: place.pane ?? dock.panes.focused) } else { dock.open(doc) }
+    }
     let doc: MarkdownDocument
     if let open = dock.docs.first(where: { $0.url.map { Self.sameFile($0, url) } ?? false }) {
-      dock.open(open)
+      show(open)
       open.restored = false  // asked for by name: say so if it is gone
       if !open.loaded { open.load() } else if open.loadError != nil { open.reloadFromDisk() }
       doc = open
     } else {
       let created = makeDocument(url, mode: line != nil ? .edit : .preview)
       created.load()
-      dock.open(created)
+      show(created)
       doc = created
     }
     // Opened again from nowhere in particular (the palette) keeps the chat it came from.
@@ -358,6 +373,16 @@ extension AppModel {
       doc.lineJump = nil
     }
     present(dock)
+  }
+
+  /// Files let go over the editor: the first where it was dropped, the rest as tabs beside it.
+  func openDropped(_ files: [EditorFileDrag], in dock: MarkdownDock, at zone: PaneDropZone, of pane: UUID) {
+    guard let project = markdownDocks.first(where: { $0.value === dock })?.key else { return }
+    var place: (zone: PaneDropZone, pane: UUID?) = (zone, pane)
+    for file in files {
+      openPanelDocument(file.url.path, project: project, line: file.line, from: file.thread, at: place)
+      place = (.center, dock.panes.focused)
+    }
   }
 
   func makeDocument(_ url: URL, mode: EditorMode) -> MarkdownDocument {
