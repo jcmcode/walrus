@@ -34,7 +34,7 @@ enum GitOperationRunResult {
 
 @MainActor private func remembered(_ path: String) -> String {
   if let known = resolvedFolders[path] { return known }
-  let resolved = Git.canonicalPath(path)
+  let resolved = Git.checkoutKey(path)
   resolvedFolders[path] = resolved
   return resolved
 }
@@ -50,8 +50,8 @@ extension AppModel {
     // A chat's own worktree goes with its agents, terminals and "recreate" promise, which that
     // confirmation handles.
     if case .removeWorktree(let path) = operation {
-      let root = Git.canonicalPath(path)
-      let owners = threads.filter { $0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == root }
+      let root = Git.checkoutKey(path)
+      let owners = threads.filter { $0.isWorktree && Git.checkoutKey($0.effectiveWorktreePath) == root }
       if let owner = owners.sorted(by: { !$0.isSubagent && $1.isSubagent }).first(where: { worktreeRelease(for: $0) != nil }) {
         worktreeRemovalRequest = owner.id
         return
@@ -107,7 +107,7 @@ extension AppModel {
   }
 
   private func gitOperationUsers(
-    _ plan: GitOperationPlan, resolve: (String) -> String = Git.canonicalPath
+    _ plan: GitOperationPlan, resolve: (String) -> String = Git.checkoutKey
   ) -> [ThreadInfo] {
     // A worktree of its own takes nothing from the folders that exist.
     if case .newWorktree = plan.operation { return [] }
@@ -122,7 +122,7 @@ extension AppModel {
 
   /// `checkoutUsers`, without chats whose own worktree merely sits inside this folder: their
   /// files belong to another checkout.
-  private func checkoutUsers(of checkout: String, resolve: (String) -> String = Git.canonicalPath) -> [ThreadInfo] {
+  private func checkoutUsers(of checkout: String, resolve: (String) -> String = Git.checkoutKey) -> [ThreadInfo] {
     let root = resolve(checkout)
     return threads.filter { thread in
       guard WorktreeRelease.uses(thread, root: root, resolve: resolve) else { return false }
@@ -133,7 +133,7 @@ extension AppModel {
   }
 
   private func gitOperationBlocker(
-    _ plan: GitOperationPlan, resolve: (String) -> String = Git.canonicalPath, holding: Bool = false
+    _ plan: GitOperationPlan, resolve: (String) -> String = Git.checkoutKey, holding: Bool = false
   ) -> String? {
     let users = gitOperationUsers(plan, resolve: resolve)
     let busy = "Wait for the current Git operation to finish."
@@ -149,6 +149,7 @@ extension AppModel {
       { return "Set up a chat agent in Settings first. The new folder gets a chat of its own." }
       return nil
     case .removeWorktree(let path):
+      if let reason = unsavedWorktreeMessage(path) { return reason }
       if let project = projects.first(where: { Git.path($0.path, isInside: path) }) {
         return "This folder is open as the project “\(project.name)”. Remove the project from Walrus first."
       }
@@ -169,6 +170,7 @@ extension AppModel {
 
   private func unsavedDocuments(_ plan: GitOperationPlan) -> [MarkdownDocument] {
     if case .newWorktree = plan.operation { return [] }
+    if case .removeWorktree = plan.operation { return [] }
     return checkoutDocuments(affectedFolder(plan)).filter(\.isDirty)
   }
 
@@ -180,10 +182,10 @@ extension AppModel {
       return .failed("The project was removed from Walrus.")
     }
     let operation = plan.operation, cwd = request.cwd
-    if let reason = gitOperationBlocker(plan, resolve: Git.canonicalPath) { return .failed(reason) }
+    if let reason = gitOperationBlocker(plan, resolve: Git.checkoutKey) { return .failed(reason) }
     if let reason = await save(unsavedDocuments(plan)) { return .failed(reason) }
     // Saving can wait on a question. An agent may have started, or more been typed, since.
-    if let reason = gitOperationBlocker(plan, resolve: Git.canonicalPath) { return .failed(reason) }
+    if let reason = gitOperationBlocker(plan, resolve: Git.checkoutKey) { return .failed(reason) }
     guard unsavedDocuments(plan).isEmpty else { return .failed("More was typed in the editor. Nothing ran. Try again.") }
 
     if case .newWorktree = operation { switchingCheckout = cwd } else { switchingCheckout = affectedFolder(plan) }
@@ -202,7 +204,7 @@ extension AppModel {
     }
     /// Planning and waiting take a moment, in which an agent can start or more be typed.
     func stillClear() -> String? {
-      gitOperationBlocker(plan, resolve: Git.canonicalPath, holding: true)
+      gitOperationBlocker(plan, resolve: Git.checkoutKey, holding: true)
         ?? (unsavedDocuments(plan).isEmpty ? nil : "More was typed in the editor. Nothing ran. Try again.")
     }
     if let reason = stillClear() { return .failed(reason) }
@@ -243,6 +245,7 @@ extension AppModel {
     case .failure(.changed):
       return .changed(await replan())
     case .failure(.failed(let message)):
+      if case .removeWorktree = operation { retryWorktreeRecovery() }
       refreshAfterGitOperation(in: changed)
       return .failed(message)
     case .success(var done):
@@ -331,6 +334,7 @@ extension AppModel {
   }
 
   private func refreshAfterGitOperation(in checkout: String) {
+    for project in projects { worktreeChanges.refresh(project.id) }
     // The spelling of the folder that the views use, so they notice (`/tmp` is `/private/tmp`).
     let shown = workPlace.map(\.cwd).flatMap { Git.path($0, isInside: checkout) ? $0 : nil } ?? checkout
     refreshAfterSwitch(shown, root: checkout)
@@ -378,6 +382,7 @@ extension AppModel {
   }
 
   private func folderRemoved(_ path: String) {
+    TerminalTabStore.shared.forgetFolders(in: path)
     for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: path) }) == true {
       dock.checkout = nil
     }
@@ -441,8 +446,13 @@ extension AppModel {
   /// Sidebar › "Merge Branch into Base…". The branch and its base are read off the main thread.
   func reviewMerge(of thread: ThreadInfo) {
     guard canMergeBranch(thread) else { return }
-    let cwd = thread.effectiveWorktreePath
+    reviewMerge(at: thread.effectiveWorktreePath, project: thread.projectID)
+  }
+
+  func reviewMerge(at cwd: String, project: UUID) {
+    guard let reservation = reserveMerge(cwd) else { return }
     Task {
+      defer { finishMerge(reservation) }
       let (branch, base) = await Task.detached(priority: .userInitiated) {
         (Git.currentBranch(cwd), Git.baseBranch(cwd))
       }.value
@@ -453,7 +463,7 @@ extension AppModel {
             : base == nil ? "Walrus couldn’t find a main branch in this repository." : "It is already on \(base ?? "main").")
       }
       reviewGitOperation(
-        .merge(GitBranchName(branch), into: base, fastForward: false), project: thread.projectID, cwd: cwd)
+        .merge(GitBranchName(branch), into: base, fastForward: false), project: project, cwd: cwd)
     }
   }
 

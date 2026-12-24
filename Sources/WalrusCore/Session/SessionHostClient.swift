@@ -675,6 +675,7 @@ public final class SessionHostClient {
     let parent = getppid()
     guard parent > 1 else { return }
     let boot = try JSONDecoder().decode(SessionHostBootstrap.self, from: FileHandle.standardInput.readDataToEndOfFile())
+    Git.configureRemovalRecovery(beside: boot.stateURL)
     let host = try SessionHost(boot, owner: boot.owner ?? parent)
     while !host.finished {
       _ = RunLoop.main.run(mode: .default, before: .distantFuture)

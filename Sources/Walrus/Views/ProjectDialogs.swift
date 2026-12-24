@@ -12,6 +12,8 @@ struct ProjectDialogs: ViewModifier {
     var wide: Bool
   }
 
+  @State private var checkedFiles: (id: UUID, path: String, warning: String?)?
+
   private enum Confirmation {
     case projectRemoval(Project)
     case worktreeRemoval(ThreadInfo)
@@ -29,6 +31,7 @@ struct ProjectDialogs: ViewModifier {
   private var confirmation: Confirmation? {
     if let project = model.pendingProjectRemoval { return .projectRemoval(project) }
     guard let id = model.worktreeRemovalRequest, let thread = model.threadInfo(for: id),
+      checkedFiles?.id == id, checkedFiles?.path == thread.effectiveWorktreePath,
       model.worktreeRelease(for: thread) != nil
     else { return nil }
     return .worktreeRemoval(thread)
@@ -67,7 +70,9 @@ struct ProjectDialogs: ViewModifier {
           Button("Remove Worktree", role: .destructive) {
             model.worktreeRemovalRequest = nil
             // Read again: the thread may have changed while the dialog was open.
-            if let current = model.threadInfo(for: thread.id) { model.removeWorktree(for: current) }
+            if let current = model.threadInfo(for: thread.id), current.effectiveWorktreePath == thread.effectiveWorktreePath {
+              model.removeWorktree(for: current)
+            }
           }
           .disabled(model.threadInfo(for: thread.id).flatMap(model.worktreeRelease(for:)) == nil)
           Button("Cancel", role: .cancel) { model.worktreeRemovalRequest = nil }
@@ -80,7 +85,27 @@ struct ProjectDialogs: ViewModifier {
           Text(model.projectRemovalSummary(project).message
             + (hasSkills ? " Walrus removes its skill copies and saves edits separately." : "")
             + (hasServers ? " MCP servers added only to this project are removed too." : ""))
-        case .worktreeRemoval(let thread): Text(model.worktreeRemovalMessage(for: thread))
+        case .worktreeRemoval(let thread):
+          Text(model.worktreeRemovalMessage(for: thread) + (checkedFiles?.warning.map { "\n\n" + $0 } ?? ""))
+        }
+      }
+      .task(id: model.worktreeRemovalRequest) {
+        checkedFiles = nil
+        guard let id = model.worktreeRemovalRequest, let thread = model.threadInfo(for: id) else { return }
+        let path = thread.effectiveWorktreePath
+        let preview: Result<String?, GitError> = Snapshots.isIsolatedRun ? .success(nil) : await Task.detached(priority: .utility) {
+          Git.previewWorktreeRemoval(path)
+        }.value
+        guard !Task.isCancelled, model.worktreeRemovalRequest == id else { return }
+        guard model.threadInfo(for: id)?.effectiveWorktreePath == path else {
+          model.worktreeRemovalRequest = nil
+          return
+        }
+        switch preview {
+        case .success(let warning): checkedFiles = (id, path, warning)
+        case .failure(let error):
+          model.worktreeRemovalRequest = nil
+          model.postNotification(AppNotification(kind: .error, title: "Cannot remove “\(thread.title)”", body: error.message))
         }
       }
       // A thread deleted, or whose worktree went or started going, while the request waited:

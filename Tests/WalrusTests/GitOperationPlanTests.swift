@@ -450,6 +450,7 @@ private func movePlans(_ t: T, _ dir: URL) throws {
   try r.write("build", "x", in: linked)
   try r.write("draft", "x", in: linked)
   t.eq(r.plan(.removeWorktree(path: linked.path)).warnings, [
+    "Ignored files without a verified identical copy in the main checkout: \"build\"",
     "1 uncommitted edit is saved to a recovery branch first.", "Ignored files, such as builds and .env, are deleted.",
   ])
   try FileManager.default.removeItem(at: linked.appendingPathComponent("draft"))

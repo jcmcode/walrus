@@ -295,9 +295,15 @@ public enum Tmux {
   /// tmux, not worked out from the path: they outlive the window that opened them, and the
   /// folder may have been reached by another name.
   public static func folderSessions(in root: String, socket: String = Tmux.socket) -> [String] {
+    checkedFolderSessions(in: root, socket: socket) ?? []
+  }
+
+  package static func checkedFolderSessions(in root: String, socket: String = Tmux.socket) -> [String]? {
     // `-u`: without it tmux prints a path's non-ASCII letters as underscores.
     let r = Shell.run(["tmux", "-u", "-L", socket, "list-sessions", "-F", "#{session_name} #{session_path}"], timeout: 5)
-    guard r.ok else { return [] }
+    if r.status == 1, r.stderr.hasPrefix("no server running on ")
+      || (r.stderr.hasPrefix("error connecting to ") && r.stderr.contains("No such file or directory")) { return [] }
+    guard r.ok, !r.truncated else { return nil }
     return r.stdout.split(separator: "\n").compactMap { line in
       let parts = line.split(separator: " ", maxSplits: 1)
       guard parts.count == 2, parts[0].hasPrefix(folderPrefix), Git.path(String(parts[1]), isInside: root) else { return nil }

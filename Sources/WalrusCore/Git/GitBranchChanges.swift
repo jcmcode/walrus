@@ -56,7 +56,10 @@ extension Git {
       return addWorktreeWithReceipt(repo: repo, branch: branch, root: root).map { ($0.path, nil, $0.freshToken) }
     }
     let path = worktreePath(repo: repo, branch: branch, root: root)
-    let r = g(repo, ["worktree", "add", "-b", branch, "--", path, start])
+    let r: Shell.Result
+    do {
+      r = try freshCheckout(repo, path: path) { g(repo, ["worktree", "add", "-b", branch, "--", path, start]) }
+    } catch { return .failure(error) }
     guard r.ok else { return .failure(fail(r)) }
     return .success((path, start, FreshWorktrees.note(path)))
   }

@@ -152,7 +152,7 @@ final class GitGraphModel {
           return (graph, [GitWorktree](), GitUnfinishedOperation?.none, !FileManager.default.fileExists(atPath: dir))
         }
         return (
-          GitGraphActions.countingBranches(graph, cwd: dir), Git.worktrees(dir), Git.unfinishedOperation(dir), false)
+          GitGraphActions.countingBranches(graph, cwd: dir), Git.worktrees(dir).filter { !$0.removalInProgress }, Git.unfinishedOperation(dir), false)
       }.value
       guard !Task.isCancelled else { return }
       // A failed load keeps the asked-for branch for Try Again.

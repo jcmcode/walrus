@@ -140,6 +140,7 @@ final class AppModel {
     didSet {
       let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
       for id in threadsByID.keys where indexed[id] == nil {
+        worktreeChanges.note(old: threadsByID[id], new: nil)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = nil }
       }
       // The id map already holds the previous records, so finding what changed compares one
@@ -147,6 +148,7 @@ final class AppModel {
       var changed: Set<UUID> = []
       for (id, thread) in indexed where threadsByID[id] != thread {
         changed.insert(id)
+        worktreeChanges.note(old: threadsByID[id], new: thread)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = thread }
       }
       updateSidebarThreads()
@@ -630,6 +632,7 @@ final class AppModel {
   @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
   @ObservationIgnored var worktreeEpoch = 0
+  let worktreeChanges = WorktreeChanges()
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
@@ -989,6 +992,7 @@ final class AppModel {
       return await self.browserAdmission(thread)
     }
     if !Snapshots.isIsolatedRun {
+      retryWorktreeRecovery()
       configureIsland()
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
@@ -2397,7 +2401,16 @@ final class AppModel {
       for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true { dock.checkout = nil }
     }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
-      defer { Task { @MainActor [weak self] in self?.checkoutsBeingDeleted.subtract(leaving) } }
+      defer {
+        Task { @MainActor [weak self] in
+          self?.checkoutsBeingDeleted.subtract(leaving)
+          if !leaving.isEmpty {
+            self?.worktreeEpoch += 1
+            self?.retryWorktreeRecovery()
+            for id in Set(deletion.threads.map(\.projectID)) { self?.worktreeChanges.refresh(id) }
+          }
+        }
+      }
       // A new worktree's setup still running would start a terminal after this sweep.
       await WorktreeSetupRuns.cancelAndWait(deleted)
       var names = terminalNames
@@ -2417,6 +2430,14 @@ final class AppModel {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
         let exists = FileManager.default.fileExists(atPath: path)
+        let unsaved = await self?.unsavedWorktreeMessage(path)
+        if Git.removalPending(path) || unsaved != nil {
+          await self?.postNotification(AppNotification(
+            kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+            body: unsaved ?? "Worktree removal is unfinished at \(path). Check Worktrees for recovery options.",
+            agent: thread.agent))
+          continue
+        }
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
           if exists {
@@ -2426,6 +2447,8 @@ final class AppModel {
             let result: Result<String?, GitError>
             if let running = await CheckoutProcesses.waitUntilEmpty(path) {
               result = .failure(GitError(running))
+            } else if let reason = await self?.unsavedWorktreeMessage(path) {
+              result = .failure(GitError(reason))
             } else if !Git.isSubagentCheckout(repo: repo, thread: thread) {
               result = .failure(GitError("This isn’t the worktree Walrus made for the subagent any more."))
             } else {
@@ -2456,6 +2479,14 @@ final class AppModel {
         }
         // Removed earlier while the thread stayed: its notes were dropped above.
         guard exists else { continue }
+        let running = await CheckoutProcesses.waitUntilEmpty(path)
+        let unsavedNow = await self?.unsavedWorktreeMessage(path)
+        if let reason = running ?? unsavedNow {
+          await self?.postNotification(AppNotification(
+            kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+            body: "\(path)\n\(reason)", agent: thread.agent))
+          continue
+        }
         switch Git.removeWorktreeKeepingBranch(path: path) {
         case .success(nil): break
         case .success(let saved?):
@@ -2466,7 +2497,7 @@ final class AppModel {
         case .failure(let e):
           await self?.postNotification(
             AppNotification(
-              kind: .error, title: "Kept worktree for “\(thread.title)”",
+              kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
               body: "\(path)\n\(e.message)", agent: thread.agent))
         }
       }
@@ -2603,6 +2634,7 @@ final class AppModel {
       host.onFailure = { [weak self] message in
         guard let self else { return }
         sessionHostError = message
+        retryWorktreeRecovery()
         postNotification(AppNotification(kind: .error, title: "Session host disconnected", body: message))
         for s in sessions.values where s.thread.isStatusAgent != true && (s.isBusy || s.isConnected) {
           s.status = .error
@@ -2617,6 +2649,7 @@ final class AppModel {
         sessionHostError = nil
         for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
         host.reconnect(Array(sessions.values))
+        retryWorktreeRecovery()
       }
       sessionHostUpdatePending = host.isStale
     } catch {

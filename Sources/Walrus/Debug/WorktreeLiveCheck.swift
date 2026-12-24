@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import WalrusCore
 
 /// Opt-in (`WALRUS_WORKTREE_LIVE=1` with `WALRUS_SNAPSHOT_ONLY=TerminalMode`): removes and
@@ -6,6 +7,8 @@ import WalrusCore
 /// app-side and the test executable can't reach them. Prints `ok worktree live` or fails.
 @MainActor
 enum WorktreeLiveCheck {
+  private(set) static weak var recovering: AppModel?
+
   static func run() {
     let fm = FileManager.default
     let base = fm.temporaryDirectory
@@ -71,6 +74,13 @@ enum WorktreeLiveCheck {
     model.projects = [project, linkedProject]
     if !model.isManagedWorktree(viaLinkedProject) { fail("a project opened through a symlink doesn't own its worktrees") }
     if !model.isManagedWorktree(viaLinkedPath) { fail("a worktree reached through a symlink isn't Walrus's") }
+    guard let reservation = model.reserveMerge(wt) else { fail("couldn't reserve a merge") }
+    if model.reserveMerge(viaLinkedPath.cwd) != nil || model.canMergeBranch(viaLinkedPath) {
+      fail("offered two merges for aliases of a checkout")
+    }
+    model.finishMerge(reservation)
+    if !model.canMergeBranch(viaLinkedPath) { fail("merge reservation didn't clear") }
+    print("PASS worktrees merge aliases")
     let folderThread = ThreadInfo(
       projectID: project.id, agent: "claude", title: "Folder", cwd: Git.worktreeFolder(repo: repo, root: "sibling"),
       isWorktree: true)
@@ -87,6 +97,58 @@ enum WorktreeLiveCheck {
     guard let release = model.worktreeRelease(for: thread), release.users.map(\.id) == [thread.id, child.id] else {
       fail("the release didn't list both threads")
     }
+    let doc = MarkdownDocument(url: URL(fileURLWithPath: viaLinkedPath.cwd + "/base.txt"))
+    doc.load()
+    doc.text += "unsaved"
+    let dock = MarkdownDock()
+    dock.open(doc)
+    model.markdownDocks[linkedProject.id] = dock
+    var row = WorktreeSummary(GitWorktree(path: wt))
+    let single = ListedWorktreeRemoval(row, repo: repo, managedRoot: nil)
+    row.owner = thread.id
+    row.users = [thread.id, child.id]
+    let bulk = ListedWorktreeRemoval(row, repo: repo, managedRoot: "sibling")
+    for item in [single, bulk] {
+      if model.listedRefusal(item, project: project)?.contains("editor tab") != true {
+        fail("listed removal ignored an unsaved editor tab")
+      }
+    }
+    let removal = Git.planOperation(.removeWorktree(path: wt), cwd: repo)
+    if model.gitOperationBlocker(removal)?.contains("editor tab") != true || !model.gitOperationUnsaved(removal).isEmpty {
+      fail("graph removal bypassed the unsaved editor guard")
+    }
+    model.removeWorktree(for: thread)
+    if !doc.isDirty || !model.worktreeWork.isEmpty { fail("single removal started with unsaved edits") }
+    doc.close()
+    model.markdownDocks[linkedProject.id] = nil
+    var helper = thread
+    helper.isStatusAgent = true
+    model.threads = [helper]
+    if model.listedRefusal(single, project: project)?.contains("hidden helper") != true {
+      fail("unclear helper refusal")
+    }
+    model.threads = [thread, child]
+    print("PASS worktrees unsaved editor and hidden helper guards")
+
+    // The reservation comes immediately before agent shutdown. A failed activity
+    // probe must return before either happens, even with no sessions loaded.
+    row.managed = true
+    guard let registration = Git.linkedWorktrees(repo).first(where: {
+      Git.checkoutKey($0.path) == Git.checkoutKey(wt)
+    }) else { fail("missing checkout") }
+    row.checkout = registration
+    var blocked = ListedWorktreeRemoval(row, repo: repo, managedRoot: nil, terminalNames: model.terminalNames(in: row))
+    blocked.processes = { _ in nil }
+    let reserved = DispatchSemaphore(value: 0)
+    withObservationTracking { _ = model.worktreeWork } onChange: { reserved.signal() }
+    var reason: String?
+    Task { reason = await model.removeListed(blocked, project: project) }
+    wait("listed preflight didn't finish") { reason != nil }
+    if reason?.contains("running processes") != true || reserved.wait(timeout: .now()) == .success {
+      fail("failed preflight reached shutdown")
+    }
+    print("PASS worktrees preflight before shutdown")
+
     // Something still running in the checkout: the removal is refused, and nothing it only
     // stopped is forgotten (the panel's tabs stay registered).
     let store = TerminalTabStore.shared
@@ -123,6 +185,9 @@ enum WorktreeLiveCheck {
     if Tmux.available {
       Shell.run(["tmux", "-L", Tmux.socket, "new-session", "-d", "-s", folder], cwd: wt)
       if !Tmux.hasSession(folder) { fail("couldn't start a folder terminal") }
+      let item = ListedWorktreeRemoval(row, repo: repo, managedRoot: "sibling", terminalNames: model.terminalNames(in: row))
+      do { try item.preflight(); fail("bulk ignored a folder terminal") }
+      catch { if !error.message.contains("terminal") { fail(error.message) } }
     }
     model.removeWorktree(for: thread)
     wait("removal never finished") { model.missingWorktrees == [thread.id, child.id] && model.worktreeWork.isEmpty }
@@ -218,6 +283,30 @@ enum WorktreeLiveCheck {
     model.recreateWorktree(for: merged)
     wait("the subagent's worktree never came back") { model.worktreeWork.isEmpty && !model.missingWorktrees.contains(merged.id) }
     if read(merged.effectiveWorktreePath + "/merged.txt") != "merged" { fail("the subagent's work didn't come back") }
+
+    // Exercise the same retry as activation and host reconnection, without
+    // activating an app or starting a session host in a snapshot.
+    recovering = model
+    Git.removalCheckpoint = { step in
+      if step == .moved { try? fm.createDirectory(atPath: external, withIntermediateDirectories: false) }
+    }
+    let interrupted = Git.removeWorktreeKeepingThreads(path: external)
+    Git.removalCheckpoint = nil
+    guard case .failure = interrupted, Git.removalPending(external) else { fail("expected a parked checkout") }
+    model.retryWorktreeRecovery()
+    wait("missing recovery controls") { !model.worktreeChanges.recovering }
+    guard model.worktreeChanges.pending.contains(where: { Git.checkoutKey($0.path) == Git.checkoutKey(external) && $0.reveal != nil }) else {
+      fail("no explanation of the blocked checkout")
+    }
+    guard rmdir(external) == 0 else { fail("couldn't clear test collision") }
+    model.retryWorktreeRecovery()
+    model.retryWorktreeRecovery()
+    wait("retry never finished") { !model.worktreeChanges.recovering }
+    guard model.worktreeChanges.pending.isEmpty, Git.currentBranch(external) == "feat/external" else {
+      fail("retry did not restore the blocked checkout")
+    }
+    recovering = nil
+    print("PASS worktrees retry after clearing a collision")
     try? fm.removeItem(atPath: base)
     print("ok worktree live")
   }

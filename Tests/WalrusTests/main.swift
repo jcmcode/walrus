@@ -1,6 +1,10 @@
 import Foundation
 import WalrusCore
 
+if CommandLine.arguments.dropFirst().first == "--removal-worker" {
+  removalTestWorker(Array(CommandLine.arguments.dropFirst(2)))
+}
+
 // Exercise the production host entry point even when SwiftPM built only walrus-tests.
 if CommandLine.arguments.dropFirst().first == "--session-host" {
   try MainActor.assumeIsolated { try SessionHostClient.runHelper() }
@@ -21,6 +25,19 @@ if CommandLine.arguments.dropFirst().first == "--skills-race" {
 
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
+  ("removal-recovery", interruptedRemovalTests),
+  ("removal-interference", worktreeInterferenceTests),
+  ("removal-layout.copied", worktreeCopiedPackagesTests),
+  ("removal-layout.mirrors", worktreeMirrorTests),
+  ("removal-layout.installed", worktreeInstalledPackageTests),
+  ("removal-layout.generated", worktreeGeneratedFilesTests),
+  ("removal-extra.packages", worktreeManyPackagesTests),
+  ("removal-crash", worktreeCrashTests),
+  ("removal-extra.volumes", worktreeVolumeTests),
+  ("removal-extra.stress", worktreeStressTests),
+  ("removal-extra.late", worktreeLateRemovalTests),
+  ("removal-protection.loss", worktreeLossTests),
+  ("removal-protection.dependencies", worktreeDependencyTests),
   ("handoff.workspace", handoffWorkspaceTests),
   ("launch.activation", launchActivationTests),
   ("setup.check", setupCheckTests),
@@ -286,6 +303,11 @@ runSuites([
   ("landing.log-fetch", landingLogFetchTests),
   ("landing.checks", landingChecksTests),
   ("cleanup.gitcore", cleanupGitCoreTests),
+  ("worktree-sidebar.preflight", worktreePreflightTests),
+  ("worktree-sidebar.identity", worktreeIdentityTests),
+  ("worktree-sidebar.rebase", worktreeRebaseTests),
+  ("worktree-sidebar.summary", worktreeSummaryTests),
+  ("worktree-sidebar.size", worktreeSizeTests),
   ("worktree-recreate", worktreeRecreateTests),
   ("terminal.project-commands", projectCommandsTests),
   ("terminal.saved-commands", terminalCommandsTests),

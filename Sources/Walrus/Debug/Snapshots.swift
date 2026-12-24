@@ -208,7 +208,7 @@ enum Snapshots {
       CodeMapSnapshots.self,
       GitHubSnapshots.self, LogoSnapshots.self, ComposerSnapshots.self, NotificationSnapshots.self,
       IslandSnapshots.self, ViewerSnapshots.self, CSVSnapshots.self, TerminalModeSnapshots.self,
-      WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, ThreadListSnapshots.self, SubagentSnapshots.self,
+      WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, ThreadListSnapshots.self, WorktreeSnapshots.self, SubagentSnapshots.self,
       ScratchSnapshots.self, ThemeSnapshots.self, RambleSnapshots.self, StatusSnapshots.self, HandoffSnapshots.self,
       UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self, MCPSnapshots.self, SkillSnapshots.self,
       MessageSearchSnapshots.self,

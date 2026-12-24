@@ -191,6 +191,21 @@ Press ⌃⌘S to collapse the sidebar to a strip of agent logos. A line separate
 tinted band ties each group’s threads together. Hover over a logo for the full thread name,
 project, group, and worktree details. Click it to open that thread in its project.
 
+Expand **Worktrees** beside **Archived** in the Project sidebar to see each checkout’s
+approximate disk use and merge state. Click a row to open its newest chat. For conflicts,
+**Ask Agent to Resolve…** drafts a request you can edit before sending. **Remove All Merged…**
+lists clean, idle worktrees in the project’s worktree folder for review. It skips checkouts
+with ignored local files it can’t match to the main checkout, such as a changed `.env`.
+Unsaved editor tabs block removal. Chats and branches stay. Removal deletes ignored files,
+including build output. Check the local files named in a single worktree’s confirmation.
+Walrus checks for private package changes and worktree-only commits before removal.
+It recognizes SwiftPM mirrors, clean dependency clones and ignored Python virtual
+environments. Keep personal commits outside package-manager mirrors, where Walrus
+treats every ref as a remote copy.
+It saves edits and private commits on a recovery branch and resumes interrupted cleanup
+at launch and when Walrus becomes active. If cleanup stalls, use **Show in Finder**
+and **Try Again** under Worktrees. “Merged” describes branch history, so a later revert still counts as merged.
+
 ## Handing a chat to another agent
 
 Choose **Thread → Hand Off to Agent…**, right-click the thread in the sidebar, or search for “hand off” in ⌘K.

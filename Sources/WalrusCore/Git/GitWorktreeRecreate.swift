@@ -26,6 +26,7 @@ public struct RecreatedWorktree: Equatable, Sendable {
 //   head      the commit the checkout was on
 //   work      the commit holding its files as they were on disk (only if anything was uncommitted)
 //   index     the tree of its index (always beside `work`: without it the notes are incomplete)
+//   extras    raw files, private permissions and whether private history needs the branch
 //   recovery  a symbolic ref naming the visible `walrus-wt-delete-<n>` branch made for it
 // Refs are used, not a field on `ThreadInfo`, because threads round-trip through the session
 // host, and a host from an older build would drop the field. The session host and the app
@@ -33,23 +34,30 @@ public struct RecreatedWorktree: Equatable, Sendable {
 // not a thread: several threads can share one checkout, and any of them may ask for it back.
 // Like the recovery branches, they are local refs: a `git push --mirror` would publish them.
 extension Git {
-  static let removedWorktreeNotes = ["head", "work", "index", "recovery"]
+  static let removedWorktreeNotes = ["head", "work", "index", "recovery", "extras"]
 
-  /// The form of a checkout's path its notes are keyed by and git's registrations are matched
-  /// on. APFS keeps a name as it was created (its casing, NFC or NFD) and finds it under either
-  /// normalization, and under any casing on a volume that ignores case. `realpath` returns the
-  /// name as stored only while the folder exists; once it is gone, `canonicalPath` keeps the
-  /// caller's spelling of the missing part. So the key is NFC, case-folded where the volume
-  /// ignores case, and the removal (folder present) and the recreate (folder gone) agree.
-  static func checkoutKey(_ path: String) -> String {
-    let canonical = canonicalPath(path).precomposedStringWithCanonicalMapping
-    return volumeIgnoresCase(canonical) ? canonical.folding(options: .caseInsensitive, locale: nil) : canonical
+  /// realpath can preserve the caller's spelling. Match notes, registrations and shared
+  /// checkouts using NFC and the actual volume's case rules, including for missing paths.
+  public static func checkoutKey(_ path: String) -> String {
+    let canonical = canonicalPath(path)
+    return checkoutKey(canonical, ignoringCase: volumeIgnoresCase(canonical))
+  }
+
+  package static func checkoutKey(_ canonical: String, ignoringCase: Bool) -> String {
+    let normalized = canonical.precomposedStringWithCanonicalMapping
+    return ignoringCase ? normalized.folding(options: .caseInsensitive, locale: nil) : normalized
+  }
+
+  /// Compare precomputed checkout keys so a scan need only look up the volume once per path.
+  package static func containsCheckoutKey(_ root: String, _ path: String, includingRoot: Bool = true) -> Bool {
+    if root == path { return includingRoot }
+    return path.hasPrefix(root == "/" ? root : root + "/")
   }
 
   /// Whether the volume holding `path` (or its nearest existing ancestor: a removed checkout's
   /// parent is on the same volume it was) treats names differing only in case as one. Unknown
   /// counts as case-sensitive, which never makes two folders one.
-  private static func volumeIgnoresCase(_ path: String) -> Bool {
+  static func volumeIgnoresCase(_ path: String) -> Bool {
     var url = URL(fileURLWithPath: path)
     while !entryExists(url.path), url.path != "/" { url.deleteLastPathComponent() }
     let sensitive = try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames
@@ -101,21 +109,20 @@ extension Git {
   /// stays, uncommitted work is saved to a recovery branch (returned), and enough is noted
   /// for `recreateWorktree` to put all of it back.
   public static func removeWorktreeKeepingThreads(path: String) -> Result<String?, GitError> {
-    let bases = removedWorktreeRefBases(path)  // read while the folder still exists
-    let save: WorktreeSave
-    switch removeWorktreeSaving(path: path) {
-    case .success(let saved): save = saved
-    case .failure(let error): return .failure(error)
-    }
-    // A note that can't be written costs only the automatic restore: the branches still
-    // hold everything. Notes of an earlier removal at this path describe a checkout that is
-    // gone, so they are replaced or deleted in the same transaction. All or nothing: with
-    // `index` missing, a recreate would put the files back, find the index "matching", and
-    // drop the recovery branch that held the only staged copy.
+    removeWorktreeKeepingThreads(path: path, listed: nil)
+  }
+
+  static func removeWorktreeKeepingThreads(path: String, listed: ListedWorktreeRemoval?) -> Result<String?, GitError> {
+    removeWorktreeSaving(path: path, listed: listed, keepNotes: true).map(\.recoveryBranch)
+  }
+
+  /// These refs must be complete before the checkout can leave its original path.
+  static func saveRemovalNotes(_ save: WorktreeSave, bases: [String]) throws(GitError) {
     let base = bases[0]
     var notes = ["update \(base)/head \(save.head)"]
     notes.append(save.workingCommit.map { "update \(base)/work \($0)" } ?? "delete \(base)/work")
     notes.append(save.indexTree.map { "update \(base)/index \($0)" } ?? "delete \(base)/index")
+    notes.append(save.extras.map { "update \(base)/extras \($0)" } ?? "delete \(base)/extras")
     let recovery = save.recoveryBranch.map { "symref-update \(base)/recovery refs/heads/\($0)" }
     let stale = bases.dropFirst().flatMap { other in removedWorktreeNotes.map { "delete \(other)/\($0)" } }
     if !refTransaction(save.main, notes + [recovery ?? "delete \(base)/recovery"] + stale) {
@@ -126,22 +133,43 @@ extension Git {
       if written, let branch = save.recoveryBranch {
         written = g(save.main, ["symbolic-ref", "\(base)/recovery", "refs/heads/\(branch)"]).ok
       }
-      if !written { forgetRemovedWorktree(repo: save.main, refBases: bases) }
+      if !written {
+        forgetRemovedWorktree(repo: save.main, refBases: bases)
+        throw GitError("Cannot write complete recreation notes.")
+      }
     }
-    return .success(save.recoveryBranch)
+  }
+
+  /// A hook or a concurrent Git client may have changed the notes since the
+  /// transaction. Check the actual targets before dropping the registration.
+  static func verifyRemovalNotes(_ save: WorktreeSave, base: String) throws(GitError) {
+    var expected = ["head": save.head]
+    expected["work"] = save.workingCommit
+    expected["index"] = save.indexTree
+    expected["extras"] = save.extras
+    var lines = expected.map { "\(base)/\($0.key) \($0.value) " }
+    if let branch = save.recoveryBranch {
+      guard let tip = commitID(save.main, "refs/heads/" + branch) else { throw GitError("Missing recovery branch.") }
+      lines.append("\(base)/recovery \(tip) refs/heads/\(branch)")
+    }
+    let result = g(save.main, ["for-each-ref", "--format=%(refname) %(objectname) %(symref)", base])
+    guard result.ok, result.stderr.isEmpty, result.stdout.split(separator: "\n").map(String.init).sorted() == lines.sorted()
+    else { throw GitError("Incomplete or changed recreation notes.") }
   }
 
   /// Drop the notes of a removed checkout no thread will ask for again. Its recovery
   /// branch, if any, stays.
   public static func forgetRemovedWorktree(repo: String, path checkout: String) {
+    guard let lock = try? removalLock(checkout) else { return }
+    defer { close(lock) }
+    guard !removalPending(checkout) else { return }
     forgetRemovedWorktree(repo: repo, refBases: removedWorktreeRefBases(checkout))
   }
 
-  private static func forgetRemovedWorktree(repo: String, refBases: [String]) {
+  @discardableResult static func forgetRemovedWorktree(repo: String, refBases: [String]) -> Bool {
     let refs = refBases.flatMap { base in removedWorktreeNotes.map { "\(base)/\($0)" } }
-    guard !refTransaction(repo, refs.map { "delete \($0)" }) else { return }
-    // `--no-deref`: deleting through `recovery` would delete the branch.
-    for ref in refs { _ = g(repo, ["update-ref", "--no-deref", "-d", ref]) }
+    if refTransaction(repo, refs.map { "delete \($0)" }) { return true }
+    return refs.allSatisfy { g(repo, ["update-ref", "--no-deref", "-d", $0]).ok }
   }
 
   /// True when the registration git keeps for the missing worktree whose `checkoutKey` is
@@ -183,6 +211,10 @@ extension Git {
     -> Result<RecreatedWorktree, GitError>
   {
     do throws(GitError) {
+      let lock = try removalLock(path)
+      defer { close(lock) }
+      try releaseCommittedPath(path)
+      guard !removalPending(path) else { throw GitError("Finish the interrupted removal before recreating this worktree.") }
       guard !entryExists(path) else {
         throw GitError("Something already exists at \(path). Move it away before recreating the worktree.")
       }
@@ -201,6 +233,10 @@ extension Git {
       // A folder deleted by hand leaves its registration behind, and git won't reuse the path.
       let stale = registered.dropFirst().first { checkoutKey($0.path) == key }
       if let stale {
+        if let id = stale.removalID {
+          let sibling = parent + "/.walrus-removing-" + id.uuidString
+          throw GitError("Walrus stopped during removal. Check \(sibling) and the recovery record before unlocking anything.")
+        }
         guard !stale.isLocked else { throw GitError("The removed worktree is still locked. Unlock it with git first.") }
         guard !entryExists(stale.path) else {
           throw GitError("Git still has a worktree at \(stale.path). Remove it with git first.")
@@ -223,6 +259,13 @@ extension Git {
         output(g(main, ["rev-parse", "--verify", "--quiet", "\(notes)/\(name)^{\(kind)}"]))
       }
       let head = note("head", "commit"), work = note("work", "commit"), index = note("index", "tree")
+      var extras = WorktreeExtras()
+      if let blob = note("extras", "blob") {
+        let result = g(main, ["cat-file", "blob", blob])
+        guard result.ok, let decoded = try? JSONDecoder().decode(WorktreeExtras.self, from: Data(result.stdout.utf8))
+        else { throw GitError("Cannot read saved worktree metadata. Check the recovery branch.") }
+        extras = decoded
+      }
       func branchExists(_ name: String) -> Bool { g(main, ["show-ref", "--verify", "--quiet", "refs/heads/\(name)"]).ok }
       // Only a recovery branch Walrus made, and only while it still exists. One step, never
       // a chain: a branch that was itself pointed at another would name that other one.
@@ -258,8 +301,16 @@ extension Git {
         throw GitError("No commit was noted for this detached worktree when it was removed, so it can't be recreated.")
       }
 
-      if let stale { _ = try checked(g(main, ["worktree", "remove", "--force", "--", stale.path])) }
-      _ = try checked(g(main, ["worktree", "add"] + add, timeout: 120))
+      // Never run a recursive removal against a path that could have been
+      // repopulated. Git can reuse an absent, unlocked stale registration on add.
+      if let stale {
+        guard !entryExists(path), let head = stale.head, worktrees(main) == registered,
+          try staleRegistrationIsClean(main: main, key: key, head: head) else {
+          throw GitError("The missing checkout or its registration changed. Try again.")
+        }
+      }
+      let caseConfig = volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"]
+      _ = try checked(g(main, caseConfig + ["worktree", "add"] + (stale == nil ? [] : ["--force"]) + add, timeout: 120))
       if let name { markSubagentCheckout(path, branch: name) }
 
       result.recoveryBranch = recovery
@@ -271,11 +322,11 @@ extension Git {
           // `git restore` runs `post-checkout` too (as a file checkout): a hook there would
           // edit the saved work after it was put back. It ran once already, for `worktree add`.
           func restore(_ source: String, _ which: String) -> Bool {
-            g(path, ["-c", "core.hooksPath=/dev/null", "restore", "--source=\(source)", which, "--", "."], timeout: 120).ok
+            g(path, caseConfig + ["-c", "core.fileMode=true", "-c", "core.hooksPath=/dev/null", "restore", "--source=\(source)", which, "--", "."], timeout: 120).ok
           }
           let files = restore(work, "--worktree")
           let staged = files && (index.map { restore($0, "--staged") } ?? true)
-          if files && staged {
+          if files && staged && extras.restore(at: path, work: work) {
             result.restoredChanges = true
             // Drop the recovery branch only once the checkout provably holds the same files
             // and the same index. With no `index` note what was staged is unknown, and the
@@ -293,7 +344,7 @@ extension Git {
           }
         }
         // Never a branch someone has since checked out or turned into a symbolic ref.
-        if confirmed, let recovery, !worktrees(main).contains(where: { $0.branch == recovery }),
+        if confirmed, !extras.retainsHistory, let recovery, !worktrees(main).contains(where: { $0.branch == recovery }),
           !g(main, ["symbolic-ref", "--quiet", "refs/heads/\(recovery)"]).ok,
           g(main, ["update-ref", "--no-deref", "-d", "refs/heads/\(recovery)", work ?? head]).ok
         {

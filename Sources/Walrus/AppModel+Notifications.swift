@@ -373,6 +373,7 @@ extension AppModel {
     ) { [weak self] _ in
       MainActor.assumeIsolated {
         self?.notificationPrefs.reload()
+        self?.retryWorktreeRecovery()
         self?.refreshMissingWorktrees()
         self?.projectSkills.refresh()
       }

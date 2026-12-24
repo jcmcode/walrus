@@ -86,7 +86,7 @@ extension Git {
   public static func cleanUpSubagentBranch(
     repo: String, thread: ThreadInfo, landedIn: [String] = [], requireNote: Bool
   ) -> SubagentBranchCleanup {
-    guard let branch = ownSubagentBranch(thread) else { return .untouched }
+    guard !removalPending(thread.effectiveWorktreePath), let branch = ownSubagentBranch(thread) else { return .untouched }
     subagentBranchLock.lock()
     defer { subagentBranchLock.unlock() }
 
@@ -180,13 +180,29 @@ extension Git {
       canonicalPath(common) == canonicalPath(expected),
       let own = gitDir(path, "--git-dir"), canonicalPath(own) != canonicalPath(common)
     else { return false }
-    if let mark = try? String(contentsOfFile: own + "/" + subagentMark, encoding: .utf8) { return mark == branch }
+    if entryExists(own + "/" + subagentMark) {
+      return (try? String(contentsOfFile: own + "/" + subagentMark, encoding: .utf8)) == branch
+    }
     // Made before checkouts were marked. Not one Walrus noted removing: whoever put this here
     // since, even on the same branch, it wasn't for the subagent.
     let removed = removedWorktreeRefBases(path).contains {
       g(repo, ["rev-parse", "--verify", "--quiet", "\($0)/head^{commit}"]).ok
     }
     return !removed && currentBranch(path) == branch
+  }
+
+  /// Clearing a previous chat's notes would make this look like an unmarked
+  /// legacy subagent checkout. An empty mark explicitly rejects that fallback.
+  /// A real spawn replaces it with its branch before publishing the thread.
+  static func markReplacement(_ path: String, repo: String, bases: [String]) throws(GitError) {
+    guard let name = checkedOutBranch(path), name.hasPrefix(subagentBranchPrefix),
+      bases.contains(where: { commitID(repo, $0 + "/head") != nil }) else { return }
+    guard let own = gitDir(path, "--git-dir"), let common = gitDir(repo, "--git-common-dir"),
+      checkoutKey((own as NSString).deletingLastPathComponent) == checkoutKey(common + "/worktrees") else {
+      throw GitError("Cannot identify the replacement checkout at \(path).")
+    }
+    do { try Data().write(to: URL(fileURLWithPath: own + "/" + subagentMark), options: .withoutOverwriting) }
+    catch { throw GitError("Cannot protect the new checkout at \(path) from an older chat. \(error.localizedDescription)") }
   }
 
   /// Note in a checkout's own Git folder, which goes with it, that Walrus made it for the

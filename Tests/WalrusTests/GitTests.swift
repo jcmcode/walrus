@@ -491,6 +491,9 @@ private func nestedRepositoryRemovalTests(_ t: T) throws {
       t.eq(try git(child, ["show", "HEAD:local-only"]), "nested history\n")
       if cleanup == "ephemeral" {
         t.eq(try git(repo, ["rev-parse", "--verify", "refs/heads/\(name)"]), wt.head + "\n")
+        t.expect(!Git.removeWorktreeAndBranch(repo: repo, path: wt.path, branch: name, force: true).isOK)
+        t.eq(try git(child, ["show", "HEAD:local-only"]), "nested history\n")
+        try fm.removeItem(atPath: child + "/.git")
         try Git.removeWorktreeAndBranch(repo: repo, path: wt.path, branch: name, force: true).get()
         t.expect(!fm.fileExists(atPath: wt.path))
         t.eq(try git(repo, ["branch", "--list", name]), "")

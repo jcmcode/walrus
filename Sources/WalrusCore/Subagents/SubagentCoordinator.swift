@@ -9,6 +9,7 @@ public protocol SubagentHost: AnyObject {
   func allThreads() -> [ThreadInfo]
   /// Project folders: like a thread's cwd, a checkout opened as a project must survive.
   func projectPaths() -> [String]
+  func unsavedWorktreeMessage(_ path: String) -> String?
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
     branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
@@ -26,6 +27,7 @@ public protocol SubagentHost: AnyObject {
 }
 
 extension SubagentHost {
+  public func unsavedWorktreeMessage(_ path: String) -> String? { nil }
   public func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { nil }
   public func reportWorktreeSetup(_ notice: WorktreeSetupNotice) {}
   public func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {}
@@ -1089,6 +1091,7 @@ public final class SubagentCoordinator {
     }
 
     let wtRoot = child.effectiveWorktreePath
+    guard !Git.removalPending(wtRoot) else { throw CoordinatorError("Worktree removal in progress or interrupted at \(wtRoot).") }
     let parentCWD = parent.cwd
 
     switch action {
@@ -1206,6 +1209,7 @@ public final class SubagentCoordinator {
       // Same owners `ThreadDeletion` protects: archived threads come back with their
       // cwd, and a project opened on this checkout would point at a missing folder.
       @MainActor func refusal(_ child: ThreadInfo) -> String? {
+        if let reason = host.unsavedWorktreeMessage(wtRoot) { return reason }
         guard isSettled(child.id) else {
           return "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before removing its worktree."
         }
@@ -1221,6 +1225,15 @@ public final class SubagentCoordinator {
       if let refused = refusal(child) { throw CoordinatorError(refused) }
       worktreeRemovals[canonicalWT] = [child.id]
       defer { endWorktreeRemoval(canonicalWT) }
+      if FileManager.default.fileExists(atPath: wtRoot) {
+        let preview = await Task.detached(priority: .utility) { Git.previewWorktreeRemoval(wtRoot) }.value
+        if case .failure(let error) = preview { throw CoordinatorError(error.message) }
+        guard let current = host.threadInfo(for: child.id), current.isWorktree,
+          Git.checkoutKey(current.effectiveWorktreePath) == Git.checkoutKey(wtRoot) else {
+          throw CoordinatorError("Worktree '\(wtRoot)' was kept because the subagent was deleted or moved.")
+        }
+        if let refused = refusal(current) { throw CoordinatorError("\(refused) The worktree was kept.") }
+      }
       // Stop any idle agent process sitting inside the worktree before removing the
       // directory, and any spawn of its own that hasn't made a session yet.
       pendingSpawns.removeValue(forKey: child.id)
@@ -1256,6 +1269,7 @@ public final class SubagentCoordinator {
         throw CoordinatorError(
           "Worktree '\(wtRoot)' was kept: subagent '\(childIDStr)' was started again while it was stopping.")
       }
+      guard !Git.removalPending(wtRoot) else { throw CoordinatorError("Worktree removal pending at \(wtRoot).") }
       guard FileManager.default.fileExists(atPath: wtRoot) else {
         out["removed"] = false
         out["already_removed"] = true
