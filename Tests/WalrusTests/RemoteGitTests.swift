@@ -84,7 +84,7 @@ func remoteGitTests(_ t: T) throws {
       try Data("keep".utf8).write(to: folder.appendingPathComponent("file"))
       let branch = "subagent/task-'$"
       func create() -> Result<RemoteGit.Worktree, RemoteError> {
-        RemoteGit.createWorktree(repo: repo, copy: copy, device: device, branch: branch, commit: head)
+        RemoteGit.createWorktree(repo: repo, copy: copy, device: device, branch: branch, commit: head, skills: nil)
       }
       let wt = try create().get()
       let tree = URL(fileURLWithPath: wt.path)

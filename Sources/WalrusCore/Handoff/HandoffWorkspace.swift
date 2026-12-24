@@ -25,16 +25,16 @@ public struct HandoffWorkspace: Sendable {
 
   /// `file` is what the new thread is about. A new worktree without it is no place to start: it
   /// may be ignored by Git, or new and left behind. Then nothing is kept and this throws.
-  public static func prepare(
+  package static func prepare(
     source: ThreadInfo, newWorktree: Bool, root: String,
-    includeChanges: Bool = false, managedCheckouts: [String] = [], file: String? = nil
+    includeChanges: Bool = false, managedCheckouts: [String] = [], file: String? = nil, skills: SkillStore? = nil
   ) throws -> HandoffWorkspace {
     try requireSourceDirectory(source.cwd)
     if !newWorktree { return share(source, managedCheckouts: managedCheckouts) }
     let branch = handoffBranch()
     switch Git.createSubagentWorktree(
       parentCWD: source.cwd, branch: branch, root: root,
-      changes: includeChanges ? .all : .none)
+      changes: includeChanges ? .all : .none, skills: skills)
     {
     case .success(let made):
       let space = HandoffWorkspace(

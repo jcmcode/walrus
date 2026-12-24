@@ -92,8 +92,10 @@ struct SkillState {
   var removed = [String: SkillStamp]()
 
   func unreadable(_ name: String) -> Bool { unknownScopes[name] != nil }
-  func uncertain(_ path: String) -> Bool {
+  /// With a name, a record that says it is about another skill doesn't count.
+  func uncertain(_ path: String, name: String? = nil) -> Bool {
     unknownCopies.contains { raw in
+      if let name, let other = (raw as? Object)?["name"] as? String, other != name { return false }
       guard let value = (raw as? Object)?["path"] as? String else { return true }
       return SkillFolder.absolute(value) == path
     }

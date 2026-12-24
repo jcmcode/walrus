@@ -1,0 +1,255 @@
+import Foundation
+import WalrusCore
+
+private let copyPath = ".agents/skills/demo"
+private let linkPath = ".claude/skills/demo"
+private let reveal = "!/.agents/skills/demo/\n"
+
+private func output(_ dir: URL, _ args: String...) throws -> String {
+  let r = Shell.run(["git", "-c", "core.quotePath=false", "-C", dir.path] + args)
+  guard r.ok else { throw GitError(r.stderr) }
+  return r.stdout
+}
+
+private func chat(_ project: Project, _ path: String, archived: Bool = false) -> ThreadInfo {
+  var thread = ThreadInfo(projectID: project.id, agent: "test", cwd: path, isWorktree: project.path != path)
+  thread.archived = archived
+  return thread
+}
+
+private extension SkillFixture {
+  /// A second branch whose own ignore rules beat the shared info/exclude, left checked out.
+  func switchToBranch(ignoring rules: String, in dir: URL? = nil) throws {
+    let dir = dir ?? repo
+    try git(dir, "checkout", "-qb", "reveal")
+    try skillWrite(dir.appendingPathComponent(".gitignore"), rules)
+    try git(dir, "add", ".gitignore")
+    try git(dir, "commit", "-qm", "own rules")
+  }
+  func status(_ dir: URL) throws -> String { try output(dir, "status", "--porcelain", "--untracked-files=all") }
+  var rules: String { (try? String(contentsOf: exclude, encoding: .utf8)) ?? "" }
+  func has(_ dir: URL, _ path: String) -> Bool { (try? fm.attributesOfItem(atPath: dir.path + "/" + path)) != nil }
+}
+
+/// An unchanged copy skipped the ignore check, so a branch that re-includes its folder left it
+/// for `git add -A`.
+func skillExposureTests(_ t: T) throws {
+  for how in ["refresh", "launch"] {
+    try withDirectory("exposed") { base in
+      let f = try SkillFixture(base)
+      try f.add()
+      _ = try f.refresh()
+      try skillWrite(f.copy.appendingPathComponent("output/result.txt"), "generated")
+      try f.switchToBranch(ignoring: reveal)
+      t.expect(try f.status(f.repo).contains(copyPath), "the branch should show the copy to Git")
+      if how == "launch" { try f.store.beforeLaunch(chat(f.project, f.repo.path), project: f.project) }
+      else { t.expect(try f.refresh().issues.contains { $0.message.contains("ignore") }) }
+      f.clean(t, f.repo)
+      t.expect(!f.has(f.repo, copyPath) && !f.has(f.repo, linkPath), how)
+      if how == "launch" { t.expect(f.store.warning(for: f.project.id)?.contains("ignore") == true) }
+      // Back on the first branch the copy returns, with what its script had made.
+      try git(f.repo, "checkout", "-q", "-")
+      t.expect(try f.refresh().issues.isEmpty)
+      t.eq(f.store.verifiedPaths(in: f.repo.path).count, 2)
+      t.eq(try String(contentsOf: f.copy.appendingPathComponent("output/result.txt"), encoding: .utf8), "generated")
+      f.clean(t, f.repo)
+    }
+  }
+}
+
+/// Only the checkout whose branch shows the skill gives it up, an edit is reported and kept,
+/// and links and old generations are covered as well as copies.
+func skillExposureScopeTests(_ t: T) throws {
+  try withDirectory("one-branch") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let tree = URL(fileURLWithPath: try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get().path)
+    _ = try f.refresh()
+    try f.switchToBranch(ignoring: reveal, in: tree)
+    let row = try f.refresh()
+    t.eq(row.issues.map(\.path), [Git.canonicalPath(tree.path)])
+    t.expect(!f.has(tree, copyPath) && f.has(f.repo, copyPath))
+    f.clean(t, tree)
+    f.clean(t, f.repo)
+    // Repeating it neither moves files nor flips the shared rules.
+    let rules = f.rules
+    t.eq(try f.refresh().issues.map(\.message), row.issues.map(\.message))
+    t.eq(f.rules, rules)
+    t.expect(f.has(f.repo, copyPath) && !f.has(tree, copyPath))
+  }
+  try withDirectory("edited") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    let file = f.copy.appendingPathComponent("SKILL.md")
+    try skillWrite(file, skillMarkdown("demo", "my edit"))
+    t.eq(try f.refresh().issues.map(\.message), ["Edited copy"])
+    try f.switchToBranch(ignoring: reveal)
+    let issue = try f.refresh().issues.first
+    t.expect(issue?.edit != nil && issue?.message.contains("doesn’t ignore") == true, issue?.message ?? "none")
+    t.eq(try String(contentsOf: file, encoding: .utf8), skillMarkdown("demo", "my edit"))
+  }
+  try withDirectory("link-only") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    try f.switchToBranch(ignoring: "!/.claude/skills/demo\n")
+    t.expect(try !f.refresh().issues.isEmpty)
+    t.expect(!f.has(f.repo, copyPath) && !f.has(f.repo, linkPath))
+    f.clean(t, f.repo)
+  }
+  try withDirectory("generations") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    try skillWrite(f.original, skillMarkdown("demo", "two"))
+    _ = try f.refresh()
+    try f.switchToBranch(ignoring: "!/.agents/*\n")
+    t.expect(try f.status(f.repo).contains(".walrus-"))
+    t.expect(try f.refresh().issues.isEmpty)
+    t.expect(f.has(f.repo, copyPath))
+    f.clean(t, f.repo)
+  }
+  // Main's personal skill is linked into a worktree only where Git ignores the link.
+  try withDirectory("personal-link") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    try skillWrite(f.exclude, ".claude/\n")
+    try skillWrite(f.repo.appendingPathComponent(".claude/skills/mine/SKILL.md"), skillMarkdown("mine"))
+    let tree = URL(fileURLWithPath: try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get().path)
+    _ = try f.refresh()
+    t.expect(f.has(tree, ".claude/skills/mine"))
+    try f.switchToBranch(ignoring: "!.claude/\n", in: tree)
+    t.expect(try f.status(tree).contains(".claude/skills/mine"))
+    _ = try f.refresh()
+    t.expect(!f.has(tree, ".claude/skills/mine"))
+    f.clean(t, tree)
+  }
+}
+
+/// A snapshot of all changes leaves Walrus's copies behind even when nothing has refreshed since
+/// the switch, and still takes every skill of the user's own.
+func skillBaselineTests(_ t: T) throws {
+  func files(_ f: SkillFixture, _ wt: SubagentWorktreeResult) throws -> Set<String> {
+    Set(try output(f.repo, "ls-tree", "-r", "--name-only", wt.baselineSHA).split(separator: "\n").map(String.init))
+  }
+  var count = 0
+  func spawn(_ f: SkillFixture, from: String? = nil, skills: Bool = true) throws -> Set<String> {
+    count += 1
+    return try files(f, Git.createSubagentWorktree(parentCWD: from ?? f.repo.path, branch: "child\(count)", root: "sibling",
+      changes: .all, skills: skills ? f.store : nil).get())
+  }
+  try withDirectory("baseline") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    try skillWrite(f.original, skillMarkdown("demo", "two"))
+    _ = try f.refresh()
+    try skillWrite(f.repo.appendingPathComponent(".agents/skills/team/SKILL.md"), "team")
+    try git(f.repo, "add", "-f", ".agents/skills/team")
+    try git(f.repo, "commit", "-qm", "team skill")
+    try f.switchToBranch(ignoring: "!.agents/**\n!.claude/**\n")
+    try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
+    try skillWrite(f.repo.appendingPathComponent(".agents/skills/team/more.md"), "more")
+    try skillWrite(f.repo.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
+    try f.fm.createSymbolicLink(atPath: f.repo.path + "/.claude/skills/mine", withDestinationPath: "../../.agents/skills/mine")
+    let mine: Set = [".gitignore", "notes.txt", ".agents/skills/team/SKILL.md", ".agents/skills/team/more.md",
+      ".agents/skills/mine/SKILL.md", ".claude/skills/mine"]
+    let index = try Data(contentsOf: f.repo.appendingPathComponent(".git/index"))
+    t.expect(try spawn(f, skills: false).contains(copyPath + "/SKILL.md"), "the branch should show the copy")
+    t.eq(try spawn(f), mine)
+    let space = try HandoffWorkspace.prepare(source: chat(f.project, f.repo.path), newWorktree: true, root: "sibling",
+      includeChanges: true, skills: f.store)
+    t.eq(Set(try output(URL(fileURLWithPath: space.cwd), "ls-files").split(separator: "\n").map(String.init)), mine)
+    t.eq(try Data(contentsOf: f.repo.appendingPathComponent(".git/index")), index)
+    // An edit is still Walrus's copy: the row offers to keep it.
+    try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "edited")
+    try skillWrite(f.copy.appendingPathComponent("output/result"), "generated")
+    t.eq(try spawn(f), mine)
+    t.expect(f.has(f.repo, copyPath + "/output/result"))
+    // Brought back by a stash or a backup: new identity, same contents.
+    try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo", "two"))
+    let aside = base.appendingPathComponent("aside")
+    try f.fm.moveItem(at: f.copy, to: aside)
+    try f.fm.copyItem(at: aside, to: f.copy)
+    try f.fm.removeItem(at: f.link)
+    try f.fm.createSymbolicLink(atPath: f.link.path, withDestinationPath: "../../.agents/skills/demo")
+    t.eq(try spawn(f), mine)
+    // The user's own skill in its place, under the same name, comes along.
+    try f.fm.removeItem(at: f.copy)
+    try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "personal")
+    t.eq(try spawn(f), mine.union([copyPath + "/SKILL.md", linkPath]))
+    // One record from a newer build stops only the skill it is about.
+    let settings = f.store.directory.appendingPathComponent("project-skills.json"), saved = try Data(contentsOf: settings)
+    for (name, refuses) in [("elsewhere", false), ("mine", true)] {
+      var json = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+      json["copies"] = (json["copies"] as! [Any]) + [["name": name, "path": 7]]
+      try JSONSerialization.data(withJSONObject: json).write(to: settings)
+      t.eq((try? spawn(f)) == nil, refuses)
+    }
+    // Records that can't be read: refuse, and make no worktree.
+    let trees = Git.worktrees(f.repo.path).count
+    try skillWrite(f.store.directory.appendingPathComponent("project-skills.json"), "{")
+    for _ in 0..<2 {
+      do { _ = try spawn(f); t.fail("copied skills it couldn't identify") }
+      catch { t.expect((error as? GitError)?.message.isEmpty == false) }
+    }
+    t.eq(Git.worktrees(f.repo.path).count, trees)
+    // That only matters where Git shows a skill.
+    try skillWrite(f.other.appendingPathComponent("a.txt"), "a")
+    t.expect((try? Git.createSubagentWorktree(parentCWD: f.other.path, branch: "x", root: "sibling", changes: .all, skills: f.store).get()) != nil)
+  }
+  // A project below the repository's root, spawned from the root.
+  try withDirectory("nested") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let pkg = Project(name: "pkg", path: f.repo.path + "/pkg")
+    try skillWrite(f.repo.appendingPathComponent("pkg/a.txt"), "a")
+    try f.store.choose(f.refresh(), scope: SkillScope(projects: [pkg.id]))
+    _ = try f.store.refresh(projects: [pkg], threads: [])
+    t.expect(f.has(f.repo, "pkg/" + copyPath))
+    try f.switchToBranch(ignoring: "!.agents/**\n!/pkg/.agents/skills/demo\n!/pkg/.claude/skills/demo\n")
+    t.expect(try spawn(f, skills: false).contains("pkg/" + copyPath + "/SKILL.md"))
+    t.eq(try spawn(f), [".gitignore", "pkg/a.txt"])
+  }
+  // Moved with `git worktree move` before a refresh recorded the new place.
+  try withDirectory("moved") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
+    _ = try f.refresh()
+    try git(f.repo, "worktree", "move", tree.path, base.path + "/moved")
+    try f.switchToBranch(ignoring: reveal, in: base.appendingPathComponent("moved"))
+    t.eq(try spawn(f, from: base.path + "/moved"), [".gitignore"])
+  }
+}
+
+/// The same snapshot is pushed when a chat or subagent starts on a device.
+func skillDeviceBaselineTests(_ t: T) throws {
+  try withDirectory("device-baseline") { dir in
+    let f = try SkillFixture(dir.appendingPathComponent("here"))
+    try withGitDevice(dir) { device, home, local in
+      let project = Project(name: "Source", path: local.path)
+      try f.add()
+      try f.store.choose(f.refresh(), scope: SkillScope(projects: [project.id]))
+      _ = try f.store.refresh(projects: [project], threads: [])
+      let copy = try RemoteGit.createCopy(of: local.path, on: device, folder: "~/app").get()
+      try f.switchToBranch(ignoring: reveal, in: local)
+      try skillWrite(local.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
+      func start(_ branch: String, skills: SkillStore?) -> Result<RemoteGit.Worktree, RemoteError> {
+        RemoteGit.createWorktree(repo: local.path, copy: copy, device: device, branch: branch, changes: .all, skills: skills)
+      }
+      func files(_ wt: RemoteGit.Worktree) throws -> Set<String> {
+        let there = URL(fileURLWithPath: wt.path)
+        return Set(try output(there, "ls-tree", "-r", "--name-only", "HEAD").split(separator: "\n").map(String.init))
+      }
+      let mine: Set = [".gitignore", "file", ".agents/skills/mine/SKILL.md"]
+      t.eq(try files(start("without", skills: nil).get()), mine.union([copyPath + "/SKILL.md"]))
+      t.eq(try files(start("with", skills: f.store).get()), mine)
+      try skillWrite(f.store.directory.appendingPathComponent("project-skills.json"), "{")
+      t.expect((try? start("unsure", skills: f.store).get()) == nil, "pushed skills it couldn't identify")
+      t.expect(!f.fm.fileExists(atPath: copy.location.path + ".worktrees/unsure"))
+      t.expect((try? output(URL(fileURLWithPath: copy.location.path), "rev-parse", "--verify", "refs/heads/unsure")) == nil)
+    }
+  }
+}

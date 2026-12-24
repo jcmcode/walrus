@@ -115,7 +115,10 @@ extension SkillStore {
       let folder = try checkout.parent(".claude", create: false) {
       for (name, stamp) in layout.links where !name.contains("/") {
         guard let info = try folder.info(name), stamp.owns(info) else { layout.links[name] = nil; continue }
-        if stamp.hash != wanted[name] {
+        // A branch can also stop ignoring a link that was hidden when Walrus made it.
+        let relative = ".claude/skills/" + name
+        let shown = checkout.git.map { $0.shows([relative]) != false && !$0.ignores(relative) } == true
+        if stamp.hash != wanted[name] || shown {
           guard unlinkat(folder.fd, name, 0) == 0 else { throw skillIO(name) }
           layout.links[name] = nil
         }

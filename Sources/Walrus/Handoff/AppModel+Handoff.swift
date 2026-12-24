@@ -222,7 +222,7 @@ extension AppModel {
     let managedCheckouts = threads.filter { $0.projectID == project.id && $0.isWorktree }.map(\.effectiveWorktreePath)
     let newWorktree = draft.newWorktree
     let includeChanges = newWorktree && draft.includeChanges
-    let file = draft.file?.path
+    let file = draft.file?.path, skills = projectSkills.store
     draft.phase = .launching
     draft.error = nil
     preparingThreadWorkspaces += 1
@@ -232,7 +232,7 @@ extension AppModel {
         let (space, branch) = try await Task.detached(priority: .userInitiated) {
           let branch = Git.currentBranch(source.cwd)
           let space = try HandoffWorkspace.prepare(source: source, newWorktree: newWorktree,
-            root: root, includeChanges: includeChanges, managedCheckouts: managedCheckouts, file: file)
+            root: root, includeChanges: includeChanges, managedCheckouts: managedCheckouts, file: file, skills: skills)
           return (space, branch)
         }.value
         let target = ThreadInfo(projectID: project.id, agent: recipient, cwd: space.cwd)
@@ -241,7 +241,7 @@ extension AppModel {
           failure = "The source thread or its project was removed."
         }
         if let failure {
-          try await Task.detached { [skills = projectSkills.store] in try space.rollback(skills: skills) }.value
+          try await Task.detached { try space.rollback(skills: skills) }.value
           throw HandoffSummary.Failure(failure)
         }
         let title = draft.subject.map { EditorHandoff.taskTitle(instruction: draft.instruction, file: $0) }
