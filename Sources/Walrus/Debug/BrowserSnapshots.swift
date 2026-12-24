@@ -201,14 +201,17 @@ enum BrowserSnapshots: SnapshotArea {
   private static func load(_ page: BrowserPage, html: String, size: CGSize) -> NSImage? {
     page.webView.frame = CGRect(origin: .zero, size: size)
     page.webView.loadHTMLString(html, baseURL: URL(string: "http://localhost:5173/checkout"))
-    Snapshots.wait(upTo: 5, step: 0.05) { !page.webView.isLoading }
+    let deadline = Date().addingTimeInterval(5)
+    // Run one turn before checking isLoading so navigation has started, and keep a single 10 s deadline overall.
+    Snapshots.spin(0.05)
+    Snapshots.wait(upTo: max(0, deadline.timeIntervalSinceNow), step: 0.05) { !page.webView.isLoading }
     var image: NSImage?
     var done = false
     page.webView.takeSnapshot(with: WKSnapshotConfiguration()) { img, _ in
       image = img
       done = true
     }
-    Snapshots.wait(upTo: 5, step: 0.05) { done }
+    Snapshots.wait(upTo: max(0, deadline.addingTimeInterval(5).timeIntervalSinceNow), step: 0.05) { done }
     return image
   }
 

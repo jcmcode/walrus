@@ -135,7 +135,9 @@ final class FakeSubagentHost: SubagentHost {
       onExistingSessionLookup?(s)
       return s
     }
-    let spec = config.agent(thread.agent) ?? AgentSpec(id: thread.agent, name: thread.agent, command: [])
+    guard let spec = config.agent(thread.agent) else {
+      preconditionFailure("FakeSubagentHost: unknown agent \(thread.agent)")
+    }
     let s = ThreadSession(thread: thread, spec: spec)
     onNewSession?(s, thread)
     sessions[thread.id] = s
