@@ -253,3 +253,100 @@ func skillDeviceBaselineTests(_ t: T) throws {
     }
   }
 }
+
+/// A folder that is one project's root and another's worktree goes by the project it is the
+/// root of, whichever chat starts.
+func skillSharedFolderTests(_ t: T) throws {
+  try withDirectory("two-projects") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let tree = base.appendingPathComponent("tree")
+    try git(f.repo, "worktree", "add", "-qb", "shared", tree.path)
+    let other = Project(name: "Shared", path: tree.path)
+    let first = chat(f.project, tree.path), second = ThreadInfo(projectID: other.id, agent: "test", cwd: tree.path)
+    _ = try f.store.refresh(projects: [f.project, other], threads: [first, second])
+    t.expect(!f.has(tree, copyPath))
+    for _ in 0..<2 {
+      try f.store.beforeLaunch(first, project: f.project)
+      t.expect(!f.has(tree, copyPath), "another project's chat changed the folder's skills")
+      try f.store.beforeLaunch(second, project: other)
+      t.expect(!f.has(tree, copyPath))
+    }
+  }
+}
+
+/// Two projects with chats in one worktree, neither rooted there: it keeps the skills it has.
+func skillSharedWorktreeTests(_ t: T) throws {
+  try withDirectory("two-chats") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let pkg = Project(name: "pkg", path: f.repo.path + "/pkg")
+    try f.fm.createDirectory(atPath: pkg.path, withIntermediateDirectories: true)
+    let tree = base.appendingPathComponent("tree")
+    try git(f.repo, "worktree", "add", "-qb", "shared", tree.path)
+    let a = chat(f.project, tree.path), b = chat(pkg, tree.path)
+    for threads in [[a, b], [b, a]] {
+      _ = try f.store.refresh(projects: [f.project, pkg], threads: threads)
+      t.expect(f.has(tree, copyPath))
+      try f.store.beforeLaunch(b, project: pkg)
+      t.expect(f.has(tree, copyPath))
+      try f.store.beforeLaunch(a, project: f.project)
+      t.expect(f.has(tree, copyPath))
+    }
+    // Once only the other project is left there, it goes by that one.
+    _ = try f.store.refresh(projects: [f.project, pkg], threads: [b])
+    t.expect(!f.has(tree, copyPath))
+    try f.store.beforeLaunch(b, project: pkg)
+    t.expect(!f.has(tree, copyPath))
+  }
+}
+
+func skillLastDisableTests(_ t: T) throws {
+  try withDirectory("archived") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
+    let row = try f.refresh([chat(f.project, tree.path)])
+    t.eq(f.store.verifiedPaths(in: tree.path).count, 2)
+    try git(f.repo, "worktree", "remove", tree.path)
+    let archived = [chat(f.project, tree.path, archived: true)]
+    try f.store.choose(row, scope: SkillScope())
+    _ = try f.refresh(archived)
+    t.expect(!f.rules.contains("Walrus"), f.rules)
+    try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "personal")
+    t.expect(try f.status(f.repo).contains(copyPath), "Git still hides a personal skill")
+  }
+}
+
+/// A receipt is only given up when Git agrees the worktree is gone and nothing can bring it back.
+func skillRetireTests(_ t: T) throws {
+  try withDirectory("retire") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
+    let thread = chat(f.project, tree.path, archived: true)
+    _ = try f.refresh([thread])
+    try skillWrite(f.original, skillMarkdown("demo", "two"))
+    let row = try f.refresh([thread])
+    t.eq(f.rules.components(separatedBy: ".walrus-").count, 3)
+    // Still registered: the folder may only be away.
+    let away = base.path + "/away"
+    try f.fm.moveItem(atPath: tree.path, toPath: away)
+    try f.store.choose(row, scope: SkillScope())
+    let off = try f.refresh([thread])
+    t.expect(f.rules.contains(copyPath))
+    try f.fm.moveItem(atPath: away, toPath: tree.path)
+    try f.store.choose(off, scope: SkillScope(projects: [f.project.id]))
+    let on = try f.refresh([thread])
+    try git(f.repo, "worktree", "remove", "--force", tree.path)
+    try f.store.choose(on, scope: SkillScope())
+    let gone = try f.refresh([thread])
+    t.expect(!f.rules.contains("Walrus"), f.rules)
+    // Restoring the chat brings the worktree back, and turning the skill on places it again.
+    try git(f.repo, "worktree", "add", "-q", tree.path, "topic")
+    try f.store.choose(gone, scope: SkillScope(projects: [f.project.id]))
+    try f.store.beforeLaunch(chat(f.project, tree.path), project: f.project)
+    t.eq(f.store.verifiedPaths(in: tree.path).count, 2)
+    f.clean(t, URL(fileURLWithPath: tree.path))
+  }
+}
