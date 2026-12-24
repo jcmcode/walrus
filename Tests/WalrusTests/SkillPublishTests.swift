@@ -224,6 +224,83 @@ func skillBaselineTests(_ t: T) throws {
   }
 }
 
+/// Stage All and a commit of everything, right after a switch in a terminal: no refresh has
+/// taken the copy back yet.
+func skillStageAllTests(_ t: T) throws {
+  func shown(_ body: (SkillFixture) throws -> Void) throws {
+    try withDirectory("stage-all") { base in
+      let f = try SkillFixture(base)
+      try f.add()
+      _ = try f.refresh()
+      for (key, value) in [("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgSign", "false")] {
+        try git(f.repo, "config", key, value)
+      }
+      Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
+      defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      try f.switchToBranch(ignoring: "!.agents/**\n!.claude/**\n")
+      t.expect(try f.status(f.repo).contains(copyPath), "the branch should show the copy")
+      try body(f)
+    }
+  }
+  func staged(_ f: SkillFixture) throws -> Set<String> {
+    Set(try output(f.repo, "diff", "--cached", "--name-only").split(separator: "\n").map(String.init))
+  }
+  func message<V>(_ result: Result<V, GitError>) -> String? {
+    if case .failure(let error) = result { return error.message }
+    return nil
+  }
+  for commits in [false, true] {
+    try shown { f in
+      try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
+      try skillWrite(f.repo.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
+      try f.fm.createSymbolicLink(atPath: f.repo.path + "/.claude/skills/mine", withDestinationPath: "../../.agents/skills/mine")
+      // An edited copy is still Walrus's, and what a script left in it is no work of this project.
+      try skillWrite(f.copy.appendingPathComponent("output/result.txt"), "generated")
+      let mine: Set = ["notes.txt", ".agents/skills/mine/SKILL.md", ".claude/skills/mine"]
+      if commits {
+        guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
+        t.eq(message(Git.commit(f.repo.path, message: "work", reviewed: seen, stageAllIfNone: true)), nil)
+        t.eq(Set(try output(f.repo, "show", "--name-only", "--format=", "HEAD").split(separator: "\n").map(String.init)), mine)
+      } else {
+        t.eq(message(Git.stageAll(f.repo.path)), nil)
+        t.eq(try staged(f), mine)
+      }
+      t.expect(f.has(f.repo, copyPath + "/output/result.txt") && f.has(f.repo, linkPath))
+    }
+  }
+  // The user's own skill of that name, with the very same files.
+  try shown { f in
+    try f.fm.removeItem(at: f.copy)
+    try f.fm.removeItem(at: f.link)
+    try f.store.choose(f.refresh(), scope: SkillScope())
+    _ = try f.refresh()
+    try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo"))
+    t.eq(message(Git.stageAll(f.repo.path)), nil)
+    t.eq(try staged(f), [copyPath + "/SKILL.md"])
+  }
+  // Nothing else to take: say why instead of Git's "nothing added to commit".
+  try shown { f in
+    guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
+    let head = try output(f.repo, "rev-parse", "HEAD")
+    for error in [message(Git.stageAll(f.repo.path)), message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true))] {
+      t.expect(error?.contains("skill copies") == true, error ?? "staged")
+    }
+    t.eq(try output(f.repo, "rev-parse", "HEAD"), head)
+    t.eq(try staged(f), [])
+  }
+  // It can't tell: nothing is staged, and the message names the folder.
+  try shown { f in
+    try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
+    try skillWrite(f.store.directory.appendingPathComponent("project-skills.json"), "{")
+    guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
+    _ = Git.stageAll(f.repo.path)
+    for error in [message(Git.stageAll(f.repo.path)), message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true))] {
+      t.expect(error?.contains(copyPath) == true, error ?? "staged")
+    }
+    t.eq(try staged(f), [])
+  }
+}
+
 /// The same snapshot is pushed when a chat or subagent starts on a device.
 func skillDeviceBaselineTests(_ t: T) throws {
   try withDirectory("device-baseline") { dir in

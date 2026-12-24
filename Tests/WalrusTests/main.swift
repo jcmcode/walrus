@@ -80,6 +80,7 @@ runSuites([
   ("skills.publish.shared", skillSharedFolderTests),
   ("skills.publish.scope", skillExposureScopeTests),
   ("skills.publish.baseline", skillBaselineTests),
+  ("skills.publish.stage", skillStageAllTests),
   ("skills.publish.device", skillDeviceBaselineTests),
   ("skills.publish.worktree", skillSharedWorktreeTests),
   ("skills.publish.disable", skillLastDisableTests),

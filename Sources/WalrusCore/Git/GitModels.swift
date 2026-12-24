@@ -364,9 +364,32 @@ extension Git {
     return result(git(root, ["add", "-A", "--"] + changePaths(path, renamedFrom: renamedFrom)))
   }
 
+  /// Everything except the skill copies Walrus placed. A branch switched to elsewhere can show
+  /// those to Git before a refresh takes them back. If it can't tell whose a skill is, it says
+  /// so and stages nothing: each file can still be staged by itself.
   public static func stageAll(_ cwd: String) -> Result<Void, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
-    return result(git(root, ["add", "-A"]))
+    let ours: [String]
+    do { ours = try shownSkillCopies(root) } catch { return .failure(GitError(error.localizedDescription)) }
+    guard !ours.isEmpty else { return result(git(root, ["add", "-A"])) }
+    let added = g(root, ["add", "-A", "--", "."] + ours.map { ":(top,exclude,literal)" + $0 })
+    if added.ok, git(root, ["diff", "--cached", "--quiet"]).ok {
+      return .failure(GitError("There is nothing to stage except Walrus’s skill copies, which don’t belong in a commit."))
+    }
+    return result(added)
+  }
+
+  /// Skill folders and links of Walrus's that `git add -A` would take in, relative to `root`.
+  private static func shownSkillCopies(_ root: String) throws -> [String] {
+    guard let skills = removalSkills else { return [] }
+    let listing = g(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard",
+      "--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"])
+    guard listing.ok else { throw fail(listing) }
+    var tracked = [String](), added = [String]()
+    for entry in listing.stdout.split(separator: "\0") {
+      if entry.hasPrefix("? ") { added.append(String(entry.dropFirst(2))) } else { tracked.append(String(entry.dropFirst(2))) }
+    }
+    return try skills.managed(added, tracked: tracked, in: root)
   }
 
   public static func unstage(_ cwd: String, path: String, origPath: String? = nil)
