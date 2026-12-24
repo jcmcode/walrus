@@ -723,6 +723,13 @@ func githubLiveTests(_ t: T) throws {
     print("  live fetch (\(secs)): FAILED \(e.message)")
     t.fail("fetch failed: \(e.message)")
   }
+  // The issue editor's choices, for a new issue (reads only).
+  switch GitHubIssues.form(cwd: repo, item: nil) {
+  case .success(let form):
+    print("  issue form: \(form.labels.count) labels, \(form.people.count) people")
+    t.expect(!form.incomplete)
+  case .failure(let e): t.fail("issue form: \(e.message)")
+  }
   // A non-GitHub directory gives a friendly error.
   let tmp = scratchDir("gh-live")
   defer { try? FileManager.default.removeItem(atPath: tmp) }

@@ -428,6 +428,8 @@ struct NewChatView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .themedSurface(.content)
+    // The whole page, like a chat: a drop needn't land on the text box.
+    .attachmentDropZone(enabled: !working, composerTargeted: dropTargeted) { drop($0) }
     .task(id: project.path) {
       guard previewIsRepository == nil else { return }
       let path = project.path
@@ -436,7 +438,8 @@ struct NewChatView: View {
     .onAppear {
       text = previewText ?? model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
-      focused = !covered
+      // Beside the code, not when a file was just asked for: ⌘N lets go of the editor first.
+      focused = !covered && !model.markdownPanelFocused
       if previewOffers == nil { model.refreshStatusOffers() }
     }
     .onChange(of: agent, initial: true) { _, agent in
@@ -487,7 +490,7 @@ struct NewChatView: View {
         ComposerTextView(
           text: $text, focused: $focused, height: $editorHeight, dropTargeted: $dropTargeted,
           onKey: { handleKey($0, $1) },
-          onAttach: { add($0) }
+          onAttach: { drop($0) }
         )
         .frame(height: max(editorHeight, 36), alignment: .top)
       }
@@ -793,6 +796,19 @@ struct NewChatView: View {
     var next = launch
     change(&next)
     launches[agent] = next.normalized(for: offer)
+  }
+
+  /// A paste or drop: files to the tray, folders to the text as paths (see `AppModel.attach`).
+  private func drop(_ dropped: DroppedContent) {
+    guard !dropped.isEmpty else {
+      if !Snapshots.isIsolatedRun { NSSound.beep() }
+      return
+    }
+    add(dropped.attachments)
+    guard !dropped.folders.isEmpty, !working else { return }
+    text = ComposerInsertion.merged(
+      draft: text, inserting: AttachmentStaging.folderMentions(dropped.folders, cwd: project.path))
+    focused = !covered
   }
 
   private func add(_ new: [Attachment]) {

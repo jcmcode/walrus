@@ -2,11 +2,13 @@ import SwiftUI
 import WalrusCore
 
 /// Hands one thread to another agent. A read-only pass writes a brief, then a new thread starts.
+/// For code from the editor (`HandoffDraft.subject`) there is nothing to sum up: one step.
 /// Cancel calls `dismissHandoff`. The sheet cannot be swiped away while a summary is running.
 struct HandoffSheet: View {
   @Environment(AppModel.self) private var model
   let draft: HandoffDraft
-  @FocusState private var briefFocused: Bool
+  private enum Field { case instruction, brief }
+  @FocusState private var focus: Field?
 
   var body: some View {
     @Bindable var draft = draft
@@ -14,6 +16,7 @@ struct HandoffSheet: View {
     VStack(spacing: 0) {
       Form {
         sourceSection
+        instructionSection($draft.instruction)
         optionsSection(draft, agents)
         if showsBrief { briefSection($draft.brief) }
       }
@@ -31,6 +34,11 @@ struct HandoffSheet: View {
         }
         Spacer()
         if isBusy { ProgressView().controlSize(.small) }
+        if isSetup {
+          Button("Skip Summary") { model.skipSummary(draft) }
+            .disabled(draft.instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .help("Start from what you wrote, without having the chat summed up first")
+        }
         Button(primaryTitle, action: primaryAction)
           .buttonStyle(.borderedProminent).tint(Theme.accent)
           .keyboardShortcut(.return, modifiers: .command)
@@ -38,21 +46,28 @@ struct HandoffSheet: View {
       }
       .padding(16)
     }
-    .frame(width: 480, height: showsBrief ? 560 : 400)
+    .frame(width: 480, height: showsBrief ? 590 : 470)
     .fixedSize(horizontal: false, vertical: true)
     .interactiveDismissDisabled()
-    .onAppear { model.refreshStatusOffers() }
+    .onAppear {
+      model.refreshStatusOffers()
+      focus = .instruction
+    }
     .onChange(of: showsBrief) { _, show in
-      if show { briefFocused = true }
+      if show { focus = .brief }
     }
   }
 
   private var sourceSection: some View {
     Section {
       HStack(alignment: .top, spacing: 8) {
-        AgentLogo(agent: draft.source.agent, size: 16).padding(.top, 2)
+        if draft.subject == nil {
+          AgentLogo(agent: draft.source.agent, size: 16).padding(.top, 2)
+        } else {
+          Image(systemName: "curlybraces").foregroundStyle(Theme.accent).padding(.top, 2)
+        }
         VStack(alignment: .leading, spacing: 2) {
-          Text(draft.source.title).font(.headline).lineLimit(2)
+          Text(verbatim: draft.subject.map { "New task: \($0)" } ?? draft.source.title).font(.headline).lineLimit(2)
           Text(sourceDetail)
             .font(Theme.mono(11))
             .foregroundStyle(Theme.textDim)
@@ -65,6 +80,18 @@ struct HandoffSheet: View {
     }
   }
 
+  private func instructionSection(_ instruction: Binding<String>) -> some View {
+    Section(isTask ? "What should it do?" : "What should it do next?") {
+      TextField(
+        "Instruction", text: instruction,
+        prompt: Text(isTask ? "Rename, fix, extend…" : "Optional. Sent after the summary."), axis: .vertical)
+        .labelsHidden()
+        .lineLimit(2...5)
+        .focused($focus, equals: .instruction)
+        .disabled(isBusy)
+    }
+  }
+
   private func optionsSection(_ draft: HandoffDraft, _ agents: [AgentSpec]) -> some View {
     @Bindable var draft = draft
     return Section {
@@ -72,7 +99,9 @@ struct HandoffSheet: View {
         agentChoices(agents, keeping: draft.recipient)
       }
       .disabled(isBusy)
-      if showsBrief {
+      if isTask || (showsBrief && draft.summarizer.isEmpty) {
+        // Nothing was summed up.
+      } else if showsBrief {
         LabeledContent("Prepared by", value: agentName(draft.summarizer))
       } else {
         Picker("Summarizer", selection: $draft.summarizer) {
@@ -92,22 +121,28 @@ struct HandoffSheet: View {
           .toggleStyle(.checkbox)
           .disabled(isBusy)
       }
-      if !draft.newWorktree, model.existingSession(draft.source.id)?.isBusy == true {
-        Text("The source agent is still running in this folder.").font(.caption).foregroundStyle(Theme.amber)
+      if !draft.newWorktree, otherAgentRunning {
+        Text(isTask ? "Another agent is running in this folder." : "The source agent is still running in this folder.")
+          .font(.caption).foregroundStyle(Theme.amber)
       }
       Text(checkoutNote)
         .font(.caption)
-        .foregroundStyle(Theme.textDim)
+        .foregroundStyle(leavesChanges ? Theme.amber : Theme.textDim)
         .fixedSize(horizontal: false, vertical: true)
     }
   }
 
+  private var otherAgentRunning: Bool {
+    guard isTask else { return model.existingSession(draft.source.id)?.isBusy == true }
+    return model.threads.contains { $0.cwd == draft.source.cwd && model.existingSession($0.id)?.isBusy == true }
+  }
+
   private func briefSection(_ brief: Binding<String>) -> some View {
-    Section("Brief") {
+    Section(isTask ? "About this code" : "Brief") {
       TextEditor(text: brief)
         .font(Theme.ui(12.5))
-        .frame(minHeight: 120)
-        .focused($briefFocused)
+        .frame(minHeight: 110)
+        .focused($focus, equals: .brief)
         .disabled(isBusy)
     }
   }
@@ -119,8 +154,15 @@ struct HandoffSheet: View {
     if draft.includeChanges {
       return "Saves tracked edits and non-ignored untracked files in the new branch’s starting commit."
     }
+    if leavesChanges {
+      let files = draft.uncommitted == 1 ? "1 uncommitted file" : "\(draft.uncommitted) uncommitted files"
+      return "Starts a new branch at this checkout’s current commit. \(files) stay\(draft.uncommitted == 1 ? "s" : "") behind."
+    }
     return "Starts a new branch at this checkout’s current commit."
   }
+
+  /// The new worktree would not have what is being worked on here.
+  private var leavesChanges: Bool { draft.newWorktree && !draft.includeChanges && draft.uncommitted > 0 }
 
   private var sourceDetail: String {
     var parts = [(draft.source.cwd as NSString).abbreviatingWithTildeInPath]
@@ -173,7 +215,7 @@ struct HandoffSheet: View {
     switch draft.phase {
     case .setup: return "Prepare handoff"
     case .summarizing: return "Preparing…"
-    case .review: return "Start thread"
+    case .review: return isTask ? "Start Task" : "Start thread"
     case .launching: return "Starting…"
     }
   }
@@ -184,8 +226,7 @@ struct HandoffSheet: View {
       return agents.contains { $0.id == draft.recipient }
         && agents.contains { $0.id == draft.summarizer }
     case .review:
-      return agents.contains { $0.id == draft.recipient }
-        && !draft.brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      return agents.contains { $0.id == draft.recipient } && draft.isReady
     case .summarizing, .launching:
       return false
     }
@@ -199,6 +240,7 @@ struct HandoffSheet: View {
     }
   }
 
+  private var isTask: Bool { draft.subject != nil }
   private var isSetup: Bool { draft.phase == .setup }
   private var isBusy: Bool { draft.phase == .summarizing || draft.phase == .launching }
   private var isLaunching: Bool { draft.phase == .launching }

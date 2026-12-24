@@ -129,9 +129,7 @@ enum PaneDragChecks {
     /// Where pane `id` is in the workspace, as `WorkspaceView` lays it out.
     func frame(of id: UUID) -> CGRect {
       guard let root = m.workspace.root else { return .zero }
-      let layout = WorkspaceGeometry(root: root, viewport: workspace) { pane in
-        m.terminalThreads.contains(pane) ? WorkspaceGeometry.minimumTerminalPane : WorkspaceGeometry.minimumPane
-      }
+      let layout = WorkspaceGeometry(root: root, viewport: workspace) { _ in WorkspaceGeometry.minimumPane }
       return layout.panes.first { $0.id == id }?.frame ?? .zero
     }
 

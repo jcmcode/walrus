@@ -43,6 +43,7 @@ struct GitFilterField: View {
   /// ↑ and ↓ step through the results without leaving the field.
   let onMove: (Int) -> Void
   let onSubmit: () -> Void
+  var maxWidth: CGFloat = 240
   @FocusState private var focused: Bool
 
   var body: some View {
@@ -71,7 +72,7 @@ struct GitFilterField: View {
     }
     .padding(.leading, 8).padding(.trailing, 5)
     .frame(height: 26)
-    .frame(minWidth: 110, maxWidth: 240)
+    .frame(minWidth: 110, maxWidth: maxWidth)
     .themedSurface(.field, in: shape)
     .overlay { shape.stroke(focused ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1) }
   }
@@ -87,11 +88,13 @@ struct GitScreenButton: View {
   var prominent = false
   var key: String?
   var corners = Corners.all
+  /// Gives way in the middle where there isn't room, for a title with branch names in it.
+  var truncates = false
   let action: () -> Void
 
   var body: some View {
     Button(action: action) {
-      Self.face(prominent: prominent, corners: corners) {
+      Self.face(prominent: prominent, corners: corners, truncates: truncates) {
         HStack(spacing: 6) {
           if let symbol { Image(systemName: symbol).font(.system(size: 11, weight: .medium)) }
           Text(title).font(Theme.ui(12, prominent ? .semibold : .medium))
@@ -104,14 +107,15 @@ struct GitScreenButton: View {
 
   /// The button's look alone, for a menu's label.
   static func face(
-    prominent: Bool, corners: Corners = .all, @ViewBuilder _ content: () -> some View
+    prominent: Bool, corners: Corners = .all, truncates: Bool = false, @ViewBuilder _ content: () -> some View
   ) -> some View {
-    Face(prominent: prominent, corners: corners, content: content())
+    Face(prominent: prominent, corners: corners, truncates: truncates, content: content())
   }
 
   private struct Face<Content: View>: View {
     let prominent: Bool
     let corners: Corners
+    let truncates: Bool
     let content: Content
     @State private var hover = false
     @Environment(\.isEnabled) private var enabled
@@ -123,7 +127,7 @@ struct GitScreenButton: View {
         topLeadingRadius: leading, bottomLeadingRadius: leading, bottomTrailingRadius: trailing,
         topTrailingRadius: trailing)
       content
-        .lineLimit(1).fixedSize()
+        .lineLimit(1).truncationMode(.middle).fixedSize(horizontal: !truncates, vertical: true)
         .foregroundStyle(!enabled ? Theme.textFaint : prominent ? Theme.onAccent : Theme.text)
         .padding(.horizontal, corners == .trailing ? 8 : 11).frame(height: 28)
         .background(fill, in: shape)

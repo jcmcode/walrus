@@ -44,7 +44,7 @@ struct ComposerTextView: NSViewRepresentable {
   var maxLines = 12
   /// Gets the key and its modifiers (only ⇧⌃⌥⌘); returns true if it consumed the key.
   var onKey: (ComposerKey, NSEvent.ModifierFlags) -> Bool
-  var onAttach: ([Attachment]) -> Void
+  var onAttach: (DroppedContent) -> Void
 
   @Environment(\.isEnabled) private var isEnabled
 
@@ -239,11 +239,18 @@ struct ComposerTextView: NSViewRepresentable {
     /// Stage off the main thread (file copies, HEIC/TIFF → PNG), then hand to the composer.
     func attach(_ payload: AttachmentPayload) {
       Task { @MainActor in
-        let attachments = await payload.resolve()
-        if !attachments.isEmpty { self.parent.onAttach(attachments) }
+        self.parent.onAttach(await payload.resolve())
       }
     }
   }
+}
+
+/// What a paste or drop adds to a message: files and images for the tray, and folders, which
+/// go into the text as paths (`AttachmentStaging.folderMentions`).
+struct DroppedContent: Sendable {
+  var attachments: [Attachment] = []
+  var folders: [URL] = []
+  var isEmpty: Bool { attachments.isEmpty && folders.isEmpty }
 }
 
 /// What a paste or drop carried, read synchronously while the pasteboard is still valid
@@ -252,16 +259,17 @@ enum AttachmentPayload: Sendable {
   case files([URL])
   case image(Data, typeIdentifier: String)
 
-  func resolve() async -> [Attachment] {
-    await Task.detached(priority: .userInitiated) { () -> [Attachment] in
+  func resolve() async -> DroppedContent {
+    await Task.detached(priority: .userInitiated) { () -> DroppedContent in
       switch self {
       case .files(let urls):
-        return AttachmentStaging.attachments(for: urls)
+        return DroppedContent(
+          attachments: AttachmentStaging.attachments(for: urls), folders: urls.filter(AttachmentStaging.isFolder))
       case .image(let data, let type):
         guard let (bytes, ext) = AttachmentStaging.normalized(data, typeIdentifier: type),
           let a = try? AttachmentStaging.stage(imageData: bytes, ext: ext)
-        else { return [] }
-        return [a]
+        else { return DroppedContent() }
+        return DroppedContent(attachments: [a])
       }
     }.value
   }
@@ -279,10 +287,10 @@ enum AttachmentPayload: Sendable {
 
   private static func fileURLs(in pb: NSPasteboard) -> [URL] {
     let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-    return urls.filter(AttachmentStaging.isAttachableFile)
+    return urls.filter { AttachmentStaging.isAttachableFile($0) || AttachmentStaging.isFolder($0) }
   }
 
-  /// The attachable content of a pasteboard: regular files first, else image data.
+  /// The attachable content of a pasteboard: files and folders first, else image data.
   /// With `preferText`, a pasteboard that also carries real text is left to the text
   /// path: Office and friends put a picture of copied text beside the text. A lone URL
   /// doesn't count as text, since browsers' "Copy Image" puts the image's address there.

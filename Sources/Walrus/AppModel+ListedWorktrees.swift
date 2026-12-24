@@ -41,7 +41,8 @@ extension AppModel {
         if let reason = item.row.refusal(busy: false, terminal: false) { return reason }
         if !item.terminalNames.isEmpty {
           guard let sessions else { return "Couldn't check terminals." }
-          if item.hasTerminal(sessions) { return "A terminal is running." }
+          guard let folderSessions = Tmux.checkedFolderSessions(in: item.row.id) else { return "Couldn't check folder terminals." }
+          if item.hasTerminal(sessions) || !folderSessions.isEmpty { return "A terminal is running." }
         }
         guard let running = CheckoutProcesses.listing(
           processes, root: item.row.id, own: ProcessInfo.processInfo.processIdentifier
@@ -113,12 +114,12 @@ extension AppModel {
 
   /// Include sessions even when their shell has changed directories or has no mounted view.
   func terminalNames(in row: WorktreeSummary) -> Set<String> {
-    var names = Set<String>()
+    var names: Set<String> = [Tmux.folderSessionName(row.id)]
     for id in row.users {
       guard let thread = threadInfo(for: id) else { continue }
       names.insert(terminalSessionName(thread))
       names.insert(OpenInTerminal.sessionName(thread))
-      names.formUnion(TerminalTabStore.shared.sessionNames(for: id))
+      names.formUnion(TerminalTabStore.shared.sessionNames(for: .thread(id)))
     }
     for entry in ScratchStore.shared.entries where entry.item.isTerminal && entry.ownerThread.map(row.users.contains) == true {
       names.insert(ScratchWindows.sessionName(entry.id))
@@ -191,6 +192,7 @@ extension AppModel {
       } else {
         worktreeEpoch += 1
         worktreeChanges.refresh(project.id)
+        TerminalTabStore.shared.forgetFolders(in: row.id)
         forgetCheckouts(removed: row.id)
         if item.managedRoot == nil {
           postNotification(AppNotification(

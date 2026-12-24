@@ -250,7 +250,7 @@ private func bulkDeletionMessageTests(_ t: T) throws {
   t.expect(userGone.contains("and 1 worktree. "), userGone)
   t.expect(!userGone.contains("branch is kept") && userGone.contains("1 subagent worktree is removed too"), userGone)
   let allGone = deletion.bulkMessage(count: 4, missingWorktrees: [user.id, second.id, sub.id])
-  t.eq(allGone, "This removes 4 archived threads, their transcripts and terminal sessions.")
+  t.eq(allGone, "This removes 4 archived threads, their transcripts and terminal sessions. Subagent branches are deleted too, unless they have unmerged work.")
   // An id that isn't one of the targets changes nothing.
   t.eq(deletion.bulkMessage(count: 4, missingWorktrees: [plain.id, UUID()]), full)
 
@@ -259,7 +259,7 @@ private func bulkDeletionMessageTests(_ t: T) throws {
   t.expect(subOnly.hasPrefix("This removes 1 archived thread, its transcript, terminal sessions and 1 worktree. "), subOnly)
   t.expect(subOnly.contains("1 subagent worktree is removed too: uncommitted work is saved to a walrus-wt-delete branch"), subOnly)
   t.expect(subOnly.hasSuffix("Ignored untracked files are deleted with a removed worktree."), subOnly)
-  t.eq(single.bulkMessage(count: 1, missingWorktrees: [sub.id]), "This removes 1 archived thread, its transcript and terminal sessions.")
+  t.eq(single.bulkMessage(count: 1, missingWorktrees: [sub.id]), "This removes 1 archived thread, its transcript and terminal sessions. Subagent branches are deleted too, unless they have unmerged work.")
 }
 
 /// Why an agent can't start, when its folder is gone.

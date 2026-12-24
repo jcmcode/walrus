@@ -170,6 +170,13 @@ func attachmentStagingTests(_ t: T) throws {
   t.eq(got.map(\.kind), [.file, .image])
   t.eq(got.first?.name, "notes.txt")
   t.eq(got.first?.path, txt.path)  // files stay where they are
+  // Folders go into the message as paths: relative inside the checkout, quoted if they hold a space.
+  let sub = dir.appendingPathComponent("src/ui"), spaced = dir.appendingPathComponent("my docs")
+  for d in [sub, spaced] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+  t.expect(AttachmentStaging.isFolder(sub) && !AttachmentStaging.isFolder(txt))
+  t.expect(!AttachmentStaging.isFolder(dir.appendingPathComponent("missing")))
+  t.eq(AttachmentStaging.folderMentions([sub, spaced], cwd: dir.path), "@src/ui/ `my docs/` ")
+  t.eq(AttachmentStaging.folderMentions([sub], cwd: spaced.path), sub.standardizedFileURL.path + "/ ")
   // Images are copied (a dragged temp file may vanish before send), keeping the name.
   t.expect(got[1].path.hasPrefix(copies.path))
   t.eq(got[1].name, (staged.path as NSString).lastPathComponent)

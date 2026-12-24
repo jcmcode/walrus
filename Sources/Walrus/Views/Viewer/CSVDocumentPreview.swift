@@ -9,6 +9,8 @@ struct CSVDocumentPreview: View {
   let path: String
   let project: Project?
   let threadID: UUID?
+  /// Open in the editor: questions go to a chat in the file's own checkout, whichever is in front.
+  var document: MarkdownDocument?
   var hasUnsavedEdits = false
   var onDiscuss: ((UUID) -> Void)?
   @Environment(AppModel.self) private var model
@@ -22,8 +24,18 @@ struct CSVDocumentPreview: View {
   @State private var startingChat = false
   @State private var chatError: String?
   @State private var labelsFromFirstRow = false
+  /// `documentThread`, kept for the tooltip: finding it looks at every chat's folder.
+  @State private var found: ThreadInfo?
+
+  private var documentThread: ThreadInfo? { document.flatMap { model.discussionTarget($0, in: project) } }
+  private struct Place: Hashable {
+    let path: String
+    let front: UUID?
+    let discussed: UUID?
+  }
 
   private var thread: ThreadInfo? {
+    if document != nil { return found }
     guard let threadID, let thread = model.threadInfo(for: threadID), thread.projectID == project?.id,
       !thread.archived, !thread.isHidden, thread.terminalHandoff != true,
       model.unavailableAgentMessage(for: thread) == nil
@@ -51,6 +63,9 @@ struct CSVDocumentPreview: View {
       let table = await Self.parse(text)
       if !Task.isCancelled { parsed = (source, table) }
     }
+    .onChange(of: Place(path: path, front: model.selection, discussed: document?.discussionThread), initial: true) {
+      found = documentThread
+    }
     .onChange(of: source) { newChatPrompt = nil }
     .onChange(of: path) {
       newChatPrompt = nil
@@ -66,7 +81,14 @@ struct CSVDocumentPreview: View {
             Task {
               defer { startingChat = false }
               do {
-                let chat = try await model.startCSVChat(prompt, path: path, in: project, agent: agent.id, from: threadID)
+                let chat: ThreadInfo
+                if let document, let url = document.url {
+                  if let blocked = model.writeBlocker(for: url) { throw GitError(blocked) }
+                  chat = try await model.startCSVChat(
+                    prompt, path: path, in: project, agent: agent.id, source: model.editorSource(document, url, in: project))
+                } else {
+                  chat = try await model.startCSVChat(prompt, path: path, in: project, agent: agent.id, from: threadID)
+                }
                 onDiscuss?(chat.id)
               } catch { chatError = (error as? GitError)?.message ?? error.localizedDescription }
             }
@@ -88,7 +110,9 @@ struct CSVDocumentPreview: View {
 
   private func discuss(_ prompt: String) {
     let prompt = hasUnsavedEdits ? "This selection includes unsaved edits in the CSV preview.\n\n" + prompt : prompt
-    if let thread {
+    // Looked at again: it may have been archived, or its worktree be gone, since.
+    if document != nil { found = documentThread }
+    if let thread = document != nil ? documentThread : thread {
       model.insertCSVSelection(prompt, in: thread.id)
       onDiscuss?(thread.id)
     } else {
@@ -106,6 +130,14 @@ extension AppModel {
     _ prompt: String, path: String, in project: Project, agent: String, from threadID: UUID?
   ) async throws -> ThreadInfo {
     let source = threadID.flatMap(threadInfo(for:)).flatMap { $0.projectID == project.id ? $0 : nil }
+    return try await startCSVChat(prompt, path: path, in: project, agent: agent, source: source)
+  }
+
+  /// `source` needn't be in the index: it can stand for a checkout no chat works in.
+  func startCSVChat(
+    _ prompt: String, path: String, in project: Project, agent: String, source: ThreadInfo?, title: String? = nil, focus: Bool = true
+  ) async throws -> ThreadInfo {
+    let indexed = source.map { threadInfo(for: $0.id) != nil } ?? false
     let managed = threads.filter { $0.projectID == project.id && $0.isWorktree }.map(\.effectiveWorktreePath)
     let root = config.worktreeRoot
     let space = try await Task.detached(priority: .userInitiated) { () throws -> HandoffWorkspace? in
@@ -122,12 +154,12 @@ extension AppModel {
       return try HandoffWorkspace.prepare(source: source, newWorktree: false, root: root, managedCheckouts: managed)
     }.value
     guard projects.contains(where: { $0.id == project.id }),
-      space == nil || source.flatMap({ threadInfo(for: $0.id) }) != nil
+      space == nil || !indexed || source.flatMap({ threadInfo(for: $0.id) }) != nil
     else { throw GitError("The source thread or its project was removed.") }
     if let message = unavailableAgentMessage(for: ThreadInfo(projectID: project.id, agent: agent, cwd: space?.cwd ?? project.path)) {
       throw GitError(message)
     }
-    let chat = startCSVChat(prompt, path: path, in: project, agent: agent, sharing: space)
+    let chat = startCSVChat(prompt, path: path, in: project, agent: agent, sharing: space, title: title, focus: focus)
     if space != nil, let source, isWorktreeSetupWithheld(source) {
       withholdWorktreeSetup(from: chat, skipped: false, why: .derived)
     }
@@ -136,12 +168,18 @@ extension AppModel {
 
   /// Starting with an empty first message leaves the selected excerpt available for review.
   func startCSVChat(
-    _ prompt: String, path: String, in project: Project, agent: String, sharing space: HandoffWorkspace? = nil
+    _ prompt: String, path: String, in project: Project, agent: String, sharing space: HandoffWorkspace? = nil,
+    title: String? = nil, focus: Bool = true
   ) -> ThreadInfo {
     let chat = startThread(in: project, agent: agent, cwd: space?.cwd, branch: space?.branch,
       isWorktree: space?.isWorktree ?? false, worktreePath: space?.worktreePath,
-      title: URL(fileURLWithPath: path).lastPathComponent)
-    insertCSVSelection(prompt, in: chat.id)
+      title: title ?? URL(fileURLWithPath: path).lastPathComponent)
+    if focus {
+      insertCSVSelection(prompt, in: chat.id)
+    } else {
+      if showingWorkspace { quietPane = chat.id }
+      insertIntoComposer(prompt, thread: chat.id, focus: false)
+    }
     return chat
   }
 

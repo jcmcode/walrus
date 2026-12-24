@@ -61,22 +61,27 @@ import WalrusCore
     facts.baseTip = "base"
     facts.conflicts = rows[2].conflicts
     let plan = MergePlan(facts)
-    let alert = AppModel.mergeAlert(plan, changed: false, hasChat: true)
-    let noChat = AppModel.mergeAlert(plan, changed: false, hasChat: false)
-    if alert.buttons.map(\.title) == ["Ask Agent to Resolve…", "Cancel"], noChat.buttons.map(\.title) == ["OK"],
-      facts.conflicts.allSatisfy(alert.informativeText.contains) {
+    var review = GitGraphSnapshots.mergePlan()
+    review.conflicts = .init(paths: facts.conflicts)
+    review.after = nil
+    review.marks = [:]
+    let request = GitOperationRequest(project: project.id, cwd: project.path, operation: review.operation)
+    let resolver = ThreadInfo(projectID: project.id, agent: "codex", title: "Fix login", cwd: project.path + ".worktrees/fix-login",
+                              branch: "fix-login", isWorktree: true)
+    model.gitOperationRequest = request
+    let noChat = model.conflictResolvers(review).isEmpty
+    model.threads.append(resolver)
+    let resolvers = model.conflictResolvers(review)
+    if noChat, !review.canRun, resolvers.map(\.id) == [resolver.id], let draft = ConflictRequest(review),
+      facts.conflicts.allSatisfy(draft.text.contains) {
       print("PASS worktrees conflict confirmation")
     } else { Snapshots.record("FAIL worktrees conflict confirmation") }
-    renderer.shot("worktrees-merge-confirmation", CGSize(width: 420, height: 214)) {
-      VStack(alignment: .leading, spacing: 14) {
-        Text(alert.messageText).font(.headline)
-        Text(alert.informativeText).font(.body)
-        HStack {
-          Spacer()
-          ForEach(alert.buttons.reversed(), id: \.title) { button in Button(button.title) {} }
-        }
-      }.padding(20)
+    model.windowWidth = 880
+    renderer.shot("worktrees-merge-confirmation", CGSize(width: 880, height: 680)) {
+      GitOperationSheet(request: request, preview: .init(plan: review, surroundings: .init(resolvers: resolvers)))
     }
+    model.gitOperationRequest = nil
+    model.threads.removeLast()
     let target = chats[1].id
     model.selection = chats[2].id
     model.insertIntoComposer("Keep my draft", thread: target, focus: false)

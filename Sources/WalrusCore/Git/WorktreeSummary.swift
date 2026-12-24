@@ -227,7 +227,8 @@ package struct ListedWorktreeRemoval {
   func checkActivity() throws(GitError) {
     if managedRoot != nil, !terminalNames.isEmpty {
       guard let running = Tmux.checkedSessions() else { throw GitError("Couldn't check running terminals.") }
-      if hasTerminal(running) { throw GitError("A terminal is running.") }
+      guard let folders = Tmux.checkedFolderSessions(in: row.id) else { throw GitError("Couldn't check folder terminals.") }
+      if hasTerminal(running) || !folders.isEmpty { throw GitError("A terminal is running.") }
     }
     guard let processes = processes(row.id) else {
       throw GitError("Couldn't check for running processes.")

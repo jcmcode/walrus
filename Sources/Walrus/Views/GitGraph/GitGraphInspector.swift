@@ -17,10 +17,15 @@ struct GitCommitInspector: View {
   let copiedHash: Bool
   let onCopyHash: () -> Void
   let onJumpToCommit: (String) -> Void
-  let onShowCommands: () -> Void
+  /// For a commit no branch points at. A branch's own actions are in `GitBranchSection`.
+  let actions: [GitGraphAction]
+  let perform: (GitGraphAction) -> Void
   /// Starts over for each commit (the view is keyed by its hash).
   @State private var showsAllFiles = false
+  @State private var showsAllBranches = false
   private static let filePreview = 12
+  private static let branchPreview = 6
+  private static let childPreview = 5
 
   var body: some View {
     let c = node.commit
@@ -43,9 +48,18 @@ struct GitCommitInspector: View {
           .foregroundStyle(Theme.textMuted)
           .fixedSize(horizontal: false, vertical: true)
         links(c)
+        if !actions.isEmpty {
+          ChipFlowLayout(spacing: 6, lineSpacing: 6) {
+            ForEach(actions) { action in
+              GitScreenButton(title: action.title, symbol: action.symbol) { perform(action) }
+            }
+          }
+          .padding(.top, 5)
+        }
       }
 
       if graph.isDetachedHead && c.isHead { detachedWarning }
+      connections
       if detail != nil || loadingDetail { files }
       branches
     }
@@ -67,38 +81,94 @@ struct GitCommitInspector: View {
       .buttonStyle(.plain)
       .help("Copy commit hash \(c.hash)")
       .accessibilityLabel(copiedHash ? "Copied" : "Copy commit hash \(c.shortHash)")
+    }
+  }
 
-      ForEach(Array(c.parents.enumerated()), id: \.offset) { index, parent in
-        let short = String(parent.prefix(7))
-        let loaded = graph.nodes.contains { $0.commit.hash == parent }
-        Button {
-          if loaded { onJumpToCommit(parent) }
-        } label: {
-          HStack(spacing: 5) {
-            Text(c.parents.count == 1 ? "Parent" : "Parent \(index + 1)")
-              .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
-            Text(short).font(Theme.mono(11)).foregroundStyle(loaded ? Theme.accent : Theme.textMuted)
+  /// Where the commit sits: its branch, what that grew from and went into, and the commits
+  /// around it. Each one is a click away.
+  private var connections: some View {
+    let c = node.commit
+    let links = graph.connections(of: node)
+    let color = GitGraphStyle.laneColor(node.colorIndex)
+    return VStack(alignment: .leading, spacing: 2) {
+      SectionLabel("Connections").padding(.bottom, 3)
+      connection("Branch") {
+        HStack(spacing: 6) {
+          Circle().fill(color).frame(width: 7, height: 7)
+          Text(links.branchName ?? "Unnamed").font(Theme.mono(11, .medium)).foregroundStyle(Theme.text)
+            .lineLimit(1).truncationMode(.middle)
+          if !node.isOnMainSpine {
+            Text(links.commitCount == 1 ? "1 commit" : "\(links.commitCount) commits")
+              .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).fixedSize()
           }
-          .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(!loaded)
-        .help(loaded ? "Go to parent commit \(short)" : "Parent commit \(short) is older than the commits loaded here")
+        .help(links.branchName ?? "No branch or merge message names this line")
+      }
+      if let from = links.startedFrom { commitLink("Started from", from, showsBranch: true) }
+      if let merge = links.mergedBy { commitLink("Merged by", merge, showsBranch: true) }
+      ForEach(Array(c.parents.enumerated()), id: \.offset) { index, parent in
+        let label = index == 0 ? (c.isMerge ? "Merged onto" : "Parent") : "Merged in"
+        if let found = graph.node(parent) {
+          // The first commit of a branch already said where it started from.
+          if index > 0 || found.id != links.startedFrom?.id { commitLink(label, found, showsBranch: c.isMerge) }
+        } else {
+          connection(label) {
+            Text("\(parent.prefix(7)), not loaded").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+              .help("Older than the commits loaded here")
+          }
+        }
+      }
+      // The same branch first, then the ones that leave here.
+      let others = links.children.filter { $0.id != links.mergedBy?.id }
+      let next = others.filter { $0.colorIndex == node.colorIndex }
+        + others.filter { $0.colorIndex != node.colorIndex }
+      ForEach(next.prefix(Self.childPreview)) { child in
+        let merges = child.commit.parents.dropFirst().contains(c.hash)
+        let same = child.colorIndex == node.colorIndex
+        commitLink(merges ? "Merged by" : same ? "Next" : "Branched off", child, showsBranch: !same)
+      }
+      if next.count > Self.childPreview {
+        connection("") {
+          Text("and \(next.count - Self.childPreview) more").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+        }
       }
     }
+  }
+
+  private func connection(_ label: String, @ViewBuilder _ value: () -> some View) -> some View {
+    HStack(spacing: 8) {
+      Text(label).font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+        .frame(width: 78, alignment: .leading)
+      value()
+      Spacer(minLength: 0)
+    }
+    .frame(height: 22)
+  }
+
+  private func commitLink(_ label: String, _ target: GitGraphNode, showsBranch: Bool) -> some View {
+    Button { onJumpToCommit(target.commit.hash) } label: {
+      connection(label) {
+        Circle().fill(GitGraphStyle.laneColor(target.colorIndex)).frame(width: 7, height: 7)
+        if showsBranch, let name = target.lineName {
+          // Not fixed: a long name shares the row with the subject instead of pushing it out.
+          Text(name.middleTruncated(to: 24)).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
+            .lineLimit(1).truncationMode(.middle)
+        }
+        Text(target.commit.subject).font(Theme.ui(12)).foregroundStyle(Theme.accent)
+          .lineLimit(1)
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help("Go to \(target.commit.shortHash): \(target.commit.subject)")
   }
 
   private var detachedWarning: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.amber)
-      VStack(alignment: .leading, spacing: 5) {
-        Text("You're on this commit, not on a branch (detached HEAD). Create a branch before you commit, or the new work is easy to lose.")
-          .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
-          .fixedSize(horizontal: false, vertical: true)
-        Button("Show the command", action: onShowCommands)
-          .buttonStyle(.plain)
-          .font(Theme.ui(12, .medium)).foregroundStyle(Theme.accent)
-      }
+      Text("You're on this commit, not on a branch (detached HEAD). Create a branch before you commit, or the new work is easy to lose.")
+        .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+        .fixedSize(horizontal: false, vertical: true)
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -153,15 +223,25 @@ struct GitCommitInspector: View {
           }
         }
         ChipFlowLayout(spacing: 12, lineSpacing: 6) {
-          ForEach(names, id: \.self) { name in
-            let tint = graph.branches.first { $0.name == name }
-              .map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.textMuted
-            HStack(spacing: 5) {
-              Circle().fill(tint).frame(width: 6, height: 6)
-              Text(name).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
-                .lineLimit(1).truncationMode(.middle)
+          ForEach(showsAllBranches ? names[...] : names.prefix(Self.branchPreview), id: \.self) { name in
+            let branch = graph.branches.first { $0.name == name }
+            Button { if let branch { onJumpToCommit(branch.tipHash) } } label: {
+              HStack(spacing: 5) {
+                Circle().fill(branch.map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.textMuted)
+                  .frame(width: 6, height: 6)
+                Text(name).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
+                  .lineLimit(1).truncationMode(.middle)
+              }
+              .contentShape(Rectangle())
             }
-            .help(name)
+            .buttonStyle(.plain)
+            .disabled(branch == nil)
+            .help(branch == nil ? name : "Go to the latest commit of \(name)")
+          }
+          if !showsAllBranches, names.count > Self.branchPreview {
+            Button("Show all \(names.count)") { showsAllBranches = true }
+              .buttonStyle(.plain)
+              .font(Theme.ui(12, .medium)).foregroundStyle(Theme.accent)
           }
         }
       }
@@ -220,7 +300,8 @@ private struct CommitFileRow: View {
 
 // MARK: - Commands
 
-/// Commands for the selected commit. They are only ever copied, never run.
+/// Commands for the selected commit, to copy or to have typed in a terminal. Walrus never runs
+/// them: what it runs goes through the review sheet.
 struct GitCommandsInspector: View {
   let node: GitGraphNode
   let graph: GitGraphData
@@ -228,6 +309,7 @@ struct GitCommandsInspector: View {
   let copiedCommandID: String?
   @Binding var category: GitCommandSuggestion.Category?
   let onCopy: (GitCommandSuggestion) -> Void
+  let onOpenTerminal: (GitCommandSuggestion) -> Void
 
   var body: some View {
     let suggestions = GitGraphCommands.suggestions(
@@ -238,7 +320,7 @@ struct GitCommandsInspector: View {
         Text(node.commit.subject)
           .font(Theme.ui(12, .medium)).foregroundStyle(Theme.text)
           .lineLimit(1)
-        Text("Copy a command and run it yourself. Nothing runs from here.")
+        Text("Open in Terminal types the command for you. It runs when you press Return there.")
           .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -255,7 +337,9 @@ struct GitCommandsInspector: View {
           VStack(alignment: .leading, spacing: 12) {
             if category == nil { SectionLabel(GitGraphWording.title(group)) }
             ForEach(items) { s in
-              GitCommandRow(suggestion: s, copied: copiedCommandID == s.id) { onCopy(s) }
+              GitCommandRow(suggestion: s, copied: copiedCommandID == s.id, onOpenTerminal: { onOpenTerminal(s) }) {
+                onCopy(s)
+              }
             }
           }
         } else if category != nil {
@@ -283,12 +367,12 @@ struct GitCommandsInspector: View {
   }
 }
 
-/// What a command does, the command, and a button that copies it.
+/// What a command does, the command, and buttons that copy it or type it in a terminal.
 struct GitCommandRow: View {
   let suggestion: GitCommandSuggestion
   let copied: Bool
+  let onOpenTerminal: () -> Void
   let onCopy: () -> Void
-  @State private var hover = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 5) {
@@ -303,28 +387,25 @@ struct GitCommandRow: View {
           Text("Changes the repository").font(Theme.ui(11)).foregroundStyle(Theme.amber).fixedSize()
         }
       }
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
-        // Never cut short: a command has to be readable in full before it is copied.
+      VStack(alignment: .leading, spacing: 7) {
+        // Never cut short: a command has to be readable in full before it is used.
         Text(suggestion.command)
           .font(Theme.mono(11.5))
           .foregroundStyle(Theme.text)
           .textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
-        Button(action: onCopy) {
-          HStack(spacing: 4) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 10))
-            Text(copied ? "Copied" : "Copy").font(Theme.ui(11, .medium))
-          }
-          .foregroundStyle(copied ? Theme.green : (hover ? Theme.text : Theme.textDim))
-          .fixedSize()
-          .contentShape(Rectangle())
+        HStack(spacing: 14) {
+          GitTextButton(
+            title: copied ? "Copied" : "Copy", symbol: copied ? "checkmark" : "doc.on.doc",
+            tint: copied ? Theme.green : nil, action: onCopy)
+            .accessibilityLabel(copied ? "Copied" : "Copy \(suggestion.command)")
+          GitTextButton(title: "Open in Terminal", symbol: "terminal", action: onOpenTerminal)
+            .help("Types the command in a new terminal. You run it.")
+            .accessibilityLabel("Open in Terminal: \(suggestion.command)")
         }
-        .buttonStyle(.plain)
-        .help("Copy command to clipboard")
-        .accessibilityLabel(copied ? "Copied" : "Copy \(suggestion.command)")
       }
-      .padding(.horizontal, 9).padding(.vertical, 6)
+      .padding(.horizontal, 9).padding(.vertical, 7)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
       InlineCodeText(
         suggestion.explanation, baseFont: Theme.ui(11), monoFont: Theme.mono(10.5),
@@ -332,7 +413,6 @@ struct GitCommandRow: View {
       )
       .fixedSize(horizontal: false, vertical: true)
     }
-    .onHover { hover = $0 }
   }
 }
 
@@ -371,6 +451,14 @@ struct GitGraphKey: View {
         KeyHint("↓")
         Text("Step through commits, newest first").font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
       }
+      HStack(spacing: 5) {
+        KeyHint("⌥↑")
+        KeyHint("⌥↓")
+        Text("Stay on the same branch").font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+      }
+      Text("Point at a line to see its branch. Click it to go to its latest commit.")
+        .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+        .frame(width: 250, alignment: .leading).fixedSize(horizontal: false, vertical: true)
     }
     .padding(14)
     .fixedSize()
@@ -424,6 +512,30 @@ enum GitGraphWording {
       !node.reachableFromBranches.contains(main)
     else { return nil }
     return main
+  }
+
+  /// "2 commits that main doesn't have. main has 1 newer commit."
+  static func distance(_ branch: GitBranchSummary, main: String?) -> String? {
+    guard let main, !branch.isMain, let ahead = branch.aheadOfMain, let behind = branch.behindMain else { return nil }
+    let count = { (n: Int) in n == 1 ? "1 commit" : "\(n) commits" }
+    switch (ahead, behind) {
+    case (0, 0): return "Same as `\(main)`"
+    case (0, _): return "`\(main)` has everything here and \(count(behind)) more"
+    case (_, 0): return "\(count(ahead)) ahead of `\(main)`"
+    default: return "\(count(ahead)) ahead of `\(main)`, \(behind) behind"
+    }
+  }
+
+  /// Put in a chat's composer for the user to read and send.
+  static func finishRequest(_ operation: GitUnfinishedOperation) -> String {
+    var text = "A \(operation.name) is unfinished in this folder"
+    if let branch = operation.branch { text += " on `\(branch)`" }
+    text += "."
+    if !operation.conflicts.isEmpty {
+      text += " These files conflict:\n" + operation.conflicts.map { "- `\($0)`" }.joined(separator: "\n") + "\n"
+    }
+    return text + " Resolve what is left, keeping the intent of both sides, then finish the \(operation.name). "
+      + "Ask me if a choice isn't clear. Don't push."
   }
 
   static func branchHelp(_ b: GitBranchSummary, main: String?) -> String {

@@ -12,14 +12,14 @@ public struct FileReferenceTarget: Equatable, Sendable {
 
 public enum FileReference {
   /// Cheap lexical filter: could this string be a file path worth a `stat`?
-  /// Allows spaces in explicitly delimited image names, such as a screenshot in backticks.
+  /// Allows spaces in explicitly delimited picture and PDF names, such as a screenshot in backticks.
   public static func isCandidate(_ raw: String) -> Bool {
     let s = raw.trimmingCharacters(in: .whitespaces)
     guard !s.isEmpty, s.count <= 300 else { return false }
     if s.hasPrefix("file://") { return true }
     if s.contains("://") || s.hasPrefix("#") || s.hasPrefix("mailto:") { return false }
     if s.hasPrefix("-") || s.hasSuffix("/") { return false }
-    if PromptBuilder.isImage(path: s) { return s.rangeOfCharacter(from: .controlCharacters) == nil }
+    if FileViewer.of(s) != nil { return s.rangeOfCharacter(from: .controlCharacters) == nil }
     let banned = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "<>|*?\"'`;(){}$=,"))
     if s.rangeOfCharacter(from: banned) != nil { return false }
     let (path, _) = splitLineSuffix(s)
@@ -85,11 +85,11 @@ public enum FileReference {
     return t
   }
 
-  /// An unformatted image name in prose ends at punctuation or whitespace. Match the
+  /// An unformatted image or PDF name in prose ends at punctuation or whitespace. Match the
   /// whole path so a web URL or a longer filename can't turn into a partial local link.
   private static let imageName = try! NSRegularExpression(pattern:
     #"(?i)(?<![^\s(\[<"'`])(?:file://)?[\p{L}\p{M}\p{N}_./~%+@\-]{1,300}\.(?:"# +
-    PromptBuilder.imageExtensions.sorted().joined(separator: "|") +
+    FileViewer.extensions.joined(separator: "|") +
     #")(?=$|[\s,;:!?)}\]>"'`]|\.(?=$|\s))"#)
 
   package static func imageReferences(in text: String) -> [Range<String.Index>] {
@@ -153,7 +153,7 @@ public enum FileReference {
   static func splitLineSuffix(_ s: String) -> (String, Int?) {
     var s = s
     // A hash in the name of a screenshot (e.g. "Issue #12.png") belongs to the file.
-    if s.contains("#"), PromptBuilder.isImage(path: s) { return (s, nil) }
+    if s.contains("#"), FileViewer.of(s) != nil { return (s, nil) }
     if let h = s.range(of: "#L", options: .backwards),
       let n = Int(s[h.upperBound...].prefix { $0.isNumber })
     {

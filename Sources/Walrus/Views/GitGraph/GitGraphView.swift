@@ -11,17 +11,33 @@ final class GitGraphModel {
   let cwd: String
   var graph: GitGraphData?
   var loading = false
+  /// Every folder of the repository, read with the graph: what can be done with a branch
+  /// depends on where it is open.
+  var worktrees: [GitWorktree] = []
+  var unfinished: GitUnfinishedOperation?
   var selectedHash: String?
+  /// The branch picked by name, for a commit that several point at.
+  var selectedBranchID: String?
   var detailCache: [String: GitCommitDetail] = [:]
   var loadingDetailHash: String?
   var query = ""
   var showRemotes = true
+  /// What to load next. `graph.scope` is what is on screen.
+  private(set) var scope = GitGraphScope.all
   var copiedCommandID: String?
   var copiedHash = false
   /// Bumped after each initial/manual load so the view scrolls HEAD into view and grabs focus.
   var initialScrollToken = 0
+  /// Bumped when a quiet reload selected what an operation made, which may be out of view.
+  var revealToken = 0
+  /// The folder is gone (its worktree was removed), so there is nothing here to go back to.
+  var folderGone = false
   let isStaticPreview: Bool
 
+  /// Whether a chat owns the folder, which then has to stay on its branch. Read after each load.
+  @ObservationIgnored var keepsBranch: () -> Bool = { false }
+  /// Selected once a load that shows it is done; until then the old graph is on screen.
+  @ObservationIgnored private var pendingSelection: String?
   @ObservationIgnored private var loadTask: Task<Void, Never>?
   @ObservationIgnored private var detailTask: Task<Void, Never>?
   @ObservationIgnored private var copyResetTask: Task<Void, Never>?
@@ -38,10 +54,14 @@ final class GitGraphModel {
     previewGraph: GitGraphData?,
     previewDetails: [String: GitCommitDetail] = [:],
     initialSelection: String? = nil,
-    query: String = ""
+    query: String = "",
+    worktrees: [GitWorktree] = [],
+    unfinished: GitUnfinishedOperation? = nil
   ) {
     self.cwd = cwd
     self.query = query
+    self.worktrees = worktrees
+    self.unfinished = unfinished
     self.graph = previewGraph
     self.detailCache = previewDetails
     self.selectedHash = initialSelection ?? previewGraph?.headHash ?? previewGraph?.nodes.first?.commit.hash
@@ -83,28 +103,93 @@ final class GitGraphModel {
     copyHashTask?.cancel()
   }
 
-  func refresh() {
+  /// The branches whose latest commit is the selected one, local ones first.
+  var selectedBranches: [GitBranchSummary] {
+    guard let graph, let hash = selectedNode?.commit.hash else { return [] }
+    return graph.branches.filter { $0.tipHash == hash && (showRemotes || !$0.isRemote) }
+  }
+
+  /// Reload with other branches, landing on the scoped branch's latest commit.
+  func show(_ scope: GitGraphScope) {
     guard !isStaticPreview else { return }
+    self.scope = scope
+    query = ""
+    if case .branch(let name, let isRemote) = scope,
+      let tip = graph?.allBranches.first(where: { $0.name == name && $0.isRemote == isRemote }) {
+      pendingSelection = tip.tipHash
+    } else {
+      pendingSelection = nil
+    }
+    refresh()
+  }
+
+  func toggleRemotes() {
+    showRemotes.toggle()
+    // The graph was drawn from remote branches too, so hiding only their names isn't enough.
+    refresh()
+  }
+
+  /// A `quiet` reload (after an operation, or on coming back to the app) keeps the scroll
+  /// position, the keyboard and the selection, unless `select` names a commit to go to.
+  func refresh(quiet: Bool = false, select wanted: String? = nil) {
+    guard !isStaticPreview else { return }
+    // One operation can ask twice, and the second load cancels the first.
+    if let wanted { pendingSelection = wanted }
+    let quiet = quiet && graph != nil
     loadTask?.cancel()
     detailTask?.cancel()
-    detailCache.removeAll()
     loadingDetailHash = nil
-    loading = true
+    if !quiet {
+      detailCache.removeAll()
+      loading = true
+    }
     let dir = cwd
+    let (scope, remotes) = (scope, showRemotes)
     loadTask = Task {
-      let data = await Task.detached(priority: .userInitiated) {
-        GitGraph.load(cwd: dir, commitCap: GitGraph.defaultCommitCap)
+      let (loaded, trees, unfinished, gone) = await Task.detached(priority: .userInitiated) {
+        let graph = GitGraph.load(cwd: dir, scope: scope, includeRemotes: remotes)
+        guard graph.state == .loaded else {
+          return (graph, [GitWorktree](), GitUnfinishedOperation?.none, !FileManager.default.fileExists(atPath: dir))
+        }
+        return (
+          GitGraphActions.countingBranches(graph, cwd: dir), Git.worktrees(dir).filter { !Git.removalPending($0.path) }, Git.unfinishedOperation(dir), false)
       }.value
       guard !Task.isCancelled else { return }
-      self.graph = data
+      // A failed load keeps the asked-for branch for Try Again.
+      if loaded.state == .loaded { self.scope = loaded.scope }
       self.loading = false
+      if self.worktrees != trees { self.worktrees = trees }
+      if self.unfinished != unfinished { self.unfinished = unfinished }
+      if gone { self.folderGone = true }
+      var data = loaded
+      data.keepsBranch = self.keepsBranch()
+      let wanted = self.pendingSelection
+      self.pendingSelection = nil
+      let same = self.graph == data
+      if !same { self.graph = data }
+      let nodes = data.nodes
+      let known = { (hash: String?) in nodes.contains { $0.commit.hash == hash } }
+      if quiet {
+        if let wanted, known(wanted) {
+          self.selectedHash = wanted
+          self.selectedBranchID = nil
+          self.revealToken += 1
+        } else if !known(self.selectedHash) {
+          self.selectedHash = data.headHash ?? data.nodes.first?.commit.hash
+        }
+        guard let selected = self.selectedHash else { return }
+        // What a commit changed is fixed, but the branches that hold it aren't. Its details
+        // stay on show until the new ones arrive.
+        if !same { self.detailCache = self.detailCache.filter { $0.key == selected } }
+        self.loadDetailIfNeeded(for: selected, immediate: true, again: !same)
+        return
+      }
+      if let wanted, known(wanted) { self.selectedHash = wanted }
       // Preserve selection if it still exists, otherwise focus HEAD (or newest commit).
-      if let cur = self.selectedHash, data.nodes.contains(where: { $0.commit.hash == cur }) {
+      if let cur = self.selectedHash, known(cur) {
         self.loadDetailIfNeeded(for: cur, immediate: true)
       } else {
-        let initial = data.headHash
-          .flatMap { h in data.nodes.first(where: { $0.commit.hash == h })?.commit.hash }
-          ?? data.nodes.first?.commit.hash
+        let initial = known(data.headHash) ? data.headHash : data.nodes.first?.commit.hash
         self.selectedHash = initial
         if let initial { self.loadDetailIfNeeded(for: initial, immediate: true) }
       }
@@ -112,7 +197,8 @@ final class GitGraphModel {
     }
   }
 
-  func select(_ hash: String) {
+  func select(_ hash: String, branch: String? = nil) {
+    selectedBranchID = branch
     if selectedHash != hash {
       copiedCommandID = nil
       copiedHash = false
@@ -136,10 +222,18 @@ final class GitGraphModel {
     return target
   }
 
-  func loadDetailIfNeeded(for hash: String, immediate: Bool = false) {
-    guard !isStaticPreview, detailCache[hash] == nil else { return }
+  /// The next commit of the same branch line, past everything drawn between them.
+  func moveAlongLine(newer: Bool) -> String? {
+    guard let graph, let node = selectedNode,
+      let next = graph.neighborOnLine(of: node, newer: newer)?.commit.hash else { return nil }
+    select(next)
+    return next
+  }
+
+  func loadDetailIfNeeded(for hash: String, immediate: Bool = false, again: Bool = false) {
+    guard !isStaticPreview, again || detailCache[hash] == nil else { return }
     detailTask?.cancel()
-    loadingDetailHash = hash
+    if detailCache[hash] == nil { loadingDetailHash = hash }
     let dir = cwd
     detailTask = Task {
       if !immediate {
@@ -182,8 +276,8 @@ final class GitGraphModel {
 // MARK: - Main Screen
 
 /// The repository's branches and commits as a graph: `main` as a straight line, other branches
-/// beside it, and a panel with what the selected commit did and the git commands that apply
-/// to it (copied, never run).
+/// beside it, and a panel with what the selected commit did and what can be done with it. Every
+/// change goes to `GitOperationSheet` first; nothing here runs git by itself.
 struct GitGraphView: View {
   @Environment(AppModel.self) private var appModel
   let project: Project
@@ -193,10 +287,16 @@ struct GitGraphView: View {
   /// Kept here so the chosen group survives moving to another commit.
   @State private var commandCategory: GitCommandSuggestion.Category?
   @State private var keyShown = false
+  @State private var switching = false
+  /// The outcome whose commit was already selected, so later reloads leave the selection alone.
+  @State private var shownOutcome: UUID?
+  /// Chats that work in this folder, for an unfinished merge or rebase.
+  @State private var helpers: [ThreadInfo] = []
   @FocusState private var listFocused: Bool
 
   /// Below this the panel goes under the graph: side by side, neither would be readable.
   private static let stackedBelow: CGFloat = 640
+  private static let quickBranches = 6
 
   init(project: Project, cwd: String) {
     self.project = project
@@ -213,18 +313,23 @@ struct GitGraphView: View {
     previewDetails: [String: GitCommitDetail] = [:],
     initialSelection: String? = nil,
     query: String = "",
-    tab: GitGraphInspectorTab = .commit
+    tab: GitGraphInspectorTab = .commit,
+    worktrees: [GitWorktree] = [],
+    unfinished: GitUnfinishedOperation? = nil,
+    previewModel: GitGraphModel? = nil
   ) {
     self.project = project
     self.cwd = cwd
     _tab = State(initialValue: tab)
     _model = State(
-      initialValue: GitGraphModel(
+      initialValue: previewModel ?? GitGraphModel(
         cwd: cwd,
         previewGraph: previewGraph,
         previewDetails: previewDetails,
         initialSelection: initialSelection,
-        query: query
+        query: query,
+        worktrees: worktrees,
+        unfinished: unfinished
       )
     )
   }
@@ -238,10 +343,16 @@ struct GitGraphView: View {
     VStack(spacing: 0) {
       header
       Hairline()
+      bars
       content
     }
     .themedSurface(.content)
     .onAppear {
+      // Already seen, or done before this graph opened: it doesn't move the selection.
+      shownOutcome = appModel.gitOperationOutcome?.id
+      model.keepsBranch = { [cwd, weak appModel] in
+        appModel.map { $0.worktreeOwnerBlocker(cwd, users: $0.checkoutUsers(cwd)) != nil } ?? false
+      }
       if !model.isStaticPreview && model.graph == nil {
         model.refresh()
       } else {
@@ -250,6 +361,75 @@ struct GitGraphView: View {
     }
     .onDisappear { model.cancel() }
     .onKeyPress(.escape) { escape(refocusList: true) }
+    .onChange(of: appModel.gitRevision) { reload() }
+    .onChange(of: appModel.switchedCheckout?.revision) { reload() }
+    // Commits and branches change in terminals and other apps. Coming back is when it matters.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
+    .onChange(of: model.unfinished, initial: true) {
+      let root = model.graph?.repoRoot ?? cwd
+      helpers = model.unfinished == nil ? [] : appModel.threads.filter {
+        !$0.archived && !$0.isHidden && !$0.isSubagent && $0.terminalHandoff != true
+          && !appModel.worktreeUnavailable($0.id) && WorktreeRelease.uses($0, root: root)
+      }
+    }
+    .onChange(of: model.folderGone) { _, gone in
+      if gone, isWorktreeCheckout { appModel.openGitGraph(project, cwd: project.path) }
+    }
+  }
+
+  private func reload() {
+    let outcome = appModel.gitOperationOutcome.flatMap { $0.project == project.id ? $0 : nil }
+    let fresh = outcome?.id != shownOutcome
+    shownOutcome = outcome?.id
+    model.refresh(quiet: true, select: fresh ? outcome?.result.commit : nil)
+  }
+
+  /// What a button or a menu item asks for. Only going to another folder happens at once.
+  private func perform(_ action: GitGraphAction) {
+    switch action.kind {
+    case .review(let operation):
+      appModel.reviewGitOperation(operation, project: project.id, cwd: cwd)
+    case .goTo(let path):
+      go(to: path)
+    case .removeWorktree(let path):
+      // A chat's own worktree is taken down with the chat's settings and recovery in mind, by
+      // the same dialog the sidebar uses.
+      let owner = appModel.threads.first {
+        $0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == Git.canonicalPath(path)
+          && appModel.worktreeRelease(for: $0) != nil
+      }
+      if let owner {
+        appModel.worktreeRemovalRequest = owner.id
+      } else {
+        appModel.reviewGitOperation(.removeWorktree(path: path), project: project.id, cwd: cwd)
+      }
+    }
+  }
+
+  private func go(to path: String) {
+    // Keep the project's spelling of its folder (/tmp and /private/tmp are the same one).
+    let isProject = Git.canonicalPath(project.path) == Git.canonicalPath(path)
+    appModel.openGitGraph(project, cwd: isProject ? project.path : path)
+  }
+
+  // MARK: Bars
+
+  @ViewBuilder private var bars: some View {
+    if let unfinished = model.unfinished {
+      GitUnfinishedBar(operation: unfinished, chats: helpers) { chat in
+        appModel.closeGitGraph()
+        appModel.stageInComposer(GitGraphWording.finishRequest(unfinished), thread: chat.id)
+      } openTerminal: {
+        appModel.closeGitGraph()
+        appModel.openTerminal(in: cwd, typing: "git status")
+      }
+      Hairline()
+    }
+    if let outcome = appModel.gitOperationOutcome, outcome.project == project.id {
+      GitOutcomeBar(outcome: outcome) { go(to: $0) }
+        .id(outcome.id)
+      Hairline()
+    }
   }
 
   /// Esc clears the filter first, then closes the graph.
@@ -270,17 +450,7 @@ struct GitGraphView: View {
       Text(project.name)
         .font(Theme.ui(13, .semibold)).foregroundStyle(Theme.text)
         .lineLimit(1).layoutPriority(1)
-      if isWorktreeCheckout {
-        HStack(spacing: 4) {
-          Image(systemName: "folder").font(.system(size: 10))
-          Text(URL(fileURLWithPath: cwd).lastPathComponent)
-            .font(Theme.ui(12)).lineLimit(1).truncationMode(.middle)
-        }
-        .foregroundStyle(Theme.textMuted)
-        .help("Showing the worktree at \(cwd)")
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Worktree \(URL(fileURLWithPath: cwd).lastPathComponent)")
-      }
+      if model.graph == nil || model.graph?.state == .loaded || model.graph?.state == .emptyRepo { folderButton }
       if let g = model.graph, g.state == .loaded {
         if g.isDetachedHead {
           notice("Detached HEAD", help: "Commit \(String((g.headHash ?? "HEAD").prefix(7))) is checked out, not a branch")
@@ -314,6 +484,47 @@ struct GitGraphView: View {
     }
     .padding(.leading, 16).padding(.trailing, 8)
     .frame(height: 42)
+  }
+
+  /// The folder and its branch, and the way to another of either.
+  private var folderButton: some View {
+    let graph = model.graph
+    let branch = graph?.currentBranch
+    let folder = URL(fileURLWithPath: cwd).lastPathComponent
+    return Button { switching = true } label: {
+      HStack(spacing: 5) {
+        Image(systemName: isWorktreeCheckout ? "square.stack.3d.up" : "arrow.triangle.branch").font(.system(size: 10))
+        // A worktree is usually named after its branch; saying both would only push things out.
+        if isWorktreeCheckout, branch.map({ !Self.names($0, folder) }) ?? true {
+          Text(folder).font(Theme.ui(12)).truncationMode(.middle)
+        }
+        if let branch {
+          Text(branch).font(Theme.mono(11.5)).truncationMode(.middle)
+        } else if let head = graph?.headHash {
+          Text(head.prefix(7)).font(Theme.mono(11.5))
+        }
+        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.textMuted)
+      }
+      .lineLimit(1)
+      .foregroundStyle(Theme.textDim)
+      .padding(.horizontal, 7).frame(height: 24)
+      .outlined(Theme.raised)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help("\(cwd)\nGo to another folder or branch")
+    .accessibilityLabel("Folder \(folder)" + (branch.map { ", branch \($0)" } ?? "") + ". Go to another")
+    .popover(isPresented: $switching, arrowEdge: .bottom) {
+      CheckoutSwitcher(cwd: cwd, graph: .init(
+        go: { go(to: $0) },
+        review: { appModel.reviewGitOperation($0, project: project.id, cwd: cwd) }))
+    }
+  }
+
+  private static func names(_ branch: String, _ folder: String) -> Bool {
+    let flat = { (s: String) in String(s.map { $0.isLetter || $0.isNumber ? $0 : "-" }) }
+    let a = flat(branch), b = flat(folder)
+    return a == b || a.hasSuffix(b) || b.hasSuffix(a)
   }
 
   private func notice(_ text: String, help: String) -> some View {
@@ -413,6 +624,10 @@ struct GitGraphView: View {
           }
         }
       }
+      .onChange(of: model.revealToken) {
+        guard let target = model.selectedHash else { return }
+        Task { @MainActor in withAnimation(Theme.quick) { scrollProxy.scrollTo(target) } }
+      }
       .onChange(of: model.initialScrollToken) { _, _ in
         listFocused = true
         if let target = model.selectedHash {
@@ -424,10 +639,10 @@ struct GitGraphView: View {
     }
   }
 
-  private func jumpToCommit(_ hash: String, scrollProxy: ScrollViewProxy) {
+  private func jumpToCommit(_ hash: String, branch: String? = nil, scrollProxy: ScrollViewProxy) {
     let hadFilter = !model.query.isEmpty
     model.query = ""
-    model.select(hash)
+    model.select(hash, branch: branch)
     listFocused = true
     let scroll = { withAnimation(Theme.quick) { scrollProxy.scrollTo(hash, anchor: .center) } }
     // Wait one tick for the unfiltered graph rows to mount before scrolling.
@@ -437,20 +652,43 @@ struct GitGraphView: View {
   // MARK: Branches
 
   private func branchBar(_ graph: GitGraphData, scrollProxy: ScrollViewProxy) -> some View {
-    let shownBranches = graph.branches.filter { model.showRemotes || !$0.isRemote }
+    // A few to click on. The rest are in the list, where they can be searched.
+    let shownBranches = graph.branches.filter { model.showRemotes || !$0.isRemote }.prefix(Self.quickBranches)
     let selectedHash = model.selectedNode?.commit.hash
     return HStack(spacing: 6) {
+      GitBranchPickerButton(
+        graph: graph, showRemotes: model.showRemotes,
+        onGo: { branch in
+          if graph.node(branch.tipHash) != nil {
+            jumpToCommit(branch.tipHash, scrollProxy: scrollProxy)
+          } else {
+            model.show(.branch(name: branch.name, isRemote: branch.isRemote))
+          }
+        },
+        onScope: { model.show($0) })
+        .layoutPriority(1)
+      if graph.scope != .all {
+        ChromeIconButton(symbol: "xmark", help: "Show all branches", size: 24, iconSize: 10) { model.show(.all) }
+          .accessibilityLabel("Show all branches")
+      }
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 2) {
           ForEach(shownBranches) { b in
             GitBranchButton(branch: b, main: graph.mainBranch, selected: selectedHash == b.tipHash) {
-              jumpToCommit(b.tipHash, scrollProxy: scrollProxy)
+              jumpToCommit(b.tipHash, branch: b.id, scrollProxy: scrollProxy)
             }
+            .contextMenu { GitBranchMenu(branch: b, graph: graph, worktrees: model.worktrees, perform: perform) }
           }
         }
-        .padding(.leading, 8)
       }
-      Button { model.showRemotes.toggle() } label: {
+      // More of them continue past the edge.
+      .mask {
+        HStack(spacing: 0) {
+          Color.black
+          LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 18)
+        }
+      }
+      Button { model.toggleRemotes() } label: {
         HStack(spacing: 5) {
           Image(systemName: model.showRemotes ? "checkmark.square.fill" : "square")
             .font(.system(size: 11))
@@ -470,7 +708,7 @@ struct GitGraphView: View {
       .accessibilityLabel("Graph key")
       .popover(isPresented: $keyShown, arrowEdge: .bottom) { GitGraphKey(graph: graph) }
     }
-    .padding(.trailing, 9)
+    .padding(.leading, 12).padding(.trailing, 9)
     .frame(height: 34)
   }
 
@@ -509,21 +747,30 @@ struct GitGraphView: View {
           .padding(.horizontal, 20).padding(.top, 72)
         } else if filtering {
           VStack(spacing: 0) {
-            ForEach(rows) { row($0, selected: activeSelectedHash, railWidth: 28, inlineDot: true) }
+            ForEach(rows) { row($0, graph, selected: activeSelectedHash, railWidth: 28, inlineDot: true) }
           }
         } else {
           // Eager VStack (capped at ~200 commits) avoids LazyVStack viewport-edge phase loops.
           ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
-              ForEach(graph.nodes) { row($0, selected: activeSelectedHash, railWidth: railW, inlineDot: false) }
+              ForEach(graph.nodes) { row($0, graph, selected: activeSelectedHash, railWidth: railW, inlineDot: false) }
             }
-            GitGraphCanvas(graph: graph, selectedHash: activeSelectedHash)
+            GitGraphCanvas(graph: graph, selectedHash: activeSelectedHash, showRemotes: model.showRemotes)
+            GitGraphRailHover(
+              graph: graph, selected: model.selectedNode,
+              onSelect: { node in
+                model.select(node.commit.hash)
+                listFocused = true
+              },
+              onFollow: { jumpToCommit($0.commit.hash, scrollProxy: scrollProxy) })
           }
           .padding(.top, 4).padding(.bottom, 12)
         }
 
         if graph.wasTruncated && !filtering {
-          Text("Showing the latest \(graph.commitCap) commits")
+          Text(graph.scope == .all
+            ? "Showing the latest \(graph.commitCap) commits. Show only one branch to see further back."
+            : "Showing the latest \(graph.commitCap) commits")
             .font(Theme.ui(11))
             .foregroundStyle(Theme.textMuted)
             .padding(.bottom, 14)
@@ -534,8 +781,12 @@ struct GitGraphView: View {
       .focusable()
       .focusEffectDisabled()
       .focused($listFocused)
-      .onKeyPress(.downArrow) { step(1, scrollProxy) }
-      .onKeyPress(.upArrow) { step(-1, scrollProxy) }
+      .onKeyPress(keys: [.downArrow, .upArrow]) { press in
+        let down = press.key == .downArrow
+        guard press.modifiers.contains(.option), !filtering else { return step(down ? 1 : -1, scrollProxy) }
+        if let target = model.moveAlongLine(newer: !down) { scrollProxy.scrollTo(target) }
+        return .handled
+      }
     }
   }
 
@@ -550,13 +801,17 @@ struct GitGraphView: View {
   }
 
   /// Filtered rows draw their own dot; the full graph leaves the rail to `GitGraphCanvas`.
-  private func row(_ node: GitGraphNode, selected: String?, railWidth: CGFloat, inlineDot: Bool) -> some View {
+  private func row(_ node: GitGraphNode, _ graph: GitGraphData, selected: String?, railWidth: CGFloat, inlineDot: Bool) -> some View {
     GitGraphRow(
       node: node, isSelected: selected == node.commit.hash, showRemotes: model.showRemotes,
-      railWidth: railWidth, drawInlineDot: inlineDot
+      railWidth: railWidth, drawInlineDot: inlineDot, graph: graph, worktrees: model.worktrees, perform: perform
     ) {
       model.select(node.commit.hash)
       listFocused = true
+    }
+    .contextMenu {
+      GitCommitMenu(
+        commit: node.commit, graph: graph, worktrees: model.worktrees, showRemotes: model.showRemotes, perform: perform)
     }
     .id(node.commit.hash)
   }
@@ -578,20 +833,29 @@ struct GitGraphView: View {
         if let node = model.selectedNode {
           switch tab {
           case .commit:
-            GitCommitInspector(
-              node: node,
-              graph: graph,
-              detail: model.selectedDetail,
-              loadingDetail: model.loadingDetailHash == node.commit.hash,
-              copiedHash: model.copiedHash,
-              onCopyHash: { model.copyShortHash(node.commit.shortHash) },
-              onJumpToCommit: { hash in jumpToCommit(hash, scrollProxy: scrollProxy) },
-              onShowCommands: {
-                commandCategory = .navigate
-                tab = .commands
+            VStack(spacing: 0) {
+              let tips = model.selectedBranches
+              if let branch = tips.first(where: { $0.id == model.selectedBranchID })
+                ?? tips.first(where: \.isCurrent) ?? tips.first
+              {
+                GitBranchSection(
+                  branch: branch, others: tips.filter { $0 != branch }, graph: graph, worktrees: model.worktrees,
+                  choose: { model.selectedBranchID = $0.id }, perform: perform)
+                Hairline()
               }
-            )
-            .id(node.commit.hash)
+              GitCommitInspector(
+                node: node,
+                graph: graph,
+                detail: model.selectedDetail,
+                loadingDetail: model.loadingDetailHash == node.commit.hash,
+                copiedHash: model.copiedHash,
+                onCopyHash: { model.copyShortHash(node.commit.shortHash) },
+                onJumpToCommit: { hash in jumpToCommit(hash, scrollProxy: scrollProxy) },
+                actions: tips.isEmpty ? GitGraphActions.commit(node.commit, in: graph) : [],
+                perform: perform
+              )
+              .id(node.commit.hash)
+            }
           case .commands:
             GitCommandsInspector(
               node: node,
@@ -599,7 +863,8 @@ struct GitGraphView: View {
               detail: model.selectedDetail,
               copiedCommandID: model.copiedCommandID,
               category: $commandCategory,
-              onCopy: { model.copyCommand($0) }
+              onCopy: { model.copyCommand($0) },
+              onOpenTerminal: openTerminal
             )
           }
         } else {
@@ -610,6 +875,12 @@ struct GitGraphView: View {
         }
       }
     }
+  }
+
+  /// Types the command in a new terminal here, which is behind the graph. The user runs it.
+  private func openTerminal(_ suggestion: GitCommandSuggestion) {
+    appModel.closeGitGraph()
+    appModel.openTerminal(in: cwd, typing: suggestion.command)
   }
 
   // MARK: Empty / Error State
@@ -628,7 +899,9 @@ struct GitGraphView: View {
       if !suggestions.isEmpty {
         VStack(alignment: .leading, spacing: 14) {
           ForEach(suggestions) { s in
-            GitCommandRow(suggestion: s, copied: model.copiedCommandID == s.id) { model.copyCommand(s) }
+            GitCommandRow(suggestion: s, copied: model.copiedCommandID == s.id, onOpenTerminal: { openTerminal(s) }) {
+              model.copyCommand(s)
+            }
           }
         }
         .frame(maxWidth: 420)
@@ -696,6 +969,9 @@ private struct GitGraphRow: View {
   let showRemotes: Bool
   let railWidth: CGFloat
   let drawInlineDot: Bool
+  let graph: GitGraphData
+  let worktrees: [GitWorktree]
+  let perform: (GitGraphAction) -> Void
   let onSelect: () -> Void
   @State private var hover = false
 
@@ -758,13 +1034,24 @@ private struct GitGraphRow: View {
     let c = node.commit
     let hidden = labels.dropFirst(count).map(\.ref.name)
     return HStack(spacing: 7) {
-      ForEach(labels.prefix(count)) { GitRefLabelView(label: $0, laneColor: laneColor) }
+      ForEach(labels.prefix(count)) { label in
+        GitRefLabelView(label: label, laneColor: laneColor)
+          .contextMenu {
+            GitRefMenu(
+              ref: label.ref, commit: c, graph: graph, worktrees: worktrees, showRemotes: showRemotes, perform: perform)
+          }
+      }
       if !hidden.isEmpty {
         Text("+\(hidden.count)")
           .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
           .fixedSize()
           .help(hidden.joined(separator: "\n"))
           .accessibilityLabel("and " + hidden.joined(separator: ", "))
+      }
+      // Filtered rows have no rail to follow, so each says which branch it is on.
+      if drawInlineDot, labels.isEmpty, let line = node.lineName {
+        Text(line.middleTruncated(to: 28)).font(Theme.mono(10.5)).foregroundStyle(laneColor)
+          .lineLimit(1).fixedSize()
       }
       // A small ideal width: the author gives way before a name is dropped.
       Text(c.isMerge ? (c.author.isEmpty ? "Merge" : "\(c.author) · merge") : c.author)

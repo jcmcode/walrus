@@ -11,7 +11,8 @@ struct MarkdownLineJump: Equatable {
 }
 
 /// One file (or an unsaved new markdown one) open in the editor panel: markdown and CSV with
-/// a preview, any other text file in the code editor (`CodeEditorView`).
+/// a preview, pictures and PDFs in a viewer (`MediaViewer`), any other text file in the code
+/// editor (`CodeEditorView`).
 ///
 /// Unlike notes, nothing is written until the user saves: an agent may still be writing its
 /// artifact, and an autosave would race it. A clean document follows the file as the agent
@@ -108,7 +109,7 @@ final class MarkdownDocument: Identifiable {
     untitledTitle = url.lastPathComponent
     defaultDirectory = url.deletingLastPathComponent()
     self.mode = mode
-    if isCode { self.mode = .edit }
+    if isCode, !(isSVG && mode == .preview) { self.mode = .edit }
   }
 
   init(untitled title: String, directory: URL?) {
@@ -123,17 +124,101 @@ final class MarkdownDocument: Identifiable {
   var isCSV: Bool { url.map { CSVTable.isCSV($0.path) } ?? false }
   /// Shown in the code editor: any saved file without a preview of its own. A document that
   /// has no file yet is markdown until it is saved under another name.
-  var isCode: Bool { url.map { !CSVTable.isCSV($0.path) && !FileReference.isMarkdown($0.path) } ?? false }
+  var isCode: Bool { url.map(Self.isCode) ?? false }
+  static func isCode(_ url: URL) -> Bool {
+    !CSVTable.isCSV(url.path) && !FileReference.isMarkdown(url.path) && FileViewer.of(url.path) == nil
+  }
+  /// A picture or PDF: shown, never edited or saved.
+  var isMedia: Bool { url.map { FileViewer.of($0.path) != nil } ?? false }
+  /// Code that is also a picture: it opens drawn, with its code one click away.
+  var isSVG: Bool { url.map { FileViewer.isSVG($0.path) } ?? false }
+  /// What a picture or PDF is shown in, once it has been read.
+  private(set) var media: MediaViewer?
+  /// What an SVG's preview is drawn in.
+  @ObservationIgnored private(set) lazy var drawing = MediaViewer(pdf: false)
+  /// The SVG as it stands can't be drawn.
+  var drawingFailed = false
+  @ObservationIgnored private var mediaRead: Task<MediaRead, Never>?
+  /// The viewer on screen, if that is what the tab shows.
+  var shownViewer: MediaViewer? {
+    guard loaded, loadError == nil else { return nil }
+    return isMedia ? media : isSVG && mode == .preview && !drawingFailed ? drawing : nil
+  }
   /// The code editor is what its tab shows: not while it is read, or when it can't be.
-  var showsCodeEditor: Bool { isCode && loaded && loadError == nil }
+  var showsCodeEditor: Bool { isCode && loaded && loadError == nil && !(isSVG && mode == .preview) }
   /// Compared byte for byte. Two spellings of an accent are the same prose, but in code and
   /// data they are an edit that has to be saved.
   private var isExact: Bool { isCSV || isCode }
   var language: Language { url.map { Language.detect(path: $0.path) } ?? .markdown }
 
-  /// The code editor's view, kept with the document so switching tabs keeps the caret, the
-  /// scroll position and the undo history.
-  @ObservationIgnored private(set) lazy var editor = CodeEditorHost(self)
+  /// The code editor's views, kept with the document so switching tabs keeps the caret, the
+  /// scroll position and the undo history: one per pane showing the file, all on one text. They
+  /// live as long as the document, because undo steps name the view they were typed in.
+  @ObservationIgnored private(set) var editors: [CodeEditorHost] = []
+  /// The one in use: its caret is `caret`, and it is what menus and agent hand-offs act on.
+  @ObservationIgnored private var usedEditor: CodeEditorHost?
+  var editor: CodeEditorHost {
+    if let usedEditor { return usedEditor }
+    let host = CodeEditorHost(self)
+    editors.append(host)
+    usedEditor = host
+    return host
+  }
+  /// The language server helping with this file, while there is one (`LanguageServers`).
+  @ObservationIgnored weak var server: LanguageServerClient?
+  @ObservationIgnored private var homes: Set<UUID> = []
+  /// The pane `use` named, which may have no view of the file yet.
+  @ObservationIgnored private var usedPane: UUID?
+  /// Panes it is on screen in, so the server is told when the last one goes.
+  @ObservationIgnored var mounts = 0
+
+  /// `pane`'s own view of the text: the one it has, else one whose pane is gone (a tab that was
+  /// moved brings its editor along), else another on the same text, at the same place.
+  func editor(in pane: UUID) -> CodeEditorHost {
+    let first = editor
+    if let own = editors.first(where: { $0.pane == pane }) { return own }
+    // A pane the tab has just left draws once more on its way out.
+    guard homes.contains(pane) else { return first }
+    let host = editors.first { $0.pane == nil } ?? {
+      let new = CodeEditorHost(self, beside: first)
+      editors.append(new)
+      return new
+    }()
+    host.pane = pane
+    if pane == usedPane, host !== usedEditor {
+      usedEditor = host
+      DispatchQueue.main.async { host.caretMoved() }  // not while the view that asked is drawn
+    }
+    return host
+  }
+
+  /// `panes` are the ones with a tab for this file now. The editors of others are free.
+  func keepEditors(for panes: Set<UUID>) {
+    homes = panes
+    for host in editors where host.pane.map({ !panes.contains($0) }) == true {
+      host.pane = nil
+      host.ask.remove()  // a question asked there goes on in a pane that still has the file
+    }
+    if usedPane.map(panes.contains) == false { usedPane = nil }
+    // The one in use has gone, and another pane still shows the file.
+    if let usedEditor, usedEditor.pane == nil, let other = editors.first(where: { $0.pane != nil }) {
+      self.usedEditor = other
+      other.caretMoved()
+    }
+  }
+
+  func uses(_ host: CodeEditorHost) -> Bool { usedEditor === host }
+
+  /// `pane` has the user's attention. Its view is made now if it is yet to be shown there. (The
+  /// very first is made when the file is.)
+  func use(_ pane: UUID) {
+    usedPane = pane
+    guard isCode, !editors.isEmpty else { return }
+    let host = editor(in: pane)
+    guard host !== usedEditor else { return }
+    usedEditor = host
+    host.caretMoved()
+  }
   /// The lines the caret or selection is on, for the status bar and agent hand-offs. Set
   /// only when it changes, so moving along a line redraws nothing.
   var caret = EditorCaret()
@@ -157,21 +242,38 @@ final class MarkdownDocument: Identifiable {
   /// Save As gave it another file.
   @ObservationIgnored var onMoved: ((MarkdownDocument) -> Void)?
   @ObservationIgnored var onClose: ((MarkdownDocument) -> Void)?
-  /// "Ask Agent" is open under the editor. On the document, so switching tabs keeps it.
-  var asking = false
+  /// "Ask Agent" is open at the selection. On the document, so switching tabs keeps it.
+  var asking = false { didSet { if !asking { askTarget = nil } } }
+  /// Who the user picked there, for as long as it is open. Nil goes to the chat in front.
+  var askTarget: AppModel.EditorAskTarget?
+  /// The pane it was opened in. With the file on show in two, the question is about that one's
+  /// selection.
+  var askPane: UUID?
   /// Bumped to open it, or to give it the keyboard when it already is.
-  var askRequests = 0 { didSet { asking = true } }
+  var askRequests = 0 {
+    didSet {
+      askPane = usedEditor?.pane
+      asking = true
+    }
+  }
+  /// The request the keyboard was last given for: a card that only comes back on screen (its
+  /// pane had no room for a while) mustn't take it from where the user is.
+  @ObservationIgnored var askServed = 0
   /// What was typed there and not sent yet. On the document, so switching tabs keeps it.
   var askText = "" {
     didSet { if askText != oldValue, let url { onAskText?(url.path, askText) } }
   }
+  /// It is being handed over, and why the last try failed. Here because the card can be closed
+  /// meanwhile, and the question must be neither sent twice nor lost quietly.
+  var askWorking = false
+  var askError: String?
   @ObservationIgnored var onAskText: ((String, String) -> Void)?
   /// Says why a file can't be written right now (its worktree is missing or being removed).
   /// Saving would recreate the folder and leave it in the way of the real one.
   @ObservationIgnored var writeBlocker: ((URL) -> String?)?
   /// The text on screen is the document's real content, so writing it can't blank a file
   /// that failed to load or hasn't loaded yet.
-  var canSave: Bool { isUntitled || (loaded && loadError == nil) }
+  var canSave: Bool { isUntitled || (loaded && loadError == nil && !isMedia) }
   /// Unsaved edits. A new document counts once it has any text.
   var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && buffer.isDirty) }
   var title: String { url?.lastPathComponent ?? untitledTitle }
@@ -183,6 +285,10 @@ final class MarkdownDocument: Identifiable {
   func load() {
     guard let url, !loaded, watcher == nil else { return }
     if let restoredLine, isCode { jumpTo(line: restoredLine) }
+    if isMedia {
+      readMedia()
+      return watch()
+    }
     if Snapshots.requested != nil {
       accept(ScratchDocument.read(url))
     } else {
@@ -202,8 +308,10 @@ final class MarkdownDocument: Identifiable {
     watcher?.cancel()
     watcher = nil
     readGeneration += 1
+    mediaRead?.cancel()
+    media = nil
     onClose?(self)
-    if isCode { editor.close() }
+    for editor in editors { editor.close() }
   }
 
   private func watch() {
@@ -214,6 +322,7 @@ final class MarkdownDocument: Identifiable {
 
   private func diskChanged() {
     guard let url else { return }
+    if isMedia { return readMedia() }
     let generation = beginRead()
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) { ScratchDocument.read(url) }.value
@@ -242,6 +351,40 @@ final class MarkdownDocument: Identifiable {
         self.replace(with: disk, target: target)
       }
     }
+  }
+
+  /// Read a picture or PDF, and again each time it is rewritten.
+  private func readMedia() {
+    guard let url else { return }
+    let generation = beginRead()
+    mediaRead?.cancel()
+    let read = Task.detached(priority: .userInitiated) { MediaRead.read(url) }
+    mediaRead = read
+    Task { [weak self] in
+      let result = await read.value
+      guard let self, self.readGeneration == generation, self.url == url else { return }
+      self.reading = nil
+      self.accept(result)
+    }
+  }
+
+  private func accept(_ result: MediaRead) {
+    loaded = true
+    if case .failed(let error, let gone) = result.content {
+      missing = gone
+      loadError = error
+      return
+    }
+    let viewer = media ?? MediaViewer(pdf: url.map { FileViewer.of($0.path) == .pdf } ?? false)
+    switch result.content {
+    case .failed: return
+    case .picture(let image): viewer.show(image, bytes: result.bytes)
+    case .pdf(let pdf): viewer.show(pdf, bytes: result.bytes)
+    }
+    missing = false
+    loadError = nil
+    restored = false
+    media = viewer
   }
 
   private func accept(_ result: ScratchDocument.DiskRead) {
@@ -276,6 +419,10 @@ final class MarkdownDocument: Identifiable {
   /// Take the file's current contents, dropping unsaved edits.
   func reloadFromDisk() {
     guard let url else { return }
+    if isMedia {
+      readMedia()
+      return watch()  // it may have given up while the file was missing
+    }
     let generation = beginRead(), asked = textRevision
     Task { [weak self] in
       let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
@@ -409,7 +556,14 @@ final class MarkdownDocument: Identifiable {
     flagged = nil
     let moved = url != dest.standardizedFileURL
     if moved { onMoved?(self) }
+    let wasCode = isCode
     url = dest.standardizedFileURL
+    if wasCode, !isCode {
+      // Its editor goes off screen for good, and `close()` won't know it had one. What it shows
+      // holds the document, which holds it.
+      asking = false
+      for editor in editors { editor.close() }
+    }
     buffer.saved(snapshot, csv: isExact)
     loadError = nil
     loaded = true
@@ -417,8 +571,17 @@ final class MarkdownDocument: Identifiable {
     if moved {
       watch()
       if isCode { mode = .edit }
+      if isMedia { reloadFromDisk() }  // text saved under a picture's name
     }
     return true
+  }
+
+  /// What Settings > Editor asks of a save, as an edit ⌘Z takes back. Code only: two spaces at
+  /// the end of a markdown line are a line break, and in a CSV they are data.
+  /// `dest` counts as well as the file it was: Save As can turn one into the other.
+  func tidy(for dest: URL? = nil) {
+    // Not what is on screen: an SVG can be saved while it is drawn.
+    if isCode, loaded, loadError == nil, dest.map(Self.isCode) != false { editor.tidy() }
   }
 
   /// Suggested file name for Save: a new document's first heading, else its title.
@@ -441,10 +604,18 @@ enum MarkdownPanelActions {
   ///
   /// The disk check runs off the main thread, so `done` can come later. `blocking` keeps the
   /// synchronous check for quit and project removal, which need the answer before they return.
+  ///
+  /// `tidy` is for the user's own Save: a file written on the way to something else (handed to
+  /// an agent) is written as it is.
   static func save(
-    _ doc: MarkdownDocument, in window: NSWindow?, blocking: Bool = false,
+    _ doc: MarkdownDocument, in window: NSWindow?, blocking: Bool = false, tidy: Bool = false,
     done: @escaping (Bool) -> Void = { _ in }
   ) {
+    /// Settings > Editor's edits are part of what is written, so they are made at the last moment.
+    func write() -> Bool {
+      if tidy { doc.tidy() }
+      return doc.write()
+    }
     guard doc.canSave else { return done(false) }
     if doc.isUntitled { return saveAs(doc, in: window, done: done) }
     guard doc.isDirty else { return done(true) }
@@ -463,7 +634,7 @@ enum MarkdownPanelActions {
       // Saved, reloaded or closed while the file was being read.
       guard doc.canSave else { return finish(false) }
       guard doc.isDirty else { return finish(true) }
-      guard conflict else { return finish(doc.write()) }
+      guard conflict else { return finish(write()) }
       let alert = NSAlert()
       alert.messageText = "\(doc.title) changed on disk"
       alert.informativeText = "Something else (perhaps an agent) wrote this file after you opened it. Saving replaces that version with yours."
@@ -471,7 +642,7 @@ enum MarkdownPanelActions {
       let overwrite = alert.addButton(withTitle: "Overwrite")
       overwrite.hasDestructiveAction = true
       alert.run(on: window) { response in
-        finish(response == .alertSecondButtonReturn ? doc.write() : false)
+        finish(response == .alertSecondButtonReturn ? write() : false)
       }
     }
     if blocking { return proceed(doc.diskConflict()) }
@@ -493,6 +664,7 @@ enum MarkdownPanelActions {
     panel.isExtensionHidden = false
     let finish: (NSApplication.ModalResponse) -> Void = { response in
       guard response == .OK, let dest = panel.url else { return done(false) }
+      doc.tidy(for: dest)
       done(doc.write(to: dest))
     }
     if let window, window.attachedSheet == nil {

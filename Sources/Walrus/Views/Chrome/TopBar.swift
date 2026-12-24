@@ -3,7 +3,7 @@ import WalrusCore
 
 /// The single full-width window bar (the system title bar/toolbar is hidden).
 ///
-///   [traffic lights · sidebar toggle] [● title  agent  branch] [ search ⌘K ] [terminal browser tools | bell]
+///   [traffic lights · sidebar toggle · Agents|Code] [● title  agent  branch] [ search ⌘K ] [terminal browser tools | bell]
 ///
 /// It holds what opens beside the chat; the chat's code and git are in the `ActivityRail`, and
 /// everything else is named in `ToolsButton`.
@@ -21,6 +21,8 @@ struct TopBar: View {
 
   private static let button: CGFloat = 28
   private static let spacing: CGFloat = 2
+  /// Between the sidebar button and the view switch.
+  private static let switchGap: CGFloat = 6
   /// Room the title needs before the project is named beside it.
   private static let projectRoom: CGFloat = 420
   /// Glass themes wrap the trailing actions in a glass capsule with this side padding.
@@ -28,38 +30,38 @@ struct TopBar: View {
 
   private var namesProject: Bool { !sidebarVisible || model.showsThreadList || model.showsFiles }
   private var leadingInset: CGFloat { fullScreen ? 8 : Theme.trafficLightsWidth }
-  private var segmentWidth: CGFloat {
-    sidebarVisible ? max(sidebarWidth, leadingInset + 60) : leadingInset + Self.button + 8
+  /// The leading segment: the sidebar's width, or just its controls when there is no sidebar.
+  private func segmentWidth(labels: Bool) -> CGFloat {
+    let controls = leadingInset + Self.button
+      + (model.projects.isEmpty ? 0 : Self.switchGap + ViewSwitch.width(labels: labels)) + 8
+    return sidebarVisible ? max(sidebarWidth, controls) : controls
   }
 
   var body: some View {
     GeometryReader { geo in
-      let contentStart = segmentWidth + 1 + 12  // + divider + leading padding
       // A thread title needs room; plain crumbs ("walrus", New chat, GitHub, Git Graph) need much less.
       let showsThread = model.chromeThread != nil && model.githubProject == nil
         && model.gitGraphProject == nil && !model.showingNewChat
       // When the project switcher is hidden, the search field
       // gives way until the project fits too.
       let minLeading: CGFloat = !showsThread ? 170 : namesProject ? Self.projectRoom : 300
-      let collapsedSearch = Self.layout(
-        geo.size.width, contentStart, trailingWidth(search: false, labels: true), minLeading
-      ).searchWidth == nil
-      // The view switch keeps its names while the title keeps its room.
-      let labels = !collapsedSearch || Self.layout(
-        geo.size.width, contentStart, trailingWidth(search: true, labels: true), minLeading
-      ).leadingMaxWidth >= (showsThread ? 300 : 170)
-      let layout = Self.layout(
-        geo.size.width, contentStart, trailingWidth(search: collapsedSearch, labels: labels), minLeading)
+      // The view switch keeps its names while they fit: over the sidebar, in its width; without
+      // one, while the title keeps its room.
+      let labels = sidebarVisible
+        ? segmentWidth(labels: true) <= sidebarWidth
+        : layout(geo.size.width, labels: true, minLeading).leadingMaxWidth >= (showsThread ? 300 : 170)
+      let layout = layout(geo.size.width, labels: labels, minLeading)
+      let collapsedSearch = layout.searchWidth == nil
       ZStack(alignment: .topLeading) {
         HStack(spacing: 0) {
-          sidebarSegment
-            .frame(width: segmentWidth, alignment: .leading)
+          sidebarSegment(labels: labels)
+            .frame(width: segmentWidth(labels: labels), alignment: .leading)
           Color.clear.frame(width: 1)
           leadingCluster(room: layout.leadingMaxWidth)
             .frame(maxWidth: layout.leadingMaxWidth, alignment: .leading)
             .padding(.leading, 12)
           Spacer(minLength: 0)
-          trailing(searchCollapsed: collapsedSearch, labels: labels)
+          trailing(searchCollapsed: collapsedSearch)
             .padding(.horizontal, Theme.isGlass ? Self.glassPad : 0)
             .frame(height: Theme.isGlass ? Theme.topBarHeight - 6 : nil)
             .themedSurface(.controls, in: Capsule())
@@ -79,29 +81,35 @@ struct TopBar: View {
     .themedSurface(.bar)
   }
 
-  private static func layout(
-    _ width: CGFloat, _ start: CGFloat, _ trailing: CGFloat, _ minLeading: CGFloat
-  ) -> TopBarLayout {
-    TopBarLayout.compute(
-      width: width, contentStart: start, trailingWidth: trailing, preferredSearch: 300, minSearch: 170,
-      minLeading: minLeading)
+  /// Lays out the bar with the search field, or with its icon among the actions when it doesn't fit.
+  private func layout(_ width: CGFloat, labels: Bool, _ minLeading: CGFloat) -> TopBarLayout {
+    func compute(searchCollapsed: Bool) -> TopBarLayout {
+      TopBarLayout.compute(
+        width: width, contentStart: segmentWidth(labels: labels) + 1 + 12,  // + divider + leading padding
+        trailingWidth: trailingWidth(search: searchCollapsed), preferredSearch: 300, minSearch: 170,
+        minLeading: minLeading)
+    }
+    let open = compute(searchCollapsed: false)
+    guard open.searchWidth == nil else { return open }
+    var collapsed = compute(searchCollapsed: true)
+    collapsed.searchWidth = nil
+    return collapsed
   }
 
   /// Trailing cluster width for TopBarLayout (keep in sync with `trailing`).
-  private func trailingWidth(search collapsed: Bool, labels: Bool) -> CGFloat {
+  private func trailingWidth(search collapsed: Bool) -> CGFloat {
     // terminal, browser, status (when shown), tools (+ search when collapsed).
     // Chat ⇄ Terminal UI lives in each chat pane (ThreadModeSwitch).
     let count: CGFloat = (collapsed ? 4 : 3) + (showsStatusButton ? 1 : 0)
     // + hairline separator and the notifications bell.
     let glassExtra: CGFloat = Theme.isGlass ? 2 * Self.glassPad - 3 : 0
-    let views = model.projects.isEmpty ? 0 : ViewSwitch.width(labels: labels) + 8
-    return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra + views
+    return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra
   }
 
   // MARK: Leading segment (over the sidebar)
 
-  private var sidebarSegment: some View {
-    HStack(spacing: 2) {
+  private func sidebarSegment(labels: Bool) -> some View {
+    HStack(spacing: 0) {
       Color.clear.frame(width: leadingInset)
       ChromeIconButton(
         symbol: "sidebar.left", help: model.columnShown ? "Collapse sidebar (⌃⌘S)" : "Expand sidebar (⌃⌘S)",
@@ -111,6 +119,7 @@ struct TopBar: View {
       }
       .accessibilityLabel(model.columnShown ? "Collapse sidebar" : "Expand sidebar")
       .keyboardShortcut("s", modifiers: [.command, .control])
+      if !model.projects.isEmpty { ViewSwitch(labels: labels).padding(.leading, Self.switchGap) }
     }
   }
 
@@ -120,9 +129,11 @@ struct TopBar: View {
     if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "GitHub issues & pull requests", symbol: "tray.full")
     } else if let pid = model.gitGraphProject, let p = model.projects.first(where: { $0.id == pid }) {
-      crumb(p.name, detail: "Git branch graph", symbol: "point.topleft.down.to.point.bottomright.curvepath")
+      crumb(
+        p.name, detail: model.graphShowsCode ? "Code map" : "Git branch graph",
+        symbol: model.graphShowsCode ? "map" : "point.topleft.down.to.point.bottomright.curvepath")
     } else if let p = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
-      ?? (model.config.unifiedByDefault && model.workspace.root == nil ? model.newThreadTarget : nil)
+      ?? (model.config.unifiedByDefault && model.workspace.root == nil && !model.codeHidesPanes ? model.newThreadTarget : nil)
     {
       crumb(p.name, detail: "New chat", symbol: "square.and.pencil")
     } else if let t = model.chromeThread {
@@ -135,7 +146,7 @@ struct TopBar: View {
           Text("/").font(Theme.ui(12)).foregroundStyle(Theme.textFaint)
         }
         ThreadTitleCluster(
-          thread: t, session: model.existingSession(t.id), branch: git.summary?.branch,
+          thread: t, session: model.existingSession(t.id), branch: git.summary(in: model.workPlace?.cwd)?.branch,
           room: room - (project != nil ? 120 : 0))
       }
     } else if let p = model.activeProject {
@@ -192,9 +203,8 @@ struct TopBar: View {
     .modifier(StatusPopover(model: model))
   }
 
-  private func trailing(searchCollapsed: Bool, labels: Bool) -> some View {
+  private func trailing(searchCollapsed: Bool) -> some View {
     HStack(spacing: Self.spacing) {
-      if !model.projects.isEmpty { ViewSwitch(labels: labels).padding(.trailing, 8) }
       if searchCollapsed {
         ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.showPalette.toggle() }
       }
@@ -242,8 +252,9 @@ struct ViewSwitch: View {
   @Environment(AppModel.self) private var model
   let labels: Bool
 
-  /// Fixed, because the top bar's layout is worked out from it.
-  static func width(labels: Bool) -> CGFloat { labels ? 148 : 66 }
+  /// Fixed, because the top bar's layout is worked out from it. Names stand without their
+  /// symbols so they fit over a sidebar of the default width.
+  static func width(labels: Bool) -> CGFloat { labels ? 130 : 66 }
 
   var body: some View {
     let code = model.showingCode
@@ -268,8 +279,11 @@ struct ViewSwitch: View {
   ) -> some View {
     Button(action: action) {
       HStack(spacing: 5) {
-        Image(systemName: symbol).font(.system(size: 10.5, weight: .medium))
-        if labels { Text(title).font(Theme.ui(11.5, on ? .semibold : .medium)).fixedSize() }
+        if labels {
+          Text(title).font(Theme.ui(11.5, on ? .semibold : .medium)).fixedSize()
+        } else {
+          Image(systemName: symbol).font(.system(size: 10.5, weight: .medium))
+        }
         if dot { Circle().fill(Theme.amber).frame(width: 5, height: 5) }
       }
       .foregroundStyle(on ? Theme.text : Theme.textMuted)
@@ -308,11 +322,13 @@ struct ThreadTitleCluster: View {
   let thread: ThreadInfo
   let session: ThreadSession?
   var branch: String?
+  @State private var switching = false
   var room: CGFloat = .infinity
 
   var body: some View {
     let showModel = room >= 470
-    let branchName = room >= 430 ? (thread.branch ?? branch) : nil
+    let place = model.workPlace
+    let branchName = room >= 430 ? (branch ?? (place?.cwd == thread.cwd ? thread.branch : nil)) : nil
     HStack(spacing: 8) {
       StatusDot(status: session?.status ?? .idle)
       Text(thread.title)
@@ -328,15 +344,18 @@ struct ThreadTitleCluster: View {
       agentBadge(showModel: showModel)
         .fixedSize()
         .layoutPriority(3)
-      if let b = branchName {
-        ChromeChip(
-          text: Self.middleTruncate(b, 22),
-          symbol: thread.isWorktree ? "square.stack.3d.up" : "arrow.triangle.branch",
-          mono: true, color: Theme.textDim
-        )
+      if let b = branchName, let place {
+        Button { switching = true } label: {
+          ChromeChip(
+            text: Self.middleTruncate(b, 22),
+            symbol: place.cwd == model.activeProject?.path ? "arrow.triangle.branch" : "square.stack.3d.up",
+            mono: true, color: Theme.textDim)
+        }
+        .buttonStyle(.plain)
         .fixedSize()
         .layoutPriority(2)
-        .help(thread.isWorktree ? "Worktree · \(thread.cwd)" : "Branch \(b)")
+        .help("Switch checkout or branch · \(place.cwd)")
+        .popover(isPresented: $switching) { CheckoutSwitcher(cwd: place.cwd) }
       }
     }
   }

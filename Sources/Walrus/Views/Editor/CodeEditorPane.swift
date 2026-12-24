@@ -2,41 +2,63 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A code file in the editor panel: the text, "Ask Agent" when it is open, and a status bar.
+/// A code file in the editor panel: the text, with "Ask Agent" over it when open, and a status bar.
 struct CodeEditorPane: View {
   let doc: MarkdownDocument
   let dock: MarkdownDock
+  let pane: UUID
   let width: CGFloat
   @Environment(AppModel.self) private var model
-  @AppStorage("editorWraps") private var wraps = false
   @State private var goingToLine = false
 
+  /// This pane's own view of the file.
+  private var host: CodeEditorHost { doc.editor(in: pane) }
+  private var inUse: Bool { dock.focused && dock.panes.focused == pane }
+
+  /// "Ask Agent" is about one pane's selection, and stays there while that pane has the file.
+  /// After that it goes on in the one that acts for it.
+  private var asksHere: Bool {
+    let holders = dock.panes.panes(holding: doc.id)
+    if let asked = doc.askPane, holders.contains(asked) { return asked == pane }
+    return dock.panes.leads(pane, for: doc.id)
+  }
+
   var body: some View {
+    let host = host, leads = dock.panes.leads(pane, for: doc.id)
     VStack(spacing: 0) {
-      CodeEditorView(doc: doc, focus: dock.focused, focusRequests: dock.focusRequests, wraps: wraps)
+      CodeEditorView(
+        host: host, focus: inUse, focusRequests: dock.focusRequests,
+        wantsKeyboard: { [dock, pane] in dock.focused && dock.panes.focused == pane }, leads: leads,
+        settings: model.config.editor, asking: doc.asking && asksHere, closeAsk: close)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-      if doc.asking {
-        EditorAskPanel(doc: doc) { close() }
-      }
       Hairline()
       statusBar
     }
     // Attached while on screen; a server nobody looks at is stopped after a while.
     .task(id: LanguageKey(url: doc.url, on: model.usesLanguageServers, trusted: model.allowsIntelligence(doc))) { await model.attachLanguageServer(doc) }
-    .onDisappear { model.languageServers.hidden(doc) }
-    .onAppear { doc.editor.onGoToLine = { goingToLine = true } }
+    .onDisappear {
+      doc.mounts -= 1
+      if doc.mounts <= 0 { model.languageServers.hidden(doc) }
+    }
+    .onAppear {
+      doc.mounts += 1
+      host.onGoToLine = { goingToLine = true }
+      host.onKeyboard = { [weak dock, pane] in
+        if let dock, dock.panes.focused != pane { dock.focusPane(pane) }
+      }
+    }
     .task {
       // Commits, checkouts and branch switches change what the marks compare with, and none
       // of them touch this file. The check is one `git rev-parse` unless HEAD's copy changed.
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(5))
-        if !Task.isCancelled, AppActivity.shared.isForeground { doc.editor.refreshMarks() }
+        if !Task.isCancelled, AppActivity.shared.isForeground, dock.panes.leads(pane, for: doc.id) { host.refreshMarks() }
       }
     }
     .background {
-      if dock.focused {
+      if inUse {
         Group {
-          // `focused` can outlast the keyboard (a drawer opened over it). The editor's other
+          // `focused` can outlast the keyboard (a terminal took it). The editor's other
           // keys are the text view's own, so they never reach past it.
           Button("Ask Agent") {
             if let window = model.mainWindow, MarkdownPanelHitArea.holdsKeyboard(in: window) { doc.askRequests += 1 }
@@ -50,8 +72,9 @@ struct CodeEditorPane: View {
 
   private func close() {
     doc.asking = false
+    doc.askError = nil
     dock.focused = true
-    doc.editor.takeKeyboard()
+    host.takeKeyboard()
   }
 
   private var statusBar: some View {
@@ -62,8 +85,8 @@ struct CodeEditorPane: View {
           GoToLine { line in
             goingToLine = false
             if let line {
-              doc.editor.reveal(line: line)
-              DispatchQueue.main.async { doc.editor.takeKeyboard() }
+              host.reveal(line: line)
+              DispatchQueue.main.async { host.takeKeyboard() }
             }
           }
         }
@@ -77,23 +100,18 @@ struct CodeEditorPane: View {
       }
       problemCount
       if width >= 460 { EditorLanguageLabel(doc: doc) }
-      if width >= 380 {
-        Button { wraps.toggle() } label: {
-          Image(systemName: "text.word.spacing").foregroundStyle(wraps ? Theme.accent : Theme.textMuted)
-        }
-        .help(wraps ? "Stop wrapping long lines" : "Wrap long lines")
-        .accessibilityLabel("Wrap long lines")
-      }
+      EditorTextMenu()
       Spacer(minLength: 4)
-      Button { if doc.asking { close() } else { doc.askRequests += 1 } } label: {
+      Button { if doc.asking, asksHere { close() } else { doc.askRequests += 1 } } label: {
         HStack(spacing: 4) {
           Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
-          Text("Ask Agent").font(Theme.ui(11, .semibold))
-          KeyHint("⌘L")
+          if width >= 300 { Text("Ask Agent").font(Theme.ui(11, .semibold)) }
+          if width >= 380 { KeyHint("⌘L") }
         }
         .foregroundStyle(Theme.accent)
       }
-      .help("Hand this file, or the selected lines, to an agent")
+      .help("Hand this file, or the selected lines, to an agent (⌘L)")
+      .accessibilityLabel("Ask Agent")
     }
     .buttonStyle(.plain)
     .font(Theme.ui(11))
@@ -114,7 +132,7 @@ struct CodeEditorPane: View {
     let errors = doc.problems.filter { $0.severity == .error }.count
     let warnings = doc.problems.filter { $0.severity == .warning }.count
     if errors + warnings > 0 {
-      Button { doc.editor.nextProblem() } label: {
+      Button { host.nextProblem() } label: {
         HStack(spacing: 6) {
           if errors > 0 { Label("\(errors)", systemImage: "xmark.octagon.fill").foregroundStyle(Theme.red) }
           if warnings > 0 { Label("\(warnings)", systemImage: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber) }
@@ -127,16 +145,49 @@ struct CodeEditorPane: View {
   }
 
   private func step(_ symbol: String, _ help: String, _ delta: Int) -> some View {
-    Button { doc.editor.step(delta) } label: {
+    Button { host.step(delta) } label: {
       Image(systemName: symbol).font(.system(size: 9, weight: .bold)).frame(width: 14, height: 16).contentShape(Rectangle())
     }
     .help(help).accessibilityLabel(help)
   }
 
   private var position: String {
-    let caret = doc.caret
+    let caret = host.shown.caret
     guard caret.selected else { return "Line \(caret.lines.lowerBound)" }
     return caret.lines.count == 1 ? "Line \(caret.lines.lowerBound) selected" : "\(caret.lines.count) lines selected"
+  }
+}
+
+/// How code looks, where it is read: the size, wrapping, and the way to the rest.
+private struct EditorTextMenu: View {
+  @Environment(AppModel.self) private var model
+  @Environment(\.openSettings) private var openSettings
+  @AppStorage(SettingsTab.selectionKey) private var settingsTab = SettingsTab.general
+
+  var body: some View {
+    let settings = model.config.editor
+    Menu {
+      Section("Text: \(EditorSettingsPage.points(settings.fontSize))") {
+        Button("Larger (⌘+)") { model.zoomEditor(1) }.disabled(settings.fontSize >= EditorSettings.sizes.upperBound)
+        Button("Smaller (⌘−)") { model.zoomEditor(-1) }.disabled(settings.fontSize <= EditorSettings.sizes.lowerBound)
+        Button("Default Size (⌘0)") { model.zoomEditor(nil) }.disabled(settings.fontSize == EditorSettings.defaultSize)
+      }
+      Toggle("Wrap Long Lines", isOn: Binding(
+        get: { model.config.editor.wraps }, set: { on in model.changeEditor { $0.wraps = on } }))
+      Divider()
+      Button("Editor Settings…") {
+        settingsTab = .editor
+        openSettings()
+      }
+    } label: {
+      Text("Aa").font(Theme.ui(11, .medium)).foregroundStyle(Theme.textMuted)
+        .frame(height: 20).contentShape(Rectangle())
+    }
+    .menuStyle(.button).buttonStyle(.plain)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .help("Text size and wrapping")
+    .accessibilityLabel("Text size and wrapping")
   }
 }
 
@@ -156,172 +207,6 @@ private struct GoToLine: View {
   }
 }
 
-/// "What should the agent do with these lines?", docked under the text so the code being
-/// asked about stays in view.
-struct EditorAskPanel: View {
-  @Environment(AppModel.self) private var model
-  @Bindable var doc: MarkdownDocument
-  let close: () -> Void
-  /// Found once per opening and after a chat change: it looks at every chat's folder.
-  @State private var chats: [ThreadInfo] = []
-  /// The user's own pick; without one the first chat, so it follows the pane in front.
-  @State private var picked: AppModel.EditorAskTarget?
-  @State private var outcome: AppModel.EditorAskOutcome?
-  @State private var working = false
-  @FocusState private var focused: Bool
-
-  private var target: AppModel.EditorAskTarget? {
-    if let picked {
-      if case .chat(let id) = picked, !chats.contains(where: { $0.id == id }) {} else { return picked }
-    }
-    return chats.first.map { .chat($0.id) } ?? model.availableAgents.first.map { .newChat(agent: $0.id) }
-  }
-
-  /// That chat's message box already holds something, so this joins it instead of being sent.
-  private var joinsDraft: Bool {
-    guard case .chat(let id)? = target else { return false }
-    return model.drafts[id]?.isEmpty == false || model.draftAttachments[id]?.isEmpty == false
-  }
-
-  private var reference: String {
-    guard doc.caret.selected else { return doc.title }
-    return EditorSelection.reference(doc.title, doc.caret.lines)
-  }
-
-  var body: some View {
-    let ready = !doc.askText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && target != nil && !working
-    VStack(alignment: .leading, spacing: 8) {
-      Hairline()
-      HStack(spacing: 6) {
-        HStack(spacing: 4) {
-          Image(systemName: doc.caret.selected ? "text.line.first.and.arrowtriangle.forward" : "doc.text")
-            .font(.system(size: 9.5))
-          Text(verbatim: reference).font(Theme.mono(10.5, .medium)).lineLimit(1).truncationMode(.head)
-        }
-        .foregroundStyle(Theme.accent)
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(Theme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: Theme.radius))
-        Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textFaint)
-        targetMenu
-        Spacer(minLength: 0)
-        Button(action: close) {
-          Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.textMuted)
-            .frame(width: 18, height: 18).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).help("Close (Esc)").accessibilityLabel("Close")
-      }
-      HStack(alignment: .bottom, spacing: 8) {
-        TextField(
-          doc.caret.selected ? "What should the agent do with these lines?" : "What should the agent do with this file?",
-          text: $doc.askText, axis: .vertical)
-          .textFieldStyle(.plain)
-          .font(Theme.ui(12.5)).foregroundStyle(Theme.text)
-          .lineLimit(1...6)
-          .focused($focused)
-          .onSubmit { if ready { hand(send: !joinsDraft) } }
-          .padding(.horizontal, 9).padding(.vertical, 6)
-          .outlined(Theme.raised, stroke: focused ? Theme.accent : Theme.border, radius: Theme.radius)
-        if !joinsDraft {
-          Button("Add to Chat") { hand(send: false) }
-            .font(Theme.ui(11.5)).foregroundStyle(Theme.textDim)
-            .buttonStyle(.plain).padding(.vertical, 6)
-            .disabled(target == nil || working)
-            .help("Put it in the message box to finish there. Nothing is sent.")
-        }
-        // What the label said when it was pressed: that draft can be sent during the save.
-        Button { hand(send: !joinsDraft) } label: {
-          Text(joinsDraft ? "Add to Chat" : "Send")
-            .font(Theme.ui(11.5, .semibold))
-            .foregroundStyle(ready ? Theme.onAccent : Theme.textMuted)
-            .padding(.horizontal, 11).padding(.vertical, 6)
-            .background(ready ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-        }
-        .buttonStyle(.plain).disabled(!ready).fixedSize()
-      }
-      if let note { Text(note.text).font(Theme.ui(10.5)).foregroundStyle(note.color).lineLimit(2) }
-    }
-    .padding(.horizontal, 10).padding(.bottom, 9)
-    .background(Theme.panel)
-    .onExitCommand(perform: close)
-    .onAppear {
-      chats = model.editorTargets(doc)
-      focused = true
-    }
-    .onChange(of: doc.askRequests) {
-      chats = model.editorTargets(doc)
-      outcome = nil
-      focused = true
-    }
-    .onChange(of: model.selection) { chats = model.editorTargets(doc) }
-    .onChange(of: doc.url) { chats = model.editorTargets(doc) }
-  }
-
-  private var note: (text: String, color: Color)? {
-    switch outcome {
-    case .sent(let id): return ("Sent to “\(model.threadInfo(for: id)?.title ?? "the chat")”.", Theme.green)
-    case .added(let id): return ("Added to the message box of “\(model.threadInfo(for: id)?.title ?? "the chat")”, not sent.", Theme.textMuted)
-    case .failed(let why): return (why, Theme.red)
-    case nil: break
-    }
-    if target == nil { return ("No agent is available. Turn one on in Settings.", Theme.amber) }
-    if joinsDraft { return ("That chat has an unsent message; this is added to it.", Theme.textMuted) }
-    return doc.isDirty ? ("The file is saved first, so the agent sees what you see.", Theme.textMuted) : nil
-  }
-
-  private var targetMenu: some View {
-    Menu {
-      if !chats.isEmpty {
-        Section("Chats in this checkout") {
-          ForEach(chats.prefix(12)) { chat in
-            Button("\(chat.title) · \(model.config.agent(chat.agent)?.name ?? chat.agent)") { picked = .chat(chat.id) }
-          }
-        }
-      }
-      Section("New chat with") {
-        ForEach(model.availableAgents) { agent in
-          Button(agent.name) { picked = .newChat(agent: agent.id) }
-        }
-      }
-    } label: {
-      Text(targetTitle).font(Theme.ui(11.5, .medium)).lineLimit(1)
-    }
-    .menuStyle(.borderlessButton)
-    .frame(maxWidth: 220, alignment: .leading)
-    .fixedSize(horizontal: false, vertical: true)
-    .help("Which agent gets it")
-  }
-
-  private var targetTitle: String {
-    switch target {
-    case .chat(let id): model.threadInfo(for: id)?.title ?? "Chat"
-    case .newChat(let agent): "New \(model.config.agent(agent)?.name ?? agent) chat"
-    case nil: "No agent"
-    }
-  }
-
-  private func hand(send: Bool) {
-    guard let target, !working else { return }
-    working = true
-    outcome = nil
-    let asked = doc.askText
-    model.askAgent(doc, instruction: asked, target: target, send: send) { result in
-      working = false
-      outcome = result
-      if case .failed = result { return }
-      // Kept until it has arrived somewhere; anything typed since stays.
-      if doc.askText == asked { doc.askText = "" }
-      // The next question goes to the same chat, not to another new one.
-      if case .newChat = target {
-        chats = model.editorTargets(doc)
-        switch result {
-        case .sent(let id), .added(let id): picked = .chat(id)
-        case .failed: break
-        }
-      }
-    }
-  }
-}
-
 /// Above the message box while a file of this chat's checkout is open in the editor: a switch
 /// that sends the file and lines along with every message. A view of its own, so moving the
 /// caret redraws this chip and not the composer.
@@ -332,7 +217,7 @@ struct EditorContextChip: View {
   var body: some View {
     if let doc = model.editorDocument(for: thread) {
       let on = model.sendsEditorContext
-      let name = doc.caret.selected ? EditorSelection.reference(doc.title, doc.caret.lines) : doc.title
+      let name = doc.showsCodeEditor && doc.caret.selected ? EditorSelection.reference(doc.title, doc.caret.lines) : doc.title
       Button { model.sendsEditorContext.toggle() } label: {
         HStack(spacing: 5) {
           Image(systemName: on ? "eye" : "eye.slash").font(.system(size: 9.5, weight: .medium))

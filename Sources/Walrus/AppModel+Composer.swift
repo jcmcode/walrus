@@ -53,7 +53,7 @@ extension AppModel {
     guard existingSession(id) === session, session.acceptsSends, !session.returningEdit else { return }
     // Nothing goes into a checkout that is missing or on its way out: the composer is
     // disabled then, and a key path that slips past it stops here.
-    guard !worktreeUnavailable(id) else {
+    guard !worktreeUnavailable(id), !isSwitchingCheckout(session.thread.cwd) else {
       if !Snapshots.isIsolatedRun { NSSound.beep() }
       return
     }
@@ -67,7 +67,8 @@ extension AppModel {
       guard !Task.isCancelled, let self, let session else { return }
       session.composerFileCheck = nil
       guard existingSession(id) === session, session.acceptsSends, !session.returningEdit,
-        !worktreeUnavailable(id), session.stopCount == stops, composerRevision(id) == revision, drafts[id] == draft,
+        !worktreeUnavailable(id), !isSwitchingCheckout(session.thread.cwd),
+        session.stopCount == stops, composerRevision(id) == revision, drafts[id] == draft,
         draftAttachments[id] == tray
       else { return }
       let missing = found?.filter { !$0 }.count ?? tray.count

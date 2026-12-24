@@ -135,11 +135,13 @@ public struct ProjectSpaces: Equatable, Sendable {
     }
   }
 
-  /// Removing a visible thread can refill its active project. Background helpers may finish
-  /// while the user has an empty workspace, which must stay empty.
+  /// Removing a visible thread can refill its active project. Background helpers may finish, and
+  /// threads that aren't on screen be archived, while the user has an empty workspace, which
+  /// must stay empty.
   public mutating func remove(thread: ThreadInfo, fallback: () -> UUID?) {
+    let shown = current.threadIDs.contains(thread.id)
     remove(thread: thread.id)
-    guard !thread.isHidden, active == thread.projectID, current.root == nil, let next = fallback() else { return }
+    guard shown, !thread.isHidden, active == thread.projectID, current.root == nil, let next = fallback() else { return }
     activate(thread.projectID, fallback: next)
   }
 
@@ -173,7 +175,11 @@ public struct ProjectSpaces: Equatable, Sendable {
   /// project of its active pane becomes active. Every layout is then repaired so it only
   /// holds live threads of its own project; empty projects open their most recent thread.
   /// `extra` lists other panes (terminals, notes) each project may keep, by project id.
-  public static func restore(from state: AppState, extra: [UUID: Set<UUID>] = [:]) -> ProjectSpaces {
+  /// `leftEmpty` lists projects whose last chat the user closed: with nothing saved on screen
+  /// they stay that way.
+  public static func restore(
+    from state: AppState, extra: [UUID: Set<UUID>] = [:], leftEmpty: Set<UUID> = []
+  ) -> ProjectSpaces {
     let projectIDs = state.projects.map(\.id)
     let knownProjects = Set(projectIDs)
     let eligible = state.threads.filter {
@@ -193,7 +199,7 @@ public struct ProjectSpaces: Equatable, Sendable {
     for pid in projectIDs {
       let mine = byProject[pid] ?? []
       var layout = saved[pid] ?? WorkspaceLayout()
-      layout.restore(available: Set(mine.map(\.id)).union(extra[pid] ?? []), fallback: mine.max { $0.updated < $1.updated }?.id)
+      layout.restore(available: Set(mine.map(\.id)).union(extra[pid] ?? []), fallback: leftEmpty.contains(pid) ? nil : mine.max { $0.updated < $1.updated }?.id)
       if !layout.isEmpty { spaces.layouts[pid] = layout }
     }
     if let a = active, projectIDs.contains(a) {

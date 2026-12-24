@@ -53,6 +53,10 @@ func fileReferenceTests(_ t: T) throws {
   let numbered = "Screenshot #12 (1).png"
   t.expect(FileReference.candidates(inMarkdown: "`\(numbered)`").contains(numbered))
   t.eq(FileReference.resolve(numbered, cwd: dir.path)?.relativePath, numbered)
+  t.eq(FileReference.candidates(inMarkdown: "Wrote out/report.pdf and `Q3 plan #2.pdf`."), ["Q3 plan #2.pdf", "out/report.pdf"])
+  t.eq(FileReference.candidates(inMarkdown: "Made app.icns, too."), ["app.icns"])
+  t.eq(FileReference.resolve("Q3 plan #2.pdf", cwd: "/tmp/w")?.absolutePath, "/tmp/w/Q3 plan #2.pdf")
+  t.eq(FileReference.resolve("report.pdf#page=2", cwd: "/tmp/w")?.absolutePath, "/tmp/w/report.pdf")
   let plain = "See assets/icon@2x.png."
   t.eq(FileReference.imageReferences(in: plain).map { String(plain[$0]) }, ["assets/icon@2x.png"])
   for markup in ["[Open](<Screenshot (1).png>)", "[Open](Screenshot%20(1).png)"] {

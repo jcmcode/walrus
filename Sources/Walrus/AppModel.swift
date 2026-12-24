@@ -72,6 +72,7 @@ final class AppModel {
       previous.island = config.island
       previous.themeSurfaces = config.themeSurfaces
       previous.externalEditor = config.externalEditor
+      previous.editor = config.editor
       previous.notifyNeedsInput = config.notifyNeedsInput
       previous.notifyFinished = config.notifyFinished
       previous.notifyErrors = config.notifyErrors
@@ -167,8 +168,17 @@ final class AppModel {
   /// One workspace layout per project; only the active project's is on screen.
   private(set) var spaces = ProjectSpaces() {
     didSet {
-      if activeProjectID != spaces.active { activeProjectID = spaces.active }
+      if activeProjectID != spaces.active {
+        activeProjectID = spaces.active
+        terminalFilled = false  // filled over the project left, not over this one's work
+      }
       let next = spaces.current.active
+      if next != nil, let dock = spaces.active.flatMap({ markdownDocks[$0] }) { dock.chatOpened() }
+      // A different chat takes its checkout with it. A companion terminal or a
+      // project switch leaves the project's pin alone.
+      if oldValue.active == spaces.active, let last = oldValue.current.active, last != next,
+        let next, threadInfo(for: next) != nil, markdownDock?.checkout != nil
+      { markdownDock?.checkout = nil }
       if let next, recentPanes.first != next {
         recentPanes.removeAll { $0 == next }
         recentPanes.insert(next, at: 0)
@@ -267,24 +277,38 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
-      if newValue != nil { leaveBoards() }  // Picking a session returns to the workspace.
-      guard let id = newValue, let projectID = paneProject(id),
-        projects.contains(where: { $0.id == projectID })
-      else { return }
-      guard id != workspace.active || projectID != spaces.active else {
-        // Already the one in front, but behind the editor: picking it means seeing it.
-        if codeHidesPanes {
-          revealPanes()
-          focusPaneContent(id)
-        }
-        return
-      }
-      spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
-      revealPanes()
-      focusPaneContent(id)
-      persist()
+      if let newValue { bringForward(newValue) } else { quietPane = nil }
     }
   }
+  /// A chat about to be mounted that must not take the keyboard, as its composer otherwise
+  /// does: the user sent it something from the code and is still there.
+  @ObservationIgnored var quietPane: UUID?
+
+  /// Open `id` where it belongs and bring it into view. `focus: false` leaves the keyboard where
+  /// it is, and a board that was opened meanwhile up: an answer that was asked for from the code
+  /// is read while the code is worked on.
+  func bringForward(_ id: UUID, focus: Bool = true) {
+    if focus {
+      quietPane = nil
+      leaveBoards()  // Picking a session returns to the workspace.
+    }
+    guard let projectID = paneProject(id), projects.contains(where: { $0.id == projectID }) else { return }
+    guard id != workspace.active || projectID != spaces.active else {
+      // Already the one in front, but behind the editor: picking it means seeing it.
+      if codeHidesPanes {
+        revealPanes()
+        if focus { focusPaneContent(id) }
+      }
+      return
+    }
+    // Behind a board nothing is mounted now, and by then the user has come to the chat.
+    if !focus, showingWorkspace, projectID != spaces.active || !workspace.threadIDs.contains(id) { quietPane = id }
+    spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
+    revealPanes()
+    if focus { focusPaneContent(id) }
+    persist()
+  }
+
   /// The visible pane whose group a newly opened pane replaces in `project`: the active pane
   /// when it is a chat or a chat's companion, else (a standalone terminal, note or browser) the
   /// chat the user was most recently in, so a project terminal stays beside the chats it serves.
@@ -307,6 +331,7 @@ final class AppModel {
   }
   func focusComposer(_ id: UUID) {
     guard !codeHidesPanes else { return }  // see `revealPanes`
+    if quietPane == id { quietPane = nil }
     releaseMarkdownFocus()
     composerFocus = ComposerFocusRequest(thread: id)
   }
@@ -348,27 +373,40 @@ final class AppModel {
 
   // Panels
   enum InspectorTab: String, CaseIterable {
-    case diff
-    var title: String { "Changes" }
-    var symbol: String { "plusminus" }
+    case diff, files
+    var title: String { self == .diff ? "Changes" : "Files" }
+    var symbol: String { self == .diff ? "plusminus" : "folder" }
   }
-  private(set) var terminalThreads = Set<UUID>()
-  func closeTerminalDrawer(_ thread: UUID) { terminalThreads.remove(thread) }
-  var showTerminal: Bool {
-    get { selection.map(terminalThreads.contains) ?? false }
-    set {
-      guard let selection else { return }
-      // No shell in a folder that isn't there: tmux would start it in the home folder.
-      if newValue, missingWorktrees.contains(selection) || worktreeWork.contains(selection) { return NSSound.beep() }
-      if newValue { revealPanes() }
-      if newValue { terminalThreads.insert(selection) } else { terminalThreads.remove(selection) }
-    }
-  }
+  /// The terminal panel (`showTerminal`, `terminalFillsContent`). Not saved: a launch starts on the work.
+  var terminalOpen = false
+  var terminalFilled = false
+  /// The keyboard came to the terminal from the editor, and goes back there.
+  @ObservationIgnored var terminalFromEditor = false
+  /// The command being put in a terminal (`runInTerminal`); the next one waits for it.
+  @ObservationIgnored var terminalRun: Task<Void, Never>?
+  /// What each checkout can run, as last read (`refreshProjectCommands`).
+  var projectCommands: [String: [ProjectCommand]] = [:]
+  var savedCommandsEditor: SavedCommandsRequest?
   var showDiff = false
   var inspectorTab: InspectorTab = .diff
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
   var inspectorWide = false
   var showPalette = false
+  var showCheckouts = false
+  var switchingCheckout: String? {
+    didSet {
+      guard switchingCheckout == nil, let root = oldValue else { return }
+      for session in sessions.values where session.hasPendingPrompts && Git.inCheckout(session.thread.cwd, root: root) {
+        session.resumeAfterCheckoutChange()
+      }
+    }
+  }
+  var switchedCheckout: (cwd: String, revision: UUID)?
+  /// The Git operation being reviewed (see `GitOperationSheet`).
+  var gitOperationRequest: GitOperationRequest?
+  var gitOperationOutcome: GitOperationOutcome?
+  /// Changes after every Git operation Walrus ran, so an open branch graph reads again.
+  var gitRevision = UUID()
   /// Presents the Cross-Agent Subagents setup flow (first-run or reopened from Settings / ⌘K).
   var showSubagentSetup = false
   /// The "Set Up Walrus" checklist of tools the app needs on this Mac (`SetupSheet`).
@@ -431,6 +469,10 @@ final class AppModel {
   @ObservationIgnored var checkoutsBeingDeleted: Set<String> = []
   /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
   var gitGraphProject: UUID?
+  /// That screen shows the code map instead of the branches.
+  var graphShowsCode = false
+  /// The last code map, kept so coming back from the editor finds it as it was left.
+  @ObservationIgnored var codeMap: CodeMapModel?
   /// Non-nil → the detail area shows a new unified chat's composer for this project. No thread
   /// exists until its first message is sent.
   var newChatProject: UUID?
@@ -480,6 +522,8 @@ final class AppModel {
   var githubFocusItem: String?
   /// Non-nil → the assign-to-agent sheet is open.
   var githubAssign: GitHubAssignRequest?
+  /// Non-nil → the issue editor sheet, for a new issue or an existing one.
+  var githubIssueEditor: GitHubIssueRequest?
   /// Rambles (all projects), persisted in state.json.
   var rambles: [Ramble] = []
   /// Non-nil → the detail area shows this Ramble's board instead of the workspace.
@@ -514,13 +558,16 @@ final class AppModel {
   var preparingThreadWorkspaces = 0
 
   var preparingSessions: Bool {
-    preparingThreadWorkspaces > 0 || !newChatStarting.isEmpty || !ramblePreparing.isEmpty || !statusRuns.isEmpty
+    switchingCheckout != nil || preparingThreadWorkspaces > 0 || !newChatStarting.isEmpty || !ramblePreparing.isEmpty || !statusRuns.isEmpty
       || rambles.contains { $0.tasks.contains { $0.status == .launching } }
   }
 
   // GitHub feed (per project id), refreshed by the poller.
   var githubFeeds: [UUID: GitHubFeed] = [:]
   var githubLoading: Set<UUID> = []
+  /// Issues saved from here, by project. A fetch that began before a save would bring the old
+  /// copy back (or drop a new issue), so its result gets these on top.
+  @ObservationIgnored var githubWrites: [UUID: [(item: GitHubItem, at: Date)]] = [:]
   var handoffDraft: HandoffDraft?
   /// The confirmation sheet for switching a thread's agent mid-conversation.
   var agentSwitchRequest: AgentSwitchRequest?
@@ -559,6 +606,9 @@ final class AppModel {
   var missingWorktrees: Set<UUID> = []
   /// Threads whose worktree is being removed or recreated right now.
   var worktreeWork: Set<UUID> = []
+  /// Archives still removing worktrees, by the archived thread: how much is left to do, and
+  /// the subagent branches kept for their unmerged work, announced once at the end.
+  @ObservationIgnored var archivesUnderWay: [UUID: (steps: Int, kept: [String])] = [:]
   /// Resolved folders for menu wording only (see `resolvedForWording`).
   @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
@@ -566,7 +616,6 @@ final class AppModel {
   let worktreeChanges = WorktreeChanges()
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
-  var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
   /// The left column is open. Where the window has no room for it, it shows on request only.
@@ -601,51 +650,54 @@ final class AppModel {
 
   /// The changes are on screen: a tab of the editor in Code view, else the panel on the right.
   var changesShown: Bool {
-    if showingCode { return markdownDock.flatMap(changesThread) != nil }
+    if showingCode { return markdownDock?.panes.changesPane != nil && workPlace != nil }
     return githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
       && showDiff && inspectorTab == .diff
   }
 
+  var rightFilesShown: Bool {
+    showingWorkspace && !showingCode && workspace.root != nil && showDiff && inspectorTab == .files
+  }
+
   func openInspector(_ tab: InspectorTab) {
-    // Without a chat in front there is no checkout, and no tab: it would turn up later, unasked.
-    if showingCode, chromeThread == nil { return }
-    openRambleID = nil
-    newChatProject = nil  // the inspector sits beside the workspace a new chat covers
-    closeGitGraph()
-    inspectorTab = tab
-    // Beside the code it would be a fifth column: there the changes get the editor's width.
+    leaveBoards()
+    terminalFilled = false
     if showingCode, let dock = markdownDock {
-      dock.showsChanges = true
-      columnPeek = false
+      if tab == .files {
+        showFiles()
+      } else if let pane = dock.panes.changesPane {
+        dock.goToPane(pane)  // already on show there
+      } else if workPlace != nil {
+        dock.showsChanges = true
+      }
     } else {
+      if tab == .files { agentsShowFiles = false }
+      inspectorTab = tab
       showDiff = true
     }
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if changesShown {
+    // In a pane other than the one in use, asking for the changes goes there: with little room
+    // that pane isn't even on screen.
+    let shown = tab == .files ? rightFilesShown : changesShown
+    if shown, !showingCode || markdownDock?.showsChanges == true {
       if showingCode { markdownDock?.showsChanges = false } else { showDiff = false }
     } else {
-      githubProject = nil  // first: a board over Code view hides which of the two is showing
       openInspector(tab)
     }
   }
 
-  /// Show a file of the checkout at `cwd` in Walrus: pictures in the Files panel, everything
-  /// else in the editor beside the chat.
+  /// Show a file of the checkout at `cwd` in the editor beside the chat.
   func openFile(_ path: String, in cwd: String, line: Int? = nil) {
     guard let target = FileReference.resolve(path, cwd: cwd) else { return }
     // A name that itself ends in ":12" is on disk as written.
     let asNamed = path.hasPrefix("/") ? path : (cwd as NSString).appendingPathComponent(path)
     let exact = FileManager.default.fileExists(atPath: asNamed)
     let file = exact ? asNamed : target.absolutePath
-    if PromptBuilder.isImage(path: file) {
-      if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-      openFileRequest = FileOpenRequest(cwd: cwd, path: path, line: nil)
-      return showFiles()
-    }
     // The chat in front when it shares the checkout, so "Ask Agent" goes to it.
-    let here = [chromeThread].compactMap { $0 }.first { $0.cwd == cwd } ?? threads.first { $0.cwd == cwd && !$0.archived }
+    let here = workPlace?.cwd == cwd ? workPlace?.thread.flatMap(threadInfo(for:))
+      : threads.first { $0.cwd == cwd && !$0.archived && !$0.isHidden && !$0.isSubagent }
     openDocument(file, project: here?.projectID, line: line ?? (exact ? nil : target.line), from: here?.id)
   }
 
@@ -654,10 +706,6 @@ final class AppModel {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
-    if PromptBuilder.isImage(path: target.absolutePath) {
-      if selection != threadID { select(threadID) }
-      return openFile(target.relativePath ?? target.absolutePath, in: thread.cwd)
-    }
     openDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
   }
 
@@ -683,7 +731,11 @@ final class AppModel {
     if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
       return fileIndex[cwd] ?? []
     }
-    if let pending = indexingDirectories[cwd] { return await pending.value }
+    if let pending = indexingDirectories[cwd] {
+      let files = await pending.value
+      guard force else { return files }
+      if let newer = indexingDirectories[cwd] { return await newer.value }
+    }
     let pending = Task {
       let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
       let files = listing.files.sorted()
@@ -752,7 +804,11 @@ final class AppModel {
     drafts[thread] = merged
     draftRestores[thread, default: 0] += 1
     if focus {
-      if paneProject(thread) == spaces.active { revealPanes() }
+      if let closed = closedChat, closed.id == thread {
+        bringForward(thread)  // what was added has to be seen, and the chat was put away
+      } else if paneProject(thread) == spaces.active {
+        revealPanes()
+      }
       focusComposer(thread)
     }
   }
@@ -780,6 +836,20 @@ final class AppModel {
     let merged = AttachmentStaging.merge(draftAttachments[thread] ?? [], new)
     setComposerAttachments(merged, for: thread)
     focusComposer(thread)
+  }
+
+  /// Add what a paste or drop carried: files to the tray, folders to the text as paths. One
+  /// that came to nothing (an image that can't be read, a file already gone) beeps, so it
+  /// doesn't look like the drop missed.
+  func attach(_ dropped: DroppedContent, to thread: UUID) {
+    guard !dropped.isEmpty else {
+      if !Snapshots.isIsolatedRun { NSSound.beep() }
+      return
+    }
+    attach(dropped.attachments, to: thread)
+    if !dropped.folders.isEmpty, let cwd = threadInfo(for: thread)?.cwd {
+      insertIntoComposer(AttachmentStaging.folderMentions(dropped.folders, cwd: cwd), thread: thread)
+    }
   }
 
   /// Take attachments back out of a thread's tray without sending them. Images that
@@ -810,6 +880,8 @@ final class AppModel {
   @ObservationIgnored let store: Store
   /// Last successful GitHub poll per project, so the feed shows immediately after relaunch.
   @ObservationIgnored let githubCache: GitHubFeedCache
+  /// Issue text that hasn't been sent to GitHub yet.
+  @ObservationIgnored let githubIssueDrafts: GitHubIssueDraftStore
   /// Projects fetched live this session (cached feeds have `fetchedAt` but may be stale).
   @ObservationIgnored private var githubFetchedLive: Set<UUID> = []
   @ObservationIgnored private var sessions: [UUID: ThreadSession] = [:]
@@ -833,7 +905,8 @@ final class AppModel {
     }
   }
 
-  init(store: Store = Store(), sessionHost host: SessionHostClient? = nil) {
+  /// `savedTabs` stands in for the saved editor tabs, for checks of a relaunch.
+  init(store: Store = Store(), sessionHost host: SessionHostClient? = nil, savedTabs: [UUID: EditorTabs]? = nil) {
     self.sessionHost = host
     self.store = store
     let stateDir = store.stateURL.deletingLastPathComponent()
@@ -845,6 +918,8 @@ final class AppModel {
       statusWorkDir = Paths.statusDir
     }
     githubCache = GitHubFeedCache(dir: stateDir.appendingPathComponent("github"))
+    githubIssueDrafts = GitHubIssueDraftStore(
+      url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent("github-issue-drafts.json"))
     draftStore = DraftStore(
       url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent(Paths.draftsFile.lastPathComponent))
     let config = WalrusConfig.load()
@@ -868,7 +943,10 @@ final class AppModel {
     drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
     draftAttachments = draftStore.loadAttachments(keeping: readable.map { Set($0.threads.map(\.id)) })
     if !loaded.readable, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
-    spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
+    let savedTabs = savedTabs ?? Self.loadEditorTabs()
+    spaces = ProjectSpaces.restore(
+      from: state, extra: ScratchStore.shared.dockedIDsByProject,
+      leftEmpty: Set(savedTabs.filter { $0.value.visible && $0.value.closed != nil }.keys))
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
     }
@@ -929,7 +1007,8 @@ final class AppModel {
       self.watchdog = watchdog
     }
     restoreInspectorState()
-    restoreEditorTabs()
+    adoptOldEditorWraps()
+    restoreEditorTabs(savedTabs)
     let projectIDs = state.projects.map(\.id)
     Task { [githubCache] in
       let cached = await Task.detached(priority: .utility) { githubCache.loadAll(projectIDs) }.value
@@ -1074,17 +1153,34 @@ final class AppModel {
       ?? browsers.page(pane: id)?.thread.projectID
   }
 
-  /// Take a non-thread pane (terminal, note) out of every workspace; an emptied visible
-  /// workspace falls back to the project's most recent thread.
+  /// Take a non-thread pane (terminal, note) out of every workspace (see `workspaceEmptied`
+  /// for when it was the last).
   func removeFromWorkspace(_ id: UUID) {
     let wasActive = workspace.active == id
+    let shown = workspace.threadIDs.contains(id), place = workPlace?.cwd
     // Forget, not just remove: a companion may be stashed with an off-screen chat.
     spaces.forget(id)
-    if workspace.root == nil, let project = activeProject {
-      spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
-    }
+    if shown { workspaceEmptied(closing: id, in: place) }
     if wasActive, let next = workspace.active { focusPaneContent(next) }  // any pane kind
     persist()
+  }
+
+  /// Closing `id` may have left nothing on screen. Beside the code that is what was asked for:
+  /// the editor has the window, and goes on in the checkout the chat was in. The split has
+  /// nothing else to show, so there the project's most recent thread opens.
+  private func workspaceEmptied(closing id: UUID, in cwd: String?) {
+    guard workspace.root == nil, let project = activeProject else { return }
+    guard showingCode, let dock = markdownDock else {
+      return spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
+    }
+    let inside = MarkdownPanelHitArea.keyboardIsInside
+    dock.chatsClosed(last: threadInfo(for: id)?.id, in: cwd)
+    // Someone typing a question for an agent, or in the sidebar, keeps their place.
+    if inside {
+      dock.focused = true
+    } else if MarkdownPanelHitArea.paneHoldsKeyboard || MarkdownPanelHitArea.nothingHoldsKeyboard {
+      dock.takeKeyboard()
+    }
   }
 
   /// Split / swap within the active project. Threads of another project are refused.
@@ -1399,7 +1495,8 @@ final class AppModel {
   // MARK: - Project spaces
 
   /// Show `project`'s workspace. Sessions, terminals and TUIs of the previous project keep
-  /// running; an empty workspace opens the project's most recent thread.
+  /// running; an empty workspace opens the project's most recent thread, unless its chats were
+  /// closed to leave the code alone.
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     columnPeek = false
@@ -1408,7 +1505,8 @@ final class AppModel {
     closeGitGraph()
     if let d = openRambleID, rambles.first(where: { $0.id == d })?.projectID != id { openRambleID = nil }
     guard id != spaces.active || workspace.root == nil else { return }
-    spaces.activate(id, fallback: mostRecentThread(in: project)?.id)
+    let codeAlone = markdownDocks[id].map { $0.isShown && $0.emptied } ?? false
+    spaces.activate(id, fallback: codeAlone ? nil : mostRecentThread(in: project)?.id)
     if let a = workspace.active { focusComposer(a) }
     persist()
     if let preloadID { cancelSessionPreload(for: preloadID) }
@@ -1480,15 +1578,12 @@ final class AppModel {
 
   /// Close a pane, keeping its thread. A chat leaves with its companion panes, terminals or a
   /// browser (they come back when it is reopened). Refused when that would leave nothing on
-  /// screen (`canClose`).
+  /// screen (`canClose`), which in Code view it never does: the editor is there.
   func closePane(_ id: UUID) {
-    guard workspace.canClose(id) else { return }
-    let wasActive = workspace.active == id
+    guard workspace.threadIDs.contains(id), workspace.canClose(id) || showingCode else { return }
+    let wasActive = workspace.active == id, place = workPlace?.cwd
     workspace.remove(id)
-    // Defensive, like `removeFromWorkspace`: never leave the workspace blank.
-    if workspace.root == nil, let project = activeProject {
-      spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
-    }
+    workspaceEmptied(closing: id, in: place)
     if wasActive, let next = workspace.active { focusPaneContent(next) }  // any pane kind
     persist()
   }
@@ -1535,20 +1630,26 @@ final class AppModel {
     stepPane(by: offset)
   }
 
+  /// ⌥⌘→ has somewhere to go: another pane, or in Code view the chat that was put away.
+  var canStepPanes: Bool { workspace.threadIDs.count > 1 || (codeHidesPanes && hiddenChat != nil) }
+
   func stepPane(by offset: Int) {
     let ids = workspace.threadIDs
-    guard ids.count > 1 else { return }
+    guard ids.count > 1 else {
+      if canStepPanes { bringBackChat() }
+      return
+    }
     let index = workspace.active.flatMap { ids.firstIndex(of: $0) } ?? 0
     focusPane(ids[((index + offset) % ids.count + ids.count) % ids.count])
   }
 
   /// ⌘W (File › Close). In the main window with several panes on screen it works on panes, like
-  /// VS Code, and never closes the window: with the focus in an open ⌘J drawer it hides the
-  /// drawer (its shells keep running, as with ⌘J), otherwise it closes the active pane (a
+  /// VS Code, and never closes the window: with the focus in the terminal panel (or that over
+  /// everything) it hides the panel (its shells keep running, as with ⌘J), otherwise it closes the active pane (a
   /// terminal through the same confirmation as its ✕, a browser is hidden, a chat closes with
   /// its companions, and a chat whose companions are all that's left beeps, as it has no ✕).
-  /// In Code view it is the editor's (`closeInEditor`) unless the chat has the keyboard, and
-  /// the window stays. In Agents a single pane, or a board over the workspace, closes the window
+  /// In Code view it is the editor's (`closeInEditor`) unless the chat has the keyboard: then
+  /// that chat closes, the only one included, and the window stays. In Agents a single pane, or a board over the workspace, closes the window
   /// as usual; the palette just closes itself. A popped-out terminal asks before ending a running process, like its pane's
   /// ✕. A popover or other window without a close button (a settings popover's field has the
   /// keyboard) is left alone: `performClose` would only beep, and nothing behind it may close.
@@ -1567,23 +1668,28 @@ final class AppModel {
       showPalette = false
       return
     }
-    if closeInEditor() { return }
-    if let thread = DrawerFocusMarker.focusedDrawer(in: main), terminalThreads.contains(thread) {
-      terminalThreads.remove(thread)
+    if !columnPeek, showTerminal, terminalFilled || TerminalPanelMarker.hasKeyboard {
+      closeTerminalPanel()
       return
     }
-    guard showingWorkspace, workspace.threadIDs.count > 1 else {
-      // The only chat, beside the code: it can't be closed, and the window has files open.
-      if showingCode { return NSSound.beep() }
+    if closeInEditor() { return }
+    if showingCode, workspace.root == nil { return closeNewChatBesideCode() }
+    guard showingCode || (showingWorkspace && workspace.threadIDs.count > 1) else {
       main.performClose(nil)
       return
     }
     guard let id = workspace.active, workspace.threadIDs.contains(id) else { return NSSound.beep() }
+    closeAnyPane(id)
+  }
+
+  /// Close a pane whatever it shows, as its own ✕ does: a terminal asks before ending a running
+  /// process, a browser is hidden, a chat leaves with its companions.
+  func closeAnyPane(_ id: UUID) {
     if ScratchStore.shared.entry(id) != nil {
       requestCloseScratch(id)
     } else if browsers.page(pane: id) != nil {
       removeFromWorkspace(id)
-    } else if workspace.canClose(id) {
+    } else if workspace.canClose(id) || showingCode {
       closePane(id)
     } else {
       NSSound.beep()
@@ -1594,7 +1700,6 @@ final class AppModel {
     spaces.remove(thread: thread) {
       project(for: thread).flatMap { mostRecentThread(in: $0)?.id }
     }
-    terminalThreads.remove(thread.id)
     if let index = projects.firstIndex(where: { $0.id == thread.projectID }) {
       projects[index].threadOrder?.removeAll { $0 == thread.id }
     }
@@ -1696,8 +1801,9 @@ final class AppModel {
   /// every click into the terminal and came back on every click out, and each time the split
   /// was laid out again and the shell reflowed to a new width (with the inspector open, the
   /// terminal was squeezed to its minimum and could end up scrolled out of view).
+  /// A chat closed beside the code still says which checkout the editor is in (`closedChat`).
   var chromeThread: ThreadInfo? {
-    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
+    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) } ?? closedChat
   }
 
   func threads(in project: Project) -> [ThreadInfo] {
@@ -1750,6 +1856,7 @@ final class AppModel {
   /// Non-nil when the thread's agent can't be started.
   func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
     if let sessionHostError { return sessionHostError }
+    if isSwitchingCheckout(thread.cwd) { return "Changing checkout…" }
     if missingWorktrees.contains(thread.id) { return "This thread’s worktree is not on disk. Recreate it to continue." }
     if worktreeWork.contains(thread.id) { return "This thread’s worktree is being removed." }
     if let a = config.agent(thread.agent), a.enabled { return nil }
@@ -1928,6 +2035,7 @@ final class AppModel {
     let host = isStatus ? nil : sessionHost
     let s = host?.session(thread, spec: spec, cached: cachedItems)
       ?? ThreadSession(thread: thread, spec: spec, cachedItems: reconcileReturned(thread.id, cachedItems))
+    s.checkoutChanging = { [weak self] cwd in self?.isSwitchingCheckout(cwd) == true }
     s.configurePermissions(config: config, projectPath: project(for: thread)?.path)
     if isStatus {
       s.onNeedsInput = { [weak s] _ in s?.answerPlannerPermission() }
@@ -2026,6 +2134,9 @@ final class AppModel {
     githubFeeds[project.id] = nil
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
+    githubWrites[project.id] = nil
+    if githubIssueEditor?.project.id == project.id { githubIssueEditor = nil }
+    githubIssueDrafts.removeAll(project.id)
     if githubProject == project.id { closeGitHub() }
     if gitGraphProject == project.id { closeGitGraph() }
     if newChatProject == project.id { newChatProject = nil }
@@ -2034,6 +2145,13 @@ final class AppModel {
     newChatAttachments[project.id] = nil
     newChatErrors[project.id] = nil
     forgetCheckouts()
+    // The project folder's own terminals go like those of its chats.
+    let terminals = TerminalOwner.folder(project.path)
+    TerminalTabStore.shared.removeAll(for: terminals)
+    if !Snapshots.isIsolatedRun {
+      let base = terminals.sessionName
+      Task.detached { for name in Tmux.sessions() where name == base || name.hasPrefix(base + "-") { Tmux.kill(name) } }
+    }
     persist()
   }
 
@@ -2142,6 +2260,10 @@ final class AppModel {
       if !removeStatusThread(thread, cleanup: cleanup) { ordinary.append(thread) }
     }
     let exclusive = ordinary.filter { !cleanup.sharedIDs.contains($0.id) }
+    // Read now: the parents are about to leave the list.
+    let landedIn = Dictionary(
+      exclusive.filter { $0.isSubagent && $0.isWorktree }.map { ($0.id, $0.ancestorBranches(in: threads)) },
+      uniquingKeysWith: { first, _ in first })
     // The host replies to each delete once its agent has exited; Git waits for those replies.
     var agentsStopped: [Task<Void, Never>] = []
     // One locked read-modify-write of notification-state.json for the whole batch, not one
@@ -2168,7 +2290,7 @@ final class AppModel {
       browsers.retire(thread: thread.id)
       guard !thread.isHidden, !Snapshots.isIsolatedRun else { continue }
       let base = terminalSessionName(thread)
-      let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: thread.id)
+      let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: .thread(thread.id))
       for name in names { TerminalCache.shared.remove(name) }
       terminalNames.formUnion(names)
       tabPrefixes.append(base + "-")
@@ -2217,7 +2339,12 @@ final class AppModel {
     let leaving = Set(deletion.worktrees(protecting: workingDirectories)
       .filter { !$0.isHidden && !cleanup.sharedIDs.contains($0.id) }.map(\.effectiveWorktreePath))
     checkoutsBeingDeleted.formUnion(leaving)
-    for root in leaving { languageServers.stop(in: root) }
+    for root in leaving {
+      languageServers.stop(in: root)
+      TerminalTabStore.shared.forgetFolders(in: root)
+      // Picked, it would keep the files and the terminal panel on a folder that is going.
+      for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true { dock.checkout = nil }
+    }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
       defer {
         Task { @MainActor [weak self] in
@@ -2233,50 +2360,76 @@ final class AppModel {
       await WorktreeSetupRuns.cancelAndWait(deleted)
       var names = terminalNames
       for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
+      for root in leaving { names.formUnion(Tmux.folderSessions(in: root)) }
       for name in names { Tmux.kill(name) }
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       for stopped in agentsStopped { await stopped.value }
       for root in leaving { await self?.waitForLanguageServers(in: root) }
       if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
       let directories = await self?.workingDirectories ?? []
+      var keptBranches: [String] = []
+      // Children before parents: a branch a subagent's own subagent merged into still stands
+      // when the child's is checked.
       for thread in deletion.worktrees(protecting: directories).reversed()
       where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
-        // Removed earlier while the thread stayed: its notes were dropped above.
-        guard FileManager.default.fileExists(atPath: path) else { continue }
+        let exists = FileManager.default.fileExists(atPath: path)
+        let unsaved = await self?.unsavedWorktreeMessage(path)
+        if Git.removalPending(path) || unsaved != nil {
+          await self?.postNotification(AppNotification(
+            kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+            body: unsaved ?? "Worktree removal is unfinished at \(path). Check Worktrees for recovery options.",
+            agent: thread.agent))
+          continue
+        }
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
-          if case .failure(let error) = Git.removeWorktreeAndBranch(repo: repo, path: path, branch: thread.branch, force: false) {
-            // Refused (uncommitted work, usually) and the thread is gone: save the work to a
-            // recovery branch rather than leave a checkout no thread points at.
-            var problem: String? = error.message
-            // Only while the folder is still this repository's checkout of the subagent's
-            // branch: one switched to another branch, or replaced, is not this thread's to remove.
-            let target = Git.canonicalPath(path)
-            let stillOurs = Git.worktrees(repo).dropFirst().contains {
-              Git.canonicalPath($0.path) == target && $0.branch != nil && $0.branch == thread.branch
+          if exists {
+            // Whatever it holds is saved, never a reason to leave a checkout no thread points
+            // at. But a worktree that took its place isn't this thread's to remove, and a
+            // process still writing there would lose what it writes after the save.
+            let result: Result<String?, GitError>
+            if let running = await CheckoutProcesses.waitUntilEmpty(path) {
+              result = .failure(GitError(running))
+            } else if let reason = await self?.unsavedWorktreeMessage(path) {
+              result = .failure(GitError(reason))
+            } else if !Git.isSubagentCheckout(repo: repo, thread: thread) {
+              result = .failure(GitError("This isn’t the worktree Walrus made for the subagent any more."))
+            } else {
+              result = Git.removeWorktreeKeepingBranch(path: path)
             }
-            if stillOurs, FileManager.default.fileExists(atPath: path) {
-              switch Git.removeWorktreeKeepingBranch(path: path) {
-              case .success(let saved):
-                problem = nil
-                await self?.postNotification(
-                  AppNotification(
-                    kind: .finished, title: "Saved work from “\(thread.title)”",
-                    body: saved.map { "Recovery branch \($0) contains the worktree’s last saved state." }
-                      ?? "Its branch\(thread.branch.map { " \($0)" } ?? "") is kept.",
-                    agent: thread.agent))
-              case .failure(let e): problem = e.message
-              }
-            }
-            if let problem {
+            switch result {
+            case .success(nil): break
+            case .success(let saved?):
+              await self?.postNotification(
+                AppNotification(
+                  kind: .finished, title: "Saved work from “\(thread.title)”",
+                  body: "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent))
+            case .failure(let error):
               await self?.postNotification(
                 AppNotification(
                   kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
-                  body: "\(path)\n\(problem)", agent: thread.agent))
+                  body: "\(path)\n\(error.message)", agent: thread.agent))
+              continue
             }
           }
+          // Also when the worktree went earlier: this thread was the last to know the branch.
+          if case .kept = Git.cleanUpSubagentBranch(
+            repo: repo, thread: thread, landedIn: landedIn[thread.id] ?? [], requireNote: false), let branch = thread.branch
+          {
+            keptBranches.append(branch)
+          }
+          continue
+        }
+        // Removed earlier while the thread stayed: its notes were dropped above.
+        guard exists else { continue }
+        let running = await CheckoutProcesses.waitUntilEmpty(path)
+        let unsavedNow = await self?.unsavedWorktreeMessage(path)
+        if let reason = running ?? unsavedNow {
+          await self?.postNotification(AppNotification(
+            kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
+            body: "\(path)\n\(reason)", agent: thread.agent))
           continue
         }
         switch Git.removeWorktreeKeepingBranch(path: path) {
@@ -2292,6 +2445,13 @@ final class AppModel {
               kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
               body: "\(path)\n\(e.message)", agent: thread.agent))
         }
+      }
+      // One notice for the lot: nothing in Walrus names these branches any more.
+      if !keptBranches.isEmpty {
+        await self?.postNotification(
+          AppNotification(
+            kind: .finished, title: "Kept \(keptBranches.count == 1 ? "a subagent branch" : "\(keptBranches.count) subagent branches") with unmerged work",
+            body: UnmergedSubagentWork.branchList(keptBranches)))
       }
     }
   }
@@ -2527,6 +2687,7 @@ final class AppModel {
     draftStore.flush()
     notificationPrefs.flush()
     githubCache.flush()
+    githubIssueDrafts.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
   }
@@ -2566,6 +2727,9 @@ final class AppModel {
     markNotificationRead(n.id)
     if let t = n.threadID, isAvailable(t) {
       select(t)
+    } else if let t = n.threadID, threadInfo(for: t)?.archived == true {
+      selection = t  // shown on its own, as from the sidebar's archive
+      showMainWindow()
     } else if let u = n.url, let url = URL(string: u) {
       NSWorkspace.shared.open(url)
     } else {
@@ -2590,10 +2754,15 @@ final class AppModel {
     worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil,
     select: Bool = true
   ) -> ThreadInfo {
+    let changing = isSwitchingCheckout(cwd ?? project.path)
     let t = createThread(
       in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath, title: title,
-      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch,
+      linkedItem: linkedItem, terminalUI: terminalUI && !changing, prompt: firstMessage, launch: launch,
       worktreeBaseSHA: worktreeBaseSHA, freshWorktree: freshWorktree, select: select)
+    if changing {
+      if !firstMessage.isEmpty { insertIntoComposer(firstMessage, thread: t.id, focus: false) }
+      return t
+    }
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !terminalUI, !text.isEmpty {
       session(for: t, cachedItems: []).send(text)
@@ -2646,6 +2815,7 @@ final class AppModel {
     guard !Snapshots.isIsolatedRun, !githubLoading.contains(id) else { return }
     githubLoading.insert(id)
     let path = project.path
+    let started = Date()
     Task {
       let result = await Task.detached(priority: .utility) {
         GitHubFeedFetcher.fetch(repo: path)
@@ -2661,7 +2831,9 @@ final class AppModel {
             notifyGitHub(c, project: name)
           }
         }
-        feed.items = items
+        let merged = GitHubIssues.merging(githubWrites[id] ?? [], into: items, fetchStarted: started)
+        githubWrites[id] = merged.late.isEmpty ? nil : merged.late
+        feed.items = merged.items
         feed.fetchedAt = Date()
         feed.error = nil
         feed.errorKind = nil
@@ -2691,9 +2863,16 @@ final class AppModel {
 
   /// Show a project's educational Git Branch Graph in the detail area.
   func openGitGraph(_ project: Project, cwd: String? = nil) {
+    // From one of its two views to the other: the same checkout.
+    let open = gitGraphProject == project.id ? gitGraphCWD : nil
     leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
-    gitGraphCWD = cwd ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil) ?? project.path
+    // The checkout being worked in, picked in Code or the chat's, as Files and Changes show it.
+    let here = workPlace.flatMap { place in
+      (place.thread.flatMap(threadInfo(for:))?.projectID ?? activeProjectID) == project.id ? place.cwd : nil
+    }
+    graphShowsCode = false
+    gitGraphCWD = cwd ?? open ?? here ?? project.path
     gitGraphProject = project.id
     showMainWindow()
   }
@@ -2701,6 +2880,8 @@ final class AppModel {
   func closeGitGraph() {
     gitGraphProject = nil
     gitGraphCWD = nil
+    graphShowsCode = false
+    codeMap?.cancel()
   }
 
   /// Project whose Git Branch Graph should open: the open graph's, the active one, or the first.
@@ -2821,12 +3002,4 @@ struct GitHubAssignRequest: Identifiable {
   let project: Project
   let item: GitHubItem
   var agent: String?
-}
-
-struct FileOpenRequest: Equatable {
-  let id = UUID()
-  let cwd: String
-  let path: String
-  /// 1-based line to scroll to and mark, when the reference named one.
-  var line: Int? = nil
 }

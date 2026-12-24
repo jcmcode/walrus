@@ -63,6 +63,16 @@ func editorLSPParsingTests(_ t: T) throws {
   let odd = "{\"\(id)\":{\"tabs\":[{\"line\":1},{\"path\":\"/a\"},7],\"visible\":\"yes\",\"width\":7,\"new\":1},\"nope\":{}}"
   t.eq(EditorTabs.decode(Data(odd.utf8)), [id: EditorTabs(tabs: [.init(path: "/a")])])
   t.eq(EditorTabs.decode(Data("junk".utf8)), [:])
+  // The closed chat, whole, in part, and as another build might write it.
+  var closed = tabs
+  closed.closed = .init(chat: id, checkout: "/tree")
+  t.eq(EditorTabs.decode(EditorTabs.encode([id: closed])!), [id: closed])
+  func reading(_ json: String) -> EditorTabs.Closed? {
+    EditorTabs.decode(Data(#"{"\#(id)":{"tabs":[],"closed":\#(json)}}"#.utf8))[id]?.closed
+  }
+  t.eq(reading(#"{"chat":7,"checkout":"/tree"}"#), .init(checkout: "/tree"))
+  t.eq(reading("{}"), .init())
+  t.eq(reading("true"), nil)
 }
 
 /// A small server in Python: it reports a problem on each line holding "bad", and echoes

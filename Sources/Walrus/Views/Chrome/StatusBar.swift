@@ -4,7 +4,7 @@ import WalrusCore
 /// Full-width 24pt bar at the bottom of the window.
 ///   left:  project · branch ↑↓ · changes   (or the last git action result)
 ///   mid:   agent connection status
-///   right: what is waiting or running, a View menu (notifications, text size, default
+///   right: what is waiting or running, the terminal panel's switch, a View menu (notifications, text size, default
 ///          agent, density, accent) and the Settings gear.
 /// The View menu writes straight to `model.config` and save, like the Settings window.
 struct StatusBar: View {
@@ -13,25 +13,31 @@ struct StatusBar: View {
   let git: ChromeGitMonitor
 
   var body: some View {
+    @Bindable var model = model
     let thread = model.chromeThread
     HStack(spacing: 0) {
       HStack(spacing: 10) {
-        if let msg = git.message {
+        if let root = model.switchingCheckout {
+          ProgressView().controlSize(.mini)
+          Text("Changing checkout…").help(root)
+        } else if let msg = git.message, git.cwd == model.workPlace?.cwd {
           item(
             msg.text, symbol: msg.isError ? "exclamationmark.triangle.fill" : "checkmark",
             color: msg.isError ? Theme.red : Theme.green
           )
           .help(msg.detail ?? msg.text)
-        } else if let t = thread {
-          location(t)
-        } else if let p = model.newThreadTarget {
+        } else if let p = model.newThreadTarget, let place = model.workPlace {
           projectItem(p)
+          location(place.cwd, project: p)
         } else {
           item("No projects", symbol: "folder", color: Theme.textMuted)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .clipped()
+      .popover(isPresented: $model.showCheckouts, arrowEdge: .top) {
+        if let cwd = model.workPlace?.cwd { CheckoutSwitcher(cwd: cwd) }
+      }
 
       if let t = thread {
         agentStatus(t)
@@ -69,17 +75,22 @@ struct StatusBar: View {
   // MARK: Left
 
   @ViewBuilder
-  private func location(_ t: ThreadInfo) -> some View {
-    if let p = model.activeProject ?? model.project(for: t) {
-      projectItem(p)
-    }
-    if let s = git.summary {
-      HStack(spacing: 5) {
-        item(s.branch, symbol: t.isWorktree ? "square.stack.3d.up" : "arrow.triangle.branch", color: Theme.textDim)
-        if !s.syncLabel.isEmpty {
-          Text(s.syncLabel).foregroundStyle(s.behind > 0 ? Theme.blue : Theme.textMuted)
+  private func location(_ cwd: String, project: Project) -> some View {
+    let summary = git.summary(in: cwd)
+    let branch = summary?.branch ?? model.workPlace?.thread.flatMap(model.threadInfo(for:))?.branch
+    if let branch {
+      Button { model.showCheckouts = true } label: {
+        HStack(spacing: 5) {
+          item(branch, symbol: cwd == project.path ? "arrow.triangle.branch" : "square.stack.3d.up", color: Theme.textDim)
+          if let s = summary, !s.syncLabel.isEmpty {
+            Text(s.syncLabel).foregroundStyle(s.behind > 0 ? Theme.blue : Theme.textMuted)
+          }
         }
       }
+      .buttonStyle(.plain)
+      .help("Switch checkout or branch · \(cwd)")
+    }
+    if let s = summary {
       if s.changed > 0 {
         Button { model.toggleInspector(.diff) } label: {
           HStack(spacing: 4) {
@@ -90,8 +101,6 @@ struct StatusBar: View {
         .buttonStyle(.plain)
         .help("\(s.staged) staged · \(s.unstaged) modified · \(s.untracked) untracked")
       }
-    } else if let b = t.branch {
-      item(b, symbol: "arrow.triangle.branch", color: Theme.textDim)
     }
   }
 
@@ -174,6 +183,19 @@ struct StatusBar: View {
   private var toggles: some View {
     let cfg = model.config
     return HStack(spacing: 1) {
+      Button { model.showTerminal.toggle() } label: {
+        Image(systemName: "rectangle.bottomthird.inset.filled")
+          .font(.system(size: 11))
+          .foregroundStyle(model.showTerminal ? Theme.accent : Theme.textDim)
+          .frame(width: 24, height: 20)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(model.terminalPlace == nil)
+      .help(model.showTerminal ? "Hide the terminal panel (⌘J)" : "Show the terminal panel (⌘J)")
+      .accessibilityLabel("Terminal panel")
+      .accessibilityValue(model.showTerminal ? "Open" : "Hidden")
+
       Menu {
         Toggle("Notifications", isOn: Binding(get: { cfg.notifications }, set: { on in update { $0.notifications = on } }))
         Toggle("Compact Sidebar", isOn: Binding(get: { cfg.compact }, set: { on in update { $0.compact = on } }))

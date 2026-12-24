@@ -24,6 +24,10 @@ struct SidebarView: View {
     case archived([UUID])
   }
   @State private var pendingDelete: DeleteRequest?
+  /// Subagent work the pending deletion would leave behind, read before the dialog opens: an
+  /// open one doesn't redraw its message. Nil when that couldn't be checked.
+  @State private var unmergedWork: [UnmergedSubagentWork]? = []
+  @State private var deleteCheck: Task<Void, Never>?
   /// Projects whose archive is open. Per project, so opening one doesn't open them all.
   @State private var openArchives: Set<UUID> = []
   @State private var hover = SidebarHighlight()
@@ -54,7 +58,7 @@ struct SidebarView: View {
   var body: some View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { SidebarModeSwitch() }
-      if model.showsFiles, let place = model.filesPlace {
+      if model.showsFiles, let place = model.workPlace {
         FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
           .id(place.cwd)
       } else {
@@ -69,7 +73,7 @@ struct SidebarView: View {
     .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
       guard let id else { return }
       model.threadDeleteRequest = nil
-      pendingDelete = model.threadInfo(for: id).map { .thread($0) }
+      if let thread = model.threadInfo(for: id) { requestDelete(.thread(thread)) }
     }
     .confirmationDialog(
       deleteTitle,
@@ -98,12 +102,12 @@ struct SidebarView: View {
       Button("Cancel", role: .cancel) { pendingDelete = nil }
     } message: {
       switch pendingDelete {
-      case .thread(let thread): Text(threadDeleteMessage(thread))
+      case .thread(let thread): Text(threadDeleteMessage(thread) + unmergedWarning)
       case .archived(let ids):
         let archived = ArchivedThreads.stillDeletable(ids, in: model.threads)
         Text(
           ThreadDeletion(deletingThreads: archived.map(\.id), from: model.threads, projects: model.projects)
-            .bulkMessage(count: archived.count, missingWorktrees: model.missingWorktrees))
+            .bulkMessage(count: archived.count, missingWorktrees: model.missingWorktrees) + unmergedWarning)
       case nil: EmptyView()
       }
     }
@@ -150,7 +154,7 @@ struct SidebarView: View {
         )
       )
       .onDeleteCommand {
-        if let t = model.selectedThread { pendingDelete = .thread(t) }
+        if let t = model.selectedThread { requestDelete(.thread(t)) }
       }
       .dropDestination(for: URL.self) { urls, _ in
         for u in urls where u.hasDirectoryPath { model.addProject(path: u.path) }
@@ -185,6 +189,23 @@ struct SidebarView: View {
     }
   }
 
+  /// Look for unmerged subagent work, then ask. The latest request wins.
+  private func requestDelete(_ request: DeleteRequest) {
+    let ids = switch request {
+    case .thread(let thread): [thread.id]
+    case .archived(let ids): ids
+    }
+    deleteCheck?.cancel()
+    deleteCheck = Task {
+      let work = await model.unmergedSubagentWork(deleting: ids)
+      guard !Task.isCancelled else { return }
+      unmergedWork = work
+      pendingDelete = request
+    }
+  }
+
+  private var unmergedWarning: String { UnmergedSubagentWork.warning(unmergedWork).map { "\n\n" + $0 } ?? "" }
+
   private var deleteTitle: String {
     switch pendingDelete {
     case .thread(let thread): return "Delete “\(thread.title)”?"
@@ -196,17 +217,20 @@ struct SidebarView: View {
   private func threadDeleteMessage(_ t: ThreadInfo) -> String {
     // Same selection the deletion uses: the thread's own worktree plus its subagents'.
     // A worktree already removed (the thread stayed) has nothing left to remove.
-    let targets = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects).worktrees()
-      .filter { !model.missingWorktrees.contains($0.id) }
-    guard !targets.isEmpty else { return "This removes the transcript and its terminal sessions." }
+    let all = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects).worktrees()
+    let targets = all.filter { !model.missingWorktrees.contains($0.id) }
+    guard !targets.isEmpty else {
+      return "This removes the transcript and its terminal sessions."
+        + (all.contains(where: \.isSubagent) ? " " + ThreadDeletion.subagentBranchNote : "")
+    }
     // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
-    // kept; a subagent's is removed only when clean, and its branch only if merged.
+    // kept; a subagent's branch goes too unless it holds commits found nowhere else.
     let own = targets.first { $0.id == t.id }
     let subagentCount = targets.filter(\.isSubagent).count
     let ownText =
       own.map { o in
         o.isSubagent
-          ? "Uncommitted work in its worktree is saved to a walrus-wt-delete branch; its branch is deleted only if clean and already merged. "
+          ? "Uncommitted work in its worktree is saved to a walrus-wt-delete branch; its branch is deleted unless it has unmerged work. "
           : "The branch\(o.branch.map { " “\($0)”" } ?? "") is kept. Staged changes, working edits and untracked "
             + "files are saved to a walrus-wt-delete branch. "
       } ?? ""
@@ -214,7 +238,7 @@ struct SidebarView: View {
       own?.isSubagent == true || subagentCount == 0
         ? ""
         : "\(subagentCount) subagent worktree\(subagentCount == 1 ? "" : "s") \(subagentCount == 1 ? "is" : "are") "
-          + "removed too: uncommitted work is saved to a walrus-wt-delete branch, and a branch is deleted only if clean and already merged. "
+          + "removed too: uncommitted work is saved to a walrus-wt-delete branch, and a subagent’s branch is deleted unless it has unmerged work. "
     return "This removes the transcript, its terminal sessions and \(targets.count == 1 ? "its worktree" : "\(targets.count) worktrees"). "
       + ownText + childText + "Ignored untracked files are deleted with a removed worktree."
   }
@@ -364,7 +388,7 @@ struct SidebarView: View {
       beginRename: { beginRename(thread) }
     )
     .contextMenu {
-      ThreadRowMenu(thread: thread, rename: { beginRename(thread) }, delete: { pendingDelete = .thread(thread) })
+      ThreadRowMenu(thread: thread, rename: { beginRename(thread) }, delete: { requestDelete(.thread(thread)) })
     }
   }
 
@@ -556,14 +580,14 @@ struct SidebarView: View {
       .overlay(alignment: .trailing) {
         if open && !filtering {
           ChromeIconButton(symbol: "trash", help: "Delete All Archived in \(project.name)…", size: 20, iconSize: 10) {
-            pendingDelete = .archived(archived.map(\.id))
+            requestDelete(.archived(archived.map(\.id)))
           }
           .accessibilityLabel("Delete All Archived")
         }
       }
       .contextMenu {
         if !filtering {
-          Button("Delete All Archived…", role: .destructive) { pendingDelete = .archived(archived.map(\.id)) }
+          Button("Delete All Archived…", role: .destructive) { requestDelete(.archived(archived.map(\.id))) }
         }
       }
 
@@ -577,12 +601,12 @@ struct SidebarView: View {
             onHoverChanged: rowHover(thread),
             select: { model.selection = thread.id },
             restore: { model.unarchiveThread(thread) },
-            delete: { pendingDelete = .thread(thread) }
+            delete: { requestDelete(.thread(thread)) }
           )
           .contextMenu {
             Button("Restore Thread") { model.unarchiveThread(thread) }
             WorktreeMenuItems(thread: thread)
-            Button("Delete Thread…", role: .destructive) { pendingDelete = .thread(thread) }
+            Button("Delete Thread…", role: .destructive) { requestDelete(.thread(thread)) }
           }
         }
       }
@@ -671,7 +695,7 @@ private struct ThreadRowMenu: View {
         Toggle("Unified Chat", isOn: Binding(get: { model.isUnified(thread) }, set: { model.setUnified(thread, $0) }))
       }
       if thread.isWorktree {
-        Button("Merge Branch into Base…") { model.mergeThreadBranch(thread) }
+        Button("Merge Branch into Base…") { model.reviewMerge(of: thread) }
           .disabled(!model.canMergeBranch(thread))
       }
       WorktreeMenuItems(thread: thread)
@@ -682,8 +706,10 @@ private struct ThreadRowMenu: View {
       Button("New Terminal Beside Chat") { model.openTerminal(beside: owner) }
         .disabled(model.worktreeUnavailable(owner.id))
     }
-    Button("Open Terminal Drawer") {
+    Button("Open Terminal Panel") {
       model.selection = thread.id
+      // Already in front, it leaves a picked checkout as it was; its own terminal was asked for.
+      if model.terminalPlace?.thread != thread.id { model.markdownDock?.checkout = nil }
       model.showTerminal = true
     }
     .disabled(model.worktreeUnavailable(thread.id))

@@ -71,6 +71,9 @@ private func projectSpacesMigrationTests(_ t: T) throws {
   var bare = state
   bare.workspace = nil
   let fresh = ProjectSpaces.restore(from: bare)
+  // A project whose last chat was closed stays empty, unless something was saved on screen.
+  t.eq(ProjectSpaces.restore(from: bare, leftEmpty: [P1]).layout(for: P1).root, nil)
+  t.eq(ProjectSpaces.restore(from: saved, leftEmpty: [P1]).layout(for: P1), spaces.layout(for: P1))
   t.eq(fresh.active, P2)  // B (Jan 5) is the newest non-archived, non-subagent thread
   t.eq(fresh.layout(for: P1).threadIDs, [A])  // each project opens its most recent thread
   t.eq(fresh.layout(for: P2).threadIDs, [B])

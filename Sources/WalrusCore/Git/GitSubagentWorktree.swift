@@ -147,6 +147,7 @@ extension Git {
       worktreePath: wtPath, cwd: childCWD, branch: branch,
       baseSHA: baseSHA, baselineSHA: baselineSHA, changesCarried: baselineSHA != baseSHA)
     result.repo = created.repo
+    markSubagentCheckout(wtPath, branch: branch)
     result.freshToken = created.freshToken
     return .success(result)
   }

@@ -118,6 +118,7 @@ extension Git {
     var savedBranch: String?
     var backlink: String?
     var settings: Data?
+    var subagent: Data?
     var parent: String { (path as NSString).deletingLastPathComponent }
     var common: String { (registration as NSString).deletingLastPathComponent }
     let rootID, parentID, commonID: DirectoryID
@@ -152,6 +153,7 @@ extension Git {
       self.backlink = backlink
       savedHead = wt.head
       savedBranch = wt.branch
+      subagent = try? Data(contentsOf: URL(fileURLWithPath: admin + "/walrus-subagent"))
       if entryExists(admin + "/config.worktree") {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: admin + "/config.worktree")) else {
           throw GitError("Cannot read worktree configuration at \(admin).")
@@ -258,6 +260,7 @@ extension Git {
         for (file, text) in [("HEAD", head + "\n"), ("gitdir", backlink), ("commondir", "../..\n")] {
           try Data(text.utf8).write(to: URL(fileURLWithPath: temp + "/" + file), options: .withoutOverwriting)
         }
+        try subagent?.write(to: URL(fileURLWithPath: temp + "/walrus-subagent"), options: .withoutOverwriting)
         try settings?.write(to: URL(fileURLWithPath: temp + "/config.worktree"), options: .withoutOverwriting)
         let marker = temp + "/walrus-removal-" + id.uuidString
         try Data("Walrus removal \(id)\n".utf8).write(to: URL(fileURLWithPath: marker), options: .withoutOverwriting)

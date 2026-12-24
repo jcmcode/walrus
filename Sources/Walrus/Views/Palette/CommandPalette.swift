@@ -48,6 +48,13 @@ enum Fuzzy {
   }
 }
 
+extension AppModel {
+  func paletteFiles(_ query: String) -> FileSearch? {
+    guard let cwd = workPlace?.cwd else { return nil }
+    return FileSearch(cwd: cwd, paths: fileIndex[cwd] ?? [], query: query, limit: 8)
+  }
+}
+
 struct CommandPalette: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
@@ -59,9 +66,10 @@ struct CommandPalette: View {
         guard !Snapshots.isIsolatedRun else { return }
         notes = await ScratchNotes.recent()
       }
-      .onAppear {
-        if let t = model.selectedThread, model.fileIndex[t.cwd] == nil {
-          model.refreshFileIndex(for: t.cwd)
+      .task(id: model.workPlace?.cwd) {
+        model.refreshProjectCommands()
+        if let cwd = model.workPlace?.cwd, model.fileIndex[cwd] == nil {
+          model.refreshFileIndex(for: cwd)
         }
       }
   }
@@ -75,9 +83,7 @@ private struct PaletteSearch: View {
   @State private var searchResults = FileSearch.Results()
 
   private var fileSearch: FileSearch? {
-    let q = query.trimmingCharacters(in: .whitespaces)
-    guard !q.isEmpty, let cwd = model.selectedThread?.cwd else { return nil }
-    return FileSearch(cwd: cwd, paths: model.fileIndex[cwd] ?? [], query: q, limit: 8)
+    model.paletteFiles(query.trimmingCharacters(in: .whitespaces))
   }
 
   private var items: [PaletteItem] {
@@ -94,7 +100,7 @@ private struct PaletteSearch: View {
       if let n = wantNumber, item.number == n { s += 1000 }
       return (item, s)
     }
-    // Also fuzzy-search files in the active thread's working directory
+    // Also fuzzy-search files in the working checkout
     if let request = fileSearch {
       let cwd = request.cwd
       for hit in searchResults.matches(for: request) {
@@ -116,7 +122,7 @@ private struct PaletteSearch: View {
       }
     }
     // An empty file list because git failed is not "no match": say so, last.
-    if scored.isEmpty, let cwd = model.selectedThread?.cwd, let failure = model.fileIndexErrors[cwd] {
+    if scored.isEmpty, let cwd = model.workPlace?.cwd, let failure = model.fileIndexErrors[cwd] {
       scored.append((
         PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
           action: {}),
@@ -214,7 +220,7 @@ private struct PalettePanel: View {
             footerHint("⌘⏎", "split right")
           }
           Spacer()
-          if model.selectedThread != nil {
+          if model.workPlace != nil {
             Text("Type to search files, threads & actions")
               .font(Theme.mono(10))
               .foregroundStyle(Theme.textFaint)
@@ -407,14 +413,38 @@ private extension CommandPalette {
           action: { [model] in model.jumpToProject(p.id) }))
     }
 
-    // Opening the drawer needs the thread's folder (`showTerminal`); hiding it always works.
-    if model.showTerminal || model.selectedThread.map({ model.worktreeUnavailable($0.id) }) != true {
+    // Opening the panel needs the checkout's folder; hiding it always works.
+    let terminalUsable = model.terminalPlace.map { model.terminalUnavailable($0) == nil } ?? false
+    if model.showTerminal || terminalUsable {
       out.append(
         PaletteItem(
           id: "term", category: "Actions",
-          title: model.showTerminal ? "Hide Terminal Drawer" : "Show Terminal Drawer",
-          symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom panel",
+          title: model.showTerminal ? "Hide Terminal Panel" : "Show Terminal Panel",
+          symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom shell drawer",
           action: { [model] in model.showTerminal.toggle() }))
+    }
+    if terminalUsable, let place = model.terminalPlace {
+      let folder = (place.cwd as NSString).lastPathComponent
+      out.append(
+        PaletteItem(
+          id: "term-new", category: "Actions",
+          title: "New Terminal Panel Tab", subtitle: folder, symbol: "plus.rectangle", tint: Theme.accent,
+          action: { [model] in model.newTerminalTab() }))
+      let kept = model.terminalProject?.terminalCommands ?? TerminalCommands()
+      var listed = Set<String>()
+      func run(_ line: String, name: String? = nil, source: String) {
+        guard listed.insert(line).inserted else { return }
+        out.append(
+          PaletteItem(
+            id: "run-" + line, category: "Run", title: "Run: \(line)",
+            subtitle: [name, source, folder].compactMap { $0 }.joined(separator: " · "),
+            symbol: "play", tint: Theme.green, searchText: "terminal command", needsQuery: true,
+            action: { [model] in model.runInTerminal(line) }))
+      }
+      for saved in kept.saved { run(saved.line, name: saved.name, source: "Saved") }
+      for command in model.projectCommands[place.cwd] ?? [] { run(command.line, source: command.source) }
+      for command in ProjectCommands.git { run(command.line, source: command.source) }
+      for line in kept.recent { run(line, source: "Recent") }
     }
     out.append(
       PaletteItem(
@@ -426,27 +456,69 @@ private extension CommandPalette {
       out.append(
         PaletteItem(
           id: "files", category: "Actions",
-          title: (model.columnShown && model.showsFiles) ? "Hide Files" : "Show Files",
+          title: (model.rightFilesShown || (model.columnShown && model.showsFiles)) ? "Hide Files" : "Show Files",
           symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
           action: { [model] in model.toggleFiles() }))
+    }
+    if let place = model.workPlace {
+      if let p = model.newThreadTarget {
+        for action in ChromeGitMonitor.shown?.branchActions(in: place.cwd) ?? [] {
+          out.append(PaletteItem(
+            id: action.id, category: "Actions", title: action.title,
+            subtitle: "Shows what changes before anything runs", symbol: "arrow.triangle.merge", tint: Theme.green,
+            searchText: "git branch",
+            action: { [model] in model.reviewGitOperation(action.operation, project: p.id, cwd: place.cwd) }))
+        }
+        // A chat's own worktree keeps its branch.
+        if place.thread.flatMap(model.threadInfo(for:))?.isWorktree != true {
+          out.append(PaletteItem(
+            id: "git-new-branch", category: "Actions", title: "New Branch…", symbol: "arrow.triangle.branch",
+            tint: Theme.green, searchText: "git create checkout",
+            action: { [model] in model.reviewNewBranch(worktree: false) }))
+        }
+        out.append(PaletteItem(
+          id: "git-new-worktree", category: "Actions", title: "New Worktree…", symbol: "square.stack.3d.up",
+          tint: Theme.green, searchText: "git create branch folder checkout",
+          action: { [model] in model.reviewNewBranch(worktree: true) }))
+      }
+      out.append(PaletteItem(
+        id: "checkouts", category: "Actions", title: "Switch Checkout or Branch…",
+        symbol: "arrow.triangle.branch", tint: Theme.green, searchText: "git worktree",
+        action: { [model] in model.showCheckouts = true }))
+      if model.showingCode, model.markdownDock?.checkout != nil {
+        out.append(PaletteItem(
+          id: "follow-chat", category: "Actions", title: "Follow the Chat’s Checkout",
+          symbol: "pin.slash", action: { [model] in model.chooseCheckout(nil) }))
+      } else if !model.showingCode && model.workspace.root != nil {
+        out.append(PaletteItem(
+          id: "right-files", category: "Actions", title: "Show Files on the Right",
+          symbol: "sidebar.right", action: { [model] in model.openInspector(.files) }))
+      }
     }
     if let p = model.gitGraphTargetProject {
       out.append(
         PaletteItem(
           id: "git-graph", category: "Actions",
-          title: model.gitGraphProject != nil ? "Close Git Branch Graph" : "Git Branch Graph — \(p.name)",
+          title: model.branchGraphShown ? "Close Git Branch Graph" : "Git Branch Graph — \(p.name)",
           subtitle: "Visualize main, branches, HEAD & contextual git commands",
           symbol: "point.topleft.down.to.point.bottomright.curvepath", tint: Theme.accent, shortcut: "⇧⌘Y",
           searchText: "git graph branch history commits tree",
           action: { [model] in
-            if model.gitGraphProject != nil {
+            if model.branchGraphShown {
               model.closeGitGraph()
             } else {
               model.openGitGraph(p)
             }
           }))
+      out.append(
+        PaletteItem(
+          id: "code-map", category: "Actions", title: model.codeMapShown ? "Close Code Map" : "Code Map — \(p.name)",
+          subtitle: "See how files, functions and types connect", symbol: "map", tint: Theme.accent, shortcut: "⌥⌘Y",
+          searchText: "code map graph files functions types calls dependencies explore architecture",
+          action: { [model] in model.toggleCodeMap(p) }))
     }
-    if let source = model.selectedThread, model.canHandOff(source) {
+    out += model.editorPaletteItems()
+    if let source = model.chromeThread, model.canHandOff(source) {
       out.append(
         PaletteItem(
           id: "agent-handoff", category: "Actions", title: "Hand Off to Agent…",
@@ -544,19 +616,9 @@ private extension CommandPalette {
               }
             }
           }))
-      out.append(
-        PaletteItem(
-          id: "term-new", category: "Actions",
-          title: "New Terminal Drawer Tab",
-          subtitle: t.title,
-          symbol: "plus.rectangle", tint: Theme.accent,
-          action: { [model] in
-            TerminalTabStore.shared.addTab(for: t, model: model)
-            model.showTerminal = true
-          }))
     }
     // From the chat or from one of its own terminals: the terminal in focus, else the open
-    // drawer's tab, else the one beside the chat (`terminalOutputSource`).
+    // panel's tab, else the one beside the chat (`terminalOutputSource`).
     if let t = model.terminalOutputTarget, !t.isHidden, !t.archived {
       out.append(
         PaletteItem(
@@ -575,6 +637,17 @@ private extension CommandPalette {
           title: "GitHub Issues & PRs — \(p.name)", subtitle: counts,
           symbol: "tray.full", shortcut: "⇧⌘G",
           action: { [model] in model.openGitHub(p) }))
+      if let feed, feed.fetchedAt != nil, !feed.hasNoGitHubRemote {
+        out.append(
+          PaletteItem(
+            id: "gh-new-" + p.id.uuidString, category: "GitHub",
+            title: "New GitHub Issue — \(p.name)", subtitle: "",
+            symbol: "plus", searchText: "create open bug report",
+            action: { [model] in
+              model.openGitHub(p)
+              model.newIssue(in: p)
+            }))
+      }
     }
     out += githubItems()
 

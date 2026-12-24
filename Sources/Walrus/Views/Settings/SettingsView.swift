@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Settings window (⌘,): named pages in a sidebar, with a search that finds a single setting.
+/// Settings window (⌘,): named pages in a sidebar, with a search that finds a single setting
+/// or docs entry.
 /// It is drawn like the main window (one frame around a content sheet) in the active theme, so
 /// a theme or color change shows here as you make it. Every change is saved to config.json
 /// immediately.
@@ -26,9 +27,10 @@ struct SettingsView: View {
   var body: some View {
     let glass = Theme.isGlass
     HStack(spacing: 0) {
-      SettingsSidebar(tab: tab, query: $query) { tab, setting in
+      SettingsSidebar(tab: tab, query: $query) { tab, hit in
         savedTab = tab
-        if let setting { navigator.reveal(setting) }
+        navigator.doc = hit?.doc
+        if let setting = hit?.setting { navigator.reveal(setting) }
       }
       .padding(.top, Theme.topBarHeight)
       .padding(.leading, glass ? Theme.floatingInset : 0)
@@ -80,10 +82,12 @@ struct SettingsView: View {
     case .subagents: SubagentsSettings()
     case .ramble: RambleSettings()
     case .status: StatusSettingsTab()
+    case .editor: EditorSettingsPage()
     case .terminal: TerminalSettings()
     case .browser: BrowserSettings()
     case .usage: UsageSettings()
     case .github: GitHubSettings()
+    case .docs: DocsSettings()
     }
   }
 }
@@ -101,29 +105,45 @@ private struct SettingsSheet: ViewModifier {
   }
 }
 
+/// Something the search found: a setting, or an entry in the docs.
+private enum SearchHit: Hashable {
+  case setting(SettingID)
+  case doc(DocEntry)
+
+  /// Settings come first, since a docs entry often mentions the setting's name too.
+  static func search(_ query: String, in config: WalrusConfig) -> [SearchHit] {
+    SettingID.search(query, in: config).map(SearchHit.setting) + DocTopic.search(query).map(SearchHit.doc)
+  }
+
+  var setting: SettingID? { if case .setting(let id) = self { id } else { nil } }
+  var doc: DocEntry? { if case .doc(let entry) = self { entry } else { nil } }
+  var tab: SettingsTab { setting?.tab ?? .docs }
+  var title: String { setting?.title ?? doc?.title ?? "" }
+}
+
 /// The pages by name, or what the search found. ↑ and ↓ in the search field move through
 /// whichever is showing, so the window works without the pointer.
 private struct SettingsSidebar: View {
   @Environment(AppModel.self) private var model
   let tab: SettingsTab
   @Binding var query: String
-  let open: (SettingsTab, SettingID?) -> Void
+  let open: (SettingsTab, SearchHit?) -> Void
   /// The result Return opens, and the one that is open.
   @State private var picked = 0
-  @State private var opened: SettingID?
+  @State private var opened: SearchHit?
   @FocusState private var searching: Bool
 
   private var isFiltering: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
   var body: some View {
-    let results = isFiltering ? SettingID.search(query, in: model.config) : []
+    let results = isFiltering ? SearchHit.search(query, in: model.config) : []
     VStack(alignment: .leading, spacing: 0) {
       searchField(results)
       ScrollView {
         VStack(alignment: .leading, spacing: 1) {
           if isFiltering {
             if results.isEmpty {
-              Text("No settings match “\(query)”.").settingsNote().padding(8)
+              Text("Nothing matches “\(query)”.").settingsNote().padding(8)
             }
             ForEach(Array(results.enumerated()), id: \.element) { i, id in
               SettingsSidebarRow(
@@ -155,17 +175,17 @@ private struct SettingsSidebar: View {
     }
   }
 
-  private func searchField(_ results: [SettingID]) -> some View {
+  private func searchField(_ results: [SearchHit]) -> some View {
     HStack(spacing: 6) {
       Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
-      TextField("Search settings", text: $query, prompt: Text(verbatim: ""))
+      TextField("Search settings and docs", text: $query, prompt: Text(verbatim: ""))
         .textFieldStyle(.plain)
         .font(Theme.ui(12))
         .foregroundStyle(Theme.text)
         // Drawn here because the field ignores a color set on its own prompt.
         .overlay(alignment: .leading) {
           if query.isEmpty {
-            Text("Search settings").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+            Text("Search settings and docs").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
               .allowsHitTesting(false).accessibilityHidden(true)
           }
         }
@@ -197,14 +217,14 @@ private struct SettingsSidebar: View {
     .padding(.horizontal, 10)
   }
 
-  private func reveal(_ i: Int, _ results: [SettingID]) {
+  private func reveal(_ i: Int, _ results: [SearchHit]) {
     guard results.indices.contains(i) else { return }
     picked = i
     opened = results[i]
     open(results[i].tab, results[i])
   }
 
-  private func move(_ step: Int, _ results: [SettingID]) -> KeyPress.Result {
+  private func move(_ step: Int, _ results: [SearchHit]) -> KeyPress.Result {
     if isFiltering {
       guard !results.isEmpty else { return .handled }
       // The first press of ↓ opens the suggested result; later ones move on from it.

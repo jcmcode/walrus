@@ -384,6 +384,7 @@ func worktreeCrashTests(_ t: T) throws {
       defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
       t.expect(Git.removalPending(path), "\(step)")
       t.expect(Git.linkedWorktrees(repo).isEmpty, "interrupted row \(step)")
+      t.expect(try !Git.checkouts(repo).trees.contains { $0.path == path }, "pending in checkout switcher \(step)")
       t.expect(!Git.removeWorktreeKeepingThreads(path: path).isOK, "retry saved partial state \(step)")
       t.expect(!Git.recreateWorktree(repo: repo, path: path, branch: "topic").isOK)
       let recovered = try run("recover")

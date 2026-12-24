@@ -52,7 +52,7 @@ public enum SubagentSkill {
          1. `action: "inspect"` — view commits and changed files since baseline plus any uncommitted edits.
          2. If uncommitted edits remain, ask the subagent to commit them via `send_to_agent`.
          3. `action: "merge"` — merge the child's branch into your own checkout (requires the child to be idle and clean, and your checkout to be clean; conflicts are reported and aborted cleanly).
-         4. `action: "remove"` — remove the worktree directory once idle (the branch is kept by default).
+         4. `action: "remove"` — remove the worktree directory once idle (the branch is kept; Walrus deletes it when your thread is archived or deleted, unless it has unmerged work).
     4. **Write self-contained prompts:**
        Give each subagent explicit file paths, concrete goals, and whether it should edit files or
        only report findings. The user can click any subagent in Walrus's strip above the chatbar to
@@ -66,6 +66,16 @@ public enum SubagentSkill {
        Use a smaller model or lower effort for quick lookups and mechanical edits, and a stronger
        model or higher effort for hard debugging or design work. Use `set_agent_options` to adjust
        a running subagent before sending it a follow-up rather than spawning a new one.
+    7. **Delegate to orchestrators:**
+       A subagent can spawn its own Walrus subagents, up to the nesting limit in Walrus Settings
+       and only on agents the user lets start others. `list_agents` shows `can_spawn_subagents` for each agent you could launch.
+       - Hand a large, separable piece of work to one subagent and tell it to orchestrate: split the
+         work, spawn its own subagents with `spawn_agent`, check their results and report back once.
+       - You can only message your direct subagents; ask an orchestrator about the agents below it.
+       - If you are a subagent, call `wait_agents` for everything you started before you end your
+         turn. Nothing wakes you when they finish, and your parent only sees your final reply.
+       - An idle subagent with `running_subagents` stopped too early: use `send_to_agent` to have it
+         wait for them and report. Cancelling a subagent also cancels everything below it.
 
     \(browserMarkdown)
     """
@@ -97,10 +107,16 @@ public enum SubagentSkill {
     - Check `browser_console` after a failing interaction: errors there usually explain it.
     """
 
-  /// The MCP `initialize` instructions for the tool families this caller gets.
-  public static func instructions(enabledAgentsSummary: String, subagents: Bool = true, browser: Bool = false) -> String {
+  /// The MCP `initialize` instructions for the tool families this caller gets, per `bridge/meta`.
+  public static func instructions(
+    enabledAgentsSummary: String, subagents: Bool = true, browser: Bool = false,
+    meta: JSON? = nil
+  ) -> String {
     var parts: [String] = []
-    if subagents { parts.append(subagentInstructions(enabledAgentsSummary: enabledAgentsSummary)) }
+    if subagents {
+      parts.append(subagentInstructions(
+        enabledAgentsSummary: enabledAgentsSummary, nesting: nestingInstructions(meta)))
+    }
     if browser { parts.append(browserInstructions) }
     return parts.isEmpty ? "You are running inside Walrus (`walrus` MCP)." : parts.joined(separator: "\n\n")
   }
@@ -116,12 +132,40 @@ public enum SubagentSkill {
     open unless the user allowed other sites.
     """
 
-  static func subagentInstructions(enabledAgentsSummary: String) -> String {
+  /// What `bridge/meta` says about nesting below the caller. An agent told it can hand work to
+  /// an orchestrator that gets no `spawn_agent` would plan around help that never comes.
+  public static func nestingSummary(_ meta: JSON?) -> String {
+    let agents = meta?["enabledAgents"]?.array ?? []
+    // Hosts from before the flag say nothing per agent; the depth still rules it out for all.
+    let flags = agents.map { $0["canSpawnSubagents"]?.bool }
+    let atLimit = meta?["depth"]?.int.flatMap { d in meta?["maxDepth"]?.int.map { d + 1 >= $0 } } ?? false
+    if atLimit || (!flags.isEmpty && flags.allSatisfy { $0 == false }) {
+      return "The subagents you spawn can't spawn Walrus subagents of their own, so give each one work it can do alone."
+    }
+    let how = "so you can hand a large piece of work to an orchestrator that splits it up: say so in its prompt, "
+      + "and ask it to wait for its subagents and report the combined result."
+    if flags.contains(false) {
+      let able = agents.filter { $0["canSpawnSubagents"]?.bool == true }.compactMap { $0["id"]?.string }
+      return "Only these agents can spawn Walrus subagents of their own: \(able.joined(separator: ", ")). "
+        + "One of them can be an orchestrator, " + how
+    }
+    return "Each subagent can also spawn its own subagents, " + how
+  }
+
+  static func nestingInstructions(_ meta: JSON?) -> String {
+    let isSubagent = (meta?["depth"]?.int ?? 0) > 0
+    return (isSubagent
+      ? "You are a subagent yourself and may still delegate parts of your task to subagents of your own; "
+        + "collect their results with `wait_agents` before you end your turn, because your parent only sees your final reply. "
+      : "") + nestingSummary(meta)
+  }
+
+  static func subagentInstructions(enabledAgentsSummary: String, nesting: String) -> String {
     """
     You are running inside Walrus with cross-agent subagent support (`walrus` MCP). \
     Enabled agents you can spawn and interactively message as full persistent sessions: \
     \(enabledAgentsSummary). \
-    Each subagent can also spawn its own subagents. \
+    \(nesting) \
     Guidelines: (1) Use `spawn_agent` with `wait: false` to run agents in parallel alongside your \
     own native subagents, then call `wait_agents`; use `wait: true` for single blocking delegations. \
     (2) Use `send_to_agent(subagent_id, message)` for follow-ups on the same session rather than \

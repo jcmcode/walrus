@@ -6,6 +6,7 @@ import WalrusCore
 ///
 ///   ┌ TopBar ─────────────────────────────────────────────────────────┐
 ///   │ Sidebar │ detail (workspace ⟷ inspector | GitHub | empty)  │ Rail │
+///   │         │ terminal panel (⌘J)                                 │      │
 ///   └ StatusBar ──────────────────────────────────────────────────────┘
 ///
 /// The left column is the one place to find things: chats or files. In Code view the detail is
@@ -58,7 +59,7 @@ struct RootView: View {
             .modifier(SessionRailHoverOverlay())
             .zIndex(1)
         }
-        detail
+        TerminalPanelHost { detail }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .modifier(ContentSheet(enabled: !glass))
         if !maximized { SelectedActivityRail(git: git) }
@@ -146,8 +147,17 @@ struct RootView: View {
     .sheet(item: $model.worktreeSetupEditor) { project in
       WorktreeSetupSheet(project: project)
     }
+    .sheet(item: $model.savedCommandsEditor) { request in
+      SavedCommandsSheet(request: request)
+    }
     .sheet(item: $model.githubAssign) { req in
       AssignGitHubItemSheet(request: req)
+    }
+    .sheet(item: $model.gitOperationRequest) { request in
+      GitOperationSheet(request: request)
+    }
+    .sheet(item: $model.githubIssueEditor) { req in
+      GitHubIssueSheet(request: req)
     }
     .sheet(isPresented: $model.showSubagentSetup) {
       SubagentSetupSheet(isFirstRun: !model.config.subagentsSetupComplete)
@@ -178,8 +188,13 @@ struct RootView: View {
       let project = model.projects.first(where: { $0.id == pid })
     {
       let cwd = model.gitGraphCWD ?? project.path
-      GitGraphView(project: project, cwd: cwd)
-        .id("\(pid.uuidString)-\(cwd)")
+      if model.graphShowsCode, let map = model.codeMap {
+        CodeMapView(project: project, model: map)
+          .id("code-\(pid.uuidString)-\(cwd)")
+      } else {
+        GitGraphView(project: project, cwd: cwd)
+          .id("\(pid.uuidString)-\(cwd)")
+      }
     } else {
       WorkspaceDetail()
     }
@@ -194,6 +209,7 @@ private struct WorkspaceDetail: View {
   @Environment(AppModel.self) private var model
   /// The width the user dragged the inspector to, 0 until they have.
   @AppStorage("inspectorWidth") private var inspectorWidth: Double = 0
+  @AppStorage("filesInspectorWidth") private var filesWidth: Double = 290
   /// Held here until the drag ends, so the defaults aren't written on every frame.
   @State private var liveInspectorWidth: CGFloat?
 
@@ -206,27 +222,32 @@ private struct WorkspaceDetail: View {
           .id(id)
       } else {
         GeometryReader { proxy in
+          let files = model.inspectorTab == .files
           let width = InspectorGeometry.width(
-            stored: liveInspectorWidth ?? CGFloat(inspectorWidth),
-            wide: liveInspectorWidth == nil && model.inspectorWide, viewport: proxy.size.width)
+            stored: liveInspectorWidth ?? CGFloat(files ? filesWidth : inspectorWidth),
+            wide: !files && liveInspectorWidth == nil && model.inspectorWide, viewport: proxy.size.width)
           HStack(spacing: 0) {
             MarkdownDockHost(root: root) { WorkspaceView(root: root) }
               .frame(maxWidth: .infinity)
             // In Code view the changes are a tab of the editor instead.
-            if model.showDiff, !model.showingCode, let thread = model.chromeThread {
+            if model.showDiff, !model.showingCode, let place = model.workPlace {
               PanelResizeHandle(label: "Resize inspector", panelWidth: width) { asked in
                 liveInspectorWidth = InspectorGeometry.clamp(asked, viewport: proxy.size.width)
               } end: {
                 guard let live = liveInspectorWidth else { return }
-                inspectorWidth = Double(live)
-                model.inspectorWide = false  // the dragged width is the one to keep
+                if files { filesWidth = Double(live) } else {
+                  inspectorWidth = Double(live)
+                  model.inspectorWide = false
+                }
                 liveInspectorWidth = nil
               } reset: {
-                inspectorWidth = 0
-                model.inspectorWide = false
+                if files { filesWidth = 290 } else {
+                  inspectorWidth = 0
+                  model.inspectorWide = false
+                }
               }
-              InspectorPanel(cwd: thread.cwd, threadID: thread.id)
-                .id(thread.cwd)
+              InspectorPanel(cwd: place.cwd, threadID: place.thread)
+                .id(place.cwd)
                 .frame(width: width)
                 .clipped()
             }
@@ -325,6 +346,13 @@ private struct SelectedActivityRail: View {
   var body: some View {
     if let thread = model.chromeThread {
       ActivityRail(git: git, thread: thread)
+    } else if model.codeHidesPanes {
+      // No checkout to say anything about, but still the way back to a chat.
+      ChatRailButton()
+        .padding(.vertical, 7)
+        .frame(width: Theme.railWidth)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .modifier(RailSurface())
     } else if !Theme.isGlass {
       Color.clear.frame(width: 8)  // the sheet's margin, where the rail would be
     }
@@ -337,11 +365,14 @@ private struct ChromeGitWatch: View {
   let git: ChromeGitMonitor
 
   var body: some View {
-    let cwd = model.chromeThread?.cwd
+    let cwd = model.workPlace?.cwd
     Color.clear
       .frame(width: 0, height: 0)
       .accessibilityHidden(true)
       .task(id: cwd) { await git.watch(cwd) }
+      .onChange(of: model.switchedCheckout?.revision) {
+        if let cwd, model.switchedCheckout?.cwd == cwd { Task { await git.refresh(cwd, force: true) } }
+      }
   }
 }
 

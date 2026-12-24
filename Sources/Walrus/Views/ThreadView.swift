@@ -3,24 +3,19 @@ import GhosttyTerminal
 import SwiftUI
 import WalrusCore
 
-/// A thread: transcript + composer — or, in Terminal UI mode, the agent's own TUI — plus the
-/// optional multi-tab terminal drawer. Inspector (Diff / Files) lives beside the workspace.
+/// A thread: transcript + composer, or in Terminal UI mode the agent's own TUI. Inspector
+/// (Diff / Files) lives beside the workspace, and its terminals in the panel under everything.
 struct ThreadView: View {
   @Environment(AppModel.self) private var model
   @Bindable var session: ThreadSession
-  var paneHeight: CGFloat = .infinity
   /// The pane has room for the subagent panel (`SubagentPanelState.minimumPaneWidth`).
   var fitsSubagents = false
-  /// The drawer stays mounted (just collapsed) once opened, so ⌘J is instant.
-  @State private var terminalMounted = false
-  @AppStorage("terminalDrawerHeight") private var drawerHeight: Double = 260
   /// A file/image drag is over the composer's editor (which takes it before SwiftUI does).
   @State private var composerDropTargeted = false
 
   var body: some View {
     let thread = session.thread
     let unavailable = model.unavailableAgentMessage(for: thread)
-    let terminalOpen = model.terminalThreads.contains(thread.id)
     let showTUI = OpenInTerminal.isTerminalUI(session) && !thread.archived && unavailable == nil
     let canCompose = !thread.archived && unavailable == nil && !session.handedOff
     /// Composer starts centered under the empty state and drops to the bottom on the first prompt.
@@ -65,18 +60,12 @@ struct ThreadView: View {
           SubagentSidePanel(session: session, panel: subagents, wide: fitsSubagents)
         }
         .animation(.smooth(duration: 0.3), value: empty)
-        .attachmentDropZone(thread: thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)
-      }
-      if terminalMounted {
-        TerminalDrawer(
-          thread: thread, open: terminalOpen, height: $drawerHeight,
-          maximumHeight: min(900, max(120, paneHeight * (showTUI ? 0.4 : 0.5))))
+        .attachmentDropZone(enabled: canCompose, composerTargeted: composerDropTargeted) {
+          model.attach($0, to: thread.id)
+        }
       }
     }
     .frame(minWidth: WorkspaceGeometry.minimumPane.width)
-    .onAppear {
-      if terminalOpen { terminalMounted = true }
-    }
     .task(id: thread.id) {
       // Connect so the pickers populate (idle sessions are reaped by AppModel). A brief
       // settle avoids spawning agent processes for threads the user only clicks past.
@@ -95,42 +84,22 @@ struct ThreadView: View {
     .onChange(of: unavailable == nil) { _, available in
       if Snapshots.requested == nil && available && !thread.archived && !session.handedOff { session.connect() }  // agent enabled in Settings
     }
-    .onChange(of: terminalOpen) { _, open in
-      if open {
-        terminalMounted = true
-        return
-      }
-      // Hiding the drawer drops its terminal's focus (TerminalPane `visible`), which leaves the
-      // window with no first responder: hand the keyboard back to this chat (its composer, or
-      // its agent's TUI) so typing goes on where the user is, instead of beeping. Only fills
-      // that gap, after the terminal has let go; a keyboard already elsewhere stays there.
-      let id = thread.id
-      // The window the drawer is in (it stays mounted, collapsed), not `mainWindow`.
-      let window = TerminalTabStore.shared.tabs(for: thread, model: model).lazy
-        .compactMap { TerminalCache.shared.states[$0.sessionName]?.attachedPlatformView?.window }.first
-      DispatchQueue.main.async { [weak window] in
-        guard let window, window.firstResponder == nil || window.firstResponder === window,
-          model.workspace.active == id
-        else { return }
-        model.focusPaneContent(id)
-      }
-    }
   }
 }
 
-/// In Agents view changes sit beside the workspace.
 struct InspectorPanel: View {
   let cwd: String
-  let threadID: UUID
+  let threadID: UUID?
   @Environment(AppModel.self) private var model
 
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 0) {
-        Label("Changes", systemImage: "plusminus")
-          .font(Theme.ui(11.5, .medium))
-          .foregroundStyle(Theme.text)
-          .padding(.leading, 12)
+        ForEach(AppModel.InspectorTab.allCases, id: \.self) { tab in
+          InspectorTabButton(tab: tab, active: model.inspectorTab == tab) {
+            model.openInspector(tab)
+          }
+        }
         Spacer()
         ChromeIconButton(symbol: "xmark", help: "Close inspector", size: 22, iconSize: 10) {
           model.showDiff = false
@@ -142,63 +111,42 @@ struct InspectorPanel: View {
 
       Hairline()
 
-      DiffPanel(model: model.changes(in: cwd), threadID: threadID)
+      switch model.inspectorTab {
+      case .diff:
+        DiffPanel(model: model.changes(in: cwd), threadID: threadID)
+      case .files:
+        FilesPanel(cwd: cwd, threadID: threadID, state: model.filePanelState(for: cwd))
+      }
     }
     .background(Theme.sidebar)
   }
 }
 
-/// Bottom terminal drawer with a drag handle and multi-tab TerminalTabs. Collapsed by zero height.
-private struct TerminalDrawer: View {
-  let thread: ThreadInfo
-  let open: Bool
-  @Binding var height: Double
-  let maximumHeight: CGFloat
-  /// The height while the handle is dragged. It stays local until the drag ends: `height` is
-  /// app storage shared by every thread's drawer, so writing it on each frame re-rendered
-  /// every open pane's ThreadView and wrote the defaults (like `WorkspaceView.LiveResize`).
-  /// Gesture state, so a drag cancelled without `onEnded` (the drawer unmounted mid-drag)
-  /// can't leave this drawer pinned to a stale height. `height` itself is unchanged until the
-  /// end, so every frame measures from the same start.
-  @GestureState private var dragHeight: Double?
+private struct InspectorTabButton: View {
+  let tab: AppModel.InspectorTab
+  let active: Bool
+  let action: () -> Void
   @State private var hover = false
 
   var body: some View {
-    VStack(spacing: 0) {
-      ZStack {
-        Theme.sidebar
-        Hairline()
-        Capsule()
-          .fill(Theme.borderStrong)
-          .frame(width: 32, height: 3)
+    Button(action: action) {
+      HStack(spacing: 5) {
+        Image(systemName: tab.symbol)
+          .font(.system(size: 10.5))
+          .foregroundStyle(active ? Theme.accent : Theme.textMuted)
+        Text(tab.title)
+          .font(Theme.ui(11.5, .medium))
+          .foregroundStyle(active ? Theme.text : (hover ? Theme.textDim : Theme.textMuted))
       }
-      .frame(height: 7)
+      .padding(.horizontal, 12)
+      .frame(maxHeight: .infinity)
+      .overlay(alignment: .bottom) {
+        Rectangle().fill(active ? Theme.accent : .clear).frame(height: 1.5)
+      }
       .contentShape(Rectangle())
-      .onHover { inside in
-        hover = inside
-        // `set()` rather than push/pop: a repeated or skipped hover callback can't unbalance a stack.
-        if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
-      }
-      // Closing the drawer under the pointer sends no hover exit: restore the arrow.
-      .onDisappear { if hover { NSCursor.arrow.set() } }
-      .gesture(
-        DragGesture(minimumDistance: 1, coordinateSpace: .global)
-          .updating($dragHeight) { v, state, _ in state = draggedHeight(v.translation.height) }
-          .onEnded { v in height = draggedHeight(v.translation.height) }
-      )
-      TerminalTabs(thread: thread, visible: open)
-        .frame(height: min(dragHeight ?? height, maximumHeight))
-        .background(DrawerFocusMarker(thread: thread.id, open: open))
     }
-    .frame(height: open ? nil : 0, alignment: .top)
-    .opacity(open ? 1 : 0)
-    .clipped()
-    .allowsHitTesting(open)
-    .accessibilityHidden(!open)
-  }
-
-  private func draggedHeight(_ dy: CGFloat) -> Double {
-    min(max(min(height, maximumHeight) - dy, 120), maximumHeight)
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
   }
 }
 
@@ -232,7 +180,7 @@ struct ArchivedBanner: View {
         : "This thread is archived. Its worktree is being removed…"
     }
     guard missing else { return "This thread is archived" }
-    let branch = model.worktreeOwner(of: thread)?.branch.map { "branch “\($0)” is kept" } ?? "the thread stays"
+    let branch = model.worktreeOwner(of: thread)?.keptBranch.map { "branch “\($0)” is kept" } ?? "the thread stays"
     return "This thread is archived and its worktree is not on disk; \(branch). "
       + "Changes Walrus saved when removing it are put back when you recreate it."
   }
@@ -246,7 +194,7 @@ struct WorktreeRemovedBanner: View {
 
   var body: some View {
     let working = model.worktreeWork.contains(thread.id)
-    let branch = model.worktreeOwner(of: thread)?.branch
+    let branch = model.worktreeOwner(of: thread)?.keptBranch
     HStack(spacing: 8) {
       Image(systemName: "folder.badge.minus").foregroundStyle(Theme.textMuted)
       VStack(alignment: .leading, spacing: 1) {

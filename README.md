@@ -16,7 +16,7 @@ A lightweight native macOS app for working with all your coding agents in one pl
   that a per-project setup prepares (files to copy, a command to run).
 - **Real terminals underneath.** ⌘T (or the top bar's terminal button) opens a terminal beside the
   current chat, in its directory; it belongs to that chat, leaving the screen with it and coming back
-  in the same arrangement. ⌘J toggles a terminal drawer under the chat. Terminals are embedded
+  in the same arrangement. ⌘J opens a terminal panel across the bottom of the window, with a Run menu for the project's own commands. Terminals are embedded
   (libghostty, themed to match Walrus; no Ghostty install needed, or opt into your own Ghostty config
   in Settings › Terminal) and backed by tmux on a private `walrus` socket, so they survive restarts.
   Each chat pane has a "Chat | Terminal UI" switch (⇧⌘T) that swaps the chat for the agent's own TUI,
@@ -36,11 +36,21 @@ A lightweight native macOS app for working with all your coding agents in one pl
   failing logs to the agent (PR + CI badge via `gh`), or merge a worktree branch into its base from
   the thread's context menu. Every step shows what it will do first. A merge never pushes, and a
   conflict is refused before your main checkout is touched (needs Git 2.38+).
+- **Branch graph.** ⇧⌘Y draws the repository's branches and merges, and works on them: switch or create a
+  branch, open one in its own worktree or remove it, merge, and rebase. One review sheet shows the history
+  before and after, whether `main` moves, which commits get rewritten, and conflicts before they happen.
+  **Undo** takes back the last one. Nothing is pushed. The Git command is always there to copy, or to open in a
+  terminal, typed and ready for you to run.
 - **Code view.** ⇧⌘M puts the editor beside one of your chats: files on the left, code in the
   middle, the agent on the right, with **Changes** as the editor's first tab. ⇧⌘⏎ gives the editor the
-  whole window, and the status bar still says which agents are waiting for you.
-- **Files.** ⇧⌘E lists the checkout in the left column and searches file names or contents. File links in chat
-  open at the line they name, ⌘-click opens a
+  whole window, and the status bar still says which agents are waiting for you. Split it into up to four
+  panes (⌘\), look at any worktree or switch branches from the Files header, and set its font, size and
+  indentation in Settings › Editor.
+- **Ask about code.** Select lines in the editor and press ⌘L. Type a question or a change in the card that
+  opens there, then ⏎ sends it to the chat beside the code, or ⌘⏎ to a new agent. The file, the lines and
+  the right worktree go with it.
+- **Files.** ⇧⌘E lists the checkout in the left column and searches file names or contents. Pictures, PDFs
+  and SVGs open at full size in the editor, with zoom. File links in chat open at the line they name, ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
@@ -205,7 +215,7 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌘K | Command palette |
 | ⇧⌘K | All open threads / back to the project |
 | ⌘T | New terminal beside the current chat (a project terminal without one) |
-| ⌘J | Toggle terminal drawer |
+| ⌘J | Open the terminal panel, move into it, or hide it |
 | ⇧⌘T | Switch thread between Chat and the agent's Terminal UI |
 | ⇧⌘D | Toggle changes (a tab of the editor in Code view) |
 | ⌘. | Stop |
@@ -218,6 +228,9 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⇧⌘] / ⇧⌘[ | Next / previous project |
 | ⌥⌘→ / ⌥⌘← | Focus next / previous pane |
 | ⇧⌘⏎ | Zoom the active pane, or maximize the editor in Code view |
+| ⌘\ | Split the editor |
+| ⌃⌘→ / ⌃⌘← | Next / previous editor pane |
+| ⌘+ / ⌘− / ⌘0 | Editor text size, while the editor has the keyboard |
 | ⌘W | Close the active pane of a split (asks before ending a running process; a chat keeps running), the editor's tab in Code view, else the window |
 | ⌘F | Find in the transcript (⌘G next, ⇧⌘G previous while the find bar is open) |
 | ⇧⌘F | Filter threads |

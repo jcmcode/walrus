@@ -78,7 +78,9 @@ struct WorktreeSection: View {
 
   var body: some View {
     let pending = model.worktreeChanges.pending.filter { notice in
-      notice.project == project.path || !model.projects.contains { $0.path == notice.project }
+      guard let owner = notice.project else { return true }
+      let key = model.resolvedForWording(owner)
+      return key == model.resolvedForWording(project.path) || !model.projects.contains { model.resolvedForWording($0.path) == key }
     }
     let working = busy
     let key = refresh
@@ -279,9 +281,9 @@ private struct WorktreeRowMenu: View {
       }
     }
     if let chat, model.canMergeBranch(chat) {
-      Button("Merge Branch into Base…") { model.mergeThreadBranch(chat) }
+      Button("Merge Branch into Base…") { model.reviewMerge(of: chat) }
     } else if chat == nil, row.checkout.branch != nil, row.problem == nil {
-      Button("Merge Branch into Base…") { model.mergeWorktree(at: row.id, projectID: project.id) }
+      Button("Merge Branch into Base…") { model.reviewMerge(at: row.id, project: project.id) }
     }
     Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.id)]) }
     Divider()

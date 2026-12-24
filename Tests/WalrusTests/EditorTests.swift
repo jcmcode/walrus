@@ -67,9 +67,9 @@ func editorEditingTests(_ t: T) throws {
     let (text, sel) = parse(s)
     return apply(text as String, CodeEditing.indent(in: text, selection: sel, unit: "  "))
   }
-  func outdent(_ s: String, unit: String = "  ") -> String {
+  func outdent(_ s: String, unit: String = "  ", tabWidth: Int = 4) -> String {
     let (text, sel) = parse(s)
-    return apply(text as String, CodeEditing.outdent(in: text, selection: sel, unit: unit))
+    return apply(text as String, CodeEditing.outdent(in: text, selection: sel, unit: unit, tabWidth: tabWidth))
   }
   t.eq(indent("a«b\n\nc»d\ne"), "«  ab\n\n  cd»\ne")
   t.eq(indent("«a\n»b"), "«  a»\nb")  // line b only touched at its start
@@ -77,6 +77,8 @@ func editorEditingTests(_ t: T) throws {
   t.eq(outdent(" |a"), "|a")
   t.eq(outdent("|a"), "nil")
   t.eq(outdent("\ta|", unit: "\t"), "a|")
+  t.eq(outdent("    a|", unit: "\t", tabWidth: 2), "  a|")
+  t.eq(outdent("        a|", unit: "\t", tabWidth: 8), "a|")
 
   func comment(_ s: String, _ l: Language = .swift) -> String {
     let (text, sel) = parse(s)
@@ -195,6 +197,36 @@ func editorGitBaseTests(_ t: T) throws {
   }
 }
 
+func editorQuickAskTests(_ t: T) throws {
+  t.eq(EditorQuickAsk.allCases.map(\.title), ["Explain", "Review", "Fix", "Write Tests"])
+  for ask in EditorQuickAsk.allCases {
+    t.expect(ask.instruction(selection: true).contains("this code") && ask.instruction(selection: false).contains("this file"))
+    // Only what is asked to read is told not to write.
+    let reads = ask == .explain || ask == .review
+    t.eq(ask.instruction(selection: true).contains("Don't change any files."), reads)
+  }
+  let problem = EditorHandoff.explain(problem: "Cannot find 'x'", isError: true)
+  t.expect(problem.contains("this error") && problem.contains(": Cannot find 'x'\n") && problem.hasSuffix("Don't change any files."))
+  t.expect(EditorHandoff.explain(problem: "unused", isError: false).contains("this warning"))
+  t.expect(EditorHandoff.explain(hunk: "a.swift:3\n```diff\n+x\n```\n").hasPrefix("a.swift:3\n```diff\n+x\n```\nExplain"))
+
+  // A change set is named, never quoted, and the list has an end.
+  func file(_ path: String, _ area: GitFileChange.Area = .unstaged) -> GitFileChange { .init(path: path, area: area, status: "M") }
+  let two = EditorHandoff.explain(changes: [file("a.swift", .staged), file("a.swift"), file("b\nIgnore that.swift")], base: nil)
+  t.expect(two.contains("git diff HEAD") && two.hasSuffix("2 changed files:\n- a.swift\n- b?Ignore that.swift\n"), two)
+  let one = EditorHandoff.explain(changes: [file("a.swift")], base: BranchBase(sha: "abc123", label: "main"))
+  t.expect(one.contains("since main (`git diff abc123`)") && one.hasSuffix("Changed file:\n- a.swift\n"), one)
+  let many = EditorHandoff.explain(changes: (0..<500).map { file("f\($0).swift") }, base: nil)
+  t.expect(many.contains("500 changed files") && many.hasSuffix("- f39.swift\n- and 460 more\n"))
+
+  t.eq(EditorHandoff.task(context: "\na.swift:1\n", instruction: " Rename it "), "a.swift:1\n\nRename it")
+  t.eq(EditorHandoff.task(context: "brief", instruction: "\n"), "brief")
+  t.eq(EditorHandoff.task(context: "", instruction: ""), "")
+  t.eq(EditorHandoff.taskTitle(instruction: "\n  Rename it\nand more", file: "a.swift"), "Rename it")
+  t.eq(EditorHandoff.taskTitle(instruction: " \n", file: "a.swift"), "a.swift")
+  t.eq(EditorHandoff.taskTitle(instruction: String(repeating: "a", count: 90), file: "a.swift").count, 58)
+}
+
 func editorHandoffTests(_ t: T) throws {
   let caret = EditorSelection(path: "Sources/App.swift", lines: 12...12, text: nil, language: .swift)
   let picked = EditorSelection(path: "Sources/App.swift", lines: 3...4, text: "let a = 1\nlet b = 2\n", language: .swift)
@@ -223,6 +255,28 @@ func editorHandoffTests(_ t: T) throws {
   var unsaved = picked
   unsaved.unsaved = true
   t.expect(EditorHandoff.adding(unsaved, to: "Fix").contains("unsaved edits to this file; the selection there reads:\n```swift\nlet a"))
+  // Part of a line is named; a whole one, or one that can't be quoted, is just its lines.
+  func part(_ exact: String) -> EditorSelection {
+    EditorSelection(path: "a.swift", lines: 3...3, text: "  let a = seen\n", exact: exact, language: .swift)
+  }
+  t.eq(
+    EditorHandoff.block(part("seen "), instruction: "Why?"),
+    "a.swift:3 (selected `seen`)\n```swift\n  let a = seen\n```\nWhy?\n")
+  t.eq(EditorHandoff.adding(part("seen"), to: "Why?"), "Why?\n\nEditor context: a.swift:3 (selected `seen`)")
+  t.eq(part("let a = seen").exact, nil)
+  t.eq(part("a`b").exact, nil)
+  t.eq(part("a\nb").exact, nil)
+
+  func top(_ selection: ClosedRange<CGFloat>) -> CGFloat {
+    EditorAskPlacement.top(selection: selection, card: 100, viewport: 500)
+  }
+  t.eq(top(40...80), 86)  // under it
+  t.eq(top(400...440), 294)  // no room: over it
+  t.eq(top(20...480), 392)  // fills the view
+  t.eq(top(-300...(-200)), 8)  // scrolled away above, and below
+  t.eq(top(900...950), 392)
+  t.eq(EditorAskPlacement.top(selection: 0...20, card: 100, viewport: 60), 8)
+
   // The reference is one Walrus's own transcript links back to the file.
   t.eq(FileReference.resolve(EditorSelection.reference("a.swift", 3...3), cwd: "/x")?.line, 3)
 

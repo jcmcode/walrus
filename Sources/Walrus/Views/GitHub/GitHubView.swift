@@ -138,6 +138,14 @@ struct GitHubView: View {
           onSubmit: { listFocused = true })
           .help("Filter by title, number, label, author or branch")
       }
+      if showsList, kind == .issue {
+        // The words go before the filter does when the window is narrow.
+        ViewThatFits(in: .horizontal) {
+          GitScreenButton(title: "New Issue", symbol: "plus") { model.newIssue(in: project) }
+          ChromeIconButton(symbol: "plus", help: "New Issue") { model.newIssue(in: project) }
+            .accessibilityLabel("New Issue")
+        }
+      }
       HStack(spacing: 2) {
         ChromeIconButton(symbol: "arrow.clockwise", help: refreshHelp, busy: loading) {
           model.refreshGitHub(project)
@@ -189,7 +197,10 @@ struct GitHubView: View {
     } else if kindItems.isEmpty {
       GitScreenMessage(
         symbol: kind == .issue ? "smallcircle.filled.circle" : "arrow.triangle.pull",
-        title: kind == .issue ? "No open issues" : "No open pull requests")
+        title: kind == .issue ? "No open issues" : "No open pull requests"
+      ) {
+        if kind == .issue { GitScreenButton(title: "New Issue", symbol: "plus") { model.newIssue(in: project) } }
+      }
         // It replaces the list, so it takes over the keyboard too: Esc has to keep working.
         .focusable().focusEffectDisabled().focused($listFocused)
         // A turn later: the list still holds this focus value while it is being replaced.
@@ -310,6 +321,7 @@ struct GitHubView: View {
       Button("Open Chat “\(t.title)”") { model.select(t.id) }
     }
     Divider()
+    if item.kind == .issue { Button("Edit Issue…") { model.edit(item, in: project) } }
     Button("Open on GitHub") { GitHubLinks.open(item.url) }
     Button("Copy Link") { NSPasteboard.copyText(item.url) }
     if let b = item.headBranch { Button("Copy Branch Name") { NSPasteboard.copyText(b) } }
@@ -488,6 +500,10 @@ struct GitHubItemDetailContent: View {
       HStack(spacing: 1) {
         assignButton(again: linked != nil)
         agentMenu(prominent: linked == nil)
+      }
+      if item.kind == .issue {
+        GitScreenButton(title: "Edit…", symbol: "pencil") { model.edit(item, in: project) }
+          .help("Edit the title, description, labels and assignees")
       }
       GitScreenButton(title: "Open on GitHub") { GitHubLinks.open(item.url) }
         .disabled(URL(string: item.url) == nil || item.url.isEmpty)

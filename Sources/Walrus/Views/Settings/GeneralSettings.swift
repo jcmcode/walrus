@@ -63,7 +63,7 @@ struct GeneralSettings: View {
         }
         SettingToggle(
           .archiveRemovesWorktree,
-          "Only worktrees Walrus made. The chat, its branch and uncommitted changes are kept, and you can recreate the worktree.",
+          "Only worktrees Walrus made. The chat, its branch and uncommitted changes are kept, and you can recreate the worktree. A subagent’s branch is deleted once its work is merged.",
           isOn: $model.config.archiveRemovesWorktree)
       }
 

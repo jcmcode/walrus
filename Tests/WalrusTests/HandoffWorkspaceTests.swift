@@ -13,6 +13,53 @@ func handoffWorkspaceTests(_ t: T) throws {
   try rollbackRefusesUserEdits(t)
   try detachedHead(t)
   try refusesWithoutACommit(t)
+  try fileMustComeAlong(t)
+  try checkoutOfAFile(t)
+}
+
+/// A new worktree that lacks the file a task is about isn't kept.
+private func fileMustComeAlong(_ t: T) throws {
+  let repo = makeRepo()
+  defer { removeCheckout(repo) }
+  try commitFile(repo, ".gitignore", "secret.txt\n", "init")
+  write(repo, "new.txt", "new\n")
+  write(repo, "secret.txt", "s\n")
+  try git(repo, ["config", "status.showUntrackedFiles", "no"])
+  let source = thread(Project(name: "Demo", path: repo), cwd: repo, branch: "main")
+  func prepare(_ file: String, carry: Bool) throws -> HandoffWorkspace {
+    try HandoffWorkspace.prepare(source: source, newWorktree: true, root: "sibling", includeChanges: carry, file: repo + "/" + file)
+  }
+  for (file, carry) in [("new.txt", false), ("secret.txt", true)] {
+    do {
+      _ = try prepare(file, carry: carry)
+      t.fail("a worktree without \(file)")
+    } catch let error as GitError { t.expect(error.message.contains(file), error.message) }
+  }
+  t.eq(Git.worktrees(repo).count, 1)
+  let space = try prepare("new.txt", carry: true)
+  t.eq(try text(space.cwd + "/new.txt"), "new\n")
+  t.expect(Git.changedFiles(repo).contains { $0.path == "new.txt" })
+}
+
+private func checkoutOfAFile(_ t: T) throws {
+  let repo = makeRepo(), other = makeRepo()
+  defer {
+    removeCheckout(repo)
+    removeCheckout(other)
+  }
+  try commitFile(repo, "app/a.txt", "a\n", "init")
+  let nested = repo + "/.trees/x", main = Git.canonicalPath(repo)
+  try git(repo, ["worktree", "add", "-q", "-b", "x", nested])
+  func root(_ path: String, _ project: String) -> String? { Git.checkoutRoot(of: path, in: project) }
+  t.eq(root(repo + "/app/a.txt", repo), main)
+  t.eq(root(nested + "/app/a.txt", repo), main + "/.trees/x")
+  t.eq(root(nested + "/app/new/b.txt", repo + "/app"), main + "/.trees/x")
+  t.eq(root(repo + "/app/a.txt", nested), main)
+  t.eq(root(other + "/a.txt", repo), nil)
+  t.eq(root(repo + "/app/a.txt", "/"), nil)
+  // Another repository inside this one is only a folder of it.
+  try git(repo, ["init", "-q", repo + "/vendor"])
+  t.eq(root(repo + "/vendor/a.txt", repo), main)
 }
 
 // MARK: - Same folder

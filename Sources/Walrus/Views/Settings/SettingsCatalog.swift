@@ -6,17 +6,19 @@ import WalrusCore
 enum SettingsTab: String, CaseIterable, Identifiable {
   case general, appearance, appIcon, notifications, island
   case agents, subagents, ramble, status
-  case terminal, browser, usage, github
+  case editor, terminal, browser, usage, github
+  case docs
 
   static let selectionKey = "selectedSettingsTab"
 
   var id: String { rawValue }
 
-  /// The sidebar's groups, in order: the app, working with agents, and the tools around them.
+  /// The sidebar's groups, in order: the app, working with agents, the tools around them, and help.
   static let groups: [[SettingsTab]] = [
     [.general, .appearance, .appIcon, .notifications, .island],
     [.agents, .subagents, .ramble, .status],
-    [.terminal, .browser, .github, .usage],
+    [.editor, .terminal, .browser, .github, .usage],
+    [.docs],
   ]
 
   var title: String {
@@ -30,10 +32,12 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case .subagents: "Subagents"
     case .ramble: "Ramble"
     case .status: StatusFeature.name
+    case .editor: "Editor"
     case .terminal: "Terminal"
     case .browser: "Browser"
     case .usage: "Usage"
     case .github: "GitHub"
+    case .docs: "Docs"
     }
   }
 
@@ -48,10 +52,12 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case .subagents: "point.3.connected.trianglepath.dotted"
     case .ramble: "waveform"
     case .status: StatusFeature.symbol
+    case .editor: "curlybraces"
     case .terminal: "terminal"
     case .browser: "globe"
     case .usage: "gauge.with.dots.needle.50percent"
     case .github: "tray.full"
+    case .docs: "book"
     }
   }
 }
@@ -63,6 +69,7 @@ enum SettingID: String, CaseIterable, Identifiable {
   // General
   case newSessionKind, newChatWorktree, defaultAgent, rememberAgent
   case worktreeLocation, worktreeFolder, archiveRemovesWorktree
+  /// `editor` is the app files open in from Walrus. The built-in one has its own page.
   case editor, languageServers, updates
   // Appearance
   case chatFontSize, codeFont, compactSidebar
@@ -83,6 +90,10 @@ enum SettingID: String, CaseIterable, Identifiable {
   case status, statusButton, statusBadge
   case statusSchedule, statusOnlyActive, statusAgent, statusModel, statusEffort, statusThreads, statusTimeLimit
   case statusProjects
+  // Editor
+  case editorFont, editorFontSize, editorLineHeight
+  case editorWraps, editorLineNumbers, editorCurrentLine
+  case editorIndent, editorTabWidth, editorTrims, editorFinalNewline
   // Terminal
   case terminalStyle, terminalFontSize, terminalConfig
   // Browser
@@ -164,6 +175,17 @@ enum SettingID: String, CaseIterable, Identifiable {
     case .statusTimeLimit: (.status, "Time limit", "timeout minutes")
     case .statusProjects: (.status, "Projects", "separate settings run now clear result per project")
 
+    case .editorFont: (.editor, "Editor font", "code font family monospace typography")
+    case .editorFontSize: (.editor, "Editor text size", "code font zoom bigger smaller")
+    case .editorLineHeight: (.editor, "Line height", "code spacing leading")
+    case .editorWraps: (.editor, "Wrap long lines", "code word wrap soft")
+    case .editorLineNumbers: (.editor, "Line numbers", "code gutter")
+    case .editorCurrentLine: (.editor, "Highlight the current line", "code caret cursor")
+    case .editorIndent: (.editor, "Indent with", "code tabs spaces indentation detect")
+    case .editorTabWidth: (.editor, "Tab width", "code tabs spaces indentation size")
+    case .editorTrims: (.editor, "Remove spaces at the ends of lines", "code save trim trailing whitespace")
+    case .editorFinalNewline: (.editor, "End files with a new line", "code save final newline insert")
+
     case .terminalStyle: (.terminal, "Colors and font", "ghostty style theme config")
     case .terminalFontSize: (.terminal, "Terminal text size", "font")
     case .terminalConfig: (.terminal, "Config file", "ghostty overrides terminal.conf reload open advanced")
@@ -199,29 +221,43 @@ enum SettingID: String, CaseIterable, Identifiable {
   /// Settings matching every word of `query`, best first: words in the row's own title count
   /// for more than its page's name, which counts for more than the hidden keywords.
   static func search(_ query: String, in config: WalrusConfig) -> [SettingID] {
-    let wanted = words(query)
+    let wanted = SettingsSearch.words(query)
     guard !wanted.isEmpty else { return [] }
     var hits: [(id: SettingID, score: Int)] = []
     for id in allCases where id.isShown(config) {
       let (tab, title, keywords) = id.entry
-      let sources = [(words(title), 6), (words(tab.title), 3), (words(keywords), 1)]
-      var score = 0
-      let all = wanted.allSatisfy { word in
-        let best = sources.compactMap { list, weight in
-          list.contains(word) ? weight + 1 : list.contains { $0.hasPrefix(word) } ? weight : nil
-        }.max()
-        score += best ?? 0
-        return best != nil
+      if let score = SettingsSearch.score(wanted, in: [(title, 6), (tab.title, 3), (keywords, 1)]) {
+        hits.append((id, score))
       }
-      if all { hits.append((id, score)) }
     }
-    // Stable: ties keep the window's own order.
-    return hits.enumerated()
+    return SettingsSearch.ranked(hits)
+  }
+}
+
+/// How the window's search matches, shared by settings and docs.
+enum SettingsSearch {
+  /// nil unless every wanted word starts a word in one of `sources`, which are weighted.
+  static func score(_ wanted: [String], in sources: [(text: String, weight: Int)]) -> Int? {
+    let sources = sources.map { (words($0.text), $0.weight) }
+    var score = 0
+    for word in wanted {
+      let best = sources.compactMap { list, weight in
+        list.contains(word) ? weight + 1 : list.contains { $0.hasPrefix(word) } ? weight : nil
+      }.max()
+      guard let best else { return nil }
+      score += best
+    }
+    return score
+  }
+
+  /// Best first. Stable: ties keep the window's own order.
+  static func ranked<ID>(_ hits: [(id: ID, score: Int)]) -> [ID] {
+    hits.enumerated()
       .sorted { ($0.element.score, $1.offset) > ($1.element.score, $0.offset) }
       .map(\.element.id)
   }
 
-  private static func words(_ s: String) -> [String] {
+  static func words(_ s: String) -> [String] {
     s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
       .split { !$0.isLetter && !$0.isNumber }.map(String.init)
   }

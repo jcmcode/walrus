@@ -103,6 +103,10 @@ enum ChromeSnapshots: SnapshotArea {
     pr.shot("chrome-topbar-medium", CGSize(width: 1020, height: Theme.topBarHeight)) {
       TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth)
     }
+    // The narrowest sidebar: the view switch above it drops to its symbols.
+    pr.shot("chrome-topbar-narrow-sidebar", CGSize(width: 1020, height: Theme.topBarHeight)) {
+      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarWidthRange.lowerBound)
+    }
     pr.shot("chrome-topbar-nosidebar", CGSize(width: 1020, height: Theme.topBarHeight)) {
       TopBar(git: git, sidebarVisible: false, sidebarWidth: Theme.sidebarDefaultWidth)
     }

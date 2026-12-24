@@ -117,7 +117,7 @@ enum ComposerSnapshots: SnapshotArea {
         Spacer(minLength: 0)
         ComposerView(session: s, dropTargeted: .constant(true))
       }
-      .attachmentDropZone(thread: s.thread.id, composerTargeted: true)
+      .attachmentDropZone(composerTargeted: true) { _ in }
       .background(Theme.bg)
     }
     r.shot("user-bubble-attachments", CGSize(width: 700, height: 380), settle: 0.6) {
@@ -147,5 +147,6 @@ enum ComposerSnapshots: SnapshotArea {
       }
     }
     ComposerKeyChecks.run(r, session: session("claude"))
+    FileDropChecks.run()
   }
 }

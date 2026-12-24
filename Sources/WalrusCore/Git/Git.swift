@@ -2,6 +2,7 @@ import Foundation
 
 public struct GitError: Error, Sendable {
   public var message: String
+  package var offersNewBranch = false
   public init(_ message: String) { self.message = message }
 }
 

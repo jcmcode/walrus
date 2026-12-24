@@ -96,7 +96,7 @@ extension Git {
 
   /// One `git update-ref --stdin` transaction, applied whole or not at all. `--no-deref`:
   /// `recovery` is a symbolic ref, and updating or deleting through it would touch the branch.
-  private static func refTransaction(_ repo: String, _ commands: [String]) -> Bool {
+  static func refTransaction(_ repo: String, _ commands: [String]) -> Bool {
     guard let git = Shell.which("git") else { return false }
     let input = (["start"] + commands + ["prepare", "commit"]).map { $0 + "\n" }.joined()
     return Shell.runWithInput(
@@ -297,9 +297,17 @@ extension Git {
         throw GitError("No commit was noted for this detached worktree when it was removed, so it can't be recreated.")
       }
 
-      if let stale { _ = try checked(g(main, ["worktree", "remove", "--force", "--", stale.path])) }
+      // Never run a recursive removal against a path that could have been
+      // repopulated. Git can reuse an absent, unlocked stale registration on add.
+      if let stale {
+        guard !entryExists(path), let head = stale.head, worktrees(main) == registered,
+          try staleRegistrationIsClean(main: main, key: key, head: head) else {
+          throw GitError("The missing checkout or its registration changed. Try again.")
+        }
+      }
       let caseConfig = volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"]
-      _ = try checked(g(main, caseConfig + ["worktree", "add"] + add, timeout: 120))
+      _ = try checked(g(main, caseConfig + ["worktree", "add"] + (stale == nil ? [] : ["--force"]) + add, timeout: 120))
+      if let name { markSubagentCheckout(path, branch: name) }
 
       result.recoveryBranch = recovery
       // Only onto the commit it was saved from: over other commits the saved files would

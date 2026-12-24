@@ -141,6 +141,9 @@ public struct GitGraphNode: Equatable, Sendable, Identifiable {
   public var isOnMainSpine: Bool
   /// Branches (within the loaded graph) whose tip can reach this commit.
   public var reachableFromBranches: [String]
+  /// The branch this commit's line belongs to, when a ref or a merge message names it.
+  /// Commits with the same `colorIndex` are one line.
+  public var lineName: String?
 
   public init(
     commit: GitGraphCommit,
@@ -213,9 +216,15 @@ public struct GitGraphData: Equatable, Sendable {
   public var nodes: [GitGraphNode]
   public var edges: [GitGraphEdge]
   public var branches: [GitBranchSummary]
+  /// Every branch in the repository, also those older than the loaded commits.
+  public var allBranches: [GitBranchEntry] = []
+  /// What was loaded, which is everything when the asked-for branch no longer exists.
+  public var scope: GitGraphScope = .all
   public var laneCount: Int
   public var commitCap: Int
   public var wasTruncated: Bool
+  /// A chat owns this folder and is recreated from its branch, so nothing may switch it.
+  public var keepsBranch = false
 
   public var workingTreeDirty: Int { stagedCount + unstagedCount + untrackedCount }
 
@@ -664,6 +673,8 @@ public enum GitGraph {
       nodes[i].reachableFromBranches = reachableByHash[nodes[i].commit.hash] ?? []
     }
 
+    nameLines(&nodes, mainBranch: resolvedMain)
+
     // 5. Build edges between every node and its parents, pre-sorted with main-spine edges on top.
     var edges: [GitGraphEdge] = []
     for node in nodes {
@@ -742,6 +753,11 @@ public enum GitGraph {
     data.nodes = nodes
     data.edges = edges
     data.branches = branchSummaries
+    data.allBranches = sortedEntries(branchSummaries.map {
+      GitBranchEntry(
+        name: $0.name, isRemote: $0.isRemote, isCurrent: $0.isCurrent, isMain: $0.isMain, tipHash: $0.tipHash,
+        date: commitByHash[$0.tipHash]?.date)
+    })
     data.laneCount = max(1, maxLane + 1)
     data.wasTruncated = wasTruncated
     return data
@@ -808,7 +824,9 @@ public enum GitGraph {
   // MARK: - Read-Only Git Loader (call off the main thread)
 
   /// Load the repository's branch graph using read-only git commands via `Shell` / `Git`.
-  public static func load(cwd: String, commitCap: Int = defaultCommitCap) -> GitGraphData {
+  public static func load(
+    cwd: String, commitCap: Int = defaultCommitCap, scope: GitGraphScope = .all, includeRemotes: Bool = true
+  ) -> GitGraphData {
     var isDir: ObjCBool = false
     guard FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir), isDir.boolValue else {
       return GitGraphData(
@@ -833,16 +851,24 @@ public enum GitGraph {
 
     let refsRes = roGit(cwd, [
       "for-each-ref",
-      "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(symref)",
+      "--format=\(refFormat)",
       "refs/heads", "refs/remotes", "refs/tags",
     ])
     let refsByHash = refsRes.ok ? parseForEachRef(refsRes.stdout, currentBranch: currentBranch) : nil
 
-    // Exclude refs/stash so temporary stash WIP commits don't pollute the educational branch graph.
-    // Include HEAD explicitly when valid so detached HEAD stays visible alongside all branches.
+    // `--all` leaves out refs/stash so temporary stash commits don't clutter the graph, and
+    // HEAD is explicit so a detached one stays visible alongside the branches.
     let cap = max(1, commitCap)
-    var logArgs = ["log", "--exclude=refs/stash", "--all"]
-    if headHash != nil { logArgs.append("HEAD") }
+    let base = Git.baseBranch(cwd)
+    let refNames = Set((refsRes.ok ? refsRes.stdout : "").split(separator: "\n").compactMap {
+      $0.split(separator: "\t").first.map(String.init)
+    })
+    func revisions(_ scope: GitGraphScope) -> [String]? {
+      logRevisions(
+        scope: scope, includeRemotes: includeRemotes, hasHead: headHash != nil, mainBranch: base, refs: refNames)
+    }
+    let scoped = revisions(scope)
+    var logArgs = ["log"] + (scoped ?? revisions(.all) ?? [])
     logArgs += ["--topo-order", "-n", "\(cap + 1)", "-z", "--format=\(logFormat)"]
 
     let logRes = roGit(cwd, logArgs)
@@ -870,9 +896,20 @@ public enum GitGraph {
 
     let truncated = commits.count > cap
     if truncated { commits = Array(commits.prefix(cap)) }
+    // Newer commits on main can fill every row, and the branch that was asked for would be
+    // missing. Then half the rows go to it. Topological order holds back a branch's ancestors
+    // until the branch itself is listed, so none of the rows kept belong below the added ones.
+    if truncated, scoped != nil, let own = scoped?.first, case .branch = scope {
+      let format = "--format=\(logFormat)"
+      let ownRes = roGit(cwd, ["log", own, "--topo-order", "-n", "\(max(1, cap / 2))", "-z", format])
+      let ownCommits = ownRes.ok
+        ? parseLog(ownRes.stdout, headHash: headHash, currentBranch: currentBranch, refsByHash: refsByHash) : []
+      if let tip = ownCommits.first, !commits.contains(where: { $0.hash == tip.hash }) {
+        commits = Array(commits.prefix(max(0, cap - ownCommits.count))) + ownCommits
+      }
+    }
 
-    let base = Git.baseBranch(cwd)
-    return build(
+    var data = build(
       commits: commits,
       mainBranch: base,
       currentBranch: currentBranch,
@@ -883,6 +920,12 @@ public enum GitGraph {
       commitCap: cap,
       wasTruncated: truncated
     )
+    data.scope = scoped == nil ? .all : scope
+    if refsRes.ok {
+      data.allBranches = parseBranchEntries(
+        refsRes.stdout, currentBranch: currentBranch, mainBranch: data.mainBranch)
+    }
+    return data
   }
 
   /// Load per-file diff summary and full containing-branch list for one commit (read-only).
