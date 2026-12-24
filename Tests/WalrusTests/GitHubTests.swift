@@ -112,18 +112,18 @@ func githubTests(_ t: T) throws {
     listed(6, "https://ghe.example.com/octo/42/pull/6", .pullRequest),
     listed(7, "https://ghe.example.com/octo/42/issues/7"),
   ]
-  let countCall = GitHubFetchImpl.commentCountCall(for: countItems, limit: 500) ?? []
+  let countCall = GitHubFeedFetcher.commentCountCall(for: countItems, limit: 500) ?? []
   t.eq(Array(countCall.prefix(11)), [
     "gh", "api", "graphql", "--hostname", "ghe.example.com", "-f", "owner=octo", "-f", "name=42", "-F", "n=100",
   ])
-  t.expect(GitHubFetchImpl.commentCountCall(for: [], limit: 100) == nil)
-  t.expect(GitHubFetchImpl.commentCountCall(for: [listed(1, "")], limit: 100) == nil)
+  t.expect(GitHubFeedFetcher.commentCountCall(for: [], limit: 100) == nil)
+  t.expect(GitHubFeedFetcher.commentCountCall(for: [listed(1, "")], limit: 100) == nil)
   let countJSON = #"""
     {"data": {"repository": {"issues": {"nodes": [{"number": 5, "comments": {"totalCount": 140}}]},
      "pullRequests": {"nodes": [{"number": 6, "comments": {"totalCount": 0}}]}}}}
     """#
-  t.eq(GitHubFetchImpl.addingCommentCounts(countJSON, to: countItems).map(\.commentCount), [140, 0, 1])
-  t.eq(GitHubFetchImpl.addingCommentCounts("", to: countItems), countItems)
+  t.eq(GitHubFeedFetcher.addingCommentCounts(countJSON, to: countItems).map(\.commentCount), [140, 0, 1])
+  t.eq(GitHubFeedFetcher.addingCommentCounts("", to: countItems), countItems)
   t.eq(i.createdAt, Date(timeIntervalSince1970: 1_795_187_045))  // 2026-11-20T15:04:05Z
   t.eq(i.updatedAt.timeIntervalSince(i.createdAt), 17 * 3600 + 55 * 60 + 55)
   t.eq(i.isDraft, false)
@@ -193,9 +193,9 @@ func githubTests(_ t: T) throws {
     for: issue(10, "This is a very long issue title that keeps going and going well past the limit"))
   t.eq(long, "issue-10-this-is-a-very-long-issue-title-that")
   t.expect(!long.hasSuffix("-"))
-  let slug = GitHubAssignImpl.slug("a" + String(repeating: "b", count: 60) + " tail")
+  let slug = GitHubAssign.slug("a" + String(repeating: "b", count: 60) + " tail")
   t.eq(slug.count, 40)
-  t.expect(GitHubAssignImpl.slug("x y z", max: 3) == "x-y")
+  t.expect(GitHubAssign.slug("x y z", max: 3) == "x-y")
   t.eq(GitHubAssign.branchName(for: p), "feat/dark-mode")
   t.eq(GitHubAssign.branchName(for: prs[2]), "pr-36")
   t.eq(GitHubAssign.branchName(for: prs[1]), "pr-35")  // fork PR: head name "docs" not reused
@@ -204,34 +204,34 @@ func githubTests(_ t: T) throws {
   func ok(_ out: String) -> Shell.Result { Shell.Result(status: 0, stdout: out, stderr: "") }
   func bad(_ err: String) -> Shell.Result { Shell.Result(status: 1, stdout: "", stderr: err) }
   let disabled = bad("GraphQL: the 'acme/app' repository has disabled issues (repository.issues)\n")
-  t.expect(GitHubFetchImpl.issuesDisabled(disabled.stderr))
-  if case .success(let xs) = GitHubFetchImpl.combine(issues: disabled, prs: ok(prsJSON)) {
+  t.expect(GitHubFeedFetcher.issuesDisabled(disabled.stderr))
+  if case .success(let xs) = GitHubFeedFetcher.combine(issues: disabled, prs: ok(prsJSON)) {
     t.eq(xs.map(\.id), ["pullRequest#34", "pullRequest#36", "pullRequest#35"])
   } else { t.fail("disabled issues should still return PRs") }
-  if case .success(let xs) = GitHubFetchImpl.combine(issues: ok(issuesJSON), prs: ok(prsJSON)) {
+  if case .success(let xs) = GitHubFeedFetcher.combine(issues: ok(issuesJSON), prs: ok(prsJSON)) {
     t.eq(xs.count, 5)
     t.expect(zip(xs, xs.dropFirst()).allSatisfy { $0.updatedAt >= $1.updatedAt }, "sorted")
   } else { t.fail("combine both") }
   // One-sided odd failure → the other half.
-  if case .success(let xs) = GitHubFetchImpl.combine(issues: ok(issuesJSON), prs: bad("weird\n")) {
+  if case .success(let xs) = GitHubFeedFetcher.combine(issues: ok(issuesJSON), prs: bad("weird\n")) {
     t.eq(xs.map(\.kind), [.issue, .issue])
   } else { t.fail("one-sided failure should keep issues") }
-  if case .success(let xs) = GitHubFetchImpl.combine(issues: nil, prs: ok(prsJSON)) {
+  if case .success(let xs) = GitHubFeedFetcher.combine(issues: nil, prs: ok(prsJSON)) {
     t.eq(xs.count, 3)
   } else { t.fail("missing issues result should keep PRs") }
   // Auth / network / timeout / not-a-repo fail the whole fetch.
   t.eq(
-    GitHubFetchImpl.combine(issues: bad("please run: gh auth login"), prs: ok(prsJSON)),
+    GitHubFeedFetcher.combine(issues: bad("please run: gh auth login"), prs: ok(prsJSON)),
     .failure(GitHubErrors.notAuthed))
   t.eq(
-    GitHubFetchImpl.combine(issues: ok(issuesJSON), prs: Shell.Result(status: 124, stdout: "", stderr: "")),
+    GitHubFeedFetcher.combine(issues: ok(issuesJSON), prs: Shell.Result(status: 124, stdout: "", stderr: "")),
     .failure(GitHubErrors.timedOut))
   t.eq(
-    GitHubFetchImpl.combine(issues: disabled, prs: bad("error connecting to api.github.com")),
+    GitHubFeedFetcher.combine(issues: disabled, prs: bad("error connecting to api.github.com")),
     .failure(GitHubErrors.offline))
   // Both fail with odd errors → first error.
   t.eq(
-    GitHubFetchImpl.combine(issues: bad("first\n"), prs: bad("second\n")),
+    GitHubFeedFetcher.combine(issues: bad("first\n"), prs: bad("second\n")),
     .failure(GitHubError("first")))
 
   // MARK: prompts
@@ -263,10 +263,10 @@ func githubTests(_ t: T) throws {
   t.expect(pp.contains("gh pr diff 34"))
 
   // MARK: remote helpers
-  t.eq(GitHubAssignImpl.ownerRepo(fromPRURL: "https://github.com/acme/app/pull/34"), "acme/app")
-  t.eq(GitHubAssignImpl.ownerRepo(fromRemote: "git@github.com:acme/app.git"), "acme/app")
-  t.eq(GitHubAssignImpl.ownerRepo(fromRemote: "https://github.com/acme/app"), "acme/app")
-  t.eq(GitHubAssignImpl.ownerRepo(fromRemote: "ssh://git@github.com/acme/app.git/"), "acme/app")
+  t.eq(GitHubAssign.ownerRepo(fromPRURL: "https://github.com/acme/app/pull/34"), "acme/app")
+  t.eq(GitHubAssign.ownerRepo(fromRemote: "git@github.com:acme/app.git"), "acme/app")
+  t.eq(GitHubAssign.ownerRepo(fromRemote: "https://github.com/acme/app"), "acme/app")
+  t.eq(GitHubAssign.ownerRepo(fromRemote: "ssh://git@github.com/acme/app.git/"), "acme/app")
 
   githubLabelColorTests(t, issue: i, pr: p)
   githubFeedCacheTests(t, items: issues + prs)
@@ -466,7 +466,7 @@ private func githubWorkspaceTests(_ t: T) throws {
   {
     t.eq(r.cwd, repo)
     t.eq(r.branch, nil)
-    t.expect(!GitHubAssignImpl.branchExists(repo, "pr-noworktree"))
+    t.expect(!GitHubAssign.branchExists(repo, "pr-noworktree"))
   } else { t.fail("pr worktree:false failed") }
   switch GitHubAssign.prepareWorkspace(
     repo: repo, item: pr, branch: "feature-x", worktree: true, root: "sibling")
@@ -486,7 +486,7 @@ private func githubWorkspaceTests(_ t: T) throws {
   } else { t.fail("pr worktree reuse failed") }
   // Branch exists but no worktree (removed) → worktree on the existing branch.
   _ = Git.removeWorktree(repo: repo, path: repo + ".worktrees/feature-x", force: true)
-  t.expect(GitHubAssignImpl.branchExists(repo, "feature-x"))
+  t.expect(GitHubAssign.branchExists(repo, "feature-x"))
   if case .success(let r) = GitHubAssign.prepareWorkspace(
     repo: repo, item: pr, branch: "feature-x", worktree: true, root: "sibling")
   {
@@ -678,8 +678,8 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
 
   // Branch checked out in the main checkout → never returned; PR gets a suffixed branch,
   // an issue gets a clear error.
-  t.eq(GitHubAssignImpl.existingWorktree(repo, "other"), nil)
-  t.expect(GitHubAssignImpl.isCheckedOutInMain(repo, "other"))
+  t.eq(GitHubAssign.existingWorktree(repo, "other"), nil)
+  t.expect(GitHubAssign.isCheckedOutInMain(repo, "other"))
   var same = pr8
   same.headBranch = "other"
   switch prepare(same, "other") {
@@ -695,7 +695,7 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
   } else { t.fail("issue on main-checkout branch succeeded") }
   t.eq(rev(repo, ["rev-parse", "--abbrev-ref", "HEAD"]), "other")
   // Scratch ref holds the PR head; no PR head ever lands in refs/heads by force.
-  t.eq(tip(GitHubAssignImpl.scratchRef(8)), c4)
+  t.eq(tip(GitHubAssign.scratchRef(8)), c4)
 }
 
 /// Read-only live fetch against this checkout's GitHub remote. Set WALRUS_LIVE=1.

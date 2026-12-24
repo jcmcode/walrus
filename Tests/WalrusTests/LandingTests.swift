@@ -1826,6 +1826,12 @@ func landingLogFetchTests(_ t: T) throws {
     ["/bin/sh", "-c", "i=0; while [ $i -lt 2000 ]; do printf '\\342\\202\\254'; i=$((i+1)); done"], cwd: nil,
     timeout: 30, keep: 1_000, fetch: nil)
   t.eq(wide.stdout, String(repeating: "\u{20AC}", count: 333))
+  let fourBytes = CIFailures.runKeepingTail(
+    ["/bin/sh", "-c", "printf '🦭end'"], cwd: nil, timeout: 30, keep: 6, fetch: nil)
+  t.eq(fourBytes.stdout, "end")
+  let unlimited = CIFailures.runKeepingTail(
+    ["/bin/sh", "-c", "printf '🦭end'"], cwd: nil, timeout: 30, keep: .max, fetch: nil)
+  t.eq(unlimited.stdout, "🦭end")
   // Error output is bounded too.
   let noisy = CIFailures.runKeepingTail(
     ["/bin/sh", "-c", "seq 1 300000 >&2"], cwd: nil, timeout: 30, keep: 4_000, fetch: nil)
