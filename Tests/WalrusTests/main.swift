@@ -52,6 +52,7 @@ runSuites([
   ("removal-recreate.outlived", outlivingGitTests),
   ("removal-recreate.kinds", unfinishedKindsTests),
   ("removal-recreate.cut-off", restoreCutOffTests),
+  ("removal-blocked", blockedRecoveryTests),
   ("removal-recreate.branch", deletedRecoveryBranchTests),
   ("removal-rollback.conflicts", rollbackConflictTests),
   ("removal-rollback.missing", rollbackMissingFolderTests),

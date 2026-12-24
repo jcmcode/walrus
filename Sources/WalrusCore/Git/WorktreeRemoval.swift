@@ -319,7 +319,13 @@ extension Git {
       }
       guard let dir = output(g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
         commonID.matches(dir), forgetRemovedWorktree(repo: main, refBases: removedWorktreeRefBases(path))
-      else { throw GitError("Cannot clear the saved checkout notes in \(main). Check Git permissions and free space.") }
+      else {
+        // A Git that was stopped can leave these. It could also still be running, so only say so.
+        let locks = [common + "/packed-refs.lock"]
+          + removedWorktreeRefBases(path).flatMap { base in removedWorktreeNotes.map { "\(common)/\(base)/\($0).lock" } }
+        throw GitError("Cannot clear the saved checkout notes in \(main). "
+          + (locks.first(where: entryExists).map(lockMessage) ?? "Check Git permissions and free space."))
+      }
       wroteNotes = false
       try record()
     }
@@ -476,7 +482,8 @@ extension Git {
           throw GitError("The checkout is missing from \(moved == false ? path : parked). If you moved or renamed it, move it back.")
         }
         try unlock()
-        if replaced { try yieldPath() } else { try dropNotes() }
+        // Gone without anything put back: keep the notes, so Recreate Worktree still can.
+        if replaced { try yieldPath() } else if registered { try dropNotes() }
         try clear()
         return false
       }
@@ -487,6 +494,11 @@ extension Git {
       }
       if separate == true, case let notes = notes(), notes.exist, !notes.ours {
         throw GitError("A newer checkout was removed from \(path) and can be recreated there. The old one stays at \(parked).")
+      }
+      if !registered, !entryExists(registration), let link = try? String(contentsOfFile: admin + "/gitdir", encoding: .utf8) {
+        let other = (link.trimmingCharacters(in: .newlines) as NSString).deletingLastPathComponent
+        throw GitError("Git forgot this checkout and gave its registration to the worktree at \(other). The files are still at "
+          + "\(atPath ? path : parked). Move that folder somewhere else, choose Try Again, then use Recreate Worktree.")
       }
       if waiting || !registered { try checkBranch() }
       let container = (admin as NSString).deletingLastPathComponent

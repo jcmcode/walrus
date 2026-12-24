@@ -743,3 +743,40 @@ func restoreCutOffTests(_ t: T) throws {
     t.expect(fm.fileExists(atPath: lock))
   }
 }
+
+func blockedRecoveryTests(_ t: T) throws {
+  let fm = FileManager.default
+  // Git was stopped while it wrote refs. Walrus can't know whose lock it is, so it says which.
+  for kind in ["packed-refs", "note"] {
+    try interrupted(.moved) { repo, path, _ in
+      let head = rev(repo, ["for-each-ref", "--format=%(refname)", "refs/walrus/removed/*/head"])
+      let lock = repo + "/.git/" + (kind == "note" ? head : "packed-refs") + ".lock"
+      if kind == "packed-refs" { try git(repo, ["pack-refs", "--all"]) }
+      write((lock as NSString).deletingLastPathComponent, (lock as NSString).lastPathComponent, "")
+      let told = Git.recoverWorktreeRemovals().joined()
+      t.expect(told.contains(lock) && fm.fileExists(atPath: lock), told)
+      t.eq(text(path + "/readme"), "edited")
+      try fm.removeItem(atPath: lock)
+      _ = Git.recoverWorktreeRemovals()
+      t.expect(!Git.removalPending(path), kind)
+    }
+  }
+  // Pruned, and Git gave the registration's name to another worktree.
+  try interrupted(.notes) { repo, path, _ in
+    let away = repo + ".away"
+    defer { try? fm.removeItem(atPath: away) }
+    try fm.moveItem(atPath: path, toPath: away)
+    try git(repo, ["worktree", "prune", "--expire", "now"])
+    try git(repo, ["worktree", "add", "-q", "-b", "other", repo + ".worktrees/sub/topic"])
+    try fm.moveItem(atPath: away, toPath: path)
+    let told = Git.recoverWorktreeRemovals().joined()
+    t.expect(told.contains(repo + ".worktrees/sub/topic") && told.contains("Move"), told)
+    // Doing what it says gets the chat going again.
+    try fm.moveItem(atPath: path, toPath: away)
+    _ = Git.recoverWorktreeRemovals(projects: [repo])
+    t.expect(!Git.removalPending(path))
+    t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges)
+    t.eq(text(path + "/readme"), "edited")
+    t.eq(text(away + "/readme"), "edited")
+  }
+}
