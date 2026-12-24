@@ -7,17 +7,18 @@ import Foundation
 extension Git {
   /// `repo` and `root` place a new worktree like New Thread does (the project's folder and
   /// `config.worktreeRoot`).
-  package static func runOperation(_ plan: GitOperationPlan, repo: String, root: String)
+  /// `projects` are the folders open in Walrus: none of them may lose its folder to a checkout.
+  package static func runOperation(_ plan: GitOperationPlan, repo: String, root: String, projects: [String] = [])
     -> Result<GitOperationResult, GitOperationFailure>
   {
-    runOperation(plan, repo: repo, root: root, replan: {
+    runOperation(plan, repo: repo, root: root, projects: projects, replan: {
       planOperation($0.operation, cwd: $0.checkout, repo: repo, worktreeRoot: root)
     })
   }
 
   /// `runOperation`, planning again through `replan`.
   package static func runOperation(
-    _ plan: GitOperationPlan, repo: String, root: String, replan: (GitOperationPlan) -> GitOperationPlan
+    _ plan: GitOperationPlan, repo: String, root: String, projects: [String] = [], replan: (GitOperationPlan) -> GitOperationPlan
   ) -> Result<GitOperationResult, GitOperationFailure> {
     do {
       // The folder whose files change. A removal is about the folder it removes, not the one
@@ -31,7 +32,7 @@ extension Git {
       guard replan(plan) == plan else { throw GitOperationFailure.changed }
       if let blocker = plan.blocker { throw GitError(blocker.message) }
       if let conflicts = plan.conflicts { throw GitError(conflictMessage(conflicts.paths)) }
-      return .success(try run(OperationState(plan, gitDir: gitDir), repo: repo, root: root))
+      return .success(try run(OperationState(plan, gitDir: gitDir), repo: repo, root: root, projects: projects))
     } catch let failure as GitOperationFailure {
       return .failure(failure)
     } catch {
@@ -68,7 +69,10 @@ extension Git {
     }
   }
 
-  private static func run(_ state: OperationState, repo: String, root: String) throws -> GitOperationResult {
+  private static func run(
+    _ state: OperationState, repo: String, root: String, projects: [String]
+  ) throws -> GitOperationResult {
+    let folders = projects + [repo]
     switch state.plan.operation {
     case .switchBranch(let name):
       let tip = try state.tip(name.fullRef)
@@ -76,21 +80,17 @@ extension Git {
         throw GitError(
           name.remote ? "This repository already has a local branch for \(name.name). Switch to that one." : "\(name.name) no longer exists.")
       }
-      return try moveHead(state, to: tip, branch: branch.localName, message: "Switched to \(branch.localName).") {
-        // The project may be a subfolder of the checkout, which the other branch might not have.
-        if inCheckout(repo, root: state.top) {
-          try requireProjectFolder(repo, root: state.top, on: branch)
-        }
+      return try moveHead(state, to: tip, branch: branch.localName, keeping: folders, message: "Switched to \(branch.localName).") {
         try switchBranch(state.top, to: branch, reviewed: state.shown)
       }
     case .checkoutCommit(let id):
       let commit = try fullCommit(state.top, id)
-      return try moveHead(state, to: commit, branch: nil, message: "Looking at \(commit.prefix(7)) without a branch.") {
+      return try moveHead(state, to: commit, branch: nil, keeping: folders, message: "Looking at \(commit.prefix(7)) without a branch.") {
         try checkoutDetached(state.top, at: commit, reviewed: state.shown)
       }
     case .newBranch(let name, let start):
       let commit = try fullCommit(state.top, start)
-      return try moveHead(state, to: commit, branch: name, message: "Created \(name) at \(commit.prefix(7)).") {
+      return try moveHead(state, to: commit, branch: name, keeping: folders, message: "Created \(name) at \(commit.prefix(7)).") {
         try createBranch(state.top, named: name, start: commit, reviewed: state.shown)
       }
     case .newWorktree(let branch, let start):
@@ -108,8 +108,13 @@ extension Git {
 
   /// Runs `perform`, which points this checkout's HEAD at `commit` on `branch` (nil: detached).
   private static func moveHead(
-    _ state: OperationState, to commit: String, branch: String?, message: String, perform: () throws -> Void
+    _ state: OperationState, to commit: String, branch: String?, keeping folders: [String], message: String,
+    perform: () throws -> Void
   ) throws -> GitOperationResult {
+    // A project may be a subfolder of the checkout, which the other commit might not have.
+    for folder in folders where inCheckout(folder, root: state.top) {
+      try requireProjectFolder(folder, root: state.top, at: commit, named: branch ?? String(commit.prefix(7)))
+    }
     if state.plan.branch == nil, let head = state.head, onlyHere(state.top, head), !contains(state.top, commit, ancestor: head) {
       throw GitError(unbranchedMessage(head))
     }
