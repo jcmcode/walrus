@@ -81,6 +81,10 @@ struct SwiftCodeScanner {
     switch t.kind {
     case .mark: mark(t)
     case .word: word(t)
+    case .number where s.token(i - 1).is(".") && s.chain != nil:
+      // `$0.1.isBusy`, and `pair.0.1`, whose numbers are read as one.
+      for part in t.text.split(separator: ".") { s.chain = ScanState.extend(s.chain ?? [.unknown], ChainPart(name: String(part))) }
+      i += 1
     case .string, .number, .tag, .end:
       s.chain = [t.kind == .string ? Self.text : .unknown]
       i += 1
