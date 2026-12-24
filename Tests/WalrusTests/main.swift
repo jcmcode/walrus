@@ -73,6 +73,7 @@ runSuites([
   ("sessions.steer", steeringTests),
   ("sessions.steer.live", steeringLiveTests),
   ("sessions.dispatch-replay", dispatchReplayTests),
+  ("sessions.in-use", sessionInUseTests),
   ("sessions.wire", sessionWireTests),
   ("sessions.host-queue", sessionHostQueueTests),
   ("sessions.host-channel", hostControlChannelTests),

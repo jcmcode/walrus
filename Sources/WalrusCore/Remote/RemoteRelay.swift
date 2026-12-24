@@ -221,7 +221,7 @@ enum RemoteRelay {
         const r = m.result
         if (r) {
           if (call.method === 'initialize') init = r
-          if (/^session\/(new|load|resume)$/.test(call.method)) { session = r; sessionID = r.sessionId || call.params.sessionId }
+          if (/^session\/(new|load|resume|fork)$/.test(call.method)) { session = r; sessionID = r.sessionId || call.params.sessionId }
           if (session) {
             if (call.method === 'session/set_mode' && session.modes) session.modes.currentModeId = call.params.modeId
             if (call.method === 'session/set_model' && session.models) session.models.currentModelId = call.params.modelId

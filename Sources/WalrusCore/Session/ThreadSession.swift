@@ -1807,10 +1807,9 @@ public class ThreadSession {
       // A turn was running on the device when Walrus last had the connection.
       let wasAway = !isLocal && thread.remoteTurn == true
       if let sid = thread.acpSessionID, a.supportsLoad {
-        sessionID = sid
-        replay = TranscriptReducer()
         do {
-          setup = try await a.loadSession(sid)
+          let copyNotice: String?
+          (setup, copyNotice) = try await restoreSession(sid, agent: a, gen: gen)
           guard !stale() else { return a.stop() }
           let replayed = replay?.items ?? []
           replay = nil
@@ -1854,8 +1853,11 @@ public class ThreadSession {
             items = Self.confirmingSent(sent, in: cache) + extra + tail
             reducer.breakMerge()
           }
+          if let copyNotice { appendItem(ChatItem(kind: .info, text: copyNotice)) }
         } catch {
-          guard !stale(), agent === a, a.isRunning else { throw error }
+          // A session that is only in use still has its memory: keep its id, so the next try
+          // can get it back, rather than replacing it with an empty one.
+          guard !stale(), agent === a, a.isRunning, !(error is SessionInUse) else { throw error }
           replay = nil
           sessionID = nil
           appendItem(ChatItem(kind: .info,
@@ -1958,6 +1960,58 @@ public class ThreadSession {
     flushItems()
     if thread.remoteTurn != true { updateThread { $0.remoteTurn = true } }
     a.resumeRunningTurn()
+  }
+
+  private struct SessionInUse: LocalizedError {
+    let agent: String, reason: String
+    var errorDescription: String? {
+      "This chat's \(agent) session is open in another app and couldn't be copied (\(reason)). Nothing was lost. Try again, or close it there first."
+    }
+  }
+
+  /// Load the thread's session, leaving what it replayed in `replay`. One that another client
+  /// holds open is copied, and the copy loaded instead (with a `copyNotice` for the chat): the
+  /// chat goes on with its whole history and the other client keeps the original.
+  private func restoreSession(_ sid: String, agent a: ACPAgent, gen: Int) async throws
+    -> (setup: ACPSessionSetup, copyNotice: String?) {
+    func load(_ id: String) async throws -> ACPSessionSetup {
+      sessionID = id
+      replay = TranscriptReducer()
+      return try await a.loadSession(id)
+    }
+    func copy() async throws -> ACPSessionSetup {
+      do {
+        let made = try await a.forkSession(sid)
+        guard isLive(gen, a) else { throw CancellationError() }
+        return made
+      } catch {
+        guard isLive(gen, a), a.isRunning else { throw error }
+        throw SessionInUse(agent: spec.name, reason: Self.describe(error))
+      }
+    }
+    // The holder may be this chat's own previous process on its way out, so wait a moment
+    // before making a copy.
+    for delay in [500, 1000, nil] {
+      do { return (try await load(sid), nil) } catch {
+        guard isLive(gen, a), ACPAgent.isSessionInUse(error) else { throw error }
+        guard let delay else {
+          guard a.supportsFork else { throw SessionInUse(agent: spec.name, reason: Self.describe(error)) }
+          break
+        }
+        try await Task.sleep(for: .milliseconds(delay))
+        guard isLive(gen, a) else { throw CancellationError() }
+      }
+    }
+    let notice = "This chat's \(spec.name) session is open in another app. Walrus continued in a copy with its full history."
+    // Making a copy doesn't replay it. Loading it brings in turns added in the other app.
+    let made = try await copy()
+    do { return (try await load(made.sessionID), notice) } catch {
+      guard isLive(gen, a), a.isRunning else { throw error }
+      // The adapter closes a session it failed to replay, so that copy is no use now. A new
+      // one has the same memory; only the rows from the other app are missing.
+      replay = TranscriptReducer()
+      return (try await copy(), notice + " Messages added in the other app aren't shown here.")
+    }
   }
 
   /// Drop the task: a preference or read-only mode it depends on couldn't be applied.
