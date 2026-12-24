@@ -12,10 +12,6 @@ final class SettingsNavigator {
   var doc: DocEntry?
   @ObservationIgnored private var fade: Task<Void, Never>?
 
-  func reveal(_ id: SettingID) {
-    target = id
-  }
-
   func arrived(at id: SettingID) {
     target = nil
     highlighted = id
@@ -154,10 +150,28 @@ struct SettingToggle: View {
   }
 }
 
+/// A picker labeled from the catalog and marked for search.
+struct SettingPicker<Value: Hashable, Content: View>: View {
+  let id: SettingID
+  var detail: String?
+  @Binding var selection: Value
+  let content: Content
+
+  init(_ id: SettingID, _ detail: String? = nil, selection: Binding<Value>, @ViewBuilder content: () -> Content) {
+    self.id = id
+    self.detail = detail
+    _selection = selection
+    self.content = content()
+  }
+
+  var body: some View {
+    Picker(selection: $selection) { content } label: { SettingLabel(id, detail) }.setting(id)
+  }
+}
+
 /// A text setting whose value is code: only the value is monospaced, not its label.
 struct SettingCodeField: View {
   let title: String
-  var detail: String?
   @Binding var text: String
   var prompt: String
 
@@ -169,7 +183,7 @@ struct SettingCodeField: View {
         .multilineTextAlignment(.trailing)
         .autocorrectionDisabled()
     } label: {
-      SettingLabel(title, detail)
+      SettingLabel(title)
     }
   }
 }

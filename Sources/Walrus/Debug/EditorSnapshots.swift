@@ -1455,7 +1455,7 @@ enum EditorSnapshots: SnapshotArea {
     try expect(settles { !changes.isOnScreen } && !changes.loaded && changes.status.files.isEmpty && changes.diff == nil,
       "away, only the message is kept")
     let head = Git.status(checkout.path)?.head
-    changes.commit(stageAllIfNone: true)
+    changes.commit()
     changes.stageAll()
     Snapshots.spin(0.3)
     try expect(!changes.committing && Git.status(checkout.path)?.head == head && !Git.changedFiles(checkout.path).contains { $0.area == .staged },

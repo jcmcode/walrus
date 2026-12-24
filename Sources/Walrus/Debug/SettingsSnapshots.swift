@@ -204,7 +204,7 @@ enum SettingsSnapshots: SnapshotArea {
     Snapshots.spin(0.3)
     func offset() -> CGFloat { page.firstDescendant(of: NSScrollView.self)?.contentView.bounds.origin.y ?? 0 }
     let before = offset()
-    navigator.reveal(.theme)
+    navigator.target = .theme
     let moved = Snapshots.wait(upTo: 3, step: 0.05) { offset() > before + 50 }
     check(moved && navigator.highlighted == .theme, "a result scrolls to its row and marks it")
 
