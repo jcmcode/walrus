@@ -215,9 +215,7 @@ enum LayoutSoakSnapshots {
     }
     func checkLatest(_ label: String) {
       // A resize or long jump can realize several pages over successive display passes.
-      let deadline = Date().addingTimeInterval(1)
-      while bottomGap() > 3 && Date() < deadline { spin(0.02) }
-      guard bottomGap() <= 3 else {
+      guard Snapshots.wait(upTo: 1, step: 0.02, until: { bottomGap() <= 3 }) else {
         print("layout-soak: \(label) left the latest output \(Int(bottomGap())) pt outside the viewport"); exit(1)
       }
     }
@@ -296,9 +294,7 @@ enum LayoutSoakSnapshots {
     checkReading("new output while reading older pages", at: olderPosition)
     func click(at location: NSPoint) {
       for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-        guard let click = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
-          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-          context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { exit(1) }
+        guard let click = Snapshots.mouse(type, at: location, in: window, pressure: 1) else { exit(1) }
         window.sendEvent(click)
       }
       spin(0.4)
@@ -358,8 +354,7 @@ enum LayoutSoakSnapshots {
         .environment(model).environment(\.isLazyTranscriptHistory, true).frame(width: 600))
       let first = host.fittingSize.height
       window.contentView = host
-      let deadline = Date().addingTimeInterval(3)
-      while !DiffView.isCached(key), Date() < deadline { spin(0.02) }
+      Snapshots.wait(upTo: 3, step: 0.02) { DiffView.isCached(key) }
       host.layoutSubtreeIfNeeded()
       let settled = host.fittingSize.height
       guard DiffView.isCached(key), first > 50, abs(first - settled) <= 1 else {
@@ -627,9 +622,7 @@ enum LayoutSoakSnapshots {
 
     // Rows build their menus only when one opens; it still has to offer everything.
     let menu = stride(from: 20.0, to: 660, by: 12).lazy.compactMap { y -> [String]? in
-      guard let click = NSEvent.mouseEvent(with: .rightMouseDown, location: NSPoint(x: 110, y: y), modifierFlags: [],
-        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-        eventNumber: 1, clickCount: 1, pressure: 1) else { return nil }
+      guard let click = Snapshots.mouse(.rightMouseDown, at: NSPoint(x: 110, y: y), in: window) else { return nil }
       var view = host.hitTest(host.superview?.convert(click.locationInWindow, from: nil) ?? .zero)
       while let v = view {
         if let menu = v.menu(for: click) {
@@ -657,7 +650,7 @@ enum LayoutSoakSnapshots {
     let start = CACurrentMediaTime()
     model.selection = cold.id
     host.layoutSubtreeIfNeeded()
-    while model.existingSession(cold.id) == nil, CACurrentMediaTime() - start < 5 { spin(0.01) }
+    Snapshots.wait(upTo: 5, step: 0.01) { model.existingSession(cold.id) != nil }
     host.layoutSubtreeIfNeeded()
     guard model.selection == cold.id, let loaded = model.existingSession(cold.id)?.items,
       loaded.map(\.id) == saved.map(\.id), loaded.last?.text == saved.last?.text else {
@@ -699,9 +692,7 @@ enum LayoutSoakSnapshots {
     return try? decoder.decode([ChatItem].self, from: data)
   }
 
-  private static func spin(_ seconds: TimeInterval) {
-    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
-  }
+  private static func spin(_ seconds: TimeInterval) { Snapshots.spin(seconds) }
 
   /// CPU seconds the calling (main) thread has used so far.
   private static func threadCPUTime() -> Double {

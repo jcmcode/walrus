@@ -25,9 +25,7 @@ enum GitOperationsLiveCheck {
     }
     func expect(_ ok: Bool, _ what: String) { if !ok { fail(what) } }
     @discardableResult func git(_ cwd: String, _ args: String...) -> String {
-      let r = Shell.run(["git"] + args, cwd: cwd)
-      if !r.ok { fail("git \(args.joined(separator: " ")): \(r.stderr)") }
-      return r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+      do { return try Snapshots.git(cwd, args) } catch { fail("\(error)") }
     }
     func commit(_ cwd: String, _ file: String, _ text: String) {
       do { try text.write(toFile: cwd + "/" + file, atomically: true, encoding: .utf8) } catch { fail("\(error)") }

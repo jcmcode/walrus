@@ -8,22 +8,18 @@ import WalrusCore
 @MainActor
 enum CodeChatSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-      .appendingPathComponent("walrus-code-chat-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    do {
-      try run(r, tmp: tmp)
-      print("code chat: ok")
-    } catch { Snapshots.fail("code chat: \(error)") }
+    Snapshots.withDirectory("code-chat") { tmp in
+      do {
+        try run(r, tmp: tmp)
+        print("code chat: ok")
+      } catch { Snapshots.fail("code chat: \(error)") }
+    }
   }
 
   private static func run(_ r: Snapshots.Renderer, tmp: URL) throws {
     func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: what) } }
     let checkout = tmp.appendingPathComponent("app"), tree = tmp.appendingPathComponent("app-tree")
-    func git(_ args: [String]) throws {
-      let result = Shell.run(["git", "-C", checkout.path] + args)
-      try expect(result.ok, "git \(args): \(result.stderr)")
-    }
+    func git(_ args: [String]) throws { try Snapshots.git(checkout.path, args) }
     let source = checkout.appendingPathComponent("Sources/Measure.swift")
     let code = "/// The widest row.\nfunc widest(_ rows: [String]) -> Int {\n  var best = 0\n  for row in rows { best = max(best, row.count) }\n  return best\n}\n"
     try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -31,7 +27,7 @@ enum CodeChatSnapshots: SnapshotArea {
     try "# App\n".write(to: checkout.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
     try git(["init", "-q", "-b", "main"])
     try git(["add", "."])
-    try git(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false", "commit", "-qm", "one"])
+    try git(["commit", "-qm", "one"])
     try git(["worktree", "add", "-q", "-b", "fix/widest", tree.path])
 
     let project = Project(name: "app", path: checkout.path)
@@ -190,9 +186,7 @@ enum CodeChatSnapshots: SnapshotArea {
     doc.editor.select(lines: 2...6)
     window.makeFirstResponder(text)
     m.toggleMaximizedEditor()
-    let event = NSEvent.mouseEvent(
-      with: .rightMouseDown, location: text.convert(NSPoint(x: 60, y: 30), to: nil), modifierFlags: [], timestamp: 0,
-      windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    let event = Snapshots.mouse(.rightMouseDown, at: text.convert(NSPoint(x: 60, y: 30), to: nil), in: window)!
     guard let menu = text.menu(for: event) else { throw MarkdownSnapshots.Failure(description: "no menu") }
     try expect(Array(menu.items.map(\.title).prefix(6))
       == ["Ask Agent About Selection…", "Explain", "Review", "Fix", "Write Tests", "Hand Off as New Task…"], "menu: \(menu.items.map(\.title))")

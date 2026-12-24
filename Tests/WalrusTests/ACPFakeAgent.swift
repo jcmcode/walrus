@@ -182,9 +182,7 @@ final class FakeAgentRig {
   /// Spin the main run loop until `cond` holds or `timeout` passes.
   @discardableResult
   func wait(_ timeout: TimeInterval = 10, _ cond: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(timeout)
-    while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-    return cond()
+    spin(timeout, until: cond)
   }
 
   static func alive(_ pid: Int32?) -> Bool {

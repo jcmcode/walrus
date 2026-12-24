@@ -345,53 +345,6 @@ func sessionHostTests(_ t: T) throws {
 
 // MARK: - Worktree removal while threads stay
 
-/// A `SubagentHost` that records the worktrees `finish_agent_worktree remove` took away.
-@MainActor
-private final class RemovalTestHost: SubagentHost {
-  var config: WalrusConfig
-  var threads: [ThreadInfo] = []
-  var sessions: [UUID: ThreadSession] = [:]
-  var projects: [String] = []
-  var removed: [WorktreeRemovedNotice] = []
-  let coordinator: SubagentCoordinator
-
-  init(config: WalrusConfig, coordinator: SubagentCoordinator) {
-    self.config = config
-    self.coordinator = coordinator
-    coordinator.host = self
-  }
-
-  func threadInfo(for id: UUID) -> ThreadInfo? { threads.first { $0.id == id } }
-  func childThreads(of parentID: UUID) -> [ThreadInfo] { threads.filter { $0.parentThreadID == parentID } }
-  func allThreads() -> [ThreadInfo] { threads }
-  func projectPaths() -> [String] { projects }
-  func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) { removed.append(notice) }
-
-  func createSubagentThread(
-    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
-    worktreeBaselineSHA: String?, model: String?, mode: String?, settings: [String: String]?
-  ) -> ThreadInfo {
-    let child = ThreadInfo(
-      projectID: parent.projectID, agent: agent, title: title, cwd: cwd, branch: branch,
-      isWorktree: isWorktree, worktreePath: worktreePath, parentThreadID: parent.id,
-      subagentDepth: (parent.subagentDepth ?? 0) + 1, subagentRole: role)
-    threads.append(child)
-    return child
-  }
-
-  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
-    if let s = sessions[thread.id] { return s }
-    let s = ThreadSession(thread: thread, spec: config.agent(thread.agent)!)
-    s.onTurnEnd = { [weak self] info, reason in self?.coordinator.noteTurnFinished(info.id, stopReason: reason) }
-    s.onError = { [weak self] info, message in self?.coordinator.noteTurnError(info.id, message: message) }
-    sessions[thread.id] = s
-    return s
-  }
-
-  func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
-}
-
 /// A `bridge/call` answered later, so several can be in flight while the main run loop serves them.
 private final class PendingCall: @unchecked Sendable {
   var reply: JSON?
@@ -470,7 +423,11 @@ private func worktreeRemovalCoordinatorTests(_ t: T) throws {
       bridge: bridge, helperPath: "/bin/echo", catalogURL: nil,
       stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions"))
     coordinator.installedCheck = { _ in true }
-    let host = RemovalTestHost(config: config, coordinator: coordinator)
+    let host = FakeSubagentHost(config: config, coordinator: coordinator)
+    host.onNewSession = { s, _ in
+      s.onTurnEnd = { info, reason in coordinator.noteTurnFinished(info.id, stopReason: reason) }
+      s.onError = { info, message in coordinator.noteTurnError(info.id, message: message) }
+    }
     try bridge.start()
     defer {
       for s in host.sessions.values { s.shutdown() }

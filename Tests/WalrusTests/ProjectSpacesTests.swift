@@ -20,12 +20,13 @@ private let E = UUID(uuidString: "EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE")!
 
 /// Load the legacy fixture through a copy (Store.load backs up unreadable files beside them).
 private func loadLegacyFixture() throws -> AppState {
-  let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-spaces-\(UUID().uuidString)")
-  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-  defer { try? FileManager.default.removeItem(at: dir) }
-  let url = dir.appendingPathComponent("state.json")
-  try FileManager.default.copyItem(at: fixturesDir.appendingPathComponent("state/legacy-workspace.json"), to: url)
-  return Store(stateURL: url, threadsDir: dir.appendingPathComponent("threads")).load()
+  var loaded = AppState()
+  try withDirectory("spaces") { dir in
+    try FileManager.default.copyItem(
+      at: fixturesDir.appendingPathComponent("state/legacy-workspace.json"), to: dir.appendingPathComponent("state.json"))
+    loaded = makeStore(in: dir).load()
+  }
+  return loaded
 }
 
 private func projectSpacesMigrationTests(_ t: T) throws {

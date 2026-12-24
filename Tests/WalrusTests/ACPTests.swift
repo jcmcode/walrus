@@ -339,10 +339,7 @@ func acpStreamingTests(_ t: T) {
     t.eq(raw, 1_200)
     t.eq(transcript.count, 0)
     t.eq(s.items.count, cached.count)
-    let deadline = Date().addingTimeInterval(2)
-    while transcript.count == 0 && Date() < deadline {
-      RunLoop.main.run(until: Date().addingTimeInterval(0.005))
-    }
+    spin(2) { transcript.count > 0 }
     t.eq(transcript.count, 1)
     t.eq(structure.count, 1)
     t.eq(toolChanges.count, 1)
@@ -782,8 +779,7 @@ func acpSessionTests(_ t: T) throws {
       var done = false
       s.onError = { _, _ in done = true }
       s.send("hi")
-      let deadline = Date().addingTimeInterval(10)
-      while !done && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+      spin(10) { done }
       return (s, [s.status], 0)
     }
     MainActor.assumeIsolated {
@@ -798,7 +794,6 @@ func acpSessionTests(_ t: T) throws {
 /// update edits a row other than the last one or folds into an existing card.
 func acpStreamingSubagentTests(_ t: T) {
   MainActor.assumeIsolated {
-    @MainActor func drain(_ s: ThreadSession, until done: () -> Bool) { spin(2, until: done) }
     @MainActor func session(_ cached: [ChatItem] = []) -> ThreadSession {
       ThreadSession(
         thread: ThreadInfo(projectID: UUID(), agent: "fake", cwd: "/tmp"), spec: AgentSpec.defaults[0],
@@ -835,7 +830,7 @@ func acpStreamingSubagentTests(_ t: T) {
         "rawInput": ["description": "explore", "prompt": "look"],
       ])
       s.handleUpdate("", ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "waiting"]])
-      drain(s) { s.rows.count == 3 }
+      spin(2) { s.rows.count == 3 }
       t.eq(s.rows.count, 3)
       let parent = s.rows[1], text = s.rows[2]
       let parentChanges = ObservationCount { _ = parent.item }
@@ -847,7 +842,7 @@ func acpStreamingSubagentTests(_ t: T) {
           "status": "completed", "_meta": ["claudeCode": ["toolName": "Read", "parentToolUseId": "p"]],
         ])
       }
-      drain(s) { parentChanges.count > 0 }
+      spin(2) { parentChanges.count > 0 }
       t.eq(parentChanges.count, 1)
       t.eq(textChanges.count, 0)
       t.eq(liveSubagents.count, 1)
@@ -858,12 +853,12 @@ func acpStreamingSubagentTests(_ t: T) {
       consistent(s, "claude nest")
       let recentChanges = ObservationCount { _ = s.recentSubagents }
       s.handleUpdate("", ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "!"]])
-      drain(s) { text.item.text == "waiting!" }
+      spin(2) { text.item.text == "waiting!" }
       t.eq(text.item.text, "waiting!")
       t.expect(recentChanges.count == 0, "ordinary tokens leave the subagent strip alone")
       s.handleUpdate("", ["sessionUpdate": "tool_call_update", "toolCallId": "p", "status": "completed"])
       s.handleUpdate("", ["sessionUpdate": "user_message_chunk", "content": ["type": "text", "text": "next"]])
-      drain(s) { s.rows.count == 4 }
+      spin(2) { s.rows.count == 4 }
       t.expect(s.recentSubagents.isEmpty, "a new prompt clears the completed card from the strip")
       t.eq(s.subagents.map(\.id), ["p"])
     }
@@ -873,9 +868,9 @@ func acpStreamingSubagentTests(_ t: T) {
       let s = session()
       s.handleUpdate("", ["sessionUpdate": "tool_call", "toolCallId": "a", "title": "Pending"])
       s.handleUpdate("", ["sessionUpdate": "tool_call", "toolCallId": "b", "name": "Agent"])
-      drain(s) { s.rows.count == 2 }
+      spin(2) { s.rows.count == 2 }
       s.handleUpdate("", ["sessionUpdate": "tool_call_update", "toolCallId": "a", "name": "Agent"])
-      drain(s) { s.subagents.count == 2 }
+      spin(2) { s.subagents.count == 2 }
       t.eq(s.subagents.map(\.id), ["a", "b"])
       s.items = [ChatItem(kind: .user, text: "reset")]
       t.eq(s.recentSubagents.count, 0)
@@ -895,7 +890,7 @@ func acpStreamingSubagentTests(_ t: T) {
       s.handleUpdate("", ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "hi"]])
       s.handleUpdate("", activity("done", "completed"))
       s.handleUpdate("", ["sessionUpdate": "tool_call_update", "toolCallId": "done", "status": "completed"])
-      drain(s) { s.rows.count >= 2 }
+      spin(2) { s.rows.count >= 2 }
       t.eq(s.rows.count, 2)
       t.eq(s.rows[0].item.tool?.subagent?.status, .done)
       t.expect(!s.items.contains { $0.tool?.id == "done" })
@@ -904,11 +899,11 @@ func acpStreamingSubagentTests(_ t: T) {
       let s2 = session()
       s2.handleUpdate("", activity("start", "started"))
       s2.handleUpdate("", ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "hi"]])
-      drain(s2) { s2.rows.count == 2 }
+      spin(2) { s2.rows.count == 2 }
       let startRow = s2.rows[0]
       t.eq(startRow.item.tool?.subagent?.status, .running)
       s2.handleUpdate("", activity("done", "completed"))
-      drain(s2) { startRow.item.tool?.subagent?.status == .done }
+      spin(2) { startRow.item.tool?.subagent?.status == .done }
       t.eq(startRow.item.tool?.subagent?.status, .done)
       t.expect(s2.rows[0] === startRow && s2.rows.count == 2)
       consistent(s2, "codex fold (separate batch)")
@@ -940,7 +935,7 @@ func acpStreamingSubagentTests(_ t: T) {
         "sessionUpdate": "tool_call", "toolCallId": "p", "title": "Task", "status": "in_progress", "_meta": meta,
         "rawInput": ["description": "explore"],
       ])
-      drain(s) { s.rows.count == 2 }
+      spin(2) { s.rows.count == 2 }
       let user = s.rows[0], card = s.rows[1]
       let userChanges = ObservationCount { _ = user.item }
       s.shutdown()  // stops running subagents through `items = …`
@@ -985,8 +980,7 @@ func acpStreamingSubagentTests(_ t: T) {
       }
       // Wait for the trailing throttled flush; a fixed sleep is too short on slow CI runners.
       let expected = strip(r.items)
-      let deadline = Date().addingTimeInterval(2)
-      repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) } while strip(s.items) != expected && Date() < deadline
+      spin(2) { strip(s.items) == expected }
       t.eq(strip(s.items), expected)
       consistent(s, "\(agent)/\(scenario)")
     }

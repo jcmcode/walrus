@@ -71,10 +71,9 @@ func tmuxTests(_ t: T) throws {
   // The foreground command of a live session; nil for one that doesn't exist.
   Shell.run([tmux, "-L", socket, "new-session", "-d", "-s", "busy", "sleep 30"])
   var busy: String?
-  for _ in 0..<40 {  // the session's shell needs a moment to exec the command
+  spin(2) {  // the session's shell needs a moment to exec the command
     busy = Tmux.foregroundCommand("busy", socket: socket, timeout: 5)
-    if busy == "sleep" { break }
-    Thread.sleep(forTimeInterval: 0.05)
+    return busy == "sleep"
   }
   t.eq(busy, "sleep")
   t.eq(Tmux.foregroundCommand("missing", socket: socket, timeout: 5), nil)
@@ -92,7 +91,7 @@ func tmuxTests(_ t: T) throws {
   _ = Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(
     name: "tui-3", cwd: "/tmp", command: "sh -c 'echo \"$WALRUS_AGENT|$WALRUS_T\" > \(out)'",
     environment: ["WALRUS_AGENT": "1", "WALRUS_T": "a b'c"], socket: socket, confDir: confDir)])
-  for _ in 0..<50 where !FileManager.default.fileExists(atPath: out) { usleep(20_000) }
+  spin(1) { FileManager.default.fileExists(atPath: out) }
   t.eq((try? String(contentsOfFile: out, encoding: .utf8))?.trimmingCharacters(in: .newlines), "1|a b'c")
   let global = Shell.run([tmux, "-L", socket, "show-environment", "-g"]).stdout
   t.expect(!global.contains("WALRUS_AGENT") && !global.contains("WALRUS_T="), "session-scoped only")

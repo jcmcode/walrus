@@ -80,49 +80,38 @@ func chromeTests(_ t: T) throws {
 
 /// Pull/fetch against a local bare remote.
 func chromeGitSyncTests(_ t: T) throws {
-  let fm = FileManager.default
-  let base = fm.temporaryDirectory.appendingPathComponent("walrus-sync-\(UUID().uuidString)")
-    .resolvingSymlinksInPath()
-  try fm.createDirectory(at: base, withIntermediateDirectories: true)
-  defer { try? fm.removeItem(at: base) }
-  let remote = base.appendingPathComponent("remote.git").path
-  let a = base.appendingPathComponent("a").path
-  let b = base.appendingPathComponent("b").path
-  func git(_ cwd: String, _ args: [String]) { Shell.run(["git", "-C", cwd] + args) }
-  func config(_ dir: String) {
-    git(dir, ["config", "user.email", "t@example.com"])
-    git(dir, ["config", "user.name", "T"])
-    git(dir, ["config", "commit.gpgsign", "false"])
+  try withDirectory("sync") { base in
+    let remote = base.appendingPathComponent("remote.git")
+    let a = base.appendingPathComponent("a")
+    let b = base.appendingPathComponent("b")
+    try git(base, "init", "-q", "--bare", "-b", "main", remote.path)
+    try git(base, "clone", "-q", remote.path, a.path)
+    try "one\n".write(to: a.appendingPathComponent("f.txt"), atomically: true, encoding: .utf8)
+    try git(a, "add", ".")
+    try git(a, "commit", "-q", "-m", "one")
+    try git(a, "push", "-q", "-u", "origin", "HEAD:main")
+    try git(base, "clone", "-q", remote.path, b.path)
+
+    // a gets ahead, pushes; b fetches → behind 1 → pull fast-forwards.
+    try "two\n".write(to: a.appendingPathComponent("f.txt"), atomically: true, encoding: .utf8)
+    try git(a, "commit", "-q", "-am", "two")
+    if case .failure(let e) = Git.push(a.path) { t.fail("push failed: \(e.message)") }
+
+    t.expect((try? Git.fetch(b.path).get()) != nil)
+    let before = GitSyncSummary(Git.status(b.path) ?? GitStatus())
+    t.eq(before.behind, 1)
+    t.expect(before.canPull)
+    switch Git.pull(b.path) {
+    case .success: break
+    case .failure(let e): t.fail("pull failed: \(e.message)")
+    }
+    t.eq(try String(contentsOf: b.appendingPathComponent("f.txt"), encoding: .utf8), "two\n")
+    t.eq(GitSyncSummary(Git.status(b.path) ?? GitStatus()).behind, 0)
+
+    // No upstream → pull fails cleanly.
+    try git(b, "checkout", "-q", "-b", "local-only")
+    if case .success = Git.pull(b.path) { t.fail("pull without upstream should fail") }
   }
-  Shell.run(["git", "init", "-q", "--bare", "-b", "main", remote])
-  Shell.run(["git", "clone", "-q", remote, a])
-  config(a)
-  try "one\n".write(toFile: a + "/f.txt", atomically: true, encoding: .utf8)
-  git(a, ["add", "."])
-  git(a, ["commit", "-q", "-m", "one"])
-  git(a, ["push", "-q", "-u", "origin", "HEAD:main"])
-  Shell.run(["git", "clone", "-q", remote, b])
-  config(b)
-
-  // a gets ahead, pushes; b fetches → behind 1 → pull fast-forwards.
-  try "two\n".write(toFile: a + "/f.txt", atomically: true, encoding: .utf8)
-  git(a, ["commit", "-q", "-am", "two"])
-  if case .failure(let e) = Git.push(a) { t.fail("push failed: \(e.message)") }
-
-  t.expect((try? Git.fetch(b).get()) != nil)
-  let before = GitSyncSummary(Git.status(b) ?? GitStatus())
-  t.eq(before.behind, 1)
-  t.expect(before.canPull)
-  switch Git.pull(b) {
-  case .success: break
-  case .failure(let e): t.fail("pull failed: \(e.message)")
-  }
-  t.eq(try String(contentsOfFile: b + "/f.txt", encoding: .utf8), "two\n")
-  t.eq(GitSyncSummary(Git.status(b) ?? GitStatus()).behind, 0)
-
-  // No upstream → pull fails cleanly.
-  git(b, ["checkout", "-q", "-b", "local-only"])
-  if case .success = Git.pull(b) { t.fail("pull without upstream should fail") }
 }
 
 /// Sidebar ages: short, never negative, and steady at each boundary.

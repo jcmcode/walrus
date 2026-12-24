@@ -22,9 +22,7 @@ enum CodeMapInputChecks {
     func click(_ p: CGPoint, times: Int, in window: NSWindow) {
       for n in 1...times {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-          guard let e = NSEvent.mouseEvent(
-            with: type, location: CGPoint(x: p.x, y: size.height - p.y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)
+          guard let e = Snapshots.mouse(type, at: CGPoint(x: p.x, y: size.height - p.y), in: window, clickCount: n, pressure: 1)
           else { continue }
           window.sendEvent(e)
           Snapshots.spin(0.03)

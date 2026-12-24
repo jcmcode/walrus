@@ -21,32 +21,6 @@ private final class FakeBrowser: BrowserDriver {
   }
 }
 
-@MainActor
-private final class BrowserTestHost: SubagentHost {
-  var config: WalrusConfig
-  var threads: [ThreadInfo] = []
-
-  init(config: WalrusConfig) { self.config = config }
-
-  func threadInfo(for id: UUID) -> ThreadInfo? { threads.first { $0.id == id } }
-  func childThreads(of parentID: UUID) -> [ThreadInfo] { threads.filter { $0.parentThreadID == parentID } }
-  func allThreads() -> [ThreadInfo] { threads }
-  func projectPaths() -> [String] { [] }
-  func createSubagentThread(
-    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
-    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
-    worktreeBaselineSHA: String?, model: String?, mode: String?, settings: [String: String]?
-  ) -> ThreadInfo {
-    let t = ThreadInfo(projectID: parent.projectID, agent: agent, title: title, cwd: cwd, parentThreadID: parent.id)
-    threads.append(t)
-    return t
-  }
-  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
-    ThreadSession(thread: thread, spec: AgentSpec(id: thread.agent, name: thread.agent, command: []))
-  }
-  func existingSession(_ id: UUID) -> ThreadSession? { nil }
-}
-
 func browserProtocolTests(_ t: T) throws {
   func parse(_ tool: String, _ args: JSON = [:]) throws -> BrowserCommand {
     try BrowserCommand(tool: tool, arguments: args)
@@ -554,7 +528,7 @@ func browserBridgeTests(_ t: T) throws {
     defer { try? FileManager.default.removeItem(at: dir) }
     var config = WalrusConfig(subagentsEnabled: false)
     config.browserEnabled = true
-    let host = BrowserTestHost(config: config)
+    let host = FakeSubagentHost(config: config)
     let bridge = SubagentBridgeServer(
       socketPath: "/tmp/walrus-browser-test-\(UUID().uuidString.prefix(8)).sock", keyFileURL: dir.appendingPathComponent("bridge.key"))
     let coordinator = SubagentCoordinator(

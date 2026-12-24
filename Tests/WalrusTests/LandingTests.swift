@@ -1283,8 +1283,7 @@ func landingRemoteAccessTests(_ t: T) throws {
   t.expect(Date().timeIntervalSince(started) < 6, "\(Date().timeIntervalSince(started))")
   t.eq(try String(contentsOfFile: scripts + "/prompt", encoding: .utf8), "0\n")
   let helper = Int32((try String(contentsOfFile: scripts + "/pid", encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-  Thread.sleep(forTimeInterval: 0.3)
-  t.expect(helper > 0 && kill(helper, 0) != 0, "the transport git started was ended too")
+  t.expect(helper > 0 && spin(1) { kill(helper, 0) != 0 }, "the transport git started was ended too")
   // One that would ask on the terminal finds none and fails at once.
   let ask = try script("ask.sh", "if ( exec < /dev/tty ) 2>/dev/null; then sleep 30; fi\nexit 1")
   started = Date()

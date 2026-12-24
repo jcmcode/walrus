@@ -19,18 +19,14 @@ import WalrusCore
     model.config.worktreeRoot = root.appendingPathComponent("worktrees").path
     let repo = root.appendingPathComponent("source")
     try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
-    func git(_ args: [String]) throws {
-      let result = Shell.run(["git"] + args, cwd: repo.path)
-      guard result.ok else { throw HandoffSummary.Failure(result.stderr) }
-    }
+    func git(_ args: [String]) throws { try Snapshots.git(repo.path, args) }
     try git(["init", "-q", "-b", "current-branch"])
     let marker = repo.appendingPathComponent("handoff-check.txt")
     let committedMarker = UUID().uuidString
     let dirtyMarker = UUID().uuidString
     try committedMarker.write(to: marker, atomically: true, encoding: .utf8)
     try git(["add", "handoff-check.txt"])
-    try git(["-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
-             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Initial"])
+    try git(["commit", "--allow-empty", "-qm", "Initial"])
     try dirtyMarker.write(to: marker, atomically: true, encoding: .utf8)
     let pending = "Pending.swift"
     try "// pending edit".write(to: repo.appendingPathComponent(pending), atomically: true, encoding: .utf8)

@@ -181,15 +181,11 @@ func steeringLiveTests(_ t: T) throws {
     print("  (skipped; set WALRUS_LIVE=1)")
     return
   }
-  MainActor.assumeIsolated {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-steer-live-\(UUID().uuidString)")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    @MainActor func wait(_ timeout: TimeInterval, _ cond: () -> Bool) -> Bool {
-      let deadline = Date().addingTimeInterval(timeout)
-      while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-      return cond()
-    }
+  try withDirectory("steer-live") { dir in
+    MainActor.assumeIsolated {
+      @MainActor func wait(_ timeout: TimeInterval, _ cond: () -> Bool) -> Bool {
+        spin(timeout, until: cond)
+      }
     for (agent, mode) in [("claude", "bypassPermissions"), ("codex", "agent-full-access")] {
       guard let spec = AgentSpec.defaults.first(where: { $0.id == agent }) else { t.fail("no \(agent) spec"); continue }
       var info = ThreadInfo(projectID: UUID(), agent: agent, cwd: dir.path)
@@ -224,6 +220,7 @@ func steeringLiveTests(_ t: T) throws {
       }
       t.expect(!s.hasPendingPrompts, "\(agent): nothing left queued")
       print("  \(agent) transcript:", s.items.map { "\($0.kind):\($0.text.prefix(40))" })
+    }
     }
   }
 }
