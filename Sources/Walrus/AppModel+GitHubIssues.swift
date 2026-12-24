@@ -27,10 +27,11 @@ extension AppModel {
     githubIssueDrafts.set(nil, id, issue: isNew ? nil : item.number)
     guard projects.contains(where: { $0.id == id }) else { return }
     githubWrites[id, default: []].append((item, Date()))
+    // Set before the early return so a new issue is still selected once the refresh arrives.
+    if isNew, githubProject == id { githubFocusItem = item.id }
     guard var feed = githubFeeds[id], feed.fetchedAt != nil else { return refreshGitHub(project) }
     feed.items = GitHubIssues.applying(item, to: feed.items)
     githubFeeds[id] = feed
     githubCache.save(id, feed)
-    if isNew, githubProject == id { githubFocusItem = item.id }
   }
 }

@@ -74,8 +74,14 @@ enum GitHubIssueChecks {
     expect(model.githubFocusItem == made.id, "a new issue isn't selected")
     expect(model.githubIssueDrafts.edit(project.id, issue: nil) == nil, "a sent draft was kept")
     model.githubFocusItem = nil
-    model.githubProject = nil
     model.githubFeeds[project.id] = nil
+    model.githubWrites[project.id] = nil
+
+    // Without a loaded feed, a saved new issue still queues itself for selection once refreshed.
+    model.issueSaved(made, in: project, isNew: true)
+    expect(model.githubFocusItem == made.id, "a new issue saved before the feed loaded isn't selected")
+    model.githubFocusItem = nil
+    model.githubProject = nil
     model.githubWrites[project.id] = nil
 
     if failures.isEmpty { return print("github issues: ok") }

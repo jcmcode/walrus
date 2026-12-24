@@ -187,12 +187,22 @@ func githubIssueTests(_ t: T) throws {
   _ = GitHubIssues.save(change, number: 12, in: repo, run: gh.run)
   t.eq(gh.body()["assignees"] as? [String], ["alice"])
   // A transferred issue is never written at its old address.
-  for (asked, at) in [(7, repo), (12, GitHubRepository(host: "github.com", owner: "old", name: "app"))] {
+  let movedCases = [
+    (7, repo, "moved to acme/app #12"),
+    (12, GitHubRepository(host: "github.com", owner: "old", name: "app"), "moved to acme/app #12"),
+    (12, GitHubRepository(host: "ghe.example.com", owner: "acme", name: "app"), "moved to github.com/acme/app #12"),
+  ]
+  for (asked, at, expected) in movedCases {
     gh = saver(issueJSON())
     if case .failed(let e) = GitHubIssues.save(change, number: asked, in: at, run: gh.run) {
-      t.expect(e.message.contains("moved to acme/app #12"), e.message)
+      t.expect(e.message.contains(expected), e.message)
     } else { t.fail("saved a transferred issue") }
     t.eq(gh.writes.count, 0)
+  }
+  gh = saver(issueJSON())
+  let upperHost = GitHubRepository(host: "GITHUB.COM", owner: "acme", name: "app")
+  if case .saved = GitHubIssues.save(change, number: 12, in: upperHost, run: gh.run) {} else {
+    t.fail("host comparison wasn't case-insensitive")
   }
   // The write itself fails, or its answer can't be read.
   for (answer, says) in [(bad("", 124), "may already"), (ok("not json"), "accepted")] {
@@ -240,6 +250,10 @@ func githubIssueTests(_ t: T) throws {
   let url = URL(fileURLWithPath: dir).appendingPathComponent("drafts.json")
   let p = UUID(), q = UUID()
   let store = GitHubIssueDraftStore(url: url)
+  // Removing a project that has no drafts doesn't create the file.
+  store.removeAll(p)
+  store.flush()
+  t.expect(!FileManager.default.fileExists(atPath: url.path), "removeAll created drafts.json for an empty store")
   let unsent = GitHubIssueEdit(draft: GitHubIssueDraft(title: "Unsent"))
   store.set(unsent, p, issue: nil)
   store.set(change, p, issue: 12)
@@ -256,8 +270,12 @@ func githubIssueTests(_ t: T) throws {
   again = GitHubIssueDraftStore(url: url)
   t.expect(again.edit(p, issue: 12) == nil)
   t.eq(again.edit(q, issue: nil), unsent)
-  // One unreadable entry leaves the rest.
-  try Data(#"{"\#(p.uuidString)/new": 5, "\#(q.uuidString)/new": {"original": {}, "draft": {"title": "Kept"}}}"#.utf8)
-    .write(to: url)
-  t.eq(GitHubIssueDraftStore(url: url).edit(q, issue: nil)?.draft.title, "Kept")
+  // One unreadable entry leaves the rest, and removing an absent project leaves the bytes untouched.
+  let rawBytes = Data(#"{"\#(p.uuidString)/new": 5, "\#(q.uuidString)/new": {"original": {}, "draft": {"title": "Kept"}}}"#.utf8)
+  try rawBytes.write(to: url)
+  let reloaded = GitHubIssueDraftStore(url: url)
+  reloaded.removeAll(UUID())
+  reloaded.flush()
+  t.eq(try Data(contentsOf: url), rawBytes)
+  t.eq(reloaded.edit(q, issue: nil)?.draft.title, "Kept")
 }

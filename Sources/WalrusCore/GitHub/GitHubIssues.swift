@@ -272,8 +272,14 @@ public enum GitHubIssues {
     guard let item = parse(r.stdout) else { return .failure(GitHubError("Couldn't read issue #\(number) from GitHub.")) }
     // GitHub answers for a transferred issue with the one it became. Never write to the old address.
     let now = GitHubRepository(url: item.url)
-    guard item.number == number, now?.slug.lowercased() == repo.slug.lowercased() else {
-      return .failure(GitHubError("This issue moved to \(now?.slug ?? "another repository") #\(item.number). Edit it there."))
+    guard item.number == number,
+      now?.host.lowercased() == repo.host.lowercased(),
+      now?.slug.lowercased() == repo.slug.lowercased()
+    else {
+      let target =
+        now.map { $0.host.lowercased() == repo.host.lowercased() ? $0.slug : "\($0.host)/\($0.slug)" }
+        ?? "another repository"
+      return .failure(GitHubError("This issue moved to \(target) #\(item.number). Edit it there."))
     }
     return .success(item)
   }
@@ -448,8 +454,13 @@ public final class GitHubIssueDraftStore: @unchecked Sendable {
   }
 
   public func removeAll(_ project: UUID) {
-    lock.withLock { edits = edits.filter { !$0.key.hasPrefix(project.uuidString + "/") } }
-    save()
+    let prefix = project.uuidString + "/"
+    let changed = lock.withLock {
+      let before = edits.count
+      edits = edits.filter { !$0.key.hasPrefix(prefix) }
+      return edits.count != before
+    }
+    if changed { save() }
   }
 
   private func save() {
